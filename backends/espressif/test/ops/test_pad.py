@@ -103,8 +103,7 @@ def test_dialect_pad(pad_case):
     case, tester = pad_case
     program = tester.get_artifact().exported_program()
     (pad,) = program.graph.find_nodes(op="call_function", target=_PAD)
-    dtype = torch.int8 if case.model.supported else torch.float32
-    assert pad.meta["val"].dtype == pad.args[0].meta["val"].dtype == dtype
+    assert pad.meta["val"].dtype == pad.args[0].meta["val"].dtype == torch.int8
     if isinstance(case.model, EspPadBetweenConvolutions):
         assert get_arg(pad, "pad") == [0, 0, 0, 1, 0, 1]
     tester.to_executorch().serialize()

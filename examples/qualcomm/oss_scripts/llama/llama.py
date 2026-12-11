@@ -19,12 +19,14 @@ from executorch.backends.qualcomm.export_utils import (
     get_backend_type,
     setup_common_args_and_variables,
 )
-
 from executorch.backends.qualcomm.utils.utils import (
     generate_gpu_compiler_spec,
     generate_htp_compiler_spec,
     generate_qnn_executorch_compiler_spec,
     get_soc_to_chipset_map,
+)
+from executorch.examples.qualcomm.oss_scripts.lfm3.speech_policy import (
+    require_speech_calibration,
 )
 from executorch.examples.qualcomm.oss_scripts.llama import (
     LLMModelConfig,
@@ -56,7 +58,6 @@ from executorch.examples.qualcomm.oss_scripts.llama.evaluator.device_evaluator i
     SqnrEval,
     TaskEval,
 )
-
 from executorch.examples.qualcomm.oss_scripts.llama.tokenizer import TokenizerWrapper
 from executorch.examples.qualcomm.oss_scripts.llama.wrappers import (
     HybridAttentionSinkEvictor,
@@ -65,7 +66,6 @@ from executorch.examples.qualcomm.oss_scripts.llama.wrappers import (
     next_power_of_two,
 )
 from torchao.quantization.utils import compute_error
-
 
 sys.setrecursionlimit(4096)
 FORMAT = "[%(levelname)s %(asctime)s %(filename)s:%(lineno)s] %(message)s"
@@ -123,7 +123,10 @@ def compile(
             # In multi‑image scenarios, we skip encoder quantization by default to preserve modality feature quality,
             # because the encoder is quite sensitive and quantization can make it harder for the model to distinguish
             # between images within the same conversation.
-            to_skip = len(args.image_path) > 1
+            encoder_config = decoder_model_config.modality_encoders.get(modality)
+            to_skip = len(args.image_path) > 1 or (
+                encoder_config is not None and encoder_config.use_fp16
+            )
             if args.backend == "htp":
                 backend_options = generate_htp_compiler_spec(
                     use_fp16=to_skip,
@@ -253,16 +256,11 @@ def inference(
             )
 
     multi_modal_mgr = MultiModalManager(control_args=args, config=decoder_model_config)
-    audio_encoder = multi_modal_mgr.audio_encoder.model
-    vision_encoder = multi_modal_mgr.vision_encoder.model
-    tok_embedding = multi_modal_mgr.text_decoder.calibration_prefill.tok_embedding
-    source_model = multi_modal_mgr.text_decoder.calibration_prefill.decoder
-    audio_token_id = multi_modal_mgr.text_decoder.calibration_prefill.meta.get(
-        "audio_token_id", None
-    )
-    image_token_id = multi_modal_mgr.text_decoder.calibration_prefill.meta.get(
-        "image_token_id", None
-    )
+    encoders = multi_modal_mgr.encoders
+    calibration_decoder = multi_modal_mgr.text_decoder.calibration_prefill
+    tok_embedding = calibration_decoder.tok_embedding
+    source_model = calibration_decoder.decoder
+    modality_token_ids = calibration_decoder.modality_token_ids
     dataset_builder = DatasetBuilder(
         DataConfig.from_args(args),
         decoder_model_config,
@@ -309,10 +307,9 @@ def inference(
             runtime_tokenizer_path=runtime_tokenizer_path,
             is_multimodal=is_multimodal,
             dataset_builder=dataset_builder,
-            encoder=audio_encoder or vision_encoder,
+            encoders=encoders,
             tok_embedding=tok_embedding,
-            audio_token_id=audio_token_id,
-            image_token_id=image_token_id,
+            modality_token_ids=modality_token_ids,
         )
         sqnr, golden_logits, _ = sqnr_evaluator.run(
             message, audio_paths=args.audio_path, image_paths=args.image_path
@@ -342,10 +339,9 @@ def inference(
                 runtime_tokenizer_path=runtime_tokenizer_path,
                 is_multimodal=is_multimodal,
                 dataset_builder=dataset_builder,
-                encoder=audio_encoder or vision_encoder,
+                encoders=encoders,
                 tok_embedding=tok_embedding,
-                audio_token_id=audio_token_id,
-                image_token_id=image_token_id,
+                modality_token_ids=modality_token_ids,
             )
             qdq_sqnr, cpu_qdq_logits, _ = qdq_sqnr_evaluator.run(
                 message, audio_paths=args.audio_path, image_paths=args.image_path
@@ -406,7 +402,7 @@ def _build_parser():
     parser.add_argument(
         "--decoder_model",
         choices=list(SUPPORTED_LLM_MODELS.keys()),
-        help=f"The llm model to export. Current available options are: { SUPPORTED_LLM_MODELS.keys()}",
+        help=f"The llm model to export. Current available options are: {SUPPORTED_LLM_MODELS.keys()}",
         required=True,
     )
 
@@ -617,9 +613,18 @@ def _build_parser():
         help="One or more paths to calibration sample JSON files. Only JSON format is supported. "
         "Each file must be a flat list of sample objects: "
         '[{"files": ["path_or_url", ...], "messages": [{"role": "user"|"assistant", "content": "..." | [...]}]}]. '
-        '"files" is optional and only required for multimodal models (VLM: image paths/URLs, ALM: audio paths/URLs). '
+        '"files" takes a list of paths/URLs for one encoder or a mapping from "image" and/or "audio" to lists for multiple encoders. '
         '"messages" follows the HuggingFace chat template; "content" can be a plain string or a list of content blocks. '
         "Multiple files are merged.",
+    )
+
+    parser.add_argument(
+        "--calib_embeddings",
+        type=str,
+        default=None,
+        help="Optional .pt file with a list of [1, seq_len, dim] decoder input-embedding "
+        "sequences, used as extra calibration for embedding-input decoders (e.g. "
+        "LFM3-Omni speech frames, which no text or encoder sample produces).",
     )
 
     parser.add_argument(
@@ -774,6 +779,12 @@ def export_llama(args) -> None:
         args.decoder_model in SUPPORTED_LLM_MODELS
     ), f"Unknown decoder_model: {args.decoder_model}."
     decoder_model_config = SUPPORTED_LLM_MODELS[args.decoder_model]
+    require_speech_calibration(
+        decoder_model_config.output_hidden,
+        args.calib_embeddings,
+        args.pre_gen_pte,
+        args.use_fp16,
+    )
     logging.info(f"*** {args.decoder_model} ***\n%s", str(decoder_model_config))
 
     if args.max_context_len is None:
@@ -827,19 +838,11 @@ def export_llama(args) -> None:
     text_decoder_pte_path = f"{args.artifact}/{pte_filenames[TEXT_DECODER]}.pte"
     attention_sink_evictor_pte_path = f"{args.artifact}/{ATTENTION_SINK_EVICTOR}.pte"
     tok_embedding_pte_path = f"{args.artifact}/{pte_filenames[TOK_EMBEDDING]}.pte"
-    encoder_pte_paths = {}
-    for modality in [AUDIO_ENCODER, VISION_ENCODER]:
-        if hasattr(decoder_model_config, modality):
-            encoder_pte_paths[modality] = (
-                f"{args.artifact}/{pte_filenames[modality]}.pte"
-            )
-
-    is_multimodal = any(
-        [
-            hasattr(decoder_model_config, VISION_ENCODER),
-            hasattr(decoder_model_config, AUDIO_ENCODER),
-        ]
-    )
+    encoder_pte_paths = {
+        modality: f"{args.artifact}/{pte_filenames[modality]}.pte"
+        for modality in decoder_model_config.modality_encoders
+    }
+    is_multimodal = bool(encoder_pte_paths)
     if is_multimodal:
         # TODO: Implement attention sink support for multimodal models (vision/audio).
         if args.use_attention_sink is not None:
@@ -887,12 +890,10 @@ def export_llama(args) -> None:
         tok_embedding_pte_path = (
             f"{args.pre_gen_pte}/{pte_filenames[TOK_EMBEDDING]}.pte"
         )
-        encoder_pte_paths = {}
-        for modality in [AUDIO_ENCODER, VISION_ENCODER]:
-            if hasattr(decoder_model_config, modality):
-                encoder_pte_paths[modality] = (
-                    f"{args.pre_gen_pte}/{pte_filenames[modality]}.pte"
-                )
+        encoder_pte_paths = {
+            modality: f"{args.pre_gen_pte}/{pte_filenames[modality]}.pte"
+            for modality in decoder_model_config.modality_encoders
+        }
 
         if args.use_attention_sink:
             compile_attention_sink_evictor(

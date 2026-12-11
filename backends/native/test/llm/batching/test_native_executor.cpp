@@ -6,18 +6,31 @@
 
 #include <executorch/backends/native/llm/batching/native_executor.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/extension/llm/cache/cache_registry.h>
+#include <executorch/extension/llm/cache/cell_cache.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <gtest/gtest.h>
+
+// The tests use the experimental API they test, as cache_test.cpp does.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 
 namespace {
 
 namespace batching = executorch::extension::llm::batching;
+namespace cache = executorch::extension::llm::cache;
 using batching::Token;
 
 class NativeExecutorTest : public ::testing::Test {
@@ -26,8 +39,8 @@ class NativeExecutorTest : public ::testing::Test {
     executorch::runtime::runtime_init();
     const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
     if (path == nullptr) {
-      GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package; see "
-                      "export_toy_llm.py";
+      GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset; it names the "
+                      "package export_toy_llm.py writes";
     }
     ptn::register_ggml_cache_builders();
     auto created = ptn::NativeExecutor::create(
@@ -126,9 +139,420 @@ class PreparedStub final : public batching::PreparedInput {
   size_t size_;
 };
 
+class DtypeRecordingCache final : public cache::CellCache {
+ public:
+  DtypeRecordingCache(
+      const cache::CacheGeometry& geometry,
+      const cache::CacheConfig& config)
+      : CellCache(geometry, config), dtype(config.kv_dtype) {}
+
+  const int dtype;
+};
+
+enum class VerifyFault { None, Execute, CopyLogits, Finish };
+
+class FaultingVerifyCache final : public cache::CellCache {
+ public:
+  using CellCache::CellCache;
+
+  bool declare_step(const std::vector<int32_t>& ids) override {
+    if (!CellCache::declare_step(ids)) {
+      return false;
+    }
+    declared = ids;
+    return true;
+  }
+
+  bool rewind(int32_t seq_id, int position) override {
+    return !refuse_rewind && CellCache::rewind(seq_id, position);
+  }
+
+  std::vector<int32_t> declared;
+  bool refuse_rewind = false;
+};
+
+// The cache the latest verify-rollback test built.
+std::weak_ptr<FaultingVerifyCache>& rollback_test_cache() {
+  static std::weak_ptr<FaultingVerifyCache> cache;
+  return cache;
+}
+
+// Place real cells, then fault after the forward, in the logits copy, or at
+// the verify's finish.
+class FaultingVerifyExecutable final : public ptn::EngineExecutable {
+ public:
+  FaultingVerifyExecutable(FaultingVerifyCache& cache, const VerifyFault& fault)
+      : cache_(cache), fault_(fault) {}
+
+  size_t num_inputs() const override {
+    return 3;
+  }
+  size_t num_outputs() const override {
+    return 1;
+  }
+  std::vector<int64_t> input_sizes(size_t) const override {
+    return {};
+  }
+  std::vector<int64_t> output_sizes(size_t) const override {
+    return {};
+  }
+  ptn::ScalarType input_dtype(size_t) const override {
+    return ptn::ScalarType::Long;
+  }
+  ptn::ScalarType output_dtype(size_t) const override {
+    return ptn::ScalarType::Float;
+  }
+  void resize_input(size_t, const std::vector<int64_t>&) override {}
+  void set_input(size_t i, const void* data, size_t n, ptn::ScalarType)
+      override {
+    if (i == 1) {
+      const auto* entries = static_cast<const int64_t*>(data);
+      positions_.assign(entries, entries + n);
+    }
+  }
+  void execute() override {
+    // A verify's rows fit one step, far below int's range.
+    if (!cache_.place_step(
+            0, positions_.data(), static_cast<int>(positions_.size()))) {
+      throw std::runtime_error("test cache refused verify");
+    }
+    cache_.end_step();
+    if (fault_ == VerifyFault::Execute) {
+      throw std::runtime_error("test fault after verify placement");
+    }
+    if (fault_ == VerifyFault::Finish) {
+      // One owner is short; finish_verify must refuse the whole group.
+      const auto seq = cache_.declared.front();
+      if (!cache_.rewind(seq, cache_.pos(seq) - 1)) {
+        throw std::runtime_error("could not inject finish fault");
+      }
+    }
+  }
+  void get_output(size_t, void* data, size_t n, ptn::ScalarType) override {
+    if (fault_ == VerifyFault::CopyLogits) {
+      throw std::runtime_error(
+          "test logits copy failed after verify placement");
+    }
+    std::fill_n(static_cast<float*>(data), n, 0.0f);
+  }
+
+ private:
+  FaultingVerifyCache& cache_;
+  const VerifyFault& fault_;
+  std::vector<int32_t> positions_;
+};
+
+class FaultingVerifyContext final : public ptn::EngineContext {
+ public:
+  FaultingVerifyContext(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package,
+      std::shared_ptr<FaultingVerifyCache> cache,
+      const VerifyFault& fault)
+      : EngineContext(std::move(program), std::move(package)),
+        cache_(std::move(cache)),
+        fault_(fault) {}
+
+ protected:
+  std::unique_ptr<ptn::EngineExecutable> compile_method(
+      const ptn::Method&) override {
+    return std::make_unique<FaultingVerifyExecutable>(*cache_, fault_);
+  }
+
+ private:
+  std::shared_ptr<FaultingVerifyCache> cache_;
+  const VerifyFault& fault_;
+};
+
+class FaultingVerifyHost final : public ptn::EngineHost {
+ public:
+  explicit FaultingVerifyHost(const VerifyFault& fault) : fault_(fault) {}
+  const std::string& name() const override {
+    static const std::string name = "verify-fault-test";
+    return name;
+  }
+  const std::string& device_name() const override {
+    return name();
+  }
+  // NOLINTNEXTLINE(clang-diagnostic-missing-noreturn): overrides a virtual.
+  std::unique_ptr<ptn::EngineContext> create_context(
+      std::shared_ptr<const ptn::Program>,
+      std::shared_ptr<const ptn::Package>) override {
+    throw std::logic_error("verify test needs an installed cache");
+  }
+  std::unique_ptr<ptn::EngineContext> create_context_with_options(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package,
+      const ptn::EngineContextOptions& options) override {
+    auto cache =
+        cache::CacheRegistry::global().get(options.at(cache::kCacheKeyOption));
+    if (!cache) {
+      throw std::logic_error("verify test expected an installed cache");
+    }
+    return std::make_unique<FaultingVerifyContext>(
+        std::move(program),
+        std::move(package),
+        std::static_pointer_cast<FaultingVerifyCache>(std::move(cache)),
+        fault_);
+  }
+
+ private:
+  const VerifyFault& fault_;
+};
+
+class DtypeTestContext final : public ptn::EngineContext {
+ public:
+  DtypeTestContext(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package,
+      int& compile_attempts)
+      : EngineContext(std::move(program), std::move(package)),
+        compile_attempts_(compile_attempts) {}
+
+ protected:
+  std::unique_ptr<ptn::EngineExecutable> compile_method(
+      const ptn::Method&) override {
+    ++compile_attempts_;
+    throw std::logic_error("dtype test only creates the context");
+  }
+
+ private:
+  int& compile_attempts_;
+};
+
+class DtypeTestHost final : public ptn::EngineHost {
+ public:
+  DtypeTestHost(int& default_queries, int& resolved_dtype)
+      : default_queries_(default_queries), resolved_dtype_(resolved_dtype) {}
+
+  const std::string& name() const override {
+    static const std::string name = "dtype-test";
+    return name;
+  }
+  const std::string& device_name() const override {
+    return name();
+  }
+  ptn::ScalarType default_kv_dtype() const override {
+    ++default_queries_;
+    return ptn::ScalarType::BFloat16;
+  }
+
+  std::unique_ptr<ptn::EngineContext> create_context(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package) override {
+    return std::make_unique<DtypeTestContext>(
+        std::move(program), std::move(package), compile_attempts);
+  }
+  std::unique_ptr<ptn::EngineContext> create_context_with_options(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package,
+      const ptn::EngineContextOptions& options) override {
+    const auto installed =
+        cache::CacheRegistry::global().get(options.at(cache::kCacheKeyOption));
+    if (!installed) {
+      throw std::logic_error("dtype test expected an installed cache");
+    }
+    resolved_dtype_ = static_cast<const DtypeRecordingCache&>(*installed).dtype;
+    return create_context(std::move(program), std::move(package));
+  }
+
+  int compile_attempts = 0;
+
+ private:
+  int& default_queries_;
+  int& resolved_dtype_;
+};
+
+// The ggml host, allowing only its first `buffers` rows buffers.
+class RowsBufferLimitHost final : public ptn::EngineHost {
+ public:
+  explicit RowsBufferLimitHost(int buffers)
+      : inner_(ptn::GgmlEngineHost::create()), buffers_(buffers) {}
+
+  const std::string& name() const override {
+    return inner_->name();
+  }
+  const std::string& device_name() const override {
+    return inner_->device_name();
+  }
+  ptn::ScalarType default_kv_dtype() const override {
+    return inner_->default_kv_dtype();
+  }
+  std::unique_ptr<ptn::EngineContext> create_context(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package) override {
+    return inner_->create_context(std::move(program), std::move(package));
+  }
+  std::unique_ptr<ptn::EngineContext> create_context_with_options(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package,
+      const ptn::EngineContextOptions& options) override {
+    return inner_->create_context_with_options(
+        std::move(program), std::move(package), options);
+  }
+  void validate_execution_policy(
+      const ptn::EngineExecutionPolicy& policy,
+      std::optional<ptn::ScalarType> kv_dtype) const override {
+    inner_->validate_execution_policy(policy, kv_dtype);
+  }
+  std::unique_ptr<ptn::EngineContext> create_context_with_policy(
+      std::shared_ptr<const ptn::Program> program,
+      std::shared_ptr<const ptn::Package> package,
+      const ptn::EngineContextOptions& bindings,
+      const ptn::EngineExecutionPolicy& policy) override {
+    return inner_->create_context_with_policy(
+        std::move(program), std::move(package), bindings, policy);
+  }
+  std::shared_ptr<ptn::RowsBuffer> create_rows_buffer(
+      ptn::ScalarType dtype,
+      int64_t rows,
+      int64_t row_elements) override {
+    if (buffers_-- <= 0) {
+      throw std::runtime_error("no more rows buffers");
+    }
+    return inner_->create_rows_buffer(dtype, rows, row_elements);
+  }
+
+ private:
+  std::unique_ptr<ptn::GgmlEngineHost> inner_;
+  int buffers_;
+};
+
+executorch::runtime::Error register_dtype_test_cache() {
+  static const auto registered = cache::CacheFactory::global().register_builder(
+      "dtype-test",
+      cache::kind::kBatched,
+      [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+        return std::make_shared<DtypeRecordingCache>(geometry, cfg);
+      });
+  return registered;
+}
+
 } // namespace
 
+TEST(NativeExecutorCreateTest, UsesEngineKvDefaultOnlyForAuto) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset";
+  }
+  executorch::runtime::runtime_init();
+  ASSERT_EQ(register_dtype_test_cache(), executorch::runtime::Error::Ok);
+  int default_queries = 0;
+  int resolved_dtype = -1;
+  const ptn::NativeExecutorConfig legacy{
+      .model_path = path,
+      .make_host =
+          [&] {
+            return std::make_unique<DtypeTestHost>(
+                default_queries, resolved_dtype);
+          },
+      .cache_backend_id = "dtype-test"};
+  const auto check = [&](const ptn::NativeExecutorConfig& config,
+                         ptn::ScalarType expected,
+                         int queries) {
+    default_queries = 0;
+    resolved_dtype = -1;
+    ASSERT_TRUE(ptn::NativeExecutor::create(config).ok());
+    EXPECT_EQ(resolved_dtype, static_cast<int>(expected));
+    EXPECT_EQ(default_queries, queries);
+  };
+  using ptn::ScalarType;
+  check(legacy, ScalarType::Float, 0);
+  auto config = legacy;
+  config.kv_dtype = std::nullopt;
+  check(config, ScalarType::BFloat16, 1);
+  config.kv_dtype = ScalarType::Half;
+  check(config, ScalarType::Half, 0);
+  config.kv_dtype = ScalarType::Float;
+  check(config, ScalarType::Float, 0);
+}
+
+TEST(NativeExecutorCreateTest, DoesNotRetryFailedInitialization) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset";
+  }
+  executorch::runtime::runtime_init();
+  ASSERT_EQ(register_dtype_test_cache(), executorch::runtime::Error::Ok);
+  int default_queries = 0;
+  int resolved_dtype = -1;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host =
+           [&] {
+             return std::make_unique<DtypeTestHost>(
+                 default_queries, resolved_dtype);
+           },
+       .cache_backend_id = "dtype-test"});
+  ASSERT_TRUE(created.ok());
+  auto& executor = *created.get();
+  auto& host = static_cast<DtypeTestHost&>(executor.engine_host());
+  EXPECT_FALSE(executor.initialize());
+  EXPECT_FALSE(executor.initialize());
+  EXPECT_EQ(host.compile_attempts, 1);
+}
+
+TEST(NativeExecutorCreateTest, RefusesUnsupportedExecutionPolicy) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset";
+  }
+  executorch::runtime::runtime_init();
+  int default_queries = 0;
+  int resolved_dtype = -1;
+  for (const auto& options :
+       {ptn::EngineExecutionPolicy{.cpu_threads = 2},
+        ptn::EngineExecutionPolicy{.f32_attention_kv_for_testing = true}}) {
+    // The fake host inherits the base refusal policy. Even an unregistered
+    // cache backend must get the option error first.
+    auto result = ptn::NativeExecutor::create(
+        {.model_path = path,
+         .make_host =
+             [&] {
+               return std::make_unique<DtypeTestHost>(
+                   default_queries, resolved_dtype);
+             },
+         .cache_backend_id = "no-cache",
+         .execution_policy = options});
+    EXPECT_EQ(result.error(), executorch::runtime::Error::NotSupported);
+  }
+}
+
+TEST(NativeExecutorCreateTest, RefusesF32AttentionWithAHalfCache) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset";
+  }
+  executorch::runtime::runtime_init();
+  ptn::register_ggml_cache_builders();
+  auto result = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .kv_dtype = ptn::ScalarType::Half,
+       .execution_policy = {.f32_attention_kv_for_testing = true}});
+  EXPECT_EQ(result.error(), executorch::runtime::Error::NotSupported);
+}
+
+TEST(NativeExecutorCreateTest, GgmlRefusesUnsupportedExplicitKvDtype) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset";
+  }
+  executorch::runtime::runtime_init();
+  ptn::register_ggml_cache_builders();
+  auto host = ptn::GgmlEngineHost::create();
+  EXPECT_EQ(host->default_kv_dtype(), ptn::ScalarType::Float);
+  auto result = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .kv_dtype = ptn::ScalarType::BFloat16});
+  EXPECT_FALSE(result.ok());
+}
+
 TEST(NativeExecutorCreateTest, RefusesAMissingEngine) {
+  executorch::runtime::runtime_init();
   EXPECT_EQ(
       ptn::NativeExecutor::create({.model_path = "unused.ptn"}).error(),
       executorch::runtime::Error::InvalidArgument);
@@ -137,7 +561,7 @@ TEST(NativeExecutorCreateTest, RefusesAMissingEngine) {
 TEST(NativeExecutorCreateTest, RefusesAFactoryReturningNoEngine) {
   const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
   if (path == nullptr) {
-    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN names no package";
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset";
   }
   executorch::runtime::runtime_init();
   ptn::register_ggml_cache_builders();
@@ -148,6 +572,468 @@ TEST(NativeExecutorCreateTest, RefusesAFactoryReturningNoEngine) {
            .cache_backend_id = ptn::kGgmlCacheBackendId})
           .error(),
       executorch::runtime::Error::InvalidArgument);
+}
+
+TEST_F(NativeExecutorTest, FailedVerifyRollsBackEveryOwnerAndAllowsRetry) {
+  namespace spec = batching::speculative;
+  constexpr char kBackend[] = "verify-fault-test";
+  static const auto registered = cache::CacheFactory::global().register_builder(
+      kBackend,
+      cache::kind::kBatched,
+      [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+        return std::make_shared<FaultingVerifyCache>(geometry, cfg);
+      });
+  ASSERT_EQ(registered, executorch::runtime::Error::Ok);
+  VerifyFault fault = VerifyFault::None;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host = [&] { return std::make_unique<FaultingVerifyHost>(fault); },
+       .cache_backend_id = kBackend,
+       .max_sessions = 2});
+  ASSERT_TRUE(created.ok());
+  auto target = std::move(created.get());
+  ASSERT_TRUE(target->initialize());
+  const auto a = target->open_session();
+  const auto b = target->open_session();
+  ASSERT_TRUE(a && b);
+  spec::VerifyResult result;
+  ASSERT_TRUE(target->verify({{*a, 1, {2}, {}}}, result));
+  ASSERT_TRUE(target->commit(*a, {0}));
+  const std::vector<spec::VerifyOwner> owners{
+      {*a, 3, {4}, {}}, {*b, 5, {6}, {}}};
+  for (const auto injected :
+       {VerifyFault::Execute, VerifyFault::CopyLogits, VerifyFault::Finish}) {
+    SCOPED_TRACE(static_cast<int>(injected));
+    fault = injected;
+    EXPECT_FALSE(target->verify(owners, result));
+    EXPECT_TRUE(result.logits.empty());
+    EXPECT_TRUE(result.first_row.empty());
+    EXPECT_EQ(target->frontier(*a), 1);
+    EXPECT_EQ(target->frontier(*b), 0);
+    // The logical frontiers aren't enough: retry requires dropped cells and
+    // a still-reserved sequence ID, including for the owner at position zero.
+    fault = VerifyFault::None;
+    ASSERT_TRUE(target->verify(owners, result));
+    EXPECT_EQ(result.first_row, (std::vector<size_t>{0, 2}));
+    ASSERT_TRUE(target->commit(*a, {}));
+    ASSERT_TRUE(target->commit(*b, {}));
+  }
+  ASSERT_TRUE(target->verify(owners, result));
+  ASSERT_TRUE(target->commit(*a, {0}));
+  ASSERT_TRUE(target->commit(*b, {0}));
+  EXPECT_EQ(target->frontier(*a), 2);
+  EXPECT_EQ(target->frontier(*b), 1);
+}
+
+// A verify that fails after writing rows, whose rollback the cache refuses,
+// returns no logits and leaves its session pending: a plain decode or clone
+// of it is refused, while an unrelated session decodes its next request.
+TEST_F(NativeExecutorTest, FailedVerifyRollbackLeavesOnlyItsSessionPending) {
+  namespace spec = batching::speculative;
+  constexpr char kBackend[] = "verify-rollback-test";
+  static const auto registered = cache::CacheFactory::global().register_builder(
+      kBackend,
+      cache::kind::kBatched,
+      [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+        auto cache = std::make_shared<FaultingVerifyCache>(geometry, cfg);
+        rollback_test_cache() = cache;
+        return cache;
+      });
+  ASSERT_EQ(registered, executorch::runtime::Error::Ok);
+  VerifyFault fault = VerifyFault::None;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host = [&] { return std::make_unique<FaultingVerifyHost>(fault); },
+       .cache_backend_id = kBackend,
+       .max_sessions = 3});
+  ASSERT_TRUE(created.ok());
+  auto target = std::move(created.get());
+  ASSERT_TRUE(target->initialize());
+  const auto cache = rollback_test_cache().lock();
+  ASSERT_TRUE(cache);
+  const auto a = target->open_session();
+  const auto b = target->open_session();
+  ASSERT_TRUE(a && b);
+  target->set_sampling(*a, batching::SamplingParams{}, 0);
+  target->set_sampling(*b, batching::SamplingParams{}, 0);
+  spec::VerifyResult result;
+  ASSERT_TRUE(target->verify({{*a, 1, {2}, {}}}, result));
+  ASSERT_TRUE(target->commit(*a, {0}));
+  const auto decode = [&](batching::SessionId sid, batching::Position at) {
+    batching::BatchInput batch;
+    batch.inputs.push_back(
+        {sid,
+         true,
+         0,
+         1,
+         std::make_shared<const std::vector<batching::Token>>(
+             std::vector<batching::Token>{7}),
+         at});
+    batching::BatchOutput out;
+    return target->execute(batch, out) && out.outputs.at(0).has_value();
+  };
+
+  // Before the fault, a decodes plain and clones.
+  ASSERT_TRUE(decode(*a, 1));
+  ASSERT_EQ(target->frontier(*a), 2);
+  const auto copy = target->clone(*a, 2);
+  ASSERT_TRUE(copy);
+  target->close_session(*copy);
+
+  fault = VerifyFault::Execute;
+  cache->refuse_rewind = true;
+  EXPECT_FALSE(target->verify({{*a, 3, {4, 5}, {}}}, result));
+  EXPECT_TRUE(result.logits.empty());
+  EXPECT_TRUE(result.first_row.empty());
+  fault = VerifyFault::None;
+  EXPECT_FALSE(decode(*a, 2));
+  EXPECT_FALSE(target->clone(*a, 2));
+  EXPECT_FALSE(target->verify({{*a, 3, {4}, {}}}, result));
+  ASSERT_TRUE(decode(*b, 0));
+  EXPECT_EQ(target->frontier(*b), 1);
+  ASSERT_TRUE(decode(*b, 1));
+  EXPECT_EQ(target->frontier(*b), 2);
+}
+
+TEST_F(NativeExecutorTest, SpeculativeCheckAndChainCommitMatchPlainDecode) {
+  namespace spec = batching::speculative;
+  const auto a = open();
+  const auto b = open();
+  const std::vector<Token> prompt{3, 14, 15};
+  step({input(a, prompt, 0), input(b, prompt, 0)});
+  ASSERT_EQ(executor_->frontier(a), 3);
+  spec::TargetPlan plan;
+  EXPECT_FALSE(
+      executor_->check({{input(a, {14, 15}, 1), input(b, {9}, 5)}}, plan));
+  EXPECT_TRUE(plan.rewinds.empty());
+  EXPECT_EQ(executor_->frontier(a), 3);
+  ASSERT_TRUE(executor_->check({{input(a, {14, 15}, 1)}}, plan));
+  ASSERT_EQ(plan.rewinds.size(), 1);
+  EXPECT_EQ(executor_->frontier(a), 3);
+  ASSERT_TRUE(executor_->apply(plan));
+  EXPECT_EQ(executor_->frontier(a), 1);
+  batching::BatchOutput replay;
+  spec::TapLease plain_lease;
+  ASSERT_TRUE(executor_->run({{input(a, {14, 15}, 1)}}, replay, plain_lease));
+  ASSERT_EQ(executor_->frontier(a), 3);
+  EXPECT_FALSE(plain_lease.taps);
+
+  const auto reference = executor_->clone(a, 3);
+  ASSERT_TRUE(reference);
+  executor_->set_sampling(*reference, batching::SamplingParams{}, 0);
+  spec::VerifyResult verify;
+  EXPECT_FALSE(executor_->verify({{b, 9, {}, {}}, {a, 8, {11}, {0}}}, verify));
+  EXPECT_EQ(executor_->frontier(b), 3);
+  ASSERT_TRUE(
+      executor_->verify({{b, 9, {}, {}}, {a, 8, {11, 12}, {}}}, verify));
+  EXPECT_EQ(verify.first_row, (std::vector<size_t>{0, 1}));
+  const size_t vocab = executor_->vocab_size();
+  ASSERT_EQ(verify.logits.size(), 4 * vocab);
+  EXPECT_EQ(executor_->frontier(a), 3);
+  EXPECT_FALSE(executor_->commit(a, {0, 2}));
+  EXPECT_EQ(executor_->frontier(a), 3);
+  ASSERT_TRUE(executor_->commit(a, {0, 1}));
+  ASSERT_TRUE(executor_->commit(b, {0}));
+  EXPECT_EQ(executor_->frontier(a), 5);
+  EXPECT_EQ(executor_->frontier(b), 4);
+
+  const auto reference_prediction = step({input(*reference, {8, 11}, 3)});
+  const auto start = verify.logits.begin() + 2 * vocab;
+  const auto verified_prediction =
+      static_cast<Token>(std::max_element(start, start + vocab) - start);
+  EXPECT_EQ(verified_prediction, reference_prediction.at(0));
+  const auto clone = executor_->clone(a, 5);
+  ASSERT_TRUE(clone);
+  executor_->set_sampling(*clone, batching::SamplingParams{}, 0);
+  const auto continuation = step(
+      {input(a, {verified_prediction}, 5),
+       input(*reference, {verified_prediction}, 5),
+       input(*clone, {verified_prediction}, 5)});
+  ASSERT_EQ(continuation.size(), 3);
+  EXPECT_EQ(continuation[0], continuation[1]);
+  EXPECT_EQ(continuation[0], continuation[2]);
+  executor_->close_session(a);
+  EXPECT_EQ(executor_->frontier(a), -1);
+}
+
+// One result handed to every verify keeps its storage through narrower,
+// wider and refused verifies, and shows exactly each verify's rows, as a
+// fresh result does.
+TEST_F(NativeExecutorTest, ReusedVerifyResultShowsExactlyItsRows) {
+  namespace spec = batching::speculative;
+  const auto a = open();
+  const auto b = open();
+  const std::vector<Token> prompt{3, 14, 15};
+  step({input(a, prompt, 0), input(b, prompt, 0)});
+  const size_t vocab = executor_->vocab_size();
+  spec::VerifyResult kept;
+  const float* storage = nullptr;
+  for (const std::vector<Token>& proposals :
+       std::vector<std::vector<Token>>{{11, 12, 13}, {11}, {}, {11, 12, 13}}) {
+    SCOPED_TRACE(proposals.size());
+    if (proposals.empty()) {
+      EXPECT_FALSE(executor_->verify({{a, 8, {11}, {0}}}, kept));
+      EXPECT_TRUE(kept.logits.empty());
+      EXPECT_TRUE(kept.first_row.empty());
+      EXPECT_GE(kept.logits.capacity(), 4 * vocab);
+      continue;
+    }
+    ASSERT_TRUE(executor_->verify({{a, 8, proposals, {}}}, kept));
+    ASSERT_TRUE(executor_->commit(a, {}));
+    spec::VerifyResult fresh;
+    ASSERT_TRUE(executor_->verify({{b, 8, proposals, {}}}, fresh));
+    ASSERT_TRUE(executor_->commit(b, {}));
+    EXPECT_EQ(kept.logits.size(), (1 + proposals.size()) * vocab);
+    EXPECT_EQ(kept.logits, fresh.logits);
+    EXPECT_EQ(kept.first_row, fresh.first_row);
+    EXPECT_GE(kept.logits.capacity(), 4 * vocab);
+    if (storage == nullptr) {
+      storage = kept.logits.data();
+    }
+    EXPECT_EQ(kept.logits.data(), storage);
+  }
+}
+
+TEST_F(NativeExecutorTest, VerifyLeavesOtherResultsAlone) {
+  namespace spec = batching::speculative;
+  const auto a = open();
+  const auto b = open();
+  step({input(a, {3, 14, 15}, 0), input(b, {9, 2, 6}, 0)});
+  spec::VerifyResult first;
+  ASSERT_TRUE(executor_->verify({{a, 8, {11, 12}, {}}}, first));
+  ASSERT_TRUE(executor_->commit(a, {}));
+  const std::vector<float> before = first.logits;
+  spec::VerifyResult second;
+  ASSERT_TRUE(executor_->verify({{b, 5, {3}, {}}}, second));
+  ASSERT_TRUE(executor_->commit(b, {}));
+
+  EXPECT_EQ(first.logits, before);
+  EXPECT_NE(first.logits.data(), second.logits.data());
+}
+
+TEST_F(NativeExecutorTest, LendsWeightsAndDeviceTapRowsFromTheSameHost) {
+  namespace spec = batching::speculative;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_session_tokens = 64,
+       .tap_names = {"blk.1.inp"}});
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  EXPECT_EQ(executor_->max_session_tokens(), 64);
+  EXPECT_FALSE(executor_->annotated_weight("blk.1.inp"));
+  const auto key = executor_->annotated_weight("token_embd.weight");
+  ASSERT_TRUE(key);
+  const auto sharing = executor_->export_constants({{"draft.embed", *key}});
+  EXPECT_EQ(sharing.policy, ptn::SharePolicy::kIfIdentical);
+  ASSERT_TRUE(sharing.source);
+  ASSERT_EQ(sharing.keys.size(), 1);
+  EXPECT_EQ(sharing.keys[0].source_key, *key);
+
+  const auto session = open();
+  spec::VerifyResult verified;
+  ASSERT_TRUE(executor_->verify({{session, 8, {11, 12}, {}}}, verified));
+  ASSERT_TRUE(verified.lease.taps);
+  const auto& rows =
+      static_cast<const ptn::NativeTapRows&>(*verified.lease.taps);
+  ASSERT_TRUE(rows.buffer());
+  EXPECT_EQ(rows.buffer()->host(), sharing.source->host());
+  EXPECT_TRUE(rows.host_rows().empty());
+  EXPECT_EQ(rows.rows(), 3);
+  EXPECT_EQ(verified.lease.map.size(), 3);
+  ASSERT_TRUE(executor_->commit(session, {0, 1}));
+  EXPECT_EQ(executor_->frontier(session), 2);
+  EXPECT_EQ(rows.rows(), 3);
+}
+
+TEST_F(NativeExecutorTest, RepeatedInitializationPreservesTapLayoutAndLogits) {
+  namespace spec = batching::speculative;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .tap_names = {"decoder.in", "blk.1.inp"}});
+  ASSERT_TRUE(created.ok());
+  auto& target = *created.get();
+  ASSERT_TRUE(target.initialize());
+  const auto sid = target.open_session();
+  ASSERT_TRUE(sid.has_value());
+  const std::vector<spec::VerifyOwner> owners{{*sid, 8, {11, 12}, {}}};
+  spec::VerifyResult before;
+  ASSERT_TRUE(target.verify(owners, before));
+  ASSERT_TRUE(before.lease.taps);
+  const auto& layout =
+      static_cast<const ptn::NativeTapRows&>(*before.lease.taps);
+  const auto row_elements = layout.row_elements();
+  const auto row_count = layout.rows();
+  // The toy model has 64 columns for each of the two requested activations.
+  EXPECT_EQ(row_elements, 128u);
+  ASSERT_TRUE(target.commit(*sid, {}));
+  ASSERT_TRUE(target.initialize());
+  EXPECT_EQ(target.frontier(*sid), 0);
+  spec::VerifyResult after;
+  ASSERT_TRUE(target.verify(owners, after));
+  ASSERT_TRUE(after.lease.taps);
+  const auto& repeated =
+      static_cast<const ptn::NativeTapRows&>(*after.lease.taps);
+  EXPECT_EQ(repeated.row_elements(), row_elements);
+  EXPECT_EQ(repeated.rows(), row_count);
+  EXPECT_EQ(after.first_row, before.first_row);
+  EXPECT_EQ(after.logits, before.logits);
+}
+
+// The logits as a tap have a row only for each selected token: a run whose
+// tap rows differ from its step's is refused after the forward.
+TEST_F(NativeExecutorTest, RefusesATapWithoutOneRowPerStepRow) {
+  namespace spec = batching::speculative;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_session_tokens = 64,
+       .tap_names = {"result_output"}});
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  const auto session = open();
+  batching::BatchInput batch;
+  batch.inputs.push_back(input(session, tokens(4, 3), 0));
+  batching::BatchOutput out;
+  spec::TapLease lease;
+  EXPECT_FALSE(executor_->run(batch, out, lease));
+  EXPECT_FALSE(lease.taps);
+}
+
+// A tap's rows are its leading dims when its last dim is the tap's width:
+// [2, 128] holds as many values as 4 rows of 64 but is not 4 rows of 64.
+TEST(NativeTapRowsTest, OutputsHoldRowsOfTheTapWidth) {
+  EXPECT_EQ(ptn::tap_output_rows({4, 64}, 64), 4);
+  EXPECT_EQ(ptn::tap_output_rows({1, 4, 64}, 64), 4);
+  EXPECT_EQ(ptn::tap_output_rows({0, 64}, 64), 0);
+  EXPECT_EQ(ptn::tap_output_rows({2, 128}, 64), -1);
+  EXPECT_EQ(ptn::tap_output_rows({64}, 64), 1);
+  EXPECT_EQ(ptn::tap_output_rows({}, 64), -1);
+  EXPECT_EQ(ptn::tap_output_rows({-4, 64}, 64), -1);
+  constexpr int64_t kHuge = int64_t{1} << 40;
+  EXPECT_EQ(ptn::tap_output_rows({kHuge, kHuge, 64}, 64), -1);
+}
+
+// initialize() settles where tap rows go: in host memory for an engine
+// without rows buffers, and once on the device, a rows buffer the engine
+// cannot grow fails the step instead of moving the rows to host memory.
+TEST_F(NativeExecutorTest, InitializeSettlesWhereTapRowsGo) {
+  namespace spec = batching::speculative;
+  EXPECT_FALSE(executor_->taps_on_host());
+  for (const bool asked : {false, true}) {
+    auto created = ptn::NativeExecutor::create(
+        {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+         .make_host = [] { return ptn::GgmlEngineHost::create(); },
+         .cache_backend_id = ptn::kGgmlCacheBackendId,
+         .max_session_tokens = 64,
+         .tap_names = {"blk.1.inp"},
+         .taps_on_host = asked});
+    ASSERT_TRUE(created.ok());
+    ASSERT_TRUE(created.get()->initialize());
+    EXPECT_EQ(created.get()->taps_on_host(), asked);
+  }
+
+  auto bufferless = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host = [] { return std::make_unique<RowsBufferLimitHost>(0); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_session_tokens = 64,
+       .tap_names = {"blk.1.inp"}});
+  ASSERT_TRUE(bufferless.ok());
+  auto& host_taps = *bufferless.get();
+  EXPECT_FALSE(host_taps.taps_on_host());
+  ASSERT_TRUE(host_taps.initialize());
+  EXPECT_TRUE(host_taps.taps_on_host());
+  const auto sid = host_taps.open_session();
+  ASSERT_TRUE(sid.has_value());
+  spec::VerifyResult verified;
+  ASSERT_TRUE(host_taps.verify({{*sid, 8, {11, 12}, {}}}, verified));
+  const auto& rows =
+      static_cast<const ptn::NativeTapRows&>(*verified.lease.taps);
+  EXPECT_FALSE(rows.buffer());
+  EXPECT_EQ(rows.host_rows().size(), 3 * rows.row_elements());
+
+  auto one_buffer = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host = [] { return std::make_unique<RowsBufferLimitHost>(1); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_sessions = 2,
+       .max_session_tokens = 64,
+       .tap_names = {"blk.1.inp"}});
+  ASSERT_TRUE(one_buffer.ok());
+  auto& device_taps = *one_buffer.get();
+  ASSERT_TRUE(device_taps.initialize());
+  EXPECT_FALSE(device_taps.taps_on_host());
+  const auto a = device_taps.open_session();
+  const auto b = device_taps.open_session();
+  ASSERT_TRUE(a && b);
+  const auto widest = static_cast<int>(device_taps.preferred_batch_tokens());
+  batching::BatchInput batch;
+  batch.inputs.push_back(input(*a, tokens(widest, 1), 0));
+  batch.inputs.push_back(input(*b, tokens(1, 2), 0));
+  batching::BatchOutput out;
+  spec::TapLease lease;
+  EXPECT_FALSE(device_taps.run(batch, out, lease));
+  EXPECT_FALSE(device_taps.taps_on_host());
+}
+
+// A batch wider than one forward runs as two slices, and every row's tap and
+// map entry belongs to its own input, outputs requested or not.
+TEST_F(NativeExecutorTest, SlicedRowsEachKeepTheirTapRow) {
+  namespace spec = batching::speculative;
+  constexpr int64_t kHidden = 64;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = std::getenv("ET_NATIVE_BATCHING_PTN"),
+       .make_host = [] { return ptn::GgmlEngineHost::create(); },
+       .cache_backend_id = ptn::kGgmlCacheBackendId,
+       .max_sessions = 2,
+       .max_session_tokens = 64,
+       .tap_names = {"blk.1.inp"},
+       .taps_on_host = true});
+  ASSERT_TRUE(created.ok());
+  executor_ = std::move(created.get());
+  ASSERT_TRUE(executor_->initialize());
+  const auto first_sid = open();
+  const auto second_sid = open();
+  const auto width = executor_->max_step_rows();
+  ASSERT_GT(width, 2);
+  // A step is a few dozen rows.
+  auto first = input(first_sid, tokens(static_cast<int>(width) - 2, 3), 0);
+  first.produce_output = false;
+  // The second input starts at offset 1 of its tokens, after a one-token
+  // prefill.
+  step({input(second_sid, {7}, 0)});
+  auto second = input(second_sid, tokens(6, 5), 0);
+  second.offset = 1;
+  second.size = 5;
+  batching::BatchOutput out;
+  spec::TapLease lease;
+  ASSERT_TRUE(executor_->run({{first, second}}, out, lease));
+  ASSERT_EQ(out.outputs.size(), 2);
+  EXPECT_FALSE(out.outputs[0]);
+  EXPECT_TRUE(out.outputs[1]);
+  ASSERT_TRUE(lease.taps);
+  EXPECT_EQ(lease.taps->rows(), width + 3);
+  ASSERT_EQ(lease.map.size(), width + 3);
+  const auto& rows = static_cast<const ptn::NativeTapRows&>(*lease.taps);
+  ASSERT_EQ(rows.row_elements(), static_cast<size_t>(kHidden));
+  ASSERT_EQ(rows.host_rows().size(), (width + 3) * kHidden);
+  for (size_t r = 0; r < lease.map.size(); ++r) {
+    const bool in_second = r >= width - 2;
+    EXPECT_EQ(lease.map[r].input, in_second ? 1u : 0u);
+    EXPECT_EQ(lease.map[r].sid, in_second ? second_sid : first_sid);
+    EXPECT_EQ(lease.map[r].position, in_second ? r - (width - 2) + 1 : r);
+    const auto row = rows.host_rows().begin() + r * kHidden;
+    EXPECT_TRUE(std::any_of(
+        row, row + kHidden, [](float x) { return x > 1e-5f || x < -1e-5f; }))
+        << "row " << r;
+  }
 }
 
 // Two sessions decoded in one batch give each the tokens it gets alone.
@@ -373,3 +1259,7 @@ TEST_F(NativeExecutorTest, RefusesPreparedInputs) {
   batching::BatchOutput out;
   EXPECT_FALSE(executor_->execute(batching::BatchInput{{in}}, out));
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif

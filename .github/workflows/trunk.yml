@@ -139,6 +139,10 @@ jobs:
         BACKEND=${{ matrix.backend }}
 
         PYTHON_EXECUTABLE=python bash .ci/scripts/setup-linux.sh --build-tool "${BUILD_TOOL}"
+        if [[ "${MODEL_NAME}" == "mobilebert" ]]; then
+          # Reserve static TLS for scikit-learn's OpenMP runtime, loaded after PyTorch.
+          export GLIBC_TUNABLES="${GLIBC_TUNABLES:+${GLIBC_TUNABLES}:}glibc.rtld.optional_static_tls=4096"
+        fi
         # Build and test ExecuTorch
         PYTHON_EXECUTABLE=python bash .ci/scripts/test_model.sh "${MODEL_NAME}" "${BUILD_TOOL}" "${BACKEND}"
 
@@ -990,8 +994,9 @@ jobs:
         trap 'bash .ci/scripts/cleanup-samsung-linux-deps.sh' EXIT TERM INT
         source .ci/scripts/setup-samsung-linux-deps.sh
 
-        # Graph-level pass unit tests (no device needed)
+        # Graph-level pass and quantize unit tests (no device needed)
         python -m unittest discover -s backends/samsung/test/passes -p "test_*.py"
+        python -m unittest discover -s backends/samsung/test/quantizer -p "test_*.py"
 
         # Check if device was reserved
         if [[ "${DEVICE_ACQUIRED:-0}" != "1" ]]; then

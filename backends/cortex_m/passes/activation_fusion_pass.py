@@ -22,6 +22,8 @@ from torch.fx.passes.infra.pass_manager import PassResult
 
 logger = logging.getLogger(__name__)
 
+FUSED_ACTIVATION_META = "cortex_m_fused_activation"
+
 
 class ActivationFusionPass(ExportPass):
     """Fuse activations into preceding Cortex-M quantized operators.
@@ -196,6 +198,7 @@ class ActivationFusionPass(ExportPass):
                 self._update_qparams_hardsigmoid(qparams_dict)
 
             input_node.meta["output_qparams"][0] = QuantArgs(**qparams_dict)
+            input_node.meta[FUSED_ACTIVATION_META] = True
 
             node.replace_all_uses_with(input_node)
             nodes_to_erase.append(node)

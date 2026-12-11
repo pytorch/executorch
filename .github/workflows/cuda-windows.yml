@@ -127,6 +127,15 @@ jobs:
             quant: "quantized-int4-tile-packed"
             mode: "vr-offline"
             cuda-version: "13.4"
+          - model_repo: "facebook"
+            model_name: "dinov2-small-imagenet1k-1-layer"
+            quant: "non-quantized"
+            cuda-version: "13.5"
+          - model_repo: "mistralai"
+            model_name: "Voxtral-Mini-4B-Realtime-2602"
+            quant: "quantized-int4-tile-packed"
+            mode: "vr-offline"
+            cuda-version: "13.5"
     with:
       timeout: 90
       secrets-env: EXECUTORCH_HF_TOKEN
@@ -271,6 +280,15 @@ jobs:
             quant: "quantized-int4-tile-packed"
             mode: "vr-offline"
             cuda-version: "13.4"
+          - model_repo: "facebook"
+            model_name: "dinov2-small-imagenet1k-1-layer"
+            quant: "non-quantized"
+            cuda-version: "13.5"
+          - model_repo: "mistralai"
+            model_name: "Voxtral-Mini-4B-Realtime-2602"
+            quant: "quantized-int4-tile-packed"
+            mode: "vr-offline"
+            cuda-version: "13.5"
     with:
       timeout: 240
       runner: windows.g5.4xlarge.nvidia.gpu
@@ -324,7 +342,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda-version: ["13.2", "13.4"]
+        cuda-version: ["13.2", "13.4", "13.5"]
     with:
       timeout: 120
       runner: windows.g5.4xlarge.nvidia.gpu

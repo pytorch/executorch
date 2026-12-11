@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import collections
+import functools
 import itertools
 import logging
 from collections.abc import Sequence
@@ -97,6 +98,17 @@ class GroupBasedPartitioner(CapabilityBasedPartitioner):
         node_groups: Lists of nodes to group together in partitions. Default: None.
     """
 
+    # Kept so the parent's propose_partitions still works on this class.
+    skip_horizontal_fusion = False
+
+    # torch's set-based viewer, read only by the parent's propose_partitions. Built
+    # when first read, through CapabilityBasedPartitioner, not torch's private class.
+    @functools.cached_property
+    def dependency_viewer(self):
+        return CapabilityBasedPartitioner(
+            self.graph_module, self.operator_support
+        ).dependency_viewer
+
     def __init__(
         self,
         graph_module: GraphModule,
@@ -106,12 +118,19 @@ class GroupBasedPartitioner(CapabilityBasedPartitioner):
         allowed_single_node_partition_ops: Optional[Sequence[str]] = None,
         node_groups: List[List[Node]] = None,
     ) -> None:
-        super().__init__(
-            graph_module=graph_module,
-            operator_support=operator_support,
-            allows_single_node_partition=allows_single_node_partition,
-            non_compute_ops=non_compute_ops,
-            allowed_single_node_partition_ops=allowed_single_node_partition_ops,
+        # Not super().__init__(): it also builds the set of all downstream nodes
+        # of each node, which grows with the square of the graph size. This
+        # class does not use it and tracks dependencies with bitmasks instead.
+        # TODO: call super().__init__() once torch builds these sets lazily
+        # (https://github.com/pytorch/pytorch/pull/201141).
+        self.graph_module = graph_module
+        self.operator_support = operator_support
+        self.allows_single_node_partition = allows_single_node_partition
+        self.non_compute_ops = non_compute_ops if non_compute_ops is not None else []
+        self.allowed_single_node_partition_ops = (
+            allowed_single_node_partition_ops
+            if allowed_single_node_partition_ops is not None
+            else []
         )
         self.node_groups = (
             [set(node_group) for node_group in node_groups] if node_groups else None

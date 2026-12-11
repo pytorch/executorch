@@ -91,8 +91,15 @@ const cache::CacheGeometry& checked(
   if (!cache::valid(geometry, cfg)) {
     throw std::invalid_argument("ggml cache: invalid geometry or config");
   }
-  if (geometry.dflash_block_size) {
-    throw std::invalid_argument("ggml cache: DFlash geometry is unsupported");
+  return geometry;
+}
+
+const cache::CacheGeometry& checked_sequence(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg) {
+  if (checked(geometry, cfg).dflash_block_size) {
+    throw std::invalid_argument(
+        "ggml cache: DFlash geometry needs a batched cell cache");
   }
   return geometry;
 }
@@ -136,13 +143,19 @@ GgmlKvPool::GgmlKvPool(
 GgmlSequenceCache::GgmlSequenceCache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg)
-    : SequenceCache(checked(geometry, cfg), cfg),
+    : SequenceCache(checked_sequence(geometry, cfg), cfg),
       pool_(
           geometry,
           layer_types(geometry, cfg),
           cfg.initial_capacity,
           cfg.capacity,
           ring_rows(geometry, cfg)) {}
+
+bool GgmlKvPool::stores_f32() const {
+  return std::all_of(types_.begin(), types_.end(), [](const LayerType& layer) {
+    return layer.storage == GGML_TYPE_F32;
+  });
+}
 
 void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
   ggml_backend_buffer_type_t buffer_type =
@@ -240,7 +253,12 @@ GgmlCellCache::GgmlCellCache(
           layer_types(geometry, cfg),
           cfg.initial_capacity,
           cfg.capacity,
-          std::vector<int>(geometry.layers.size(), 0)) {}
+          std::vector<int>(geometry.layers.size(), 0)),
+      block_queries_(geometry.dflash_block_size.has_value()) {
+  if (block_queries_) {
+    mask_query_rows_only();
+  }
+}
 
 void* GgmlCellCache::face(cache::FaceId id) {
   return cache::expose<cache::BatchControl, cache::CellStepper, GgmlCellCache>(

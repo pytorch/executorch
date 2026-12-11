@@ -334,6 +334,21 @@ class calibrate(object):
         pass
 
 
+def read_raw_outputs(folder, ref_outputs):
+    # Runner outputs are named output_<input>_<output>.raw; sort by the numbers
+    # so output_0_10 comes after output_0_2.
+    names = sorted(
+        (f for f in os.listdir(folder) if f.endswith(".raw")),
+        key=lambda f: [int(n) for n in re.findall(r"\d+", f)],
+    )
+    return [
+        torch.from_numpy(
+            np.fromfile(os.path.join(folder, name), dtype=ref.numpy().dtype)
+        ).reshape(ref.shape)
+        for name, ref in zip(names, ref_outputs)
+    ]
+
+
 def init_remote_env(func):
     initialized = False
 
@@ -407,15 +422,7 @@ def verify_output_remote(
             executorch_prog.write_to_file(file)
 
         def post_process():
-            for i, f in enumerate(
-                sorted(f for f in os.listdir(output_dir) if f.endswith(".raw"))
-            ):
-                dtype = ref_outputs[i].numpy().dtype
-                filename = os.path.join(output_dir, f)
-                output = np.fromfile(filename, dtype=dtype)
-                device_outputs.append(
-                    torch.from_numpy(output).reshape(ref_outputs[i].shape)
-                )
+            device_outputs.extend(read_raw_outputs(output_dir, ref_outputs))
 
         device = Device(
             qnn_config=qnn_config,
@@ -479,16 +486,7 @@ def verify_output_emulator(
             proc.returncode == 0
         ), f"qnn_executorch_runner return {proc.returncode}, STDOUT=\n {proc.stdout}"
 
-        # post_process
-        device_outputs = []
-        for i, f in enumerate(
-            sorted(f for f in os.listdir(output_dir) if f.endswith(".raw"))
-        ):
-            dtype = ref_outputs[i].numpy().dtype
-            filename = os.path.join(output_dir, f)
-            output = np.fromfile(filename, dtype=dtype)
-            output = torch.from_numpy(output).reshape(ref_outputs[i].shape)
-            device_outputs.append(output)
+        device_outputs = read_raw_outputs(output_dir, ref_outputs)
         metrics.assert_close(device_output=device_outputs, ref_output=ref_outputs)
 
 

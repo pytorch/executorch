@@ -5,14 +5,16 @@
 # LICENSE file in the root directory of this source tree.
 
 import operator
+import sys
 
 from functools import lru_cache
-from typing import List, Optional
+from typing import List, Optional, TypeGuard
 
 import torch
 
 from executorch.backends.vulkan.patterns.pattern_registry import (
     PatternMatch,
+    register_pattern_detector,
     register_pattern_graph,
     register_pattern_replacement,
 )
@@ -21,6 +23,8 @@ from executorch.exir import EdgeCompileConfig, ExportedProgram, to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 
 from torch.export import export
+from torch.fx import Node
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 
 class HfRotaryEmbeddingPattern(torch.nn.Module):
@@ -160,24 +164,18 @@ def create_hf_rotary_emb_custom_op(
     else:
         start_pos = 0
 
-    with graph_module.graph.inserting_before(xq_out):
-        rotary_emb_node = graph_module.graph.create_node(
-            "call_function",
-            exir_ops.edge.et_vk.apply_rotary_emb_hf.default,
-            args=(xq, xk, freqs_cos, freqs_sin, start_pos),
-        )
+    graph = graph_module.graph
+    with graph.inserting_before(xq_out):
+        _replace_hf_rope(graph, xq, xk, freqs_cos, freqs_sin, start_pos, xq_out, xk_out)
 
-    with graph_module.graph.inserting_after(rotary_emb_node):
-        getitem_0 = graph_module.graph.create_node(
-            "call_function",
-            operator.getitem,
-            args=(rotary_emb_node, 0),
-        )
-        getitem_1 = graph_module.graph.create_node(
-            "call_function",
-            operator.getitem,
-            args=(rotary_emb_node, 1),
-        )
+
+def _replace_hf_rope(graph, xq, xk, freqs_cos, freqs_sin, start_pos, xq_out, xk_out):
+    rotary_emb_node = graph.call_function(
+        exir_ops.edge.et_vk.apply_rotary_emb_hf.default,
+        (xq, xk, freqs_cos, freqs_sin, start_pos),
+    )
+    getitem_0 = graph.call_function(operator.getitem, (rotary_emb_node, 0))
+    getitem_1 = graph.call_function(operator.getitem, (rotary_emb_node, 1))
 
     if hasattr(xq_out, "meta") and "val" in xq_out.meta:
         getitem_0.meta["val"] = xq_out.meta["val"]
@@ -186,3 +184,163 @@ def create_hf_rotary_emb_custom_op(
 
     xq_out.replace_all_uses_with(getitem_0)
     xk_out.replace_all_uses_with(getitem_1)
+
+
+def _is_call(node: object, target, nargs: int) -> TypeGuard[Node]:
+    return isinstance(node, Node) and node.target == target and len(node.args) == nargs
+
+
+def _rotation_from_cos_mul(direct: Node, cos: Node):
+    """Match x*cos + cat([-x[..., D/2:], x[..., :D/2]], -1)*sin."""
+    aten = exir_ops.edge.aten
+    if (
+        not _is_call(direct, aten.mul.Tensor, 2)
+        or not isinstance(direct.args[0], Node)
+        or direct.args[1] is not cos
+        or len(direct.users) != 1
+    ):
+        return None
+    x = direct.args[0]
+    value = x.meta.get("val")
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.ndim != 4
+        or value.dtype != torch.float32
+    ):
+        return None
+    dim = value.shape[-1]
+    if not isinstance(dim, int) or dim <= 0 or dim % 8:
+        return None
+
+    add = next(iter(direct.users))
+    if (
+        not _is_call(add, aten.add.Tensor, 2)
+        or add.args[0] is not direct
+        or add.kwargs.get("alpha", 1) != 1
+    ):
+        return None
+    rotated = add.args[1]
+    if not _is_call(rotated, aten.mul.Tensor, 2):
+        return None
+    cat, sin = rotated.args
+    if not _is_call(cat, aten.cat.default, 2) or cat.args[1:] not in ((-1,), (3,)):
+        return None
+    parts = cat.args[0]
+    if not isinstance(parts, (tuple, list)) or len(parts) != 2:
+        return None
+    neg, first = parts
+    if not _is_call(neg, aten.neg.default, 1):
+        return None
+    second = neg.args[0]
+    for part, start, end in ((first, 0, dim // 2), (second, dim // 2, sys.maxsize)):
+        if (
+            not isinstance(part, Node)
+            or part.target != aten.slice_copy.Tensor
+            or part.args not in ((x, 3, start, end), (x, 3, start, end, 1))
+            or part.kwargs
+        ):
+            return None
+    nodes = [direct, first, second, neg, cat, rotated]
+    if any(len(n.users) != 1 for n in nodes):
+        return None
+    return x, sin, add, [*nodes, add]
+
+
+def _duplicated_phase_tables(cos: Node, sin: Node) -> bool:
+    # The Vulkan shader indexes the first half of each table for both halves of x.
+    aten = exir_ops.edge.aten
+    if (
+        not _is_call(cos, aten.cos.default, 1)
+        or not _is_call(sin, aten.sin.default, 1)
+        or cos.args != sin.args
+    ):
+        return False
+    angles = cos.args[0]
+    if not _is_call(angles, aten.cat.default, 2) or angles.args[1:] not in (
+        (-1,),
+        (2,),
+    ):
+        return False
+    halves = angles.args[0]
+    return (
+        isinstance(halves, (tuple, list))
+        and len(halves) == 2
+        and halves[0] is halves[1]
+    )
+
+
+@register_pattern_detector("hf_rope_qk")
+def find_hf_rope_qk(cos: Node) -> Optional[PatternMatch]:
+    unsqueeze = exir_ops.edge.aten.unsqueeze_copy.default
+    if not _is_call(cos, unsqueeze, 2) or cos.args[1] != 2 or len(cos.users) != 2:
+        return None
+    first, second = (_rotation_from_cos_mul(user, cos) for user in cos.users)
+    if first is None or second is None:
+        return None
+    q, sin, q_out, q_nodes = first
+    k, k_sin, k_out, k_nodes = second
+    if (
+        sin is not k_sin
+        or not _is_call(sin, unsqueeze, 2)
+        or sin.args[1] != 2
+        or len(sin.users) != 2
+    ):
+        return None
+    if max(q, k) >= min(q_out, k_out):
+        return None
+    cos_table, sin_table = cos.args[0], sin.args[0]
+    if (
+        not isinstance(cos_table, Node)
+        or not isinstance(sin_table, Node)
+        or not _duplicated_phase_tables(cos_table, sin_table)
+    ):
+        return None
+
+    # The kernel dispatches over [sequence, query heads, head_dim] at batch 1.
+    q_shape, k_shape = q.meta["val"].shape, k.meta["val"].shape
+    if not all(
+        statically_known_true(ok)
+        for ok in (
+            q_shape[0] == 1,
+            k_shape[0] == 1,
+            q_shape[1] == k_shape[1],
+            q_shape[3] == k_shape[3],
+        )
+    ):
+        return None
+    table = cos_table.meta.get("val")
+    if (
+        not isinstance(table, torch.Tensor)
+        or table.ndim != 3
+        or table.dtype != torch.float32
+        or not all(
+            statically_known_true(a == b)
+            for a, b in zip(table.shape, (1, q_shape[1], q_shape[3]))
+        )
+    ):
+        return None
+    if not statically_known_true(q_shape[2] >= k_shape[2]):
+        if not statically_known_true(k_shape[2] >= q_shape[2]):
+            return None
+        q, k, q_out, k_out = k, q, k_out, q_out
+    return PatternMatch(
+        [q, k, cos_table, sin_table], [q_out, k_out], [cos, sin, *q_nodes, *k_nodes]
+    )
+
+
+@register_pattern_replacement("hf_rope_qk")
+def replace_hf_rope_qk(
+    ep: ExportedProgram, graph_module: torch.fx.GraphModule, match: PatternMatch
+):
+    q, k, cos, sin = match.input_nodes
+    q_out, k_out = match.output_nodes
+    graph = graph_module.graph
+    with graph.inserting_before(min(q_out, k_out)):
+        tables = []
+        for table in (cos, sin):
+            squeezed = graph.call_function(
+                exir_ops.edge.aten.squeeze_copy.dims, (table, [0])
+            )
+            squeezed.meta["val"] = table.meta["val"].squeeze(0)
+            tables.append(squeezed)
+        _replace_hf_rope(graph, q, k, *tables, 0, q_out, k_out)

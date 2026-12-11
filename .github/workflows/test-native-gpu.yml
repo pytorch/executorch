@@ -1,0 +1,192 @@
+name: Test Native GGML GPU
+
+on:
+  # Push and ciflow tags as in cuda.yml, rocm.yml and metal.yml: pushes run
+  # when the changed files match the paths below or the commit is sampled,
+  # and a ciflow/<backend> tag runs only that backend's job.
+  push:
+    branches:
+      - main
+      - release/*
+    tags:
+      - ciflow/cuda/*
+      - ciflow/rocm/*
+      - ciflow/metal/*
+  pull_request:
+    paths:
+      - .github/workflows/test-native-gpu.yml
+      - .github/workflows/_ci-run-decision.yml
+      - .github/workflows/_get-changed-files.yml
+      - .ci/scripts/test-native.sh
+      - .ci/scripts/test_native_muse_glimmer.py
+      - .ci/scripts/setup-conda.sh
+      - .ci/docker/conda-env-ci.txt
+      - install_requirements.py
+      - install_requirements.sh
+      - install_utils.py
+      - run_python_script.sh
+      - torch_pin.py
+      - requirements-dev.txt
+      - backends/native/**
+      - '!backends/native/**.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changed-files:
+    name: Get changed files
+    uses: ./.github/workflows/_get-changed-files.yml
+    with:
+      include-push-diff: true
+
+  run-decision:
+    name: CI run decision
+    uses: ./.github/workflows/_ci-run-decision.yml
+
+  native-run-decision:
+    name: Native GGML GPU run decision
+    needs: [changed-files, run-decision]
+    runs-on: ubuntu-latest
+    outputs:
+      run-native: ${{ steps.decide.outputs.run-native }}
+    steps:
+      - name: Select native GGML GPU runs
+        id: decide
+        env:
+          CHANGED_FILES: ${{ needs.changed-files.outputs.changed-files }}
+          FULL_RUN: ${{ needs.run-decision.outputs.is-full-run }}
+        run: |
+          set -efu
+          RUN_NATIVE=false
+
+          if [[ "$CHANGED_FILES" == "*" || "$FULL_RUN" == "true" ]]; then
+            RUN_NATIVE=true
+          fi
+
+          # The pull_request paths above.
+          for path in $CHANGED_FILES; do
+            case "$path" in
+              backends/native/*.md)
+                continue
+                ;;
+              .github/workflows/test-native-gpu.yml | \
+              .github/workflows/_ci-run-decision.yml | \
+              .github/workflows/_get-changed-files.yml | \
+              .ci/scripts/test-native.sh | \
+              .ci/scripts/test_native_muse_glimmer.py | \
+              .ci/scripts/setup-conda.sh | \
+              .ci/docker/conda-env-ci.txt | \
+              install_requirements.py | \
+              install_requirements.sh | \
+              install_utils.py | \
+              run_python_script.sh | \
+              torch_pin.py | \
+              requirements-dev.txt | \
+              backends/native/*)
+                RUN_NATIVE=true
+                break
+                ;;
+            esac
+          done
+
+          echo "run-native=$RUN_NATIVE" >> "$GITHUB_OUTPUT"
+
+  native-ggml-cuda:
+    name: native-ggml-cuda
+    needs: native-run-decision
+    if: |
+      needs.native-run-decision.outputs.run-native == 'true' && (
+        !startsWith(github.ref, 'refs/tags/ciflow/') ||
+        startsWith(github.ref, 'refs/tags/ciflow/cuda/')
+      )
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      timeout: 90
+      runner: mt-l-x86aavx2-11-41-a10g
+      gpu-arch-type: cuda
+      gpu-arch-version: "13.2"
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      script: |
+        set -eux
+        conda create -y -p /tmp/native-deps -c conda-forge libzip
+        export CMAKE_PREFIX_PATH="/tmp/native-deps"
+        ./install_requirements.sh
+        pip install cmake ninja flatbuffers ruamel.yaml tabulate \
+          -r backends/native/requirements.txt
+        # A10G is sm_86.
+        NATIVE_CUDA_ARCHITECTURES=86 bash .ci/scripts/test-native.sh ggml-cuda
+
+  native-ggml-rocm:
+    name: native-ggml-rocm
+    needs: native-run-decision
+    # A fork cannot be issued the OIDC token that reaches the ROCm runners.
+    if: |
+      needs.native-run-decision.outputs.run-native == 'true' && (
+        github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository
+      ) && (
+        !startsWith(github.ref, 'refs/tags/ciflow/') ||
+        startsWith(github.ref, 'refs/tags/ciflow/rocm/')
+      )
+    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      timeout: 90
+      no-sudo: true
+      runner: linux.rocm.gpu.gfx950.1
+      gpu-arch-type: rocm
+      gpu-arch-version: "7.2"
+      use-custom-docker-registry: false
+      docker-image: pytorch/manylinux2_28-builder:rocm7.2
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      script: |
+        set -eux
+        eval "$(conda shell.bash hook)"
+        conda create -y -n native-rocm-ci -c conda-forge python=3.11 libzip
+        conda activate native-rocm-ci
+        export CMAKE_PREFIX_PATH="${CONDA_PREFIX}"
+        # Export runs on the CPU, so the CPU torch install_requirements.sh picks
+        # without nvcc is enough; the runner reaches the GPU through ggml.
+        ./install_requirements.sh
+        pip install cmake ninja flatbuffers ruamel.yaml tabulate \
+          -r backends/native/requirements.txt
+        NATIVE_HIP_ARCHITECTURES=gfx950 bash .ci/scripts/test-native.sh ggml-rocm
+
+  native-ggml-metal:
+    name: native-ggml-metal
+    needs: native-run-decision
+    if: |
+      needs.native-run-decision.outputs.run-native == 'true' && (
+        !startsWith(github.ref, 'refs/tags/ciflow/') ||
+        startsWith(github.ref, 'refs/tags/ciflow/metal/')
+      )
+    uses: pytorch/test-infra/.github/workflows/macos_job.yml@main
+    with:
+      default-packages: ""
+      runner: macos-m2-stable
+      python-version: "3.11"
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      timeout: 90
+      script: |
+        set -eux
+        .ci/scripts/setup-conda.sh
+        ${CONDA_INSTALL} -c conda-forge -y libzip
+        ${CONDA_RUN} --no-capture-output ./install_requirements.sh
+        ${CONDA_RUN} pip install flatbuffers ruamel.yaml tabulate \
+          -r backends/native/requirements.txt
+        ${CONDA_RUN} --no-capture-output bash -c \
+          'CMAKE_PREFIX_PATH="${CONDA_PREFIX}" bash .ci/scripts/test-native.sh ggml-metal'

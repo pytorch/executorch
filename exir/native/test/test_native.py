@@ -32,9 +32,11 @@ from executorch.backends.native.serialization.schema import (
 )
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir._serialize._ptn import (
+    _PADDING_PREFIX,
     ALIASES_ENTRY,
     METADATA_ENTRY,
     PTG_ENTRY,
+    read_imports,
     read_ptn,
     SAFETENSORS_ENTRY,
 )
@@ -44,6 +46,7 @@ from executorch.exir.lowered_backend_module import (
 )
 from executorch.exir.native import (
     Call,
+    NativeProgramManager,
     read_metadata,
     read_samples,
     Sample,
@@ -67,7 +70,9 @@ def _canonical_graph(graph) -> str:
 def _safetensors_keys(blob: bytes) -> set[str]:
     header_len = int.from_bytes(blob[:8], "little")
     header = json.loads(blob[8 : 8 + header_len])
-    return {k for k in header if k != "__metadata__"}
+    return {
+        k for k in header if k != "__metadata__" and not k.startswith(_PADDING_PREFIX)
+    }
 
 
 def _to_native_retraced_as(program, retraced, **kwargs):
@@ -623,6 +628,45 @@ class ConstantNamespaceTest(unittest.TestCase):
         self.assertEqual(owners, {a_key})
         self.assertEqual(aliases, {b_key: a_key})
         self.assertIs(constants[a_key], constants[b_key])
+
+    def test_save_leaves_imports_to_a_base(self):
+        native = to_native(
+            {"a": torch.export.export(nn.Linear(4, 4), (torch.randn(1, 4),))}
+        )
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "m.ptn")
+            native.save(path, imports={"a/weight": "token_embd.weight"})
+            self.assertEqual(read_imports(path), {"a/weight": "token_embd.weight"})
+            _, constants = read_ptn(path, allow_imports=True)
+            self.assertEqual(set(constants), {"a/bias"})
+            with self.assertRaisesRegex(ValueError, "not an immutable constant"):
+                native.save(path, imports={"a/missing": "token_embd.weight"})
+            with self.assertRaises(TypeError):
+                native.save(path, imports=[])
+
+    def test_save_checks_shared_mutable_storage_before_leaving_imports(self):
+        class Buffers(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("weight", torch.ones(4))
+                self.register_buffer("state", torch.zeros(4))
+
+            def forward(self, x):
+                self.state.add_(x)
+                return self.state + self.weight
+
+        native = to_native(torch.export.export(Buffers(), (torch.randn(4),)))
+        keys = sorted(native._constants)
+        source = torch.arange(8, dtype=torch.float32)
+        shared = NativeProgramManager(
+            native._ptg, {keys[0]: source[:4], keys[1]: source[2:6]}
+        )
+        immutable = next(key for key in keys if not key.startswith("state/"))
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "m.ptn")
+            with self.assertRaisesRegex(ValueError, "share source storage"):
+                shared.save(path, imports={immutable: "token_embd.weight"})
+            self.assertFalse(os.path.exists(path))
 
     def test_distinct_parameters_are_namespaced(self):
         programs = {

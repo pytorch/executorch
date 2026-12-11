@@ -68,7 +68,12 @@ jobs:
         ${CONDA_RUN} python install_executorch.py > /dev/null
         # The sanitizers fail on github VM runner, but pass on real device
         # TODO: figure out why
-        ${CONDA_RUN} cmake --preset mlx-release -DEXECUTORCH_BUILD_TESTS=ON -DEXECUTORCH_BUILD_EXTENSION_RUNNER_UTIL=ON -DEXECUTORCH_MLX_ENABLE_SANITIZERS=OFF
+        # The checked-in generated cache kernel sources build into a test of
+        # their own (mlx_cache_kernel_sources_test), not into the backend
+        # whose size is checked below.
+        kernels=examples/models/muse-glimmer/helion_kernels
+        ${CONDA_RUN} cmake --preset mlx-release -DEXECUTORCH_BUILD_TESTS=ON -DEXECUTORCH_BUILD_EXTENSION_RUNNER_UTIL=ON -DEXECUTORCH_MLX_ENABLE_SANITIZERS=OFF \
+          "-DET_MLX_TEST_CACHE_KERNEL_SOURCES=${kernels}/m5_max_offgraph_bf16_kernels.cpp;${kernels}/m5_max_offgraph_q4_kernels.cpp"
         echo "::endgroup::"
 
         ${CONDA_RUN} pip list
@@ -141,6 +146,7 @@ jobs:
           examples/models/gemma4_31b/tests/test_mlx_pipeline.py \
           examples/models/muse-glimmer/tests/test_mlx_pipeline.py \
           examples/models/muse-glimmer/tests/test_mlx_offgraph.py \
+          examples/models/muse-glimmer/tests/test_helion_kernels.py \
           examples/models/muse-glimmer/tests/test_dflash_attention.py \
           examples/models/muse-glimmer/tests/test_dflash2.py \
           examples/models/muse-glimmer/tests/test_checkpoint_context.py \
@@ -180,6 +186,108 @@ jobs:
         ${CONDA_RUN} cmake --build cmake-out --target op_test_runner -j$(( $(sysctl -n hw.ncpu) - 1 ))
         cmake-out/backends/mlx/test/op_test_runner --has-nax
         ${CONDA_RUN} python -m executorch.backends.mlx.custom_kernel_ops.test.test_packed_int4_linear run -v
+
+  test-mlx-helion:
+    needs: run-decision
+    if: |
+      github.event_name == 'pull_request' ||
+      needs.run-decision.outputs.is-full-run == 'true'
+    uses: pytorch/test-infra/.github/workflows/macos_job.yml@main
+    with:
+      default-packages: ""
+      job-name: test-mlx-helion
+      runner: macos-m2-stable
+      python-version: "3.12"
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      timeout: 90
+      script: |
+        set -eux
+
+        echo "::group::Install ExecuTorch"
+        bash .ci/scripts/setup-conda.sh
+        ${CONDA_RUN} python install_executorch.py > /dev/null
+        echo "::endgroup::"
+
+        # This runner has no Metal compiler (Xcode), so install_executorch.py
+        # does not build the MLX delegate, and the MLX package lacks the Python
+        # serialization code that build generates. Generate it from schema.fbs
+        # with a flatc built from the pinned flatbuffers, and install it into
+        # the package.
+        echo "::group::Generate the MLX serialization code"
+        ${CONDA_RUN} cmake -S third-party/flatbuffers -B "${RUNNER_TEMP}/flatc" \
+          -DCMAKE_BUILD_TYPE=Release -DFLATBUFFERS_BUILD_TESTS=OFF \
+          -DFLATBUFFERS_BUILD_FLATLIB=OFF -DFLATBUFFERS_BUILD_FLATHASH=OFF
+        ${CONDA_RUN} cmake --build "${RUNNER_TEMP}/flatc" --target flatc -j 8
+        ${CONDA_RUN} python backends/mlx/serialization/generate.py --flatc "${RUNNER_TEMP}/flatc/flatc"
+        mlx=$(${CONDA_RUN} python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/executorch/backends/mlx
+        test -d "${mlx}/serialization"
+        cp -R backends/mlx/serialization/_generated backends/mlx/serialization/mlx_graph_schema.py \
+          backends/mlx/serialization/_generated_serializers.py "${mlx}/serialization/"
+        cp backends/mlx/_generated_inspector.py "${mlx}/"
+        echo "::endgroup::"
+
+        # The Helion kernel tests skip without Helion, MLX's Python package and
+        # an MPS device. Helion is pinned to a revision on its main branch, MLX
+        # to the version of the runtime's submodule.
+        echo "::group::Install Helion and MLX"
+        ${CONDA_RUN} pip install --no-deps "helion @ git+https://github.com/pytorch/helion.git@b36ebfa3d5b7e820f45daad682e0827cd96807a5"
+        ${CONDA_RUN} pip install filecheck psutil rich scikit-learn mlx==0.32.5
+        ${CONDA_RUN} python -c "import helion, mlx.core as mx, torch; from helion._compiler.metal.mpp_support import mpp_available; assert torch.backends.mps.is_available(), 'MPS is not available'; print('mlx', mx.__version__, 'MPP', mpp_available(torch.device('mps')))"
+        echo "::endgroup::"
+
+        echo "::group::Run the Helion kernel tests"
+        ${CONDA_RUN} python -m pytest backends/mlx/helion/test/test_cache_kernels.py -v -rs
+        echo "::endgroup::"
+
+        # A generated cache kernel source records the Helion commit that
+        # captured it. For each one a pull request changes, install that
+        # Helion, check that capturing again writes the same bytes
+        # (generate_cache_kernels.py --check), and run its chains against the
+        # reference attention. The changed files come from git rather than an
+        # expression in this script, so a file name stays data.
+        if [ "${{ github.event_name }}" = pull_request ]; then
+          base="${{ github.event.pull_request.base.sha }}"
+          git fetch --no-tags --depth=1 origin "${base}"
+          git diff -z --name-only --diff-filter=d "${base}" HEAD -- '*.cpp' > "${RUNNER_TEMP}/changed"
+          # A changed source whose header records no single clean Helion
+          # commit (its Captured line missing or edited, or a -dirty capture)
+          # has nothing to check it against, so it fails the step.
+          sources=()
+          recorded=()
+          while IFS= read -r -d '' f; do
+            if grep -q -F -e "by backends/mlx/helion/tools/generate_cache_kernels.py from" \
+                -e "; regenerate rather than edit." -e "// Captured with Helion " -- "${f}"; then
+              commit=$(sed -n -e 's#^// Captured with Helion \([0-9a-f]\{7,40\}\) and torch .*#\1#p' -- "${f}")
+              case "${commit}" in
+                "" | *[!0123456789abcdef]*)
+                  echo "::error::$(printf '%q' "${f}") records no single clean Helion commit to check it with; generate it again with generate_cache_kernels.py"
+                  exit 1
+                  ;;
+              esac
+              sources+=("${f}")
+              recorded+=("${commit}")
+            fi
+          done < "${RUNNER_TEMP}/changed"
+          commits=""
+          if [ "${#recorded[@]}" -gt 0 ]; then
+            commits=$(printf '%s\n' "${recorded[@]}" | sort -u)
+          fi
+          for commit in ${commits}; do
+            selected=()
+            for i in "${!sources[@]}"; do
+              if [ "${recorded[$i]}" = "${commit}" ]; then
+                selected+=("${sources[$i]}")
+              fi
+            done
+            echo "::group::Sources captured with Helion ${commit}"
+            ${CONDA_RUN} pip install --no-deps --force-reinstall "helion @ git+https://github.com/pytorch/helion.git@${commit}"
+            ${CONDA_RUN} python -m executorch.backends.mlx.helion.tools.generate_cache_kernels \
+              --check "${selected[@]}"
+            ${CONDA_RUN} python -m pytest -v -rs examples/models/muse-glimmer/tests/test_helion_kernels.py
+            echo "::endgroup::"
+          done
+        fi
 
   test-mlx-supertonic:
     needs: run-decision
@@ -611,7 +719,8 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Run Parakeet MLX runner"
-        curl -L https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav -o /tmp/test_audio.wav
+        curl -fL --retry 3 --retry-all-errors --retry-delay 3 \
+          https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav -o /tmp/test_audio.wav
         OUTPUT=$(./cmake-out/examples/models/parakeet/parakeet_runner \
           --model_path /tmp/parakeet_mlx/model.pte \
           --audio_path /tmp/test_audio.wav \
@@ -759,7 +868,8 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Run Voxtral Realtime MLX runner"
-        curl -L https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav -o /tmp/test_audio.wav
+        curl -fL --retry 3 --retry-all-errors --retry-delay 3 \
+          https://dldata-public.s3.us-east-2.amazonaws.com/2086-149220-0033.wav -o /tmp/test_audio.wav
         OUTPUT=$(./cmake-out/examples/models/voxtral_realtime/voxtral_realtime_runner \
           --model_path /tmp/voxtral_rt_mlx/model.pte \
           --tokenizer_path "${MODEL_PATH}/tekken.json" \

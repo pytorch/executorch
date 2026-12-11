@@ -167,6 +167,7 @@ class ET_EXPERIMENTAL TextLLMRunner : public IRunner {
   // Components
   std::unique_ptr<::tokenizers::Tokenizer> tokenizer_;
   std::unordered_map<std::string, int64_t> metadata_;
+  bool is_ring_only_;
   std::unique_ptr<::executorch::extension::Module>
       module_; // Manage module's lifecycle, make sure it outlives
                // text_decoder_runner_.

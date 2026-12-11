@@ -549,6 +549,75 @@ class TestReorderPasses(unittest.TestCase):
             < get_node_pos(converted_graph, exir_ops.edge.aten.permute_copy.default)
         )
 
+    def _pad_then_quantize_graph(
+        self, inp: torch.Tensor, value: float, scale: float, zero_point: int
+    ) -> torch.fx.GraphModule:
+        builder = GraphBuilder()
+        x = builder.placeholder("x", inp)
+        padded = builder.call_operator(
+            op=exir_ops.edge.aten.constant_pad_nd.default, args=(x, [0, 1], value)
+        )
+        quantized = builder.call_operator(
+            op=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            args=(padded, scale, zero_point, -128, 127, torch.int8),
+        )
+        builder.output([quantized])
+        return builder.get_graph_module()
+
+    def test_advance_quantize_above_constant_pad(self) -> None:
+        inp = torch.randn(1, 2, 16, 2)
+        for value, scale, zero_point, expected_pad_value in (
+            (1.0, 0.0147, 0, 68),
+            (-0.5, 0.02, -5, -30),
+            (1e6, 0.0147, 0, 127),
+        ):
+            with self.subTest(value=value, zero_point=zero_point):
+                result = transform_and_check_numerics(
+                    self._pad_then_quantize_graph(inp, value, scale, zero_point),
+                    (inp,),
+                    AdvanceQuantizeOpAboveDefChainPass(),
+                    rtol=0,
+                    atol=0,
+                )
+
+                self.assertTrue(result.modified)
+                [pad] = result.graph_module.graph.find_nodes(
+                    op="call_function",
+                    target=exir_ops.edge.aten.constant_pad_nd.default,
+                )
+                self.assertEqual(pad.args[2], expected_pad_value)
+                self.assertEqual(pad.meta["val"].dtype, torch.int8)
+                pad_input = cast(torch.fx.Node, pad.args[0])
+                self.assertEqual(
+                    pad_input.target,
+                    exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+                )
+                self.assertEqual(
+                    cast(torch.fx.Node, pad_input.args[0]).op, "placeholder"
+                )
+
+    def test_does_not_advance_quantize_above_constant_pad_with_other_user(
+        self,
+    ) -> None:
+        inp = torch.randn(1, 2, 16, 2)
+        builder = GraphBuilder()
+        x = builder.placeholder("x", inp)
+        padded = builder.call_operator(
+            op=exir_ops.edge.aten.constant_pad_nd.default, args=(x, [0, 1], 1.0)
+        )
+        quantized = builder.call_operator(
+            op=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            args=(padded, 0.0147, 0, -128, 127, torch.int8),
+        )
+        builder.output([quantized, padded])
+
+        result = cast(
+            PassResult,
+            AdvanceQuantizeOpAboveDefChainPass().call(builder.get_graph_module()),
+        )
+
+        self.assertFalse(result.modified)
+
     def test_advance_quantize_above_extra_quantizable_op(self) -> None:
         builder = GraphBuilder()
         cache_data = torch.randint(-128, 127, (4, 8), dtype=torch.int8)

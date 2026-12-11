@@ -18,7 +18,10 @@ import torch
 from executorch.exir._serialize._ptn import (
     ALIASES_ENTRY,
     ANNOTATIONS_ENTRY,
+    METADATA_ENTRY,
     PTG_ENTRY,
+    read_imports,
+    read_metadata,
     read_ptn,
     SAFETENSORS_ENTRY,
     write_ptn,
@@ -37,6 +40,12 @@ def _entries(path: str) -> set[str]:
 def _read_entry(path: str, entry: str) -> bytes:
     with zipfile.ZipFile(path) as pkg:
         return pkg.read(entry)
+
+
+def _owners(path: str) -> dict[str, torch.Tensor]:
+    """program.safetensors' tensors, without padding."""
+    stored = safetensors_load(_read_entry(path, SAFETENSORS_ENTRY))
+    return {k: v for k, v in stored.items() if not k.startswith("__padding__")}
 
 
 def _member_data_offset(path: str, entry: str) -> int:
@@ -105,7 +114,7 @@ class WritePtnTest(unittest.TestCase):
 
         # Keys are packed in sorted order, so "a" owns the entry and "b" aliases.
         self.assertEqual(json.loads(_read_entry(self.path, ALIASES_ENTRY)), {"b": "a"})
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"a", "c"})
 
         _, out = read_ptn(self.path)
@@ -122,7 +131,7 @@ class WritePtnTest(unittest.TestCase):
         )
 
         self.assertNotIn(ALIASES_ENTRY, _entries(self.path))
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"immutable", "mutable"})
 
     def test_shared_mutable_storage_is_rejected(self):
@@ -210,7 +219,7 @@ class WritePtnTest(unittest.TestCase):
         base = torch.arange(6, dtype=torch.float32)
         write_ptn(self.path, _PTG, {"w": base, "tied": base})
 
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"tied"})
         _, out = read_ptn(self.path)
         self.assertEqual(set(out), {"w", "tied"})
@@ -225,7 +234,7 @@ class WritePtnTest(unittest.TestCase):
         base = torch.arange(6, dtype=torch.float32)
         write_ptn(self.path, _PTG, {"flat": base, "matrix": base.view(2, 3)})
 
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"flat", "matrix"})
         _, out = read_ptn(self.path)
         self.assertEqual(out["flat"].shape, base.shape)
@@ -238,7 +247,7 @@ class WritePtnTest(unittest.TestCase):
         base = torch.arange(8, dtype=torch.float32)
         write_ptn(self.path, _PTG, {"lo": base[0:4], "hi": base[2:6]})
 
-        owners = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        owners = _owners(self.path)
         self.assertEqual(set(owners), {"lo", "hi"})
         _, out = read_ptn(self.path)
         self.assertTrue(torch.equal(out["lo"], base[0:4]))
@@ -314,8 +323,8 @@ class WritePtnTest(unittest.TestCase):
             self.assertTrue(torch.equal(out[key], tensor), f"{key} mismatched")
 
     def test_tensor_data_is_aligned_in_the_file(self):
-        # Mixed element sizes with odd counts, so packing in key order would leave
-        # the wider tensors misaligned.
+        # Odd sizes of every width, so packing them back to back would leave
+        # most tensors off a 64-byte boundary.
         constants = {
             "a": torch.arange(3, dtype=torch.int8),
             "b": torch.arange(5, dtype=torch.float16),
@@ -334,12 +343,38 @@ class WritePtnTest(unittest.TestCase):
                 self.assertEqual(data % 64, 0)
 
                 header = json.loads(safetensors[8 : 8 + header_size])
-                for key, tensor in constants.items():
+                for key in constants:
                     begin = header[key]["data_offsets"][0]
-                    self.assertEqual((data + begin) % tensor.element_size(), 0, key)
+                    self.assertEqual((data + begin) % 64, 0, key)
                 _, out = read_ptn(self.path)
+                self.assertEqual(out.keys(), constants.keys())
                 for key, tensor in constants.items():
                     self.assertTrue(torch.equal(out[key], tensor), key)
+
+    def test_padding_is_zero_filled_u8_that_safetensors_reads(self):
+        constants = {
+            "a": torch.ones(3, dtype=torch.int8),
+            "b": torch.ones(5, dtype=torch.float32),
+        }
+        write_ptn(self.path, _PTG, constants)
+
+        stored = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        padding = {k: v for k, v in stored.items() if k not in constants}
+        self.assertEqual(list(padding), ["__padding__.0"])
+        self.assertEqual(padding["__padding__.0"].dtype, torch.uint8)
+        self.assertEqual(padding["__padding__.0"].dim(), 1)
+        self.assertFalse(padding["__padding__.0"].any())
+
+    def test_tensors_ending_on_the_boundary_need_no_padding(self):
+        constants = {"a": torch.ones(16), "b": torch.ones(64, dtype=torch.int8)}
+        write_ptn(self.path, _PTG, constants)
+
+        stored = safetensors_load(_read_entry(self.path, SAFETENSORS_ENTRY))
+        self.assertEqual(stored.keys(), constants.keys())
+
+    def test_padding_prefix_is_reserved(self):
+        with self.assertRaisesRegex(ValueError, "names padding"):
+            write_ptn(self.path, _PTG, {"__padding__.0": torch.ones(2)})
 
     def test_member_names_are_fixed_so_renaming_is_safe(self):
         write_ptn(self.path, _PTG, {"a": torch.zeros(2)})
@@ -371,12 +406,33 @@ class WritePtnTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must contain a JSON object"):
             read_ptn(self.path)
 
+    def test_alias_key_naming_padding_raises(self):
+        write_ptn(self.path, _PTG, {"a": torch.zeros(2)})
+        _rewrite(
+            self.path, {ALIASES_ENTRY: json.dumps({"__padding__.0": "a"}).encode()}
+        )
+
+        with self.assertRaisesRegex(ValueError, "names padding"):
+            read_ptn(self.path)
+
     def test_alias_owner_must_be_a_string(self):
         write_ptn(self.path, _PTG, {"a": torch.zeros(2)})
         _rewrite(self.path, {ALIASES_ENTRY: json.dumps({"b": 1}).encode()})
 
         with self.assertRaisesRegex(ValueError, "owner name must be a string"):
             read_ptn(self.path)
+
+    def test_metadata_round_trips(self):
+        write_ptn(self.path, _PTG, {}, metadata={"a": 1, "b": ["x", "y"]})
+
+        self.assertEqual(read_metadata(self.path), {"a": 1, "b": ["x", "y"]})
+
+    def test_metadata_with_a_repeated_name_raises(self):
+        write_ptn(self.path, _PTG, {}, metadata={"a": 1})
+        _rewrite(self.path, {METADATA_ENTRY: b'{"a": 1, "a": 2}'})
+
+        with self.assertRaisesRegex(ValueError, "duplicate JSON object key"):
+            read_metadata(self.path)
 
     def test_key_both_owner_and_alias_raises(self):
         write_ptn(self.path, _PTG, {"a": torch.zeros(2), "b": torch.ones(2)})
@@ -386,3 +442,102 @@ class WritePtnTest(unittest.TestCase):
             ValueError, "both a safetensors owner and an alias"
         ):
             read_ptn(self.path)
+
+
+class PtnImportsTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = os.path.join(self._tmp.name, "draft.ptn")
+
+    def _write(self, imports, constants=None, metadata=None):
+        write_ptn(
+            self.path,
+            _PTG,
+            {"own": torch.ones(2)} if constants is None else constants,
+            metadata=metadata,
+            imports=imports,
+        )
+
+    def test_imports_round_trip_without_their_bytes(self):
+        imports = {
+            "draft_forward/embed.weight": "token_embd.weight",
+            "head.weight": "token_embd.weight",
+        }
+        self._write(imports, metadata={"a": 1})
+
+        self.assertEqual(read_imports(self.path), imports)
+        self.assertEqual(
+            read_metadata(self.path),
+            {
+                "a": 1,
+                "import.draft_forward/embed.weight": "token_embd.weight",
+                "import.head.weight": "token_embd.weight",
+            },
+        )
+        self.assertEqual(set(_owners(self.path)), {"own"})
+        _, constants = read_ptn(self.path, allow_imports=True)
+        self.assertEqual(set(constants), {"own"})
+
+    def test_read_ptn_refuses_imports_unless_allowed(self):
+        self._write({"embed": "token_embd.weight"})
+
+        with self.assertRaisesRegex(ValueError, r"imports \['embed'\]"):
+            read_ptn(self.path)
+
+    def test_no_imports_write_no_import_lists(self):
+        self._write({})
+
+        self.assertEqual(read_imports(self.path), {})
+        self.assertEqual(read_metadata(self.path), {})
+        _, constants = read_ptn(self.path)
+        self.assertEqual(set(constants), {"own"})
+
+    def test_writer_refuses_malformed_imports(self):
+        for imports, error in [
+            (["embed"], TypeError),
+            ([], TypeError),
+            ((), TypeError),
+            (0, TypeError),
+            ({"": "token_embd.weight"}, TypeError),
+            ({"embed": ""}, TypeError),
+            ({"embed": 1}, TypeError),
+            ({"own": "token_embd.weight"}, ValueError),
+            ({"__metadata__": "token_embd.weight"}, ValueError),
+            ({"__padding__.0": "token_embd.weight"}, ValueError),
+        ]:
+            with self.subTest(imports=imports):
+                with self.assertRaises(error):
+                    self._write(imports)
+                self.assertFalse(os.path.exists(self.path))
+
+    def test_producer_metadata_cannot_spell_imports(self):
+        with self.assertRaisesRegex(ValueError, "reserved"):
+            self._write({}, metadata={"import.embed": "token_embd.weight"})
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_reader_refuses_malformed_imports(self):
+        for metadata in [
+            b'{"import.": "token_embd.weight"}',
+            b'{"import.embed": ""}',
+            b'{"import.embed": 1}',
+            b'{"import.embed": true}',
+            b'{"import.embed": ["token_embd.weight"]}',
+            b'{"import.embed": "a", "import.embed": "b"}',
+            b'{"import.__padding__.0": "token_embd.weight"}',
+        ]:
+            with self.subTest(metadata=metadata):
+                self._write({})
+                _rewrite(self.path, {METADATA_ENTRY: metadata})
+                with self.assertRaises(ValueError):
+                    read_imports(self.path)
+
+    def test_reader_refuses_a_key_both_imported_and_stored(self):
+        self._write({})
+        _rewrite(
+            self.path,
+            {METADATA_ENTRY: json.dumps({"import.own": "token_embd.weight"}).encode()},
+        )
+
+        with self.assertRaisesRegex(ValueError, "both imported and stored"):
+            read_ptn(self.path, allow_imports=True)
