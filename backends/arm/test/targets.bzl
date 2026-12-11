@@ -296,7 +296,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_neural_statistics_test",
-            srcs = ["vgf_neural_statistics_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_neural_statistics_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",
@@ -313,7 +313,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_shape_utils_test",
-            srcs = ["vgf_shape_utils_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_shape_utils_test.cpp"],
             deps = [
                 "//executorch/backends/arm/runtime:vgf_backend",
             ],
@@ -322,7 +322,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_vulkan_features_test",
-            srcs = ["vgf_vulkan_features_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_vulkan_features_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",
@@ -337,7 +337,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_zero_copy_test",
-            srcs = ["vgf_zero_copy_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_zero_copy_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",
