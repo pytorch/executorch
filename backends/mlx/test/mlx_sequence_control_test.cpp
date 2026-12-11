@@ -1579,6 +1579,89 @@ TEST(MLXKVCodecTest, OneLaunchCompressesLikeTheMLXOps) {
   EXPECT_TRUE(array_equal(q1.params, w1.params, true, gpu).item<bool>());
 }
 
+// decompress_kv_pair's one launch decodes decompress_kv_storage's values, for
+// each output dtype and token range, over planes and over views of them.
+TEST(MLXKVCodecTest, OneLaunchDecodesLikeTheMLXOps) {
+  using namespace ::mlx::core;
+  const Device gpu(Device::gpu);
+  constexpr int kHeads = 3, kSlots = 70, kDim = 128;
+  std::vector<float> kr = random_rows(kHeads * kSlots * kDim, 21);
+  std::vector<float> vr = random_rows(kHeads * kSlots * kDim, 22);
+  for (size_t i = 0; i < kr.size(); i += 32) {
+    kr[i] *= (i / 32) % 3 == 0 ? 30.0f : 1.0f;
+  }
+  kr[5] = NAN;
+  vr[40] = INFINITY;
+  const Shape shape{1, kHeads, kSlots, kDim};
+  const array k = astype(array(kr.data(), shape), bfloat16, gpu);
+  const array v = astype(array(vr.data(), shape), bfloat16, gpu);
+  const auto [pk, pv] =
+      compress_kv_pair(k, v, cache::KVStorage::Q4_GS32_ZPF16, gpu);
+  const auto view_of = [&](const CompressedKV& c, int slots) {
+    const auto first = [&](const array& a) {
+      Shape stop = a.shape();
+      stop[2] = slots;
+      return slice(a, Shape(4, 0), stop, gpu);
+    };
+    return CompressedKV{first(c.codes), first(c.params)};
+  };
+  for (const bool view : {false, true}) {
+    const CompressedKV ck = view ? view_of(pk, kSlots - 7) : pk;
+    const CompressedKV cv = view ? view_of(pv, kSlots - 7) : pv;
+    const int slots = ck.codes.shape(2);
+    for (const Dtype dtype : {bfloat16, float16, float32}) {
+      for (const auto& [offset, n] :
+           {std::pair{0, slots}, std::pair{9, 33}, std::pair{slots - 1, 1}}) {
+        SCOPED_TRACE(
+            std::to_string(view) + " " + std::to_string(offset) + "+" +
+            std::to_string(n) + " dtype size " + std::to_string(dtype.size()));
+        const auto [gk, gv] = decompress_kv_pair(
+            ck, cv, offset, n, cache::KVStorage::Q4_GS32_ZPF16, dtype, gpu);
+        const auto tokens = [&](const array& a) {
+          Shape start(4, 0), stop = a.shape();
+          start[2] = offset;
+          stop[2] = offset + n;
+          return slice(a, start, stop, gpu);
+        };
+        for (const auto& [got, plane] :
+             {std::pair{gk, ck}, std::pair{gv, cv}}) {
+          const array want = decompress_kv_storage(
+              tokens(plane.codes),
+              tokens(plane.params),
+              cache::KVStorage::Q4_GS32_ZPF16,
+              dtype,
+              gpu);
+          EXPECT_EQ(got.shape(), want.shape());
+          EXPECT_EQ(got.dtype(), dtype);
+          EXPECT_TRUE(array_equal(got, want, true, gpu).item<bool>());
+        }
+      }
+    }
+  }
+  // Q4_1 takes the MLX ops.
+  const auto [qk, qv] = compress_kv_pair(k, v, cache::KVStorage::Q4_1, gpu);
+  const array got =
+      decompress_kv_pair(qk, qv, 4, 20, cache::KVStorage::Q4_1, float32, gpu)
+          .first;
+  Shape start(4, 0), stop = qk.codes.shape(), pstop = qk.params.shape();
+  start[2] = 4;
+  stop[2] = pstop[2] = 24;
+  const array want = decompress_kv_storage(
+      slice(qk.codes, start, stop, gpu),
+      slice(qk.params, start, pstop, gpu),
+      cache::KVStorage::Q4_1,
+      float32,
+      gpu);
+  EXPECT_TRUE(array_equal(got, want, true, gpu).item<bool>());
+  // Parameters of another head count than the codes do not take the launch,
+  // which indexes both with the codes' heads; the MLX ops refuse them.
+  const CompressedKV fewer{
+      pk.codes,
+      slice(pk.params, Shape(4, 0), {1, kHeads - 1, kSlots, kDim / 16}, gpu)};
+  EXPECT_ANY_THROW(decompress_kv_pair(
+      fewer, fewer, 0, kSlots, cache::KVStorage::Q4_GS32_ZPF16, bfloat16, gpu));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Implementations,
     MLXSequenceControlTest,

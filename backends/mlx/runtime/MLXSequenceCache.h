@@ -400,18 +400,15 @@ class Storage {
     const int first = std::min(n, slots_ - offset);
     // Compressed storage is flat, so it never wraps.
     if (planes_) {
-      const auto decoded = [&](const Tensor& codes, const Tensor& params) {
-        return decompress_kv_storage(
-            detail::tokens(codes, offset, n, s),
-            detail::tokens(params, offset, n, s),
-            format_,
-            dtype_,
-            s);
-      };
-      return {
-          KV{decoded(planes_->codes.k, planes_->params.k),
-             decoded(planes_->codes.v, planes_->params.v)},
-          std::nullopt};
+      auto [k, v] = decompress_kv_pair(
+          {planes_->codes.k, planes_->params.k},
+          {planes_->codes.v, planes_->params.v},
+          offset,
+          n,
+          format_,
+          dtype_,
+          s);
+      return {KV{std::move(k), std::move(v)}, std::nullopt};
     }
     detail::Segments segments{
         KV{detail::tokens(buffers_->k, offset, first, s),
