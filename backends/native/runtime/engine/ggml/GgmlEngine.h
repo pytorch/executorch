@@ -33,8 +33,9 @@ void register_ggml_cache_builders();
 enum class GgmlDevice {
   Cpu,
   // The GPU backend is whichever one ggml registers (CUDA, HIP, ...), linked
-  // or loaded as a module; device_index counts its Gpu and IntegratedGpu
-  // devices in registry order, as GgmlDeviceInfo::gpu_index numbers them.
+  // or loaded as a module; with gpu_backend empty, device_index counts its Gpu
+  // and IntegratedGpu devices in registry order, as GgmlDeviceInfo::gpu_index
+  // numbers them (see GgmlDeviceInfo::id for gpu_backend).
   Gpu,
 };
 
@@ -164,6 +165,10 @@ struct GgmlEngineOptions {
   // ggml that links its backends refuses a directory. A CPU host also loads
   // and initializes the GPU modules there.
   std::string backend_dir;
+  // For GgmlDevice::Gpu, the registry name of the backend whose Gpu and
+  // IntegratedGpu devices device_index counts (CUDA, ROCm, MTL, ..., in any
+  // case); empty counts every backend's, as GgmlDeviceInfo::gpu_index does.
+  std::string gpu_backend;
 };
 
 enum class GgmlDeviceType {
@@ -179,12 +184,23 @@ struct GgmlDeviceInfo {
   // Its backend's registry name: CPU, CUDA, ROCm, MTL, ...
   std::string backend;
   GgmlDeviceType type = GgmlDeviceType::Cpu;
-  // The GgmlEngineOptions::device_index of a GPU host that takes this device;
-  // -1 for devices a GPU host does not take.
+  // The GgmlEngineOptions::device_index of a GPU host that takes this device
+  // when gpu_backend is empty (see id); -1 for devices a GPU host does not
+  // take.
   int gpu_index = -1;
   // Bytes.
   size_t memory_free = 0;
   size_t memory_total = 0;
+  // The name set_ggml_device takes for this device: "cpu" for the CPU device,
+  // "<backend>:<n>" for a Gpu or IntegratedGpu device, its backend lowercased
+  // and n counting that backend's Gpu and IntegratedGpu devices in registry
+  // order; empty for the rest.
+  std::string id;
+  // The device's lowercase PCI bus id as its backend reports it
+  // ("0000:c1:00.0"; CUDA adds "-v<n>" to virtual devices); empty when the
+  // backend reports none. Two device lists name the same GPU when the ids
+  // match, whatever order each enumerates in.
+  std::string device_id;
 };
 
 // Why a backend contributes no device: a module ggml does not load, with the
@@ -227,6 +243,15 @@ GgmlBackendReport ggml_backend_report(std::string_view backend_dir);
 // loads the modules from unless ggml was built with GGML_BACKEND_DIR. Empty on
 // platforms other than Linux and macOS.
 std::string ggml_executable_path();
+
+// Sets options' device, device_index and gpu_backend from a device name:
+// "cpu"; "gpu" or "gpu:<n>" for the n-th Gpu or IntegratedGpu device of any
+// backend; or "<backend>" or "<backend>:<n>" for that backend's n-th, as
+// GgmlDeviceInfo::id names them (cuda:0, rocm:1, ...), where <backend> is
+// any name without ':'. Returns whether the name gives an index. Throws
+// std::invalid_argument on a malformed name; creating a host refuses a
+// backend without that device.
+bool set_ggml_device(GgmlEngineOptions& options, std::string_view name);
 
 class GgmlEngineContext;
 struct GgmlKvCache;
