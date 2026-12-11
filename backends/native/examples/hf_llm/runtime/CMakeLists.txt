@@ -61,13 +61,18 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
 
   add_executable(
     run_dflash_ggml
-    run_dflash_ggml.cpp DFlashDraft.cpp DFlashRunner.cpp
+    run_dflash_ggml.cpp DFlashRunner.cpp
     ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
   )
   target_link_libraries(
     run_dflash_ggml
-    PRIVATE native_ggml_engine native_llm_runner_utils native_package
-            native_runtime extension_llm_cache ${_native_runner_gflags}
+    PRIVATE native_dflash
+            native_ggml_engine
+            native_llm_runner_utils
+            native_package
+            native_runtime
+            extension_llm_cache
+            ${_native_runner_gflags}
   )
   target_compile_options(
     run_dflash_ggml PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
