@@ -12,6 +12,7 @@
 #include <executorch/extension/llm/cache/cache.h>
 
 #include <optional>
+#include <string>
 
 namespace executorch::extension::llm {
 
@@ -48,6 +49,9 @@ struct MuseGlimmerBackendConfig {
   bool native_dequantize_weight_only_for_testing = false;
   // Require F32 keys and values at off-graph attention, with storage unchanged.
   bool native_f32_attention_kv_for_testing = false;
+  // native: directory a ggml built with GGML_BACKEND_DL loads its backend
+  // modules from; empty uses this executable's own directory.
+  std::string native_backend_dir;
 };
 
 struct MuseGlimmerBackend {
@@ -57,5 +61,16 @@ struct MuseGlimmerBackend {
 
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const MuseGlimmerBackendConfig& config);
+
+// native: the devices ggml's backends registered, and why any registered none,
+// as one JSON line, and whether a CPU device is among them. Loads the backends
+// from the directory the native executor uses, so call it with the same
+// backend_dir.
+struct MuseGlimmerDeviceReport {
+  std::string json;
+  bool has_cpu = false;
+};
+MuseGlimmerDeviceReport muse_glimmer_native_device_report(
+    const std::string& backend_dir);
 
 } // namespace executorch::extension::llm
