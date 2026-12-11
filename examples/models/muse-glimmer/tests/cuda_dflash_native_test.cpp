@@ -8,16 +8,22 @@
 #include <cuda_runtime.h>
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
+#include <executorch/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.h>
 #include <executorch/extension/cuda/caller_stream.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace llm = executorch::extension::llm;
@@ -35,8 +41,13 @@ namespace executorch::extension::llm {
 // Tiny artifacts cannot pass Muse's special-token vocabulary check. Keep the
 // production factory unchanged and construct only the validated tiny geometry.
 struct CudaDFlashTestPeer {
-  static std::unique_ptr<DFlash>
-  create(std::unique_ptr<Module> module, int proposals, bool draft_graphs) {
+  static std::unique_ptr<DFlash> create(
+      std::unique_ptr<Module> module,
+      int proposals,
+      bool draft_graphs,
+      int max_sessions = 4,
+      std::optional<std::chrono::milliseconds> column_compaction_delay =
+          std::chrono::milliseconds{0}) {
     // Capture the static drafts in CUDA graphs, as the production create does.
     cb::CudaExecutorOptions options;
     for (int n = 1; draft_graphs && n <= cuda_dflash_detail::kOwnerLimit; ++n) {
@@ -45,11 +56,12 @@ struct CudaDFlashTestPeer {
     }
     auto target = cb::CudaExecutor::create(
         std::move(module),
-        4,
+        max_sessions,
         96,
         static_cast<int>(aten::ScalarType::BFloat16),
-        /*initial_capacity=*/-1,
-        std::move(options));
+        /*initial_capacity=*/512,
+        std::move(options),
+        column_compaction_delay);
     EXPECT_EQ(target.error(), rt::Error::Ok);
     if (!target.ok()) {
       return nullptr;
@@ -81,9 +93,25 @@ struct CudaDFlashTestPeer {
     config.capacity = 512;
     config.max_write = 96;
     config.kv_dtype = static_cast<int>(aten::ScalarType::BFloat16);
+    auto sequence_count =
+        detail::read_int_method(program, cuda_dflash_detail::kMaxSeqs);
+    if (!sequence_count.ok()) {
+      return nullptr;
+    }
+    if (*sequence_count) {
+      auto capacity =
+          detail::read_int_method(program, cuda_dflash_detail::kSeqCapacity);
+      if (!capacity.ok() || !*capacity) {
+        return nullptr;
+      }
+      config.capacity = static_cast<int>(**capacity);
+      config.max_seqs = static_cast<int>(**sequence_count);
+      config.initial_capacity =
+          std::min(config.initial_capacity, config.capacity);
+    }
     auto draft = c::CacheFactory::global().build(
         executorch::backends::cuda::kCudaBackendId,
-        c::kind::kBatchedCell,
+        *sequence_count ? c::kind::kBatchedSequence : c::kind::kBatchedCell,
         geometry,
         config);
     EXPECT_EQ(draft.error(), rt::Error::Ok);
@@ -98,7 +126,7 @@ struct CudaDFlashTestPeer {
         static_cast<b::Token>(**mask),
         4,
         32,
-        4,
+        max_sessions,
         96,
         128,
         0));
@@ -129,6 +157,46 @@ struct CudaDFlashTestPeer {
   }
   static bool rewind(DFlash& executor, b::SessionId sid, int position) {
     return executor.rewind(executor.sessions_.at(sid), position);
+  }
+  static auto target_metrics(DFlash& executor) {
+    return executor.target_->kv_metrics();
+  }
+  static auto draft_metrics(DFlash& executor) {
+    return executor.draft_cache_
+        ->as<::executorch::backends::cuda::CudaKVCache>()
+        ->metrics();
+  }
+  // Graph counters of the single-owner static draft, which the survivor runs
+  // alone after compaction.
+  static auto draft_graph_metrics(DFlash& executor) {
+    return executor.draft_cache_
+        ->as<::executorch::backends::cuda::CudaKVCache>()
+        ->graph_metrics(
+            std::string(cuda_dflash_detail::kStaticForwardPrefix) + "1");
+  }
+  static rt::Error compact_target(DFlash& executor) {
+    return executor.target_->compact_kv_columns(0);
+  }
+  static auto dflash2_draft_outputs(DFlash& executor) {
+    return executor.target_->module().get_outputs(cuda_dflash_detail::kForward);
+  }
+  static c::BatchControl& draft_control(DFlash& executor) {
+    return *executor.draft_ctl_;
+  }
+  static std::array<int, 2> poll_idle_compaction(
+      DFlash& executor,
+      bool succeeds) {
+    std::array<int, 2> attempts{};
+    executor.idle_compaction_.poll(
+        [&] {
+          ++attempts[0];
+          return succeeds;
+        },
+        [&] {
+          ++attempts[1];
+          return succeeds;
+        });
+    return attempts;
   }
   static bool poisoned(DFlash& executor, b::SessionId sid) {
     return executor.sessions_.at(sid).poisoned;
@@ -196,6 +264,8 @@ class FixtureModule final : public Module {
   }
   std::array<int, 4> rejected{15, 15, 15, 15};
   bool fail_target_sampler = false;
+  bool require_finite_logits = false;
+  std::vector<std::vector<float>> observed_logits;
   rt::Result<std::vector<rt::EValue>> execute(
       const std::string& name,
       const std::vector<rt::EValue>& inputs) override {
@@ -222,6 +292,28 @@ class FixtureModule final : public Module {
       return actual;
     }
     target_output_ = !draft;
+    if (require_finite_logits) {
+      const auto& logits = actual.get()[0].toTensor();
+      if (logits.scalar_type() != aten::ScalarType::Float) {
+        ADD_FAILURE() << "This tiny fixture requires Float logits";
+        return rt::Error::Internal;
+      }
+      std::vector<float> values(logits.numel());
+      if (cudaMemcpyAsync(
+              values.data(),
+              logits.const_data_ptr<float>(),
+              values.size() * sizeof(float),
+              cudaMemcpyDeviceToHost,
+              stream) != cudaSuccess ||
+          cudaStreamSynchronize(stream) != cudaSuccess ||
+          !std::all_of(values.begin(), values.end(), [](float value) {
+            return std::isfinite(value);
+          })) {
+        ADD_FAILURE() << "Nonfinite or unreadable native DFlash logits";
+        return rt::Error::Internal;
+      }
+      observed_logits.push_back(std::move(values));
+    }
     if (!deterministic_) {
       return actual;
     }
@@ -312,10 +404,14 @@ class FixtureModule final : public Module {
 
 class CudaDFlashNative : public ::testing::Test {
  protected:
+  virtual const char* fixture_env() const {
+    return "ET_MUSE_DFLASH_TINY_DIR";
+  }
   void SetUp() override {
-    const char* dir = std::getenv("ET_MUSE_DFLASH_TINY_DIR");
+    const char* dir = std::getenv(fixture_env());
     if (!dir || !*dir) {
-      GTEST_SKIP() << "Set ET_MUSE_DFLASH_TINY_DIR to the output of "
+      GTEST_SKIP() << "Set " << fixture_env()
+                   << " to the output of "
                       "tests/export_cuda_dflash_tiny.py";
     }
     int devices = 0;
@@ -360,9 +456,12 @@ class CudaDFlashNative : public ::testing::Test {
 rt::Result<llm::MuseGlimmerBackend> create_dflash2_fixture(
     const std::string& dir,
     std::optional<int> n_draft,
-    int max_sessions = 2) {
+    int max_sessions = 2,
+    std::optional<std::chrono::milliseconds> kv_column_compaction_delay =
+        llm::MuseGlimmerBackendConfig{}.kv_column_compaction_delay) {
   llm::MuseGlimmerBackendConfig config;
   config.backend = "cuda";
+  config.kv_column_compaction_delay = kv_column_compaction_delay;
   config.model_path = dir + "/model.pte";
   config.data_path = dir + "/aoti_cuda_blob.ptd";
   config.use_dflash = n_draft.has_value();
@@ -375,11 +474,7 @@ rt::Result<llm::MuseGlimmerBackend> create_dflash2_fixture(
 // Exercise the production factory (including metadata validation) and the real
 // quantized candidate selector. Compare two packed owners with target-only
 // greedy decoding across repeated rounds and a sliding-window boundary.
-TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
-  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
-  if (!dir || !*dir) {
-    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
-  }
+void check_packed_greedy_matches_target_only(const std::string& dir) {
   rt::runtime_init();
   constexpr int kMaxProposals = 16 - 1; // Exclude the anchor.
   auto generate = [&](std::optional<int> n_draft,
@@ -439,14 +534,10 @@ TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
   }
 }
 
-TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
-  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
-  if (!dir || !*dir) {
-    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
-  }
+void check_owners_commit_different_accepted_prefixes(const std::string& dir) {
   rt::runtime_init();
-  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3);
-  ASSERT_TRUE(backend.ok());
+  auto backend = create_dflash2_fixture(dir + "/controlled", 3);
+  ASSERT_TRUE(backend.ok()) << static_cast<int>(backend.error());
   auto& executor = static_cast<DFlash&>(*backend.get().executor);
   ASSERT_TRUE(executor.initialize());
   const auto partial = executor.open_session();
@@ -486,13 +577,10 @@ TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
   EXPECT_EQ(second.bonuses - first.bonuses, 1u);
 }
 
-TEST(CudaDFlash2Native, NonFiniteScoreFailsOnlyTheScheduledBatch) {
-  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
-  if (!dir || !*dir) {
-    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
-  }
+void check_non_finite_score_fails_only_the_scheduled_batch(
+    const std::string& dir) {
   rt::runtime_init();
-  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3, 4);
+  auto backend = create_dflash2_fixture(dir + "/controlled", 3, 4);
   ASSERT_TRUE(backend.ok());
   auto& executor = static_cast<DFlash&>(*backend.get().executor);
   ASSERT_TRUE(executor.initialize());
@@ -535,6 +623,607 @@ TEST(CudaDFlash2Native, NonFiniteScoreFailsOnlyTheScheduledBatch) {
   ASSERT_TRUE(out.outputs.at(0));
   EXPECT_EQ(out.outputs[0]->tokens, (Tokens{8, 8, 8, 8, 8}));
   Peer::check(executor, *fresh, 6);
+}
+
+constexpr char kDFlash2Fixture[] = "ET_MUSE_DFLASH2_TINY_DIR";
+constexpr char kDFlash2SequenceFixture[] = "ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR";
+
+#define SKIP_WITHOUT_DFLASH2_FIXTURE(dir, variable)                  \
+  const char* dir = std::getenv(variable);                           \
+  if (!dir || !*dir) {                                               \
+    GTEST_SKIP() << "Set " << variable << " to the DFlash2 fixture"; \
+  }
+
+TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
+  check_packed_greedy_matches_target_only(dir);
+}
+
+TEST(CudaDFlash2Native, SequencePackedGreedyMatchesTargetOnly) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  check_packed_greedy_matches_target_only(dir);
+}
+
+TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
+  check_owners_commit_different_accepted_prefixes(dir);
+}
+
+TEST(CudaDFlash2Native, SequencePackedOwnersCommitDifferentAcceptedPrefixes) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  check_owners_commit_different_accepted_prefixes(dir);
+}
+
+TEST(CudaDFlash2Native, NonFiniteScoreFailsOnlyTheScheduledBatch) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2Fixture);
+  check_non_finite_score_fails_only_the_scheduled_batch(dir);
+}
+
+TEST(CudaDFlash2Native, SequenceNonFiniteScoreFailsOnlyTheScheduledBatch) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  check_non_finite_score_fails_only_the_scheduled_batch(dir);
+}
+
+TEST(CudaRuntimeColumnNative, GrowAndCompactPreserveLogits) {
+  const char* dir = std::getenv("ET_KV_COLUMNS_TINY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_KV_COLUMNS_TINY_DIR to the runtime-columns fixture";
+  }
+  rt::runtime_init();
+  for (const char* format : {"bf16", "q4_gs32_zpf16"}) {
+    SCOPED_TRACE(format);
+    const std::string path = std::string(dir) + "/" + format;
+    std::vector<std::vector<float>> logits[2];
+    for (const bool resize : {false, true}) {
+      SCOPED_TRACE(resize ? "runtime resize" : "prewidened");
+      cb::CudaExecutorConfig config;
+      config.model_path = path + "/model.pte";
+      config.data_files = {path + "/aoti_cuda_blob.ptd"};
+      config.max_sessions = 8;
+      config.max_session_tokens = 64;
+      config.initial_capacity = 4;
+      config.kv_column_compaction_delay =
+          resize ? std::optional{std::chrono::milliseconds{0}} : std::nullopt;
+      auto executor = cb::CudaExecutor::create(config);
+      ASSERT_TRUE(executor.ok()) << static_cast<int>(executor.error());
+      ASSERT_TRUE((*executor)->initialize());
+      auto& cache = (*executor)->cache_control();
+      const auto assert_width = [&](int width) {
+        EXPECT_EQ(
+            (*executor)->kv_metrics().physical_columns, resize ? width : 9);
+      };
+      if (!resize) {
+        std::vector<int32_t> reserved;
+        for (int i = 0; i < 5; ++i) {
+          const auto owner = cache.seq_new();
+          ASSERT_TRUE(owner);
+          reserved.push_back(*owner);
+        }
+        for (const auto owner : reserved) {
+          ASSERT_TRUE(cache.seq_rm(owner));
+        }
+      }
+      const auto run_step = [&](int32_t owner, std::vector<int64_t> tokens) {
+        cb::RawTargetStep step;
+        step.tokens = std::move(tokens);
+        step.positions.resize(step.tokens.size());
+        std::iota(
+            step.positions.begin(), step.positions.end(), cache.pos(owner));
+        step.seq_ids.assign(step.tokens.size(), owner);
+        step.logit_indices = {static_cast<int64_t>(step.tokens.size()) - 1};
+        const auto outputs_before = logits[resize].size();
+        ASSERT_TRUE(
+            (*executor)->execute_raw(step, [&](const cb::RawTargetOutput& out) {
+              if (out.selected_indices.empty()) {
+                return true;
+              }
+              const auto& out_logits = out.logits;
+              const auto vocab = (*executor)->vocab_size();
+              if (out.selected_indices.size() != 1 || out_logits.dim() != 2 ||
+                  out_logits.scalar_type() != aten::ScalarType::Float ||
+                  out_logits.size(1) != vocab || out_logits.strides()[1] != 1) {
+                return false;
+              }
+              auto& row = logits[resize].emplace_back(vocab);
+              const auto* data = out_logits.const_data_ptr<float>();
+              if (out_logits.device_type() == aten::DeviceType::CUDA) {
+                return cudaDeviceSynchronize() == cudaSuccess &&
+                    cudaMemcpy(
+                        row.data(),
+                        data,
+                        row.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost) == cudaSuccess;
+              }
+              std::copy_n(data, vocab, row.data());
+              return true;
+            }));
+        ASSERT_EQ(logits[resize].size(), outputs_before + 1);
+        EXPECT_TRUE(std::all_of(
+            logits[resize].back().begin(),
+            logits[resize].back().end(),
+            [](float value) { return std::isfinite(value); }));
+      };
+      std::vector<int32_t> owners;
+      for (const int width : {2, 3, 5, 5, 9}) {
+        const auto owner = cache.seq_new();
+        ASSERT_TRUE(owner);
+        owners.push_back(*owner);
+        assert_width(width);
+        ASSERT_NO_FATAL_FAILURE(run_step(*owner, {1, 2, 3, 4, 5, 6}));
+        ASSERT_NO_FATAL_FAILURE(run_step(owners.front(), {7}));
+      }
+      const auto survivor = owners.back();
+      ASSERT_NO_FATAL_FAILURE(run_step(survivor, {8}));
+      for (size_t i = 0; i + 1 < owners.size(); ++i) {
+        ASSERT_TRUE(cache.seq_rm(owners[i]));
+      }
+      ASSERT_EQ((*executor)->on_idle(), b::IdleMaintenanceResult::Ok);
+      assert_width(3);
+      ASSERT_NO_FATAL_FAILURE(run_step(survivor, {9}));
+      ASSERT_TRUE(cache.seq_new());
+      ASSERT_TRUE(cache.seq_new());
+      assert_width(5);
+      ASSERT_NO_FATAL_FAILURE(run_step(survivor, {10}));
+    }
+    ASSERT_EQ(logits[0].size(), logits[1].size());
+    ASSERT_FALSE(logits[0].empty());
+    for (size_t i = 0; i < logits[0].size(); ++i) {
+      ASSERT_EQ(logits[0][i].size(), logits[1][i].size());
+      EXPECT_EQ(
+          std::memcmp(
+              logits[0][i].data(),
+              logits[1][i].data(),
+              logits[0][i].size() * sizeof(float)),
+          0)
+          << "logits changed at step " << i;
+    }
+  }
+}
+
+struct DFlash2DraftOutputs {
+  std::vector<std::int64_t> candidates;
+  std::vector<float> scores;
+};
+
+void read_dflash2_draft_outputs(
+    DFlash& executor,
+    DFlash2DraftOutputs& outputs) {
+  const auto result = Peer::dflash2_draft_outputs(executor);
+  ASSERT_TRUE(result.ok());
+  ASSERT_EQ(result->size(), 2u);
+  ASSERT_TRUE(result->at(0).isTensor() && result->at(1).isTensor());
+  const auto candidates = result->at(0).toTensor();
+  const auto scores = result->at(1).toTensor();
+  ASSERT_EQ(candidates.scalar_type(), aten::ScalarType::Long);
+  ASSERT_EQ(scores.scalar_type(), aten::ScalarType::Float);
+  ASSERT_EQ(candidates.dim(), 3);
+  ASSERT_EQ(candidates.size(0), 1);
+  ASSERT_GT(candidates.numel(), 0);
+  ASSERT_GT(scores.numel(), 0);
+  outputs.candidates.resize(candidates.numel());
+  outputs.scores.resize(scores.numel());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(
+          outputs.candidates.data(),
+          candidates.const_data_ptr<std::int64_t>(),
+          candidates.nbytes(),
+          cudaMemcpyDeviceToHost),
+      cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(
+          outputs.scores.data(),
+          scores.const_data_ptr<float>(),
+          scores.nbytes(),
+          cudaMemcpyDeviceToHost),
+      cudaSuccess);
+}
+
+// One run of the grow-and-compact scenario: sessions are admitted one per step
+// once the first is decoding, so the target's and the draft's physical KV
+// columns grow while speculation runs (with DFlash). The last one admitted, in
+// column 4 of both caches, survives. Once the four short sessions finish they
+// close together, idle maintenance compacts both caches, moving the survivor
+// to column 0, and it keeps decoding. With DFlash, target and draft positions
+// are checked after every step.
+struct GrowCompactRun {
+  std::vector<Tokens> generated;
+  // Tokens each step emitted per session: the draft's accepted prefixes.
+  std::vector<std::vector<std::size_t>> chunks;
+  std::vector<DFlash2DraftOutputs> continuation_drafts;
+  // Physical columns after each admission and after compaction.
+  std::vector<std::int64_t> target_columns, draft_columns;
+  // Admissions that widened a cache while speculation was under way.
+  int target_growth = 0, draft_growth = 0;
+  llm::CudaDFlashStats at_compaction, final_stats;
+  // Single-owner static draft graph counters at compaction and at the end.
+  ::executorch::backends::cuda::CudaGraphMetrics draft_graph_at_compaction,
+      draft_graph_final;
+};
+
+const std::vector<Tokens> kGrowCompactPrompts{
+    {1, 7, 2},
+    {5, 2, 9, 11, 6, 4},
+    {3, 8},
+    {6, 6, 1, 4},
+    {2, 9, 5}};
+
+// With `prewiden`, every session is admitted and closed before the first
+// forward, so both caches start at full width and no admission resizes them.
+void run_grow_and_compact(
+    b::Executor& executor,
+    DFlash* dflash,
+    GrowCompactRun& result,
+    bool prewiden = false,
+    bool compare_dflash2_outputs = false) {
+  ASSERT_TRUE(!compare_dflash2_outputs || dflash);
+  using Metrics = executorch::backends::cuda::OffGraphKVMetrics;
+  // The survivor pauses at kPause tokens until the short sessions close.
+  constexpr std::size_t kSurvivorTokens = 24, kShortTokens = 6, kPause = 12;
+  const auto& prompts = kGrowCompactPrompts;
+  const auto count = prompts.size();
+  const std::size_t survivor = count - 1;
+  std::vector<std::optional<b::SessionId>> sids(count);
+  std::vector<Tokens> emitted(count);
+  std::vector<bool> done(count, false);
+  result.generated.assign(count, {});
+  result.chunks.assign(count, {});
+  if (prewiden) {
+    std::vector<b::SessionId> early;
+    for (std::size_t i = 0; i < count; ++i) {
+      auto sid = executor.open_session();
+      ASSERT_TRUE(sid);
+      early.push_back(*sid);
+    }
+    for (const auto sid : early) {
+      executor.close_session(sid);
+    }
+  }
+  auto limit = [&](std::size_t i) {
+    return i == survivor ? kSurvivorTokens : kShortTokens;
+  };
+  auto frontier = [&](std::size_t i) {
+    return static_cast<int>(prompts[i].size() + emitted[i].size()) - 1;
+  };
+  auto record = [&](const Metrics& before_target, const Metrics& before_draft) {
+    const auto target = Peer::target_metrics(*dflash);
+    const auto draft = Peer::draft_metrics(*dflash);
+    result.target_columns.push_back(target.physical_columns);
+    result.draft_columns.push_back(draft.physical_columns);
+    const bool speculating = dflash->stats().cycles > 0;
+    if (speculating &&
+        target.physical_columns > before_target.physical_columns) {
+      EXPECT_EQ(
+          target.column_resize_count, before_target.column_resize_count + 1);
+      ++result.target_growth;
+    }
+    if (speculating && draft.physical_columns > before_draft.physical_columns) {
+      EXPECT_EQ(
+          draft.column_resize_count, before_draft.column_resize_count + 1);
+      ++result.draft_growth;
+    }
+  };
+  std::size_t admitted = 0;
+  auto admit = [&]() {
+    const auto target = dflash ? Peer::target_metrics(*dflash) : Metrics{};
+    const auto draft = dflash ? Peer::draft_metrics(*dflash) : Metrics{};
+    auto sid = executor.open_session();
+    ASSERT_TRUE(sid);
+    executor.set_sampling(*sid, {}, 0);
+    sids[admitted++] = *sid;
+    if (dflash) {
+      record(target, draft);
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(admit());
+  bool compacted = false;
+  for (int step = 0; step < 64 && !done[survivor]; ++step) {
+    // Admit one more session per step once the first is decoding.
+    if (admitted < count && !emitted[0].empty()) {
+      ASSERT_NO_FATAL_FAILURE(admit());
+    }
+    b::BatchInput batch;
+    for (std::size_t i = 0; i < admitted; ++i) {
+      if (done[i] ||
+          (i == survivor && !compacted && emitted[i].size() >= kPause)) {
+        continue;
+      }
+      batch.inputs.push_back(
+          emitted[i].empty()
+              ? input(*sids[i], 0, prompts[i])
+              : input(*sids[i], frontier(i), {emitted[i].back()}));
+    }
+    ASSERT_FALSE(batch.inputs.empty());
+    const auto draft_forwards = dflash ? dflash->stats().draft_forwards : 0;
+    b::BatchOutput out;
+    ASSERT_TRUE(executor.execute(batch, out));
+    if (compare_dflash2_outputs && compacted) {
+      // Observe the real draft before acceptance can hide a corrupt score.
+      // Both arms now run only the survivor, and this call must have drafted.
+      ASSERT_EQ(dflash->stats().draft_forwards, draft_forwards + 1);
+      ASSERT_NO_FATAL_FAILURE(read_dflash2_draft_outputs(
+          *dflash, result.continuation_drafts.emplace_back()));
+    }
+    ASSERT_EQ(out.outputs.size(), batch.inputs.size());
+    for (std::size_t j = 0; j < out.outputs.size(); ++j) {
+      const auto i = static_cast<std::size_t>(
+          std::find(sids.begin(), sids.end(), batch.inputs[j].sid) -
+          sids.begin());
+      ASSERT_LT(i, count);
+      ASSERT_TRUE(out.outputs[j]);
+      const auto& tokens = out.outputs[j]->tokens;
+      ASSERT_FALSE(tokens.empty());
+      emitted[i].insert(emitted[i].end(), tokens.begin(), tokens.end());
+      if (!done[i]) {
+        result.chunks[i].push_back(tokens.size());
+      }
+      if (dflash) {
+        Peer::check(*dflash, *sids[i], frontier(i));
+      }
+      if (emitted[i].size() >= limit(i)) {
+        done[i] = true;
+        result.generated[i].assign(
+            emitted[i].begin(), emitted[i].begin() + limit(i));
+      }
+    }
+    // Short sessions stay open until all have finished, so the last
+    // admission still finds every other session resident.
+    if (compacted || admitted < count ||
+        !std::all_of(
+            done.begin(), done.begin() + survivor, [](bool d) { return d; })) {
+      continue;
+    }
+    ASSERT_FALSE(done[survivor]) << "The survivor finished before compaction";
+    for (std::size_t i = 0; i < survivor; ++i) {
+      executor.close_session(*sids[i]);
+    }
+    const auto target = dflash ? Peer::target_metrics(*dflash) : Metrics{};
+    const auto draft = dflash ? Peer::draft_metrics(*dflash) : Metrics{};
+    if (dflash && prewiden) {
+      // Ensure an accidentally enabled default delay would expire before the
+      // idle call, so the fixed-width control really tests the opt-out.
+      std::this_thread::sleep_for(
+          c::kDefaultColumnCompactionDelay + std::chrono::milliseconds{20});
+    }
+    EXPECT_EQ(executor.on_idle(), b::IdleMaintenanceResult::Ok);
+    compacted = true;
+    if (dflash && prewiden) {
+      const auto target_after = Peer::target_metrics(*dflash);
+      const auto draft_after = Peer::draft_metrics(*dflash);
+      EXPECT_EQ(target_after.physical_columns, target.physical_columns);
+      EXPECT_EQ(draft_after.physical_columns, draft.physical_columns);
+      EXPECT_EQ(target_after.column_resize_count, target.column_resize_count);
+      EXPECT_EQ(draft_after.column_resize_count, draft.column_resize_count);
+    }
+    if (dflash && !prewiden) {
+      for (const auto& [before, after] :
+           {std::pair{target, Peer::target_metrics(*dflash)},
+            std::pair{draft, Peer::draft_metrics(*dflash)}}) {
+        EXPECT_LT(after.physical_columns, before.physical_columns);
+        EXPECT_EQ(after.column_resize_count, before.column_resize_count + 1);
+        EXPECT_EQ(after.live_sequences, 1);
+      }
+      result.target_columns.push_back(
+          Peer::target_metrics(*dflash).physical_columns);
+      result.draft_columns.push_back(
+          Peer::draft_metrics(*dflash).physical_columns);
+      Peer::check(*dflash, *sids[survivor], frontier(survivor));
+      result.at_compaction = dflash->stats();
+      result.draft_graph_at_compaction = Peer::draft_graph_metrics(*dflash);
+    }
+  }
+  ASSERT_TRUE(compacted);
+  ASSERT_TRUE(done[survivor]);
+  if (dflash) {
+    result.final_stats = dflash->stats();
+    result.draft_graph_final = Peer::draft_graph_metrics(*dflash);
+    EXPECT_EQ(result.final_stats.failed_batches, 0u);
+  }
+}
+
+// What every speculative run of the scenario must show: the tokens of the
+// target-only reference, which never compacts, and the proposal counts and
+// accepted prefixes of a speculative run whose caches never resize. The
+// DFlash tests also compare actual draft outputs so a tiny draft that rejects
+// every proposal cannot hide corrupt KV. Both caches grow on the
+// second, third and fifth admissions (to 3, 5 and 9 columns with eight
+// sequences declared) and compact the survivor to itself, one spare and the
+// scratch column while it keeps speculating.
+void expect_grow_and_compact(
+    const GrowCompactRun& actual,
+    const GrowCompactRun& expected,
+    const GrowCompactRun& unmoved) {
+  EXPECT_EQ(actual.generated, expected.generated);
+  EXPECT_EQ(unmoved.generated, expected.generated);
+  EXPECT_EQ(actual.chunks, unmoved.chunks);
+  EXPECT_EQ(actual.final_stats.proposed, unmoved.final_stats.proposed);
+  EXPECT_EQ(actual.final_stats.accepted, unmoved.final_stats.accepted);
+  EXPECT_EQ(unmoved.target_columns, std::vector<std::int64_t>(5, 9));
+  EXPECT_EQ(unmoved.draft_columns, std::vector<std::int64_t>(5, 9));
+  const std::vector<std::int64_t> columns{2, 3, 5, 5, 9, 3};
+  EXPECT_EQ(actual.target_columns, columns);
+  EXPECT_EQ(actual.draft_columns, columns);
+  EXPECT_EQ(actual.target_growth, 3);
+  EXPECT_EQ(actual.draft_growth, 3);
+  EXPECT_GT(actual.final_stats.cycles, actual.at_compaction.cycles);
+  EXPECT_GT(actual.final_stats.proposed, actual.at_compaction.proposed);
+}
+
+TEST(MuseGlimmerCudaBootstrap, ReadsDefaultAndExplicitCompactionDelay) {
+  const char* flag = "kv_column_compaction_delay_ms";
+  const gflags::FlagSaver saved_flags;
+  using llm::detail::kv_column_compaction_delay_from_flags;
+  ASSERT_EQ(
+      kv_column_compaction_delay_from_flags(), std::chrono::milliseconds{500});
+  ASSERT_FALSE(gflags::SetCommandLineOption(flag, "-1").empty());
+  EXPECT_EQ(kv_column_compaction_delay_from_flags(), std::nullopt);
+  ASSERT_FALSE(gflags::SetCommandLineOption(flag, "0").empty());
+  EXPECT_EQ(
+      kv_column_compaction_delay_from_flags(), std::chrono::milliseconds{0});
+  ASSERT_FALSE(gflags::SetCommandLineOption(flag, "-2").empty());
+  EXPECT_THROW(kv_column_compaction_delay_from_flags(), std::invalid_argument);
+}
+
+TEST(CudaDFlash2Native, SequenceMaintenanceRearmsOnRollbackExecuteAndClose) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  rt::runtime_init();
+  auto backend = create_dflash2_fixture(dir, 3, 4);
+  ASSERT_TRUE(backend.ok()) << static_cast<int>(backend.error());
+  auto& executor = static_cast<DFlash&>(*backend.get().executor);
+  ASSERT_TRUE(executor.initialize());
+  const auto source = executor.open_session();
+  ASSERT_TRUE(source);
+  b::BatchOutput out;
+  ASSERT_TRUE(executor.execute({{input(*source, 0, {1, 2}, false)}}, out));
+  Peer::check(executor, *source, 2);
+
+  // Reserve only draft owners so target admission succeeds, then rolls back
+  // when the full draft refuses. No forward or public close follows either
+  // rollback before checking that its target latch was rearmed.
+  auto& draft = Peer::draft_control(executor);
+  ASSERT_TRUE(draft.max_seqs());
+  std::vector<int32_t> reserved;
+  for (int i = 1; i < *draft.max_seqs(); ++i) {
+    const auto id = draft.seq_new();
+    ASSERT_TRUE(id);
+    reserved.push_back(*id);
+  }
+  const std::array<int, 2> both{1, 1}, neither{0, 0}, target_only{1, 0};
+  EXPECT_EQ(Peer::poll_idle_compaction(executor, false), both);
+  EXPECT_EQ(Peer::poll_idle_compaction(executor, true), neither);
+  EXPECT_FALSE(executor.open_session());
+  EXPECT_EQ(Peer::target_metrics(executor).live_sequences, 1);
+  EXPECT_EQ(Peer::poll_idle_compaction(executor, false), target_only);
+  EXPECT_FALSE(executor.clone(*source, 1));
+  EXPECT_EQ(Peer::target_metrics(executor).live_sequences, 1);
+  EXPECT_EQ(Peer::poll_idle_compaction(executor, false), target_only);
+  for (const auto id : reserved) {
+    EXPECT_TRUE(draft.seq_rm(id));
+  }
+
+  ASSERT_TRUE(executor.execute({{input(*source, 2, {3}, false)}}, out));
+  Peer::check(executor, *source, 3);
+  EXPECT_EQ(Peer::poll_idle_compaction(executor, false), both);
+  EXPECT_EQ(Peer::poll_idle_compaction(executor, true), neither);
+  executor.close_session(*source);
+  EXPECT_EQ(Peer::poll_idle_compaction(executor, true), both);
+}
+
+TEST(CudaDFlash2Native, SequenceDraftOutputsPreserveHistoryAcrossGrowth) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  rt::runtime_init();
+  constexpr int kProposals = 7;
+  DFlash2DraftOutputs outputs[2];
+  int draft_positions[2]{};
+  b::Token anchors[2]{};
+  for (const bool grow : {false, true}) {
+    SCOPED_TRACE(grow ? "runtime growth" : "prewidened control");
+    auto backend = create_dflash2_fixture(dir, kProposals, 2, std::nullopt);
+    ASSERT_TRUE(backend.ok()) << static_cast<int>(backend.error());
+    auto& executor = static_cast<DFlash&>(*backend.get().executor);
+    ASSERT_TRUE(executor.initialize());
+    const auto owner = executor.open_session();
+    ASSERT_TRUE(owner);
+    executor.set_sampling(*owner, {}, 0);
+    if (!grow) {
+      // Set the control's pitch before any draft can write history.
+      const auto reservation = executor.open_session();
+      ASSERT_TRUE(reservation);
+      executor.close_session(*reservation);
+    }
+    const Tokens prompt{1, 7, 2, 11, 6, 4};
+    b::BatchOutput out;
+    ASSERT_TRUE(executor.execute({{input(*owner, 0, prompt)}}, out));
+    ASSERT_EQ(out.outputs.size(), 1u);
+    ASSERT_TRUE(out.outputs[0]);
+    ASSERT_FALSE(out.outputs[0]->tokens.empty());
+    anchors[grow] = out.outputs[0]->tokens.back();
+    draft_positions[grow] = Peer::draft_position(executor, *owner);
+    ASSERT_GE(draft_positions[grow], static_cast<int>(prompt.size()));
+    const auto before = Peer::draft_metrics(executor);
+    ASSERT_GT(before.allocated_bytes, 0);
+    ASSERT_EQ(before.live_sequences, 1);
+    ASSERT_EQ(before.physical_columns, grow ? 2 : 3);
+
+    // Grow populated draft storage, then draft only the existing owner.
+    ASSERT_TRUE(executor.open_session());
+    const auto after = Peer::draft_metrics(executor);
+    ASSERT_EQ(after.live_sequences, 2);
+    ASSERT_EQ(after.physical_columns, 3);
+    ASSERT_EQ(after.column_resize_count, before.column_resize_count + grow);
+    ASSERT_EQ(Peer::draft_position(executor, *owner), draft_positions[grow]);
+    const auto stats = executor.stats();
+    ASSERT_TRUE(executor.execute(
+        {{input(*owner, Peer::frontier(executor, *owner), {anchors[grow]})}},
+        out));
+    ASSERT_EQ(executor.stats().draft_forwards, stats.draft_forwards + 1);
+    ASSERT_EQ(executor.stats().proposed, stats.proposed + kProposals);
+    ASSERT_GT(Peer::draft_position(executor, *owner), draft_positions[grow]);
+    ASSERT_NO_FATAL_FAILURE(
+        read_dflash2_draft_outputs(executor, outputs[grow]));
+  }
+  ASSERT_EQ(draft_positions[1], draft_positions[0]);
+  ASSERT_EQ(anchors[1], anchors[0]);
+  EXPECT_EQ(outputs[1].candidates, outputs[0].candidates);
+  ASSERT_EQ(outputs[1].scores.size(), outputs[0].scores.size());
+  EXPECT_EQ(
+      std::memcmp(
+          outputs[1].scores.data(),
+          outputs[0].scores.data(),
+          outputs[0].scores.size() * sizeof(float)),
+      0)
+      << "Existing owner's draft scores changed after column growth";
+}
+
+TEST(CudaDFlash2Native, SequenceColumnsGrowAndCompactDuringSpeculation) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  rt::runtime_init();
+  const int sessions = static_cast<int>(kGrowCompactPrompts.size());
+  GrowCompactRun expected;
+  {
+    auto backend =
+        create_dflash2_fixture(dir, std::nullopt, sessions, std::nullopt);
+    ASSERT_TRUE(backend.ok()) << static_cast<int>(backend.error());
+    ASSERT_TRUE(backend.get().executor->initialize());
+    ASSERT_NO_FATAL_FAILURE(
+        run_grow_and_compact(*backend.get().executor, nullptr, expected));
+  }
+  for (const int proposals : {3, 7, 15}) {
+    SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << proposals);
+    GrowCompactRun runs[2];
+    for (const bool moves : {false, true}) {
+      auto backend = create_dflash2_fixture(
+          dir,
+          proposals,
+          sessions,
+          moves ? std::optional{std::chrono::milliseconds{0}} : std::nullopt);
+      ASSERT_TRUE(backend.ok()) << static_cast<int>(backend.error());
+      auto& executor = static_cast<DFlash&>(*backend.get().executor);
+      ASSERT_TRUE(executor.initialize());
+      ASSERT_NO_FATAL_FAILURE(run_grow_and_compact(
+          executor,
+          &executor,
+          runs[moves],
+          !moves,
+          /*compare_dflash2_outputs=*/true));
+    }
+    expect_grow_and_compact(runs[1], expected, runs[0]);
+    const auto& unmoved = runs[0].continuation_drafts;
+    const auto& moved = runs[1].continuation_drafts;
+    ASSERT_FALSE(unmoved.empty());
+    ASSERT_EQ(moved.size(), unmoved.size());
+    for (std::size_t step = 0; step < unmoved.size(); ++step) {
+      SCOPED_TRACE(::testing::Message() << "continuation step=" << step);
+      EXPECT_EQ(moved[step].candidates, unmoved[step].candidates);
+      ASSERT_EQ(moved[step].scores.size(), unmoved[step].scores.size());
+      EXPECT_EQ(
+          std::memcmp(
+              moved[step].scores.data(),
+              unmoved[step].scores.data(),
+              unmoved[step].scores.size() * sizeof(float)),
+          0);
+    }
+  }
 }
 
 TEST_F(
@@ -927,6 +1616,210 @@ TEST_F(CudaDFlashNative, UnmodifiedOldArtifactRunsSoloAndFourOwnerDecode) {
   EXPECT_EQ(
       executor_->stats().target_preamble_calls, before.target_preamble_calls);
   EXPECT_EQ(executor_->stats().failed_batches, 0);
+}
+
+class CudaDFlashSequenceNative : public CudaDFlashNative {
+ protected:
+  const char* fixture_env() const override {
+    return "ET_MUSE_DFLASH_SEQUENCE_TINY_DIR";
+  }
+};
+
+TEST_F(
+    CudaDFlashSequenceNative,
+    SequenceTargetCompactionPreservesSpeculativeContinuation) {
+  struct Continuation {
+    std::vector<Tokens> emitted;
+    std::vector<std::vector<float>> logits;
+    std::uint64_t static_draft_forwards = 0;
+  };
+  auto run = [&](bool compact) {
+    Continuation result;
+    executor_.reset();
+    create(/*deterministic=*/false);
+    if (!executor_) {
+      return result;
+    }
+    fixture_->require_finite_logits = true;
+    std::array<b::SessionId, 4> owners;
+    b::BatchInput batch;
+    for (int owner = 0; owner < 4; ++owner) {
+      owners[owner] = open();
+      Tokens prompt(owner + 3);
+      std::iota(prompt.begin(), prompt.end(), 1 + 17 * owner);
+      batch.inputs.push_back(input(owners[owner], 0, std::move(prompt)));
+    }
+    b::BatchOutput out;
+    // Exercise four-owner speculation, then prime the survivor's static path
+    // before its target KV column moves from column 3 to column 0.
+    for (int round = 0; round < 3; ++round) {
+      if (!executor_->execute(batch, out)) {
+        ADD_FAILURE() << "Native DFlash step failed before compaction";
+        return result;
+      }
+      batch.inputs.clear();
+      for (int owner = round < 1 ? 0 : 3; owner < 4; ++owner) {
+        const int output_index = round < 2 ? owner : 0;
+        if (!out.outputs[output_index] ||
+            out.outputs[output_index]->tokens.empty()) {
+          ADD_FAILURE() << "No DFlash output before compaction";
+          return result;
+        }
+        Peer::check(
+            *executor_,
+            owners[owner],
+            Peer::frontier(*executor_, owners[owner]));
+        batch.inputs.push_back(input(
+            owners[owner],
+            Peer::frontier(*executor_, owners[owner]),
+            {out.outputs[output_index]->tokens.back()}));
+      }
+      if (round == 1) {
+        for (int owner = 0; owner < 3; ++owner) {
+          executor_->close_session(owners[owner]);
+        }
+      }
+    }
+    const auto before = Peer::target_metrics(*executor_);
+    const auto stats_before = executor_->stats();
+    fixture_->observed_logits.clear();
+    EXPECT_EQ(before.physical_columns, 5);
+    if (compact) {
+      EXPECT_EQ(Peer::compact_target(*executor_), rt::Error::Ok);
+      const auto after = Peer::target_metrics(*executor_);
+      EXPECT_EQ(after.physical_columns, 2);
+      EXPECT_EQ(after.column_resize_count, before.column_resize_count + 1);
+    }
+    for (int round = 0; round < 2; ++round) {
+      const auto start = batch.inputs[0].position;
+      if (!executor_->execute(batch, out) || !out.outputs[0] ||
+          out.outputs[0]->tokens.empty()) {
+        ADD_FAILURE() << "Native DFlash continuation failed";
+        return result;
+      }
+      result.emitted.push_back(out.outputs[0]->tokens);
+      Peer::check(*executor_, owners[3], start + out.outputs[0]->tokens.size());
+      batch.inputs = {input(
+          owners[3],
+          Peer::frontier(*executor_, owners[3]),
+          {out.outputs[0]->tokens.back()})};
+    }
+    result.static_draft_forwards = executor_->stats().static_draft_forwards -
+        stats_before.static_draft_forwards;
+    EXPECT_GT(result.static_draft_forwards, 0);
+    EXPECT_EQ(executor_->stats().failed_batches, 0);
+    result.logits = std::move(fixture_->observed_logits);
+    if (!compact) {
+      executor_->close_session(owners[3]);
+      EXPECT_EQ(executor_->on_idle(), b::IdleMaintenanceResult::Ok);
+      EXPECT_EQ(Peer::target_metrics(*executor_).physical_columns, 2);
+    }
+    return result;
+  };
+  const auto reference = run(false);
+  const auto compacted = run(true);
+  ASSERT_EQ(reference.emitted.size(), 2);
+  EXPECT_EQ(compacted.emitted, reference.emitted);
+  EXPECT_EQ(compacted.static_draft_forwards, reference.static_draft_forwards);
+  ASSERT_FALSE(reference.logits.empty());
+  ASSERT_EQ(compacted.logits.size(), reference.logits.size());
+  for (std::size_t i = 0; i < reference.logits.size(); ++i) {
+    ASSERT_EQ(compacted.logits[i].size(), reference.logits[i].size());
+    EXPECT_EQ(
+        std::memcmp(
+            compacted.logits[i].data(),
+            reference.logits[i].data(),
+            reference.logits[i].size() * sizeof(float)),
+        0)
+        << "Continuation logits differ at forward " << i;
+  }
+}
+
+// The original DFlash, with captured static drafts: both caches grow while it
+// speculates and compact while the survivor keeps decoding, emitting the same
+// tokens as target-only greedy decoding that never compacts.
+TEST_F(
+    CudaDFlashSequenceNative,
+    SequenceDraftColumnsGrowAndCompactDuringSpeculation) {
+  const auto& dir = dir_;
+  const int sessions = static_cast<int>(kGrowCompactPrompts.size());
+  GrowCompactRun expected;
+  {
+    auto target = cb::CudaExecutor::create(
+        std::make_unique<Module>(
+            dir + "/model.pte",
+            std::vector<std::string>{dir + "/aoti_cuda_blob.ptd"}),
+        sessions,
+        96,
+        static_cast<int>(aten::ScalarType::BFloat16),
+        /*initial_capacity=*/512,
+        {},
+        /*column_compaction_delay=*/std::nullopt);
+    ASSERT_EQ(target.error(), rt::Error::Ok);
+    ASSERT_TRUE(target.get()->initialize());
+    ASSERT_NO_FATAL_FAILURE(
+        run_grow_and_compact(*target.get(), nullptr, expected));
+  }
+  for (const int proposals : {3, 7, 15}) {
+    SCOPED_TRACE(::testing::Message() << "proposals=" << proposals);
+    GrowCompactRun runs[2];
+    // Every target and draft forward's logits, per run.
+    std::vector<std::vector<float>> logits[2];
+    for (const bool moves : {false, true}) {
+      auto module =
+          std::make_unique<FixtureModule>(dir, /*deterministic=*/false);
+      auto* fixture = module.get();
+      fixture->require_finite_logits = true;
+      auto executor = Peer::create(
+          std::move(module),
+          proposals,
+          /*draft_graphs=*/true,
+          sessions,
+          moves ? std::optional{std::chrono::milliseconds{0}} : std::nullopt);
+      ASSERT_TRUE(executor);
+      ASSERT_TRUE(executor->initialize());
+      ASSERT_NO_FATAL_FAILURE(
+          run_grow_and_compact(*executor, executor.get(), runs[moves], !moves));
+      EXPECT_GT(executor->stats().static_draft_forwards, 0u);
+      logits[moves] = std::move(fixture->observed_logits);
+    }
+    expect_grow_and_compact(runs[1], expected, runs[0]);
+    // Captured static drafts keep running after the draft cache moves.
+    EXPECT_GT(
+        runs[1].final_stats.static_draft_forwards,
+        runs[1].at_compaction.static_draft_forwards);
+    EXPECT_EQ(
+        runs[1].final_stats.static_draft_forwards,
+        runs[0].final_stats.static_draft_forwards);
+    // ...and, once the first few have run eagerly to warm the graph up, as
+    // replays of a graph captured against the moved storage. A failed capture
+    // would run the draft eagerly from then on, still counted as static and
+    // computing the same logits. A capture's first launch counts as a replay,
+    // so more replays than captures means a captured graph ran again.
+    const auto captures = runs[1].draft_graph_final.captures -
+        runs[1].draft_graph_at_compaction.captures;
+    EXPECT_GT(captures, 0u);
+    EXPECT_GT(
+        runs[1].draft_graph_final.replays -
+            runs[1].draft_graph_at_compaction.replays,
+        captures);
+    EXPECT_EQ(runs[1].draft_graph_final.capture_failures, 0u);
+    // The tiny draft rarely gets a proposal accepted, so compare what it
+    // computes: every draft and target forward's logits must match the run
+    // whose caches never resize, bit for bit.
+    ASSERT_FALSE(logits[1].empty());
+    ASSERT_EQ(logits[1].size(), logits[0].size());
+    for (std::size_t i = 0; i < logits[0].size(); ++i) {
+      ASSERT_EQ(logits[1][i].size(), logits[0][i].size());
+      EXPECT_EQ(
+          std::memcmp(
+              logits[1][i].data(),
+              logits[0][i].data(),
+              logits[0][i].size() * sizeof(float)),
+          0)
+          << "Logits differ at forward " << i;
+    }
+  }
 }
 
 // The production adapter captures draft_forward_{N} in CUDA graphs; on real

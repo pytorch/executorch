@@ -447,6 +447,7 @@ MuseGlimmerCudaDFlashExecutor::MuseGlimmerCudaDFlashExecutor(
       draft_install_(draft_cache_),
       target_(std::move(target)),
       draft_ctl_(draft_cache_->as<cache::BatchControl>()),
+      draft_kv_(draft_cache_->as<::executorch::backends::cuda::CudaKVCache>()),
       block_(block),
       proposals_(proposals),
       max_owners_(max_owners),
@@ -556,6 +557,7 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   target_config.max_session_tokens = config.max_session_tokens;
   target_config.kv_storage = config.kv_storage;
   target_config.kv_quant_impl = config.kv_quant_impl;
+  target_config.kv_column_compaction_delay = config.kv_column_compaction_delay;
   for (int n = 1; n <= df::kOwnerLimit; ++n) {
     target_config.options.additional_cuda_graph_methods.push_back(
         df::kStaticForwardPrefix + std::to_string(n));
@@ -715,6 +717,8 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
   cache_config.capacity = max_cells;
   cache_config.kv_dtype = static_cast<int>(aten::ScalarType::BFloat16);
   cache_config.max_write = max_write;
+  cache_config.initial_capacity =
+      std::min(cache_config.initial_capacity, cache_config.capacity);
   if (sequence_layout) {
     ET_CHECK_OR_RETURN_ERROR(
         *draft_seqs > 0 && *draft_seqs <= std::numeric_limits<int>::max(),
@@ -829,6 +833,20 @@ bool MuseGlimmerCudaDFlashExecutor::initialize() {
   return true;
 }
 
+batching::IdleMaintenanceResult MuseGlimmerCudaDFlashExecutor::on_idle() {
+  using batching::IdleMaintenanceResult;
+  const auto delay = target_->kv_column_compaction_delay();
+  if (failed_ || !delay) {
+    return IdleMaintenanceResult::Ok;
+  }
+  return idle_compaction_.poll(
+      [&] { return target_->on_idle() == IdleMaintenanceResult::Ok; },
+      [&] {
+        return ::executorch::backends::cuda::compact_idle_columns(
+            *draft_kv_, *delay);
+      });
+}
+
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
   if (failed_ || sessions_.size() >= static_cast<std::size_t>(max_sessions_) ||
       next_session_ == std::numeric_limits<SessionId>::max()) {
@@ -840,7 +858,9 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
   }
   auto draft_id = draft_ctl_->seq_new();
   if (!draft_id) {
-    target_->cache_control().seq_rm(*target_id);
+    if (target_->cache_control().seq_rm(*target_id)) {
+      idle_compaction_.resume_target();
+    }
     return std::nullopt;
   }
 #if ET_HAS_EXCEPTIONS
@@ -853,6 +873,7 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::open_session() {
   } catch (...) {
     target_->cache_control().seq_rm(*target_id);
     draft_ctl_->seq_rm(*draft_id);
+    idle_compaction_.resume();
     return std::nullopt;
   }
 #endif
@@ -868,6 +889,7 @@ void MuseGlimmerCudaDFlashExecutor::close_session(SessionId session) {
     draft_ctl_->seq_rm(it->second.draft_id);
   }
   sessions_.erase(it);
+  idle_compaction_.resume();
 }
 
 std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
@@ -893,7 +915,9 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
       ? draft_ctl_->seq_new()
       : draft_ctl_->seq_clone(state.draft_id, draft_upto);
   if (!draft_id) {
-    target_->cache_control().seq_rm(*target_id);
+    if (target_->cache_control().seq_rm(*target_id)) {
+      idle_compaction_.resume_target();
+    }
     return std::nullopt;
   }
 #if ET_HAS_EXCEPTIONS
@@ -906,6 +930,7 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
     if (!df::trim_hidden(copy.hidden, row_bytes_, draft_position, upto)) {
       target_->cache_control().seq_rm(*target_id);
       draft_ctl_->seq_rm(*draft_id);
+      idle_compaction_.resume();
       return std::nullopt;
     }
     const auto session = next_session_++;
@@ -915,6 +940,7 @@ std::optional<SessionId> MuseGlimmerCudaDFlashExecutor::clone(
   } catch (...) {
     target_->cache_control().seq_rm(*target_id);
     draft_ctl_->seq_rm(*draft_id);
+    idle_compaction_.resume();
     return std::nullopt;
   }
 #endif
@@ -1522,6 +1548,7 @@ bool MuseGlimmerCudaDFlashExecutor::accepts(
 bool MuseGlimmerCudaDFlashExecutor::execute(
     const batching::BatchInput& batch,
     batching::BatchOutput& out) {
+  idle_compaction_.resume();
 #if ET_HAS_EXCEPTIONS
   try {
 #endif

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -40,6 +41,12 @@ struct OffGraphKVMetrics {
   // Logical owners, including cloned prefix owners.
   int64_t live_sequences{0};
   int64_t column_resize_count{0};
+  // Device memory the KV storage pool holds, live K/V included, and the most it
+  // has held since the latest column resize began. 0 when storage comes from
+  // the shared allocator: on ROCm, on devices without memory pools, or when
+  // creating the KV pool failed.
+  int64_t reserved_bytes{0};
+  int64_t peak_reserved_bytes{0};
 };
 
 // Backend face of the off-graph KV cache: what the CUDA delegate needs from
@@ -103,6 +110,26 @@ class CudaKVCache {
   // Read between executes under the executor's engine-thread contract.
   virtual CudaGraphMetrics graph_metrics(std::string_view) const {
     return {};
+  }
+
+  // Reclaim only columns without live owners, between forwards. Live owners
+  // retain their histories even if they have not run recently. When the
+  // cache owns a KV storage memory pool, a contraction returns all of that
+  // pool's unused memory to the driver, and other users of the shared
+  // allocator keep their cached memory unless a K/V allocation runs out of
+  // memory: then, during growth or contraction alike, the shared pool's unused
+  // memory goes back to the driver first and, if there was any, the allocation
+  // is retried once. Without its own pool, K/V storage comes from the shared
+  // allocator and a K/V out-of-memory is not retried. Storage a contraction
+  // frees then goes straight back to the driver on a device without memory
+  // pools, returns to the device's default pool on ROCm, and stays cached in
+  // the shared allocator's pool when creating the KV pool failed.
+  // quiet_for is measured from mutations of the cache itself, including raw
+  // owner operations. Zero explicitly bypasses the quiet interval.
+  virtual runtime::Error compact_columns(
+      int /*spare_columns*/,
+      std::chrono::milliseconds /*quiet_for*/) {
+    return runtime::Error::NotSupported;
   }
 };
 
@@ -254,5 +281,12 @@ inline int batched_sequence_max_segments(int max_seqs) {
 std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);
+
+// Idle maintenance for a cache with runtime-sized columns, such as a target
+// or DFlash draft cache: below 25% non-scratch occupancy, once `quiet_for` has
+// passed without cache mutations, compacts to the live owners plus as many
+// spare columns. Returns false only if a compaction attempt failed; a cache
+// with fixed columns needs none.
+bool compact_idle_columns(CudaKVCache& kv, std::chrono::milliseconds quiet_for);
 
 } // namespace executorch::backends::cuda
