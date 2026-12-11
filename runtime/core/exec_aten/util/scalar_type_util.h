@@ -895,15 +895,33 @@ struct promote_types {
 // generate a switch statement that can handle subsets of ScalarTypes supported
 // by ExecuTorch.
 //
+// To enable compile-time dtype selective build, define
+// ET_INTERNAL_DTYPE_SELECTED(op_name, enum_type) (returning a constexpr bool)
+// and ET_INTERNAL_ABORT_UNSELECTED_DTYPE(enum_type, op_name) before the first
+// include of this header (see kernels/portable/cpu/selective_build.h).
+//
 
-#ifdef ET_INTERNAL_CHECK_SELECTIVE_BUILD
-#define ET_INTERNAL_SWITCH_CASE(enum_type, CTYPE_ALIAS, ...)         \
-  case enum_type: {                                                  \
-    ET_INTERNAL_CHECK_SELECTIVE_BUILD(enum_type);                    \
-    using CTYPE_ALIAS [[maybe_unused]] =                             \
-        ::executorch::runtime::ScalarTypeToCppType<enum_type>::type; \
-    return __VA_ARGS__();                                            \
+#ifdef ET_INTERNAL_DTYPE_SELECTED
+#define ET_INTERNAL_SWITCH_CASE(enum_type, CTYPE_ALIAS, ...)           \
+  case enum_type: {                                                    \
+    if constexpr (!ET_INTERNAL_DTYPE_SELECTED(                         \
+                      EtInternalSwitchName::value(), enum_type)) {     \
+      ET_INTERNAL_ABORT_UNSELECTED_DTYPE(enum_type, et_switch_name);   \
+    } else {                                                           \
+      using CTYPE_ALIAS [[maybe_unused]] =                             \
+          ::executorch::runtime::ScalarTypeToCppType<enum_type>::type; \
+      return __VA_ARGS__();                                            \
+    }                                                                  \
   }
+// Local struct exposes NAME as a constant expression inside lambdas/templates
+// without odr-using a local variable or colliding across nested ET_SWITCHes.
+#define ET_INTERNAL_SWITCH_DEFINE_NAME(NAME) \
+  struct EtInternalSwitchName {              \
+    static constexpr const char* value() {   \
+      return NAME;                           \
+    }                                        \
+  };                                         \
+  const char* et_switch_name = EtInternalSwitchName::value();
 #else
 #define ET_INTERNAL_SWITCH_CASE(enum_type, CTYPE_ALIAS, ...)         \
   case enum_type: {                                                  \
@@ -911,12 +929,13 @@ struct promote_types {
         ::executorch::runtime::ScalarTypeToCppType<enum_type>::type; \
     return __VA_ARGS__();                                            \
   }
+#define ET_INTERNAL_SWITCH_DEFINE_NAME(NAME) const char* et_switch_name = NAME;
 #endif
 
 #define ET_INTERNAL_SWITCH(TYPE, CONTEXT, NAME, ...)            \
   [&] {                                                         \
     const auto& _st = TYPE;                                     \
-    const char* et_switch_name = NAME;                          \
+    ET_INTERNAL_SWITCH_DEFINE_NAME(NAME)                        \
     (void)et_switch_name; /* Suppress unused var */             \
     C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wswitch-enum") \
     switch (_st) {                                              \
@@ -1094,7 +1113,11 @@ struct promote_types {
 //   - ADDITIONAL: Additional ScalarType case to add
 //   - TYPE: The ScalarType to handle through the switch statement
 //   - CONTEXT: The KernelRuntimeContext instance used for error handling, etc.
-//   - NAME: A name for this operation which will be used in error messages
+//   - NAME: A name for this operation which will be used in error messages.
+//     When dtype selective build is enabled, NAME must be a constant expression
+//     (e.g., a string literal, static constexpr char array, or
+//     ET_DEFINE_OPERATOR_NAME), and the switch expression has type void if none
+//     of the listed dtypes are selected for NAME.
 //   - CTYPE_ALIAS: A typedef for the ctype associated with the ScalarType.
 //   - [&](){...}: A lambda function to be applied to each ScalarType case
 //
