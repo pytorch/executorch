@@ -4,10 +4,10 @@
 // Target apple-m5-max-offgraph-bf16: 15 off-graph cache attention chains,
 // pinned for Apple M5 Max.
 //
-// Captured with Helion b36ebfa3d5b7e820f45daad682e0827cd96807a5 and torch 2.15.0,
+// Captured with Helion b36ebfa3d5b7e820f45daad682e0827cd96807a5 and torch 2.15.0 on Apple M5 Max,
 // from these inputs (generate_cache_kernels.inputs):
 //   capture d16be90def3a4d12
-//   generator ad86a7ae6337696c
+//   generator 33a34a584fa10e2b
 //   kernel attention_combine 76372b1426c5454d
 //   kernel cache_flat_attention_partial 69aa15f83829f35f
 //   kernel cache_ring_attention_partial 0993e6e82524be96

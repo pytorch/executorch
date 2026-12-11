@@ -12,6 +12,7 @@
 #endif
 #include <pytorch/tokenizers/hf_tokenizer.h>
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -19,8 +20,31 @@
 #include <utility>
 
 DEFINE_string(pte, "", "Muse Glimmer off-graph program");
-DEFINE_bool(dflash, false, "Enable DFlash with an off-graph DFlash program");
-DEFINE_int32(dflash_n_draft, 0, "DFlash proposals; zero uses exported maximum");
+DEFINE_bool(
+    dflash,
+    false,
+    "Enable DFlash with an off-graph DFlash program, or on the native backend "
+    "with --dflash_draft");
+DEFINE_int32(
+    dflash_n_draft,
+    0,
+    "DFlash proposals a step; zero uses the most the draft makes (its block "
+    "size minus one)");
+DEFINE_string(
+    dflash_draft,
+    "",
+    "Native backend: the DFlash or DFlash2 draft .ptn exported for --pte; "
+    "required with --dflash. CUDA and MLX programs carry their own draft");
+DEFINE_bool(
+    dflash_on_cpu,
+    false,
+    "Native backend: allow --dflash on the CPU device, where drafting can be "
+    "slower than decoding alone");
+DEFINE_int32(
+    dflash_max_verify_rows,
+    0,
+    "Native backend: rows every DFlash session of a step verifies together, "
+    "each drafting at most its share less one; zero: no limit");
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");
 DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
@@ -43,15 +67,17 @@ DEFINE_string(
 DEFINE_string(
     kv_storage,
     "",
-    "CUDA: the off-graph KV storage of the full-attention layers, fp32 "
-    "(unquantized), q4_gs32_zpf16 or q4_1 (the windowed layers stay "
-    "unquantized); empty takes the program's. The program fixes its storage "
-    "when it is exported, so other storage is refused");
+    "CUDA and MLX: the off-graph KV storage of the full-attention layers, "
+    "fp32 (unquantized), q4_gs32_zpf16 or q4_1 (the windowed layers stay "
+    "unquantized); empty takes the program's on CUDA and fp32 on MLX. A CUDA "
+    "program fixes its storage when it is exported, so other storage is "
+    "refused");
 DEFINE_string(
     kv_quant_impl,
     "auto",
-    "CUDA: how quantized KV layers are stored, auto or emulated; the CUDA "
-    "cache stores them packed and refuses emulated for them");
+    "CUDA and MLX: how quantized KV layers are stored, auto (compressed) or "
+    "emulated (rounded, stored as floats); the CUDA cache stores them packed "
+    "and refuses emulated for them");
 DEFINE_int32(
     native_cpu_threads,
     0,
@@ -117,7 +143,10 @@ create_muse_glimmer_batching_runtime() {
           "native_kv_dtype",
           "native_cpu_threads",
           "native_dequantize_weight_only_for_testing",
-          "native_f32_attention_kv_for_testing"}) {
+          "native_f32_attention_kv_for_testing",
+          "dflash_draft",
+          "dflash_on_cpu",
+          "dflash_max_verify_rows"}) {
       if (!gflags::GetCommandLineFlagInfoOrDie(flag).is_default) {
         throw std::invalid_argument(
             std::string("--") + flag + " requires --backend=native");
@@ -156,9 +185,9 @@ create_muse_glimmer_batching_runtime() {
     throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
   }
   if ((kv_storage || FLAGS_kv_quant_impl != "auto") &&
-      FLAGS_backend != "cuda") {
+      FLAGS_backend != "cuda" && FLAGS_backend != "mlx") {
     throw std::invalid_argument(
-        "--kv_storage and --kv_quant_impl require --backend=cuda");
+        "--kv_storage and --kv_quant_impl require --backend=cuda or mlx");
   }
   if (FLAGS_pte.empty() || FLAGS_tokenizer.empty() || FLAGS_max_sessions <= 0 ||
       FLAGS_max_inflight_requests <= 0 || FLAGS_max_decode_sequences <= 0 ||
@@ -194,10 +223,15 @@ create_muse_glimmer_batching_runtime() {
   if (result->tokenizer->load(FLAGS_tokenizer) != tokenizers::Error::Ok) {
     throw std::runtime_error("could not load Hugging Face tokenizer");
   }
-  auto patch = result->tokenizer->encode("<|patch|>", 0, 0);
-  if (!patch.ok() || patch->size() != 1 || (*patch)[0] != 200092) {
-    throw std::runtime_error("tokenizer must map <|patch|> to 200092");
-  }
+  auto check_special_token = [&](const char* name, batching::Token expected) {
+    auto token_id = result->tokenizer->piece_to_id(name);
+    if (!token_id.ok() || *token_id != expected) {
+      throw std::runtime_error(
+          std::string("tokenizer must map ") + name + " to " +
+          std::to_string(expected));
+    }
+  };
+  check_special_token("<|patch|>", kMuseGlimmerImagePatchTokenId);
   MuseGlimmerBackendConfig backend;
   backend.backend = FLAGS_backend;
   backend.model_path = FLAGS_pte;
@@ -211,6 +245,9 @@ create_muse_glimmer_batching_runtime() {
   backend.bos_id = FLAGS_bos_id;
   backend.use_dflash = FLAGS_dflash;
   backend.dflash_n_draft = FLAGS_dflash_n_draft;
+  backend.dflash_draft_path = FLAGS_dflash_draft;
+  backend.dflash_on_cpu = FLAGS_dflash_on_cpu;
+  backend.dflash_max_verify_rows = FLAGS_dflash_max_verify_rows;
   backend.native_device = FLAGS_native_device;
   backend.native_kv_dtype = FLAGS_native_kv_dtype;
   backend.kv_storage = kv_storage;
@@ -228,6 +265,16 @@ create_muse_glimmer_batching_runtime() {
         "could not create batching Muse Glimmer executor: error " +
         std::to_string(static_cast<int>(created.error())));
   result->backend = std::move(*created);
+  if (result->backend.preparation->has_vision) {
+    for (const auto& [name, expected] :
+         std::initializer_list<std::pair<const char*, batching::Token>>{
+             {"<|patch|>", result->backend.preparation->patch_id},
+             {"<|image_start|>", result->backend.preparation->image_start_id},
+             {"<|image_end|>", result->backend.preparation->image_end_id},
+         }) {
+      check_special_token(name, expected);
+    }
+  }
   const size_t width = result->backend.executor->preferred_batch_tokens();
   // A width-one artifact still works: the core physically splits the batch.
   const size_t budget =

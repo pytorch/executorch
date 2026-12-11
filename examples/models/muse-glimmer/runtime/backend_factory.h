@@ -27,11 +27,20 @@ struct MuseGlimmerBackendConfig {
   batching::Token bos_id = 200000;
   bool use_dflash = false;
   int dflash_n_draft = 0; // zero uses the exported maximum minus one
+  // native: the DFlash or DFlash2 draft .ptn exported for model_path.
+  std::string dflash_draft_path;
+  // native: allow DFlash on the CPU device, where it can lose to decoding
+  // alone.
+  bool dflash_on_cpu = false;
+  // native: rows every DFlash session of a step verifies together; zero: no
+  // limit (SpeculativeConfig::max_verify_rows).
+  int dflash_max_verify_rows = 0;
   std::string native_device = "cpu"; // native: ggml "cpu" or "gpu"
   std::string native_kv_dtype = "fp32"; // native: "fp32" or "fp16"
-  // CUDA: the KV storage expected on the full-attention layers, unset for the
-  // program's (CudaExecutorConfig::kv_storage), and how quantized layers are
-  // stored (CudaExecutorConfig::kv_quant_impl).
+  // CUDA and MLX: the KV storage of the full-attention layers, unset for the
+  // program's on CUDA (CudaExecutorConfig::kv_storage) and FP32 on MLX, and
+  // how quantized layers are stored: on MLX, compressed (auto) or as their
+  // values rounded and stored as BF16 (emulated).
   std::optional<cache::KVStorage> kv_storage;
   cache::KVQuantImpl kv_quant_impl = cache::KVQuantImpl::Auto;
   int native_cpu_threads = 0; // native: ggml CPU threads; 0 is ggml's default
