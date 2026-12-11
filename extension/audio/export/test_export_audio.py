@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
@@ -20,6 +21,7 @@ from executorch.extension.audio.export.adapter import (
     PreparedMethod,
     TargetProfile,
 )
+from executorch.extension.audio.export.checkpoint import resolve_checkpoint
 from executorch.extension.audio.export.export import export_audio
 from executorch.extension.audio.export.lowering import (
     build_audio_recipe,
@@ -58,6 +60,35 @@ from executorch.extension.audio.export.registry import model_family
 
 
 class AudioExportTest(unittest.TestCase):
+
+    def test_resolves_pinned_or_mirrored_checkpoint_once(self):
+        for source, official in (
+            ("kyutai/pocket-tts-without-voice-cloning", True),
+            ("example/pocket", False),
+        ):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp)
+                weights = "tts_b6369a24.safetensors"
+                (path / weights).touch()
+                info = SimpleNamespace(
+                    sha="f" * 40, siblings=[SimpleNamespace(rfilename=weights)]
+                )
+                with (
+                    patch(
+                        "executorch.extension.audio.export.source.HfApi.model_info",
+                        return_value=info,
+                    ) as repo,
+                    patch(
+                        "executorch.extension.audio.export.source.snapshot_download",
+                        return_value=temp,
+                    ) as download,
+                ):
+                    checkpoint = resolve_checkpoint(source)
+                self.assertEqual(checkpoint.spec.name, "pocket_tts")
+                self.assertEqual(bool(repo.call_args.kwargs["revision"]), official)
+                download.assert_called_once()
+                self.assertEqual(download.call_args.kwargs["revision"], info.sha)
+                self.assertIn(weights, download.call_args.kwargs["allow_patterns"])
 
     def test_dynamic_method_keeps_shape_contract_and_cache_after_rename(self):
         from executorch.extension.pybindings.portable_lib import (
@@ -855,9 +886,13 @@ class QuantizationTest(unittest.TestCase):
                 "weight_granularity",
             ),
         ):
-            with self.subTest(plan=plan), patch(
-                "executorch.extension.audio.export.export.inspect_checkpoint"
-            ) as inspect, self.assertRaisesRegex(ValueError, message):
+            with (
+                self.subTest(plan=plan),
+                patch(
+                    "executorch.extension.audio.export.export.inspect_checkpoint"
+                ) as inspect,
+                self.assertRaisesRegex(ValueError, message),
+            ):
                 export_audio(
                     "unused", out_dir=Path("unused"), backend=backend, quant_plan=plan
                 )
@@ -1014,9 +1049,10 @@ class QuantizationTest(unittest.TestCase):
                 module.weight.zero_()
             raise RuntimeError("conversion failed")
 
-        with patch.object(
-            WeightProducer, "convert", write_then_fail
-        ), self.assertRaisesRegex(RuntimeError, "conversion failed"):
+        with (
+            patch.object(WeightProducer, "convert", write_then_fail),
+            self.assertRaisesRegex(RuntimeError, "conversion failed"),
+        ):
             quantize(bundle, QuantPlan(linear=Scheme.W8, methods={"stream"}))
         self.assertIs(bundle.modules["stream"], stream)
         self.assertEqual(stream.weight.data_ptr(), eager.weight.data_ptr())
