@@ -5,11 +5,14 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
+from executorch.examples.llm_server.python import serving_chat
 from executorch.examples.llm_server.python.chat_template import ChatTemplate
 from executorch.examples.llm_server.python.protocol import ChatMessage
 from executorch.examples.llm_server.python.server import _with_heartbeats
+from executorch.examples.llm_server.python.serving_chat import ServingChat
 
 
 def test_unknown_context_is_omitted_from_model_metadata(make_client):
@@ -643,3 +646,42 @@ def test_heartbeat_propagates_source_cancellation():
             await asyncio.wait_for(anext(_with_heartbeats(source())), 1)
 
     asyncio.run(scenario())
+
+
+def _collect(tokens, stops):
+    async def stream():
+        for token in tokens:
+            yield token
+
+    cancelled = []
+    owner = SimpleNamespace(_cancel_generation=lambda _: cancelled.append(True))
+    result = asyncio.run(ServingChat._collect_until_stop(owner, stream(), stops))
+    return result, bool(cancelled)
+
+
+@pytest.mark.parametrize(
+    "tokens,text,stopped",
+    [
+        (["abc<|e", "ot", "|>tail", "unread"], "abc<|eot|>tail", True),
+        (["abc<|eot|", ">"], "abc<|eot|>", True),
+        (["<|eot|>"], "<|eot|>", True),
+        (["abc<|eo", "t|", "x>"], "abc<|eot|x>", False),
+    ],
+)
+def test_buffered_generation_stops_on_a_stop_split_across_tokens(tokens, text, stopped):
+    (collected, hit), cancelled = _collect(tokens, ["<|eom|>", "<|eot|>"])
+    assert (collected, hit, cancelled) == (text, stopped, stopped)
+
+
+def test_buffered_generation_scans_each_token_once(monkeypatch):
+    scanned = []
+    earliest_stop = serving_chat._earliest_stop
+
+    def recording(text, stops):
+        scanned.append(len(text))
+        return earliest_stop(text, stops)
+
+    monkeypatch.setattr(serving_chat, "_earliest_stop", recording)
+    (text, hit), _ = _collect(["token "] * 5000, ["<|eot|>"])
+    assert not hit and len(text) == 6 * 5000
+    assert max(scanned) <= len("token ") + len("<|eot|>") - 1

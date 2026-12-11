@@ -461,9 +461,12 @@ class ServingChat:
         queued before the runtime observed stop() pushed the count to max_tokens."""
         text = ""
         stopped = False
+        longest = max(map(len, stops), default=0)
         async for tok in stream:
+            # Earlier text holds no stop, so a new one must end in this token.
+            scan_from = max(0, len(text) - longest + 1)
             text += tok
-            if stops and _earliest_stop(text, stops) is not None:
+            if stops and _earliest_stop(text[scan_from:], stops) is not None:
                 stopped = True
                 self._cancel_generation(stream)
                 async for _ in stream:  # drain so stats_cb fires
