@@ -3851,18 +3851,42 @@ std::vector<GgmlGpuNumber> number_ggml_gpus(
   return gpus;
 }
 
-std::vector<GgmlGpuNumber> ggml_gpu_numbers() {
+std::vector<GgmlRegistryDevice> ggml_registry_devices() {
   std::vector<GgmlRegistryDevice> devices;
+  devices.reserve(ggml_backend_dev_count());
   for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
     ggml_backend_dev_t device = ggml_backend_dev_get(i);
+    const bool gpu = is_ggml_gpu_device(device);
+    // A device that groups others, such as ggml's meta device, has no backend
+    // registry to name.
     devices.push_back(
-        {.backend = ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)),
-         .gpu = is_ggml_gpu_device(device)});
+        {.backend = gpu
+             ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(device))
+             : "",
+         .gpu = gpu,
+         .cpu = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU});
   }
-  return number_ggml_gpus(devices);
+  return devices;
 }
 
-const GgmlGpuNumber* find_ggml_gpu(
+std::vector<GgmlGpuNumber> ggml_gpu_numbers() {
+  return number_ggml_gpus(ggml_registry_devices());
+}
+
+std::vector<std::string> ggml_device_ids(
+    const std::vector<GgmlRegistryDevice>& devices) {
+  std::vector<std::string> ids(devices.size());
+  for (const GgmlGpuNumber& gpu : number_ggml_gpus(devices)) {
+    ids[gpu.registry_index] = gpu.id;
+  }
+  const auto cpu = std::ranges::find(devices, true, &GgmlRegistryDevice::cpu);
+  if (cpu != devices.end()) {
+    ids[cpu - devices.begin()] = "cpu";
+  }
+  return ids;
+}
+
+std::optional<GgmlGpuNumber> find_ggml_gpu(
     const std::vector<GgmlGpuNumber>& gpus,
     std::string_view gpu_backend,
     int device_index) {
@@ -3870,15 +3894,15 @@ const GgmlGpuNumber* find_ggml_gpu(
   for (const GgmlGpuNumber& gpu : gpus) {
     if (wanted.empty()) {
       if (gpu.gpu_index == device_index) {
-        return &gpu;
+        return gpu;
       }
     } else if (ascii_lowercase(gpu.backend) == wanted) {
       if (gpu.backend_index == device_index) {
-        return &gpu;
+        return gpu;
       }
     }
   }
-  return nullptr;
+  return std::nullopt;
 }
 
 namespace {
@@ -3903,7 +3927,7 @@ std::string gpu_devices_by_backend(const std::vector<GgmlGpuNumber>& gpus) {
 
 ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options) {
   const std::vector<GgmlGpuNumber> gpus = ggml_gpu_numbers();
-  if (const GgmlGpuNumber* gpu =
+  if (const std::optional<GgmlGpuNumber> gpu =
           find_ggml_gpu(gpus, options.gpu_backend, options.device_index)) {
     return ggml_backend_dev_get(gpu->registry_index);
   }

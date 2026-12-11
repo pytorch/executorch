@@ -25,13 +25,13 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <latch>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
-#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -64,9 +64,6 @@
 #ifndef PTN_GGML_TEST_DEVICE_GPU
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngineFlags.h>
 #include <gflags/gflags.h>
-
-DECLARE_string(device);
-DECLARE_int32(device_index);
 #endif
 
 namespace ptn {
@@ -617,6 +614,66 @@ TEST(GgmlEngineTest, RetriesALoadThatRegisteredNothing) {
       "");
 }
 
+// Exits 0 if, while another thread loads from `dir`, the report from `empty`,
+// if this thread got one, and the other thread's each agree with themselves: a
+// report lists the CPU or names it missing, never both. The last thread to
+// reach the latch usually takes the lock first, so this thread's load of
+// nothing usually runs first and its device list overlaps the other's load.
+[[noreturn]] void report_during_another_load(
+    const std::filesystem::path& empty,
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  const auto agrees = [](const GgmlBackendReport& report) {
+    const bool has_cpu =
+        std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+          return device.type == GgmlDeviceType::Cpu;
+        });
+    const bool no_cpu = std::ranges::any_of(
+        report.issues,
+        [](const GgmlBackendIssue& issue) { return issue.module == "CPU"; });
+    return has_cpu != no_cpu;
+  };
+  std::latch start(2);
+  GgmlBackendReport dir_report;
+  std::thread other([&] {
+    start.arrive_and_wait();
+    dir_report = ggml_backend_report(dir.string());
+  });
+  start.arrive_and_wait();
+  std::optional<GgmlBackendReport> empty_report;
+  try {
+    empty_report = ggml_backend_report(empty.string());
+  } catch (const std::invalid_argument&) {
+    // The load from `dir` came first and stays.
+  }
+  other.join();
+  std::filesystem::remove_all(empty);
+  exit_removing(
+      dir, agrees(dir_report) && (!empty_report || agrees(*empty_report)));
+}
+
+// A smoke test of concurrent first loads: it does not force the interleaving
+// that races, so a thread sanitizer run, not a pass here, shows the race is
+// gone. Loads race only until one registers a backend, so each try runs in a
+// new child.
+TEST(GgmlEngineTest, ConcurrentLoadsGiveConsistentReports) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    EXPECT_EXIT(
+        {
+          const std::filesystem::path empty = linked_module_dir(
+              "ptn_ggml_race_empty", [](const std::string&) { return false; });
+          report_during_another_load(
+              empty,
+              linked_module_dir("ptn_ggml_race", [](const std::string& file) {
+                return file.starts_with("libggml-cpu");
+              }));
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+  }
+}
+
 // Exits 0 if the report from `dir` lists the CPU and names only the GPU
 // module that does not load, not the CPU variants ggml did not choose, a
 // report with no directory reuses that load, and a GPU host's error names the
@@ -715,6 +772,110 @@ TEST(GgmlEngineTest, BackendReportNamesABackendWithoutDevices) {
           "ptn_ggml_no_device",
           PTN_GGML_TEST_MODULE_NO_DEVICE,
           "libggml-cuda.so")),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// A backend the embedding registered before the first load does not make an
+// empty directory's load one that worked.
+TEST(GgmlEngineTest, RetriesAfterAnEmbeddingRegisteredABackend) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        ggml_backend_load(PTN_GGML_TEST_MODULE_NO_DEVICE);
+        const std::filesystem::path empty = linked_module_dir(
+            "ptn_ggml_embedded_empty",
+            [](const std::string&) { return false; });
+        retry_after_an_empty_load(
+            empty,
+            linked_module_dir(
+                "ptn_ggml_embedded_retry", [](const std::string& file) {
+                  return file.starts_with("libggml-cpu");
+                }));
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, with an app logger set before the first load, the report keeps
+// the stand-in's line and the app logger receives it, and a line logged after
+// the load.
+[[noreturn]] void report_with_an_app_logger(const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  static std::string received;
+  ggml_log_set(
+      [](ggml_log_level, const char* text, void*) { received += text; },
+      nullptr);
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  ggml_log_callback callback = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&callback, &user_data);
+  callback(GGML_LOG_LEVEL_WARN, "after the load\n", user_data);
+  const bool kept =
+      report.log.find("nodevice: no device found") != std::string::npos;
+  const bool passed_on =
+      received.find("nodevice: no device found\n") != std::string::npos &&
+      received.find("after the load\n") != std::string::npos;
+  exit_removing(dir, kept && passed_on);
+}
+
+TEST(GgmlEngineTest, BackendReportPassesLinesToTheAppLogger) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_with_an_app_logger(cpu_modules_and(
+          "ptn_ggml_app_logger",
+          PTN_GGML_TEST_MODULE_NO_DEVICE,
+          "libggml-cuda.so")),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+int g_app_logger_calls = 0;
+bool g_app_logger_replaced = false;
+
+// Counts its calls and notes any made while another logger was installed.
+void counting_app_logger(ggml_log_level, const char*, void*) {
+  ggml_log_callback current = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&current, &user_data);
+  ++g_app_logger_calls;
+  g_app_logger_replaced =
+      g_app_logger_replaced || current != &counting_app_logger;
+}
+
+// Exits 0 if an app logger set after the first load stays the process's
+// logger through a second load, which runs because the first, from `empty`,
+// registered nothing.
+[[noreturn]] void reload_after_an_app_logger(
+    const std::filesystem::path& empty,
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  ggml_backend_report(empty.string());
+  ggml_log_set(&counting_app_logger, nullptr);
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  ggml_log_callback current = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&current, &user_data);
+  std::filesystem::remove_all(empty);
+  exit_removing(
+      dir,
+      !report.devices.empty() && g_app_logger_calls > 0 &&
+          !g_app_logger_replaced && current == &counting_app_logger);
+}
+
+TEST(GgmlEngineTest, LaterLoadsLeaveTheLoggerAlone) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path empty = linked_module_dir(
+            "ptn_ggml_logger_empty", [](const std::string&) { return false; });
+        reload_after_an_app_logger(
+            empty,
+            cpu_modules_and(
+                "ptn_ggml_logger_reload",
+                PTN_GGML_TEST_MODULE_NO_DEVICE,
+                "libggml-cuda.so"));
+      },
       ::testing::ExitedWithCode(0),
       "");
 }
@@ -842,13 +1003,13 @@ TEST(GgmlEngineTest, BackendReportNamesTheCpuVariantGgmlTried) {
 
 // ggml's logger is one process-wide global, so another thread that logs while
 // the backends load calls the capture. The first load runs in a re-executed
-// child. The other thread races ggml's unlocked logger global, formally
-// undefined behavior; it stays as the one check that the capture keeps only
-// the loading thread's lines.
+// child. The other thread races the capture logger's one-time install into
+// ggml's unlocked global, formally undefined behavior; it stays as the one
+// check that the capture keeps only the loading thread's lines.
 TEST(GgmlEngineTest, BackendReportKeepsOtherThreadsLinesOut) {
 #ifdef PTN_TEST_THREAD_SANITIZED
-  GTEST_SKIP() << "the other thread races ggml's unlocked logger global, "
-                  "which ggml_backend_report() tells callers not to do";
+  GTEST_SKIP() << "the other thread races the capture logger's one-time "
+                  "install into ggml's unlocked logger global";
 #endif
   ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
   EXPECT_EXIT(
@@ -863,6 +1024,10 @@ TEST(GgmlEngineTest, BackendReportListsTheCpuDevice) {
   EXPECT_EQ(cpu->backend, "CPU");
   EXPECT_EQ(cpu->gpu_index, -1);
   EXPECT_EQ(cpu->id, "cpu");
+  EXPECT_EQ(
+      cpu->name,
+      ggml_backend_dev_name(
+          ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
   EXPECT_EQ(cpu->device_id, "");
   EXPECT_GT(cpu->memory_total, 0u);
 #ifdef GGML_BACKEND_DL
@@ -1007,6 +1172,7 @@ TEST(GgmlEngineTest, NumbersGpusPerBackend) {
   };
   const std::vector<GgmlGpuNumber> gpus = number_ggml_gpus(registry);
   std::vector<std::tuple<size_t, int, std::string>> numbered;
+  numbered.reserve(gpus.size());
   for (const GgmlGpuNumber& gpu : gpus) {
     numbered.emplace_back(gpu.registry_index, gpu.gpu_index, gpu.id);
   }
@@ -1021,9 +1187,9 @@ TEST(GgmlEngineTest, NumbersGpusPerBackend) {
   const auto pick = [&gpus](const std::string& name) {
     GgmlEngineOptions options;
     set_ggml_device(options, name);
-    const GgmlGpuNumber* gpu =
+    const std::optional<GgmlGpuNumber> gpu =
         find_ggml_gpu(gpus, options.gpu_backend, options.device_index);
-    return gpu == nullptr ? kNone : gpu->registry_index;
+    return gpu ? gpu->registry_index : kNone;
   };
   EXPECT_EQ(pick("rocm:1"), 5u);
   EXPECT_EQ(pick("ROCm"), 2u);
@@ -1035,6 +1201,18 @@ TEST(GgmlEngineTest, NumbersGpusPerBackend) {
     EXPECT_EQ(pick("gpu:" + std::to_string(gpu.gpu_index)), gpu.registry_index)
         << gpu.id;
   }
+}
+
+// Of two CPU devices, only the first, the one a CPU host opens, is "cpu".
+TEST(GgmlEngineTest, NamesOnlyTheCpuAHostOpens) {
+  const std::vector<GgmlRegistryDevice> registry = {
+      {.backend = "CPU", .cpu = true},
+      {.backend = "CUDA", .gpu = true},
+      {.backend = "CPU", .cpu = true},
+      {.backend = "BLAS"},
+  };
+  const std::vector<std::string> expected = {"cpu", "cuda:0", "", ""};
+  EXPECT_EQ(ggml_device_ids(registry), expected);
 }
 
 #ifndef PTN_GGML_TEST_DEVICE_GPU
@@ -1052,15 +1230,16 @@ TEST(GgmlEngineTest, ReadsTheDeviceFlags) {
         Case{"rocm:1", 0, 1, "rocm"},
         Case{"cuda", 1, 1, "cuda"}}) {
     SCOPED_TRACE(c.device);
-    FLAGS_device = c.device;
-    FLAGS_device_index = c.device_index;
+    gflags::SetCommandLineOption("device", c.device.c_str());
+    gflags::SetCommandLineOption(
+        "device_index", std::to_string(c.device_index).c_str());
     const GgmlEngineOptions options = ggml_engine_options_from_flags();
     EXPECT_EQ(options.device, GgmlDevice::Gpu);
     EXPECT_EQ(options.device_index, c.expected_index);
     EXPECT_EQ(options.gpu_backend, c.expected_backend);
   }
-  FLAGS_device = "gpu:1";
-  FLAGS_device_index = 2;
+  gflags::SetCommandLineOption("device", "gpu:1");
+  gflags::SetCommandLineOption("device_index", "2");
   EXPECT_THROW(ggml_engine_options_from_flags(), std::invalid_argument);
 }
 #endif
@@ -8243,6 +8422,75 @@ TEST(GgmlEngineGpuTest, EveryReportIdMakesAHostOnItsGpu) {
   }
 }
 
+// Exits 0 if, with a meta device grouping the first GPU registered beside it,
+// the report lists what it listed before, and gpu:0 still makes a host on
+// that GPU.
+[[noreturn]] void report_beside_a_meta_device() {
+  const GgmlBackendReport before = ggml_backend_report("");
+  const auto gpu =
+      std::ranges::find(before.devices, 0, &GgmlDeviceInfo::gpu_index);
+  if (gpu == before.devices.end()) {
+    std::exit(1);
+  }
+  ggml_backend_dev_t simple = ggml_backend_dev_get(0);
+  for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+    if (gpu->name == ggml_backend_dev_name(ggml_backend_dev_get(i))) {
+      simple = ggml_backend_dev_get(i);
+    }
+  }
+  ggml_backend_device_register(
+      ggml_backend_meta_device(&simple, 1, nullptr, nullptr));
+  const GgmlBackendReport after = ggml_backend_report("");
+  const auto ids = [](const GgmlBackendReport& report) {
+    std::vector<std::string> out;
+    out.reserve(report.devices.size());
+    for (const GgmlDeviceInfo& device : report.devices) {
+      out.push_back(device.id + " " + device.name);
+    }
+    return out;
+  };
+  GgmlEngineOptions options;
+  set_ggml_device(options, "gpu:0");
+  const std::string host_device =
+      GgmlEngineHost::create(options)->device_name();
+  std::exit(
+      ids(after) == ids(before) &&
+              host_device.find("(" + gpu->name + ")") != std::string::npos
+          ? 0
+          : 1);
+}
+
+// ggml's meta device has no backend registry, so naming its backend would
+// abort; listing and GPU numbering skip it. The registration stays in a
+// re-executed child.
+TEST(GgmlEngineGpuTest, SkipsARegisteredMetaDevice) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(report_beside_a_meta_device(), ::testing::ExitedWithCode(0), "");
+}
+
+// "0000:04:00.0", lowercase hex, optionally with "-v<n>" after it, as CUDA
+// and HIP spell a PCI bus id.
+bool is_pci_bus_id(std::string_view id) {
+  constexpr std::string_view kShape = "xxxx:xx:xx.x";
+  if (id.size() < kShape.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < kShape.size(); ++i) {
+    const char c = id[i];
+    const bool hex =
+        std::isdigit(static_cast<unsigned char>(c)) || (c >= 'a' && c <= 'f');
+    if (kShape[i] == 'x' ? !hex : c != kShape[i]) {
+      return false;
+    }
+  }
+  const std::string_view version = id.substr(kShape.size());
+  return version.empty() ||
+      (version.size() > 2 && version.starts_with("-v") &&
+       std::ranges::all_of(version.substr(2), [](char c) {
+         return std::isdigit(static_cast<unsigned char>(c)) != 0;
+       }));
+}
+
 // A GPU's report id, or its backend's registry name in any case, makes a host
 // on that GPU as gpu:0 does; another vendor's name and a missing index refuse.
 // Runs where the GPUs are one backend's, the first of them discrete, as on CI.
@@ -8273,10 +8521,7 @@ TEST(GgmlEngineGpuTest, SelectsAGpuByItsBackendName) {
   // GPUs share one.
   std::set<std::string> device_ids;
   for (const GgmlDeviceInfo& device : gpus) {
-    EXPECT_TRUE(std::regex_match(
-        device.device_id,
-        std::regex(
-            "[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\\.[0-9a-f](-v[0-9]+)?")))
+    EXPECT_TRUE(is_pci_bus_id(device.device_id))
         << device.name << ": " << device.device_id;
     EXPECT_TRUE(device_ids.insert(device.device_id).second) << device.device_id;
   }

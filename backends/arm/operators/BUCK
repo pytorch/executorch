@@ -45,7 +45,7 @@ fbcode_target(
     name = "ops",
     srcs = glob(["op_*.py", "ops_*.py"], exclude = ["op_tosa_rescale.py"]),
     deps = [
-        "fbsource//third-party/tosa_tools:tosa",
+        "fbsource//third-party/tosa_tools:serializer",
         ":node_visitor",
         ":op_tosa_rescale",
         ":operator_validation_utils",
