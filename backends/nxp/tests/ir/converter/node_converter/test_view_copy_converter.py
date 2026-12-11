@@ -193,7 +193,6 @@ class TestViewCopyNewFlow:
             request,
             dataset,
             comparator,
-            mocker=mocker,
             use_qat=use_qat,
             remove_quant_io_ops=remove_quant_io_ops,
         )

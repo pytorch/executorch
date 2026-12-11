@@ -335,6 +335,8 @@ decode to;
 `--kv_quant_impl=emulated` stores the format's values as BF16 instead, the
 values the eager reference with 4-bit KV computes with. The DFlash draft's
 cache stays BF16.
+`serve_batching` takes the same choices as `--kv-storage` and
+`--kv-quant-impl` and passes them to its worker.
 
 ### Set up the batching runtime
 

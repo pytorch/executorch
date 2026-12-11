@@ -28,6 +28,7 @@
 #include <executorch/backends/native/runtime/graph/ScalarType.h>
 #include <executorch/extension/llm/batching/executor.h>
 #include <executorch/extension/llm/batching/speculative/speculative.h>
+#include <executorch/extension/llm/cache/cache.h>
 #include <executorch/runtime/core/result.h>
 
 namespace ptn {
@@ -80,6 +81,10 @@ struct NativeExecutorConfig {
   std::vector<std::string> tap_names;
   // Test override to exercise host copies; ggml uses RowsBuffer by default.
   bool taps_on_host = false;
+  // Empty keeps every layer in kv_dtype; otherwise one format per layer.
+  std::vector<executorch::extension::llm::cache::KVStorage> layer_storage;
+  executorch::extension::llm::cache::KVQuantImpl kv_quant_impl =
+      executorch::extension::llm::cache::KVQuantImpl::Auto;
 };
 
 class NativeExecutor final
