@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -32,7 +33,7 @@ from executorch.exir.lowered_backend_module import LoweredBackendModule
 from executorch.exir.passes import MemoryPlanningPass
 from executorch.exir.program import get_fake_program
 from executorch.runtime import Runtime
-from torch.export import export
+from torch.export import Dim, export
 from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
 
 
@@ -133,6 +134,31 @@ def _run(model, inputs, transform_passes=None):
     assert out.shape == ref.shape, (out.shape, ref.shape)
     diff = (out - ref).abs()
     return counts, delegates, diff.max().item() if diff.numel() else 0.0
+
+
+class TestMLXDynamicPooling(unittest.TestCase):
+    def test_lowering_preserves_symbolic_input_sizes(self):
+        example = (torch.randn(1, 3, 8, 10),)
+        resized = (torch.randn(1, 3, 10, 12),)
+        shapes = (
+            {2: 2 * Dim("height", min=3, max=8), 3: 2 * Dim("width", min=3, max=8)},
+        )
+        for kernel, padding in ((2, 0), (3, 1)):
+            with self.subTest(kernel=kernel, padding=padding):
+                model = nn.MaxPool2d(kernel, stride=2, padding=padding)
+                exported = export(model, example, dynamic_shapes=shapes)
+                lowered = to_edge_transform_and_lower(
+                    exported, partitioner=[MLXPartitioner()]
+                )
+                self.assertEqual(_delegate_count(lowered), 1)
+                expected = model(*resized)
+                torch.testing.assert_close(exported.module()(*resized), expected)
+
+                program = lowered.to_executorch()
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                torch.testing.assert_close(method.execute(list(resized))[0], expected)
 
 
 class TestMLXPartitionerConstantInputs(unittest.TestCase):

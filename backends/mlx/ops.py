@@ -1,6 +1,7 @@
 #
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +21,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 from executorch.backends.mlx.builder.op_helpers import (
+    emit_add_int,
     emit_floordiv,
     emit_if_else,
     emit_lifted_constant,
@@ -5342,12 +5344,9 @@ def _emit_pool_nd(
     """
     x_node = P.args(n)[0]
     (x,) = P.slot_map([x_node])
-    x_meta = n.args[0].meta["val"]
-    shape = list(x_meta.shape)  # [N, C, *spatial]
-
-    N = shape[0]
-    C = shape[1]
-    spatial = shape[2:]  # length == ndim
+    shape = n.args[0].meta["val"].shape
+    batch, channels, *spatial = emit_shape(P, n.args[0], x)
+    literal = IntOrVid.from_literal
 
     # 1. Transpose: channels-first [N, C, *spatial] -> channels-last [N, *spatial, C]
     to_cl = [0] + list(range(2, ndim + 2)) + [1]
@@ -5361,7 +5360,10 @@ def _emit_pool_nd(
     )
 
     # 2. Pad spatial dims if needed
-    spatial_padded = [s + 2 * p for s, p in zip(spatial, padding)]
+    spatial_padded = [
+        emit_add_int(P, size, literal(2 * pad)) if pad else size
+        for size, pad in zip(spatial, padding)
+    ]
     if any(p > 0 for p in padding):
         pad_width = [0, 0]  # batch dim: no pad
         for p in padding:
@@ -5378,12 +5380,9 @@ def _emit_pool_nd(
         )
 
     # 3. Sliding windows -> [N, *out_spatial, *kernel_size, C]
-    out_spatial = [
-        (sp - k) // s + 1 for sp, k, s in zip(spatial_padded, kernel_size, stride)
-    ]
-
     can_fast_path = all(
-        k == s and sp % k == 0 for k, s, sp in zip(kernel_size, stride, spatial_padded)
+        k == s and statically_known_true((size + 2 * pad) % k == 0)
+        for size, pad, k, s in zip(shape[2:], padding, kernel_size, stride)
     )
 
     if can_fast_path:
@@ -5391,16 +5390,16 @@ def _emit_pool_nd(
         # [N, *spatial_padded, C]
         #   -> reshape [N, sp0//k0, k0, sp1//k1, k1, ..., C]
         #   -> transpose to gather output-spatial dims, then kernel dims, then C
-        reshape_shape = [N]
-        for sp, k in zip(spatial_padded, kernel_size):
-            reshape_shape += [sp // k, k]
-        reshape_shape += [C]
+        reshape_shape = [batch]
+        for size, k in zip(spatial_padded, kernel_size):
+            reshape_shape.extend((emit_floordiv(P, size, literal(k)), literal(k)))
+        reshape_shape.append(channels)
 
         P.emit(
             ReshapeNode(
                 x=P.slot_to_tid(cur),
                 out=P.slot_to_tid(cur),
-                shape=[IntOrVid.from_literal(d) for d in reshape_shape],
+                shape=reshape_shape,
             )
         )
 
@@ -5421,35 +5420,39 @@ def _emit_pool_nd(
     else:
         # General path: as_strided to create sliding window view.
         # Input layout: [N, *spatial_padded, C] (channels-last, row-major)
-        dims = [N] + spatial_padded + [C]
-        elem_strides = []
-        acc = 1
-        for d in reversed(dims):
-            elem_strides.append(acc)
-            acc *= d
+        elem_strides = [literal(1)]
+        for dimension in reversed([*spatial_padded, channels]):
+            elem_strides.append(emit_product(P, [elem_strides[-1], dimension]))
         elem_strides.reverse()
 
         # as_strided shape: [N, *out_spatial, *kernel_size, C]
-        as_shape = [N] + out_spatial + kernel_size + [C]
+        out_spatial = [
+            emit_add_int(
+                P,
+                emit_floordiv(P, emit_sub_int(P, size, literal(k)), literal(s)),
+                literal(1),
+            )
+            for size, k, s in zip(spatial_padded, kernel_size, stride)
+        ]
+        as_shape = [batch, *out_spatial, *map(literal, kernel_size), channels]
 
         # as_strided strides:
         #   batch:          elem_strides[0]
         #   out_spatial[i]: elem_strides[i+1] * stride[i]  (skip by pool stride)
         #   kernel[i]:      elem_strides[i+1]               (consecutive rows/cols)
         #   channel:        1
-        as_strides = [elem_strides[0]]
-        for i in range(ndim):
-            as_strides.append(elem_strides[i + 1] * stride[i])
-        for i in range(ndim):
-            as_strides.append(elem_strides[i + 1])
-        as_strides.append(1)
+        output_strides = [
+            emit_product(P, [elem_stride, literal(s)])
+            for elem_stride, s in zip(elem_strides[1:-1], stride)
+        ]
+        as_strides = [elem_strides[0], *output_strides, *elem_strides[1:]]
 
         P.emit(
             AsStridedNode(
                 x=P.slot_to_tid(cur),
                 out=P.slot_to_tid(cur),
-                shape=[IntOrVid.from_literal(d) for d in as_shape],
-                strides=[IntOrVid.from_literal(d) for d in as_strides],
+                shape=as_shape,
+                strides=as_strides,
                 offset=0,
             )
         )
