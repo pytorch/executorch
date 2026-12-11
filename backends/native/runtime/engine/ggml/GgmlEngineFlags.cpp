@@ -13,8 +13,17 @@
 DEFINE_string(
     device,
     "cpu",
-    "ggml device: cpu, or gpu for the GPU backend this binary links.");
-DEFINE_int32(device_index, 0, "GPU device index.");
+    "ggml device: cpu; gpu or gpu:<n> for the n-th GPU device of any backend "
+    "ggml registers; or <backend>[:<n>] (cuda, rocm, ...) for that backend's "
+    "n-th, as the backend report's id names them.");
+DEFINE_int32(device_index, 0, "GPU device index, for a --device without :<n>.");
+DEFINE_string(
+    backend_dir,
+    "",
+    "Directory a ggml built with GGML_BACKEND_DL loads its backend modules "
+    "from; empty loads from GGML_BACKEND_DIR if ggml was built with one, else "
+    "from this binary's directory (Linux and macOS only), which must be "
+    "trusted. A ggml that links its backends refuses a directory.");
 DEFINE_int32(cpu_threads, 0, "ggml CPU threads; 0 keeps ggml's default of 4.");
 DEFINE_int32(
     max_cached_graphs,
@@ -92,12 +101,13 @@ namespace ptn {
 // (run_hf_llm_ggml, ggml_ptn_runner)
 GgmlEngineOptions ggml_engine_options_from_flags() {
   GgmlEngineOptions options;
-  if (FLAGS_device == "gpu") {
-    options.device = GgmlDevice::Gpu;
-  } else if (FLAGS_device != "cpu") {
-    throw std::invalid_argument("--device must be cpu or gpu");
+  if (!set_ggml_device(options, FLAGS_device)) {
+    options.device_index = FLAGS_device_index;
+  } else if (FLAGS_device_index != 0) {
+    throw std::invalid_argument(
+        "--device_index conflicts with --device=" + FLAGS_device);
   }
-  options.device_index = FLAGS_device_index;
+  options.backend_dir = FLAGS_backend_dir;
   options.cpu_threads = FLAGS_cpu_threads;
   if (FLAGS_max_cached_graphs < 0) {
     throw std::invalid_argument("--max_cached_graphs must be non-negative");

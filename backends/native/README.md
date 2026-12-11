@@ -427,8 +427,45 @@ for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
 Native GGML builds the GGML subtree of the llama.cpp submodule at
 `backends/native/third-party/llama.cpp`, pinned to
 `171527522610996f5f0acf12334e185156ca8f44`. This matches the Buck dependency
-used to validate this CMake integration. The build requires `GGML_CPU=ON`
-and `GGML_BACKEND_DL=OFF`, which are the defaults.
+used to validate this CMake integration. The build requires `GGML_CPU=ON`,
+the default.
+
+With `GGML_BACKEND_DL=ON`, ggml builds each backend as a module that the
+engine loads when the first `GgmlEngineHost` is created. On x86 it also needs
+`GGML_NATIVE=OFF` or `GGML_CPU_ALL_VARIANTS=ON`, which builds one CPU module
+per instruction set level and loads the best one the host supports. On ARM,
+`GGML_CPU_ALL_VARIANTS=ON` needs `GGML_NATIVE=OFF` too: otherwise ggml builds
+the variants without the score it picks one by, and none loads. The build
+collects the modules in one directory, with the tests beside them, and installs
+the modules next to the binaries, with ggml's shared libraries in the library
+directory; on Windows, their DLLs go next to the binaries too, and the library
+directory holds their import libraries. A multi-config generator puts every
+configuration's modules in that one directory, so build one configuration per
+build directory. Modules load once per process, from the directory the first
+host's `GgmlEngineOptions::backend_dir` names (`--backend_dir` in the runners);
+later hosts name the same directory or none. Without one, they load from
+`GGML_BACKEND_DIR` when ggml was built with one, else from the executable's
+directory, never the working directory, which may hold anyone's files; the
+directory they load from must be trusted, and only Linux and macOS find the
+executable's. The tests load the modules beside them, so they refuse to
+configure with `GGML_BACKEND_DIR`. A load that registers no backend is tried
+again by the next host. Every host, a CPU host too, loads and initializes every
+module in that directory, so a GPU module there starts its GPU runtime even in
+a program that uses only the CPU.
+
+`ggml_backend_report()` loads the backends the same way, without a host; the
+first report or host picks the module directory, so a tool that reports before
+it creates a host passes the directory it will use. The report lists the devices
+the backends registered with their backend, type, memory in bytes and
+`gpu_index`, the `device_index` a GPU host takes for the device when
+`gpu_backend` is empty (-1 for devices a GPU host does not take), and why any
+backend registered none: the loader's error for a module ggml does not load,
+found by opening the modules ggml's search tried again, a backend that registered no device, with what ggml logged
+kept once in `log`, and a missing CPU backend, which host creation refuses. A
+release ggml does not say why a module failed to load, so this is where those
+reasons show. For tools, `ggml_backend_report_json()` in
+`GgmlBackendReportJson.h` returns the report as one line of JSON. A GPU host
+that finds no GPU device names the same reasons.
 
 ```sh
 git submodule update --init backends/native/third-party/llama.cpp
@@ -582,9 +619,16 @@ install/bin/run_hf_llm_ggml --device cpu --cpu_threads 4 \
   --prompt "The capital of France is" --max_new_tokens 32
 ```
 
-The GGML runner accepts `--device cpu|gpu`, `--device_index`, `--cpu_threads`,
-and `--max_cached_graphs` (default 1, 0 rebuilds each call). For GPU execution,
-enable the desired `GGML_*` backend when configuring ExecuTorch, as above.
+The GGML runner accepts `--device`, `--device_index`, `--cpu_threads`, and
+`--max_cached_graphs` (default 1, 0 rebuilds each call). `--device` is `cpu`,
+`gpu` or `gpu:<n>` for the n-th GPU of any backend, or a backend name such as
+`cuda` or `rocm:<n>` for that backend's, as the backend report's `id` spells
+it (the registry name lowercased; any case matches). `gpu:<n>` numbers GPUs in
+registry order, which with two GPU backends follows the order ggml loads them
+in, so a backend name, and the report's `device_id` to tell its GPUs apart, is
+the stable pick. After a backend name without `:<n>`, `--device_index` counts
+only that backend's GPUs. For GPU execution, enable the desired `GGML_*` backend when
+configuring ExecuTorch, as above.
 GGML quantizes the activations of its quantized matmuls, as llama.cpp does.
 For debugging, `--dequantize_weight_only_for_testing` dequantizes weight-only
 quantized weights (int4 or GGUF) that linears and expert gathers read to F32

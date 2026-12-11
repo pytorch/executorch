@@ -10,6 +10,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -27,9 +28,57 @@ namespace ptn {
 struct Method;
 class Package;
 
-// Returns the options.device_index-th GPU device in ggml's registry. Throws if
-// the linked ggml variant registers no such device.
+// Whether a GPU host can take `device`: a Gpu or IntegratedGpu device.
+bool is_ggml_gpu_device(ggml_backend_dev_t device);
+
+// Returns the options.device_index-th device in ggml's registry that a GPU host
+// can take, counting only options.gpu_backend's devices when it names one.
+// Throws if ggml's backends register no such device.
 ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options);
+
+// `text` with ASCII letters lowercased, as device ids spell backend names.
+std::string ascii_lowercase(std::string_view text);
+
+// A device in ggml's registry, as GPU numbering sees it.
+struct GgmlRegistryDevice {
+  // Its backend's registry name.
+  std::string backend;
+  // Whether a GPU host can take it.
+  bool gpu = false;
+};
+
+// A device a GPU host can take, numbered as hosts and the backend report
+// number it.
+struct GgmlGpuNumber {
+  // Its position in ggml's registry.
+  size_t registry_index = 0;
+  // Its backend's registry name.
+  std::string backend;
+  // Among every backend's GPU devices: GgmlDeviceInfo::gpu_index.
+  int gpu_index = 0;
+  // Among its backend's GPU devices.
+  int backend_index = 0;
+  // GgmlDeviceInfo::id: "<backend lowercased>:<backend_index>".
+  std::string id;
+};
+
+// Numbers the GPU devices among `devices`, given in registry order.
+std::vector<GgmlGpuNumber> number_ggml_gpus(
+    const std::vector<GgmlRegistryDevice>& devices);
+
+// The GPU devices of ggml's registry, numbered.
+std::vector<GgmlGpuNumber> ggml_gpu_numbers();
+
+// The device_index-th of `gpus` that `gpu_backend` (in any case) registered,
+// or of all of them when it is empty; null when there is none.
+const GgmlGpuNumber* find_ggml_gpu(
+    const std::vector<GgmlGpuNumber>& gpus,
+    std::string_view gpu_backend,
+    int device_index);
+
+// Why ggml's backends registered no device, "module: reason" joined by "; ",
+// then what ggml logged while registering them; empty when nothing failed.
+std::string ggml_backend_issue_summary();
 
 struct GgmlLoadPlan;
 

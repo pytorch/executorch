@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <executorch/backends/native/runtime/engine/Engine.h>
 
@@ -30,8 +32,10 @@ void register_ggml_cache_builders();
 
 enum class GgmlDevice {
   Cpu,
-  // The GPU backend is whichever one the linked ggml variant registers (CUDA,
-  // HIP, ...); device_index counts GPU devices only.
+  // The GPU backend is whichever one ggml registers (CUDA, HIP, ...), linked
+  // or loaded as a module; with gpu_backend empty, device_index counts its Gpu
+  // and IntegratedGpu devices in registry order, as GgmlDeviceInfo::gpu_index
+  // numbers them (see GgmlDeviceInfo::id for gpu_backend).
   Gpu,
 };
 
@@ -149,7 +153,103 @@ struct GgmlEngineOptions {
   // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
   // F32 before attention.
   GgmlFlashAttention flash_attention = GgmlFlashAttention::Auto;
+  // Directory a ggml built with GGML_BACKEND_DL loads its backend modules
+  // (libggml-<backend>*.so) from. They load once per process, from the
+  // directory of the first host or ggml_backend_report() call that registers
+  // a backend: a later one naming another directory throws
+  // std::invalid_argument, and one leaving this empty uses that load. Empty
+  // for the first one loads from GGML_BACKEND_DIR when ggml was built with
+  // one, else the executable's directory, never the working directory; the
+  // directory must be trusted, as its modules run as code. Only Linux and
+  // macOS find the executable's directory; elsewhere an empty one throws. A
+  // ggml that links its backends refuses a directory. A CPU host also loads
+  // and initializes the GPU modules there.
+  std::string backend_dir;
+  // For GgmlDevice::Gpu, the registry name of the backend whose Gpu and
+  // IntegratedGpu devices device_index counts (CUDA, ROCm, MTL, ..., in any
+  // case); empty counts every backend's, as GgmlDeviceInfo::gpu_index does.
+  std::string gpu_backend;
 };
+
+enum class GgmlDeviceType {
+  Cpu,
+  Gpu,
+  IntegratedGpu,
+  Accelerator,
+};
+
+struct GgmlDeviceInfo {
+  std::string name;
+  std::string description;
+  // Its backend's registry name: CPU, CUDA, ROCm, MTL, ...
+  std::string backend;
+  GgmlDeviceType type = GgmlDeviceType::Cpu;
+  // The GgmlEngineOptions::device_index of a GPU host that takes this device
+  // when gpu_backend is empty (see id); -1 for devices a GPU host does not
+  // take.
+  int gpu_index = -1;
+  // Bytes.
+  size_t memory_free = 0;
+  size_t memory_total = 0;
+  // The name set_ggml_device takes for this device: "cpu" for the CPU device,
+  // "<backend>:<n>" for a Gpu or IntegratedGpu device, its backend lowercased
+  // and n counting that backend's Gpu and IntegratedGpu devices in registry
+  // order; empty for the rest.
+  std::string id;
+  // The device's lowercase PCI bus id as its backend reports it
+  // ("0000:c1:00.0"; CUDA adds "-v<n>" to virtual devices); empty when the
+  // backend reports none. Two device lists name the same GPU when the ids
+  // match, whatever order each enumerates in.
+  std::string device_id;
+};
+
+// Why a backend contributes no device: a module ggml does not load, with the
+// loader's reason; a backend that registered no device; or, as module "CPU",
+// no CPU backend at all, which host creation refuses.
+struct GgmlBackendIssue {
+  std::string module;
+  std::string reason;
+};
+
+struct GgmlBackendReport {
+  // The directory backend modules loaded from; empty when ggml links its
+  // backends.
+  std::string backend_dir;
+  // ggml built with GGML_BACKEND_DL.
+  bool dynamic = false;
+  // In registry order.
+  std::vector<GgmlDeviceInfo> devices;
+  std::vector<GgmlBackendIssue> issues;
+  // ggml's warnings and errors while it registered the backends, such as why
+  // one found no device; ggml does not say which backend logged a line.
+  std::string log;
+};
+
+// Reports the devices ggml's backends registered and why any backend
+// registered none. Backends load once per process: the first call here or
+// host that registers a backend picks the module directory, with the
+// backend_dir rules, and later calls report that load. A static build's CPU
+// host never registers the backends ggml links, but the report does, so it
+// starts a linked GPU runtime. Needs no host, and still reports when no CPU
+// backend loaded; `log` misses what linked backends logged if something used
+// ggml's registry first. A call or host that loads swaps ggml's process-wide
+// logger meanwhile; ggml keeps that logger without a lock, so no other thread
+// should run ggml then.
+GgmlBackendReport ggml_backend_report(std::string_view backend_dir);
+
+// The running executable, absolute, whose directory an empty backend_dir
+// loads the modules from unless ggml was built with GGML_BACKEND_DIR. Empty on
+// platforms other than Linux and macOS.
+std::string ggml_executable_path();
+
+// Sets options' device, device_index and gpu_backend from a device name:
+// "cpu"; "gpu" or "gpu:<n>" for the n-th Gpu or IntegratedGpu device of any
+// backend; or "<backend>" or "<backend>:<n>" for that backend's n-th, as
+// GgmlDeviceInfo::id names them (cuda:0, rocm:1, ...), where <backend> is
+// any name without ':'. Returns whether the name gives an index. Throws
+// std::invalid_argument on a malformed name; creating a host refuses a
+// backend without that device.
+bool set_ggml_device(GgmlEngineOptions& options, std::string_view name);
 
 class GgmlEngineContext;
 struct GgmlKvCache;
