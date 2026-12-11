@@ -113,6 +113,17 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
     COMMAND native_vulkan_engine_test
             --gtest_filter=VulkanEngineTest.Silu*:VulkanEngineTest.Sigmoid*
   )
+  string(
+    CONCAT
+      writeback_tests
+      "VulkanStateWritebackTest.*:VulkanEngineTest.*BufferView*:"
+      "VulkanEngineTest.*State*:VulkanEngineTest.*Cache*:"
+      "VulkanEngineTest.Executes*AttentionAcrossCalls:"
+      "VulkanEngineTest.ExposesOnlyUserOutputsWhenMutationOutputsArePresent"
+  )
+  add_test(NAME native_vulkan_engine_test_writeback
+           COMMAND native_vulkan_engine_test --gtest_filter=${writeback_tests}
+  )
   target_compile_options(
     native_vulkan_engine_test
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
