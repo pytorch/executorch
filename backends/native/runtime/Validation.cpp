@@ -308,6 +308,7 @@ void validate_method_structure(const Method& method) {
         "' has an invalid output id");
   }
   std::unordered_set<std::string> keys;
+  std::unordered_map<ValueId, bool> buffer_targeted;
   for (const DataBinding& binding : method.data_bindings) {
     if (binding.key.empty()) {
       throw std::runtime_error(
@@ -325,7 +326,9 @@ void validate_method_structure(const Method& method) {
       throw std::runtime_error(
           "native program: zero-initialized state must be a mutable buffer");
     }
-    if (binding.mutated && binding.role != ValueRole::Buffer) {
+    if (binding.role == ValueRole::Buffer) {
+      buffer_targeted.emplace(binding.value_id, false);
+    } else if (binding.mutated) {
       throw std::runtime_error(
           "native program: only buffers may hold persistent mutations");
     }
@@ -352,6 +355,21 @@ void validate_method_structure(const Method& method) {
          role != ValueRole::UserInput)) {
       throw std::runtime_error(
           "native program: mutation output target has the wrong role");
+    }
+    if (spec.kind == OutputKind::BufferMutation) {
+      const auto it = buffer_targeted.find(spec.target_id);
+      const std::string& name = method.graph.value(spec.target_id).name;
+      if (it == buffer_targeted.end()) {
+        throw std::runtime_error(
+            "native program: mutation target '" + name +
+            "' has no buffer binding");
+      }
+      if (it->second) {
+        throw std::runtime_error(
+            "native program: multiple mutation outputs target buffer '" + name +
+            "'");
+      }
+      it->second = true;
     }
   }
 }
