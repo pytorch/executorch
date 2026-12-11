@@ -357,8 +357,7 @@ class Storage {
     grow(ring_ ? slots_ : end, s);
     const int offset = ring_ ? position % slots_ : position;
     if (compressed_) {
-      const CompressedKV k = compress_kv_storage(kv->k, format_, s);
-      const CompressedKV v = compress_kv_storage(kv->v, format_, s);
+      const auto [k, v] = compress_kv_pair(kv->k, kv->v, format_, s);
       write(planes_->codes.k, k.codes, offset, s);
       write(planes_->params.k, k.params, offset, s);
       write(planes_->codes.v, v.codes, offset, s);

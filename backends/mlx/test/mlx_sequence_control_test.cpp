@@ -20,10 +20,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace ::executorch::backends::mlx;
@@ -1474,6 +1476,107 @@ TEST(MLXKVCodecTest, CompressedStorageDecodesToTheEmulatedValues) {
   const array x(rows.data(), Shape{1, 3, 5, kDim});
   EXPECT_THROW(
       compress_kv_storage(x, cache::KVStorage::FP32, gpu), std::runtime_error);
+}
+
+// compress_kv_pair's one launch writes compress_kv_storage's bytes: the
+// same codes, and the same parameters (NaN where they are NaN), for K and V of
+// each input dtype, on random rows and on edge-case groups.
+TEST(MLXKVCodecTest, OneLaunchCompressesLikeTheMLXOps) {
+  using namespace ::mlx::core;
+  const Device gpu(Device::gpu);
+  const auto edge_groups = [](std::vector<float>& rows, size_t at) {
+    const float tiny = std::numeric_limits<float>::denorm_min();
+    std::vector<std::vector<float>> groups(16, std::vector<float>(32));
+    for (int j = 0; j < 32; ++j) {
+      const float f = static_cast<float>(j);
+      groups[0][j] = 3.0f; // constant
+      groups[1][j] = (j % 2) ? 0.0f : -0.0f; // signed zeros
+      groups[2][j] = 0.5f * std::min(f, 30.0f); // code ties
+      groups[3][j] = 1.0f + 3e-6f * f; // zero point past FP16
+      groups[4][j] = 1e5f + static_cast<float>(j % 7); // large offset
+      groups[5][j] = -6e4f + 3.9e3f * f; // wide range
+      groups[6][j] = (f - 16.0f) * 2e37f; // range overflows FP32
+      groups[7][j] = (f - 16.0f) * 64.0f * tiny; // subnormals
+      groups[8][j] = (f - 16.0f) * 1e-30f; // scale below FP16's
+      groups[9][j] = groups[10][j] = groups[11][j] = groups[12][j] =
+          static_cast<float>(j % 5) - 2.0f;
+      groups[13][j] = 0.25f * static_cast<float>(j % 17) - 1.0f;
+      groups[14][j] = NAN;
+      groups[15][j] = -1e-3f * f;
+    }
+    groups[9][3] = NAN;
+    groups[10][5] = INFINITY;
+    groups[11][7] = -INFINITY;
+    groups[12][0] = INFINITY;
+    groups[12][1] = -INFINITY;
+    EXPECT_TRUE(std::isinf(groups[6][31] - groups[6][0]));
+    for (const auto& g : groups) {
+      std::copy(g.begin(), g.end(), rows.begin() + at);
+      at += 32;
+    }
+  };
+  const auto is_nan = [](uint16_t h) {
+    return (h & 0x7c00) == 0x7c00 && (h & 0x03ff) != 0;
+  };
+  for (const Dtype dtype : {float32, bfloat16, float16}) {
+    for (const Shape& shape :
+         {Shape{1, 8, 1, 128}, Shape{1, 8, 16, 128}, Shape{1, 3, 5, 64}}) {
+      SCOPED_TRACE(
+          std::to_string(shape[2]) + " rows, dtype size " +
+          std::to_string(dtype.size()));
+      const size_t n = static_cast<size_t>(shape[1] * shape[2] * shape[3]);
+      std::vector<float> kr = random_rows(n, 11), vr = random_rows(n, 12);
+      for (size_t i = 0; i < n; ++i) {
+        kr[i] *= (i / 32) % 3 == 0 ? 30.0f : 1.0f;
+      }
+      edge_groups(kr, 0);
+      edge_groups(vr, n - 16 * 32);
+      const array k = astype(array(kr.data(), shape), dtype, gpu);
+      const array v = astype(array(vr.data(), shape), dtype, gpu);
+      const auto [ck, cv] =
+          compress_kv_pair(k, v, cache::KVStorage::Q4_GS32_ZPF16, gpu);
+      const CompressedKV wk =
+          compress_kv_storage(k, cache::KVStorage::Q4_GS32_ZPF16, gpu);
+      const CompressedKV wv =
+          compress_kv_storage(v, cache::KVStorage::Q4_GS32_ZPF16, gpu);
+      for (const auto& [got, want] : {std::pair{ck, wk}, std::pair{cv, wv}}) {
+        EXPECT_EQ(got.codes.shape(), want.codes.shape());
+        EXPECT_EQ(got.codes.dtype(), uint8);
+        EXPECT_EQ(got.params.shape(), want.params.shape());
+        EXPECT_EQ(got.params.dtype(), float16);
+        array gc = contiguous(got.codes, false, gpu);
+        array wc = contiguous(want.codes, false, gpu);
+        array gp = contiguous(view(got.params, uint16, gpu), false, gpu);
+        array wp = contiguous(view(want.params, uint16, gpu), false, gpu);
+        eval(gc, wc, gp, wp);
+        size_t code_mismatches = 0, param_mismatches = 0;
+        for (size_t i = 0; i < gc.size(); ++i) {
+          code_mismatches += gc.data<uint8_t>()[i] != wc.data<uint8_t>()[i];
+        }
+        for (size_t i = 0; i < gp.size(); ++i) {
+          const uint16_t a = gp.data<uint16_t>()[i];
+          const uint16_t b = wp.data<uint16_t>()[i];
+          param_mismatches += a != b && !(is_nan(a) && is_nan(b));
+        }
+        EXPECT_EQ(code_mismatches, 0u);
+        EXPECT_EQ(param_mismatches, 0u);
+      }
+      // Group 2 quantizes at scale 1 and zero point 0, so its values k + 0.5
+      // fall on ties between two codes.
+      array kp = contiguous(view(wk.params, uint16, gpu), false, gpu);
+      eval(kp);
+      EXPECT_EQ(kp.data<uint16_t>()[4], uint16_t{0x3c00});
+      EXPECT_EQ(kp.data<uint16_t>()[5], uint16_t{0});
+    }
+  }
+  // Q4_1 takes the MLX ops.
+  std::vector<float> rows = random_rows(3 * 5 * 64, 13);
+  const array x(rows.data(), Shape{1, 3, 5, 64});
+  const CompressedKV q1 =
+      compress_kv_pair(x, x, cache::KVStorage::Q4_1, gpu).first;
+  const CompressedKV w1 = compress_kv_storage(x, cache::KVStorage::Q4_1, gpu);
+  EXPECT_TRUE(array_equal(q1.codes, w1.codes, gpu).item<bool>());
+  EXPECT_TRUE(array_equal(q1.params, w1.params, true, gpu).item<bool>());
 }
 
 INSTANTIATE_TEST_SUITE_P(
