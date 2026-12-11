@@ -1102,7 +1102,7 @@ TEST(MLXSequenceControlFactoryTest, StorageListNeedsOneEntryPerLayer) {
 namespace {
 
 // A StagedAttention that leaves the call to the cache's own attention.
-std::optional<array> own_attention(const StagedView&) {
+std::optional<array> own_attention(const StagedView&, const array&) {
   return std::nullopt;
 }
 
@@ -1135,7 +1135,14 @@ TEST(MLXSequenceStagingTest, StagedAttentionMatchesAttend) {
         const auto expected = plain.attend(0, positions, q, k, v, 0.5f, {});
         std::optional<StagedView> seen;
         const auto out = staged.attend_staged(
-            0, positions, q, k, v, 0.5f, {}, [&](const StagedView& view) {
+            0,
+            positions,
+            q,
+            k,
+            v,
+            0.5f,
+            {},
+            [&](const StagedView& view, const array&) {
               seen = view;
               return std::optional<array>();
             });
@@ -1166,8 +1173,8 @@ TEST(MLXSequenceStagingTest, StagedAttentionResultIsTheCalls) {
   MLXSequenceCache staged(args.geometry, args.config);
   const auto x = ones({1, 1, 1, 8}, float32);
   const auto y = full({1, 1, 1, 8}, 3.0f, float32);
-  const auto out =
-      staged.attend_staged(0, {0}, x, x, x, 1.0f, {}, [&](const StagedView&) {
+  const auto out = staged.attend_staged(
+      0, {0}, x, x, x, 1.0f, {}, [&](const StagedView&, const array&) {
         return std::optional<array>(full({1, 1, 1, 8}, 42.0f, float32));
       });
   ASSERT_TRUE(out);
@@ -1198,7 +1205,7 @@ TEST(MLXSequenceStagingTest, FailedOrDeclinedStagingChangesNothing) {
           x,
           1.0f,
           {},
-          [](const StagedView&) -> std::optional<array> {
+          [](const StagedView&, const array&) -> std::optional<array> {
             throw std::runtime_error("chain failed");
           }),
       std::runtime_error);
@@ -1247,7 +1254,14 @@ TEST(MLXSequenceStagingTest, StagedViewHoldsTheStoredRows) {
       // its codes decode to.
       std::optional<StagedView> seen;
       const auto out = staged.attend_staged(
-          0, {0, 1, 2}, q, k, v, 0.5f, {}, [&](const StagedView& view) {
+          0,
+          {0, 1, 2},
+          q,
+          k,
+          v,
+          0.5f,
+          {},
+          [&](const StagedView& view, const array&) {
             if (!seen) {
               seen = view;
             }
@@ -1297,7 +1311,14 @@ TEST(MLXSequenceStagingTest, WindowedLayersStayEmulated) {
   std::vector<int8_t> storage;
   for (int layer = 0; layer < 2; ++layer) {
     ASSERT_TRUE(cache.attend_staged(
-        layer, {0, 1}, k, k, k, 1.0f, {}, [&](const StagedView& view) {
+        layer,
+        {0, 1},
+        k,
+        k,
+        k,
+        1.0f,
+        {},
+        [&](const StagedView& view, const array&) {
           storage.push_back(view.storage);
           return std::optional<array>();
         }));
@@ -1380,7 +1401,14 @@ TEST(MLXSequenceCacheStorageTest, CompressedPlanesGrowLikeEmulatedBuffers) {
       const array rows(x.data(), Shape{1, 1, n, kDimQ});
       int slots = 0;
       c.attend_staged(
-          0, positions, rows, rows, rows, 0.5f, {}, [&](const StagedView& v) {
+          0,
+          positions,
+          rows,
+          rows,
+          rows,
+          0.5f,
+          {},
+          [&](const StagedView& v, const array&) {
             if (slots == 0) {
               slots = v.k.shape(2);
             }
