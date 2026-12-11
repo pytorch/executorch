@@ -23,7 +23,9 @@ DEFINE_string(
     backend_dir,
     "",
     "Directory a ggml built with GGML_BACKEND_DL loads its backend modules "
-    "from; empty searches ggml's defaults.");
+    "from; empty loads from GGML_BACKEND_DIR if ggml was built with one, else "
+    "from this binary's directory (Linux and macOS only), which must be "
+    "trusted.");
 
 int main(int argc, char** argv) {
   gflags::SetUsageMessage(
