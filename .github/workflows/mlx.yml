@@ -237,7 +237,8 @@ jobs:
         echo "::endgroup::"
 
         echo "::group::Run the Helion kernel tests"
-        ${CONDA_RUN} python -m pytest backends/mlx/helion/test/test_cache_kernels.py -v -rs
+        ${CONDA_RUN} python -m pytest backends/mlx/helion/test/test_cache_kernels.py \
+          backends/mlx/helion/test/test_packed_8da4w_kernels.py -v -rs
         echo "::endgroup::"
 
         # A generated cache kernel source records the Helion commit that
