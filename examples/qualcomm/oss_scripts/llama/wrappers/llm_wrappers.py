@@ -1385,6 +1385,10 @@ class Modality(Component):
             self.model.load_state_dict(
                 auto_model.state_dict(), strict=False
             )  # set strict to false to simplify parameter loading for non-text models
+
+            # encoder example and calibration inputs are fp32
+            self.model = self.model.to(torch.float32)
+
             self.example_input = self.model.get_example_inputs()
 
             # set quant recipe
