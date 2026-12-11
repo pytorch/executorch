@@ -1080,7 +1080,8 @@ def _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows, tiles=None):
 class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
     """q4_gs32_zpf16 storage decodes each tile to the BF16 values its rows hold and
     then runs the BF16 path's math, so its output is the BF16 path's over
-    those values, bit for bit, at the same tiles and plan."""
+    those values, bit for bit, at the same tiles and plan (but for a static
+    step's verify segments, which the group kernel takes)."""
 
     def _check(
         self,
@@ -1545,6 +1546,226 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                 rows_available=available,
             )
             torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
+
+    def _verify_step(self, segments, *, t, rows, cols, hq, hkv, d, causal, available):
+        """A static step over q4_gs32_zpf16 storage, with the group kernel and
+        with every row decoded on its own: within the reference's tolerance,
+        and close to each other. The group kernel lists exactly the rows of
+        the segments that reach _GROUP_MIN_WORK for the reduce. Returns
+        whether it split any of them along the keys."""
+        q = torch.randn(1, hq, t, d, device="cuda", dtype=torch.bfloat16)
+        packed = [
+            q4_gs32_zpf16_kv_quantize_reference(
+                torch.randn(rows, cols, hkv, d, device="cuda", dtype=torch.bfloat16)
+            )
+            for _ in range(2)
+        ]
+        held = [q4_gs32_zpf16_kv_dequantize_reference(p) for p in packed]
+        info = torch.tensor(segments, device="cuda", dtype=torch.int32)
+        step = (info, d**-0.5, causal, 0, 0, available)
+        listed = []
+        launch = sdpa_varlen_module._launch_group
+
+        def record(*args, **kwargs):
+            listed.append(args[10])
+            return launch(*args, **kwargs)
+
+        with mock.patch.object(sdpa_varlen_module, "_launch_group", record):
+            got = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
+        (entries,) = listed
+        entries = entries[1:].view(t, 3).tolist()
+        split = False
+        for q_start, q_len, _, kv_end in segments:
+            grouped = q_len > 1 and q_len * kv_end >= sdpa_varlen_module._GROUP_MIN_WORK
+            for row in range(q_start, q_start + q_len):
+                token, _, splits = entries[row]
+                self.assertEqual(splits < 0, grouped, (segments, row, entries))
+                if grouped:
+                    self.assertEqual(token, -1 if splits == -1 else row)
+                    split |= splits < -1
+        with mock.patch.object(sdpa_varlen_module, "_GROUP_MIN_WORK", 1 << 30):
+            by_row = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
+        want = _reference(
+            q, *held, segments, d**-0.5, causal, 0, 0, rows_available=available
+        )
+        torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(got, by_row, atol=4e-3, rtol=0)
+        return split
+
+    def test_verify_rows_share_tile_decodes(self):
+        # A static step's segments of several rows (verify blocks) whose rows
+        # times keys reach _GROUP_MIN_WORK decode each key tile once for all
+        # their rows and query heads (the group kernel), beside decode rows
+        # and shorter segments.
+        torch.manual_seed(42)
+        with mock.patch.object(
+            sdpa_varlen_module, "_GROUP_MIN_WORK", 1 << 13
+        ), mock.patch.object(
+            sdpa_varlen_module, "_launch_group", wraps=sdpa_varlen_module._launch_group
+        ) as launched:
+            for segments, t, causal, available in (
+                ([(0, 8, 1, 5000)], 8, True, -1),
+                ([(0, 16, 0, 4500), (16, 1, 2, 6000), (17, 4, 3, 300)], 21, True, -1),
+                ([(1, 6, 1, 5000), (9, 1, 2, 4100)], 12, True, 4800),
+                ([(0, 5, 2, 4200), (5, 1, 1, 50)], 6, False, -1),
+                ([(0, 3, 0, 1000), (3, 9, 1, 6000)], 12, True, -1),
+            ):
+                self._verify_step(
+                    segments,
+                    t=t,
+                    rows=6144,
+                    cols=4,
+                    hq=32,
+                    hkv=2,
+                    d=128,
+                    causal=causal,
+                    available=available,
+                )
+        self.assertTrue(launched.called)
+
+    def test_every_group_tile(self):
+        # Each group tile AOTI compile can pick, within 99 KB of shared memory
+        # per block, with the keys split across programs or not; query heads
+        # per KV head that are not a power of two, and D = 256.
+        torch.manual_seed(43)
+        steps = (
+            ([(0, 8, 2, 1500)], 8),
+            ([(0, 16, 0, 2000), (16, 1, 3, 900)], 17),
+            ([(1, 6, 1, 1000), (7, 5, 3, 300), (12, 1, 2, 1900)], 16),
+            ([(0, 40, 1, 1800)], 64),
+            ([(0, 2, 3, 512)], 2),
+        )
+        case = {"rows": 2048, "cols": 4, "causal": True, "available": -1}
+        with mock.patch.object(
+            sdpa_varlen_module, "_GROUP_MIN_WORK", 512
+        ), shared_memory_capped_at_99_kb():
+            for tile in sdpa_varlen_module._group_tiles(KV_FORMAT_Q4_GS32_ZPF16, 128):
+                for min_keys in (64, 1 << 20):
+                    with mock.patch.multiple(
+                        sdpa_varlen_module,
+                        _group_tiles=mock.Mock(return_value=(tile,)),
+                        _GROUP_MIN_KEYS=min_keys,
+                    ):
+                        split = [
+                            self._verify_step(
+                                segments, t=t, hq=32, hkv=2, d=128, **case
+                            )
+                            for segments, t in steps
+                        ]
+                    self.assertEqual(any(split), min_keys == 64)
+            with mock.patch.object(sdpa_varlen_module, "_SPLITK_MAX_SPLITS", 2):
+                self._verify_step([(0, 8, 2, 1900)], t=8, hq=32, hkv=2, d=128, **case)
+            segments = [(0, 7, 0, 900), (7, 1, 1, 600)]
+            self._verify_step(segments, t=9, hq=12, hkv=2, d=64, **case)
+            segments = [(0, 6, 0, 700), (6, 1, 1, 300)]
+            self._verify_step(segments, t=7, hq=4, hkv=2, d=256, **case)
+
+    def test_group_kernel_takes_full_history_static_q4_steps_only(self):
+        # BF16 storage, windowed and ring layers, single-token and dynamic
+        # (by-segment) steps, and steps of more rows than the decode kernel
+        # has programs (no base splits to list them at) keep the decode and
+        # generic kernels alone.
+        torch.manual_seed(46)
+        segments = [(0, 8, 1, 300), (8, 1, 0, 200)]
+        cases = (
+            (KV_FORMAT_BF16, 9, 0, 0, None),
+            (KV_FORMAT_Q4_GS32_ZPF16, 9, 64, 0, None),
+            (KV_FORMAT_Q4_GS32_ZPF16, 9, 64, 384, None),
+            (KV_FORMAT_Q4_GS32_ZPF16, 1, 0, 0, None),
+            (KV_FORMAT_Q4_GS32_ZPF16, _DECODE_MAX_QUERY + 1, 0, 0, None),
+            (KV_FORMAT_Q4_GS32_ZPF16, 9, 0, 0, 4),
+        )
+        for fmt, t, window, ring, sms in cases:
+            step_segments = segments if t > 1 else [(0, 1, 0, 300)]
+            q = torch.randn(1, 32, t, 128, device="cuda", dtype=torch.bfloat16)
+            held = [
+                torch.randn(ring or 512, 2, 2, 128, device="cuda", dtype=torch.bfloat16)
+                for _ in range(2)
+            ]
+            kv = held
+            if fmt == KV_FORMAT_Q4_GS32_ZPF16:
+                kv = [q4_gs32_zpf16_kv_quantize_reference(x) for x in held]
+                held = [q4_gs32_zpf16_kv_dequantize_reference(x) for x in kv]
+            info = torch.tensor(step_segments, device="cuda", dtype=torch.int32)
+            step = (info, 128**-0.5, True, window, ring, -1)
+            with mock.patch.object(
+                sdpa_varlen_module, "_GROUP_MIN_WORK", 2
+            ), mock.patch.object(
+                sdpa_varlen_module,
+                "_launch_group",
+                wraps=sdpa_varlen_module._launch_group,
+            ) as launched, mock.patch.object(
+                sdpa_varlen_module,
+                "_sm_count",
+                mock.Mock(return_value=sms) if sms else sdpa_varlen_module._sm_count,
+            ):
+                got = sdpa_varlen(q, *kv, *step, kv_format=fmt)
+            launched.assert_not_called()
+            want = _reference(q, *held, step_segments, 128**-0.5, True, window, ring)
+            torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
+
+    def test_graph_replay_moves_verify_rows(self):
+        # A captured static step replays with new seq_info: its verify block
+        # takes the group kernel or not, beside decode rows, or the step is
+        # all decode rows.
+        torch.manual_seed(44)
+        q = torch.randn(1, 32, 13, 128, device="cuda", dtype=torch.bfloat16)
+        packed = [
+            q4_gs32_zpf16_kv_quantize_reference(
+                torch.randn(2048, 3, 2, 128, device="cuda", dtype=torch.bfloat16)
+            )
+            for _ in range(2)
+        ]
+        steps = (
+            [(0, 12, 1, 1800), (12, 1, 0, 300), (0, 0, 0, 0)],
+            [(0, 1, 1, 700), (1, 6, 2, 300), (7, 6, 0, 1200)],
+            [(0, 1, 0, 900), (1, 1, 1, 30), (2, 1, 2, 1000)],
+            [(0, 13, 2, 1000), (0, 0, 0, 0), (0, 0, 0, 0)],
+        )
+        info = torch.tensor(steps[0], device="cuda", dtype=torch.int32)
+
+        def run():
+            return sdpa_varlen(
+                q, *packed, info, 128**-0.5, kv_format=KV_FORMAT_Q4_GS32_ZPF16
+            )
+
+        with mock.patch.object(sdpa_varlen_module, "_GROUP_MIN_WORK", 4000):
+            run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = run()
+            for segments in steps[1:] + steps[:1]:
+                info.copy_(torch.tensor(segments, dtype=torch.int32))
+                graph.replay()
+                self.assertTrue(torch.equal(out, run()), segments)
+
+    def test_compiled_verify_step_times_its_tiles(self):
+        # Traced (as export and AOTI compile trace) with launch-parameter
+        # timing, a verify block that takes the group kernel times the group
+        # and decode tiles on real tensors, the decode tiles without the
+        # traced group partials, and computes what eager does.
+        torch.manual_seed(45)
+        q = torch.randn(1, 32, 16, 128, device="cuda", dtype=torch.bfloat16)
+        packed = [
+            q4_gs32_zpf16_kv_quantize_reference(
+                torch.randn(8192, 1, 2, 128, device="cuda", dtype=torch.bfloat16)
+            )
+            for _ in range(2)
+        ]
+        info = torch.tensor([(0, 16, 0, 6000)], device="cuda", dtype=torch.int32)
+
+        def fn(q, k, v, info):
+            return sdpa_varlen(
+                q, k, v, info, 128**-0.5, kv_format=KV_FORMAT_Q4_GS32_ZPF16
+            )
+
+        want = fn(q, *packed, info)
+        clear_launch_param_cache()
+        with autotune_launch_params() as stats:
+            got = torch.compile(fn, fullgraph=True)(q, *packed, info)
+        timed = {p.function.split(".")[-1] for p in stats.picks if p.times_us}
+        self.assertTrue({"_launch_group", "_launch_decode"} <= timed, timed)
+        torch.testing.assert_close(got.float(), want.float(), atol=1e-2, rtol=1e-2)
 
     def test_compiled_dynamic_step(self):
         # The generic kernel of a step whose length is symbolic, over storage
