@@ -40,6 +40,7 @@
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlExecutor.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
 #include <executorch/backends/native/test/runtime/TestProgram.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
@@ -70,11 +71,15 @@ using testing::create_none_arg;
 using testing::create_strings;
 using testing::create_tensor_arg;
 using testing::create_tensor_meta;
+using testing::FloatConstant;
+using testing::kQ4KBlockBytes;
+using testing::load_program;
+using testing::make_float_constant_package;
+using testing::make_package;
 using testing::TestArg;
 using testing::TestOptionalTensors;
 using testing::TestProgram;
 
-constexpr size_t kQ4KBlockBytes = 144;
 constexpr size_t kQ4_0BlockBytes = 18;
 constexpr size_t kQ8_0BlockBytes = 34;
 
@@ -238,43 +243,16 @@ std::vector<uint8_t> make_linear_program(
 constexpr GgmlEngineOptions kAllowActivationQuant{
     .dequantize_weight_only_for_testing = false};
 
-// `weight_key` names the packaged block; `aliases` maps other keys to it.
 std::unique_ptr<GgmlEngineContext> make_context(
     GgmlEngineHost& host,
     const std::vector<uint8_t>& program_bytes,
     const EngineContextOptions& options = {},
     const std::string& weight_key = "weight",
     const std::string& aliases = "") {
-  // One block_q4_K: d = 1.0 (fp16), dmin = 0, every sub-block scale 1 and
-  // min 0, and nibbles 1 (low) / 2 (high), so half the weights are 1 and
-  // half are 2.
-  std::vector<uint8_t> packed_weight(kQ4KBlockBytes, 0x21);
-  std::fill_n(packed_weight.begin(), 16, uint8_t{0});
-  packed_weight[1] = 0x3C;
-  std::fill_n(packed_weight.begin() + 4, 4, uint8_t{1});
-  std::fill_n(packed_weight.begin() + 12, 4, uint8_t{1});
-  std::vector<uint8_t> safetensors = testing::make_safetensors(
-      "{\"" + weight_key +
-          R"(":{"dtype":"U8","shape":[144],"data_offsets":[0,144]}})",
-      packed_weight.size());
-  std::copy(
-      packed_weight.begin(),
-      packed_weight.end(),
-      safetensors.end() - packed_weight.size());
-  std::vector<testing::StoredMember> entries = {
-      {kProgramEntry, program_bytes},
-      {kSafeTensorsEntry, std::move(safetensors)},
-  };
-  if (!aliases.empty()) {
-    entries.push_back(
-        {kAliasesEntry, std::vector<uint8_t>(aliases.begin(), aliases.end())});
-  }
-  auto package = std::make_shared<const Package>(
-      Package::load(OwnedBytes::from_vector(testing::make_zip(entries))));
-  auto program = std::make_shared<const Program>(
-      Program::load(program_bytes.data(), program_bytes.size()));
   return host.create_ggml_context(
-      std::move(program), std::move(package), options);
+      load_program(program_bytes),
+      make_package(program_bytes, weight_key, aliases),
+      options);
 }
 
 // old = cache * 1.0 (or a same-shape view_copy of cache if `view`), then rows
@@ -4457,6 +4435,126 @@ TEST(GgmlEngineTest, SharedConstantLivesWithItsLastExecutable) {
   EXPECT_EQ(context->materialized_constant_bytes(), 2 * kQ4KBlockBytes);
 }
 
+SharedConstantCandidates share_weight(
+    std::shared_ptr<const SharedConstants> source,
+    SharePolicy policy,
+    std::string source_key = "weight") {
+  return {
+      .source = std::move(source),
+      .keys = {{"weight", std::move(source_key)}},
+      .policy = policy};
+}
+
+// A context that shares another's packed weight uses its storage instead of
+// loading it, under either policy, and only the source lends it (the engine
+// contract checks what sharing contexts compute and keep).
+TEST(GgmlEngineTest, SharedConstantsReuseIdenticalStorage) {
+  for (const SharePolicy policy :
+       {SharePolicy::kIfIdentical, SharePolicy::kRequired}) {
+    auto host = GgmlEngineHost::create(kAllowActivationQuant);
+    const std::vector<uint8_t> program = make_linear_program();
+    auto source = make_context(*host, program);
+    auto source_linear = source->compile("forward");
+    std::unique_ptr<EngineContext> context =
+        host->create_context_sharing_constants(
+            load_program(program),
+            make_package(program),
+            {},
+            share_weight(source->export_constants({"weight"}), policy));
+    auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+    auto linear = sharing.compile("forward");
+    EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+    EXPECT_EQ(sharing.deduped_constant_bytes(), kQ4KBlockBytes);
+    EXPECT_EQ(source->deduped_constant_bytes(), 0);
+    try {
+      sharing.export_constants({"weight"});
+      ADD_FAILURE() << "a borrower lent the source's weight";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(
+          std::string(error.what()).find("only that context lends"),
+          std::string::npos)
+          << error.what();
+    }
+  }
+}
+
+// Keys that alias one stored constant, as a tied head's do, use one copy of
+// the source's storage (the engine contract checks their bindings).
+TEST(GgmlEngineTest, SharedConstantsServeAliasedKeys) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  auto source = make_context(*host, make_linear_program());
+  auto source_linear = source->compile("forward");
+  const std::vector<uint8_t> program =
+      make_q4k_linear_methods({{"a", "a/weight"}, {"b", "b/weight"}});
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(program),
+          make_package(program, "a/weight", R"({"b/weight":"a/weight"})"),
+          {},
+          {.source = source->export_constants({"weight"}),
+           .keys = {{"a/weight", "weight"}, {"b/weight", "weight"}},
+           .policy = SharePolicy::kRequired});
+  auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+  auto a = sharing.compile("a");
+  auto b = sharing.compile("b");
+  EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+  EXPECT_EQ(sharing.deduped_constant_bytes(), kQ4KBlockBytes);
+}
+
+// A weight of another checkpoint, with the same metadata and other bytes,
+// loads its own storage (the engine contract checks what it computes and
+// that required sharing refuses it).
+TEST(GgmlEngineTest, SharedConstantsOfOtherBytesLoadTheirOwn) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  const std::vector<uint8_t> program = make_linear_program();
+  auto source = make_context(*host, program);
+  auto source_linear = source->compile("forward");
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(program),
+          make_package(program, "weight", "", /*nibbles=*/0x31),
+          {},
+          share_weight(
+              source->export_constants({"weight"}), SharePolicy::kIfIdentical));
+  auto& own = dynamic_cast<GgmlEngineContext&>(*context);
+  auto linear = own.compile("forward");
+  EXPECT_EQ(own.materialized_constant_bytes(), kQ4KBlockBytes);
+  EXPECT_EQ(own.deduped_constant_bytes(), 0);
+}
+
+// Constants are lent only self-contained: an AffineGroup weight's values
+// depend on its scales. Candidates with no source name none (the engine
+// contract checks the other mismatches).
+TEST(GgmlEngineTest, SharedConstantsMustMatchTheSourceExactly) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  const std::vector<uint8_t> program = make_linear_program();
+  try {
+    host->create_context_sharing_constants(
+        load_program(program),
+        make_package(program),
+        {},
+        share_weight(nullptr, SharePolicy::kRequired));
+    ADD_FAILURE() << "kRequired accepted candidates with no source";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("name no source"), std::string::npos)
+        << error.what();
+  }
+  const std::vector<uint8_t> int4_program = make_linear_program(
+      "torch.ops.aten.linear.default", /*with_cache=*/false, /*affine=*/true);
+  std::vector<uint8_t> safetensors =
+      testing::make_safetensors(kQ4_0SafeTensorsHeader, 16 + 128);
+  auto int4 = host->create_ggml_context(
+      load_program(int4_program),
+      std::make_shared<const Package>(
+          Package::load(OwnedBytes::from_vector(testing::make_zip({
+              {kProgramEntry, int4_program},
+              {kSafeTensorsEntry, std::move(safetensors)},
+          })))));
+  auto int4_linear = int4->compile("forward");
+  EXPECT_THROW(int4->export_constants({"weight"}), std::invalid_argument);
+}
+
 // An embedding-only weight loads as unit-scale blocks with float row scales,
 // a linear's as blocks holding the scales, so each method keeps its own copy.
 TEST(GgmlEngineTest, MethodsTransformingAConstantDifferentlyKeepCopies) {
@@ -4582,47 +4680,14 @@ TEST(GgmlEngineTest, MethodsShareNarrowedInt64Constants) {
   }
 }
 
-struct FloatConstant {
-  std::string name;
-  std::string shape;
-  std::vector<float> values;
-};
-
 // A context for `program_bytes` whose package holds float `constants`.
 std::unique_ptr<GgmlEngineContext> make_float_constant_context(
     GgmlEngineHost& host,
     const std::vector<uint8_t>& program_bytes,
     const std::vector<FloatConstant>& constants) {
-  std::string header = "{";
-  size_t offset = 0;
-  for (const auto& [name, shape, values] : constants) {
-    const size_t end = offset + values.size() * sizeof(float);
-    header += offset == 0 ? "\"" : ",\"";
-    header += name;
-    header += R"(":{"dtype":"F32","shape":[)";
-    header += shape;
-    header += R"(],"data_offsets":[)";
-    header += std::to_string(offset);
-    header += ',';
-    header += std::to_string(end);
-    header += "]}";
-    offset = end;
-  }
-  header += "}";
-  std::vector<uint8_t> safetensors = testing::make_safetensors(header, offset);
-  uint8_t* payload = safetensors.data() + safetensors.size() - offset;
-  for (const auto& [name, shape, values] : constants) {
-    std::memcpy(payload, values.data(), values.size() * sizeof(float));
-    payload += values.size() * sizeof(float);
-  }
   return host.create_ggml_context(
-      std::make_shared<const Program>(
-          Program::load(program_bytes.data(), program_bytes.size())),
-      std::make_shared<const Package>(
-          Package::load(OwnedBytes::from_vector(testing::make_zip({
-              {kProgramEntry, program_bytes},
-              {kSafeTensorsEntry, std::move(safetensors)},
-          })))));
+      load_program(program_bytes),
+      make_float_constant_package(program_bytes, constants));
 }
 
 // Each (method, variance key) runs a 1x1 convolution with weight `w`, then a
@@ -4708,6 +4773,399 @@ TEST(GgmlEngineTest, MethodsShareBatchNormScaledWeightsOnlyWhenScaledAlike) {
     std::vector<float> y(8);
     executable->get_output(0, y.data(), y.size(), ScalarType::Float);
     EXPECT_EQ(y, expected);
+  }
+}
+
+// Methods over one conv weight w: "folded" scales it by a batch norm over
+// mean and var, "plain" reads it as stored, "unsupported" ends in an op ggml
+// lacks, and "folded_unsupported" does both.
+std::vector<uint8_t> make_conv_weight_methods(
+    const std::vector<std::string>& methods) {
+  TestProgram program;
+  for (const std::string& name : methods) {
+    program.input("x", fbs::ScalarType::FLOAT, {1, 2, 2, 2});
+    program.float_constant("w", {2, 2, 1, 1});
+    program.call(
+        "c",
+        "torch.ops.aten.convolution.default",
+        {{"input", std::string("x")},
+         {"weight", std::string("w")},
+         {"bias", std::monostate{}},
+         {"stride", std::vector<int64_t>{1, 1}},
+         {"padding", std::vector<int64_t>{0, 0}},
+         {"dilation", std::vector<int64_t>{1, 1}},
+         {"transposed", BoolValue{false}},
+         {"output_padding", std::vector<int64_t>{0, 0}},
+         {"groups", int64_t{1}}},
+        fbs::ScalarType::FLOAT,
+        {1, 2, 2, 2});
+    if (name == "folded" || name == "folded_unsupported") {
+      program.float_constant("mean", {2});
+      program.float_constant("var", {2});
+      program.call(
+          "y",
+          "torch.ops.aten._native_batch_norm_legit_no_training.default",
+          {{"input", std::string("c")},
+           {"weight", std::monostate{}},
+           {"bias", std::monostate{}},
+           {"running_mean", std::string("mean")},
+           {"running_var", std::string("var")},
+           {"momentum", 0.1},
+           {"eps", 0.0}},
+          fbs::ScalarType::FLOAT,
+          {1, 2, 2, 2});
+    } else if (name == "unsupported") {
+      program.call(
+          "y",
+          "torch.ops.aten.unsupported.default",
+          {{"self", std::string("c")}},
+          fbs::ScalarType::FLOAT,
+          {1, 2, 2, 2});
+    }
+    if (name == "folded_unsupported") {
+      program.call(
+          "z",
+          "torch.ops.aten.unsupported.default",
+          {{"self", std::string("y")}},
+          fbs::ScalarType::FLOAT,
+          {1, 2, 2, 2});
+    }
+    program.end_method(
+        name,
+        name == "plain"                    ? "c"
+            : name == "folded_unsupported" ? "z"
+                                           : "y");
+  }
+  return program.finish_program();
+}
+
+// A context lending w from a compiled "plain" method of its own.
+struct ConvWeightSource {
+  std::unique_ptr<GgmlEngineContext> context;
+  std::unique_ptr<EngineExecutable> executable;
+};
+
+ConvWeightSource make_conv_weight_source(
+    GgmlEngineHost& host,
+    const FloatConstant& weight) {
+  ConvWeightSource source;
+  source.context = make_float_constant_context(
+      host, make_conv_weight_methods({"plain"}), {weight});
+  source.executable = source.context->compile("plain");
+  return source;
+}
+
+std::vector<float> run_conv(EngineExecutable& executable) {
+  const std::vector<float> x = {
+      1.0f, -2.0f, 0.5f, 3.0f, 2.0f, 1.0f, -1.0f, 4.0f};
+  executable.set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable.execute();
+  std::vector<float> y(8);
+  executable.get_output(0, y.data(), y.size(), ScalarType::Float);
+  return y;
+}
+
+// A method that loads the lent w another way leaves it to a later method
+// that reads it as lent, in either compile order; each computes what it
+// computes in a context that shares nothing.
+TEST(GgmlEngineTest, SharedConstantsServeLaterMethodsThatMatch) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+  };
+  auto host = GgmlEngineHost::create();
+  ConvWeightSource source = make_conv_weight_source(*host, constants.front());
+  const std::vector<uint8_t> methods =
+      make_conv_weight_methods({"folded", "plain"});
+  for (const auto& [first, second] :
+       {std::pair<std::string, std::string>{"folded", "plain"},
+        std::pair<std::string, std::string>{"plain", "folded"}}) {
+    SCOPED_TRACE(first);
+    std::unique_ptr<EngineContext> context =
+        host->create_context_sharing_constants(
+            load_program(methods),
+            make_float_constant_package(methods, constants),
+            {},
+            {.source = source.context->export_constants({"w"}),
+             .keys = {{"w", "w"}},
+             .policy = SharePolicy::kIfIdentical});
+    auto a = context->compile(first);
+    auto b = context->compile(second);
+    EXPECT_EQ(context->shared_constant_keys(), std::vector<std::string>{"w"});
+    EXPECT_EQ(
+        dynamic_cast<GgmlEngineContext&>(*context).deduped_constant_bytes(),
+        4 * sizeof(float));
+    auto alone = make_float_constant_context(*host, methods, constants);
+    EXPECT_EQ(run_conv(*a), run_conv(*alone->compile(first)));
+    EXPECT_EQ(run_conv(*b), run_conv(*alone->compile(second)));
+  }
+}
+
+// A buffer a method writes back through an output is state even where its
+// binding is not marked mutated: required sharing refuses it by name, and
+// optional sharing leaves it its own storage, so the lender keeps its value.
+TEST(GgmlEngineTest, BuffersWrittenBackAreNeverShared) {
+  const std::vector<FloatConstant> constants = {
+      {"state", "4", {1.0f, 2.0f, 3.0f, 4.0f}}};
+  TestProgram reader;
+  reader.input("s", fbs::ScalarType::FLOAT, {4});
+  reader.float_constant("state", {4});
+  reader.call(
+      "z",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("s")}, {"other", std::string("state")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  const std::vector<uint8_t> reader_bytes = reader.finish("z");
+  TestProgram writer;
+  writer.input("x", fbs::ScalarType::FLOAT, {4});
+  writer.persistent_buffer("state", {4}, /*mutated=*/false);
+  writer.call(
+      "sum",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("state")}, {"other", std::string("x")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  writer.mutate("state", "sum");
+  const std::vector<uint8_t> writer_bytes = writer.finish("sum");
+  auto host = GgmlEngineHost::create();
+  auto source = make_float_constant_context(*host, reader_bytes, constants);
+  auto scale = source->compile("forward");
+  const auto share = [&](SharePolicy policy) {
+    return host->create_context_sharing_constants(
+        load_program(writer_bytes),
+        make_float_constant_package(writer_bytes, constants),
+        {},
+        {.source = source->export_constants({"state"}),
+         .keys = {{"state", "state"}},
+         .policy = policy});
+  };
+  try {
+    share(SharePolicy::kRequired);
+    ADD_FAILURE() << "required sharing of written state was accepted";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("'state': it is mutable state"),
+        std::string::npos)
+        << error.what();
+  }
+  auto context = share(SharePolicy::kIfIdentical);
+  auto add = context->compile("forward");
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+  const std::vector<float> ones(4, 1.0f);
+  std::vector<float> y(4);
+  for (int run = 0; run < 2; ++run) {
+    add->set_input(0, ones.data(), ones.size(), ScalarType::Float);
+    add->execute();
+  }
+  add->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{3, 4, 5, 6}));
+  scale->set_input(0, ones.data(), ones.size(), ScalarType::Float);
+  scale->execute();
+  scale->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{1, 2, 3, 4}));
+}
+
+// A compile that loads the lent w another way and then fails still leaves the
+// context holding w, which a later matching method then uses although the
+// source and what it lent are gone.
+TEST(GgmlEngineTest, FailedCompilesKeepHoldingLentConstants) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+  };
+  auto host = GgmlEngineHost::create();
+  ConvWeightSource source = make_conv_weight_source(*host, constants.front());
+  const std::vector<uint8_t> methods =
+      make_conv_weight_methods({"folded_unsupported", "plain"});
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(methods),
+          make_float_constant_package(methods, constants),
+          {},
+          {.source = source.context->export_constants({"w"}),
+           .keys = {{"w", "w"}},
+           .policy = SharePolicy::kIfIdentical});
+  EXPECT_THROW(context->compile("folded_unsupported"), std::runtime_error);
+  source.executable.reset();
+  source.context.reset();
+  auto plain = context->compile("plain");
+  EXPECT_EQ(context->shared_constant_keys(), std::vector<std::string>{"w"});
+  EXPECT_EQ(
+      dynamic_cast<GgmlEngineContext&>(*context).deduped_constant_bytes(),
+      4 * sizeof(float));
+}
+
+// Once a method loads the lent w another way the context only watches it: if
+// the source and what it lent go, a later matching method loads its own.
+TEST(GgmlEngineTest, LentConstantsGoneBeforeACompileLoadAgain) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+  };
+  auto host = GgmlEngineHost::create();
+  ConvWeightSource source = make_conv_weight_source(*host, constants.front());
+  const std::vector<uint8_t> methods =
+      make_conv_weight_methods({"folded", "plain"});
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(methods),
+          make_float_constant_package(methods, constants),
+          {},
+          {.source = source.context->export_constants({"w"}),
+           .keys = {{"w", "w"}},
+           .policy = SharePolicy::kIfIdentical});
+  auto folded = context->compile("folded");
+  source.executable.reset();
+  source.context.reset();
+  auto plain = context->compile("plain");
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+  auto alone = make_float_constant_context(*host, methods, constants);
+  EXPECT_EQ(run_conv(*plain), run_conv(*alone->compile("plain")));
+}
+
+// A candidate identical in bytes and metadata that a method would load
+// otherwise, here a weight its batch norm scales at load, loads its own
+// copy when compiled, or fails to compile when sharing is required.
+TEST(GgmlEngineTest, SharedConstantsLoadedAnotherWayLoadTheirOwn) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+  };
+  TestProgram plain;
+  plain.input("x", fbs::ScalarType::FLOAT, {1, 2, 2, 2});
+  plain.float_constant("w", {2, 2, 1, 1});
+  plain.call(
+      "c",
+      "torch.ops.aten.convolution.default",
+      {{"input", std::string("x")},
+       {"weight", std::string("w")},
+       {"bias", std::monostate{}},
+       {"stride", std::vector<int64_t>{1, 1}},
+       {"padding", std::vector<int64_t>{0, 0}},
+       {"dilation", std::vector<int64_t>{1, 1}},
+       {"transposed", BoolValue{false}},
+       {"output_padding", std::vector<int64_t>{0, 0}},
+       {"groups", int64_t{1}}},
+      fbs::ScalarType::FLOAT,
+      {1, 2, 2, 2});
+  const std::vector<uint8_t> source_program = plain.finish("c");
+  auto host = GgmlEngineHost::create();
+  auto source =
+      make_float_constant_context(*host, source_program, {constants.front()});
+  auto convolution = source->compile("forward");
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"w"});
+  const std::vector<uint8_t> folded =
+      make_conv_batch_norm_methods({{"a", "var"}});
+  const auto create = [&](SharePolicy policy) {
+    return host->create_context_sharing_constants(
+        load_program(folded),
+        make_float_constant_package(folded, constants),
+        {},
+        {.source = shared, .keys = {{"w", "w"}}, .policy = policy});
+  };
+  std::unique_ptr<EngineContext> own = create(SharePolicy::kIfIdentical);
+  auto a = own->compile("a");
+  EXPECT_TRUE(own->shared_constant_keys().empty());
+  EXPECT_EQ(dynamic_cast<GgmlEngineContext&>(*own).deduped_constant_bytes(), 0);
+  std::unique_ptr<EngineContext> required = create(SharePolicy::kRequired);
+  EXPECT_THROW(required->compile("a"), std::invalid_argument);
+  // The refused candidate no longer holds the source's storage once the
+  // source and what it lent are gone.
+  const std::weak_ptr<ggml_tensor> lent =
+      static_cast<const GgmlSharedConstants&>(*shared).constants.at("w").tensor;
+  required.reset();
+  shared.reset();
+  convolution.reset();
+  source.reset();
+  EXPECT_TRUE(lent.expired());
+}
+
+// A constant loaded scaled by another, or loaded two ways, is not lent: its
+// device values are not its package bytes.
+TEST(GgmlEngineTest, ConstantsLoadedScaledOrTwoWaysAreNotExported) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+      {"unit_var", "2", {1.0f, 1.0f}},
+  };
+  auto host = GgmlEngineHost::create();
+  auto context = make_float_constant_context(
+      *host,
+      make_conv_batch_norm_methods({{"a", "var"}, {"c", "unit_var"}}),
+      constants);
+  const auto expect_refused = [&](const std::string& message) {
+    try {
+      context->export_constants({"w"});
+      FAIL() << "exported w";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(std::string(error.what()).find(message), std::string::npos)
+          << error.what();
+    }
+  };
+  auto a = context->compile("a");
+  expect_refused("its device values depend on other constants");
+  auto c = context->compile("c");
+  expect_refused("it is loaded more than one way");
+}
+
+// kRequired refuses two candidates that lend one stored constant from two
+// sources, saying why (the engine contract checks kIfIdentical).
+TEST(GgmlEngineTest, SharedConstantsTakeOneSourcePerStoredConstant) {
+  TestProgram twins;
+  twins.input("x", fbs::ScalarType::FLOAT, {4});
+  twins.float_constant("w", {4});
+  twins.float_constant("v", {4});
+  twins.call(
+      "p",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("w")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  twins.call(
+      "y",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("p")}, {"other", std::string("v")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  const std::vector<uint8_t> source_program = twins.finish("y");
+  const std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f};
+  auto host = GgmlEngineHost::create();
+  auto source = make_float_constant_context(
+      *host, source_program, {{"w", "4", values}, {"v", "4", values}});
+  auto forward = source->compile("forward");
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"w", "v"});
+  TestProgram reader;
+  reader.input("x", fbs::ScalarType::FLOAT, {4});
+  reader.float_constant("w", {4});
+  reader.call(
+      "y",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("w")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  const std::vector<uint8_t> reader_program = reader.finish("y");
+  try {
+    host->create_context_sharing_constants(
+        load_program(reader_program),
+        make_float_constant_package(reader_program, {{"w", "4", values}}),
+        {},
+        {.source = shared,
+         .keys = {{"w", "w"}, {"w", "v"}},
+         .policy = SharePolicy::kRequired});
+    ADD_FAILURE() << "kRequired shared one constant from two sources";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("is a candidate for another"),
+        std::string::npos)
+        << error.what();
   }
 }
 
@@ -6312,6 +6770,30 @@ TEST(GgmlEngineGpuTest, KvCachesOfMaskedAttentionAreF16) {
     run_with_zero_inputs(*context);
     EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
   }
+}
+
+// A GPU context reuses another's identical packed weight in device storage.
+TEST(GgmlEngineGpuTest, SharedConstantsReuseIdenticalStorage) {
+  auto host = GgmlEngineHost::create(GgmlEngineOptions{
+      .device = GgmlDevice::Gpu, .dequantize_weight_only_for_testing = false});
+  const std::vector<uint8_t> program = make_linear_program();
+  auto source = make_context(*host, program);
+  auto source_linear = source->compile("forward");
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(program),
+          make_package(program),
+          {},
+          share_weight(
+              source->export_constants({"weight"}), SharePolicy::kRequired));
+  auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+  auto linear = sharing.compile("forward");
+  EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+  EXPECT_EQ(sharing.deduped_constant_bytes(), kQ4KBlockBytes);
+  const std::vector<float> want = run_linear(*source_linear);
+  source_linear.reset();
+  source.reset();
+  EXPECT_EQ(run_linear(*linear), want);
 }
 
 // DFlash blocks on the GPU attend their owner's context and whole block within

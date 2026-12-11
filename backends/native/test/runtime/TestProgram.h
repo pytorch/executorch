@@ -10,7 +10,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,6 +21,9 @@
 #include <vector>
 
 #include <executorch/backends/native/runtime/Program.h>
+#include <executorch/backends/native/runtime/deserialize/OwnedBytes.h>
+#include <executorch/backends/native/runtime/deserialize/Package.h>
+#include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
 #include <flatbuffers/flatbuffers.h>
 
@@ -66,6 +71,43 @@ inline flatbuffers::Offset<fbs::Argument> create_none_arg(
   const auto value = fbs::CreateNoneArg(builder);
   return fbs::CreateArgument(
       builder, fbs::ArgumentValue::NoneArg, value.Union());
+}
+
+inline constexpr size_t kQ4KBlockBytes = 144;
+
+// A package of `program_bytes` and one block_q4_K constant: `weight_key`
+// names the block; `aliases` maps other keys to it.
+inline std::shared_ptr<const Package> make_package(
+    const std::vector<uint8_t>& program_bytes,
+    const std::string& weight_key = "weight",
+    const std::string& aliases = "",
+    uint8_t nibbles = 0x21) {
+  // One block_q4_K: d = 1.0 (fp16), dmin = 0, every sub-block scale 1 and
+  // min 0, and by default nibbles 1 (low) / 2 (high), so half the weights
+  // are 1 and half are 2.
+  std::vector<uint8_t> packed_weight(kQ4KBlockBytes, nibbles);
+  std::fill_n(packed_weight.begin(), 16, uint8_t{0});
+  packed_weight[1] = 0x3C;
+  std::fill_n(packed_weight.begin() + 4, 4, uint8_t{1});
+  std::fill_n(packed_weight.begin() + 12, 4, uint8_t{1});
+  std::vector<uint8_t> safetensors = testing::make_safetensors(
+      "{\"" + weight_key +
+          R"(":{"dtype":"U8","shape":[144],"data_offsets":[0,144]}})",
+      packed_weight.size());
+  std::copy(
+      packed_weight.begin(),
+      packed_weight.end(),
+      safetensors.end() - packed_weight.size());
+  std::vector<testing::StoredMember> entries = {
+      {kProgramEntry, program_bytes},
+      {kSafeTensorsEntry, std::move(safetensors)},
+  };
+  if (!aliases.empty()) {
+    entries.push_back(
+        {kAliasesEntry, std::vector<uint8_t>(aliases.begin(), aliases.end())});
+  }
+  return std::make_shared<const Package>(
+      Package::load(OwnedBytes::from_vector(testing::make_zip(entries))));
 }
 
 inline std::shared_ptr<const Program> load_program(
@@ -461,5 +503,44 @@ class TestProgram {
   std::vector<std::pair<std::string, std::string>> mutations_;
   std::vector<flatbuffers::Offset<fbs::Method>> methods_;
 };
+
+struct FloatConstant {
+  std::string name;
+  std::string shape;
+  std::vector<float> values;
+};
+
+// A package of `program_bytes` holding float `constants`.
+inline std::shared_ptr<const Package> make_float_constant_package(
+    const std::vector<uint8_t>& program_bytes,
+    const std::vector<FloatConstant>& constants) {
+  std::string header = "{";
+  size_t offset = 0;
+  for (const auto& [name, shape, values] : constants) {
+    const size_t end = offset + values.size() * sizeof(float);
+    header += offset == 0 ? "\"" : ",\"";
+    header += name;
+    header += R"(":{"dtype":"F32","shape":[)";
+    header += shape;
+    header += R"(],"data_offsets":[)";
+    header += std::to_string(offset);
+    header += ',';
+    header += std::to_string(end);
+    header += "]}";
+    offset = end;
+  }
+  header += "}";
+  std::vector<uint8_t> safetensors = testing::make_safetensors(header, offset);
+  uint8_t* payload = safetensors.data() + safetensors.size() - offset;
+  for (const auto& [name, shape, values] : constants) {
+    std::memcpy(payload, values.data(), values.size() * sizeof(float));
+    payload += values.size() * sizeof(float);
+  }
+  return std::make_shared<const Package>(
+      Package::load(OwnedBytes::from_vector(testing::make_zip({
+          {kProgramEntry, program_bytes},
+          {kSafeTensorsEntry, std::move(safetensors)},
+      }))));
+}
 
 } // namespace ptn::testing
