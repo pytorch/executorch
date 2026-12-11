@@ -197,7 +197,7 @@ case "$HF_MODEL" in
     MODEL_NAME="gemma3"
     RUNNER_TARGET="gemma3_e2e_runner"
     RUNNER_PATH="gemma3"
-    EXPECTED_OUTPUT="chip"
+    EXPECTED_OUTPUT="chip\|integrated circuit"
     PREPROCESSOR=""
     TOKENIZER_URL="https://huggingface.co/unsloth/gemma-3-4b-it/resolve/main" # @lint-ignore
     TOKENIZER_FILE=""

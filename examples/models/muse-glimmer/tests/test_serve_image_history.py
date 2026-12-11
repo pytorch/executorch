@@ -192,6 +192,34 @@ def test_default_legacy_limit_and_http_validation():
     assert not prompts
 
 
+def test_adjacent_images_stay_contiguous_through_exact_id_replay():
+    client, prompts = client_for(
+        {"text": "Compared", "gen_ids": [777]},
+        {"text": "OK"},
+        max_images=2,
+    )
+    left, right = b"left-png", b"right-png"
+    messages = [user([text("Compare:"), image(left), image(right)])]
+    first = post(client, messages, session_id="pair")
+    assert first.status_code == 200, first.text
+    messages.extend([first.json()["choices"][0]["message"], user("Which one?")])
+    second = post(client, messages, session_id="pair")
+    assert second.status_code == 200, second.text
+
+    for prompt, replay in zip(prompts, [[], ["ids", "text"]], strict=True):
+        assert image_data(prompt) == [left, right]
+        assert [next(iter(s)) for s in prompt.segments] == [
+            "text",
+            "image",
+            "image",
+            "text",
+            *replay,
+        ]
+        assert prompt.segments[0]["text"].endswith("Compare:")
+        if replay:
+            assert prompt.segments[4] == {"ids": [777]}
+
+
 def test_marker_identity_is_request_local_and_exactly_once():
     request = ChatCompletionRequest(messages=[user([image(b"A"), image(b"B")])])
     _, old = serve._normalize_image_request(request, 2, 2)

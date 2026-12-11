@@ -24,7 +24,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 #                     └─ grouped + per-channel weight qparams
 #
 # If these cases are incorrectly marked supported, later rewrite/decomposition
-# passes fail with opaque _ExportedProgramGraphPassAdapter errors instead of a
+# passes fail with opaque ExportedProgramGraphPassAdapter errors instead of a
 # clear partition rejection.
 
 

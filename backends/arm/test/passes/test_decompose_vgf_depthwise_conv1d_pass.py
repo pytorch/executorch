@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from copy import deepcopy
+
 import pytest
 import torch
 from executorch.backends.arm.test.runner_utils import run_tosa_graph
@@ -120,7 +122,7 @@ def test_fp16_accumulation(values, weights, bias):
         if bias:
             module.conv.bias.fill_(1)
     value = torch.tensor(values, dtype=torch.float16).repeat(1, 16, 1)
-    expected = module(value)
+    expected = deepcopy(module).float()(value.float()).to(value.dtype)
     program = _transform(module, (value,)).exported_program()
     torch.testing.assert_close(program.module()(value), expected, rtol=0, atol=0)
     spec = TosaCompileSpec("TOSA-1.0+FP")
@@ -158,8 +160,10 @@ def test_dynamic_vgf_partitioning(dynamic_dim, dtype, groups, kernel):
         return
     executorch_program = program.to_backend(partitioner).to_executorch()
     runtime = _load_for_executorch_from_buffer(executorch_program.buffer)
+    reference = deepcopy(module).float()
     for size in (5, 12):
         shape = list(inputs[0].shape)
         shape[dynamic_dim] = size
         value = torch.randn(shape, dtype=dtype)
-        torch.testing.assert_close(runtime.forward((value,))[0], module(value))
+        expected = reference(value.float()).to(dtype)
+        torch.testing.assert_close(runtime.forward((value,))[0], expected)

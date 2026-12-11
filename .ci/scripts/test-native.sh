@@ -7,12 +7,14 @@
 
 set -euxo pipefail
 
-component="${1:?Usage: test-native.sh <runtime|cpu|ggml|vulkan> [cmake options]}"
+component="${1:?Usage: test-native.sh <runtime|cpu|ggml-cpu|ggml-cuda|ggml-rocm|ggml-metal|vulkan> [cmake options]}"
 shift
 build_dir="cmake-out/native-${component}"
-build_jobs="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
+# macOS has no nproc.
+build_jobs="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}"
 cmake_args=()
 targets=()
+test_regex=""
 
 case "${component}" in
   runtime)
@@ -33,7 +35,7 @@ case "${component}" in
     targets+=(native_cpu_engine_test cpu_plan_test run_classification_cpu native_cpu_sample_test)
     test_regex='^(native_cpu_engine|cpu_plan)_test$|^native_cpu_sample_test_static_float$'
     ;;
-  ggml)
+  ggml-cpu)
     cmake_args+=(
       -DEXECUTORCH_BUILD_NATIVE_GGML=ON
       -DEXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER=ON
@@ -50,6 +52,42 @@ case "${component}" in
     # TODO: run the other sample tests once they pass.
     targets+=(run_hf_llm_ggml run_whisper_ggml_cpu native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test)
     test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^native_ggml_sample_test_(act_quant|no_linear)$'
+    ;;
+  ggml-cuda)
+    cmake_args+=(
+      -DEXECUTORCH_BUILD_NATIVE_GGML=ON
+      -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
+      -DGGML_NATIVE=OFF
+      -DGGML_CUDA=ON
+      -DCMAKE_CUDA_ARCHITECTURES="${NATIVE_CUDA_ARCHITECTURES:-86}"
+    )
+    targets+=(run_hf_llm_ggml)
+    ;;
+  ggml-rocm)
+    rocm_llvm="${ROCM_PATH:-/opt/rocm}/lib/llvm/bin"
+    # ROCm's clang compiles the host code too: the HIP objects call compiler
+    # runtime helpers that an older host GCC's runtime lacks.
+    cmake_args+=(
+      -DEXECUTORCH_BUILD_NATIVE_GGML=ON
+      -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
+      -DGGML_NATIVE=OFF
+      -DGGML_HIP=ON
+      -DGPU_TARGETS="${NATIVE_HIP_ARCHITECTURES:-gfx950}"
+      -DCMAKE_C_COMPILER="${rocm_llvm}/clang"
+      -DCMAKE_CXX_COMPILER="${rocm_llvm}/clang++"
+      -DCMAKE_HIP_COMPILER="${rocm_llvm}/clang++"
+    )
+    targets+=(run_hf_llm_ggml)
+    ;;
+  ggml-metal)
+    cmake_args+=(
+      -DEXECUTORCH_BUILD_NATIVE_GGML=ON
+      -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
+      -DGGML_NATIVE=OFF
+      -DGGML_METAL=ON
+      -DGGML_METAL_EMBED_LIBRARY=ON
+    )
+    targets+=(run_hf_llm_ggml)
     ;;
   vulkan)
     cmake_args+=(
@@ -79,26 +117,34 @@ cmake -S . -B "${build_dir}" -G Ninja \
 cmake --build "${build_dir}" \
   --parallel "${build_jobs}" \
   --target "${targets[@]}"
-ctest --test-dir "${build_dir}" \
-  -R "${test_regex}" --output-on-failure --no-tests=error --timeout 120
+if [[ -n "${test_regex}" ]]; then
+  ctest --test-dir "${build_dir}" \
+    -R "${test_regex}" --output-on-failure --no-tests=error --timeout 120
+fi
 
-if [[ "${component}" == "ggml" ]]; then
+if [[ "${component}" == ggml* ]]; then
   export PYTHONPATH="${PWD}/src:${PYTHONPATH:-}"
   export FLATC_EXECUTABLE="${FLATC_EXECUTABLE:-${PWD}/${build_dir}/third-party/flatc_ep/bin/flatc}"
-  python .ci/scripts/test_native_llm_runner.py \
-    --runner "${build_dir}/backends/native/examples/hf_llm/runtime/run_hf_llm_ggml"
-  # native_batching_test skips without a package, so export one and fail if any
-  # case still skips.
-  toy_package="${PWD}/${build_dir}/native_batching_toy.ptn"
-  python backends/native/test/llm/batching/export_toy_llm.py "${toy_package}"
-  ET_NATIVE_BATCHING_PTN="${toy_package}" \
-    "${build_dir}/backends/native/test/native_batching_test" \
-    | tee "${build_dir}/native_batching_test.log"
-  if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
-    echo "native_batching_test skipped a case" >&2
-    exit 1
+  llm_runner="${build_dir}/backends/native/examples/hf_llm/runtime/run_hf_llm_ggml"
+  device=gpu
+  if [[ "${component}" == "ggml-cpu" ]]; then
+    device=cpu
+    python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"
+    # native_batching_test skips without a package, so export one and fail if any
+    # case still skips.
+    toy_package="${PWD}/${build_dir}/native_batching_toy.ptn"
+    python backends/native/test/llm/batching/export_toy_llm.py "${toy_package}"
+    ET_NATIVE_BATCHING_PTN="${toy_package}" \
+      "${build_dir}/backends/native/test/native_batching_test" \
+      | tee "${build_dir}/native_batching_test.log"
+    if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
+      echo "native_batching_test skipped a case" >&2
+      exit 1
+    fi
+    NATIVE_WHISPER_RUNNER="${PWD}/${build_dir}/backends/native/examples/audio/run_whisper_ggml_cpu" \
+      python -m pytest \
+      backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
   fi
-  NATIVE_WHISPER_RUNNER="${PWD}/${build_dir}/backends/native/examples/audio/run_whisper_ggml_cpu" \
-    python -m pytest \
-    backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
+  python .ci/scripts/test_native_muse_glimmer.py \
+    --runner "${llm_runner}" --device "${device}"
 fi
