@@ -148,6 +148,11 @@ class QuantizationRecipe:
                             training inputs may vary. Otherwise it is fixed to the
                             example inputs' batch size.
         method_names: Restrict quantization to these named entry points.
+        calibration_inputs_by_method: Representative inputs for individual methods,
+            overriding calibration_inputs_fn for those methods.
+        requires_calibration: Whether the PT2E quantizers need representative activation
+            statistics. Dynamic-only recipes can set this to False.
+        quantizer_transform: Optionally adapt the composed quantizer to each method.
         calibration_inputs_fn: Optional callable returning an iterable of input tuples used for
                                PTQ calibration. When None (default), the example inputs are used.
                                Ignored when is_qat=True.
@@ -209,6 +214,18 @@ class QuantizationRecipe:
     convert_kwargs: Dict[str, Any] = field(default_factory=dict)
 
     method_names: frozenset[str] | None = None
+    calibration_inputs_by_method: dict[str, Callable[[], Iterable[tuple]]] | None = None
+    requires_calibration: bool = True
+    # Adapt the composed backend quantizer to a particular method before prepare.
+    quantizer_transform: Callable[[str, Quantizer], Quantizer] | None = None
+
+    def calibration_factory_for(
+        self, method_name: str
+    ) -> Callable[[], Iterable[tuple]] | None:
+        """Return the method override, the default factory, or None to use example inputs."""
+        return (self.calibration_inputs_by_method or {}).get(
+            method_name, self.calibration_inputs_fn
+        )
 
     def get_quantizers(self) -> Optional[List[Quantizer]]:
         """
@@ -749,9 +766,30 @@ class ExportRecipe:
                 for r in backend_recipes
                 if r.quantization_recipe is not None
             ]
+            combined_quantization_recipe.requires_calibration = any(
+                r.requires_calibration for r in active if r.quantizers
+            )
             scopes = [r.method_names for r in active]
             cls._assert_scalar_fields_agree("method_names", scopes)
             combined_quantization_recipe.method_names = scopes[0]
+            transforms = [r.quantizer_transform for r in active if r.quantizers]
+            cls._assert_scalar_fields_agree("quantizer_transform", transforms)
+            combined_quantization_recipe.quantizer_transform = (
+                transforms[0] if transforms else None
+            )
+            calibration = {}
+            for recipe in active:
+                for name, factory in (
+                    recipe.calibration_inputs_by_method or {}
+                ).items():
+                    if name in calibration and calibration[name] is not factory:
+                        raise ValueError(
+                            f"Conflicting calibration inputs for method {name!r}"
+                        )
+                    calibration[name] = factory
+            combined_quantization_recipe.calibration_inputs_by_method = (
+                calibration or None
+            )
 
         combined_lowering_recipe = cls._combine_lowering_recipe(
             backend_recipes=backend_recipes,
