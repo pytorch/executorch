@@ -265,6 +265,27 @@ def test_cuda_worker_takes_the_vision_table(arguments, tmp_path):
     assert flags["--pos_embed_path"] == str(table)
 
 
+def test_kv_storage_reaches_the_worker_only_when_set(arguments):
+    default = serve_batching._worker_command(serve_batching._parse_args(arguments))
+    assert not any(flag.startswith("--kv_") for flag in default)
+    args = serve_batching._parse_args(
+        arguments + ["--kv-storage", "q4_gs32_zpf16", "--kv-quant-impl", "auto"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags["--kv_storage"] == "q4_gs32_zpf16"
+    assert flags["--kv_quant_impl"] == "auto"
+
+
+@pytest.mark.parametrize(
+    "extra", [["--kv-storage", "q4_gs32_zpf16"], ["--kv-quant-impl", "emulated"]]
+)
+def test_native_launcher_rejects_kv_storage(arguments, capsys, extra):
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(arguments + ["--backend", "native"] + extra)
+    assert error.value.code == 2
+    assert "need --backend mlx or cuda" in capsys.readouterr().err
+
+
 def test_native_worker_takes_its_engine_options(arguments):
     args = serve_batching._parse_args(
         arguments
