@@ -118,10 +118,11 @@ struct StagedView {
   std::optional<::mlx::core::Dtype> rows_dtype = std::nullopt;
 };
 
-// An attention over a staged write (a pinned kernel chain), or nullopt for
-// the cache's own.
-using StagedAttention =
-    std::function<std::optional<Tensor>(const StagedView& view)>;
+// An attention of `q`, the queries of the staged write's sequence (in a
+// batched step, that sequence's rows of the call's), over the staged write (a
+// pinned kernel chain), or nullopt for the cache's own.
+using StagedAttention = std::function<
+    std::optional<Tensor>(const StagedView& view, const Tensor& q)>;
 
 // For pinned attention kernels (MLXCacheKernels.h): attend_staged()
 // attends as MLXCache::attend() does, except that once the call's K/V is
@@ -134,7 +135,7 @@ using StagedAttention =
 // expose it.
 class MLXCacheStaging {
  public:
-  static constexpr const char* kFaceName = "mlx.MLXCacheStaging.v3";
+  static constexpr const char* kFaceName = "mlx.MLXCacheStaging.v4";
 
   virtual ~MLXCacheStaging() = default;
 
