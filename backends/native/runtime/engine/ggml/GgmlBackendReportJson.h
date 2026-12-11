@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <string>
@@ -84,13 +85,13 @@ inline void append_string(std::string& out, std::string_view text) {
         break;
       default:
         if (static_cast<unsigned char>(c) < 0x20) {
-          char escaped[7];
+          std::array<char, 7> escaped{};
           std::snprintf(
-              escaped,
-              sizeof(escaped),
+              escaped.data(),
+              escaped.size(),
               "\\u%04x",
               static_cast<unsigned>(static_cast<unsigned char>(c)));
-          out += escaped;
+          out += escaped.data();
         } else {
           out += c;
         }
