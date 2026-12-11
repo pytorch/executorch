@@ -144,9 +144,11 @@ fbcode_target(
     deps = [
         "//caffe2:torch",
         "//executorch/backends/native:lib",
-        "//executorch/backends/native/examples/audio:hf_whisper",
+        "//executorch/backends/native/examples/audio:whisper_runner_inputs",
         "//executorch/exir:lib",
-        "//executorch/exir/native:native",
+        "//executorch/extension/audio/export:export_core",
+        "//executorch/extension/audio/export:export_lowering",
+        "//executorch/extension/audio/export:whisper",
         "fbsource//third-party/pypi/transformers:transformers",
     ],
 )

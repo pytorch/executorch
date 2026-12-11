@@ -21,10 +21,11 @@ import re
 import time
 import wave
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import torch
+from executorch.examples.audio.flow_lm_programs import ExecuTorchPrograms
 
 MAX_CHUNK_TOKENS = 50  # the official runtime's sentence chunk size
 
@@ -111,52 +112,15 @@ class NoiseGenerator:
         return torch.tensor(out[:count], dtype=torch.float32)
 
 
-class ExecuTorchPrograms:
-    """Methods of an exported phonon.pte, run with the ExecuTorch pybindings."""
+def load_voice(path: str | Path) -> torch.Tensor:
+    """Speaker latents [1, T, D] from a Phonon voice `.safetensors` file
+    (stored as speaker_wavs [1, D, T])."""
+    from safetensors.torch import load_file
 
-    def __init__(self, model_path: str, data_path: Optional[str] = None):
-        # Kernels for llama::sdpa_with_kv_cache (CPU backends) and quantized ops.
-        import executorch.extension.llm.custom_ops.custom_ops  # noqa: F401
-        from executorch.extension.pybindings.portable_lib import _load_for_executorch
-
-        try:
-            import executorch.kernels.quantized  # noqa: F401
-        except ImportError:
-            pass
-        self.module = _load_for_executorch(model_path, data_path=data_path)
-
-    def __call__(self, method: str, inputs: Sequence[torch.Tensor]) -> List:
-        return list(self.module.run_method(method, [x.contiguous() for x in inputs]))
-
-    def constant(self, name: str):
-        return self.module.run_method(name, [])[0]
-
-    def mimi_zero_state(self) -> List[torch.Tensor]:
-        meta = self.module.method_meta("mimi_decode")
-        return [
-            torch.zeros(tuple(meta.input_tensor_meta(i).sizes()))
-            for i in range(1, meta.num_inputs())
-        ]
-
-
-class EagerPrograms:
-    """The same methods as eager PyTorch modules (for parity checks)."""
-
-    def __init__(self, programs: dict, metadata: dict):
-        self.programs, self.metadata = programs, metadata
-
-    def __call__(self, method: str, inputs: Sequence[torch.Tensor]) -> List:
-        with torch.no_grad():
-            out = self.programs[method](*inputs)
-        return [t.clone() for t in (out if isinstance(out, tuple) else (out,))]
-
-    def constant(self, name: str):
-        return self.metadata[name]
-
-    def mimi_zero_state(self) -> List[torch.Tensor]:
-        from executorch.examples.models.phonon.model import mimi_zero_state
-
-        return mimi_zero_state(self.programs["mimi_decode"].cfg)
+    tensors = load_file(str(path))
+    if list(tensors) != ["speaker_wavs"]:
+        raise ValueError(f"{path}: expected one tensor named speaker_wavs")
+    return tensors["speaker_wavs"].float().transpose(1, 2).contiguous()
 
 
 def load_tokenizer(path: str | Path) -> Callable[[str], List[int]]:
@@ -285,8 +249,6 @@ def main():
     )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
-
-    from executorch.examples.models.phonon.model import load_voice
 
     model_dir = Path(args.model).parent
     t0 = time.perf_counter()

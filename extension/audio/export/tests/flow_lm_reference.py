@@ -4,17 +4,18 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Straightforward eager Phonon for tests: interleaved RoPE on the original
-in_proj layout, a growing KV cache, and Python-side streaming state, written
-to follow the official runtime operation by operation. The export programs in
-model.py must compute the same function."""
+"""Eager FlowLM and Mimi references for the streaming export tests.
+
+Use interleaved RoPE, a growing KV cache, and Python-side codec state.
+"""
 
 import math
 
 import torch
 import torch.nn.functional as F
 
-from executorch.examples.models.phonon.model import Phonon, rope_inv_freq
+from executorch.extension.audio.export.components.transformer import rope_inv_freq
+from executorch.extension.audio.export.flow_lm.model import FlowLMModel
 
 
 def rope_interleaved(x, pos, max_period):
@@ -27,7 +28,7 @@ def rope_interleaved(x, pos, max_period):
 
 
 class FlowLMReference:
-    def __init__(self, model: Phonon):
+    def __init__(self, model: FlowLMModel):
         assert model.rope_layout == "interleaved"
         self.m, self.cfg = model.flow_lm, model.cfg
         with torch.no_grad():
@@ -98,7 +99,7 @@ def _convtr_stream(convtr, x, partial):
 class MimiReference:
     """Streaming Mimi decoder; decode() takes any number of frames."""
 
-    def __init__(self, model: Phonon):
+    def __init__(self, model: FlowLMModel):
         assert model.rope_layout == "interleaved"
         cfg, m = model.cfg, model.mimi
         self.cfg, self.m, self.lm = cfg, m, model.flow_lm

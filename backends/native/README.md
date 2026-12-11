@@ -539,21 +539,35 @@ cmake -S . -B cmake-out -DCMAKE_BUILD_TYPE=Release \
 cmake --build cmake-out --target run_whisper_ggml_cpu
 cmake --install cmake-out --prefix install
 install/bin/run_whisper_ggml_cpu --cpu_threads 4 \
-  --package whisper_tiny.ptn --input input_features.bin \
+  --package whisper_native/whisper.ptn --input input_features.bin \
   --prompt prompt_ids.txt --expected expected_ids.txt --eos_ids 50257
 ```
 
-Export the `.ptn` with
-[`export_hf_whisper.py`](examples/audio/export_hf_whisper.py); `--dump_dir` also
-writes the log-mel input, forced prompt, and eager greedy ids, and the exporter
-prints the model's EOS ids. The runner projects cross-attention K/V once, then
+The audio CLI writes the Native program, tokenizer, and generation config
+to one directory. This command also embeds reference calls in the program.
+
+```sh
+python -m executorch.extension.audio.export \
+  --model openai/whisper-tiny --out-dir whisper_native --with-test-vectors
+```
+
+The runner above consumes raw log-mel features, prompt IDs and greedy
+reference IDs. Generate those files for the same checkpoint using the
+runner's eager reference helper.
+
+```sh
+python -m executorch.backends.native.examples.audio.whisper_runner_inputs \
+  --model openai/whisper-tiny --out-dir .
+```
+
+The runner projects cross-attention K/V once, then
 preserves those inputs and its self-attention cache across prefill and decode,
 including GGML graph rebuilds. It greedily decodes until EOS or
-`--max_new_tokens` (default 32, matching the exporter), capped by the remaining
+`--max_new_tokens` (default 32, matching the reference helper), capped by the remaining
 decoder context. `--max_cached_graphs` defaults to 1; 0 rebuilds each call.
 When `--expected` is given, it exits nonzero if the generated ids differ from
-the reference. Use the same `--max_new_tokens` value when exporting reference
-vectors and running the comparison.
+the reference. Set the same limit with `--max-new-tokens` on the reference
+helper and `--max_new_tokens` on the runner.
 
 ## Native LLM runner
 

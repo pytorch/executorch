@@ -73,6 +73,22 @@ optimum-cli export executorch \
 This command generates:
 - `model.pte` — Compiled Whisper model (includes Metal kernel blob)
 
+#### Audio exporter
+
+The unified audio exporter writes a Native package with `encoder`, `cross_kv`,
+and `decoder`. Compute log-mel features outside the model and pass the
+float32 feature tensor to `encoder`.
+
+```bash
+python -m executorch.extension.audio.export \
+  --model openai/whisper-tiny --out-dir whisper_native
+```
+
+The directory contains `whisper.ptn`, `tokenizer.json`, and
+`generation_config.json`. Add `--with-test-vectors` to embed reference calls
+in the Native package. With `--backend portable` or `--backend xnnpack`, the
+same flag writes `whisper.bpte` beside `whisper.pte`.
+
 ### Preprocessor
 
 Export a preprocessor to convert raw audio to mel-spectrograms:

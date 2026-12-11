@@ -11,64 +11,37 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
-from executorch.examples.models.phonon.model import mimi_zero_state
-from executorch.examples.models.phonon.run_phonon import (
-    EagerPrograms,
-    ExecuTorchPrograms,
+import executorch.extension.llm.custom_ops.custom_ops  # noqa: F401
+from executorch.extension.audio.export.tests.flow_lm_fixtures import (
+    random_model,
+    tiny_config,
 )
-from executorch.examples.models.phonon.tests.reference import (
+from executorch.extension.audio.export.tests.flow_lm_reference import (
     FlowLMReference,
     MimiReference,
 )
-from executorch.examples.models.pocket_tts.export_pocket_tts import lower_pocket_tts
-from executorch.examples.models.pocket_tts.model import (
-    build_programs,
-    load_voice,
-    PocketConfig,
+from executorch.extension.pybindings.portable_lib import _load_for_executorch
+from executorch.extension.audio.export.adapter import TargetProfile
+from executorch.extension.audio.export.lowering import lower
+from executorch.extension.audio.export.mimi import mimi_zero_state
+from executorch.extension.audio.export.pocket_tts.adapter import Adapter
+from executorch.extension.audio.export.quantization import QuantPlan, quantize
+from executorch.extension.audio.export.pocket_tts.model import (
     PocketTTS,
     TimeVarianceNorm,
 )
-from executorch.examples.models.pocket_tts.run_pocket_tts import prepare_text
+from executorch.extension.audio.export.pocket_tts.voice import load_voice
 from safetensors.torch import save_file
 from torch.nn import functional as F
 from torchao.quantization import IntxUnpackedToInt8Tensor
 
 
-def tiny_config() -> PocketConfig:
-    return PocketConfig(
-        dim=64,
-        num_heads=2,
-        num_layers=2,
-        ffn_dim=128,
-        flow_dim=32,
-        flow_depth=2,
-        latent_dim=8,
-        text_bins=50,
-        sample_rate=1600,
-        frame_rate=50.0,
-        mimi_dim=32,
-        n_filters=8,
-        ratios=(2, 2),
-        mimi_heads=2,
-        mimi_layers=2,
-        mimi_ffn_dim=64,
-        mimi_context=12,
-        max_context=64,
-        max_prefill=16,
-    )
-
-
-def random_model() -> PocketTTS:
-    torch.manual_seed(7)
-    model = PocketTTS(tiny_config()).eval().requires_grad_(False)
-    for parameter in model.parameters():
-        parameter.copy_(torch.randn_like(parameter) * 0.2)
-    return model
+TINY = tiny_config("pocket_tts")
 
 
 class PocketTTSTest(unittest.TestCase):
     def test_time_condition_uses_sample_variance(self):
-        model = random_model()
+        model = random_model(TINY)
         flow = model.flow_lm.flow_net
         expected = []
         for embed, time in zip(flow.time_embed, (0.0, 1.0)):
@@ -88,7 +61,7 @@ class PocketTTSTest(unittest.TestCase):
         )
 
     def test_checkpoint_is_strict_except_voice_encoder(self):
-        model = random_model()
+        model = random_model(TINY)
         state = model.state_dict()
         state["mimi.encoder.unused"] = torch.zeros(1)
         state["flow_lm.speaker_proj_weight"] = torch.zeros(1)
@@ -112,12 +85,14 @@ class PocketTTSTest(unittest.TestCase):
                 PocketTTS.from_checkpoint(path, model.cfg)
 
     def test_streaming_programs_match_interleaved_reference(self):
-        model = random_model()
+        model = random_model(TINY)
         reference = FlowLMReference(model)
         mimi_model = copy.deepcopy(model)
         mimi_model.cfg = replace(model.cfg, mimi_context=model.cfg.mimi_context - 1)
         mimi = MimiReference(mimi_model)
-        programs = build_programs(copy.deepcopy(model).to_half_split_rope(), "sdpa")
+        programs = (
+            Adapter().prepare(model, TargetProfile.for_backend("portable")).modules
+        )
         pos, previous, state = 0, None, mimi_zero_state(model.cfg)
         prompt = torch.randn(1, 7, model.cfg.dim)
         reference.prompt(prompt)
@@ -139,19 +114,25 @@ class PocketTTSTest(unittest.TestCase):
             pos += 1
 
     def test_xnnpack_program_runs_from_file(self):
-        model = random_model().to_half_split_rope()
-        reference = EagerPrograms(build_programs(copy.deepcopy(model), "sdpa"), {})
-        program, delegation, metadata = lower_pocket_tts(model)
+        model = random_model(TINY).to_half_split_rope()
+        bundle = Adapter().prepare(model, TargetProfile.for_backend("xnnpack"))
+        reference = (
+            Adapter().prepare(model, TargetProfile.for_backend("portable")).modules
+        )
+        result = lower(bundle)
+        program = result.program.get_executorch_program_manager()
+        delegation = result.description["delegation"]
         self.assertGreater(delegation["flow_lm"]["delegated_nodes"], 0)
         self.assertGreater(delegation["mimi_decode"]["delegated_nodes"], 0)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "pocket_tts.pte"
             with path.open("wb") as output:
                 program.write_to_file(output)
-            runtime = ExecuTorchPrograms(str(path))
-            self.assertEqual(runtime.constant("eos_threshold"), -4.0)
+            runtime = _load_for_executorch(str(path))
+            self.assertEqual(runtime.run_method("eos_threshold", [])[0], -4.0)
             torch.testing.assert_close(
-                runtime.constant("bos_embeds"), metadata["bos_embeds"]
+                runtime.run_method("bos_embeds", [])[0],
+                bundle.constant_tensors["bos_embeds"],
             )
             actual_state, expected_state = mimi_zero_state(model.cfg), mimi_zero_state(
                 model.cfg
@@ -162,22 +143,20 @@ class PocketTTSTest(unittest.TestCase):
                 if seq == 3:
                     pos = 0
                 tokens = torch.arange(seq).reshape(1, seq)
-                embeds = runtime("text_embed", (tokens,))[0]
-                torch.testing.assert_close(
-                    embeds, reference("text_embed", (tokens,))[0]
-                )
+                embeds = runtime.run_method("text_embed", (tokens,))[0]
+                torch.testing.assert_close(embeds, reference["text_embed"](tokens))
                 inputs = (
                     embeds,
                     torch.tensor([pos]),
                     torch.randn(1, model.cfg.latent_dim),
                 )
-                actual = runtime("flow_lm", inputs)
-                expected = reference("flow_lm", inputs)
+                actual = runtime.run_method("flow_lm", inputs)
+                expected = reference["flow_lm"](*inputs)
                 for got, want in zip(actual, expected):
                     torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
                 inputs = (expected[0][:, None],)
-                decoded = runtime("mimi_decode", (*inputs, *actual_state))
-                eager = reference("mimi_decode", (*inputs, *expected_state))
+                decoded = runtime.run_method("mimi_decode", (*inputs, *actual_state))
+                eager = reference["mimi_decode"](*inputs, *expected_state)
                 for got, want in zip(decoded, eager):
                     torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
                 actual_state = [value.clone() for value in decoded[1:]]
@@ -185,13 +164,19 @@ class PocketTTSTest(unittest.TestCase):
                 pos += seq
 
     def test_quantized_xnnpack_prefill_decode_and_reset(self):
-        for quantize in ("4bit", "8bit"):
+        for scheme in ("8da4w", "8da8w"):
             with self.subTest(
-                quantize=quantize
+                scheme=scheme
             ), tempfile.TemporaryDirectory() as directory:
-                model = random_model().to_half_split_rope()
-                reference = build_programs(model, "sdpa")["flow_lm"]
-                program, delegation, _ = lower_pocket_tts(model, "xnnpack", quantize)
+                model = random_model(TINY).to_half_split_rope()
+                bundle = Adapter().prepare(model, TargetProfile.for_backend("xnnpack"))
+                quantized = quantize(
+                    bundle, QuantPlan(linear=scheme, methods={"flow_lm"})
+                )
+                reference = copy.deepcopy(quantized.bundle.modules["flow_lm"])
+                result = lower(quantized)
+                program = result.program.get_executorch_program_manager()
+                delegation = result.description["delegation"]
                 self.assertFalse(
                     any(
                         "quant" in op
@@ -201,8 +186,8 @@ class PocketTTSTest(unittest.TestCase):
                 path = Path(directory) / "pocket_tts.pte"
                 with path.open("wb") as output:
                     program.write_to_file(output)
-                runtime = ExecuTorchPrograms(str(path))
-                if quantize == "4bit":
+                runtime = _load_for_executorch(str(path))
+                if scheme == "8da4w":
                     # XNNPACK stores INT4 group scales in BF16.
                     for parameter in reference.parameters():
                         if isinstance(parameter, IntxUnpackedToInt8Tensor):
@@ -217,14 +202,14 @@ class PocketTTSTest(unittest.TestCase):
                         torch.randn(1, model.cfg.latent_dim),
                     )
                     for actual, expected in zip(
-                        runtime("flow_lm", args), reference(*args)
+                        runtime.run_method("flow_lm", args), reference(*args)
                     ):
                         torch.testing.assert_close(
                             actual, expected, atol=1e-4, rtol=1e-4
                         )
                     pos += seq
 
-    def test_voice_and_text_inputs(self):
+    def test_voice_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "voice.safetensors"
             voice = torch.randn(1, 5, 64)
@@ -235,10 +220,3 @@ class PocketTTSTest(unittest.TestCase):
             save_file({"speaker_wavs": voice}, str(path))
             with self.assertRaisesRegex(ValueError, "audio_prompt"):
                 load_voice(path, 64)
-        self.assertEqual(prepare_text(" hello "), ("        Hello.", 5))
-        self.assertEqual(
-            prepare_text("This is a longer test sentence!"),
-            ("This is a longer test sentence!", 3),
-        )
-        with self.assertRaisesRegex(ValueError, "empty"):
-            prepare_text("  ")

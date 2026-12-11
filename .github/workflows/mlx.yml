@@ -612,10 +612,10 @@ jobs:
         # Disable HF Xet storage to avoid stalled downloads on CI runners
         export HF_HUB_DISABLE_XET=1
         ${CONDA_RUN} python install_executorch.py > /dev/null
-        ${CONDA_RUN} pip install safetensors tokenizers huggingface_hub
-        ${CONDA_RUN} python -m pytest examples/models/phonon/tests -q
-        ${CONDA_RUN} python -m executorch.examples.models.phonon.export_phonon \
-          --backend mlx --output-dir phonon_exports/mlx
+        ${CONDA_RUN} pip install safetensors tokenizers huggingface_hub "transformers>=5.26"
+        ${CONDA_RUN} python -m pytest extension/audio/export/tests/test_phonon.py examples/models/phonon/test_run_phonon.py -q
+        ${CONDA_RUN} python -m executorch.extension.audio.export --model gradium/phonon-31m-en \
+          --backend mlx --out-dir phonon_exports/mlx
         ${CONDA_RUN} make phonon-mlx
         BIN_DIR=cmake-out/examples/models/phonon
         test -f "${BIN_DIR}/mlx.metallib"

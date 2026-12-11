@@ -32,44 +32,12 @@ from executorch.extension.audio.export.quantization import (
     quantize,
 )
 from executorch.extension.audio.export.phonon import model as phonon
-from executorch.extension.audio.export.pocket_tts import model as pocket
 from executorch.extension.audio.export.registry import specs
+from executorch.extension.audio.export.tests.flow_lm_fixtures import (
+    random_model,
+    tiny_config,
+)
 from torchao.quantization.granularity import PerGroup
-
-
-def _random_model(family):
-    model_cls, config_cls = (
-        (pocket.PocketTTS, pocket.PocketConfig)
-        if family == "pocket_tts"
-        else (phonon.Phonon, phonon.PhononConfig)
-    )
-    cfg = config_cls(
-        dim=64,
-        num_heads=2,
-        num_layers=2,
-        ffn_dim=128,
-        flow_depth=2,
-        **({"duration_dim": 16} if family == "phonon" else {}),
-        latent_dim=8,
-        text_bins=50,
-        sample_rate=1600,
-        frame_rate=50.0,
-        mimi_dim=32,
-        n_filters=8,
-        ratios=(2, 2),
-        mimi_heads=2,
-        mimi_layers=2,
-        mimi_ffn_dim=64,
-        mimi_context=12,
-        max_context=64,
-        max_prefill=16,
-        **({"flow_dim": 32} if family == "pocket_tts" else {}),
-    )
-    torch.manual_seed(7)
-    model = model_cls(cfg).eval().requires_grad_(False)
-    for parameter in model.parameters():
-        parameter.copy_(torch.randn_like(parameter) * 0.2)
-    return model
 
 
 def _native_package(model, **options):
@@ -87,7 +55,7 @@ class FlowLMExportTest(unittest.TestCase):
 
         for family in ("phonon", "pocket_tts"):
             adapter = next(s for s in specs() if s.name == family).adapter()
-            model = _random_model(family)
+            model = random_model(tiny_config(family))
             for backend in ("native", "portable"):
                 with self.subTest(family=family, backend=backend):
                     bundle = adapter.prepare(model, TargetProfile.for_backend(backend))
@@ -117,7 +85,7 @@ class FlowLMExportTest(unittest.TestCase):
             interleaved_to_half_split,
         )
 
-        model = _random_model("phonon")
+        model = random_model(tiny_config("phonon"))
         projection = model.flow_lm.transformer.layers[0].self_attn.in_proj
         quantize_(
             projection,
@@ -140,7 +108,7 @@ class FlowLMExportTest(unittest.TestCase):
         for family in ("phonon", "pocket_tts"):
             with self.subTest(family=family):
                 adapter = next(s for s in specs() if s.name == family).adapter()
-                model = _random_model(family)
+                model = random_model(tiny_config(family))
                 cfg = model.cfg
                 methods = adapter.prepare(
                     model, TargetProfile.for_backend("native")
@@ -181,7 +149,7 @@ class FlowLMExportTest(unittest.TestCase):
     def test_package_methods_state_and_constants(self):
         for family in ("phonon", "pocket_tts"):
             with self.subTest(family=family), tempfile.TemporaryDirectory() as tmp:
-                model = _random_model(family)
+                model = random_model(tiny_config(family))
                 cfg = model.cfg
                 path = str(Path(tmp) / f"{family}.ptn")
                 _native_package(model).save(path)
@@ -238,7 +206,7 @@ class FlowLMExportTest(unittest.TestCase):
     def test_int4_scope_and_group_size(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "pocket_tts.ptn")
-            model = _random_model("pocket_tts")
+            model = random_model(tiny_config("pocket_tts"))
             with self.assertRaisesRegex(ValueError, "scheme"):
                 _native_package(model, linear="invalid")
             _native_package(

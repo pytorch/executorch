@@ -26,7 +26,6 @@ Generation runs four programs that the audio exporter captures as methods of one
 """
 
 import json
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Tuple
@@ -223,17 +222,6 @@ class Phonon(FlowLMModel):
         if cfg is None:
             cfg = PhononConfig.from_json(path.parent / "config.json")
         return cls(cfg).load_weights(path, TRAINING_ONLY_PREFIXES)
-
-
-def load_voice(path: str | Path) -> torch.Tensor:
-    """Speaker latents [1, T, D] from a Phonon voice `.safetensors` file
-    (stored as speaker_wavs [1, D, T])."""
-    from safetensors.torch import load_file
-
-    tensors = load_file(str(path))
-    if list(tensors) != ["speaker_wavs"]:
-        raise ValueError(f"{path}: expected one tensor named speaker_wavs")
-    return tensors["speaker_wavs"].float().transpose(1, 2).contiguous()
 
 
 # ---------------------------------------------------------------------------

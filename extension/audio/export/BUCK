@@ -137,6 +137,7 @@ fbcode_target(
         "pocket_tts/adapter.py",
         "pocket_tts/model.py",
         "pocket_tts/spec.py",
+        "pocket_tts/voice.py",
     ],
     visibility = ["PUBLIC"],
     deps = [
@@ -221,7 +222,17 @@ fbcode_target(
 fbcode_target(
     _kind = runtime.python_test,
     name = "test_flow_lm",
-    srcs = ["test_flow_lm.py"],
+    srcs = [
+        "test_flow_lm.py",
+        "tests/flow_lm_fixtures.py",
+        "tests/flow_lm_reference.py",
+        "tests/test_phonon.py",
+        "tests/test_pocket_tts.py",
+    ],
+    env = {
+        "MKL_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+    },
     preload_deps = ["//executorch/extension/llm/custom_ops:custom_ops_aot_lib"],
     deps = [
         ":audio_components",
@@ -230,6 +241,9 @@ fbcode_target(
         ":mimi",
         "//caffe2:torch",
         "//executorch/backends/native:lib",
+        "//executorch/backends/xnnpack/test/tester:tester",
+        "//executorch/extension/pybindings:portable_lib",
+        "fbsource//third-party/pypi/safetensors:safetensors",
         "//executorch/exir/native:native",
         "//executorch/exir:lib",
     ],

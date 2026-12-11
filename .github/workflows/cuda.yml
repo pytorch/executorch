@@ -924,10 +924,10 @@ jobs:
         bash ./install_executorch.sh
         conda install -y -c conda-forge 'libstdcxx-ng>=12'
         export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
-        pip install safetensors tokenizers huggingface_hub
-        python -m pytest examples/models/phonon/tests -q
-        python -m executorch.examples.models.phonon.export_phonon \
-          --backend cuda --output-dir phonon_exports/cuda
+        pip install safetensors tokenizers huggingface_hub "transformers>=5.26"
+        python -m pytest extension/audio/export/tests/test_phonon.py examples/models/phonon/test_run_phonon.py -q
+        python -m executorch.extension.audio.export --model gradium/phonon-31m-en \
+          --backend cuda --out-dir phonon_exports/cuda
         make phonon-cuda
         cmake-out/examples/models/phonon/phonon_runner \
           --model_path phonon_exports/cuda/phonon.pte \

@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import ClassVar
 
 import torch
-from safetensors.torch import load_file
 from torch import nn
 
 from ..components.flow_lm import FlowNet
@@ -104,15 +103,3 @@ class PocketTTS(FlowLMModel):
         return cls(cfg).load_weights(
             Path(checkpoint), ENCODER_PREFIXES, ("flow_lm.speaker_proj_weight",)
         )
-
-
-def load_voice(path: str | Path, dim: int) -> torch.Tensor:
-    tensors = load_file(str(path))
-    if set(tensors) != {"audio_prompt"}:
-        raise ValueError("Expected a Pocket catalog voice with one audio_prompt tensor")
-    voice = tensors["audio_prompt"].float().contiguous()
-    if voice.ndim != 3 or voice.shape[0] != 1 or voice.shape[2] != dim:
-        raise ValueError(f"Expected audio_prompt shape [1, T, {dim}]")
-    if voice.shape[1] == 0 or not torch.isfinite(voice).all():
-        raise ValueError("audio_prompt must be nonempty and finite")
-    return voice
