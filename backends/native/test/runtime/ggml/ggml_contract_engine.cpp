@@ -45,6 +45,7 @@ ContractEngine contract_engine() {
       .features =
           {.shares_constants = true,
            .rows_buffers = true,
+           .cpu_thread_policy = true,
            .dynamic_shapes = true,
            .loads_gguf = true},
       .make_host = []() -> std::unique_ptr<EngineHost> {

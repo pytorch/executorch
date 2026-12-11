@@ -186,6 +186,11 @@ class GgmlEngineHost final : public EngineHost {
       ScalarType dtype,
       int64_t rows,
       int64_t row_elements) override;
+  void copy_rows(
+      const RowsBuffer& from,
+      RowRange rows,
+      RowsBuffer& to,
+      int64_t first_row) override;
 
   // Shares constants another context of this host exported: a candidate whose
   // local constant has the source's metadata and package bytes, and whose
@@ -197,6 +202,12 @@ class GgmlEngineHost final : public EngineHost {
       std::shared_ptr<const Package> package,
       const EngineContextOptions& options,
       SharedConstantCandidates candidates) override;
+  std::unique_ptr<EngineContext> create_context_sharing_constants_with_policy(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options,
+      SharedConstantCandidates candidates,
+      const EngineExecutionPolicy& policy) override;
 
   std::unique_ptr<GgmlEngineContext> create_ggml_context(
       std::shared_ptr<const Program> program,
@@ -230,6 +241,9 @@ class GgmlEngineContext final : public EngineContext {
   std::vector<std::string> shared_constant_keys() const override;
 
   size_t materialized_constant_bytes() const;
+  // The CPU threads its executables' CPU backends run on, from the host's
+  // options and the context's execution policy; 0: ggml's default.
+  int cpu_threads() const;
   // Bytes of the distinct constants bound to another context's storage
   // rather than loaded; materialized_constant_bytes() excludes them.
   size_t deduped_constant_bytes() const;
