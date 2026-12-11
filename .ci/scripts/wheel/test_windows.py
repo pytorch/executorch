@@ -94,9 +94,9 @@ def test_the_openvino_delegate_runs() -> None:
         "install",
         f"executorch[openvino]=={importlib.metadata.version('executorch')}",
     ]
-    # The same bound as the python_version marker on the openvino extra.
     subprocess.run(install, check=True)
     importlib.invalidate_caches()
+    # The same bound as the python_version marker on the openvino extra.
     if sys.version_info >= (3, 15):
         assert (
             importlib.util.find_spec("openvino") is None
@@ -106,6 +106,9 @@ def test_the_openvino_delegate_runs() -> None:
             "installs no runtime and the delegate cannot load here."
         )
         return
+    assert (
+        importlib.util.find_spec("nncf") is None
+    ), "nncf is installed, so the run below would not test the no-nncf path"
     subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--openvino"], check=True
     )

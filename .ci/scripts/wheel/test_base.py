@@ -52,8 +52,8 @@ def test_a_model_runs_through_the_openvino_delegate(required: bool = False) -> N
     The OpenVINO runtime is not part of the wheel. It comes from the openvino extra, so a
     default install cannot run this and says so rather than passing quietly. Where the runtime
     is present the export and the comparison are the point of the check, and a failure there
-    is a real one. A caller that installed the export stack passes required=True, so a missing
-    piece fails instead of skipping.
+    is a real one. A caller that installed the openvino extra passes required=True, so a
+    missing runtime fails instead of skipping.
     """
     import torch
     from executorch.exir import to_edge_transform_and_lower
