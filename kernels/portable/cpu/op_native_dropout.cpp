@@ -55,17 +55,21 @@ std::tuple<Tensor&, Tensor&> native_dropout_out(
         mask_data_ptr[ii] = dist(gen) >= prob;
       }
     }
+    // As in ATen, use a zero scale when prob == 1 to avoid dividing by zero.
+    const double scale = prob < 1 ? 1.0 / (1.0 - prob) : 0.0;
     ET_SWITCH_FLOATHBF16_TYPES(
         input.scalar_type(), ctx, op_name, CTYPE_COMPUTE, [&]() {
+          const auto scale_val = static_cast<CTYPE_COMPUTE>(scale);
           utils::apply_bitensor_elementwise_fn<
               CTYPE_COMPUTE,
               op_name,
               utils::SupportedTensorDtypes::SAME_AS_COMMON>(
-              [](const CTYPE_COMPUTE val, const CTYPE_COMPUTE mask_val) {
+              [scale_val](
+                  const CTYPE_COMPUTE val, const CTYPE_COMPUTE mask_val) {
                 if (!mask_val) {
                   return static_cast<CTYPE_COMPUTE>(0);
                 }
-                return val;
+                return val * scale_val;
               },
               ctx,
               input,

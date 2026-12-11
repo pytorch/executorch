@@ -6,13 +6,19 @@
 
 # pyre-unsafe
 
+import io
 import math
 import os
+import sys
 import tempfile
+import types
 import unittest
+import warnings
 from typing import Dict, Tuple
+from unittest.mock import patch
 
 import executorch.exir.tests.models as models
+import pandas as pd
 
 import torch
 from executorch.devtools import generate_etrecord, parse_etrecord
@@ -28,6 +34,7 @@ from executorch.devtools.etdump import schema_flatcc as flatcc
 
 from executorch.devtools.etrecord.tests.etrecord_test import TestETRecord
 from executorch.devtools.inspector._inspector_utils import (
+    _parse_tensor_value,
     calculate_cosine_similarity,
     calculate_mse,
     calculate_snr,
@@ -35,6 +42,7 @@ from executorch.devtools.inspector._inspector_utils import (
     compare_results,
     convert_to_float_tensor,
     create_debug_handle_to_op_node_mapping,
+    display_or_print_df,
     EDGE_DIALECT_GRAPH_KEY,
     find_op_names,
     find_populated_event,
@@ -154,6 +162,59 @@ class TestInspectorUtils(unittest.TestCase):
             profile_event=profile_event, debug_event=debug_event, allocation_event=None
         )
         self.assertEqual(find_populated_event(event), profile_event)
+
+    def test_parse_tensor_value_decodes_half_bfloat16_and_uint(self):
+        cases = [
+            (
+                flatcc.ScalarType.HALF,
+                torch.tensor([1.5, 2.5, 3.5, 4.5], dtype=torch.float16),
+            ),
+            (
+                flatcc.ScalarType.BFLOAT16,
+                torch.tensor([1.5, 2.5, 3.5, 4.5], dtype=torch.bfloat16),
+            ),
+            (
+                flatcc.ScalarType.UINT32,
+                torch.tensor([1, 2, 3, 4000000000], dtype=torch.uint32),
+            ),
+            (
+                flatcc.ScalarType.UINT64,
+                torch.tensor([1, 2, 3, 18000000000000000000], dtype=torch.uint64),
+            ),
+        ]
+        for scalar_type, expected in cases:
+            with self.subTest(scalar_type=scalar_type):
+                tensor = flatcc.Tensor(
+                    scalar_type=scalar_type,
+                    sizes=[4],
+                    strides=[1],
+                    offset=0,
+                )
+                parsed = _parse_tensor_value(tensor, bytes(expected.untyped_storage()))
+                self.assertEqual(parsed.dtype, expected.dtype)
+                self.assertTrue(torch.equal(parsed, expected))
+                # A missing debug buffer still reports the recorded dtype.
+                self.assertEqual(
+                    _parse_tensor_value(tensor, None).dtype, expected.dtype
+                )
+
+    def test_parse_tensor_value_rejects_unsupported_scalar_types(self):
+        # ETDump stores no scale or zero point, so quantized tensors cannot
+        # be decoded from the raw bytes. Float8 types have no decoding
+        # entry yet.
+        for scalar_type in (
+            flatcc.ScalarType.QINT8,
+            flatcc.ScalarType.FLOAT8E4M3FN,
+        ):
+            with self.subTest(scalar_type=scalar_type):
+                tensor = flatcc.Tensor(
+                    scalar_type=scalar_type,
+                    sizes=[4],
+                    strides=[1],
+                    offset=0,
+                )
+                with self.assertRaises(RuntimeError):
+                    _parse_tensor_value(tensor, b"\x01\x02\x03\x04")
 
     def test_is_inference_output_equal_returns_false_for_different_tensor_values(self):
         self.assertFalse(
@@ -278,6 +339,27 @@ class TestInspectorUtils(unittest.TestCase):
                 os.chdir(cwd)
             self.assertEqual(os.listdir(tmp_dir), [])
         self.assertEqual(plt.get_fignums(), [])
+
+    def test_display_or_print_df_in_ipython(self):
+        displayed = []
+        fake_display = types.ModuleType("IPython.display")
+        fake_display.display = displayed.append
+        fake_ipython = types.ModuleType("IPython")
+        fake_ipython.get_ipython = lambda: object()
+        fake_ipython.display = fake_display
+        out = io.StringIO()
+        with patch.dict(
+            sys.modules, {"IPython": fake_ipython, "IPython.display": fake_display}
+        ), warnings.catch_warnings():
+            # Styler.applymap is deprecated in pandas 2.1 and removed in 3.0.
+            warnings.filterwarnings(
+                "error", message=".*applymap.*", category=FutureWarning
+            )
+            display_or_print_df(pd.DataFrame({"a": [1.0]}), out)
+        self.assertEqual(len(displayed), 1, out.getvalue())
+        self.assertIsInstance(displayed[0], pd.io.formats.style.Styler)
+        self.assertIn("font-size: 12px", displayed[0].to_html())
+        self.assertEqual(out.getvalue(), "")
 
     def test_merge_overlapping_debug_handles_basic(self):
         big_tensor = torch.rand(100, 100)

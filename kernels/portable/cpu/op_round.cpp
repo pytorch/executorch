@@ -1,12 +1,14 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
 
 #include <cmath>
+#include <type_traits>
 
 #include <executorch/kernels/portable/cpu/util/functional_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
@@ -25,7 +27,16 @@ namespace {
 // the implementation from torch/src/jit/runtime/register_ops_utils.h.
 template <typename CTYPE>
 inline CTYPE round_to_even(CTYPE a) {
-  return a - std::floor(a) == 0.5 ? (std::round(a * 0.5) * 2.0) : std::round(a);
+  const double rounded = static_cast<double>(a - std::floor(a)) == 0.5
+      ? (std::round(static_cast<double>(a) * 0.5) * 2.0)
+      : static_cast<double>(std::round(a));
+  if constexpr (
+      std::is_same_v<CTYPE, executorch::aten::Half> ||
+      std::is_same_v<CTYPE, executorch::aten::BFloat16>) {
+    return static_cast<CTYPE>(static_cast<float>(rounded));
+  } else {
+    return static_cast<CTYPE>(rounded);
+  }
 }
 
 } // namespace

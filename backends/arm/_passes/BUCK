@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
@@ -10,6 +15,7 @@ fbcode_target(
         "arm_pass.py",
         "arm_pass_utils.py",
         "quant_args.py",
+        "tosa_lowering_utils.py",
     ],
     deps = [
         "//executorch/backends/arm:common",
@@ -31,6 +37,7 @@ fbcode_target(
         "//executorch/backends/arm/tosa:utils",
         "//executorch/backends/arm/tosa/dialect:lib",
         "//executorch/backends/transforms:fuse_cascaded_transpose_or_permute_ops",
+        "//executorch/backends/transforms:exported_program_graph_pass",
         "//executorch/backends/transforms:postpone_permute_below_squeeze_view",
         "//executorch/backends/transforms:remove_permutes_around_elementwise_ops",
         "//executorch/exir:lib",
@@ -54,12 +61,12 @@ fbcode_target(
         "arm_pass.py",
         "arm_pass_utils.py",
         "quant_args.py",
+        "tosa_lowering_utils.py",
     ]),
     deps = [
         ":core",
         ":arm_pass_manager_base" if runtime.is_oss else ":arm_pass_manager_fb",
         "//executorch/backends/arm:arm_vela",
-        "//executorch/backends/arm/operators:op_tosa_rescale",
         "//executorch/backends/transforms:aten_to_dialect_pass",
         "//executorch/backends/transforms:dim_maps",
         "//executorch/backends/arm/tosa:utils",
@@ -68,6 +75,7 @@ fbcode_target(
         "//executorch/backends/transforms:permute_view_meta",
         "//executorch/backends/transforms:symbolic_shape_utils",
         "//executorch/backends/transforms:fuse_duplicate_users_pass",
+        "//executorch/backends/transforms:fuse_elementwise_to_lut",
         "//executorch/backends/transforms:propagate_view_copy_permute_pass",
         "//executorch/backends/transforms:fuse_identical_input_transforms_pass",
         "//executorch/backends/transforms:fuse_view_copy",

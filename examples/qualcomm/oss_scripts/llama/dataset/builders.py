@@ -10,9 +10,9 @@ from typing import Dict, List, Optional, Tuple, Type, Union
 import torch
 from executorch.examples.qualcomm.oss_scripts.llama import LLMModelConfig
 from executorch.examples.qualcomm.oss_scripts.llama.dataset.collators import (
+    GroupedModalityEncoderCollator,
     LLMCalibCollator,
     LLMTrainingCollator,
-    ModalityEncoderCollator,
 )
 from executorch.examples.qualcomm.oss_scripts.llama.dataset.config import DataConfig
 from executorch.examples.qualcomm.oss_scripts.llama.dataset.datasets import (
@@ -74,13 +74,20 @@ class DecoderDatasetBuilder:
         self._max_context_len = max_context_len
         self._is_multimodal = is_multimodal
 
-    def from_conversation(self, samples: List[MessageSample]) -> LLMDataset:
+    def from_conversation(
+        self,
+        samples: List[MessageSample],
+        audio_token_counts: Optional[List[List[int]]] = None,
+    ) -> LLMDataset:
         max_context_len = self._max_context_len
         sequences = []
-        for sample in samples:
+        for i, sample in enumerate(samples):
             prompt = self._tokenizer_wrapper.apply_chat_template(sample.messages)
             if self._is_multimodal:
-                prompt = self._tokenizer_wrapper.prepare_multimodal_prompt(prompt)
+                prompt = self._tokenizer_wrapper.prepare_multimodal_prompt(
+                    prompt,
+                    None if audio_token_counts is None else audio_token_counts[i],
+                )
             tokens = self._tokenizer_wrapper.tokenizer.encode(
                 prompt, bos=True, eos=False
             )
@@ -155,6 +162,10 @@ class EncoderDatasetBuilder:
         prompt: str,
         paths: List[str],
     ) -> List[Tuple[torch.Tensor, ...]]:
+        if issubclass(config, AudioModalityConfig) and hasattr(
+            config, "preprocess_audio"
+        ):
+            return [(config.preprocess_audio(p),) for p in paths]
         if issubclass(config, AudioModalityConfig):
             return [
                 self._preprocessor.preprocess_audio(
@@ -169,29 +180,45 @@ class EncoderDatasetBuilder:
         raise NotImplementedError(f"Unsupported config type: {config}")
 
     def from_message_samples(
-        self, samples: List[MessageSample], modality: str
+        self,
+        samples: List[MessageSample],
+        modality: str,
+        *,
+        group_by_sample: bool = False,
     ) -> Optional[ModalityEncoderDataset]:
         """Build calibration datasets for each encoder modality."""
-        if not samples:
+        config = self.llm_config.modality_encoders.get(modality)
+        if config is None or not samples:
             return None
 
-        missing = [i for i, s in enumerate(samples) if not s.files]
-        if missing:
-            raise ValueError(
-                f"Multimodal model requires files in each sample, "
-                f"but samples at indices {missing} provide none."
-            )
-
-        # [N samples, N files]
-        modality_data: List[List] = []
+        keys = {AUDIO_ENCODER: "audio", VISION_ENCODER: "image"}
+        supported_keys = {keys[m] for m in self.llm_config.modality_encoders}
+        modality_data = []
         for sample in samples:
-            prompt = self._tokenizer_wrapper.apply_chat_template(sample.messages)
-            if not hasattr(self.llm_config, modality):
-                continue
-            inputs = self.load_multimodal_inputs(
-                getattr(self.llm_config, modality), prompt, sample.files
-            )
-            modality_data.extend(inputs)
+            if isinstance(sample.files, dict):
+                if unsupported := sample.files.keys() - supported_keys:
+                    raise ValueError(
+                        f"Unsupported calibration media: {sorted(unsupported)}"
+                    )
+                paths = sample.files.get(keys[modality], [])
+            elif len(supported_keys) == 1:
+                paths = sample.files
+            elif sample.files:
+                raise ValueError(
+                    'Use a files mapping with "image" and/or "audio" keys.'
+                )
+            else:
+                paths = []
+
+            if paths:
+                prompt = self._tokenizer_wrapper.apply_chat_template(sample.messages)
+                inputs = self.load_multimodal_inputs(config, prompt, paths)
+            else:
+                inputs = []
+            if group_by_sample:
+                modality_data.append(inputs)
+            else:
+                modality_data.extend(inputs)
         return ModalityEncoderDataset(modality_data)
 
 
@@ -209,9 +236,7 @@ class DatasetBuilder:
         self._llm_config = llm_config
         self._tokenizer_wrapper = tokenizer_wrapper
         self._attn_mask = attn_mask
-        self._is_multimodal = any(
-            hasattr(llm_config, m) for m in [AUDIO_ENCODER, VISION_ENCODER]
-        )
+        self._is_multimodal = bool(llm_config.modality_encoders)
         self._text_decoder_dataset_builder = DecoderDatasetBuilder(
             tokenizer_wrapper=tokenizer_wrapper,
             max_context_len=data_config.max_context_len,
@@ -226,7 +251,7 @@ class DatasetBuilder:
         )
 
         # Collator for multimodal encoders
-        self._encoder_collator = ModalityEncoderCollator()
+        self._encoder_collator = GroupedModalityEncoderCollator()
         # Collator for PTQ calibration: pads tokens and builds attention masks.
         self._calib_collator = LLMCalibCollator(
             self._attn_mask,
@@ -247,18 +272,8 @@ class DatasetBuilder:
 
         samples: List[MessageSample] = load_conversation_samples(cfg.calib_samples)
 
-        # build encoder datasets
-        if self._is_multimodal:
-            datasets[AUDIO_ENCODER] = (
-                self._modality_encoder_dataset_builder.from_message_samples(
-                    samples, AUDIO_ENCODER
-                )
-            )
-            datasets[VISION_ENCODER] = (
-                self._modality_encoder_dataset_builder.from_message_samples(
-                    samples, VISION_ENCODER
-                )
-            )
+        datasets.update(self._build_encoder_datasets(samples))
+        audio_token_counts = self._audio_token_counts(datasets.get(AUDIO_ENCODER))
 
         # build decoder datasets
         decoder_datasets: List[Dataset] = list(
@@ -267,7 +282,9 @@ class DatasetBuilder:
                 [
                     # build from samples
                     (
-                        self._text_decoder_dataset_builder.from_conversation(samples)
+                        self._text_decoder_dataset_builder.from_conversation(
+                            samples, audio_token_counts
+                        )
                         if samples
                         else None
                     ),
@@ -319,7 +336,9 @@ class DatasetBuilder:
             for modality, dataset in datasets.items()
         }
 
-    def build_qat_dataloaders(self) -> Tuple[
+    def build_qat_dataloaders(
+        self,
+    ) -> Tuple[
         Dict[str, Optional[DataLoader]],
         Dict[str, Optional[DataLoader]],
         Dict[str, Optional[DataLoader]],
@@ -434,26 +453,40 @@ class DatasetBuilder:
             dict.fromkeys(_ALL_MODALITY_KEYS) | {TEXT_DECODER: val_loader},
         )
 
+    def _build_encoder_datasets(
+        self, samples: List[MessageSample]
+    ) -> Dict[str, ModalityEncoderDataset]:
+        if self._modality_encoder_dataset_builder is None:
+            return {}
+        datasets = {}
+        for modality in self._llm_config.modality_encoders:
+            dataset = self._modality_encoder_dataset_builder.from_message_samples(
+                samples, modality, group_by_sample=True
+            )
+            if dataset is not None:
+                datasets[modality] = dataset
+        return datasets
+
+    def _audio_token_counts(
+        self, dataset: Optional[ModalityEncoderDataset]
+    ) -> Optional[List[List[int]]]:
+        if len(self._llm_config.modality_encoders) < 2 or dataset is None:
+            return None
+        return [
+            [
+                self._llm_config.audio_encoder.output_token_count(inputs[0])
+                for inputs in group
+            ]
+            for group in dataset.data
+        ]
+
     def build_runtime_dataloader(
         self,
         message: MessageSample,
     ) -> Dict[str, Optional[DataLoader]]:
-        datasets = {}
-        # build encoder datasets
-        if self._is_multimodal:
-            datasets[AUDIO_ENCODER] = (
-                self._modality_encoder_dataset_builder.from_message_samples(
-                    [message], AUDIO_ENCODER
-                )
-            )
-            datasets[VISION_ENCODER] = (
-                self._modality_encoder_dataset_builder.from_message_samples(
-                    [message], VISION_ENCODER
-                )
-            )
-        # build decoder datasets
+        datasets = self._build_encoder_datasets([message])
         datasets[TEXT_DECODER] = self._text_decoder_dataset_builder.from_conversation(
-            [message]
+            [message], self._audio_token_counts(datasets.get(AUDIO_ENCODER))
         )
 
         return dict.fromkeys(_ALL_MODALITY_KEYS) | {

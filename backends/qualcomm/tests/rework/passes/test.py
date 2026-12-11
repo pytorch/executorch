@@ -62,6 +62,18 @@ def test_canonicalize_conv(request, kwargs):
 
 @enumerate_backends()
 @repack_pass_fixtures
+def test_constant_folding(request, kwargs):
+    ConstantFolding.test(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends()
+@repack_pass_fixtures
+def test_constant_folding_idempotent(request, kwargs):
+    ConstantFolding.test_idempotent(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends()
+@repack_pass_fixtures
 def test_convert_bmm_to_matmul(request, kwargs):
     ConvertBmmToMatmul.test(request, kwargs)  # noqa: F405
 
@@ -284,10 +296,32 @@ def test_i64_to_i32(request, kwargs):
     I64toI32.test(request, kwargs)  # noqa: F405
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param(
+            {"backend_type": QnnExecuTorchBackendType.kHtpBackend},
+            id=str(QnnExecuTorchBackendType.kHtpBackend),
+        )
+    ],
+)
+@repack_pass_fixtures
+def test_insert_cast_for_fp_act_quantized_weight(request, kwargs):
+    InsertCastForFpActQuantizedWeight.test(request, kwargs)  # noqa: F405
+
+
 @enumerate_backends([QnnExecuTorchBackendType.kHtpBackend])
 @repack_pass_fixtures
 def test_insert_io_qdq(request, kwargs):
     InsertIOQDQ.test(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends([QnnExecuTorchBackendType.kHtpBackend])
+@repack_pass_fixtures
+def test_insert_io_qdq_normalizes_wide_activation_container_dtype(request, kwargs):
+    InsertIOQDQ.test_wide_activation_container_dtype_normalized(  # noqa: F405
+        request, kwargs
+    )
 
 
 @enumerate_backends()
@@ -300,6 +334,12 @@ def test_expand_broadcast_tensor_shape(request, kwargs):
 @repack_pass_fixtures
 def test_fixed_linear_keep_dim(request, kwargs):
     FixedLinearKeepDim.test(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends_quantized()
+@repack_pass_fixtures
+def test_fold_parameter_splits(request, kwargs):
+    FoldParameterSplits.test(request, kwargs)  # noqa: F405
 
 
 @enumerate_backends()
@@ -369,6 +409,22 @@ def test_lpai_partition_fallback_support(request, kwargs):
     LpaiPartitionFallbackSupport.test(request, kwargs)  # noqa: F405
 
 
+@enumerate_backends([QnnExecuTorchBackendType.kLpaiBackend])
+@repack_pass_fixtures
+def test_lpai_partition_fallback_support_16a8w(request, kwargs):
+    LpaiPartitionFallbackSupport.test_16a8w_normalizes_container_dtype(  # noqa: F405
+        request, kwargs
+    )
+
+
+def test_normalize_dtype(subtests):
+    NormalizeDtype.test(subtests)  # noqa: F405
+
+
+def test_deduce_dtype(subtests):
+    DeduceDtype.test(subtests)  # noqa: F405
+
+
 @enumerate_backends([QnnExecuTorchBackendType.kHtpBackend])
 @repack_pass_fixtures
 def test_recompose_hadamard(request, kwargs):
@@ -391,6 +447,12 @@ def test_recompose_pixel_unshuffle(request, kwargs):
 @repack_pass_fixtures
 def test_recompose_rms_norm(request, kwargs):
     RecomposeRmsNorm.test(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends_quantized()
+@repack_pass_fixtures
+def test_recompose_rms_norm_annotation(request, kwargs):
+    RecomposeRmsNorm.test_annotation(request, kwargs)  # noqa: F405
 
 
 @enumerate_backends()
@@ -421,6 +483,12 @@ def test_resolve_debug_handle(request, kwargs):
 @repack_pass_fixtures
 def test_seq_mse(request, kwargs):
     SeqMSE.test(request, kwargs)  # noqa: F405
+
+
+@enumerate_backends([QnnExecuTorchBackendType.kHtpBackend])
+@repack_pass_fixtures
+def test_tag_positional_sin_cos(request, kwargs):
+    TagPositionalSinCos.test(request, kwargs)  # noqa: F405
 
 
 @enumerate_backends_quantized()

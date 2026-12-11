@@ -31,6 +31,37 @@ from executorch.exir.pass_base import ExportPass, PassResult
 logger = logging.getLogger(__name__)
 
 
+def _create_index_cast(
+    graph: torch.fx.Graph,
+    to_copy_op,
+    value: torch.fx.Node,
+    dtype: torch.dtype,
+    *,
+    origin: torch.fx.Node | None = None,
+) -> torch.fx.Node:
+    """Create a cast with the operand's tensor semantics and the origin's
+    provenance.
+    """
+    cast = create_node(graph, to_copy_op, (value,), {"dtype": dtype})
+    # A later index source can inspect this node before ExportPass retraces it.
+    if isinstance(operand := value.meta.get("val"), torch.Tensor):
+        cast.meta["val"] = to_copy_op(operand, dtype=dtype)
+    if origin is None:
+        origin = value
+    for key in (
+        "debug_handle",
+        "from_node",
+        "nn_module_stack",
+        "source_fn_stack",
+        "torch_fn",
+    ):
+        if key in origin.meta:
+            cast.meta[key] = origin.meta[key]
+    if trace := origin.meta.get("stack_trace"):
+        cast.meta["stack_trace"] = trace + cast.meta["stack_trace"]
+    return cast
+
+
 class ConvertInt64OutputOpsToInt32Pass(ArmPass):
     """Rewrite or remove operations that produce int64 outputs.
 
@@ -51,7 +82,9 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
 
     With a TOSA specification, also prepare supported static TopK indices
     for delegation. All immediate index users narrow to int32, with separate
-    int64 restoration casts for remaining consumers and graph outputs.
+    int64 restoration casts for remaining consumers and graph outputs. Each
+    per-consumer cast inherits its consumer's provenance. A cast restoring
+    graph output indices inherits the index extraction's provenance.
 
     Argmax, argmin and extracted TopK indices are the bounded-index sources.
     Range propagation from those sources recognizes a separate allowlist of
@@ -71,7 +104,8 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
             ``"warn"`` logs a warning and skips the cast for that node.
             ``"skip"`` silently skips the cast for that node.
         tosa_spec (TosaSpecification | None): Enable target-aware TopK
-            boundary preparation when provided. Requires
+            boundary preparation and scalar index remainder when the
+            target supports native integer division. Requires
             ``convert_cast_ops=False`` to preserve int64 restoration casts.
             Defaults to None, retaining generic range conversion only.
 
@@ -161,11 +195,8 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
     ) -> torch.fx.Node:
         if node not in boundaries:
             with graph.inserting_after(node):
-                boundaries[node] = create_node(
-                    graph,
-                    to_copy_op,
-                    args=(node,),
-                    kwargs={"dtype": torch.int64},
+                boundaries[node] = _create_index_cast(
+                    graph, to_copy_op, node, torch.int64
                 )
         return boundaries[node]
 
@@ -191,11 +222,8 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
         """
         if int32_source is None:
             with graph.inserting_after(source):
-                int32_source = create_node(
-                    graph,
-                    to_copy_op,
-                    args=(source,),
-                    kwargs={"dtype": torch.int32},
+                int32_source = _create_index_cast(
+                    graph, to_copy_op, source, torch.int32
                 )
             self._safe_index_casts += 1
         else:
@@ -223,19 +251,26 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
         """
         graph = graph_module.graph
         constant_casts: Dict[torch.fx.Node, torch.fx.Node] = {}
-        for consumer in safe_consumers:
+        # Shared constants without handles use the first safe consumer in graph order.
+        for consumer in graph.nodes:
+            if consumer not in safe_consumers:
+                continue
             for input_node in consumer.all_input_nodes:
                 if not analysis.is_safe_scalar_constant_input(
                     consumer, input_node, ranges
                 ):
                     continue
                 if input_node not in constant_casts:
+                    origin = (
+                        input_node if input_node.meta.get("debug_handle") else consumer
+                    )
                     with graph.inserting_after(input_node):
-                        constant_casts[input_node] = create_node(
+                        constant_casts[input_node] = _create_index_cast(
                             graph,
                             to_copy_op,
-                            args=(input_node,),
-                            kwargs={"dtype": torch.int32},
+                            input_node,
+                            torch.int32,
+                            origin=origin,
                         )
                 consumer.replace_input_with(input_node, constant_casts[input_node])
 
@@ -329,8 +364,12 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
         # Separate casts let gathers delegate independently of other consumers.
         for user in remaining_users:
             with graph.inserting_before(user):
-                int64_indices = create_node(
-                    graph, to_copy_op, (int32_indices,), {"dtype": torch.int64}
+                int64_indices = _create_index_cast(
+                    graph,
+                    to_copy_op,
+                    int32_indices,
+                    torch.int64,
+                    origin=indices if user.op == "output" else user,
                 )
             user.replace_input_with(indices, int64_indices)
         return True
@@ -476,7 +515,14 @@ class ConvertInt64OutputOpsToInt32Pass(ArmPass):
         self._converted_casts = 0
         self._safe_index_casts = 0
         graph = graph_module.graph
-        analysis = Int32RangeAnalysis(graph_module)
+        analysis = Int32RangeAnalysis(
+            graph_module,
+            allow_scalar_remainder=(
+                self.tosa_spec is not None
+                and self.tosa_spec.support_integer()
+                and not self.tosa_spec.is_U55_subset
+            ),
+        )
         target_ops = self._target_ops()
         for node in list(graph.nodes):
             if node.op != "call_function":

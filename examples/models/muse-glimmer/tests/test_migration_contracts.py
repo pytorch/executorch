@@ -267,6 +267,137 @@ def test_bundled_template_accepts_tokenizer_without_embedded_template(monkeypatc
     assert "<atem:function_calls>" in tokenizer.chat_template
 
 
+@pytest.mark.parametrize("role", [None, "system", "developer"])
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_server_profile_in_first_system_block_only(role, with_tools):
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    profile = {
+        "model_identity": "You are a museum guide.",
+        "tool_use_instruction": "Check the exhibit catalog.",
+    }
+    template = _bundled_template(system_profile=profile, preserve_tool_names=True)
+    messages = [ChatMessage(role="user", content="What is on display?")]
+    if role:
+        messages[:0] = [
+            ChatMessage(role=role, content="Use short sentences."),
+            ChatMessage(role="developer", content="Keep dates."),
+        ]
+    tools = (
+        [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+        if with_tools
+        else []
+    )
+    text = template.render(messages, tools=tools)
+    first, rest = text.split("<|eot|>", 1)
+    assert first.startswith("<|start|>system<|message|>You are a museum guide.")
+    assert "You are a helpful AI assistant." not in first
+    if role:
+        assert "You are a museum guide.\n\nUse short sentences." in first
+        assert "Keep dates." in rest
+    if with_tools:
+        assert first.index(
+            "</atem:function_calls>\n\nCheck the exhibit catalog."
+        ) < first.index("# Valid recipients:")
+    assert text.count(profile["model_identity"]) == 1
+    assert text.count(profile["tool_use_instruction"]) == int(with_tools)
+
+
+@pytest.mark.parametrize("preserve, wire", [(False, "lookup.lookup"), (True, "lookup")])
+def test_external_template_keeps_muse_tool_naming(monkeypatch, preserve, wire):
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        chat_template = "from tokenizer"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    text = "{{ server_system_profile.model_identity }}:{{ tools[0].function.name }}:{{ messages[-1].content }}"
+    template = MuseGlimmerChatTemplate(
+        "unused",
+        chat_template=text,
+        preserve_tool_names=preserve,
+        system_profile={"model_identity": "Catalog"},
+    )
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    assert (
+        template.render([ChatMessage(role="user", content="Hello")], tools=tools)
+        == f"Catalog:{wire}:Hello"
+    )
+    assert (
+        MuseGlimmerChatTemplate("unused", chat_template=None)._hf.chat_template
+        == "from tokenizer"
+    )
+
+
+def test_server_profile_identity_with_empty_stripped_system_body():
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    template = _bundled_template(system_profile={"model_identity": "Museum guide."})
+    rendered = template.render(
+        [
+            ChatMessage(role="system", content="Reasoning strength: high."),
+            ChatMessage(role="user", content="Hi"),
+        ],
+        template_kwargs={"reasoning_strength": "low"},
+    )
+    first = rendered.split("<|eot|>", 1)[0]
+    assert first.startswith(
+        "<|start|>system<|message|>Museum guide.\n\nReasoning strength: low."
+    )
+
+
+def test_external_template_missing_bos_fails_preflight(monkeypatch):
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from jinja2 import Environment
+    from transformers import AutoTokenizer
+
+    class Tokenizer:
+        bos_token = "<|begin_of_text|>"
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda _: Tokenizer())
+    template = MuseGlimmerChatTemplate(
+        "unused",
+        chat_template="no-bos:{{ messages[-1].content }}",
+        strip_rendered_bos=True,
+    )
+    with pytest.raises(ValueError, match="strip prefix"):
+        template.generation_preamble()
+
+
+def test_muse_chat_template_allow_fallback_without_tokenizer():
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+
+    fallback = MuseGlimmerChatTemplate(allow_fallback=True)
+    rendered = fallback.render([ChatMessage(role="user", content="hello")])
+    assert "hello" in rendered
+    with pytest.raises(ValueError, match="chat_template requires an HF tokenizer"):
+        MuseGlimmerChatTemplate(allow_fallback=True, chat_template="custom")
+
+
 def test_bundled_prompt_golden_without_hf_tokenizer():
     from pathlib import Path
 
@@ -513,39 +644,23 @@ def test_composed_and_map_schemas_preserve_strings(schema):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_tool_result_names_survive_token_replay(stream):
+@pytest.mark.parametrize("preserve", [False, True])
+def test_tool_result_names_survive_token_replay(stream, preserve):
     import asyncio
-    from pathlib import Path
 
     from executorch.examples.llm_server.python.protocol import (
         ChatCompletionRequest,
         ChatMessage,
     )
-    from executorch.examples.models.muse_glimmer.serving import chat_template
     from executorch.examples.models.muse_glimmer.tests.test_serve import _create_message
-    from jinja2 import Environment
 
-    jinja = Environment().from_string(
-        Path(chat_template.__file__).with_suffix(".jinja").read_text()
-    )
-
-    class Tokenizer:
-        all_special_tokens = []
-        eos_token = None
-
-        def apply_chat_template(self, messages, **kwargs):
-            return jinja.render(messages=messages, bos_token="", **kwargs)
-
-    template = chat_template.MuseGlimmerChatTemplate(
-        allow_fallback=True, assistant_header="<|start|>assistant"
-    )
-    template._hf = Tokenizer()
+    wire = "read_file" if preserve else "read_file.read_file"
     serving, runtime = _glimmer_serving(
         [
-            {"text": _atem("read_file.read_file", []), "gen_ids": [777]},
+            {"text": _atem(wire, []), "gen_ids": [777]},
             {"text": " to=user<|message|>Done"},
         ],
-        template=template,
+        template=_bundled_template(preserve_tool_names=preserve),
     )
     serving._tool_detector_cls = AtemToolCallDetector
     tools = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
@@ -558,6 +673,21 @@ def test_tool_result_names_survive_token_replay(stream):
                 messages=[user], tools=tools, session_id="s", stream=stream
             ),
         )
+        assert first["tool_calls"][0]["function"]["name"] == "read_file"
+        prompt_text = runtime.prompts[0].text
+        example = (
+            "example_function_name"
+            if preserve
+            else "example_tool_name.example_function_name"
+        )
+        assert (
+            f'to={example}\n\n<atem:function_calls>\n<atem:invoke name="{example}">'
+            in prompt_text
+        )
+        assert ("If the tool namespace" in prompt_text) is not preserve
+        assert f'"name": "{wire}", "description":' in prompt_text
+        recipients = '"read_file"' if preserve else '"read_file.*"'
+        assert f'# Valid recipients: "self", {recipients}, "user".' in prompt_text
         call_id = first["tool_calls"][0]["id"]
         await _create_message(
             serving,
@@ -577,11 +707,430 @@ def test_tool_result_names_survive_token_replay(stream):
         prompt = runtime.prompts[1]
         assert any(segment.get("ids") == [777] for segment in prompt.segments or [])
         text = "".join(segment.get("text", "") for segment in prompt.segments)
-        assert (
-            '<|start|>tool read_file.read_file<|message|><tool_output name="read_file.read_file">'
-            in text
-        )
+        assert f'<|start|>tool {wire}<|message|><tool_output name="{wire}">' in text
         assert f"<|start|>tool {call_id}" not in text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("preserve", [False, True])
+def test_tool_alias_fallback_skips_token_replay_for_consistent_names(stream, preserve):
+    import asyncio
+
+    from executorch.examples.llm_server.python.protocol import (
+        ChatCompletionRequest,
+        ChatMessage,
+    )
+    from executorch.examples.models.muse_glimmer.tests.test_serve import _create_message
+
+    emitted = "lookup.lookup" if preserve else "lookup"
+    expected = "lookup" if preserve else "lookup.lookup"
+    serving, runtime = _glimmer_serving(
+        [
+            {"text": _atem(emitted, []), "gen_ids": [777]},
+            {"text": " to=user<|message|>Done"},
+        ],
+        template=_bundled_template(preserve_tool_names=preserve),
+    )
+    serving._tool_detector_cls = AtemToolCallDetector
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    user = ChatMessage(role="user", content="Find it")
+
+    async def scenario():
+        first = await _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[user], tools=tools, session_id="s", stream=stream
+            ),
+        )
+        assert first["tool_calls"][0]["function"]["name"] == "lookup"
+        call_id = first["tool_calls"][0]["id"]
+        await _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[
+                    user,
+                    ChatMessage(**first),
+                    ChatMessage(role="tool", tool_call_id=call_id, content="FOUND"),
+                ],
+                tools=tools,
+                session_id="s",
+                stream=stream,
+            ),
+        )
+        prompt = runtime.prompts[1]
+        assert prompt.segments is None
+        assert f'<atem:invoke name="{expected}">' in prompt.text
+        assert (
+            f'<|start|>tool {expected}<|message|><tool_output name="{expected}">'
+            in prompt.text
+        )
+
+    asyncio.run(scenario())
+
+
+def _bundled_template(*, preserve_tool_names=False, **kwargs):
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from executorch.examples.models.muse_glimmer.serving import chat_template
+    from jinja2 import Environment
+
+    env = Environment()
+    # Transformers' tojson filter returns JSON text, not HTML-safe Markup.
+    env.filters["tojson"] = json.dumps
+    jinja = env.from_string(
+        Path(chat_template.__file__).with_suffix(".jinja").read_text()
+    )
+
+    class Tokenizer:
+        all_special_tokens = []
+        eos_token = None
+
+        def apply_chat_template(self, messages, **kwargs):
+            return jinja.render(messages=messages, bos_token="", **kwargs)
+
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()):
+        return chat_template.MuseGlimmerChatTemplate(
+            "fixture",
+            preserve_tool_names=preserve_tool_names,
+            assistant_header="<|start|>assistant",
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize("name", ["self", "user", "commentary"])
+def test_preserved_tool_name_cannot_be_a_reserved_recipient(name):
+    from executorch.examples.llm_server.python.errors import APIError
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.llm_server.python.server import build_app
+    from fastapi.testclient import TestClient
+
+    template = _bundled_template(preserve_tool_names=True)
+    tools = [{"type": "function", "function": {"name": name, "parameters": {}}}]
+    with pytest.raises(APIError, match="reserved Muse recipient") as error:
+        template.render([ChatMessage(role="user", content="Hello")], tools=tools)
+    assert error.value.status == 400
+
+    serving, runtime = _glimmer_serving([{"text": "never"}], template=template)
+    serving._tool_detector_cls = AtemToolCallDetector
+    client = TestClient(build_app(serving, serving._model_id))
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": serving._model_id,
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": tools,
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_value"
+    assert not runtime.prompts
+
+
+def test_mixed_tool_names_remain_distinct_in_preserve_mode():
+    from executorch.examples.llm_server.python.errors import APIError
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        order_repeated_tool_results,
+        resolve_tool_result_names,
+    )
+
+    template = _bundled_template(preserve_tool_names=True)
+    tools = [
+        {"type": "function", "function": {"name": n, "parameters": {}}}
+        for n in ("lookup", "lookup.lookup")
+    ]
+    first = [ChatMessage(role="user", content="lookup is also plain text")]
+    prompt = template.render(first, tools=tools)
+    assert '# Valid recipients: "self", "lookup", "lookup.*", "user".' in prompt
+    assert (
+        "to=example_tool_name.example_function_name\n\n"
+        '<atem:function_calls>\n<atem:invoke name="example_tool_name.example_function_name">'
+        in prompt
+    )
+    assert "If the tool namespace is not specified" in prompt
+    assert '"name": "lookup", "description":' in prompt
+    assert '"name": "lookup.lookup", "description":' in prompt
+    with pytest.raises(APIError, match="Ambiguous tool names"):
+        _bundled_template().render(first, tools=tools)
+    messages = resolve_tool_result_names(
+        _tool_history(
+            [("a", "lookup"), ("b", "lookup.lookup")], [("b", "B"), ("a", "A")]
+        )
+    )
+    order_repeated_tool_results(messages, format_name=template.format_tool_name)
+    assert [m.content for m in messages if m.role == "tool"] == ["B", "A"]
+    text = template.render(messages, tools=tools)
+    assert '<atem:invoke name="lookup">' in text
+    assert '<atem:invoke name="lookup.lookup">' in text
+    assert '<tool_output name="lookup.lookup">\nB\n</tool_output>' in text
+    assert '<tool_output name="lookup">\nA\n</tool_output>' in text
+
+
+def _tool_history(calls, results, between=(), split_calls=False):
+    from executorch.examples.llm_server.python.protocol import (
+        ChatMessage,
+        FunctionCall,
+        ToolCall,
+    )
+
+    assistants = [
+        ChatMessage(
+            role="assistant",
+            tool_calls=[
+                ToolCall(id=call_id, function=FunctionCall(name=name, arguments="{}"))
+                for call_id, name in group
+            ],
+        )
+        for group in ([[call] for call in calls] if split_calls else [calls])
+    ]
+    return [
+        ChatMessage(role="user", content="Run the jobs"),
+        *assistants,
+        *between,
+        *(
+            ChatMessage(
+                role="tool",
+                tool_call_id=result[0],
+                content=result[1],
+                name=result[2] if len(result) > 2 else None,
+            )
+            for result in results
+        ),
+    ]
+
+
+@pytest.mark.parametrize("split_calls", [False, True])
+def test_repeated_tool_results_render_in_call_order(split_calls):
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        order_repeated_tool_results,
+        resolve_tool_result_names,
+    )
+
+    template = _bundled_template()
+    calls = [("call_alpha", "delegate"), ("call_beta", "delegate")]
+
+    def render(results):
+        messages = resolve_tool_result_names(
+            _tool_history(calls, results, split_calls=split_calls)
+        )
+        order_repeated_tool_results(messages)
+        return template.render(messages)
+
+    completion_order = render([("call_beta", "B"), ("call_alpha", "A")])
+    assert completion_order == render([("call_alpha", "A"), ("call_beta", "B")])
+    assert completion_order != render([("call_alpha", "B"), ("call_beta", "A")])
+    result = '<tool_output name="delegate.delegate">\n{}\n</tool_output>'
+    assert completion_order.index(result.format("A")) < completion_order.index(
+        result.format("B")
+    )
+
+
+@pytest.mark.parametrize("split_calls", [False, True])
+@pytest.mark.parametrize(
+    "calls,results,between,expected",
+    [
+        (
+            [("a", "delegate"), ("b", "delegate")],
+            [("a", "A"), ("b", "B")],
+            (),
+            ["A", "B"],
+        ),
+        (
+            [("a", "delegate"), ("b", "lookup")],
+            [("b", "B"), ("a", "A")],
+            (),
+            ["B", "A"],
+        ),
+        (
+            [("a", "delegate"), ("b", "lookup"), ("c", "delegate")],
+            [("c", "C"), ("b", "B"), ("a", "A")],
+            (),
+            ["A", "B", "C"],
+        ),
+        (
+            [("a", "delegate"), ("b", "delegate")],
+            [("b", "B"), ("compacted", "X"), ("a", "A")],
+            (),
+            ["A", "X", "B"],
+        ),
+        (
+            [("a", "delegate"), ("b", "delegate")],
+            [("b", "B1"), ("b", "B2"), ("a", "A")],
+            (),
+            ["B1", "B2", "A"],
+        ),
+        (
+            [("a", "delegate"), ("b", "delegate")],
+            [("b", "B", "other"), ("a", "A")],
+            (),
+            ["B", "A"],
+        ),
+        (
+            [("a", "delegate"), ("b", "delegate")],
+            [("b", "B"), ("a", "A")],
+            ("user",),
+            ["B", "A"],
+        ),
+        (
+            [("a", "lookup"), ("b", "delegate"), ("c", "delegate")],
+            [("c", "C"), ("b", "B"), ("a", "A", "delegate")],
+            (),
+            ["B", "C", "A"],
+        ),
+        (
+            [("a", "delegate"), ("b", "delegate.delegate")],
+            [("b", "B"), ("a", "A")],
+            (),
+            ["A", "B"],
+        ),
+        (
+            [("a", "delegate"), ("b", "delegate")],
+            [("b", "B", "delegate.delegate"), ("a", "A", "delegate.delegate")],
+            (),
+            ["A", "B"],
+        ),
+        (
+            [("a", "delegate"), ("b", "delegate"), ("a", "delegate")],
+            [("a", "A"), ("b", "B")],
+            (),
+            ["A", "B"],
+        ),
+        (
+            [("a", ""), ("b", "")],
+            [("b", "B"), ("a", "A")],
+            (),
+            ["B", "A"],
+        ),
+    ],
+    ids=[
+        "in-call-order",
+        "different-functions",
+        "mixed-functions",
+        "unmatched-result-stays",
+        "repeated-result-id",
+        "explicit-other-name",
+        "after-user-message",
+        "mismatched-call-name",
+        "equivalent-call-names",
+        "wire-result-names",
+        "repeated-call-id",
+        "empty-names",
+    ],
+)
+def test_only_ambiguous_tool_results_are_reordered(
+    calls, results, between, expected, split_calls
+):
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        order_repeated_tool_results,
+        resolve_tool_result_names,
+    )
+
+    between = [ChatMessage(role=role, content="interjection") for role in between]
+    history = _tool_history(calls, results, between, split_calls)
+    original = [m.model_dump() for m in history]
+    messages = resolve_tool_result_names(history)
+    non_tools = [(i, m) for i, m in enumerate(messages) if m.role != "tool"]
+    order_repeated_tool_results(messages)
+    assert [m.content for m in messages if m.role == "tool"] == expected
+    assert all(messages[i] is m for i, m in non_tools)
+    assert [m.model_dump() for m in history] == original
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_repeated_tool_results_keep_token_replay(stream):
+    import asyncio
+
+    from executorch.examples.llm_server.python.protocol import (
+        ChatCompletionRequest,
+        ChatMessage,
+    )
+    from executorch.examples.models.muse_glimmer.tests.test_serve import (
+        _assemble,
+        _benc,
+        _create_message,
+    )
+
+    raw1 = (
+        _atem("delegate.delegate", [("job", "alpha")])
+        + "\n"
+        + _atem("delegate.delegate", [("job", "beta")])
+    )
+    raw2 = " to=user<|message|>Done"
+    serving, runtime = _glimmer_serving(
+        [
+            {"text": raw1, "gen_ids": _benc(raw1)},
+            {"text": raw2, "gen_ids": _benc(raw2)},
+            {"text": " to=user<|message|>Still done"},
+        ],
+        template=_bundled_template(),
+    )
+    serving._tool_detector_cls = AtemToolCallDetector
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "delegate",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"job": {"type": "string"}},
+                },
+            },
+        }
+    ]
+
+    async def scenario():
+        user = ChatMessage(role="user", content="Run both jobs")
+        first = await _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[user], tools=tools, session_id="s", stream=stream
+            ),
+        )
+        alpha, beta = (call["id"] for call in first["tool_calls"])
+        history = [
+            user,
+            ChatMessage(**first),
+            ChatMessage(role="tool", tool_call_id=beta, content="B"),
+            ChatMessage(role="tool", tool_call_id=alpha, content="A"),
+        ]
+        second = await _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=history,
+                tools=tools,
+                session_id="s",
+                stream=stream,
+            ),
+        )
+        prompt = runtime.prompts[1]
+        assert [s["ids"] for s in prompt.segments or [] if "ids" in s] == [_benc(raw1)]
+        text = "".join(segment.get("text", "") for segment in prompt.segments)
+        result = '<tool_output name="delegate.delegate">\n{}\n</tool_output>'
+        assert text.index(result.format("A")) < text.index(result.format("B"))
+        await _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[
+                    *history,
+                    ChatMessage(**second),
+                    ChatMessage(role="user", content="And?"),
+                ],
+                tools=tools,
+                session_id="s",
+                stream=stream,
+            ),
+        )
+        third_prompt = runtime.prompts[2]
+        assert [s["ids"] for s in third_prompt.segments or [] if "ids" in s] == [
+            _benc(raw1),
+            _benc(raw2),
+        ]
+        resident = _assemble(prompt) + _benc(raw2)
+        assert _assemble(third_prompt)[: len(resident)] == resident
 
     asyncio.run(scenario())
 
