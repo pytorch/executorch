@@ -97,7 +97,7 @@ def define_common_targets():
                 "//executorch/backends/native/...",
                 "//executorch/examples/models/muse-glimmer/...",
             ] + (
-                ["//executorch/examples/audio/native:tts_runner"] if variant == "cpu" else []
+                ["//executorch/examples/audio/native:et_audio"] if variant == "cpu" else []
             ),
             **compat
         )

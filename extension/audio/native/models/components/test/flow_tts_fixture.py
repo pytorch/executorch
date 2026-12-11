@@ -165,11 +165,11 @@ def save_pte_package(
 
 
 def synthesize(directory, text=None, phonemes=None, temperature=None):
-    """Runs tts_runner. Returns its PCM frames and the status it reports, or
+    """Runs et_audio. Returns its PCM frames and the status it reports, or
     raises CalledProcessError."""
     output = Path(directory) / "output.f32"
     command = [
-        os.environ["TTS_RUNNER"],
+        os.environ["ET_AUDIO"],
         f"--model_dir={directory}",
         f"--output={output}",
     ]

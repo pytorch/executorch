@@ -30,7 +30,7 @@ fbcode_target(
     srcs = ["test/test_phonon_session.py"],
     env = {
         "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
-        "TTS_RUNNER": "$(location //executorch/examples/audio/native:tts_runner)",
+        "ET_AUDIO": "$(location //executorch/examples/audio/native:et_audio)",
     },
     target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
     deps = [
