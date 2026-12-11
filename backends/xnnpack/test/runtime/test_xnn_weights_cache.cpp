@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <executorch/backends/xnnpack/runtime/XNNPACKBackend.h>
 #include <executorch/backends/xnnpack/runtime/XNNWeightsCache.h>
 
 #include <executorch/runtime/executor/pte_data_map.h>
@@ -20,12 +21,19 @@
 #include <gtest/gtest.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#include <cerrno>
+#include <csignal>
+#endif
 #include <xnnpack.h>
 #include <atomic>
 #include <fstream>
 #include <mutex>
 #include <thread>
 
+using executorch::backends::xnnpack::PackedCacheFailure;
+using executorch::backends::xnnpack::PackedCacheState;
 using executorch::backends::xnnpack::delegate::XNNWeightsCache;
 using executorch::extension::FileDataLoader;
 using executorch::extension::testing::TempFile;
@@ -934,6 +942,37 @@ off_t file_size_of(const std::string& path) {
   return ::stat(path.c_str(), &st) == 0 ? st.st_size : -1;
 }
 
+// Caps the size any file this process writes can grow to, as a full disk
+// would. SIGXFSZ is ignored so a write past the cap fails with EFBIG instead
+// of ending the process.
+class ScopedFileSizeLimit {
+ public:
+  explicit ScopedFileSizeLimit(rlim_t limit) {
+    previous_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+    if (::getrlimit(RLIMIT_FSIZE, &previous_) == 0) {
+      const rlimit capped{limit, previous_.rlim_max};
+      applied_ = ::setrlimit(RLIMIT_FSIZE, &capped) == 0;
+    }
+  }
+  ~ScopedFileSizeLimit() {
+    if (applied_) {
+      ::setrlimit(RLIMIT_FSIZE, &previous_);
+    }
+    std::signal(SIGXFSZ, previous_handler_);
+  }
+  ScopedFileSizeLimit(const ScopedFileSizeLimit&) = delete;
+  ScopedFileSizeLimit& operator=(const ScopedFileSizeLimit&) = delete;
+
+  bool applied() const {
+    return applied_;
+  }
+
+ private:
+  rlimit previous_{};
+  void (*previous_handler_)(int){};
+  bool applied_{false};
+};
+
 } // namespace
 
 // A cache file written by older code (kCacheVersion=1) carries no per-entry
@@ -1306,5 +1345,94 @@ TEST_F(XNNWeightsCacheTest, ConcurrentOptionsAndSave_NoCrash_FileStable) {
 
   ::unlink(cache_path.c_str());
 }
+
+// A cache file that cannot grow, as on a full disk, must leave the packed
+// weights on heap: XNNPACK writes them through the mapping, and a page past
+// the end of the file raises SIGBUS. The model still loads and computes the
+// same output, and no index is written that a later load could trust.
+TEST_F(XNNWeightsCacheTest, PackedWeightsFileThatCannotGrow_FallsBackToHeap) {
+  const std::string cache_path = std::string("/tmp/xnn_weights_cache_nogrow_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+
+  const std::vector<size_t> batches{1, 2, 3};
+  const size_t num_batches = 1 * 2 * 3;
+  const size_t padding = 32;
+  std::vector<float> input(num_batches * kLaunchInputChannels + padding, 1.0f);
+  std::vector<float> expected(num_batches * kLaunchOutputChannels, 0.0f);
+  {
+    XNNWeightsCache heap_cache;
+    ASSERT_EQ(
+        heap_cache.initialize_for_runtime(
+            memory_allocator_.get(), data_map_.get()),
+        Error::Ok);
+    BuildAndRunGraphWithWeightsCache(
+        heap_cache,
+        batches,
+        kLaunchInputChannels,
+        kLaunchOutputChannels,
+        input.data(),
+        expected.data());
+  }
+
+  XNNWeightsCache cache;
+  cache.set_packed_cache_path(cache_path);
+  ASSERT_EQ(
+      cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get()),
+      Error::Ok);
+  std::vector<float> output(expected.size(), 0.0f);
+  {
+    ScopedFileSizeLimit limit(1);
+    ASSERT_TRUE(limit.applied());
+    BuildAndRunGraphWithWeightsCache(
+        cache,
+        batches,
+        kLaunchInputChannels,
+        kLaunchOutputChannels,
+        input.data(),
+        output.data());
+  }
+
+  EXPECT_EQ(output, expected);
+  const auto stats = cache.stats();
+  EXPECT_EQ(stats.state, PackedCacheState::HeapFallback);
+  EXPECT_EQ(stats.failure, PackedCacheFailure::GrowFailed);
+  EXPECT_EQ(stats.last_errno, EFBIG);
+  EXPECT_EQ(stats.mapped_bytes, 0);
+  EXPECT_GT(stats.heap_bytes, 0);
+  EXPECT_EQ(file_size_of(cache_path), 0);
+
+  ::unlink(cache_path.c_str());
+}
+
+#if defined(__linux__)
+// Each reserved range has disk blocks behind it before XNNPACK writes to it,
+// so running out of space fails the reservation instead of the write.
+TEST_F(XNNWeightsCacheTest, ReserveSpace_AllocatesFileBlocksBeforeWrites) {
+  const std::string cache_path = std::string("/tmp/xnn_weights_cache_blocks_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+
+  XNNWeightsCache cache;
+  cache.set_packed_cache_path(cache_path);
+  ASSERT_EQ(
+      cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get()),
+      Error::Ok);
+
+  constexpr size_t kReserveBytes = 64 * 1024;
+  const xnn_weights_cache_t provider = cache.get();
+  ASSERT_NE(provider->reserve_space(provider->context, kReserveBytes), nullptr);
+  ASSERT_NE(provider->reserve_space(provider->context, kReserveBytes), nullptr);
+
+  struct stat st {};
+  ASSERT_EQ(::stat(cache_path.c_str(), &st), 0);
+  EXPECT_EQ(static_cast<size_t>(st.st_size), 2 * kReserveBytes);
+  EXPECT_GE(static_cast<size_t>(st.st_blocks) * 512, 2 * kReserveBytes);
+  EXPECT_EQ(
+      cache.stats().mapped_bytes, static_cast<int64_t>(2 * kReserveBytes));
+
+  ::unlink(cache_path.c_str());
+}
+#endif
 
 #endif
