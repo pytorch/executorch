@@ -90,7 +90,7 @@ def get_labels(no_volk):
 def get_platforms():
     return [ANDROID, APPLE, CXX]
 
-def vulkan_spv_shader_lib(name, spv_filegroups, is_fbcode = False, no_volk = False, shader_allowlist_args = ""):
+def vulkan_spv_shader_lib(name, spv_filegroups, is_fbcode = False, no_volk = False, shader_allowlist_args = "", header_filegroups = {}):
     gen_vulkan_spv_target = "//xplat/executorch/backends/vulkan:gen_vulkan_spv_bin"
     glslc_path = "//xplat/caffe2/fb/vulkan/dotslash:glslc"
 
@@ -98,11 +98,9 @@ def vulkan_spv_shader_lib(name, spv_filegroups, is_fbcode = False, no_volk = Fal
         gen_vulkan_spv_target = "//executorch/backends/vulkan:gen_vulkan_spv_bin"
         glslc_path = "//caffe2/fb/vulkan/tools:glslc"
 
-    glsl_paths = []
-
     # TODO(ssjia): remove the need for subpath once subdir_glob is enabled in OSS
-    for target, subpath in spv_filegroups.items():
-        glsl_paths.append("$(location {})/{}".format(target, subpath))
+    glsl_paths = ["$(location {})/{}".format(target, subpath) for target, subpath in spv_filegroups.items()]
+    header_paths = ["$(location {})/{}".format(target, subpath) for target, subpath in header_filegroups.items()]
 
     # Default to single-threaded shader compilation on macOS to avoid
     # multiprocessing issues with the local build toolchain.
@@ -112,6 +110,7 @@ def vulkan_spv_shader_lib(name, spv_filegroups, is_fbcode = False, no_volk = Fal
     genrule_cmd = (
         "$(exe {}) ".format(gen_vulkan_spv_target) +
         "--glsl-paths {} ".format(" ".join(glsl_paths)) +
+        ("--glsl-header-paths {} ".format(" ".join(header_paths)) if header_paths else "") +
         "--output-path $OUT " +
         "--glslc-path=$(exe {}) ".format(glslc_path) +
         "--tmp-dir-path=shader_cache " +

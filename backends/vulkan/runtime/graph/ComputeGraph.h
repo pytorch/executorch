@@ -198,6 +198,7 @@ class ComputeGraph final {
 
   std::vector<IOValueRef> inputs_;
   std::vector<IOValueRef> outputs_;
+  std::vector<ValueRef> persistent_tensors_;
 
   std::unordered_set<
       vkapi::ComputePipelineCache::Key,
@@ -1208,6 +1209,8 @@ class ComputeGraph final {
    */
   void clear_deferred_cmds();
 
+  void transition_persistent_tensors_to_read();
+
  public:
   //
   // Graph Prepacking
@@ -1218,9 +1221,14 @@ class ComputeGraph final {
   }
 
   /*
-   * Executes prepacking operations to transfer model weight data from the CPU
-   * to GPU.
+   * Register state during graph construction, before prepare(). Its storage
+   * must be independent of SharedObjects. Only registered tensors are
+   * transitioned to compute-read access after prepack and each recorded
+   * execution to preserve writes across replays.
    */
+  void mark_persistent(ValueRef ref);
+
+  // Upload model weights before the first execution.
   void prepack();
 
   //

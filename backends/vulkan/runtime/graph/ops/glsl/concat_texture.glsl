@@ -138,7 +138,7 @@ void main() {
         // texel. Also require that the entire input texel is valid and does not
         // contain any padding elements.
         const int inp${i}_packed_dim = get_packed_dim(inp${i}_layout);
-        if (comp == 0 &&
+        if (comp == 0 && inp${i}_packed_dim == out_packed_dim &&
             out_tidx.data[out_packed_dim] % 4 == 0 &&
             inp_volume_tidx.data[inp${i}_packed_dim] % 4 == 0 &&
             inp_volume_tidx.data[inp${i}_packed_dim] + 3 < safe_idx(inp${i}p.sizes, inp${i}_packed_dim)) {

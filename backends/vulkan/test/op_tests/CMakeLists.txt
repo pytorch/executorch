@@ -70,25 +70,33 @@ set(COMMON_INCLUDES
 executorch_target_link_options_shared_lib(vulkan_backend)
 
 function(vulkan_op_test test_name test_src)
-  set(extra_deps ${ARGN})
+  cmake_parse_arguments(OP_TEST "BENCHMARK" "" "" ${ARGN})
 
   add_executable(${test_name} ${test_src})
   target_include_directories(${test_name} PRIVATE ${COMMON_INCLUDES})
   # ATen headers require C++20.
   set_target_properties(${test_name} PROPERTIES CXX_STANDARD 20)
   target_link_libraries(
-    ${test_name}
-    PRIVATE GTest::gtest_main
-            vulkan_backend
-            executorch_core
-            ${LIB_TORCH}
-            ${LIB_TORCH_CPU}
-            ${LIB_C10}
-            ${extra_deps}
+    ${test_name} PRIVATE vulkan_backend executorch_core
+                         ${OP_TEST_UNPARSED_ARGUMENTS}
   )
+  if(LIB_TORCH)
+    target_link_libraries(
+      ${test_name} PRIVATE ${LIB_TORCH} ${LIB_TORCH_CPU} ${LIB_C10}
+    )
+  endif()
 
-  add_test(${test_name} ${test_name})
+  if(OP_TEST_BENCHMARK)
+    target_link_libraries(${test_name} PRIVATE benchmark::benchmark_main)
+  else()
+    target_link_libraries(${test_name} PRIVATE GTest::gtest_main)
+    add_test(${test_name} ${test_name})
+  endif()
 endfunction()
+
+if(TARGET vulkan_backend)
+  vulkan_op_test(vulkan_cat_storage_test cat_test.cpp)
+endif()
 
 if(TARGET vulkan_backend AND LIB_TORCH)
   vulkan_op_test(
@@ -142,56 +150,80 @@ if(TARGET vulkan_backend AND LIB_TORCH)
     test_utils
   )
 
-  # Only build generated op tests if a path to tags.yaml and
-  # native_functions.yaml is provided. These files are required for codegen.
-  if(TORCH_OPS_YAML_PATH)
-    set(GENERATED_VULKAN_TESTS_CPP_PATH ${CMAKE_CURRENT_BINARY_DIR}/vk_gen_cpp)
+  resolve_python_executable()
+  file(GLOB generator_utils CONFIGURE_DEPENDS
+       ${CMAKE_CURRENT_SOURCE_DIR}/utils/*.py
+  )
 
-    # Generated operator correctness tests
-
-    set(generated_test_cpp ${GENERATED_VULKAN_TESTS_CPP_PATH}/op_tests.cpp)
-
+  function(generated_vulkan_op_test target yaml_dir)
+    set(gen_dir ${CMAKE_CURRENT_BINARY_DIR}/${target}_gen)
     add_custom_command(
-      COMMENT "Generating Vulkan operator correctness tests"
-      OUTPUT ${generated_test_cpp}
+      OUTPUT ${gen_dir}/op_tests.cpp
       COMMAND
-        ${PYTHON_EXECUTABLE}
-        ${EXECUTORCH_ROOT}/backends/vulkan/test/op_tests/generate_op_correctness_tests.py
-        -o ${GENERATED_VULKAN_TESTS_CPP_PATH} --tags-path
-        ${TORCH_OPS_YAML_PATH}/tags.yaml --aten-yaml-path
-        ${TORCH_OPS_YAML_PATH}/native_functions.yaml
-      DEPENDS ${EXECUTORCH_ROOT}/backends/vulkan/test/op_tests/**/*.py
+        ${PYTHON_EXECUTABLE} -m
+        executorch.backends.vulkan.test.op_tests.generate_op_correctness_tests
+        -o ${gen_dir} --tags-path ${yaml_dir}/tags.yaml --aten-yaml-path
+        ${yaml_dir}/native_functions.yaml ${ARGN}
+      WORKING_DIRECTORY ${EXECUTORCH_ROOT}/src
+      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_op_correctness_tests.py
+              ${CMAKE_CURRENT_SOURCE_DIR}/cases.py ${generator_utils}
+              ${yaml_dir}/tags.yaml ${yaml_dir}/native_functions.yaml
+      VERBATIM
     )
+    vulkan_op_test(${target} ${gen_dir}/op_tests.cpp)
+  endfunction()
 
-    vulkan_op_test(vulkan_op_correctness_tests ${generated_test_cpp})
+  if(TORCH_OPS_YAML_PATH)
+    set(torch_ops_yaml_dir ${TORCH_OPS_YAML_PATH})
+  else()
+    find_path(
+      torch_ops_yaml_dir native_functions.yaml
+      PATHS ${TORCH_BASE_PATH}/../torchgen/packaged/ATen/native
+            ${TORCH_BASE_PATH}/../aten/src/ATen/native
+      NO_DEFAULT_PATH
+    )
+  endif()
+  if(torch_ops_yaml_dir)
+    generated_vulkan_op_test(
+      vulkan_cat_test ${torch_ops_yaml_dir} --op aten.cat.default
+    )
+  else()
+    message(STATUS "Set TORCH_OPS_YAML_PATH to build vulkan_cat_test")
+  endif()
 
-    # Generated operator benchmarks (only built in google benchmark is
-    # installed)
+  if(TORCH_OPS_YAML_PATH)
+    generated_vulkan_op_test(vulkan_op_correctness_tests ${TORCH_OPS_YAML_PATH})
+
+    # Generated operator benchmarks require Google Benchmark.
     find_package(benchmark CONFIG)
 
     if(benchmark_FOUND)
-      set(generated_benchmark_cpp
-          ${GENERATED_VULKAN_TESTS_CPP_PATH}/op_benchmarks.cpp
-      )
+      set(benchmark_gen_dir ${CMAKE_CURRENT_BINARY_DIR}/vk_gen_cpp)
+      set(generated_benchmark_cpp ${benchmark_gen_dir}/op_benchmarks.cpp)
 
       add_custom_command(
         COMMENT "Generating Vulkan operator benchmarks"
         OUTPUT ${generated_benchmark_cpp}
         COMMAND
-          ${PYTHON_EXECUTABLE}
-          ${EXECUTORCH_ROOT}/backends/vulkan/test/op_tests/generate_op_benchmarks.py
-          -o ${GENERATED_VULKAN_TESTS_CPP_PATH} --tags-path
-          ${TORCH_OPS_YAML_PATH}/tags.yaml --aten-yaml-path
-          ${TORCH_OPS_YAML_PATH}/native_functions.yaml
-        DEPENDS ${EXECUTORCH_ROOT}/backends/vulkan/test/op_tests/**/*.py
+          ${PYTHON_EXECUTABLE} -m
+          executorch.backends.vulkan.test.op_tests.generate_op_benchmarks -o
+          ${benchmark_gen_dir} --tags-path ${TORCH_OPS_YAML_PATH}/tags.yaml
+          --aten-yaml-path ${TORCH_OPS_YAML_PATH}/native_functions.yaml
+        WORKING_DIRECTORY ${EXECUTORCH_ROOT}/src
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate_op_benchmarks.py
+                ${CMAKE_CURRENT_SOURCE_DIR}/cases.py
+                ${generator_utils}
+                ${TORCH_OPS_YAML_PATH}/tags.yaml
+                ${TORCH_OPS_YAML_PATH}/native_functions.yaml
+        VERBATIM
       )
 
-      vulkan_op_test(vulkan_op_benchmarks ${generated_benchmark_cpp})
+      vulkan_op_test(vulkan_op_benchmarks ${generated_benchmark_cpp} BENCHMARK)
     endif()
   else()
     message(
       STATUS
-        "Skipping generated operator correctness tests and benchmarks. Please specify TORCH_OPS_YAML_PATH to build these tests."
+        "Skipping full operator correctness tests and benchmarks. Please specify TORCH_OPS_YAML_PATH to build these tests."
     )
   endif()
 endif()
