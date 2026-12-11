@@ -121,10 +121,8 @@ class TOSABackend(BackendDetails):
         Args:
             edge_program (ExportedProgram): Program to lower to TOSA.
             compile_spec (TosaCompileSpec): Backend options. Recognized keys:
-                - output_format: Must be "tosa".
                 - tosa_spec: Target TOSA version/capabilities.
                 - debug_artifact_path: Directory for debug outputs.
-                - compile_flags: Optional backend flags.
                 - dump_debug_info: Enable extra debug JSON dump.
 
         Returns:
@@ -145,7 +143,7 @@ class TOSABackend(BackendDetails):
         if dump_debug_info is not None:
             debug_hook = DebugHook(dump_debug_info)
 
-        logger.info(f"Converting ExportedProgram to TOSA: {tosa_spec}")
+        logger.debug(f"Converting ExportedProgram to TOSA: {tosa_spec}")
 
         # Converted output for this subgraph, serializer needs path early as it emits
         # const data directly. Path created and data written only in debug builds.
@@ -317,7 +315,9 @@ class TOSABackend(BackendDetails):
         # TODO: Fix the need to lazily import this.
         from executorch.backends.arm._passes import ArmPassManager
 
-        graph_module = ArmPassManager(compile_spec).transform_to_backend_pipeline(  # type: ignore
+        graph_module = ArmPassManager(
+            compile_spec
+        ).transform_to_backend_pipeline(  # type: ignore
             exported_program=edge_program, graph_module=graph_module
         )
 
@@ -419,6 +419,6 @@ class TOSABackend(BackendDetails):
             tosa_compile_spec.dump_intermediate_artifacts_to(
                 compile_spec._get_intermediate_path()
             )
-            .dump_debug_info(compile_spec.tosa_debug_mode)
+            .dump_debug_info(list(compile_spec.debug_modes))
             ._set_tosa_dev_mode(compile_spec.tosa_dev_mode)
         )

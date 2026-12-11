@@ -27,11 +27,18 @@ to_native({"forward": ep_forward, "prefill": ep_prefill}).save("model.ptn")
 ```
 
 The partitioner accepts core ATen ops plus `linear`, `matmul`, `addmm`,
-`scaled_dot_product_attention`, `rms_norm`, `native::rope`, and TorchAO affine
-quantize/dequantize ops. TorchAO int4 group-wise weights of `linear` and
-`embedding`, and GGUF k-quant weights from `executorch.extension.llm.export.gguf`, are
-stored packed with their scheme in tensor metadata. Each method must lower wholly
-to one delegate; `to_native` raises otherwise.
+`scaled_dot_product_attention`, `rms_norm`, `native::rope`,
+`native::gated_delta_rule`, and TorchAO affine quantize/dequantize ops.
+`native::gated_delta_rule` is the Gated DeltaNet recurrence over a call's
+tokens; its state is stored value-major, `[B, H, V, K]`, and its reference in
+`custom_ops.py` defines it. With `snapshots` S > 1, its state is the S most
+recent states, newest first, `[B, S, H, V, K]`, for speculative decoding to
+roll back to. An engine that does not implement a `native::` op
+refuses the method at load. TorchAO int4 group-wise weights of `linear` and
+`embedding`, and block-quantized GGUF weights from
+`executorch.extension.llm.export.gguf`, are stored packed with their scheme in
+tensor metadata. Each method must lower wholly to one delegate; `to_native`
+raises otherwise.
 
 Immutable constant keys are namespaced as `<method>/<key>`, even for a single
 method. A key mutated by any method becomes `state/<key>` in every method, so
@@ -45,6 +52,51 @@ A `.ptn` is an uncompressed zip with fixed entry names:
 | `program.ptg` | Methods as graphs; FlatBuffer defined by `serialization/native_graph.fbs`. |
 | `program.safetensors` | Constants. Byte-identical immutable tensors are stored once. |
 | `aliases.json` | Deduplicated key to owner key; present only when needed. |
+| `metadata.json` | Producer-defined values by name; present only when given. `import.<data key>` names belong to the format: only `write_ptn(imports=)` writes them, each naming the base `llm` name whose bytes the key reads. |
+| `annotations.json` | Optional names for model boundaries; see [Annotations](#annotations-optional). |
+
+Each constant's data starts 64-byte aligned in the file, so a runtime that
+maps the package can use it in place. safetensors forbids holes, so
+zero-filled `U8` vectors named `__padding__.<n>` fill the gaps; readers skip
+them, and no data key starts with `__padding__`. Older packages align
+constants only to their element size, so a runtime checks an address before
+using it in place.
+
+`to_native(ep, metadata={...})` writes `metadata.json`, the counterpart to a
+PTE's constant methods: a JSON object whose values are each a bool, number,
+string, or a flat list of those. Names mean nothing to the format; a runner
+reads the ones it knows with `Package::metadata_int` and `metadata_ints`, and
+`exir.native.read_metadata` reads them back in Python. LLM exports reuse the
+constant-method names in `extension/llm/export/model_metadata.py`, such as
+`get_windows` for the per-layer sliding windows of an off-graph KV cache.
+
+A `.ptn` is little-endian throughout: FlatBuffers and safetensors require it,
+and packed constants store little-endian codec bytes. The runtime refuses to
+load a package on a big-endian host; supporting one would mean byte-swapping
+at load, per dtype and codec.
+
+### Packed constants
+
+A constant whose tensor metadata carries a `PackedQuant` scheme stores the bytes
+its `codec` defines, while the metadata keeps the logical shape.
+
+| Codec | Stored bytes |
+| --- | --- |
+| `gguf:<type>` | A GGUF tensor's blocks exactly as the file stores them, in the vendored ggml's layout for that type (little-endian, fp16 scales), row by row for a logical `[..., rows, cols]` shape whose `cols` is a whole number of blocks. Leading dims stack whole matrices in row-major order, as a GGUF file stores stacked experts `[experts, rows, cols]`. `<type>` is ggml's lowercase type name, such as `q4_0`, `q8_0` or `q4_k`, with no version in it. |
+
+Ops read a packed constant directly: `linear` and `embedding` read a
+`[rows, cols]` one, and `index.Tensor` on the leading dim gathers whole
+matrices of a stacked one, such as the experts a mixture-of-experts layer
+routes each token to. An engine refuses a reader it does not lower over
+packed blocks.
+
+The exporter refuses GGUF types not yet validated and big-endian GGUF files, an
+engine refuses a codec it cannot decode, and the loader refuses big-endian
+hosts. A type is added only with eager validation: the exporter and the ggml
+engine accept the types in their allowlists, `_VALIDATED_QUANT_TYPES` in
+`extension/llm/export/gguf.py` and `kValidatedGgufTypes` in
+`runtime/engine/ggml/GgmlTypes.cpp`. The Vulkan engine decodes the types its
+reference decoder implements to fp32 when it loads them, a slow fallback.
 
 ## Samples (optional)
 
@@ -134,6 +186,89 @@ Not in v1:
 TODO: specify quantized I/O as the storage form the method binds (packed for
 sub-byte), with quant parameters read from the program rather than the sample.
 
+## Annotations (optional)
+
+`annotations.json` names a package's model boundaries, such as the embedding
+table and each decoder layer's input, so runtime features can find them without
+knowing the model's source code. Program loaders do not parse it.
+
+```json
+{
+  "llm": {
+    "version": "0.1",
+    "methods": {
+      "forward": {
+        "token_embd.weight": "forward/model.model.language_model.embed_tokens.weight",
+        "output.weight": "forward/model.lm_head.weight",
+        "decoder.in": "rms_norm_default_209",
+        "blk.0.inp": "rms_norm_default_209",
+        "blk.1.inp": "aten_add_tensor_14",
+        "result_output": "aten_mul_tensor_891"
+      }
+    }
+  }
+}
+```
+
+- Each top-level key is a namespace: `llm`, or `x.<producer>.<purpose>` for an
+  extension, which cannot redefine `llm` names. Readers ignore keys they do not
+  know.
+- A namespace has a `version`, a `methods` map from method name to
+  `{name: reference}`, and, only when weights are tied, `ties`, such as
+  `{"output.weight": "token_embd.weight"}`.
+- A weight's reference is the data key its method binds in `program.ptg`,
+  whether `aliases.json` makes it an owner or an alias; a key the method does
+  not bind is refused. Scales, zero points and other dependent tensors come
+  from its quantization scheme. Any other reference is a top-level value name
+  in the method's graph.
+- A name adds meaning only: shape, dtype and quantization come from the graph.
+
+`llm` names follow the transformers model the exporter ran:
+
+| Name | Meaning | Layout |
+| --- | --- | --- |
+| `token_embd.weight` | the weight of `get_input_embeddings()` | `[vocab, hidden]` |
+| `output.weight` | the weight of `get_output_embeddings()` | `[vocab, hidden]` |
+| `decoder.in` | `inputs_embeds`: the embedding module's output, where image features merge | `[batch, seq, hidden]`, every row |
+| `blk.N.inp` | `hidden_states[N]`: the input of decoder layer N | `[batch, seq, hidden]`, every row |
+| `result_output` | `logits` | `[batch, rows, vocab]`, rows per `metadata.json` `get_logits_to_keep_mode` |
+
+`NativeProgramManager.save(path, annotations=...)` writes the member with a new
+package, and `exir.native.read_annotations` reads it back. In C++,
+`Annotations` in `runtime/Annotations.h` reads one namespace at the version a
+feature supports and resolves a name in a method to the data key a weight is
+bound to or a value id, throwing when it cannot. `Package::annotations_size()`
+is empty when the package has no member, which a feature can treat as an older
+package rather than a broken one. A feature resolves the names it needs in each
+method it prepares and turns itself off when one fails. For example, a DFlash
+drafter for Muse Glimmer taps `blk.2.inp`, `blk.14.inp`, `blk.26.inp`,
+`blk.38.inp` and `blk.50.inp` in `forward`.
+
+### Guarantees
+
+- Execution never reads `annotations.json`: a package runs the same with it,
+  without it, or with a malformed one.
+- A problem in its content, such as bad JSON, an unknown version or a name
+  that no longer resolves, turns off only the features that need it. Its zip
+  checksum is storage: `Package::verify()` checks it as it does every member's.
+- `llm` 0.x is pre-release: readers accept only the exact versions they
+  implement, and any 0.x revision may change names. From 1.0, minor versions
+  only add names.
+- `export_hf_llm` finds names in the program each method was lowered from,
+  matching nodes to modules by the `nn_module_stack` each node keeps, and leaves
+  out a name that a node without one could change. It writes a name only when
+  the program determines it uniquely and logs those it leaves out. Its tests
+  check each activation name against transformers' values on every row and each
+  weight name against the tensor transformers' module holds. With `--samples`,
+  the export checks the names at each method's first call in the samples,
+  comparing values only when it does not quantize activations, and leaves out,
+  with an error, any it does not confirm; the package is written either way.
+- There is no staleness check: a tool that rewrites `program.ptg` or
+  `aliases.json` must regenerate or drop `annotations.json`.
+
+Like every member, `annotations.json` is stored uncompressed; `write_samples`
+keeps it.
+
 ## Runtime
 
 The C++ runtime reads a `.ptn` into an in-memory graph and hands each method to
@@ -157,6 +292,30 @@ averaging out.
 | --- | --- | --- |
 | Vulkan | `runtime/vulkan/` | Builds on the ET-VK `ComputeGraph` and shaders. |
 | ggml | `runtime/engine/ggml/` | CPU, CUDA, HIP, and Metal variants. |
+
+### Known ggml GPU numerics
+
+These differences from eager come from ggml's GPU kernels, which the ggml
+engine uses as they are. Each has a test in
+`test/runtime/ggml/test_ggml_ops.py`, skipped on its backend, that fails there.
+
+| Behavior | Backend | Scope |
+| --- | --- | --- |
+| F32 matrix multiplies take TF32 inputs (10-bit mantissa) | CUDA | F32 `linear`, `matmul` and convolution |
+| F32 matrix multiplies that ggml routes to its MMF kernel (4-16 activation rows, outputs wide enough for its tiles) take TF32 or XF32 inputs, whatever the environment | CUDA (TF32); HIP (XF32) | F32 `linear` and `matmul` |
+| F32 expert matrix multiplies (`mul_mat_id`) take TF32 or XF32 inputs in ggml's MMF kernel, which takes every row count on CUDA and more than 8 rows on HIP | CUDA (TF32); HIP (XF32) | F32 experts gathered by `index` and multiplied by `bmm` |
+| F16 matrix multiplies accumulate in F16, as in llama.cpp; for testing, the engine option `cuda_f32_accumulation_for_testing` requests F32 accumulation on CUDA, at 2-3x prefill and 4x decode GEMM time | CUDA (cuBLAS); HIP on AMD GPUs other than CDNA and RDNA4 | F16 `linear` and `matmul`, a few 1e-2 in long sums |
+| Q4_1 and Q5_1 matrix multiplies that ggml routes to its MMVQ kernel (up to 8 activation rows) multiply each block's weight and activation scales, and its min and activation sum, in fp16, as in llama.cpp, which rounds small products and flushes tiny ones to zero | CUDA, HIP | Q4_1 and Q5_1 `linear`. The GPU sample tests allow this error per block where a linear's activations follow from the sample's inputs, directly or through other such linears. In `quantized_*` cases a linear feeds another op or, in Gated DeltaNet layers, reads the gated norm's output, which samples do not record; those cases keep the default judge, and the ones that fail are excluded on CUDA and HIP (`test/runtime/ggml/BUCK`) |
+| `tanh` and tanh GELU use fast-math `tanhf` | CUDA | errors of a few 1e-6 |
+| BF16 matrix multiplies round the product before the bias is added | HIP | BF16 `linear` with bias, one BF16 ulp |
+| Flash attention shrinks its outputs on CUDA, by rel_bias alone on F16 K and V: `sdpa_grouped_float.gqa6_d256_decode_f16` and `_prefill_f16` measure -8.24e-5 and -6.61e-5 while rmse, max_abs and abs_bias pass; the `_f32` IDs measure -9.38e-5 and -7.08e-5 and also fail rmse and max_abs from the F16 K and V read. Declared range: rel_bias -1.0e-4 to -6.0e-5 against judge bounds of 2.3e-5 to 4.0e-5. HIP (MI300X) fails these IDs by rmse too: on the `_f16` IDs rmse 9.0e-5 to 1.03e-4 (bounds 8.6e-5 and 9.3e-5), max_abs up to 7.9e-4, rel_bias -3.8e-5 to -7.0e-5 | CUDA (MMA kernel); HIP | `scaled_dot_product_attention` that ggml runs on the GPU. The samples (`test/samples/attention.py`): q [1, 24, T, 256] over k, v [1, 4, 256, 256], query head h reading KV head h // 6, mask `arange(256) <= positions`, scale 1/16, q, k and v drawn by `randn` from one generator seeded 0; decode T = 1 at positions 200 and 255, prefill T = 8 at 248-255. Excluded on CUDA and HIP (`test/runtime/ggml/BUCK`) |
+| The top-k of an F32 softmax over 2^n experts (up to 512), or 288, 384 or 576, which ggml-cuda fuses into one kernel as llama.cpp's MoE router, ranks NaN as -FLT_MAX and returns a NaN row's values as -FLT_MAX where eager returns NaN; for testing, the engine option `exact_topk_for_testing` takes eager's order | CUDA, HIP | `topk` of a `softmax` over its last dim, NaN logits |
+
+The engine keeps these ggml defaults, as llama.cpp does; an engine option
+named in this table exists only to test the stricter numerics.
+
+The tests that turn such an option on run on GPUs only by hand, with
+`NATIVE_GGML_OPTION_TESTS=1`; CI does not run them.
 
 ## Building with CMake
 
@@ -217,7 +376,8 @@ enabled, `native_runner_utils_test` covers their shared runner utilities. Run th
 with `ctest --test-dir cmake-out -R native_` after `cmake --build cmake-out`.
 
 The engines' sample tests judge them on the bundled op samples. Building them runs
-the sample generator, which needs `torch`, `torchao`, `gguf` and the FACTO
+the sample generator, which needs `torch`, `torchao`, `gguf`, `transformers`
+(5.20.0, as [`requirements.txt`](requirements.txt) pins) and the FACTO
 submodule at `backends/cadence/utils/FACTO`. Those with failing cases are
 disabled in CTest; run their binaries directly with
 `--packages=<build-dir>/backends/native/test/op_samples`.
@@ -225,21 +385,48 @@ disabled in CTest; run their binaries directly with
 The `Test Native Engines` CI workflow has separate Linux jobs for the shared
 runtime, CPU, GGML, and Vulkan, with each test suite run once. To reproduce with
 dependencies installed, run `bash .ci/scripts/test-native.sh runtime`,
-`bash .ci/scripts/test-native.sh cpu`, `bash .ci/scripts/test-native.sh ggml`,
-or `bash .ci/scripts/test-native.sh vulkan` from the OSS checkout. The CPU job
+`bash .ci/scripts/test-native.sh cpu`,
+`bash .ci/scripts/test-native.sh ggml-cpu`, or
+`bash .ci/scripts/test-native.sh vulkan` from the OSS checkout. The CPU job
 runs `native_cpu_engine_test` and builds `run_classification_cpu`. The GGML job
 also runs `native_llm_runner_utils_test` and executes `run_hf_llm_ggml` on a tiny
 seeded Hugging Face Llama with a generated byte tokenizer. Its eight generated
 token IDs must match eager PyTorch, covering prefill and KV-cache decoding without
 downloading a model. The GGML job requires the Python export dependencies
-installed by the `Test Native Engines` workflow. The Vulkan job builds
+installed by the `Test Native Engines` workflow, including
+[`requirements.txt`](requirements.txt). The Vulkan job builds
 `run_classification` and `run_hf_llm_vulkan`; its tests do not require a GPU.
+
+The `Test Native GGML GPU` workflow builds `run_hf_llm_ggml` with GGML's CUDA
+backend (`bash .ci/scripts/test-native.sh ggml-cuda`), HIP backend
+(`ggml-rocm`) and Metal backend (`ggml-metal`), and runs
+`.ci/scripts/test_native_muse_glimmer.py` with `--device gpu`; the GGML job runs
+the same script on the CPU. The script exports a tiny seeded Muse Glimmer from
+its Hugging Face weights and from a Q8_0 GGUF of them, and its generated token
+IDs must match eager PyTorch. For the GGUF package eager runs the Q8_0-rounded
+weights: ggml's F32 testing option must match its tokens, and each token of
+ggml's default quantized path must be within 0.05 of eager's best logit, eager
+following those tokens. On a GPU, the script also fails if ggml schedules any
+graph node on the CPU.
+The GGML job also runs the DFlash draft tests: `test_export_dflash.py` and
+`test_dflash_runner.py` in `backends/native/examples/hf_llm`, the second
+driving `run_dflash_ggml` with a tiny synthetic draft. The CUDA and HIP jobs
+run `test_dflash_runner.py` with `DFLASH_DEVICE=gpu`, each runner call through
+`.ci/scripts/ggml_gpu_only.py`, which fails it if ggml schedules a graph node on
+the CPU, and `native_ggml_engine_gpu_test`. On HIP, DFlash2's top-k ARGSORT
+still runs on the CPU, so the HIP job allows that op, by name, in runs that
+report a top-k above 1 or verify draft samples, and prints each node it
+allows. Every job but the Vulkan one also fails if a GoogleTest case skips
+under ctest, other than the host-dependent skips `test-native.sh` lists.
+The CUDA and HIP architectures default to the CI runners'
+(`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
+for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
 
 ### GGML engine
 
 Native GGML builds the GGML subtree of the llama.cpp submodule at
 `backends/native/third-party/llama.cpp`, pinned to
-`620d2225cc436ab0b001e3200e590e3b286ef9ab`. This matches the Buck dependency
+`171527522610996f5f0acf12334e185156ca8f44`. This matches the Buck dependency
 used to validate this CMake integration. The build requires `GGML_CPU=ON`
 and `GGML_BACKEND_DL=OFF`, which are the defaults.
 
@@ -258,6 +445,21 @@ Applications link `native_api` and `native_ggml_engine`, then create a
 ExecuTorch with the desired GGML backend (for example, `GGML_CUDA=ON`,
 `GGML_HIP=ON`, or `GGML_METAL=ON`) and set `ptn::GgmlEngineOptions::device` to
 `ptn::GgmlDevice::Gpu`. CPU support is required even when selecting a GPU.
+
+The ggml runners (`run_hf_llm_ggml`, `ggml_ptn_runner`) share their engine
+flags (`runtime/engine/ggml/GgmlEngineFlags.h`). Engine options that change
+numerics default to llama.cpp's behaviour; the testing ones end in
+`_for_testing` and turn on eager's exact behaviour where ggml's differs.
+
+| Option (flag) | Default, as in llama.cpp | Set | Ops | Backends |
+| --- | --- | --- | --- | --- |
+| `dequantize_weight_only_for_testing` | quantizes the activations of matmuls with weight-only quantized weights in their block format | those weights load dequantized to F32, about 4-12x their packed size by type (q8_0 ~3.8x, q4_k ~7x, q2_k ~12x), and their matmuls run without activation quantization | `linear`, expert gathers | all |
+| `exact_topk_for_testing` | one argsort (`ggml_argsort_top_k`), which leaves a row holding NaN unordered | NaN ranks above every value, +inf included, at a NaN key map and a second argsort | `topk`, the softmax router pattern included | all |
+| `exact_topk_for_testing`, top 1 | a largest top 1 of rows of 64 to 2^24 values is `ggml_argmax`, the reference runtime's greedy pick: the last tied maximum on the CPU, an unspecified tied one on CUDA and HIP; a row holding NaN gets an unspecified index (0 for a row of only NaN). Only in-graph top 1s take it, such as a draft's selection; serving samples on the host, so output tokens do not change | eager's first maximum or first NaN, on every device | `topk` with `k=1` and `largest`, softmax inputs included | all |
+| `exact_gelu_for_testing` | one `ggml_gelu`, which ggml-cpu reads from an F16 table, a few 1e-4 off eager | the CPU builds tanh GELU from exact ops, at five more kernels | `gelu` (`approximate="tanh"`) | CPU |
+| `cuda_f32_accumulation_for_testing` | matrix multiplies with an F16 operand accumulate in F16 | they accumulate in F32, at 2-3x prefill and 4x decode GEMM time | F16 `linear`, `matmul`, `mm`, `bmm`, `convolution` | CUDA |
+| `f32_attention_kv_for_testing` | F32 keys and values are cast to F16 right before flash attention, a few 1e-4 RMS off eager | the CPU's flash attention reads them as F32; CUDA and HIP flash attention reads F16 keys and values either way | `scaled_dot_product_attention`, the custom SDPA, `update_and_attend` | all (numerics change on the CPU) |
+| `f32_gpu_kv_cache_for_testing` (`ggml_ptn_runner`; `run_hf_llm_ggml --kv_dtype=fp32`) | an in-graph F32 KV cache that only attention reads is stored in F16 | it stays F32; off-graph caches take the cache config's dtype | in-graph KV caches read by `scaled_dot_product_attention` and the custom SDPA | CUDA, HIP |
 
 The CMake installation includes the GGML libraries and package configuration.
 It also copies the submodule's upstream MIT license, including its copyright
@@ -361,6 +563,12 @@ Vulkan and `run_hf_llm_ggml` with Native GGML. It requires gflags and
 OSS checkout; otherwise provide an installed tokenizers package with regex
 lookahead support). It accepts Llama 3 TikToken tokenizer files.
 
+[`examples/hf_llm/export_hf_llm.py`](examples/hf_llm/export_hf_llm.py) exports
+Hugging Face LLMs for it. Native's export tools need the packages in
+[`requirements.txt`](requirements.txt), whose transformers is newer than the one
+`requirements-examples.txt` pins:
+`pip install -r backends/native/requirements.txt`.
+
 To build the text runner for GGML CPU, initialize the llama.cpp submodule as above:
 
 ```sh
@@ -377,9 +585,29 @@ install/bin/run_hf_llm_ggml --device cpu --cpu_threads 4 \
 The GGML runner accepts `--device cpu|gpu`, `--device_index`, `--cpu_threads`,
 and `--max_cached_graphs` (default 1, 0 rebuilds each call). For GPU execution,
 enable the desired `GGML_*` backend when configuring ExecuTorch, as above.
-GGML quantizes the activations of its quantized matmuls, so it rejects
-weight-only quantized linears, including GGUF k-quants, unless
-`--allow_activation_quant_for_weight_only` accepts that loss of precision.
+GGML quantizes the activations of its quantized matmuls, as llama.cpp does.
+For debugging, `--dequantize_weight_only_for_testing` dequantizes weight-only
+quantized weights (int4 or GGUF) that linears and expert gathers read to F32
+at load and runs those matmuls without activation quantization, at about 4-12x
+their packed weight memory by type: a tail it removes comes from activation quantization. The test
+drivers (`ptn_runner_main`, `sample_test_main`) take the same flag, and the
+ggml op-sample suites other than `_act_quant` pass it.
+
+`--kv_dtype=auto|fp32|fp16` sets the KV cache storage. `auto`, the default,
+takes the engine's, as llama.cpp stores it: F16 on a ggml GPU, F32 on the
+ggml CPU and on Vulkan. `fp32` also keeps ggml's in-graph caches in F32,
+and an engine refuses a type it cannot store.
+
+Both runners prefill a prompt in calls of at most the token input's upper
+bound, so a linear-attention model, which exports a one-token `forward`,
+takes one call per prompt token. The prompt must fit `--max_seq_length` and
+the model's KV cache, or the token bound for a method without a cache.
+
+With `--gdn_op native`, the default, a linear-attention export also writes a
+`prefill` method of 2 to `--prefill_tokens` tokens per call (default 512; 0
+exports `forward` alone), and its golden samples run each prompt on it. The
+runners call only `forward`, so `--verify_samples` stops at a sample's first
+`prefill` call.
 
 With `EXECUTORCH_BUILD_TESTS=ON`, `native_llm_runner_utils_test` exercises the
 LLM generation utilities.

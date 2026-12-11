@@ -88,7 +88,10 @@ void bmm_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   graph.add_uniform_buffer_bytes(sizeof(BmmParams));
 
   // vec4 path when K and N are multiples of 4 (wider 16B loads); else scalar.
-  const bool use_vec4 = (K % 4u == 0u) && (N % 4u == 0u);
+  // A graph with dynamic shapes uses the scalar kernel: a live K or N need not
+  // keep the alignment.
+  const bool use_vec4 =
+      (K % 4u == 0u) && (N % 4u == 0u) && !graph.has_dynamic_shapes();
   // Tiled kernel has a fixed @workgroup_size(8, 8, 1) — no override constant.
   utils::ComputePipelineBundle bundle = utils::make_compute_pipeline(
       device,
@@ -108,57 +111,66 @@ void bmm_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   dispatch.kernel_name = "bmm";
   const size_t dispatch_idx = graph.add_dispatch(dispatch);
 
-  // Dynamic shapes: re-derive B, M (from a) and N (from b) + the tile grid.
+  // Dynamic shapes: re-derive B, M, K (from a) and N (from b) + the tile
+  // grid. K is live too (scores @ values contracts over the dynamic length),
+  // and either input may trigger it.
   WGPUBuffer params_buf = uniform_buffer;
-  graph.add_tensor_resize_hook(
-      a_id,
-      [a_id, b_id, out_id, B, M, N, K, use_vec4, dispatch_idx, params_buf](
-          WebGPUGraph& g) {
-        const auto& da = g.cur_dims(a_id);
-        const auto& db = g.cur_dims(b_id);
-        if (da.size() != 3 || db.size() != 3 ||
-            static_cast<uint32_t>(da[2]) != K ||
-            static_cast<uint32_t>(db[1]) != K ||
-            static_cast<uint32_t>(db[0]) != static_cast<uint32_t>(da[0])) {
-          throw std::runtime_error("WebGPU bmm: live input dims invalid");
-        }
-        const uint32_t live_b = static_cast<uint32_t>(da[0]);
-        const uint32_t live_m = static_cast<uint32_t>(da[1]);
-        const uint32_t live_n = static_cast<uint32_t>(db[2]);
-        if (live_b == 0u || live_m == 0u || live_n == 0u) {
-          throw std::runtime_error("WebGPU bmm: live B, M, or N == 0");
-        }
-        if (live_b > B || live_m > M || live_n > N) {
-          throw std::runtime_error(
-              "WebGPU bmm: live dims exceed build-time max");
-        }
-        // vec4 baked for N%4==0; a live N breaking it reads past the row.
-        if (use_vec4 && live_n % 4u != 0u) {
-          throw std::runtime_error("WebGPU bmm: live N breaks vec4 alignment");
-        }
-        BmmParams p = {};
-        p.B = live_b;
-        p.M = live_m;
-        p.N = live_n;
-        p.K = K;
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
-        const uint32_t max_wg = utils::queried_max_workgroups(g.device());
-        const uint32_t dx = (live_n + kTile - 1u) / kTile;
-        const uint64_t dy64 =
-            static_cast<uint64_t>(live_b) * ((live_m + kTile - 1u) / kTile);
-        if (dx > max_wg || dy64 > max_wg) {
-          throw std::runtime_error(
-              "WebGPU bmm(resize): tile grid exceeds dispatch limit");
-        }
-        g.dispatch_at(dispatch_idx).workgroup_count_x = dx;
-        g.dispatch_at(dispatch_idx).workgroup_count_y =
-            static_cast<uint32_t>(dy64);
-        g.set_cur_dims(
-            out_id,
-            {static_cast<int64_t>(live_b),
-             static_cast<int64_t>(live_m),
-             static_cast<int64_t>(live_n)});
-      });
+  auto resize = [a_id,
+                 b_id,
+                 out_id,
+                 B,
+                 M,
+                 N,
+                 K,
+                 use_vec4,
+                 dispatch_idx,
+                 params_buf](WebGPUGraph& g) {
+    const auto& da = g.cur_dims(a_id);
+    const auto& db = g.cur_dims(b_id);
+    if (da.size() != 3 || db.size() != 3 || db[1] != da[2] || db[0] != da[0]) {
+      throw std::runtime_error("WebGPU bmm: live input dims invalid");
+    }
+    const uint32_t live_b = static_cast<uint32_t>(da[0]);
+    const uint32_t live_m = static_cast<uint32_t>(da[1]);
+    const uint32_t live_k = static_cast<uint32_t>(da[2]);
+    const uint32_t live_n = static_cast<uint32_t>(db[2]);
+    if (live_b == 0u || live_m == 0u || live_n == 0u || live_k == 0u) {
+      throw std::runtime_error("WebGPU bmm: live B, M, N, or K == 0");
+    }
+    if (live_b > B || live_m > M || live_n > N || live_k > K) {
+      throw std::runtime_error("WebGPU bmm: live dims exceed build-time max");
+    }
+    // vec4 baked for K%4==0 and N%4==0; a live K or N breaking it reads
+    // past the row.
+    if (use_vec4 && (live_n % 4u != 0u || live_k % 4u != 0u)) {
+      throw std::runtime_error("WebGPU bmm: live K or N breaks vec4 alignment");
+    }
+    BmmParams p = {};
+    p.B = live_b;
+    p.M = live_m;
+    p.N = live_n;
+    p.K = live_k;
+    g.write_params(params_buf, 0, &p, sizeof(p));
+    const uint32_t max_wg = utils::queried_max_workgroups(g.device());
+    const uint32_t dx = (live_n + kTile - 1u) / kTile;
+    const uint64_t dy64 =
+        static_cast<uint64_t>(live_b) * ((live_m + kTile - 1u) / kTile);
+    if (dx > max_wg || dy64 > max_wg) {
+      throw std::runtime_error(
+          "WebGPU bmm(resize): tile grid exceeds dispatch limit");
+    }
+    g.dispatch_at(dispatch_idx).workgroup_count_x = dx;
+    g.dispatch_at(dispatch_idx).workgroup_count_y = static_cast<uint32_t>(dy64);
+    g.set_cur_dims(
+        out_id,
+        {static_cast<int64_t>(live_b),
+         static_cast<int64_t>(live_m),
+         static_cast<int64_t>(live_n)});
+  };
+  graph.add_tensor_resize_hook(a_id, resize);
+  if (b_id != a_id) {
+    graph.add_tensor_resize_hook(b_id, resize);
+  }
 
   graph.own_uniform_buffer(uniform_buffer);
 }

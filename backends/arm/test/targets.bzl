@@ -34,6 +34,7 @@ def define_arm_tests():
         "ops/test_linear.py",
         "ops/test_log10.py",
         "ops/test_max_pool1d.py",
+        "ops/test_max_pool.py",
         "ops/test_mul.py",
         "ops/test_mxfp_conv2d.py",
         "ops/mxfp/test_mxfp_linear.py",
@@ -82,25 +83,35 @@ def define_arm_tests():
     # Quantization
     test_files += [
         "quantizer/test_generic_annotater.py",
+        "quantizer/test_quantization_config.py",
+        "quantizer/test_sdpa_quantization.py",
         "quantizer/test_uint8_io_quantization.py",
         "quantizer/test_vgf_snorm_quantization.py",
     ]
 
     # Misc tests
     test_files += [
+        "misc/test_arm_runner_server.py",
         "misc/test_version_xfail.py",
         "misc/test_compile_spec.py",
+        "misc/test_runner_utils.py",
         "misc/test_conv1d_activation_partitioning.py",
         "misc/test_diff_pte.py",
         "misc/test_parse_ethosu_delegate_metadata.py",
         "misc/test_external_vela_blocks.py",
+        "misc/test_generate_ethosu_linux_pmu_events.py",
         "misc/test_vela_persistent_region.py",
         "misc/test_delegated_state_partitioning.py",
         # "misc/test_evaluate_model.py",
         "misc/test_pass_pipeline_config.py",
+        "misc/test_pool_padding_lowering.py",
         "misc/test_tosa_constant_pool.py",
+        "misc/test_tosa_mx_tensor.py",
         "misc/test_tosa_operator_support.py",
+        "misc/tosa_dialect/test_data_layout_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
+        "misc/tosa_dialect/test_tosa_dialect_constants.py",
+        "misc/tosa_dialect/test_tosa_dialect_conversion_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_conv2d.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_linear.py",
         "misc/tosa_dialect/test_tosa_resize.py",
@@ -140,9 +151,14 @@ def define_arm_tests():
     for test_file in test_files:
         test_file_name = paths.basename(test_file)
         test_name = test_file_name.replace("test_", "").replace(".py", "")
+        if test_file == "misc/test_runner_utils.py":
+            test_name = "runner_utils_test"
+        preload_custom_sdpa = test_file == "passes/test_rewrite_custom_sdpa_to_tosa_custom_pass.py"
         test_env = {
             "TEST_RUNTIME_IS_NOT_OSS": "1" if not runtime.is_oss else "0",
         }
+        if preload_custom_sdpa:
+            test_env["TEST_CUSTOM_SDPA_NATIVE_PRELOADED"] = "1"
         if not runtime.is_oss and _ENABLE_VGF:
             test_env.update({
                 "MODEL_CONVERTER_LIB_DIR": "$(location fbsource//third-party/nvidia-nsight-systems:linux-x86_64)/host-linux-x64",
@@ -165,7 +181,9 @@ def define_arm_tests():
             env = test_env,
             preload_deps = [
                 "//executorch/kernels/quantized:custom_ops_generated_lib",
-            ] + ([] if runtime.is_oss or not _ENABLE_VGF else [
+            ] + ([
+                "//executorch/extension/llm/custom_ops:custom_ops_aot_lib",
+            ] if preload_custom_sdpa else []) + ([] if runtime.is_oss or not _ENABLE_VGF else [
                 "fbsource//third-party/khronos:vulkan",
                 "//executorch/backends/arm/runtime:vgf_backend",
             ]),
@@ -175,7 +193,17 @@ def define_arm_tests():
                 "//executorch/backends/arm/scripts:etdump_to_chrome_trace",
                 "//executorch/devtools/etdump:schema_flatcc",
                 "//executorch/devtools/etdump:serialize",
-            ] if test_name == "etdump_to_chrome_trace" else []) + [
+            ] if test_name == "etdump_to_chrome_trace" else []) + ([
+                "//executorch/backends/arm/tosa:tosa_mx_tensor",
+            ] if test_file in (
+                "misc/test_tosa_mx_tensor.py",
+                "misc/tosa_dialect/test_data_layout_ops.py",
+                "misc/tosa_dialect/test_tosa_resize.py",
+            ) else []) + ([
+                "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
+            ] if preload_custom_sdpa else []) + ([
+                "//executorch/backends/arm/scripts:generate_ethosu_linux_pmu_events",
+            ] if test_name == "generate_ethosu_linux_pmu_events" else []) + [
                 "//executorch/backends/arm/test:arm_tester" if runtime.is_oss else "//executorch/backends/arm/test/tester/fb:arm_tester_fb",
                 "//executorch/backends/arm/test:conftest",
                 "//executorch/backends/arm/test:mxfp_test_common",
@@ -209,6 +237,10 @@ def define_arm_tests():
                 "fbsource//third-party/pypi/transformers:transformers",
                 "fbsource//third-party/pypi/typing-extensions:typing-extensions",
             ] if test_file == "modules/test_moe.py" else []) + ([
+                "//executorch/examples/models/llama:custom_kv_cache",
+                "//executorch/examples/models/llama:transformer_modules",
+                "fbsource//third-party/pypi/ethos-u-vela:ethos-u-vela",
+            ] if test_file == "quantizer/test_sdpa_quantization.py" else []) + ([
                 "fbsource//third-party/pypi/ethos-u-vela:ethos-u-vela",
                 "fbsource//third-party/pypi/packaging:packaging",
             ] if test_file == "misc/test_version_xfail.py" else []) + ([
@@ -217,7 +249,12 @@ def define_arm_tests():
             ] if test_file == "misc/test_diff_pte.py" else []) + ([
                 "//executorch/backends/transforms:fuse_identical_input_transforms_pass",
                 "//executorch/backends/transforms:utils",
-            ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []),
+            ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []) + ([
+                "//executorch/backends/transforms:exported_program_graph_pass",
+            ] if test_file in [
+                "passes/test_arm_pass_manager_errors.py",
+                "passes/test_fold_scalar_mul_into_conv_pass.py",
+            ] else []),
         )
 
     runtime.cxx_test(
@@ -233,8 +270,36 @@ def define_arm_tests():
 
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
+            name = "vgf_validation_test",
+            srcs = ["vgf_validation_test.cpp"],
+            deps = [
+                "//executorch/backends/arm/runtime:vgf_backend",
+                "//executorch/runtime/platform:platform",
+                "fbsource//third-party/pypi/ai-ml-sdk-vgf-library/0.11.0:vgf",
+            ],
+        )
+
+    if not runtime.is_oss and _ENABLE_VGF:
+        runtime.cxx_test(
+            name = "vgf_process_validation_test",
+            srcs = ["vgf_process_validation_test.cpp"],
+            compiler_flags = [
+                "-DUSE_VULKAN_WRAPPER",
+                "-DUSE_VULKAN_VOLK",
+            ],
+            deps = [
+                "//executorch/backends/arm/runtime:vgf_backend",
+                "//executorch/runtime/platform:platform",
+                "fbsource//third-party/pypi/ai-ml-sdk-vgf-library/0.11.0:vgf",
+                "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:volk_arm",
+                "fbsource//third-party/vulkan-headers-1.4.343/v1.4.343/src:vulkan-headers",
+            ],
+        )
+
+    if not runtime.is_oss and _ENABLE_VGF:
+        runtime.cxx_test(
             name = "vgf_neural_statistics_test",
-            srcs = ["vgf_neural_statistics_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_neural_statistics_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",
@@ -251,7 +316,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_shape_utils_test",
-            srcs = ["vgf_shape_utils_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_shape_utils_test.cpp"],
             deps = [
                 "//executorch/backends/arm/runtime:vgf_backend",
             ],
@@ -260,7 +325,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_vulkan_features_test",
-            srcs = ["vgf_vulkan_features_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_vulkan_features_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",
@@ -275,7 +340,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_zero_copy_test",
-            srcs = ["vgf_zero_copy_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_zero_copy_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",
