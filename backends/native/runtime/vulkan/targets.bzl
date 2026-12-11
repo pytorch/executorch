@@ -48,6 +48,20 @@ def define_common_targets():
         visibility = ["PUBLIC"],
     )
 
+    # Operators that only the engine emits, registered with ET-VK's operator
+    # registry by static initialization.
+    runtime.cxx_library(
+        name = "vulkan_ops",
+        srcs = ["ops/NativeRope.cpp"],
+        # @lint-ignore BUCKLINT: Avoid `link_whole=True`
+        link_whole = True,
+        deps = [
+            ":xplat_vulkan_runtime",
+            ":xplat_vulkan_shaders",
+        ],
+        visibility = ["//executorch/backends/native/..."],
+    )
+
     # The Vulkan engine: implements the EngineContext / EngineExecutable
     # boundary by lowering a native Method's Graph onto ET-VK's ComputeGraph,
     # reusing every ET-VK compute shader and prepack path via the operator
@@ -83,6 +97,7 @@ def define_common_targets():
             "//executorch/backends/native/runtime/graph:value",
             "//executorch/backends/native/runtime/graph:graph_utils",
             "//executorch/runtime/core:core",
+            ":vulkan_ops",
             ":vulkan_passes",
             # ET-VK: ComputeGraph + operator registry + shaders (link_whole, so
             # the static op registrations survive), and the Vulkan API layer.
