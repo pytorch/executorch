@@ -52,6 +52,7 @@ fbcode_target(_kind = runtime.python_test,
         "test_xnnpack_utils_classes.py",
     ],
     deps = [
+        "//executorch/backends/transforms:fuse_cascaded_transpose_or_permute_ops",
         "//executorch/backends/transforms:remove_getitem_op",
         "//executorch/backends/xnnpack/_passes:xnnpack_passes",
         "//executorch/backends/xnnpack/test/tester:tester",
