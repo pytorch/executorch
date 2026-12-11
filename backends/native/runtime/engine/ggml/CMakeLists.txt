@@ -78,6 +78,9 @@ target_link_libraries(
   PUBLIC native_engine
   PRIVATE executorch_ggml extension_llm_cache
 )
+if(GGML_BACKEND_DL)
+  target_link_libraries(native_ggml_engine PRIVATE ${CMAKE_DL_LIBS})
+endif()
 target_compile_options(
   native_ggml_engine PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
                              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
@@ -91,7 +94,7 @@ install(
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(
-  FILES GgmlEngine.h
+  FILES GgmlEngine.h GgmlBackendReportJson.h
   DESTINATION
     ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/native/runtime/engine/ggml
 )

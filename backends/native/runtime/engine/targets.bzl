@@ -112,3 +112,14 @@ def define_common_targets():
             visibility = ["//executorch/backends/native/..."],
             **compat
         )
+
+        # The backend report as one JSON line, for tools; no flags.
+        runtime.cxx_library(
+            name = "ggml_backend_report_json_" + variant,
+            exported_headers = ["ggml/GgmlBackendReportJson.h"],
+            exported_deps = [":ggml_engine_" + variant],
+            labels = ggml_ci_labels(variant),
+            platforms = None if variant == "cpu" else [CXX],
+            visibility = ["//executorch/backends/native/..."],
+            **compat
+        )

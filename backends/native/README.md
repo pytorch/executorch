@@ -436,18 +436,36 @@ engine loads when the first `GgmlEngineHost` is created. On x86 it also needs
 per instruction set level and loads the best one the host supports. On ARM,
 `GGML_CPU_ALL_VARIANTS=ON` needs `GGML_NATIVE=OFF` too: otherwise ggml builds
 the variants without the score it picks one by, and none loads. The build
-collects the modules in one directory, which the tests run in, and installs
-them next to the binaries, with ggml's shared libraries in the library
+collects the modules in one directory, with the tests beside them, and installs
+the modules next to the binaries, with ggml's shared libraries in the library
 directory; on Windows, their DLLs go next to the binaries too, and the library
 directory holds their import libraries. A multi-config generator puts every
 configuration's modules in that one directory, so build one configuration per
 build directory. Modules load once per process, from the directory the first
 host's `GgmlEngineOptions::backend_dir` names (`--backend_dir` in the runners);
-later hosts name the same directory or none. Without one, ggml searches the
-executable's and the working directory, so a program that may run in a
-directory it does not trust names its own. Every host, a CPU host too, loads
-and initializes every module in that directory, so a GPU module there starts
-its GPU runtime even in a program that uses only the CPU.
+later hosts name the same directory or none. Without one, they load from
+`GGML_BACKEND_DIR` when ggml was built with one, else from the executable's
+directory, never the working directory, which may hold anyone's files; the
+directory they load from must be trusted, and only Linux and macOS find the
+executable's. The tests load the modules beside them, so they refuse to
+configure with `GGML_BACKEND_DIR`. A load that registers no backend is tried
+again by the next host. Every host, a CPU host too, loads and initializes every
+module in that directory, so a GPU module there starts its GPU runtime even in
+a program that uses only the CPU.
+
+`ggml_backend_report()` loads the backends the same way, without a host; the
+first report or host picks the module directory, so a tool that reports before
+it creates a host passes the directory it will use. The report lists the devices
+the backends registered with their backend, type, memory in bytes and
+`gpu_index`, the `device_index` a GPU host takes for the device (-1 for devices
+a GPU host does not take), and why any backend registered none: the loader's
+error for a module ggml does not load, found by opening the modules ggml's
+search tried again, a backend that registered no device, with what ggml logged
+kept once in `log`, and a missing CPU backend, which host creation refuses. A
+release ggml does not say why a module failed to load, so this is where those
+reasons show. For tools, `ggml_backend_report_json()` in
+`GgmlBackendReportJson.h` returns the report as one line of JSON. A GPU host
+that finds no GPU device names the same reasons.
 
 ```sh
 git submodule update --init backends/native/third-party/llama.cpp
