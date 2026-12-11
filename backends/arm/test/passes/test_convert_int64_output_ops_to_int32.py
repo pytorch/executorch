@@ -190,7 +190,12 @@ def _assert_index_cast(cast, dtype, origin):
     assert cast.kwargs["dtype"] == dtype
     assert cast.meta["val"].dtype == dtype
     assert cast.meta.get("debug_handle") == origin.meta["debug_handle"]
-    assert origin.meta["stack_trace"] in cast.meta["stack_trace"]
+    trace = origin.meta["stack_trace"]
+    assert cast.meta["stack_trace"].startswith(trace + "\n")
+    assert cast.meta["stack_trace"].count(trace) == 1
+    for key in ("from_node", "nn_module_stack", "source_fn_stack", "torch_fn"):
+        if key in origin.meta:
+            assert cast.meta[key] == origin.meta[key]
 
 
 @pytest.mark.parametrize(
@@ -198,7 +203,8 @@ def _assert_index_cast(cast, dtype, origin):
     [torch.argmax, torch.argmin],
     ids=["argmax", "argmin"],
 )
-def test_arg_op_safe_edge_scalar_constant_is_cast_to_int32(arg_op):
+@pytest.mark.parametrize("scalar_has_handle", [False, True], ids=["lifted", "marked"])
+def test_arg_op_safe_edge_scalar_constant_is_cast_to_int32(arg_op, scalar_has_handle):
     class SafeScalarArithmetic(torch.nn.Module):
         def forward(self, x: torch.Tensor):
             scaled = arg_op(x, dim=1) * 10
@@ -213,7 +219,12 @@ def test_arg_op_safe_edge_scalar_constant_is_cast_to_int32(arg_op):
 
     scaled, neg = exported_program.graph.output_node().args[0]
     index, scalar = scaled.args
-    _mark_provenance(index, scalar, scaled, neg)
+    assert scalar.op == "placeholder"
+    assert not scalar.meta.get("debug_handle")
+    _mark_provenance(index, scaled, neg)
+    if scalar_has_handle:
+        scalar.meta["debug_handle"] = 10
+        scalar.meta["stack_trace"] = "original scalar traceback"
 
     result = ConvertInt64OutputOpsToInt32Pass().call(exported_program.graph_module)
     boundary, neg_result = result.graph_module.graph.output_node().args[0]
@@ -221,7 +232,8 @@ def test_arg_op_safe_edge_scalar_constant_is_cast_to_int32(arg_op):
     mul = boundary.args[0]
     assert mul.target == exir_ops.edge.aten.mul.Tensor
     _assert_index_cast(mul.args[0], torch.int32, index)
-    _assert_index_cast(mul.args[1], torch.int32, scalar)
+    scalar_origin = scalar if scalar_has_handle else scaled
+    _assert_index_cast(mul.args[1], torch.int32, scalar_origin)
     _assert_index_cast(boundary, torch.int64, scaled)
 
     actual = result.graph_module(torch.tensor(10), test_input)
@@ -250,6 +262,9 @@ def test_arg_op_unsafe_arithmetic_stays_int64(arg_op, use_edge_ops: bool):
             compile_config=EdgeCompileConfig(_check_ir_validity=False),
         ).exported_program()
 
+    _, original_relay = exported_program.graph.output_node().args[0]
+    original_index = original_relay.args[0]
+    _mark_provenance(original_index, original_relay)
     result = ConvertInt64OutputOpsToInt32Pass().call(exported_program.graph_module)
 
     mul_targets = {
@@ -266,9 +281,9 @@ def test_arg_op_unsafe_arithmetic_stays_int64(arg_op, use_edge_ops: bool):
     relay = next(
         node for node in result.graph_module.graph.nodes if node.target in relay_targets
     )
-    assert mul.args[0].meta["val"].dtype == torch.int64
+    _assert_index_cast(mul.args[0], torch.int64, original_relay)
     assert mul.args[1].meta["val"].dtype == torch.int64
-    assert relay.args[0].meta["val"].dtype == torch.int32
+    _assert_index_cast(relay.args[0], torch.int32, original_index)
 
     expected = module(test_input)
     actual = result.graph_module(test_input)
@@ -1459,6 +1474,30 @@ def test_topk_existing_int32_indices_need_no_conversion(tosa_spec, convert_cast_
     torch.testing.assert_close(result.graph_module(scores)[0], model(scores))
 
 
+def test_topk_and_argmin_shared_cat_preserves_int64():
+    class Model(torch.nn.Module):
+        def forward(self, scores):
+            top = scores.topk(1).indices
+            bottom = scores.argmin(dim=1, keepdim=True)
+            return torch.cat((top, bottom), dim=1)
+
+    scores = torch.tensor([[1.0, 7.0, 2.0, 3.0]])
+    model = Model()
+    ep = torch.export.export(model, (scores,))
+    gm = ConvertInt64OutputOpsToInt32Pass(
+        convert_cast_ops=False,
+        tosa_spec=TosaSpecification.create_from_string("TOSA-1.0+FP+INT"),
+    )(ep.graph_module).graph_module
+    (cat,) = gm.graph.output_node().args[0]
+    # A later range scan must see both the TopK restoration and the argmin.
+    assert cat.target == torch.ops.aten.cat.default
+    restored, argmin = cat.args[0]
+    assert restored.kwargs["dtype"] == torch.int64
+    assert is_topk_indices_int32_cast(restored.args[0])
+    assert argmin.target == torch.ops.aten.argmin.default
+    torch.testing.assert_close(gm(scores)[0], model(scores))
+
+
 def test_topk_target_preparation_does_not_narrow_unsafe_arithmetic():
     scores = torch.zeros(1, 50001)
     scores[0, -3:] = torch.tensor([1.0, 2.0, 3.0])
@@ -1521,6 +1560,8 @@ def test_topk_reuses_existing_int32_cast(edge, tosa_spec):
     ).graph_module
     (existing_cast,) = (n for n in partial.graph.nodes if is_topk_indices_int32_cast(n))
     _mark_provenance(existing_cast.args[0], existing_cast)
+    expected_handle = existing_cast.meta["debug_handle"]
+    expected_trace = existing_cast.meta["stack_trace"]
     assert not topk_indices_only_feed_int32_casts(
         next(n for n in partial.graph.nodes if n.target in TOPK_OPS)
     )
@@ -1535,7 +1576,9 @@ def test_topk_reuses_existing_int32_cast(edge, tosa_spec):
     ]
     assert len(int32_casts) == 1
     assert is_topk_indices_int32_cast(int32_casts[0])
-    _assert_index_cast(int32_casts[0], torch.int32, existing_cast)
+    assert int32_casts[0].meta["val"].dtype == torch.int32
+    assert int32_casts[0].meta["debug_handle"] == expected_handle
+    assert int32_casts[0].meta["stack_trace"] == expected_trace
     topk = next(n for n in result.graph_module.graph.nodes if n.target in TOPK_OPS)
     assert topk_indices_only_feed_int32_casts(topk) == (tosa_spec == "TOSA-1.0+FP+INT")
     for actual, expected in zip(
