@@ -65,7 +65,7 @@ CudaKVPool::CudaKVPool(
       columns_(initial_columns) {
   for (const Layer& layer : layers_) {
     if (layer.growable) {
-      max_rows_ = std::max(max_rows_, physical_limit(layer));
+      max_rows_ = std::max(max_rows_, physical_limit(layer, columns_));
     }
   }
 }
@@ -236,8 +236,10 @@ size_t CudaKVPool::row_bytes(const Layer& layer) {
       static_cast<size_t>(layer.head_dim) * slimc10::elementSize(layer.dtype);
 }
 
-int64_t CudaKVPool::physical_limit(const Layer& layer) const {
-  return layer.declared_rows / declared_columns_ * columns_;
+int64_t CudaKVPool::physical_limit(const Layer& layer, int columns) const {
+  return layer.allocation_rows_per_sequence.value_or(
+             layer.declared_rows / declared_columns_) *
+      columns;
 }
 
 // BSHD at the declared rows: no stride depends on the rows, so the storage
@@ -507,8 +509,7 @@ Error CudaKVPool::allocate_initial(
   auto allocate = [&](int width) -> Error {
     for (const Layer& layer : layers_) {
       const int64_t rows = layer.growable
-          ? std::min(
-                rows_at(width), layer.declared_rows / declared_columns_ * width)
+          ? std::min(rows_at(width), physical_limit(layer, width))
           : layer.declared_rows;
       Allocation allocation;
       const Error error = allocate_layer(layer, rows, stream, allocation);
@@ -611,7 +612,7 @@ Error CudaKVPool::grow(
   };
   for (size_t index = 0; index < layers_.size(); ++index) {
     const Layer& layer = layers_[index];
-    const int64_t rows = std::min(new_rows, physical_limit(layer));
+    const int64_t rows = std::min(new_rows, physical_limit(layer, columns_));
     if (!layer.growable || rows <= allocations_.at(index).rows) {
       continue;
     }
@@ -797,10 +798,11 @@ Error CudaKVPool::resize_columns(
   };
   auto allocate = [&](int width) -> Error {
     for (size_t index = 0; index < layers_.size(); ++index) {
-      const int64_t logical_rows = allocations_[index].rows / old_columns;
+      const Layer& layer = layers_[index];
+      const int64_t rows =
+          std::min(rows_ / old_columns * width, physical_limit(layer, width));
       Allocation replacement;
-      const Error error = allocate_layer(
-          layers_[index], logical_rows * width, stream, replacement);
+      const Error error = allocate_layer(layer, rows, stream, replacement);
       if (error != Error::Ok) {
         release_replacements();
         return error;
