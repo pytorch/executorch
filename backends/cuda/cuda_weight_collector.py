@@ -245,10 +245,11 @@ def _storage_key(
 
 
 def _is_aoti_library_local_fqn(fqn: str) -> bool:
-    # PyTorch assigns this prefix to TensorConstant entries that do not have a
-    # model-level FQN. The numbering restarts in every independently compiled
-    # AOTI library, so the library key is part of their global identity.
-    return fqn.startswith("_tensor_constant")
+    # These prefixes name constants that do not have a model-level FQN: AOTI's
+    # TensorConstant entries, and the tensor constants edge lowering lifts
+    # (lift_constant_tensor_pass). Each independently compiled AOTI library or
+    # method numbers its own, so the library key is part of their identity.
+    return fqn.startswith(("_tensor_constant", "_lifted_tensor_constant"))
 
 
 def _is_offgraph_kv_fqn(fqn: str) -> bool:

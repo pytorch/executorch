@@ -137,19 +137,60 @@ class CudaWeightReuseTest(unittest.TestCase):
 
     def test_library_local_constants_are_written_per_library(self) -> None:
         constant = torch.arange(5, dtype=torch.float32, device="cuda")
+        for fqn in ("_tensor_constant0", "_lifted_tensor_constant0"):
+            with self.subTest(fqn=fqn):
+                collector = CudaWeightCollector()
+                first, first_result = self._method(
+                    collector, "so-0", _weights(**{fqn: constant})
+                )
+                second, second_result = self._method(
+                    collector, "so-1", _weights(**{fqn: constant.clone()})
+                )
+                self.assertEqual(len(first.storages), 1)
+                self.assertEqual(len(second.storages), 1)
+                self.assertEqual(second.stored, set())
+                first_key = decode_cuda_aoti_metadata(
+                    first_result.processed_bytes
+                ).entries[0]
+                second_key = decode_cuda_aoti_metadata(
+                    second_result.processed_bytes
+                ).entries[0]
+                self.assertNotEqual(first_key.storage_key, second_key.storage_key)
+
+    def test_library_local_constants_may_hold_different_data(self) -> None:
+        # Each method numbers its own lifted constants.
         collector = CudaWeightCollector()
-        first, first_result = self._method(
-            collector, "so-0", _weights(_tensor_constant0=constant)
+        _, first = self._method(
+            collector,
+            "so-0",
+            _weights(_lifted_tensor_constant0=torch.ones((), device="cuda")),
         )
-        second, second_result = self._method(
-            collector, "so-1", _weights(_tensor_constant0=constant.clone())
+        _, second = self._method(
+            collector,
+            "so-1",
+            _weights(_lifted_tensor_constant0=torch.zeros((), device="cuda")),
         )
-        self.assertEqual(len(first.storages), 1)
-        self.assertEqual(len(second.storages), 1)
-        self.assertEqual(second.stored, set())
-        first_key = decode_cuda_aoti_metadata(first_result.processed_bytes).entries[0]
-        second_key = decode_cuda_aoti_metadata(second_result.processed_bytes).entries[0]
-        self.assertNotEqual(first_key.storage_key, second_key.storage_key)
+        collector.finish()
+        store = collector._store
+        values = [
+            _as_bytes(
+                store.buffers[
+                    store.key_to_buffer_idx[
+                        decode_cuda_aoti_metadata(result.processed_bytes)
+                        .entries[0]
+                        .storage_key
+                    ]
+                ]
+            )
+            for result in (first, second)
+        ]
+        self.assertEqual(
+            values,
+            [
+                torch.ones(()).numpy().tobytes(),
+                torch.zeros(()).numpy().tobytes(),
+            ],
+        )
 
     def test_storage_differing_in_two_high_bits_is_rejected(self) -> None:
         weight = torch.arange(3 << 20, dtype=torch.int64, device="cuda")
