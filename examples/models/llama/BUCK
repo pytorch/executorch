@@ -1,12 +1,15 @@
-load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 oncall("executorch")
 # Any targets that should be shared between fbcode and xplat must be defined in
 # targets.bzl. This file can contain xplat-only targets.
 
 load(":targets.bzl", "define_common_targets")
 
-
-non_fbcode_target(_kind = define_common_targets,)
 
 # !!!! fbcode/executorch/examples/models/llama/TARGETS was merged into this file, see https://fburl.com/workplace/xl8l9yuo for more info !!!!
 
@@ -18,7 +21,7 @@ load(":targets.bzl", "define_common_targets")
 load("@fbsource//xplat/executorch/backends/qualcomm/qnn_version.bzl", "get_qnn_library_version")
 
 
-fbcode_target(_kind = define_common_targets,)
+define_common_targets()
 
 fbcode_target(_kind = runtime.python_library,
     name = "llama_transformer",
@@ -170,6 +173,7 @@ fbcode_target(_kind = runtime.python_library,
         "//executorch/exir/passes:external_constants_pass",
         "//executorch/exir/passes:init_mutable_pass",
         "//executorch/examples/models:model_base",
+        "//executorch/examples/models/gemma4:gemma4",
         "//executorch/examples/models:models",
         "//executorch/examples/models/lfm3:lfm3",
         "//executorch/extension/llm/custom_ops:custom_ops_aot_py",

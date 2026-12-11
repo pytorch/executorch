@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 import argparse
 import json
 
@@ -150,15 +155,16 @@ def generate_markdown(json_path: str, exit_code: int = 0):  # noqa (C901)
     total_excluding_skips = (
         results.counts.passes + results.counts.fails + results.counts.expected_fails
     )
-    pass_fraction = results.counts.passes / total_excluding_skips
-    fail_fraction = results.counts.fails / total_excluding_skips
+    denominator = max(total_excluding_skips, 1)
+    pass_fraction = results.counts.passes / denominator
+    fail_fraction = results.counts.fails / denominator
     print(
         f"- **Pass**: {results.counts.passes}/{total_excluding_skips} ({pass_fraction*100:.2f}%)"
     )
     print(
         f"- **Fail**: {results.counts.fails}/{total_excluding_skips} ({fail_fraction*100:.2f}%)"
     )
-    expected_fail_fraction = results.counts.expected_fails / total_excluding_skips
+    expected_fail_fraction = results.counts.expected_fails / denominator
     print(
         f"- **Expected Fail**: {results.counts.expected_fails}/{total_excluding_skips} ({expected_fail_fraction*100:.2f}%)"
     )
@@ -178,9 +184,10 @@ def generate_markdown(json_path: str, exit_code: int = 0):  # noqa (C901)
                 row_values = [params_str]
 
                 # Add parameter values
-                pass_fraction = counts.passes / (
-                    counts.passes + counts.fails + counts.expected_fails
+                denominator = max(
+                    counts.passes + counts.fails + counts.expected_fails, 1
                 )
+                pass_fraction = counts.passes / denominator
 
                 # Add count values
                 row_values.extend(

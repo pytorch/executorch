@@ -99,6 +99,8 @@ class TestNsysDebugResults:
             "summary.yaml",
             "tag1_neutron.et.tflite",
             "tag1_pure.et.tflite",
+            # Saved by the `NeutronPartitioner`, because `intermediates_dir` is set.
+            "model_partitioned_0.json",
         ]
         # model_delegated.pte, model_delegated.json, model_non_quantized.pte, ...
         expected_files += [

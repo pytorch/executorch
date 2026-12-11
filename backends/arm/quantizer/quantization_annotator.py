@@ -809,9 +809,15 @@ def get_quant_properties(  # noqa: C901
         torch.ops.aten.bmm.default,
         torch.ops.aten.mul.Tensor,
     ):
+        # A decomposed mean needs its reciprocal's qspec on the RHS of mul.
+        rhs_qspec = (
+            quantization_config.get_input_act_qspec(node, node.args[1])
+            if node.target == torch.ops.aten.mul.Tensor
+            else input_act_qspec
+        )
         quant_properties.quant_inputs = [
             _QuantProperty(0, input_act_qspec),
-            _QuantProperty(1, input_act_qspec),
+            _QuantProperty(1, rhs_qspec),
         ]
         quant_properties.quant_output = _QuantProperty(0, output_act_qspec)
     elif node.target in (

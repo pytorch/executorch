@@ -1,6 +1,6 @@
 # Test ExecuTorch CUDA Build Compatibility
 # This workflow tests whether ExecuTorch can be successfully built with CUDA support
-# across different CUDA versions (13.2, 13.4) using the command:
+# across different CUDA versions (13.2, 13.4, 13.5) using the command:
 #   ./install_executorch.sh
 #
 # It also runs model accuracy (e2e EXPECTED_OUTPUT checks) and, for the perf
@@ -141,7 +141,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda-version: ["13.2", "13.4"]
+        cuda-version: ["13.2", "13.4", "13.5"]
 
     name: test-executorch-cuda-build-${{ matrix.cuda-version }}
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -153,10 +153,12 @@ jobs:
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
       gpu-arch-version: ${{ matrix.cuda-version }}
-      submodules: recursive
+      submodules: false
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
         set -eux
+
+        bash .ci/scripts/update_submodules.sh
 
         # AOTI model libraries need a newer C++ runtime than the image's system
         # library; the 13.4 image also needs the thread-local cleanup fix.
@@ -626,6 +628,34 @@ jobs:
             echo "::error::a device placement test skipped in the CUDA job, which means the CUDA backend or a visible GPU is missing"
             exit 1
           fi
+
+          # Helion kernels for backends/cuda/tests/test_lower_helion.py.
+          # Helion does not depend on torch, so this keeps the pinned torch
+          # nightly. 1.6.0 does not import on Python 3.11 (a dataclass with a
+          # mappingproxy default). The probe covers the private modules the
+          # pass reads outside the test's skip guard, so a renamed module is a
+          # collection error, not a skip.
+          pip install "helion==1.5.2"
+          python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel"
+
+          # With Helion installed on this job's runner, the only skips left in
+          # the lowering tests are a missing GPU or CUDA toolkit (the SM80 padded case is
+          # skipped only under the internal Buck runner), and pytest exits 0
+          # on a skip. Run them here, before the long builds, and treat a
+          # skip as a failure like the device placement test above.
+          set +e
+          python -m pytest backends/cuda/tests/test_lower_helion.py -v -rs -o "addopts=" \
+            2>&1 | tee /tmp/lower_helion_test.log
+          lower_helion_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${lower_helion_status}" -ne 0 ]; then
+            echo "::error::a Helion lowering test failed"
+            exit "${lower_helion_status}"
+          fi
+          if grep -qE "[0-9]+ skipped" /tmp/lower_helion_test.log; then
+            echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend, a visible GPU or a CUDA toolkit is missing"
+            exit 1
+          fi
         fi
 
         # Build ExecuTorch with CUDA support
@@ -650,7 +680,7 @@ jobs:
           python -m pytest "${KERNEL_TESTS[@]}" -v -o "addopts=" --durations=20
         else
           IGNORES=()
-          for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py; do
+          for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py backends/cuda/tests/test_lower_helion.py; do
             IGNORES+=("--ignore=${t}")
           done
           python -m pytest backends/cuda/tests backends/cuda/passes/tests -v -o "addopts=" --durations=20 \
@@ -1075,11 +1105,15 @@ jobs:
       runner: ${{ (matrix.model.name == 'Qwen3.5-35B-A3B-HQQ-INT4' || matrix.model.name == 'gemma-4-31B-it-GGUF') && 'mt-l-x86iavx512-11-125-a100' || 'mt-l-x86aavx2-11-41-a10g' }}
       gpu-arch-type: cuda
       gpu-arch-version: "13.2"
-      submodules: recursive
+      submodules: false
       upload-artifact: cuda-bench-${{ matrix.model.repo }}_${{ matrix.model.name }}-${{ matrix.quant }}
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
         set -eux
+
+        bash .ci/scripts/update_submodules.sh
+
+        export CONDA_REMOTE_MAX_RETRIES=5
 
         # OSDC mounts HF_HOME read-only at /mnt/hf_cache; redirect to a writable dir
         # (RUNNER_TEMP, or /tmp when RUNNER_TEMP isn't writable inside the container).

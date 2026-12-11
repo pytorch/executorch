@@ -49,6 +49,17 @@ def define_common_targets():
     )
 
     runtime.python_test(
+        name = "test_qspecs",
+        srcs = ["test_qspecs.py"],
+        deps = [
+            "fbsource//third-party/pypi/parameterized:parameterized",
+            "//caffe2:torch",
+            "//executorch/frontends/fused_quant:quantizer",
+            "//pytorch/ao:torchao",
+        ],
+    )
+
+    runtime.python_test(
         name = "test_colorer",
         srcs = ["test_colorer.py"],
         deps = [

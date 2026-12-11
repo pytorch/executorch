@@ -1,11 +1,12 @@
 # Muse Glimmer Batching Serving
 
 The batching runner and multiplexed worker support MLX and CUDA autoregressive
-generation with text only or text plus one image across the submitted
+generation with text only or with ordered images in the submitted
 conversation, and text-only generation on the native ggml engine. They are
 opt-in entry points; the
 legacy runners and export defaults remain unchanged. DFlash batching runs on MLX
-(text only) and CUDA, which also serves images when exported with `--mmproj`.
+(text only), native (text only, with a draft package) and CUDA, which also
+serves images when exported with `--mmproj`.
 CUDA specifics are in [CUDA](#cuda) below, native ones in [Native](#native).
 
 ## Export
@@ -159,6 +160,11 @@ Send `"stream": true` for streaming responses. The MG parser removes model
 framing and emits `reasoning_content` and `content` incrementally. Optional ATEM
 tool parsing is enabled with `--tool-parser atem`. Reasoning preceding tool calls
 streams incrementally; complete calls are buffered and validated before delivery.
+Tool names normally use Muse's qualified spelling (`lookup.lookup` for `lookup`).
+`--preserve-tool-names` keeps the client's spelling in the prompt instead, including
+bare names such as `lookup` and qualified names such as `catalog.lookup`; ATEM
+parsing still maps an unambiguous `lookup.lookup` call back to `lookup` when only
+the bare name is declared.
 Malformed parameter bodies, duplicate parameters, undefined calls, and arguments
 that violate their JSON Schema produce `invalid_tool_output` errors, with no tool
 calls emitted. Parameters support union schemas and local JSON pointer references;
@@ -245,9 +251,16 @@ unless a complete addressed header resolves them. Streaming also removes known
 control tokens inside reasoning and omits separators for control-only bodies.
 
 Image requests use the OpenAI `image_url` content part with an inline base64 JPEG
-or PNG data URL. Remote URLs, file paths, `detail`, and more than one image across
-the entire history are rejected. Resubmit the image inline when it is part of the
-submitted history; server-side image references are not supported.
+or PNG data URL. The batching server accepts up to eight images across the full
+submitted history, not eight new images per turn. For example, keep the original
+image in the first user message and include the two tool-produced crops in the
+follow-up history. Each image is encoded independently at its own position;
+native prompt preparation frames each image's patch run with `<|image_start|>`
+and `<|image_end|>` across both HTTP and native runner entry points, matching
+the Hugging Face processor (only the patch positions receive vision embeddings).
+Resubmit all images inline; a session ID is not a reference to omitted images.
+Remote URLs, file paths, and `detail` are not supported. The legacy non-batching
+server remains single-image.
 
 ### Limits
 
@@ -256,14 +269,32 @@ submitted history; server-side image references are not supported.
   separately. Set all three according to available memory and desired concurrency.
 - `--max-inflight-requests` accepts positive signed-32-bit integers without a
   build-time concurrency ceiling. The worker advertises its capacity to the client.
+- The batching HTTP launcher accepts up to `--max-inflight-requests` plus
+  `--max-queued-requests` outstanding chat requests, including incomplete uploads.
+  The queue bound defaults to the in-flight limit. With defaults, four complete
+  requests can run and four more can wait. Further arrivals receive HTTP 429
+  (`capacity_exhausted`, `Retry-After: 1`) before the server reads their bodies.
+  Set `--max-queued-requests 0` for no extra waiting capacity.
+- Uploads do not reserve execution slots. Each chat body must fit
+  `--max-request-bytes` (413 otherwise) and finish uploading within
+  `--upload-timeout` seconds (default 60; 408 otherwise). Completed uploads
+  compete FIFO for execution. The upload deadline does not limit queue wait,
+  generation, or streaming. A slot stays occupied through response cleanup.
+- The queue is per server process, has no wait timeout, and applies only to
+  `POST /v1/chat/completions`. It does not add native slots. Session operations
+  bypass the queue but share native capacity; those operations, unsettled
+  cancellations, or exhausted named sessions can still cause a chat request to
+  receive 429 after admission.
 - `--max-context` must be greater than 1, fit a signed 32-bit integer, and be
   supported by the exported model.
 - `--max-vision-patches` defaults to 4096, versus the export CLI default of 16384.
   It accepts 4 through 2147483647; the worker clips to the artifact's capacity and
   complete four-patch groups. Higher caps can improve image detail at the cost of
   more vision compute and memory; lower caps can reduce image quality.
-- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB), measured on the
-  compressed image after base64 decoding, not on decoded pixels.
+- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB). For an image
+  history, this budget applies to the sum of compressed JPEG/PNG file sizes after
+  base64 decoding. The worker also bounds total decoded pixels; all image and
+  text positions together must fit the model context.
 - `--max-request-bytes` is positive and at most 32 MiB (default 32 MiB), including
   JSONL framing and the newline. It must be at least
   `4 * ceil(max_image_bytes / 3) + 1024`; lower both limits together when needed.
@@ -313,8 +344,10 @@ only when clients trust each other.
 
 - Named sessions persist by default. `--evict-idle-sessions` allows the server to
   close the least recently used idle session when logical session slots are exhausted, clearing
-  its transcript cache as well. Active requests and queued users of a session are
-  protected. Resubmitting an evicted session with full history recreates it.
+  its transcript cache as well. A session is protected once a request holds or
+  waits for its session lock. While a follow-up is in the HTTP admission queue,
+  its idle session can still be evicted. The server recreates it from the full
+  history supplied by the client.
   This opt-in policy also allows anonymous requests to evict named idle sessions;
   the anonymous request releases its temporary slot when it finishes. If all
   slots are active, capacity errors still apply. Request/queue overload does not
@@ -520,8 +553,8 @@ The pool holds `--max-context` cells for every resident session
 (`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots), and
 its storage grows with the cells in use. `--max-context` must fit the context
 length the package was exported with. The native worker serves text only and
-reads its weights from the `.ptn`: `--dflash`, `--pos-embed-path` and
-`--data-path` are rejected. `--native-device` picks `cpu` (default) or
+reads its weights from the `.ptn`: `--pos-embed-path` and `--data-path` are
+rejected. `--native-device` picks `cpu` (default) or
 `gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
 `fp32` on the CPU (`auto`, the default), or as `fp32` or `fp16`.
 `--native-cpu-threads` sets the Native context's CPU thread count (0 keeps
@@ -530,3 +563,22 @@ the engine default). For testing, the worker's
 attention. ggml supports this on CPU with an FP32 cache; it rejects a
 request on GPU or with an FP16 cache. It changes neither cache storage nor
 accumulation precision.
+
+`--dflash` speculates greedily with a DFlash or DFlash2 draft, which the
+native backend loads from its own package, exported for this `.ptn`:
+
+```sh
+python -m executorch.backends.native.examples.hf_llm.export_dflash \
+  --draft_gguf /path/to/models/mg-dflash/draft.gguf \
+  --target_ptn /path/to/models/mg-native/model.ptn \
+  --output /path/to/models/mg-native/draft.ptn
+```
+
+Serve it by adding `--dflash --dflash-draft /path/to/models/mg-native/draft.ptn`.
+The draft package sets the block size, candidates, taps and mask token, and
+`--dflash-n-draft` 0 (the default) drafts a block less one token. Greedy
+requests produce the tokens the `.ptn` produces alone, except for rare flips
+where two tokens nearly tie; others decode plainly.
+Drafting on the CPU can be slower than decoding alone, so the CPU device also
+needs `--dflash-on-cpu`. The worker exits at startup, naming the check, for a
+draft that is missing or does not pair with the `.ptn`.

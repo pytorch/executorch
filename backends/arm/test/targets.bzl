@@ -107,6 +107,7 @@ def define_arm_tests():
         "misc/test_tosa_constant_pool.py",
         "misc/test_tosa_mx_tensor.py",
         "misc/test_tosa_operator_support.py",
+        "misc/tosa_dialect/test_data_layout_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
         "misc/tosa_dialect/test_tosa_dialect_constants.py",
         "misc/tosa_dialect/test_tosa_dialect_conversion_ops.py",
@@ -149,9 +150,12 @@ def define_arm_tests():
     for test_file in test_files:
         test_file_name = paths.basename(test_file)
         test_name = test_file_name.replace("test_", "").replace(".py", "")
+        preload_custom_sdpa = test_file == "passes/test_rewrite_custom_sdpa_to_tosa_custom_pass.py"
         test_env = {
             "TEST_RUNTIME_IS_NOT_OSS": "1" if not runtime.is_oss else "0",
         }
+        if preload_custom_sdpa:
+            test_env["TEST_CUSTOM_SDPA_NATIVE_PRELOADED"] = "1"
         if not runtime.is_oss and _ENABLE_VGF:
             test_env.update({
                 "MODEL_CONVERTER_LIB_DIR": "$(location fbsource//third-party/nvidia-nsight-systems:linux-x86_64)/host-linux-x64",
@@ -176,7 +180,7 @@ def define_arm_tests():
                 "//executorch/kernels/quantized:custom_ops_generated_lib",
             ] + ([
                 "//executorch/extension/llm/custom_ops:custom_ops_aot_lib",
-            ] if test_file == "passes/test_rewrite_custom_sdpa_to_tosa_custom_pass.py" else []) + ([] if runtime.is_oss or not _ENABLE_VGF else [
+            ] if preload_custom_sdpa else []) + ([] if runtime.is_oss or not _ENABLE_VGF else [
                 "fbsource//third-party/khronos:vulkan",
                 "//executorch/backends/arm/runtime:vgf_backend",
             ]),
@@ -188,7 +192,12 @@ def define_arm_tests():
                 "//executorch/devtools/etdump:serialize",
             ] if test_name == "etdump_to_chrome_trace" else []) + ([
                 "//executorch/backends/arm/tosa:tosa_mx_tensor",
-            ] if test_file == "misc/test_tosa_mx_tensor.py" else []) + ([
+            ] if test_file in (
+                "misc/test_tosa_mx_tensor.py",
+                "misc/tosa_dialect/test_data_layout_ops.py",
+            ) else []) + ([
+                "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
+            ] if preload_custom_sdpa else []) + ([
                 "//executorch/backends/arm/scripts:generate_ethosu_linux_pmu_events",
             ] if test_name == "generate_ethosu_linux_pmu_events" else []) + [
                 "//executorch/backends/arm/test:arm_tester" if runtime.is_oss else "//executorch/backends/arm/test/tester/fb:arm_tester_fb",
@@ -236,7 +245,12 @@ def define_arm_tests():
             ] if test_file == "misc/test_diff_pte.py" else []) + ([
                 "//executorch/backends/transforms:fuse_identical_input_transforms_pass",
                 "//executorch/backends/transforms:utils",
-            ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []),
+            ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []) + ([
+                "//executorch/backends/transforms:exported_program_graph_pass",
+            ] if test_file in [
+                "passes/test_arm_pass_manager_errors.py",
+                "passes/test_fold_scalar_mul_into_conv_pass.py",
+            ] else []),
         )
 
     runtime.cxx_test(

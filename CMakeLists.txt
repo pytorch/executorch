@@ -1026,6 +1026,11 @@ if(EXECUTORCH_BUILD_EXTENSION_LLM)
     )
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   endif()
+  if(EXECUTORCH_BUILD_TOKENIZERS_WASM)
+    # HF tokenizers (Llama 3, Qwen, Tekken...) use lookahead patterns that only
+    # the regex_lookahead engine supports.
+    set(SUPPORT_REGEX_LOOKAHEAD ON)
+  endif()
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/extension/llm/tokenizers)
   if(EXECUTORCH_BUILD_EXTENSION_LLM_RUNNER
      OR EXECUTORCH_BUILD_NATIVE_LLM_RUNNER
@@ -1501,6 +1506,7 @@ if(EXECUTORCH_BUILD_PYBIND)
     target_include_directories(
       aten_bridge PUBLIC ${_common_include_directories} ${TORCH_INCLUDE_DIRS}
     )
+    executorch_target_use_torch_headers(aten_bridge)
     target_compile_definitions(
       aten_bridge PUBLIC C10_USING_CUSTOM_GENERATED_MACROS
     )

@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace batching = ::executorch::extension::llm::batching;
@@ -172,6 +173,127 @@ TEST_F(SessionTableTest, RewindsOnlyAfterEveryInputChecks) {
   ASSERT_EQ(rewound.error(), Error::Ok);
   EXPECT_EQ(cells_->pos(rewound->seq_ids[0]), 2);
   EXPECT_EQ(rewound->positions, std::vector<std::int64_t>({2}));
+}
+
+// The test names the experimental plan types, as cache_test.cpp does.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+TEST_F(SessionTableTest, CheckIsReadOnlyAndStampsEveryInputSession) {
+  const auto a = *table_->open();
+  const auto b = *table_->open();
+  const auto initial =
+      table_->pack({{input(a, {1, 2, 3}, 0), input(b, {4}, 0)}});
+  ASSERT_TRUE(initial.ok());
+  run(*initial);
+  util::SessionPlan plan;
+  const batching::BatchInput batch{{input(a, {5}, 1), input(b, {6}, 1)}};
+  const auto checked = table_->check(batch, plan);
+  ASSERT_TRUE(checked.ok());
+  EXPECT_EQ(
+      plan.rewinds,
+      (std::vector<std::pair<batching::SessionId, batching::Position>>{
+          {a, 1}}));
+  EXPECT_EQ(plan.expected_positions.size(), 2);
+  EXPECT_EQ(table_->frontier(a), 3);
+  const auto intervening = table_->pack({{input(b, {6}, 1)}});
+  ASSERT_TRUE(intervening.ok());
+  run(*intervening);
+  EXPECT_FALSE(table_->apply(plan));
+  EXPECT_EQ(table_->frontier(a), 3);
+  EXPECT_EQ(table_->frontier(b), 2);
+  ASSERT_TRUE(table_->check({{input(a, {5}, 1), input(b, {6}, 2)}}, plan).ok());
+  ASSERT_TRUE(table_->apply(plan));
+  EXPECT_EQ(table_->frontier(a), 1);
+  EXPECT_EQ(table_->frontier(b), 2);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+TEST_F(SessionTableTest, VerifyFinishesThenCommitsOnlyAChainPrefix) {
+  const auto a = *table_->open();
+  const auto b = *table_->open();
+  const auto initial = table_->pack({{input(a, {1, 2}, 0), input(b, {3}, 0)}});
+  ASSERT_TRUE(initial.ok());
+  run(*initial);
+  const auto verify = table_->pack_verify({{b, {4, 5}}, {a, {6, 7, 1}}});
+  ASSERT_TRUE(verify.ok());
+  EXPECT_EQ(verify->packed.positions, (std::vector<int64_t>{1, 2, 2, 3, 4}));
+  EXPECT_EQ(verify->packed.logit_indices, (std::vector<int>{0, 1, 2, 3, 4}));
+  ASSERT_TRUE(table_->begin_verify(*verify));
+  EXPECT_FALSE(table_->finish_verify(*verify));
+  EXPECT_FALSE(table_->commit_verify(a, {0}));
+  run(verify->packed);
+  EXPECT_EQ(table_->frontier(a), 2);
+  ASSERT_TRUE(table_->finish_verify(*verify));
+  EXPECT_FALSE(table_->commit_verify(a, {0, 2}));
+  EXPECT_EQ(table_->frontier(a), 2);
+  ASSERT_TRUE(table_->commit_verify(a, {0, 1}));
+  EXPECT_EQ(table_->frontier(a), 4);
+  ASSERT_TRUE(table_->abandon_verify(b));
+  EXPECT_EQ(table_->frontier(b), 1);
+  const auto next = table_->pack_verify({{b, {4}}});
+  ASSERT_TRUE(next.ok());
+  EXPECT_EQ(next->packed.positions, (std::vector<int64_t>{1}));
+}
+
+TEST_F(SessionTableTest, PackVerifyRefusesMalformedOwners) {
+  const auto a = *table_->open();
+  const auto b = *table_->open();
+  ASSERT_TRUE(table_->pack_verify({{a, {1}}, {b, {2, 3}}}).ok());
+  const std::vector<batching::Token> too_many(17, 1);
+  for (const auto& [owners, error] :
+       std::vector<std::pair<std::vector<util::VerifySequence>, Error>>{
+           {{{99, {1}}}, Error::InvalidArgument},
+           {{{a, {1}}, {a, {2}}}, Error::InvalidArgument},
+           {{{a, {}}}, Error::InvalidArgument},
+           {{{a, too_many}}, Error::OutOfResources},
+           {{{b, {1, kVocab}}}, Error::InvalidArgument},
+           {{{b, {kVocab + 3}}}, Error::InvalidArgument},
+       }) {
+    const auto packed = table_->pack_verify(owners);
+    ASSERT_FALSE(packed.ok());
+    EXPECT_EQ(packed.error(), error);
+  }
+}
+
+TEST_F(SessionTableTest, AbandonVerifyRestoresAnEmptyLiveSequence) {
+  const auto sid = *table_->open();
+  const auto verify = table_->pack_verify({{sid, {1, 2}}});
+  ASSERT_TRUE(verify.ok());
+  ASSERT_TRUE(table_->begin_verify(*verify));
+  run(verify->packed);
+  EXPECT_EQ(table_->frontier(sid), 0);
+  ASSERT_TRUE(table_->abandon_verify(sid));
+  EXPECT_EQ(table_->frontier(sid), 0);
+  const auto retried = table_->pack_verify({{sid, {3}}});
+  ASSERT_TRUE(retried.ok());
+  EXPECT_EQ(retried->packed.seq_ids.front(), verify->packed.seq_ids.front());
+  ASSERT_TRUE(table_->begin_verify(*retried));
+  run(retried->packed);
+  ASSERT_TRUE(table_->finish_verify(*retried));
+  ASSERT_TRUE(table_->commit_verify(sid, {0}));
+  EXPECT_EQ(table_->frontier(sid), 1);
+}
+
+// A session whose verify is pending is refused for packing and cloning until
+// the verify ends.
+TEST_F(SessionTableTest, RefusesPackAndCloneWhileAVerifyIsPending) {
+  const auto sid = *table_->open();
+  const auto initial = table_->pack({{input(sid, {1, 2}, 0)}});
+  ASSERT_TRUE(initial.ok());
+  run(*initial);
+  const auto verify = table_->pack_verify({{sid, {3, 4}}});
+  ASSERT_TRUE(verify.ok());
+  ASSERT_TRUE(table_->begin_verify(*verify));
+  EXPECT_FALSE(table_->pack({{input(sid, {3}, 2)}}).ok());
+  EXPECT_FALSE(table_->clone(sid, 2).has_value());
+  ASSERT_TRUE(table_->abandon_verify(sid));
+  EXPECT_TRUE(table_->clone(sid, 2).has_value());
+  EXPECT_TRUE(table_->pack({{input(sid, {3}, 2)}}).ok());
 }
 
 TEST_F(SessionTableTest, RefusesOverlapsRestartsAndOverruns) {

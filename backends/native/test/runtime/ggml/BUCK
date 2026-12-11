@@ -35,11 +35,50 @@ fbcode_target(
         "//executorch/backends/native/runtime/deserialize:package_test_data",
         "//executorch/backends/native/runtime/engine:engine",
         "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
+        "//executorch/backends/native/test/runtime:test_program",
         "//executorch/extension/llm/cache:kv_cache",
         "//executorch/runtime/platform:platform",
         "fbsource//third-party/llama.cpp:ggml_cpu",
     ],
     **CPU_COMPAT
+)
+
+runtime.export_file(
+    name = "ggml_contract_engine.cpp",
+    src = "ggml_contract_engine.cpp",
+    visibility = ["//executorch/backends/native/test/runtime/ggml/..."],
+)
+
+# The engine contract (test/runtime/engine) on ggml's CPU backend and on its
+# HIP backend.
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "ggml_engine_contract_test",
+    srcs = ["ggml_contract_engine.cpp"],
+    deps = [
+        "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
+        "//executorch/backends/native/test/runtime/engine:engine_contract",
+        "fbsource//third-party/llama.cpp:ggml_cpu",
+    ],
+    **CPU_COMPAT
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "ggml_engine_contract_test_hip",
+    srcs = ["ggml_contract_engine.cpp"],
+    labels = ggml_ci_labels("hip"),
+    preprocessor_flags = ["-DPTN_GGML_TEST_DEVICE_GPU"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "amd-gpu",
+        subplatform = "MI300",
+    ),
+    deps = [
+        "//executorch/backends/native/runtime/engine:ggml_engine_hip",
+        "//executorch/backends/native/test/runtime/engine:engine_contract",
+        "fbsource//third-party/llama.cpp:ggml_hip",
+    ],
+    **HIP_COMPAT
 )
 
 # ggml's GPU kernels multiply Q4_1 and Q5_1 block scales in fp16 (README: Known
@@ -247,6 +286,11 @@ _VARIANTS = [
 # eager only with the testing option exact_topk_for_testing.
 _EXACT_TOPK_ONLY = ["topk_*.nan_and_inf_*"]
 
+# A largest top 1 of tied rows is ggml_argmax by default, which keeps another
+# tied index than eager; these samples match eager only with
+# exact_topk_for_testing.
+_EXACT_TOP1_TIES = ["topk_float.top1_ties*", "topk_float.top1_vocab_ties_*", "topk_float.dynamic_top1_*_ties_*"]
+
 # ggml-cpu reads tanh GELU from an F16 table, as in llama.cpp; these samples
 # match eager on the CPU only with the testing option exact_gelu_for_testing.
 _EXACT_GELU_ONLY_ON_CPU = [
@@ -322,6 +366,7 @@ _F16_ATTENTION_KV_ON_GPUS = [
             "//executorch/backends/native/runtime/deserialize:package_test_data",
             "//executorch/backends/native/runtime/engine:engine",
             "//executorch/backends/native/runtime/engine:" + v["engine"],
+            "//executorch/backends/native/test/runtime:test_program",
             "//executorch/extension/llm/cache:kv_cache",
             "//executorch/runtime/platform:platform",
             "fbsource//third-party/llama.cpp:ggml_" + v["suffix"].lstrip("_"),
@@ -363,9 +408,9 @@ _F16_ATTENTION_KV_ON_GPUS = [
     )
     for v in _VARIANTS
     for name, flags, excluded, positive in [
-        ("", ["--dequantize_weight_only_for_testing"], [], ""),
-        ("_act_quant", [], ["elu_float.elu_f32_alpha_*"] + _INT8_ACT_UNMODELED + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU + _F16_ATTENTION_KV_ON_CPU if v["device"] == "cpu" else _F16_ATTENTION_KV_ON_GPUS), ""),
-        ("_no_linear", ["--dequantize_weight_only_for_testing"], ["linear_*", "*.quantized_*", "elu_float.elu_f32_alpha_*"] + _EXACT_TOPK_ONLY + (_EXACT_GELU_ONLY_ON_CPU + _F16_ATTENTION_KV_ON_CPU if v["device"] == "cpu" else _F16_ATTENTION_KV_ON_GPUS), ""),
+        ("", ["--dequantize_weight_only_for_testing"], _EXACT_TOP1_TIES, ""),
+        ("_act_quant", [], ["elu_float.elu_f32_alpha_*"] + _INT8_ACT_UNMODELED + _EXACT_TOPK_ONLY + _EXACT_TOP1_TIES + (_EXACT_GELU_ONLY_ON_CPU + _F16_ATTENTION_KV_ON_CPU if v["device"] == "cpu" else _F16_ATTENTION_KV_ON_GPUS), ""),
+        ("_no_linear", ["--dequantize_weight_only_for_testing"], ["linear_*", "*.quantized_*", "elu_float.elu_f32_alpha_*"] + _EXACT_TOPK_ONLY + _EXACT_TOP1_TIES + (_EXACT_GELU_ONLY_ON_CPU + _F16_ATTENTION_KV_ON_CPU if v["device"] == "cpu" else _F16_ATTENTION_KV_ON_GPUS), ""),
         # Every sample with the engine's testing options on.
         ("_testing_options", ["--dequantize_weight_only_for_testing", "--exact_topk_for_testing", "--exact_gelu_for_testing", "--f32_attention_kv_for_testing"], [], ""),
         # The attention samples with attention lowered without flash

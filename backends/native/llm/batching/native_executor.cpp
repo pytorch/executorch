@@ -9,12 +9,15 @@
 #include <algorithm>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include <executorch/backends/native/runtime/Annotations.h>
 #include <executorch/backends/native/runtime/OffGraphCache.h>
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
@@ -29,6 +32,7 @@ namespace ptn {
 
 namespace batching = executorch::extension::llm::batching;
 namespace cache = executorch::extension::llm::cache;
+namespace spec = batching::speculative;
 namespace llm = executorch::extension::llm;
 using executorch::runtime::Error;
 using executorch::runtime::Result;
@@ -50,9 +54,26 @@ struct NativeExecutor::State {
   // Declared after the host and cache, so they outlive it.
   std::unique_ptr<EngineContext> context;
   std::unique_ptr<EngineExecutable> executable;
+  std::optional<bool> initialization_result;
+  std::vector<std::string> tap_names;
+  std::vector<int64_t> tap_widths;
+  size_t tap_row_elements = 0;
+  bool taps_on_host = false;
+  // Device storage may be reused only at the next run or verify.
+  std::shared_ptr<RowsBuffer> tap_buffer;
+  size_t tap_capacity = 0;
   int max_step_tokens = 0;
   int max_session_tokens = 0;
   int32_t vocab_size = 0;
+
+  std::shared_ptr<NativeTapRows> make_taps(size_t rows);
+  bool forward(
+      EngineExecutable& exec,
+      const batching::util::PackedStep& step,
+      int off,
+      int n,
+      const std::vector<int64_t>& selector,
+      NativeTapRows* taps);
 };
 
 NativeExecutor::NativeExecutor(std::unique_ptr<State> state)
@@ -74,6 +95,8 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
   try {
     auto state = std::make_unique<State>();
     state->method = config.method;
+    state->tap_names = std::move(config.tap_names);
+    state->taps_on_host = config.taps_on_host;
     state->package =
         std::make_shared<const Package>(Package::load(config.model_path));
     const ByteSpan bytes = state->package->program_bytes();
@@ -162,7 +185,9 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         *geometry,
         cache::CacheConfig{
             .capacity = config.max_sessions * state->max_session_tokens,
-            .kv_dtype = static_cast<int>(kv_dtype)});
+            .kv_dtype = static_cast<int>(kv_dtype),
+            .layer_storage = std::move(config.layer_storage),
+            .kv_quant_impl = config.kv_quant_impl});
     if (!built.ok()) {
       ET_LOG(
           Error,
@@ -215,13 +240,65 @@ int32_t NativeExecutor::vocab_size() const {
   return state_->vocab_size;
 }
 
-int NativeExecutor::max_session_tokens() const {
+batching::Position NativeExecutor::max_session_tokens() const {
   return state_->max_session_tokens;
 }
 
 bool NativeExecutor::initialize() {
+  if (state_->initialization_result.has_value()) {
+    return *state_->initialization_result;
+  }
+  state_->initialization_result = false;
   try {
-    state_->executable = state_->context->compile(state_->method);
+    MethodRewrite rewrite;
+    const Method& method = state_->program->get_method(state_->method);
+    std::optional<Annotations> annotations;
+    if (!state_->tap_names.empty()) {
+      annotations.emplace(*state_->package, "llm", kLlmAnnotationsVersion);
+    }
+    const auto activation = [&](const std::string& name) {
+      const auto value = annotations->resolve(method, name);
+      if (!value.data_key.empty()) {
+        throw std::invalid_argument(
+            name + " names a constant, not an activation");
+      }
+      return method.graph.value(value.value_id).name;
+    };
+    for (const auto& name : state_->tap_names) {
+      rewrite.taps.push_back(activation(name));
+    }
+    if (!rewrite.taps.empty()) {
+      state_->executable =
+          state_->context->prepare(state_->method, rewrite).executable;
+    } else {
+      state_->executable = state_->context->compile(state_->method);
+    }
+    if (state_->executable->num_inputs() != 3 ||
+        state_->executable->num_outputs() != 1 + rewrite.taps.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < rewrite.taps.size(); ++i) {
+      const auto shape = state_->executable->output_sizes(i + 1);
+      if (shape.empty() || shape.back() <= 0 ||
+          static_cast<size_t>(shape.back()) >
+              std::numeric_limits<int64_t>::max() - state_->tap_row_elements) {
+        return false;
+      }
+      state_->tap_widths.push_back(shape.back());
+      state_->tap_row_elements += static_cast<size_t>(shape.back());
+    }
+    if (!state_->tap_widths.empty() && !state_->taps_on_host) {
+      try {
+        state_->tap_buffer = state_->host->create_rows_buffer(
+            ScalarType::Float,
+            state_->max_step_tokens,
+            static_cast<int64_t>(state_->tap_row_elements));
+        state_->tap_capacity = static_cast<size_t>(state_->max_step_tokens);
+      } catch (const std::runtime_error&) {
+        state_->taps_on_host = true;
+      }
+    }
+    state_->initialization_result = true;
     return true;
   } catch (const std::exception& error) {
     ET_LOG(Error, "NativeExecutor: compilation failed: %s", error.what());
@@ -254,13 +331,201 @@ void NativeExecutor::set_sampling(
   state_->sessions->set_sampling(session, params, seed);
 }
 
+batching::Executor& NativeExecutor::executor() {
+  return *this;
+}
+
+bool NativeExecutor::check(
+    const batching::BatchInput& batch,
+    spec::TargetPlan& plan) const {
+  try {
+    batching::util::SessionPlan checked;
+    const auto checked_step = state_->sessions->check(batch, checked);
+    if (!checked_step.ok() || checked_step->prepared) {
+      return false;
+    }
+    plan = {std::move(checked.rewinds), std::move(checked.expected_positions)};
+    return true;
+  } catch (const std::exception& error) {
+    ET_LOG(Error, "NativeExecutor: batch check failed: %s", error.what());
+    return false;
+  }
+}
+
+bool NativeExecutor::apply(const spec::TargetPlan& plan) {
+  return state_->sessions->apply({plan.rewinds, plan.expected_positions});
+}
+
+batching::Position NativeExecutor::frontier(batching::SessionId sid) const {
+  return state_->sessions->frontier(sid).value_or(-1);
+}
+
+size_t NativeExecutor::max_step_rows() const {
+  return preferred_batch_tokens();
+}
+
+bool NativeExecutor::taps_on_host() const {
+  return state_->taps_on_host;
+}
+
+EngineHost& NativeExecutor::engine_host() const {
+  return *state_->host;
+}
+
+std::optional<std::string> NativeExecutor::annotated_weight(
+    const std::string& name) const {
+  try {
+    const Annotations annotations(
+        *state_->package, "llm", kLlmAnnotationsVersion);
+    const auto value =
+        annotations.resolve(state_->program->get_method(state_->method), name);
+    if (!value.data_key.empty()) {
+      return value.data_key;
+    }
+  } catch (const std::runtime_error&) {
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+ImportBase NativeExecutor::import_base() const {
+  return {state_->package, state_->program, state_->method};
+}
+
+SharedConstantCandidates NativeExecutor::export_constants(
+    std::vector<ShareCandidate> keys) const {
+  SharedConstantCandidates candidates{
+      .keys = std::move(keys), .policy = SharePolicy::kIfIdentical};
+  if (!candidates.keys.empty()) {
+    std::vector<std::string> source_keys;
+    source_keys.reserve(candidates.keys.size());
+    for (const auto& key : candidates.keys) {
+      source_keys.push_back(key.source_key);
+    }
+    candidates.source = state_->context->export_constants(source_keys);
+  }
+  return candidates;
+}
+
+std::shared_ptr<NativeTapRows> NativeExecutor::State::make_taps(size_t rows) {
+  if (tap_widths.empty() || rows == 0) {
+    return {};
+  }
+  auto taps = std::make_shared<NativeTapRows>();
+  taps->rows_ = rows;
+  taps->row_elements_ = tap_row_elements;
+  if (!taps_on_host && rows > tap_capacity) {
+    tap_buffer = host->create_rows_buffer(
+        ScalarType::Float, static_cast<int64_t>(rows), tap_row_elements);
+    tap_capacity = rows;
+  }
+  taps->buffer_ = tap_buffer;
+  if (!taps->buffer_) {
+    if (rows > taps->host_rows_.max_size() / tap_row_elements) {
+      throw std::length_error("NativeExecutor: too many tap rows");
+    }
+    taps->host_rows_.resize(rows * tap_row_elements);
+  }
+  return taps;
+}
+
+int64_t tap_output_rows(const std::vector<int64_t>& sizes, int64_t width) {
+  if (sizes.empty() || sizes.back() != width) {
+    return -1;
+  }
+  int64_t rows = 1;
+  for (size_t d = 0; d + 1 < sizes.size(); ++d) {
+    if (sizes[d] < 0 ||
+        (sizes[d] > 0 &&
+         rows > std::numeric_limits<int64_t>::max() / sizes[d])) {
+      return -1;
+    }
+    rows *= sizes[d];
+  }
+  return rows;
+}
+
+bool NativeExecutor::State::forward(
+    EngineExecutable& exec,
+    const batching::util::PackedStep& step,
+    int off,
+    int n,
+    const std::vector<int64_t>& selector,
+    NativeTapRows* taps) {
+  exec.resize_input(0, {1, n});
+  exec.set_input(0, step.tokens.data() + off, n, ScalarType::Long);
+  exec.resize_input(1, {n});
+  exec.set_input(1, step.positions.data() + off, n, ScalarType::Long);
+  exec.resize_input(2, {static_cast<int64_t>(selector.size())});
+  exec.set_input(2, selector.data(), selector.size(), ScalarType::Long);
+  int64_t column = 0;
+  for (size_t i = 0; i < tap_widths.size(); ++i) {
+    // A target-only call must not write to a buffer from a previous lease.
+    if (tap_buffer) {
+      exec.write_output_rows(
+          i + 1, taps ? taps->buffer_ : nullptr, off, column);
+    }
+    column += tap_widths[i];
+  }
+  if (!control->declare_step(std::vector<int32_t>(
+          step.seq_ids.begin() + off, step.seq_ids.begin() + off + n))) {
+    ET_LOG(Error, "NativeExecutor: the cache refused %d tokens", n);
+    return false;
+  }
+  exec.execute();
+  for (size_t i = 0; taps && i < tap_widths.size(); ++i) {
+    if (tap_output_rows(exec.output_sizes(i + 1), tap_widths[i]) != n) {
+      ET_LOG(
+          Error,
+          "NativeExecutor: tap %zu did not return %d rows of %lld",
+          i,
+          n,
+          static_cast<long long>(tap_widths[i]));
+      return false;
+    }
+  }
+  if (taps && !taps->buffer_) {
+    column = 0;
+    std::vector<float> slice;
+    for (size_t i = 0; i < tap_widths.size(); ++i) {
+      const size_t width = tap_widths[i];
+      slice.resize(static_cast<size_t>(n) * width);
+      exec.get_output(i + 1, slice.data(), slice.size(), ScalarType::Float);
+      for (int row = 0; row < n; ++row) {
+        std::copy_n(
+            slice.data() + row * width,
+            width,
+            taps->host_rows_.data() + (off + row) * tap_row_elements + column);
+      }
+      column += width;
+    }
+  }
+  return true;
+}
+
 bool NativeExecutor::execute(
     const batching::BatchInput& batch,
     batching::BatchOutput& out) {
+  return run_impl(batch, out, nullptr);
+}
+
+bool NativeExecutor::run(
+    const batching::BatchInput& batch,
+    batching::BatchOutput& out,
+    spec::TapLease& lease) {
+  lease = {};
+  return run_impl(batch, out, &lease);
+}
+
+bool NativeExecutor::run_impl(
+    const batching::BatchInput& batch,
+    batching::BatchOutput& out,
+    spec::TapLease* lease) {
   out.outputs.clear();
   out.outputs.resize(batch.inputs.size());
   try {
-    const auto step = state_->sessions->pack(batch);
+    batching::util::SessionPlan plan;
+    const auto step = state_->sessions->check(batch, plan);
     if (!step.ok()) {
       return false;
     }
@@ -268,30 +533,42 @@ bool NativeExecutor::execute(
       ET_LOG(Error, "NativeExecutor: prepared inputs are unsupported");
       return false;
     }
-    EngineExecutable& executable = *state_->executable;
+    std::shared_ptr<NativeTapRows> taps =
+        lease ? state_->make_taps(step->tokens.size()) : nullptr;
+    if (!state_->sessions->apply(plan)) {
+      return false;
+    }
+    std::vector<spec::TapRow> map;
+    if (taps) {
+      map.reserve(step->tokens.size());
+    }
+    size_t packed_row = 0;
+    for (size_t i = 0; i < batch.inputs.size(); ++i) {
+      const auto& input = batch.inputs[i];
+      if (taps) {
+        for (size_t end = packed_row + input.size; packed_row < end;
+             ++packed_row) {
+          map.push_back(
+              {i,
+               input.sid,
+               static_cast<batching::Position>(step->positions[packed_row])});
+        }
+      }
+    }
     // A batch wider than the method runs as several forwards, in order, so a
     // slice attends the cells its predecessors wrote.
     const int total = static_cast<int>(step->tokens.size());
     std::vector<float> logits;
     for (int off = 0; off < total; off += state_->max_step_tokens) {
       const int n = std::min(state_->max_step_tokens, total - off);
-      if (!state_->control->declare_step(std::vector<int32_t>(
-              step->seq_ids.begin() + off, step->seq_ids.begin() + off + n))) {
-        ET_LOG(Error, "NativeExecutor: the cache refused %d tokens", n);
-        return false;
-      }
+      EngineExecutable& executable = *state_->executable;
       const batching::util::SliceRows rows =
           batching::util::select_rows(*step, off, n);
       const auto k = static_cast<int64_t>(rows.selector.size());
-      executable.resize_input(0, {1, n});
-      executable.set_input(0, step->tokens.data() + off, n, ScalarType::Long);
-      executable.resize_input(1, {n});
-      executable.set_input(
-          1, step->positions.data() + off, n, ScalarType::Long);
-      executable.resize_input(2, {k});
-      executable.set_input(
-          2, rows.selector.data(), rows.selector.size(), ScalarType::Long);
-      executable.execute();
+      if (!state_->forward(
+              executable, *step, off, n, rows.selector, taps.get())) {
+        return false;
+      }
       if (rows.inputs.empty()) {
         continue;
       }
@@ -311,11 +588,135 @@ bool NativeExecutor::execute(
         out.outputs[input] = batching::Output{session, {*token}};
       }
     }
+    if (lease) {
+      *lease = {std::move(taps), std::move(map)};
+    }
     return true;
   } catch (const std::exception& error) {
     ET_LOG(Error, "NativeExecutor: execution failed: %s", error.what());
     return false;
   }
+}
+
+bool NativeExecutor::verify(
+    const std::vector<spec::VerifyOwner>& owners,
+    spec::VerifyResult& out) {
+  // Reuses the storage of the caller's logits, never another result's, and
+  // shows no stale rows: exactly this verify's on success, none on failure.
+  std::vector<float> logits = std::move(out.logits);
+  out = {};
+  const bool verified = verify_impl(owners, logits, out);
+  if (!verified) {
+    logits.clear();
+    out = {};
+  }
+  out.logits = std::move(logits);
+  return verified;
+}
+
+bool NativeExecutor::verify_impl(
+    const std::vector<spec::VerifyOwner>& owners,
+    std::vector<float>& logits,
+    spec::VerifyResult& out) {
+  try {
+    std::vector<batching::util::VerifySequence> sequences;
+    sequences.reserve(owners.size());
+    size_t width = 0;
+    for (const auto& owner : owners) {
+      if (!owner.parents.empty() ||
+          owner.proposals.size() >= max_step_rows() - width) {
+        return false;
+      }
+      std::vector<batching::Token> tokens;
+      tokens.reserve(1 + owner.proposals.size());
+      tokens.push_back(owner.anchor);
+      tokens.insert(
+          tokens.end(), owner.proposals.begin(), owner.proposals.end());
+      width += tokens.size();
+      sequences.push_back({owner.sid, std::move(tokens)});
+    }
+    if (width == 0) {
+      logits.clear();
+      return true;
+    }
+    const auto step = state_->sessions->pack_verify(sequences);
+    if (!step.ok()) {
+      return false;
+    }
+    spec::VerifyResult result;
+    auto taps = state_->make_taps(width);
+    std::vector<int64_t> selector(width);
+    std::iota(selector.begin(), selector.end(), int64_t{0});
+    // Within the capacity a reused result brings, this does not allocate;
+    // only elements past the current size are value-initialized.
+    logits.resize(width * static_cast<size_t>(state_->vocab_size));
+    result.first_row.reserve(owners.size());
+    if (taps) {
+      result.lease.map.reserve(width);
+    }
+    size_t row = 0;
+    for (size_t i = 0; i < step->ranges.size(); ++i) {
+      const auto& range = step->ranges[i];
+      result.first_row.push_back(row);
+      if (taps) {
+        for (int j = 0; j < range.rows; ++j) {
+          result.lease.map.push_back({i, range.sid, range.start + j});
+        }
+      }
+      row += range.rows;
+    }
+    if (!state_->sessions->begin_verify(*step)) {
+      return false;
+    }
+    const auto rollback = [&] {
+      for (const auto& range : step->ranges) {
+        try {
+          if (state_->sessions->abandon_verify(range.sid)) {
+            continue;
+          }
+        } catch (const std::exception& error) {
+          ET_LOG(
+              Error,
+              "NativeExecutor: verify rollback failed: %s",
+              error.what());
+        }
+        // Keep it pending to prevent access to unverifiable cache state.
+        ET_LOG(
+            Error, "NativeExecutor: verify left a session pending; close it");
+      }
+    };
+    try {
+      if (state_->forward(
+              *state_->executable,
+              step->packed,
+              0,
+              static_cast<int>(width),
+              selector,
+              taps.get())) {
+        state_->executable->get_output(
+            0, logits.data(), logits.size(), ScalarType::Float);
+        if (state_->sessions->finish_verify(*step)) {
+          result.lease.taps = std::move(taps);
+          out = std::move(result);
+          return true;
+        }
+      }
+    } catch (...) {
+      rollback();
+      throw;
+    }
+    rollback();
+    return false;
+  } catch (const std::exception& error) {
+    ET_LOG(Error, "NativeExecutor: verification failed: %s", error.what());
+    return false;
+  }
+}
+
+bool NativeExecutor::commit(
+    batching::SessionId sid,
+    const std::vector<int32_t>& path) {
+  return state_->sessions->commit_verify(sid, path);
 }
 
 } // namespace ptn

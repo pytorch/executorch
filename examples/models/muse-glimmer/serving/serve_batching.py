@@ -10,18 +10,25 @@ Requires an off-graph batching export: export_solo.py --use-offgraph-kv-cache
 for MLX; add --backend cuda for CUDA. Both serve text and images when exported
 with --mmproj. --backend native serves a .ptn from backends/native's
 export_hf_llm.py --offgraph_cache --logits_to_keep selected on the ggml engine
-(text only). DFlash is opt-in and requires a matching export; the legacy
-launcher and runners remain separate.
+(text only). DFlash is opt-in and requires a matching export; on --backend
+native it pairs the .ptn with a DFlash or DFlash2 draft .ptn (--dflash-draft).
+The legacy launcher and runners remain separate.
 """
 
 import argparse
 import asyncio
 import logging
+import math
 import os
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from executorch.examples.llm_server.python.chat_admission import ChatAdmission
+from executorch.examples.llm_server.python.chat_template import (
+    add_template_config_arguments,
+    template_config_kwargs,
+)
 from executorch.examples.llm_server.python.hud.worker_logs import capture_worker_logs
 from executorch.examples.llm_server.python.multiplexed_worker_client import (
     spawn_multiplexed_worker,
@@ -64,6 +71,20 @@ def _parse_args(argv=None):
         "ggml GPU backend (Metal on Apple, or one enabled in the build).",
     )
     parser.add_argument(
+        "--kv-storage",
+        choices=("fp32", "q4_gs32_zpf16", "q4_1"),
+        help="--backend mlx or cuda: the off-graph KV storage of the "
+        "full-attention layers (the windowed layers stay unquantized); the "
+        "worker's default otherwise, fp32 on MLX and the program's own on CUDA, "
+        "which refuses any other.",
+    )
+    parser.add_argument(
+        "--kv-quant-impl",
+        choices=("auto", "emulated"),
+        help="--backend mlx or cuda: keep quantized KV layers compressed (auto, "
+        "the worker's default) or store their values unpacked (emulated).",
+    )
+    parser.add_argument(
         "--native-kv-dtype",
         choices=("auto", "fp32", "fp16"),
         help="--backend native: the KV cache storage; auto, the default, is "
@@ -79,7 +100,27 @@ def _parse_args(argv=None):
         "--dflash-n-draft",
         type=int,
         default=0,
-        help="Draft proposals per round; 0 uses the exported maximum minus one.",
+        help="Draft proposals per round; 0 uses the exported maximum minus one, "
+        "or a native draft's block size minus one.",
+    )
+    parser.add_argument(
+        "--dflash-draft",
+        metavar="PATH",
+        help="--backend native: the DFlash or DFlash2 draft .ptn exported for "
+        "--model-path; required with --dflash.",
+    )
+    parser.add_argument(
+        "--dflash-on-cpu",
+        action="store_true",
+        help="--backend native: allow --dflash on the CPU device, where "
+        "drafting can be slower than decoding alone.",
+    )
+    parser.add_argument(
+        "--dflash-max-verify-rows",
+        type=int,
+        metavar="ROWS",
+        help="--backend native: rows every DFlash session of a step verifies "
+        "together, each drafting at most its share less one; 0: no limit.",
     )
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
@@ -92,6 +133,12 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--max-decode-sequences", type=int, default=4)
     parser.add_argument("--max-inflight-requests", type=int, default=4)
+    parser.add_argument(
+        "--max-queued-requests",
+        type=int,
+        help="Waiting HTTP chat requests; defaults to --max-inflight-requests. "
+        "Use 0 to reject excess requests immediately.",
+    )
     parser.add_argument(
         "--prefix-cache-entries",
         type=int,
@@ -118,16 +165,26 @@ def _parse_args(argv=None):
         default=0,
         help="Periodic checkpoint interval in tokens; 0 disables periodic capture.",
     )
+    parser.add_argument(
+        "--upload-timeout",
+        type=float,
+        default=60.0,
+        help="Seconds to receive a complete HTTP chat body (default: 60). "
+        "Does not limit queue wait or generation.",
+    )
     parser.add_argument("--max-image-bytes", type=int, default=_MAX_IMAGE_BYTES)
     parser.add_argument(
         "--max-request-bytes",
         type=int,
         default=_MAX_REQUEST_BYTES,
-        help="Input JSONL frame limit, including base64 image data and newline.",
+        help="Maximum bytes per HTTP chat body (413 if exceeded) and per worker "
+        "input JSONL frame (including base64 image data and the trailing newline).",
     )
     parser.add_argument("--bos-id", type=int, default=200000)
     parser.add_argument("--eos-id", type=int, default=200001)
     parser.add_argument("--tool-parser", choices=("atem", "none"), default="none")
+    legacy._add_tool_name_argument(parser)
+    add_template_config_arguments(parser)
     parser.add_argument(
         "--streaming-preflight-timeout",
         type=_parse_preflight_timeout,
@@ -152,10 +209,17 @@ def _parse_args(argv=None):
         prefix_capture_slots=args.prefix_capture_slots,
         prefix_checkpoint_prompt_end=args.prefix_checkpoint_prompt_end,
     )
+    if not math.isfinite(args.upload_timeout) or args.upload_timeout <= 0:
+        parser.error("--upload-timeout must be finite and positive")
+    if args.max_queued_requests is None:
+        args.max_queued_requests = args.max_inflight_requests
+    elif not 0 <= args.max_queued_requests <= _INT32_MAX:
+        parser.error(f"--max-queued-requests must be between 0 and {_INT32_MAX}")
     if not 0 <= args.dflash_n_draft < _INT32_MAX:
         parser.error("--dflash-n-draft must be nonnegative and below INT32_MAX")
     if args.dflash_n_draft and not args.dflash:
         parser.error("--dflash-n-draft requires --dflash")
+    _validate_native_dflash(parser, args)
     if not 4 <= args.max_vision_patches <= _INT32_MAX:
         parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
     if args.max_context <= 1:
@@ -175,6 +239,24 @@ def _parse_args(argv=None):
     return args
 
 
+def _validate_native_dflash(parser, args):
+    native_dflash = (
+        args.dflash_draft is not None
+        or args.dflash_on_cpu
+        or args.dflash_max_verify_rows is not None
+    )
+    if native_dflash and not args.dflash:
+        parser.error(
+            "--dflash-draft, --dflash-on-cpu and --dflash-max-verify-rows "
+            "require --dflash"
+        )
+    if (
+        args.dflash_max_verify_rows is not None
+        and not 0 <= args.dflash_max_verify_rows < _INT32_MAX
+    ):
+        parser.error("--dflash-max-verify-rows must be nonnegative and below INT32_MAX")
+
+
 def _validate_backend(parser, args):
     native_options = (args.native_device, args.native_kv_dtype, args.native_cpu_threads)
     if args.backend != "native" and any(o is not None for o in native_options):
@@ -182,11 +264,25 @@ def _validate_backend(parser, args):
             "--native-device, --native-kv-dtype and --native-cpu-threads need "
             "--backend native"
         )
+    if args.backend != "native" and (
+        args.dflash_draft is not None
+        or args.dflash_on_cpu
+        or args.dflash_max_verify_rows is not None
+    ):
+        parser.error(
+            "--dflash-draft, --dflash-on-cpu and --dflash-max-verify-rows need "
+            f"--backend native; the {args.backend} program carries its own draft"
+        )
     if args.backend == "native":
+        if args.kv_storage is not None or args.kv_quant_impl is not None:
+            parser.error(
+                "--kv-storage and --kv-quant-impl need --backend mlx or cuda; "
+                "use --native-kv-dtype"
+            )
         if args.native_cpu_threads is not None and args.native_cpu_threads < 0:
             parser.error("--native-cpu-threads must be nonnegative")
-        if args.dflash:
-            parser.error("--backend native does not support --dflash")
+        if args.dflash and args.dflash_draft is None:
+            parser.error("--backend native --dflash requires --dflash-draft")
         if args.pos_embed_path is not None:
             parser.error("--backend native serves text only; omit --pos-embed-path")
         if args.data_path is not None:
@@ -204,7 +300,13 @@ def _validate_paths(parser, args):
     args.worker_bin = os.path.expanduser(args.worker_bin)
     if shutil.which(args.worker_bin) is None:
         parser.error("--worker-bin must name an executable file or command on PATH")
-    for name in ("model_path", "data_path", "tokenizer_path", "pos_embed_path"):
+    for name in (
+        "model_path",
+        "data_path",
+        "tokenizer_path",
+        "pos_embed_path",
+        "dflash_draft",
+    ):
         value = getattr(args, name)
         if value is None:
             continue
@@ -254,9 +356,14 @@ def _worker_command(args):
         ("eos_id", args.eos_id),
         ("data_path", args.data_path),
         ("pos_embed_path", args.pos_embed_path),
+        ("kv_storage", args.kv_storage),
+        ("kv_quant_impl", args.kv_quant_impl),
         ("native_device", args.native_device),
         ("native_kv_dtype", args.native_kv_dtype),
         ("native_cpu_threads", args.native_cpu_threads),
+        ("dflash_draft", args.dflash_draft),
+        ("dflash_on_cpu", "true" if args.dflash_on_cpu else None),
+        ("dflash_max_verify_rows", args.dflash_max_verify_rows),
     ):
         if value is not None:
             # gflags requires '=' to pass false for boolean flags.
@@ -268,8 +375,10 @@ def build_app_from_args(args):
     template = ChatTemplate(
         args.hf_tokenizer,
         assistant_header=legacy._ASSISTANT_HEADER,
+        preserve_tool_names=args.preserve_tool_names,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
+        **template_config_kwargs(args),
     )
     template.generation_preamble()
 
@@ -294,6 +403,7 @@ def build_app_from_args(args):
                     streaming_preflight_timeout=args.streaming_preflight_timeout,
                     api_dialect=args.api_dialect,
                     max_image_bytes=args.max_image_bytes,
+                    max_images=8,
                     tool_detector_cls=legacy._tool_detector(args.tool_parser),
                     prompt_token_offset=1,
                     content_filter_specials=legacy._MUSE_GLIMMER_HEADER_SPECIALS,
@@ -311,7 +421,7 @@ def build_app_from_args(args):
                     await runtime.aclose_worker()
 
     host = f"[{args.host}]" if ":" in args.host else args.host
-    return build_app(
+    app = build_app(
         None,
         args.model_id,
         serving_factory=serving_factory,
@@ -321,6 +431,14 @@ def build_app_from_args(args):
         hud=True,
         listen_address=f"http://{host}:{args.port}",
     )
+    app.add_middleware(
+        ChatAdmission,
+        active=args.max_inflight_requests,
+        queued=args.max_queued_requests,
+        max_bytes=args.max_request_bytes,
+        upload_timeout=args.upload_timeout,
+    )
+    return app
 
 
 def main(argv=None):

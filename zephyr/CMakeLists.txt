@@ -71,6 +71,9 @@ if(CONFIG_EXECUTORCH)
 
   set(EXECUTORCH_ENABLE_LOGGING ${CONFIG_EXECUTORCH_ENABLE_LOGGING})
   set(EXECUTORCH_ENABLE_EVENT_TRACER ${CONFIG_EXECUTORCH_ENABLE_EVENT_TRACER})
+  if(CONFIG_EXECUTORCH_ENABLE_EVENT_TRACER)
+    set(EXECUTORCH_BUILD_DEVTOOLS ON)
+  endif()
   set(EXECUTORCH_ENABLE_PROGRAM_VERIFICATION
       ${CONFIG_EXECUTORCH_ENABLE_PROGRAM_VERIFICATION}
   )
@@ -145,6 +148,16 @@ if(CONFIG_EXECUTORCH)
       message(STATUS "Target not found in explicit list: ${target}")
     endif()
   endforeach()
+
+  if(CONFIG_EXECUTORCH_ENABLE_EVENT_TRACER)
+    # FlatCC defaults to Debug in its subtree when Zephyr leaves the build type
+    # empty. Keep the archive name and target ABI consistent with Zephyr.
+    set_target_properties(
+      flatccrt PROPERTIES DEBUG_POSTFIX "" POSITION_INDEPENDENT_CODE OFF
+    )
+    fix_executorch_target_flags(flatccrt)
+    fix_executorch_target_flags(bundled_program)
+  endif()
 
   if(TARGET zephyr_interface)
     target_link_libraries(
