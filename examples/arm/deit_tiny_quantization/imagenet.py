@@ -189,7 +189,9 @@ class ImageNetSource:
             raise ValueError("shuffle buffer must be positive")
 
     def _open(self, split: str):
-        from datasets import load_dataset  # type: ignore[import-untyped]
+        from datasets import (  # type: ignore[import-not-found, import-untyped]
+            load_dataset,
+        )
 
         if self.imagenet_dir is not None:
             shards = _local_imagenet_shards(self.imagenet_dir, split)
