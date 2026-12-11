@@ -1448,19 +1448,24 @@ class TestCudaExport(unittest.TestCase):
     def test_missing_scatter_kernel_fails_at_export(self):
         """The scatter fallback writes its kernel call itself, and the check for
         missing kernels still sees it. In deterministic mode Inductor leaves a
-        scatter of a scalar to that fallback, and the CUDA shims lack its
-        kernel."""
+        scatter of a scalar to that fallback; without its kernel in the list
+        the CUDA shims support, the export must fail."""
 
         class ValueScatter(torch.nn.Module):
             def forward(self, counts: torch.Tensor, idx: torch.Tensor):
                 return counts.scatter(0, idx, 1.0)
 
         inputs = (torch.zeros(8), torch.randint(0, 8, (32,)))
+        supported = dict(CudaBackend.get_supported_fallback_kernels())
+        # On ROCm the list is already empty, and the export fails the same way.
+        supported.pop("aoti_torch_cuda_scatter_value_out", None)
         deterministic = torch.are_deterministic_algorithms_enabled()
         warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
         torch.use_deterministic_algorithms(True)
         try:
-            with self.assertRaises(RuntimeError) as context:
+            with patch.object(
+                CudaBackend, "get_supported_fallback_kernels", return_value=supported
+            ), self.assertRaises(RuntimeError) as context:
                 self._export_to_cuda_with_lower(ValueScatter(), inputs)
         finally:
             torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
