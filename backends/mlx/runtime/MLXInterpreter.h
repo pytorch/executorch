@@ -589,8 +589,8 @@ inline void exec_update_and_attend(
     // over it), and the cache publishes the write, or nothing if the chain
     // throws. A cache that cannot stage the call attends as without chains.
     if (!st.cache_kernels.empty() && st.staging) {
-      auto chain_attention =
-          [&](const StagedView& view) -> std::optional<array> {
+      auto chain_attention = [&](const StagedView& view,
+                                 const array& q) -> std::optional<array> {
         const CacheAttentionKernel* chain =
             match_cache_kernel(st.cache_kernels, view, q, scale);
         if (isOpLoggingEnabled()) {

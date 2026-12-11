@@ -534,9 +534,9 @@ TEST(MLXCacheKernelRun, ShapeGenericChainRunsEveryRowCount) {
   }
 }
 
-// A call the cache declines to stage, here one of a step of two sequences,
-// attends with the cache's own attention even with chains bound.
-TEST(MLXCacheKernelRun, DeclinedStagingAttends) {
+// A step of two sequences stages each one's write for the chain, which runs
+// over that sequence's storage with its own query row.
+TEST(MLXCacheKernelRun, BatchedCacheStagesEachSequenceForTheChain) {
   using namespace ::mlx::core;
   const CacheAttentionKernel k = chain();
   auto args = flat_config(kSlots, 1, 1, kDim, kFloat, kSlots);
@@ -553,8 +553,45 @@ TEST(MLXCacheKernelRun, DeclinedStagingAttends) {
   r.st.set_tensor(Tid{3}, zeros({2, 1}, int64));
   Interpreter().run(r.program, r.st);
   const auto& out = r.st.tensors[r.st.tensor_index(Tid{4})].value();
-  EXPECT_TRUE(allclose(out, full({1, 1, 2, kDim}, 7.0f, float32), 1e-5f));
+  // Each row is its query plus its own sequence's key at position 0.
+  EXPECT_TRUE(allclose(
+      out,
+      add(ones({1, 1, 2, kDim}, float32),
+          Runner<MLXBatchedCache>::by_row(10.0f, 2)),
+      1e-5f));
   EXPECT_EQ(cache.pos(a), 1);
+  EXPECT_EQ(cache.pos(b), 1);
+}
+
+// A step the batched cache does not stage, an owner with two spans, runs the
+// cache's own attention though a chain is bound, as attend() would.
+TEST(MLXCacheKernelRun, UnstagedBatchedStepFallsBackToAttend) {
+  using namespace ::mlx::core;
+  const CacheAttentionKernel k = chain();
+  auto args = flat_config(kSlots, 1, 1, kDim, kFloat, kSlots);
+  args.config.max_write = 2;
+  MLXBatchedCache cache(args.geometry, args.config),
+      plain(args.geometry, args.config);
+  const int32_t a = cache.seq_new().value(), b = cache.seq_new().value();
+  const int32_t pa = plain.seq_new().value(), pb = plain.seq_new().value();
+  const auto rows = [](uint32_t seed) {
+    return random::normal(
+        {1, 1, 3, kDim}, float32, 0.0f, 1.0f, random::key(seed));
+  };
+  const array q = rows(1), keys = rows(2), values = rows(3);
+  Runner r(cache, {&k});
+  ASSERT_TRUE(cache.declare_step({a, b, a}));
+  ASSERT_TRUE(plain.declare_step({pa, pb, pa}));
+  r.st.reset();
+  r.st.set_tensor(Tid{0}, q);
+  r.st.set_tensor(Tid{1}, keys);
+  r.st.set_tensor(Tid{2}, values);
+  r.st.set_tensor(Tid{3}, reshape(astype(array({0, 0, 1}), int64), {3, 1}));
+  Interpreter().run(r.program, r.st);
+  const auto& out = r.st.tensors[r.st.tensor_index(Tid{4})].value();
+  EXPECT_TRUE(allclose(
+      out, plain.attend(0, {0, 0, 1}, q, keys, values, 0.5f, {}), 1e-5f));
+  EXPECT_EQ(cache.pos(a), 2);
   EXPECT_EQ(cache.pos(b), 1);
 }
 
