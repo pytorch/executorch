@@ -1,0 +1,58 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "lib",
+    srcs = [
+        "__init__.py",
+        "errors.py",
+        "protocol.py",
+        "server.py",
+        "worker_client.py",
+    ],
+    base_module = "executorch.examples.audio_server.python",
+    visibility = ["PUBLIC"],
+    deps = [
+        "fbsource//third-party/pypi/fastapi:fastapi",
+        "fbsource//third-party/pypi/pydantic:pydantic",
+        "fbsource//third-party/pypi/starlette:starlette",
+        "fbsource//third-party/pypi/uvicorn:uvicorn",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_binary,
+    name = "audio_server",
+    main_module = "executorch.examples.audio_server.python.server",
+    visibility = ["PUBLIC"],
+    deps = [
+        ":lib",
+        "fbsource//third-party/pypi/uvicorn:uvicorn",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_binary,
+    name = "mock_worker",
+    srcs = ["tests/mock_worker.py"],
+    main_module = "executorch.examples.audio_server.python.tests.mock_worker",
+    base_module = "executorch.examples.audio_server.python",
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_audio_server",
+    srcs = ["tests/test_audio_server.py"],
+    env = {
+        "MOCK_AUDIO_WORKER": "$(location :mock_worker)",
+    },
+    deps = [
+        ":lib",
+        "fbsource//third-party/pypi/fastapi:fastapi",
+        "fbsource//third-party/pypi/httpx:httpx",
+        "fbsource//third-party/pypi/uvicorn:uvicorn",
+    ],
+)
