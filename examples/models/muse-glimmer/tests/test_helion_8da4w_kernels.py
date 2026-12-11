@@ -49,6 +49,19 @@ class M5Max8da4wTargetTest(unittest.TestCase):
                     self.assertIn(kernel, defs, launch["kernel"])
                     self.assertIn("block_sizes", launch["config"])
 
+    def test_export_captures_the_target_pinned_for_its_gpu(self):
+        from executorch.examples.models.muse_glimmer.export import common
+
+        m5 = common.HELION_8DA4W_TARGETS["Apple M5 Max"]
+        self.assertEqual(m5, m5_max_8da4w.__name__)
+        self.assertEqual(common.helion_8da4w_target("auto", "Apple M5 Max"), m5)
+        self.assertEqual(common.helion_8da4w_target(m5, "Apple M5 Max"), m5)
+        with self.assertRaisesRegex(ValueError, "pinned for Apple M5 Max"):
+            common.helion_8da4w_target(m5, "Apple M4 Max")
+        with self.assertRaisesRegex(ValueError, "no 8da4w Helion target"):
+            common.helion_8da4w_target("auto", "Apple M3 Pro")
+        self.assertRegex(m5_max_8da4w.HELION, "^[0-9a-f]{40}$")
+
     @unittest.skipUnless(CAPTURE, "needs Helion and an MPS device")
     def test_pipelines_match_formula(self):
         """Every pipeline of o, qkv's at 2, 8 and 16 rows and down's at 2 and 16."""

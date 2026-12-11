@@ -26,14 +26,17 @@ At 16 rows each projection runs a quantizer launch and an MPP GEMM on its INT8
 codes (``w4a8_quant_groups`` with ``w4a8_i4_split`` or ``w4a8_i4_bf16``), each
 the fastest of a sweep of K splits and MPP tiles, timed the same way.
 
-Generate the kernels the export embeds (needs Helion 90bede6d5, on pytorch/helion
-main, and an MPS device)::
+Generate the kernels the export embeds (needs the Helion of ``HELION`` and an
+MPS device), or export with ``--torchao-helion-kernels auto`` on an M5 Max::
 
     python -m executorch.backends.mlx.helion.tools.generate_packed_int4_kernels \\
         executorch.examples.models.muse_glimmer.helion_kernels.m5_max_8da4w \\
         /tmp/m5_max_8da4w_kernels.json
 """
 
+#: The Helion commit these pipelines are captured and checked with (on
+#: pytorch/helion main).
+HELION = "90bede6d53a68e0d348f56514de0903759748db5"
 GROUP = 256
 #: Tuned against the operator's NAX kernels: on GPUs without NAX the
 #: operator's lowering runs.
