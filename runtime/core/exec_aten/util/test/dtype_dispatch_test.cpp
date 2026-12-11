@@ -149,6 +149,33 @@ TEST_F(DtypeDispatchTest, AllInventoryDoesNotInstantiateExcludedTypes) {
   EXPECT_EQ(ctx.failure_state(), Error::Ok);
 }
 
+TEST_F(DtypeDispatchTest, PoliciesBypassLegacyHookAndPermitWiderComputation) {
+  KernelRuntimeContext ctx;
+  using SelectedDtypes = TestSelection<dtype_bit(ScalarType::Half)>;
+  using Half = executorch::runtime::ScalarTypeToCppType<ScalarType::Half>::type;
+  Half input(2.0f);
+  float output = 0;
+  legacy_dispatch_checks = 0;
+  ET_SWITCH_COMPUTE_DTYPE(
+      REALB, ScalarType::Float, ctx, "diagnostic", Compute, [&] {
+        ET_SWITCH_TENSOR_DTYPE(
+            REALHBBF16,
+            SelectedDtypes,
+            ScalarType::Half,
+            ctx,
+            "diagnostic",
+            Stored,
+            [&] {
+              static_assert(std::is_same_v<Stored, Half>);
+              const Stored* data = &input;
+              output = static_cast<float>(static_cast<Compute>(*data));
+            });
+      });
+  EXPECT_EQ(output, 2.0f);
+  EXPECT_EQ(legacy_dispatch_checks, 0);
+  EXPECT_EQ(ctx.failure_state(), Error::Ok);
+}
+
 TEST_F(DtypeDispatchTest, NestedPoliciesRetainCasts) {
   KernelRuntimeContext ctx;
   using InputDtypes = TestSelection<dtype_bit(ScalarType::Char)>;
@@ -249,6 +276,27 @@ TEST_F(DtypeDispatchTest, StandardGroupsMatchLegacy){
 #undef CHECK_DISPATCH_GROUP
 
 #define ET_FORALL_DISPATCH_TEST_TYPES(M) M(float, Float) M(int32_t, Int)
+
+TEST_F(DtypeDispatchTest, NestedCustomAndStandardGroups) {
+  KernelRuntimeContext ctx;
+  using Storage = TestSelection<dtype_bit(ScalarType::Half)>;
+  using Output = TestSelection<dtype_bit(ScalarType::Bool)>;
+  bool result = false;
+  ET_SWITCH_TENSOR_DTYPE(
+      REALHBBF16, Storage, ScalarType::Half, ctx, "storage", Stored, [&] {
+        ET_SWITCH_COMPUTE_DTYPE(
+            DISPATCH_TEST, ScalarType::Float, ctx, "compute", Compute, [&] {
+              ET_SWITCH_TENSOR_DTYPE(
+                  REALB, Output, ScalarType::Bool, ctx, "output", Out, [&] {
+                    static_assert(std::is_same_v<Out, bool>);
+                    result = Out(Compute(Stored(1.25f)) > Compute(1.0f));
+                  });
+            });
+      });
+  EXPECT_TRUE(result);
+  EXPECT_EQ(ctx.failure_state(), Error::Ok);
+  EXPECT_EQ(legacy_dispatch_checks, 0);
+}
 
 TEST_F(DtypeDispatchTest, CustomGroupRejectsExcludedType) {
   KernelRuntimeContext ctx;

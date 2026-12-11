@@ -203,11 +203,7 @@ constexpr uint64_t dtype_bit(::executorch::aten::ScalarType dtype) {
         CASES(ET_INTERNAL_SELECTIVE_CASE, CTYPE_ALIAS, __VA_ARGS__)           \
         default:                                                              \
           CONTEXT.fail(torch::executor::Error::InvalidArgument);              \
-          ET_LOG(                                                             \
-              Error,                                                          \
-              "Unhandled dtype %s for %s",                                    \
-              ::executorch::runtime::toString(_st),                           \
-              et_switch_name);                                                \
+          ET_INTERNAL_LOG_UNHANDLED_DTYPE(_st, et_switch_name);               \
       }                                                                       \
       C10_DIAGNOSTIC_POP()                                                    \
     } else {                                                                  \
@@ -293,3 +289,18 @@ constexpr uint64_t dtype_bit(::executorch::aten::ScalarType dtype) {
     GROUP, DTYPES, TYPE, CONTEXT, NAME, CTYPE_ALIAS, ...) \
   ET_INTERNAL_DTYPE_SWITCH(                               \
       GROUP, DTYPES::mask, TYPE, CONTEXT, NAME, CTYPE_ALIAS, __VA_ARGS__)
+
+/**
+ * Dispatch a void body over all compute dtypes in GROUP.
+ * Use for arithmetic or accumulator types. Enforce tensor dtype selection
+ * separately through ET_SWITCH_TENSOR_DTYPE or selected conversion helpers.
+ */
+#define ET_SWITCH_COMPUTE_DTYPE(GROUP, TYPE, CONTEXT, NAME, CTYPE_ALIAS, ...) \
+  ET_INTERNAL_DTYPE_SWITCH(                                                   \
+      GROUP,                                                                  \
+      ::executorch::runtime::kAllDtypes,                                      \
+      TYPE,                                                                   \
+      CONTEXT,                                                                \
+      NAME,                                                                   \
+      CTYPE_ALIAS,                                                            \
+      __VA_ARGS__)

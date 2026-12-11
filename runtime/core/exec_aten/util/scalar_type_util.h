@@ -936,6 +936,42 @@ struct promote_types {
       promoted_type_not_respecting_half_to_float>;
 };
 
+#if ET_LOG_ENABLED
+namespace internal {
+
+// Keep diagnostic formatting out of each dtype dispatcher.
+ET_NOINLINE inline void log_unhandled_dtype(
+    ::executorch::aten::ScalarType dtype,
+    const char* name,
+    const char* filename,
+    const char* function,
+    size_t line) {
+  logf(
+      LogLevel::Error,
+      get_log_timestamp(),
+      filename,
+      function,
+      line,
+      "Unhandled dtype %s for %s",
+      ::executorch::runtime::toString(dtype),
+      name);
+}
+
+} // namespace internal
+
+#define ET_INTERNAL_LOG_UNHANDLED_DTYPE(TYPE, NAME)                      \
+  do {                                                                   \
+    if (static_cast<uint32_t>(::executorch::runtime::LogLevel::Error) >= \
+        static_cast<uint32_t>(                                           \
+            ::executorch::runtime::LogLevel::ET_MIN_LOG_LEVEL)) {        \
+      ::executorch::runtime::internal::log_unhandled_dtype(              \
+          TYPE, NAME, ET_SHORT_FILENAME, ET_FUNCTION, ET_LINE);          \
+    }                                                                    \
+  } while (0)
+#else
+#define ET_INTERNAL_LOG_UNHANDLED_DTYPE(TYPE, NAME) ((void)0)
+#endif
+
 //
 // Helper macros for switch case macros (see below)
 //
@@ -971,11 +1007,7 @@ struct promote_types {
       __VA_ARGS__                                               \
       default:                                                  \
         CONTEXT.fail(torch::executor::Error::InvalidArgument);  \
-        ET_LOG(                                                 \
-            Error,                                              \
-            "Unhandled dtype %s for %s",                        \
-            ::executorch::runtime::toString(_st),               \
-            et_switch_name);                                    \
+        ET_INTERNAL_LOG_UNHANDLED_DTYPE(_st, et_switch_name);   \
     }                                                           \
     C10_DIAGNOSTIC_POP()                                        \
   }()

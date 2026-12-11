@@ -12,6 +12,17 @@
 
 #include <executorch/runtime/core/exec_aten/util/dtype_selection.h>
 
+#define ET_FORALL_INTERNAL_ELEMENTWISE_INTB_TYPES(_) \
+  ET_FORALL_INT_TYPES_AND(Bool, _)
+#define ET_FORALL_INTERNAL_ELEMENTWISE_BOOL_BYTE_TYPES(_) \
+  _(bool, Bool)                                           \
+  _(uint8_t, Byte)
+
+#define ET_FORALL_INTERNAL_ELEMENTWISE_FLOAT_TYPES(_) \
+  _(float, Float)                                     \
+  _(::executorch::aten::Half, Half)                   \
+  _(::executorch::aten::BFloat16, BFloat16)
+
 namespace torch {
 namespace executor {
 namespace native {
@@ -86,11 +97,8 @@ load_to_compute_fn<CTYPE_COMPUTE> get_load_to_compute_fn_bool(
   CTYPE_COMPUTE (*result)(const void*) = nullptr;
   if (t.scalar_type() != ScalarType::Bool) {
     context.fail(torch::executor::Error::InvalidArgument);
-    ET_LOG(
-        Error,
-        "Unhandled dtype %s for %s",
-        ::executorch::runtime::toString(t.scalar_type()),
-        static_cast<const char*>(op_name));
+    ET_INTERNAL_LOG_UNHANDLED_DTYPE(
+        t.scalar_type(), static_cast<const char*>(op_name));
   } else {
     result = internal::load_and_convert<CTYPE_COMPUTE, bool>;
   }
@@ -123,11 +131,8 @@ load_to_compute_fn<CTYPE_COMPUTE> get_load_to_compute_fn_same_as_compute(
   constexpr auto common_scalar_type = CppTypeToScalarType<CTYPE_COMPUTE>::value;
   if (t.scalar_type() != common_scalar_type) {
     context.fail(torch::executor::Error::InvalidArgument);
-    ET_LOG(
-        Error,
-        "Unhandled dtype %s for %s",
-        ::executorch::runtime::toString(t.scalar_type()),
-        static_cast<const char*>(op_name));
+    ET_INTERNAL_LOG_UNHANDLED_DTYPE(
+        t.scalar_type(), static_cast<const char*>(op_name));
   } else {
     result = internal::load_and_convert<CTYPE_COMPUTE, CTYPE_COMPUTE>;
   }
@@ -226,11 +231,8 @@ store_compute_to_tensor_fn<CTYPE_COMPUTE> get_store_compute_to_tensor_fn_bool(
   void (*result)(CTYPE_COMPUTE, void*) = nullptr;
   if (t.scalar_type() != ScalarType::Bool) {
     context.fail(torch::executor::Error::InvalidArgument);
-    ET_LOG(
-        Error,
-        "Unhandled dtype %s for %s",
-        ::executorch::runtime::toString(t.scalar_type()),
-        static_cast<const char*>(op_name));
+    ET_INTERNAL_LOG_UNHANDLED_DTYPE(
+        t.scalar_type(), static_cast<const char*>(op_name));
   } else {
     result = internal::convert_and_store<bool, CTYPE_COMPUTE>;
   }
@@ -265,11 +267,8 @@ get_store_compute_to_tensor_fn_same_as_compute(
   constexpr auto common_scalar_type = CppTypeToScalarType<CTYPE_COMPUTE>::value;
   if (t.scalar_type() != common_scalar_type) {
     context.fail(torch::executor::Error::InvalidArgument);
-    ET_LOG(
-        Error,
-        "Unhandled dtype %s for %s",
-        ::executorch::runtime::toString(t.scalar_type()),
-        static_cast<const char*>(op_name));
+    ET_INTERNAL_LOG_UNHANDLED_DTYPE(
+        t.scalar_type(), static_cast<const char*>(op_name));
   } else {
     result = internal::convert_and_store<CTYPE_COMPUTE, CTYPE_COMPUTE>;
   }
@@ -327,9 +326,65 @@ enum class SupportedTensorDtypes {
 
 namespace internal {
 
+template <typename Compute>
+constexpr uint64_t supported_tensor_dtype_mask(SupportedTensorDtypes group) {
+  using executorch::runtime::dtype_bit;
+#define ET_INTERNAL_ELEMENTWISE_DTYPE_BIT(unused_cpp_type, scalar_type) \
+  | dtype_bit(ScalarType::scalar_type)
+  switch (group) {
+    case SupportedTensorDtypes::REALHBBF16:
+      return uint64_t{0} ET_FORALL_REALHBBF16_TYPES(
+          ET_INTERNAL_ELEMENTWISE_DTYPE_BIT);
+    case SupportedTensorDtypes::REALHBF16:
+      return uint64_t{0} ET_FORALL_REALHBF16_TYPES(
+          ET_INTERNAL_ELEMENTWISE_DTYPE_BIT);
+    case SupportedTensorDtypes::FLOATHBF16:
+      return uint64_t{0} ET_FORALL_FLOATHBF16_TYPES(
+          ET_INTERNAL_ELEMENTWISE_DTYPE_BIT);
+    case SupportedTensorDtypes::INTB:
+      return uint64_t{0} ET_FORALL_INTERNAL_ELEMENTWISE_INTB_TYPES(
+          ET_INTERNAL_ELEMENTWISE_DTYPE_BIT);
+    case SupportedTensorDtypes::BOOL:
+      return dtype_bit(ScalarType::Bool);
+    case SupportedTensorDtypes::BOOL_OR_BYTE:
+      return dtype_bit(ScalarType::Bool) | dtype_bit(ScalarType::Byte);
+    case SupportedTensorDtypes::SAME_AS_COMMON:
+      if constexpr (std::is_same_v<Compute, float>) {
+        return dtype_bit(ScalarType::Float) | dtype_bit(ScalarType::Half) |
+            dtype_bit(ScalarType::BFloat16);
+      }
+      [[fallthrough]];
+    case SupportedTensorDtypes::SAME_AS_COMPUTE:
+      return dtype_bit(CppTypeToScalarType<Compute>::value);
+  }
+#undef ET_INTERNAL_ELEMENTWISE_DTYPE_BIT
+  return 0;
+}
+
+/**
+ * Intersect a supported storage group with the calling operator's selection.
+ * Keep the group so unsupported and pruned dtypes retain distinct failures.
+ * Compute resolves SAME_AS_COMMON/SAME_AS_COMPUTE; it need not be selected.
+ */
+template <SupportedTensorDtypes group, uint64_t selected>
+struct SelectedDtypes {
+  static constexpr SupportedTensorDtypes supported = group;
+
+  template <typename Compute>
+  static constexpr uint64_t dtypes =
+      selected & supported_tensor_dtype_mask<Compute>(group);
+
+  explicit constexpr operator SupportedTensorDtypes() const {
+    return group;
+  }
+};
+
 template <uint64_t selected>
 struct DtypeSelection {
   static constexpr uint64_t mask = selected;
+
+  template <SupportedTensorDtypes group>
+  using From = SelectedDtypes<group, selected>;
 };
 
 } // namespace internal
@@ -451,6 +506,90 @@ bool check_tensor_dtype(
     SupportedTensorDtypes dtypes,
     const ScalarType compute_type);
 
+template <
+    typename Compute,
+    bool store,
+    SupportedTensorDtypes group,
+    uint64_t mask>
+auto get_selected_conversion_fn(
+    KernelRuntimeContext& ctx,
+    const Tensor& tensor,
+    SelectedDtypes<group, mask>,
+    [[maybe_unused]] const char* name)
+    -> std::conditional_t<
+        store,
+        store_compute_to_tensor_fn<Compute>,
+        load_to_compute_fn<Compute>> {
+  constexpr auto dtypes = SelectedDtypes<group, mask>::template dtypes<Compute>;
+  std::conditional_t<
+      store,
+      store_compute_to_tensor_fn<Compute>,
+      load_to_compute_fn<Compute>>
+      result = nullptr;
+#define ET_INTERNAL_SELECTED_CONVERSION(GROUP)         \
+  ET_SWITCH_TENSOR_DTYPE(                              \
+      GROUP,                                           \
+      DtypeSelection<dtypes>,                          \
+      tensor.scalar_type(),                            \
+      ctx,                                             \
+      name,                                            \
+      Stored,                                          \
+      [&] {                                            \
+        if constexpr (store) {                         \
+          result = convert_and_store<Stored, Compute>; \
+        } else {                                       \
+          result = load_and_convert<Compute, Stored>;  \
+        }                                              \
+      })
+  if constexpr (group == SupportedTensorDtypes::REALHBBF16) {
+    ET_INTERNAL_SELECTED_CONVERSION(REALHBBF16);
+  } else if constexpr (group == SupportedTensorDtypes::REALHBF16) {
+    ET_INTERNAL_SELECTED_CONVERSION(REALHBF16);
+  } else if constexpr (group == SupportedTensorDtypes::FLOATHBF16) {
+    ET_INTERNAL_SELECTED_CONVERSION(FLOATHBF16);
+  } else if constexpr (group == SupportedTensorDtypes::INTB) {
+    ET_INTERNAL_SELECTED_CONVERSION(INTERNAL_ELEMENTWISE_INTB);
+  } else if constexpr (group == SupportedTensorDtypes::BOOL_OR_BYTE) {
+    ET_INTERNAL_SELECTED_CONVERSION(INTERNAL_ELEMENTWISE_BOOL_BYTE);
+  } else if constexpr (
+      group == SupportedTensorDtypes::SAME_AS_COMMON &&
+      std::is_same_v<Compute, float>) {
+    ET_INTERNAL_SELECTED_CONVERSION(INTERNAL_ELEMENTWISE_FLOAT);
+  } else {
+    static_assert(
+        group == SupportedTensorDtypes::BOOL ||
+        group == SupportedTensorDtypes::SAME_AS_COMPUTE ||
+        group == SupportedTensorDtypes::SAME_AS_COMMON);
+    using Stored =
+        std::conditional_t<group == SupportedTensorDtypes::BOOL, bool, Compute>;
+    constexpr auto fixed_type = CppTypeToScalarType<Stored>::value;
+    if (tensor.scalar_type() != fixed_type) {
+      ctx.fail(Error::InvalidArgument);
+      ET_INTERNAL_LOG_UNHANDLED_DTYPE(tensor.scalar_type(), name);
+    } else if constexpr (
+        (dtypes & executorch::runtime::dtype_bit(fixed_type)) != 0) {
+      if constexpr (store) {
+        result = convert_and_store<Stored, Compute>;
+      } else {
+        result = load_and_convert<Compute, Stored>;
+      }
+    } else {
+      ET_LOG(
+          Error,
+          "dtype '%" PRId8 "' not selected for operator %s",
+          static_cast<int8_t>(fixed_type),
+          name);
+      runtime_abort();
+    }
+  }
+#undef ET_INTERNAL_SELECTED_CONVERSION
+  return result;
+}
+
+#undef ET_FORALL_INTERNAL_ELEMENTWISE_INTB_TYPES
+#undef ET_FORALL_INTERNAL_ELEMENTWISE_BOOL_BYTE_TYPES
+#undef ET_FORALL_INTERNAL_ELEMENTWISE_FLOAT_TYPES
+
 /// Return the one output type we are willing to emit specialized code
 /// to handle, given a compute type of CTYPE_COMPUTE and supported
 /// output types of out_dtypes.
@@ -470,6 +609,32 @@ inline constexpr ScalarType specialized_output_scalar_type(
     case SupportedTensorDtypes::SAME_AS_COMMON:
       return CppTypeToScalarType<CTYPE_COMPUTE>::value;
   }
+}
+
+template <
+    typename Compute,
+    ET_OPERATOR_NAME_TYPE name,
+    SupportedTensorDtypes group,
+    uint64_t mask>
+inline load_to_compute_fn<Compute> get_load_to_compute_fn(
+    KernelRuntimeContext& ctx,
+    const Tensor& tensor,
+    SelectedDtypes<group, mask> dtypes) {
+  return get_selected_conversion_fn<Compute, false>(
+      ctx, tensor, dtypes, static_cast<const char*>(name));
+}
+
+template <
+    typename Compute,
+    ET_OPERATOR_NAME_TYPE name,
+    SupportedTensorDtypes group,
+    uint64_t mask>
+inline store_compute_to_tensor_fn<Compute> get_store_compute_to_tensor_fn(
+    KernelRuntimeContext& ctx,
+    const Tensor& tensor,
+    SelectedDtypes<group, mask> dtypes) {
+  return get_selected_conversion_fn<Compute, true>(
+      ctx, tensor, dtypes, static_cast<const char*>(name));
 }
 
 } // namespace internal
