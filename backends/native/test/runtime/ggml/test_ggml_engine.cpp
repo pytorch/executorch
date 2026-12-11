@@ -4,8 +4,10 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+#include <executorch/backends/native/runtime/engine/ggml/GgmlBackendReportJson.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -13,6 +15,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -21,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -31,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -51,6 +56,7 @@
 #include <executorch/runtime/backend/options.h>
 #include <executorch/runtime/platform/runtime.h>
 #include <flatbuffers/flatbuffers.h>
+#include <ggml-backend.h>
 #include <ggml.h>
 #include <gtest/gtest.h>
 
@@ -245,7 +251,7 @@ std::vector<uint8_t> make_linear_program(
 }
 
 // For tests of quantized linears whose activation numerics aren't under test.
-constexpr GgmlEngineOptions kAllowActivationQuant{
+const GgmlEngineOptions kAllowActivationQuant{
     .dequantize_weight_only_for_testing = false};
 
 std::unique_ptr<GgmlEngineContext> make_context(
@@ -388,6 +394,523 @@ TEST(GgmlEngineTest, RejectsMoreThan16CachedGraphs) {
   options.max_cached_graphs = 17;
   EXPECT_THROW(GgmlEngineHost::create(options), std::invalid_argument);
 }
+
+// New options go last, so an initializer that lists the earlier ones by
+// position still compiles and means what it did.
+TEST(GgmlEngineTest, KeepsPositionalOptionsInitializers) {
+  const GgmlEngineOptions options{GgmlDevice::Cpu, 0, 0, 4096};
+  EXPECT_EQ(options.cpu_threads, 0);
+  EXPECT_EQ(options.graph_size, 4096u);
+  EXPECT_TRUE(options.backend_dir.empty());
+  EXPECT_NE(GgmlEngineHost::create(options), nullptr);
+}
+
+#ifdef GGML_BACKEND_DL
+// A new directory under the test's temporary directory, named `name` plus a
+// unique suffix, with links to the backend modules beside the executable that
+// `keep` accepts. A death test makes it in its statement, so only the
+// child does, and the child removes it with exit_removing().
+std::filesystem::path linked_module_dir(
+    const std::string& name,
+    const std::function<bool(const std::string&)>& keep) {
+  namespace fs = std::filesystem;
+  std::string dir =
+      (fs::path(::testing::TempDir()) / (name + ".XXXXXX")).string();
+  if (mkdtemp(dir.data()) == nullptr) {
+    throw std::runtime_error("mkdtemp failed for " + dir);
+  }
+  try {
+    for (const fs::directory_entry& entry : fs::directory_iterator(
+             fs::path(ggml_executable_path()).parent_path())) {
+      const std::string file = entry.path().filename().string();
+      if (file.starts_with("libggml-") && keep(file)) {
+        fs::create_symlink(entry.path(), fs::path(dir) / file);
+      }
+    }
+  } catch (...) {
+    fs::remove_all(dir);
+    throw;
+  }
+  return dir;
+}
+
+// Removes `dir`, then exits 0 if `ok`, else 1.
+[[noreturn]] void exit_removing(const std::filesystem::path& dir, bool ok) {
+  std::filesystem::remove_all(dir);
+  std::exit(ok ? 0 : 1);
+}
+
+// Exits 0 if hosts load the backend modules from `dir`, a host naming it
+// another way or not at all uses that load, and one naming another directory
+// throws.
+[[noreturn]] void load_backends_from(const std::filesystem::path& dir) {
+  GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = dir.string()});
+  GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = dir.string() + "/"});
+  GgmlEngineHost::create();
+  bool pinned = false;
+  try {
+    GgmlEngineHost::create(
+        GgmlEngineOptions{.backend_dir = dir.string() + "/other"});
+  } catch (const std::invalid_argument&) {
+    pinned = true;
+  }
+  exit_removing(dir, pinned);
+}
+
+// Modules load once per process, so a re-executed child loads them, from
+// links to the CPU modules.
+TEST(GgmlEngineTest, LoadsBackendModulesFromADirectory) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      load_backends_from(linked_module_dir(
+          "ptn_ggml_modules",
+          [](const std::string& file) {
+            return file.starts_with("libggml-cpu");
+          })),
+      ::testing::ExitedWithCode(0),
+      "loaded CPU backend from .*ptn_ggml_modules[.][^/]*/libggml-cpu");
+}
+#else
+TEST(GgmlEngineTest, RejectsBackendDirWhenBackendsAreLinked) {
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = "backends"});
+    FAIL() << "a ggml that links its backends took a backend directory";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string_view(error.what()).find("GGML_BACKEND_DL"),
+        std::string_view::npos)
+        << error.what();
+  }
+}
+#endif
+
+#ifdef GGML_BACKEND_DL
+// Exits 0 if the report from `dir` has no CPU device but names the module
+// that does not load and the missing CPU backend, host creation refuses for
+// that reason, a later report from `dir` registers nothing more, and the load
+// stays with `dir`, refusing another directory, exactly when it registered a
+// backend.
+[[noreturn]] void report_without_a_cpu_module(
+    const std::filesystem::path& path) {
+  // ggml also loads the module GGML_BACKEND_PATH names, which the report
+  // would name too.
+  unsetenv("GGML_BACKEND_PATH");
+  const std::string dir = path.string();
+  const GgmlBackendReport report = ggml_backend_report(dir);
+  const size_t registered = ggml_backend_reg_count();
+  const std::string missing = "no CPU backend module loaded from '" + dir + "'";
+  const bool no_cpu =
+      std::ranges::none_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  const auto names = [&](const std::string& module, const std::string& reason) {
+    return std::ranges::any_of(
+        report.issues, [&](const GgmlBackendIssue& issue) {
+          return issue.module == module &&
+              (reason.empty() ? !issue.reason.empty() : issue.reason == reason);
+        });
+  };
+  bool refused = false;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = dir});
+  } catch (const std::runtime_error& error) {
+    const std::string_view what = error.what();
+    refused = what.find(missing) != std::string_view::npos &&
+        what.find("libggml-cpu-broken.so") != std::string_view::npos;
+  }
+  ggml_backend_report(dir);
+  const bool reloaded = ggml_backend_reg_count() != registered;
+  bool pinned = false;
+  try {
+    ggml_backend_report(dir + "/other");
+  } catch (const std::invalid_argument&) {
+    pinned = true;
+  }
+  std::fprintf(
+      stderr,
+      "no_cpu=%d says_why=%d refused=%d reloaded=%d pinned=%d\n",
+      no_cpu,
+      names("libggml-cpu-broken.so", "") && names("CPU", missing),
+      refused,
+      reloaded,
+      pinned);
+  exit_removing(
+      path,
+      report.dynamic && no_cpu && names("libggml-cpu-broken.so", "") &&
+          names("CPU", missing) && refused && !reloaded &&
+          pinned == (registered > 0));
+}
+
+// A module directory whose only CPU module does not load: the report says why
+// instead of throwing. In a build with GPU modules, they register, so loading
+// again would register them twice. Modules load once per process, so the
+// check runs in a re-executed child.
+TEST(GgmlEngineTest, BackendReportNamesAMissingCpuModule) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path dir =
+            linked_module_dir("ptn_ggml_no_cpu", [](const std::string& file) {
+              return !file.starts_with("libggml-cpu") &&
+                  !file.starts_with("libggml-base");
+            });
+        std::ofstream(dir / "libggml-cpu-broken.so") << "not a module";
+        report_without_a_cpu_module(dir);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, after the report from `empty` registered no backend, the report
+// from `dir` loads the CPU module without the first load's issues, and the
+// load then stays with `dir`.
+[[noreturn]] void retry_after_an_empty_load(
+    const std::filesystem::path& empty,
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  const bool none = ggml_backend_report(empty.string()).devices.empty();
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  const bool fresh = std::ranges::none_of(
+      report.issues,
+      [](const GgmlBackendIssue& issue) { return issue.module == "CPU"; });
+  bool pinned = false;
+  try {
+    ggml_backend_report(empty.string());
+  } catch (const std::invalid_argument&) {
+    pinned = true;
+  }
+  std::filesystem::remove_all(empty);
+  exit_removing(
+      dir,
+      none && has_cpu && fresh && pinned && report.backend_dir == dir.string());
+}
+
+// A first load from a wrong or empty directory registers nothing, so the next
+// call can still load the right one.
+TEST(GgmlEngineTest, RetriesALoadThatRegisteredNothing) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path empty = linked_module_dir(
+            "ptn_ggml_empty", [](const std::string&) { return false; });
+        retry_after_an_empty_load(
+            empty,
+            linked_module_dir("ptn_ggml_retry", [](const std::string& file) {
+              return file.starts_with("libggml-cpu");
+            }));
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if the report from `dir` lists the CPU and names only the GPU
+// module that does not load, not the CPU variants ggml did not choose, a
+// report with no directory reuses that load, and a GPU host's error names the
+// module.
+[[noreturn]] void report_a_broken_gpu_module(
+    const std::filesystem::path& path) {
+  unsetenv("GGML_BACKEND_PATH");
+  const std::string dir = path.string();
+  const GgmlBackendReport report = ggml_backend_report(dir);
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  const bool says_why = report.issues.size() == 1 &&
+      report.issues[0].module == "libggml-cuda.so" &&
+      !report.issues[0].reason.empty();
+  const bool reused = ggml_backend_report("").backend_dir == dir;
+  bool refused = false;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  } catch (const std::runtime_error& error) {
+    refused = std::string_view(error.what()).find("libggml-cuda.so: ") !=
+        std::string_view::npos;
+  }
+  std::fprintf(
+      stderr,
+      "has_cpu=%d says_why=%d reused=%d refused=%d\n",
+      has_cpu,
+      says_why,
+      reused,
+      refused);
+  exit_removing(path, has_cpu && says_why && reused && refused);
+}
+
+TEST(GgmlEngineTest, BackendReportNamesAGpuModuleThatDoesNotLoad) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path dir = linked_module_dir(
+            "ptn_ggml_broken_gpu", [](const std::string& file) {
+              return file.starts_with("libggml-cpu");
+            });
+        std::ofstream(dir / "libggml-cuda.so") << "not a module";
+        report_a_broken_gpu_module(dir);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+#if defined(PTN_GGML_TEST_MODULE_UNRESOLVED) &&  \
+    defined(PTN_GGML_TEST_MODULE_SCORED_ONLY) && \
+    defined(PTN_GGML_TEST_MODULE_NO_DEVICE)
+// A new directory with links to the CPU modules beside the executable and a
+// copy of `stand_in` named `file`.
+std::filesystem::path cpu_modules_and(
+    const std::string& name,
+    const char* stand_in,
+    const std::string& file) {
+  const std::filesystem::path dir =
+      linked_module_dir(name, [](const std::string& linked) {
+        return linked.starts_with("libggml-cpu");
+      });
+  std::filesystem::copy_file(stand_in, dir / file);
+  return dir;
+}
+
+// Exits 0 if the report from `dir` names the stand-in backend as registering
+// no device, keeps what it logged in `log`, and a GPU host's error carries
+// that line.
+[[noreturn]] void report_a_backend_without_devices(
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  const bool says_why =
+      std::ranges::any_of(report.issues, [](const GgmlBackendIssue& issue) {
+        return issue.module == "NODEVICE" &&
+            issue.reason == "registered no device";
+      });
+  const bool logged =
+      report.log.find("nodevice: no device found") != std::string::npos;
+  bool refused = false;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  } catch (const std::runtime_error& error) {
+    refused = std::string_view(error.what())
+                  .find("ggml logged: nodevice: no device found") !=
+        std::string_view::npos;
+  }
+  exit_removing(dir, says_why && logged && refused);
+}
+
+TEST(GgmlEngineTest, BackendReportNamesABackendWithoutDevices) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_a_backend_without_devices(cpu_modules_and(
+          "ptn_ggml_no_device",
+          PTN_GGML_TEST_MODULE_NO_DEVICE,
+          "libggml-cuda.so")),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, run from `cwd`, the first report loads the CPU module next to
+// the executable and never opens the module planted in `cwd`.
+[[noreturn]] void load_beside_a_planted_module(
+    const std::filesystem::path& cwd) {
+  unsetenv("GGML_BACKEND_PATH");
+  std::filesystem::current_path(cwd);
+  const GgmlBackendReport report = ggml_backend_report("");
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  const bool untouched =
+      std::ranges::none_of(report.issues, [](const GgmlBackendIssue& issue) {
+        return issue.module == "libggml-cpu-planted.so";
+      });
+  exit_removing(cwd, has_cpu && untouched);
+}
+
+// The planted module outscores every CPU variant but cannot register, so
+// loading it would leave the process without a CPU backend.
+TEST(GgmlEngineTest, IgnoresModulesInTheWorkingDirectory) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path cwd = linked_module_dir(
+            "ptn_ggml_cwd", [](const std::string&) { return false; });
+        std::filesystem::copy_file(
+            PTN_GGML_TEST_MODULE_SCORED_ONLY, cwd / "libggml-cpu-planted.so");
+        load_beside_a_planted_module(cwd);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if the report from `dir` names `module` with a reason that contains
+// `reason`, and no other module of its backend that this machine supports.
+[[noreturn]] void report_names(
+    const std::filesystem::path& dir,
+    const std::string& module,
+    const std::string& reason) {
+  unsetenv("GGML_BACKEND_PATH");
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  // "libggml-cpu" for "libggml-cpu-stub.so".
+  const std::string backend =
+      module.substr(0, module.find_first_of("-.", std::strlen("libggml-")));
+  std::vector<GgmlBackendIssue> named;
+  std::ranges::copy_if(
+      report.issues,
+      std::back_inserter(named),
+      [&](const GgmlBackendIssue& issue) {
+        return issue.module.starts_with(backend) &&
+            !issue.reason.starts_with("not supported");
+      });
+  exit_removing(
+      dir,
+      named.size() == 1 && named[0].module == module &&
+          named[0].reason.find(reason) != std::string::npos);
+}
+
+// ggml opens modules with RTLD_NOW, so the report gives the loader's error for
+// one that needs a symbol nothing defines.
+TEST(GgmlEngineTest, BackendReportNamesAnUndefinedSymbol) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_names(
+          cpu_modules_and(
+              "ptn_ggml_undefined",
+              PTN_GGML_TEST_MODULE_UNRESOLVED,
+              "libggml-cuda.so"),
+          "libggml-cuda.so",
+          "undefined symbol"),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// ggml tries only the best scoring CPU variant, so the report names that one,
+// and only that one, when it cannot register.
+TEST(GgmlEngineTest, BackendReportNamesTheCpuVariantGgmlTried) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_names(
+          cpu_modules_and(
+              "ptn_ggml_scored_only",
+              PTN_GGML_TEST_MODULE_SCORED_ONLY,
+              "libggml-cpu-stub.so"),
+          "libggml-cpu-stub.so",
+          "exports no ggml_backend_init"),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+#endif // PTN_GGML_TEST_MODULE_UNRESOLVED && ...
+#endif // GGML_BACKEND_DL
+
+// Exits 0 if, while another thread keeps logging through ggml's logger, the
+// first report records none of that thread's lines.
+[[noreturn]] void report_while_another_thread_logs() {
+  unsetenv("GGML_BACKEND_PATH");
+  ggml_log_set([](ggml_log_level, const char*, void*) {}, nullptr);
+  std::atomic<bool> done = false;
+  std::thread other([&done] {
+    while (!done) {
+      ggml_log_callback callback = nullptr;
+      void* user_data = nullptr;
+      ggml_log_get(&callback, &user_data);
+      callback(GGML_LOG_LEVEL_WARN, "another thread\n", user_data);
+    }
+  });
+  const GgmlBackendReport report = ggml_backend_report("");
+  done = true;
+  other.join();
+  std::exit(report.log.find("another thread") == std::string::npos ? 0 : 1);
+}
+
+#if defined(__SANITIZE_THREAD__)
+#define PTN_TEST_THREAD_SANITIZED
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PTN_TEST_THREAD_SANITIZED
+#endif
+#endif
+
+// ggml's logger is one process-wide global, so another thread that logs while
+// the backends load calls the capture. The first load runs in a re-executed
+// child. The other thread races ggml's unlocked logger global, formally
+// undefined behavior; it stays as the one check that the capture keeps only
+// the loading thread's lines.
+TEST(GgmlEngineTest, BackendReportKeepsOtherThreadsLinesOut) {
+#ifdef PTN_TEST_THREAD_SANITIZED
+  GTEST_SKIP() << "the other thread races ggml's unlocked logger global, "
+                  "which ggml_backend_report() tells callers not to do";
+#endif
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_while_another_thread_logs(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(GgmlEngineTest, BackendReportListsTheCpuDevice) {
+  const GgmlBackendReport report = ggml_backend_report("");
+  const auto cpu = std::ranges::find(
+      report.devices, GgmlDeviceType::Cpu, &GgmlDeviceInfo::type);
+  ASSERT_NE(cpu, report.devices.end());
+  EXPECT_EQ(cpu->backend, "CPU");
+  EXPECT_EQ(cpu->gpu_index, -1);
+  EXPECT_GT(cpu->memory_total, 0u);
+#ifdef GGML_BACKEND_DL
+  EXPECT_TRUE(report.dynamic);
+#else
+  EXPECT_FALSE(report.dynamic);
+#endif
+}
+
+// Bytes that are not well-formed UTF-8, such as a Latin-1 path, an overlong
+// form or a truncated sequence, become U+FFFD; UTF-8 passes through.
+TEST(GgmlEngineTest, BackendReportJsonEscapesStrings) {
+  const GgmlBackendReport report{
+      .backend_dir = "/opt/\"b\"/caf\xc3\xa9/caf\xe9",
+      .dynamic = true,
+      .devices =
+          {{.name = "CPU",
+            .description = "a\nb\\",
+            .backend = "CPU",
+            .type = GgmlDeviceType::Cpu,
+            .memory_free = 1,
+            .memory_total = 2},
+           {.name = "CUDA0",
+            .description = "GPU \xe2\x82\xac\xe2\x82",
+            .backend = "CUDA",
+            .type = GgmlDeviceType::Gpu,
+            .gpu_index = 0,
+            .memory_free = 3,
+            .memory_total = 4}},
+      .issues = {{.module = "libggml-hip.so", .reason = "x\ty\x01\xc0\xaf"}},
+      .log = "w\r"};
+  EXPECT_EQ(
+      ggml_backend_report_json(report),
+      R"({"schema":1,"dynamic":true,"backend_dir":"/opt/\"b\"/caf)"
+      "\xc3\xa9"
+      R"(/caf\ufffd","devices":[)"
+      R"({"name":"CPU","description":"a\nb\\","backend":"CPU","type":"cpu",)"
+      R"("gpu_index":-1,"memory_free":1,"memory_total":2},)"
+      R"({"name":"CUDA0","description":"GPU )"
+      "\xe2\x82\xac"
+      R"(\ufffd\ufffd","backend":"CUDA","type":"gpu",)"
+      R"("gpu_index":0,"memory_free":3,"memory_total":4}],)"
+      R"("issues":[{"module":"libggml-hip.so",)"
+      R"("reason":"x\ty\u0001\ufffd\ufffd"}],"log":"w\r"})");
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+// The default backend search looks next to the executable, on macOS too: the
+// path names the file that holds this test's code.
+TEST(GgmlEngineTest, FindsItsOwnExecutable) {
+  Dl_info image{};
+  ASSERT_NE(
+      dladdr(reinterpret_cast<const void*>(&make_linear_program), &image), 0);
+  const std::string exe = ggml_executable_path();
+  ASSERT_FALSE(exe.empty());
+  EXPECT_TRUE(std::filesystem::path(exe).is_absolute()) << exe;
+  EXPECT_TRUE(std::filesystem::equivalent(exe, image.dli_fname))
+      << exe << " vs " << image.dli_fname;
+}
+#endif
 
 TEST(GgmlEngineTest, RejectsUnsupportedOpAtCompile) {
   auto host = GgmlEngineHost::create();
@@ -7173,9 +7696,45 @@ TEST(GgmlEngineTest, MethodsShareResultsComputedFromConstants) {
   }
 }
 
+#ifdef GGML_BACKEND_DL
+// The first GPU device of the backend modules a CPU host loads, or null.
+ggml_backend_dev_t loaded_gpu_device() {
+  GgmlEngineHost::create();
+  for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+    ggml_backend_dev_t device = ggml_backend_dev_get(i);
+    const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+    if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+        type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+      return device;
+    }
+  }
+  return nullptr;
+}
+
+// A GPU module in the module directory gives this CPU build a GPU, which a GPU
+// host then uses.
+TEST(GgmlEngineTest, UsesAGpuModuleOnCpuVariant) {
+  ggml_backend_dev_t device = loaded_gpu_device();
+  if (device == nullptr) {
+    GTEST_SKIP() << "no GPU module in the module directory";
+  }
+  const std::string name =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu})
+          ->device_name();
+  EXPECT_NE(name.find(ggml_backend_dev_name(device)), std::string::npos)
+      << name;
+}
+#endif
+
 TEST(GgmlEngineTest, GpuUnavailableOnCpuVariant) {
   GgmlEngineOptions options;
   options.device = GgmlDevice::Gpu;
+#ifdef GGML_BACKEND_DL
+  if (loaded_gpu_device() != nullptr) {
+    GTEST_SKIP() << "a GPU module in the module directory gives this CPU "
+                    "build a GPU; UsesAGpuModuleOnCpuVariant covers it";
+  }
+#endif
   EXPECT_THROW(GgmlEngineHost::create(options), std::runtime_error);
 }
 
@@ -7436,6 +7995,24 @@ TEST(GgmlEngineGpuTest, RefusedAttentionShapesFailToLoad) {
     EXPECT_THROW(
         make_context(*host, program)->compile("forward"), std::runtime_error);
   }
+}
+
+// The device the report numbers 0 is the one a GPU host takes by default.
+TEST(GgmlEngineGpuTest, BackendReportListsTheGpu) {
+  const GgmlBackendReport report = ggml_backend_report("");
+  const auto gpu = std::ranges::find(
+      report.devices, GgmlDeviceType::Gpu, &GgmlDeviceInfo::type);
+  ASSERT_NE(gpu, report.devices.end());
+  EXPECT_EQ(gpu->gpu_index, 0);
+  EXPECT_GT(gpu->memory_total, 0u);
+  const std::string host_device =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu})
+          ->device_name();
+  EXPECT_NE(host_device.find("(" + gpu->name + ")"), std::string::npos)
+      << host_device;
+  EXPECT_NE(
+      ggml_backend_report_json(report).find(R"("type":"gpu","gpu_index":0)"),
+      std::string::npos);
 }
 
 // CUDA and HIP flash attention support both shared and per-head masks.

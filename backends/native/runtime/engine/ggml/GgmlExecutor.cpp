@@ -34,7 +34,9 @@
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml-cpp.h>
+#ifndef GGML_BACKEND_DL
 #include <ggml-cpu.h>
+#endif
 #include <ggml.h>
 
 #include <executorch/backends/native/runtime/Method.h>
@@ -864,12 +866,33 @@ class GgmlExecutable final : public EngineExecutable {
         }
         backends.push_back(std::move(backend));
       }
+#ifdef GGML_BACKEND_DL
+      // A CPU backend loaded as a module is reached through the registry.
+      ggml_backend_dev_t cpu_device =
+          ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+      ggml_backend_ptr cpu(
+          cpu_device == nullptr ? nullptr
+                                : ggml_backend_dev_init(cpu_device, nullptr));
+#else
       ggml_backend_ptr cpu(ggml_backend_cpu_init());
+#endif
       if (!cpu) {
         throw std::runtime_error("ggml: failed to initialize CPU backend");
       }
       if (options_.cpu_threads > 0) {
+#ifdef GGML_BACKEND_DL
+        auto set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+            ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(cpu_device),
+                "ggml_backend_set_n_threads"));
+        if (set_n_threads == nullptr) {
+          throw std::runtime_error(
+              "ggml: the CPU backend cannot set its thread count");
+        }
+        set_n_threads(cpu.get(), options_.cpu_threads);
+#else
         ggml_backend_cpu_set_n_threads(cpu.get(), options_.cpu_threads);
+#endif
       }
       backends.push_back(std::move(cpu));
       state_.backends = std::move(backends);
@@ -3793,23 +3816,26 @@ GraphInstance GgmlExecutable::build_graph(
 
 } // namespace
 
+bool is_ggml_gpu_device(ggml_backend_dev_t device) {
+  const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+  return type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+      type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+}
+
 ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options) {
   int remaining = options.device_index;
   for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
     ggml_backend_dev_t device = ggml_backend_dev_get(i);
-    const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
-    if (type != GGML_BACKEND_DEVICE_TYPE_GPU &&
-        type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-      continue;
-    }
-    if (remaining-- == 0) {
+    if (is_ggml_gpu_device(device) && remaining-- == 0) {
       return device;
     }
   }
+  const std::string issues = ggml_backend_issue_summary();
   throw std::runtime_error(
       "ggml: GPU device " + std::to_string(options.device_index) +
       " is unavailable (" + std::to_string(options.device_index - remaining) +
-      " GPU devices registered by the linked ggml backends)");
+      " GPU devices registered by ggml's backends)" +
+      (issues.empty() ? "" : ": " + issues));
 }
 
 // cppcheck-suppress unusedFunction
