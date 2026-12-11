@@ -219,6 +219,7 @@ DEFINE_ACTIVATION_FN(cos, kCos);
 DEFINE_ACTIVATION_FN(exp, kExp);
 DEFINE_ACTIVATION_FN(neg, kNeg);
 DEFINE_ACTIVATION_FN(sigmoid, kSigmoid);
+DEFINE_ACTIVATION_FN(silu, kSilu);
 DEFINE_ACTIVATION_FN(sin, kSin);
 DEFINE_ACTIVATION_FN(sqrt, kSqrt);
 DEFINE_ACTIVATION_FN(rsqrt, kRsqrt);
@@ -236,6 +237,8 @@ DEFINE_ACTIVATION_FN(log10, kLog10);
 DEFINE_ACTIVATION_FN(round, kRound);
 DEFINE_ACTIVATION_FN(bitwise_not, kBitwiseNot);
 
+// Keep these registrations in sync with uses_unary_kernel in
+// backends/native/runtime/vulkan/passes/InsertPrepack.cpp.
 REGISTER_OPERATORS {
   VK_REGISTER_OP(aten.abs.default, abs);
   VK_REGISTER_OP(aten.clamp.default, clamp);
@@ -248,6 +251,7 @@ REGISTER_OPERATORS {
   VK_REGISTER_OP(aten.relu.default, relu);
   VK_REGISTER_OP(aten.relu6.default, relu6);
   VK_REGISTER_OP(aten.sigmoid.default, sigmoid);
+  VK_REGISTER_OP(aten.silu.default, silu);
   VK_REGISTER_OP(aten.sin.default, sin);
   VK_REGISTER_OP(aten.sqrt.default, sqrt);
   VK_REGISTER_OP(aten.rsqrt.default, rsqrt);

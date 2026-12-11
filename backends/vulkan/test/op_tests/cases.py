@@ -2064,6 +2064,7 @@ def get_unary_ops_inputs():
     [
         "aten.relu.default",
         "aten.sigmoid.default",
+        "aten.silu.default",
         "aten.tanh.default",
         "aten.abs.default",
     ]
