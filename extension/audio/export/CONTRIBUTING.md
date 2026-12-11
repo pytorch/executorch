@@ -64,6 +64,19 @@ together. Use `dynamic_shapes=None` for a static method. If a later call
 consumes state returned by the previous one, a `follow_up_calls` callable
 can build its inputs from those outputs. [Adapter and method contract](adapter.py)
 
+#### Sharing code across families
+
+- Put reusable model layers and their configuration in `components/`. An
+  export wrapper for one component can live in its own module. Pass it the
+  component and the tensors it needs so another family can use it directly.
+  [Model components](components/) · [Example codec wrapper](mimi.py)
+- Put reusable operator replacements in `transforms.py`. Keep the rules for
+  selecting which layers to rewrite for a particular model and backend with
+  the adapter. [Operator replacements](transforms.py)
+- When families share method signatures and state conventions, their adapters
+  can share `prepare()` and the method declarations in a package named for
+  that architecture. Each family declares its own checkpoint formats and assets.
+
 ### 3. Register the family
 
 Add the family directory name to `FAMILIES`. Define a Buck library for the

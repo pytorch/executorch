@@ -48,6 +48,70 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "audio_components",
+    srcs = [
+        "components/config.py",
+        "components/flow_lm.py",
+        "components/mimi.py",
+        "components/transformer.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/llm/export:quant",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "export_transforms",
+    srcs = ["transforms.py"],
+    visibility = ["PUBLIC"],
+    deps = ["//caffe2:torch"],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "mimi",
+    srcs = ["mimi.py"],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":audio_components",
+        "//caffe2:torch",
+        "//executorch/extension/llm/modules:rope",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "flow_lm",
+    srcs = [
+        "flow_lm/adapter.py",
+        "flow_lm/methods.py",
+        "flow_lm/model.py",
+        "flow_lm/native.py",
+        "flow_lm/options.py",
+        "flow_lm/rewrites.py",
+        "flow_lm/step.py",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        ":audio_components",
+        ":export_core",
+        ":export_transforms",
+        ":mimi",
+        "//caffe2:torch",
+        "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
+        "//executorch/extension/llm/export:load",
+        "//executorch/extension/llm/export:quant",
+        "//executorch/extension/llm/modules:rope",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "export_audio_lib",
     srcs = [
         "checkpoint.py",
