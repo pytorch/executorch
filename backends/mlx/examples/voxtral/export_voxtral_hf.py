@@ -69,7 +69,7 @@ def export_voxtral_hf(
     os.makedirs(output_dir, exist_ok=True)
 
     # --- Export preprocessor ---
-    from executorch.extension.audio.mel_spectrogram import export_processor
+    from executorch.extension.audio.frontend.whisper_log_mel import export_processor
 
     export_processor(
         output_file=os.path.join(output_dir, "preprocessor.pte"),
