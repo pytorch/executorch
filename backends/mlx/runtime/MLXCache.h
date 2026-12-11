@@ -113,6 +113,9 @@ struct StagedView {
   int8_t storage = 0;
   std::optional<Tensor> k_params = std::nullopt;
   std::optional<Tensor> v_params = std::nullopt;
+  // The dtype compressed rows decode to: the cache's, which its own
+  // attention reads them in.
+  std::optional<::mlx::core::Dtype> rows_dtype = std::nullopt;
 };
 
 // An attention over a staged write (a pinned kernel chain), or nullopt for
@@ -131,7 +134,7 @@ using StagedAttention =
 // expose it.
 class MLXCacheStaging {
  public:
-  static constexpr const char* kFaceName = "mlx.MLXCacheStaging.v2";
+  static constexpr const char* kFaceName = "mlx.MLXCacheStaging.v3";
 
   virtual ~MLXCacheStaging() = default;
 

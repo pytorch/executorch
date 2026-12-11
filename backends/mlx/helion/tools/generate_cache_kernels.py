@@ -64,7 +64,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import sympy
 import torch
 from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
-from executorch.backends.mlx.helion.interfaces import CACHE_ATTENTION
+from executorch.backends.mlx.helion.interfaces import (
+    CACHE_ATTENTION,
+    CACHE_ATTENTION_COMPRESSED,
+)
 from executorch.backends.mlx.helion.registry import (
     Arg,
     bounds,
@@ -99,6 +102,10 @@ HINTS = {"rows": 3, "slots": 3001}
 
 Shape = Tuple[sympy.Expr, ...]
 
+_ITEMSIZE = {"uint8": 1, "int16": 2, "int32": 4}
+#: The ``CacheKernelSource`` of each call argument a launch may read.
+SOURCES = {"q": "Q", "k": "K", "v": "V", "k_params": "KParams", "v_params": "VParams"}
+
 
 def size(d: Size) -> sympy.Expr:
     """A size as an expression of the chain's symbols: a ``Dim`` of one
@@ -122,10 +129,11 @@ def numel(shape: Sequence[sympy.Expr]) -> sympy.Expr:
 
 @dataclass(frozen=True)
 class Input:
-    source: str  # "Q", "K", "V", "Positions" or "Output"
+    source: str  # "Q", "K", "V", "KParams", "VParams", "Positions" or "Output"
     shape: Shape
     launch: int = 0
     index: int = 0
+    view_dtype: Optional[str] = None  # compressed K/V's bytes read as this dtype
 
 
 @dataclass(frozen=True)
@@ -163,6 +171,7 @@ class Chain:
     launches: Tuple[Launch, ...]
     result_launch: int
     result_index: int
+    kv_storage: int = 0
 
 
 @dataclass(frozen=True)
@@ -328,19 +337,26 @@ def _range(d: Size, name: str, where: str) -> Tuple[int, int]:
 def chain(  # noqa: C901
     target: HelionTarget, variant: Variant, signature: str = ""
 ) -> Chain:
-    """``variant`` as the cache runs it. Raises when the cache cannot: a call
-    of more than one sequence, or a launch that reads anything but the call's
-    q, staged K/V or positions, reshaped, or an earlier launch's output."""
+    """``variant`` (of ``cache_attention``, or of
+    ``cache_attention_compressed``) as the cache runs it. Raises when the
+    cache cannot: a call of more than one sequence, or a launch that reads
+    anything but the call's q, staged K/V (compressed: their codes and
+    parameters) or positions, reshaped, or an earlier launch's output."""
     call = dict(variant.call)
     qs, ks = call["q"], call["k"]
     t = qs.shape[2]
-    where = f"{target.name}: cache_attention variant at {t} rows"
+    compressed = "storage" in call
+    op = "cache_attention_compressed" if compressed else "cache_attention"
+    where = f"{target.name}: {op} variant at {t} rows"
     window = call["window"]
+    # Compressed K/V hold their codes two to a byte, beside parameters of the
+    # same slots, two per 32 values.
+    packing = 2 if compressed else 1
     if (
         qs.shape[0] != 1
         or ks.shape[0] != 1
         or call["v"] != ks
-        or ks.shape[3] != qs.shape[3]
+        or ks.shape[3] * packing != qs.shape[3]
         or not isinstance(window, int)
         or any(
             isinstance(d, Dim)
@@ -350,6 +366,17 @@ def chain(  # noqa: C901
         raise ValueError(
             f"{where}: the cache runs one sequence's call with v like k, of q's "
             "head dim, at an exact window, varying in rows and slots only"
+        )
+    if compressed and (
+        ks.dtype != "uint8"
+        or window
+        or call["storage"] not in (1, 2)
+        or call["k_params"] != call["v_params"]
+        or call["k_params"] != TensorSpec((*ks.shape[:3], qs.shape[3] // 16), "float16")
+    ):
+        raise ValueError(
+            f"{where}: compressed K/V are a full layer's uint8 codes and float16 "
+            "parameters of one of its formats"
         )
     rows_lo, rows_hi = _range(t, "rows", where)
     slots_lo, slots_hi = _range(ks.shape[2], "slots", where)
@@ -386,18 +413,31 @@ def chain(  # noqa: C901
                     f"{where}: input {mlx_name!r} of launch {j} is unwired"
                 )
             w = wires[p]
-            if isinstance(w, (Arg, View)) and w.name in ("q", "k", "v"):
+            view_dtype = None
+            if isinstance(w, (Arg, View)) and w.name in SOURCES:
                 arg = call[w.name]
                 seen = w if isinstance(w, View) else arg
-                if seen.dtype != arg.dtype or numel(shape_of(seen.shape)) != numel(
-                    shape_of(arg.shape)
-                ):
+                # Compressed codes may be read as wider integer words: the
+                # same bytes along the last dim.
+                ratio = _ITEMSIZE.get(seen.dtype, 0) // max(
+                    _ITEMSIZE.get(arg.dtype, 0), 1
+                )
+                as_words = (
+                    compressed
+                    and w.name in ("k", "v")
+                    and seen.dtype in ("int16", "int32")
+                    and ratio > 1
+                )
+                if (seen.dtype != arg.dtype and not as_words) or numel(
+                    shape_of(seen.shape)
+                ) * (ratio if as_words else 1) != numel(shape_of(arg.shape)):
                     raise ValueError(
                         f"{where}: views {w.name} {arg.dtype}{list(arg.shape)} as "
                         f"{seen.dtype}{list(seen.shape)}; the cache only reshapes it"
                     )
                 wired = (shape_of(seen.shape), seen.dtype)
-                source, launch_of, index = w.name.upper(), 0, 0
+                source, launch_of, index = SOURCES[w.name], 0, 0
+                view_dtype = seen.dtype if as_words else None
             elif (
                 isinstance(w, Positions)
                 and w.start == "start"
@@ -435,7 +475,7 @@ def chain(  # noqa: C901
                 )
             if numel(read) != numel(wired[0]):
                 raise ValueError(f"{where}: launch {j} reads {p} as {list(read)}")
-            inputs.append(Input(source, read, launch_of, index))
+            inputs.append(Input(source, read, launch_of, index, view_dtype))
         launches.append(replace(c.launch, inputs=tuple(inputs)))
     (result,) = variant.results
     if result.name not in captured[result.launch].output_params:
@@ -468,6 +508,7 @@ def chain(  # noqa: C901
         launches=tuple(launches),
         result_launch=result.launch,
         result_index=result_index,
+        kv_storage=call["storage"] if compressed else 0,
     )
 
 
@@ -638,11 +679,19 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def cache_variants(target: HelionTarget) -> Tuple[Variant, ...]:
+    """The variants ``target``'s source holds: of ``cache_attention``, then of
+    ``cache_attention_compressed``."""
+    return target.variants_for(CACHE_ATTENTION) + target.variants_for(
+        CACHE_ATTENTION_COMPRESSED
+    )
+
+
 def inputs(target: HelionTarget) -> Dict[str, str]:
     """A digest of each input that, with the Helion and torch that capture
     it, decides ``target``'s source: each kernel its variants launch, the
     variants, and the capture, registry and generator code."""
-    variants = target.variants_for(CACHE_ATTENTION)
+    variants = cache_variants(target)
     out = {"target": _digest(repr((target.name, target.chip, variants)))}
     for ref in {launch.kernel for v in variants for launch in v.launches}:
         out[f"kernel {ref.function}"] = _digest(kernel_code(ref.module, ref.function))
@@ -778,7 +827,9 @@ def emit(
         for launch in c.launches:
             inputs = ",\n            ".join(
                 f"{{CacheKernelSource::{i.source}, {_function(i.shape, 'shape')}, "
-                f"{i.launch}, {i.index}}}"
+                f"{i.launch}, {i.index}"
+                + (f", {_scalar_type(i.view_dtype)}" if i.view_dtype else "")
+                + "}"
                 for i in launch.inputs
             )
             outputs = ", ".join(_function(s, "shape") for s in launch.output_shapes)
@@ -804,7 +855,9 @@ def emit(
             f"/*start_lo=*/{c.start_lo}, /*start_hi=*/{c.start_hi},\n"
             "       {\n" + "\n".join(launches) + "\n       },\n"
             f"       /*result_launch=*/{c.result_launch}, "
-            f"/*result_index=*/{c.result_index}}},"
+            f"/*result_index=*/{c.result_index}"
+            + (f", /*kv_storage=*/{c.kv_storage}" if c.kv_storage else "")
+            + "},"
         )
     constants = [
         f"constexpr std::string_view {name} = {_raw(value)};"
@@ -850,7 +903,7 @@ def emit(
 
 def generate(module: str) -> str:
     target = helion_target(importlib.import_module(module).TARGET.name)
-    variants = target.variants_for(CACHE_ATTENTION)
+    variants = cache_variants(target)
     if not variants:
         raise ValueError(f"{target.name} pins no cache_attention variant")
     provenance = Provenance(
