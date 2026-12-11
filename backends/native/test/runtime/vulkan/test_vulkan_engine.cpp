@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -29,6 +30,7 @@
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
+#include <executorch/backends/vulkan/runtime/graph/ComputeGraph.h>
 #include <executorch/backends/vulkan/runtime/vk_api/Runtime.h>
 
 namespace ptn {
@@ -117,14 +119,16 @@ std::vector<uint8_t> finish_program(
     flatbuffers::FlatBufferBuilder& builder,
     flatbuffers::Offset<fbs::Graph> graph,
     const std::vector<flatbuffers::Offset<fbs::OutputSpec>>& output_specs,
-    const std::vector<flatbuffers::Offset<fbs::NamedTensorRef>>& constants =
-        {}) {
+    const std::vector<flatbuffers::Offset<fbs::NamedTensorRef>>& constants = {},
+    const std::vector<flatbuffers::Offset<fbs::MutableBufferSpec>>&
+        mutable_buffers = {}) {
   const auto method = fbs::CreateMethod(
       builder,
       builder.CreateString("forward"),
       graph,
       constants.empty() ? 0 : builder.CreateVector(constants),
-      builder.CreateVector(output_specs));
+      builder.CreateVector(output_specs),
+      mutable_buffers.empty() ? 0 : builder.CreateVector(mutable_buffers));
   const auto program = fbs::CreateProgram(
       builder,
       builder.CreateString("1.0"),
@@ -277,9 +281,9 @@ struct IntOperand {
   bool is_list = false;
 };
 
-// output = target(input, operands...) over a [2, 2] input by default. A
-// `list_output` is a one-element Tensor[] return; otherwise `output` aliases
-// `input`.
+// Input and output share dtype. A list output wraps the result in a
+// one-element Tensor[]. A tensor output aliases the input unless aliases_input
+// is false.
 std::vector<uint8_t> make_unary_program(
     const char* target,
     const std::vector<int64_t>& output_shape,
@@ -287,25 +291,20 @@ std::vector<uint8_t> make_unary_program(
     bool list_output,
     const std::vector<int64_t>& input_shape = {2, 2},
     const std::vector<int64_t>& input_lower_bounds = {},
-    const std::vector<int64_t>& output_lower_bounds = {}) {
+    const std::vector<int64_t>& output_lower_bounds = {},
+    bool aliases_input = true,
+    fbs::ScalarType dtype = fbs::ScalarType::FLOAT) {
   flatbuffers::FlatBufferBuilder builder;
   const std::vector<flatbuffers::Offset<fbs::TensorValue>> tensor_values = {
       fbs::CreateTensorValueDirect(
           builder,
           "input",
-          create_tensor_meta(
-              builder,
-              fbs::ScalarType::FLOAT,
-              input_shape,
-              input_lower_bounds)),
+          create_tensor_meta(builder, dtype, input_shape, input_lower_bounds)),
       fbs::CreateTensorValueDirect(
           builder,
           "output",
           create_tensor_meta(
-              builder,
-              fbs::ScalarType::FLOAT,
-              output_shape,
-              output_lower_bounds)),
+              builder, dtype, output_shape, output_lower_bounds)),
   };
   const std::vector<flatbuffers::Offset<fbs::Output>> input_outputs = {
       fbs::CreateOutputDirect(builder, "input")};
@@ -318,7 +317,8 @@ std::vector<uint8_t> make_unary_program(
                         nullptr,
                         fbs::OutputValueKind::TENSOR_LIST,
                         &list_names)
-                  : fbs::CreateOutputDirect(builder, "output", "input")};
+                  : fbs::CreateOutputDirect(
+                        builder, "output", aliases_input ? "input" : nullptr)};
   std::vector<flatbuffers::Offset<fbs::NamedArgument>> op_inputs = {
       fbs::CreateNamedArgumentDirect(
           builder, "self", create_tensor_arg(builder, "input"))};
@@ -431,20 +431,25 @@ std::vector<uint8_t> make_select_program(int64_t index) {
       /*list_output=*/false);
 }
 
-// One method per (name, fqn) pair, each computing x + state over a
-// zero-initialized mutable buffer bound to `fqn`. With `write_back_sum`, the
-// sum is a mutation output for the buffer instead of a user output. With
-// `return_state`, the unchanged buffer is also a mutation output ahead of sum.
+// Each method computes x + state. Each output names its value and, for a
+// mutation, the FQN of the buffer it replaces. The buffer starts at zero.
 std::vector<uint8_t> make_state_program(
     const std::vector<std::pair<std::string, std::string>>& methods,
-    bool write_back_sum = false,
-    bool return_state = false) {
+    const std::vector<std::pair<std::string, std::string>>& outputs =
+        {{"sum", ""}},
+    const std::vector<int64_t>& shape = {4},
+    const std::vector<int64_t>& input_lower_bounds = {}) {
   flatbuffers::FlatBufferBuilder builder;
   std::vector<flatbuffers::Offset<fbs::Method>> method_offsets;
   for (const auto& [name, fqn] : methods) {
-    const auto meta = create_tensor_meta(builder, fbs::ScalarType::FLOAT);
+    const auto meta =
+        create_tensor_meta(builder, fbs::ScalarType::FLOAT, shape);
     const std::vector<flatbuffers::Offset<fbs::TensorValue>> tensor_values = {
-        fbs::CreateTensorValueDirect(builder, "x", meta),
+        fbs::CreateTensorValueDirect(
+            builder,
+            "x",
+            create_tensor_meta(
+                builder, fbs::ScalarType::FLOAT, shape, input_lower_bounds)),
         fbs::CreateTensorValueDirect(builder, "state", meta),
         fbs::CreateTensorValueDirect(builder, "sum", meta),
     };
@@ -465,21 +470,18 @@ std::vector<uint8_t> make_state_program(
     std::vector<flatbuffers::Offset<fbs::NamedArgument>> output_inputs;
     std::vector<std::string> graph_outputs;
     std::vector<flatbuffers::Offset<fbs::OutputSpec>> output_specs;
-    if (return_state) {
+    for (const auto& [value, target] : outputs) {
       output_inputs.push_back(fbs::CreateNamedArgumentDirect(
-          builder, "", create_tensor_arg(builder, "state")));
-      graph_outputs.push_back("state");
-      output_specs.push_back(fbs::CreateOutputSpecDirect(
-          builder, "state", fbs::OutputKind::BUFFER_MUTATION, fqn.c_str()));
+          builder, "", create_tensor_arg(builder, value.c_str())));
+      graph_outputs.push_back(value);
+      output_specs.push_back(
+          target.empty() ? fbs::CreateOutputSpecDirect(builder, value.c_str())
+                         : fbs::CreateOutputSpecDirect(
+                               builder,
+                               value.c_str(),
+                               fbs::OutputKind::BUFFER_MUTATION,
+                               target.c_str()));
     }
-    output_inputs.push_back(fbs::CreateNamedArgumentDirect(
-        builder, "", create_tensor_arg(builder, "sum")));
-    graph_outputs.push_back("sum");
-    output_specs.push_back(
-        write_back_sum
-            ? fbs::CreateOutputSpecDirect(
-                  builder, "sum", fbs::OutputKind::BUFFER_MUTATION, fqn.c_str())
-            : fbs::CreateOutputSpecDirect(builder, "sum"));
     const std::vector<flatbuffers::Offset<fbs::Node>> nodes = {
         fbs::CreateNodeDirect(
             builder, "x", fbs::OpKind::PLACEHOLDER, "", nullptr, &x_outputs),
@@ -2771,31 +2773,40 @@ class CallProgram {
     placeholder(name);
     inputs_.emplace_back(name);
   }
-  // Stored as a parameter; see stored_floats.
   void constant(const char* name, const std::vector<int64_t>& sizes) {
-    tensor(name, sizes);
+    stored_tensor(name, sizes, fbs::InputKind::PARAMETER, /*mutated=*/false);
+  }
+  void zero_buffer(
+      const char* name,
+      const std::vector<int64_t>& sizes,
+      const std::vector<int32_t>& dim_order = {}) {
+    tensor(name, sizes, fbs::ScalarType::FLOAT, dim_order);
     placeholder(name);
-    constants_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_,
-        name,
-        name,
-        create_tensor_meta(builder_, fbs::ScalarType::FLOAT, sizes),
-        fbs::InputKind::PARAMETER));
+    mutable_buffers_.push_back(
+        fbs::CreateMutableBufferSpecDirect(builder_, name, name));
+  }
+  void buffer(
+      const char* name,
+      const std::vector<int64_t>& sizes,
+      bool mutated = true) {
+    stored_tensor(name, sizes, fbs::InputKind::BUFFER, mutated);
   }
   void call(
       const char* name,
       const char* target,
       const std::vector<int64_t>& sizes,
-      const std::vector<Arg>& args) {
-    tensor(name, sizes);
+      const std::vector<Arg>& args,
+      const char* alias_of = nullptr,
+      const std::vector<int32_t>& dim_order = {}) {
+    tensor(name, sizes, fbs::ScalarType::FLOAT, dim_order);
     const std::vector<flatbuffers::Offset<fbs::Output>> outputs = {
-        fbs::CreateOutputDirect(builder_, name)};
+        fbs::CreateOutputDirect(builder_, name, alias_of)};
     nodes_.push_back(fbs::CreateNodeDirect(
         builder_, name, fbs::OpKind::CALL_FUNCTION, target, &args, &outputs));
   }
-  Arg tensor_arg(const char* param, const char* value) {
+  Arg tensor_arg(const char* param, const char* value, bool mutated = false) {
     return fbs::CreateNamedArgumentDirect(
-        builder_, param, create_tensor_arg(builder_, value));
+        builder_, param, create_tensor_arg(builder_, value), mutated);
   }
   Arg int_arg(const char* param, int64_t value) {
     return fbs::CreateNamedArgumentDirect(
@@ -2819,14 +2830,25 @@ class CallProgram {
             fbs::ArgumentValue::OptionalTensorListArg,
             indices.Union()));
   }
-  std::vector<uint8_t> finish(const std::vector<std::string>& outputs) {
+  std::vector<uint8_t> finish(
+      const std::vector<std::string>& outputs,
+      const std::vector<std::string>& mutation_targets = {}) {
     std::vector<Arg> output_inputs;
     std::vector<flatbuffers::Offset<fbs::OutputSpec>> output_specs;
     for (const std::string& output : outputs) {
       output_inputs.push_back(fbs::CreateNamedArgumentDirect(
           builder_, "", create_tensor_arg(builder_, output.c_str())));
-      output_specs.push_back(
-          fbs::CreateOutputSpecDirect(builder_, output.c_str()));
+      const size_t i = output_specs.size();
+      if (mutation_targets.empty() || mutation_targets.at(i).empty()) {
+        output_specs.push_back(
+            fbs::CreateOutputSpecDirect(builder_, output.c_str()));
+      } else {
+        output_specs.push_back(fbs::CreateOutputSpecDirect(
+            builder_,
+            output.c_str(),
+            fbs::OutputKind::BUFFER_MUTATION,
+            mutation_targets.at(i).c_str()));
+      }
     }
     nodes_.push_back(fbs::CreateNodeDirect(
         builder_, "output", fbs::OpKind::OUTPUT, "", &output_inputs));
@@ -2836,16 +2858,36 @@ class CallProgram {
         create_strings(builder_, inputs_),
         create_strings(builder_, outputs),
         builder_.CreateVector(values_));
-    return finish_program(builder_, graph, output_specs, constants_);
+    return finish_program(
+        builder_, graph, output_specs, constants_, mutable_buffers_);
   }
 
  private:
+  void stored_tensor(
+      const char* name,
+      const std::vector<int64_t>& sizes,
+      fbs::InputKind kind,
+      bool mutated) {
+    tensor(name, sizes);
+    placeholder(name);
+    constants_.push_back(fbs::CreateNamedTensorRefDirect(
+        builder_,
+        name,
+        name,
+        create_tensor_meta(builder_, fbs::ScalarType::FLOAT, sizes),
+        kind,
+        mutated));
+  }
+
   void tensor(
       const char* name,
       const std::vector<int64_t>& sizes,
-      fbs::ScalarType dtype = fbs::ScalarType::FLOAT) {
+      fbs::ScalarType dtype = fbs::ScalarType::FLOAT,
+      const std::vector<int32_t>& dim_order = {}) {
     values_.push_back(fbs::CreateTensorValueDirect(
-        builder_, name, create_tensor_meta(builder_, dtype, sizes)));
+        builder_,
+        name,
+        create_tensor_meta(builder_, dtype, sizes, {}, dim_order)));
   }
   void placeholder(const char* name) {
     const std::vector<flatbuffers::Offset<fbs::Output>> outputs = {
@@ -2858,6 +2900,7 @@ class CallProgram {
   std::vector<flatbuffers::Offset<fbs::TensorValue>> values_;
   std::vector<flatbuffers::Offset<fbs::Node>> nodes_;
   std::vector<flatbuffers::Offset<fbs::NamedTensorRef>> constants_;
+  std::vector<flatbuffers::Offset<fbs::MutableBufferSpec>> mutable_buffers_;
   std::vector<std::string> inputs_;
 };
 
@@ -3386,7 +3429,212 @@ CompiledProgram compile_program(
   return result;
 }
 
+float silu_reference(float x) {
+  return x / (1.0f + std::exp(-x));
+}
+
+float silu_float_tolerance(float expected) {
+  return std::max(1e-12f, 5e-6f * std::abs(expected));
+}
+
 // cppcheck-suppress-begin syntaxError
+TEST(VulkanEngineTest, SiluRanksAndNonfiniteValues) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const std::vector<float> values = {
+      -18.0f, -12.0f, -8.0f, -1.0f, -0.0f, 0.0f, 1.0f, 8.0f, inf, -inf, nan};
+  for (const auto dtype : {fbs::ScalarType::FLOAT, fbs::ScalarType::HALF}) {
+    for (const std::vector<int64_t>& shape :
+         {std::vector<int64_t>{},
+          {9},
+          {3, 5},
+          {2, 3, 5},
+          {2, 3, 5, 7},
+          // Exceed the 3D texture width to exercise buffer storage.
+          {65537}}) {
+      SCOPED_TRACE(fbs::EnumNameScalarType(dtype));
+      SCOPED_TRACE(::testing::PrintToString(shape));
+      auto compiled = compile_program(make_unary_program(
+          "torch.ops.aten.silu.default",
+          shape,
+          {},
+          /*list_output=*/false,
+          shape,
+          {},
+          {},
+          /*aliases_input=*/false,
+          dtype));
+      const size_t numel = std::accumulate(
+          shape.begin(), shape.end(), int64_t{1}, std::multiplies<>());
+      for (const size_t offset : {size_t{0}, size_t{6}}) {
+        SCOPED_TRACE(offset);
+        std::vector<float> input(numel);
+        for (size_t i = 0; i < numel; ++i) {
+          input[i] = values[(i + offset) % values.size()];
+        }
+        compiled.executable->set_input(
+            0, input.data(), numel, ScalarType::Float);
+        compiled.executable->execute();
+        EXPECT_EQ(compiled.executable->output_sizes(0), shape);
+        std::vector<float> output(numel);
+        compiled.executable->get_output(
+            0, output.data(), numel, ScalarType::Float);
+        for (size_t i = 0; i < numel; ++i) {
+          const float expected = silu_reference(input[i]);
+          if (std::isnan(expected)) {
+            EXPECT_TRUE(std::isnan(output[i]));
+          } else if (std::isinf(expected)) {
+            EXPECT_EQ(output[i], expected);
+          } else if (expected == 0.0f) {
+            EXPECT_EQ(output[i], expected);
+            EXPECT_EQ(std::signbit(output[i]), std::signbit(expected));
+          } else {
+            // FP16 stores may flush subnormals or round toward zero.
+            if (dtype == fbs::ScalarType::HALF && output[i] == 0.0f &&
+                std::abs(expected) < 0x1p-14f) {
+              EXPECT_EQ(std::signbit(output[i]), std::signbit(expected));
+              continue;
+            }
+            EXPECT_NEAR(
+                output[i],
+                expected,
+                dtype == fbs::ScalarType::HALF
+                    ? std::max(0x1p-24f, 0x1p-10f * std::abs(expected))
+                    : silu_float_tolerance(expected));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(VulkanEngineTest, SiluOfStoredParameter) {
+  CallProgram program;
+  const std::vector<float> values = {-4.0f, 0.0f, 3.0f};
+  program.constant("weight", {3});
+  program.call(
+      "silu",
+      "torch.ops.aten.silu.default",
+      {3},
+      {program.tensor_arg("self", "weight")});
+  auto compiled = compile_program(
+      program.finish({"silu"}), stored_floats({{"weight", {3}, values}}));
+  compiled.executable->execute();
+  std::vector<float> output(values.size());
+  compiled.executable->get_output(
+      0, output.data(), output.size(), ScalarType::Float);
+  for (size_t i = 0; i < values.size(); ++i) {
+    const float expected = silu_reference(values[i]);
+    EXPECT_NEAR(output[i], expected, silu_float_tolerance(expected));
+  }
+}
+
+TEST(VulkanEngineTest, SiluRepacksBufferInputToTexture) {
+  // index.Tensor produces a buffer while the SiLU output uses a texture.
+  CallProgram p;
+  p.input("x", {2, 2});
+  p.input("index", {1}, fbs::ScalarType::LONG);
+  p.call(
+      "column",
+      "torch.ops.aten.index.Tensor",
+      {2, 1},
+      {p.tensor_arg("self", "x"), p.last_dim_indices_arg("index")});
+  p.call(
+      "silu",
+      "torch.ops.aten.silu.default",
+      {2, 1},
+      {p.tensor_arg("self", "column")});
+  auto compiled = compile_program(p.finish({"silu"}));
+  const std::vector<float> x = {1.0f, -2.0f, -3.0f, 4.0f};
+  const int64_t index = 1;
+  compiled.executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  compiled.executable->set_input(1, &index, 1, ScalarType::Long);
+  compiled.executable->execute();
+  std::vector<float> output(2);
+  compiled.executable->get_output(
+      0, output.data(), output.size(), ScalarType::Float);
+  for (size_t i = 0; i < output.size(); ++i) {
+    const float expected = silu_reference(x[2 * i + index]);
+    EXPECT_NEAR(output[i], expected, silu_float_tolerance(expected));
+  }
+}
+
+TEST(VulkanEngineTest, SigmoidOfIndexedInputAndStoredParameter) {
+  CallProgram p;
+  p.input("x", {2, 2});
+  p.input("index", {1}, fbs::ScalarType::LONG);
+  p.constant("weight", {2, 1});
+  p.call(
+      "column",
+      "torch.ops.aten.index.Tensor",
+      {2, 1},
+      {p.tensor_arg("self", "x"), p.last_dim_indices_arg("index")});
+  p.call(
+      "indexed_sigmoid",
+      "torch.ops.aten.sigmoid.default",
+      {2, 1},
+      {p.tensor_arg("self", "column")});
+  p.call(
+      "weight_sigmoid",
+      "torch.ops.aten.sigmoid.default",
+      {2, 1},
+      {p.tensor_arg("self", "weight")});
+  const std::vector<float> weight = {-1.0f, 0.0f};
+  auto compiled = compile_program(
+      p.finish({"indexed_sigmoid", "weight_sigmoid"}),
+      stored_floats({{"weight", {2, 1}, weight}}));
+
+  const std::vector<float> x = {1.0f, -2.0f, -3.0f, 4.0f};
+  const int64_t index = 1;
+  compiled.executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  compiled.executable->set_input(1, &index, 1, ScalarType::Long);
+  compiled.executable->execute();
+  std::array<float, 2> indexed_output;
+  std::array<float, 2> weight_output;
+  compiled.executable->get_output(
+      0, indexed_output.data(), indexed_output.size(), ScalarType::Float);
+  compiled.executable->get_output(
+      1, weight_output.data(), weight_output.size(), ScalarType::Float);
+  for (size_t i = 0; i < weight.size(); ++i) {
+    EXPECT_NEAR(
+        indexed_output[i], 1.0f / (1.0f + std::exp(-x[2 * i + index])), 1e-6f);
+    EXPECT_NEAR(weight_output[i], 1.0f / (1.0f + std::exp(-weight[i])), 1e-6f);
+  }
+}
+
+TEST(VulkanEngineTest, SiluDynamicReplay) {
+  auto compiled = compile_program(make_unary_program(
+      "torch.ops.aten.silu.default",
+      {3, 5, 7},
+      {},
+      /*list_output=*/false,
+      {3, 5, 7},
+      {1, 1, 1},
+      {1, 1, 1},
+      /*aliases_input=*/false));
+  float start = -2.0f;
+  for (const std::vector<int64_t>& shape :
+       {std::vector<int64_t>{1, 1, 1}, {2, 3, 5}, {3, 5, 7}, {1, 1, 1}}) {
+    compiled.executable->resize_input(0, shape);
+    const size_t numel = std::accumulate(
+        shape.begin(), shape.end(), int64_t{1}, std::multiplies<>());
+    std::vector<float> input(numel);
+    for (size_t i = 0; i < numel; ++i) {
+      input[i] = start + static_cast<float>(i) / 32.0f;
+    }
+    start += 1.0f;
+    compiled.executable->set_input(0, input.data(), numel, ScalarType::Float);
+    compiled.executable->execute();
+    EXPECT_EQ(compiled.executable->output_sizes(0), shape);
+    std::vector<float> output(numel);
+    compiled.executable->get_output(0, output.data(), numel, ScalarType::Float);
+    for (size_t i = 0; i < numel; ++i) {
+      const float expected = silu_reference(input[i]);
+      EXPECT_NEAR(output[i], expected, silu_float_tolerance(expected));
+    }
+  }
+}
+
 TEST(VulkanEngineTest, ExecutesStaticAddAndValidatesIoElementCounts) {
   CompiledProgram compiled =
       compile_program(make_add_program(fbs::ScalarType::FLOAT));
@@ -3422,8 +3670,8 @@ TEST(VulkanEngineTest, ExecutesStaticAddAndValidatesIoElementCounts) {
 }
 
 TEST(VulkanEngineTest, ExposesOnlyUserOutputsWhenMutationOutputsArePresent) {
-  CompiledProgram compiled =
-      compile_program(make_state_program({{"forward", "state"}}, false, true));
+  CompiledProgram compiled = compile_program(make_state_program(
+      {{"forward", "state"}}, {{"state", "state"}, {"sum", ""}}));
   EXPECT_EQ(compiled.executable->num_outputs(), 1);
   EXPECT_EQ(compiled.executable->output_sizes(0), (std::vector<int64_t>{4}));
   EXPECT_THROW(compiled.executable->output_sizes(1), std::out_of_range);
@@ -3696,16 +3944,477 @@ TEST(VulkanEngineTest, CompilesMethodsWithPrivateMutableState) {
   EXPECT_EQ(output, x);
 }
 
-TEST(VulkanEngineTest, RejectsMutationOutputNotWrittenInPlace) {
+TEST(VulkanStateWritebackTest, RejectsWritebackToAReadOnlyBuffer) {
+  CallProgram p;
+  p.input("x", {1});
+  p.buffer("state", {1}, /*mutated=*/false);
   try {
-    compile_program(make_state_program({{"forward", "state"}}, true));
-    FAIL() << "expected the out-of-place buffer mutation to be rejected";
+    compile_program(
+        p.finish({"x"}, {"state"}), stored_floats({{"state", {1}, {0}}}));
+    FAIL() << "expected writeback to a read-only buffer to be rejected";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(
+        std::string(error.what())
+            .find("vulkan: mutation target 'state' is bound read-only"),
+        std::string::npos)
+        << error.what();
+  }
+}
+
+TEST(VulkanStateWritebackTest, WritesBackBuffersAfterReadingAllOutputs) {
+  // Rank five uses Vulkan buffer storage. Rank one uses a texture.
+  for (const std::vector<int64_t>& shape :
+       {std::vector<int64_t>{4}, {1, 1, 1, 1, 4}}) {
+    SCOPED_TRACE(::testing::PrintToString(shape));
+    CallProgram p;
+    p.input("x", shape);
+    p.buffer("state", shape);
+    p.buffer("previous", shape);
+    p.call(
+        "sum",
+        "torch.ops.aten.add.Tensor",
+        shape,
+        {p.tensor_arg("self", "x"),
+         p.tensor_arg("other", "state"),
+         p.int_arg("alpha", 1)});
+    auto compiled = compile_program(
+        p.finish(
+            {"sum", "state", "state", "previous"},
+            {"state", "previous", "", ""}),
+        stored_floats(
+            {{"state", shape, {0, 0, 0, 0}},
+             {"previous", shape, {0, 0, 0, 0}}}));
+    auto& exec = *compiled.executable;
+    ASSERT_EQ(exec.num_outputs(), 2);
+    const std::vector<float> x = {1, 2, 3, 4};
+    exec.set_input(0, x.data(), x.size(), ScalarType::Float);
+    std::vector<float> previous(4, 0);
+    for (const std::vector<float>& state :
+         {std::vector<float>{0, 0, 0, 0}, x, {2, 4, 6, 8}}) {
+      exec.execute();
+      std::vector<float> result(x.size());
+      exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+      EXPECT_EQ(result, state);
+      exec.get_output(1, result.data(), result.size(), ScalarType::Float);
+      EXPECT_EQ(result, previous);
+      previous = state;
+    }
+  }
+}
+
+TEST(VulkanStateWritebackTest, SwapsPersistentBuffers) {
+  CallProgram p;
+  p.buffer("left", {2});
+  p.buffer("right", {2});
+  const std::vector<float> left = {1, 2};
+  const std::vector<float> right = {3, 4};
+  auto compiled = compile_program(
+      p.finish({"left", "right", "left", "right"}, {"right", "left", "", ""}),
+      stored_floats({{"left", {2}, left}, {"right", {2}, right}}));
+  auto& exec = *compiled.executable;
+  for (int step = 0; step < 3; ++step) {
+    exec.execute();
+    std::vector<float> result(2);
+    exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+    EXPECT_EQ(result, step % 2 == 0 ? left : right);
+    exec.get_output(1, result.data(), result.size(), ScalarType::Float);
+    EXPECT_EQ(result, step % 2 == 0 ? right : left);
+  }
+}
+
+TEST(VulkanStateWritebackTest, CopiesBufferAfterInPlaceUpdate) {
+  const std::vector<int64_t> shape = {1, 1, 1, 2};
+  CallProgram p;
+  p.input("x", shape);
+  p.buffer("state", shape);
+  p.buffer("previous", shape);
+  p.call(
+      "updated",
+      "torch.ops.llama.update_cache.default",
+      {1},
+      {p.tensor_arg("value", "x"),
+       p.tensor_arg("cache", "state", /*mutated=*/true),
+       p.int_arg("start_pos", 0)});
+  auto compiled = compile_program(
+      p.finish({"state", "state", "previous"}, {"state", "previous", ""}),
+      stored_floats({{"state", shape, {1, 2}}, {"previous", shape, {3, 4}}}));
+  auto& exec = *compiled.executable;
+  std::vector<float> previous = {3, 4};
+  for (const std::vector<float>& x :
+       {std::vector<float>{5, 6}, {7, 8}, {9, 10}}) {
+    exec.set_input(0, x.data(), x.size(), ScalarType::Float);
+    exec.execute();
+    std::vector<float> result(2);
+    exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+    EXPECT_EQ(result, previous);
+    previous = x;
+  }
+}
+
+TEST(VulkanStateWritebackTest, RotatesThreeBuffersWithAnotherReader) {
+  const std::vector<int64_t> shape = {1, 1, 1, 1, 4};
+  CallProgram p;
+  for (const char* name : {"a", "b", "c", "previous_a"}) {
+    p.buffer(name, shape);
+  }
+  const std::vector<float> a = {1, 2, 3, 4}, b = {5, 6, 7, 8},
+                           c = {9, 10, 11, 12}, previous = {0, 0, 0, 0};
+  auto compiled = compile_program(
+      p.finish(
+          {"b", "c", "a", "a", "a", "b", "c", "previous_a"},
+          {"a", "b", "c", "previous_a", "", "", "", ""}),
+      stored_floats(
+          {{"a", shape, a},
+           {"b", shape, b},
+           {"c", shape, c},
+           {"previous_a", shape, previous}}));
+  auto& exec = *compiled.executable;
+  for (const std::vector<std::vector<float>>& expected :
+       {std::vector<std::vector<float>>{a, b, c, previous},
+        {b, c, a, a},
+        {c, a, b, b},
+        {a, b, c, c}}) {
+    exec.execute();
+    for (size_t i = 0; i < expected.size(); ++i) {
+      std::vector<float> result(4);
+      exec.get_output(i, result.data(), result.size(), ScalarType::Float);
+      EXPECT_EQ(result, expected[i]);
+    }
+  }
+}
+
+TEST(VulkanStateWritebackTest, CopiesStoredConstant) {
+  CallProgram p;
+  p.constant("weight", {2});
+  p.buffer("state", {2});
+  const std::vector<float> initial = {1, 2}, weight = {3, 4};
+  auto compiled = compile_program(
+      p.finish({"weight", "state"}, {"state", ""}),
+      stored_floats({{"state", {2}, initial}, {"weight", {2}, weight}}));
+  auto& exec = *compiled.executable;
+  for (const auto& expected : {initial, weight, weight}) {
+    exec.execute();
+    std::vector<float> result(2);
+    exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+    EXPECT_EQ(result, expected);
+  }
+}
+
+TEST(VulkanStateWritebackTest, TransposesItsOwnBuffer) {
+  const std::vector<int64_t> shape = {1, 1, 4, 4, 4};
+  CallProgram p;
+  p.buffer("state", shape);
+  p.call(
+      "transposed",
+      "torch.ops.aten.transpose.int",
+      shape,
+      {p.tensor_arg("self", "state"),
+       p.int_arg("dim0", -1),
+       p.int_arg("dim1", -2)},
+      "state",
+      {0, 1, 2, 4, 3});
+  std::vector<float> initial(64), transposed(64);
+  std::iota(initial.begin(), initial.end(), 0.0f);
+  for (size_t i = 0; i < initial.size(); ++i) {
+    transposed[i] = initial[(i / 16) * 16 + (i % 4) * 4 + (i / 4) % 4];
+  }
+  auto compiled = compile_program(
+      p.finish({"transposed", "state"}, {"state", ""}),
+      stored_floats({{"state", shape, initial}}));
+  auto& exec = *compiled.executable;
+  for (const auto& expected : {initial, transposed, initial}) {
+    exec.execute();
+    std::vector<float> result(initial.size());
+    exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+    EXPECT_EQ(result, expected);
+  }
+}
+
+TEST(VulkanStateWritebackTest, RejectsStridedWritebackFromNoncontiguousRoot) {
+  const std::vector<int64_t> shape = {1, 1, 2, 4, 4};
+  const std::vector<int32_t> channels_last = {0, 1, 3, 4, 2};
+  for (bool intermediate : {false, true}) {
+    SCOPED_TRACE(intermediate);
+    CallProgram p;
+    if (intermediate) {
+      p.input("input", shape);
+      p.call(
+          "root",
+          "torch.ops.aten.relu.default",
+          shape,
+          {p.tensor_arg("self", "input")},
+          nullptr,
+          channels_last);
+      p.zero_buffer("state", shape);
+    } else {
+      p.zero_buffer("root", shape, channels_last);
+    }
+    p.call(
+        "transposed",
+        "torch.ops.aten.transpose.int",
+        shape,
+        {p.tensor_arg("self", "root"),
+         p.int_arg("dim0", -1),
+         p.int_arg("dim1", -2)},
+        "root",
+        {0, 1, 4, 3, 2});
+    try {
+      compile_program(
+          p.finish({"transposed"}, {intermediate ? "state" : "root"}));
+      FAIL() << "expected an incompatible writeback view to fail at load";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(
+          std::string(e.what()).find("non-contiguous root 'root'"),
+          std::string::npos)
+          << e.what();
+    }
+  }
+}
+
+TEST(VulkanStateWritebackTest, PreservesIdentityViewOfItsOwnBuffer) {
+  const std::vector<int64_t> shape = {1, 1, 4, 4, 4};
+  const auto allocations = [&](const char* mutation_output) {
+    CallProgram p;
+    p.buffer("state", shape);
+    p.call(
+        "alias",
+        "torch.ops.aten.alias.default",
+        shape,
+        {p.tensor_arg("self", "state")},
+        "state",
+        {0, 1, 2, 3, 4});
+    std::vector<float> initial(64);
+    std::iota(initial.begin(), initial.end(), 0.0f);
+    const auto& allocator = vkcompute::vkapi::runtime()->get_adapter_p()->vma();
+    const auto before =
+        allocator.get_memory_statistics().total.statistics.allocationCount;
+    auto compiled = compile_program(
+        p.finish({mutation_output, "alias"}, {"state", ""}),
+        stored_floats({{"state", shape, initial}}));
+    auto& exec = *compiled.executable;
+    for (int step = 0; step < 2; ++step) {
+      exec.execute();
+      std::vector<float> result(initial.size());
+      exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+      EXPECT_EQ(result, initial);
+    }
+    return allocator.get_memory_statistics().total.statistics.allocationCount -
+        before;
+  };
+  EXPECT_EQ(allocations("alias"), allocations("state"));
+}
+
+TEST(VulkanStateWritebackTest, CopiesViewsOfAnotherBufferInLogicalOrder) {
+  const std::vector<int64_t> shape = {1, 1, 4, 1, 2};
+  const std::vector<float> source = {0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<float> initial(source.size(), -1);
+  for (const std::vector<int64_t>& view_shape :
+       {shape, std::vector<int64_t>{1, 1, 8, 1, 1}}) {
+    SCOPED_TRACE(::testing::PrintToString(view_shape));
+    CallProgram p;
+    p.buffer("source", shape);
+    p.buffer("from_alias", shape);
+    p.buffer("from_clone", view_shape);
+    p.call(
+        "alias",
+        "torch.ops.aten.alias.default",
+        shape,
+        {p.tensor_arg("self", "source")},
+        "source");
+    p.call(
+        "view",
+        "torch.ops.aten.view.default",
+        view_shape,
+        {p.tensor_arg("self", "source"), p.ints_arg("size", view_shape)},
+        "source",
+        {0, 1, 2, 3, 4});
+    p.call(
+        "clone",
+        "torch.ops.aten.clone.default",
+        view_shape,
+        {p.tensor_arg("self", "view"), p.int_arg("memory_format", 0)});
+    auto compiled = compile_program(
+        p.finish(
+            {"alias", "clone", "from_alias", "from_clone"},
+            {"from_alias", "from_clone", "", ""}),
+        stored_floats(
+            {{"source", shape, source},
+             {"from_alias", shape, initial},
+             {"from_clone", view_shape, initial}}));
+    auto& exec = *compiled.executable;
+    for (const auto& expected : {initial, source}) {
+      exec.execute();
+      for (size_t i = 0; i < 2; ++i) {
+        std::vector<float> result(source.size());
+        exec.get_output(i, result.data(), result.size(), ScalarType::Float);
+        EXPECT_EQ(result, expected) << i;
+      }
+    }
+  }
+}
+
+TEST(VulkanStateWritebackTest, PreparesDataLessCacheTextureForReplay) {
+  vkcompute::ComputeGraph graph(vkcompute::GraphConfig{});
+  const auto cache = graph.add_tensor(
+      {1, 32, 2, 16},
+      vkcompute::vkapi::kFloat,
+      vkcompute::utils::kTexture3D,
+      vkcompute::utils::kWidthPacked);
+  const auto staging = graph.set_input_tensor(cache, vkcompute::vkapi::kFloat);
+  graph.mark_persistent(cache);
+  graph.prepare();
+  graph.prepack();
+  EXPECT_EQ(
+      vkcompute::vTensorPtr(&graph, cache)->image().layout(),
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  const std::vector<float> input(graph.numel_of(cache), 1.0f);
+  graph.maybe_cast_and_copy_into_staging(
+      staging, input.data(), input.size(), vkcompute::vkapi::kFloat);
+  graph.execute();
+  EXPECT_EQ(
+      vkcompute::vTensorPtr(&graph, cache)->image().layout(),
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  graph.execute();
+}
+
+TEST(VulkanStateWritebackTest, RejectsPersistentTensorsUsingSharedStorage) {
+  for (const auto storage :
+       {vkcompute::utils::kBuffer, vkcompute::utils::kTexture3D}) {
+    vkcompute::ComputeGraph graph(vkcompute::GraphConfig{});
+    const auto tensor = graph.add_tensor(
+        {4},
+        vkcompute::vkapi::kFloat,
+        storage,
+        vkcompute::utils::kWidthPacked,
+        /*shared_object_idx=*/0);
+    const auto view = graph.add_tensor_view(tensor);
+    for (const auto ref : {tensor, view}) {
+      EXPECT_THROW(graph.mark_persistent(ref), vkcompute::vkapi::Error);
+      EXPECT_FALSE(vkcompute::vTensorPtr(&graph, ref)->memory_is_bound());
+    }
+  }
+}
+
+TEST(VulkanStateWritebackTest, ReplaysInPlaceTextureMutationAfterLastRead) {
+  const std::vector<int64_t> shape = {1, 1, 1, 2};
+  for (bool zero_initialized : {false, true}) {
+    SCOPED_TRACE(zero_initialized);
+    CallProgram p;
+    p.input("x", shape);
+    std::vector<uint8_t> tensors;
+    std::vector<float> previous = {0, 0};
+    if (zero_initialized) {
+      p.zero_buffer("state", shape);
+    } else {
+      p.buffer("state", shape);
+      previous = {1, 2};
+      tensors = stored_floats({{"state", shape, previous}});
+    }
+    p.call(
+        "sum",
+        "torch.ops.aten.add.Tensor",
+        shape,
+        {p.tensor_arg("self", "state"),
+         p.tensor_arg("other", "x"),
+         p.int_arg("alpha", 1)});
+    p.call(
+        "updated",
+        "torch.ops.llama.update_cache.default",
+        {1},
+        {p.tensor_arg("value", "x"),
+         p.tensor_arg("cache", "state", true),
+         p.int_arg("start_pos", 0)});
+    auto compiled = compile_program(
+        p.finish({"state", "sum"}, {"state", ""}), std::move(tensors));
+    auto& exec = *compiled.executable;
+    for (const std::vector<float>& input :
+         {std::vector<float>{3, 4}, {5, 6}, {7, 8}}) {
+      exec.set_input(0, input.data(), input.size(), ScalarType::Float);
+      exec.execute();
+      std::vector<float> result(2);
+      exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+      EXPECT_EQ(
+          result,
+          (std::vector<float>{previous[0] + input[0], previous[1] + input[1]}));
+      previous = input;
+    }
+  }
+}
+
+TEST(VulkanStateWritebackTest, RejectsStaticWritebackShapeAndDtypeMismatches) {
+  for (const auto& [size, dtype] :
+       {std::pair{3, fbs::ScalarType::FLOAT}, {4, fbs::ScalarType::INT}}) {
+    SCOPED_TRACE(fbs::EnumNameScalarType(dtype));
+    CallProgram p;
+    p.buffer("state", {4});
+    p.input("x", {size}, dtype);
+    try {
+      compile_program(
+          p.finish({"x"}, {"state"}),
+          stored_floats({{"state", {4}, {1, 2, 3, 4}}}));
+      FAIL() << "expected compilation to reject the writeback";
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(
+          std::string(e.what()).find(
+              "mutation output 'x' must match the shape and dtype of buffer 'state'"),
+          std::string::npos)
+          << e.what();
+    }
+  }
+}
+
+TEST(VulkanStateWritebackTest, RejectsReshapedAliasBeforeLowering) {
+  CallProgram p;
+  p.buffer("state", {4});
+  p.call(
+      "reshaped",
+      "torch.ops.aten.view.default",
+      {2, 2},
+      {p.tensor_arg("self", "state"), p.ints_arg("size", {2, 2})},
+      "state");
+  p.call("other", "test.unsupported", {4}, {p.tensor_arg("self", "state")});
+  try {
+    compile_program(
+        p.finish({"reshaped", "other"}, {"state", ""}),
+        stored_floats({{"state", {4}, {1, 2, 3, 4}}}));
+    FAIL() << "expected the reshaped mutation output to be rejected";
   } catch (const std::runtime_error& e) {
     EXPECT_NE(
-        std::string(e.what()).find("is not written in place to 'state'"),
+        std::string(e.what()).find(
+            "mutation output 'reshaped' must match the shape and dtype of buffer 'state'"),
         std::string::npos)
         << e.what();
   }
+}
+
+TEST(
+    VulkanStateWritebackTest,
+    RejectsWritebackShapeMismatchWithoutChangingState) {
+  CompiledProgram compiled = compile_program(make_state_program(
+      {{"forward", "cache"}}, {{"x", "cache"}, {"state", ""}}, {4}, {1}));
+  auto& exec = *compiled.executable;
+  const std::vector<float> x = {1, 2, 3, 4};
+  exec.set_input(0, x.data(), x.size(), ScalarType::Float);
+  exec.execute();
+  exec.resize_input(0, {1});
+  const float other = 9;
+  exec.set_input(0, &other, 1, ScalarType::Float);
+  try {
+    exec.execute();
+    FAIL() << "expected the writeback shape mismatch to be rejected";
+  } catch (const std::runtime_error& e) {
+    EXPECT_NE(
+        std::string(e.what()).find(
+            "mutation output 'x' must match the shape and dtype of buffer 'cache'"),
+        std::string::npos)
+        << e.what();
+  }
+  exec.resize_input(0, {4});
+  exec.set_input(0, x.data(), x.size(), ScalarType::Float);
+  exec.execute();
+  std::vector<float> result(x.size());
+  exec.get_output(0, result.data(), result.size(), ScalarType::Float);
+  EXPECT_EQ(result, x);
 }
 
 TEST(VulkanEngineTest, ExecutesSerializedInPlaceRelu) {
@@ -4322,6 +5031,28 @@ TEST(VulkanEngineTest, MaterializesStaticPaddedBufferView) {
   compiled.executable->get_output(
       0, output.data(), output.size(), ScalarType::Float);
   EXPECT_EQ(output, (std::vector<float>{4, 1, 8, 5}));
+}
+
+TEST(VulkanEngineTest, ReshapesUnpaddedBufferViewInLogicalOrder) {
+  CallProgram p;
+  p.input("input", {1, 2, 4, 2, 2});
+  const std::vector<int64_t> shape = {8, 2, 2};
+  p.call(
+      "view",
+      "torch.ops.aten.view.default",
+      shape,
+      {p.tensor_arg("self", "input"), p.ints_arg("size", shape)},
+      "input");
+  auto compiled = compile_program(p.finish({"view"}));
+  std::vector<float> input(32);
+  std::iota(input.begin(), input.end(), 0.0f);
+  compiled.executable->set_input(
+      0, input.data(), input.size(), ScalarType::Float);
+  compiled.executable->execute();
+  std::vector<float> output(input.size());
+  compiled.executable->get_output(
+      0, output.data(), output.size(), ScalarType::Float);
+  EXPECT_EQ(output, input);
 }
 
 TEST(VulkanEngineTest, MaterializesStaticRankChangingPaddedBufferViews) {
@@ -5060,6 +5791,8 @@ void expect_hf_attention_across_calls(
     compiled.executable->set_input(2, v.data(), v.size(), ScalarType::Float);
     compiled.executable->set_input(
         3, positions.data(), positions.size(), ScalarType::Long);
+    compiled.executable->execute();
+    // Reuse the recorded commands at the same positions before advancing.
     compiled.executable->execute();
     std::vector<float> output(q.size());
     compiled.executable->get_output(

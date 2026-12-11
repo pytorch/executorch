@@ -2,8 +2,8 @@ name: Test Vulkan Backend (specialized runners)
 
 # Vulkan CI jobs that require special runners (an NVIDIA GPU, or a Windows
 # MSVC toolchain). These are separate from test-backend-vulkan.yml (which runs the
-# default SwiftShader coverage on standard runners) so that they're only run
-# when Vulkan related files change.
+# default SwiftShader coverage on standard runners). On pull requests and pushes,
+# changed paths select specialized jobs unless CI requests a full run.
 
 on:
   push:
@@ -15,6 +15,11 @@ on:
   pull_request:
     paths:
       - .github/workflows/vulkan.yml
+      - backends/native/runtime/Validation.cpp
+      - backends/native/runtime/graph/**
+      - backends/native/runtime/vulkan/**
+      - backends/native/test/runtime/vulkan/**
+      - backends/native/test/CMakeLists.txt
       - backends/vulkan/**
       - examples/vulkan/**
       - examples/models/llama/**
@@ -67,6 +72,11 @@ jobs:
     # Path-filtered: skip commits that don't touch Vulkan-relevant paths, except
     # on sampled full runs (see _ci-run-decision.yml).
     if: |
+      contains(needs.changed-files.outputs.changed-files, 'backends/native/runtime/Validation.cpp') ||
+      contains(needs.changed-files.outputs.changed-files, 'backends/native/runtime/graph/') ||
+      contains(needs.changed-files.outputs.changed-files, 'backends/native/runtime/vulkan/') ||
+      contains(needs.changed-files.outputs.changed-files, 'backends/native/test/runtime/vulkan/') ||
+      contains(needs.changed-files.outputs.changed-files, 'backends/native/test/CMakeLists.txt') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/vulkan/') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/vulkan/') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-vulkan-linux-deps.sh') ||
@@ -138,6 +148,28 @@ jobs:
 
         PYTHON_EXECUTABLE=python bash backends/vulkan/test/scripts/test_op.sh --build vulkan_sdpa_av_test
 
+        conda create -y -p /tmp/native-deps -c conda-forge libzip vulkan-validation-layers
+        CMAKE_PREFIX_PATH="/tmp/native-deps:${CMAKE_PREFIX_PATH:-}" cmake -S . -B cmake-out \
+          -DEXECUTORCH_BUILD_VULKAN=ON -DEXECUTORCH_BUILD_TESTS=ON \
+          -DEXECUTORCH_BUILD_NATIVE=ON -DEXECUTORCH_BUILD_NATIVE_VULKAN=ON
+        cmake --build cmake-out --parallel "$(nproc)" --target vulkan_fp16_staging_test native_vulkan_engine_test
+        # Require native FP16 buffers so the staging and SiLU tests exercise FP32-to-FP16 uploads.
+        ETVK_REQUIRE_FP16_BUFFERS=1 ctest --test-dir cmake-out --output-on-failure --no-tests=error -R '^vulkan_fp16_staging_test$'
+        cmake-out/backends/native/test/native_vulkan_engine_test
+
+        # GoogleTest can pass even when validation reports a replay hazard.
+        set -o pipefail
+        validation_log="$(mktemp)"
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LOADER_DEBUG=layer \
+          VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+          VK_LAYER_PATH=/tmp/native-deps/share/vulkan/explicit_layer.d \
+          LD_LIBRARY_PATH="/tmp/native-deps/lib:${LD_LIBRARY_PATH:-}" \
+          ctest --test-dir cmake-out -V --no-tests=error -R '^native_vulkan_engine_test_writeback$' \
+          2>&1 | tee "$validation_log"
+        grep -Fq 'Insert instance layer "VK_LAYER_KHRONOS_validation"' "$validation_log"
+        grep -Eq '\[  PASSED  \] [1-9][0-9]* tests?\.' "$validation_log"
+        if grep -E 'Validation Error|SYNC-HAZARD' "$validation_log"; then exit 1; fi
+
         # Run e2e testing for selected operators.
         python -m unittest backends/vulkan/test/test_vulkan_delegate.py -k "*pt2e*"
         python -m unittest backends/vulkan/test/test_vulkan_delegate.py -k "*torchao*"
@@ -154,13 +186,13 @@ jobs:
       contains(needs.changed-files.outputs.changed-files, 'extension/pybindings/') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/transforms/') ||
       contains(needs.changed-files.outputs.changed-files, 'exir/') ||
-      contains(needs.changed-files.outputs.changed-files, 'runtime/') ||
+      contains(format(' {0} ', needs.changed-files.outputs.changed-files), ' runtime/') ||
       contains(needs.changed-files.outputs.changed-files, 'schema/') ||
       contains(needs.changed-files.outputs.changed-files, 'install_requirements.py') ||
       contains(needs.changed-files.outputs.changed-files, 'torch_pin.py') ||
       contains(needs.changed-files.outputs.changed-files, 'requirements-examples.txt') ||
       contains(needs.changed-files.outputs.changed-files, 'setup.py') ||
-      contains(needs.changed-files.outputs.changed-files, 'CMakeLists.txt') ||
+      contains(format(' {0} ', needs.changed-files.outputs.changed-files), ' CMakeLists.txt ') ||
       contains(needs.changed-files.outputs.changed-files, 'CMakePresets.json') ||
       contains(needs.changed-files.outputs.changed-files, 'tools/cmake/') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/vulkan/') ||
