@@ -1216,9 +1216,11 @@ TEST(MLXSequenceStagingTest, FailedOrDeclinedStagingChangesNothing) {
   EXPECT_EQ(dflash.reserved_length(), 0);
 }
 
-// With quantized storage, the staged view holds the rows attend() stores,
-// rounded by the codec, so a chain attends over the cache's own K/V.
-TEST(MLXSequenceStagingTest, StagedViewHoldsEmulatedStorage) {
+// With emulated quantized storage, the staged view holds the rows attend()
+// stores, rounded by the codec, so a chain attends over the cache's own K/V.
+// With compressed storage (kv_quant_impl = auto, a full-attention layer) it
+// holds their codes and parameters, which decode to the same rows.
+TEST(MLXSequenceStagingTest, StagedViewHoldsTheStoredRows) {
   using namespace ::mlx::core;
   const int kFloat = static_cast<int>(ScalarType::Float);
   constexpr int kDimQ = 32;
@@ -1230,27 +1232,219 @@ TEST(MLXSequenceStagingTest, StagedViewHoldsEmulatedStorage) {
   const auto q = full(shape, 0.25f, float32);
   for (const auto storage :
        {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
-    SCOPED_TRACE(static_cast<int>(storage));
-    auto args = flat_config(16, 1, 1, kDimQ, kFloat, 4);
-    args.config.max_write = kTokens;
-    args.config.layer_storage = {storage};
-    MLXSequenceCache plain(args.geometry, args.config);
-    MLXSequenceCache staged(args.geometry, args.config);
-    const auto expected = plain.attend(0, {0, 1, 2}, q, k, v, 0.5f, {});
-    std::optional<StagedView> seen;
-    const auto out = staged.attend_staged(
-        0, {0, 1, 2}, q, k, v, 0.5f, {}, [&](const StagedView& view) {
-          seen = view;
-          return std::optional<array>();
-        });
-    ASSERT_TRUE(out && seen);
-    const std::vector<float> want = codec_reference(storage, rows, kDimQ);
-    EXPECT_TRUE(allclose(
-        slice(seen->k, {0, 0, 0, 0}, {1, 1, kTokens, kDimQ}),
-        array(want.data(), shape),
-        0.0f));
-    EXPECT_TRUE(allclose(*out, expected, 1e-5f));
+    for (const auto impl :
+         {cache::KVQuantImpl::Emulated, cache::KVQuantImpl::Auto}) {
+      SCOPED_TRACE(static_cast<int>(storage));
+      SCOPED_TRACE(static_cast<int>(impl));
+      auto args = flat_config(16, 1, 1, kDimQ, kFloat, 4);
+      args.config.max_write = kTokens;
+      args.config.layer_storage = {storage};
+      args.config.kv_quant_impl = impl;
+      MLXSequenceCache plain(args.geometry, args.config);
+      MLXSequenceCache staged(args.geometry, args.config);
+      const auto expected = plain.attend(0, {0, 1, 2}, q, k, v, 0.5f, {});
+      // The first view offered; a compressed layer then offers the rows
+      // its codes decode to.
+      std::optional<StagedView> seen;
+      const auto out = staged.attend_staged(
+          0, {0, 1, 2}, q, k, v, 0.5f, {}, [&](const StagedView& view) {
+            if (!seen) {
+              seen = view;
+            }
+            return std::optional<array>();
+          });
+      ASSERT_TRUE(out && seen);
+      array stored = seen->k;
+      if (impl == cache::KVQuantImpl::Auto) {
+        ASSERT_EQ(seen->storage, static_cast<int8_t>(storage));
+        ASSERT_EQ(seen->k.dtype(), uint8);
+        ASSERT_EQ(seen->k.shape(3), kDimQ / 2);
+        ASSERT_TRUE(seen->k_params && seen->v_params);
+        ASSERT_EQ(seen->k_params->dtype(), float16);
+        ASSERT_EQ(seen->k_params->shape(3), kDimQ / 16);
+        stored = decompress_kv_storage(
+            seen->k, *seen->k_params, storage, float32, Device::gpu);
+      } else {
+        ASSERT_EQ(seen->storage, 0);
+        ASSERT_FALSE(seen->k_params);
+      }
+      const std::vector<float> want = codec_reference(storage, rows, kDimQ);
+      EXPECT_TRUE(allclose(
+          slice(stored, {0, 0, 0, 0}, {1, 1, kTokens, kDimQ}),
+          array(want.data(), shape),
+          0.0f));
+      EXPECT_TRUE(allclose(*out, expected, 1e-5f));
+    }
   }
+}
+
+// kv_quant_impl = auto compresses only the full-attention layers: a
+// windowed layer's staged view holds floats rounded by the codec. A
+// compressed layer that no chain takes the codes of offers the decoded rows.
+TEST(MLXSequenceStagingTest, WindowedLayersStayEmulated) {
+  using namespace ::mlx::core;
+  constexpr int kDimQ = 32;
+  auto args = flat_config(16, 2, 1, kDimQ, static_cast<int>(ScalarType::Float));
+  args.geometry.layers[1].policy = {cache::LayerPolicy::Kind::Ring, 4};
+  args.config.max_write = 4;
+  args.config.layer_storage = {
+      cache::KVStorage::Q4_GS32_ZPF16, cache::KVStorage::Q4_GS32_ZPF16};
+  MLXSequenceCache cache(args.geometry, args.config);
+  const Shape shape{1, 1, 2, kDimQ};
+  const std::vector<float> rows = random_rows(2 * kDimQ, 3);
+  const array k(rows.data(), shape);
+  std::vector<int8_t> storage;
+  for (int layer = 0; layer < 2; ++layer) {
+    ASSERT_TRUE(cache.attend_staged(
+        layer, {0, 1}, k, k, k, 1.0f, {}, [&](const StagedView& view) {
+          storage.push_back(view.storage);
+          return std::optional<array>();
+        }));
+  }
+  EXPECT_EQ(
+      storage,
+      (std::vector<int8_t>{
+          static_cast<int8_t>(cache::KVStorage::Q4_GS32_ZPF16), 0, 0}));
+}
+
+// Compressed storage over several writes, a rewind, a fork and growth past
+// its first allocation reads back what emulated storage does.
+TEST(MLXSequenceCacheStorageTest, CompressedStorageReadsLikeEmulated) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  constexpr int kHeads = 2;
+  constexpr int kDimQ = 64;
+  constexpr float kScale = 0.125f;
+  const auto rows = [&](int tokens, uint32_t seed) {
+    const std::vector<float> x = random_rows(kHeads * tokens * kDimQ, seed);
+    return array(x.data(), Shape{1, kHeads, tokens, kDimQ});
+  };
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    std::vector<std::unique_ptr<MLXSequenceCache>> caches;
+    for (const auto impl :
+         {cache::KVQuantImpl::Emulated, cache::KVQuantImpl::Auto}) {
+      auto args = flat_config(64, 1, kHeads, kDimQ, kFloat, 4);
+      args.config.max_write = 8;
+      args.config.layer_storage = {storage};
+      args.config.kv_quant_impl = impl;
+      caches.push_back(
+          std::make_unique<MLXSequenceCache>(args.geometry, args.config));
+    }
+    const auto both = [&](MLXSequenceCache& emulated,
+                          MLXSequenceCache& compressed,
+                          int position,
+                          int tokens,
+                          uint32_t seed) {
+      std::vector<int32_t> positions(tokens);
+      std::iota(positions.begin(), positions.end(), position);
+      const array q = rows(tokens, seed), k = rows(tokens, seed + 1),
+                  v = rows(tokens, seed + 2);
+      const array want = emulated.attend(0, positions, q, k, v, kScale, {});
+      const array got = compressed.attend(0, positions, q, k, v, kScale, {});
+      EXPECT_TRUE(allclose(got, want, 0.0f)) << "at " << position;
+    };
+    MLXSequenceCache& emulated = *caches[0];
+    MLXSequenceCache& compressed = *caches[1];
+    both(emulated, compressed, 0, 3, 1);
+    both(emulated, compressed, 3, 8, 11);
+    ASSERT_TRUE(emulated.rewind(5) && compressed.rewind(5));
+    both(emulated, compressed, 5, 1, 21);
+    MLXSequenceCache emulated_fork(emulated, 6), compressed_fork(compressed, 6);
+    both(emulated_fork, compressed_fork, 6, 8, 31);
+    both(emulated_fork, compressed_fork, 14, 8, 41);
+    both(emulated, compressed, 6, 2, 51);
+  }
+}
+
+// Compressed planes grow, and a fork's view of them shrinks, through the
+// emulated buffers' sizes: initial_capacity doubling, up to the capacity.
+TEST(MLXSequenceCacheStorageTest, CompressedPlanesGrowLikeEmulatedBuffers) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  constexpr int kDimQ = 32;
+  for (const auto impl :
+       {cache::KVQuantImpl::Emulated, cache::KVQuantImpl::Auto}) {
+    SCOPED_TRACE(static_cast<int>(impl));
+    auto args = flat_config(20, 1, 1, kDimQ, kFloat, 4);
+    args.config.max_write = 8;
+    args.config.layer_storage = {cache::KVStorage::Q4_GS32_ZPF16};
+    args.config.kv_quant_impl = impl;
+    MLXSequenceCache cache(args.geometry, args.config);
+    const auto slots_after = [&](MLXSequenceCache& c, int position, int n) {
+      std::vector<int32_t> positions(n);
+      std::iota(positions.begin(), positions.end(), position);
+      const std::vector<float> x = random_rows(n * kDimQ, position + 1);
+      const array rows(x.data(), Shape{1, 1, n, kDimQ});
+      int slots = 0;
+      c.attend_staged(
+          0, positions, rows, rows, rows, 0.5f, {}, [&](const StagedView& v) {
+            if (slots == 0) {
+              slots = v.k.shape(2);
+            }
+            return std::optional<array>();
+          });
+      return slots;
+    };
+    EXPECT_EQ(slots_after(cache, 0, 3), 4);
+    EXPECT_EQ(slots_after(cache, 3, 6), 16);
+    EXPECT_EQ(slots_after(cache, 9, 8), 20);
+    EXPECT_EQ(slots_after(cache, 17, 3), 20);
+    MLXSequenceCache fork(cache, 6);
+    EXPECT_EQ(slots_after(fork, 6, 1), 12);
+    MLXSequenceCache full(cache, 20);
+    EXPECT_EQ(full.length(), 20);
+  }
+}
+
+// decompress_kv_storage of compress_kv_storage's codes is the emulated
+// storage, value for value (NaN where it is NaN), on the codec tests' rows.
+TEST(MLXKVCodecTest, CompressedStorageDecodesToTheEmulatedValues) {
+  using namespace ::mlx::core;
+  constexpr int kDim = 64;
+  const Device gpu(Device::gpu);
+  std::vector<float> rows = random_rows(3 * 5 * kDim, 7);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    rows[i] =
+        static_cast<float>(executorch::runtime::etensor::BFloat16(rows[i]));
+  }
+  for (int j = 0; j < kDim; ++j) {
+    rows[j] = j < 32 ? static_cast<float>(j % 16) : 0.5f * (j % 31);
+  }
+  for (int j = 0; j < 32; ++j) {
+    rows[kDim + j] = 1.0f + 3e-6f * static_cast<float>(j);
+    rows[2 * kDim + j] = 1.0f;
+  }
+  rows[2 * kDim + 7] = NAN;
+  for (int j = 32; j < 64; ++j) {
+    rows[3 * kDim + j] = NAN;
+  }
+  for (const auto storage :
+       {cache::KVStorage::Q4_1, cache::KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    const array x(rows.data(), Shape{1, 3, 5, kDim});
+    const CompressedKV c = compress_kv_storage(x, storage, gpu);
+    EXPECT_EQ(c.codes.shape(), (Shape{1, 3, 5, kDim / 2}));
+    EXPECT_EQ(c.codes.dtype(), uint8);
+    EXPECT_EQ(c.params.shape(), (Shape{1, 3, 5, kDim / 16}));
+    EXPECT_EQ(c.params.dtype(), float16);
+    array got = contiguous(
+        decompress_kv_storage(c.codes, c.params, storage, float32, gpu),
+        false,
+        gpu);
+    array want = contiguous(emulate_kv_storage(x, storage, gpu), false, gpu);
+    eval(got, want);
+    size_t mismatches = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const float a = got.data<float>()[i], b = want.data<float>()[i];
+      mismatches += !(std::isnan(a) && std::isnan(b)) && a != b;
+    }
+    EXPECT_EQ(mismatches, 0u);
+  }
+  const array x(rows.data(), Shape{1, 3, 5, kDim});
+  EXPECT_THROW(
+      compress_kv_storage(x, cache::KVStorage::FP32, gpu), std::runtime_error);
 }
 
 INSTANTIATE_TEST_SUITE_P(
