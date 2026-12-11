@@ -52,11 +52,11 @@ typedef struct {
   const char* description;
 } ov_version_t;
 
-// Intentionally partial — only OV_STATUS_OK is needed for success checks.
-// The full enum is defined in openvino/c/ov_common.h.
+// Intentionally partial. The full enum is defined in openvino/c/ov_common.h.
 typedef enum {
   OV_STATUS_OK = 0,
   OV_STATUS_GENERAL_ERROR = -1,
+  OV_STATUS_INVALID_C_PARAM = -14,
 } ov_status_e;
 
 // Values aligned with ov::element::Type_t (sequential enum).
@@ -131,6 +131,8 @@ using ov_shape_create_fn =
     ov_status_e (*)(int64_t, const int64_t*, ov_shape_t*);
 using ov_shape_free_fn = ov_status_e (*)(ov_shape_t*);
 using ov_partial_shape_free_fn = void (*)(ov_partial_shape_t*);
+using ov_get_last_err_msg_fn = const char* (*)();
+using ov_free_fn = void (*)(const char*);
 
 // Defined in OpenvinoBackend.cpp, where the platform's loader API is included.
 struct DlCloser {
@@ -172,6 +174,8 @@ struct OpenvinoFunctions {
   ov_shape_create_fn shape_create = nullptr;
   ov_shape_free_fn shape_free = nullptr;
   ov_partial_shape_free_fn partial_shape_free = nullptr;
+  ov_get_last_err_msg_fn get_last_err_msg = nullptr;
+  ov_free_fn free_string = nullptr;
 };
 
 } // namespace openvino

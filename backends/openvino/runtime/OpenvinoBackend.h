@@ -55,6 +55,11 @@ class OpenvinoBackend final : public ::exr::BackendInterface {
 
  private:
   bool ensure_loaded() const;
+  // Logs OpenVINO's last error message, if status comes with one. OpenVINO
+  // keeps one message for the whole process: another failed call, also on
+  // another thread, replaces it, and any ov_core_free clears it. So call it
+  // before the next OpenVINO call that can fail and before any ov_core_free.
+  void log_openvino_message(ov_status_e status) const;
   ov_element_type_e convert_to_openvino_type(exa::ScalarType scalar_type) const;
   exr::Result<ov_tensor_t*> create_ov_tensor(
       const exa::Tensor& tensor,
