@@ -439,6 +439,26 @@ TEST(CPUEngineTest, RunsMixedProvidersAndRetainsInputsAcrossRepeatedExecution) {
   EXPECT_EQ(output(executable), (std::vector<float>{-2, 2, 2, 2}));
 }
 
+// An engine that cannot share storage in place refuses to lend constants and
+// to share them when sharing is required, rather than copying them; asked to
+// share only identical constants, it loads its own.
+TEST(CPUEngineTest, RefusesToShareConstantsBetweenContexts) {
+  auto compiled = compile(add_program());
+  EXPECT_THROW(compiled.context->export_constants({}), std::runtime_error);
+  SharedConstantCandidates candidates{
+      .source = nullptr, .keys = {{"forward/w", "forward/w"}}};
+  candidates.policy = SharePolicy::kRequired;
+  EXPECT_THROW(
+      compiled.host->create_context_sharing_constants(
+          compiled.program, compiled.package, {}, candidates),
+      std::invalid_argument);
+  candidates.policy = SharePolicy::kIfIdentical;
+  auto context = compiled.host->create_context_sharing_constants(
+      compiled.program, compiled.package, {}, candidates);
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+  EXPECT_NE(context->compile("forward"), nullptr);
+}
+
 TEST(CPUEngineTest, ValidatesHostIoAndRequiresSuccessfulExecution) {
   auto compiled = compile(add_program());
   auto& executable = *compiled.executable;

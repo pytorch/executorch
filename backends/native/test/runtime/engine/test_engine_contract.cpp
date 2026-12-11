@@ -42,6 +42,7 @@ namespace {
 namespace fbs = ::native_backend;
 
 using testing::ContractEngine;
+using testing::EngineFeatures;
 using testing::load_program;
 using testing::TestProgram;
 
@@ -50,6 +51,7 @@ constexpr int64_t kFeatures = 256;
 constexpr size_t kQ4KRowBytes = 144;
 constexpr const char* kLinear = "torch.ops.aten.linear.default";
 constexpr const char* kMul = "torch.ops.aten.mul.Tensor";
+constexpr const char* kAdd = "torch.ops.aten.add.Tensor";
 
 enum class Weights { kFloat, kQ4K };
 
@@ -76,10 +78,11 @@ std::string json_list(const std::vector<int64_t>& values) {
   return list;
 }
 
-// A package of `program_bytes` and `constants` back to back.
+// A package of `program_bytes`, `constants` back to back and `aliases`.
 std::shared_ptr<const Package> make_contract_package(
     const std::vector<uint8_t>& program_bytes,
-    const std::vector<StoredConstant>& constants) {
+    const std::vector<StoredConstant>& constants,
+    const std::string& aliases = "") {
   std::vector<testing::StoredMember> entries = {{kProgramEntry, program_bytes}};
   if (!constants.empty()) {
     std::string header = "{";
@@ -97,6 +100,10 @@ std::shared_ptr<const Package> make_contract_package(
         testing::make_safetensors(header + "}", payload.size());
     std::ranges::copy(payload, safetensors.end() - payload.size());
     entries.push_back({kSafeTensorsEntry, std::move(safetensors)});
+  }
+  if (!aliases.empty()) {
+    entries.push_back(
+        {kAliasesEntry, std::vector<uint8_t>(aliases.begin(), aliases.end())});
   }
   return std::make_shared<const Package>(
       Package::load(OwnedBytes::from_vector(testing::make_zip(entries))));
@@ -154,6 +161,11 @@ class WeightSet {
         "U8",
         {rows * static_cast<int64_t>(kQ4KRowBytes)},
         q4_k_rows(rows, factor)};
+  }
+
+  // The F32 elements a weight's bytes hold when read as floats.
+  static int64_t float_view(const StoredConstant& weight) {
+    return static_cast<int64_t>(weight.bytes.size() / sizeof(float));
   }
 
  private:
@@ -257,6 +269,10 @@ class EngineContractTest : public ::testing::TestWithParam<Weights> {
     }
   }
 
+  const EngineFeatures& features() const {
+    return engine().features;
+  }
+
   WeightSet weights() const {
     return WeightSet(GetParam());
   }
@@ -268,10 +284,11 @@ class EngineContractTest : public ::testing::TestWithParam<Weights> {
 
   std::unique_ptr<EngineContext> make_context(
       const std::vector<uint8_t>& program_bytes,
-      const std::vector<StoredConstant>& constants) {
+      const std::vector<StoredConstant>& constants,
+      const std::string& aliases = "") {
     return host_->create_context(
         load_program(program_bytes),
-        make_contract_package(program_bytes, constants));
+        make_contract_package(program_bytes, constants, aliases));
   }
 
   std::unique_ptr<EngineHost> host_;
@@ -400,6 +417,468 @@ TEST_P(EngineTapsContract, PreparedExecutablesComputeWhatCompileDoes) {
   EXPECT_EQ(run(*plain, {x}), want);
   EXPECT_EQ(run(*prepared.executable, {x}), want);
 }
+
+// Constant sharing: EngineContext::export_constants and
+// EngineHost::create_context_sharing_constants.
+
+class EngineSharingContract : public EngineContractTest {
+ protected:
+  // A context of the 8-row linear program `bytes` reading `weight`, and its
+  // compiled forward method.
+  struct Source {
+    std::unique_ptr<EngineContext> context;
+    std::unique_ptr<EngineExecutable> executable;
+  };
+
+  static std::vector<uint8_t> linear_program(const WeightSet& weights) {
+    TestProgram program;
+    add_linear(program, weights, "weight", 1);
+    return program.finish("y");
+  }
+
+  Source make_source(int factor = 1) {
+    Source source;
+    source.context =
+        make_context(linear_program(weights()), {weight(8, factor)});
+    source.executable = source.context->compile("forward");
+    return source;
+  }
+
+  std::unique_ptr<EngineContext> share(
+      const std::vector<uint8_t>& bytes,
+      const std::vector<StoredConstant>& constants,
+      SharedConstantCandidates candidates,
+      const std::string& aliases = "") {
+    return host_->create_context_sharing_constants(
+        load_program(bytes),
+        make_contract_package(bytes, constants, aliases),
+        {},
+        std::move(candidates));
+  }
+
+  static SharedConstantCandidates candidates(
+      std::shared_ptr<const SharedConstants> source,
+      SharePolicy policy,
+      std::vector<ShareCandidate> keys = {{"weight", "weight"}}) {
+    return {
+        .source = std::move(source), .keys = std::move(keys), .policy = policy};
+  }
+
+  // On an engine that cannot share storage in place, asserts its documented
+  // refusal and returns true: it lends nothing, refuses required sharing
+  // rather than copying, and asked to share only identical constants loads
+  // its own.
+  bool refuses_sharing() {
+    if (features().shares_constants) {
+      return false;
+    }
+    Source source = make_source();
+    EXPECT_THROW(
+        source.context->export_constants({"weight"}), std::runtime_error);
+    const std::vector<uint8_t> bytes = linear_program(weights());
+    EXPECT_THROW(
+        share(
+            bytes, {weight(8, 1)}, candidates(nullptr, SharePolicy::kRequired)),
+        std::invalid_argument);
+    auto own = share(
+        bytes, {weight(8, 1)}, candidates(nullptr, SharePolicy::kIfIdentical));
+    auto executable = own->compile("forward");
+    EXPECT_TRUE(own->shared_constant_keys().empty());
+    const std::vector<float> x = small_ints(kFeatures);
+    EXPECT_EQ(run(*executable, {x}), leading_columns(x, 8, 1.0f));
+    return true;
+  }
+};
+INSTANTIATE_ENGINE_CONTRACT(EngineSharingContract);
+
+// A context that shares another's weight, identical in metadata and bytes,
+// uses it under either policy, computes what the source computes, and keeps
+// it after the source context goes. The source may hold only prepared
+// executables.
+TEST_P(EngineSharingContract, SharingContextsUseTheSourceConstants) {
+  if (refuses_sharing()) {
+    return;
+  }
+  for (const SharePolicy policy :
+       {SharePolicy::kIfIdentical, SharePolicy::kRequired}) {
+    SCOPED_TRACE(static_cast<int>(policy));
+    const std::vector<uint8_t> bytes = linear_program(weights());
+    auto source = make_context(bytes, {weight(8, 1)});
+    std::unique_ptr<EngineExecutable> source_linear =
+        source->prepare("forward", MethodRewrite{}).executable;
+    std::shared_ptr<const SharedConstants> shared =
+        source->export_constants({"weight"});
+    auto context = share(bytes, {weight(8, 1)}, candidates(shared, policy));
+    auto linear = context->compile("forward");
+    EXPECT_EQ(
+        context->shared_constant_keys(), std::vector<std::string>{"weight"});
+    EXPECT_TRUE(source->shared_constant_keys().empty());
+    const std::vector<float> x = small_ints(kFeatures);
+    const std::vector<float> want = run(*source_linear, {x});
+    EXPECT_EQ(want, leading_columns(x, 8, 1.0f));
+    shared.reset();
+    source_linear.reset();
+    source.reset();
+    EXPECT_EQ(run(*linear, {x}), want);
+  }
+}
+
+// Keys that alias one stored constant, as a tied head's do, may each name the
+// source's constant; every binding of either uses it.
+TEST_P(EngineSharingContract, SharedConstantsServeAliasedKeys) {
+  if (refuses_sharing()) {
+    return;
+  }
+  Source source = make_source();
+  TestProgram program;
+  add_linear(program, weights(), "a/weight", 1);
+  program.end_method("a", "y");
+  add_linear(program, weights(), "b/weight", 2);
+  program.end_method("b", "y");
+  auto context = share(
+      program.finish_program(),
+      {weight(8, 1, "a/weight")},
+      candidates(
+          source.context->export_constants({"weight"}),
+          SharePolicy::kRequired,
+          {{"a/weight", "weight"}, {"b/weight", "weight"}}),
+      R"({"b/weight":"a/weight"})");
+  auto a = context->compile("a");
+  auto b = context->compile("b");
+  EXPECT_EQ(
+      context->shared_constant_keys(),
+      (std::vector<std::string>{"a/weight", "b/weight"}));
+  const std::vector<float> x = small_ints(2 * kFeatures);
+  const std::vector<float> one_row(x.begin(), x.begin() + kFeatures);
+  EXPECT_EQ(run(*a, {one_row}), leading_columns(one_row, 8, 1.0f));
+  EXPECT_EQ(run(*b, {x}), leading_columns(x, 8, 1.0f));
+}
+
+// A weight of another checkpoint, with the same metadata and other bytes,
+// is not the source's: the context loads and computes with its own, and
+// refuses when sharing is required.
+TEST_P(EngineSharingContract, SharedConstantsOfOtherBytesLoadTheirOwn) {
+  if (refuses_sharing()) {
+    return;
+  }
+  Source source = make_source(1);
+  std::shared_ptr<const SharedConstants> shared =
+      source.context->export_constants({"weight"});
+  const std::vector<uint8_t> bytes = linear_program(weights());
+  auto context = share(
+      bytes, {weight(8, 3)}, candidates(shared, SharePolicy::kIfIdentical));
+  auto linear = context->compile("forward");
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+  const std::vector<float> x = small_ints(kFeatures);
+  EXPECT_EQ(run(*linear, {x}), leading_columns(x, 8, 3.0f));
+  EXPECT_EQ(run(*source.executable, {x}), leading_columns(x, 8, 1.0f));
+  EXPECT_THROW(
+      share(bytes, {weight(8, 3)}, candidates(shared, SharePolicy::kRequired)),
+      std::invalid_argument);
+}
+
+// x * weight over the weight's bytes read as F32 [1, n].
+std::vector<uint8_t> make_float_view_program(
+    const std::string& key,
+    int64_t n) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {1, n});
+  program.constant(key, fbs::ScalarType::FLOAT, {1, n});
+  program.call(
+      "out",
+      kMul,
+      {{"self", std::string("x")}, {"other", key}},
+      fbs::ScalarType::FLOAT,
+      {1, n});
+  return program.finish("out");
+}
+
+// Constants are lent only once loaded. A candidate from another host,
+// missing on either side, unread (bound or not), with other metadata, or with
+// no source loads locally, or is refused when sharing is required.
+TEST_P(EngineSharingContract, SharedConstantsMustMatchTheSourceExactly) {
+  if (refuses_sharing()) {
+    return;
+  }
+  const std::vector<uint8_t> bytes = linear_program(weights());
+  auto source = make_context(bytes, {weight(8, 1)});
+  EXPECT_THROW(source->export_constants({"weight"}), std::invalid_argument);
+  auto linear = source->compile("forward");
+  EXPECT_THROW(source->export_constants({"missing"}), std::invalid_argument);
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"weight"});
+  const std::vector<uint8_t> view_program =
+      make_float_view_program("weight", WeightSet::float_view(weight(8, 1)));
+  TestProgram unread;
+  unread.input("x", fbs::ScalarType::FLOAT, {1, kFeatures});
+  unread.call(
+      "out",
+      kMul,
+      {{"self", std::string("x")}, {"other", 2.0}},
+      fbs::ScalarType::FLOAT,
+      {1, kFeatures});
+  const std::vector<uint8_t> unread_program = unread.finish("out");
+  TestProgram bound;
+  bound.input("x", fbs::ScalarType::FLOAT, {1, kFeatures});
+  weights().bind(bound, "weight", 8);
+  bound.call(
+      "out",
+      kMul,
+      {{"self", std::string("x")}, {"other", 2.0}},
+      fbs::ScalarType::FLOAT,
+      {1, kFeatures});
+  const std::vector<uint8_t> bound_program = bound.finish("out");
+  std::unique_ptr<EngineHost> other_host = engine().make_host();
+  struct Mismatch {
+    EngineHost* into;
+    const std::vector<uint8_t>* program;
+    std::string local;
+    std::string lent;
+  };
+  const std::vector<Mismatch> mismatches = {
+      {other_host.get(), &bytes, "weight", "weight"},
+      {host_.get(), &bytes, "weight", "unexported"},
+      {host_.get(), &bytes, "missing", "weight"},
+      {host_.get(), &view_program, "weight", "weight"},
+      {host_.get(), &unread_program, "weight", "weight"},
+      {host_.get(), &bound_program, "weight", "weight"},
+  };
+  for (const auto& [into, program, local, lent] : mismatches) {
+    SCOPED_TRACE(std::string(local).append(" <- ").append(lent));
+    const auto create = [&](SharePolicy policy) {
+      return into->create_context_sharing_constants(
+          load_program(*program),
+          make_contract_package(*program, {weight(8, 1)}),
+          {},
+          {.source = shared, .keys = {{local, lent}}, .policy = policy});
+    };
+    EXPECT_THROW(create(SharePolicy::kRequired), std::invalid_argument);
+    std::unique_ptr<EngineContext> context = create(SharePolicy::kIfIdentical);
+    // The F32 view may misread the bytes; the others load their own copy.
+    if (program != &view_program) {
+      auto executable = context->compile("forward");
+      EXPECT_TRUE(context->shared_constant_keys().empty());
+    }
+  }
+  EXPECT_THROW(
+      share(bytes, {weight(8, 1)}, candidates(nullptr, SharePolicy::kRequired)),
+      std::invalid_argument);
+}
+
+// A constant one method loads is lent with that binding's metadata, though
+// another method of the program reads its bytes through an alias as another
+// type or shape, declared before or after it.
+TEST_P(EngineSharingContract, SharedConstantsLendTheMetadataTheyLoadedWith) {
+  if (refuses_sharing()) {
+    return;
+  }
+  for (const bool view_first : {false, true}) {
+    SCOPED_TRACE(view_first);
+    const int64_t n = WeightSet::float_view(weight(8, 1));
+    TestProgram program;
+    const auto add_view = [&program, n] {
+      program.input("x", fbs::ScalarType::FLOAT, {1, n});
+      program.constant("b/weight", fbs::ScalarType::FLOAT, {1, n});
+      program.call(
+          "out",
+          kMul,
+          {{"self", std::string("x")}, {"other", std::string("b/weight")}},
+          fbs::ScalarType::FLOAT,
+          {1, n});
+      program.end_method("view", "out");
+    };
+    if (view_first) {
+      add_view();
+    }
+    add_linear(program, weights(), "weight", 1);
+    program.end_method("linear", "y");
+    if (!view_first) {
+      add_view();
+    }
+    auto source = make_context(
+        program.finish_program(), {weight(8, 1)}, R"({"b/weight":"weight"})");
+    auto linear = source->compile("linear");
+    auto context = share(
+        linear_program(weights()),
+        {weight(8, 1)},
+        candidates(
+            source->export_constants({"weight"}), SharePolicy::kRequired));
+    auto shared = context->compile("forward");
+    EXPECT_EQ(
+        context->shared_constant_keys(), std::vector<std::string>{"weight"});
+    const std::vector<float> x = small_ints(kFeatures);
+    EXPECT_EQ(run(*shared, {x}), run(*linear, {x}));
+  }
+}
+
+// A compile that fails after binding the lent weight shares nothing; the
+// next one that compiles does.
+TEST_P(EngineSharingContract, FailedCompilesShareNoConstants) {
+  if (refuses_sharing()) {
+    return;
+  }
+  Source source = make_source();
+  TestProgram program;
+  add_linear(program, weights(), "weight", 1);
+  program.call(
+      "z",
+      "torch.ops.aten.unsupported.default",
+      {{"self", std::string("y")}},
+      fbs::ScalarType::FLOAT,
+      {1, 8});
+  program.end_method("unsupported", "z");
+  add_linear(program, weights(), "weight", 1);
+  program.end_method("plain", "y");
+  auto context = share(
+      program.finish_program(),
+      {weight(8, 1)},
+      candidates(
+          source.context->export_constants({"weight"}),
+          SharePolicy::kIfIdentical));
+  EXPECT_THROW(context->compile("unsupported"), std::runtime_error);
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+  auto plain = context->compile("plain");
+  EXPECT_EQ(
+      context->shared_constant_keys(), std::vector<std::string>{"weight"});
+}
+
+// Two candidates may not lend one stored constant from two sources: under
+// kIfIdentical the first is used, and kRequired refuses.
+TEST_P(EngineSharingContract, SharedConstantsTakeOneSourcePerStoredConstant) {
+  if (refuses_sharing()) {
+    return;
+  }
+  TestProgram twins;
+  twins.input("x", fbs::ScalarType::FLOAT, {1, kFeatures});
+  weights().bind(twins, "w", 8);
+  weights().bind(twins, "v", 8);
+  for (const char* key : {"w", "v"}) {
+    twins.call(
+        std::string("p") + key,
+        kLinear,
+        {{"input", std::string("x")}, {"weight", std::string(key)}},
+        fbs::ScalarType::FLOAT,
+        {1, 8});
+  }
+  twins.call(
+      "y",
+      kAdd,
+      {{"self", std::string("pw")}, {"other", std::string("pv")}},
+      fbs::ScalarType::FLOAT,
+      {1, 8});
+  auto source =
+      make_context(twins.finish("y"), {weight(8, 1, "w"), weight(8, 1, "v")});
+  auto forward = source->compile("forward");
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"w", "v"});
+  TestProgram reader;
+  add_linear(reader, weights(), "w", 1);
+  const std::vector<uint8_t> reader_program = reader.finish("y");
+  const auto create = [&](SharePolicy policy) {
+    return share(
+        reader_program,
+        {weight(8, 1, "w")},
+        candidates(shared, policy, {{"w", "w"}, {"w", "v"}}));
+  };
+  auto context = create(SharePolicy::kIfIdentical);
+  auto executable = context->compile("forward");
+  EXPECT_EQ(context->shared_constant_keys(), std::vector<std::string>{"w"});
+  EXPECT_THROW(create(SharePolicy::kRequired), std::invalid_argument);
+}
+
+// A candidate whose metadata differs from what the source lent is refused
+// under kIfIdentical: the context loads its own and shares nothing.
+TEST_P(EngineSharingContract, SharedConstantsOfOtherMetadataLoadTheirOwn) {
+  if (refuses_sharing()) {
+    return;
+  }
+  Source source = make_source();
+  const int64_t n = WeightSet::float_view(weight(8, 1));
+  const std::vector<float> halves(n, 0.5f);
+  auto context = share(
+      make_float_view_program("weight", n),
+      {{"weight", "F32", {1, n}, bytes_of(halves)}},
+      candidates(
+          source.context->export_constants({"weight"}),
+          SharePolicy::kIfIdentical));
+  auto executable = context->compile("forward");
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+  const std::vector<float> x = small_ints(n);
+  EXPECT_EQ(run(*executable, {x}), scaled(x, 0.5f));
+}
+
+// A buffer one method writes is state even where another reads it: with the
+// bytes and metadata of a lent constant it keeps its own storage, or is
+// refused when sharing is required, while the weight beside it is shared.
+TEST_P(EngineSharingContract, SharedConstantsNeverReplaceState) {
+  if (refuses_sharing()) {
+    return;
+  }
+  const StoredConstant initial = {
+      "state", "F32", {4}, bytes_of(std::vector<float>{1, 2, 3, 4})};
+  TestProgram reader;
+  reader.input("s", fbs::ScalarType::FLOAT, {4});
+  reader.float_constant("state", {4});
+  reader.call(
+      "z",
+      kMul,
+      {{"self", std::string("s")}, {"other", std::string("state")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  reader.end_method("scale", "z");
+  add_linear(reader, weights(), "weight", 1);
+  reader.end_method("project", "y");
+  auto source = make_context(reader.finish_program(), {initial, weight(8, 1)});
+  auto scale = source->compile("scale");
+  auto project = source->compile("project");
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"state", "weight"});
+  TestProgram stateful;
+  stateful.input("x", fbs::ScalarType::FLOAT, {4});
+  stateful.persistent_buffer("state", {4}, /*mutated=*/true);
+  stateful.call(
+      "sum",
+      kAdd,
+      {{"self", std::string("state")}, {"other", std::string("x")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  stateful.mutate("state", "sum");
+  stateful.end_method("add", "sum");
+  stateful.persistent_buffer("state", {4}, /*mutated=*/false);
+  stateful.call(
+      "value",
+      kMul,
+      {{"self", std::string("state")}, {"other", 1.0}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  stateful.end_method("read", "value");
+  add_linear(stateful, weights(), "weight", 1);
+  stateful.end_method("project", "y");
+  const std::vector<uint8_t> bytes = stateful.finish_program();
+  const auto create = [&](SharePolicy policy) {
+    return share(
+        bytes,
+        {initial, weight(8, 1)},
+        candidates(shared, policy, {{"state", "state"}, {"weight", "weight"}}));
+  };
+  EXPECT_THROW(create(SharePolicy::kRequired), std::invalid_argument);
+  auto context = create(SharePolicy::kIfIdentical);
+  auto add = context->compile("add");
+  auto read = context->compile("read");
+  auto linear = context->compile("project");
+  EXPECT_EQ(
+      context->shared_constant_keys(), std::vector<std::string>{"weight"});
+  run(*add, {std::vector<float>(4, 1.0f)});
+  read->execute();
+  EXPECT_EQ(read_output(*read, 0), (std::vector<float>{2, 3, 4, 5}));
+  const std::vector<float> x = small_ints(kFeatures);
+  EXPECT_EQ(run(*linear, {x}), leading_columns(x, 8, 1.0f));
+}
+
+// A context sharing constants runs under its own execution policy, which the
+// engine validates as create_context_with_policy does: it still shares, and
+// a malformed policy is refused. An engine without its own CPU thread counts
+// accepts only the inherited policy.
 
 } // namespace
 } // namespace ptn
