@@ -54,21 +54,10 @@ static_assert(std::is_nothrow_move_constructible_v<Session>);
 static_assert(std::is_trivially_copyable_v<ConstTensorView>);
 static_assert(std::is_trivially_copyable_v<MutableTensorView>);
 
-std::vector<uint8_t> make_empty_program() {
-  flatbuffers::FlatBufferBuilder builder;
-  const auto version = builder.CreateString("1.0");
-  const auto methods = builder.CreateVector(
-      std::vector<flatbuffers::Offset<native_backend::Method>>{});
-  native_backend::FinishProgramBuffer(
-      builder, native_backend::CreateProgram(builder, version, methods));
-  return {
-      builder.GetBufferPointer(),
-      builder.GetBufferPointer() + builder.GetSize()};
-}
-
 std::vector<uint8_t> make_empty_package(
     std::vector<testing::StoredMember> metadata = {}) {
-  metadata.insert(metadata.begin(), {kProgramEntry, make_empty_program()});
+  metadata.insert(
+      metadata.begin(), {kProgramEntry, testing::make_empty_program()});
   return testing::make_zip(metadata);
 }
 
