@@ -2048,8 +2048,18 @@ using the <code class="docutils literal notranslate"><span class="pre">gen_samsu
 <span class="p">)</span><span class="o">.</span><span class="n">to_executorch</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>At the moment, only <code class="docutils literal notranslate"><span class="pre">&quot;E9955&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">&quot;E9965&quot;</span></code> are supported as a valid chipset name, which corresponds to
-the Exynos 2500 and Exynos 2600 SoC. Support for additional chipsets will be added in the future.</p>
+<p>Chipset names are case-insensitive. <code class="docutils literal notranslate"><span class="pre">&quot;E9955&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">&quot;E9965&quot;</span></code> select Exynos 2500 and
+Exynos 2600. <code class="docutils literal notranslate"><span class="pre">&quot;E9945&quot;</span></code> selects Exynos 2400 for experimental, best-effort use; it is
+not qualified or supported by LiteCore SDK, and LiteCore support is not planned.
+Accepting E9945 in a compile spec does not establish device compatibility. The
+Samsung LLM example rejects <code class="docutils literal notranslate"><span class="pre">--genai_mode</span></code> for E9945; that mode is available only
+for E9955 and E9965.</p>
+<p>Importing <code class="docutils literal notranslate"><span class="pre">EnnPartitioner</span></code> and lowering a model require the native
+<code class="docutils literal notranslate"><span class="pre">PyEnnWrapperAdaptor</span></code> and <code class="docutils literal notranslate"><span class="pre">PyGraphWrapperAdaptor</span></code> bindings and matching LiteCore
+SDK libraries. The Buck <code class="docutils literal notranslate"><span class="pre">aot_sdk_unbound</span></code> target supplies only Python sources;
+the consuming environment must provide these bindings. Generating and
+round-tripping compile specs through the <code class="docutils literal notranslate"><span class="pre">compile_options</span></code> library does not
+require native Samsung bindings.</p>
 </section>
 
 
@@ -2383,7 +2393,7 @@ the Exynos 2500 and Exynos 2600 SoC. Support for additional chipsets will be add
        "headline": "Partitioner API",
        "description": "PyTorch Documentation. Explore PyTorch, an open-source machine learning library that accelerates the path from research prototyping to production deployment.",
        "url": "/backends/samsung/samsung-partitioner.html",
-       "articleBody": "Partitioner API# The EnnPartitioner API is the primary entrypoint when exporting a model to the Samsung Exynos backend. The partitioner is responsible for determining which parts of the model should be lowered to the backend and also provides an interface for configuring the behaviour of the backend. Currently, the configuration options for EnnPartitioner can be generated automatically using the gen_samsung_backend_compile_spec API. For instance, from executorch.backends.samsung.partition.enn_partitioner import EnnPartitioner from executorch.backends.samsung.serialization.compile_options import ( gen_samsung_backend_compile_spec, ) from executorch.exir import to_edge_transform_and_lower chipset = \"E9955\" # or \"E9965\" for Exynos 2600 compile_specs = [gen_samsung_backend_compile_spec(chipset)] et_program = to_edge_transform_and_lower( exported_program, partitioner=[EnnPartitioner(compile_specs)], ).to_executorch() At the moment, only \"E9955\" and \"E9965\" are supported as a valid chipset name, which corresponds to the Exynos 2500 and Exynos 2600 SoC. Support for additional chipsets will be added in the future.",
+       "articleBody": "Partitioner API# The EnnPartitioner API is the primary entrypoint when exporting a model to the Samsung Exynos backend. The partitioner is responsible for determining which parts of the model should be lowered to the backend and also provides an interface for configuring the behaviour of the backend. Currently, the configuration options for EnnPartitioner can be generated automatically using the gen_samsung_backend_compile_spec API. For instance, from executorch.backends.samsung.partition.enn_partitioner import EnnPartitioner from executorch.backends.samsung.serialization.compile_options import ( gen_samsung_backend_compile_spec, ) from executorch.exir import to_edge_transform_and_lower chipset = \"E9955\" # or \"E9965\" for Exynos 2600 compile_specs = [gen_samsung_backend_compile_spec(chipset)] et_program = to_edge_transform_and_lower( exported_program, partitioner=[EnnPartitioner(compile_specs)], ).to_executorch() Chipset names are case-insensitive. \"E9955\" and \"E9965\" select Exynos 2500 and Exynos 2600. \"E9945\" selects Exynos 2400 for experimental, best-effort use; it is not qualified or supported by LiteCore SDK, and LiteCore support is not planned. Accepting E9945 in a compile spec does not establish device compatibility. The Samsung LLM example rejects --genai_mode for E9945; that mode is available only for E9955 and E9965. Importing EnnPartitioner and lowering a model require the native PyEnnWrapperAdaptor and PyGraphWrapperAdaptor bindings and matching LiteCore SDK libraries. The Buck aot_sdk_unbound target supplies only Python sources; the consuming environment must provide these bindings. Generating and round-tripping compile specs through the compile_options library does not require native Samsung bindings.",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",
