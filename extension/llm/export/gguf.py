@@ -73,6 +73,11 @@ _VALIDATED_QUANT_TYPES = frozenset(
 )
 
 
+def validated_quant_types() -> frozenset[str]:
+    """Packed weight types the GGUF reader validates and preserves."""
+    return _VALIDATED_QUANT_TYPES
+
+
 def _quant_type(ggml_type: str):
     """The ``gguf.GGMLQuantizationType``, weights per block and bytes per block
     of ``ggml_type``, the lowercase name of a block-quantized ggml type."""
@@ -88,7 +93,7 @@ def _quant_type(ggml_type: str):
             f"unsupported GGUF quant type {ggml_type!r}; expected the lowercase "
             "name of a block-quantized ggml type, such as 'q4_k' or 'q8_0'"
         )
-    if ggml_type not in _VALIDATED_QUANT_TYPES:
+    if ggml_type not in validated_quant_types():
         raise NotImplementedError(f"codec gguf:{ggml_type} not yet validated")
     block_size, block_bytes = GGML_QUANT_SIZES[qtype]
     return qtype, block_size, block_bytes
