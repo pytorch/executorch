@@ -42,7 +42,7 @@ class _Function(torch.nn.Module):
         return self.fn(*args)
 
 
-def _aoti_compile(fn, args, package_path: str):
+def _aoti_compile(fn, args, package_path: str, dynamic_shapes=None):
     """Exports ``fn`` and compiles it with AOTInductor under the CUDA backend's
     compile options and context, leaving out its packaging and linking options
     so that torch can load the package. Returns the loaded package and the
@@ -56,7 +56,9 @@ def _aoti_compile(fn, args, package_path: str):
         if not key.startswith("aot_inductor.")
     }
     with fresh_cache(), CudaBackend.get_extra_aoti_compile_context_manager([]):
-        program = torch.export.export(_Function(fn), args)
+        program = torch.export.export(
+            _Function(fn), args, dynamic_shapes=dynamic_shapes
+        )
         package = torch._inductor.aoti_compile_and_package(
             program, package_path=package_path, inductor_configs=options
         )
@@ -264,6 +266,26 @@ class ExportedSamplerCudaTest(unittest.TestCase):
             os.path.join(self.workdir.name, "gather.pt2"),
         )
         self.assertTrue(any("device_assert" in source for source in sources))
+
+    def test_dynamic_leading_dims_below_their_example_size(self) -> None:
+        # 256 is exactly 16 tiles of 16, so the padding is a no-op and the
+        # example width equals the tile count.
+        rows = torch.export.Dim("rows", min=1, max=4)
+        width = torch.export.Dim("width", min=2, max=16)
+        argmax, _ = _aoti_compile(
+            argmax_last_dim,
+            (torch.zeros(4, 16, 256, device="cuda"),),
+            os.path.join(self.workdir.name, "leading.pt2"),
+            # forward(*args) takes its dynamic shapes as one nested tuple.
+            dynamic_shapes=(({0: rows, 1: width},),),
+        )
+        torch.manual_seed(0)
+        for shape in ((4, 16), (2, 8), (3, 5)):
+            values = torch.randn(*shape, 256, device="cuda")
+            self.assertTrue(
+                torch.equal(argmax(values), values.argmax(dim=-1, keepdim=True)),
+                f"shape={shape}",
+            )
 
     def test_positive_temperature(self) -> None:
         torch.manual_seed(0)
