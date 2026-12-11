@@ -93,7 +93,10 @@ def define_common_targets():
             labels = ggml_ci_labels(variant),
             # The GPU sets have no mobile flavors.
             platforms = None if variant == "cpu" else [CXX],
-            visibility = ["//executorch/backends/native/..."],
+            visibility = [
+                "//executorch/backends/native/...",
+                "//executorch/examples/models/muse-glimmer/...",
+            ],
             **compat
         )
 

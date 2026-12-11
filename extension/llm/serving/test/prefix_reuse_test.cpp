@@ -974,7 +974,9 @@ TEST_F(
         retirement == 3 ? std::nullopt : std::optional<std::string>{"s"})
         .wait();
     executor.clear_feeds();
-    EXPECT_TRUE(payload.expired());
+    // The engine can still be retiring the final batch after delivery
+    // completes.
+    ASSERT_TRUE(wait_until([&] { return payload.expired(); }));
     if (retirement == 3) {
       EXPECT_TRUE(metadata.expired());
       continue;

@@ -68,11 +68,15 @@ if(EXECUTORCH_BUILD_NATIVE)
     PRIVATE libzip::zip nlohmann_json::nlohmann_json Threads::Threads
   )
 
-  add_library(native_runtime MethodMeta.cpp TensorInfo.cpp Validation.cpp)
+  add_library(
+    native_runtime Annotations.cpp Imports.cpp MethodMeta.cpp TensorInfo.cpp
+                   Validation.cpp
+  )
   target_link_libraries(
     native_runtime
     PUBLIC native_program native_package
-    PRIVATE $<BUILD_INTERFACE:native_graph_schema> Threads::Threads
+    PRIVATE $<BUILD_INTERFACE:native_graph_schema> nlohmann_json::nlohmann_json
+            Threads::Threads
   )
   add_dependencies(native_runtime native_graph_schema_gen)
 

@@ -199,6 +199,43 @@ def generate_neutron_compile_spec(
     )
 
 
+def get_compile_spec_value(
+    compile_specs: list[CompileSpec], key: str, default: str | None = None
+) -> str | None:
+    """Get the value of a compile spec with the given key.
+
+    :param compile_specs: Compile specs to search through.
+    :param key: Key of the compile spec to look for.
+    :param default: Value to use when the compile spec is not present or holds the encoded `None`.
+    :return: The decoded value, or `default`.
+    """
+    for spec in compile_specs:
+        if spec.key == key:
+            value = spec.value.decode()
+            return default if value == "None" else value
+
+    return default
+
+
+def get_compile_spec_bool_value(
+    compile_specs: list[CompileSpec], key: str, default: bool
+) -> bool:
+    """Get the value of a boolean compile spec with the given key.
+
+    :param compile_specs: Compile specs to search through.
+    :param key: Key of the compile spec to look for.
+    :param default: Value to use when the compile spec is not present or does not hold a boolean.
+    :return: The boolean value of the compile spec.
+    """
+    match get_compile_spec_value(compile_specs, key):
+        case "True":
+            return True
+        case "False":
+            return False
+        case _:
+            return default
+
+
 @contextmanager
 def capture_fd_output():
     tmp = tempfile.TemporaryFile()
@@ -233,43 +270,49 @@ class NeutronBackend(BackendDetails):
     ) -> PreprocessResult:
         logger.debug(f"NeutronBackend preprocessing graph:\n{edge_program.graph}")
 
-        output_format = ""
-        compile_flags = []
         binary = bytes()
-        target = ""
-        intermediates_dir = "None"
-        use_neutron_for_format_conversion = None
-        fetch_constants_to_sram = False
-        dump_kernel_selection_code = None
-        use_profiling = False
-        use_sequencer = False
-        for spec in compile_spec:
-            if spec.key == "output_format":
-                output_format = spec.value.decode()
-            if spec.key == "target":
-                target = spec.value.decode()
-            if spec.key == "intermediates_dir":
-                intermediates_dir = spec.value.decode()
-            if spec.key == "compile_flags":
-                compile_flags.append(spec.value.decode())
-            if spec.key == "use_neutron_for_format_conversion":
-                use_neutron_for_format_conversion = spec.value.decode() == "True"
-            if spec.key == "fetch_constants_to_sram":
-                fetch_constants_to_sram = spec.value.decode() == "True"
-            if spec.key == "dump_kernel_selection_code":
-                dump_kernel_selection_code = spec.value.decode() == "True"
-            if spec.key == "use_profiling":
-                use_profiling = spec.value.decode() == "True"
-            if spec.key == "use_sequencer":
-                use_sequencer = spec.value.decode() == "True"
+        output_format = get_compile_spec_value(compile_spec, "output_format", "")
+        target = get_compile_spec_value(compile_spec, "target", "")
+        intermediates_dir = get_compile_spec_value(compile_spec, "intermediates_dir")
+
+        # The defaults are taken from the `NeutronCompileSpecBuilder`, so that they are not repeated here. See
+        # EIEX-1263 for removing the remaining redundancy of the default values.
+        spec_defaults = NeutronCompileSpecBuilder()
+        use_neutron_for_format_conversion = get_compile_spec_bool_value(
+            compile_spec,
+            "use_neutron_for_format_conversion",
+            spec_defaults.use_neutron_for_format_conversion,
+        )
+        dump_kernel_selection_code = get_compile_spec_bool_value(
+            compile_spec,
+            "dump_kernel_selection_code",
+            spec_defaults.dump_kernel_selection_code,
+        )
+        fetch_constants_to_sram = get_compile_spec_bool_value(
+            compile_spec,
+            "fetch_constants_to_sram",
+            spec_defaults.fetch_constants_to_sram,
+        )
+        use_profiling = get_compile_spec_bool_value(
+            compile_spec, "use_profiling", spec_defaults.use_profiling
+        )
+        use_sequencer = get_compile_spec_bool_value(
+            compile_spec, "use_sequencer", spec_defaults.use_sequencer
+        )
 
         # Check that the output format is set in the compile spec
         if not output_format:
             raise RuntimeError("output format is required")
 
-        # Check if provided intermediates_dir is a correct path (None is decoded to str)
-        if intermediates_dir != "None" and not os.path.isdir(intermediates_dir):
-            raise ValueError("intermediates_dir is not a directory path.")
+        if intermediates_dir is not None:
+            # The directory should already exist, because `NeutronPartitioner.partition()` runs first and creates it.
+            # Defensive measure: Created here as well.
+            try:
+                os.makedirs(intermediates_dir, exist_ok=True)
+            except OSError as e:
+                raise type(e)(
+                    f"{e} `intermediates_dir` is not a directory path."
+                ) from e
 
         for node in edge_program.graph.nodes:
             if node.op == "call_function":
@@ -288,8 +331,6 @@ class NeutronBackend(BackendDetails):
             # Convert the edge program to TFLite.
             conversion_config = ConversionConfig(
                 {"use_neutron_for_format_conversion": use_neutron_for_format_conversion}
-                if use_neutron_for_format_conversion is not None
-                else {}
             )
             (
                 tflite_model,
@@ -320,7 +361,7 @@ class NeutronBackend(BackendDetails):
             neutron_to_edge_map = map.get_neutron_to_edge_map()
 
             # Dump the tflite file if intermediates_dir is set
-            if intermediates_dir != "None":
+            if intermediates_dir is not None:
                 logger.debug(
                     f"Serializing converted graph with tag {delegation_tag} to {intermediates_dir}"
                 )

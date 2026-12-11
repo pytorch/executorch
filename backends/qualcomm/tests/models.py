@@ -2567,9 +2567,9 @@ class RmsNorm(torch.nn.Module):
 
 
 class UpcastRmsNorm(torch.nn.Module):
-    def __init__(self, dtype):
+    def __init__(self, dtype, dim=32):
         super().__init__()
-        self.weight = torch.nn.Parameter(torch.randn(32, dtype=dtype))
+        self.weight = torch.nn.Parameter(torch.randn(dim, dtype=dtype))
 
     def forward(self, x):
         h = x.float()
@@ -2998,6 +2998,11 @@ class Sort(torch.nn.Module):
         return values
 
 
+class SortIndices(torch.nn.Module):
+    def forward(self, x):
+        return torch.sort(x, descending=True)[1]
+
+
 class SortAndIndex(torch.nn.Module):
     def __init__(self, shape, dim=-1, descending=True):
         super().__init__()
@@ -3222,6 +3227,11 @@ class TopKandIndex(torch.nn.Module):
     def forward(self, x):
         a, b = torch.topk(x, 3)
         return a + self.idx_source[b]
+
+
+class TopKIndices(torch.nn.Module):
+    def forward(self, x):
+        return torch.topk(x, 3)[1]
 
 
 class Triu(torch.nn.Module):

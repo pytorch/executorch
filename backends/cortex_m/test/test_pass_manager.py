@@ -214,3 +214,77 @@ def test_flatten_preserves_patch_tokens(channels_last, use_explicit_layout):
             node.target == torch.ops.dim_order_ops._to_dim_order_copy.out
             for node in program.graph.nodes
         )
+
+
+@pytest.mark.parametrize("use_explicit_layout", [False, True])
+@pytest.mark.parametrize("ceil_mode,output_size", [(False, 2), (True, 3)])
+def test_avg_pool2d_ceil_mode_output_shape(use_explicit_layout, ceil_mode, output_size):
+    model = torch.nn.AvgPool2d(2, stride=2, ceil_mode=ceil_mode)
+    inputs = (torch.arange(50, dtype=torch.float32).reshape(1, 2, 5, 5),)
+    if not use_explicit_layout:
+        model = model.to(memory_format=torch.channels_last)
+        inputs = (inputs[0].to(memory_format=torch.channels_last),)
+    exported, expected, scale = _quantize(model, inputs, use_explicit_layout)
+    edge = to_edge_transform_and_lower(
+        exported,
+        compile_config=cortex_m_edge_compile_config(),
+        transform_passes=CortexMPassManager(use_explicit_layout=use_explicit_layout),
+    )
+    target = (
+        exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default
+        if use_explicit_layout
+        else exir_ops.edge.cortex_m.quantized_avg_pool2d.default
+    )
+    program = edge.exported_program()
+    [pool] = [node for node in program.graph.nodes if node.target == target]
+    shape = (
+        (1, output_size, output_size, 2)
+        if use_explicit_layout
+        else (1, 2, output_size, output_size)
+    )
+    assert tuple(pool.meta["val"].shape) == shape
+    torch.testing.assert_close(
+        program.module()(*inputs), expected, rtol=0, atol=2 * scale
+    )
+
+
+@pytest.mark.parametrize("use_explicit_layout", [False, True])
+def test_avg_pool2d_count_include_pad_ceil_uses_asymmetric_padding(
+    use_explicit_layout,
+):
+    model = torch.nn.AvgPool2d(
+        4, stride=3, padding=2, ceil_mode=True, count_include_pad=True
+    )
+    inputs = (torch.arange(70, dtype=torch.float32).reshape(1, 2, 7, 5),)
+    if not use_explicit_layout:
+        model = model.to(memory_format=torch.channels_last)
+        inputs = (inputs[0].to(memory_format=torch.channels_last),)
+    exported, expected, scale = _quantize(model, inputs, use_explicit_layout)
+    edge = to_edge_transform_and_lower(
+        exported,
+        compile_config=cortex_m_edge_compile_config(),
+        transform_passes=CortexMPassManager(use_explicit_layout=use_explicit_layout),
+    )
+    target = (
+        exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default
+        if use_explicit_layout
+        else exir_ops.edge.cortex_m.quantized_avg_pool2d.default
+    )
+    program = edge.exported_program()
+    [pad] = [
+        node
+        for node in program.graph.nodes
+        if node.target == exir_ops.edge.cortex_m.pad.default
+    ]
+    [pool] = [node for node in program.graph.nodes if node.target == target]
+    assert pad.args[1] == [0, 2, 2, 0]
+    assert pad.args[2] == [0, 1, 2, 0]
+    if use_explicit_layout:
+        assert tuple(pool.meta["val"].shape) == (1, 3, 3, 2)
+    else:
+        assert tuple(pool.meta["val"].shape) == (1, 2, 3, 3)
+    assert pool.args[3] == [0, 0]
+    assert pool.args[4] is True
+    torch.testing.assert_close(
+        program.module()(*inputs), expected, rtol=0, atol=2 * scale
+    )

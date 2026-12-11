@@ -16,6 +16,10 @@
 // @lint-ignore CLANGTIDY facebook-unused-include-check
 #include <executorch/runtime/core/exec_aten/util/scalar_type_util.h>
 
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <utility>
 #include <vector>
 
 #ifdef ET_USE_THREADPOOL
@@ -682,6 +686,57 @@ inline void fill_stub(scalar_t* data, scalar_t val, int64_t size) {
   }
 }
 
+constexpr int64_t kMaskKvTileSize = 32;
+
+// Writes to `runs` the keys [runs[2 * i], runs[2 * i + 1]) within
+// [begin, end) of each maximal run of kMaskKvTileSize-key tiles in which some
+// of the `rows` mask rows attend to at least one key, and returns the number
+// of runs. Keys outside the runs are -inf in every row and have zero softmax
+// weight; they are not read, so non-finite K/V values there do not reach the
+// output. Runs start on tile boundaries relative to `begin`, so kept
+// keys keep their softmax vector lanes.
+template <typename accum_t>
+int64_t attendable_key_runs(
+    const accum_t* mask,
+    int64_t mask_row_stride,
+    int64_t rows,
+    int64_t begin,
+    int64_t end,
+    int64_t* runs) {
+  const auto tile_is_attendable = [&](int64_t tile_start) {
+    const int64_t tile_end = std::min(tile_start + kMaskKvTileSize, end);
+    for (int64_t row = 0; row < rows; ++row) {
+      const accum_t* mask_row = mask + row * mask_row_stride;
+      if (std::any_of(
+              mask_row + tile_start, mask_row + tile_end, [](accum_t x) {
+                return x != -std::numeric_limits<accum_t>::infinity();
+              })) {
+        return true;
+      }
+    }
+    return false;
+  };
+  int64_t num_runs = 0;
+  bool in_run = false;
+  for (int64_t tile_start = begin; tile_start < end;
+       tile_start += kMaskKvTileSize) {
+    const bool attendable = tile_is_attendable(tile_start);
+    if (attendable && !in_run) {
+      runs[2 * num_runs] = tile_start;
+      in_run = true;
+    } else if (!attendable && in_run) {
+      runs[2 * num_runs + 1] = tile_start;
+      ++num_runs;
+      in_run = false;
+    }
+  }
+  if (in_run) {
+    runs[2 * num_runs + 1] = end;
+    ++num_runs;
+  }
+  return num_runs;
+}
+
 /*
 Note on start_pos as a parameter:
 What is start_pos?
@@ -1070,6 +1125,58 @@ void cpu_flash_attention(
   scalar_t* buf_reduced_data =
       is_reduced_type ? reinterpret_cast<scalar_t*>(buf_reduced) : nullptr;
 
+  // With a mask, kv block b of q block k keeps only the keys of its runs
+  // runs[2 * r], runs[2 * r + 1]) for r in [offsets[b], offsets[b + 1]),
+  // where runs = kv_runs + 2 * k * max_kv_runs and
+  // offsets = kv_block_run_offsets + k * (num_kv_split_blocks + 1). Blocks
+  // without runs are skipped.
+  const int64_t num_kv_split_blocks =
+      kvSize > 0 ? (kvSize - 1) / kvSplitSize + 1 : 0;
+  // Each kv block is tiled from its own start. A run holds at least one tile
+  // and runs in one block are separated by a tile, so a block of t tiles holds
+  // at most (t + 1) / 2 runs.
+  const int64_t tiles_per_kv_block =
+      (kvSplitSize + kMaskKvTileSize - 1) / kMaskKvTileSize;
+  const int64_t max_kv_runs =
+      num_kv_split_blocks * ((tiles_per_kv_block + 1) / 2);
+  std::unique_ptr<int64_t[]> allocated_kv_runs;
+  int64_t* kv_runs = nullptr;
+  int64_t* kv_block_run_offsets = nullptr;
+  if (has_attn_mask) {
+    const int64_t num_entries =
+        qSlice * (2 * max_kv_runs + num_kv_split_blocks + 1);
+    Result<void*> scratch_runs =
+        ctx.allocate_temp(num_entries * sizeof(int64_t), alignof(int64_t));
+    if (!scratch_runs.ok()) {
+      allocated_kv_runs = std::make_unique<int64_t[]>(num_entries);
+      kv_runs = allocated_kv_runs.get();
+    } else {
+      kv_runs = static_cast<int64_t*>(scratch_runs.get());
+    }
+    kv_block_run_offsets = kv_runs + 2 * qSlice * max_kv_runs;
+    for (int64_t k = 0; k < qSlice; ++k) {
+      const int64_t m = k * qSplitSize;
+      const int64_t rows = std::min(qSplitSize, qSize - m);
+      const int64_t num_keys =
+          is_causal ? std::min(m + start_pos + rows, kvSize) : kvSize;
+      int64_t* runs = kv_runs + 2 * k * max_kv_runs;
+      int64_t* offsets = kv_block_run_offsets + k * (num_kv_split_blocks + 1);
+      offsets[0] = 0;
+      for (int64_t b = 0; b < num_kv_split_blocks; ++b) {
+        const int64_t n = b * kvSplitSize;
+        offsets[b + 1] = offsets[b] +
+            (n < num_keys ? attendable_key_runs(
+                                mask_data + m * mStrideM,
+                                mStrideM,
+                                rows,
+                                n,
+                                std::min(n + kvSplitSize, num_keys),
+                                runs + 2 * offsets[b])
+                          : 0);
+      }
+    }
+  }
+
   auto compute_lambda = [&](int64_t begin, int64_t end) {
     int64_t i = 0, j = 0, k = 0;
     data_index_init(begin, i, batchSize, j, num_head, k, qSlice);
@@ -1129,14 +1236,55 @@ void cpu_flash_attention(
       int64_t m_start_pos = m + start_pos;
       auto j_kv = j / num_reps;
       fill_stub(dst_data, static_cast<accum_t>(0), qBlockSize * headSize);
-      for (int64_t n = 0; n < num_keys; n += kvSplitSize) {
+      bool is_first_kv_block = true;
+      const int64_t* runs =
+          has_attn_mask ? kv_runs + 2 * k * max_kv_runs : nullptr;
+      const int64_t* run_offsets = has_attn_mask
+          ? kv_block_run_offsets + k * (num_kv_split_blocks + 1)
+          : nullptr;
+      const int64_t num_kv_blocks =
+          num_keys > 0 ? (num_keys - 1) / kvSplitSize + 1 : 0;
+      for (int64_t block = 0; block < num_kv_blocks; ++block) {
+        int64_t n = block * kvSplitSize;
+        int64_t kv_end = std::min(n + kvSplitSize, num_keys);
+        // Runs of this block whose keys are packed side by side into one
+        // softmax step (num_segments > 1), or one contiguous span from the
+        // first run to the last.
+        const int64_t* segments = nullptr;
+        int64_t num_segments = 1;
+        if (has_attn_mask) {
+          const int64_t num_runs = run_offsets[block + 1] - run_offsets[block];
+          if (num_runs == 0) {
+            continue;
+          }
+          segments = runs + 2 * run_offsets[block];
+          n = segments[0];
+          kv_end = segments[2 * num_runs - 1];
+          // Packing needs one query row (the qk row stride is free) and the
+          // unquantized gemms. It keeps one softmax normalization per block,
+          // so values that only stay finite under the block's shared max
+          // still do.
+          if (qBlockSize == 1 && !is_causal && !is_quantized_sdpa) {
+            num_segments = num_runs;
+          }
+        }
+        if (num_segments == 1) {
+          segments = nullptr;
+        }
+        int64_t packed_size = kv_end - n;
+        if (segments != nullptr) {
+          packed_size = 0;
+          for (int64_t seg = 0; seg < num_segments; ++seg) {
+            packed_size += segments[2 * seg + 1] - segments[2 * seg];
+          }
+        }
         // Only the first num_keys columns are causally attendable; the rest
         // would be masked to -inf and contribute exactly zero, so clamping
         // here skips their gemm, softmax and v-multiply. This matters for the
         // leading query blocks of a prefill, where num_keys is much smaller
         // than the key-cache extent. Not bit-exact: shortening the reduction
         // moves the vector-lane partition, so the accumulation order changes.
-        int64_t kvBlockSize = std::min(kvSplitSize, num_keys - n);
+        const int64_t kvBlockSize = packed_size;
         // Calculate scale * q @ k.T
         fill_stub(qk_data, static_cast<accum_t>(0), qBlockSize * kvBlockSize);
 
@@ -1183,17 +1331,47 @@ void cpu_flash_attention(
             headSize,
             k_quant_params_StrideN,
             key.scalar_type());
-        _q_at_k_gemm<accum_t>(
-            qBlockSize,
-            kvBlockSize,
-            headSize,
-            q_sub_matrix_data,
-            qStrideM,
-            k_sub_matrix_data,
-            kStrideN,
-            qk_data,
+        accum_t* const qk_widen_ptr =
             (widen_qk_block || (dequantize_qk && qBlockSize > 4)) ? widen_ptr
-                                                                  : nullptr);
+                                                                  : nullptr;
+        if (segments == nullptr) {
+          _q_at_k_gemm<accum_t>(
+              qBlockSize,
+              kvBlockSize,
+              headSize,
+              q_sub_matrix_data,
+              qStrideM,
+              k_sub_matrix_data,
+              kStrideN,
+              qk_data,
+              qk_widen_ptr);
+        } else {
+          for (int64_t seg = 0, packed = 0; seg < num_segments; ++seg) {
+            const int64_t seg_start = segments[2 * seg];
+            const int64_t seg_size = segments[2 * seg + 1] - seg_start;
+            const MaybeQuantizedMatrixData k_seg_data(
+                static_cast<const void*>(
+                    (const scalar_t*)(k_data) + i * kStrideB + j_kv * kStrideH +
+                    seg_start * kStrideN),
+                nullptr,
+                nullptr,
+                seg_size,
+                headSize,
+                k_quant_params_StrideN,
+                key.scalar_type());
+            _q_at_k_gemm<accum_t>(
+                qBlockSize,
+                seg_size,
+                headSize,
+                q_sub_matrix_data,
+                qStrideM,
+                k_seg_data,
+                kStrideN,
+                qk_data + packed,
+                qk_widen_ptr);
+            packed += seg_size;
+          }
+        }
 
         // Update coefficients with scaling, attention mask, and softmax.
         accum_t tmp_max = 0, tmp_sum = 0, exp_tmp = 0;
@@ -1212,15 +1390,29 @@ void cpu_flash_attention(
             continue;
           }
           if (has_attn_mask) {
-            vec::map2<accum_t>(
-                [scaling_factor](Vec x, Vec y) {
-                  return x * Vec(scaling_factor) + y;
-                },
-                qk_row,
-                qk_row,
-                mask_data + i * mStrideB + j * mStrideH + (m + row) * mStrideM +
-                    n,
-                num_valid);
+            const accum_t* mask_row =
+                mask_data + i * mStrideB + j * mStrideH + (m + row) * mStrideM;
+            const auto add_scaled_mask =
+                [&](accum_t* qk, int64_t key_start, int64_t size) {
+                  vec::map2<accum_t>(
+                      [scaling_factor](Vec x, Vec y) {
+                        return x * Vec(scaling_factor) + y;
+                      },
+                      qk,
+                      qk,
+                      mask_row + key_start,
+                      size);
+                };
+            if (segments == nullptr) {
+              add_scaled_mask(qk_row, n, num_valid);
+            } else {
+              for (int64_t seg = 0, packed = 0; seg < num_segments; ++seg) {
+                const int64_t seg_size =
+                    segments[2 * seg + 1] - segments[2 * seg];
+                add_scaled_mask(qk_row + packed, segments[2 * seg], seg_size);
+                packed += seg_size;
+              }
+            }
             // max per row
             tmp_max = vec::reduce_all<accum_t>(
                 [](Vec& x, Vec& y) { return vec::maximum(x, y); },
@@ -1266,7 +1458,7 @@ void cpu_flash_attention(
             // max[row] <- max
             qk_max_data[row] = tmp_max;
             // dst <- dst * exp_tmp
-            if (n > 0) {
+            if (!is_first_kv_block) {
               vec::map<accum_t>(
                   [exp_tmp](Vec x) { return x * Vec(exp_tmp); },
                   dst_data + row * headSize,
@@ -1324,20 +1516,57 @@ void cpu_flash_attention(
           }
         }
         // Calculate Softmax(q @ k.T) @ v
-        _qk_at_v_gemm<accum_t>(
-            qBlockSize,
-            headSize,
-            kvBlockSize,
-            qk_gemm_data,
-            kvBlockSize,
-            v_sub_matrix_data,
-            vStrideN,
-            dst_data,
-            headSize,
-            n == 0 ? static_cast<accum_t>(0) : static_cast<accum_t>(1),
-            buf_qdq_ptr,
-            widen_v,
-            use_fp32_qk_weights);
+        if (segments == nullptr) {
+          _qk_at_v_gemm<accum_t>(
+              qBlockSize,
+              headSize,
+              kvBlockSize,
+              qk_gemm_data,
+              kvBlockSize,
+              v_sub_matrix_data,
+              vStrideN,
+              dst_data,
+              headSize,
+              is_first_kv_block ? static_cast<accum_t>(0)
+                                : static_cast<accum_t>(1),
+              buf_qdq_ptr,
+              widen_v,
+              use_fp32_qk_weights);
+        } else {
+          const size_t qk_elem_size =
+              qk_gemm_data == qk_data ? sizeof(accum_t) : sizeof(scalar_t);
+          for (int64_t seg = 0, packed = 0; seg < num_segments; ++seg) {
+            const int64_t seg_start = segments[2 * seg];
+            const int64_t seg_size = segments[2 * seg + 1] - seg_start;
+            const MaybeQuantizedMatrixData v_seg_data(
+                static_cast<const void*>(
+                    (const scalar_t*)(v_data) + i * vStrideB + j_kv * vStrideH +
+                    seg_start * vStrideN),
+                nullptr,
+                nullptr,
+                seg_size,
+                headSize,
+                v_quant_params_StrideN,
+                value.scalar_type());
+            _qk_at_v_gemm<accum_t>(
+                qBlockSize,
+                headSize,
+                seg_size,
+                static_cast<const char*>(qk_gemm_data) + packed * qk_elem_size,
+                kvBlockSize,
+                v_seg_data,
+                vStrideN,
+                dst_data,
+                headSize,
+                is_first_kv_block && seg == 0 ? static_cast<accum_t>(0)
+                                              : static_cast<accum_t>(1),
+                buf_qdq_ptr,
+                widen_v,
+                use_fp32_qk_weights);
+            packed += seg_size;
+          }
+        }
+        is_first_kv_block = false;
       }
       // dst <- dst / sum[row]
       // reorder MHA output with strides

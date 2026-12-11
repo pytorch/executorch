@@ -102,7 +102,11 @@ struct GgmlEngineOptions {
   // Set: NaN ranks above every value, +inf included (below, for the smallest),
   // as eager does, at a NaN key map and a second argsort per topk.
   // Ops: topk, including the largest topk of an F32 last-dim softmax, which
-  // otherwise runs as llama.cpp's MoE router.
+  // otherwise runs as ggml's MoE router. A largest top 1 of rows of 64 to
+  // 2^24 values is an argmax: by default ggml_argmax, the reference runtime's
+  // greedy pick, which returns the last tied maximum on the CPU and an
+  // unspecified one on GPUs, and an unspecified index for a row holding NaN
+  // (0 for a row of only NaN); set, eager's first maximum or first NaN.
   bool exact_topk_for_testing = false;
   // Testing only. Default (false): tanh GELU is ggml_gelu, as in llama.cpp;
   // ggml-cpu reads it from an F16 table, a few 1e-4 off eager in F32.
@@ -116,7 +120,8 @@ struct GgmlEngineOptions {
   // RMS from eager; CUDA and HIP flash attention reads F16 keys and values
   // either way. Set: the CPU's flash attention reads F32 keys and values as
   // they are. Ops: scaled_dot_product_attention, the custom SDPA and
-  // update_and_attend; all backends.
+  // update_and_attend; all backends. Quantized off-graph K/V are converted to
+  // F32 before attention.
   bool f32_attention_kv_for_testing = false;
   // Testing only. Default (false): on CUDA and HIP, a mutable F32 buffer that
   // starts zeroed, that only row writes update and that only attention reads
@@ -125,7 +130,8 @@ struct GgmlEngineOptions {
   // F16 rows written once round them, so results match while decoding moves
   // half the cache bytes; a cache an attention without a GPU kernel reads
   // stays F32. Set: KV caches stay F32. In-graph caches only: an off-graph
-  // cache takes its storage from CacheConfig::kv_dtype. Ops: KV-cache buffers
+  // cache takes its storage from CacheConfig::kv_dtype and
+  // CacheConfig::layer_storage. Ops: KV-cache buffers
   // read by scaled_dot_product_attention and the custom SDPA; CUDA and HIP
   // only.
   bool f32_gpu_kv_cache_for_testing = false;
@@ -133,8 +139,15 @@ struct GgmlEngineOptions {
   // once, when the executable is compiled, and every call reads their
   // results. False (testing only): they are computed on every call.
   bool fold_constants = true;
+  // Default (true): compile reads every page of the constants a CPU device
+  // reads in place from a mapped package (in_place_constant_bytes), so calls
+  // do not fault them in from disk. False: their pages are read on first use,
+  // which compiles faster and slows the first calls on a cold page cache.
+  // Affects only those constants.
+  bool prefault_mapped_constants = true;
   // Ops: scaled_dot_product_attention, the custom SDPA and
-  // kvcache.update_and_attend.
+  // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
+  // F32 before attention.
   GgmlFlashAttention flash_attention = GgmlFlashAttention::Auto;
 };
 
@@ -149,6 +162,7 @@ class GgmlEngineHost final : public EngineHost {
 
   const std::string& name() const override;
   const std::string& device_name() const override;
+  ScalarType default_kv_dtype() const override;
 
   std::unique_ptr<EngineContext> create_context(
       std::shared_ptr<const Program> program,
@@ -161,12 +175,56 @@ class GgmlEngineHost final : public EngineHost {
       std::shared_ptr<const Package> package,
       const EngineContextOptions& options) override;
 
+  void validate_execution_policy(
+      const EngineExecutionPolicy& policy,
+      std::optional<ScalarType> offgraph_kv_dtype) const override;
+  std::unique_ptr<EngineContext> create_context_with_policy(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& bindings,
+      const EngineExecutionPolicy& policy) override;
+
+  // Rows in the memory of the device this host's contexts run on. An output
+  // writes at most 2^32 - 1 values into one per execute, on every device.
+  std::shared_ptr<RowsBuffer> create_rows_buffer(
+      ScalarType dtype,
+      int64_t rows,
+      int64_t row_elements) override;
+  void copy_rows(
+      const RowsBuffer& from,
+      RowRange rows,
+      RowsBuffer& to,
+      int64_t first_row) override;
+
+  // Shares constants another context of this host exported: a candidate whose
+  // local constant has the source's metadata and package bytes, and whose
+  // bindings would load exactly what the source holds (not, for example,
+  // under another dequantization option), uses the source's tensor; the
+  // others load from `package`, or throw under SharePolicy::kRequired.
+  std::unique_ptr<EngineContext> create_context_sharing_constants(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options,
+      SharedConstantCandidates candidates) override;
+  std::unique_ptr<EngineContext> create_context_sharing_constants_with_policy(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& options,
+      SharedConstantCandidates candidates,
+      const EngineExecutionPolicy& policy) override;
+
   std::unique_ptr<GgmlEngineContext> create_ggml_context(
       std::shared_ptr<const Program> program,
       std::shared_ptr<const Package> package,
       const EngineContextOptions& options = {});
 
  private:
+  std::unique_ptr<GgmlEngineContext> create_ggml_context_impl(
+      std::shared_ptr<const Program> program,
+      std::shared_ptr<const Package> package,
+      const EngineContextOptions& bindings,
+      const EngineExecutionPolicy& policy);
+
   struct Impl;
 
   explicit GgmlEngineHost(std::unique_ptr<Impl> impl);
@@ -178,12 +236,34 @@ class GgmlEngineContext final : public EngineContext {
  public:
   ~GgmlEngineContext() override;
 
+  // Lends constants that are self-contained, a plain or packed (GGUF) tensor,
+  // and that this context loaded itself; one whose values depend on other
+  // constants, such as an AffineGroup weight and its scales, is refused, and
+  // one used from another context's storage is lent only by that context.
+  std::shared_ptr<const SharedConstants> export_constants(
+      const std::vector<std::string>& data_keys) const override;
+  std::vector<std::string> shared_constant_keys() const override;
+
   size_t materialized_constant_bytes() const;
+  // The CPU threads its executables' CPU backends run on, from the host's
+  // options and the context's execution policy; 0: ggml's default.
+  int cpu_threads() const;
+  // Bytes of the distinct constants bound to another context's storage
+  // rather than loaded; materialized_constant_bytes() excludes them.
+  size_t deduped_constant_bytes() const;
   // Constant bytes copied onto the heap on their way into ggml buffers, rather
   // than read in place from the package.
   size_t heap_copied_constant_bytes() const;
+  // Bytes of constants a CPU context binds in place in a mapped package, its
+  // own or the base an import reads, where its tensors read them, rather than
+  // loads into its own buffers;
+  // materialized_constant_bytes() excludes them.
+  size_t in_place_constant_bytes() const;
   // Bytes of F32 KV caches stored in F16 (see f32_gpu_kv_cache_for_testing).
   size_t f16_kv_cache_bytes() const;
+  // Bytes of the off-graph KV cache storage the context binds, as allocated
+  // so far; 0 when it binds none.
+  size_t offgraph_kv_cache_bytes() const;
   // Bytes of the compute buffers every executable of the context shares, and
   // how often they grew: once per method whose worst case needs more room.
   size_t compute_buffer_bytes() const;
@@ -199,7 +279,9 @@ class GgmlEngineContext final : public EngineContext {
       std::shared_ptr<const Package> package,
       GgmlEngineOptions options,
       std::shared_ptr<executorch::extension::llm::cache::Cache> cache,
-      GgmlKvCache kv_cache);
+      GgmlKvCache kv_cache,
+      const void* host);
+  void share_constants(const SharedConstantCandidates& candidates);
 
   std::unique_ptr<EngineExecutable> compile_method(
       const Method& method) override;

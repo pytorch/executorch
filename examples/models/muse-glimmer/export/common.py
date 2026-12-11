@@ -35,37 +35,87 @@ def has_torchao_8da4w_weights(model: nn.Module) -> bool:
 
 
 def validate_torchao_export(
-    backend: str, activation_dtype: torch.dtype, *, use_offgraph_kv_cache: bool
+    backend: str,
+    activation_dtype: torch.dtype,
+    *,
+    use_offgraph_kv_cache: bool,
+    dflash: bool = False,
+    vision: bool = False,
 ) -> None:
     """Check the supported serving configuration for packed 8da4w export."""
     if not use_offgraph_kv_cache:
         raise ValueError("TorchAO 8da4w export requires --use-offgraph-kv-cache")
     if activation_dtype != torch.bfloat16:
         raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
-    if backend != "mlx":
+    if backend not in ("cuda", "mlx"):
         raise NotImplementedError(
             f"TorchAO 8da4w PTE export for {backend} is not implemented"
+        )
+    if backend == "cuda" and (dflash or vision):
+        raise NotImplementedError(
+            "TorchAO 8da4w CUDA export supports the text decoder only, without "
+            "a DFlash draft or a vision encoder"
         )
 
 
 def transform_torchao_model_for_mlx(model) -> None:
+    """Route the packed linears to ``mlx::packed_8da4w_linear``, or to its Helion
+    lowering once ``packed_int4_linear_helion.load_kernels`` has run."""
     from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
-        packed_int4_linear,
+        packed_8da4w_linear,
+    )
+    from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear_helion import (
+        kernels_loaded,
+        packed_8da4w_linear_helion,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
         replace_8da4w_weights,
     )
 
-    replace_8da4w_weights(model, packed_linear=packed_int4_linear)
+    linear = packed_8da4w_linear_helion if kernels_loaded() else packed_8da4w_linear
+
+    def mlx_linear(x, codes, scale, offset):
+        # The eager decoder also accepts FP32 and rounds it to BF16 before A8.
+        if x.dtype == torch.float32:
+            x = x.bfloat16()
+        return linear(x, codes, scale, offset)
+
+    replace_8da4w_weights(model, packed_linear=mlx_linear, quantize_activations=False)
 
 
-def activation_dtype_for_cli(parser, args, *, torchao_flag=None):
+def add_torchao_helion_argument(parser, torchao_flag: str) -> None:
+    parser.add_argument(
+        "--torchao-helion-kernels",
+        metavar="JSON",
+        help=f"With {torchao_flag}: lower the packed linears to the Helion kernels "
+        "of this file (backends/mlx/helion/tools/generate_packed_int4_kernels.py "
+        "output), for the GPU they were pinned for, where it has them.",
+    )
+
+
+def load_torchao_helion_kernels(parser, args, torchao_dir) -> None:
+    if args.torchao_helion_kernels is None:
+        return
+    if torchao_dir is None:
+        parser.error("--torchao-helion-kernels needs a TorchAO 8da4w checkpoint.")
+    from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear_helion import (
+        load_kernels,
+    )
+
+    load_kernels(args.torchao_helion_kernels)
+
+
+def activation_dtype_for_cli(parser, args, *, torchao_flag=None, dflash=False):
     default = "bfloat16" if torchao_flag or args.backend != "mlx" else "float16"
     dtype = ACTIVATION_DTYPES[args.activation_dtype or default]
     if torchao_flag:
         try:
             validate_torchao_export(
-                args.backend, dtype, use_offgraph_kv_cache=args.use_offgraph_kv_cache
+                args.backend,
+                dtype,
+                use_offgraph_kv_cache=args.use_offgraph_kv_cache,
+                dflash=dflash,
+                vision=args.mmproj is not None,
             )
         except (ValueError, NotImplementedError) as error:
             parser.error(f"{torchao_flag}: {error}")

@@ -252,7 +252,10 @@ def export_dflash(
         raise ValueError("Choose exactly one draft checkpoint")
     if target_torchao is not None:
         common.validate_torchao_export(
-            backend, activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+            backend,
+            activation_dtype,
+            use_offgraph_kv_cache=use_offgraph_kv_cache,
+            dflash=True,
         )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
@@ -1294,6 +1297,7 @@ def main() -> None:
 
     add_kv_layout_arguments(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
+    common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
     logging.basicConfig()
     logging.getLogger("executorch.backends.cuda.cuda_backend").setLevel(logging.INFO)
@@ -1306,7 +1310,9 @@ def main() -> None:
         parser,
         args,
         torchao_flag="--target-torchao" if args.target_torchao else None,
+        dflash=True,
     )
+    common.load_torchao_helion_kernels(parser, args, args.target_torchao)
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
     if args.backend == "cuda" and (args.target_mlx or args.draft_mlx):

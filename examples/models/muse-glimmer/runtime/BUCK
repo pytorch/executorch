@@ -1,4 +1,8 @@
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//third-party/llama.cpp:ggml_ci.bzl", "ggml_ci_labels")
+load("@fbsource//xplat/executorch/backends/native/runtime/engine:targets.bzl", "CPU_COMPAT", "CUDA_COMPAT", "HIP_COMPAT")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
@@ -66,4 +70,152 @@ fbcode_target(
         "//executorch/extension/tensor:tensor",
     ],
     external_deps = [("cuda", None, "cuda-lazy")],
+)
+
+# Text-only serving on the native ggml engine, one variant per ggml backend
+# set: the preparation without CUDA, the backend factory with the native
+# executor, and the batching runner and worker.
+_NATIVE_VARIANTS = [
+    {"suffix": "", "engine": "cpu", "compat": CPU_COMPAT},
+    {
+        "suffix": "_cuda",
+        "engine": "cuda",
+        "compat": CUDA_COMPAT,
+        "deps": ["fbsource//third-party/llama.cpp:ggml_base[prefer-shared]"],
+        "visibility": ["PUBLIC"],
+        "external_deps": [("cuda", None, "cuda_driver_api-lazy")],
+    },
+    {"suffix": "_hip", "engine": "hip", "compat": HIP_COMPAT},
+    # ET_LOG compiled out, as in some release builds, for native_startup_test.
+    {
+        "suffix": "_log_off",
+        "engine": "cpu",
+        "compat": CPU_COMPAT,
+        "preprocessor_flags": ["-DET_LOG_ENABLED=0"],
+    },
+]
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "muse_glimmer_batching_preparation_native",
+    srcs = [
+        "embedding_materializer.cpp",
+        "engine/muse_glimmer_vision_runtime.cpp",
+        "prompt_preparation.cpp",
+    ],
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = [
+        "embedding_materializer.h",
+        "engine/muse_glimmer_vision_runtime.h",
+        "prompt_preparation.h",
+    ],
+    deps = [
+        "//executorch/examples/models/muse-glimmer/vision:preprocess",
+        "//executorch/runtime/platform:platform",
+        "//pytorch/tokenizers:headers",
+    ],
+    exported_deps = [
+        "fbsource//third-party/nlohmann-json:nlohmann-json",
+        "//executorch/extension/llm/serving:serving_runtime",
+        "//executorch/extension/module:module",
+        "//executorch/extension/tensor:tensor",
+    ],
+)
+
+[
+    fbcode_target(
+        _kind = runtime.cxx_library,
+        name = "muse_glimmer_batching_runtime_native" + v["suffix"],
+        srcs = [
+            "backend_factory.cpp",
+            "runners/batching_bootstrap.cpp",
+        ],
+        header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+        exported_headers = [
+            "backend_factory.h",
+            "runners/batching_bootstrap.h",
+        ],
+        labels = ggml_ci_labels(v["engine"]),
+        preprocessor_flags = ["-DEXECUTORCH_BUILD_NATIVE"] + v.get("preprocessor_flags", []),
+        deps = [
+            "//executorch/backends/native/llm/batching:native_executor",
+            "//executorch/backends/native/llm/dflash:native_dflash_executor",
+            "//executorch/backends/native/runtime/engine:ggml_engine_" + v["engine"],
+            "//executorch/extension/llm/runner:runner_lib",
+            "//executorch/runtime/platform:platform",
+            "//pytorch/tokenizers:hf_tokenizer",
+            "//pytorch/tokenizers:regex_lookahead",
+        ] + v.get("deps", []),
+        exported_deps = [
+            ":muse_glimmer_batching_preparation_native",
+            "//executorch/extension/llm/batching:batching",
+            "//executorch/extension/llm/cache:kv_cache",
+            "//executorch/extension/llm/serving:serving_runtime",
+            "//pytorch/tokenizers:headers",
+        ],
+        external_deps = ["gflags"] + v.get("external_deps", []),
+        visibility = v.get("visibility", []),
+        **v["compat"]
+    )
+    for v in _NATIVE_VARIANTS
+]
+
+[
+    fbcode_target(
+        _kind = runtime.cxx_binary,
+        name = "muse_glimmer_batching_" + kind + "_native" + v["suffix"],
+        srcs = ["runners/muse_glimmer_batching_" + kind + ".cpp"],
+        deps = [":muse_glimmer_batching_runtime_native" + v["suffix"]] +
+               (["//executorch/examples/llm_server/cpp:multiplexed_worker"] if kind == "worker" else []),
+        external_deps = ["gflags", "nlohmann_json"],
+        labels = ggml_ci_labels(v["engine"]),
+        **v["compat"]
+    )
+    for v in _NATIVE_VARIANTS
+    if v["engine"] != "cuda"
+    for kind in ["runner", "worker"]
+]
+
+[
+    runtime.export_file(
+        name = "muse_glimmer_batching_" + kind + "_src",
+        src = "runners/muse_glimmer_batching_" + kind + ".cpp",
+        visibility = ["PUBLIC"],
+    )
+    for kind in ["runner", "worker"]
+]
+
+runtime.export_file(
+    name = "test_native_startup.py",
+    src = "test_native_startup.py",
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = python_unittest,
+    name = "native_startup_test",
+    srcs = ["test_native_startup.py"],
+    env = {
+        "ET_NATIVE_BATCHING_RUNNER": "$(location :muse_glimmer_batching_runner_native)",
+        "ET_NATIVE_BATCHING_WORKER": "$(location :muse_glimmer_batching_worker_native)",
+        "ET_NATIVE_BATCHING_WORKER_LOG_OFF": "$(location :muse_glimmer_batching_worker_native_log_off)",
+        "ET_NATIVE_DFLASH_FIXTURES": "$(location //executorch/backends/native/test/llm/dflash:dflash_fixtures)",
+    },
+    **CPU_COMPAT
+)
+
+# The same tests with the ggml HIP worker on its GPU.
+fbcode_target(
+    _kind = python_unittest,
+    name = "native_startup_test_hip",
+    srcs = ["test_native_startup.py"],
+    env = {
+        "ET_NATIVE_BATCHING_DEVICE": "gpu",
+        "ET_NATIVE_BATCHING_RUNNER": "$(location :muse_glimmer_batching_runner_native_hip)",
+        "ET_NATIVE_BATCHING_WORKER": "$(location :muse_glimmer_batching_worker_native_hip)",
+        "ET_NATIVE_DFLASH_FIXTURES": "$(location //executorch/backends/native/test/llm/dflash:dflash_fixtures)",
+    },
+    labels = ggml_ci_labels("hip"),
+    remote_execution = re_test_utils.remote_execution(platform = "amd-gpu", subplatform = "MI300"),
+    **HIP_COMPAT
 )

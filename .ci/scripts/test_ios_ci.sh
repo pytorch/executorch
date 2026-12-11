@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -93,8 +94,9 @@ mv $MODEL_NAME*.pte "$APP_PATH/Resources/Models/MobileNet/"
 
 say "Downloading Labels"
 
-curl --retry 3 --retry-all-errors https://raw.githubusercontent.com/pytorch/hub/master/imagenet_classes.txt \
-  -o "$APP_PATH/Resources/Models/MobileNet/imagenet_classes.txt"
+source "$(dirname "${BASH_SOURCE[0]}")/utils.sh"
+download_url https://raw.githubusercontent.com/pytorch/hub/master/imagenet_classes.txt \
+  "$APP_PATH/Resources/Models/MobileNet/imagenet_classes.txt"
 
 say "Creating Simulator"
 

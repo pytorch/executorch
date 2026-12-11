@@ -313,15 +313,7 @@ class VgfRepr {
     return result;
   }
 
-  ~VgfRepr() {
-    wait_for_device_idle_locked();
-    free_vgf();
-    if (vk_pipeline_cache != VK_NULL_HANDLE) {
-      // This cache is private to the representation.
-      vkDestroyPipelineCache(vk_device, vk_pipeline_cache, nullptr);
-      vk_pipeline_cache = VK_NULL_HANDLE;
-    }
-  }
+  ~VgfRepr();
 
  private:
   // false after terminal cleanup; the DelegateHandle remains valid only

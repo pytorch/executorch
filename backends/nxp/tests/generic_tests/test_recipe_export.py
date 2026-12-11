@@ -201,6 +201,27 @@ class TestNeutronRecipeConfigFlags:
             tmp_path.iterdir()
         ), "No intermediate files written to intermediates_dir."
 
+        try:
+            from executorch.devtools.visualization.visualization_utils import (  # noqa F401
+                visualize_with_clusters,
+            )
+        except ImportError:
+            pytest.skip("The `model_explorer` package is required to dump the graph.")
+
+        assert (
+            tmp_path / "model_partitioned_0.json"
+        ).is_file(), "The partitioned graph was not written to intermediates_dir."
+
+    def test_no_intermediates_dir(self, tmp_path, monkeypatch):
+        """Without intermediates_dir, the partitioned graph is not written anywhere."""
+        monkeypatch.chdir(tmp_path)
+        model = SimpleCNN()
+        rc = NeutronRecipeConfig(INPUT_SHAPE)
+        _run_export(model, rc)
+        assert not list(
+            tmp_path.rglob("model_partitioned*.json")
+        ), "The partitioned graph was dumped even though intermediates_dir is not set."
+
     def test_fetch_constants_to_sram_flag(self, mocker):
         """fetch_constants_to_sram=True reaches the NeutronPartitioner used during export."""
         model = SimpleCNN()

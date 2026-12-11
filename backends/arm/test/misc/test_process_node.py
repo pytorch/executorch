@@ -8,15 +8,14 @@ from typing import cast
 
 import numpy as np
 import torch
-import tosa_serializer as ts
 from executorch.backends.arm.process_node import _add_const, process_placeholder
 from executorch.backends.arm.tosa.constant_pool import TosaSerializerWithConstantPool
 from executorch.backends.arm.tosa.mapping import TosaArg, TosaSpecialDtype
 from executorch.backends.arm.tosa.specification import TosaSpecification
 from executorch.exir import to_edge
 from torch._export.utils import is_param
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
-from tosa_serializer.numpy_utils import pack_6bit_array
+from tosa_tools import tosa_serializer as ts
+from tosa_tools.tosa_serializer.numpy_utils import pack_6bit_array
 
 
 class Int32BiasModule(torch.nn.Module):
@@ -116,17 +115,13 @@ def test_add_const_fp4_in_packed_storage() -> None:
 
     _add_const(tosa_graph, packed_values, tosa_arg, name="fp4_weight")
 
-    graph = TosaGraph.GetRootAs(bytes(tosa_graph.serialize()), 0)
-    block = graph.Regions(0).Blocks(0)
-    tensors = {
-        block.Tensors(index).Name().decode(): block.Tensors(index)
-        for index in range(block.TensorsLength())
-    }
-    tensor = tensors["fp4_weight"]
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(tosa_graph.serialize()))
+    tensor = graph.regions[0].basicBlocks[0].tensors["fp4_weight"]
 
-    assert tensor.Type() == ts.DType.FP4E2M1
-    assert [tensor.Shape(index) for index in range(tensor.ShapeLength())] == [1, 1, 8]
-    assert [tensor.Data(index) for index in range(tensor.DataLength())] == [
+    assert tensor.dtype == ts.DType.FP4E2M1
+    assert tensor.shape == [1, 1, 8]
+    assert tensor.data == [
         0xDE,
         0xFE,
         0x6D,
@@ -145,24 +140,14 @@ def _test_add_const_fp6_in_packed_storage(dtype: int) -> None:
 
     _add_const(tosa_graph, values, tosa_arg, name="fp6_weight")
 
-    graph = TosaGraph.GetRootAs(bytes(tosa_graph.serialize()), 0)
-    block = graph.Regions(0).Blocks(0)
-    tensors = {
-        block.Tensors(index).Name().decode(): block.Tensors(index)
-        for index in range(block.TensorsLength())
-    }
-    tensor = tensors["fp6_weight"]
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(tosa_graph.serialize()))
+    tensor = graph.regions[0].basicBlocks[0].tensors["fp6_weight"]
 
-    assert tensor.Type() == dtype
-    assert [tensor.Shape(index) for index in range(tensor.ShapeLength())] == [
-        1,
-        1,
-        32,
-    ]
-    assert tensor.DataLength() == 24
-    assert [tensor.Data(index) for index in range(tensor.DataLength())] == (
-        pack_6bit_array(values).reshape(-1).tolist()
-    )
+    assert tensor.dtype == dtype
+    assert tensor.shape == [1, 1, 32]
+    assert len(tensor.data) == 24
+    assert tensor.data == pack_6bit_array(values).reshape(-1).tolist()
 
 
 def test_add_const_fp6e2m3_in_packed_storage() -> None:

@@ -45,6 +45,7 @@ from executorch.backends.cadence.aot.quantizer.quantizer import (
     CadenceDefaultQuantizer,
     CadenceFusedConvReluQuantizer,
     CadenceQuantizer,
+    CadenceW8A32MixedQuantizer,
     qconfig_A8W8sym,
 )
 from executorch.backends.cadence.aot.typing_stubs import expand
@@ -2142,6 +2143,67 @@ class ConvBNReluEndToEndFusionTest(unittest.TestCase):
         fused = compiler.apply_pre_edge_transform_passes(exported, quantizer)
         cadence_prog = compiler._lower_ep_to_cadence(fused)
         self._assert_fused_conv_no_bn(cadence_prog.exported_program().graph_module)
+
+
+class MixedW8A32EndToEndTest(unittest.TestCase):
+    """The W8A32 quantizer fuses each op it supports, and the result runs."""
+
+    class TransposeConv2dModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose2d(
+                4, 8, kernel_size=(1, 3), stride=(1, 2)
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    class Conv2dModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv2d(4, 8, kernel_size=(1, 3), stride=(1, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    @parameterized.expand(
+        [
+            (
+                "transpose_conv2d",
+                TransposeConv2dModel,
+                (1, 4, 1, 8),
+                "cadence.quantized_w8a32_transpose_conv2d",
+            ),
+            (
+                "conv2d",
+                Conv2dModel,
+                (1, 4, 1, 8),
+                "cadence.quantized_w8a32_conv2d",
+            ),
+        ]
+    )
+    def test_fuses_and_tracks_float(
+        self,
+        _: str,
+        model_class: type[torch.nn.Module],
+        shape: tuple[int, ...],
+        fused_op: str,
+    ) -> None:
+        torch.manual_seed(0)
+        model = model_class().eval()
+        inputs = (torch.randn(shape),)
+
+        fused = compiler.quantize_pt2(model, inputs, CadenceW8A32MixedQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+
+        targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertTrue(any(fused_op in t for t in targets), targets)
+        output = gm(*inputs)
+        expected = model(*inputs)
+        rel_rms = (output - expected).pow(2).mean().sqrt() / expected.std()
+        self.assertLess(
+            rel_rms, 0.1, f"quantized output does not track float: {rel_rms}"
+        )
 
 
 class PerTensorRequantEndToEndTest(unittest.TestCase):

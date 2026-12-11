@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "MLXCacheKernels.h"
 #include "MLXLoader.h"
 
 #include <mlx/array.h>
@@ -149,12 +150,18 @@ struct MutableBufferData {
 };
 
 class MLXCache; // off-graph KV cache op face (MLXCache.h)
+class MLXCacheStaging; // its staging face (MLXCache.h)
 
 struct ExecutionState {
   const MLXProgram* program{nullptr};
   const ConstantData* constants{nullptr}; // Shared, read-only
   MutableBufferData* mutable_buffers{nullptr}; // Per-handle, persistent
   MLXCache* cache{nullptr}; // Per-session off-graph KV cache; survives reset()
+  // The cache's staging face, which pinned cache kernels need; null when it
+  // has none.
+  MLXCacheStaging* staging{nullptr};
+  // The built-in cache kernel chains for this GPU (MLXCacheKernels.h).
+  std::vector<const CacheAttentionKernel*> cache_kernels;
 
   // Per-execution tensors: inputs, outputs, temps (NOT constants or mutable
   // buffers)
@@ -193,6 +200,11 @@ struct ExecutionState {
       const MetalKernelNode*,
       const ::mlx::core::fast::CustomKernelFunction*>
       metal_kernel_of_node;
+  // The kernel function of each built-in cache kernel launch that has run.
+  std::unordered_map<
+      const CacheKernelLaunch*,
+      ::mlx::core::fast::CustomKernelFunction>
+      cache_kernel_functions;
 
   void bind(
       const MLXProgram& prog,

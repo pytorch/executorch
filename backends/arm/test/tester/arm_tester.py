@@ -408,6 +408,14 @@ class ArmTester(tester.Tester):
         self.use_portable_ops = use_portable_ops
         self.timeout = timeout
 
+    def dump_debug_info(
+        self,
+        debug_mode: ArmCompileSpec.DebugMode | list[ArmCompileSpec.DebugMode] | None,
+    ):
+        """Enable debug features to debug info during lowering."""
+        self.compile_spec.dump_debug_info(debug_mode)
+        return self
+
     @no_type_check
     def quantize(
         self,

@@ -32,9 +32,11 @@ from executorch.backends.cadence.aot.quantizer.patterns import (
     MatmulPattern,
     MaxPool2dPattern,
     MaxPool2dWithoutIndicesPattern,
+    MixedW8A32Conv2dPattern,
     MixedW8A32ConvPattern,
     MixedW8A32GruPattern,
     MixedW8A32LinearPattern,
+    MixedW8A32TransposeConv2dPattern,
     QuantizationPattern,
     ReluPattern0,
     ReluPattern1,
@@ -507,7 +509,15 @@ class CadenceW8A32MixedQuantizer(CadenceQuantizer):
             CadenceAtenQuantizer(MixedW8A32ConvPattern(), qconfig_A32W8sym_127)
         )
         quantizers.append(
+            CadenceAtenQuantizer(MixedW8A32Conv2dPattern(), qconfig_A32W8sym_127)
+        )
+        quantizers.append(
             CadenceAtenQuantizer(MixedW8A32GruPattern(), qconfig_A32W8sym_127)
+        )
+        quantizers.append(
+            CadenceAtenQuantizer(
+                MixedW8A32TransposeConv2dPattern(), qconfig_A32W8sym_127
+            )
         )
         super().__init__(quantizers)
 

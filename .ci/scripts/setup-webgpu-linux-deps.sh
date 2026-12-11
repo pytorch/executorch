@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +21,8 @@
 # Local/rig override: set DAWN_PREBUILT_DIR=<dir containing lib64/cmake/Dawn> to
 # skip the Dawn download.
 set -ex
+
+source "$(dirname "${BASH_SOURCE[0]}")/utils.sh"
 
 # --- pinned versions (bump rev+sha together when upgrading Dawn) --------------
 DAWN_TAG="${DAWN_TAG:-v20260423.175430}"
@@ -63,9 +66,7 @@ fi
 mkdir -p "${_dawn_dir}"
 if [[ ! -d "${_dawn_dir}/lib64/cmake/Dawn" ]]; then
   _dawn_tar="/tmp/Dawn-${DAWN_REV}-ubuntu-latest-Release.tar.gz"
-  curl --silent --show-error --location --fail --retry 3 --retry-all-errors \
-    --output "${_dawn_tar}" \
-    "https://github.com/google/dawn/releases/download/${DAWN_TAG}/Dawn-${DAWN_REV}-ubuntu-latest-Release.tar.gz"
+  download_url "https://github.com/google/dawn/releases/download/${DAWN_TAG}/Dawn-${DAWN_REV}-ubuntu-latest-Release.tar.gz" "${_dawn_tar}"
   echo "${DAWN_SHA256}  ${_dawn_tar}" | sha256sum -c -
   # archive top dir is Dawn-<rev>-ubuntu-latest-Release/{lib64,include,bin}
   tar -C "${_dawn_dir}" --strip-components=1 -xzf "${_dawn_tar}"
@@ -80,8 +81,7 @@ if [[ ! -d "${_ss_dir}/build" ]]; then
   # mirrors the gha-artifacts download-or-build pattern in .ci/scripts/utils.sh.
   _ss_key="swiftshader-${SWIFTSHADER_REV}-ubuntu-latest"
   _ss_cache_url="https://gha-artifacts.s3.us-east-1.amazonaws.com/cached_artifacts/pytorch/executorch/webgpu/${_ss_key}.tar.gz"
-  if curl --silent --show-error --location --fail --retry 3 --retry-all-errors \
-      --output "/tmp/${_ss_key}.tar.gz" "${_ss_cache_url}"; then
+  if download_url "${_ss_cache_url}" "/tmp/${_ss_key}.tar.gz"; then
     # Cache hit: restore the prebuilt build/ tree (ICD + libs).
     mkdir -p "${_ss_dir}/build"
     tar -C "${_ss_dir}/build" -xzf "/tmp/${_ss_key}.tar.gz"
