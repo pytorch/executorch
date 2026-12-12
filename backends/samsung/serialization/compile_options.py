@@ -54,6 +54,7 @@ class EnnExecuTorchOptions:
 
 ENN_COMPILE_OPTION_TITLE = "enn_compile_options"
 ENN_COMPILE_WEIGHT_BUFFER_HASH_ID = "enn_weight_buffer_hash_id"
+ENN_COMPILE_PACK_INT4 = "enn_pack_int4"
 COMPILE_OPTION_SCHEMA_NAME = "compile_options_def"
 
 
@@ -122,6 +123,11 @@ def gen_samsung_backend_compile_spec(
 
 def gen_samsung_backend_compile_weight_spec():
     return CompileSpec(ENN_COMPILE_WEIGHT_BUFFER_HASH_ID, b"")
+
+
+def gen_samsung_backend_compile_int4_spec():
+    """Store constants quantized to [-8, 7] as packed AINT4 instead of INT8."""
+    return CompileSpec(ENN_COMPILE_PACK_INT4, b"")
 
 
 def _convert_int_enum_values(json_dict: Dict, cls: type) -> Dict:
