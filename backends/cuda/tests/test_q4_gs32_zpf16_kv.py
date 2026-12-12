@@ -612,6 +612,73 @@ class FusedKNormTest(unittest.TestCase):
             _stored(k.transpose(1, 2), v.transpose(1, 2), EPS)
 
 
+# Compiles the fused-K-norm store for one GPU target in a fresh interpreter (its
+# own Triton cache), with quant_kv's HIP switch set as that target's PyTorch
+# build sets it; Triton needs no GPU for this.
+_COMPILE_STORE = """
+import sys
+import triton
+import triton.language as tl
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+from executorch.backends.cuda.triton.kernels import quant_kv
+
+backend, arch, warp_size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+quant_kv._HIP = tl.constexpr(backend == "hip")
+signature = {"K_ptr": "*bf16", "V_ptr": "*bf16", "POS_ptr": "*i64",
+             "COL_ptr": "*i64", "KS": "*u8", "VS": "*u8"}
+for side in "kv":
+    signature |= {f"stride_{side}{d}": "i64" for d in "bhtd"}
+signature |= {name: "i32" for name in ("H", "S", "rows", "columns")}
+signature |= {"eps": "fp32", "NORM_K": "constexpr", "D": "constexpr",
+              "ROW": "constexpr"}
+for D in (32, 128, 256):
+    source = ASTSource(
+        quant_kv._q4_gs32_zpf16_kv_store_kernel,
+        signature,
+        {"NORM_K": True, "D": D, "ROW": D // 2 + D // 8},
+    )
+    target = GPUTarget(backend, int(arch) if backend == "cuda" else arch, warp_size)
+    kernel = triton.compile(source, target=target, options={"num_warps": 1})
+    print(D, "rsqrt" in kernel.asm["ttir"])
+"""
+
+
+class FusedKNormCompileTest(unittest.TestCase):
+    """The store with the fused K norm compiles for CUDA and for ROCm: Triton's
+    HIP libdevice has no ``mul_rn``, so the norm's squares take an FMA there."""
+
+    def _compile(self, backend: str, arch: str, warp_size: int) -> None:
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        from triton.backends import backends
+
+        triton_backend = {"hip": "amd", "cuda": "nvidia"}[backend]
+        if triton_backend not in backends:
+            self.skipTest(f"Triton has no {triton_backend} backend")
+        with tempfile.TemporaryDirectory() as cache:
+            env = dict(os.environ, TRITON_CACHE_DIR=cache)
+            result = subprocess.run(
+                [sys.executable, "-c", _COMPILE_STORE, backend, arch, str(warp_size)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr[-4000:])
+        self.assertEqual(
+            result.stdout.split(), ["32", "True", "128", "True", "256", "True"]
+        )
+
+    def test_compiles_for_rocm_gfx950(self) -> None:
+        self._compile("hip", "gfx950", 64)
+
+    def test_compiles_for_cuda_sm80(self) -> None:
+        self._compile("cuda", "80", 32)
+
+
 @triton.jit
 def _decode_tile_kernel(
     ROWS,
