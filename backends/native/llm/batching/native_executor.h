@@ -4,6 +4,11 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file implements it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #pragma once
 
 // A batching Executor for a native-backend .ptn: the native counterpart of
@@ -150,6 +155,12 @@ class NativeExecutor final
   executorch::extension::llm::batching::Position frontier(
       executorch::extension::llm::batching::SessionId sid) const override;
   size_t max_step_rows() const override;
+  // Draws as a plain decode does, by the session's seed and the position.
+  bool samples_by_position() const override;
+  std::optional<executorch::extension::llm::batching::Token> sample(
+      executorch::extension::llm::batching::SessionId sid,
+      float* logits,
+      executorch::extension::llm::batching::Position position) override;
 
   // Native pairing API: create the drafter on the same host, using only
   // those loaded constants the engine proves identical to the draft's.
