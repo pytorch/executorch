@@ -228,6 +228,12 @@ class GGUFQuantizedEmbeddingHandler(PatternHandler):
 
     def __call__(self, P: MLXProgramBuilder, n: Node) -> Slot:
         assert n == self.head
+        # A table without rows has no row to clamp a bad token id to.
+        # supported() accepts it on purpose: declining the pattern would leave
+        # dequantize_gguf on the CPU, which has no kernel for it, so export
+        # stops here with a clear error instead.
+        if self.weight.meta["val"].shape[0] == 0:
+            raise ValueError("gguf embedding: the weight has no rows")
         indices_node = n.args[1]
         if self.ggml_type == "q6_k":
             from executorch.backends.mlx.custom_kernel_ops.gguf.q6k.embedding import (

@@ -221,8 +221,15 @@ inline void exec_take(const TakeNode& n, ExecutionState& st, StreamOrDevice s) {
       break;
     }
     case 2: { // Tid (tensor of indices)
+      const int size = x.shape(axis);
       const auto& indices = st.const_tensor_ref(n.index.tid);
-      st.set_tensor(n.out, take(x, indices, axis, s));
+      // An empty axis has no position to clamp to.
+      if (size == 0 && indices.size() != 0) {
+        throw std::runtime_error("Take: cannot take from an empty axis");
+      }
+      // Clamped like TakeAlongAxisNode: mlx::take would read out of range.
+      const auto clamped = clip(indices, array(-size), array(size - 1), s);
+      st.set_tensor(n.out, take(x, clamped, axis, s));
       break;
     }
     default:
@@ -1123,10 +1130,34 @@ exec_gather(const GatherNode& n, ExecutionState& st, StreamOrDevice s) {
   Shape slice_sizes(n.slice_sizes.begin(), n.slice_sizes.end());
   check_allocation_bounded(slice_sizes, x.dtype(), "gather");
 
+  // Clamped like ScatterNode: mlx::gather checks each slice size against its
+  // axis, but not the index values, so a bad index would read outside x. The
+  // clamp only keeps the start of a slice inside x, so a slice on an indexed
+  // axis must have size 1, which the handler always emits.
   std::vector<array> indices;
   indices.reserve(n.indices.size());
+  // The index tensors broadcast together, so one empty index means nothing is
+  // read. It is found before the loop below, so that an empty axis before the
+  // empty index does not throw.
+  bool reads_nothing = false;
   for (auto tid : n.indices) {
-    indices.push_back(st.const_tensor_ref(tid));
+    reads_nothing = reads_nothing || st.const_tensor_ref(tid).size() == 0;
+  }
+  for (size_t i = 0; i < n.indices.size(); ++i) {
+    const int axis = n.axes[i];
+    if (slice_sizes[static_cast<size_t>(axis)] != 1) {
+      throw std::runtime_error(
+          "GatherNode: slice size must be 1 on indexed axis " +
+          std::to_string(axis));
+    }
+    const int size = x.shape(axis);
+    // An empty axis has no position to clamp to, unless an empty index
+    // means nothing is read.
+    if (size == 0 && !reads_nothing) {
+      throw std::runtime_error("Gather: cannot gather from an empty axis");
+    }
+    indices.push_back(clip(
+        st.const_tensor_ref(n.indices[i]), array(-size), array(size - 1), s));
   }
 
   st.set_tensor(n.out, gather(x, indices, n.axes, slice_sizes, s));
@@ -1137,9 +1168,19 @@ inline void exec_scatter_add(
     ExecutionState& st,
     StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  const auto& indices = st.const_tensor_ref(n.indices);
+  const int axis =
+      normalize_axis(n.axis, static_cast<int>(x.ndim()), "ScatterAdd");
+  const int size = x.shape(axis);
+  if (size == 0) {
+    // x is empty, so there is nowhere to write.
+    st.set_tensor(n.out, x);
+    return;
+  }
+  // Clamped like ScatterNode: mlx::scatter_add_axis would write out of range.
+  const auto indices =
+      clip(st.const_tensor_ref(n.indices), array(-size), array(size - 1), s);
   const auto& updates = st.const_tensor_ref(n.updates);
-  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, n.axis, s));
+  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, axis, s));
 }
 
 inline void

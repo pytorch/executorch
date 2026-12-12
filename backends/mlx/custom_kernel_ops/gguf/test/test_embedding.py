@@ -67,6 +67,7 @@ class GGUFEmbeddingTest(OpTestCase):
         ggml_type: str = "q6_k",
         emit_direct_gguf: bool = True,
         uniform: bool = False,
+        bad_ids: bool = False,
     ):
         self.vocab = vocab
         self.K = K
@@ -74,12 +75,15 @@ class GGUFEmbeddingTest(OpTestCase):
         self.ggml_type = ggml_type
         self.emit_direct_gguf = emit_direct_gguf
         self.uniform = uniform
+        self.bad_ids = bad_ids
         shp = "x".join(str(d) for d in idx_shape)
         tag = f"gguf_embedding_{ggml_type}_v{vocab}_k{K}_idx{shp}"
         if not emit_direct_gguf:
             tag += "_mlx_native"
         if uniform:
             tag += "_merged"
+        if bad_ids:
+            tag += "_bad_ids"
         self.name = tag
 
     @classmethod
@@ -164,6 +168,27 @@ class GGUFEmbeddingTest(OpTestCase):
                 emit_direct_gguf=False,
                 uniform=True,
             ),
+            # Out-of-range and negative token ids through each fused kernel,
+            # and through the MLX-native gather.
+            cls(vocab=300, K=256, idx_shape=(10,), ggml_type="q4_k", bad_ids=True),
+            cls(vocab=300, K=256, idx_shape=(10,), ggml_type="q5_k", bad_ids=True),
+            cls(vocab=300, K=256, idx_shape=(10,), ggml_type="q6_k", bad_ids=True),
+            cls(
+                vocab=300,
+                K=256,
+                idx_shape=(10,),
+                ggml_type="q4_k",
+                emit_direct_gguf=False,
+                bad_ids=True,
+            ),
+            cls(
+                vocab=300,
+                K=256,
+                idx_shape=(10,),
+                ggml_type="q5_k",
+                emit_direct_gguf=False,
+                bad_ids=True,
+            ),
         ]
 
     def generate_test_files(self, verbose: bool = False):
@@ -182,6 +207,12 @@ class GGUFEmbeddingTest(OpTestCase):
         )
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        if self.bad_ids:
+            v = self.vocab
+            # 2**32 and -(2**32) - 1 land on the wrong end if a kernel narrows
+            # the id to 32 bits before it clamps.
+            ids = [v, 10 * v, -1, -v, -10 * v, 3, v - 1, 0, 2**32, -(2**32) - 1]
+            return (torch.tensor(ids),)
         torch.manual_seed(0)
         indices = torch.randint(0, self.vocab, self.idx_shape, dtype=torch.int64)
         return (indices,)
@@ -197,14 +228,19 @@ class GGUFEmbeddingTest(OpTestCase):
         return self.uniform
 
     def compute_expected_outputs(self, model, test_inputs):
+        ids = test_inputs[0]
+        if self.bad_ids:
+            # Eager raises on a bad id; the delegate clamps it like gather.
+            v = self.vocab
+            ids = ids.clamp(-v, v - 1) % v
         if self._native_fires():
             if model.weight.ggml_type == "q4_k":
                 weight = _q4k_mlx_native_dequant(model.weight, model.weight.orig_dtype)
             else:
                 weight = _mlx_native_dequant(model.weight, model.weight.orig_dtype)
-            out = torch.nn.functional.embedding(test_inputs[0], weight)
+            out = torch.nn.functional.embedding(ids, weight)
             return [out.to(model.weight.orig_dtype)]
-        return model(*test_inputs)
+        return model(ids)
 
 
 def _main() -> None:  # noqa: C901

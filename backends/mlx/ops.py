@@ -1384,6 +1384,8 @@ def _embedding_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     )
     w, x = args[0], args[1]
     # padding_idx (args[2] if present) is ignored - only affects gradients
+    # Unlike eager, a bad id does not raise: TakeNode clamps it on the device,
+    # so a negative id counts from the end.
     out = P.make_or_get_slot(n)
     P.emit(
         TakeNode(
@@ -2496,6 +2498,11 @@ def _constant_mask_as_positions(
 
 @REGISTRY.register(target=[torch.ops.aten.index.Tensor])
 def _index_handler(P: MLXProgramBuilder, n: Node) -> Slot:
+    """Handle aten.index.Tensor - x[idx] and x[i, j] with index tensors.
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1]. A negative index counts from the end, as in eager.
+    """
     args = P.args(n)
     require_args(args, 2, 2, "aten.index.Tensor")
     require_kwargs(P.kwargs(n), set(), "aten.index.Tensor")
@@ -2626,6 +2633,10 @@ def _index_select_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     index_select(input, dim, index) returns input.take(index, axis=dim).
     Unlike select (which takes a scalar index and removes the dim),
     index_select takes a tensor of indices and preserves the dim.
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1], so a negative index counts from the end. A non-empty
+    take from an empty axis still raises.
     """
     args = P.args(n)
     require_args(args, 3, 3, "aten.index_select")
@@ -2749,6 +2760,10 @@ def _scatter_add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     scatter_add(self, dim, index, src) -> Tensor
 
     Maps to mlx::scatter_add_axis(a, indices, updates, axis).
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1], so a negative index counts from the end. If the axis is
+    empty, the runtime returns self unchanged.
     """
     args = P.args(n)
     require_args(args, 4, 4, "aten.scatter_add")
