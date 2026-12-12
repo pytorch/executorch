@@ -5761,15 +5761,19 @@ def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten.sort - sort elements along an axis.
 
     Returns (values, indices) as a tuple of output slots.
+
+    `aten.sort.stable` is deliberately not registered: it is outside the core
+    ATen opset, so a graph that keeps it fails the core-aten verifier before
+    it ever reaches this backend. MLX's sort is stable anyway, so callers that
+    need a stable order get one from `aten.sort.default`.
     """
     args = P.args(n)
     require_args(args, 1, 3, "aten.sort")
-    require_kwargs(P.kwargs(n), set(), "aten.sort")
+    kwargs = P.kwargs(n)
+    require_kwargs(kwargs, {"stable", "dim", "descending"}, "aten.sort")
     x = args[0]
-    dim = args[1] if len(args) > 1 else -1
-    if len(args) > 2 and args[2]:
-        # MLX sorts ascending only; reversing would order ties unlike PyTorch.
-        raise NotImplementedError("aten.sort with descending=True is not supported")
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", -1)
+    descending = args[2] if len(args) > 2 else kwargs.get("descending", False)
     if n.args[0].meta["val"].dim() == 0:
         raise ValueError("aten.sort on a 0-D input is not supported")
 
@@ -5785,6 +5789,7 @@ def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
                 x=P.slot_to_tid(x),
                 out=P.slot_to_tid(values_slot),
                 axis=dim,
+                descending=descending,
             )
         )
     if 1 in used:
@@ -5794,6 +5799,7 @@ def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
                 x=P.slot_to_tid(x),
                 out=P.slot_to_tid(positions),
                 axis=dim,
+                descending=descending,
             )
         )
         _emit_index_output(P, positions, indices_slot, n.meta["val"][1].dtype)
@@ -5801,17 +5807,18 @@ def _sort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     return output_slots
 
 
-@REGISTRY.register(target=[torch.ops.aten.argsort.default])
+@REGISTRY.register(
+    target=[torch.ops.aten.argsort.default, torch.ops.aten.argsort.stable]
+)
 def _argsort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten.argsort - indices that sort elements along an axis."""
     args = P.args(n)
     require_args(args, 1, 3, "aten.argsort")
-    require_kwargs(P.kwargs(n), set(), "aten.argsort")
+    kwargs = P.kwargs(n)
+    require_kwargs(kwargs, {"stable", "dim", "descending"}, "aten.argsort")
     x = args[0]
-    dim = args[1] if len(args) > 1 else -1
-    if len(args) > 2 and args[2]:
-        # MLX sorts ascending only; reversing would order ties unlike PyTorch.
-        raise NotImplementedError("aten.argsort with descending=True is not supported")
+    dim = args[1] if len(args) > 1 else kwargs.get("dim", -1)
+    descending = args[2] if len(args) > 2 else kwargs.get("descending", False)
     if n.args[0].meta["val"].dim() == 0:
         raise ValueError("aten.argsort on a 0-D input is not supported")
 
@@ -5821,6 +5828,7 @@ def _argsort_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             x=P.slot_to_tid(x),
             out=P.slot_to_tid(positions),
             axis=dim,
+            descending=descending,
         )
     )
     out = P.make_or_get_slot(n)
