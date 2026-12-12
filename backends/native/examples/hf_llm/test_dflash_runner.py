@@ -106,6 +106,10 @@ class DFlashRunnerTest(unittest.TestCase):
         # imports; the target's head is tied to them.
         cls.target = str(root / "target.ptn")
         export_target(cls.target)
+        # The same target returning only its last token's logits, from tokens
+        # and positions alone.
+        cls.last_target = str(root / "target_last.ptn")
+        export_target(cls.last_target, selected=False)
         cls.base = cls.target
         # A base of another vocabulary, whose tensors the draft cannot import.
         cls.other_base = str(root / "other_base.ptn")
@@ -357,6 +361,17 @@ class DFlashRunnerTest(unittest.TestCase):
         )
         self.assertLess(margin, _NEAR_TIE, f"{what}: parts at token {part}")
         print(f"{what}: parts at token {part}, a near-tie of margin {margin:.4f}")
+
+    def test_target_only_reads_last_token_logits_without_selected_rows(self) -> None:
+        # A target exported without selected logits takes tokens and
+        # positions only; --target_only decodes its last token's logits, the
+        # tokens of the same target exported with selected logits.
+        prompt = "--prompt_tokens=" + ",".join(str(7 * i + 3) for i in range(40))
+        _, want = self._tokens(prompt, "--target_only")
+        lines = self._decode(
+            f"--target={self.last_target}", "--print_margins", prompt, "--target_only"
+        )
+        self._assert_target_tokens(lines, want, "last-token target")
 
     def test_greedy_speculative_decoding_matches_the_target_alone(self) -> None:
         # A prompt longer than the draft's 32 context rows a call, then
