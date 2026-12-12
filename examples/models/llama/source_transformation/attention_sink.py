@@ -53,6 +53,12 @@ class RopeWithAttentionSink(Rope):
         self.window_size = window_size
         self.sink_size = sink_size
         self.ring_size = window_size * 2
+        # get_freqs indexes the table with positions remapped into the ring.
+        assert self.freqs_cos.shape[0] >= sink_size + self.ring_size, (
+            f"Attention sink needs {sink_size + self.ring_size} RoPE positions "
+            f"(sink_size + 2 * window_size), but the table has "
+            f"{self.freqs_cos.shape[0]}. Raise export.max_context_length."
+        )
 
     def _remap_input_pos(self, input_pos: torch.Tensor) -> torch.Tensor:
         """Remap positions: sink tokens stay, window tokens wrap in ring buffer."""
@@ -108,7 +114,9 @@ def _create_causal_mask_for_attention_sink(
         start_pos: Starting position of the current query
         seq_len: Length of the current query sequence
     """
-    pos_q = start_pos + torch.arange(seq_len, dtype=torch.long).view(-1, 1)
+    pos_q = start_pos + torch.arange(
+        seq_len, dtype=torch.long, device=cache_positions.device
+    ).view(-1, 1)
     delta = pos_q - cache_positions
 
     # Valid if position is filled (>= 0) and causal (delta >= 0)
@@ -163,7 +171,10 @@ class CachePositionsManagerWithSink(nn.Module):
         start_pos = input_pos[0].item()
         torch._check_is_size(start_pos)
 
-        orig_indices = torch.arange(seq_len, dtype=torch.long) + start_pos
+        device = self.cache_positions.device
+        orig_indices = (
+            torch.arange(seq_len, dtype=torch.long, device=device) + start_pos
+        )
 
         # Sink tokens go to fixed slots; window tokens use ring buffer
         indices = torch.where(
@@ -173,8 +184,12 @@ class CachePositionsManagerWithSink(nn.Module):
         )
 
         # Update cache_positions exactly like original CachePositionsManager
-        full_t = torch.full((self.max_context_length,), -1, dtype=torch.long)
-        arange_tensor = torch.arange(self.max_context_length, dtype=torch.long)
+        full_t = torch.full(
+            (self.max_context_length,), -1, dtype=torch.long, device=device
+        )
+        arange_tensor = torch.arange(
+            self.max_context_length, dtype=torch.long, device=device
+        )
         cache_positions = torch.where(
             arange_tensor < start_pos, self.cache_positions, full_t
         )

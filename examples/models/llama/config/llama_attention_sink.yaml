@@ -13,11 +13,18 @@ model:
   use_attention_sink: "4,124"
 
 export:
-  # max_context_length controls the RoPE frequency table size.
-  # It must be >= sink_size + window_size (128), but larger values are
-  # recommended to support generation beyond the sliding window.
-  # The model default (e.g., 8192 or 131072) is typically used if not specified.
-  # For testing, we use the model's default by not setting this explicitly.
+  # At most window_size + 1, so one prefill call never overwrites tokens that
+  # are still in the window. The C++ runner prefills longer prompts in chunks
+  # of this size. The pybind Python runner (runner/native.py) sends the whole
+  # prompt in one call, so it takes prompts of at most 125 tokens.
+  max_seq_length: 125
+  # Attention sink maps positions into [0, sink_size + 2 * window_size), so the
+  # RoPE frequency table needs at least 252 rows. It has max_context_length
+  # rows, or twice that when the params set ffn_dim_multiplier, as Llama 3
+  # params do. A larger value allows longer prompts and generate() calls: the
+  # C++ runner refuses a prompt of max_context_length tokens or more and stops
+  # each call after at most max_context_length new tokens.
+  max_context_length: 252
 
 quantization:
   qmode: 8da4w

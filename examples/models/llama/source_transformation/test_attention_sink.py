@@ -31,6 +31,20 @@ class RopeWithAttentionSinkTest(unittest.TestCase):
             sink_size=4,
         )
 
+    def test_a_table_shorter_than_sink_plus_ring_is_refused(self):
+        params = ModelArgs(
+            use_kv_cache=True, enable_dynamic_shape=True, max_context_len=251
+        )
+        # Positions map into [0, 4 + 2 * 124), one past the 251 rows of the table.
+        with self.assertRaisesRegex(AssertionError, "needs 252 RoPE positions"):
+            RopeWithAttentionSink(params=params, window_size=124, sink_size=4)
+        params.max_context_len = 252
+        RopeWithAttentionSink(params=params, window_size=124, sink_size=4)
+        # ffn_dim_multiplier doubles the table, so 128 is then long enough.
+        params.max_context_len = 128
+        params.ffn_dim_multiplier = 1.3
+        RopeWithAttentionSink(params=params, window_size=124, sink_size=4)
+
     @parameterized.expand(
         [
             [0, 10],

@@ -68,7 +68,10 @@ We only require manually specifying a checkpoint path for the Llama model family
 For the other supported LLMs, the checkpoint will be downloaded from Hugging Face automatically, and the param files can be found in their respective directories under `executorch/examples/models`, for instance `executorch/examples/models/qwen3/config/0_6b_config.json`.
 
 ## Export settings
-[ExportConfig](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py) contains settings for the exported `.pte`, such as `max_seq_length` (max length of the prompt) and `max_context_length` (max length of the model's memory/cache).
+[ExportConfig](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py) contains settings for the exported `.pte`, such as `max_seq_length` and `max_context_length`.
+
+- `max_context_length` is the max length of the model's memory/cache. The RoPE table has `max_context_length` rows, or twice that when the params set `ffn_dim_multiplier`, as Llama 3 params do. A sliding window cache holds 2 x window size entries instead, and an attention sink cache holds sink size + 2 x window size. When every layer uses one of these ring caches, as with attention sink or a sliding window on every layer, the C++ runner's generate() takes a prompt of at most `max_context_length - 1` tokens and stops each call after at most `max_context_length` new tokens.
+- `max_seq_length` bounds the tokens in one call. A KV-cache model exported with dynamic shapes takes up to `max_seq_length` tokens per call, and the C++ runner prefills longer prompts in chunks of that size. A KV-cache model exported with static shapes takes one token per call. A model without a KV cache takes up to `max_seq_length - 1` tokens with dynamic shapes, and exactly `max_seq_length` with static shapes.
 
 ## Adding optimizations
 `export_llm` performs a variety of optimizations to the model before export, during export, and during lowering. Quantization and delegation to accelerator backends are the main ones and will be covered in the next two sections. All other optimizations can be found under [`ModelConfig`](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py#L120). We will go ahead and add a few optimizations.
@@ -92,9 +95,9 @@ python -m executorch.extension.llm.export.export_llm \
 
 `use_kv_cache` and `use_sdpa_with_kv_cache` are recommended to export any LLM, while other options are useful situationally. For example:
 - `use_shared_embedding` can help for models with tied input/output embedding layers, given that you quantize using TorchAO low bit ops (`quantization.qmode: torchao:8da(\\d+)w` or `quantization.qmode: torchao:fpa(\d+)w`), see more [here](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py#L307).
-- `use_attention_sink` to extend generation by removing from the beginning of the KV cache when the max context length is reached.
-- `quantize_kv_cache` quantizes the KV cache in int8.
-- `local_global_attention` implements [Local-Global Attention](https://arxiv.org/abs/2411.09604), making specific attention layers use a much smaller localized sliding window KV cache.
+- `use_attention_sink` (sink size, window size) keeps the first sink size tokens and a window of the latest tokens, so generation can go on past the window. Its RoPE table needs at least sink size + 2 x window size rows. One call can take at most the window size + 1 tokens.
+- `quantize_kv_cache` quantizes the KV cache in int8. It keeps the sliding windows of `local_global_attention`. It replaces the caches of sliding windows set in the model's params and of attention sink with a plain quantized cache, so it does not work yet with those.
+- `local_global_attention` implements [Local-Global Attention](https://arxiv.org/abs/2411.09604), making specific attention layers use a much smaller localized sliding window KV cache. One call can take at most the smallest window + 1 tokens, unless some layers keep full attention and `max_context_length` is at most twice that window. The same limit applies to sliding windows set in the model's params.
 
 ## Quantization
 Quantization options are defined by [`QuantizationConfig`](https://github.com/pytorch/executorch/blob/main/extension/llm/export/config/llm_config.py#L283). ExecuTorch does quantization in two ways:
