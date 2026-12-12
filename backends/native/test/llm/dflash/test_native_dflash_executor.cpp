@@ -671,6 +671,8 @@ TEST_F(NativeDFlashExecutorTest, RefusesPackagesThatDoNotPairByName) {
            {"counting_draft", "counting_target_plain", "taps"},
            {"draft", "counting_target", "taps"},
            {"counting_draft", "target", "hidden_width"},
+           {"counting_draft", "counting_target_rank4_tap", "hidden_width"},
+           {"counting_draft", "counting_target_pooled_tap", "hidden_rows"},
            {"counting_draft_vocab", "counting_target", "vocab_size"},
            {"counting_draft_novocab", "counting_target", "vocab_size"},
            {"counting_draft_mask", "counting_target", "mask_token"},
