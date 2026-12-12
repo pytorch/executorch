@@ -1863,6 +1863,7 @@ print("lines through Python:", "".join(Sink.text).count("Program identifier"))
         # the GIL can abort a daemon thread at exit on its own, and importing
         # torch makes the exit long enough for most runs to end before it.
         script = """
+import atexit
 import os
 import sys
 import threading
@@ -1880,17 +1881,32 @@ executors = {
     "module": portable_lib._load_for_executorch(path),
     "method": portable_lib._load_program(path).load_method("forward"),
 }
+calls = []
+threading.excepthook = lambda args: os._exit(1)
+# Runs before the exit handler of the bindings, which they registered first.
+atexit.register(lambda: os.write(1, b"in a call at exit" if calls else b""))
+
+
+def call(executor):
+    calls.append(executor)
+    try:
+        executor((x,))
+    except RuntimeError as error:
+        # A call that waits for a lock raises once exit began.
+        if "while Python exits" not in str(error):
+            raise
+    calls.remove(executor)
 
 
 def run(executor):
     while True:
-        executor((x,))
+        call(executor)
         time.sleep(0.02)
 
 
 def run_later(executor):
     time.sleep(0.03)
-    executor((x,))
+    call(executor)
 
 
 if case == "loop":
@@ -1913,6 +1929,7 @@ else:
                 ("module", "squares"),
                 ("method", "squares"),
             ):
+                in_a_call = False
                 for _ in range(3):
                     try:
                         completed = subprocess.run(
@@ -1926,6 +1943,9 @@ else:
                     self.assertEqual(
                         completed.returncode, 0, f"{case}: {completed.stderr[-2000:]}"
                     )
+                    in_a_call |= completed.stdout == "in a call at exit"
+                if not in_a_call:
+                    self.skipTest(f"{case}: no daemon thread was in a call at exit")
 
     def test_call_that_waits_for_a_lock_at_exit_raises(self):
         if self.kernel_mode != "portable":
@@ -2148,7 +2168,7 @@ assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
         class Sums(torch.nn.Module):
             def forward(self, x):
                 y = x
-                for _ in range(16):
+                for _ in range(32):
                     y = y + x
                 return y
 
@@ -2175,7 +2195,6 @@ import torch
 from executorch.extension.pybindings import portable_lib
 
 x = torch.ones(1 << 22)
-out = torch.empty(1 << 22)
 kind, path = sys.argv[1], sys.argv[2]
 if kind == "module":
     executor = portable_lib._load_for_executorch(path)
@@ -2183,6 +2202,7 @@ else:
     executor = portable_lib._load_program(path).load_method("forward")
 caller = x
 if kind == "bound output":
+    out = torch.empty(1 << 22)
     executor.set_output(out, 0)
     caller = out
 start = time.monotonic()
@@ -2190,22 +2210,26 @@ executor((x,))
 if time.monotonic() - start < 0.05:
     print("the run is too short for the resize to land during it")
     sys.exit(0)
-running = threading.Event()
+if kind == "bound output":
+    # A resize copies the old values, so only a run that wrote them all after
+    # the resize leaves the expected values.
+    out.zero_()
 
 
 def resize():
-    running.wait()
     time.sleep(0.02)
-    # Frees the memory the run uses, unless the run keeps the GIL.
+    # Frees the memory the run uses, unless the run keeps the GIL. Zeroing an
+    # input first changes what a run that gave it up reads.
+    if kind != "bound output":
+        caller.zero_()
     caller.resize_(1 << 23)
 
 
 resizer = threading.Thread(target=resize)
 resizer.start()
-running.set()
 output = executor((x,))[0]
 resizer.join()
-assert torch.equal(output[: 1 << 22], torch.full((1 << 22,), 17.0)), output
+assert torch.equal(output[: 1 << 22], torch.full((1 << 22,), 33.0)), output
 """
         with tempfile.TemporaryDirectory() as directory:
             paths = {}
