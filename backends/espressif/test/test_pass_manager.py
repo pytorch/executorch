@@ -27,7 +27,9 @@ from executorch.backends.transforms.fused_quant.graph_utils import (
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir._serialize._program import deserialize_pte_binary
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.export import export
+from executorch.exir.schema import ScalarType, Tensor
+from executorch.export import export, ExportRecipe, LoweringRecipe
+from torch.fx.passes.infra.pass_manager import PassManager
 
 
 class Multiply(torch.nn.Module):
@@ -171,6 +173,70 @@ def test_public_recipe_preserves_numerics(model):
         rtol=0,
     )
     assert session.get_executorch_program_manager().buffer
+
+
+@pytest.mark.parametrize("quantized", [True, False], ids=["int8", "float"])
+@pytest.mark.parametrize("composed", [False, True], ids=["standalone", "composed"])
+def test_public_recipe_initializes_history(quantized, composed):
+    class History(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.zeros(2))
+
+        def forward(self, frame):
+            window = torch.cat((self.state, frame))
+            update = window[1:]
+            self.state.copy_(update if quantized else update.sin())
+            return window
+
+    recipe = get_esp_fused_quant_recipe()
+    if composed:
+        recipe = ExportRecipe.combine(
+            [
+                recipe,
+                ExportRecipe(
+                    strict=recipe.strict,
+                    pipeline_stages=recipe.pipeline_stages,
+                    lowering_recipe=LoweringRecipe(
+                        edge_transform_passes=[lambda _, __: PassManager()],
+                    ),
+                ),
+            ]
+        )
+    session = export(
+        History(),
+        example_inputs=[(torch.ones(1),)],
+        export_recipe=recipe,
+    )
+    program = session.get_exported_program()
+    history = program.state_dict["state"]
+    assert history.dtype == (torch.int8 if quantized else torch.float32)
+    if quantized:
+        output = next(node for node in program.graph.nodes if node.op == "output")
+        dequantize = output.args[0][-1]
+        assert (
+            dequantize.target
+            == torch.ops.quantized_decomposed.dequantize_per_tensor.default
+        )
+        assert torch.all(history == dequantize.args[2])
+    else:
+        torch.testing.assert_close(history, torch.zeros(2), atol=0, rtol=0)
+    serialized = deserialize_pte_binary(session.get_executorch_program_manager().buffer)
+    initialized = [
+        value.val
+        for value in serialized.program.execution_plan[0].values
+        if isinstance(value.val, Tensor)
+        and value.val.allocation_info is not None
+        and value.val.data_buffer_idx > 0
+    ]
+    assert len(initialized) == 1
+    assert initialized[0].scalar_type == (
+        ScalarType.CHAR if quantized else ScalarType.FLOAT
+    )
+    assert initialized[0].sizes == list(history.shape)
+    assert serialized.mutable_data is not None
+    storage = serialized.mutable_data[initialized[0].data_buffer_idx].storage
+    assert storage[: history.nbytes] == history.numpy().tobytes()
 
 
 def test_public_report_classifies_memory_views_as_layout():
