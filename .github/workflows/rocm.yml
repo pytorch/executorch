@@ -1,9 +1,13 @@
 # Branch-only diagnostic; reuse the workflow identity registered on main.
 name: Test ROCm AOTI
-run-name: SDPA follow-up diagnostics (A10G and gfx950)
+run-name: SDPA follow-up diagnostics (gfx950 only)
 
 on:
   workflow_dispatch:
+
+concurrency:
+  group: sdpa-followup-gfx950-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions: {}
 
@@ -25,49 +29,79 @@ jobs:
             exit 1
           fi
 
-  probe-cuda-a10g:
-    name: Q4 forced split (A10G, CUDA 13.2)
-    needs: verify-diagnostic-ref
-    runs-on: mt-l-x86aavx2-11-41-a10g
-    timeout-minutes: 20
-    permissions:
-      contents: read
-    container:
-      image: pytorch/almalinux-builder:cuda13.2
-      options: --gpus all
-    steps:
-      - name: Ensure the OSDC workspace is writable in the CI image
-        shell: bash
-        run: |
-          if [[ ! -w "$GITHUB_WORKSPACE" ]]; then
-            sudo chmod a+w "$GITHUB_WORKSPACE"
-          fi
-      - name: Check out the dispatched SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, also used by test-infra
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 2
-          submodules: recursive
-          persist-credentials: false
-      - name: Run CUDA probe on the verified source
-        shell: bash
-        run: bash .ci/scripts/sdpa-followup/prepare.sh cuda
-
   probe-rocm-gfx950:
     name: BF16 D256 decode (gfx950, ROCm 7.2)
     needs: verify-diagnostic-ref
-    runs-on: linux.rocm.gpu.gfx950.1
-    timeout-minutes: 20
+    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@c2a8956a16492f41f9af68cbcc5dcb71ab184ba1
     permissions:
       contents: read
-    steps:
-      - name: Check out the dispatched SHA
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2, also used by test-infra
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 2
-          submodules: recursive
-          persist-credentials: false
-      - name: Run ROCm probe on the verified source
-        shell: bash
-        run: bash .ci/scripts/sdpa-followup/prepare.sh rocm
+      id-token: write # Stock ROCm runner setup and image infrastructure.
+    with:
+      timeout: 20
+      no-sudo: true
+      runner: linux.rocm.gpu.gfx950.1
+      gpu-arch-type: rocm
+      gpu-arch-version: "7.2"
+      docker-image: pytorch/manylinux2_28-builder:rocm7.2
+      use-custom-docker-registry: false
+      test-infra-ref: c2a8956a16492f41f9af68cbcc5dcb71ab184ba1
+      submodules: recursive
+      fetch-depth: 3
+      ref: ${{ github.sha }}
+      # Blank makes the helper select all available secrets. Do not inherit any.
+      secrets-env: SDPA_FOLLOWUP_UNUSED_SECRET
+      script: |
+        set +x
+        set -euo pipefail
+        shopt -u nocasematch
+        if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+              "$GITHUB_REPOSITORY" != pytorch/executorch ||
+              "$GITHUB_REF" != refs/heads/diagnostic/sdpa-followup-20261212 ||
+              "$(git rev-parse HEAD)" != "${GITHUB_SHA:?}" ]]; then
+          echo 'Expected exact dispatch and checkout' >&2
+          exit 1
+        fi
+        previous_sha=e0f63cc50469849e126873089281bfde95757913
+        source_sha=6cdd4fa6dda3f4a44074a6ab9a957a997ae6187c
+        source_tree=ba7c0af23ba97d5acc3d5aba02f0a9c5b7142da0
+        parents="$(git rev-list --parents -n 1 HEAD)"
+        previous_parents="$(git rev-list --parents -n 1 "$previous_sha")"
+        changes="$(git diff --name-status --no-renames --no-ext-diff "$previous_sha" HEAD)"
+        [[ "$parents" == "$GITHUB_SHA $previous_sha" &&
+           "$previous_parents" == "$previous_sha $source_sha" &&
+           "$changes" == $'M\t.github/workflows/rocm.yml' ]]
+
+        # Run after the stock CI wrapper is already inside its ROCm container.
+        scratch="$(mktemp -d /tmp/et-sdpa-followup.XXXXXX)"
+        trap 'rm -rf -- "$scratch"' EXIT
+        git show HEAD:.ci/scripts/sdpa-followup/run.sh > "$scratch/run.sh"
+        git show HEAD:.ci/scripts/sdpa-followup/probe_rocm_bf16_decode.py > "$scratch/probe_rocm_bf16_decode.py"
+        git -c core.hooksPath=/dev/null switch --detach --no-recurse-submodules "$source_sha"
+        actual_tree="$(git rev-parse 'HEAD^{tree}')"
+        dirty="$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
+        [[ "$actual_tree" == "$source_tree" && -z "$dirty" ]]
+
+        unset ALL_SECRETS GITHUB_TOKEN GH_TOKEN SECRET_GITHUB_TOKEN SECRET_SDPA_FOLLOWUP_UNUSED_SECRET
+        unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+        strip_checkout_auth() {
+          local key keys
+          git config --local --unset-all http.https://github.com/.extraheader || [[ $? == 5 ]] || return 1
+          keys="$(git config --local --no-includes --name-only --get-regexp '^includeif\.gitdir:.*\.path$')" || [[ $? == 1 ]] || return 1
+          while IFS= read -r key; do
+            [[ -n "$key" ]] || continue
+            git config --local --unset-all "$key" '/git-credentials-[^/]+[.]config$' || [[ $? == 5 ]] || return 1
+          done <<< "$keys"
+        }
+        export -f strip_checkout_auth
+        for checkout in . /test-infra; do
+          [[ -d "$checkout/.git" ]] || continue
+          (
+            cd "$checkout"
+            strip_checkout_auth
+            git submodule foreach --quiet --recursive 'bash -c strip_checkout_auth' >/dev/null
+          )
+        done
+        export -n -f strip_checkout_auth
+        printf 'tested_source_sha=%s tested_tree=%s\n' "$source_sha" "$actual_tree"
+        bash "$scratch/run.sh" rocm "$scratch"
