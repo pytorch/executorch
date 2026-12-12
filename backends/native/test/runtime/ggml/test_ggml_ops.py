@@ -604,6 +604,29 @@ def _run_ggml(  # noqa: C901
     return [outputs[i : i + num_outputs] for i in range(0, len(outputs), num_outputs)]
 
 
+def _assert_stable_top(test, x, ids, values):
+    """`ids` and `values` are a stable descending sort's first k of `x`. On
+    the CPU a tied k-th value may keep other columns of that value, in column
+    order."""
+    k = ids.shape[-1]
+    want_values, want_ids = torch.sort(x, descending=True, stable=True)
+    want_values, want_ids = want_values[:, :k], want_ids[:, :k]
+    test.assertTrue(
+        torch.equal(
+            values.view(torch.int32), want_values.contiguous().view(torch.int32)
+        )
+    )
+    if os.environ.get("GGML_PTN_DEVICE", "cpu") != "cpu":
+        test.assertEqual(ids.tolist(), want_ids.tolist())
+        return
+    above = want_values > want_values[:, -1:]
+    test.assertEqual(ids[above].tolist(), want_ids[above].tolist())
+    for row in range(ids.shape[0]):
+        tied = ids[row][~above[row]]
+        test.assertEqual(tied.tolist(), sorted(set(tied.tolist())))
+        test.assertTrue(bool((x[row, tied] == want_values[row, -1]).all()))
+
+
 def _assert_same_as_unfolded(test, folded, unfolded):
     """Float32 outputs computed with constants folded are bitwise those of an
     unfolded run on the CPU. GPU backends fuse a graph's ops by its shape, and
@@ -3017,6 +3040,120 @@ class GgmlOpsTest(unittest.TestCase):
                 self._check(Lambda(fn), (x,), graph_ops=ops)
                 self.assertGreater(ops["ARGSORT"], 0)
                 self.assertEqual(ops["ARGMAX"], 0)
+
+    def test_topk_of_rows_of_8192_or_more_selects_with_ggml_top_k(self):
+        # Largest topk of up to 64 of rows of 8192 or more: ggml_top_k, then a
+        # sort of the k. Distinct values match eager and the exact path.
+        generator = torch.Generator().manual_seed(0)
+        cases = {
+            # (rows, width, k): selects
+            (3, 8191, 16): False,
+            (3, 8192, 16): True,
+            (3, 8193, 16): True,
+            (1, 8192, 16): True,
+            (2, 8192, 64): True,
+            (2, 8192, 65): False,
+            (2, 8192, 8192): False,
+            (15, 202048, 16): True,
+        }
+        for (rows, width, k), selects in cases.items():
+            x = torch.randperm(rows * width, generator=generator).float()
+            x = x.reshape(rows, width) / 7
+            for exact in (False, True):
+                with self.subTest(rows=rows, width=width, k=k, exact=exact):
+                    ops = collections.Counter()
+                    self._check(
+                        Lambda(lambda x, k=k: torch.topk(x, k)),
+                        (x,),
+                        atol=0,
+                        rtol=0,
+                        graph_ops=ops,
+                        exact_topk_for_testing=exact,
+                    )
+                    self.assertEqual(ops["TOP_K"] > 0, selects and not exact)
+
+    def test_topk_selection_orders_ties_by_column_but_kth_ties_differ_by_device(self):
+        # The k largest values, by value and then by column: a stable
+        # descending sort's first k, but for which columns of a tied k-th value
+        # are kept, the lowest on CUDA and HIP (where 0 ranks above -0) and
+        # those the CPU's partial sort keeps. Within the k -0 ties 0, and
+        # infinities tie themselves.
+        generator = torch.Generator().manual_seed(0)
+        inf = float("inf")
+        for rows, width in ((4, 8192), (1, 8192), (4, 202048)):
+            x = torch.randint(-3, 4, (4, width), generator=generator).float()
+            x[1] = -1.0
+            x[1, [3, 10, 20]] = torch.tensor([-0.0, 0.0, -0.0])
+            x[2, torch.randperm(width, generator=generator)[:40]] = inf
+            x[3] = -inf
+            x[3, [7, width - 1]] = 2.0
+            x = x[(1 if rows == 1 else 0) :][:rows].contiguous()
+            with tempfile.TemporaryDirectory() as tmp:
+                outdir = Path(tmp)
+                package = outdir / "model.ptn"
+                model = Lambda(lambda x: torch.topk(x, 16))
+                to_native(torch.export.export(model, (x,))).save(str(package))
+                ops = collections.Counter()
+                ((got_values, got_indices),) = _run_ggml(
+                    package, [(x,)], outdir, 2, graph_ops=ops
+                )
+            ids = torch.frombuffer(bytearray(got_indices[0]), dtype=torch.int64)
+            got = torch.frombuffer(bytearray(got_values[0]), dtype=torch.float32)
+            with self.subTest(rows=rows, width=width):
+                self.assertGreater(ops["TOP_K"], 0)
+                _assert_stable_top(
+                    self, x, ids.reshape(rows, 16), got.reshape(rows, 16)
+                )
+
+    def test_topk_selection_is_deterministic_and_per_row(self):
+        # Tied rows give the same set and order on every call, and alone as in
+        # a batch of four.
+        class TopK(torch.nn.Module):
+            def forward(self, x):
+                return torch.topk(x, 16)
+
+        generator = torch.Generator().manual_seed(0)
+        model = TopK()
+        for width in (8192, 202048):
+            x = torch.randint(-3, 4, (4, width), generator=generator).float()
+            x[1] = -1.0
+            x[1, [3, 10, 20]] = torch.tensor([-0.0, 0.0, -0.0])
+            x[2, torch.randperm(width, generator=generator)[:40]] = float("inf")
+            steps = [(x,), (x,), *((x[i : i + 1].clone(),) for i in range(4)), (x,)]
+            ep = torch.export.export(
+                model, steps[0], dynamic_shapes={"x": {0: Dim("rows", min=1, max=8)}}
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                outdir = Path(tmp)
+                package = outdir / "model.ptn"
+                to_native(ep).save(str(package))
+                results = _run_ggml(package, steps, outdir, 2, resize=True)
+            calls = [[raw for raw, _ in outputs] for outputs in results]
+            with self.subTest(width=width):
+                self.assertEqual(calls[0], calls[1])
+                self.assertEqual(calls[0], calls[-1])
+                for row in range(4):
+                    for out, size in ((0, 4), (1, 8)):
+                        whole = calls[0][out][row * 16 * size : (row + 1) * 16 * size]
+                        self.assertEqual(calls[2 + row][out], whole)
+
+    def test_topk_selection_of_a_row_holding_nan_stays_in_the_row(self):
+        # The k of a row holding NaN are unspecified, in no order, but each
+        # index is in the row and each value is the row's value there.
+        x = torch.randperm(3 * 8192).float().reshape(3, 8192)
+        x[0, [5, 900]] = float("nan")
+        x[1] = float("nan")
+        x[2, ::2] = float("nan")
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "model.ptn"
+            model = Lambda(lambda x: torch.topk(x, 8))
+            to_native(torch.export.export(model, (x,))).save(str(package))
+            ((values, indices),) = _run_ggml(package, [(x,)], outdir, 2)
+        ids = torch.frombuffer(bytearray(indices[0]), dtype=torch.int64).reshape(3, 8)
+        got = torch.frombuffer(bytearray(values[0]), dtype=torch.float32).reshape(3, 8)
+        self.assertTrue(bool(((ids >= 0) & (ids < 8192)).all()))
+        torch.testing.assert_close(got, x.gather(1, ids), equal_nan=True)
 
     def test_topk_rejects_an_inner_dim(self):
         with self.assertRaisesRegex(AssertionError, "last dimension only"):

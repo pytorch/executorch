@@ -490,6 +490,9 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       topk_float.nan_and_inf_largest_bf16
       topk_float.nan_and_inf_largest_f16
       topk_float.nan_and_inf_largest_f32
+      topk_float.nan_and_inf_select_bf16
+      topk_float.nan_and_inf_select_f16
+      topk_float.nan_and_inf_select_f32
       topk_float.nan_and_inf_smallest_bf16
       topk_float.nan_and_inf_smallest_f16
       topk_float.nan_and_inf_smallest_f32
@@ -499,6 +502,9 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       topk_float.router_bf16
       topk_float.router_f16
       topk_float.router_f32
+      topk_float.select_vocab_bf16
+      topk_float.select_vocab_f16
+      topk_float.select_vocab_f32
       topk_float.smallest_bf16
       topk_float.smallest_f16
       topk_float.smallest_f32

@@ -43,7 +43,10 @@ DEFINE_bool(
     "does, at a NaN key map and a second argsort. Ops: topk, including the "
     "softmax router pattern; a largest top 1 of rows of 64 to 2^24 values is "
     "ggml_argmax by default (the last tied maximum on the CPU, an unspecified "
-    "one on GPUs) and eager's first maximum or first NaN when set.");
+    "one on GPUs) and eager's first maximum or first NaN when set; a largest "
+    "topk of up to 64 of rows of 8192 or more is ggml_top_k by default (ties "
+    "by column, but which columns of a tied k-th value are kept differs by "
+    "device) and sorts as above when set.");
 DEFINE_bool(
     exact_gelu_for_testing,
     false,

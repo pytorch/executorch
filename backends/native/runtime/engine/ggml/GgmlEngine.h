@@ -110,7 +110,11 @@ struct GgmlEngineOptions {
   // 2^24 values is an argmax: by default ggml_argmax, the reference runtime's
   // greedy pick, which returns the last tied maximum on the CPU and an
   // unspecified one on GPUs, and an unspecified index for a row holding NaN
-  // (0 for a row of only NaN); set, eager's first maximum or first NaN.
+  // (0 for a row of only NaN); set, eager's first maximum or first NaN. A
+  // largest topk of up to 64 of rows of 8192 or more selects with ggml_top_k
+  // and sorts the k by value, then column; which columns of a tied k-th value
+  // it keeps differs by device (the lowest on CUDA and HIP); set, it sorts as
+  // above.
   bool exact_topk_for_testing = false;
   // Testing only. Default (false): tanh GELU is ggml_gelu, as in llama.cpp;
   // ggml-cpu reads it from an F16 table, a few 1e-4 off eager in F32.

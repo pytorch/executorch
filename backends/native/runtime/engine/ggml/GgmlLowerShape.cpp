@@ -768,6 +768,42 @@ ggml_tensor* GraphBuilder::first_argmax(ggml_tensor* rows) {
       ctx, reversed_index, -1.0f, static_cast<float>(width - 1)));
 }
 
+// The order of each row of `picked` [k, rows], picked in column order, by
+// value and then by column: I32 [k, rows]. Each value's rank counts the values
+// ahead of it, greater or equal on its left; -0 equals 0 and infinities equal
+// themselves. GPUs flush subnormal differences, so values closer than 2^-126
+// tie there.
+ggml_tensor* GraphBuilder::select_order(ggml_tensor* picked) {
+  ggml_context* ctx = instance_.context.get();
+  const int64_t k = picked->ne[0];
+  const int64_t count = picked->ne[1];
+  // differences[a, b] = picked[a] - picked[b].
+  ggml_tensor* differences = ggml_sub(
+      ctx,
+      ggml_repeat_4d(
+          ctx, ggml_reshape_3d(ctx, picked, k, 1, count), k, k, count, 1),
+      ggml_reshape_3d(ctx, picked, 1, k, count));
+  ggml_tensor* greater = ggml_step(ctx, differences);
+  ggml_tensor* tied = ggml_scale_bias(
+      ctx,
+      ggml_add(ctx, greater, ggml_step(ctx, ggml_neg(ctx, differences))),
+      -1.0f,
+      1.0f);
+  // left[a, b] = 1 where a < b.
+  ggml_tensor* positions = ggml_arange(ctx, 0.0f, static_cast<float>(k), 1.0f);
+  ggml_tensor* left = ggml_step(
+      ctx,
+      ggml_sub(
+          ctx,
+          ggml_repeat_4d(
+              ctx, ggml_reshape_2d(ctx, positions, 1, k), k, k, 1, 1),
+          ggml_reshape_2d(ctx, positions, k, 1)));
+  ggml_tensor* ahead =
+      ggml_sum_rows(ctx, ggml_add(ctx, greater, ggml_mul(ctx, tied, left)));
+  return ggml_argsort(
+      ctx, ggml_reshape_2d(ctx, ahead, k, count), GGML_SORT_ORDER_ASC);
+}
+
 // Sorted, but for a largest top 1 of a row of kEagerPartialSortWidth to 2^24
 // values, which is an argmax. Ties may come out in another order than
 // PyTorch's unless exact_topk_for_testing is set.
@@ -833,7 +869,9 @@ void GraphBuilder::lower_topk(const Node& node) {
   // exact_topk_for_testing takes the exact order instead.
   // The values are a view, not a reshape: ggml-cuda reads past the graph's
   // last node looking for the routing graph's reshape and sum after it.
-  if (ggml_tensor* probs = largest && !exact_topk_
+  const bool select = largest && !exact_topk_ && width >= kSelectTopkWidth &&
+      k <= kSelectTopkMaxK;
+  if (ggml_tensor* probs = largest && !exact_topk_ && !select
           ? softmax_rows(tensor_arg_id(node, "self", 0))
           : nullptr) {
     ggml_tensor* ids = ggml_argsort_top_k(ctx, probs, static_cast<int>(k));
@@ -856,6 +894,41 @@ void GraphBuilder::lower_topk(const Node& node) {
   ggml_tensor* values = contiguous(as_f32(input.tensor));
   const int64_t n = values->ne[0];
   ggml_tensor* rows = ggml_reshape_2d(ctx, values, n, ggml_nrows(values));
+  if (select) {
+    // A wide row selects its largest k with ggml_top_k, as the reference
+    // runtime's samplers and selectors do, then sorts only those k: an
+    // argsort of the whole row is slower, and ggml-hip runs it on the CPU.
+    // The k come out by value, ties by column: ggml_top_k keeps the lowest
+    // columns of a tied k-th value (on CUDA and HIP, 0 ranks above -0 there),
+    // and select_order breaks the ties within. A row holding NaN keeps an
+    // unspecified k in an unspecified order.
+    ggml_tensor* unordered = ggml_top_k(ctx, rows, static_cast<int>(k));
+    ggml_tensor* columns = ggml_reshape_2d(
+        ctx,
+        last_dim_gather(
+            unordered,
+            ggml_argsort(
+                ctx,
+                ggml_cast(ctx, unordered, GGML_TYPE_F32),
+                GGML_SORT_ORDER_ASC)),
+        k,
+        rows->ne[1]);
+    ggml_tensor* picked =
+        ggml_reshape_2d(ctx, last_dim_gather(rows, columns), k, rows->ne[1]);
+    ggml_tensor* order = select_order(picked);
+    if (const ValueId id = node.outputs[0].value_id; valid(id)) {
+      set_as_output_type(
+          id,
+          TensorRef{
+              reshape(ctx, last_dim_gather(picked, order), sizes), sizes});
+    }
+    if (const ValueId id = node.outputs[1].value_id; valid(id)) {
+      set(id,
+          TensorRef{
+              reshape(ctx, last_dim_gather(columns, order), sizes), sizes});
+    }
+    return;
+  }
   if (!exact_topk_) {
     // llama.cpp's ggml_argsort_top_k: one argsort, its first k and their
     // values. ggml's argsort compares values as they are, so a row holding

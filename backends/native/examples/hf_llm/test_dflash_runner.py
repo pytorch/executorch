@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -177,11 +178,12 @@ class DFlashRunnerTest(unittest.TestCase):
             draft_metadata(method.draft.config, 32),
             cls.draft2,
         )
-        write_samples(
-            cls.draft2,
-            "golden",
-            golden_samples(method, [[(0, 24)], [(0, 3), (0, 21)], [(0, 1)]]),
-        )
+        with mock.patch.object(torch, "topk", wraps=torch.topk) as topk:
+            golden = golden_samples(method, [[(0, 24)], [(0, 3), (0, 21)], [(0, 1)]])
+        cls.draft2_selections = [
+            (call.args[0].detach(), call.args[1]) for call in topk.call_args_list
+        ]
+        write_samples(cls.draft2, "golden", golden)
         export_counting_drafts(root)
         cls.counting_target = str(root / "counting_target.ptn")
         cls.counting_draft = str(root / "counting_draft.ptn")
@@ -316,6 +318,17 @@ class DFlashRunnerTest(unittest.TestCase):
                 draft=draft,
             )
             self._assert_golden(result, exact=draft == self.draft)
+
+    def test_draft2_golden_rows_hold_no_tie_at_the_kth_value(self) -> None:
+        # Replaying golden samples takes exact_topk_for_testing, which keeps
+        # tied values in an unspecified order, as eager does: the DFlash2
+        # golden rows hold no tie among their k largest values or with the
+        # next one.
+        self.assertTrue(self.draft2_selections)
+        for logits, k in self.draft2_selections:
+            rows = logits.reshape(-1, logits.shape[-1])
+            top = rows.sort(dim=-1, descending=True).values[:, : k + 1]
+            self.assertTrue(bool((top[:, :-1] != top[:, 1:]).all()))
 
     def _decode(self, *flags: str, draft: str | None = None) -> list[str]:
         result = subprocess.run(
