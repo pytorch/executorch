@@ -99,15 +99,20 @@ output is bound with `set_output()`, since another thread could free that memory
 during the run. A run of a method that uses the CUDA, Metal or WebGPU backend
 keeps the GIL too, since those backends keep state that all programs share
 without a lock. WebGPU registers under the Vulkan backend's name, so this covers
-Vulkan too. Once Python starts to exit, runs and lock waits keep the GIL, and
-the exit waits for those that gave it up to take it back, so that a daemon
-thread in a run or a lock wait does not crash the process. A call that would
-then wait for a lock that another thread holds raises a `RuntimeError` instead,
-and so does a call that was waiting for one. While another Python thread is
-busy, a call that gives up the GIL waits for it to come back, so the calling
-thread gets less done and the other thread gets that time. Methods loaded from
-one `Program` share memory, so they run one at a time. `Module` objects and
-methods of different programs can run at the same time.
+Vulkan too.
+
+Once the bindings' `atexit` handler starts, each run keeps the GIL, and the
+handler waits for the runs and lock waits that gave it up to take it back, so
+that a daemon thread in a run or a lock wait does not crash the process. From
+then on, a call that finds its lock held by another thread raises a
+`RuntimeError` instead of waiting, and so does a call that was waiting for it. A
+call that finds the lock free goes on.
+
+While another Python thread is busy, a call that gives up the GIL waits for it
+to come back, so the calling thread gets less done and the other thread gets
+that time. Methods loaded from one `Program` share memory, so they run one at a
+time. `Module` objects and methods of different programs can run at the same
+time.
 
 A result returned with `clone_outputs=False` and a view returned by
 `get_attribute()` share memory with the program, so do not read or write them
@@ -116,7 +121,10 @@ thread during a call, as `multiprocessing` can do with its default start method
 on Linux before Python 3.14, leaves the call's lock held in the child process.
 A call on that `Module` or program in the child then never gets the lock, and if
 the call is on a non-daemon thread, such as the main thread, the child never
-exits either. Use the `spawn` or `forkserver` start method instead.
+exits either. A run of a program that uses XNNPACK also holds XNNPACK's
+workspace lock, which by default all XNNPACK programs in the process share, so
+in the child a load or run of any XNNPACK program can hang the same way. Use
+the `spawn` or `forkserver` start method instead.
 
 A run may reuse the memory of inputs that export planned, or write an input in
 place. So each `execute` installs such inputs again from what the caller
