@@ -249,6 +249,8 @@ struct ET_EXPERIMENTAL SpeculativeConfig {
 ET_EXPERIMENTAL std::unique_ptr<Executor> make_speculative_executor(
     std::unique_ptr<SpeculativeTarget> target,
     std::unique_ptr<Drafter> drafter,
+    // A config is copied once per executor, when it is built.
+    // @lint-ignore CLANGTIDY performance-unnecessary-value-param
     SpeculativeConfig config);
 
 } // namespace speculative
