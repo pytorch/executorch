@@ -33,11 +33,15 @@ class EachAddOnCuda(Partitioner):
     """Lowers each add to its own CUDA delegate. Parameters stay outside, so
     they cross the delegate boundary as in a partial lowering."""
 
+    def __init__(self, method: str = "forward") -> None:
+        super().__init__()
+        self.method = method
+
     def partition(self, exported_program) -> PartitionResult:
         spec = DelegationSpec(
             CudaBackend.__name__,
             [
-                CudaBackend.generate_method_name_compile_spec("forward"),
+                CudaBackend.generate_method_name_compile_spec(self.method),
                 CompileSpec(TARGET_DEVICE_COMPILE_SPEC_KEY, b"cuda:0"),
             ],
         )
@@ -179,3 +183,47 @@ class CudaDevicePlacementTest(unittest.TestCase):
             for scale in (1.0, 10.0):
                 (output,) = method.execute([(x * scale).cuda()])
                 torch.testing.assert_close(output.cpu(), model(x * scale))
+
+    def test_methods_keep_their_own_constants_in_device_memory(self):
+        """Without shared state, memory id 2 is the device memory of each
+        method, where both methods keep a constant of their own."""
+        from executorch.runtime import Runtime
+
+        class AddTable(torch.nn.Module):
+            def __init__(self, value):
+                super().__init__()
+                self.register_buffer("table", torch.full((2, 3), value))
+
+            def forward(self, x):
+                a = torch.add(x, self.table)
+                return torch.add(a, a)
+
+        x = torch.arange(6.0).reshape(2, 3)
+        models = {"a": AddTable(1.0), "b": AddTable(100.0)}
+        edge = to_edge_transform_and_lower(
+            {
+                name: torch.export.export(m, (x,), strict=True)
+                for name, m in models.items()
+            },
+            partitioner={name: [EachAddOnCuda(name)] for name in models},
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, _skip_dim_order=True
+            ),
+        )
+        program = edge.to_executorch(
+            ExecutorchBackendConfig(
+                propagate_device_config=PropagateDeviceConfig(
+                    skip_h2d_for_method_inputs=True, skip_h2d_for_constants=True
+                ),
+                memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False),
+            )
+        )
+        self.assertEqual(program.executorch_program.version, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model.pte"
+            path.write_bytes(program.buffer)
+            loaded = Runtime.get().load_program(path)
+            methods = {name: loaded.load_method(name) for name in models}
+            for name in ("a", "b", "a"):
+                (output,) = methods[name].execute([x.cuda()])
+                torch.testing.assert_close(output.cpu(), models[name](x))

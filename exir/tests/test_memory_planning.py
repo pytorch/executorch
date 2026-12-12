@@ -8,8 +8,9 @@
 # pyre-strict
 
 import itertools
+import operator
 import unittest
-from typing import Any, Callable, cast, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, cast, Dict, List, Optional, Set, Tuple, Type, Union
 
 import executorch.exir as exir
 
@@ -30,9 +31,18 @@ from executorch.exir import (
     ExecutorchBackendConfig,
     ExecutorchProgramManager,
     memory,
+    schema,
     to_edge,
 )
+from executorch.exir.backend.partitioner import Partitioner
+from executorch.exir.backend.test.device_util import (
+    _copy_across_device_boundary,
+    BuffersOnDevicePlanningPass,
+    CpuOnlyPartitioner,
+    DeviceAwarePartitioner,
+)
 from executorch.exir.capture._capture import patch_forward
+from executorch.exir.delegate import executorch_call_delegate
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.error import InternalError
 from executorch.exir.inplace_aliasing import is_inplace_node
@@ -57,10 +67,17 @@ from executorch.exir.passes import (  # noqa
     SpecPropPass,
     ToOutVarPass,
 )
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
+from executorch.exir.passes.propagate_device_config import PropagateDeviceConfig
 from executorch.exir.passes.reinplace import DEFAULT_INPLACEABLE_OPS, reinplace_pass
 from executorch.exir.passes.replace_view_copy_with_view_pass import _ViewSpec
 from executorch.exir.passes.sym_shape_eval_pass import ConstraintBasedSymShapeEvalPass
-from executorch.exir.schema import DeviceType
+from executorch.exir.schema import (
+    DeviceType,
+    ExecutionPlan,
+    NonConstBufferDevice,
+    Program,
+)
 from executorch.exir.sym_util import EnumerationBudget, eval_upper_bound
 from executorch.exir.tensor import TensorSpec
 from executorch.extension.pybindings.portable_lib import (  # @manual=//executorch/extension/pybindings:portable_lib
@@ -85,7 +102,7 @@ from torch.ao.quantization.quantize_fx import (
     _convert_to_reference_decomposed_fx,
     prepare_fx,
 )
-from torch.export import export
+from torch.export import export, ExportedProgram
 from torch.export.experimental import _export_forward_backward
 from torch.export.exported_program import ExportGraphSignature
 from torch.fx import Graph, GraphModule, Node
@@ -1220,6 +1237,224 @@ class MultiMapModel(torch.nn.Module):
         return self.map_model.get_random_inputs()
 
 
+class SharedBuffers(torch.nn.Module):
+    """forward, overwrite and update_* change state, bump changes offset, and
+    the others only read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.zeros(2))
+        self.register_buffer("offset", torch.ones(2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return x * 2
+
+    def read(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.state
+
+    def read_scaled(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.state * 2
+
+    def bump(self, x: torch.Tensor) -> torch.Tensor:
+        self.offset.add_(x)
+        return x * 2
+
+    def read_offset(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.offset
+
+    def overwrite(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.copy_(x)
+        return x * 2
+
+    def read_view(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.add(x.view(1, 2), self.state.view(1, 2))
+
+    def read_twice(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.add(x.view(1, 2), self.state.view(1, 2)) * self.state
+
+    def read_and_double(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.add(self.state, x) * 2
+
+    def get_state(self, x: torch.Tensor) -> torch.Tensor:
+        return self.state
+
+    def get_view(self, x: torch.Tensor) -> torch.Tensor:
+        return self.state.view(2, 1)
+
+    def read_view_of_view(self, x: torch.Tensor) -> torch.Tensor:
+        return self.state.view(1, 2).view(2) * 2
+
+    def update_and_read(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return self.state * 2
+
+    def update_and_read_view(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return self.state.view(1, 2) * 2
+
+    def update_and_cat(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return torch.cat([self.state])
+
+    def update_and_add(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return x + x
+
+    def update_in_cond(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return torch.cond(x.sum() > 0, lambda v: v * v, lambda v: v + v, (x,))
+
+    def update_and_read_offset(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return torch.add(x, self.offset) * 2
+
+
+def export_methods(model: torch.nn.Module, *names: str) -> Dict[str, ExportedProgram]:
+    methods = {}
+    for name in names:
+        with patch_forward(model, getattr(model, name)):
+            methods[name] = export(model, (torch.ones(2),))
+    return methods
+
+
+def skip_copy(graph: Graph, copy: Node, source: Node) -> None:
+    staging = copy.kwargs["out"]
+    copy.replace_all_uses_with(source)
+    graph.erase_node(copy)
+    graph.erase_node(staging)
+
+
+def unstage(graph_module: GraphModule) -> None:
+    """Hands a delegate the state, or a view of it, as Torch-TensorRT does,
+    instead of a staging copy."""
+    for node in list(
+        graph_module.graph.find_nodes(
+            op="call_function", target=torch.ops.et_copy._h2d_copy.out
+        )
+    ):
+        source = node.args[0]
+        while source.target == memory.view:
+            source = source.args[0]
+        if source.target == "b_state":
+            skip_copy(graph_module.graph, node, node.args[0])
+
+
+class EditedStateOnDevicePlanningPass(BuffersOnDevicePlanningPass):
+    """Plans state in cuda:0 memory after edits change the graph. Methods that
+    only read it can get no copies, or keep it on the host."""
+
+    def __init__(
+        self,
+        *edits: Callable[[GraphModule], None],
+        readers: str = "copies",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__({"state"}, share_mutable_buffers=True, **kwargs)
+        self.edits = edits
+        self.readers = readers
+        self.copies: bool = self.insert_copies
+
+    def run(
+        self,
+        graph_module: torch.fx.GraphModule,
+        graph_signature: Optional[ExportGraphSignature] = None,
+    ) -> PassResult:
+        assert graph_signature is not None
+        writes = bool(graph_signature.buffers_to_mutate)
+        self.insert_copies = self.copies and (writes or self.readers == "copies")
+        self.buffer_fqns = {"state"} if writes or self.readers != "host" else set()
+        for edit in self.edits:
+            edit(graph_module)
+        return super().run(graph_module, graph_signature)
+
+
+class InPlaceDelegatePlanningPass(MemoryPlanningPass):
+    """Has the delegate read the state itself and return it updated in place,
+    without copies, as Torch-TensorRT does. Its result holds the state in a
+    list, alone, or, in a method that only reads it, as a view."""
+
+    def __init__(
+        self, result: str = "list", edit: Optional[Callable[[Graph], None]] = None
+    ) -> None:
+        super().__init__(share_mutable_buffers=True)
+        self.result = result
+        self.edit = edit
+
+    def run(
+        self,
+        graph_module: torch.fx.GraphModule,
+        graph_signature: Optional[ExportGraphSignature] = None,
+    ) -> PassResult:
+        assert graph_signature is not None
+        graph = graph_module.graph
+        if self.edit is not None:
+            self.edit(graph)
+        (state,) = graph.find_nodes(op="placeholder", target="b_state")
+        spec = state.meta["spec"]
+        spec.device = DeviceType.CUDA
+        # The delegate's other results stay results of their own.
+        (result,) = [
+            (
+                node.args[1].args[0]
+                if node.args[1].target == torch.ops.et_copy._d2h_copy.out
+                else node.args[1]
+            )
+            for node in graph.find_nodes(
+                op="call_function", target=torch.ops.aten.copy_.default
+            )
+            if node.args[0] is state
+        ] or graph.find_nodes(op="call_function", target=operator.getitem)
+        call = result.args[0]
+        if self.result == "single":
+            call.meta["spec"] = spec
+            call.meta["val"] = result.meta["val"]
+            result.replace_all_uses_with(call)
+            graph.erase_node(result)
+            result = call
+        else:
+            alias = (
+                _ViewSpec(spec, list(spec.shape))
+                if self.result == "view" and not graph_signature.buffers_to_mutate
+                else spec
+            )
+            specs = list(call.meta["spec"])
+            specs[result.args[1]] = alias
+            call.meta["spec"] = specs
+            result.meta["spec"] = alias
+        for node in list(graph.nodes):
+            if node.target in (
+                torch.ops.et_copy._h2d_copy.out,
+                torch.ops.et_copy._d2h_copy.out,
+            ) and node.args[0] in (state, result):
+                skip_copy(graph, node, node.args[0])
+            # Hands a changed input the state itself.
+            elif node.target == torch.ops.aten.copy.out:
+                skip_copy(graph, node, node.args[1])
+            elif node.target == torch.ops.aten.copy_.default:
+                node.replace_all_uses_with(node.args[1])
+                graph.erase_node(node)
+        return super().run(graph_module, graph_signature)
+
+
+def memory_ids(plan: ExecutionPlan) -> Set[int]:
+    return {
+        value.val.allocation_info.memory_id
+        for value in plan.values
+        if isinstance(value.val, schema.Tensor)
+        and value.val.allocation_info is not None
+    }
+
+
+def cuda(*buffers: int, device_index: int = 0) -> List[NonConstBufferDevice]:
+    return [
+        NonConstBufferDevice(
+            buffer_idx=buffer, device_type=DeviceType.CUDA, device_index=device_index
+        )
+        for buffer in buffers
+    ]
+
+
 class TestMap(unittest.TestCase):
 
     def test_map(self) -> None:
@@ -1392,6 +1627,124 @@ class TestMap(unittest.TestCase):
                     )
         self.assertEqual(count, 3)
 
+    def _plan_shared(
+        self,
+        planning_pass: Union[MemoryPlanningPass, Dict[str, MemoryPlanningPass]],
+        *methods: str,
+        partitioner: Union[None, Partitioner, Dict[str, Partitioner]] = None,
+        **config: Any,
+    ) -> Program:
+        edge = to_edge(export_methods(SharedBuffers(), *methods))
+        if partitioner is not None:
+            edge = edge.to_backend(partitioner)
+        return edge.to_executorch(
+            ExecutorchBackendConfig(memory_planning_pass=planning_pass, **config)
+        ).executorch_program
+
+    def test_sharing_pass_plans_after_a_failed_export(self) -> None:
+        class FailOnSecondMethod(MemoryPlanningPass):
+            def __init__(self) -> None:
+                super().__init__(share_mutable_buffers=True)
+                self.methods = 0
+
+            def run(
+                self,
+                graph_module: GraphModule,
+                graph_signature: Optional[ExportGraphSignature] = None,
+            ) -> PassResult:
+                self.methods += 1
+                if self.methods == 2:
+                    raise RuntimeError("second method refused")
+                return super().run(graph_module, graph_signature)
+
+        planning_pass = FailOnSecondMethod()
+        # The next program never uses offset, so a leftover would add to its arena.
+        with self.assertRaisesRegex(RuntimeError, "second method refused"):
+            self._plan_shared(planning_pass, "bump", "read_offset")
+        self.assertEqual(
+            self._plan_shared(planning_pass, "forward", "read"),
+            self._plan_shared(
+                MemoryPlanningPass(share_mutable_buffers=True), "forward", "read"
+            ),
+        )
+
+    def test_sharing_pass_plans_each_program_once(self) -> None:
+        class CountingPass(MemoryPlanningPass):
+            def __init__(self) -> None:
+                super().__init__(share_mutable_buffers=True)
+                self.cross_method_steps = 0
+
+            def run_multimethod(self) -> None:
+                self.cross_method_steps += 1
+                super().run_multimethod()
+
+        expected = self._plan_shared(
+            MemoryPlanningPass(share_mutable_buffers=True), "forward", "read"
+        )
+        planning_pass = CountingPass()
+        for passes in (
+            planning_pass,
+            planning_pass,
+            {"forward": planning_pass, "read": planning_pass},
+        ):
+            self.assertEqual(self._plan_shared(passes, "forward", "read"), expected)
+        self.assertEqual(planning_pass.cross_method_steps, 3)
+
+    def test_constant_propagation_keeps_buffers_other_methods_change(self) -> None:
+        def lower(passes: Any, method: str) -> ExecutorchProgramManager:
+            edge = to_edge(export_methods(SharedBuffers(), "forward", method))
+            return edge.to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=passes, do_quant_fusion_and_const_prop=True
+                )
+            )
+
+        def read_scaled_plan(passes: Any) -> exir.schema.ExecutionPlan:
+            program = lower(passes, "read_scaled").executorch_program
+            (plan,) = [p for p in program.execution_plan if p.name == "read_scaled"]
+            return plan
+
+        # Without sharing, read_scaled has its own copy of the state, which
+        # nothing changes, so it still folds state * 2.
+        for passes in (
+            MemoryPlanningPass(),
+            {"forward": MemoryPlanningPass(), "read_scaled": MemoryPlanningPass()},
+        ):
+            plan = read_scaled_plan(passes)
+            self.assertEqual([op.name for op in plan.operators], ["aten::add"])
+
+        # With sharing, forward changes the state that read_scaled reads.
+        sharing_pass = MemoryPlanningPass(share_mutable_buffers=True)
+        for passes in (
+            sharing_pass,
+            {"forward": sharing_pass, "read_scaled": sharing_pass},
+        ):
+            plan = read_scaled_plan(passes)
+            self.assertEqual(
+                sorted(op.name for op in plan.operators), ["aten::add", "aten::mul"]
+            )
+            self.assertIn(
+                2,
+                {
+                    value.val.allocation_info.memory_id
+                    for value in plan.values
+                    if isinstance(value.val, exir.schema.Tensor)
+                    and value.val.allocation_info is not None
+                },
+            )
+
+        # read_offset never uses the state, so constant propagation still
+        # removes it there.
+        for passes in (
+            MemoryPlanningPass(share_mutable_buffers=True),
+            {
+                "forward": MemoryPlanningPass(share_mutable_buffers=True),
+                "read_offset": MemoryPlanningPass(),
+            },
+        ):
+            program = lower(passes, "read_offset").exported_program("read_offset")
+            self.assertNotIn("state", program.graph_signature.buffers)
+
     def test_custom_kv_cache_shared_buffers(self) -> None:
         from executorch.examples.models.llama.source_transformation.custom_kv_cache import (
             CustomKVCache,
@@ -1480,6 +1833,629 @@ class TestMap(unittest.TestCase):
             self.assertEqual(v_cache[0].val.allocation_info.memory_id, 2)
             self.assertEqual(v_cache[0].val.allocation_info.memory_offset_low, 256)
             self.assertEqual(v_cache[0].val.allocation_info.memory_offset_high, 0)
+
+    def test_methods_sharing_buffers_need_one_planning_pass(self) -> None:
+        class Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.zeros(2))
+                self.register_buffer("offset", torch.ones(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.state.add_(x)
+                return x * 2
+
+            def read(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.state
+
+            def helper(self, x: torch.Tensor) -> torch.Tensor:
+                return x + x
+
+            def read_offset(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.offset
+
+            def bump(self, x: torch.Tensor) -> torch.Tensor:
+                self.offset.add_(x)
+                return x * 2
+
+        def plan(passes: Any, *methods: Callable[[torch.Tensor], torch.Tensor]) -> None:
+            programs = {}
+            for method in methods:
+                with patch_forward(model, method):
+                    programs[method.__name__] = export(model, (torch.ones(2),))
+            to_edge(programs).to_executorch(
+                ExecutorchBackendConfig(memory_planning_pass=passes)
+            )
+
+        model = Model()
+        for passes, methods, error in (
+            (
+                {
+                    "forward": MemoryPlanningPass(share_mutable_buffers=True),
+                    "read": MemoryPlanningPass(share_mutable_buffers=True),
+                },
+                (model.forward, model.read),
+                "one MemoryPlanningPass",
+            ),
+            # read would never see the shared state.
+            (
+                {"forward": MemoryPlanningPass(share_mutable_buffers=True)},
+                (model.forward, model.read),
+                r"Method read changes or uses mutable buffers \['state'\]",
+            ),
+            # read_offset would never see what bump writes.
+            (
+                {
+                    "read_offset": MemoryPlanningPass(share_mutable_buffers=True),
+                    "bump": MemoryPlanningPass(),
+                },
+                (model.read_offset, model.bump),
+                r"Method bump changes or uses mutable buffers \['offset'\]",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, error):
+                plan(passes, *methods)
+
+        # One instance for every method, as the errors ask. Export keeps every
+        # buffer as an input of every method, but helper uses none of them.
+        planning_pass = MemoryPlanningPass(share_mutable_buffers=True)
+        plan(
+            {"forward": planning_pass, "read": planning_pass},
+            model.forward,
+            model.read,
+        )
+        plan(
+            {
+                "forward": MemoryPlanningPass(share_mutable_buffers=True),
+                "helper": MemoryPlanningPass(),
+            },
+            model.forward,
+            model.helper,
+        )
+
+    def test_shared_mutable_buffers_must_match_between_methods(self) -> None:
+        class State(torch.nn.Module):
+            def __init__(
+                self,
+                value: float = 0.0,
+                shape: Tuple[int, ...] = (2,),
+            ) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.full(shape, value))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.state.add_(1)
+                return x * 2
+
+            def helper(self, x: torch.Tensor) -> torch.Tensor:
+                return x * 3
+
+        def plan(
+            prefill: State,
+            decode: State,
+            helper: bool = False,
+            init: Tuple[str, ...] = ("prefill", "decode"),
+        ) -> None:
+            methods = {"prefill": export(prefill, (torch.ones(1),))}
+            with patch_forward(decode, decode.helper if helper else decode.forward):
+                methods["decode"] = export(decode, (torch.ones(1),))
+            to_edge(methods).transform(
+                {name: [InitializedMutableBufferPass(["state"])] for name in init}
+            ).to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=MemoryPlanningPass(share_mutable_buffers=True)
+                )
+            )
+
+        plan(State(float("nan")), State(float("nan")))
+        # Only methods that store initial data are compared.
+        plan(State(), State(2.0), init=("prefill",))
+        for prefill, decode, helper, error in (
+            (
+                State(),
+                State(shape=(4,)),
+                False,
+                r"state: methods give it different shapes, dtypes or dim orders: "
+                r"torch.float32 \[2\] dim order \[0\], torch.float32 \[4\]",
+            ),
+            (State(), State().half(), False, r"torch.float16 \[2\]"),
+            (
+                State(shape=(1, 2, 2, 2)),
+                State(shape=(1, 2, 2, 2)).to(memory_format=torch.channels_last),
+                False,
+                r"dim order \[0, 1, 2, 3\], .* dim order \[0, 2, 3, 1\]",
+            ),
+            (
+                State(),
+                State(2.0),
+                False,
+                "methods prefill and decode store different initial",
+            ),
+            # Bytes, not values, are compared.
+            (State(), State(-0.0), False, "different initial data"),
+            # A method that only has the state as an input still shares it.
+            (State(), State(shape=(4,)), True, "different shapes"),
+            # Export keeps the state as an input of a method that never uses
+            # it, and that method would load its own initial data into it.
+            (State(), State(2.0), True, "different initial data"),
+        ):
+            with self.assertRaisesRegex(ValueError, error):
+                plan(prefill, decode, helper)
+
+    def _refused(
+        self, error: str, plan: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, error):
+            plan(*args, **kwargs)
+
+    def test_shared_mutable_buffer_on_device(self) -> None:
+        # Older runtimes already share host state, so it needs no newer version.
+        program = self._plan_shared(
+            MemoryPlanningPass(share_mutable_buffers=True), "forward", "read"
+        )
+        self.assertEqual(program.version, 0)
+
+        program = self._plan_shared(
+            BuffersOnDevicePlanningPass(
+                {"state"}, device_index=1, share_mutable_buffers=True
+            ),
+            "forward",
+            "read",
+        )
+        # Older runtimes would give each method its own copy of the state.
+        self.assertEqual(program.version, 1)
+        for plan in program.execution_plan:
+            self.assertIn(2, memory_ids(plan))
+            self.assertEqual(plan.non_const_buffer_sizes[2], 16)
+            self.assertEqual(plan.non_const_buffer_device, cuda(2, device_index=1))
+
+        # The delegated add plans its output in a cuda:0 arena of forward's own.
+        # The shared arena takes mem_id 2 in every method, so that one moves up.
+        program = self._plan_shared(
+            EditedStateOnDevicePlanningPass(unstage),
+            "forward",
+            "read",
+            partitioner={"forward": DeviceAwarePartitioner("cuda:0")},
+        )
+        plans = {plan.name: plan for plan in program.execution_plan}
+        self.assertEqual(plans["forward"].non_const_buffer_device, cuda(2, 3))
+        self.assertIn(3, memory_ids(plans["forward"]))
+        self.assertEqual(len(plans["read"].non_const_buffer_sizes), 3)
+
+        # A method without the state keeps its own device arenas past an empty
+        # host arena 2, so a runtime that gives every method one arena 2 never
+        # finds other data there.
+        class Helper(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + x
+
+        for partitioner, sizes, devices in (
+            (None, [0, 32, 0], None),
+            ({"helper": DeviceAwarePartitioner("cuda:0")}, [0, 16, 0, 32], cuda(3)),
+        ):
+            methods = export_methods(SharedBuffers(), "forward")
+            methods["helper"] = export(Helper(), (torch.ones(2),))
+            edge = to_edge(
+                methods, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+            )
+            if partitioner is not None:
+                edge = edge.to_backend(partitioner)
+            program = edge.to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=BuffersOnDevicePlanningPass(
+                        {"state"}, share_mutable_buffers=True
+                    )
+                )
+            ).executorch_program
+            plans = {plan.name: plan for plan in program.execution_plan}
+            self.assertEqual(plans["helper"].non_const_buffer_sizes, sizes)
+            self.assertEqual(plans["helper"].non_const_buffer_device, devices)
+
+    def test_host_use_of_a_shared_device_buffer_is_refused(self) -> None:
+        # A host op may read a view of the state through a copy.
+        self._plan_shared(
+            BuffersOnDevicePlanningPass({"state"}, share_mutable_buffers=True),
+            "overwrite",
+            "read_view",
+        )
+        memory = "buffer state in cuda:0 memory: "
+        self._refused(
+            f"{memory}.* uses it on the host",
+            self._plan_shared,
+            BuffersOnDevicePlanningPass(
+                {"state"}, insert_copies=False, share_mutable_buffers=True
+            ),
+            "forward",
+        )
+        # Returning the state would hand the caller device memory, and
+        # returning a view of it copies it on the host.
+        for reader, culprit in (
+            ("get_state", r"output \(output\) returns it"),
+            ("get_view", "aten_view"),
+            ("read_view_of_view", "aten_mul"),
+        ):
+            self._refused(
+                memory + culprit,
+                self._plan_shared,
+                EditedStateOnDevicePlanningPass(readers="no copies"),
+                "overwrite",
+                reader,
+            )
+
+    def test_copies_of_a_shared_device_buffer_are_checked(self) -> None:
+        def cross_device(graph_module: GraphModule) -> None:
+            (state,) = graph_module.graph.find_nodes(op="placeholder", target="b_state")
+            _copy_across_device_boundary(graph_module, state)
+
+        def keyword_copies(graph_module: GraphModule) -> None:
+            for node in graph_module.graph.nodes:
+                if node.target in (
+                    torch.ops.et_copy._h2d_copy.out,
+                    torch.ops.et_copy._d2h_copy.out,
+                ):
+                    node.kwargs = {**node.kwargs, "self": node.args[0]}
+                    node.args = ()
+
+        def write_back_from_device(graph_module: GraphModule) -> None:
+            graph = graph_module.graph
+            for node in graph.find_nodes(
+                op="call_function", target=torch.ops.aten.copy_.default
+            ):
+                with graph.inserting_before(node):
+                    write = graph.call_function(
+                        torch.ops.et_copy._d2h_copy.out,
+                        (node.args[1],),
+                        {"out": node.args[0]},
+                    )
+                write.meta = node.meta.copy()
+                node.replace_all_uses_with(write)
+                graph.erase_node(node)
+
+        # As PropagateDevicePass gives the copies it inserts.
+        def own_write_back_spec(graph_module: GraphModule) -> None:
+            for copy in graph_module.graph.find_nodes(
+                op="call_function", target=torch.ops.et_copy._h2d_copy.out
+            ):
+                copy.meta["spec"] = TensorSpec.from_tensor(copy.meta["val"])
+
+        def copy_to_itself(
+            copy: torch._ops.OpOverload,
+        ) -> Callable[[GraphModule], None]:
+            def edit(graph_module: GraphModule) -> None:
+                graph = graph_module.graph
+                (state,) = graph.find_nodes(op="placeholder", target="b_state")
+                with graph.inserting_before(graph.output_node()):
+                    node = graph.call_function(copy, (state,), {"out": state})
+                node.meta = state.meta.copy()
+
+            return edit
+
+        # A copy may name its source by keyword.
+        self._plan_shared(
+            EditedStateOnDevicePlanningPass(
+                cross_device, keyword_copies, insert_copies=False
+            ),
+            "overwrite",
+            "read_view",
+        )
+        for edits, error in (
+            ((write_back_from_device,), r"\(et_copy._d2h_copy.out\)"),
+            (
+                (cross_device, copy_to_itself(torch.ops.et_copy._d2h_copy.out)),
+                r"\(et_copy._d2h_copy.out\)",
+            ),
+            (
+                (cross_device, copy_to_itself(torch.ops.et_copy._h2d_copy.out)),
+                r"\(et_copy._h2d_copy.out\)",
+            ),
+            # Views made before planning would still point at the old spec.
+            (
+                (cross_device, own_write_back_spec),
+                "_h2d_copy_out writes it with a TensorSpec of its own",
+            ),
+        ):
+            self._refused(
+                error,
+                self._plan_shared,
+                EditedStateOnDevicePlanningPass(*edits, insert_copies=False),
+                "overwrite",
+            )
+
+    def test_a_delegate_reads_a_shared_device_buffer_on_its_device(self) -> None:
+        def delegated(
+            target: str,
+            methods: Tuple[str, ...],
+            *edits: Callable[[GraphModule], None],
+            **kwargs: Any,
+        ) -> Program:
+            return self._plan_shared(
+                EditedStateOnDevicePlanningPass(
+                    *edits, alloc_graph_input=False, **kwargs
+                ),
+                "forward",
+                *methods,
+                partitioner={name: DeviceAwarePartitioner(target) for name in methods},
+                propagate_device_config=PropagateDeviceConfig(
+                    skip_h2d_for_method_inputs=True,
+                    skip_d2h_for_method_outputs=True,
+                ),
+            )
+
+        memory = "buffer state in cuda:0 memory: "
+        # read hands the state to its delegate without a copy.
+        program = delegated("cuda:0", ("read", "read_view"), unstage)
+        plans = {plan.name: plan for plan in program.execution_plan}
+        self.assertIn(2, memory_ids(plans["read"]))
+        # It plans nothing on the host, so its own device arena is at mem_id 1.
+        self.assertEqual(plans["read"].non_const_buffer_device, cuda(1, 2))
+        self.assertFalse(any("_h2d_copy" in op.name for op in plans["read"].operators))
+        # A view only aliases the state, so read_view hands that view to its
+        # delegate. A staging copy of it would be refused like the one below.
+        self.assertIn(
+            "executorch_prim::et_view", [op.name for op in plans["read_view"].operators]
+        )
+        self.assertIn(2, memory_ids(plans["read_view"]))
+        self._refused(
+            f"{memory}.*executorch_call_delegate",
+            delegated,
+            "cuda:1",
+            ("read", "read_view"),
+            unstage,
+        )
+        # A staging copy would read the state as host memory.
+        self._refused(
+            rf"{memory}.*\(et_copy._h2d_copy.out\)",
+            delegated,
+            "cuda:0",
+            ("read", "read_view"),
+        )
+        # Every use counts, not only the view the delegate reads.
+        self._refused(
+            f"{memory}aten_mul",
+            delegated,
+            "cuda:0",
+            ("read_twice",),
+            unstage,
+            readers="no copies",
+        )
+
+    def test_delegate_updates_a_shared_device_buffer_in_place(self) -> None:
+        def in_place(
+            *methods: str,
+            result: str = "list",
+            edit: Optional[Callable[[Graph], None]] = None,
+            partitioner: Optional[Partitioner] = None,
+            outputs_on_device: bool = False,
+        ) -> None:
+            self._plan_shared(
+                InPlaceDelegatePlanningPass(result, edit),
+                *methods,
+                partitioner=partitioner or DeviceAwarePartitioner("cuda:0"),
+                propagate_device_config=PropagateDeviceConfig(
+                    skip_d2h_for_method_outputs=outputs_on_device
+                ),
+            )
+
+        def read_the_size(graph: Graph) -> None:
+            (state,) = graph.find_nodes(op="placeholder", target="b_state")
+            with graph.inserting_after(state):
+                size = graph.call_function(torch.ops.aten.sym_size.int, (state, 0))
+                numel = graph.call_function(torch.ops.aten.sym_numel.default, (state,))
+            size.meta["val"] = numel.meta["val"] = 2
+
+        def cat_takes_the_result(graph: Graph) -> None:
+            (call,) = graph.find_nodes(
+                op="call_function", target=executorch_call_delegate
+            )
+            (cat,) = graph.find_nodes(op="call_function", target=torch.ops.aten.cat.out)
+            cat.args = (call, *cat.args[1:])
+
+        memory = "buffer state in cuda:0 memory: "
+        # Its size is in host memory.
+        in_place("forward", edit=read_the_size)
+        in_place("forward", result="single")
+        for result in ("list", "single"):
+            # The delegate's result is the state, so the host must not read it.
+            self._refused(
+                f"{memory}aten_mul", in_place, "update_and_read", result=result
+            )
+            # The planning pass gives the result the spec of the state after
+            # export made the view, so the view would be planned elsewhere.
+            self._refused(
+                r"memory: aten_view_copy_default \(view\) is a view planned",
+                in_place,
+                "update_and_read_view",
+                result=result,
+            )
+        # The delegate also returns its sum, which the method returns in device
+        # memory. Only the result that is the state holds it.
+        in_place("update_and_add", outputs_on_device=True)
+        # Nor read the list that holds it.
+        self._refused(
+            r"memory: aten_cat_default \(aten.cat.out\) uses it on the host",
+            in_place,
+            "update_and_cat",
+            edit=cat_takes_the_result,
+        )
+        self._refused(
+            f"{memory}aten_mul", in_place, "forward", "read_and_double", result="view"
+        )
+        # The state stays in place, so its result does not show a delegate's
+        # own device.
+        for partitioner, reason in (
+            (CpuOnlyPartitioner(), "a delegate without a target_device"),
+            (DeviceAwarePartitioner("cuda:1"), "a delegate on cuda:1"),
+        ):
+            self._refused(
+                rf"{memory}executorch_call_delegate \(executorch_call_delegate\) is {reason}",
+                in_place,
+                "forward",
+                partitioner=partitioner,
+            )
+
+    def test_shared_mutable_buffer_on_two_devices_is_refused(self) -> None:
+        self._refused(
+            "on more than one device, found cpu:0, cuda:0",
+            self._plan_shared,
+            BuffersOnDevicePlanningPass({"state"}, share_mutable_buffers=True),
+            "forward",
+            "bump",
+        )
+        self._refused(
+            "buffer state: methods place it on cpu:0, cuda:0",
+            self._plan_shared,
+            EditedStateOnDevicePlanningPass(readers="host"),
+            "forward",
+            "read",
+        )
+        # Without device planning every buffer is planned in host memory.
+        program = self._plan_shared(
+            EditedStateOnDevicePlanningPass(readers="host"),
+            "forward",
+            "read",
+            enable_non_cpu_memory_planning=False,
+        )
+        for plan in program.execution_plan:
+            self.assertIn(2, memory_ids(plan))
+            self.assertFalse(plan.non_const_buffer_device)
+
+    def test_shared_buffers_check_control_flow_pools(self) -> None:
+        class ChangeBranchMul(MemoryPlanningPass):
+            """Plans the mul of a branch in arena 2, or on cuda:0, where planning
+            control flow, which is not device aware, leaves it in arena 1."""
+
+            def __init__(self, on_device: bool) -> None:
+                super().__init__(share_mutable_buffers=True)
+                self.on_device = on_device
+
+            def run(
+                self,
+                graph_module: torch.fx.GraphModule,
+                graph_signature: Optional[ExportGraphSignature] = None,
+            ) -> PassResult:
+                for submodule in graph_module.modules():
+                    if submodule is graph_module or not isinstance(
+                        submodule, GraphModule
+                    ):
+                        continue
+                    for node in submodule.graph.find_nodes(
+                        op="call_function", target=torch.ops.aten.mul.out
+                    ):
+                        if self.on_device:
+                            node.meta["spec"].device = DeviceType.CUDA
+                        else:
+                            node.meta["spec"].mem_id = 2
+                return super().run(graph_module, graph_signature)
+
+        for on_device in (False, True):
+            self._refused(
+                "default mem_id of 1",
+                self._plan_shared,
+                ChangeBranchMul(on_device),
+                "update_in_cond",
+            )
+
+    def test_shared_buffers_move_view_written_through_out_once(self) -> None:
+        class OutIntoViewOnDevice(BuffersOnDevicePlanningPass):
+            """Plans relu on cuda:0 and writes index_put into its view through out."""
+
+            def run(
+                self,
+                graph_module: torch.fx.GraphModule,
+                graph_signature: Optional[ExportGraphSignature] = None,
+            ) -> PassResult:
+                for node in graph_module.graph.nodes:
+                    if node.target == torch.ops.aten.relu.out:
+                        node.meta["spec"].device = DeviceType.CUDA
+                    elif node.target == exir_ops.edge.aten.index_put_.default:
+                        node.target = torch.ops.aten.index_put.out
+                        node.kwargs = {**node.kwargs, "out": node.args[0]}
+                return super().run(graph_module, graph_signature)
+
+        class StateAndIndexPut(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.zeros(1))
+
+            def forward(
+                self, x: torch.Tensor, indices: torch.Tensor, values: torch.Tensor
+            ) -> torch.Tensor:
+                self.state.add_(1)
+                viewed = torch.relu(x).view(4, 3)
+                return torch.index_put(viewed, [indices], values).sum(dim=0)
+
+        inputs = (torch.arange(12.0), torch.tensor([0]), torch.ones(1, 3))
+        (plan,) = (
+            to_edge({"forward": export(StateAndIndexPut(), inputs)})
+            .to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=OutIntoViewOnDevice(
+                        {"state"}, share_mutable_buffers=True
+                    ),
+                    remove_view_copy=True,
+                    run_reinplace_pass=True,
+                )
+            )
+            .executorch_program.execution_plan
+        )
+        self.assertEqual(plan.non_const_buffer_device, cuda(2, 3))
+        self.assertEqual(memory_ids(plan), {1, 2, 3})
+
+    def test_device_arena_of_another_pass_in_memory_id_2_is_refused(self) -> None:
+        class Helper(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + x
+
+        methods = export_methods(SharedBuffers(), "forward")
+        methods["helper"] = export(Helper(), (torch.ones(2),))
+        edge = to_edge(
+            methods, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).to_backend({"helper": DeviceAwarePartitioner("cuda:0")})
+        # Planned without sharing, the helper puts its device arena at memory id
+        # 2, where every method finds the shared state.
+        with self.assertRaisesRegex(
+            ValueError, "Method helper plans 32 bytes of its own in memory id 2"
+        ):
+            edge.to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass={
+                        "forward": MemoryPlanningPass(share_mutable_buffers=True),
+                        "helper": MemoryPlanningPass(),
+                    }
+                )
+            )
+
+    def test_shared_buffers_with_a_constant_kept_on_device(self) -> None:
+        def plan(*methods: str) -> Program:
+            return self._plan_shared(
+                MemoryPlanningPass(share_mutable_buffers=True),
+                *methods,
+                partitioner=DeviceAwarePartitioner("cuda:0"),
+                propagate_device_config=PropagateDeviceConfig(
+                    skip_h2d_for_constants=True
+                ),
+            )
+
+        # offset never changes, so it stays in device memory of its own, which a
+        # runtime gives update_and_read_offset with its own copy of the state.
+        self._refused(
+            "Cannot share mutable buffers in host memory when a method also "
+            "plans memory on cuda:0",
+            plan,
+            "update_and_read_offset",
+            "forward",
+        )
+        # read keeps the state on the device, where update_and_read_offset
+        # cannot share it, whichever of them is planned first.
+        for methods in (
+            ("update_and_read_offset", "read"),
+            ("read", "update_and_read_offset"),
+        ):
+            self._refused(
+                "buffer state is already planned .* skip_h2d_for_constants",
+                plan,
+                *methods,
+            )
 
 
 class TestDeviceAwareMemoryPlanning(unittest.TestCase):

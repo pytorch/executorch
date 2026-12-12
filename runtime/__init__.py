@@ -261,18 +261,25 @@ class Program:
         execution of any method of this program may overwrite them. A method
         with any buffer placed on an accelerator gets its own arenas instead, claimed
         when that method is first loaded and owned by that method until the
-        method itself is released. This program caches every method it loads,
+        method itself is released, except for the shared memory id 2 described
+        below, which this program owns. This program caches every method it loads,
         so in normal use those arenas live as long as the program does. A
         missing or exhausted accelerator therefore fails that one load rather
         than the whole program, but whatever it does claim stays claimed for
         every method loaded after it.
 
-        A program exported with ``share_mutable_buffers=True`` relies on every
-        method reading its shared mutable state from one allocation. A method
-        with accelerator-placed buffers gets its own arenas instead, so it also
-        gets its own copy of that state and will not observe writes made through
-        another method. Export without ``share_mutable_buffers`` if a method
-        needs both accelerator memory and shared state.
+        A program exported with ``share_mutable_buffers=True`` keeps the mutable
+        state its methods share in memory id 2. Export refuses that state in
+        host memory when a method also places memory on an accelerator. When
+        the state is on an accelerator, the program has version 1, and its
+        methods that place memory id 2 there use one allocation of it, claimed
+        when the first of them is loaded, so they see each other's writes, like
+        the host-only methods do. Load every method before running any of them,
+        since loading a method writes the initial data of shared buffers into
+        that memory. Calls of these methods must not overlap, and a call does
+        not wait for the work of the other methods, so keep their accelerator
+        work on one stream: call them from one thread with the same selected
+        stream, or synchronize the accelerator between calls.
 
         Args:
             name: The name of the method to load.
@@ -365,7 +372,8 @@ class Runtime:
     """An instance of the ExecuTorch runtime environment.
 
     This can be used to concurrently load and execute any number of ExecuTorch
-    programs and methods.
+    programs and methods, except methods that share memory, as
+    ``Program.load_method`` describes.
 
     Attributes:
         backend_registry: Registry for querying available hardware backends.

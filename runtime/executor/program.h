@@ -79,10 +79,17 @@ class Program final {
    * The highest program schema version that this runtime can read.
    *
    * Keep in sync with EXECUTORCH_SCHEMA_VERSION in
-   * //executorch/exir/version.py, which is the version that the exporter stamps
-   * into every PTE file.
+   * //executorch/exir/version.py, which is the highest version that the
+   * exporter stamps into a PTE file.
+   *
+   * Version 1 files share mutable buffers between methods in device memory.
+   * Program and Method load them like any other file. A runner that passes its
+   * own planned memory to load_method() gives every method that plans planned
+   * buffer 1 (memory id 2) with a nonzero size the same memory for it, sized
+   * for the largest of them and on the device they plan it on. A method that
+   * uses no shared state plans it as 0 bytes.
    */
-  static constexpr uint32_t kMaxSupportedSchemaVersion = 0;
+  static constexpr uint32_t kMaxSupportedSchemaVersion = 1;
 
   /**
    * Loads a Program from the provided loader. The Program will hold a pointer
@@ -128,6 +135,12 @@ class Program final {
    * Returns the number of methods in the program.
    */
   size_t num_methods() const;
+
+  /**
+   * Returns the schema version of the program, which load() has checked is
+   * at most kMaxSupportedSchemaVersion.
+   */
+  uint32_t version() const;
 
   /**
    * Returns the name of the method at particular index.
