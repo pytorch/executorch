@@ -1409,14 +1409,27 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         # over storage of just those rows. Here that storage is a view into a
         # larger buffer of NaN rows: a read past it would carry NaN into the
         # output.
+        prefix = "[rocm-gfx950-sdpa]"
+        failures = []
+
+        def record_failure(candidate, phase, assertion, details):
+            location = f"{candidate} phase={phase} assertion={assertion}"
+            failures.append(location)
+            for line in details.splitlines():
+                if line:
+                    print(f"{prefix} FAIL {location}: {line}", flush=True)
+
         torch.manual_seed(38)
         hq, hkv, d = 8, 2, 128
         mask = (True, False, False, 0, 0)
-        for launch, t, rows in (
-            (sdpa_varlen_module._launch_generic, 4096, 1024),
-            (sdpa_varlen_module._launch_decode, _DECODE_MAX_QUERY, 16),
+        for path, launch, t, rows in (
+            ("generic", sdpa_varlen_module._launch_generic, 4096, 1024),
+            ("decode", sdpa_varlen_module._launch_decode, _DECODE_MAX_QUERY, 16),
         ):
             for fmt in (KV_FORMAT_BF16, KV_FORMAT_Q4_GS32_ZPF16):
+                format_name = "BF16" if fmt == KV_FORMAT_BF16 else "Q4"
+                case = f"path={path} kv={format_name}"
+                print(f"{prefix} {case} phase=setup", flush=True)
                 if launch is sdpa_varlen_module._launch_generic:
                     scratch = 2 if fmt == KV_FORMAT_Q4_GS32_ZPF16 else 0
                     mode = (scratch, 0, sdpa_varlen_module._generic_tiles(fmt, d))
@@ -1433,6 +1446,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                     storage = values
                 q = torch.randn(1, hq, t, d, device="cuda", dtype=torch.bfloat16)
                 info = torch.zeros(4, 4, device="cuda", dtype=torch.int32)
+                print(f"{prefix} {case} phase=timing_arguments", flush=True)
                 args, _ = launch_params._timing_arguments(
                     launch,
                     (q, *storage, q.clone(), info, d**-0.5, rows, *mask, fmt, *mode),
@@ -1441,7 +1455,10 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                 )
                 q, key, _, out, info, scale, available = args[:7]
                 self.assertEqual(
-                    (key.shape[0], available, info[0, 3].item()), (rows,) * 2 + (t,)
+                    (key.shape[0], available, info[0, 3].item()),
+                    (rows,) * 2 + (t,),
+                    f"{prefix} FAIL {case} phase=timing_arguments "
+                    "assertion=held_rows_and_segment_end",
                 )
                 sentinel = 255 if fmt == KV_FORMAT_Q4_GS32_ZPF16 else float("nan")
                 padded = []
@@ -1452,6 +1469,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                     buffer[:rows] = x
                     padded.append(buffer[:rows])
                 # The reference indexes every position up to the segment's end.
+                print(f"{prefix} {case} phase=reference", flush=True)
                 tail = (t - rows, 4, hkv, d)
                 want = _reference(
                     q,
@@ -1463,17 +1481,66 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                     0,
                     rows_available=rows,
                 )
-                for choice in range(len(mode[-1])):
+                for choice, tile in enumerate(mode[-1]):
+                    candidate = f"{case} choice={choice} tile={tile}"
                     got = []
-                    for kv in (storage, padded):
+                    for label, kv in (("storage", storage), ("padded", padded)):
+                        print(
+                            f"{prefix} {candidate} phase=launch input={label}",
+                            flush=True,
+                        )
                         out.zero_()
                         launch.__wrapped__(*args[:1], *kv, *args[3:], choice=choice)
                         got.append(out.clone())
-                    self.assertTrue(torch.isfinite(got[1]).all(), (launch, fmt, choice))
-                    self.assertTrue(torch.equal(got[1], got[0]), (launch, fmt, choice))
-                    torch.testing.assert_close(
-                        got[1].float(), want, atol=2e-2, rtol=2e-2
-                    )
+
+                    print(f"{prefix} {candidate} phase=compare", flush=True)
+                    finite = torch.isfinite(got[1])
+                    all_finite = bool(finite.all())
+                    try:
+                        self.assertTrue(all_finite)
+                    except AssertionError:
+                        record_failure(
+                            candidate,
+                            "compare",
+                            "isfinite(padded).all()",
+                            f"nonfinite_padded={(~finite).sum().item()}/{finite.numel()}",
+                        )
+
+                    equal = torch.equal(got[1], got[0])
+                    try:
+                        self.assertTrue(equal)
+                    except AssertionError:
+                        mismatches = (got[1] != got[0]).sum().item()
+                        nonfinite_storage = (~torch.isfinite(got[0])).sum().item()
+                        delta = (got[1].float() - got[0].float()).abs()
+                        finite_delta = delta[torch.isfinite(delta)]
+                        max_delta = (
+                            finite_delta.max().item() if finite_delta.numel() else "n/a"
+                        )
+                        record_failure(
+                            candidate,
+                            "compare",
+                            "equal(padded,storage)",
+                            f"mismatches={mismatches}/{delta.numel()} "
+                            f"nonfinite_storage={nonfinite_storage} "
+                            f"max_finite_abs_diff={max_delta}",
+                        )
+
+                    padded_float = got[1].float()
+                    try:
+                        torch.testing.assert_close(
+                            padded_float, want, atol=2e-2, rtol=2e-2
+                        )
+                    except AssertionError as error:
+                        record_failure(
+                            candidate,
+                            "compare",
+                            "assert_close(padded,reference)",
+                            str(error),
+                        )
+
+        if failures:
+            self.fail(f"{prefix} {len(failures)} candidate assertions failed")
 
     def test_compile_times_the_decode_tiles(self):
         # A step of decode rows times the decode kernel's candidate tiles the
