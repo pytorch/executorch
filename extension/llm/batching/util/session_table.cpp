@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <new>
 #include <random>
@@ -64,6 +65,57 @@ std::uint64_t position_state(std::uint64_t seed, Position position) {
   return value == 0 ? 0x9e3779b97f4a7c15ULL : value;
 }
 
+// e^x to about two float ulps, branch free so that a loop of it
+// vectorizes: x = n ln 2 + r, |r| <= ln 2 / 2, with a degree-7 polynomial
+// for e^r. Exact at 0; NaN stays NaN; below e^-87 it is 0, never denormal.
+float exp_approx(float x) {
+  const bool nan = x != x;
+  const float clamped = nan ? 0.0f : std::min(std::max(x, -87.0f), 88.0f);
+  const float n = std::floor(clamped * 1.44269504f + 0.5f);
+  const float r = clamped - n * 0.693359375f + n * 2.12194440e-4f;
+  float y = 1.9875691500e-4f;
+  y = y * r + 1.3981999507e-3f;
+  y = y * r + 8.3334519073e-3f;
+  y = y * r + 4.1665795894e-2f;
+  y = y * r + 1.6666665459e-1f;
+  y = y * r + 5.0000001201e-1f;
+  y = y * r * r + r + 1.0f;
+  const std::int32_t bits = (static_cast<std::int32_t>(n) + 127) << 23;
+  float scale;
+  std::memcpy(&scale, &bits, sizeof(scale));
+  return nan ? x : x < -87.0f ? 0.0f : y * scale;
+}
+
+// weights[v] = e^((logits[v] - max) / temperature); returns their sum.
+double fill_weights(
+    const float* logits,
+    std::int32_t vocab_size,
+    float max,
+    float temperature,
+    std::vector<float>& weights) {
+  weights.resize(vocab_size);
+  for (std::int32_t v = 0; v < vocab_size; ++v) {
+    weights[v] = exp_approx((logits[v] - max) / temperature);
+  }
+  // Independent lanes, so the sum vectorizes in a fixed order.
+  constexpr std::int32_t kLanes = 8;
+  double lanes[kLanes] = {};
+  std::int32_t v = 0;
+  for (; v + kLanes <= vocab_size; v += kLanes) {
+    for (std::int32_t lane = 0; lane < kLanes; ++lane) {
+      lanes[lane] += weights[v + lane];
+    }
+  }
+  double total = 0.0;
+  for (; v < vocab_size; ++v) {
+    total += weights[v];
+  }
+  for (const double lane : lanes) {
+    total += lane;
+  }
+  return total;
+}
+
 using Candidate = std::pair<float, Token>;
 
 bool higher(const Candidate& a, const Candidate& b) {
@@ -98,12 +150,8 @@ double keep_nucleus_candidates(
     float top_p,
     float max,
     SamplingScratch& scratch) {
-  scratch.weights.resize(vocab_size);
-  double total = 0.0;
-  for (std::int32_t v = 0; v < vocab_size; ++v) {
-    scratch.weights[v] = std::exp(static_cast<double>(logits[v] - max));
-    total += scratch.weights[v];
-  }
+  const double total =
+      fill_weights(logits, vocab_size, max, 1.0f, scratch.weights);
   // Tokens less likely than this hold less than 1 - top_p all together. At
   // or below max, so a near-flat row with top_p under 1 / vocab_size keeps
   // its most likely token.
@@ -126,7 +174,7 @@ double keep_nucleus_candidates(
 // full sort gives. Returns its length.
 std::size_t sort_nucleus_head(
     std::vector<Candidate>& candidates,
-    const std::vector<double>& weights,
+    const std::vector<float>& weights,
     double target) {
   std::size_t head = std::min<std::size_t>(64, candidates.size());
   while (head < candidates.size()) {
@@ -148,6 +196,62 @@ std::size_t sort_nucleus_head(
   return head;
 }
 
+// Float weights put the cut within rounding of the exact one: exp_approx is
+// within about two float ulps of each weight, so masses and the total are
+// within about 2.4e-7 of theirs. Where the float masses on either side of
+// the cut come within 1e-6 of the total of top_p's share, redoes the cut in
+// double as the exact path makes it, from the same sorted candidates, so the
+// nucleus is that path's. Returns the tokens kept, or 0 when the float cut
+// stands.
+std::size_t exact_cut(
+    const float* logits,
+    std::int32_t vocab_size,
+    float top_p,
+    float max,
+    double total,
+    double before,
+    double after,
+    std::vector<Candidate>& candidates,
+    std::size_t& sorted) {
+  const double slack = 1e-6 * total;
+  const double target = top_p * total;
+  if (std::abs(after - target) > slack && std::abs(before - target) > slack) {
+    return 0;
+  }
+  double exact = 0.0;
+  for (std::int32_t v = 0; v < vocab_size; ++v) {
+    exact += std::exp(static_cast<double>(logits[v] - max));
+  }
+  const auto floor_of = [&](double sum) {
+    return std::min(
+        static_cast<double>(max),
+        max +
+            std::log(
+                sum * (1.0 - top_p) /
+                std::max<std::int32_t>(vocab_size - 1, 1)));
+  };
+  // The exact floor can sit lower; then the candidates are taken again.
+  if (const double floor = floor_of(exact); floor < floor_of(total)) {
+    candidates.clear();
+    for (std::int32_t v = 0; v < vocab_size; ++v) {
+      if (logits[v] >= floor) {
+        candidates.emplace_back(logits[v], static_cast<Token>(v));
+      }
+    }
+    sorted = 0;
+  }
+  double mass = 0.0;
+  std::size_t keep = 0;
+  while (keep < candidates.size() && mass < top_p * exact) {
+    if (keep == sorted) {
+      std::sort(candidates.begin() + sorted, candidates.end(), higher);
+      sorted = candidates.size();
+    }
+    mass += std::exp(static_cast<double>(candidates[keep++].first - max));
+  }
+  return keep;
+}
+
 Token draw_dense(
     const float* logits,
     std::int32_t vocab_size,
@@ -155,15 +259,16 @@ Token draw_dense(
     float coin,
     std::vector<float>& weights) {
   const float max = *std::max_element(logits, logits + vocab_size);
-  weights.resize(vocab_size);
-  double total = 0.0;
-  for (std::int32_t v = 0; v < vocab_size; ++v) {
-    weights[v] = std::exp((logits[v] - max) / temperature);
-    total += weights[v];
-  }
+  const double total =
+      fill_weights(logits, vocab_size, max, temperature, weights);
+  ET_DCHECK_MSG(
+      weights.size() == static_cast<std::size_t>(vocab_size),
+      "fill_weights sizes the weights to the vocabulary");
   const double target = static_cast<double>(coin) * total;
   double cdf = 0.0;
   for (std::int32_t v = 0; v < vocab_size; ++v) {
+    // fill_weights sized weights to vocab_size (checked above).
+    // @lint-ignore CLANGTIDY facebook-hte-ParameterUncheckedArrayBounds
     cdf += weights[v];
     if (target < cdf) {
       return static_cast<Token>(v);
@@ -180,8 +285,7 @@ Token draw_candidates(
   ET_DCHECK_MSG(!candidates.empty(), "a draw needs a candidate");
   double weights = 0.0;
   for (auto& [logit, token] : candidates) {
-    logit = static_cast<float>(
-        std::exp(static_cast<double>(logit - max) / temperature));
+    logit = exp_approx((logit - max) / temperature);
     weights += logit;
   }
   const double target = static_cast<double>(coin) * weights;
@@ -212,7 +316,7 @@ Token draw_top_k_then_top_p(
   const bool top_p = params.top_p > 0.0f && params.top_p < 1.0f;
   if (!top_k && !top_p) {
     return draw_dense(
-        logits, vocab_size, params.temperature, coin, scratch.dense);
+        logits, vocab_size, params.temperature, coin, scratch.weights);
   }
   auto& candidates = scratch.candidates;
   candidates.clear();
@@ -242,13 +346,38 @@ Token draw_top_k_then_top_p(
       sorted = sort_nucleus_head(candidates, scratch.weights, target);
     }
     double mass = 0.0;
+    double before = 0.0;
     std::size_t keep = 0;
+    ET_DCHECK_MSG(
+        top_k || scratch.weights.size() == static_cast<std::size_t>(vocab_size),
+        "keep_nucleus_candidates sizes the weights to the vocabulary");
     while (keep < candidates.size() && mass < target) {
       if (keep == sorted) {
         std::sort(candidates.begin() + sorted, candidates.end(), higher);
         sorted = candidates.size();
       }
-      mass += std::exp(static_cast<double>(candidates[keep++].first - max));
+      const auto& [logit, token] = candidates[keep++];
+      before = mass;
+      mass += top_k
+          ? std::exp(static_cast<double>(logit - max))
+          // keep_nucleus_candidates sized the weights (checked above).
+          // @lint-ignore CLANGTIDY facebook-hte-ParameterUncheckedArrayBounds
+          : scratch.weights[token];
+    }
+    if (!top_k && keep > 0) {
+      if (const std::size_t exact = exact_cut(
+              logits,
+              vocab_size,
+              params.top_p,
+              max,
+              total,
+              before,
+              mass,
+              candidates,
+              sorted);
+          exact > 0) {
+        keep = exact;
+      }
     }
     if (keep == 0) {
       // The clamped floor keeps the most likely token, so only a row whose
