@@ -166,13 +166,6 @@ _PAD_TARGETS = (
     exir_ops.edge.aten.pad.default,
 )
 
-_PAD_3D_TARGETS = (
-    torch.ops.aten.reflection_pad3d.default,
-    torch.ops.aten.replication_pad3d.default,
-    exir_ops.edge.aten.reflection_pad3d.default,
-    exir_ops.edge.aten.replication_pad3d.default,
-)
-
 
 def _is_pad_unsupported_by_coreml(node: torch.fx.Node) -> bool:
     """Non-constant padding that Core ML cannot load.
@@ -184,8 +177,6 @@ def _is_pad_unsupported_by_coreml(node: torch.fx.Node) -> bool:
     Refusing the op lets it decompose into ops Core ML does run.  See
     pytorch/executorch#11708 and pytorch/executorch#11709.
     """
-    if node.target in _PAD_3D_TARGETS:
-        return True
     if node.target not in _PAD_TARGETS:
         return False
     mode = node.args[2] if len(node.args) >= 3 else node.kwargs.get("mode", "constant")
@@ -943,8 +934,8 @@ class _OperatorsSupportedForCoreMLBackend(OperatorSupportBase):
 
         if _is_pad_unsupported_by_coreml(node):
             return (
-                "Non-constant padding outside the last two dimensions is not "
-                "supported by CoreML."
+                f"{name} with reflect/replicate padding outside the last two "
+                "dimensions is not supported by CoreML."
             )
 
         if _reduces_0d_tensor(node):

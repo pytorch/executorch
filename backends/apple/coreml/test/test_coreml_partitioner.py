@@ -1833,8 +1833,8 @@ class TestCoreMLPartitioner(unittest.TestCase):
             def forward(self, x):
                 return torch.nn.functional.pad(x, self.pad, mode=self.mode)
 
-        def lower(model, x):
-            ep = torch.export.export(model, (x,), strict=True)
+        def lower(model, inputs):
+            ep = torch.export.export(model, inputs, strict=True)
             edge = executorch.exir.to_edge_transform_and_lower(
                 ep, partitioner=[CoreMLPartitioner()]
             )
@@ -1847,46 +1847,74 @@ class TestCoreMLPartitioner(unittest.TestCase):
             if _TEST_RUNTIME:
                 et_prog = edge.to_executorch()
                 program = Runtime.get().load_program(et_prog.buffer)
-                et_outputs = program.load_method("forward").execute((x,))[0]
-                self.assertTrue(
-                    torch.allclose(et_outputs, model(x), atol=1e-02, rtol=1e-02),
-                    model,
-                )
+                et_outputs = program.load_method("forward").execute(inputs)
+                expected = model(*inputs)
+                if not isinstance(expected, tuple):
+                    expected = (expected,)
+                self.assertEqual(len(et_outputs), len(expected))
+                for et_output, eager_output in zip(et_outputs, expected):
+                    self.assertTrue(
+                        torch.allclose(et_output, eager_output, atol=1e-02, rtol=1e-02)
+                    )
             return ep, op_names, delegated
+
+        # Everything is handed to Core ML: nothing is left for the portable kernels.
+        fully_delegated = {"executorch_call_delegate", "getitem"}
 
         x5 = torch.randn(1, 3, 6, 6, 6)
         unsupported = [
-            (torch.nn.ReflectionPad3d(2), x5),
-            (torch.nn.ReplicationPad3d(2), x5),
+            ("reflection_pad3d", torch.nn.ReflectionPad3d(2)),
+            ("replication_pad3d", torch.nn.ReplicationPad3d(2)),
             # Pads a single dimension, but not one of the last two.
-            (Pad((0, 0, 0, 0, 1, 1), "reflect"), x5),
+            ("reflect_depth_only", Pad((0, 0, 0, 0, 1, 1), "reflect")),
+            ("replicate_depth_only", Pad((0, 0, 0, 0, 1, 1), "replicate")),
         ]
-        for model, x in unsupported:
-            model = model.eval()
-            ep, op_names, delegated = lower(model, x)
-            not_decomposed, _ = CoreMLPartitioner().ops_to_not_decompose(ep)
-            self.assertNotIn(torch.ops.aten.pad.default, not_decomposed, model)
-            # The pad is decomposed, not kept whole: no pad op is left in the
-            # graph or handed to Core ML, and its decomposition is delegated.
-            self.assertIn("executorch_call_delegate", op_names, model)
-            self.assertNotIn("aten.pad.default", op_names, model)
-            self.assertNotIn("aten.pad.default", delegated, model)
-            self.assertIn("aten.index.Tensor", delegated, model)
+        for name, model in unsupported:
+            with self.subTest(name):
+                model = model.eval()
+                ep, op_names, delegated = lower(model, (x5,))
+                not_decomposed, _ = CoreMLPartitioner().ops_to_not_decompose(ep)
+                self.assertNotIn(torch.ops.aten.pad.default, not_decomposed)
+                # The pad is decomposed, not kept whole: no pad op is handed to
+                # Core ML, and all of its decomposition is delegated.
+                self.assertEqual(set(op_names), fully_delegated)
+                self.assertNotIn("aten.pad.default", delegated)
+                self.assertIn("aten.index.Tensor", delegated)
 
         x4 = torch.randn(1, 3, 6, 6)
         supported = [
-            Pad((1, 1, 1, 1), "reflect"),
-            Pad((1, 1, 1, 1), "replicate"),
+            ("reflect_2d", Pad((1, 1, 1, 1), "reflect"), x4),
+            ("replicate_2d", Pad((1, 1, 1, 1), "replicate"), x4),
+            # A 5D input is fine as long as only the last two dimensions are padded.
+            ("reflect_5d_last_two_dims", Pad((1, 1, 1, 1, 0, 0), "reflect"), x5),
+            ("replicate_5d_last_two_dims", Pad((1, 1, 1, 1, 0, 0), "replicate"), x5),
         ]
-        for model in supported:
-            model = model.eval()
-            ep, op_names, delegated = lower(model, x4)
+        for name, model, x in supported:
+            with self.subTest(name):
+                model = model.eval()
+                ep, op_names, delegated = lower(model, (x,))
+                not_decomposed, _ = CoreMLPartitioner().ops_to_not_decompose(ep)
+                self.assertIn(torch.ops.aten.pad.default, not_decomposed)
+                # The pad itself is handed to Core ML.
+                self.assertEqual(set(op_names), fully_delegated)
+                self.assertIn("aten.pad.default", delegated)
+
+        # ops_to_not_decompose keeps or drops an op for the whole program, so one
+        # pad that Core ML cannot load decomposes the 2D pad next to it as well.
+        # Both still run in Core ML.
+        class MixedPads(torch.nn.Module):
+            def forward(self, x4, x5):
+                return (
+                    torch.nn.functional.pad(x4, (1, 1, 1, 1), mode="reflect"),
+                    torch.nn.functional.pad(x5, (0, 0, 0, 0, 1, 1), mode="reflect"),
+                )
+
+        with self.subTest("mixed_2d_and_depth"):
+            ep, op_names, delegated = lower(MixedPads().eval(), (x4, x5))
             not_decomposed, _ = CoreMLPartitioner().ops_to_not_decompose(ep)
-            self.assertIn(torch.ops.aten.pad.default, not_decomposed, model)
-            # The pad itself is handed to Core ML.
-            self.assertIn("executorch_call_delegate", op_names, model)
-            self.assertNotIn("aten.pad.default", op_names, model)
-            self.assertIn("aten.pad.default", delegated, model)
+            self.assertNotIn(torch.ops.aten.pad.default, not_decomposed)
+            self.assertEqual(set(op_names), fully_delegated)
+            self.assertNotIn("aten.pad.default", delegated)
 
     def test_tied_embedding_is_quantized_with_its_linear(self):
         """A weight that is both an embedding table and an output projection lowers.
