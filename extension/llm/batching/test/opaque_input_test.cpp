@@ -110,9 +110,53 @@ struct RecordingExecutor : testing::FakeExecutor {
   }
 };
 
+// The Runner asks for the chunk size on the engine thread while it builds
+// tasks, outside its lock, so before_submit may reenter the Runner. submit runs
+// under that lock, so reject must not.
+struct SchedulerHooks {
+  std::function<void()> before_submit;
+  // When set, submit drops its tasks, calls this, and rejects them.
+  std::function<void()> reject;
+};
+
+struct HookScheduler final : Scheduler {
+  explicit HookScheduler(SchedulerHooks& source) : hooks(source) {}
+  SchedulerHooks& hooks;
+  std::unique_ptr<DecodeFirstScheduler> inner =
+      DecodeFirstScheduler::create(3, 1, 2);
+
+  bool submit(std::vector<Task> tasks) override {
+    if (hooks.reject) {
+      tasks.clear();
+      hooks.reject();
+      return false;
+    }
+    return inner->submit(std::move(tasks));
+  }
+  bool has_work() const override {
+    return inner->has_work();
+  }
+  std::vector<Task> get_work() override {
+    return inner->get_work();
+  }
+  std::vector<Task> cancel(SessionId sid) override {
+    return inner->cancel(sid);
+  }
+  std::vector<Task> clear() override {
+    return inner->clear();
+  }
+  std::size_t max_prefill_chunk_size() const override {
+    if (hooks.before_submit) {
+      hooks.before_submit();
+    }
+    return inner->max_prefill_chunk_size();
+  }
+};
+
 struct Harness {
   RecordingExecutor executor;
-  Runner runner{executor, DecodeFirstScheduler::create(3, 1, 2)};
+  SchedulerHooks hooks;
+  Runner runner{executor, std::make_unique<HookScheduler>(hooks)};
   ~Harness() {
     executor.release();
     runner.shutdown();
@@ -253,6 +297,109 @@ TEST(OpaqueInputTest, BreakpointsFencePendingTokenAndOpaqueSuffix) {
     }
     EXPECT_EQ(next, cancel ? 3 : 6);
     EXPECT_TRUE(owner.expired());
+  }
+}
+
+// Serving reports a request done once its outcome is published, so every way
+// a generation ends must release the input before that. The final on_update
+// runs just before publication and on_settled just after it.
+TEST(OpaqueInputTest, InputReleasedBeforeOnSettled) {
+  for (const std::string end :
+       {"finish",
+        "execute fails",
+        "cancel in execute",
+        "close at breakpoint",
+        "stop at breakpoint",
+        "stop before submit",
+        "scheduler rejects",
+        "executor rejects",
+        "default session",
+        "closed session"}) {
+    SCOPED_TRACE(end);
+    Harness h;
+    auto session = h.session();
+    const bool at_breakpoint =
+        end == "close at breakpoint" || end == "stop at breakpoint";
+    PreparedInputPtr input;
+    if (end == "executor rejects") {
+      input = std::make_shared<WrongPayload>();
+    } else if (at_breakpoint) {
+      input = std::make_shared<Payload>();
+    } else {
+      input = std::make_shared<Payload>(std::vector<Token>{11, 22});
+    }
+    std::weak_ptr<const PreparedInput> owner = input;
+    auto options = config();
+    if (at_breakpoint) {
+      options.prefill_breakpoints = {2};
+    }
+    // Only the Runner's own tasks can keep the input alive inside submit, and
+    // they must, because releasing it there would run under the Runner lock.
+    bool held_in_submit = false;
+    if (end == "execute fails") {
+      h.executor.fail_batches_from = 0;
+    } else if (end == "cancel in execute") {
+      h.executor.hold();
+    } else if (end == "stop before submit") {
+      h.hooks.before_submit = [&] { h.runner.shutdown(); };
+    } else if (end == "scheduler rejects") {
+      h.hooks.reject = [&] { held_in_submit = !owner.expired(); };
+    } else if (end == "default session") {
+      session = Session{};
+    } else if (end == "closed session") {
+      h.runner.shutdown();
+    }
+    bool released_by_final_update = false;
+    std::promise<bool> released;
+    auto settled = released.get_future();
+    std::vector<Position> observed;
+    auto handle = session.generate_async(
+        std::move(input),
+        options,
+        [&](const GenerationUpdate& update) {
+          if (update.finish_reason) {
+            released_by_final_update = owner.expired();
+          }
+        },
+        [&] { released.set_value(owner.expired()); },
+        [&](Position position) {
+          observed.push_back(position);
+          if (end == "close at breakpoint") {
+            session = Session{};
+          } else if (end == "stop at breakpoint") {
+            h.runner.shutdown();
+          }
+        });
+    if (end == "cancel in execute") {
+      const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+      while (!h.executor.in_execute() &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      EXPECT_TRUE(h.executor.in_execute());
+      handle.cancel();
+      h.executor.release();
+    }
+    // The callbacks reference locals, so stop the engine before reading them.
+    EXPECT_EQ(settled.wait_for(kTimeout), std::future_status::ready);
+    h.runner.shutdown();
+    FinishReason expected = FinishReason::Cancelled;
+    if (end == "finish") {
+      expected = FinishReason::NewTokenLimit;
+    } else if (
+        end == "execute fails" || end == "scheduler rejects" ||
+        end == "executor rejects" || end == "default session") {
+      expected = FinishReason::Failed;
+    }
+    EXPECT_EQ(handle.finish_reason(), expected);
+    EXPECT_EQ(
+        observed,
+        at_breakpoint ? std::vector<Position>{2} : std::vector<Position>{});
+    EXPECT_EQ(held_in_submit, end == "scheduler rejects");
+    EXPECT_TRUE(released_by_final_update);
+    if (settled.wait_for(kTimeout) == std::future_status::ready) {
+      EXPECT_TRUE(settled.get());
+    }
   }
 }
 

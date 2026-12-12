@@ -235,6 +235,12 @@ class ET_EXPERIMENTAL Session {
   // or moved-from Session also completes synchronously as Failed; a retained
   // shutdown-closed Session completes synchronously as Cancelled.
   //
+  // The Runner releases its references to delta before the final outcome is
+  // published, possibly on the engine thread as soon as the step that used it
+  // returns, before that step's callbacks. A backing destructor that reenters
+  // the Runner can therefore change how the generation ends, and it must not
+  // wait for Runner work.
+  //
   // Optional on_settled runs exactly once after the handle's final outcome,
   // diagnostic, metrics, and done state are published, even if on_update
   // throws. It runs on the engine thread or inline for synchronous rejection,
