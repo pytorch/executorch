@@ -6,6 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file implements it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/util/session_table.h>
 
 #include <algorithm>
@@ -256,9 +261,14 @@ Token draw_dense(
   const float max = *std::max_element(logits, logits + vocab_size);
   const double total =
       fill_weights(logits, vocab_size, max, temperature, weights);
+  ET_DCHECK_MSG(
+      weights.size() == static_cast<std::size_t>(vocab_size),
+      "fill_weights sizes the weights to the vocabulary");
   const double target = static_cast<double>(coin) * total;
   double cdf = 0.0;
   for (std::int32_t v = 0; v < vocab_size; ++v) {
+    // fill_weights sized weights to vocab_size (checked above).
+    // @lint-ignore CLANGTIDY facebook-hte-ParameterUncheckedArrayBounds
     cdf += weights[v];
     if (target < cdf) {
       return static_cast<Token>(v);
@@ -338,6 +348,9 @@ Token draw_top_k_then_top_p(
     double mass = 0.0;
     double before = 0.0;
     std::size_t keep = 0;
+    ET_DCHECK_MSG(
+        top_k || scratch.weights.size() == static_cast<std::size_t>(vocab_size),
+        "keep_nucleus_candidates sizes the weights to the vocabulary");
     while (keep < candidates.size() && mass < target) {
       if (keep == sorted) {
         std::sort(candidates.begin() + sorted, candidates.end(), higher);
@@ -345,8 +358,11 @@ Token draw_top_k_then_top_p(
       }
       const auto& [logit, token] = candidates[keep++];
       before = mass;
-      mass += top_k ? std::exp(static_cast<double>(logit - max))
-                    : scratch.weights[token];
+      mass += top_k
+          ? std::exp(static_cast<double>(logit - max))
+          // keep_nucleus_candidates sized the weights (checked above).
+          // @lint-ignore CLANGTIDY facebook-hte-ParameterUncheckedArrayBounds
+          : scratch.weights[token];
     }
     if (!top_k && keep > 0) {
       if (const std::size_t exact = exact_cut(
