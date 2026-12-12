@@ -27,9 +27,16 @@ namespace ptn {
 struct Method;
 class Package;
 
-// Returns the options.device_index-th GPU device in ggml's registry. Throws if
-// the linked ggml variant registers no such device.
+// Whether a GPU host can take `device`: a Gpu or IntegratedGpu device.
+bool is_ggml_gpu_device(ggml_backend_dev_t device);
+
+// Returns the options.device_index-th device in ggml's registry that a GPU host
+// can take. Throws if ggml's backends register no such device.
 ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options);
+
+// Why ggml's backends registered no device, "module: reason" joined by "; ",
+// then what ggml logged while registering them; empty when nothing failed.
+std::string ggml_backend_issue_summary();
 
 struct GgmlLoadPlan;
 
