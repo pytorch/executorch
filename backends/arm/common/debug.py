@@ -1,15 +1,17 @@
-# Copyright 2025 Arm Limited and/or its affiliates.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
 import logging
 import os
+from pathlib import Path
 from typing import Optional
 
 import torch
 
 import tosa_serializer as ts
+from executorch.exir.backend.backend_details import get_partition_info
 from executorch.exir.print_program import inspect_node
 
 logger = logging.getLogger(__name__)
@@ -51,8 +53,44 @@ def get_node_debug_info(
     return output
 
 
+def _artifact_component(name: str) -> str:
+    # Encoding uppercase bytes also keeps method names distinct on case-insensitive filesystems.
+    return "".join(
+        chr(b) if b in b"abcdefghijklmnopqrstuvwxyz0123456789_-" else f"%{b:02X}"
+        for b in name.encode("utf-8")
+    )
+
+
+def dump_tosa_debug_json(
+    binary: bytes, path: str, tag: str, tosa_spec: str, events: str
+) -> None:
+    """Pair the event list with its TOSA file.
+
+    Retain debug.json for a single partition.
+
+    """
+    partition = get_partition_info()
+    tag_prefix = f"{_artifact_component(tag)}_" if tag else ""
+    if not tag and partition.count > 1:
+        tag_prefix = f"partition.{partition.index}_"
+    # The default method keeps its existing flatbuffer name.
+    prefix = (
+        "_"
+        if partition.method_name == "forward"
+        else f".{_artifact_component(partition.method_name)}."
+    )
+    binary_path = debug_tosa_dump(binary, path, f"{prefix}{tag_prefix}{tosa_spec}")
+    binary_path.with_suffix(".debug.json").write_text(events, encoding="utf-8")
+    legacy = binary_path.with_name("debug.json")
+    if partition.count == 1:
+        legacy.write_text(events, encoding="utf-8")
+    else:
+        # A previous single-partition export may have used this directory.
+        legacy.unlink(missing_ok=True)
+
+
 # Output TOSA flatbuffer for debugging
-def debug_tosa_dump(tosa_graph: bytes, path: str, suffix: str = ""):
+def debug_tosa_dump(tosa_graph: bytes, path: str, suffix: str = "") -> Path:
     filename = f"output{suffix}.tosa"
 
     logger.info(f"Emitting debug output to: {path=}, {suffix=}")
@@ -64,6 +102,7 @@ def debug_tosa_dump(tosa_graph: bytes, path: str, suffix: str = ""):
         f.write(tosa_graph)
     if not os.path.exists(filepath_tosa_fb):
         raise IOError("Failed to write TOSA flatbuffer")
+    return Path(filepath_tosa_fb)
 
 
 def debug_fail(

@@ -14,7 +14,11 @@ from typing import Dict, Generator, List, Mapping
 
 import torch
 
-from executorch.exir.backend.backend_details import BackendDetails, PreprocessResult
+from executorch.exir.backend.backend_details import (
+    _partition_scope,
+    BackendDetails,
+    PreprocessResult,
+)
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 
 from executorch.exir.backend.partitioner import Partitioner, PartitionResult
@@ -275,7 +279,8 @@ def _partition_and_lower_one_graph_module(
     """
     Partitioned and lowered the graph module based on the partition tag, this is to handle one graph module.
     """
-    for tag, delegation_spec in partition_result.partition_tags.items():
+    tags = partition_result.partition_tags
+    for index, (tag, delegation_spec) in enumerate(tags.items()):
         # Create partition with nodes containing this tag. There should only be
         # one contained submodule per tag
         node_list = _get_node_list_with_same_tag(
@@ -320,11 +325,12 @@ def _partition_and_lower_one_graph_module(
             is_submodule,
         )
 
-        lowered_submodule = to_backend(
-            delegation_spec.backend_id,
-            submodule_program,
-            delegation_spec.compile_specs,
-        )
+        with _partition_scope("forward", index, len(tags)):
+            lowered_submodule = to_backend(
+                delegation_spec.backend_id,
+                submodule_program,
+                delegation_spec.compile_specs,
+            )
 
         _insert_lowered_submodule(
             submodule_program,

@@ -14,6 +14,7 @@ from typing import Tuple
 import pytest
 
 import torch
+import tosa_serializer as ts
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.runner_utils import dbg_tosa_fb_to_json
@@ -24,7 +25,13 @@ from executorch.backends.arm.test.tester.test_pipeline import (
     TosaPipelineINT,
     VgfPipeline,
 )
+from executorch.backends.arm.tosa.backend import TOSABackend
+from executorch.backends.arm.tosa.partitioner import TOSAPartitioner
 from executorch.backends.test.harness.stages import StageType
+from executorch.exir import to_edge, to_edge_transform_and_lower
+from executorch.exir.backend.backend_api import to_backend
+from executorch.exir.backend.operator_support import DontPartition
+from executorch.exir.dialects._ops import ops as exir_ops
 
 input_t1 = Tuple[torch.Tensor]  # Input x
 input_t2 = Tuple[torch.Tensor, torch.Tensor]
@@ -314,6 +321,94 @@ def test_collate_tests_tosa_INT(test_data: input_t1):
     shutil.rmtree("test_collate_tosa_tests", ignore_errors=True)
 
 
+@pytest.mark.parametrize(
+    "legacy_api", [False, True], ids=["edge-manager", "to-backend"]
+)
+def test_tosa_debug_json_per_partition(tmp_path, legacy_api):
+    class SplitModel(torch.nn.Module):
+        def forward(self, x):
+            return x.sin().sigmoid().exp()
+
+    spec = common.get_tosa_compile_spec(
+        "TOSA-1.0+FP", str(tmp_path), ArmCompileSpec.DebugMode.JSON
+    )
+    host_op = exir_ops.edge.aten.sigmoid.default
+    partitioner = TOSAPartitioner(spec, additional_checks=[DontPartition(host_op)])
+    # Reusing a previous single-partition dump must clear its legacy alias.
+    (tmp_path / "debug.json").write_text("[]")
+    program = torch.export.export(SplitModel(), (torch.ones(4),))
+    if legacy_api:
+        lowered = to_backend(to_edge(program).exported_program(), partitioner)
+    else:
+        lowered = to_edge_transform_and_lower(
+            program, partitioner=[partitioner]
+        ).exported_program()
+    assert any(n.target == host_op for n in lowered.graph.nodes)
+
+    binaries = list(tmp_path.glob("*.tosa"))
+    assert len(binaries) == 2
+    seen = []
+    for binary in binaries:
+        sidecar = binary.with_suffix(".debug.json")
+        events = json.loads(sidecar.read_text())
+        (event,) = events
+        ops = dbg_tosa_fb_to_json(binary.read_bytes())["regions"][0]["blocks"][0][
+            "operators"
+        ]
+        (op,) = ops
+        opcode = op["op"]
+        assert event["aten_info"]["operator_name"] == f"tosa.{opcode}.default"
+        assert event["tosa_info"]["operator_id"] == int(getattr(ts.Op, opcode))
+        seen.append(opcode)
+    assert sorted(seen) == ["EXP", "SIN"]
+    assert not (tmp_path / "debug.json").exists()
+
+
+def test_tosa_debug_json_per_method(tmp_path):
+    spec = common.get_tosa_compile_spec(
+        "TOSA-1.0+FP", str(tmp_path), ArmCompileSpec.DebugMode.JSON
+    )
+    inputs = (torch.ones(4),)
+    programs = {
+        "encode": torch.export.export(torch.nn.ReLU(), inputs),
+        "decode": torch.export.export(torch.nn.Sigmoid(), inputs),
+    }
+    to_edge_transform_and_lower(programs, partitioner=[TOSAPartitioner(spec)])
+
+    assert not (tmp_path / "debug.json").exists()
+    for method, opcode in (("encode", "CLAMP"), ("decode", "SIGMOID")):
+        (binary,) = tmp_path.glob(f"output.{method}.tag0_*.tosa")
+        events = json.loads(binary.with_suffix(".debug.json").read_text())
+        assert [e["aten_info"]["operator_name"] for e in events] == [
+            f"tosa.{opcode}.default"
+        ]
+
+
+def test_tosa_debug_json_untagged_partitions(tmp_path):
+    class Unary(torch.nn.Module):
+        def __init__(self, op):
+            super().__init__()
+            self.op = op
+
+        def forward(self, x):
+            return self.op(x)
+
+    specs = common.get_tosa_compile_spec(
+        "TOSA-1.0+FP", str(tmp_path), ArmCompileSpec.DebugMode.JSON
+    )._to_list()
+    programs = [
+        to_edge(torch.export.export(Unary(op), (torch.ones(4),))).exported_program()
+        for op in (torch.sin, torch.exp)
+    ]
+    TOSABackend.preprocess_multimethod(
+        {"forward": programs}, {"forward": [specs, specs]}
+    )
+    for index, opcode in enumerate(("SIN", "EXP")):
+        (binary,) = tmp_path.glob(f"output_partition.{index}_*.tosa")
+        (event,) = json.loads(binary.with_suffix(".debug.json").read_text())
+        assert event["aten_info"]["operator_name"] == f"tosa.{opcode}.default"
+
+
 @common.parametrize("test_data", Linear.inputs)
 @pytest.mark.parametrize(
     "debug_mode",
@@ -347,6 +442,8 @@ def test_dump_tosa_debug_json_tosa_INT(test_data: input_t1, debug_mode):
 
                 # Check it's not empty
                 assert data
+                (binary,) = Path(tmpdir).glob("*.tosa")
+                assert json.loads(binary.with_suffix(".debug.json").read_text()) == data
             except json.JSONDecodeError:
                 pytest.fail("Failed to load debug JSON file")
 
@@ -379,6 +476,7 @@ def test_dump_tosa_debug_tosa_FP(test_data: input_t1, debug_mode):
 
     # A JSON file should not be created when TOSA mode used
     assert not json_output_path.exists()
+    assert not list(output_path.glob("*.debug.json"))
 
     # At least one TOSA file should exist
     tosa_files = list(output_path.glob("*.tosa"))
