@@ -570,14 +570,20 @@ class SdpaVarlenTest(unittest.TestCase):
 
     def test_head_dim_256_fits_99_kb(self):
         # At D = 256 the generic kernel takes 32-key tiles, which fit in 99 KB
-        # of shared memory per block; a 64-key one needs more.
+        # of shared memory per block; a 64-key one needs more. Keep the decode
+        # tile supported so it doesn't mask a failure of this check.
         segments = [(0, 2, 0, 130), (2, 9, 1, 9)]
+        decode = sdpa_varlen_module._decode_tiles(KV_FORMAT_BF16, 256)[0]
         with shared_memory_capped_at_99_kb():
             self._run(segments, d=256, t=_GENERIC_T)
-            with _pinned_tiles(((64, 64, 4, 2), (64, 4, 2))), self.assertRaises(
+            with _pinned_tiles(((64, 64, 4, 2), decode)), self.assertRaises(
                 OutOfResources
             ):
                 self._run(segments, d=256, t=_GENERIC_T)
+
+    def test_head_dim_256_decode_fits_99_kb(self):
+        with shared_memory_capped_at_99_kb():
+            self._run([(0, 1, 1, 300), (1, 1, 0, 400)], d=256)
 
     def test_graph_replay_reads_new_lengths(self):
         torch.manual_seed(1)
