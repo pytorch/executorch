@@ -6,6 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file tests it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/runner.h>
 #include <executorch/extension/llm/batching/speculative/speculative.h>
@@ -28,6 +33,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+// Reported here for the fixture config copied once per executor below.
+// @lint-ignore CLANGTIDY performance-unnecessary-value-param
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -776,7 +783,11 @@ struct Spec {
     target = t.get();
     drafter = d.get();
     executor = speculative::make_speculative_executor(
-        std::move(t), std::move(d), config);
+        std::move(t),
+        std::move(d),
+        // Each fixture builds one executor from one config.
+        // @lint-ignore CLANGTIDY performance-unnecessary-value-param
+        config);
   }
 
   ToyTarget* target;
