@@ -122,6 +122,14 @@ def _parse_args(argv=None):
         help="--backend native: rows every DFlash session of a step verifies "
         "together, each drafting at most its share less one; 0: no limit.",
     )
+    parser.add_argument(
+        "--dflash-stats",
+        action="store_true",
+        help="--backend native, diagnostic only: for each DFlash generation that "
+        "produces output, the worker prints its draft tokens proposed and "
+        "accepted, its verify steps and the running totals to stderr, at the "
+        "session's next generation or close.",
+    )
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
     parser.add_argument("--max-sessions", type=int, default=4)
@@ -244,11 +252,12 @@ def _validate_native_dflash(parser, args):
         args.dflash_draft is not None
         or args.dflash_on_cpu
         or args.dflash_max_verify_rows is not None
+        or args.dflash_stats
     )
     if native_dflash and not args.dflash:
         parser.error(
-            "--dflash-draft, --dflash-on-cpu and --dflash-max-verify-rows "
-            "require --dflash"
+            "--dflash-draft, --dflash-on-cpu, --dflash-max-verify-rows and "
+            "--dflash-stats require --dflash"
         )
     if (
         args.dflash_max_verify_rows is not None
@@ -268,10 +277,12 @@ def _validate_backend(parser, args):
         args.dflash_draft is not None
         or args.dflash_on_cpu
         or args.dflash_max_verify_rows is not None
+        or args.dflash_stats
     ):
         parser.error(
-            "--dflash-draft, --dflash-on-cpu and --dflash-max-verify-rows need "
-            f"--backend native; the {args.backend} program carries its own draft"
+            "--dflash-draft, --dflash-on-cpu, --dflash-max-verify-rows and "
+            "--dflash-stats need --backend native; the "
+            f"{args.backend} program carries its own draft"
         )
     if args.backend == "native":
         if args.kv_storage is not None or args.kv_quant_impl is not None:
@@ -364,6 +375,7 @@ def _worker_command(args):
         ("dflash_draft", args.dflash_draft),
         ("dflash_on_cpu", "true" if args.dflash_on_cpu else None),
         ("dflash_max_verify_rows", args.dflash_max_verify_rows),
+        ("dflash_stats", "true" if args.dflash_stats else None),
     ):
         if value is not None:
             # gflags requires '=' to pass false for boolean flags.
