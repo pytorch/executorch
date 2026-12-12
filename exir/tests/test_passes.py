@@ -2842,6 +2842,29 @@ class TestPasses(unittest.TestCase):
         )
         self.assertEqual(count_adds(edge_manager.exported_program().graph_module), 2)
 
+    def test_constant_prop_pass_keeps_mutable_buffers(self) -> None:
+        class ReadScaled(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.zeros(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.state * 2
+
+        def count_muls(program: torch.export.ExportedProgram) -> int:
+            return len(
+                program.graph.find_nodes(
+                    op="call_function", target=exir_ops.edge.aten.mul.Tensor
+                )
+            )
+
+        reader = to_edge(export(ReadScaled(), (torch.ones(2),))).exported_program()
+        # Nothing in this program changes the state, so it folds state * 2.
+        self.assertEqual(count_muls(constant_prop_pass(copy.deepcopy(reader))), 0)
+        self.assertEqual(
+            count_muls(constant_prop_pass(reader, mutable_buffers=["state"])), 1
+        )
+
     def test_constant_prop_pass_for_no_grad(self) -> None:
         class LSTM(torch.nn.Module):
             def __init__(self, input_size, hidden_size, num_layers):

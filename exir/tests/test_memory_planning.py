@@ -1236,6 +1236,9 @@ class SharedBuffers(torch.nn.Module):
     def read(self, x: torch.Tensor) -> torch.Tensor:
         return x + self.state
 
+    def read_scaled(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.state * 2
+
     def bump(self, x: torch.Tensor) -> torch.Tensor:
         self.offset.add_(x)
         return x * 2
@@ -1483,6 +1486,61 @@ class TestMap(unittest.TestCase):
         ):
             self.assertEqual(self._plan_shared(passes, "forward", "read"), expected)
         self.assertEqual(planning_pass.cross_method_steps, 3)
+
+    def test_constant_propagation_keeps_buffers_other_methods_change(self) -> None:
+        def lower(passes: Any, method: str) -> ExecutorchProgramManager:
+            edge = to_edge(export_methods(SharedBuffers(), "forward", method))
+            return edge.to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=passes, do_quant_fusion_and_const_prop=True
+                )
+            )
+
+        def read_scaled_plan(passes: Any) -> exir.schema.ExecutionPlan:
+            program = lower(passes, "read_scaled").executorch_program
+            (plan,) = [p for p in program.execution_plan if p.name == "read_scaled"]
+            return plan
+
+        # Without sharing, read_scaled has its own copy of the state, which
+        # nothing changes, so it still folds state * 2.
+        for passes in (
+            MemoryPlanningPass(),
+            {"forward": MemoryPlanningPass(), "read_scaled": MemoryPlanningPass()},
+        ):
+            plan = read_scaled_plan(passes)
+            self.assertEqual([op.name for op in plan.operators], ["aten::add"])
+
+        # With sharing, forward changes the state that read_scaled reads.
+        sharing_pass = MemoryPlanningPass(share_mutable_buffers=True)
+        for passes in (
+            sharing_pass,
+            {"forward": sharing_pass, "read_scaled": sharing_pass},
+        ):
+            plan = read_scaled_plan(passes)
+            self.assertEqual(
+                sorted(op.name for op in plan.operators), ["aten::add", "aten::mul"]
+            )
+            self.assertIn(
+                2,
+                {
+                    value.val.allocation_info.memory_id
+                    for value in plan.values
+                    if isinstance(value.val, exir.schema.Tensor)
+                    and value.val.allocation_info is not None
+                },
+            )
+
+        # read_offset never uses the state, so constant propagation still
+        # removes it there.
+        for passes in (
+            MemoryPlanningPass(share_mutable_buffers=True),
+            {
+                "forward": MemoryPlanningPass(share_mutable_buffers=True),
+                "read_offset": MemoryPlanningPass(),
+            },
+        ):
+            program = lower(passes, "read_offset").exported_program("read_offset")
+            self.assertNotIn("state", program.graph_signature.buffers)
 
     def test_custom_kv_cache_shared_buffers(self) -> None:
         from executorch.examples.models.llama.source_transformation.custom_kv_cache import (
