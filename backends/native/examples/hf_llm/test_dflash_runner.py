@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -106,6 +107,10 @@ class DFlashRunnerTest(unittest.TestCase):
         # imports; the target's head is tied to them.
         cls.target = str(root / "target.ptn")
         export_target(cls.target)
+        # The same target returning only its last token's logits, from tokens
+        # and positions alone.
+        cls.last_target = str(root / "target_last.ptn")
+        export_target(cls.last_target, selected=False)
         cls.base = cls.target
         # A base of another vocabulary, whose tensors the draft cannot import.
         cls.other_base = str(root / "other_base.ptn")
@@ -173,11 +178,12 @@ class DFlashRunnerTest(unittest.TestCase):
             draft_metadata(method.draft.config, 32),
             cls.draft2,
         )
-        write_samples(
-            cls.draft2,
-            "golden",
-            golden_samples(method, [[(0, 24)], [(0, 3), (0, 21)], [(0, 1)]]),
-        )
+        with mock.patch.object(torch, "topk", wraps=torch.topk) as topk:
+            golden = golden_samples(method, [[(0, 24)], [(0, 3), (0, 21)], [(0, 1)]])
+        cls.draft2_selections = [
+            (call.args[0].detach(), call.args[1]) for call in topk.call_args_list
+        ]
+        write_samples(cls.draft2, "golden", golden)
         export_counting_drafts(root)
         cls.counting_target = str(root / "counting_target.ptn")
         cls.counting_draft = str(root / "counting_draft.ptn")
@@ -313,6 +319,17 @@ class DFlashRunnerTest(unittest.TestCase):
             )
             self._assert_golden(result, exact=draft == self.draft)
 
+    def test_draft2_golden_rows_hold_no_tie_at_the_kth_value(self) -> None:
+        # Replaying golden samples takes exact_topk_for_testing, which keeps
+        # tied values in an unspecified order, as eager does: the DFlash2
+        # golden rows hold no tie among their k largest values or with the
+        # next one.
+        self.assertTrue(self.draft2_selections)
+        for logits, k in self.draft2_selections:
+            rows = logits.reshape(-1, logits.shape[-1])
+            top = rows.sort(dim=-1, descending=True).values[:, : k + 1]
+            self.assertTrue(bool((top[:, :-1] != top[:, 1:]).all()))
+
     def _decode(self, *flags: str, draft: str | None = None) -> list[str]:
         result = subprocess.run(
             _runner(
@@ -357,6 +374,17 @@ class DFlashRunnerTest(unittest.TestCase):
         )
         self.assertLess(margin, _NEAR_TIE, f"{what}: parts at token {part}")
         print(f"{what}: parts at token {part}, a near-tie of margin {margin:.4f}")
+
+    def test_target_only_reads_last_token_logits_without_selected_rows(self) -> None:
+        # A target exported without selected logits takes tokens and
+        # positions only; --target_only decodes its last token's logits, the
+        # tokens of the same target exported with selected logits.
+        prompt = "--prompt_tokens=" + ",".join(str(7 * i + 3) for i in range(40))
+        _, want = self._tokens(prompt, "--target_only")
+        lines = self._decode(
+            f"--target={self.last_target}", "--print_margins", prompt, "--target_only"
+        )
+        self._assert_target_tokens(lines, want, "last-token target")
 
     def test_greedy_speculative_decoding_matches_the_target_alone(self) -> None:
         # A prompt longer than the draft's 32 context rows a call, then
@@ -416,6 +444,26 @@ class DFlashRunnerTest(unittest.TestCase):
             *flags,
             draft=draft,
         )
+
+    def test_taps_hold_the_rows_of_the_widest_call_of_the_request(self) -> None:
+        # The target's widest call is 31 tokens; a request of a 3-token prompt
+        # calls it with the prompt or a verify of 1 + proposals, so its taps
+        # hold that many rows, whatever the handoff, and decode as before.
+        for proposals, rows in (("2", 3), ("0", 8)):
+            for handoff in ("auto", "host"):
+                lines = self._count(
+                    self.counting_draft,
+                    f"--draft_proposals={proposals}",
+                    f"--tap_handoff={handoff}",
+                )
+                (handoff_line,) = (row for row in lines if row.startswith("handoff:"))
+                self.assertTrue(
+                    handoff_line.endswith(f", {rows} rows"),
+                    f"{proposals} {handoff}: {handoff_line}",
+                )
+                self.assertEqual(
+                    [int(t) for t in _row(lines, "tokens:")], list(range(8, 28))
+                )
 
     def test_speculative_decoding_keeps_the_accepted_proposals(self) -> None:
         # The counting draft's first TOY_MISS proposals are what the counting

@@ -110,7 +110,11 @@ struct GgmlEngineOptions {
   // 2^24 values is an argmax: by default ggml_argmax, the reference runtime's
   // greedy pick, which returns the last tied maximum on the CPU and an
   // unspecified one on GPUs, and an unspecified index for a row holding NaN
-  // (0 for a row of only NaN); set, eager's first maximum or first NaN.
+  // (0 for a row of only NaN); set, eager's first maximum or first NaN. A
+  // largest topk of up to 64 of rows of 8192 or more selects with ggml_top_k
+  // and sorts the k by value, then column; which columns of a tied k-th value
+  // it keeps differs by device (the lowest on CUDA and HIP); set, it sorts as
+  // above.
   bool exact_topk_for_testing = false;
   // Testing only. Default (false): tanh GELU is ggml_gelu, as in llama.cpp;
   // ggml-cpu reads it from an F16 table, a few 1e-4 off eager in F32.
@@ -147,7 +151,15 @@ struct GgmlEngineOptions {
   // reads in place from a mapped package (in_place_constant_bytes), so calls
   // do not fault them in from disk. False: their pages are read on first use,
   // which compiles faster and slows the first calls on a cold page cache.
-  // Affects only those constants.
+  // Affects only those constants. Whether a constant is read in place follows
+  // its backing storage, not how its package was loaded: one a file mapping
+  // backs (a package from a path or from OwnedBytes::from_file, which maps by
+  // default, or an import an in-memory draft resolves through a mapped base)
+  // is read in place, and its file must not be modified in place or
+  // truncated (truncation raises SIGBUS) until the last borrower releases it;
+  // shared constants can outlive the context that made them. Replace such a
+  // file by writing a new one and renaming it. Only heap-backed constants are
+  // copied at compile.
   bool prefault_mapped_constants = true;
   // Ops: scaled_dot_product_attention, the custom SDPA and
   // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to

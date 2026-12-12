@@ -6743,6 +6743,49 @@ std::vector<float> run_embedding(EngineExecutable& executable) {
   return run_prepared(executable, {4, 0, 2}, {}, iota_floats(12, -3.0f));
 }
 
+// A package loaded from heap-backed bytes has its constants copied at
+// compile, even where they sit at an address its tensors could read in place.
+TEST(GgmlEngineTest, CpuConstantsOfAPackageInMemoryAreCopied) {
+  const std::vector<uint8_t> program = make_embedding_program();
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  auto host = GgmlEngineHost::create();
+  // The table's bytes end its safetensors member, the archive's first, so
+  // padding the header moves them to an address its tensors could read.
+  std::shared_ptr<const Package> package;
+  for (size_t pad = 0; pad < 64 && !package; ++pad) {
+    std::string header = float_constants_header({{"table", "5,4", table}});
+    header.append(pad, ' ');
+    std::vector<uint8_t> safetensors =
+        testing::make_safetensors(header, kTableBytes);
+    std::ranges::copy(bytes_of(table), safetensors.end() - kTableBytes);
+    const size_t offset =
+        30 + std::strlen(kSafeTensorsEntry) + safetensors.size() - kTableBytes;
+    std::vector<uint8_t> zip = testing::make_zip({
+        {kSafeTensorsEntry, std::move(safetensors)},
+        {kProgramEntry, program},
+    });
+    if (reinterpret_cast<uintptr_t>(zip.data() + offset) % 32 == 0) {
+      package = std::make_shared<const Package>(
+          Package::load(OwnedBytes::from_vector(std::move(zip))));
+    }
+  }
+  ASSERT_NE(package, nullptr);
+  ASSERT_EQ(
+      reinterpret_cast<uintptr_t>(
+          package->view_constant("table")->span().data()) %
+          32,
+      0);
+  auto context =
+      host->create_ggml_context(load_program(program), std::move(package));
+  EXPECT_EQ(
+      run_embedding(*context->compile("forward")),
+      run_embedding(*make_float_constant_context(
+                         *host, program, {{"table", "5,4", table}})
+                         ->compile("forward")));
+  EXPECT_EQ(context->in_place_constant_bytes(), 0);
+  EXPECT_GT(context->materialized_constant_bytes(), 0);
+}
+
 // On the CPU, an unconverted constant of a mapped package at an address
 // ggml's buffers can hold stays in the mapping: the context loads none of
 // it, every executable reads it there, and they compute what a package in

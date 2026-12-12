@@ -225,6 +225,10 @@ void check_index_bytes(const InputSlot& input, int64_t rows);
 inline constexpr int64_t kExactF32Integer = int64_t{1} << 24;
 // Eager's topk partial-sorts a row of n values when 64 * k <= n.
 inline constexpr int64_t kEagerPartialSortWidth = 64;
+// A largest topk of up to kSelectTopkMaxK of rows this wide selects with
+// ggml_top_k, then sorts the k by comparing each with each.
+inline constexpr int64_t kSelectTopkWidth = 8192;
+inline constexpr int64_t kSelectTopkMaxK = 64;
 
 bool is_integer(ScalarType dtype);
 bool keeps_integer_values(const std::string& key);
@@ -444,6 +448,7 @@ class GraphBuilder {
   ggml_tensor* first_argmax(ggml_tensor* rows);
   ggml_tensor* gpu_argmax(ggml_tensor* rows);
   ggml_tensor* softmax_rows(ValueId id) const;
+  ggml_tensor* select_order(ggml_tensor* picked);
   void set_as_output_type(ValueId id, TensorRef result);
   void lower_where(const Node& node);
   ggml_tensor* broadcast_f32(
