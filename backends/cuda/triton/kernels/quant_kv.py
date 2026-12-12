@@ -250,6 +250,21 @@ def _add_halves(x, N: tl.constexpr):
     return a + b
 
 
+# Triton's HIP libdevice has no mul_rn (as Inductor notes for its own mul_rn).
+_HIP = tl.constexpr(torch.version.hip is not None)
+
+
+@triton.jit
+def _square_rn(x):
+    """x * x rounded on its own: never contracted into a following addition."""
+    if _HIP:
+        # x * x + 0 rounds once, to the product (x * x is never -0), and the
+        # FMA is not fused further, as a plain product can be with fp fusion.
+        return tl.fma(x, x, 0.0)
+    else:
+        return libdevice.mul_rn(x, x)
+
+
 @triton.jit
 def _bf16_rms_norm(ke, ko, eps, D: tl.constexpr):
     """The gainless RMS norm of a BF16 row (even/odd fp32 halves [D/2]),
@@ -266,7 +281,7 @@ def _bf16_rms_norm(ke, ko, eps, D: tl.constexpr):
     rows differently, as does eager ``F.rms_norm``.
     """
     # Rounded on their own, as Inductor's kernels (without fp fusion) do.
-    s = libdevice.mul_rn(ke, ke) + libdevice.mul_rn(ko, ko)
+    s = _square_rn(ke) + _square_rn(ko)
     s = _add_pairs(_add_pairs(s, D // 2), D // 4)
     for i in tl.static_range((D // 8).bit_length() - 1):
         s = _add_halves(s, (D // 8) >> i)
