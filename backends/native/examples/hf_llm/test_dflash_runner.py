@@ -432,6 +432,26 @@ class DFlashRunnerTest(unittest.TestCase):
             draft=draft,
         )
 
+    def test_taps_hold_the_rows_of_the_widest_call_of_the_request(self) -> None:
+        # The target's widest call is 31 tokens; a request of a 3-token prompt
+        # calls it with the prompt or a verify of 1 + proposals, so its taps
+        # hold that many rows, whatever the handoff, and decode as before.
+        for proposals, rows in (("2", 3), ("0", 8)):
+            for handoff in ("auto", "host"):
+                lines = self._count(
+                    self.counting_draft,
+                    f"--draft_proposals={proposals}",
+                    f"--tap_handoff={handoff}",
+                )
+                (handoff_line,) = (row for row in lines if row.startswith("handoff:"))
+                self.assertTrue(
+                    handoff_line.endswith(f", {rows} rows"),
+                    f"{proposals} {handoff}: {handoff_line}",
+                )
+                self.assertEqual(
+                    [int(t) for t in _row(lines, "tokens:")], list(range(8, 28))
+                )
+
     def test_speculative_decoding_keeps_the_accepted_proposals(self) -> None:
         # The counting draft's first TOY_MISS proposals are what the counting
         # target predicts, so each step keeps them and the target's next token:
