@@ -832,17 +832,36 @@ def _offgraph_kv_storage(node) -> Optional[torch.Tensor]:
     return value
 
 
-def _bounded_example_size(size, stride, offset, itemsize, storage) -> list[int]:
+def _sdpa_varlen_scratch_bytes(node) -> Optional[int]:
+    """Bytes of the first AUTOTUNE_MAX_KV_LEN rows of the BF16 ``[rows, H_kv,
+    D]`` scratch a kernel argument views, if it has more rows: sdpa_varlen
+    gives it a row per storage row of a q4_gs32_zpf16 layer. Autotuning's
+    sequence tables stop at AUTOTUNE_MAX_KV_LEN keys, so its kernels touch no
+    later row."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    while isinstance(node, (ir.MutableBox, ir.BaseView)):
+        node = node.data
+    if not isinstance(node, ir.ComputedBuffer) or node.get_dtype() != torch.bfloat16:
+        return None
+    size = V.graph.sizevars.optimization_hints(node.get_size())
+    if len(size) != 3 or size[0] <= AUTOTUNE_MAX_KV_LEN:
+        return None
+    return AUTOTUNE_MAX_KV_LEN * size[1] * size[2] * node.get_dtype().itemsize
+
+
+def _bounded_example_size(size, stride, offset, itemsize, nbytes) -> list[int]:
     """``size`` with the outermost (largest-stride) dimension cut so the view
-    stays within the first AUTOTUNE_MAX_KV_LEN rows of ``storage``. The rows are
+    stays within the first ``nbytes`` of its tensor: the first
+    AUTOTUNE_MAX_KV_LEN rows of a storage or a scratch. A storage's rows are
     storage rows: in the batched-sequence layout those are slots (positions x
     columns), so each column's view holds fewer positions. Batched-sequence
     attention (``triton::sdpa_varlen``) never reads such a view at a KV length
     from the scenarios below: it times its tiles on tensors of its own
     (``_timing_step`` in sdpa_varlen.py) and otherwise runs on zero-length
     segments."""
-    rows = min(storage.shape[1], AUTOTUNE_MAX_KV_LEN)
-    elements = rows * storage.stride(1) * storage.element_size() // itemsize
+    elements = nbytes // itemsize
     dims = [d for d, s in enumerate(size) if s > 1 and stride[d] > 0]
     if not dims:
         return list(size)
@@ -899,7 +918,8 @@ def _bounded_offgraph_kv_autotune_storage():
     scenarios stop that length at AUTOTUNE_MAX_KV_LEN (sdpa.py), and
     autotuning's integer inputs are zeros, so every write lands in the first
     rows. The example tensors of the storage therefore keep its strides and
-    stop at AUTOTUNE_MAX_KV_LEN rows; the generated program is unchanged.
+    stop at AUTOTUNE_MAX_KV_LEN rows; the generated program is unchanged. So do
+    those of the BF16 scratch sdpa_varlen sizes to the storage's rows.
 
     That holds only while the program writes the storage in place, which the
     runtime requires anyway. A buffer of the storage's declared byte size is a
@@ -916,9 +936,9 @@ def _bounded_offgraph_kv_autotune_storage():
     bounded_storages = {}
 
     def storage_arg(buf, raw_arg):
-        # A view of the storage gets its own bounded tensor below rather than
-        # an as_strided view of a fabricated full-size one.
-        if _offgraph_kv_storage(buf) is not None:
+        # A view of the storage or a scratch gets its own bounded tensor below
+        # rather than an as_strided view of a fabricated full-size one.
+        if _offgraph_kv_storage(buf) is not None or _sdpa_varlen_scratch_bytes(buf):
             return None
         return orig_storage_arg(buf, raw_arg)
 
@@ -929,7 +949,16 @@ def _bounded_offgraph_kv_autotune_storage():
         ):
             node = self._get_tensor_arg_ir_node(arg, raw_arg)
         storage = None if node is None else _offgraph_kv_storage(node)
-        if storage is None:
+        if storage is not None:
+            rows = min(storage.shape[1], AUTOTUNE_MAX_KV_LEN)
+            nbytes = rows * storage.stride(1) * storage.element_size()
+        elif node is not None and (kwargs.get("kernel_name") or "").startswith(
+            "_sdpa_varlen_"
+        ):
+            nbytes = _sdpa_varlen_scratch_bytes(node)
+        else:
+            nbytes = None
+        if nbytes is None:
             if node is not None:
                 _reject_offgraph_kv_storage_copy(node, bounded_storages)
             return orig_example(self, arg, arg_type, raw_arg, **kwargs)
@@ -947,7 +976,7 @@ def _bounded_offgraph_kv_autotune_storage():
             stride,
             offset,
             dtype.itemsize,
-            storage,
+            nbytes,
         )
         device = wrapper.coor_device_str(node.get_device())
         self.kernel_autotune_calls.writeline(
