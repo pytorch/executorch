@@ -8,6 +8,7 @@ import io
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -384,6 +385,43 @@ class RuntimeTest(unittest.TestCase):
         method = program.load_method("forward2")
         outputs = method.execute(inputs)
         self.assertTrue(torch.allclose(outputs[0], inputs[0] + inputs[1] + 1))
+
+    def test_threads_loading_a_method_during_a_run_get_the_same_method(self):
+        import threading
+
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(16):
+                    x = x @ x
+                return x
+
+        x = torch.full((512, 512), 1 / 512)
+        buffer = to_edge(
+            {
+                "forward": torch.export.export(Squares(), (x,)),
+                "double": torch.export.export(ModuleDouble(), (torch.ones(4),)),
+            }
+        ).to_executorch()
+        program = Runtime.get().load_program(buffer.buffer)
+        running = program.load_method("forward")
+        running.execute((x,))
+        # Loading waits for the run, so both threads ask while it runs.
+        loaded = []
+        loaders = [
+            threading.Thread(
+                target=lambda: loaded.append(program.load_method("double"))
+            )
+            for _ in range(2)
+        ]
+        runner = threading.Thread(target=running.execute, args=((x,),))
+        runner.start()
+        time.sleep(0.01)
+        for loader in loaders:
+            loader.start()
+        for thread in loaders + [runner]:
+            thread.join()
+        self.assertIs(loaded[0], loaded[1])
+        self.assertIs(program.load_method("double"), loaded[0])
 
     def test_print_operator_names(self):
         ep, inputs = create_program(ModuleAdd())

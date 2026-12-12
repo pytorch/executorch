@@ -86,6 +86,46 @@ Calls on a shared method or module are serialized. A sequence of separate
 held by the caller around the whole sequence: `set_inputs` hides the outputs
 until the next `execute`, so another thread's call can land in between.
 
+A `Method` or `Module` call releases the GIL while the program runs, so other
+Python threads keep running during a long run. A run keeps the GIL when the
+previous run of the same method took less than Python's switch interval
+(`sys.getswitchinterval()` when the method is loaded or first run, 5 ms by
+default): once another thread holds the GIL, taking it back can take that
+interval, longer than such a run. The first run of a method gives up the GIL.
+Builds with the runtime profiler enabled keep the GIL, since the profiler is not
+thread safe. A run also keeps the GIL when it reads or writes the caller's
+memory directly, that is when an input was not memory planned by export or an
+output is bound with `set_output()`, since another thread could free that memory
+during the run. A run of a method that uses any backend other than XNNPACK keeps
+the GIL too, since a backend can keep state that all programs share without a
+lock, as the CUDA, Metal and WebGPU backends do.
+
+Once the bindings' `atexit` handler starts, each run keeps the GIL, and the
+handler waits for the runs and lock waits that gave it up to take it back, so
+that a daemon thread in a run or a lock wait does not crash the process. From
+then on, a call that finds its lock held by another thread raises a
+`RuntimeError` instead of waiting, and so does a call that was waiting for it. A
+call that finds the lock free goes on.
+
+While another Python thread is busy, a call that gives up the GIL waits for it
+to come back, so the calling thread gets less done and the other thread gets
+that time. Methods loaded from one `Program` share memory, so they run one at a
+time. `Module` objects and methods of different programs can run at the same
+time, except for their XNNPACK parts: by default all XNNPACK programs in the
+process share one workspace, and each XNNPACK run holds its lock.
+
+A result returned with `clone_outputs=False` and a view returned by
+`get_attribute()` share memory with the program, so do not read or write them
+while another thread runs a method of the same program.
+
+`os.fork()`, which `multiprocessing` uses with its default start method on Linux
+before Python 3.14, waits for the calls that gave up the GIL, and runs that
+start meanwhile keep it. So the child does not inherit a lock that a run holds.
+A `fork()` that C code makes does not wait, so its child can inherit such a
+lock. If Python code that runs inside a call, such as an input's `__dlpack__()`,
+calls `os.fork()` while another thread waits for the lock of the same method,
+both threads wait forever.
+
 A run may reuse the memory of inputs that export planned, or write an input in
 place. So each `execute` installs such inputs again from what the caller
 passed, or from the copy the bindings made when an input needed converting. A

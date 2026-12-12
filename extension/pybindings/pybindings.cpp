@@ -182,6 +182,11 @@ struct DeferredLogs final {
   // finished exiting crashes on a new thread state and may have freed the
   // writer's saved one.
   bool writer_entering = false;
+  // Binding calls that gave up the GIL to wait for a lock or to run a program.
+  // Exit and os.fork() wait until they have it back (see GilRelease).
+  int calls_without_gil = 0;
+  // os.fork() calls waiting for those calls. Meanwhile new runs keep the GIL.
+  int forks = 0;
   bool exiting = false;
 };
 
@@ -597,8 +602,9 @@ bool own_deferred_lines_wait() {
 
 // Python stops other threads once exit begins, and later its state is gone, so
 // the waiting lines go out now and later ones go to fd 2 while it has room. A
-// writer that is taking the GIL gets it first, and one that is writing gets a
-// moment to finish, so that its stream is free for Python's last flush.
+// writer that is taking the GIL gets it first, as does a binding call that gave
+// it up, and a writer that is writing gets a moment to finish, so that its
+// stream is free for Python's last flush.
 void write_deferred_logs_at_exit() noexcept {
   DeferredLogs& deferred = deferred_logs();
   PendingLogs main_thread_logs;
@@ -610,8 +616,9 @@ void write_deferred_logs_at_exit() noexcept {
     deferred.exiting = true;
     std::swap(main_thread_logs, deferred.main_thread_logs);
     std::swap(logs, deferred.logs);
-    deferred.writer_changed.wait(
-        lock, [&deferred] { return !deferred.writer_entering; });
+    deferred.writer_changed.wait(lock, [&deferred] {
+      return !deferred.writer_entering && deferred.calls_without_gil == 0;
+    });
     deferred.writer_changed.wait_for(
         lock, std::chrono::milliseconds(kStderrRoomWaitMs), [&deferred] {
           return !deferred.writer_running;
@@ -630,6 +637,19 @@ void write_deferred_logs_at_exit() noexcept {
       write_logs_to_python(*waiting);
     }
   }
+}
+
+// A run that gave up the GIL can hold the program's lock and a backend's,
+// which a child of fork() would inherit locked, so os.fork() waits for the
+// calls that gave it up. Python does not run these hooks for a fork() that C
+// code makes. The child's state starts over (see set_up_log_routing).
+void wait_for_runs_to_fork() {
+  DeferredLogs& deferred = deferred_logs();
+  py::gil_scoped_release release;
+  std::unique_lock<std::mutex> lock(deferred.mutex);
+  ++deferred.forks;
+  deferred.writer_changed.wait(
+      lock, [&deferred] { return deferred.calls_without_gil == 0; });
 }
 
 // Sets up what the routing of runtime logs relies on, once, with the GIL held.
@@ -651,6 +671,15 @@ void set_up_log_routing() {
                          .cast<unsigned long>();
     py::module_::import("atexit").attr("register")(
         py::cpp_function([]() { write_deferred_logs_at_exit(); }));
+#ifndef _WIN32
+    py::module_::import("os").attr("register_at_fork")(
+        py::arg("before") = py::cpp_function([]() { wait_for_runs_to_fork(); }),
+        py::arg("after_in_parent") = py::cpp_function([]() {
+          DeferredLogs& deferred = deferred_logs();
+          std::lock_guard<std::mutex> lock(deferred.mutex);
+          --deferred.forks;
+        }));
+#endif
   } catch (...) {
     set_up = false;
     throw;
@@ -875,19 +904,143 @@ bool returns_tensor(
 }
 #endif
 
+bool python_exiting() {
+  DeferredLogs& deferred = deferred_logs();
+  std::lock_guard<std::mutex> lock(deferred.mutex);
+  return deferred.exiting;
+}
+
+// Gives up the GIL until it is destroyed, unless Python began to exit or, for a
+// run, os.fork() waits. Exit waits until every thread that gave up the GIL here
+// has it back: Python ends a thread that takes the GIL after exit, which aborts
+// the process on Linux before Python 3.13.8, and C++ static destructors run
+// after exit can free what a run still uses.
+class GilRelease final {
+ public:
+  // A lock wait gives up the GIL even while os.fork() waits, since the holder
+  // of the lock may need the GIL to let it go.
+  explicit GilRelease(bool for_run) {
+    {
+      DeferredLogs& deferred = deferred_logs();
+      std::lock_guard<std::mutex> lock(deferred.mutex);
+      if (deferred.exiting || (for_run && deferred.forks != 0)) {
+        return;
+      }
+      ++deferred.calls_without_gil;
+    }
+    state_ = PyEval_SaveThread();
+  }
+  GilRelease(const GilRelease&) = delete;
+  GilRelease& operator=(const GilRelease&) = delete;
+
+  ~GilRelease() {
+    if (state_ == nullptr) {
+      return;
+    }
+    PyEval_RestoreThread(state_);
+    DeferredLogs& deferred = deferred_logs();
+    std::lock_guard<std::mutex> lock(deferred.mutex);
+    --deferred.calls_without_gil;
+    deferred.writer_changed.notify_all();
+  }
+
+  bool released() const {
+    return state_ != nullptr;
+  }
+
+ private:
+  PyThreadState* state_ = nullptr;
+};
+
 // Python tensor adapters can release the GIL while holding native state.
 // Recursive locking also covers compound calls that invoke other methods.
 class ObjectLock final {
  public:
-  explicit ObjectLock(std::recursive_mutex& mutex)
+  explicit ObjectLock(std::recursive_timed_mutex& mutex)
       : lock_(mutex, std::defer_lock) {
-    py::gil_scoped_release release;
-    lock_.lock();
+    // A free lock needs no wait, so taking it keeps the GIL and costs no
+    // hand-back to a busy thread.
+    if (lock_.try_lock()) {
+      return;
+    }
+    GilRelease release(/*for_run=*/false);
+    if (release.released()) {
+      // Exit waits for this thread and the holder may never let go, so the
+      // wait ends once exit begins. Going on with the lock would make exit
+      // wait for this call too, and for each call queued behind it.
+      bool locked = false;
+      while (!locked && !python_exiting()) {
+        locked = lock_.try_lock_for(std::chrono::milliseconds(10));
+      }
+      if (locked) {
+        if (!python_exiting()) {
+          return;
+        }
+        lock_.unlock();
+      }
+    }
+    // The thread that holds the lock may need the GIL to let it go.
+    throw std::runtime_error("cannot wait for a lock while Python exits");
   }
 
  private:
-  std::unique_lock<std::recursive_mutex> lock_;
+  std::unique_lock<std::recursive_timed_mutex> lock_;
 };
+
+// How long the last run of a method took, and Python's switch interval when
+// the method was loaded or first run. Reading the interval on every call would
+// add to the cost of a short call.
+struct RunTiming final {
+  std::chrono::steady_clock::duration last_run =
+      std::chrono::steady_clock::duration::max();
+  std::chrono::duration<double> interval{
+      py::module_::import("sys").attr("getswitchinterval")().cast<double>()};
+};
+
+// Runs a program, giving up the GIL so that other Python threads run during a
+// long run. A run keeps the GIL when the one before it took less than Python's
+// switch interval, since taking the GIL back from a busy thread can take that
+// long. A first run gives up the GIL, so that a single long call does not stop
+// other threads. It also keeps the GIL once Python began to exit and while
+// os.fork() waits (see GilRelease), and when `keep_gil` says the run reads or
+// writes memory of the caller, which another thread could free under it, or
+// uses a backend that may not be thread safe.
+template <typename Run>
+auto execute_without_gil(bool keep_gil, RunTiming& timing, Run&& run) {
+#ifdef PROFILING_ENABLED
+  // The runtime profiler records into one global buffer without a lock.
+  keep_gil = true;
+#endif
+  const auto start = std::chrono::steady_clock::now();
+  std::optional<GilRelease> release;
+  if (!keep_gil && timing.last_run >= timing.interval) {
+    release.emplace(/*for_run=*/true);
+  }
+  auto result = run();
+  timing.last_run = std::chrono::steady_clock::now() - start;
+  return result;
+}
+
+// Whether every run of a method keeps the GIL: a run reads the caller's memory
+// for an input that is not memory planned, and a backend other than XNNPACK
+// may keep state that all programs share without a lock, as the CUDA, Metal
+// and WebGPU backends do.
+bool runs_keep_gil(const MethodMeta& meta) {
+  for (size_t i = 0; i < meta.num_backends(); ++i) {
+    const auto backend = meta.get_backend_name(i);
+    if (!backend.ok() || std::strcmp(backend.get(), "XnnpackBackend") != 0) {
+      return true;
+    }
+  }
+  for (size_t i = 0; i < meta.num_inputs(); ++i) {
+    const auto tag = meta.input_tag(i);
+    if (tag.ok() && tag.get() == Tag::Tensor &&
+        !meta.input_tensor_meta(i)->is_memory_planned()) {
+      return true;
+    }
+  }
+  return false;
+}
 
 #ifdef USE_ATEN_LIB
 void* mutable_tensor_data_ptr_no_cow(const at::Tensor& tensor) {
@@ -2856,6 +3009,42 @@ void mark_owned_results_shared(const py::handle& owner) {
   }
 }
 
+py::object loaded_torch_for_output() {
+  PyObject* loaded_torch = loaded_torch_module();
+  if (loaded_torch == nullptr) {
+    throw std::runtime_error(
+        "PyTorch tensor output was requested, but torch is not imported. "
+        "Import torch before executing the portable bindings or set "
+        "EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT=executorch before importing "
+        "them to receive ExecuTorchResult outputs.");
+  }
+  return py::reinterpret_borrow<py::object>(loaded_torch);
+}
+
+py::object portable_tensor_result(
+    std::shared_ptr<PyExecuTorchResult> result,
+    PortableTensorOutput output) {
+  if (output == PortableTensorOutput::ExecuTorch) {
+    return py::cast(std::move(result));
+  }
+  const auto torch_module = loaded_torch_for_output();
+  const auto dtype =
+      torch_module.attr(python_dtype(result->scalar_type()).torch_name);
+  if (result->nbytes() == 0) {
+    return torch_module.attr("empty_strided")(
+        result->shape(),
+        result->element_strides(),
+        py::arg("dtype") = dtype,
+        py::arg("device") = "cpu");
+  }
+  const auto shape = result->shape();
+  const auto strides = result->element_strides();
+  py::object flat_buffer = py::cast(
+      std::make_shared<PyExecuTorchResultFlatBuffer>(std::move(result)));
+  return torch_module.attr("frombuffer")(flat_buffer, py::arg("dtype") = dtype)
+      .attr("as_strided")(shape, strides);
+}
+
 py::object portable_tensor_result(
     const executorch::aten::Tensor& tensor,
     PortableTensorOutput output,
@@ -2872,16 +3061,7 @@ py::object portable_tensor_result(
         tensor, clone, clone ? py::none() : std::move(owner)));
   }
 
-  PyObject* loaded_torch = loaded_torch_module();
-  if (loaded_torch == nullptr) {
-    throw std::runtime_error(
-        "PyTorch tensor output was requested, but torch is not imported. "
-        "Import torch before executing the portable bindings or set "
-        "EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT=executorch before importing "
-        "them to receive ExecuTorchResult outputs.");
-  }
-
-  const auto torch_module = py::reinterpret_borrow<py::object>(loaded_torch);
+  const auto torch_module = loaded_torch_for_output();
   const auto dtype =
       torch_module.attr(python_dtype(tensor.scalar_type()).torch_name);
   if (!tensor.device().is_cpu()) {
@@ -2915,21 +3095,10 @@ py::object portable_tensor_result(
     }
     return output;
   }
-  auto result = std::make_shared<PyExecuTorchResult>(
-      tensor, clone, clone ? py::none() : std::move(owner));
-  if (result->nbytes() == 0) {
-    return torch_module.attr("empty_strided")(
-        result->shape(),
-        result->element_strides(),
-        py::arg("dtype") = dtype,
-        py::arg("device") = "cpu");
-  }
-  const auto shape = result->shape();
-  const auto strides = result->element_strides();
-  py::object flat_buffer = py::cast(
-      std::make_shared<PyExecuTorchResultFlatBuffer>(std::move(result)));
-  return torch_module.attr("frombuffer")(flat_buffer, py::arg("dtype") = dtype)
-      .attr("as_strided")(shape, strides);
+  return portable_tensor_result(
+      std::make_shared<PyExecuTorchResult>(
+          tensor, clone, clone ? py::none() : std::move(owner)),
+      output);
 }
 #endif
 
@@ -3352,6 +3521,15 @@ struct ProgramState final {
   // so both stay alive as long as any method does. The tracer goes first.
   std::unique_ptr<uint8_t[]> debug_buffer_;
   std::unique_ptr<ETDumpGen> event_tracer_;
+  // Host-only methods of a program share its planned memory and temp
+  // allocator, and every method shares the tracer. Runs release the GIL, so
+  // methods load, install inputs, run and copy outputs one at a time under
+  // this lock. Code of the caller, such as a tensor's __dlpack__, never runs
+  // under it, since that code may wait for a sibling method on another thread.
+  std::recursive_timed_mutex mutex_;
+  // Counts the loads, installs and runs that wrote the shared memory, so that a
+  // call can tell whether the inputs it installed are still in place.
+  uint64_t writes_ = 0;
 
   explicit ProgramState(
       std::unique_ptr<DataLoader> loader,
@@ -3366,8 +3544,8 @@ struct ProgramState final {
         data_map_(std::move(data_map)) {}
   ProgramState(const ProgramState&) = delete;
   ProgramState& operator=(const ProgramState&) = delete;
-  ProgramState(ProgramState&&) = default;
-  ProgramState& operator=(ProgramState&&) = default;
+  ProgramState(ProgramState&&) = delete;
+  ProgramState& operator=(ProgramState&&) = delete;
 };
 
 /// Expose a subset of TensorInfo information to python.
@@ -4065,7 +4243,10 @@ struct PyModule final {
         !buffer_inputs.empty() || !dlpack_inputs.empty());
     synchronize_tensor_devices(method);
 #endif
-    auto outputs = module_->execute(method_name);
+    auto outputs = execute_without_gil(
+        runs_keep_gil(method_meta), run_timings_[method_name], [&] {
+          return module_->execute(method_name);
+        });
 #ifndef USE_ATEN_LIB
     synchronize_after_run(method, outputs.error());
 #endif
@@ -4193,13 +4374,14 @@ struct PyModule final {
   }
 
  private:
-  std::recursive_mutex mutex_;
+  std::recursive_timed_mutex mutex_;
   // Hold onto the debug_buffer_ for the event_tracer.
   std::unique_ptr<uint8_t[]> debug_buffer_;
   size_t debug_buffer_size_;
 
   std::shared_ptr<Module> module_;
   std::unordered_map<std::string, std::vector<InputOwner>> retained_inputs_;
+  std::unordered_map<std::string, RunTiming> run_timings_;
   // Methods whose last call failed while installing its inputs.
   std::unordered_set<std::string> failed_methods_;
   py::object native_output_owner_;
@@ -4693,6 +4875,7 @@ struct PyMethod final {
       has_planned_inputs_ |= tag.ok() && tag.get() == Tag::Tensor &&
           meta.input_tensor_meta(i)->is_memory_planned();
     }
+    runs_keep_gil_ = runs_keep_gil(meta);
   }
 
   void set_inputs(const py::object& python_inputs) {
@@ -4884,7 +5067,12 @@ struct PyMethod final {
     executorch::aten::ArrayRef<EValue> input_evalue_list(
         cpp_inputs.data(), cpp_inputs.size());
 
-    Error set_inputs_status = storage_->method->set_inputs(input_evalue_list);
+    Error set_inputs_status = Error::Ok;
+    {
+      ObjectLock program_lock(storage_->state->mutex_);
+      set_inputs_status = storage_->method->set_inputs(input_evalue_list);
+      inputs_installed_at_ = ++storage_->state->writes_;
+    }
     if (set_inputs_status != Error::Ok) {
       // set_inputs() installs values one at a time and does not roll back a
       // prefix when a later value fails, so refuse to execute or read
@@ -5031,7 +5219,40 @@ struct PyMethod final {
     execute_installed(/*inputs_just_installed=*/false);
   }
 
-  void execute_installed(bool inputs_just_installed) {
+#ifdef USE_ATEN_LIB
+  using OutputCopies = std::vector<std::optional<at::Tensor>>;
+#else
+  using OutputCopies = std::vector<std::shared_ptr<PyExecuTorchResult>>;
+#endif
+
+  // Copies the outputs in host memory, which a sibling method's run can
+  // overwrite once the program's lock is let go. Outputs bound with
+  // set_output() are the caller's memory and need no copy.
+  OutputCopies copy_outputs() {
+    const auto num_outputs = storage_->method->outputs_size();
+    OutputCopies copies(num_outputs);
+    for (size_t i = 0; i < num_outputs; ++i) {
+      const auto& value = storage_->method->get_output(i);
+      if (!value.isTensor() ||
+          (i < caller_outputs_.size() && caller_outputs_[i])) {
+        continue;
+      }
+#ifdef USE_ATEN_LIB
+      copies[i] = value.toTensor().clone();
+#else
+      if (value.toTensor().device().is_cpu()) {
+        copies[i] = std::make_shared<PyExecuTorchResult>(value.toTensor());
+      }
+#endif
+    }
+    return copies;
+  }
+
+  // `copies` gets the outputs before the program's lock is let go, since a
+  // sibling's run or input install can write them right after.
+  void execute_installed(
+      bool inputs_just_installed,
+      OutputCopies* copies = nullptr) {
     ObjectLock lock(mutex_);
     // The output setup below reads inputs through Method::get_input(), which
     // marks them as set and so hides the runtime's own check for unset inputs.
@@ -5055,21 +5276,6 @@ struct PyMethod final {
     handed_outputs_.clear();
     for (const auto& input : borrowed_inputs_) {
       input.validate(storage_->method->method_meta().name());
-    }
-    // Each run reads the caller's inputs, like inputs that are not memory
-    // planned, since an earlier run may have reused or written their planned
-    // copy.
-    if (has_planned_inputs_ && !inputs_just_installed) {
-      const Error status = storage_->method->set_inputs(
-          executorch::aten::ArrayRef<EValue>(inputs_.data(), inputs_.size()));
-      if (status != Error::Ok) {
-        inputs_failed_ = true;
-        THROW_IF_ERROR(
-            status,
-            "method->set_inputs() for method '%s' failed with error 0x%" PRIx32,
-            storage_->method->method_meta().name(),
-            static_cast<uint32_t>(status));
-      }
     }
     const auto num_outputs = storage_->method->outputs_size();
     allocate_output_storages();
@@ -5114,12 +5320,38 @@ struct PyMethod final {
     c10::impl::ExcludeDispatchKeyGuard no_autograd(
         c10::autograd_dispatch_keyset);
 #endif
+    ObjectLock program_lock(storage_->state->mutex_);
+    // Each run reads the caller's inputs, like inputs that are not memory
+    // planned, since an earlier run may have reused or written their planned
+    // copy.
+    if (has_planned_inputs_ &&
+        (!inputs_just_installed ||
+         storage_->state->writes_ != inputs_installed_at_)) {
+      const Error status = storage_->method->set_inputs(
+          executorch::aten::ArrayRef<EValue>(inputs_.data(), inputs_.size()));
+      if (status != Error::Ok) {
+        inputs_failed_ = true;
+        THROW_IF_ERROR(
+            status,
+            "method->set_inputs() for method '%s' failed with error 0x%" PRIx32,
+            storage_->method->method_meta().name(),
+            static_cast<uint32_t>(status));
+      }
+    }
     setup_output_storage(*storage_->method, output_storage_spans);
 #ifndef USE_ATEN_LIB
     synchronize_tensor_devices(*storage_->method);
 #endif
     const auto graph_nodes = caller_capture_node_count();
-    Error execute_status = storage_->method->execute();
+    const bool bound_output = std::any_of(
+        bound_outputs_.begin(), bound_outputs_.end(), [](const auto& tensor) {
+          return bool(tensor);
+        });
+    Error execute_status =
+        execute_without_gil(runs_keep_gil_ || bound_output, run_timing_, [&] {
+          return storage_->method->execute();
+        });
+    ++storage_->state->writes_;
     // Even a run that failed partway may have recorded work into the graph, but
     // a call that a delegate refused before it recorded anything has not.
     recorded_in_graph_ |= caller_stream_capture_is_active() &&
@@ -5132,6 +5364,9 @@ struct PyMethod final {
         execute_status,
         "method->execute() failed with error 0x%" PRIx32,
         static_cast<uint32_t>(execute_status));
+    if (copies != nullptr) {
+      *copies = copy_outputs();
+    }
     outputs_valid_ = true;
   }
 
@@ -5145,7 +5380,13 @@ struct PyMethod final {
           "' has no outputs to return: it has not executed since its last "
           "set_inputs(), or that execution failed. Call execute() first.");
     }
-    return read_outputs(tensor_output(caller_outputs_), clone_outputs);
+    OutputCopies copies;
+    if (clone_outputs) {
+      ObjectLock program_lock(storage_->state->mutex_);
+      copies = copy_outputs();
+    }
+    return read_outputs(
+        tensor_output(caller_outputs_), clone_outputs, std::move(copies));
   }
 
   py::list call(const py::object& inputs, bool clone_outputs = true) {
@@ -5157,11 +5398,16 @@ struct PyMethod final {
     refuse_new_device_outputs_during_capture();
     set_inputs(inputs);
     const auto output = tensor_output(bound_outputs_);
-    execute_installed(/*inputs_just_installed=*/true);
-    return read_outputs(output, clone_outputs);
+    OutputCopies copies;
+    execute_installed(
+        /*inputs_just_installed=*/true, clone_outputs ? &copies : nullptr);
+    return read_outputs(output, clone_outputs, std::move(copies));
   }
 
-  py::list read_outputs(PortableTensorOutput output, bool clone_outputs) {
+  py::list read_outputs(
+      PortableTensorOutput output,
+      bool clone_outputs,
+      OutputCopies copies) {
     std::vector<EValue> result(storage_->method->outputs_size());
 
     Error get_outputs_status = storage_->method->get_outputs(
@@ -5196,12 +5442,26 @@ struct PyMethod final {
       }
       result[i] = EValue();
     }
+    for (size_t i = 0; i < copies.size(); ++i) {
+      if (copies[i]) {
+        result[i] = EValue();
+      }
+    }
 
     // Retrieve outputs
     py::list outputs = get_outputs_as_py_list(result, output, clone_outputs);
     for (size_t i = 0; i < caller_backed.size(); ++i) {
       if (caller_backed[i]) {
         outputs[i] = caller_backed[i];
+      }
+    }
+    for (size_t i = 0; i < copies.size(); ++i) {
+      if (copies[i]) {
+#ifdef USE_ATEN_LIB
+        outputs[i] = py::cast(std::move(*copies[i]));
+#else
+        outputs[i] = portable_tensor_result(std::move(copies[i]), output);
+#endif
       }
     }
     return outputs;
@@ -5250,12 +5510,11 @@ struct PyMethod final {
   }
 
   PyMethodMeta method_meta() {
-    ObjectLock lock(mutex_);
     return PyMethodMeta(storage_->state, storage_->method->method_meta());
   }
 
  private:
-  std::recursive_mutex mutex_;
+  std::recursive_timed_mutex mutex_;
   // False until a set_inputs() succeeds. A method without inputs needs none.
   bool inputs_set_ = false;
   // True after a failed set_inputs() left a mix of new and old inputs
@@ -5266,6 +5525,11 @@ struct PyMethod final {
   // True if any input is memory planned, so its planned memory holds a copy
   // that each run installs again from inputs_.
   bool has_planned_inputs_ = false;
+  // The program's write count right after set_inputs() installed the inputs.
+  uint64_t inputs_installed_at_ = 0;
+  // See runs_keep_gil().
+  bool runs_keep_gil_ = false;
+  RunTiming run_timing_;
   // True once a run was recorded into a CUDA graph, whose replays keep writing
   // the output buffers of that run.
   bool recorded_in_graph_ = false;
@@ -5887,6 +6151,7 @@ struct PyProgram final {
   std::unique_ptr<PyMethod> load_method(
       const std::string& method_name,
       Span<const Kernel> kernels) {
+    ObjectLock lock(state_->mutex_);
     refuse_method_load_during_capture(method_name);
     Result<MethodMeta> meta =
         state_->program_->method_meta(method_name.c_str());
@@ -5908,6 +6173,7 @@ struct PyProgram final {
         state_->data_map_.get(),
         &state_->backend_options_,
         kernels);
+    ++state_->writes_;
     THROW_IF_ERROR(
         res.error(),
         "Failed to load method %s, error: 0x%" PRIx32,
@@ -5944,6 +6210,7 @@ struct PyProgram final {
     if (!has_etdump()) {
       throw std::runtime_error("No etdump found");
     }
+    ObjectLock lock(state_->mutex_);
     auto& etdump = *state_->event_tracer_;
     etdump_result result = etdump.get_etdump_data();
     if (result.buf != nullptr && result.size > 0) {
