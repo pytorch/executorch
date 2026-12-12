@@ -141,7 +141,49 @@ a16w8_reciprocal_test_parameters = {
     "rank1": lambda: torch.rand(10) + 0.5,
     "rank2": lambda: torch.rand(5, 10) + 0.5,
     "rank3": lambda: torch.rand(2, 5, 10) + 0.5,
+    # Most values near zero: the generic 513-entry TABLE overestimates them.
+    "rank1_near_zero": lambda: torch.cat(
+        (torch.linspace(0.02, 1.0, 50), torch.tensor([50.0]))
+    ),
+    "rank1_near_zero_negative": lambda: torch.cat(
+        (torch.linspace(-1.0, -0.02, 50), torch.tensor([-50.0]))
+    ),
+    "rank1_near_zero_mixed_sign": lambda: torch.cat(
+        (
+            torch.linspace(-1.0, -0.02, 25),
+            torch.linspace(0.02, 1.0, 25),
+            torch.tensor([50.0]),
+        )
+    ),
+    "rank4_near_zero": lambda: torch.cat(
+        (
+            torch.rand(1, 3, 8, 8) * 0.5 + 0.02,
+            torch.full((1, 1, 8, 8), 40.0),
+        ),
+        dim=1,
+    ),
+    # The output saturates at input code ~120 and ~2730.
+    "saturation_code_120": lambda: torch.linspace(1.0, 273.06, 64),
+    "saturation_code_2730": lambda: torch.linspace(1.0, 12.0, 64),
+    # 1e-6 quantizes to code 0, whose reciprocal saturates.
+    "quantized_zero": lambda: torch.tensor([1e-6, 0.01, 0.5, 2.0, -0.3]),
 }
+
+
+@common.parametrize("test_data", a16w8_reciprocal_test_parameters)
+def test_reciprocal_16a8w_tosa_INT(test_data: torch.Tensor):
+    pipeline = TosaPipelineINT[input_t1](
+        Reciprocal(),
+        (test_data(),),
+        aten_op,
+        exir_op=[],
+        per_channel_quantization=False,
+        use_to_edge_transform_and_lower=True,
+        tosa_extensions=["int16"],
+        epsilon=2**-16,
+        qtol=1,
+    )
+    pipeline.run()
 
 
 @common.parametrize("test_data", a16w8_reciprocal_test_parameters)
@@ -154,7 +196,7 @@ def test_reciprocal_a16w8_u55_INT(test_data: torch.Tensor):
         exir_ops=[],
         a16w8_quantization=True,
         symmetric_io_quantization=True,
-        qtol=128,
+        qtol=1,
         epsilon=2**-16,
     )
     pipeline.run()
@@ -170,7 +212,7 @@ def test_reciprocal_a16w8_u85_INT(test_data: torch.Tensor):
         exir_ops=[],
         a16w8_quantization=True,
         symmetric_io_quantization=True,
-        qtol=128,
+        qtol=1,
         epsilon=2**-16,
     )
     pipeline.run()

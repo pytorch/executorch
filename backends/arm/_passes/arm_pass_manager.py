@@ -149,6 +149,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     InsertSymSizeIntForInputDimsPass,
     InsertTableOpsPass,
     LowerDynamicW8A8LinearPass,
+    LowerInt16ReciprocalPass,
     LowerInt16RsqrtPass,
     MatchArgDtypePass,
     MatchArgRanksPass,
@@ -713,7 +714,10 @@ class ArmPassManager(ExportedProgramPassManager):
         if self.tosa_spec.support_extension("int16"):
             self.insert_passes_before(
                 InsertTableOpsPass,
-                [LowerInt16RsqrtPass(exported_program)],
+                [
+                    LowerInt16ReciprocalPass(exported_program),
+                    LowerInt16RsqrtPass(exported_program),
+                ],
             )
 
         # Aten -> TOSA transformation passes
