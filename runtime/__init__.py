@@ -109,6 +109,7 @@ Example output:
 """
 
 import functools
+import threading
 from pathlib import Path
 from types import ModuleType
 from typing import (
@@ -238,6 +239,9 @@ class Program:
         self._data = data
         self._program = program
         self._methods: Dict[str, Optional[Method]] = {}
+        # Loading waits for any method of this program that is running, so two
+        # threads could both miss the cache and each load its own copy.
+        self._load_lock = threading.Lock()
         # The names of the methods are preemptively added to the dictionary,
         # but only map to None until they are loaded.
         for method_idx in range(self._program.num_methods()):
@@ -281,10 +285,11 @@ class Program:
             The loaded method.
         """
 
-        method = self._methods[name]
-        if method is None:
-            method = Method(self._program.load_method(name))
-            self._methods[name] = method
+        with self._load_lock:
+            method = self._methods[name]
+            if method is None:
+                method = Method(self._program.load_method(name))
+                self._methods[name] = method
         return method
 
     def metadata(self, method_name: str) -> MethodMeta:
