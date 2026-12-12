@@ -1074,28 +1074,40 @@ if case in ("restored", "missing"):
         reader((zeros,))
         stop = threading.Event()
         mixed = []
+        errors = []
 
         def write():
-            while not stop.is_set():
-                writer.set_inputs((zeros,))
-                time.sleep(0.001)
+            writer.set_inputs((zeros,))
 
         def read():
-            while not stop.is_set():
-                output = reader.get_outputs()[0]
-                mixed.append(bool(output.min() != output.max()))
-                time.sleep(0.001)
+            output = reader.get_outputs()[0]
+            mixed.append(bool(output.min() != output.max()))
 
-        threads = [threading.Thread(target=target) for target in (write, read)]
+        def loop(step):
+            try:
+                while not stop.is_set():
+                    step()
+                    time.sleep(0.001)
+            except Exception as error:
+                errors.append(error)
+
+        threads = [
+            threading.Thread(target=loop, args=(step,)) for step in (write, read)
+        ]
         for thread in threads:
             thread.start()
         try:
-            for _ in range(4):
+            for _ in range(2):
                 torch.testing.assert_close(running((x,))[0], expected)
+                running.set_inputs((x,))
+                running.execute()
+                torch.testing.assert_close(running.get_outputs()[0], expected)
         finally:
             stop.set()
             for thread in threads:
                 thread.join()
+        self.assertEqual(errors, [])
+        self.assertTrue(mixed)
         self.assertFalse(any(mixed))
 
     def test_torch_inputs_are_safe_across_threads(self):
@@ -1632,7 +1644,11 @@ caller = x
 if kind == "bound output":
     executor.set_output(out, 0)
     caller = out
+start = time.monotonic()
 executor((x,))
+if time.monotonic() - start < 0.05:
+    print("the run is too short for the resize to land during it")
+    sys.exit(0)
 running = threading.Event()
 
 
@@ -1670,6 +1686,8 @@ assert torch.equal(output[: 1 << 22], torch.full((1 << 22,), 17.0)), output
                 self.assertEqual(
                     completed.returncode, 0, f"{kind}: {completed.stderr[-2000:]}"
                 )
+                if "too short" in completed.stdout:
+                    self.skipTest(completed.stdout.strip())
 
     def test_runtime_logs_outside_a_call_reach_sys_stderr(self):
         if self.kernel_mode != "portable":

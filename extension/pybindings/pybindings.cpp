@@ -958,19 +958,14 @@ class ObjectLock final {
   std::unique_lock<std::recursive_timed_mutex> lock_;
 };
 
-std::chrono::duration<double> switch_interval() {
-  const auto get =
-      py::reinterpret_borrow<py::object>(PySys_GetObject("getswitchinterval"));
-  return std::chrono::duration<double>(get().cast<double>());
-}
-
 // How long the last run of a method took, and Python's switch interval when
 // the method was loaded or first run. Reading the interval on every call would
 // add to the cost of a short call.
 struct RunTiming final {
   std::chrono::steady_clock::duration last_run =
       std::chrono::steady_clock::duration::max();
-  std::chrono::duration<double> interval = switch_interval();
+  std::chrono::duration<double> interval{
+      py::module_::import("sys").attr("getswitchinterval")().cast<double>()};
 };
 
 // Runs a program, giving up the GIL so that other Python threads run during a
