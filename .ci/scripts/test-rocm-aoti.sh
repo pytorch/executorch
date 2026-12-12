@@ -71,29 +71,10 @@ print("Device:", device.name, device.gcnArchName)
 print("Architectures:", torch.cuda.get_arch_list())
 PY
 
-if [[ "${1:-}" == --sdpa-timing-diagnostic ]]; then
-  # The targeted Python test does not use the native ROCm build below.
+if [[ "${1:-}" == --sdpa-round-2-diagnostic ]]; then
+  # These Python diagnostics do not need the native ROCm build below.
   export LD_LIBRARY_PATH="${CONDA_PREFIX}/lib:${ROCM_PATH}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-  test_node='backends/cuda/tests/test_sdpa_varlen.py::Q4Gs32Zpf16SdpaVarlenTest::test_timing_reads_only_the_rows_it_holds'
-  report="${ROCM_CI_TMPDIR}/sdpa-timing.xml"
-  echo '[rocm-gfx950-sdpa] phase=pytest: running the single timing test'
-  PYTEST_ADDOPTS='' PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -u -m pytest \
-    -s -v -rs -o 'addopts=' --junitxml="${report}" "${test_node}"
-  # Pytest can exit successfully when the only test was skipped or xfailed.
-  python -u - "${report}" "${test_node}" <<'PY'
-import sys
-import xml.etree.ElementTree as ET
-
-cases = ET.parse(sys.argv[1]).findall(".//testcase")
-expected_name = sys.argv[2].rsplit("::", 1)[1]
-if (
-    len(cases) != 1
-    or cases[0].get("name") != expected_name
-    or any(child.tag in {"skipped", "failure", "error"} for child in cases[0])
-):
-    sys.exit("[rocm-gfx950-sdpa] FAIL phase=pytest: expected one passing timing test")
-print("[rocm-gfx950-sdpa] PASS phase=pytest: timing test passed")
-PY
+  ROCM_CI_TMPDIR="${ROCM_CI_TMPDIR}" bash .ci/scripts/test-rocm-sdpa-diagnostic.sh
   exit 0
 fi
 
