@@ -7,6 +7,7 @@
 
 import io
 import os
+import sys
 import tempfile
 import unittest
 
@@ -82,3 +83,54 @@ class TestCord(unittest.TestCase):
                 self.assertEqual(b"PrefixFileBacked", bytes(cord))
 
             self.assertEqual([], os.listdir(directory))
+
+    def test_a_read_raises_once_the_file_changed_size(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data")
+            with open(path, "wb") as f:
+                f.write(b"FileBacked")
+            data = FileBackedData(path)
+            reads = {
+                "to_bytes": data.to_bytes,
+                "sha256": data.sha256,
+                "prefix": lambda: data.prefix(1),
+                "write_to_file": lambda: data.write_to_file(io.BytesIO()),
+            }
+            # As a consuming save of another program that shares the data leaves it.
+            for size in (0, 20):
+                os.truncate(path, size)
+                for name, read in reads.items():
+                    with self.subTest(size=size, read=name):
+                        with self.assertRaises(RuntimeError):
+                            read()
+
+    @unittest.skipIf(sys.platform != "linux", "data moves only on Linux")
+    def test_a_file_swapped_after_the_checks_does_not_move(self) -> None:
+        def symlink(path, target):
+            os.remove(path)
+            os.symlink(target, path)
+
+        def hard_link(path, target):
+            os.remove(target)
+            os.link(path, target)
+
+        def renamed(path, target):
+            os.rename(target, path)
+
+        for swap in (symlink, hard_link, renamed):
+            with self.subTest(swap.__name__), tempfile.TemporaryDirectory() as (
+                directory
+            ):
+                path = os.path.join(directory, "data")
+                target = os.path.join(directory, "target")
+                for name in (path, target):
+                    with open(name, "wb") as f:
+                        f.write(b"FileBacked")
+                data = FileBackedData.move_from(path)
+                self.assertTrue(data._can_move())
+                swap(data.path, target)
+                with self.assertRaises((OSError, ValueError)):
+                    data._open_source()
+                self.assertFalse(data.moved)
+                # The swapped in file, and for a hard link the data, stay whole.
+                self.assertEqual(b"FileBacked", data.to_bytes())
