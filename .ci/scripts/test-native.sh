@@ -78,6 +78,9 @@ case "${component}" in
       -DCMAKE_CXX_COMPILER="${rocm_llvm}/clang++"
       -DCMAKE_HIP_COMPILER="${rocm_llvm}/clang++"
     )
+    if [[ -n "${NATIVE_HIP_FLAGS:-}" ]]; then
+      cmake_args+=(-DCMAKE_HIP_FLAGS="${NATIVE_HIP_FLAGS}")
+    fi
     targets+=(run_hf_llm_ggml run_dflash_ggml native_ggml_engine_gpu_test)
     test_regex='^native_ggml_engine_gpu_test$'
     ;;

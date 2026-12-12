@@ -404,6 +404,8 @@ TEST(GgmlEngineTest, RejectsMoreThan16CachedGraphs) {
 // New options go last, so an initializer that lists the earlier ones by
 // position still compiles and means what it did.
 TEST(GgmlEngineTest, KeepsPositionalOptionsInitializers) {
+  // Leaves out the later fields on purpose, as an older caller would.
+  // NOLINTNEXTLINE(clang-diagnostic-missing-field-initializers)
   const GgmlEngineOptions options{GgmlDevice::Cpu, 0, 0, 4096};
   EXPECT_EQ(options.cpu_threads, 0);
   EXPECT_EQ(options.graph_size, 4096u);
