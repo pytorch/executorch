@@ -1012,9 +1012,10 @@ if case in ("restored", "missing"):
             "method": lambda buffer: self.load_prog_fn(buffer).load_method("forward"),
         }
 
-        def run(executor, ends):
+        def run(executor, times):
+            times["start"] = time.monotonic()
             executor((x,))
-            ends["long"] = time.monotonic()
+            times["end"] = time.monotonic()
 
         checked = 0
         for kind, load in loads.items():
@@ -1022,17 +1023,27 @@ if case in ("restored", "missing"):
                 long_run, short_run = load(long_program), load(short_program)
                 start = time.monotonic()
                 long_run((x,))
-                if time.monotonic() - start < 0.05:
+                solo = time.monotonic() - start
+                if solo < 0.05:
                     continue
                 checked += 1
-                ends = {}
-                thread = threading.Thread(target=run, args=(long_run, ends))
+                times = {}
+                ends = []
+                thread = threading.Thread(target=run, args=(long_run, times))
                 thread.start()
-                time.sleep(0.01)
-                short_run((x,))
-                ends["short"] = time.monotonic()
+                while thread.is_alive():
+                    short_run((x,))
+                    ends.append(time.monotonic())
                 thread.join()
-                self.assertLess(ends["short"], ends["long"])
+                # With one lock for both programs, no short run could end while
+                # the long run held it.
+                during = (
+                    [times["start"]]
+                    + [t for t in ends if times["start"] < t < times["end"]]
+                    + [times["end"]]
+                )
+                longest_gap = max(b - a for a, b in zip(during, during[1:]))
+                self.assertLess(longest_gap, solo / 2)
         if not checked:
             self.skipTest("every run is too short to overlap another")
 
