@@ -303,6 +303,40 @@ def test_server_profile_in_first_system_block_only(role, with_tools):
     assert text.count(profile["tool_use_instruction"]) == int(with_tools)
 
 
+@pytest.mark.parametrize("sorted_guide", [False, True])
+def test_tool_profile_preamble_and_order(sorted_guide):
+    from executorch.examples.llm_server.python.protocol import ChatMessage
+
+    profile = {
+        "tool_preamble": "Catalog {{ label }}.",
+        "tool_use_instruction": "Check before citing.",
+    }
+    if sorted_guide:
+        profile["tool_recipient_order"] = "sorted"
+    template = _bundled_template(system_profile=profile, preserve_tool_names=True)
+    names = ["zoo.one", "alpha", "Bee.find", "zoo.two"]
+    tools = [
+        {"type": "function", "function": {"name": name, "parameters": {}}}
+        for name in names
+    ]
+    messages = [ChatMessage(role="user", content="Which exhibit?")]
+    prompt = template.render(messages, tools=tools)
+    owner = prompt.split("<|eot|>")[0]
+    assert owner.startswith("<|start|>system<|message|>")
+    assert prompt.count(profile["tool_preamble"]) == 1
+    assert profile["tool_preamble"] + "\n\nIn this environment" in owner
+    assert "</atem:function_calls>\n\n" + profile["tool_use_instruction"] in owner
+    schemas = owner.split("// Function schemas\n")[1].split("\n\n")[0]
+    assert [json.loads(line)["name"] for line in schemas.splitlines()] == names
+    recipients = (
+        ['"self"', '"Bee.*"', '"alpha"', '"zoo.*"', '"user"']
+        if sorted_guide
+        else ['"self"', '"zoo.*"', '"alpha"', '"Bee.*"', '"user"']
+    )
+    assert owner.endswith(", ".join(recipients) + ".")
+    assert profile["tool_preamble"] not in template.render(messages)
+
+
 @pytest.mark.parametrize("preserve, wire", [(False, "lookup.lookup"), (True, "lookup")])
 def test_external_template_keeps_muse_tool_naming(monkeypatch, preserve, wire):
     from executorch.examples.llm_server.python.protocol import ChatMessage
