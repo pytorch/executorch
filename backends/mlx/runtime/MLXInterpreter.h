@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace executorch {
@@ -2564,6 +2566,16 @@ class Interpreter {
         // Resolve against the executing GPU once. This is a host scalar.
         static const int32_t has_nax = ::mlx::core::metal::is_nax_available();
         st.set_value(std::get<DeviceHasNaxNode>(instr.node).out, has_nax);
+        break;
+      }
+      case OpCode::HELION_LINEAR_KERNELS_ENABLED: {
+        // Read once per process; only "0" turns the kernels off.
+        static const int32_t enabled = [] {
+          const char* v = std::getenv("ET_MLX_ENABLE_HELION_LINEAR_KERNELS");
+          return v == nullptr || std::strcmp(v, "0") != 0 ? 1 : 0;
+        }();
+        st.set_value(
+            std::get<HelionLinearKernelsEnabledNode>(instr.node).out, enabled);
         break;
       }
       case OpCode::ITEM_INT:

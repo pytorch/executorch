@@ -25,6 +25,10 @@ run where the runtime's NAX check (``DeviceHasNaxNode``) passes, and the
 operator's lowering, carried beside them, everywhere else; kernels for GPUs
 without NAX (``"nax": false``, the M4's) run only on the check's other side.
 The load transposes the coefficients on the side that runs Helion kernels.
+A process that sets ``ET_MLX_ENABLE_HELION_LINEAR_KERNELS=0``
+(``HelionLinearKernelsEnabledNode``) before it loads the program runs the
+operator's lowering everywhere, and transposes nothing at load: the runtime
+reads the variable once per process, at load for kernels of GPUs without NAX.
 """
 
 import json
@@ -47,6 +51,7 @@ from executorch.backends.mlx.custom_kernel_ops import (
 )
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
     ContiguousNode,
+    HelionLinearKernelsEnabledNode,
     IfNode,
     IntOrVid,
     MetalKernelNode,
@@ -63,8 +68,13 @@ _FIRST = {1: 0, 16: 1, 511: 2, 512: 3}
 
 def load_kernels(path) -> None:
     """Use the kernels of a ``generate_packed_int4_kernels.py`` JSON."""
+    use_kernels(json.loads(Path(path).read_text()))
+
+
+def use_kernels(kernels: dict) -> None:
+    """Use kernels as ``generate_packed_int4_kernels.generate`` returns them."""
     _KERNELS.clear()
-    _KERNELS.update(json.loads(Path(path).read_text()))
+    _KERNELS.update(kernels)
 
 
 def kernels_loaded() -> bool:
@@ -82,6 +92,13 @@ def packed_8da4w_linear_helion(
 def _fake(x: Tensor, codes: Tensor, scale: Tensor, offset: Tensor) -> Tensor:
     operator._validate(x, codes, scale, offset)
     return x.new_empty((*x.shape[:-1], codes.shape[0]))
+
+
+def _kernels_enabled(P: MLXProgramBuilder, *, init=False) -> IntOrVid:
+    _, value = P.make_tmp_value_slot()
+    emit = P.emit_init if init else P.emit
+    emit(HelionLinearKernelsEnabledNode(out=P.slot_to_vid(value)))
+    return P.to_int_or_vid(value)
 
 
 def _group_major_without_nax(P: MLXProgramBuilder, slots, keys) -> list:
@@ -105,11 +122,14 @@ def _group_major_without_nax(P: MLXProgramBuilder, slots, keys) -> list:
             result.append(dst)
     with P.new_chain() as skip:
         pass
+    has_nax = operator._device_has_nax(P, init=True)
+    with P.new_chain() as by_device:
+        P.emit(IfNode(cond=has_nax, then_chain_idx=skip, else_chain_idx=prepare))
     P.emit_init(
         IfNode(
-            cond=operator._device_has_nax(P, init=True),
-            then_chain_idx=skip,
-            else_chain_idx=prepare,
+            cond=_kernels_enabled(P, init=True),
+            then_chain_idx=by_device,
+            else_chain_idx=skip,
         )
     )
     return result
@@ -256,12 +276,21 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
             ),
         )
     # NAX kernels run where the runtime finds NAX; kernels for GPUs without it
-    # (M4) only where it does not.
+    # (M4) only where it does not; neither where the process turns them off.
+    has_nax = operator._device_has_nax(P)
+    with P.new_chain() as by_device:
+        P.emit(
+            IfNode(
+                cond=has_nax,
+                then_chain_idx=helion_chain if nax else operator_chain,
+                else_chain_idx=operator_chain if nax else helion_chain,
+            )
+        )
     P.emit(
         IfNode(
-            cond=operator._device_has_nax(P),
-            then_chain_idx=helion_chain if nax else operator_chain,
-            else_chain_idx=operator_chain if nax else helion_chain,
+            cond=_kernels_enabled(P),
+            then_chain_idx=by_device,
+            else_chain_idx=operator_chain,
         )
     )
     return out

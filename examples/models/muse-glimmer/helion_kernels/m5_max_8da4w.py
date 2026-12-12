@@ -20,20 +20,27 @@ few configs per kernel on an M5 Max, timed against the operator's lowering by
 GPU timestamps on cold weights, quantizer included (FP16 codes and QMV below
 5 rows, INT8 codes and the INT8 x INT4 GEMM from 5), within 5e-3 of the float
 result as the operator is; a row count keeps the operator where no kernel was
-1.05x as fast, or where none was timed.
+1.05x as fast, or where none was timed. The down projection keeps it at 1 row,
+where its 1-row matvec is no faster.
 
 At 16 rows each projection runs a quantizer launch and an MPP GEMM on its INT8
 codes (``w4a8_quant_groups`` with ``w4a8_i4_split`` or ``w4a8_i4_bf16``), each
 the fastest of a sweep of K splits and MPP tiles, timed the same way.
 
-Generate the kernels the export embeds (needs Helion 90bede6d5, on pytorch/helion
-main, and an MPS device)::
+Generate the kernels the export embeds (needs the Helion of ``HELION`` and an
+MPS device), or export with ``--torchao-helion-kernels auto`` on an M5 Max::
 
     python -m executorch.backends.mlx.helion.tools.generate_packed_int4_kernels \\
         executorch.examples.models.muse_glimmer.helion_kernels.m5_max_8da4w \\
         /tmp/m5_max_8da4w_kernels.json
 """
 
+#: The Helion commit these pipelines are captured and checked with (on
+#: pytorch/helion main).
+HELION = "90bede6d53a68e0d348f56514de0903759748db5"
+#: The Metal device name of the GPU these pipelines are pinned for, which is
+#: also the GPU that must capture them.
+GPU = "Apple M5 Max"
 GROUP = 256
 #: Tuned against the operator's NAX kernels: on GPUs without NAX the
 #: operator's lowering runs.
@@ -205,7 +212,6 @@ KERNELS = {
     },
     # down
     (6656, 19968): {
-        1: _matvec("w4a8_qmvc_v8_m1_r4", Q1, 1, 6656, 19968),
         2: _matvec("w4a8_qmvc_v8_m2_r8", Q1, 2, 6656, 19968),
         3: _matvec("w4a8_qmvc_v8_m3_r8", Q0, 3, 6656, 19968),
         4: _matvec("w4a8_qmvc_v8_m4_r4", Q1, 4, 6656, 19968),
