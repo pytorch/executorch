@@ -935,6 +935,124 @@ if case in ("restored", "missing"):
         if not checked:
             self.skipTest("every run is too short to see a pause")
 
+    def test_xnnpack_runs_let_other_python_threads_run(self):
+        import threading
+
+        if "XnnpackBackend" not in self.runtime._get_registered_backend_names():
+            self.skipTest("needs the XNNPACK backend")
+        self.runtime._create_profile_block("probe")
+        if self.runtime._dump_profile_results():
+            self.skipTest("builds with the runtime profiler keep the GIL")
+        from executorch.backends.xnnpack.partition.xnnpack_partitioner import (
+            XnnpackPartitioner,
+        )
+        from executorch.exir import to_edge_transform_and_lower
+
+        class Sigmoids(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(1200):
+                    x = torch.sigmoid(x)
+                return x
+
+        x = torch.full((1024, 1024), 1 / 1024)
+        program = to_edge_transform_and_lower(
+            export(Sigmoids(), (x,)), partitioner=[XnnpackPartitioner()]
+        ).to_executorch()
+        self.assertIn(b"XnnpackBackend", program.buffer)
+        method = self.load_prog_fn(program.buffer).load_method("forward")
+        ticks = []
+        stop = threading.Event()
+
+        def tick():
+            while not stop.is_set():
+                ticks.append(time.monotonic())
+                time.sleep(0.001)
+
+        ticker = threading.Thread(target=tick)
+        ticker.start()
+        try:
+            start = time.monotonic()
+            method((x,))
+            end = time.monotonic()
+        finally:
+            stop.set()
+            ticker.join()
+        if end - start < 0.05:
+            self.skipTest("the run is too short to see a pause")
+        during = [start] + [t for t in ticks if start < t < end] + [end]
+        longest_pause = max(b - a for a, b in zip(during, during[1:]))
+        self.assertLess(longest_pause, (end - start) / 2)
+
+    def test_backends_off_the_list_keep_the_gil(self):
+        import threading
+
+        # The test backend is linked into builds with tests.
+        if (
+            "BackendWithCompilerDemo"
+            not in self.runtime._get_registered_backend_names()
+        ):
+            self.skipTest("needs the BackendWithCompilerDemo test backend")
+        from executorch.exir.backend.backend_api import to_backend
+        from executorch.exir.backend.compile_spec_schema import CompileSpec
+        from executorch.exir.backend.test.backend_with_compiler_demo import (
+            BackendWithCompilerDemo,
+        )
+
+        class Sin(torch.nn.Module):
+            def forward(self, x):
+                return torch.sin(x)
+
+        class Squares(torch.nn.Module):
+            def __init__(self, delegated=None):
+                super().__init__()
+                self.delegated = delegated
+
+            def forward(self, x, s):
+                for _ in range(16):
+                    x = x @ x
+                return x, self.delegated(s) if self.delegated else s + 1
+
+        delegated = to_backend(
+            BackendWithCompilerDemo.__name__,
+            to_edge(export(Sin(), (torch.ones(1),))).exported_program(),
+            [CompileSpec("max_value", bytes([1]))],
+        )
+        inputs = (torch.full((512, 512), 1 / 512), torch.full((1,), 0.5))
+        program = to_edge(
+            {
+                "plain": export(Squares(), inputs),
+                "delegated": export(Squares(delegated), inputs),
+            }
+        ).to_executorch()
+        loaded = self.load_prog_fn(program.buffer)
+
+        def tick(ticks, stop):
+            while not stop.is_set():
+                ticks.append(time.monotonic())
+                time.sleep(0.001)
+
+        pauses = {}
+        for name in ("plain", "delegated"):
+            method = loaded.load_method(name)
+            ticks = []
+            stop = threading.Event()
+            ticker = threading.Thread(target=tick, args=(ticks, stop))
+            ticker.start()
+            try:
+                start = time.monotonic()
+                method(inputs)
+                end = time.monotonic()
+            finally:
+                stop.set()
+                ticker.join()
+            if end - start < 0.05:
+                self.skipTest("the run is too short to see a pause")
+            during = [start] + [t for t in ticks if start < t < end] + [end]
+            longest = max(b - a for a, b in zip(during, during[1:]))
+            pauses[name] = longest / (end - start)
+        self.assertLess(pauses["plain"], 0.5)
+        self.assertGreater(pauses["delegated"], 0.5)
+
     def test_run_after_a_short_run_keeps_the_gil(self):
         import threading
 

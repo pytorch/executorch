@@ -96,10 +96,9 @@ Builds with the runtime profiler enabled keep the GIL, since the profiler is not
 thread safe. A run also keeps the GIL when it reads or writes the caller's
 memory directly, that is when an input was not memory planned by export or an
 output is bound with `set_output()`, since another thread could free that memory
-during the run. A run of a method that uses the CUDA, Metal or WebGPU backend
-keeps the GIL too, since those backends keep state that all programs share
-without a lock. WebGPU registers under the Vulkan backend's name, so this covers
-Vulkan too.
+during the run. A run of a method that uses any backend other than XNNPACK keeps
+the GIL too, since a backend can keep state that all programs share without a
+lock, as the CUDA, Metal and WebGPU backends do.
 
 Once the bindings' `atexit` handler starts, each run keeps the GIL, and the
 handler waits for the runs and lock waits that gave it up to take it back, so

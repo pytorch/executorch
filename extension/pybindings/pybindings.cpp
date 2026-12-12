@@ -1004,7 +1004,7 @@ struct RunTiming final {
 // other threads. It also keeps the GIL once Python began to exit and while
 // os.fork() waits (see GilRelease), and when `keep_gil` says the run reads or
 // writes memory of the caller, which another thread could free under it, or
-// uses a backend that is not thread safe.
+// uses a backend that may not be thread safe.
 template <typename Run>
 auto execute_without_gil(bool keep_gil, RunTiming& timing, Run&& run) {
 #ifdef PROFILING_ENABLED
@@ -1022,12 +1022,13 @@ auto execute_without_gil(bool keep_gil, RunTiming& timing, Run&& run) {
 }
 
 // Whether every run of a method keeps the GIL: a run reads the caller's memory
-// for an input that is not memory planned, and the CUDA, Metal and WebGPU
-// backends keep state that all programs share without a lock. WebGPU registers
-// under the Vulkan backend's name.
+// for an input that is not memory planned, and a backend other than XNNPACK
+// may keep state that all programs share without a lock, as the CUDA, Metal
+// and WebGPU backends do.
 bool runs_keep_gil(const MethodMeta& meta) {
-  for (const char* backend : {"CudaBackend", "MetalBackend", "VulkanBackend"}) {
-    if (meta.uses_backend(backend)) {
+  for (size_t i = 0; i < meta.num_backends(); ++i) {
+    const auto backend = meta.get_backend_name(i);
+    if (!backend.ok() || std::strcmp(backend.get(), "XnnpackBackend") != 0) {
       return true;
     }
   }
