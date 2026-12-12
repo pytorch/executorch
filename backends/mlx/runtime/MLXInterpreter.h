@@ -2286,9 +2286,12 @@ exec_argsort(const ArgsortNode& n, ExecutionState& st, StreamOrDevice s) {
   const int axis =
       normalize_axis(n.axis, static_cast<int>(x.ndim()), "Argsort");
   const int32_t axis_size = static_cast<int32_t>(x.shape(axis));
-  st.set_tensor(n.out,
-                subtract(full(rev_idx.shape(), axis_size - 1, rev_idx.dtype(), s),
-                         rev_idx, s));
+  st.set_tensor(
+      n.out,
+      subtract(
+          full(rev_idx.shape(), axis_size - 1, rev_idx.dtype(), s),
+          rev_idx,
+          s));
 }
 
 inline void
