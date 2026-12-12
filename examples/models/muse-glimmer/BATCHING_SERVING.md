@@ -594,5 +594,7 @@ while the `.ptn`'s own seeded draw at its position equals it. Requests
 produce the tokens the `.ptn` produces alone for their seed, except for rare
 flips where two tokens nearly tie.
 Drafting on the CPU can be slower than decoding alone, so the CPU device also
-needs `--dflash-on-cpu`. The worker exits at startup, naming the check, for a
+needs `--dflash-on-cpu`. For diagnosis, `--dflash-stats` prints to the
+worker's stderr, for each generation that produces output, as it ends, its
+draft tokens proposed and accepted, its verify steps and the running totals. The worker exits at startup, naming the check, for a
 draft that is missing or does not pair with the `.ptn`.

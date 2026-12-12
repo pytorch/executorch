@@ -96,6 +96,7 @@ class NativeStartupTest(unittest.TestCase):
             "dflash_draft": "draft.ptn",
             "dflash_on_cpu": "true",
             "dflash_max_verify_rows": "8",
+            "dflash_stats": "true",
         }
         # Off native, each fails as a flag the binary does not define does,
         # which is how builds without these flags took them.
@@ -302,6 +303,15 @@ class NativeDFlashWorkerTest(unittest.TestCase):
             "--dflash_max_verify_rows must be nonnegative",
         )
 
+    def test_draft_statistics_are_logged_only_if_asked(self):
+        for flags, logged in (((), False), (("--dflash_stats",), True)):
+            with self.subTest(flags=flags):
+                _, stderr = self.generate(
+                    self.dflash("draft", "--dflash_on_cpu", *flags),
+                    [list(range(1000, 1005))],
+                )
+                self.assertEqual("speculative stats: session" in stderr, logged)
+
     def test_zero_or_unset_drafts_a_block_but_one(self):
         # The fixture drafts blocks of 16.
         for flags, drafts in (
@@ -389,12 +399,13 @@ class NativeDFlashWorkerTest(unittest.TestCase):
             "--dflash_on_cpu",
             "--dflash_n_draft=3",
             "--dflash_max_verify_rows=8",
+            "--dflash_stats",
         ):
             with self.subTest(flag=flag):
                 self.refuse(
                     self.command(flag),
-                    "--dflash_n_draft, --dflash_draft, --dflash_on_cpu and "
-                    "--dflash_max_verify_rows require --dflash",
+                    "--dflash_n_draft, --dflash_draft, --dflash_on_cpu, "
+                    "--dflash_max_verify_rows and --dflash_stats require --dflash",
                 )
 
     def test_a_failed_initialization_says_why_once(self):
@@ -429,6 +440,16 @@ class NativeDFlashWorkerTest(unittest.TestCase):
         "ET_NATIVE_BATCHING_WORKER_LOG_OFF" in os.environ,
         "requires the worker built without ET_LOG",
     )
+    def test_draft_statistics_print_without_logging(self):
+        command = self.dflash("draft", "--dflash_on_cpu", "--dflash_stats")
+        command[0] = os.environ["ET_NATIVE_BATCHING_WORKER_LOG_OFF"]
+        _, stderr = self.generate(command, [list(range(1000, 1005))])
+        self.assertIn("speculative stats: session", stderr)
+
+    @unittest.skipUnless(
+        "ET_NATIVE_BATCHING_WORKER_LOG_OFF" in os.environ,
+        "requires the worker built without ET_LOG",
+    )
     def test_refusals_name_their_check_without_logging(self):
         worker = os.environ["ET_NATIVE_BATCHING_WORKER_LOG_OFF"]
         for command, message in (
@@ -446,7 +467,7 @@ class NativeDFlashWorkerTest(unittest.TestCase):
                 self.dflash("draft", "--dflash_on_cpu", "--dflash_n_draft=16"),
                 "dflash pairing: n_draft: 16 proposals",
             ),
-            (self.command("--dflash_on_cpu"), "--dflash_on_cpu and"),
+            (self.command("--dflash_on_cpu"), "--dflash_stats require --dflash"),
             (
                 [*self.command(), f"--pte={self.fixtures / 'draft.ptn'}"],
                 "draft.ptn: Program::get_method: no method named 'forward'",

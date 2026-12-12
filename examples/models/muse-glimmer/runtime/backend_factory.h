@@ -36,6 +36,8 @@ struct MuseGlimmerBackendConfig {
   // native: rows every DFlash session of a step verifies together; zero: no
   // limit (SpeculativeConfig::max_verify_rows).
   int dflash_max_verify_rows = 0;
+  // native, diagnostic only: SpeculativeConfig::log_stats.
+  bool dflash_stats = false;
   std::string native_device = "cpu"; // native: ggml "cpu" or "gpu"
   std::string native_kv_dtype = "fp32"; // native: "fp32" or "fp16"
   // CUDA and MLX: the KV storage of the full-attention layers, unset for the
