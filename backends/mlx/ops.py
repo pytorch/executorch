@@ -1385,7 +1385,8 @@ def _embedding_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     w, x = args[0], args[1]
     # padding_idx (args[2] if present) is ignored - only affects gradients
     # Unlike eager, a bad id does not raise: TakeNode clamps it on the device,
-    # so a negative id counts from the end.
+    # so a negative id counts from the end. Non-empty ids into a table without
+    # rows still raise.
     out = P.make_or_get_slot(n)
     P.emit(
         TakeNode(
@@ -2501,7 +2502,8 @@ def _index_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten.index.Tensor - x[idx] and x[i, j] with index tensors.
 
     Unlike eager, a bad index does not raise: the runtime clamps it to
-    [-size, size - 1]. A negative index counts from the end, as in eager.
+    [-size, size - 1]. A negative index counts from the end, as in eager. An
+    empty indexed axis still raises unless an index is empty.
     """
     args = P.args(n)
     require_args(args, 2, 2, "aten.index.Tensor")
@@ -2636,7 +2638,7 @@ def _index_select_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 
     Unlike eager, a bad index does not raise: the runtime clamps it to
     [-size, size - 1], so a negative index counts from the end. A non-empty
-    take from an empty axis still raises.
+    index on an empty axis still raises.
     """
     args = P.args(n)
     require_args(args, 3, 3, "aten.index_select")
@@ -2763,7 +2765,8 @@ def _scatter_add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 
     Unlike eager, a bad index does not raise: the runtime clamps it to
     [-size, size - 1], so a negative index counts from the end. If the axis is
-    empty, the runtime returns self unchanged.
+    empty, the runtime returns self unchanged when the index has the same rank
+    as self, and raises for a 0-d index.
     """
     args = P.args(n)
     require_args(args, 4, 4, "aten.scatter_add")

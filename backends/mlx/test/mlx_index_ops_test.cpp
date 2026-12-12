@@ -6,8 +6,8 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Index-op guards that no lowered program reaches today, so they are driven
-// with hand-built nodes.
+// An index-op guard that no lowered program can trigger today, so it is
+// driven with hand-built nodes.
 
 #include "MLXInterpreter.h"
 
@@ -24,17 +24,25 @@ TEST(MLXIndexOpsTest, GatherRejectsWideSliceOnIndexedAxis) {
   MutableBufferData buffers;
   ExecutionState state;
   state.bind(program, constants, buffers);
-  state.set_tensor(Tid{0}, mx::zeros({8, 4}, mx::float32));
+  state.set_tensor(Tid{0}, mx::zeros({4, 8, 4}, mx::float32));
   state.set_tensor(Tid{1}, mx::array({7}));
-  state.set_tensor(Tid{2}, mx::array({0}));
-  // The clamp keeps a slice start inside x, but a 2-row slice from row 7
-  // would still read row 8.
-  GatherNode node{Tid{0}, {Tid{1}, Tid{2}}, Tid{3}, {0, 1}, {2, 1}};
-  try {
-    ops::exec_gather(node, state, mx::Device::gpu);
-    FAIL() << "a slice wider than 1 on an indexed axis was not rejected";
-  } catch (const std::runtime_error& e) {
-    EXPECT_STREQ(
-        e.what(), "GatherNode: slice size must be 1 on indexed axis 0");
+  state.set_tensor(Tid{2}, mx::array({3}));
+  // The clamp keeps a slice start inside x, but a 2-wide slice from row 7 or
+  // column 3 would still read past it. As in x[:, i, j], the indexed axes are
+  // 1 and 2, so an axis differs from its position in the index list.
+  const std::vector<std::pair<std::vector<int32_t>, std::string>> cases = {
+      {{4, 2, 1}, "GatherNode: slice size must be 1 on indexed axis 1"},
+      {{4, 1, 2}, "GatherNode: slice size must be 1 on indexed axis 2"},
+  };
+  for (const auto& [slice_sizes, message] : cases) {
+    GatherNode node{Tid{0}, {Tid{1}, Tid{2}}, Tid{3}, {1, 2}, slice_sizes};
+    try {
+      ops::exec_gather(node, state, mx::Device::gpu);
+      ADD_FAILURE() << "a slice wider than 1 on an indexed axis was not "
+                       "rejected: "
+                    << message;
+    } catch (const std::runtime_error& e) {
+      EXPECT_EQ(e.what(), message);
+    }
   }
 }

@@ -45,11 +45,11 @@ from torch.fx.node import Node
 _Q6K_EMBED_SOURCE = """
     const uint j = thread_position_in_grid.x;       // 0..K-1
     const uint r = thread_position_in_grid.y;       // gathered row
-    // Clamp like gather: a bad id reads the first or last row instead of
-    // memory outside the weight, and a negative id counts from the end.
-    long id = (long) indices[r];
-    id = id < -V ? -V : (id > V - 1 ? V - 1 : id);
-    const int  row = (int) (id < 0 ? id + V : id);
+    const long row = (long) indices[r];
+    if (row < 0 || row >= V) {
+        out[r * (uint)K + j] = (OutT)0;
+        return;
+    }
     const int  nb  = K / QK_K;
     device const block_q6_K * blk =
         ((device const block_q6_K *) weight) + (uint)row * nb + (j / QK_K);

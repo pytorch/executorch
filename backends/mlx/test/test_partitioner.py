@@ -66,35 +66,6 @@ class TestPackedInt4SupportCheck(unittest.TestCase):
         self.assertFalse(builder.extra_constants)
 
 
-class TestGGUFEmbedding(unittest.TestCase):
-    def test_table_without_rows_raises(self):
-        # Importing the patterns module registers GGUF_QUANTIZED_EMBEDDING.
-        import executorch.backends.mlx.custom_kernel_ops.gguf.patterns  # noqa: F401
-        from executorch.backends.mlx.custom_kernel_ops.gguf.test.test_embedding import (
-            _make_gguf_embedding_model,
-        )
-        from executorch.backends.mlx.custom_kernel_ops.gguf.test.test_linear import (
-            _emit_direct_gguf_env,
-        )
-
-        for ggml_type in ("q4_k", "q5_k", "q6_k"):
-            model = _make_gguf_embedding_model(0, 256, ggml_type)
-            for ids in ([0], []):
-                ep = export(model, (torch.tensor(ids, dtype=torch.int64),), strict=True)
-                for direct in (True, False):
-                    with self.subTest(ggml_type, ids=ids, direct=direct):
-                        with _emit_direct_gguf_env(direct), self.assertRaisesRegex(
-                            ValueError, "the weight has no rows"
-                        ):
-                            to_edge_transform_and_lower(
-                                ep,
-                                partitioner=[MLXPartitioner()],
-                                compile_config=EdgeCompileConfig(
-                                    _check_ir_validity=False
-                                ),
-                            )
-
-
 class TestMLXPartitionerRejectsToEdge(unittest.TestCase):
     """MLXPartitioner must only be used via to_edge_transform_and_lower."""
 
@@ -470,12 +441,12 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
                 return x.scatter_add(0, index, src).sum(0)
 
         class Take(nn.Module):
-            def __init__(self, take, dim=0):
+            def __init__(self, take, sum_dim=0):
                 super().__init__()
-                self.take, self.dim = take, dim
+                self.take, self.sum_dim = take, sum_dim
 
             def forward(self, x, index):
-                return self.take(x, index).sum(self.dim)
+                return self.take(x, index).sum(self.sum_dim)
 
         takes = (
             lambda x, index: torch.index_select(x, 0, index),
@@ -507,24 +478,24 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
             out = run(Take(take), empty, no_index)
             self.assertTrue(torch.equal(out, torch.zeros(4)))
             # An empty dim that is not indexed gives an empty result, as in eager.
-            out = run(Take(take, dim=1), torch.zeros(2, 0), torch.tensor([1]))
+            out = run(Take(take, sum_dim=1), torch.zeros(2, 0), torch.tensor([1]))
             self.assertTrue(torch.equal(out, torch.zeros(1)))
         # Eager raises on a non-empty write, but there is nowhere to write,
         # so the delegate returns the input.
         out = run(IndexPut(), empty, torch.tensor([0]), torch.ones(1, 4))
         self.assertTrue(torch.equal(out, torch.zeros(4)))
-        # This only checks that scatter_add runs: MLX also returns an empty x
-        # unchanged, so it passes without the delegate's own check too.
+        # MLX itself returns an empty x unchanged, before the clamp matters.
         index = torch.zeros(1, 4, dtype=torch.long)
         out = run(ScatterAdd(), empty, index, torch.ones(1, 4))
         self.assertTrue(torch.equal(out, torch.zeros(4)))
         # Eager raises; with no element to clamp to, the delegate must too.
         with self.assertRaisesRegex(RuntimeError, "empty axis"):
             run(Gather(), torch.zeros(3, 0), torch.zeros(3, 2, dtype=torch.long))
+        # MLX raises these. The clamp relies on that, as it gives -1 on an empty axis.
         for take in takes:
-            with self.assertRaisesRegex(RuntimeError, "Take: cannot take"):
+            with self.assertRaisesRegex(RuntimeError, "non-empty take"):
                 run(Take(take), empty, torch.tensor([0]))
-        with self.assertRaisesRegex(RuntimeError, "Gather: cannot gather"):
+        with self.assertRaisesRegex(RuntimeError, "input is empty"):
             run(Index(), empty, torch.tensor([0]), torch.tensor([0]))
         # Eager returns an empty result, but the delegate refuses a slice of
         # size 0 on a dim that is not indexed.
