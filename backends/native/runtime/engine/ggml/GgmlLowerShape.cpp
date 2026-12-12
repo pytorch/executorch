@@ -729,15 +729,22 @@ void GraphBuilder::lower_argmax(const Node& node) {
     throw std::runtime_error("ggml: argmax supports rows of up to 2^24 values");
   }
   ggml_context* ctx = instance_.context.get();
-  const int64_t count = numel / width;
-  ggml_tensor* rows =
-      ggml_reshape_2d(ctx, contiguous(half_as_f32(input.tensor)), width, count);
+  ggml_tensor* rows = ggml_reshape_2d(
+      ctx, contiguous(half_as_f32(input.tensor)), width, numel / width);
   require_f32(node, rows);
+  set_single_output(
+      node, TensorRef{reshape(ctx, first_argmax(rows), sizes), sizes});
+}
+
+// Eager's argmax of each F32 row of up to 2^24: its first largest value, or
+// its first NaN. Returns I32 [rows].
+ggml_tensor* GraphBuilder::first_argmax(ggml_tensor* rows) {
   if (gpu_) {
-    set_single_output(
-        node, TensorRef{reshape(ctx, gpu_argmax(rows), sizes), sizes});
-    return;
+    return gpu_argmax(rows);
   }
+  ggml_context* ctx = instance_.context.get();
+  const int64_t width = rows->ne[0];
+  const int64_t count = rows->ne[1];
   // ggml's argmax keeps the last of equal values; eager keeps the first.
   // Reflecting a row by width - 1 on the left puts it, reversed, in front of
   // itself, where the last of the equal values is eager's first.
@@ -757,12 +764,49 @@ void GraphBuilder::lower_argmax(const Node& node) {
   // first NaN. Every index stays within 2^24, which F32 holds exactly.
   ggml_tensor* reversed_index = ggml_add(
       ctx, at_max, ggml_mul(ctx, has_nan, ggml_sub(ctx, at_nan, at_max)));
-  ggml_tensor* index = as_i32(ggml_scale_bias(
+  return as_i32(ggml_scale_bias(
       ctx, reversed_index, -1.0f, static_cast<float>(width - 1)));
-  set_single_output(node, TensorRef{reshape(ctx, index, sizes), sizes});
 }
 
-// Always sorted. Ties may come out in another order than PyTorch's.
+// The order of each row of `picked` [k, rows], picked in column order, by
+// value and then by column: I32 [k, rows]. Each value's rank counts the values
+// ahead of it, greater or equal on its left; -0 equals 0 and infinities equal
+// themselves. GPUs flush subnormal differences, so values closer than 2^-126
+// tie there.
+ggml_tensor* GraphBuilder::select_order(ggml_tensor* picked) {
+  ggml_context* ctx = instance_.context.get();
+  const int64_t k = picked->ne[0];
+  const int64_t count = picked->ne[1];
+  // differences[a, b] = picked[a] - picked[b].
+  ggml_tensor* differences = ggml_sub(
+      ctx,
+      ggml_repeat_4d(
+          ctx, ggml_reshape_3d(ctx, picked, k, 1, count), k, k, count, 1),
+      ggml_reshape_3d(ctx, picked, 1, k, count));
+  ggml_tensor* greater = ggml_step(ctx, differences);
+  ggml_tensor* tied = ggml_scale_bias(
+      ctx,
+      ggml_add(ctx, greater, ggml_step(ctx, ggml_neg(ctx, differences))),
+      -1.0f,
+      1.0f);
+  // left[a, b] = 1 where a < b.
+  ggml_tensor* positions = ggml_arange(ctx, 0.0f, static_cast<float>(k), 1.0f);
+  ggml_tensor* left = ggml_step(
+      ctx,
+      ggml_sub(
+          ctx,
+          ggml_repeat_4d(
+              ctx, ggml_reshape_2d(ctx, positions, 1, k), k, k, 1, 1),
+          ggml_reshape_2d(ctx, positions, k, 1)));
+  ggml_tensor* ahead =
+      ggml_sum_rows(ctx, ggml_add(ctx, greater, ggml_mul(ctx, tied, left)));
+  return ggml_argsort(
+      ctx, ggml_reshape_2d(ctx, ahead, k, count), GGML_SORT_ORDER_ASC);
+}
+
+// Sorted, but for a largest top 1 of a row of kEagerPartialSortWidth to 2^24
+// values, which is an argmax. Ties may come out in another order than
+// PyTorch's unless exact_topk_for_testing is set.
 void GraphBuilder::lower_topk(const Node& node) {
   const TensorRef input = tensor_arg(node, "self", 0);
   const size_t rank = input.sizes.size();
@@ -784,6 +828,40 @@ void GraphBuilder::lower_topk(const Node& node) {
   const bool largest = bool_arg(node, "largest", 3, true);
   std::vector<int64_t> sizes = input.sizes;
   sizes.back() = k;
+  // A largest top 1 of a row eager partial-sorts is an argmax: by default
+  // ggml_argmax, the reference runtime's greedy pick, whose tie and NaN index
+  // differ by device; exact_topk_for_testing takes eager's first maximum or
+  // first NaN.
+  // Past 2^24 values a row sorts.
+  const int64_t width = input.sizes.back();
+  const bool argmax = k == 1 && largest && width >= kEagerPartialSortWidth &&
+      width <= kExactF32Integer;
+  if (argmax) {
+    ggml_tensor* rows = ggml_reshape_2d(
+        ctx,
+        contiguous(as_f32(input.tensor)),
+        width,
+        ggml_nelements(input.tensor) / width);
+    // ggml-cuda's argmax returns -1 for a row of NaN only; clamped, every
+    // index stays in the row.
+    ggml_tensor* picked = exact_topk_
+        ? first_argmax(rows)
+        : as_i32(ggml_clamp(
+              ctx,
+              ggml_cast(ctx, ggml_argmax(ctx, rows), GGML_TYPE_F32),
+              0.0f,
+              static_cast<float>(width - 1)));
+    ggml_tensor* index = ggml_reshape_2d(ctx, picked, 1, rows->ne[1]);
+    if (const ValueId id = node.outputs[0].value_id; valid(id)) {
+      set_as_output_type(
+          id,
+          TensorRef{reshape(ctx, last_dim_gather(rows, index), sizes), sizes});
+    }
+    if (const ValueId id = node.outputs[1].value_id; valid(id)) {
+      set(id, TensorRef{reshape(ctx, index, sizes), sizes});
+    }
+    return;
+  }
   // A softmax row holds no NaN or only NaN, so its largest k need no NaN
   // order: llama.cpp's routing graph, argsort, view and get_rows of the
   // probabilities, entered at once so ggml-cuda runs it and the softmax as
@@ -791,7 +869,9 @@ void GraphBuilder::lower_topk(const Node& node) {
   // exact_topk_for_testing takes the exact order instead.
   // The values are a view, not a reshape: ggml-cuda reads past the graph's
   // last node looking for the routing graph's reshape and sum after it.
-  if (ggml_tensor* probs = largest && !exact_topk_
+  const bool select = largest && !exact_topk_ && width >= kSelectTopkWidth &&
+      k <= kSelectTopkMaxK;
+  if (ggml_tensor* probs = largest && !exact_topk_ && !select
           ? softmax_rows(tensor_arg_id(node, "self", 0))
           : nullptr) {
     ggml_tensor* ids = ggml_argsort_top_k(ctx, probs, static_cast<int>(k));
@@ -813,11 +893,46 @@ void GraphBuilder::lower_topk(const Node& node) {
   }
   ggml_tensor* values = contiguous(as_f32(input.tensor));
   const int64_t n = values->ne[0];
+  ggml_tensor* rows = ggml_reshape_2d(ctx, values, n, ggml_nrows(values));
+  if (select) {
+    // A wide row selects its largest k with ggml_top_k, as the reference
+    // runtime's samplers and selectors do, then sorts only those k: an
+    // argsort of the whole row is slower, and ggml-hip runs it on the CPU.
+    // The k come out by value, ties by column: ggml_top_k keeps the lowest
+    // columns of a tied k-th value (on CUDA and HIP, 0 ranks above -0 there),
+    // and select_order breaks the ties within. A row holding NaN keeps an
+    // unspecified k in an unspecified order.
+    ggml_tensor* unordered = ggml_top_k(ctx, rows, static_cast<int>(k));
+    ggml_tensor* columns = ggml_reshape_2d(
+        ctx,
+        last_dim_gather(
+            unordered,
+            ggml_argsort(
+                ctx,
+                ggml_cast(ctx, unordered, GGML_TYPE_F32),
+                GGML_SORT_ORDER_ASC)),
+        k,
+        rows->ne[1]);
+    ggml_tensor* picked =
+        ggml_reshape_2d(ctx, last_dim_gather(rows, columns), k, rows->ne[1]);
+    ggml_tensor* order = select_order(picked);
+    if (const ValueId id = node.outputs[0].value_id; valid(id)) {
+      set_as_output_type(
+          id,
+          TensorRef{
+              reshape(ctx, last_dim_gather(picked, order), sizes), sizes});
+    }
+    if (const ValueId id = node.outputs[1].value_id; valid(id)) {
+      set(id,
+          TensorRef{
+              reshape(ctx, last_dim_gather(columns, order), sizes), sizes});
+    }
+    return;
+  }
   if (!exact_topk_) {
     // llama.cpp's ggml_argsort_top_k: one argsort, its first k and their
     // values. ggml's argsort compares values as they are, so a row holding
     // NaN comes out in an unspecified order, its other values included.
-    ggml_tensor* rows = ggml_reshape_2d(ctx, values, n, ggml_nrows(values));
     ggml_tensor* ids = nullptr;
     if (largest) {
       ids = ggml_argsort_top_k(ctx, rows, static_cast<int>(k));

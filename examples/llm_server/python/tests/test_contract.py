@@ -214,6 +214,28 @@ def test_return_reasoning_rejects_non_boolean_before_generation(
     assert fake.captured_config is None
 
 
+@pytest.mark.parametrize("key", ["chat_template", "server_system_profile"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_request_template_cannot_override_server_configuration(
+    make_client, key, stream
+):
+    client, worker = make_client(max_named_sessions=1)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "messages": [{"role": "user", "content": "hi"}],
+            "session_id": "validation",
+            "stream": stream,
+            "chat_template_kwargs": {key: None},
+        },
+    )
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "invalid_value"
+    assert f"chat_template_kwargs.{key}" in error["message"]
+    assert not worker.opened_log and worker.captured_config is None
+
+
 def test_request_params_forwarded_to_generation(make_client):
     # Contract behavior: the server must honor all supported sampling controls.
     client, fake = make_client()

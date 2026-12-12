@@ -1704,6 +1704,75 @@ class MixedW8A32TransposeConv2dPattern(QuantizationPattern):
         return output
 
 
+class MixedW8A32Conv2dPattern(MixedW8A32TransposeConv2dPattern):
+    # [OC, IC, 1, kW] -> [OC, 1, kW, IC].
+    weight_perm: List[int] = [0, 2, 3, 1]
+
+    def partition_types(self) -> List[OpOverload]:
+        return [torch.ops.aten.conv2d.default]
+
+    def is_supported(self, conv_layer: fx.Node) -> bool:  # noqa: C901
+        if (
+            len(conv_layer.args) < 3
+            or conv_layer.args[2] is None
+            or len(conv_layer.kwargs) > 0
+        ):
+            return False
+
+        # Stride defaults to [1, 1] when omitted (PyTorch conv2d default)
+        if len(conv_layer.args) > 3:
+            stride = conv_layer.args[3]
+            if not isinstance(stride, (list, tuple)) or len(stride) != 2:
+                return False
+            s_h, s_w = stride[0], stride[1]
+        else:
+            s_h = s_w = 1
+
+        if s_h != 1 or not isinstance(s_w, int) or s_w < 1:
+            return False
+
+        if len(conv_layer.args) > 4:
+            padding = conv_layer.args[4]
+            if padding != [0, 0] and padding != 0:
+                return False
+        if len(conv_layer.args) > 5:
+            dilation = conv_layer.args[5]
+            if dilation != [1, 1] and dilation != 1:
+                return False
+        if len(conv_layer.args) > 6:
+            groups = conv_layer.args[6]
+            if groups != 1:
+                return False
+
+        cnn_weights = conv_layer.args[1]
+        if "tensor_meta" not in cnn_weights.meta:
+            return False
+        cnn_weights_shape = cnn_weights.meta["tensor_meta"].shape
+        # OC must be a multiple of 4 (SIMD).
+        if cnn_weights_shape[0] % 4 != 0:
+            return False
+        # IC must be a multiple of 4 (SIMD).
+        if cnn_weights_shape[1] % 4 != 0:
+            return False
+        if cnn_weights_shape[2] != 1:
+            return False
+
+        # The kernel runs a single fp32 [1, C, 1, W] frame.
+        inputs = conv_layer.args[0]
+        if "tensor_meta" not in inputs.meta:
+            return False
+        inputs_meta = inputs.meta["tensor_meta"]
+        if inputs_meta.dtype != torch.float32:
+            return False
+        if inputs_meta.shape[0] != 1 or inputs_meta.shape[2] != 1:
+            return False
+
+        return True
+
+    def replacement_op(self) -> OpOverload:
+        return torch.ops.cadence.quantized_w8a32_conv2d.default
+
+
 class RmsNormPattern(QuantizationPattern):
     """Pattern that preserves rms_norm from decomposition without matching anything."""
 

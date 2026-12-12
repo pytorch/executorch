@@ -15,6 +15,7 @@ from executorch.backends.transforms.fused_quant.graph_utils import (
     is_dequantize_node,
     is_per_channel_quant_node,
     is_per_tensor_quant_node,
+    is_quantize_node,
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.frontends.fused_quant.quantizer.quantizer import (
@@ -22,8 +23,12 @@ from executorch.frontends.fused_quant.quantizer.quantizer import (
     FusedQuantQuantizer,
     get_core_aten_quantizers,
     GroupedTransposedConvolutionQuantizer,
+    keep_in_float,
+    module_fqn_filter,
+    NoopQuantizer,
     OpQuantizer,
     QUANTIZED_KEY,
+    with_node_filter,
 )
 from parameterized import parameterized
 from torch import fx, nn
@@ -733,3 +738,99 @@ class DuplicateSharedDequantizeTest(unittest.TestCase):
         self.assertTrue(_duplicate_shared_dequantize(program.graph))
         self.assertIsNot(relu.args[0], original_dq)
         self.assertIs(sigmoid.args[0], original_dq)
+
+
+def _two_convs() -> nn.Sequential:
+    model = nn.Sequential()
+    model.add_module("first", nn.Conv2d(3, 4, 3))
+    model.add_module("second", nn.Conv2d(4, 4, 3))
+    return model
+
+
+class WithNodeFilterTest(unittest.TestCase):
+    def test_copies_own_only_the_nodes_both_filters_accept(self) -> None:
+        relu, sigmoid = torch.ops.aten.relu.default, torch.ops.aten.sigmoid.default
+        unfiltered = OpQuantizer(
+            relu, torch.ops.fused_quant.relu.default, _qconfig(False)
+        )
+        filtered = NoopQuantizer(sigmoid, node_filter=lambda node: node.name != "b")
+        graph = fx.Graph()
+        x = graph.placeholder("x")
+        nodes = {
+            name: graph.call_function(target, (x,), name=name)
+            for name, target in (("a", relu), ("b", sigmoid), ("c", sigmoid))
+        }
+        for node in graph.nodes:
+            node.meta["val"] = torch.randn(2)
+
+        scoped_relu, scoped_sigmoid = with_node_filter(
+            [unfiltered, filtered], lambda node: node.name != "c"
+        )
+
+        self.assertIsInstance(scoped_sigmoid, NoopQuantizer)
+        self.assertTrue(scoped_relu.matches(nodes["a"]))
+        self.assertFalse(scoped_sigmoid.matches(nodes["b"]))
+        self.assertFalse(scoped_sigmoid.matches(nodes["c"]))
+        self.assertIsNone(unfiltered.node_filter)
+        self.assertTrue(filtered.matches(nodes["c"]))
+
+    def test_rejects_a_quantizer_that_is_not_per_op(self) -> None:
+        with self.assertRaisesRegex(TypeError, "FusedQuantQuantizer"):
+            with_node_filter([_core_quantizer()], lambda node: True)
+
+    def test_scoped_quantizers_override_the_defaults(self) -> None:
+        torch.manual_seed(0)
+        per_tensor = _qconfig(weight_per_channel=False)
+        overrides = with_node_filter(
+            get_core_aten_quantizers(per_tensor, per_tensor),
+            module_fqn_filter("^second$"),
+        )
+        quantizer = FusedQuantQuantizer(
+            [
+                *overrides,
+                *get_core_aten_quantizers(
+                    per_tensor, _qconfig(weight_per_channel=True)
+                ),
+            ]
+        )
+
+        graph_module = _quantize(_two_convs(), (torch.randn(1, 3, 8, 8),), quantizer)
+
+        first, second = graph_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.convolution.default
+        )
+        self.assertTrue(is_per_channel_quant_node(get_arg(first, "weight", fx.Node)))
+        self.assertTrue(is_per_tensor_quant_node(get_arg(second, "weight", fx.Node)))
+
+
+class KeepInFloatTest(unittest.TestCase):
+    def test_one_noop_per_distinct_op(self) -> None:
+        quantizers = get_core_aten_quantizers(_qconfig(False), _qconfig(True))
+        node_filter = module_fqn_filter("^second$")
+
+        noops = keep_in_float([*quantizers, *quantizers], node_filter)
+
+        self.assertEqual(
+            [q.op for q in noops], list(dict.fromkeys(q.op for q in quantizers))
+        )
+        self.assertTrue(all(q.node_filter is node_filter for q in noops))
+
+    def test_rejects_a_quantizer_that_is_not_per_op(self) -> None:
+        with self.assertRaisesRegex(TypeError, "FusedQuantQuantizer"):
+            keep_in_float([_core_quantizer()], lambda node: True)
+
+    def test_scope_stays_in_float(self) -> None:
+        torch.manual_seed(0)
+        defaults = get_core_aten_quantizers(_qconfig(False), _qconfig(True))
+        quantizer = FusedQuantQuantizer(
+            [*keep_in_float(defaults, module_fqn_filter("^second$")), *defaults]
+        )
+
+        graph_module = _quantize(_two_convs(), (torch.randn(1, 3, 8, 8),), quantizer)
+
+        first, second = graph_module.graph.find_nodes(
+            op="call_function", target=torch.ops.aten.convolution.default
+        )
+        self.assertTrue(is_dequantize_node(get_arg(first, "weight", fx.Node)))
+        self.assertFalse(is_dequantize_node(get_arg(second, "weight", fx.Node)))
+        self.assertFalse(any(is_quantize_node(user) for user in second.users))

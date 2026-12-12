@@ -11,9 +11,27 @@
 #include <chrono>
 #include <csignal>
 #include <iostream>
+#include <stdexcept>
 
 int main(int argc, char** argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
+  if (FLAGS_native_list_devices) {
+    try {
+      if (FLAGS_backend != "native") {
+        throw std::invalid_argument(
+            "--native_list_devices requires --backend=native");
+      }
+      namespace llm = executorch::extension::llm;
+      const llm::MuseGlimmerDeviceReport report =
+          llm::muse_glimmer_native_device_report(FLAGS_backend_dir);
+      std::cout << report.json << '\n';
+      // Without a CPU device the engine cannot run, whatever else loaded.
+      return report.has_cpu ? 0 : 1;
+    } catch (const std::exception& error) {
+      std::cerr << "batching worker failed: " << error.what() << '\n';
+      return 1;
+    }
+  }
   // Keep model diagnostics out of the JSONL protocol stream.
   const int output = dup(STDOUT_FILENO);
   if (output < 0)

@@ -51,7 +51,8 @@ std::vector<GgmlKvPool::LayerType> layer_types(
   std::vector<GgmlKvPool::LayerType> out;
   out.reserve(geometry.layers.size());
   for (size_t i = 0; i < geometry.layers.size(); ++i) {
-    switch (cfg.storage_for(i)) {
+    const auto storage = cfg.storage_for(i);
+    switch (storage) {
       case cache::KVStorage::FP32:
         out.push_back({.storage = floating});
         break;
@@ -63,7 +64,8 @@ std::vector<GgmlKvPool::LayerType> layer_types(
       default:
         throw std::invalid_argument(
             "ggml cache: layer " + std::to_string(i) +
-            " asks for a KV storage the ggml engine cannot store");
+            " requests unsupported KV storage " +
+            cache::kv_storage_traits(storage).value().name);
     }
   }
   const auto packed = std::count_if(out.begin(), out.end(), [](const auto& t) {
@@ -91,8 +93,15 @@ const cache::CacheGeometry& checked(
   if (!cache::valid(geometry, cfg)) {
     throw std::invalid_argument("ggml cache: invalid geometry or config");
   }
-  if (geometry.dflash_block_size) {
-    throw std::invalid_argument("ggml cache: DFlash geometry is unsupported");
+  return geometry;
+}
+
+const cache::CacheGeometry& checked_sequence(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg) {
+  if (checked(geometry, cfg).dflash_block_size) {
+    throw std::invalid_argument(
+        "ggml cache: DFlash geometry needs a batched cell cache");
   }
   return geometry;
 }
@@ -136,7 +145,7 @@ GgmlKvPool::GgmlKvPool(
 GgmlSequenceCache::GgmlSequenceCache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg)
-    : SequenceCache(checked(geometry, cfg), cfg),
+    : SequenceCache(checked_sequence(geometry, cfg), cfg),
       pool_(
           geometry,
           layer_types(geometry, cfg),
@@ -246,7 +255,12 @@ GgmlCellCache::GgmlCellCache(
           layer_types(geometry, cfg),
           cfg.initial_capacity,
           cfg.capacity,
-          std::vector<int>(geometry.layers.size(), 0)) {}
+          std::vector<int>(geometry.layers.size(), 0)),
+      block_queries_(geometry.dflash_block_size.has_value()) {
+  if (block_queries_) {
+    mask_query_rows_only();
+  }
+}
 
 void* GgmlCellCache::face(cache::FaceId id) {
   return cache::expose<cache::BatchControl, cache::CellStepper, GgmlCellCache>(

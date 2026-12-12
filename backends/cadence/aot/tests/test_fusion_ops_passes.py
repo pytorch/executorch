@@ -2158,6 +2158,14 @@ class MixedW8A32EndToEndTest(unittest.TestCase):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.conv(x)
 
+    class Conv2dModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv2d(4, 8, kernel_size=(1, 3), stride=(1, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
     @parameterized.expand(
         [
             (
@@ -2165,6 +2173,12 @@ class MixedW8A32EndToEndTest(unittest.TestCase):
                 TransposeConv2dModel,
                 (1, 4, 1, 8),
                 "cadence.quantized_w8a32_transpose_conv2d",
+            ),
+            (
+                "conv2d",
+                Conv2dModel,
+                (1, 4, 1, 8),
+                "cadence.quantized_w8a32_conv2d",
             ),
         ]
     )

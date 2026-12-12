@@ -153,7 +153,7 @@ def validate_valid_dtype(
     Example:
         from executorch.backends.arm.operators.operator_validation_utils import \
             validate_valid_dtype
-        import serializer.tosa_serializer as ts
+        from tosa_tools import tosa_serializer as ts
 
         validate_valid_dtype(
             self.target,

@@ -66,10 +66,9 @@ static NSError *DumpError(ExecuTorchDumpErrorCode code, NSString *message) {
     [_lock unlock];
     return pending;
   }
-  // get_etdump_data() finalises the builder and leaves the generator in its Done
-  // state, which a second call does not handle and would abort on. Reset after a
-  // successful take so a report-on-a-timer caller gets NoData on the next call
-  // rather than a process abort.
+  // get_etdump_data() finalises the builder and returns the same trace until the
+  // generator is reset. Reset after a successful take so a report-on-a-timer
+  // caller gets NoData on the next call rather than the same trace again.
   ETDumpResult result = _generator->get_etdump_data();
   if (result.buf != nullptr && result.size != 0) {
     _generator->reset();

@@ -378,6 +378,18 @@ rest of the package:
   keep whole.
 - `module_fqn_filter(pattern)` — a `node_filter` that matches nodes by module name, for
   quantizing part of a model differently.
+- `with_node_filter(quantizers, node_filter)` — shallow copies of a list of
+  `OpQuantizer`s that own only the nodes `node_filter` accepts, as well as their own
+  `node_filter` does. The inputs are left as they are.
+- `keep_in_float(quantizers, node_filter)` — one `NoopQuantizer` per distinct op of a list
+  of `OpQuantizer`s, claiming the nodes `node_filter` accepts so that they stay in float.
+
+`quantizer/qspecs.py` builds the `QuantizationSpec`s a `QuantizationConfig` is made of:
+`make_per_tensor_qspec`, `make_per_channel_qspec` (optionally sharing qparams across
+groups of consecutive channels) and `make_blockwise_qspec`, which `convert_pt2e` turns
+into torchao `quantize_affine`/`dequantize_affine` with a `block_size`. Their `eps` floors
+the scale: a tensor with a small range can otherwise get a scale too small for an
+integer kernel to requantize with.
 
 `preserved_ops()` reports the ops the quantizer matches. The recipe building blocks keep
 them intact through `run_decompositions` (`QuantizationRecipe.preserve_ops`) and `to_edge`
@@ -392,6 +404,62 @@ convolution followed by a batch norm is quantized as one convolution. Folding in
 `aten.convolution` needs a torchao that includes pytorch/ao#5102; with an older one,
 the batch norm stays in float between the fused convolution and its consumer, unless the
 backend's quantizer runs `FoldBatchNorm`.
+
+### Scoped configs
+
+A backend's quantizer factory takes two keyword arguments for quantizing part of a model
+differently: `overrides`, quantizers prepended to the defaults, and `node_filter`, which
+restricts the defaults to the nodes it accepts. The first quantizer to claim a node wins,
+so an override takes the nodes it accepts and the defaults take the rest. Quantizers that
+are not per-op, such as rewrites ahead of annotation, apply to the whole model and are
+added once, outside any scope, so the backend builds its per-op quantizers in a function
+of their own:
+
+```python
+def get_my_backend_op_quantizers(config, *, node_filter=None):
+    quantizers = [*my_backend_quantizers(config), *get_core_aten_quantizers(config, config)]
+    return quantizers if node_filter is None else with_node_filter(quantizers, node_filter)
+
+
+def get_my_backend_quantizer(config, *, overrides=(), node_filter=None):
+    return FusedQuantQuantizer(
+        [
+            MyRewrites(),
+            *overrides,
+            *get_my_backend_op_quantizers(config, node_filter=node_filter),
+        ]
+    )
+```
+
+Quantizing every node under an `attention` module with another config and keeping
+everything under `head` in float is then:
+
+```python
+quantizer = get_my_backend_quantizer(
+    default_config,
+    overrides=[
+        *get_my_backend_op_quantizers(
+            attention_config, node_filter=module_fqn_filter("attention")
+        ),
+        *keep_in_float(get_my_backend_op_quantizers(default_config), module_fqn_filter("head")),
+    ],
+)
+```
+
+A scope can also stay in float by leaving it out of everything: no override for it, and a
+`node_filter` on the defaults that rejects it. `keep_in_float` is the simpler way when the
+defaults cover the whole model.
+
+A scope has to keep together the ops a backend lowers as one. An activation that a later
+pass folds into the op before it needs that op's output qparams as its input qparams, so
+the backend's `node_filter` should put the activation wherever that op goes.
+
+An op kept in float needs a kernel at runtime. A `NoopQuantizer` still reports its op in
+`preserved_ops()`, so a non-core op is kept whole through decomposition: a float
+`aten.linear` kept whole has no portable kernel, and a backend has to run it or the
+recipe has to let `to_edge` decompose it. Blockwise qspecs need a backend too:
+`DecomposeFusedQuant` rejects blockwise qparams, so a blockwise op that no backend claims
+fails the compile.
 
 ## Coloring
 

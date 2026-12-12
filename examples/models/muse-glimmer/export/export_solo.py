@@ -1360,6 +1360,7 @@ def main() -> None:
         help="Optional FP32-output linear implementation for vision blocks "
         "0-34. The default preserves the original all-BF16 encoder.",
     )
+    common.add_torchao_helion_argument(parser, "--torchao")
     args = parser.parse_args()
 
     _validate_kv_cache_dtype(parser, args)
@@ -1370,6 +1371,7 @@ def main() -> None:
         args,
         torchao_flag="--torchao" if args.torchao else None,
     )
+    common.load_torchao_helion_kernels(parser, args, args.torchao)
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
     if args.backend != "mlx" and activation_dtype != torch.bfloat16:

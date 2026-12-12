@@ -12,6 +12,9 @@
 #include <gflags/gflags.h>
 #include <pytorch/tokenizers/tokenizer.h>
 
+DECLARE_string(backend);
+DECLARE_string(backend_dir);
+DECLARE_bool(native_list_devices);
 DECLARE_int32(max_inflight_requests);
 DECLARE_uint64(max_input_frame_bytes);
 
