@@ -1384,7 +1384,8 @@ def _embedding_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     )
     w, x = args[0], args[1]
     # padding_idx (args[2] if present) is ignored - only affects gradients
-    # Unlike eager, a bad id does not raise: TakeNode clamps it on the device.
+    # Unlike eager, a bad id does not raise: TakeNode clamps it on the device,
+    # so a negative id counts from the end.
     out = P.make_or_get_slot(n)
     P.emit(
         TakeNode(
@@ -2497,6 +2498,11 @@ def _constant_mask_as_positions(
 
 @REGISTRY.register(target=[torch.ops.aten.index.Tensor])
 def _index_handler(P: MLXProgramBuilder, n: Node) -> Slot:
+    """Handle aten.index.Tensor - x[idx] and x[i, j] with index tensors.
+
+    Unlike eager, a bad index does not raise: the runtime clamps it to
+    [-size, size - 1]. A negative index counts from the end, as in eager.
+    """
     args = P.args(n)
     require_args(args, 2, 2, "aten.index.Tensor")
     require_kwargs(P.kwargs(n), set(), "aten.index.Tensor")

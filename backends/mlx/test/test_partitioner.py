@@ -80,10 +80,8 @@ class TestGGUFEmbedding(unittest.TestCase):
         for ggml_type in ("q4_k", "q5_k", "q6_k"):
             model = _make_gguf_embedding_model(0, 256, ggml_type)
             for ids in ([0], []):
+                ep = export(model, (torch.tensor(ids, dtype=torch.int64),), strict=True)
                 for direct in (True, False):
-                    ep = export(
-                        model, (torch.tensor(ids, dtype=torch.int64),), strict=True
-                    )
                     with self.subTest(ggml_type, ids=ids, direct=direct):
                         with _emit_direct_gguf_env(direct), self.assertRaisesRegex(
                             ValueError, "the weight has no rows"
@@ -400,17 +398,19 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
 
     def test_index_clamps_out_of_range_indices(self):
         class Index(nn.Module):
-            def forward(self, x, rows, cols):
+            def forward(self, x, rows, cols, y):
                 return (
                     x[rows],
                     torch.index_select(x, 0, rows),
                     torch.index_select(x, 1, cols),
                     x[rows, cols],
                     torch.nn.functional.embedding(rows, x),
+                    # Indexed axes 1 and 2 catch a clamp to the wrong axis.
+                    y[:, rows, cols],
                 )
 
-        x = torch.arange(32.0).reshape(8, 4)
-        program = _lower(Index(), (x, torch.arange(4), torch.arange(4)))
+        x, y = torch.arange(32.0).reshape(8, 4), torch.arange(64.0).reshape(2, 8, 4)
+        program = _lower(Index(), (x, torch.arange(4), torch.arange(4), y))
         self.assertEqual(_cpu_ops(program), set())
         method = Runtime.get().load_program(program.buffer).load_method("forward")
         # Eager raises on 8, 100, -9, 9 and -5, and index_select and embedding
@@ -418,8 +418,8 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         # The delegate counts -1 from the end and clamps the others to the
         # nearest end instead of reading outside x.
         rows, cols = torch.tensor([8, 100, -9, -1]), torch.tensor([9, -5, 2, -1])
-        out = method.execute([x, rows, cols])
-        expected = Index()(x, torch.tensor([7, 7, 0, 7]), torch.tensor([3, 0, 2, 3]))
+        out = method.execute([x, rows, cols, y])
+        expected = Index()(x, torch.tensor([7, 7, 0, 7]), torch.tensor([3, 0, 2, 3]), y)
         self.assertEqual(len(out), len(expected))
         for got, want in zip(out, expected):
             self.assertTrue(torch.equal(got, want))
@@ -470,12 +470,12 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
                 return x.scatter_add(0, index, src).sum(0)
 
         class Take(nn.Module):
-            def __init__(self, take):
+            def __init__(self, take, dim=0):
                 super().__init__()
-                self.take = take
+                self.take, self.dim = take, dim
 
             def forward(self, x, index):
-                return self.take(x, index).sum(0)
+                return self.take(x, index).sum(self.dim)
 
         takes = (
             lambda x, index: torch.index_select(x, 0, index),
@@ -485,7 +485,7 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
 
         class Index(nn.Module):
             def forward(self, x, rows, cols):
-                return x[rows, cols].sum(0)
+                return x[rows, cols].sum()
 
         def run(model, *inputs):
             program = _lower(model, inputs)
@@ -506,6 +506,9 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         for take in takes:
             out = run(Take(take), empty, no_index)
             self.assertTrue(torch.equal(out, torch.zeros(4)))
+            # An empty dim that is not indexed gives an empty result, as in eager.
+            out = run(Take(take, dim=1), torch.zeros(2, 0), torch.tensor([1]))
+            self.assertTrue(torch.equal(out, torch.zeros(1)))
         # Eager raises on a non-empty write, but there is nowhere to write,
         # so the delegate returns the input.
         out = run(IndexPut(), empty, torch.tensor([0]), torch.ones(1, 4))
@@ -523,6 +526,10 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
                 run(Take(take), empty, torch.tensor([0]))
         with self.assertRaisesRegex(RuntimeError, "Gather: cannot gather"):
             run(Index(), empty, torch.tensor([0]), torch.tensor([0]))
+        # Eager returns an empty result, but the delegate refuses a slice of
+        # size 0 on a dim that is not indexed.
+        with self.assertRaisesRegex(RuntimeError, "gather: invalid dimension 0"):
+            run(Index(), torch.zeros(2, 3, 0), torch.tensor([0]), torch.tensor([0]))
 
     def test_unsupported_forms_run_on_the_cpu(self):
         class IndexPut(nn.Module):
