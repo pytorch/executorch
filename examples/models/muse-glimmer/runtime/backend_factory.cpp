@@ -92,7 +92,13 @@ create_native_dflash(
          .draft_path = config.dflash_draft_path,
          .speculative =
              {.n_draft = config.dflash_n_draft,
-              .max_verify_rows = config.dflash_max_verify_rows},
+              .max_verify_rows = config.dflash_max_verify_rows,
+              .log_stats = config.dflash_stats,
+              // Through stderr, as the worker's refusals, in every build.
+              .on_stats =
+                  [](const std::string& line) {
+                    std::fprintf(stderr, "%s\n", line.c_str());
+                  }},
          .on_initialized =
              [](const ptn::DFlashConstantSharing& sharing) {
                std::fprintf(
@@ -137,10 +143,11 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
     const MuseGlimmerBackendConfig& config) {
   if (!config.use_dflash &&
       (config.dflash_n_draft != 0 || !config.dflash_draft_path.empty() ||
-       config.dflash_on_cpu || config.dflash_max_verify_rows != 0)) {
+       config.dflash_on_cpu || config.dflash_max_verify_rows != 0 ||
+       config.dflash_stats)) {
     return refuse_dflash(
-        "--dflash_n_draft, --dflash_draft, --dflash_on_cpu and "
-        "--dflash_max_verify_rows require --dflash");
+        "--dflash_n_draft, --dflash_draft, --dflash_on_cpu, "
+        "--dflash_max_verify_rows and --dflash_stats require --dflash");
   }
   if (config.dflash_max_verify_rows < 0) {
     return refuse_dflash("--dflash_max_verify_rows must be nonnegative");

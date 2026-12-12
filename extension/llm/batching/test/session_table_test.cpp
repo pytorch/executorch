@@ -14,7 +14,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
+#include <numeric>
+#include <optional>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -34,12 +39,27 @@ class SessionTableTest : public ::testing::Test {
  protected:
   void SetUp() override {
     ::executorch::runtime::runtime_init();
+    cells_ = make_cells();
+    table_ = std::make_unique<util::SessionTable>(
+        *cells_, /*max_sessions=*/3, /*max_session_tokens=*/16, kVocab);
+  }
+
+  static std::unique_ptr<cache::CellCache> make_cells() {
     cache::CacheGeometry geometry;
     geometry.layers = {{{cache::LayerPolicy::Kind::Flat, 0}, 1, 1}};
     cache::CacheConfig cfg{/*capacity=*/64, /*kv_dtype=*/6};
-    cells_ = std::make_unique<cache::CellCache>(geometry, cfg);
-    table_ = std::make_unique<util::SessionTable>(
-        *cells_, /*max_sessions=*/3, /*max_session_tokens=*/16, kVocab);
+    return std::make_unique<cache::CellCache>(geometry, cfg);
+  }
+
+  // A uniform row: with top_p 1, the token drawn is floor(coin * kVocab),
+  // exactly, so it shows the coin.
+  static std::optional<batching::Token> draw_uniform(
+      util::SessionTable& table,
+      batching::SessionId sid,
+      std::optional<batching::Position> position) {
+    auto logits =
+        make_tensor_ptr({1, kVocab}, std::vector<float>(kVocab, 0.0f));
+    return table.sample(sid, *logits, 0, position);
   }
 
   // Declares and places a step, as a forward would.
@@ -404,6 +424,321 @@ TEST_F(SessionTableTest, DeviceRowsCarryThePolicyAndTheHostsCoins) {
     // A greedy row draws none.
     EXPECT_EQ(table_->device_sampling(c)->coin, 0.0f);
     EXPECT_EQ(table_->device_sampling(c)->temperature, 0.0f);
+  }
+}
+
+TEST_F(SessionTableTest, PositionalDrawsDependOnlyOnSeedAndPosition) {
+  auto cells = make_cells();
+  util::SessionTable positional(
+      *cells, 3, 16, kVocab, util::SamplingDraws::kPositional);
+  batching::SamplingParams stochastic;
+  stochastic.temperature = 1.0f;
+  std::vector<batching::SessionId> sids;
+  for (const std::uint64_t seed : {7, 7, 8}) {
+    sids.push_back(*positional.open());
+    positional.set_sampling(sids.back(), stochastic, seed);
+  }
+  constexpr int kPositions = 32;
+  std::vector<batching::Token> forward(kPositions), backward(kPositions),
+      other(kPositions);
+  for (int p = 0; p < kPositions; ++p) {
+    forward[p] = *draw_uniform(positional, sids[0], p);
+  }
+  // Another order, interleaved with another seed's draws.
+  for (int p = kPositions - 1; p >= 0; --p) {
+    other[p] = *draw_uniform(positional, sids[2], p);
+    backward[p] = *draw_uniform(positional, sids[1], p);
+  }
+  EXPECT_EQ(backward, forward);
+  EXPECT_NE(other, forward);
+  EXPECT_FALSE(draw_uniform(positional, sids[0], std::nullopt).has_value());
+
+  // Control: sequential draws follow the order of the calls.
+  const auto a = *table_->open();
+  const auto b = *table_->open();
+  table_->set_sampling(a, stochastic, 7);
+  table_->set_sampling(b, stochastic, 7);
+  std::vector<batching::Token> in_order(kPositions), reversed(kPositions);
+  for (int p = 0; p < kPositions; ++p) {
+    in_order[p] = *draw_uniform(*table_, a, p);
+  }
+  for (int p = kPositions - 1; p >= 0; --p) {
+    reversed[p] = *draw_uniform(*table_, b, p);
+  }
+  EXPECT_NE(reversed, in_order);
+}
+
+TEST_F(SessionTableTest, PositionalDeviceCoinsMatchTheHostsDraws) {
+  auto cells = make_cells();
+  util::SessionTable positional(
+      *cells, 3, 16, kVocab, util::SamplingDraws::kPositional);
+  batching::SamplingParams stochastic;
+  stochastic.temperature = 1.0f;
+  const auto host = *positional.open();
+  const auto device = *positional.open();
+  const auto greedy = *positional.open();
+  positional.set_sampling(host, stochastic, 42);
+  positional.set_sampling(device, stochastic, 42);
+  positional.set_sampling(greedy, batching::SamplingParams{}, 42);
+  for (int p = 63; p >= 0; --p) {
+    const auto row = positional.device_sampling(device, p);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(
+        *draw_uniform(positional, host, p),
+        static_cast<batching::Token>(row->coin * kVocab))
+        << p;
+    EXPECT_EQ(positional.device_sampling(device, p)->coin, row->coin);
+    EXPECT_EQ(positional.device_sampling(greedy, p)->coin, 0.0f);
+  }
+  EXPECT_FALSE(positional.device_sampling(device).has_value());
+}
+
+// Top-k on the logits (0: all), then the shortest head of their
+// renormalized distribution whose mass reaches 0.8, then the temperature
+// over it.
+std::vector<double> top_k_then_top_p_reference(
+    const std::vector<float>& logits,
+    float temperature,
+    int top_k) {
+  std::vector<int> order(logits.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](int a, int b) {
+    return logits[a] > logits[b];
+  });
+  if (top_k > 0) {
+    order.resize(top_k);
+  }
+  double total = 0.0;
+  for (const int v : order) {
+    total += std::exp(logits[v]);
+  }
+  std::vector<int> kept;
+  double mass = 0.0;
+  for (const int v : order) {
+    if (mass >= 0.8 * total) {
+      break;
+    }
+    mass += std::exp(logits[v]);
+    kept.push_back(v);
+  }
+  std::vector<double> p(logits.size(), 0.0);
+  double norm = 0.0;
+  for (const int v : kept) {
+    p[v] = std::exp(logits[v] / temperature);
+    norm += p[v];
+  }
+  for (double& v : p) {
+    v /= norm;
+  }
+  return p;
+}
+
+// Over many positions, kTopKThenTopP draws follow the reference chain at
+// temperature 1.0 and 0.8 within five binomial standard deviations per
+// token. With top_k 5 and top_p 0.8 both cuts bind, and Sampler's cuts,
+// top-k alone, fall outside.
+TEST_F(SessionTableTest, TopKThenTopPDrawsFollowTheReferenceChain) {
+  const std::vector<float> logits{
+      3.0f, -1.0f, 4.0f, 2.0f, 0.0f, 3.2f, 1.0f, 2.5f};
+  constexpr int kDraws = 20000;
+  for (const auto& [temperature, top_k] :
+       std::vector<std::pair<float, int>>{{1.0f, 5}, {0.8f, 5}, {0.8f, 0}}) {
+    SCOPED_TRACE(
+        ::testing::Message()
+        << "temperature " << temperature << " top_k " << top_k);
+    const std::vector<double> want =
+        top_k_then_top_p_reference(logits, temperature, top_k);
+    for (const auto cuts :
+         {util::SamplingCuts::kTopKThenTopP, util::SamplingCuts::kSampler}) {
+      if (top_k == 0 && cuts == util::SamplingCuts::kSampler) {
+        continue;
+      }
+      auto cells = make_cells();
+      util::SessionTable table(
+          *cells, 1, 16, kVocab, util::SamplingDraws::kPositional, cuts);
+      const auto sid = *table.open();
+      batching::SamplingParams params;
+      params.temperature = temperature;
+      params.top_k = top_k;
+      params.top_p = 0.8f;
+      table.set_sampling(sid, params, 3);
+      std::vector<double> counts(kVocab, 0.0);
+      for (int p = 0; p < kDraws; ++p) {
+        auto row = make_tensor_ptr({1, kVocab}, logits);
+        ++counts[*table.sample(sid, *row, 0, p)];
+      }
+      bool within = true;
+      for (int v = 0; v < kVocab; ++v) {
+        const double mean = kDraws * want[v];
+        within = within &&
+            std::abs(counts[v] - mean) <= 5 * std::sqrt(mean * (1 - want[v]));
+      }
+      EXPECT_EQ(within, cuts == util::SamplingCuts::kTopKThenTopP);
+      if (cuts == util::SamplingCuts::kTopKThenTopP) {
+        EXPECT_FALSE(table.device_sampling(sid, 0).has_value());
+      }
+    }
+  }
+}
+
+// The kTopKThenTopP draw at `coin` with top_p alone and no pruning: every
+// token sorted by logit, ties toward the lower index as the table breaks
+// them, then the shortest head whose temperature-1 mass reaches top_p.
+batching::Token exact_top_p_draw(
+    const std::vector<float>& logits,
+    const batching::SamplingParams& params,
+    float coin) {
+  const float max = *std::max_element(logits.begin(), logits.end());
+  double total = 0.0;
+  for (const float logit : logits) {
+    total += std::exp(static_cast<double>(logit - max));
+  }
+  std::vector<std::pair<float, batching::Token>> sorted;
+  for (size_t v = 0; v < logits.size(); ++v) {
+    sorted.emplace_back(logits[v], static_cast<batching::Token>(v));
+  }
+  std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+    return a.first > b.first || (a.first == b.first && a.second < b.second);
+  });
+  double mass = 0.0;
+  size_t keep = 0;
+  while (keep < sorted.size() && mass < params.top_p * total) {
+    mass += std::exp(static_cast<double>(sorted[keep++].first - max));
+  }
+  sorted.resize(std::max<size_t>(keep, 1));
+  std::vector<float> weights;
+  double sum = 0.0;
+  for (const auto& [logit, token] : sorted) {
+    weights.push_back(static_cast<float>(
+        std::exp(static_cast<double>(logit - max) / params.temperature)));
+    sum += weights.back();
+  }
+  double cdf = 0.0;
+  for (size_t i = 0; i < sorted.size(); ++i) {
+    cdf += weights[i];
+    if (static_cast<double>(coin) * sum < cdf) {
+      return sorted[i].second;
+    }
+  }
+  return sorted.back().second;
+}
+
+// Top-p alone draws, for the same seed and coin, the token an unpruned exact
+// draw does: near-flat, tied and peaked rows, top_p from far below 1 / vocab
+// to nearly 1. Ties break toward the lower index on both sides, so they
+// agree there too. The coins come from the device rows of a Sampler-cut
+// table on the same seed, which draw the same positional coins.
+TEST_F(SessionTableTest, TopPAloneDrawsMatchAnUnprunedExactDraw) {
+  constexpr int kRowVocab = 64;
+  constexpr std::uint64_t kSeed = 11;
+  auto cells = make_cells();
+  util::SessionTable table(
+      *cells,
+      1,
+      16,
+      kRowVocab,
+      util::SamplingDraws::kPositional,
+      util::SamplingCuts::kTopKThenTopP);
+  auto coin_cells = make_cells();
+  util::SessionTable coins(
+      *coin_cells, 1, 16, kRowVocab, util::SamplingDraws::kPositional);
+  const auto sid = *table.open();
+  const auto coin_sid = *coins.open();
+  // Fixed rows, seed and positions, so fixed coins: every run draws the same
+  // tokens, and no boundary case can make the test flaky.
+  std::mt19937 rng(5);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::uniform_int_distribution<int> level(0, 2);
+  std::vector<std::vector<float>> rows{std::vector<float>(kRowVocab, 0.0f)};
+  for (int r = 0; r < 3; ++r) {
+    std::vector<float> flat(kRowVocab), tied(kRowVocab), peaked(kRowVocab);
+    for (int v = 0; v < kRowVocab; ++v) {
+      flat[v] = 1e-4f * normal(rng);
+      tied[v] = 0.5f * static_cast<float>(level(rng));
+      peaked[v] = 3.0f * normal(rng);
+    }
+    rows.push_back(flat);
+    rows.push_back(tied);
+    rows.push_back(peaked);
+  }
+  int draws = 0;
+  for (const float top_p :
+       {1e-6f,
+        0.5f / kRowVocab,
+        1.0f / kRowVocab,
+        0.01f,
+        0.3f,
+        0.9f,
+        0.99f,
+        0.999999f}) {
+    for (const float temperature : {0.8f, 1.0f}) {
+      batching::SamplingParams params;
+      params.temperature = temperature;
+      params.top_p = top_p;
+      table.set_sampling(sid, params, kSeed);
+      coins.set_sampling(coin_sid, params, kSeed);
+      for (size_t r = 0; r < rows.size(); ++r) {
+        for (int p = 0; p < 50; ++p) {
+          const float coin = coins.device_sampling(coin_sid, p)->coin;
+          const auto want = exact_top_p_draw(rows[r], params, coin);
+          for (int again = 0; again < 2; ++again) {
+            auto row = make_tensor_ptr({1, kRowVocab}, rows[r]);
+            ASSERT_EQ(table.sample(sid, *row, 0, p), want)
+                << "row " << r << " top_p " << top_p << " temperature "
+                << temperature << " position " << p;
+          }
+          ++draws;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(draws, 8000);
+}
+
+// A near-flat row with top_p below 1 / vocab draws one of its most likely
+// tokens, never the least likely one.
+TEST_F(SessionTableTest, TopPBelowOneOverVocabKeepsTheMostLikelyToken) {
+  auto cells = make_cells();
+  util::SessionTable table(
+      *cells,
+      1,
+      16,
+      3,
+      util::SamplingDraws::kPositional,
+      util::SamplingCuts::kTopKThenTopP);
+  const auto sid = *table.open();
+  batching::SamplingParams params;
+  params.temperature = 1.0f;
+  params.top_p = 0.1f;
+  table.set_sampling(sid, params, 3);
+  for (int p = 0; p < 1000; ++p) {
+    auto row = make_tensor_ptr({1, 3}, std::vector<float>{0.0f, 0.1f, 0.1f});
+    const auto token = table.sample(sid, *row, 0, p);
+    ASSERT_TRUE(token == 1 || token == 2) << p;
+  }
+}
+
+// Token 7 alone holds about 13% of this row, past top_p 0.05, so every draw
+// is token 7.
+TEST_F(SessionTableTest, ANarrowNucleusDrawsItsOneToken) {
+  auto cells = make_cells();
+  util::SessionTable table(
+      *cells,
+      1,
+      16,
+      kVocab,
+      util::SamplingDraws::kPositional,
+      util::SamplingCuts::kTopKThenTopP);
+  const auto sid = *table.open();
+  batching::SamplingParams params;
+  params.temperature = 0.01f;
+  params.top_p = 0.05f;
+  table.set_sampling(sid, params, 3);
+  for (int p = 0; p < 200; ++p) {
+    auto row = make_tensor_ptr(
+        {1, kVocab},
+        std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.01f});
+    ASSERT_EQ(table.sample(sid, *row, 0, p), 7) << p;
   }
 }
 
