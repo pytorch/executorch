@@ -59,6 +59,7 @@ from executorch.exir.passes.external_constants_pass import (
 from executorch.exir.passes.insert_write_back_for_buffers_pass import (
     insert_write_back_for_buffers_pass,
 )
+from executorch.exir.passes.memory_planning_pass import MemoryPlanningPass
 from executorch.exir.passes.normalize_view_copy_base_pass import (
     NormalizeViewCopyBasePass,
 )
@@ -224,6 +225,14 @@ def _update_exported_program_graph_module(
     transformed_ep.graph_module.meta.update(exported_program.graph_module.meta)
     transformed_ep.graph_module.meta.update(gm.meta)
     return transformed_ep
+
+
+def _memory_planning_pass(config: ExecutorchBackendConfig, name: str) -> PassType:
+    if isinstance(config.memory_planning_pass, dict):
+        return config.memory_planning_pass.get(
+            name, ExecutorchBackendConfig().memory_planning_pass
+        )
+    return config.memory_planning_pass
 
 
 def _copy_module(new_prog, new_gm):
@@ -1836,6 +1845,13 @@ class EdgeProgramManager:
             if program is not self._edge_programs[name]
         }
         execution_programs: Dict[str, ExportedProgram] = {}
+        planning_passes = {
+            name: _memory_planning_pass(config, name) for name in programs
+        }
+        # An earlier export can fail after some of its methods were planned.
+        for memory_planning_pass in planning_passes.values():
+            if isinstance(memory_planning_pass, MemoryPlanningPass):
+                memory_planning_pass.reset()
         for name, program in programs.items():
             if config.do_quant_fusion_and_const_prop:
                 if program.graph_signature.backward_signature is not None:
@@ -1889,12 +1905,7 @@ class EdgeProgramManager:
                 new_gm_res = external_mutable_weights_pass(new_gm, program)
                 new_gm = new_gm_res.graph_module
 
-            if isinstance(config.memory_planning_pass, dict):
-                memory_planning_pass = config.memory_planning_pass.get(
-                    name, ExecutorchBackendConfig().memory_planning_pass
-                )
-            else:
-                memory_planning_pass = config.memory_planning_pass
+            memory_planning_pass = planning_passes[name]
             # Propagate enable_non_cpu_memory_planning from the top-level config
             # to the pass instance so that device-aware partitioning is applied.
             if hasattr(memory_planning_pass, "enable_non_cpu_memory_planning"):
@@ -1918,13 +1929,10 @@ class EdgeProgramManager:
         # as every other program is lowered in place.
         self._folded_methods.update(folded)
         self._edge_programs.update(execution_programs)
-        # After running memory planning on all entry points we can run the cross entry point memory planning
-        if isinstance(config.memory_planning_pass, dict):
-            for memory_planning_pass in config.memory_planning_pass.values():
-                if hasattr(memory_planning_pass, "run_multimethod"):
-                    memory_planning_pass.run_multimethod()
-        else:
-            memory_planning_pass = config.memory_planning_pass
+        # After running memory planning on all entry points we can run the cross
+        # entry point memory planning, once per pass even if it plans several.
+        distinct_passes = {id(p): p for p in planning_passes.values()}
+        for memory_planning_pass in distinct_passes.values():
             if hasattr(memory_planning_pass, "run_multimethod"):
                 memory_planning_pass.run_multimethod()
 
