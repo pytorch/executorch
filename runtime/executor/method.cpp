@@ -1653,6 +1653,15 @@ Method::set_output_data_ptr(void* buffer, size_t size, size_t output_idx) {
       size,
       tensor_meta->nbytes());
 
+  ET_CHECK_OR_RETURN_ERROR(
+      buffer != nullptr || tensor_meta->nbytes() == 0,
+      InvalidArgument,
+      "Output %" ET_PRIsize_t
+      " buffer must not be null for non-empty output of %" ET_PRIsize_t
+      " bytes.",
+      output_idx,
+      tensor_meta->nbytes());
+
   // Set data
   return internal::set_tensor_data(t, buffer, size);
 }
@@ -1876,6 +1885,22 @@ Error Method::experimental_reset_execution() {
   return reset_execution(); // @lint-ignore CLANGTIDY facebook-hte-Deprecated
 }
 
+Error Method::validate_outputs() const {
+  const size_t n_output = outputs_size();
+  for (size_t i = 0; i < n_output; ++i) {
+    const EValue& output = get_output(i);
+    if (output.isTensor()) {
+      const auto& tensor = output.toTensor();
+      ET_CHECK_OR_RETURN_ERROR(
+          tensor.const_data_ptr() != nullptr || tensor.nbytes() == 0,
+          InvalidArgument,
+          "Output %" ET_PRIsize_t " has a null data pointer.",
+          i);
+    }
+  }
+  return Error::Ok;
+}
+
 // Log all the outputs of this method to the event tracer.
 void Method::log_outputs() {
 #ifdef ET_EVENT_TRACER_ENABLED
@@ -1911,6 +1936,15 @@ Error Method::step() {
   // If chain_step_ is on n_chains_, then we have no instructions run.
   if (step_state_.chain_idx == n_chains_) {
     return Error::EndOfMethod;
+  }
+
+  if (step_state_.chain_idx == 0 && step_state_.instr_idx == 0) {
+    Error err = validate_outputs();
+    if (err != Error::Ok) {
+      internal::event_tracer_end_profiling_event(
+          event_tracer_, event_tracer_entry);
+      return err;
+    }
   }
 
   auto num_instructions =
@@ -1966,6 +2000,12 @@ Error Method::execute() {
         InvalidArgument,
         "Input %" ET_PRIsize_t " has not been set.",
         i);
+  }
+  Error output_err = validate_outputs();
+  if (output_err != Error::Ok) {
+    internal::event_tracer_end_profiling_event(
+        event_tracer_, event_tracer_entry);
+    return output_err;
   }
   ET_LOG(Debug, "Executing method: %s.", method_meta().name());
   if (temp_allocator_ != nullptr) {
