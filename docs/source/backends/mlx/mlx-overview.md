@@ -196,6 +196,42 @@ scheduling and peak footprint can exceed the value:
 
 Tune it against measurements rather than expecting the value to bound RSS.
 
+### `cache_limit_bytes` (int)
+
+MLX keeps freed buffers in a cache keyed by size, and only starts reclaiming
+them near its memory limit, which defaults to a multiple of the device's
+recommended working set. Buffer sizes follow input shapes, so a model with a
+dynamic input leaves a new set of cached buffers behind for every new shape and
+reuses almost none of them. An LLM prefilled with prompts of different lengths
+grows by a few hundred MB per new length while its active memory does not move.
+
+Set this key to N to call `mlx::core::set_cache_limit(N)` when the delegate is
+initialized, which caps the cache at N bytes. `0` keeps no freed buffer cached.
+Unset (the default) leaves MLX's limit alone.
+
+```cpp
+executorch::runtime::BackendOptions<1> opts;
+opts.set_option(executorch::backends::mlx::kCacheLimitBytesKey,
+                256 * 1024 * 1024);
+```
+
+Measured on macOS with Qwen3 1.7B int4, one process, each step a prefill of a
+new length (60 to 450 tokens) followed by 8 single-token decodes. Active memory
+is 2413 MB in every row:
+
+| setting | cache after 8 lengths | cache after 14 lengths | footprint after 14 lengths |
+| --- | --- | --- | --- |
+| unset | 3038 MB | 5153 MB | 6213 MB |
+| `256 MB` | 255 MB | 254 MB | 1312 MB |
+| `0` | 0 MB | 0 MB | 1058 MB |
+
+The cache is a process-global singleton, so the limit applies to every MLX
+handle in the process, and the most recently initialized handle that carries
+the key wins. A limit too small for the model's steady-state buffers costs
+reallocations on every `execute()`, so tune it against measurements.
+`clear_cache_interval` empties the same cache every N calls instead, which lets
+it grow to MLX's default ceiling between flushes.
+
 ## Reference
 
 **→{doc}`/backends/mlx/mlx-troubleshooting` — Debug common issues.**
