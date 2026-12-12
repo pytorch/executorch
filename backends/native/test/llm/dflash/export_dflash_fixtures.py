@@ -6,7 +6,8 @@
 
 """Export a tiny random Llama base, DFlash and DFlash2 drafts for it, and the
 counting targets and drafts, one target whose embeddings the counting draft
-cannot import, for the Native speculative decoding tests:
+cannot import and one whose tap is not hidden rows, for the Native
+speculative decoding tests:
 
     python backends/native/test/llm/dflash/export_dflash_fixtures.py DIR
     ET_NATIVE_DFLASH_FIXTURES=DIR native_dflash_test
@@ -24,6 +25,7 @@ from executorch.backends.native.examples.hf_llm.dflash_testing import (
     CountingTarget,
     export_counting_drafts,
     export_mispaired_counting_drafts,
+    export_pooled_tap_target,
     export_target,
     MAX_TOKENS,
     toy_geometry,
@@ -47,17 +49,9 @@ from torchao.quantization import IntxWeightOnlyConfig, quantize_
 from torchao.quantization.granularity import PerGroup
 
 
-def export_unlendable_counting_target(root: Path) -> None:
-    """Exports the counting target with its token embeddings quantized to
-    int4 groups, which the counting draft, importing F32 embeddings, cannot
-    import."""
-    torch.manual_seed(5)
-    target = CountingTarget().eval()
-    quantize_(
-        target,
-        IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32)),
-        filter_fn=lambda module, _: isinstance(module, nn.Embedding),
-    )
+def _counting_target_package(target: CountingTarget):
+    """The counting target lowered to a package, and its token embeddings'
+    data key and node."""
     seq = Dim("seq", min=1, max=MAX_TOKENS)
     rows = Dim("rows", min=1, max=MAX_TOKENS)
     with torch.no_grad():
@@ -87,6 +81,21 @@ def export_unlendable_counting_target(root: Path) -> None:
         for constant in method.constants or []
         if constant.data_key.replace(".", "_").endswith(weight)
     )
+    return package, method, key, embedding
+
+
+def export_unlendable_counting_target(root: Path) -> None:
+    """Exports the counting target with its token embeddings quantized to
+    int4 groups, which the counting draft, importing F32 embeddings, cannot
+    import."""
+    torch.manual_seed(5)
+    target = CountingTarget().eval()
+    quantize_(
+        target,
+        IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32)),
+        filter_fn=lambda module, _: isinstance(module, nn.Embedding),
+    )
+    package, _, key, embedding = _counting_target_package(target)
     names = {"token_embd.weight": key, "blk.0.inp": embedding.outputs[0].name}
     package.save(
         str(root / "counting_target_unlendable.ptn"),
@@ -106,6 +115,24 @@ def write_draft_missing_weight(draft: Path, out: Path) -> None:
                 assert data.count(old) == 1
                 data = data.replace(old, new)
             dst.writestr(info, data)
+
+
+def export_rank4_tap_counting_target(root: Path) -> None:
+    """Exports the counting target whose annotations name its attention
+    output, [1, heads, rows, width], as the tapped layer: as wide a token as
+    the draft reads, but not hidden rows."""
+    torch.manual_seed(5)
+    package, method, key, _ = _counting_target_package(CountingTarget().eval())
+    (attention,) = (
+        node.outputs[0].name
+        for node in method.graph.nodes
+        if "update_and_attend" in (node.target or "")
+    )
+    names = {"token_embd.weight": key, "blk.0.inp": attention}
+    package.save(
+        str(root / "counting_target_rank4_tap.ptn"),
+        annotations={"llm": {"version": LLM_VERSION, "methods": {"forward": names}}},
+    )
 
 
 def main() -> None:
@@ -136,6 +163,8 @@ def main() -> None:
     export_counting_drafts(root)
     export_mispaired_counting_drafts(root)
     export_unlendable_counting_target(root)
+    export_rank4_tap_counting_target(root)
+    export_pooled_tap_target(str(root / "counting_target_pooled_tap.ptn"))
 
 
 if __name__ == "__main__":
