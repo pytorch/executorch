@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -3822,20 +3823,133 @@ bool is_ggml_gpu_device(ggml_backend_dev_t device) {
       type == GGML_BACKEND_DEVICE_TYPE_IGPU;
 }
 
-ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options) {
-  int remaining = options.device_index;
+std::string ascii_lowercase(std::string_view text) {
+  std::string out(text);
+  std::ranges::transform(out, out.begin(), [](char c) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  });
+  return out;
+}
+
+std::vector<GgmlGpuNumber> number_ggml_gpus(
+    const std::vector<GgmlRegistryDevice>& devices) {
+  std::vector<GgmlGpuNumber> gpus;
+  std::map<std::string, int> backend_counts;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    if (!devices[i].gpu) {
+      continue;
+    }
+    const std::string lowered = ascii_lowercase(devices[i].backend);
+    const int backend_index = backend_counts[lowered]++;
+    gpus.push_back(
+        {.registry_index = i,
+         .backend = devices[i].backend,
+         .gpu_index = static_cast<int>(gpus.size()),
+         .backend_index = backend_index,
+         .id = lowered + ":" + std::to_string(backend_index)});
+  }
+  return gpus;
+}
+
+std::vector<GgmlRegistryDevice> ggml_registry_devices() {
+  std::vector<GgmlRegistryDevice> devices;
+  devices.reserve(ggml_backend_dev_count());
   for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
     ggml_backend_dev_t device = ggml_backend_dev_get(i);
-    if (is_ggml_gpu_device(device) && remaining-- == 0) {
-      return device;
+    const bool gpu = is_ggml_gpu_device(device);
+    // A device that groups others, such as ggml's meta device, has no backend
+    // registry to name.
+    devices.push_back(
+        {.backend = gpu
+             ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(device))
+             : "",
+         .gpu = gpu,
+         .cpu = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU});
+  }
+  return devices;
+}
+
+std::vector<GgmlGpuNumber> ggml_gpu_numbers() {
+  return number_ggml_gpus(ggml_registry_devices());
+}
+
+std::vector<std::string> ggml_device_ids(
+    const std::vector<GgmlRegistryDevice>& devices) {
+  std::vector<std::string> ids(devices.size());
+  for (const GgmlGpuNumber& gpu : number_ggml_gpus(devices)) {
+    ids[gpu.registry_index] = gpu.id;
+  }
+  const auto cpu = std::ranges::find(devices, true, &GgmlRegistryDevice::cpu);
+  if (cpu != devices.end()) {
+    ids[cpu - devices.begin()] = "cpu";
+  }
+  return ids;
+}
+
+std::optional<GgmlGpuNumber> find_ggml_gpu(
+    const std::vector<GgmlGpuNumber>& gpus,
+    std::string_view gpu_backend,
+    int device_index) {
+  const std::string wanted = ascii_lowercase(gpu_backend);
+  for (const GgmlGpuNumber& gpu : gpus) {
+    if (wanted.empty()) {
+      if (gpu.gpu_index == device_index) {
+        return gpu;
+      }
+    } else if (ascii_lowercase(gpu.backend) == wanted) {
+      if (gpu.backend_index == device_index) {
+        return gpu;
+      }
     }
   }
+  return std::nullopt;
+}
+
+namespace {
+
+// "CUDA: 2, ROCm: 1" for the GPU devices each backend registered, or "none".
+std::string gpu_devices_by_backend(const std::vector<GgmlGpuNumber>& gpus) {
+  std::vector<std::pair<std::string, int>> counts;
+  for (const GgmlGpuNumber& gpu : gpus) {
+    if (counts.empty() || counts.back().first != gpu.backend) {
+      counts.emplace_back(gpu.backend, 0);
+    }
+    ++counts.back().second;
+  }
+  std::string out;
+  for (const auto& [name, count] : counts) {
+    out += (out.empty() ? "" : ", ") + name + ": " + std::to_string(count);
+  }
+  return out.empty() ? "none" : out;
+}
+
+} // namespace
+
+ggml_backend_dev_t select_ggml_gpu_device(const GgmlEngineOptions& options) {
+  const std::vector<GgmlGpuNumber> gpus = ggml_gpu_numbers();
+  if (const std::optional<GgmlGpuNumber> gpu =
+          find_ggml_gpu(gpus, options.gpu_backend, options.device_index)) {
+    return ggml_backend_dev_get(gpu->registry_index);
+  }
   const std::string issues = ggml_backend_issue_summary();
-  throw std::runtime_error(
-      "ggml: GPU device " + std::to_string(options.device_index) +
-      " is unavailable (" + std::to_string(options.device_index - remaining) +
-      " GPU devices registered by ggml's backends)" +
-      (issues.empty() ? "" : ": " + issues));
+  const std::string index = std::to_string(options.device_index);
+  std::string unavailable;
+  if (options.gpu_backend.empty()) {
+    unavailable = "ggml: GPU device " + index + " is unavailable (" +
+        std::to_string(gpus.size()) +
+        " GPU devices registered by ggml's backends)";
+  } else {
+    const std::string wanted = ascii_lowercase(options.gpu_backend);
+    const auto found =
+        std::ranges::count_if(gpus, [&wanted](const GgmlGpuNumber& gpu) {
+          return ascii_lowercase(gpu.backend) == wanted;
+        });
+    unavailable = "ggml: " + options.gpu_backend + " GPU device " + index +
+        " is unavailable (" + std::to_string(found) +
+        " registered by that backend; GPU devices by backend: " +
+        gpu_devices_by_backend(gpus) + ")";
+  }
+  throw std::runtime_error(unavailable + (issues.empty() ? "" : ": " + issues));
 }
 
 // cppcheck-suppress unusedFunction

@@ -118,7 +118,7 @@ inline const char* type_name(GgmlDeviceType type) {
 
 // The report as one line of JSON for tools to print: {"schema":1,...} with
 // GgmlBackendReport's fields, device types "cpu", "gpu", "igpu" and "accel",
-// and memory in bytes.
+// memory in bytes, and each device's id and device_id last.
 inline std::string ggml_backend_report_json(const GgmlBackendReport& report) {
   using ggml_report_json_detail::append_string;
   std::string out = "{\"schema\":1,\"dynamic\":";
@@ -138,7 +138,11 @@ inline std::string ggml_backend_report_json(const GgmlBackendReport& report) {
     out += ggml_report_json_detail::type_name(device.type);
     out += "\",\"gpu_index\":" + std::to_string(device.gpu_index);
     out += ",\"memory_free\":" + std::to_string(device.memory_free) +
-        ",\"memory_total\":" + std::to_string(device.memory_total) + "}";
+        ",\"memory_total\":" + std::to_string(device.memory_total) + ",\"id\":";
+    append_string(out, device.id);
+    out += ",\"device_id\":";
+    append_string(out, device.device_id);
+    out += "}";
   }
   out += "],\"issues\":[";
   for (size_t i = 0; i < report.issues.size(); ++i) {

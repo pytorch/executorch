@@ -457,10 +457,10 @@ a program that uses only the CPU.
 first report or host picks the module directory, so a tool that reports before
 it creates a host passes the directory it will use. The report lists the devices
 the backends registered with their backend, type, memory in bytes and
-`gpu_index`, the `device_index` a GPU host takes for the device (-1 for devices
-a GPU host does not take), and why any backend registered none: the loader's
-error for a module ggml does not load, found by opening the modules ggml's
-search tried again, a backend that registered no device, with what ggml logged
+`gpu_index`, the `device_index` a GPU host takes for the device when
+`gpu_backend` is empty (-1 for devices a GPU host does not take), and why any
+backend registered none: the loader's error for a module ggml does not load,
+found by opening the modules ggml's search tried again, a backend that registered no device, with what ggml logged
 kept once in `log`, and a missing CPU backend, which host creation refuses. A
 release ggml does not say why a module failed to load, so this is where those
 reasons show. For tools, `ggml_backend_report_json()` in
@@ -619,9 +619,16 @@ install/bin/run_hf_llm_ggml --device cpu --cpu_threads 4 \
   --prompt "The capital of France is" --max_new_tokens 32
 ```
 
-The GGML runner accepts `--device cpu|gpu`, `--device_index`, `--cpu_threads`,
-and `--max_cached_graphs` (default 1, 0 rebuilds each call). For GPU execution,
-enable the desired `GGML_*` backend when configuring ExecuTorch, as above.
+The GGML runner accepts `--device`, `--device_index`, `--cpu_threads`, and
+`--max_cached_graphs` (default 1, 0 rebuilds each call). `--device` is `cpu`,
+`gpu` or `gpu:<n>` for the n-th GPU of any backend, or a backend name such as
+`cuda` or `rocm:<n>` for that backend's, as the backend report's `id` spells
+it (the registry name lowercased; any case matches). `gpu:<n>` numbers GPUs in
+registry order, which with two GPU backends follows the order ggml loads them
+in, so a backend name, and the report's `device_id` to tell its GPUs apart, is
+the stable pick. After a backend name without `:<n>`, `--device_index` counts
+only that backend's GPUs. For GPU execution, enable the desired `GGML_*` backend when
+configuring ExecuTorch, as above.
 GGML quantizes the activations of its quantized matmuls, as llama.cpp does.
 For debugging, `--dequantize_weight_only_for_testing` dequantizes weight-only
 quantized weights (int4 or GGUF) that linears and expert gathers read to F32
