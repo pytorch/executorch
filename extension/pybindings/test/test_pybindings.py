@@ -1846,6 +1846,63 @@ if case == "waiting":
                     completed.stdout, "cannot wait for a lock while Python exits", case
                 )
 
+    def test_call_on_a_free_lock_at_exit_does_not_raise(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+
+        class Double(torch.nn.Module):
+            def forward(self, x):
+                return x + x
+
+        program = to_edge(
+            export(Double(), (torch.full((512, 512), 1 / 512),))
+        ).to_executorch()
+        # A daemon thread calls a method that no other thread uses, so its lock
+        # is always free. On one CPU, exit often begins in the middle of a call.
+        script = """
+import os
+import sys
+import threading
+import time
+
+if hasattr(os, "sched_setaffinity"):
+    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+os.environ["EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT"] = "executorch"
+
+import numpy as np
+from executorch.extension.pybindings import portable_lib
+
+method = portable_lib._load_program(sys.argv[1]).load_method("forward")
+x = np.full((512, 512), 1 / 512, dtype=np.float32)
+method((x,))
+
+
+def loop():
+    while True:
+        try:
+            method((x,))
+        except RuntimeError as error:
+            os.write(1, str(error).encode())
+            return
+
+
+threading.Thread(target=loop, daemon=True).start()
+time.sleep(0.05)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program_path = os.path.join(directory, "program.pte")
+            with open(program_path, "wb") as handle:
+                handle.write(program.buffer)
+            for _ in range(5):
+                completed = subprocess.run(
+                    [sys.executable, "-c", script, program_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+                self.assertEqual(completed.stdout, "")
+
     def test_caller_tensor_resized_during_a_run(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")

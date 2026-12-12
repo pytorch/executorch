@@ -932,12 +932,17 @@ class ObjectLock final {
  public:
   explicit ObjectLock(std::recursive_timed_mutex& mutex)
       : lock_(mutex, std::defer_lock) {
+    // A free lock needs no wait, so taking it keeps the GIL and costs no
+    // hand-back to a busy thread.
+    if (lock_.try_lock()) {
+      return;
+    }
     GilRelease release;
     if (release.released()) {
       // Exit waits for this thread and the holder may never let go, so the
       // wait ends once exit begins. Going on with the lock would make exit
       // wait for this call too, and for each call queued behind it.
-      bool locked = lock_.try_lock();
+      bool locked = false;
       while (!locked && !python_exiting()) {
         locked = lock_.try_lock_for(std::chrono::milliseconds(10));
       }
@@ -947,8 +952,6 @@ class ObjectLock final {
         }
         lock_.unlock();
       }
-    } else if (lock_.try_lock()) {
-      return;
     }
     // The thread that holds the lock may need the GIL to let it go.
     throw std::runtime_error("cannot wait for a lock while Python exits");
