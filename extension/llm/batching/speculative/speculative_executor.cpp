@@ -6,6 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file implements it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/speculative/speculative.h>
 
 #include <algorithm>
@@ -872,6 +877,8 @@ class SpeculativeExecutor final : public Executor {
 std::unique_ptr<Executor> make_speculative_executor(
     std::unique_ptr<SpeculativeTarget> target,
     std::unique_ptr<Drafter> drafter,
+    // A config is copied once per executor, when it is built.
+    // @lint-ignore CLANGTIDY performance-unnecessary-value-param
     SpeculativeConfig config) {
   if (!target || !drafter) {
     return nullptr;
