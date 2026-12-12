@@ -37,6 +37,7 @@ PROGRAM_NO_PRIM_OPS_SRCS = [
     "method_meta.cpp",
     "program.cpp",
     "program_validation.cpp",
+    "program_version.cpp",
     "tensor_parser_exec_aten.cpp",
 ]
 

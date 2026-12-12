@@ -9,24 +9,29 @@
 /**
  * Tests that Module's device-aware memory allocation path works correctly.
  *
- * Uses ModuleAddWithDevice.pte which has:
- *   non_const_buffer_sizes: [0, 48]  (1 buffer, index 0 reserved)
- *   non_const_buffer_device: [{buffer_idx=1, device_type=CUDA, device_index=0}]
+ * ModuleAddWithDevice.pte plans 32 bytes on the host at memory id 1 and 48
+ * bytes on cuda:0 at memory id 2. ModuleSharedStateWithDevice.pte keeps the
+ * state its methods share on cuda:0, and ModuleAddOnTwoDevices.pte plans
+ * memory on 2 devices.
  *
  * Since we don't have a real CUDA backend, we test that:
  * 1. CPU-only models load through Module without invoking device allocator
  * 2. Device-annotated models trigger DeviceMemoryBuffer::create via a mock
+ * 3. With share_memory_arenas, methods share memory id 2 in device memory
  */
 
 #include <executorch/extension/module/module.h>
 
 #include <gtest/gtest.h>
 
+#include <executorch/extension/tensor/tensor.h>
+
 #include <executorch/runtime/core/device_allocator.h>
 #include <executorch/runtime/core/device_memory_buffer.h>
 #include <executorch/runtime/core/test/mock_cuda_allocator.h>
 #include <executorch/runtime/platform/runtime.h>
 
+using executorch::extension::make_tensor_ptr;
 using executorch::extension::Module;
 using executorch::runtime::DeviceMemoryBuffer;
 using executorch::runtime::Error;
@@ -139,7 +144,7 @@ TEST_F(ModuleDeviceMemoryTest, DeviceModelWithSharedArenasReturnsNotSupported) {
   const char* path = std::getenv("ET_MODULE_ADD_WITH_DEVICE_PATH");
   ASSERT_NE(path, nullptr) << "ET_MODULE_ADD_WITH_DEVICE_PATH not set";
 
-  // share_memory_arenas = true with a device-annotated model should fail.
+  // A version 0 program keeps each method's own data in its device arenas.
   Module module(
       path,
       Module::LoadMode::File,
@@ -148,8 +153,67 @@ TEST_F(ModuleDeviceMemoryTest, DeviceModelWithSharedArenasReturnsNotSupported) {
       /*temp_allocator=*/nullptr,
       /*share_memory_arenas=*/true);
 
-  auto err = module.load_method("forward");
-  EXPECT_EQ(err, Error::NotSupported);
+  EXPECT_EQ(module.load_method("forward"), Error::NotSupported);
+  EXPECT_EQ(g_mock_cuda.allocate_count_, 0);
+}
+
+TEST_F(ModuleDeviceMemoryTest, SharedArenasHoldSharedStateInDeviceMemory) {
+#ifdef USE_ATEN_LIB
+  GTEST_SKIP() << "et_copy::_h2d_copy.out not registered in ATen mode";
+#endif
+  const char* path = std::getenv("ET_MODULE_SHARED_STATE_WITH_DEVICE_PATH");
+  ASSERT_NE(path, nullptr) << "ET_MODULE_SHARED_STATE_WITH_DEVICE_PATH not set";
+
+  Module module(
+      path,
+      Module::LoadMode::File,
+      /*event_tracer=*/nullptr,
+      /*memory_allocator=*/nullptr,
+      /*temp_allocator=*/nullptr,
+      /*share_memory_arenas=*/true);
+  for (const char* name : {"forward", "get_state", "set_state"}) {
+    ASSERT_EQ(module.load_method(name), Error::Ok) << name;
+  }
+  EXPECT_EQ(g_mock_cuda.allocate_count_, 1);
+
+  ASSERT_EQ(
+      module.execute("set_state", make_tensor_ptr({1}, {5.f})).error(),
+      Error::Ok);
+  ASSERT_EQ(
+      module.execute("forward", make_tensor_ptr({1}, {0.f})).error(),
+      Error::Ok);
+  auto state = module.execute("get_state", make_tensor_ptr({1}, {0.f}));
+  ASSERT_EQ(state.error(), Error::Ok);
+  EXPECT_EQ(state->at(0).toTensor().const_data_ptr<float>()[0], 6.f);
+}
+
+TEST_F(ModuleDeviceMemoryTest, PrivateArenasHoldStateInDeviceMemoryPerMethod) {
+#ifdef USE_ATEN_LIB
+  GTEST_SKIP() << "et_copy::_h2d_copy.out not registered in ATen mode";
+#endif
+  const char* path = std::getenv("ET_MODULE_SHARED_STATE_WITH_DEVICE_PATH");
+  ASSERT_NE(path, nullptr) << "ET_MODULE_SHARED_STATE_WITH_DEVICE_PATH not set";
+
+  Module module(path);
+  for (const char* name : {"forward", "get_state", "set_state"}) {
+    ASSERT_EQ(module.load_method(name), Error::Ok) << name;
+  }
+  EXPECT_EQ(g_mock_cuda.allocate_count_, 3);
+}
+
+TEST_F(ModuleDeviceMemoryTest, SharedArenasOnDifferentDevicesAreRefused) {
+  const char* path = std::getenv("ET_MODULE_ADD_ON_TWO_DEVICES_PATH");
+  ASSERT_NE(path, nullptr) << "ET_MODULE_ADD_ON_TWO_DEVICES_PATH not set";
+
+  Module module(
+      path,
+      Module::LoadMode::File,
+      /*event_tracer=*/nullptr,
+      /*memory_allocator=*/nullptr,
+      /*temp_allocator=*/nullptr,
+      /*share_memory_arenas=*/true);
+  EXPECT_EQ(module.load_method("forward"), Error::NotSupported);
+  EXPECT_EQ(g_mock_cuda.allocate_count_, 0);
 }
 
 TEST_F(ModuleDeviceMemoryTest, DeviceAllocationFailureIsReportedNotFatal) {

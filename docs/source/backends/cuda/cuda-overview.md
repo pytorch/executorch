@@ -387,10 +387,18 @@ no copies; host code can still update it through the two copies. The CUDA partit
 this: `tag_mutated_buffer` moves the buffer into the delegate, out of the shared allocation. The
 CUDA backend can instead share one copy between delegates that load a buffer of the same name.
 
-A program whose shared buffers are in device memory gets schema version 1. No runtime shares device
-memory between methods yet, so runtimes from 1.5 on refuse such a program. Earlier ones do not check
-the version: their `Module` refuses it with `share_memory_arenas` and gives each method its own copy
-without it. Programs whose shared buffers are in host memory keep version 0 and load everywhere.
+A program whose shared buffers are in device memory gets schema version 1. Older runtimes do not
+share device memory between methods, so runtimes 1.5 to 1.7 refuse such a program. Earlier ones do
+not check the version: their `Module` refuses it with `share_memory_arenas` and gives each method its
+own copy without it. Programs whose shared buffers are in host memory keep version 0 and load
+everywhere.
+
+To run such a program, create the C++ `Module` with `share_memory_arenas`. It then makes one
+allocation of memory id 2 on its device for all methods. Load every method before running any of
+them: a method that stores initial data for a shared buffer writes it into the shared memory when
+it loads. `Module` does not wait for the device after a call, and the CUDA backend runs each host
+thread's work on its own stream, so call every method from one thread, or synchronize the device
+before calling from another thread.
 
 **The choice is baked into the `.pte`.** A program exported with copies expects host tensors; one
 exported without them expects device tensors. Passing the wrong kind is a caller error, not
