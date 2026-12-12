@@ -9,7 +9,7 @@
 
 import itertools
 import unittest
-from typing import Any, Callable, cast, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, cast, Dict, List, Optional, Tuple, Type, Union
 
 import executorch.exir as exir
 
@@ -57,10 +57,11 @@ from executorch.exir.passes import (  # noqa
     SpecPropPass,
     ToOutVarPass,
 )
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
 from executorch.exir.passes.reinplace import DEFAULT_INPLACEABLE_OPS, reinplace_pass
 from executorch.exir.passes.replace_view_copy_with_view_pass import _ViewSpec
 from executorch.exir.passes.sym_shape_eval_pass import ConstraintBasedSymShapeEvalPass
-from executorch.exir.schema import DeviceType
+from executorch.exir.schema import DeviceType, Program
 from executorch.exir.sym_util import EnumerationBudget, eval_upper_bound
 from executorch.exir.tensor import TensorSpec
 from executorch.extension.pybindings.portable_lib import (  # @manual=//executorch/extension/pybindings:portable_lib
@@ -85,7 +86,7 @@ from torch.ao.quantization.quantize_fx import (
     _convert_to_reference_decomposed_fx,
     prepare_fx,
 )
-from torch.export import export
+from torch.export import export, ExportedProgram
 from torch.export.experimental import _export_forward_backward
 from torch.export.exported_program import ExportGraphSignature
 from torch.fx import Graph, GraphModule, Node
@@ -1220,6 +1221,37 @@ class MultiMapModel(torch.nn.Module):
         return self.map_model.get_random_inputs()
 
 
+class SharedBuffers(torch.nn.Module):
+    """forward changes state and bump changes offset; the others only read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.zeros(2))
+        self.register_buffer("offset", torch.ones(2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return x * 2
+
+    def read(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.state
+
+    def bump(self, x: torch.Tensor) -> torch.Tensor:
+        self.offset.add_(x)
+        return x * 2
+
+    def read_offset(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.offset
+
+
+def export_methods(model: torch.nn.Module, *names: str) -> Dict[str, ExportedProgram]:
+    methods = {}
+    for name in names:
+        with patch_forward(model, getattr(model, name)):
+            methods[name] = export(model, (torch.ones(2),))
+    return methods
+
+
 class TestMap(unittest.TestCase):
 
     def test_map(self) -> None:
@@ -1392,6 +1424,66 @@ class TestMap(unittest.TestCase):
                     )
         self.assertEqual(count, 3)
 
+    def _plan_shared(
+        self,
+        planning_pass: Union[MemoryPlanningPass, Dict[str, MemoryPlanningPass]],
+        *methods: str,
+        **config: Any,
+    ) -> Program:
+        edge = to_edge(export_methods(SharedBuffers(), *methods))
+        return edge.to_executorch(
+            ExecutorchBackendConfig(memory_planning_pass=planning_pass, **config)
+        ).executorch_program
+
+    def test_sharing_pass_plans_after_a_failed_export(self) -> None:
+        class FailOnSecondMethod(MemoryPlanningPass):
+            def __init__(self) -> None:
+                super().__init__(share_mutable_buffers=True)
+                self.methods = 0
+
+            def run(
+                self,
+                graph_module: GraphModule,
+                graph_signature: Optional[ExportGraphSignature] = None,
+            ) -> PassResult:
+                self.methods += 1
+                if self.methods == 2:
+                    raise RuntimeError("second method refused")
+                return super().run(graph_module, graph_signature)
+
+        planning_pass = FailOnSecondMethod()
+        # The next program never uses offset, so a leftover would add to its arena.
+        with self.assertRaisesRegex(RuntimeError, "second method refused"):
+            self._plan_shared(planning_pass, "bump", "read_offset")
+        self.assertEqual(
+            self._plan_shared(planning_pass, "forward", "read"),
+            self._plan_shared(
+                MemoryPlanningPass(share_mutable_buffers=True), "forward", "read"
+            ),
+        )
+
+    def test_sharing_pass_plans_each_program_once(self) -> None:
+        class CountingPass(MemoryPlanningPass):
+            def __init__(self) -> None:
+                super().__init__(share_mutable_buffers=True)
+                self.cross_method_steps = 0
+
+            def run_multimethod(self) -> None:
+                self.cross_method_steps += 1
+                super().run_multimethod()
+
+        expected = self._plan_shared(
+            MemoryPlanningPass(share_mutable_buffers=True), "forward", "read"
+        )
+        planning_pass = CountingPass()
+        for passes in (
+            planning_pass,
+            planning_pass,
+            {"forward": planning_pass, "read": planning_pass},
+        ):
+            self.assertEqual(self._plan_shared(passes, "forward", "read"), expected)
+        self.assertEqual(planning_pass.cross_method_steps, 3)
+
     def test_custom_kv_cache_shared_buffers(self) -> None:
         from executorch.examples.models.llama.source_transformation.custom_kv_cache import (
             CustomKVCache,
@@ -1480,6 +1572,154 @@ class TestMap(unittest.TestCase):
             self.assertEqual(v_cache[0].val.allocation_info.memory_id, 2)
             self.assertEqual(v_cache[0].val.allocation_info.memory_offset_low, 256)
             self.assertEqual(v_cache[0].val.allocation_info.memory_offset_high, 0)
+
+    def test_methods_sharing_buffers_need_one_planning_pass(self) -> None:
+        class Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.zeros(2))
+                self.register_buffer("offset", torch.ones(2))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.state.add_(x)
+                return x * 2
+
+            def read(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.state
+
+            def helper(self, x: torch.Tensor) -> torch.Tensor:
+                return x + x
+
+            def read_offset(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.offset
+
+            def bump(self, x: torch.Tensor) -> torch.Tensor:
+                self.offset.add_(x)
+                return x * 2
+
+        def plan(passes: Any, *methods: Callable[[torch.Tensor], torch.Tensor]) -> None:
+            programs = {}
+            for method in methods:
+                with patch_forward(model, method):
+                    programs[method.__name__] = export(model, (torch.ones(2),))
+            to_edge(programs).to_executorch(
+                ExecutorchBackendConfig(memory_planning_pass=passes)
+            )
+
+        model = Model()
+        for passes, methods, error in (
+            (
+                {
+                    "forward": MemoryPlanningPass(share_mutable_buffers=True),
+                    "read": MemoryPlanningPass(share_mutable_buffers=True),
+                },
+                (model.forward, model.read),
+                "one MemoryPlanningPass",
+            ),
+            # read would never see the shared state.
+            (
+                {"forward": MemoryPlanningPass(share_mutable_buffers=True)},
+                (model.forward, model.read),
+                r"Method read changes or uses mutable buffers \['state'\]",
+            ),
+            # read_offset would never see what bump writes.
+            (
+                {
+                    "read_offset": MemoryPlanningPass(share_mutable_buffers=True),
+                    "bump": MemoryPlanningPass(),
+                },
+                (model.read_offset, model.bump),
+                r"Method bump changes or uses mutable buffers \['offset'\]",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, error):
+                plan(passes, *methods)
+
+        # One instance for every method, as the errors ask. Export keeps every
+        # buffer as an input of every method, but helper uses none of them.
+        planning_pass = MemoryPlanningPass(share_mutable_buffers=True)
+        plan(
+            {"forward": planning_pass, "read": planning_pass},
+            model.forward,
+            model.read,
+        )
+        plan(
+            {
+                "forward": MemoryPlanningPass(share_mutable_buffers=True),
+                "helper": MemoryPlanningPass(),
+            },
+            model.forward,
+            model.helper,
+        )
+
+    def test_shared_mutable_buffers_must_match_between_methods(self) -> None:
+        class State(torch.nn.Module):
+            def __init__(
+                self,
+                value: float = 0.0,
+                shape: Tuple[int, ...] = (2,),
+            ) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.full(shape, value))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.state.add_(1)
+                return x * 2
+
+            def helper(self, x: torch.Tensor) -> torch.Tensor:
+                return x * 3
+
+        def plan(
+            prefill: State,
+            decode: State,
+            helper: bool = False,
+            init: Tuple[str, ...] = ("prefill", "decode"),
+        ) -> None:
+            methods = {"prefill": export(prefill, (torch.ones(1),))}
+            with patch_forward(decode, decode.helper if helper else decode.forward):
+                methods["decode"] = export(decode, (torch.ones(1),))
+            to_edge(methods).transform(
+                {name: [InitializedMutableBufferPass(["state"])] for name in init}
+            ).to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=MemoryPlanningPass(share_mutable_buffers=True)
+                )
+            )
+
+        plan(State(float("nan")), State(float("nan")))
+        # Only methods that store initial data are compared.
+        plan(State(), State(2.0), init=("prefill",))
+        for prefill, decode, helper, error in (
+            (
+                State(),
+                State(shape=(4,)),
+                False,
+                r"state: methods give it different shapes, dtypes or dim orders: "
+                r"torch.float32 \[2\] dim order \[0\], torch.float32 \[4\]",
+            ),
+            (State(), State().half(), False, r"torch.float16 \[2\]"),
+            (
+                State(shape=(1, 2, 2, 2)),
+                State(shape=(1, 2, 2, 2)).to(memory_format=torch.channels_last),
+                False,
+                r"dim order \[0, 1, 2, 3\], .* dim order \[0, 2, 3, 1\]",
+            ),
+            (
+                State(),
+                State(2.0),
+                False,
+                "methods prefill and decode store different initial",
+            ),
+            # Bytes, not values, are compared.
+            (State(), State(-0.0), False, "different initial data"),
+            # A method that only has the state as an input still shares it.
+            (State(), State(shape=(4,)), True, "different shapes"),
+            # Export keeps the state as an input of a method that never uses
+            # it, and that method would load its own initial data into it.
+            (State(), State(2.0), True, "different initial data"),
+        ):
+            with self.assertRaisesRegex(ValueError, error):
+                plan(prefill, decode, helper)
 
 
 class TestDeviceAwareMemoryPlanning(unittest.TestCase):
