@@ -8,6 +8,8 @@
 
 #include <executorch/extension/threadpool/cpuinfo_utils.h>
 #include <executorch/extension/threadpool/threadpool.h>
+#include <executorch/runtime/platform/log.h>
+#include <executorch/runtime/platform/platform.h>
 #include <executorch/runtime/platform/runtime.h>
 
 #include <atomic>
@@ -22,6 +24,7 @@
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -134,6 +137,29 @@ bool may_use_more_than_one_cpu() {
           ::executorch::extension::cpuinfo::get_num_performant_cores()));
   std::exit(EXIT_SUCCESS);
 }
+
+// Counted, so that a test can tell that logging reached the callback.
+int query_threadpool_log_calls = 0;
+
+// A log callback that queries the threadpool, which deadlocks any threadpool
+// call that logs while it holds its locks.
+void query_threadpool_on_log(
+    et_timestamp_t,
+    et_pal_log_level_t,
+    const char*,
+    const char*,
+    size_t,
+    const char*,
+    size_t) {
+  ++query_threadpool_log_calls;
+  ::executorch::extension::threadpool::get_threadpool()->get_thread_count();
+  ::executorch::extension::threadpool::get_pthreadpool();
+}
+
+// Resets and destroys log at Info, which logging can compile out.
+constexpr bool kInfoLogsReachCallback = ET_LOG_ENABLED &&
+    ::executorch::runtime::LogLevel::ET_MIN_LOG_LEVEL <=
+        ::executorch::runtime::LogLevel::Info;
 #endif
 
 // Puts back the thread count a test changed, also when the test fails early.
@@ -381,6 +407,122 @@ TEST(ThreadPoolTest, ForkedChildReleasesInheritedSharedPthreadpool) {
   if (child == 0) {
     held.reset();
     std::_Exit(EXIT_SUCCESS);
+  }
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
+      << "wait status " << status;
+}
+
+// Clang and GCC 14 or newer report all of these through __has_feature. Older
+// GCC defines __SANITIZE_*__ only for address, thread and hwaddress, so with
+// -fsanitize=leak alone the test runs there and fails, because LeakSanitizer
+// reports the huge allocation as an error instead of returning null.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_HWADDRESS__)
+#define THREADPOOL_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(leak_sanitizer) ||    \
+    __has_feature(hwaddress_sanitizer)
+#define THREADPOOL_TEST_SANITIZED 1
+#endif
+#endif
+
+TEST(ThreadPoolTest, FailedResetKeepsTheThreadpool) {
+#if defined(THREADPOOL_TEST_SANITIZED)
+  GTEST_SKIP()
+      << "sanitizers reserve too much address space or abort on huge allocations";
+#endif
+  constexpr uint64_t kAddressSpace = 32ull << 30;
+  if (sizeof(void*) < 8) {
+    GTEST_SKIP() << "needs a 64-bit address space";
+  }
+  executorch::runtime::runtime_init();
+  const size_t count =
+      ::executorch::extension::threadpool::get_threadpool()->get_thread_count();
+  constexpr int kLimitNotSet = 2;
+  // In a child, so the address space limit that makes the new threadpool fail
+  // to allocate stays out of this process.
+  const pid_t child = fork();
+  ASSERT_NE(child, -1);
+  if (child == 0) {
+    // The first call in a child replaces the inherited threadpool.
+    auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+    // Held, so that a replacement threadpool cannot reuse its address.
+    const auto kept =
+        ::executorch::extension::threadpool::get_shared_pthreadpool();
+    rlimit limit{};
+    if (getrlimit(RLIMIT_AS, &limit) != 0) {
+      std::_Exit(kLimitNotSet);
+    }
+    // Lower only the soft limit, so an inherited lower hard limit still works.
+    limit.rlim_cur =
+        std::min(limit.rlim_cur, static_cast<rlim_t>(kAddressSpace));
+    if (setrlimit(RLIMIT_AS, &limit) != 0) {
+      std::_Exit(kLimitNotSet);
+    }
+    executorch::runtime::register_pal(executorch::runtime::PalImpl::create(
+        query_threadpool_on_log, __FILE__));
+    // Ends the child if the reset deadlocks.
+    alarm(10);
+    // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+    const bool reset = threadpool->_unsafe_reset_threadpool(UINT32_MAX);
+    // With Info logs compiled in, the callback runs at the start and failure.
+    std::_Exit(
+        !reset && threadpool->get_thread_count() == count &&
+                ::executorch::extension::threadpool::get_pthreadpool() ==
+                    kept.get() &&
+                query_threadpool_log_calls >= (kInfoLogsReachCallback ? 2 : 0)
+            ? EXIT_SUCCESS
+            : EXIT_FAILURE);
+  }
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status)) << "wait status " << status;
+  if (WEXITSTATUS(status) == kLimitNotSet) {
+    GTEST_SKIP() << "could not limit the address space";
+  }
+  EXPECT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
+}
+
+TEST(ThreadPoolTest, ResetAndDestroyDoNotLogUnderTheirLocks) {
+  if (!kInfoLogsReachCallback) {
+    GTEST_SKIP() << "needs Info logs, which call the log callback";
+  }
+  executorch::runtime::runtime_init();
+  auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+  const RestoreThreadCount restore{
+      threadpool, static_cast<uint32_t>(threadpool->get_thread_count())};
+  // 1 thread starts no workers, and ThreadSanitizer lets a forked child start
+  // threads only if its parent had none.
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  ASSERT_TRUE(threadpool->_unsafe_reset_threadpool(1));
+  // In a child, so the log callback and the destroyed threadpool stay out of
+  // this process.
+  const pid_t child = fork();
+  ASSERT_NE(child, -1);
+  if (child == 0) {
+    // The first call in a child replaces the inherited threadpool.
+    threadpool = ::executorch::extension::threadpool::get_threadpool();
+    // Held, so that the reset also logs that the old threadpool is in use.
+    const auto kept =
+        ::executorch::extension::threadpool::get_shared_pthreadpool();
+    const auto count =
+        static_cast<uint32_t>(threadpool->get_thread_count() + 1);
+    executorch::runtime::register_pal(executorch::runtime::PalImpl::create(
+        query_threadpool_on_log, __FILE__));
+    // Ends the child if the reset or the destroy deadlocks.
+    alarm(10);
+    // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+    const bool reset = threadpool->_unsafe_reset_threadpool(count);
+    const bool resized = threadpool->get_thread_count() == count;
+    // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+    threadpool->_unsafe_destroy_threadpool();
+    // The reset start, the note about the old threadpool, and the destroy.
+    std::_Exit(
+        reset && resized && query_threadpool_log_calls >= 3 ? EXIT_SUCCESS
+                                                            : EXIT_FAILURE);
   }
   int status = 0;
   ASSERT_EQ(waitpid(child, &status, 0), child);
