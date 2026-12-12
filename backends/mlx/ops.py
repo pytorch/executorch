@@ -184,6 +184,7 @@ from executorch.extension.llm.cache import (  # noqa: F401
 )
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import Node
+from torch.utils._sympy.value_ranges import bound_sympy
 
 _LEAKY_RELU_DEFAULT_NEGATIVE_SLOPE = 0.01
 
@@ -4186,6 +4187,81 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     return out
 
 
+@REGISTRY.register(target=[torch.ops.aten.elu.default])
+def _elu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
+    """Handle aten.elu.default - exponential linear unit.
+
+    elu(x) = scale * x                                   if x >= 0
+           = scale * alpha * (exp(input_scale * x) - 1)  otherwise
+    """
+    args = P.args(n)
+    require_args(args, 1, 4, "aten.elu")
+    require_kwargs(P.kwargs(n), set(), "aten.elu")
+    x = args[0]
+    alpha = float(args[1]) if len(args) > 1 else 1.0
+    scale = float(args[2]) if len(args) > 2 else 1.0
+    input_scale = float(args[3]) if len(args) > 3 else 1.0
+    dtype = n.args[0].meta["val"].dtype
+
+    zero_slot = emit_lifted_constant(P, 0.0, dtype)
+    _, cond_slot = P.make_tmp_slot()
+    # Eager takes the linear branch at 0, which keeps the sign of a zero and
+    # avoids 0 * inf when alpha or input_scale is inf.
+    P.emit(
+        GreaterEqualNode(
+            a=P.slot_to_tid(x),
+            b=P.slot_to_tid(zero_slot),
+            out=P.slot_to_tid(cond_slot),
+        )
+    )
+
+    neg_in = x
+    if input_scale != 1.0:
+        input_scale_slot = emit_lifted_constant(P, input_scale, dtype)
+        _, neg_in = P.make_tmp_slot()
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(input_scale_slot),
+                b=P.slot_to_tid(x),
+                out=P.slot_to_tid(neg_in),
+            )
+        )
+    _, neg_slot = P.make_tmp_slot()
+    P.emit(Expm1Node(x=P.slot_to_tid(neg_in), out=P.slot_to_tid(neg_slot)))
+    if alpha * scale != 1.0:
+        neg_coef_slot = emit_lifted_constant(P, alpha * scale, dtype)
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(neg_coef_slot),
+                b=P.slot_to_tid(neg_slot),
+                out=P.slot_to_tid(neg_slot),
+            )
+        )
+
+    pos = x
+    if scale != 1.0:
+        scale_slot = emit_lifted_constant(P, scale, dtype)
+        _, pos = P.make_tmp_slot()
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(scale_slot),
+                b=P.slot_to_tid(x),
+                out=P.slot_to_tid(pos),
+            )
+        )
+
+    out = P.make_or_get_slot(n)
+    P.emit(
+        WhereNode(
+            condition=P.slot_to_tid(cond_slot),
+            x=P.slot_to_tid(pos),
+            y=P.slot_to_tid(neg_slot),
+            out=P.slot_to_tid(out),
+        )
+    )
+    return out
+
+
 @REGISTRY.register(target=[torch.ops.aten._log_softmax.default])
 def _log_softmax_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     """Handle aten._log_softmax.default - log of softmax.
@@ -4805,6 +4881,74 @@ def _min_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     out = P.make_or_get_slot(n)
     P.emit(MinNode(x=P.slot_to_tid(x), out=P.slot_to_tid(out), axes=[], keepdims=False))
     return out
+
+
+def _make_max_min_dim_handler(reduce_cls: Any, arg_cls: Any, op_name: str):
+    """Create a handler for aten.max.dim / aten.min.dim: (values, indices) along dim."""
+
+    def handler(P: MLXProgramBuilder, n: Node) -> Tuple[Slot, ...]:
+        args = P.args(n)
+        require_args(args, 2, 3, op_name)
+        require_kwargs(P.kwargs(n), set(), op_name)
+        x, dim = args[0], args[1]
+        keepdim = args[2] if len(args) > 2 else False
+        if n.args[0].meta["val"].dim() == 0:
+            # MLX rejects any axis on a 0-D array.
+            raise ValueError(f"{op_name} on a 0-D input is not supported")
+        values, indices = P.make_or_get_slots(n)
+        used = used_getitem_indices(n)
+        shape = n.args[0].meta["val"].shape
+        # MLX rejects argmax and argmin on an empty array. Eager raises too when
+        # the reduced dim is 0, so only the other dims matter. The tracing
+        # ShapeEnv can exclude 0, so this reads export's public range instead.
+        # That range keeps a named Dim's min, but records 2 for Dim.AUTO and
+        # Dim.DYNAMIC, so a 0 there still reaches MLX.
+        if 1 in used and not all(
+            (
+                bound_sympy(d.node.expr, P.ep.range_constraints).lower > 0
+                if isinstance(d, torch.SymInt)
+                else d > 0
+            )
+            for i, d in enumerate(shape)
+            if i != dim % len(shape)
+        ):
+            raise ValueError(
+                f"{op_name} indices of an input that may be empty along a"
+                " dim it does not reduce are not supported"
+            )
+        if 0 in used:
+            P.emit(
+                reduce_cls(
+                    x=P.slot_to_tid(x),
+                    out=P.slot_to_tid(values),
+                    axes=[dim],
+                    keepdims=keepdim,
+                )
+            )
+        if 1 in used:
+            _, positions = P.make_tmp_slot()
+            P.emit(
+                arg_cls(
+                    x=P.slot_to_tid(x),
+                    out=P.slot_to_tid(positions),
+                    axis=dim,
+                    keepdims=keepdim,
+                )
+            )
+            _emit_index_output(P, positions, indices, n.meta["val"][1].dtype)
+        return values, indices
+
+    handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
+    handler.__doc__ = f"Handle {op_name} (values and indices along a dim)."
+    return handler
+
+
+REGISTRY.register(target=[torch.ops.aten.max.dim])(
+    _make_max_min_dim_handler(MaxNode, ArgmaxNode, "aten.max.dim")
+)
+REGISTRY.register(target=[torch.ops.aten.min.dim])(
+    _make_max_min_dim_handler(MinNode, ArgminNode, "aten.min.dim")
+)
 
 
 @REGISTRY.register(target=[torch.ops.aten.argmax.default])
@@ -5989,6 +6133,9 @@ def _flip_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 # aliases out == self when self is a dead temp (see
 # _make_inplace_passthrough_handler). Registered last, after every functional
 # handler above is defined. REINPLACEABLE_EXTRA_BASE_OVERLOADS feeds passes.py.
+# elu is left out on purpose. The reinplace pass does not check what the
+# delegate takes, and the CPU has no in-place kernel for these ops, so one left
+# on the CPU, such as a float64 one, fails to load. elu does not add to that.
 # ---------------------------------------------------------------------------
 REINPLACEABLE_EXTRA_BASE_OVERLOADS: List[Tuple[str, str]] = []
 for _base, _overload in (
