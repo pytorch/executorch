@@ -9,8 +9,10 @@
 #include <executorch/extension/llm/batching/util/session_table.h>
 
 #include <cinttypes>
+#include <limits>
 #include <new>
 #include <random>
+#include <unordered_set>
 #include <utility>
 
 #include <executorch/extension/llm/batching/executor_utils.h>
@@ -121,7 +123,7 @@ std::optional<SessionId> SessionTable::clone(SessionId source, Position upto) {
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
-    if (upto > ctl_.pos(it->second.seq_id)) {
+    if (it->second.pending_verify || upto > ctl_.pos(it->second.seq_id)) {
       return std::nullopt;
     }
     const auto seq_id = ctl_.seq_clone(it->second.seq_id, upto);
@@ -174,14 +176,31 @@ bool SessionTable::greedy(SessionId session) const {
 }
 
 Result<PackedStep> SessionTable::pack(const BatchInput& batch) {
+  SessionPlan plan;
+  auto step = check(batch, plan);
+  if (!step.ok()) {
+    return step.error();
+  }
+  if (!apply(plan)) {
+    return Error::Internal;
+  }
+  return std::move(step.get());
+}
+
+Result<PackedStep> SessionTable::check(
+    const BatchInput& batch,
+    SessionPlan& plan) const {
   PackedStep step;
   const std::size_t total = batch.size();
+  if (total > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    return Error::OutOfResources;
+  }
   step.tokens.reserve(total);
   step.positions.reserve(total);
   step.seq_ids.reserve(total);
   step.logit_indices.reserve(batch.inputs.size());
   // Truncations the batch asks for, held until every input has been checked.
-  std::vector<std::pair<std::int32_t, int>> rewinds;
+  SessionPlan checked;
   // Where each sequence stands mid-batch: the cache still reports what it held
   // before the step, so the batch's own writes live here.
   std::unordered_map<std::int32_t, int> cursor;
@@ -190,6 +209,9 @@ Result<PackedStep> SessionTable::pack(const BatchInput& batch) {
     const auto seq_it = sessions_.find(input.sid);
     if (seq_it == sessions_.end()) {
       ET_LOG(Error, "pack: session %" PRId64 " is not open", input.sid);
+      return Error::InvalidArgument;
+    }
+    if (seq_it->second.pending_verify) {
       return Error::InvalidArgument;
     }
     const std::int32_t seq_id = seq_it->second.seq_id;
@@ -210,11 +232,18 @@ Result<PackedStep> SessionTable::pack(const BatchInput& batch) {
       return Error::InvalidArgument;
     }
 
+    if (input.position < 0 ||
+        input.offset > static_cast<std::size_t>(max_session_tokens_)) {
+      return Error::InvalidArgument;
+    }
     const std::int64_t start = static_cast<std::int64_t>(input.position) +
         static_cast<std::int64_t>(input.offset);
     const auto [cursor_it, first_for_seq] =
         cursor.try_emplace(seq_id, ctl_.pos(seq_id));
     int& at = cursor_it->second;
+    if (first_for_seq) {
+      checked.expected_positions.emplace_back(input.sid, at);
+    }
     if (start > at) {
       // Positions nothing attended, and nothing later reaches back to fill.
       ET_LOG(
@@ -245,7 +274,7 @@ Result<PackedStep> SessionTable::pack(const BatchInput& batch) {
             input.sid);
         return Error::InvalidArgument;
       }
-      rewinds.emplace_back(seq_id, static_cast<int>(start));
+      checked.rewinds.emplace_back(input.sid, static_cast<Position>(start));
       at = static_cast<int>(start);
     }
 
@@ -273,13 +302,158 @@ Result<PackedStep> SessionTable::pack(const BatchInput& batch) {
         input.produce_output ? static_cast<int>(step.tokens.size()) - 1 : -1);
   }
 
-  for (const auto& [seq_id, from] : rewinds) {
-    if (!ctl_.rewind(seq_id, from)) {
-      ET_LOG(Error, "pack: sequence %d would not truncate", seq_id);
-      return Error::Internal;
+  plan = std::move(checked);
+  return step;
+}
+
+bool SessionTable::apply(const SessionPlan& plan) {
+  std::unordered_map<SessionId, Position> expected;
+  for (const auto& [sid, position] : plan.expected_positions) {
+    const auto it = sessions_.find(sid);
+    if (it == sessions_.end() || it->second.pending_verify || position < 0 ||
+        position != ctl_.pos(it->second.seq_id) ||
+        !expected.emplace(sid, position).second) {
+      return false;
     }
   }
-  return step;
+  for (const auto& [sid, from] : plan.rewinds) {
+    const auto it = expected.find(sid);
+    if (it == expected.end() || from <= 0 || from > it->second) {
+      return false;
+    }
+    expected.erase(it);
+  }
+  for (const auto& [sid, from] : plan.rewinds) {
+    const int32_t seq_id = sessions_.at(sid).seq_id;
+    if (!ctl_.rewind(seq_id, from)) {
+      ET_LOG(Error, "pack: sequence %d would not truncate", seq_id);
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<Position> SessionTable::frontier(SessionId sid) const {
+  const auto it = sessions_.find(sid);
+  if (it == sessions_.end()) {
+    return std::nullopt;
+  }
+  return it->second.pending_verify ? it->second.pending_verify->start
+                                   : ctl_.pos(it->second.seq_id);
+}
+
+Result<VerifyStep> SessionTable::pack_verify(
+    const std::vector<VerifySequence>& owners) const {
+  VerifyStep result;
+  std::unordered_set<SessionId> seen;
+  for (const auto& [sid, tokens] : owners) {
+    const auto it = sessions_.find(sid);
+    if (it == sessions_.end() || it->second.pending_verify || tokens.empty() ||
+        !seen.insert(sid).second) {
+      return Error::InvalidArgument;
+    }
+    const int32_t seq_id = it->second.seq_id;
+    const Position start = ctl_.pos(seq_id);
+    if (start < 0 || start > max_session_tokens_ ||
+        tokens.size() > static_cast<size_t>(max_session_tokens_ - start) ||
+        tokens.size() > static_cast<size_t>(std::numeric_limits<int>::max()) -
+                result.packed.tokens.size()) {
+      return Error::OutOfResources;
+    }
+    const int rows = static_cast<int>(tokens.size());
+    result.ranges.push_back({sid, start, rows});
+    for (int i = 0; i < rows; ++i) {
+      if (tokens[i] >= static_cast<Token>(vocab_size_)) {
+        return Error::InvalidArgument;
+      }
+      result.packed.logit_indices.push_back(
+          static_cast<int>(result.packed.tokens.size()));
+      result.packed.tokens.push_back(static_cast<int64_t>(tokens[i]));
+      result.packed.positions.push_back(start + i);
+      result.packed.seq_ids.push_back(seq_id);
+    }
+  }
+  return result;
+}
+
+bool SessionTable::begin_verify(const VerifyStep& step) {
+  for (const auto& range : step.ranges) {
+    const auto it = sessions_.find(range.sid);
+    if (it == sessions_.end() || it->second.pending_verify ||
+        ctl_.pos(it->second.seq_id) != range.start) {
+      return false;
+    }
+  }
+  for (const auto& range : step.ranges) {
+    sessions_.at(range.sid).pending_verify = range;
+  }
+  return true;
+}
+
+bool SessionTable::finish_verify(const VerifyStep& step) {
+  for (const auto& range : step.ranges) {
+    const auto it = sessions_.find(range.sid);
+    if (it == sessions_.end() || !it->second.pending_verify ||
+        it->second.verify_finished ||
+        it->second.pending_verify->start != range.start ||
+        it->second.pending_verify->rows != range.rows ||
+        ctl_.pos(it->second.seq_id) != range.start + range.rows) {
+      return false;
+    }
+  }
+  for (const auto& range : step.ranges) {
+    sessions_.at(range.sid).verify_finished = true;
+  }
+  return true;
+}
+
+bool SessionTable::commit_verify(
+    SessionId sid,
+    const std::vector<int32_t>& path) {
+  const auto it = sessions_.find(sid);
+  if (it == sessions_.end() || !it->second.verify_finished) {
+    return false;
+  }
+  if (path.empty()) {
+    return abandon_verify(sid);
+  }
+  auto& session = it->second;
+  const auto& verified = *session.pending_verify;
+  if (path.size() > static_cast<size_t>(verified.rows) ||
+      ctl_.pos(session.seq_id) != verified.start + verified.rows) {
+    return false;
+  }
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (path[i] != static_cast<int32_t>(i)) {
+      return false;
+    }
+  }
+  const Position keep = verified.start + static_cast<Position>(path.size());
+  if (keep < verified.start + verified.rows &&
+      !ctl_.rewind(session.seq_id, keep)) {
+    return false;
+  }
+  session.pending_verify.reset();
+  session.verify_finished = false;
+  return true;
+}
+
+bool SessionTable::abandon_verify(SessionId sid) {
+  const auto it = sessions_.find(sid);
+  if (it == sessions_.end() || !it->second.pending_verify) {
+    return false;
+  }
+  auto& session = it->second;
+  const Position start = session.pending_verify->start;
+  // Unlike a caller-requested restart, rollback must also restore an
+  // empty sequence. CellCache rewind(0) retains the reserved sequence ID.
+  if (ctl_.pos(session.seq_id) != start &&
+      !ctl_.rewind(session.seq_id, start)) {
+    return false;
+  }
+  session.pending_verify.reset();
+  session.verify_finished = false;
+  return true;
 }
 
 std::optional<Token> SessionTable::sample(

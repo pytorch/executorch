@@ -4,15 +4,16 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-unsafe
-
+import copy
+import hashlib
 import logging
 import operator
-from collections import OrderedDict
-from typing import cast, Mapping, Optional
+from collections import Counter, OrderedDict
+from typing import Any, cast, Mapping, Optional
 
 import torch
 from executorch.exir import memory
+from executorch.exir.constant_inputs import ConstantInputs
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.operator.util import _QUANT_PRIMITIVES
@@ -20,13 +21,8 @@ from executorch.exir.passes.insert_write_back_for_buffers_pass import (
     _schema_paired_args,
 )
 from executorch.exir.passes.replace_aten_with_edge_pass import aten_to_edge
-from torch._export.utils import (
-    get_buffer,
-    get_lifted_tensor_constant,
-    get_param,
-    is_lifted_tensor_constant,
-    is_param,
-)
+from executorch.exir.tensor import placeholder_constant, TensorSpec
+from torch._export.utils import is_lifted_tensor_constant, is_param
 from torch._guards import detect_fake_mode
 from torch.export import ExportedProgram
 from torch.export.exported_program import InputKind, InputSpec, TensorArgument
@@ -100,12 +96,18 @@ def get_data(
 
 def is_constant_buffer(program: "ExportedProgram", node: torch.fx.Node) -> bool:
     """Checks if the given node is a constant buffer."""
+    return ConstantInputs.of(program).is_constant_buffer(node)
 
-    if node.target not in program.graph_signature.inputs_to_buffers:
-        return False
-    fqn = program.graph_signature.inputs_to_buffers[node.target]
-    # if the buffer is mutated then record that
-    return fqn not in program.graph_signature.buffers_to_mutate.values()
+
+def _get_buffer(
+    program: ExportedProgram, inputs: ConstantInputs, node: torch.fx.Node
+) -> Optional[torch.Tensor]:
+    fqn = inputs.buffers.get(node.name)
+    if fqn is None:
+        return None
+    if fqn in inputs.non_persistent_buffers:
+        return program.constants[fqn]
+    return program.state_dict[fqn]
 
 
 def get_constant_placeholder_dict(
@@ -114,6 +116,7 @@ def get_constant_placeholder_dict(
     """
     Returns a dictionary of placeholder node -> constant tensor.
     """
+    inputs = ConstantInputs.of(exported_program)
     const_node_to_tensor: OrderedDict[torch.fx.Node, torch.Tensor] = OrderedDict()
     # Before run_decompositions, buffers_to_mutate does not list a buffer that
     # is written in place, so it looks like a constant here.
@@ -121,18 +124,18 @@ def get_constant_placeholder_dict(
     for node in exported_program.graph.find_nodes(op="placeholder"):
         if node in written:
             continue
-        if is_param(exported_program, node):
+        if node.name in inputs.parameters:
+            const_node_to_tensor[node] = exported_program.state_dict[
+                inputs.parameters[node.name]
+            ]
+        elif inputs.is_constant_buffer(node):
             const_node_to_tensor[node] = cast(
-                torch.Tensor, get_param(exported_program, node)
+                torch.Tensor, _get_buffer(exported_program, inputs, node)
             )
-        elif is_constant_buffer(exported_program, node):
-            const_node_to_tensor[node] = cast(
-                torch.Tensor, get_buffer(exported_program, node)
-            )
-        elif is_lifted_tensor_constant(exported_program, node):
-            const_node_to_tensor[node] = cast(
-                torch.Tensor, get_lifted_tensor_constant(exported_program, node)
-            )
+        elif node.name in inputs.lifted_tensor_constants:
+            const_node_to_tensor[node] = exported_program.constants[
+                inputs.lifted_tensor_constants[node.name]
+            ]
     return const_node_to_tensor
 
 
@@ -321,12 +324,10 @@ def get_propagated_const_tensor_dict(
 
 def get_first_user_input(exported_program: ExportedProgram) -> torch.fx.Node:
     """Returns the first user input node in the graph."""
+    user_inputs = set(exported_program.graph_signature.user_inputs)
     first_user_input = None
     for node in exported_program.graph.nodes:
-        if (
-            node.op == "placeholder"
-            and node.name in exported_program.graph_signature.user_inputs
-        ):
+        if node.op == "placeholder" and node.name in user_inputs:
             first_user_input = node
             break
     return first_user_input
@@ -400,14 +401,15 @@ def get_fake_mode(exported_program: ExportedProgram):
 def erase_constant_node(
     exported_program: ExportedProgram,
     node: torch.fx.Node,
+    inputs: Optional[ConstantInputs] = None,
 ) -> None:
     # Remove corresponding tensor from param/constants dict.
-    signature = exported_program.graph_signature
-    if name := signature.inputs_to_parameters.get(node.name, None):
+    inputs = inputs or ConstantInputs.of(exported_program)
+    if name := inputs.parameters.get(node.name, None):
         exported_program.state_dict.pop(name, None)
-    elif name := signature.inputs_to_lifted_tensor_constants.get(node.name, None):
+    elif name := inputs.lifted_tensor_constants.get(node.name, None):
         exported_program.constants.pop(name, None)
-    elif name := signature.inputs_to_buffers.get(node.name, None):
+    elif name := inputs.buffers.get(node.name, None):
         exported_program.constants.pop(name, None)
         exported_program.state_dict.pop(name, None)
 
@@ -426,12 +428,14 @@ def create_constant_nodes_and_return_specs(
 
     fake_mode = get_fake_mode(exported_program)
     first_user_input = get_first_user_input(exported_program)
+    # Erasing nodes leaves the graph signature untouched, so read it once.
+    inputs = ConstantInputs.of(exported_program)
 
     # Iterate over nodes in reverse order.
     for node, prop_constant_tensor in reversed(const_node_to_tensor.items()):
         if all(x in const_node_to_tensor for x in node.users):
             # All users of this constant node are also constant, so we don't need to create a new constant node.
-            erase_constant_node(exported_program, node)
+            erase_constant_node(exported_program, node, inputs)
             continue
 
         if node.op == "placeholder":
@@ -562,3 +566,186 @@ def constant_prop_pass(
     graph_module.recompile()
 
     return exported_program
+
+
+# Ops that only reorder the elements of their input. Applied to a weight, they
+# are what a Linear layer or an explicit `weight.t()` leaves in the graph.
+_TRANSPOSE_TARGETS = {
+    exir_ops.edge.aten.permute_copy.default,
+    exir_ops.edge.aten.t_copy.default,
+    exir_ops.edge.aten.transpose_copy.int,
+}
+
+
+def _storage_hash(storage: torch.UntypedStorage) -> str:
+    data = torch.empty(0, dtype=torch.uint8).set_(storage)
+    return hashlib.sha256(data.numpy()).hexdigest()
+
+
+def _placeholder_hash(tensor: torch.Tensor) -> str:
+    """Hashes the bytes the emitter stores for this constant placeholder."""
+    return _storage_hash(placeholder_constant(tensor).untyped_storage())
+
+
+def _fold_into_copy(
+    program: ExportedProgram, folds: list[tuple[torch.fx.Node, torch.Tensor]]
+) -> ExportedProgram:
+    """
+    Returns a copy of the program in which each (transpose, result) pair is
+    replaced by a constant placeholder that holds the result. The copy has its
+    own graph, signature, state_dict and constants, so the program passed in
+    and every program that shares its dictionaries stay unchanged.
+    """
+    # A deepcopy skips the verifier, which needs meta["val"] on every node.
+    # In-place edits such as strip_taps_ leave it out until to_executorch
+    # re-traces the graph. The memo shares the weights and the example inputs
+    # instead of copying them. A non-leaf example input cannot be deep-copied.
+    shared = [*program.state_dict.values(), *program.constants.values()]
+    shared.append(program.example_inputs)
+    program = copy.deepcopy(program, {id(value): value for value in shared})
+    nodes = {node.name: node for node in program.graph.nodes}
+    first_user_input = get_first_user_input(program)
+    fake_mode = get_fake_mode(program)
+    new_specs: dict[str, InputSpec] = {}
+    for transpose, result in folds:
+        transpose = nodes[transpose.name]
+        source = transpose.args[0]
+        placeholder, fqn = replace_with_constant_node(
+            transpose, result, first_user_input, fake_mode, program
+        )
+        erase_constant_node(program, source)
+        new_specs[placeholder.name] = InputSpec(
+            kind=InputKind.CONSTANT_TENSOR,
+            arg=TensorArgument(name=placeholder.name),
+            target=fqn,
+            persistent=True,
+        )
+    new_specs.update(
+        {spec.arg.name: spec for spec in program.graph_signature.input_specs}
+    )
+    program.graph_signature.input_specs = [
+        new_specs[node.name] for node in program.graph.find_nodes(op="placeholder")
+    ]
+    program.graph_module.recompile()
+    return program
+
+
+def _split_constants(
+    programs: Mapping[str, ExportedProgram],
+) -> tuple[list[torch.Tensor], list[tuple[str, torch.fx.Node, torch.Tensor]]]:
+    """
+    Returns the constants that are not fold candidates, and the (program name,
+    transpose, weight) triples whose transpose may be folded.
+    """
+    kept: list[torch.Tensor] = []
+    candidates: list[tuple[str, torch.fx.Node, torch.Tensor]] = []
+    for name, program in programs.items():
+        trainable = program.graph_signature.backward_signature is not None
+        written = _nodes_written_in_place(program.graph_module)
+        for node, tensor in get_constant_placeholder_dict(program).items():
+            users = list(node.users)
+            if (
+                not trainable
+                # The emitter rejects a constant that is not in host memory.
+                and tensor.device.type == "cpu"
+                and (
+                    is_param(program, node) or is_lifted_tensor_constant(program, node)
+                )
+                and len(users) == 1
+                and users[0].target in _TRANSPOSE_TARGETS
+                and users[0] not in written
+                # Users without a schema include the graph output, delegate
+                # calls, where PropagateDevicePass can fail on a constant
+                # input, and auto_functionalized, which to_executorch turns
+                # into an in-place write that _nodes_written_in_place misses.
+                and all(
+                    getattr(user.target, "_schema", None) is not None
+                    for user in users[0].users
+                )
+            ):
+                candidates.append((name, users[0], tensor))
+            else:
+                kept.append(tensor)
+    return kept, candidates
+
+
+def fold_constant_transposes(
+    programs: Mapping[str, ExportedProgram],
+    constant_methods: Optional[Mapping[str, Any]] = None,
+) -> dict[str, ExportedProgram]:
+    """
+    Returns the programs with each transpose of a parameter or a lifted tensor
+    constant replaced by a constant that holds the transposed values, so the
+    transpose does not run at every inference. A program that changes is
+    returned as a copy, and the programs passed in are not modified.
+
+    A transpose is folded only when the weight has no other user, no constant
+    placeholder that stays in any of the programs and no tensor that a constant
+    method returns holds the same bytes, and every weight with those bytes
+    folds to the same result. The emitter stores equal bytes once, so this
+    keeps the program from growing in the usual case; get_attr tensors,
+    mutated buffers and weights written in place are not compared. Buffers,
+    training programs, graph outputs, delegate inputs and transposes that an op
+    writes in place are left unchanged.
+    """
+    kept, candidates = _split_constants(programs)
+    method_tensors = [
+        t
+        for t in pytree.tree_leaves(dict(constant_methods or {}))
+        if isinstance(t, torch.Tensor)
+    ]
+
+    # Only tensors of the same size can have the same bytes, so a candidate
+    # whose size is unique is folded without hashing anything.
+    candidate_sizes = Counter(tensor.nbytes for _, _, tensor in candidates)
+    kept_sizes = {t.nbytes for t in kept + method_tensors}
+    kept_hashes = {
+        _placeholder_hash(t)
+        for t in kept
+        if t.device.type == "cpu" and t.nbytes in candidate_sizes
+    } | {
+        # The emitter stores what a constant method returns this way.
+        _storage_hash(TensorSpec.from_tensor(t, const=True).storage)
+        for t in method_tensors
+        if t.device.type == "cpu" and t.nbytes in candidate_sizes
+    }
+    accepted: list[int] = []
+    same_bytes: dict[str, list[int]] = {}
+    for i, (_, _, tensor) in enumerate(candidates):
+        if candidate_sizes[tensor.nbytes] == 1 and tensor.nbytes not in kept_sizes:
+            accepted.append(i)
+        else:
+            same_bytes.setdefault(_placeholder_hash(tensor), []).append(i)
+    # Methods that share a weight share its transposed copy too.
+    transposed: dict[tuple[Any, ...], torch.Tensor] = {}
+
+    def result(i: int) -> torch.Tensor:
+        _, transpose, tensor = candidates[i]
+        key = (
+            id(tensor),
+            transpose.target,
+            repr(transpose.args[1:]),
+            repr(transpose.kwargs),
+        )
+        if key not in transposed:
+            with torch.no_grad():
+                transposed[key] = transpose.target(
+                    tensor, *transpose.args[1:], **transpose.kwargs
+                )
+        return transposed[key]
+
+    for source_hash, group in same_bytes.items():
+        if source_hash in kept_hashes:
+            continue
+        if len(group) > 1 and len({_placeholder_hash(result(i)) for i in group}) > 1:
+            continue
+        accepted.extend(group)
+
+    folds: dict[str, list[tuple[torch.fx.Node, torch.Tensor]]] = {}
+    for i in accepted:
+        name, transpose, _ = candidates[i]
+        folds.setdefault(name, []).append((transpose, result(i)))
+    folded = dict(programs)
+    for name, program_folds in folds.items():
+        folded[name] = _fold_into_copy(programs[name], program_folds)
+    return folded

@@ -37,7 +37,7 @@ class ArmCompileSpec(ABC):
     tosa_spec: TosaSpecification
     compiler_flags: list[str] = field(default_factory=list)
     path_for_intermediates: str | None = None
-    tosa_debug_mode: DebugMode | None = None
+    debug_modes: frozenset[DebugMode] = field(default_factory=frozenset)
     preserve_io_quantization: bool = False
     tosa_dev_mode: bool | None = None
 
@@ -45,12 +45,13 @@ class ArmCompileSpec(ABC):
     _COMPILE_FLAGS_KEY = "compile_flags"
     _OUTPUT_FORMAT_KEY = "output_format"
     _DEBUG_ARTIFACT_KEY = "debug_artifact_path"
-    _DEBUG_MODE_KEY = "dump_debug_info"
+    _LEGACY_DEBUG_MODE_KEY = "dump_debug_info"
+    _DEBUG_MODES_KEY = "debug_modes"
     _TRANSFORM_PIPELINE_CONFIG_KEY = "transform_pipeline_config"
     _PRESERVE_IO_QUANT_KEY = "preserve_io_quantization"
     _TOSA_DEV_MODE = "tosa_sw_dev_mode"
 
-    def _set_compile_specs(
+    def _set_compile_specs(  # nosec B107
         self,
         tosa_spec: TosaSpecification,
         compiler_flags: list[str],
@@ -64,7 +65,9 @@ class ArmCompileSpec(ABC):
         self.tosa_spec = tosa_spec
         self.compiler_flags = compiler_flags
         self.path_for_intermediates = path_for_intermediates
-        self.tosa_debug_mode = tosa_debug_mode
+        self.debug_modes = (
+            frozenset() if tosa_debug_mode is None else frozenset({tosa_debug_mode})
+        )
         self._pipeline_config = pipeline_config
         self.preserve_io_quantization = preserve_io_quantization
         self._warn_if_redundant_preserve_io_quantization()
@@ -77,6 +80,7 @@ class ArmCompileSpec(ABC):
         compiler_flags: list[str] | None = None
         path_for_intermediates: str | None = None
         tosa_debug_mode: ArmCompileSpec.DebugMode | None = None
+        debug_modes: list[ArmCompileSpec.DebugMode] | None = None
         pipeline_config: ArmPassPipelineConfig | None = None
         preserve_io_quantization: bool = False
         tosa_dev_mode: bool | None = None
@@ -110,12 +114,16 @@ class ArmCompileSpec(ABC):
                         "More than one debug artifact path entry in compile spec."
                     )
                 path_for_intermediates = val
-            elif key == ArmCompileSpec._DEBUG_MODE_KEY:
+            elif key == ArmCompileSpec._LEGACY_DEBUG_MODE_KEY:
                 if tosa_debug_mode is not None:
                     raise ValueError(
                         "More than one tosa_debug_mode entry in compile spec."
                     )
-                tosa_debug_mode = ArmCompileSpec.DebugMode[val]
+                tosa_debug_mode = cls.DebugMode[val]
+            elif key == ArmCompileSpec._DEBUG_MODES_KEY:
+                if debug_modes is not None:
+                    raise ValueError("More than one debug_modes entry in compile spec.")
+                debug_modes = [cls.DebugMode[name] for name in val.split(",")]
             elif key == ArmCompileSpec._TRANSFORM_PIPELINE_CONFIG_KEY:
                 if pipeline_config is not None:
                     raise ValueError(
@@ -150,11 +158,15 @@ class ArmCompileSpec(ABC):
             tosa_spec=tosa_spec,
             compiler_flags=compiler_flags,
             path_for_intermediates=path_for_intermediates,
-            tosa_debug_mode=tosa_debug_mode,
             pipeline_config=pipeline_config,
             preserve_io_quantization=preserve_io_quantization,
             tosa_dev_mode=tosa_dev_mode,
         )
+        if debug_modes is None:
+            debug_modes = []
+        if tosa_debug_mode is not None:
+            debug_modes.append(tosa_debug_mode)
+        compile_spec.dump_debug_info(debug_modes)
         cls._from_list_hook(compile_spec, unknown_specs)
         compile_spec._validate()
         return compile_spec
@@ -203,15 +215,26 @@ class ArmCompileSpec(ABC):
                 )
             )
 
-        if self.tosa_debug_mode is not None:
-            if not self.path_for_intermediates:
-                raise ValueError(
-                    "dump_debug_info() must be used in conjunction with dump_intermediate_artifacts_to()"
-                )
+        if self.debug_modes and not self.path_for_intermediates:
+            raise ValueError(
+                "dump_debug_info() must be used in conjunction with dump_intermediate_artifacts_to()"
+            )
 
+        tosa_debug_mode = self.tosa_debug_mode
+        if tosa_debug_mode is not None:
             compile_spec.append(
                 CompileSpec(
-                    ArmCompileSpec._DEBUG_MODE_KEY, self.tosa_debug_mode.name.encode()
+                    ArmCompileSpec._LEGACY_DEBUG_MODE_KEY, tosa_debug_mode.name.encode()
+                )
+            )
+
+        if self.debug_modes:
+            compile_spec.append(
+                CompileSpec(
+                    ArmCompileSpec._DEBUG_MODES_KEY,
+                    ",".join(
+                        mode.name for mode in self.DebugMode if mode in self.debug_modes
+                    ).encode(),
                 )
             )
 
@@ -309,14 +332,39 @@ class ArmCompileSpec(ABC):
         self.path_for_intermediates = output_path
         return self
 
-    def dump_debug_info(self, debug_mode: DebugMode | None):
+    @property
+    def tosa_debug_mode(self) -> DebugMode | None:
+        """Return the selected TOSA artifact format."""
+        tosa_modes = self.debug_modes & {self.DebugMode.JSON, self.DebugMode.TOSA}
+        return next(iter(tosa_modes), None)
+
+    @tosa_debug_mode.setter
+    def tosa_debug_mode(self, debug_mode: DebugMode | None) -> None:
+        self.debug_modes = self.debug_modes - {self.DebugMode.JSON, self.DebugMode.TOSA}
+        if debug_mode is not None:
+            self.debug_modes |= {debug_mode}
+
+    def dump_debug_info(self, debug_mode: DebugMode | list[DebugMode] | None):
         """Dump debugging information into the intermediates path.
 
         Args:
-            debug_mode: The debug mode to use for dumping debug information.
+            debug_mode (DebugMode | list[DebugMode] | None): The debug mode
+                or modes to use for dumping debug information.
 
         """
-        self.tosa_debug_mode = debug_mode
+        if debug_mode is None:
+            selected_modes: list[ArmCompileSpec.DebugMode] = []
+        else:
+            selected_modes = (
+                debug_mode if isinstance(debug_mode, list) else [debug_mode]
+            )
+        if not all(isinstance(mode, self.DebugMode) for mode in selected_modes):
+            raise TypeError("Expected DebugMode values.")
+        modes = frozenset(selected_modes)
+        tosa_modes = modes & {self.DebugMode.JSON, self.DebugMode.TOSA}
+        if len(tosa_modes) > 1:
+            raise ValueError("Select either JSON or TOSA debug output.")
+        self.debug_modes = modes
         return self
 
     def _set_tosa_dev_mode(self, tosa_dev_mode: bool):

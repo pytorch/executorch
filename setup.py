@@ -173,6 +173,7 @@ def _minimal_cmake_flags() -> List[str]:
         "-DEXECUTORCH_BUILD_VULKAN=OFF",
         "-DEXECUTORCH_BUILD_XNNPACK=OFF",
         "-DEXECUTORCH_BUILD_CMSIS_NN_PYBINDS=OFF",
+        "-DEXECUTORCH_BUILD_ESP_NN_PYBINDS=OFF",
     ]
 
 
@@ -330,10 +331,11 @@ def _top_level_package_dirs() -> FrozenSet[str]:
     return frozenset(entry.name for entry in root.iterdir() if entry.is_dir())
 
 
-# Named only by a workflow or by a documented command, so no import reaches them. Listed here
+# Named only by a workflow, subprocess or documented command, so no import reaches them. Listed here
 # rather than scanned from .github, which a source distribution does not carry; a test re-derives
 # the list so it cannot drift.
 _CI_ENTRY_POINTS = (
+    "executorch.backends.arm.test.tosa_reference_model_runner",
     "executorch.backends.cuda.batching.test.export_toy_decoder",
     "executorch.backends.mlx.test.run_all_tests",
     "executorch.backends.mlx.test.test_sample",
@@ -1134,8 +1136,6 @@ def _torchao_requirement() -> str:
 
     torch_url = install_utils.determine_torch_url(module.TORCH_URL_BASE)
     version = module.get_torchao_version(torch_url)
-    if torch_url.endswith("/cu134") and not module.torchao_from_source():
-        version = module.CU134_TORCHAO_NIGHTLY_VERSION
     major, minor = (int(part) for part in version.split(".")[:2])
     return f"torchao>={version},<{major}.{minor + 1}"
 
@@ -2908,12 +2908,14 @@ class CustomBuild(build):
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_VULKAN"):
                 cmake_build_args += ["--target", "vulkan_backend"]
-                # VGF can configure the registry target without linking it.
-                # Only Vulkan requires this DSO in the Python wheel today.
+            if cmake_cache.is_enabled("EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED"):
                 cmake_build_args += ["--target", "executorch_vulkan_shared_runtime"]
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_CMSIS_NN_PYBINDS"):
                 cmake_build_args += ["--target", "cmsis_nn"]
+
+            if cmake_cache.is_enabled("EXECUTORCH_BUILD_ESP_NN_PYBINDS"):
+                cmake_build_args += ["--target", "_esp_nn_scratch"]
 
             if cmake_cache.is_enabled("EXECUTORCH_BUILD_CUDA"):
                 # The stream helper is not named here: the delegate links it PUBLIC, so
@@ -3250,14 +3252,12 @@ setup(
                         "EXECUTORCH_COREML_DELEGATE_LIBRARY_BUILT",
                     ],
                 ),
-                # The Vulkan delegate requires one shared registry DSO even
-                # when its own library is static. VGF currently configures this
-                # target but does not use it, so do not ship it for VGF-only wheels.
+                # Both delegates need one registry DSO.
                 BuiltFile(
                     src_dir="%CMAKE_CACHE_DIR%/backends/vulkan_shared/%BUILD_TYPE%/",
                     src_name=get_dynamic_lib_name("executorch_vulkan_shared_runtime"),
                     dst="executorch/lib/",
-                    dependent_cmake_flags=["EXECUTORCH_BUILD_VULKAN"],
+                    dependent_cmake_flags=["EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED"],
                 ),
                 BuiltFile(
                     src_dir="%CMAKE_CACHE_DIR%/backends/apple/coreai/",
@@ -3327,6 +3327,19 @@ setup(
                         "EXECUTORCH_BUILD_CMSIS_NN_PYBINDS",
                     ],
                 ),
+                *[
+                    BuiltExtension(
+                        src=(
+                            f"_esp_nn_scratch_{profile}.cp*"
+                            if _is_windows()
+                            else f"_esp_nn_scratch_{profile}.*"
+                        ),
+                        src_dir="backends/espressif/scratch/%BUILD_TYPE%/",
+                        modpath=f"executorch.backends.espressif._esp_nn_scratch_{profile}",
+                        dependent_cmake_flags=["EXECUTORCH_BUILD_ESP_NN_PYBINDS"],
+                    )
+                    for profile in ("esp32s3", "riscv_pie", "generic", "ansi")
+                ],
                 BuiltExtension(
                     src="extension/llm/runner/_llm_runner.*",  # @lint-ignore https://github.com/pytorch/executorch/blob/cb3eba0d7f630bc8cec0a9cc1df8ae2f17af3f7a/scripts/lint_xrefs.sh
                     modpath="executorch.extension.llm.runner._llm_runner",

@@ -101,24 +101,24 @@ def define_common_targets():
         visibility = ["PUBLIC"],
     )
 
-    # Reference decoding of GGUF K-quant PackedQuant codecs, for correctness
+    # Reference decoding of GGUF PackedQuant codecs, for correctness
     # testing and as a temporary engine fallback; not a performance path.
     runtime.cxx_library(
-        name = "reference_gguf_kquant",
+        name = "reference_gguf_quant",
         srcs = [
-            "utils/ReferenceGgufKQuant.cpp",
+            "utils/ReferenceGgufQuant.cpp",
         ],
         exported_headers = [
-            "utils/ReferenceGgufKQuant.h",
+            "utils/ReferenceGgufQuant.h",
         ],
         visibility = ["//executorch/backends/native/..."],
     )
 
     runtime.cxx_test(
-        name = "reference_gguf_kquant_test",
-        srcs = ["test/ReferenceGgufKQuantTest.cpp"],
+        name = "reference_gguf_quant_test",
+        srcs = ["test/ReferenceGgufQuantTest.cpp"],
         deps = [
-            ":reference_gguf_kquant",
+            ":reference_gguf_quant",
             # ggml's own dequantization is the oracle.
             "fbsource//third-party/llama.cpp:ggml_base",
         ],
@@ -132,6 +132,53 @@ def define_common_targets():
             ":runtime",
             "//executorch/backends/native/runtime/deserialize:deserialize_error",
         ],
+    )
+
+    # The names a package's optional annotations.json gives, resolved per
+    # method. No engine dependency, so orchestration code can use it.
+    runtime.cxx_library(
+        name = "annotations",
+        srcs = ["Annotations.cpp"],
+        exported_headers = ["Annotations.h"],
+        exported_deps = [
+            ":method",
+            "//executorch/backends/native/runtime/deserialize:package",
+        ],
+        deps = [
+            "//executorch/backends/native/runtime/deserialize:deserialize_error",
+            "//executorch/backends/native/runtime/deserialize:json",
+            "//executorch/backends/native/runtime/deserialize:limits",
+        ],
+        visibility = ["PUBLIC"],
+    )
+
+    runtime.cxx_test(
+        name = "annotations_test",
+        srcs = ["test/AnnotationsTest.cpp"],
+        deps = [
+            ":annotations",
+            "//executorch/backends/native/runtime/deserialize:deserialize_error",
+            "//executorch/backends/native/runtime/deserialize:limits",
+            "//executorch/backends/native/runtime/deserialize:owned_bytes",
+            "//executorch/backends/native/runtime/deserialize:package_test_data",
+        ],
+    )
+
+    # Binds the constants a package imports to the base package that stores
+    # them, resolving their names through the base's annotations.
+    runtime.cxx_library(
+        name = "imports",
+        srcs = ["Imports.cpp"],
+        exported_headers = ["Imports.h"],
+        exported_deps = [
+            ":runtime",
+            "//executorch/backends/native/runtime/deserialize:package",
+        ],
+        deps = [
+            ":annotations",
+            ":validation",
+        ],
+        visibility = ["PUBLIC"],
     )
 
     # A named method: one top-level Graph plus its stateful signature bindings
@@ -148,6 +195,22 @@ def define_common_targets():
             "//executorch/backends/native/runtime/graph:value",
         ],
         visibility = ["//executorch/backends/native/..."],
+    )
+
+    # Header-only: the off-graph KV cache a method's update_and_attend calls
+    # need, for the LLM runners and executors that build it.
+    runtime.cxx_library(
+        name = "offgraph_cache",
+        exported_headers = [
+            "OffGraphCache.h",
+        ],
+        exported_deps = [
+            ":method",
+            "//executorch/backends/native/runtime/deserialize:package",
+            "//executorch/extension/llm/cache:kv_cache",
+            "//executorch/extension/llm/runner:constants",
+        ],
+        visibility = ["PUBLIC"],
     )
 
     runtime.cxx_library(

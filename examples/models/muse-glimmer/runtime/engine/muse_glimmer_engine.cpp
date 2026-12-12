@@ -22,8 +22,10 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #ifdef EXECUTORCH_BUILD_CUDA
@@ -46,6 +48,31 @@ using ::executorch::runtime::Error;
 using ::executorch::runtime::EValue;
 using ::executorch::runtime::Result;
 using SizesType = executorch::aten::SizesType;
+
+Error validate_muse_glimmer_image_tokens(
+    const ::tokenizers::Tokenizer& tokenizer) {
+  for (const auto& [piece, expected] :
+       std::initializer_list<std::pair<const char*, uint64_t>>{
+           {"<|patch|>", kMuseGlimmerImagePatchTokenId},
+           {"<|image_start|>", kMuseGlimmerImageStartTokenId},
+           {"<|image_end|>", kMuseGlimmerImageEndTokenId},
+       }) {
+    auto token_id = tokenizer.piece_to_id(piece);
+    ET_CHECK_OR_RETURN_ERROR(
+        token_id.ok(),
+        InvalidArgument,
+        "Vision artifact needs a tokenizer with a %s token",
+        piece);
+    ET_CHECK_OR_RETURN_ERROR(
+        *token_id == expected,
+        InvalidArgument,
+        "Tokenizer maps %s to %" PRIu64 ", expected %" PRIu64,
+        piece,
+        static_cast<uint64_t>(*token_id),
+        expected);
+  }
+  return Error::Ok;
+}
 
 ::tokenizers::Result<std::vector<uint64_t>> tokenize_muse_glimmer_prompt(
     const ::tokenizers::Tokenizer& tokenizer,
@@ -84,10 +111,12 @@ using SizesType = executorch::aten::SizesType;
     return after.error();
   }
   tokens.insert(tokens.end(), before->begin(), before->end());
+  tokens.push_back(kMuseGlimmerImageStartTokenId);
   tokens.insert(
       tokens.end(),
       static_cast<size_t>(*image_tokens),
       kMuseGlimmerImagePatchTokenId);
+  tokens.push_back(kMuseGlimmerImageEndTokenId);
   tokens.insert(tokens.end(), after->begin(), after->end());
   return tokens;
 }
@@ -1016,7 +1045,7 @@ class MuseGlimmerSession : public LLMSession,
     if (!valid_temperature(temperature)) {
       return Error::InvalidArgument;
     }
-    temp_val_ = (temperature <= 0.0f) ? 1e-6f : temperature;
+    temp_val_ = temperature > 0.0f ? temperature : 0.0f;
     if (cudaMemcpy(
             temp_tensor_dev_->mutable_data_ptr(),
             &temp_val_,
@@ -1219,7 +1248,7 @@ class MuseGlimmerSession : public LLMSession,
 #endif
   int session_token_ = kMuseGlimmerNoMutableSession;
 #ifdef EXECUTORCH_BUILD_CUDA
-  float temp_val_ = 1e-6f;
+  float temp_val_ = 0.0f;
   executorch::aten::Device cuda_device_ =
       executorch::aten::Device(executorch::aten::DeviceType::CUDA, 0);
   TensorPtr decode_tokens_dev_;
@@ -1304,20 +1333,10 @@ Result<std::unique_ptr<MuseGlimmerEngine>> MuseGlimmerEngine::create(
     return metadata_result.error();
   }
 
-  // Validate the patch token only for vision artifacts; text-only tokenizers
-  // may omit it.
+  // Validate image tokens only for vision artifacts; text-only tokenizers
+  // may omit them.
   if (has_vision) {
-    auto patch_id = tokenizer->piece_to_id("<|patch|>");
-    ET_CHECK_OR_RETURN_ERROR(
-        patch_id.ok(),
-        InvalidArgument,
-        "Vision artifact needs a tokenizer with a <|patch|> token");
-    ET_CHECK_OR_RETURN_ERROR(
-        *patch_id == kMuseGlimmerImagePatchTokenId,
-        InvalidArgument,
-        "Tokenizer maps <|patch|> to %" PRIu64 ", expected %" PRIu64,
-        static_cast<uint64_t>(*patch_id),
-        kMuseGlimmerImagePatchTokenId);
+    ET_CHECK_OK_OR_RETURN_ERROR(validate_muse_glimmer_image_tokens(*tokenizer));
   }
 
   auto eos_ids = get_eos_ids(tokenizer.get(), meta_module.get());

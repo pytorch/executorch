@@ -40,7 +40,6 @@ def reseed_model_per_test_run():
 
 @pytest.mark.parametrize("channels_last", [False, True])
 def test_mobilenet_v3_mse_cpu_vs_npu(
-    mocker,
     request,
     channels_last,
     use_qat,
@@ -96,7 +95,6 @@ def test_mobilenet_v3_mse_cpu_vs_npu(
         dataset_creator=dataset_creator,
         output_comparator=comparator,
         reference_input_spec=[ref_input_spec],
-        mocker=mocker,
         use_qat=use_qat,
         train_fn=train_fn,
     )
