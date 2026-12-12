@@ -33,6 +33,8 @@ using muse_glimmer_abi::tensor_abi;
 using runtime::Error;
 constexpr const char* kDecoder = "forward_from_embeddings";
 constexpr const char* kBackend = "MLXBackend";
+// The text decoder casts zero-based positions to FP32 before computing RoPE.
+constexpr int64_t kMaxExactFp32PositionCount = int64_t{1} << 24;
 
 Error check_mlx_backends(const runtime::MethodMeta& meta) {
   return muse_glimmer_abi::check_backends(meta, kBackend);
@@ -162,14 +164,14 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         width > context) {
       return Error::InvalidProgram;
     }
-    if (config.max_session_tokens > context) {
-      ET_LOG(
-          Error,
-          "Muse Glimmer requested context %d exceeds exported context %lld",
-          config.max_session_tokens,
-          static_cast<long long>(context));
-      return Error::InvalidProgram;
-    }
+    const int64_t position_limit =
+        std::max(context, kMaxExactFp32PositionCount);
+    ET_CHECK_OR_RETURN_ERROR(
+        config.max_session_tokens <= position_limit,
+        InvalidArgument,
+        "Muse Glimmer requested context %d exceeds position limit %lld",
+        config.max_session_tokens,
+        static_cast<long long>(position_limit));
     ET_ASSIGN_OR_RETURN(meta, module->method_meta(kDecoder));
     const bool target_taps = names.count("draft_forward") != 0;
     if (meta.num_inputs() != 3 || meta.num_outputs() != (target_taps ? 2 : 1)) {
@@ -418,6 +420,13 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
             config.max_sessions));
     executor->dflash_ = std::move(dflash);
     executor->target_taps_ = target_taps;
+    if (session_capacity > context) {
+      ET_LOG(
+          Info,
+          "Warning: Muse Glimmer context %d exceeds checkpoint context %lld; model quality beyond that range is not guaranteed",
+          session_capacity,
+          static_cast<long long>(context));
+    }
     return MuseGlimmerBackend{std::move(executor), spec};
 #if ET_HAS_EXCEPTIONS
   } catch (const std::exception& error) {
