@@ -109,6 +109,16 @@ enum class ET_EXPERIMENTAL SamplingDraws {
   kPositional,
 };
 
+// Which cuts a draw at a temperature applies when top_k and top_p are set.
+enum class ET_EXPERIMENTAL SamplingCuts {
+  // Sampler's: top-k alone when it is set, else top-p.
+  kSampler,
+  // Top-k on the logits, then top-p over the renormalized top-k
+  // distribution at temperature 1, then the temperature over the tokens
+  // left, then the coin. Host draws of float logits only.
+  kTopKThenTopP,
+};
+
 class ET_EXPERIMENTAL SessionTable {
  public:
   // `control` must outlive the table. `max_sessions` counts every resident
@@ -118,7 +128,8 @@ class ET_EXPERIMENTAL SessionTable {
       int max_sessions,
       int max_session_tokens,
       std::int32_t vocab_size,
-      SamplingDraws draws = SamplingDraws::kSequential);
+      SamplingDraws draws = SamplingDraws::kSequential,
+      SamplingCuts cuts = SamplingCuts::kSampler);
   ~SessionTable();
 
   SessionTable(const SessionTable&) = delete;
@@ -175,6 +186,7 @@ class ET_EXPERIMENTAL SessionTable {
   // The session's next row for a device sampler. Draws the coin from the same
   // seeded generator, in the same order, as the host sampler would, so a seed
   // reproduces a generation either way; a greedy row draws none, as on host.
+  // Refused under kTopKThenTopP, whose cuts a device sampler does not make.
   std::optional<DeviceSamplingRow> device_sampling(
       SessionId session,
       std::optional<Position> position = std::nullopt);
@@ -198,12 +210,16 @@ class ET_EXPERIMENTAL SessionTable {
   };
 
   std::optional<SessionId> publish(std::int32_t seq_id, Position position);
+  float next_draw(Session& session, Position position) const;
 
   cache::BatchControl& ctl_;
   const int max_sessions_;
   const int max_session_tokens_;
   const std::int32_t vocab_size_;
   const SamplingDraws draws_;
+  const SamplingCuts cuts_;
+  // kTopKThenTopP's candidates, reused across draws.
+  std::vector<std::pair<float, Token>> candidates_;
   SessionId next_session_ = 1;
   std::unordered_map<SessionId, Session> sessions_;
 };

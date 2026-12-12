@@ -1175,6 +1175,25 @@ TEST_F(NativeExecutorTest, SampledDrawsDependOnlyOnTheSeedAndPosition) {
   EXPECT_TRUE(executor_->commit(session, {}));
 }
 
+// Native cuts top-k, then top-p. With top_k 4 and top_p 0.25 the nucleus of
+// these logits is token 1 alone (0.29 of the top-4 mass); top-k alone, the
+// default Sampler's cuts, would draw tokens 2 to 4 about 71% of the time.
+TEST_F(NativeExecutorTest, DrawsCutTopKThenTopP) {
+  const size_t vocab = executor_->vocab_size();
+  ASSERT_GT(vocab, 4u);
+  std::vector<float> logits(vocab, -30.0f);
+  logits[1] = 1.0f;
+  logits[2] = 0.9f;
+  logits[3] = 0.8f;
+  logits[4] = 0.7f;
+  const batching::SessionId session =
+      open({.temperature = 1.0f, .top_p = 0.25f, .top_k = 4}, 5);
+  for (batching::Position p = 0; p < 200; ++p) {
+    std::vector<float> row = logits;
+    ASSERT_EQ(executor_->sample(session, row.data(), p), Token{1}) << p;
+  }
+}
+
 // A clone continues exactly as its source does, and a prompt wider than the
 // method runs as several forwards.
 TEST_F(NativeExecutorTest, ClonesContinueLikeTheirSource) {
