@@ -82,8 +82,19 @@ class Module {
    * @param[in] share_memory_arenas When true, all methods loaded by this Module
    * share the same memory-planned buffers for mem_id=1 (activation memory)
    * and mem_id=2 (shared mutable buffer memory), sized to the max
-   * across all methods. mem_id>2 indicates a custom memory plan, and those
-   * receive fresh memory buffers. share_memory_arenas is required for models
+   * across all methods. In a version 1 program, each of the two is allocated
+   * on the device that the methods plan it on, and if methods plan one of them
+   * on different devices, Module cannot share them, and every method fails to
+   * load (NotSupported). A version 0 program keeps each method's own data in
+   * its device memory, so its methods with device memory fail to load
+   * (NotSupported).
+   * Load every method before running any of them, since a method that stores
+   * initial data for a shared buffer writes it at load. Module does not wait
+   * for the device after a call, so call methods that share device memory
+   * from one thread, or synchronize the device before calling from another
+   * thread. mem_id>2 holds a custom memory plan or the arenas of other
+   * devices, and those receive fresh memory buffers, on the host or on their
+   * device. share_memory_arenas is required for models
    * exported with share_mutable_buffers=true, where methods access shared
    * mutable state (e.g., set/get state). When enabled, outputs from one method
    * may be invalidated by executing another method, since their output tensors
@@ -747,7 +758,7 @@ class Module {
       const ET_RUNTIME_NAMESPACE::MethodMeta& method_meta);
   runtime::Result<std::vector<size_t>> get_mem_planned_buffer_sizes(
       const std::string& method_name);
-  runtime::Result<std::vector<size_t>> get_max_mem_planned_buffer_sizes();
+  runtime::Error make_shared_arenas();
 
   struct MethodHolder {
     std::unique_ptr<PlannedMemory> planned_memory;
@@ -769,6 +780,9 @@ class Module {
   std::vector<std::unique_ptr<NamedDataMap>> named_data_maps_;
   std::unique_ptr<NamedDataMap> merged_data_map_;
   std::vector<std::vector<uint8_t>> shared_arenas_;
+  /// Indexed like shared_arenas_. An arena that methods plan on a device lives
+  /// here, and its entry in shared_arenas_ stays empty.
+  std::vector<runtime::DeviceMemoryBuffer> shared_device_arenas_;
   ET_DEPRECATED std::vector<uint8_t> debug_buffer_;
   // Module-owned deep-copy of the backend options most recently installed
   // via load(LoadBackendOptionsMap, ...). `backend_options_storage_` owns

@@ -57,7 +57,8 @@ class ExecutorchBackendConfig:
     passes: List[PassType] = field(default_factory=list)
 
     # A single memory planning pass can be defined for all the programs in the
-    # EdgeProgramManager or can be defined per program.
+    # EdgeProgramManager or can be defined per program. to_executorch calls
+    # reset() on each MemoryPlanningPass before planning, so one can be reused.
     memory_planning_pass: Union[PassType, Dict[str, PassType]] = MemoryPlanningPass()
 
     # A single propagate device config can be defined for all the programs in the
