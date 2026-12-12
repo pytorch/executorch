@@ -4,13 +4,18 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+#include <executorch/backends/native/runtime/engine/ggml/GgmlBackendReportJson.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -19,6 +24,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <latch>
 #include <limits>
 #include <map>
 #include <memory>
@@ -29,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -39,61 +47,56 @@
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlExecutor.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlTypes.h>
 #include <executorch/backends/native/runtime/native_graph_generated.h>
+#include <executorch/backends/native/test/runtime/TestProgram.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
+#include <executorch/extension/llm/cache/kv_codec.h>
 #include <executorch/runtime/backend/options.h>
+#include <executorch/runtime/platform/runtime.h>
 #include <flatbuffers/flatbuffers.h>
+#include <ggml-backend.h>
 #include <ggml.h>
 #include <gtest/gtest.h>
+
+#ifndef PTN_GGML_TEST_DEVICE_GPU
+#include <executorch/backends/native/runtime/engine/ggml/GgmlEngineFlags.h>
+#include <gflags/gflags.h>
+#endif
 
 namespace ptn {
 namespace {
 
+class RuntimeEnvironment final : public ::testing::Environment {
+ public:
+  void SetUp() override {
+    executorch::runtime::runtime_init();
+  }
+};
+
+[[maybe_unused]] auto* const runtime_environment =
+    ::testing::AddGlobalTestEnvironment(new RuntimeEnvironment);
+
 namespace fbs = ::native_backend;
 
-flatbuffers::Offset<
-    flatbuffers::Vector<flatbuffers::Offset<flatbuffers::String>>>
-create_strings(
-    flatbuffers::FlatBufferBuilder& builder,
-    const std::vector<std::string>& values) {
-  std::vector<flatbuffers::Offset<flatbuffers::String>> strings;
-  strings.reserve(values.size());
-  for (const std::string& value : values) {
-    strings.push_back(builder.CreateString(value));
-  }
-  return builder.CreateVector(strings);
-}
+using testing::BoolValue;
+using testing::create_none_arg;
+using testing::create_strings;
+using testing::create_tensor_arg;
+using testing::create_tensor_meta;
+using testing::float_constants_header;
+using testing::FloatConstant;
+using testing::iota_floats;
+using testing::kQ4KBlockBytes;
+using testing::load_program;
+using testing::make_float_constant_package;
+using testing::make_package;
+using testing::TestArg;
+using testing::TestOptionalTensors;
+using testing::TestProgram;
 
-flatbuffers::Offset<fbs::TensorMeta> create_tensor_meta(
-    flatbuffers::FlatBufferBuilder& builder,
-    fbs::ScalarType dtype,
-    const std::vector<int64_t>& shape,
-    flatbuffers::Offset<fbs::QuantSpec> quant = 0) {
-  std::vector<flatbuffers::Offset<fbs::Dim>> sizes;
-  sizes.reserve(shape.size());
-  for (const int64_t size : shape) {
-    sizes.push_back(fbs::CreateDim(builder, size, size));
-  }
-  return fbs::CreateTensorMeta(
-      builder, dtype, builder.CreateVector(sizes), 0, quant);
-}
-
-flatbuffers::Offset<fbs::Argument> create_tensor_arg(
-    flatbuffers::FlatBufferBuilder& builder,
-    const char* name) {
-  const auto value = fbs::CreateTensorArgDirect(builder, name);
-  return fbs::CreateArgument(
-      builder, fbs::ArgumentValue::TensorArg, value.Union());
-}
-
-flatbuffers::Offset<fbs::Argument> create_none_arg(
-    flatbuffers::FlatBufferBuilder& builder) {
-  const auto value = fbs::CreateNoneArg(builder);
-  return fbs::CreateArgument(
-      builder, fbs::ArgumentValue::NoneArg, value.Union());
-}
-
-constexpr size_t kQ4KBlockBytes = 144;
 constexpr size_t kQ4_0BlockBytes = 18;
 constexpr size_t kQ8_0BlockBytes = 34;
 
@@ -254,433 +257,20 @@ std::vector<uint8_t> make_linear_program(
 }
 
 // For tests of quantized linears whose activation numerics aren't under test.
-constexpr GgmlEngineOptions kAllowActivationQuant{
+const GgmlEngineOptions kAllowActivationQuant{
     .dequantize_weight_only_for_testing = false};
 
-// `weight_key` names the packaged block; `aliases` maps other keys to it.
 std::unique_ptr<GgmlEngineContext> make_context(
     GgmlEngineHost& host,
     const std::vector<uint8_t>& program_bytes,
     const EngineContextOptions& options = {},
     const std::string& weight_key = "weight",
     const std::string& aliases = "") {
-  // One block_q4_K: d = 1.0 (fp16), dmin = 0, every sub-block scale 1 and
-  // min 0, and nibbles 1 (low) / 2 (high), so half the weights are 1 and
-  // half are 2.
-  std::vector<uint8_t> packed_weight(kQ4KBlockBytes, 0x21);
-  std::fill_n(packed_weight.begin(), 16, uint8_t{0});
-  packed_weight[1] = 0x3C;
-  std::fill_n(packed_weight.begin() + 4, 4, uint8_t{1});
-  std::fill_n(packed_weight.begin() + 12, 4, uint8_t{1});
-  std::vector<uint8_t> safetensors = testing::make_safetensors(
-      "{\"" + weight_key +
-          R"(":{"dtype":"U8","shape":[144],"data_offsets":[0,144]}})",
-      packed_weight.size());
-  std::copy(
-      packed_weight.begin(),
-      packed_weight.end(),
-      safetensors.end() - packed_weight.size());
-  std::vector<testing::StoredMember> entries = {
-      {kProgramEntry, program_bytes},
-      {kSafeTensorsEntry, std::move(safetensors)},
-  };
-  if (!aliases.empty()) {
-    entries.push_back(
-        {kAliasesEntry, std::vector<uint8_t>(aliases.begin(), aliases.end())});
-  }
-  auto package = std::make_shared<const Package>(
-      Package::load(OwnedBytes::from_vector(testing::make_zip(entries))));
-  auto program = std::make_shared<const Program>(
-      Program::load(program_bytes.data(), program_bytes.size()));
   return host.create_ggml_context(
-      std::move(program), std::move(package), options);
+      load_program(program_bytes),
+      make_package(program_bytes, weight_key, aliases),
+      options);
 }
-
-// A bool argument, wrapped so that string literals never convert to it.
-struct BoolValue {
-  bool value = false;
-};
-
-// An optional tensor list: a tensor name per entry, or nullopt for None.
-using TestOptionalTensors = std::vector<std::optional<std::string>>;
-
-// A tensor (by name), an int, a float, an int list, None, a bool, or an
-// optional tensor list.
-using TestArg = std::variant<
-    std::string,
-    int64_t,
-    double,
-    std::vector<int64_t>,
-    std::monostate,
-    BoolValue,
-    TestOptionalTensors>;
-
-// A one-method program assembled value by value; every node's output value
-// carries the node's name.
-class TestProgram {
- public:
-  void input(
-      const std::string& name,
-      fbs::ScalarType dtype,
-      const std::vector<int64_t>& shape,
-      const char* packed_codec = nullptr) {
-    const auto quant = packed_codec == nullptr
-        ? flatbuffers::Offset<fbs::QuantSpec>()
-        : fbs::CreateQuantSpec(
-              builder_,
-              fbs::QuantScheme::PackedQuant,
-              fbs::CreatePackedQuantDirect(builder_, packed_codec).Union());
-    placeholder(name, create_tensor_meta(builder_, dtype, shape, quant));
-    inputs_.push_back(name);
-  }
-
-  void buffer(
-      const std::string& name,
-      const std::vector<int64_t>& shape,
-      fbs::ScalarType dtype = fbs::ScalarType::FLOAT) {
-    placeholder(name, create_tensor_meta(builder_, dtype, shape));
-    buffers_.push_back(fbs::CreateMutableBufferSpecDirect(
-        builder_, name.c_str(), name.c_str()));
-  }
-
-  // A buffer whose initial value is the package's constant `name`, written by
-  // this method if `mutated`.
-  void persistent_buffer(
-      const std::string& name,
-      const std::vector<int64_t>& shape,
-      bool mutated) {
-    const auto meta =
-        create_tensor_meta(builder_, fbs::ScalarType::FLOAT, shape);
-    placeholder(name, meta);
-    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_,
-        name.c_str(),
-        name.c_str(),
-        meta,
-        fbs::InputKind::BUFFER,
-        mutated));
-  }
-
-  // A float constant whose bytes are the package's `name`.
-  void float_constant(
-      const std::string& name,
-      const std::vector<int64_t>& shape) {
-    const auto meta =
-        create_tensor_meta(builder_, fbs::ScalarType::FLOAT, shape);
-    placeholder(name, meta);
-    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_,
-        name.c_str(),
-        name.c_str(),
-        meta,
-        fbs::InputKind::CONSTANT_TENSOR));
-  }
-
-  // An int64 constant whose bytes are the package's `name`.
-  void long_constant(
-      const std::string& name,
-      const std::vector<int64_t>& shape) {
-    const auto meta =
-        create_tensor_meta(builder_, fbs::ScalarType::LONG, shape);
-    placeholder(name, meta);
-    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_,
-        name.c_str(),
-        name.c_str(),
-        meta,
-        fbs::InputKind::CONSTANT_TENSOR));
-  }
-
-  // Each execution ends by writing value `value` to buffer `name`.
-  void mutate(const std::string& name, const std::string& value) {
-    mutations_.emplace_back(name, value);
-  }
-
-  // make_context's packaged block_q4_K as a parameter, by default [1, 256],
-  // labeled with `codec`.
-  void q4_k_weight(
-      const std::string& name,
-      const std::vector<int64_t>& shape = {1, 256},
-      const char* codec = "gguf:q4_k",
-      const char* data_key = "weight") {
-    const auto quant = fbs::CreateQuantSpec(
-        builder_,
-        fbs::QuantScheme::PackedQuant,
-        fbs::CreatePackedQuantDirect(builder_, codec).Union());
-    const auto meta =
-        create_tensor_meta(builder_, fbs::ScalarType::BYTE, shape, quant);
-    placeholder(name, meta);
-    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_, name.c_str(), data_key, meta, fbs::InputKind::PARAMETER));
-  }
-
-  // A parameter whose data is the package's constant `name`, packed with
-  // `packed_codec` if given; a buffer the graph writes if `mutated`.
-  void constant(
-      const std::string& name,
-      fbs::ScalarType dtype,
-      const std::vector<int64_t>& shape,
-      const char* packed_codec = nullptr,
-      bool mutated = false) {
-    const auto quant = packed_codec == nullptr
-        ? flatbuffers::Offset<fbs::QuantSpec>()
-        : fbs::CreateQuantSpec(
-              builder_,
-              fbs::QuantScheme::PackedQuant,
-              fbs::CreatePackedQuantDirect(builder_, packed_codec).Union());
-    const auto meta = create_tensor_meta(builder_, dtype, shape, quant);
-    placeholder(name, meta);
-    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_,
-        name.c_str(),
-        name.c_str(),
-        meta,
-        mutated ? fbs::InputKind::BUFFER : fbs::InputKind::PARAMETER,
-        mutated));
-  }
-
-  // Symmetric int4 AffineGroup weights `weight` with float scales
-  // `weight_scale` per group of 32, in a persistent buffer if `mutated`.
-  void affine_weight(
-      const std::string& name,
-      const std::vector<int64_t>& shape,
-      bool mutated = false) {
-    const auto quant = fbs::CreateQuantSpec(
-        builder_,
-        fbs::QuantScheme::AffineGroup,
-        fbs::CreateAffineGroupDirect(
-            builder_, "weight_scale", fbs::ScalarType::FLOAT, -8, 7, 32)
-            .Union());
-    const auto meta =
-        create_tensor_meta(builder_, fbs::ScalarType::BYTE, shape, quant);
-    placeholder(name, meta);
-    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_,
-        name.c_str(),
-        "weight",
-        meta,
-        mutated ? fbs::InputKind::BUFFER : fbs::InputKind::PARAMETER,
-        mutated));
-    const std::string scale = name + "_scale";
-    const auto scale_meta = create_tensor_meta(
-        builder_, fbs::ScalarType::FLOAT, {shape.at(0), shape.at(1) / 32});
-    placeholder(scale, scale_meta);
-    bindings_.push_back(fbs::CreateNamedTensorRefDirect(
-        builder_,
-        scale.c_str(),
-        "weight_scale",
-        scale_meta,
-        fbs::InputKind::PARAMETER));
-  }
-
-  void call(
-      const std::string& name,
-      const char* target,
-      const std::vector<std::pair<std::string, TestArg>>& args,
-      fbs::ScalarType dtype,
-      const std::vector<int64_t>& shape) {
-    std::vector<flatbuffers::Offset<fbs::NamedArgument>> named;
-    for (const auto& [arg_name, arg] : args) {
-      named.push_back(fbs::CreateNamedArgumentDirect(
-          builder_, arg_name.c_str(), create_arg(arg)));
-    }
-    values_.push_back(fbs::CreateTensorValueDirect(
-        builder_, name.c_str(), create_tensor_meta(builder_, dtype, shape)));
-    const std::vector<flatbuffers::Offset<fbs::Output>> outputs = {
-        fbs::CreateOutputDirect(builder_, name.c_str())};
-    nodes_.push_back(fbs::CreateNodeDirect(
-        builder_,
-        name.c_str(),
-        fbs::OpKind::CALL_FUNCTION,
-        target,
-        &named,
-        &outputs));
-  }
-
-  // A node producing one tensor list whose elements, named `names`, are F32
-  // tensors of `shape`.
-  void call_list(
-      const std::string& name,
-      const char* target,
-      const std::vector<std::pair<std::string, TestArg>>& args,
-      const std::vector<std::string>& names,
-      const std::vector<int64_t>& shape) {
-    std::vector<flatbuffers::Offset<fbs::NamedArgument>> named;
-    for (const auto& [arg_name, arg] : args) {
-      named.push_back(fbs::CreateNamedArgumentDirect(
-          builder_, arg_name.c_str(), create_arg(arg)));
-    }
-    for (const std::string& element : names) {
-      values_.push_back(fbs::CreateTensorValueDirect(
-          builder_,
-          element.c_str(),
-          create_tensor_meta(builder_, fbs::ScalarType::FLOAT, shape)));
-    }
-    const std::vector<flatbuffers::Offset<fbs::Output>> outputs = {
-        fbs::CreateOutput(
-            builder_,
-            builder_.CreateString(""),
-            0,
-            fbs::OutputValueKind::TENSOR_LIST,
-            create_strings(builder_, names))};
-    nodes_.push_back(fbs::CreateNodeDirect(
-        builder_,
-        name.c_str(),
-        fbs::OpKind::CALL_FUNCTION,
-        target,
-        &named,
-        &outputs));
-  }
-
-  std::vector<uint8_t> finish(
-      const std::string& output,
-      fbs::OutputKind kind = fbs::OutputKind::USER_OUTPUT,
-      const char* target = "") {
-    end_method("forward", output, kind, target);
-    return finish_program();
-  }
-
-  // Ends the method built so far as `name`; later calls build the program's
-  // next method.
-  void end_method(
-      const std::string& method_name,
-      const std::string& output,
-      fbs::OutputKind kind = fbs::OutputKind::USER_OUTPUT,
-      const char* target = "") {
-    const std::vector<flatbuffers::Offset<fbs::NamedArgument>> output_inputs = {
-        fbs::CreateNamedArgumentDirect(
-            builder_, "", create_tensor_arg(builder_, output.c_str()))};
-    std::vector<std::string> outputs = {output};
-    std::vector<flatbuffers::Offset<fbs::NamedArgument>> returned =
-        output_inputs;
-    for (const auto& [name, value] : mutations_) {
-      outputs.push_back(value);
-      returned.push_back(fbs::CreateNamedArgumentDirect(
-          builder_, "", create_tensor_arg(builder_, value.c_str())));
-    }
-    nodes_.push_back(fbs::CreateNodeDirect(
-        builder_, "output", fbs::OpKind::OUTPUT, "", &returned));
-    const auto graph = fbs::CreateGraph(
-        builder_,
-        builder_.CreateVector(nodes_),
-        create_strings(builder_, inputs_),
-        create_strings(builder_, outputs),
-        builder_.CreateVector(values_));
-    const auto output_spec =
-        fbs::CreateOutputSpecDirect(builder_, output.c_str(), kind, target);
-    methods_.push_back(fbs::CreateMethod(
-        builder_,
-        builder_.CreateString(method_name),
-        graph,
-        builder_.CreateVector(bindings_),
-        builder_.CreateVector(output_specs(output_spec)),
-        builder_.CreateVector(buffers_)));
-    inputs_.clear();
-    nodes_.clear();
-    values_.clear();
-    bindings_.clear();
-    buffers_.clear();
-    mutations_.clear();
-  }
-
-  std::vector<uint8_t> finish_program() {
-    const auto program = fbs::CreateProgram(
-        builder_,
-        builder_.CreateString("1.0"),
-        builder_.CreateVector(methods_));
-    fbs::FinishProgramBuffer(builder_, program);
-    return {
-        builder_.GetBufferPointer(),
-        builder_.GetBufferPointer() + builder_.GetSize()};
-  }
-
- private:
-  void placeholder(
-      const std::string& name,
-      flatbuffers::Offset<fbs::TensorMeta> meta) {
-    values_.push_back(
-        fbs::CreateTensorValueDirect(builder_, name.c_str(), meta));
-    const std::vector<flatbuffers::Offset<fbs::Output>> outputs = {
-        fbs::CreateOutputDirect(builder_, name.c_str())};
-    nodes_.push_back(fbs::CreateNodeDirect(
-        builder_,
-        name.c_str(),
-        fbs::OpKind::PLACEHOLDER,
-        "",
-        nullptr,
-        &outputs));
-  }
-
-  // `user_output`, then one BufferMutation spec per mutate().
-  std::vector<flatbuffers::Offset<fbs::OutputSpec>> output_specs(
-      flatbuffers::Offset<fbs::OutputSpec> user_output) {
-    std::vector<flatbuffers::Offset<fbs::OutputSpec>> specs = {user_output};
-    for (const auto& [name, value] : mutations_) {
-      specs.push_back(fbs::CreateOutputSpecDirect(
-          builder_,
-          value.c_str(),
-          fbs::OutputKind::BUFFER_MUTATION,
-          name.c_str()));
-    }
-    return specs;
-  }
-
-  flatbuffers::Offset<fbs::Argument> create_arg(const TestArg& arg) {
-    if (const auto* tensor = std::get_if<std::string>(&arg)) {
-      return create_tensor_arg(builder_, tensor->c_str());
-    }
-    if (const auto* integer = std::get_if<int64_t>(&arg)) {
-      return fbs::CreateArgument(
-          builder_,
-          fbs::ArgumentValue::IntArg,
-          fbs::CreateIntArgDirect(builder_, *integer).Union());
-    }
-    if (std::holds_alternative<std::monostate>(arg)) {
-      return create_none_arg(builder_);
-    }
-    if (const auto* flag = std::get_if<BoolValue>(&arg)) {
-      return fbs::CreateArgument(
-          builder_,
-          fbs::ArgumentValue::BoolArg,
-          fbs::CreateBoolArgDirect(builder_, flag->value).Union());
-    }
-    if (const auto* list = std::get_if<std::vector<int64_t>>(&arg)) {
-      return fbs::CreateArgument(
-          builder_,
-          fbs::ArgumentValue::IntListArg,
-          fbs::CreateIntListArgDirect(builder_, list).Union());
-    }
-    if (const auto* tensors = std::get_if<TestOptionalTensors>(&arg)) {
-      std::vector<flatbuffers::Offset<flatbuffers::String>> names;
-      std::vector<uint8_t> has_value;
-      for (const auto& name : *tensors) {
-        names.push_back(builder_.CreateString(name.value_or("")));
-        has_value.push_back(name.has_value());
-      }
-      return fbs::CreateArgument(
-          builder_,
-          fbs::ArgumentValue::OptionalTensorListArg,
-          fbs::CreateOptionalTensorListArg(
-              builder_,
-              builder_.CreateVector(names),
-              builder_.CreateVector(has_value))
-              .Union());
-    }
-    return fbs::CreateArgument(
-        builder_,
-        fbs::ArgumentValue::FloatArg,
-        fbs::CreateFloatArgDirect(builder_, std::get<double>(arg)).Union());
-  }
-
-  flatbuffers::FlatBufferBuilder builder_;
-  std::vector<std::string> inputs_;
-  std::vector<flatbuffers::Offset<fbs::Node>> nodes_;
-  std::vector<flatbuffers::Offset<fbs::TensorValue>> values_;
-  std::vector<flatbuffers::Offset<fbs::NamedTensorRef>> bindings_;
-  std::vector<flatbuffers::Offset<fbs::MutableBufferSpec>> buffers_;
-  std::vector<std::pair<std::string, std::string>> mutations_;
-  std::vector<flatbuffers::Offset<fbs::Method>> methods_;
-};
 
 // old = cache * 1.0 (or a same-shape view_copy of cache if `view`), then rows
 // [start_pos, start_pos + 1) of cache = value.
@@ -811,6 +401,903 @@ TEST(GgmlEngineTest, RejectsMoreThan16CachedGraphs) {
   EXPECT_THROW(GgmlEngineHost::create(options), std::invalid_argument);
 }
 
+// New options go last, so an initializer that lists the earlier ones by
+// position still compiles and means what it did.
+TEST(GgmlEngineTest, KeepsPositionalOptionsInitializers) {
+  const GgmlEngineOptions options{GgmlDevice::Cpu, 0, 0, 4096};
+  EXPECT_EQ(options.cpu_threads, 0);
+  EXPECT_EQ(options.graph_size, 4096u);
+  EXPECT_TRUE(options.backend_dir.empty());
+  EXPECT_TRUE(options.gpu_backend.empty());
+  EXPECT_NE(GgmlEngineHost::create(options), nullptr);
+}
+
+#ifdef GGML_BACKEND_DL
+// A new directory under the test's temporary directory, named `name` plus a
+// unique suffix, with links to the backend modules beside the executable that
+// `keep` accepts. A death test makes it in its statement, so only the
+// child does, and the child removes it with exit_removing().
+std::filesystem::path linked_module_dir(
+    const std::string& name,
+    const std::function<bool(const std::string&)>& keep) {
+  namespace fs = std::filesystem;
+  std::string dir =
+      (fs::path(::testing::TempDir()) / (name + ".XXXXXX")).string();
+  if (mkdtemp(dir.data()) == nullptr) {
+    throw std::runtime_error("mkdtemp failed for " + dir);
+  }
+  try {
+    for (const fs::directory_entry& entry : fs::directory_iterator(
+             fs::path(ggml_executable_path()).parent_path())) {
+      const std::string file = entry.path().filename().string();
+      if (file.starts_with("libggml-") && keep(file)) {
+        fs::create_symlink(entry.path(), fs::path(dir) / file);
+      }
+    }
+  } catch (...) {
+    fs::remove_all(dir);
+    throw;
+  }
+  return dir;
+}
+
+// Removes `dir`, then exits 0 if `ok`, else 1.
+[[noreturn]] void exit_removing(const std::filesystem::path& dir, bool ok) {
+  std::filesystem::remove_all(dir);
+  std::exit(ok ? 0 : 1);
+}
+
+// Exits 0 if hosts load the backend modules from `dir`, a host naming it
+// another way or not at all uses that load, and one naming another directory
+// throws.
+[[noreturn]] void load_backends_from(const std::filesystem::path& dir) {
+  GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = dir.string()});
+  GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = dir.string() + "/"});
+  GgmlEngineHost::create();
+  bool pinned = false;
+  try {
+    GgmlEngineHost::create(
+        GgmlEngineOptions{.backend_dir = dir.string() + "/other"});
+  } catch (const std::invalid_argument&) {
+    pinned = true;
+  }
+  exit_removing(dir, pinned);
+}
+
+// Modules load once per process, so a re-executed child loads them, from
+// links to the CPU modules.
+TEST(GgmlEngineTest, LoadsBackendModulesFromADirectory) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      load_backends_from(linked_module_dir(
+          "ptn_ggml_modules",
+          [](const std::string& file) {
+            return file.starts_with("libggml-cpu");
+          })),
+      ::testing::ExitedWithCode(0),
+      "loaded CPU backend from .*ptn_ggml_modules[.][^/]*/libggml-cpu");
+}
+#else
+TEST(GgmlEngineTest, RejectsBackendDirWhenBackendsAreLinked) {
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = "backends"});
+    FAIL() << "a ggml that links its backends took a backend directory";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string_view(error.what()).find("GGML_BACKEND_DL"),
+        std::string_view::npos)
+        << error.what();
+  }
+}
+#endif
+
+#ifdef GGML_BACKEND_DL
+// Exits 0 if the report from `dir` has no CPU device but names the module
+// that does not load and the missing CPU backend, host creation refuses for
+// that reason, a later report from `dir` registers nothing more, and the load
+// stays with `dir`, refusing another directory, exactly when it registered a
+// backend.
+[[noreturn]] void report_without_a_cpu_module(
+    const std::filesystem::path& path) {
+  // ggml also loads the module GGML_BACKEND_PATH names, which the report
+  // would name too.
+  unsetenv("GGML_BACKEND_PATH");
+  const std::string dir = path.string();
+  const GgmlBackendReport report = ggml_backend_report(dir);
+  const size_t registered = ggml_backend_reg_count();
+  const std::string missing = "no CPU backend module loaded from '" + dir + "'";
+  const bool no_cpu =
+      std::ranges::none_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  const auto names = [&](const std::string& module, const std::string& reason) {
+    return std::ranges::any_of(
+        report.issues, [&](const GgmlBackendIssue& issue) {
+          return issue.module == module &&
+              (reason.empty() ? !issue.reason.empty() : issue.reason == reason);
+        });
+  };
+  bool refused = false;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = dir});
+  } catch (const std::runtime_error& error) {
+    const std::string_view what = error.what();
+    refused = what.find(missing) != std::string_view::npos &&
+        what.find("libggml-cpu-broken.so") != std::string_view::npos;
+  }
+  ggml_backend_report(dir);
+  const bool reloaded = ggml_backend_reg_count() != registered;
+  bool pinned = false;
+  try {
+    ggml_backend_report(dir + "/other");
+  } catch (const std::invalid_argument&) {
+    pinned = true;
+  }
+  std::fprintf(
+      stderr,
+      "no_cpu=%d says_why=%d refused=%d reloaded=%d pinned=%d\n",
+      no_cpu,
+      names("libggml-cpu-broken.so", "") && names("CPU", missing),
+      refused,
+      reloaded,
+      pinned);
+  exit_removing(
+      path,
+      report.dynamic && no_cpu && names("libggml-cpu-broken.so", "") &&
+          names("CPU", missing) && refused && !reloaded &&
+          pinned == (registered > 0));
+}
+
+// A module directory whose only CPU module does not load: the report says why
+// instead of throwing. In a build with GPU modules, they register, so loading
+// again would register them twice. Modules load once per process, so the
+// check runs in a re-executed child.
+TEST(GgmlEngineTest, BackendReportNamesAMissingCpuModule) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path dir =
+            linked_module_dir("ptn_ggml_no_cpu", [](const std::string& file) {
+              return !file.starts_with("libggml-cpu") &&
+                  !file.starts_with("libggml-base");
+            });
+        std::ofstream(dir / "libggml-cpu-broken.so") << "not a module";
+        report_without_a_cpu_module(dir);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, after the report from `empty` registered no backend, the report
+// from `dir` loads the CPU module without the first load's issues, and the
+// load then stays with `dir`.
+[[noreturn]] void retry_after_an_empty_load(
+    const std::filesystem::path& empty,
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  const bool none = ggml_backend_report(empty.string()).devices.empty();
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  const bool fresh = std::ranges::none_of(
+      report.issues,
+      [](const GgmlBackendIssue& issue) { return issue.module == "CPU"; });
+  bool pinned = false;
+  try {
+    ggml_backend_report(empty.string());
+  } catch (const std::invalid_argument&) {
+    pinned = true;
+  }
+  std::filesystem::remove_all(empty);
+  exit_removing(
+      dir,
+      none && has_cpu && fresh && pinned && report.backend_dir == dir.string());
+}
+
+// A first load from a wrong or empty directory registers nothing, so the next
+// call can still load the right one.
+TEST(GgmlEngineTest, RetriesALoadThatRegisteredNothing) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path empty = linked_module_dir(
+            "ptn_ggml_empty", [](const std::string&) { return false; });
+        retry_after_an_empty_load(
+            empty,
+            linked_module_dir("ptn_ggml_retry", [](const std::string& file) {
+              return file.starts_with("libggml-cpu");
+            }));
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, while another thread loads from `dir`, the report from `empty`,
+// if this thread got one, and the other thread's each agree with themselves: a
+// report lists the CPU or names it missing, never both. The last thread to
+// reach the latch usually takes the lock first, so this thread's load of
+// nothing usually runs first and its device list overlaps the other's load.
+[[noreturn]] void report_during_another_load(
+    const std::filesystem::path& empty,
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  const auto agrees = [](const GgmlBackendReport& report) {
+    const bool has_cpu =
+        std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+          return device.type == GgmlDeviceType::Cpu;
+        });
+    const bool no_cpu = std::ranges::any_of(
+        report.issues,
+        [](const GgmlBackendIssue& issue) { return issue.module == "CPU"; });
+    return has_cpu != no_cpu;
+  };
+  std::latch start(2);
+  GgmlBackendReport dir_report;
+  std::thread other([&] {
+    start.arrive_and_wait();
+    dir_report = ggml_backend_report(dir.string());
+  });
+  start.arrive_and_wait();
+  std::optional<GgmlBackendReport> empty_report;
+  try {
+    empty_report = ggml_backend_report(empty.string());
+  } catch (const std::invalid_argument&) {
+    // The load from `dir` came first and stays.
+  }
+  other.join();
+  std::filesystem::remove_all(empty);
+  exit_removing(
+      dir, agrees(dir_report) && (!empty_report || agrees(*empty_report)));
+}
+
+// A smoke test of concurrent first loads: it does not force the interleaving
+// that races, so a thread sanitizer run, not a pass here, shows the race is
+// gone. Loads race only until one registers a backend, so each try runs in a
+// new child.
+TEST(GgmlEngineTest, ConcurrentLoadsGiveConsistentReports) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    EXPECT_EXIT(
+        {
+          const std::filesystem::path empty = linked_module_dir(
+              "ptn_ggml_race_empty", [](const std::string&) { return false; });
+          report_during_another_load(
+              empty,
+              linked_module_dir("ptn_ggml_race", [](const std::string& file) {
+                return file.starts_with("libggml-cpu");
+              }));
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+  }
+}
+
+// Exits 0 if the report from `dir` lists the CPU and names only the GPU
+// module that does not load, not the CPU variants ggml did not choose, a
+// report with no directory reuses that load, and a GPU host's error names the
+// module.
+[[noreturn]] void report_a_broken_gpu_module(
+    const std::filesystem::path& path) {
+  unsetenv("GGML_BACKEND_PATH");
+  const std::string dir = path.string();
+  const GgmlBackendReport report = ggml_backend_report(dir);
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  const bool says_why = report.issues.size() == 1 &&
+      report.issues[0].module == "libggml-cuda.so" &&
+      !report.issues[0].reason.empty();
+  const bool reused = ggml_backend_report("").backend_dir == dir;
+  bool refused = false;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  } catch (const std::runtime_error& error) {
+    refused = std::string_view(error.what()).find("libggml-cuda.so: ") !=
+        std::string_view::npos;
+  }
+  std::fprintf(
+      stderr,
+      "has_cpu=%d says_why=%d reused=%d refused=%d\n",
+      has_cpu,
+      says_why,
+      reused,
+      refused);
+  exit_removing(path, has_cpu && says_why && reused && refused);
+}
+
+TEST(GgmlEngineTest, BackendReportNamesAGpuModuleThatDoesNotLoad) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path dir = linked_module_dir(
+            "ptn_ggml_broken_gpu", [](const std::string& file) {
+              return file.starts_with("libggml-cpu");
+            });
+        std::ofstream(dir / "libggml-cuda.so") << "not a module";
+        report_a_broken_gpu_module(dir);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+#if defined(PTN_GGML_TEST_MODULE_UNRESOLVED) &&  \
+    defined(PTN_GGML_TEST_MODULE_SCORED_ONLY) && \
+    defined(PTN_GGML_TEST_MODULE_NO_DEVICE)
+// A new directory with links to the CPU modules beside the executable and a
+// copy of `stand_in` named `file`.
+std::filesystem::path cpu_modules_and(
+    const std::string& name,
+    const char* stand_in,
+    const std::string& file) {
+  const std::filesystem::path dir =
+      linked_module_dir(name, [](const std::string& linked) {
+        return linked.starts_with("libggml-cpu");
+      });
+  std::filesystem::copy_file(stand_in, dir / file);
+  return dir;
+}
+
+// Exits 0 if the report from `dir` names the stand-in backend as registering
+// no device, keeps what it logged in `log`, and a GPU host's error carries
+// that line.
+[[noreturn]] void report_a_backend_without_devices(
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  const bool says_why =
+      std::ranges::any_of(report.issues, [](const GgmlBackendIssue& issue) {
+        return issue.module == "NODEVICE" &&
+            issue.reason == "registered no device";
+      });
+  const bool logged =
+      report.log.find("nodevice: no device found") != std::string::npos;
+  bool refused = false;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  } catch (const std::runtime_error& error) {
+    refused = std::string_view(error.what())
+                  .find("ggml logged: nodevice: no device found") !=
+        std::string_view::npos;
+  }
+  exit_removing(dir, says_why && logged && refused);
+}
+
+TEST(GgmlEngineTest, BackendReportNamesABackendWithoutDevices) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_a_backend_without_devices(cpu_modules_and(
+          "ptn_ggml_no_device",
+          PTN_GGML_TEST_MODULE_NO_DEVICE,
+          "libggml-cuda.so")),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// A backend the embedding registered before the first load does not make an
+// empty directory's load one that worked.
+TEST(GgmlEngineTest, RetriesAfterAnEmbeddingRegisteredABackend) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        ggml_backend_load(PTN_GGML_TEST_MODULE_NO_DEVICE);
+        const std::filesystem::path empty = linked_module_dir(
+            "ptn_ggml_embedded_empty",
+            [](const std::string&) { return false; });
+        retry_after_an_empty_load(
+            empty,
+            linked_module_dir(
+                "ptn_ggml_embedded_retry", [](const std::string& file) {
+                  return file.starts_with("libggml-cpu");
+                }));
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, with an app logger set before the first load, the report keeps
+// the stand-in's line and the app logger receives it, and a line logged after
+// the load.
+[[noreturn]] void report_with_an_app_logger(const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  static std::string received;
+  ggml_log_set(
+      [](ggml_log_level, const char* text, void*) { received += text; },
+      nullptr);
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  ggml_log_callback callback = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&callback, &user_data);
+  callback(GGML_LOG_LEVEL_WARN, "after the load\n", user_data);
+  const bool kept =
+      report.log.find("nodevice: no device found") != std::string::npos;
+  const bool passed_on =
+      received.find("nodevice: no device found\n") != std::string::npos &&
+      received.find("after the load\n") != std::string::npos;
+  exit_removing(dir, kept && passed_on);
+}
+
+TEST(GgmlEngineTest, BackendReportPassesLinesToTheAppLogger) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_with_an_app_logger(cpu_modules_and(
+          "ptn_ggml_app_logger",
+          PTN_GGML_TEST_MODULE_NO_DEVICE,
+          "libggml-cuda.so")),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+int g_app_logger_calls = 0;
+bool g_app_logger_replaced = false;
+
+// Counts its calls and notes any made while another logger was installed.
+void counting_app_logger(ggml_log_level, const char*, void*) {
+  ggml_log_callback current = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&current, &user_data);
+  ++g_app_logger_calls;
+  g_app_logger_replaced =
+      g_app_logger_replaced || current != &counting_app_logger;
+}
+
+// Exits 0 if an app logger set after the first load stays the process's
+// logger through a second load, which runs because the first, from `empty`,
+// registered nothing.
+[[noreturn]] void reload_after_an_app_logger(
+    const std::filesystem::path& empty,
+    const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  ggml_backend_report(empty.string());
+  ggml_log_set(&counting_app_logger, nullptr);
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  ggml_log_callback current = nullptr;
+  void* user_data = nullptr;
+  ggml_log_get(&current, &user_data);
+  std::filesystem::remove_all(empty);
+  exit_removing(
+      dir,
+      !report.devices.empty() && g_app_logger_calls > 0 &&
+          !g_app_logger_replaced && current == &counting_app_logger);
+}
+
+TEST(GgmlEngineTest, LaterLoadsLeaveTheLoggerAlone) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path empty = linked_module_dir(
+            "ptn_ggml_logger_empty", [](const std::string&) { return false; });
+        reload_after_an_app_logger(
+            empty,
+            cpu_modules_and(
+                "ptn_ggml_logger_reload",
+                PTN_GGML_TEST_MODULE_NO_DEVICE,
+                "libggml-cuda.so"));
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, run from `cwd`, the first report loads the CPU module next to
+// the executable and never opens the module planted in `cwd`.
+[[noreturn]] void load_beside_a_planted_module(
+    const std::filesystem::path& cwd) {
+  unsetenv("GGML_BACKEND_PATH");
+  std::filesystem::current_path(cwd);
+  const GgmlBackendReport report = ggml_backend_report("");
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  const bool untouched =
+      std::ranges::none_of(report.issues, [](const GgmlBackendIssue& issue) {
+        return issue.module == "libggml-cpu-planted.so";
+      });
+  exit_removing(cwd, has_cpu && untouched);
+}
+
+// The planted module outscores every CPU variant but cannot register, so
+// loading it would leave the process without a CPU backend.
+TEST(GgmlEngineTest, IgnoresModulesInTheWorkingDirectory) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path cwd = linked_module_dir(
+            "ptn_ggml_cwd", [](const std::string&) { return false; });
+        std::filesystem::copy_file(
+            PTN_GGML_TEST_MODULE_SCORED_ONLY, cwd / "libggml-cpu-planted.so");
+        load_beside_a_planted_module(cwd);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if the report from `dir` names `module` with a reason that contains
+// `reason`, and no other module of its backend that this machine supports.
+[[noreturn]] void report_names(
+    const std::filesystem::path& dir,
+    const std::string& module,
+    const std::string& reason) {
+  unsetenv("GGML_BACKEND_PATH");
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  // "libggml-cpu" for "libggml-cpu-stub.so".
+  const std::string backend =
+      module.substr(0, module.find_first_of("-.", std::strlen("libggml-")));
+  std::vector<GgmlBackendIssue> named;
+  std::ranges::copy_if(
+      report.issues,
+      std::back_inserter(named),
+      [&](const GgmlBackendIssue& issue) {
+        return issue.module.starts_with(backend) &&
+            !issue.reason.starts_with("not supported");
+      });
+  exit_removing(
+      dir,
+      named.size() == 1 && named[0].module == module &&
+          named[0].reason.find(reason) != std::string::npos);
+}
+
+// ggml opens modules with RTLD_NOW, so the report gives the loader's error for
+// one that needs a symbol nothing defines.
+TEST(GgmlEngineTest, BackendReportNamesAnUndefinedSymbol) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_names(
+          cpu_modules_and(
+              "ptn_ggml_undefined",
+              PTN_GGML_TEST_MODULE_UNRESOLVED,
+              "libggml-cuda.so"),
+          "libggml-cuda.so",
+          "undefined symbol"),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// ggml tries only the best scoring CPU variant, so the report names that one,
+// and only that one, when it cannot register.
+TEST(GgmlEngineTest, BackendReportNamesTheCpuVariantGgmlTried) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_names(
+          cpu_modules_and(
+              "ptn_ggml_scored_only",
+              PTN_GGML_TEST_MODULE_SCORED_ONLY,
+              "libggml-cpu-stub.so"),
+          "libggml-cpu-stub.so",
+          "exports no ggml_backend_init"),
+      ::testing::ExitedWithCode(0),
+      "");
+}
+#endif // PTN_GGML_TEST_MODULE_UNRESOLVED && ...
+#endif // GGML_BACKEND_DL
+
+// Exits 0 if, while another thread keeps logging through ggml's logger, the
+// first report records none of that thread's lines.
+[[noreturn]] void report_while_another_thread_logs() {
+  unsetenv("GGML_BACKEND_PATH");
+  ggml_log_set([](ggml_log_level, const char*, void*) {}, nullptr);
+  std::atomic<bool> done = false;
+  std::thread other([&done] {
+    while (!done) {
+      ggml_log_callback callback = nullptr;
+      void* user_data = nullptr;
+      ggml_log_get(&callback, &user_data);
+      callback(GGML_LOG_LEVEL_WARN, "another thread\n", user_data);
+    }
+  });
+  const GgmlBackendReport report = ggml_backend_report("");
+  done = true;
+  other.join();
+  std::exit(report.log.find("another thread") == std::string::npos ? 0 : 1);
+}
+
+#if defined(__SANITIZE_THREAD__)
+#define PTN_TEST_THREAD_SANITIZED
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PTN_TEST_THREAD_SANITIZED
+#endif
+#endif
+
+// ggml's logger is one process-wide global, so another thread that logs while
+// the backends load calls the capture. The first load runs in a re-executed
+// child. The other thread races the capture logger's one-time install into
+// ggml's unlocked global, formally undefined behavior; it stays as the one
+// check that the capture keeps only the loading thread's lines.
+TEST(GgmlEngineTest, BackendReportKeepsOtherThreadsLinesOut) {
+#ifdef PTN_TEST_THREAD_SANITIZED
+  GTEST_SKIP() << "the other thread races the capture logger's one-time "
+                  "install into ggml's unlocked logger global";
+#endif
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      report_while_another_thread_logs(), ::testing::ExitedWithCode(0), "");
+}
+
+TEST(GgmlEngineTest, BackendReportListsTheCpuDevice) {
+  const GgmlBackendReport report = ggml_backend_report("");
+  const auto cpu = std::ranges::find(
+      report.devices, GgmlDeviceType::Cpu, &GgmlDeviceInfo::type);
+  ASSERT_NE(cpu, report.devices.end());
+  EXPECT_EQ(cpu->backend, "CPU");
+  EXPECT_EQ(cpu->gpu_index, -1);
+  EXPECT_EQ(cpu->id, "cpu");
+  EXPECT_EQ(
+      cpu->name,
+      ggml_backend_dev_name(
+          ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)));
+  EXPECT_EQ(cpu->device_id, "");
+  EXPECT_GT(cpu->memory_total, 0u);
+#ifdef GGML_BACKEND_DL
+  EXPECT_TRUE(report.dynamic);
+#else
+  EXPECT_FALSE(report.dynamic);
+#endif
+}
+
+// Bytes that are not well-formed UTF-8, such as a Latin-1 path, an overlong
+// form or a truncated sequence, become U+FFFD; UTF-8 passes through.
+TEST(GgmlEngineTest, BackendReportJsonEscapesStrings) {
+  const GgmlBackendReport report{
+      .backend_dir = "/opt/\"b\"/caf\xc3\xa9/caf\xe9",
+      .dynamic = true,
+      .devices =
+          {{.name = "CPU",
+            .description = "a\nb\\",
+            .backend = "CPU",
+            .type = GgmlDeviceType::Cpu,
+            .memory_free = 1,
+            .memory_total = 2,
+            .id = "cpu"},
+           {.name = "CUDA0",
+            .description = "GPU \xe2\x82\xac\xe2\x82",
+            .backend = "CUDA",
+            .type = GgmlDeviceType::Gpu,
+            .gpu_index = 0,
+            .memory_free = 3,
+            .memory_total = 4,
+            .id = "cuda:0",
+            .device_id = "0000:c1:00.0"}},
+      .issues = {{.module = "libggml-hip.so", .reason = "x\ty\x01\xc0\xaf"}},
+      .log = "w\r"};
+  EXPECT_EQ(
+      ggml_backend_report_json(report),
+      R"({"schema":1,"dynamic":true,"backend_dir":"/opt/\"b\"/caf)"
+      "\xc3\xa9"
+      R"(/caf\ufffd","devices":[)"
+      R"({"name":"CPU","description":"a\nb\\","backend":"CPU","type":"cpu",)"
+      R"("gpu_index":-1,"memory_free":1,"memory_total":2,"id":"cpu",)"
+      R"("device_id":""},)"
+      R"({"name":"CUDA0","description":"GPU )"
+      "\xe2\x82\xac"
+      R"(\ufffd\ufffd","backend":"CUDA","type":"gpu",)"
+      R"("gpu_index":0,"memory_free":3,"memory_total":4,"id":"cuda:0",)"
+      R"("device_id":"0000:c1:00.0"}],)"
+      R"("issues":[{"module":"libggml-hip.so",)"
+      R"("reason":"x\ty\u0001\ufffd\ufffd"}],"log":"w\r"})");
+}
+
+// Device names as the runners' --device and the report's ids spell them; the
+// CPU and any-backend GPU names keep their meaning. ROCm:1 is not spelled as
+// an id: backend names match in any case.
+TEST(GgmlEngineTest, SetsTheDeviceFromItsName) {
+  struct Expected {
+    GgmlDevice device;
+    int device_index;
+    std::string gpu_backend;
+    bool indexed;
+    bool operator==(const Expected&) const = default;
+  };
+  const std::vector<std::pair<std::string, Expected>> cases = {
+      {"cpu", {GgmlDevice::Cpu, 0, "", false}},
+      {"gpu", {GgmlDevice::Gpu, 0, "", false}},
+      {"gpu:2", {GgmlDevice::Gpu, 2, "", true}},
+      {"cuda", {GgmlDevice::Gpu, 0, "cuda", false}},
+      {"rocm:1", {GgmlDevice::Gpu, 1, "rocm", true}},
+      {"ROCm:1", {GgmlDevice::Gpu, 1, "ROCm", true}},
+      {"ggml-virtgpu:0", {GgmlDevice::Gpu, 0, "ggml-virtgpu", true}},
+  };
+  for (const auto& [name, expected] : cases) {
+    SCOPED_TRACE(name);
+    GgmlEngineOptions options{
+        .device = GgmlDevice::Gpu, .device_index = 7, .gpu_backend = "stale"};
+    const bool indexed = set_ggml_device(options, name);
+    EXPECT_EQ(
+        (Expected{
+            options.device,
+            options.device_index,
+            options.gpu_backend,
+            indexed}),
+        expected);
+  }
+}
+
+// The last is a report's device_id, a PCI bus id; the name is its id.
+TEST(GgmlEngineTest, RefusesMalformedDeviceNames) {
+  for (const std::string name :
+       {"",
+        "gpu:",
+        "gpu:-1",
+        "gpu:-0",
+        "cuda:-00",
+        "gpu:+1",
+        "gpu: 1",
+        "gpu:x",
+        "gpu:1x",
+        "gpu:1:2",
+        ":0",
+        "cpu:0",
+        "0000:c1:00.0"}) {
+    SCOPED_TRACE(name);
+    GgmlEngineOptions options;
+    EXPECT_THROW(set_ggml_device(options, name), std::invalid_argument);
+  }
+}
+
+// Every id the report gives is a device name that picks that device.
+TEST(GgmlEngineTest, BackendReportIdsAreDeviceNames) {
+  for (const GgmlDeviceInfo& device : ggml_backend_report("").devices) {
+    if (device.id.empty()) {
+      continue;
+    }
+    SCOPED_TRACE(device.id);
+    GgmlEngineOptions options;
+    set_ggml_device(options, device.id);
+    if (device.type == GgmlDeviceType::Cpu) {
+      EXPECT_EQ(options.device, GgmlDevice::Cpu);
+      continue;
+    }
+    EXPECT_EQ(options.device, GgmlDevice::Gpu);
+    EXPECT_EQ(
+        ascii_lowercase(options.gpu_backend) + ":" +
+            std::to_string(options.device_index),
+        device.id);
+  }
+}
+
+// GPU numbering over two vendors' GPUs: gpu:<n> counts every backend's GPUs, a
+// backend name only its own, so rocm:1 skips the CUDA GPUs, and every id picks
+// the device it was given for.
+TEST(GgmlEngineTest, NumbersGpusPerBackend) {
+  const std::vector<GgmlRegistryDevice> registry = {
+      {.backend = "CPU"},
+      {.backend = "CUDA", .gpu = true},
+      {.backend = "ROCm", .gpu = true},
+      {.backend = "BLAS"},
+      {.backend = "CUDA", .gpu = true},
+      {.backend = "ROCm", .gpu = true},
+      {.backend = "ggml-virtgpu", .gpu = true},
+  };
+  const std::vector<GgmlGpuNumber> gpus = number_ggml_gpus(registry);
+  std::vector<std::tuple<size_t, int, std::string>> numbered;
+  numbered.reserve(gpus.size());
+  for (const GgmlGpuNumber& gpu : gpus) {
+    numbered.emplace_back(gpu.registry_index, gpu.gpu_index, gpu.id);
+  }
+  const std::vector<std::tuple<size_t, int, std::string>> expected = {
+      {1, 0, "cuda:0"},
+      {2, 1, "rocm:0"},
+      {4, 2, "cuda:1"},
+      {5, 3, "rocm:1"},
+      {6, 4, "ggml-virtgpu:0"}};
+  EXPECT_EQ(numbered, expected);
+  constexpr size_t kNone = std::numeric_limits<size_t>::max();
+  const auto pick = [&gpus](const std::string& name) {
+    GgmlEngineOptions options;
+    set_ggml_device(options, name);
+    const std::optional<GgmlGpuNumber> gpu =
+        find_ggml_gpu(gpus, options.gpu_backend, options.device_index);
+    return gpu ? gpu->registry_index : kNone;
+  };
+  EXPECT_EQ(pick("rocm:1"), 5u);
+  EXPECT_EQ(pick("ROCm"), 2u);
+  EXPECT_EQ(pick("gpu:1"), 2u);
+  EXPECT_EQ(pick("rocm:2"), kNone);
+  EXPECT_EQ(pick("gpu:5"), kNone);
+  for (const GgmlGpuNumber& gpu : gpus) {
+    EXPECT_EQ(pick(gpu.id), gpu.registry_index) << gpu.id;
+    EXPECT_EQ(pick("gpu:" + std::to_string(gpu.gpu_index)), gpu.registry_index)
+        << gpu.id;
+  }
+}
+
+// Of two CPU devices, only the first, the one a CPU host opens, is "cpu".
+TEST(GgmlEngineTest, NamesOnlyTheCpuAHostOpens) {
+  const std::vector<GgmlRegistryDevice> registry = {
+      {.backend = "CPU", .cpu = true},
+      {.backend = "CUDA", .gpu = true},
+      {.backend = "CPU", .cpu = true},
+      {.backend = "BLAS"},
+  };
+  const std::vector<std::string> expected = {"cpu", "cuda:0", "", ""};
+  EXPECT_EQ(ggml_device_ids(registry), expected);
+}
+
+#ifndef PTN_GGML_TEST_DEVICE_GPU
+// --device_index applies to a --device without :<n> and conflicts with one.
+TEST(GgmlEngineTest, ReadsTheDeviceFlags) {
+  const gflags::FlagSaver saver;
+  struct Case {
+    std::string device;
+    int device_index;
+    int expected_index;
+    std::string expected_backend;
+  };
+  for (const Case& c :
+       {Case{"gpu:2", 0, 2, ""},
+        Case{"rocm:1", 0, 1, "rocm"},
+        Case{"cuda", 1, 1, "cuda"}}) {
+    SCOPED_TRACE(c.device);
+    gflags::SetCommandLineOption("device", c.device.c_str());
+    gflags::SetCommandLineOption(
+        "device_index", std::to_string(c.device_index).c_str());
+    const GgmlEngineOptions options = ggml_engine_options_from_flags();
+    EXPECT_EQ(options.device, GgmlDevice::Gpu);
+    EXPECT_EQ(options.device_index, c.expected_index);
+    EXPECT_EQ(options.gpu_backend, c.expected_backend);
+  }
+  gflags::SetCommandLineOption("device", "gpu:1");
+  gflags::SetCommandLineOption("device_index", "2");
+  EXPECT_THROW(ggml_engine_options_from_flags(), std::invalid_argument);
+}
+#endif
+
+// A backend that registered no GPU device is refused by name, whatever other
+// backends registered; the CPU name still makes a host.
+TEST(GgmlEngineTest, RefusesAGpuBackendWithoutDevices) {
+  GgmlEngineOptions options;
+  set_ggml_device(options, "nosuch:0");
+  try {
+    GgmlEngineHost::create(options);
+    FAIL() << "made a host on backend nosuch";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(
+        std::string(error.what())
+            .find("ggml: nosuch GPU device 0 is unavailable (0 registered "
+                  "by that backend; GPU devices by backend: "),
+        std::string::npos)
+        << error.what();
+  }
+  set_ggml_device(options, "gpu:1000");
+  try {
+    GgmlEngineHost::create(options);
+    FAIL() << "made a host on GPU device 1000";
+  } catch (const std::runtime_error& error) {
+    const std::string message = error.what();
+    EXPECT_TRUE(message.starts_with("ggml: GPU device 1000 is unavailable ("))
+        << message;
+    EXPECT_NE(
+        message.find(" GPU devices registered by ggml's backends)"),
+        std::string::npos)
+        << message;
+  }
+  set_ggml_device(options, "cpu");
+  EXPECT_NE(GgmlEngineHost::create(options), nullptr);
+}
+
+TEST(GgmlEngineTest, RefusesAGpuBackendOnTheCpuDevice) {
+  EXPECT_THROW(
+      GgmlEngineHost::create(GgmlEngineOptions{.gpu_backend = "cuda"}),
+      std::invalid_argument);
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+// The default backend search looks next to the executable, on macOS too: the
+// path names the file that holds this test's code.
+TEST(GgmlEngineTest, FindsItsOwnExecutable) {
+  Dl_info image{};
+  ASSERT_NE(
+      dladdr(reinterpret_cast<const void*>(&make_linear_program), &image), 0);
+  const std::string exe = ggml_executable_path();
+  ASSERT_FALSE(exe.empty());
+  EXPECT_TRUE(std::filesystem::path(exe).is_absolute()) << exe;
+  EXPECT_TRUE(std::filesystem::equivalent(exe, image.dli_fname))
+      << exe << " vs " << image.dli_fname;
+}
+#endif
+
 TEST(GgmlEngineTest, RejectsUnsupportedOpAtCompile) {
   auto host = GgmlEngineHost::create();
   auto context = make_context(
@@ -894,6 +1381,39 @@ TEST(GgmlEngineTest, ExecutablesOfOneMethodShareItsBuffers) {
 
 // Storage lives with the context, so releasing every executable that binds it
 // keeps its value.
+// A rows-buffer write of more values than the CUDA and HIP kernels index in
+// 32 bits is refused by name, on every device; one up to the limit builds.
+TEST(GgmlEngineTest, RowWritesRefuseMoreValuesThanTheKernelsIndex) {
+  const ggml_init_params params{
+      .mem_size = 8 * ggml_tensor_overhead(),
+      .mem_buffer = nullptr,
+      .no_alloc = true};
+  ggml_context* ctx = ggml_init(params);
+  ASSERT_NE(ctx, nullptr);
+  constexpr int64_t kWidth = 64;
+  constexpr int64_t kRows = int64_t{UINT32_MAX} / kWidth;
+  ggml_tensor* dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWidth, 4);
+  const auto write = [&](int64_t rows) {
+    return ggml_detail::set_rows_checked(
+        ctx,
+        dst,
+        ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kWidth, rows),
+        ggml_new_tensor_1d(ctx, GGML_TYPE_I32, rows),
+        "output 0");
+  };
+  EXPECT_NE(write(kRows), nullptr);
+  try {
+    write(kRows + 1);
+    ADD_FAILURE() << "a write past the kernels' 32-bit index was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(
+        error.what(),
+        "ggml: output 0 writes 4294967296 values into a rows buffer, more "
+        "than one row write supports (4294967295)");
+  }
+  ggml_free(ctx);
+}
+
 TEST(GgmlEngineTest, SharedBufferLivesWithItsContext) {
   auto host = GgmlEngineHost::create();
   auto context = make_context(*host, make_counter_program());
@@ -1000,6 +1520,31 @@ void expect_compile_error(
     const std::string& message) {
   auto host = GgmlEngineHost::create();
   expect_compile_error(*make_context(*host, program), message);
+}
+
+struct InvalidDimOpInput {
+  std::vector<int64_t> sizes;
+  fbs::ScalarType dtype;
+  std::optional<int64_t> dim;
+  const char* error;
+};
+
+void expect_dim_op_rejections(
+    const char* target,
+    fbs::ScalarType output_dtype,
+    const std::vector<InvalidDimOpInput>& cases) {
+  for (const auto& input : cases) {
+    SCOPED_TRACE(input.error);
+    TestProgram program;
+    program.input("x", input.dtype, input.sizes);
+    std::vector<std::pair<std::string, TestArg>> args{
+        {"self", std::string("x")}};
+    if (input.dim) {
+      args.emplace_back("dim", *input.dim);
+    }
+    program.call("y", target, args, output_dtype, {1});
+    expect_compile_error(program.finish("y"), input.error);
+  }
 }
 
 // Without activation quantization, a weight-only quantized linear runs on its
@@ -1324,6 +1869,18 @@ TEST(GgmlEngineTest, RejectsIntegerGelu) {
       fbs::ScalarType::LONG,
       {2, 3});
   expect_compile_error(program.finish("y"), "floating-point");
+}
+
+TEST(GgmlEngineTest, RejectsUnsupportedGluBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  expect_dim_op_rejections(
+      "torch.ops.aten.glu.default",
+      kFloat,
+      {{{3, 5}, kFloat, std::nullopt, "even size"},
+       {{}, kFloat, std::nullopt, "scalars"},
+       {{2, 4}, fbs::ScalarType::HALF, std::nullopt, "float32"},
+       {{0, 4}, kFloat, std::nullopt, "empty"},
+       {{2, 4}, kFloat, 2, "out of range"}});
 }
 
 // exp of x [4, 3], or of its transpose.
@@ -1881,6 +2438,76 @@ TEST(GgmlEngineTest, Fp16CacheUpdateSkipsCastOfFreshSource) {
   EXPECT_EQ(run("state", cache), fresh_copies + 1);
 }
 
+// --flash_attention: auto and on lower attention to one flash_attn_ext; off to
+// the attention without it (two mul_mats around a masked soft_max).
+TEST(GgmlEngineTest, FlashAttentionOptionSelectsTheAttentionLowering) {
+  const auto run = [](GgmlFlashAttention mode, std::vector<float>& out) {
+    TestProgram program;
+    program.input("q", fbs::ScalarType::FLOAT, {1, 2, 3, 8});
+    program.input("k", fbs::ScalarType::FLOAT, {1, 2, 5, 8});
+    program.input("v", fbs::ScalarType::FLOAT, {1, 2, 5, 8});
+    program.call(
+        "attended",
+        "torch.ops.aten.scaled_dot_product_attention.default",
+        {{"query", std::string("q")},
+         {"key", std::string("k")},
+         {"value", std::string("v")},
+         {"is_causal", BoolValue{true}}},
+        fbs::ScalarType::FLOAT,
+        {1, 2, 3, 8});
+    // F32 keys and values reach flash attention, so both lowerings attend in
+    // F32.
+    auto host = GgmlEngineHost::create(GgmlEngineOptions{
+        .print_graph_ops = true,
+        .f32_attention_kv_for_testing = true,
+        .flash_attention = mode});
+    auto context = make_context(*host, program.finish("attended"));
+    auto executable = context->compile("forward");
+    for (size_t input = 0; input < 3; ++input) {
+      const size_t n = input == 0 ? 48 : 80;
+      std::vector<float> x(n);
+      for (size_t i = 0; i < n; ++i) {
+        x[i] = static_cast<float>((i * 7 + input * 3) % 11) / 8.0f - 0.6f;
+      }
+      executable->set_input(input, x.data(), x.size(), ScalarType::Float);
+    }
+    ::testing::internal::CaptureStderr();
+    executable->execute();
+    const std::string ops = ::testing::internal::GetCapturedStderr();
+    out.resize(48);
+    executable->get_output(0, out.data(), out.size(), ScalarType::Float);
+    const auto count = [&](const std::string& op) {
+      const size_t at = ops.find(" " + op + "=");
+      return at == std::string::npos
+          ? 0
+          : std::stoi(ops.substr(at + op.size() + 2));
+    };
+    return std::array<int, 3>{
+        count("FLASH_ATTN_EXT"), count("SOFT_MAX"), count("MUL_MAT")};
+  };
+  std::vector<float> automatic, on, off;
+  const auto automatic_ops = run(GgmlFlashAttention::Auto, automatic);
+  EXPECT_EQ(automatic_ops, (std::array<int, 3>{1, 0, 0}));
+  EXPECT_EQ(run(GgmlFlashAttention::On, on), automatic_ops);
+  EXPECT_EQ(on, automatic);
+  EXPECT_EQ(run(GgmlFlashAttention::Off, off), (std::array<int, 3>{0, 1, 2}));
+  for (size_t i = 0; i < off.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_NEAR(off[i], on[i], 1e-5f);
+  }
+}
+
+// A prepared executable and the method's own load the context's constants
+// once, as the methods of one context do (the engine contract checks that
+// they compute alike).
+TEST(GgmlEngineTest, PreparedExecutablesShareTheContextConstants) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  auto context = make_context(*host, make_linear_program());
+  auto plain = context->compile("forward");
+  PreparedExecutable prepared = context->prepare("forward", MethodRewrite{});
+  EXPECT_EQ(context->materialized_constant_bytes(), kQ4KBlockBytes);
+}
+
 TEST(GgmlEngineTest, RejectsDtypesGgmlCannotConvert) {
   for (const fbs::ScalarType dtype :
        {fbs::ScalarType::BYTE,
@@ -2263,21 +2890,22 @@ constexpr int64_t kOffGraphDim = 8;
 const double kOffGraphScale =
     1.0 / std::sqrt(static_cast<double>(kOffGraphDim));
 
-// One kvcache::update_and_attend over q [1, 4, T, 8] and k, v [1, 2, T, 8] at
-// positions [T, 1], addressing cache layer `layer`. With `gather_row`, the
-// program returns the row of the output, viewed as [4 * T, 8], that a fifth
-// input [1] names; the engine checks it on the host while building the graph.
+// One kvcache::update_and_attend over q [1, 4, T, D] and k, v [1, 2, T, D] at
+// positions [T, 1], addressing cache layer `layer`, with D = `dim`. With
+// `gather_row`, the program returns the row of the output, viewed as
+// [4 * T, D], that a fifth input [1] names; the engine checks it on the host
+// while building the graph.
 std::vector<uint8_t> make_update_and_attend_program(
     int64_t tokens,
     int64_t layer = 0,
-    bool gather_row = false) {
+    bool gather_row = false,
+    int64_t dim = kOffGraphDim) {
   TestProgram program;
+  program.input("q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, dim});
   program.input(
-      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input(
-      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
-  program.input(
-      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input("position", fbs::ScalarType::LONG, {tokens, 1});
   if (gather_row) {
     program.input("row", fbs::ScalarType::LONG, {1});
@@ -2292,7 +2920,7 @@ std::vector<uint8_t> make_update_and_attend_program(
        {"layer_id", layer},
        {"scale", kOffGraphScale}},
       fbs::ScalarType::FLOAT,
-      {1, kOffGraphHeads, tokens, kOffGraphDim});
+      {1, kOffGraphHeads, tokens, dim});
   if (!gather_row) {
     return program.finish("attention");
   }
@@ -2300,15 +2928,15 @@ std::vector<uint8_t> make_update_and_attend_program(
       "rows",
       "torch.ops.aten.view_copy.default",
       {{"self", std::string("attention")},
-       {"size", std::vector<int64_t>{kOffGraphHeads * tokens, kOffGraphDim}}},
+       {"size", std::vector<int64_t>{kOffGraphHeads * tokens, dim}}},
       fbs::ScalarType::FLOAT,
-      {kOffGraphHeads * tokens, kOffGraphDim});
+      {kOffGraphHeads * tokens, dim});
   program.call(
       "selected",
       "torch.ops.aten.embedding.default",
       {{"weight", std::string("rows")}, {"indices", std::string("row")}},
       fbs::ScalarType::FLOAT,
-      {1, kOffGraphDim});
+      {1, dim});
   return program.finish("selected");
 }
 
@@ -2355,6 +2983,33 @@ std::vector<uint8_t> make_layered_attention_program(
   return program.finish(sum);
 }
 
+// One kvcache::update_and_attend whose q [1, 4, Q, 8] holds only the query
+// rows of k, v [1, 2, T, 8] at positions [T, 1], as a DFlash draft's does.
+std::vector<uint8_t> make_dflash_attention_program(
+    int64_t queries,
+    int64_t tokens) {
+  TestProgram program;
+  program.input(
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, queries, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input("position", fbs::ScalarType::LONG, {tokens, 1});
+  program.call(
+      "attention",
+      "torch.ops.kvcache.update_and_attend.default",
+      {{"q", std::string("q")},
+       {"k", std::string("k")},
+       {"v", std::string("v")},
+       {"position", std::string("position")},
+       {"layer_id", int64_t{0}},
+       {"scale", kOffGraphScale}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, queries, kOffGraphDim});
+  return program.finish("attention");
+}
+
 // A ggml cache built through the factory and published under a registry key,
 // with the context option that names it.
 struct InstalledCache {
@@ -2378,9 +3033,13 @@ InstalledCache install_cache(
     int head_dim = static_cast<int>(kOffGraphDim),
     const std::vector<int>& windows = {0},
     std::optional<int> max_write = std::nullopt,
-    const char* kind = kv::kind::kSingle) {
+    const char* kind = kv::kind::kSingle,
+    std::vector<kv::KVStorage> layer_storage = {},
+    kv::KVQuantImpl kv_quant_impl = kv::KVQuantImpl::Auto,
+    std::optional<int> dflash_block_size = std::nullopt) {
   register_ggml_cache_builders();
   kv::CacheGeometry geometry;
+  geometry.dflash_block_size = dflash_block_size;
   for (const int window : windows) {
     geometry.layers.push_back(kv::LayerGeometry{
         .policy = window > 0
@@ -2393,7 +3052,9 @@ InstalledCache install_cache(
       .capacity = capacity,
       .kv_dtype = static_cast<int>(kv_dtype),
       .initial_capacity = initial_capacity,
-      .max_write = max_write};
+      .max_write = max_write,
+      .layer_storage = std::move(layer_storage),
+      .kv_quant_impl = kv_quant_impl};
   auto built = kv::CacheFactory::global().build(
       kGgmlCacheBackendId, kind, geometry, cfg);
   if (!built.ok()) {
@@ -2413,13 +3074,27 @@ InstalledCache install_cache(
   return out;
 }
 
+// A host whose flash attention reads F32 keys and values as they are, so that
+// KV-cache tests match their F32 references at 1e-4.
+std::unique_ptr<GgmlEngineHost> f32_attention_host(
+    size_t max_cached_graphs = 1) {
+  return GgmlEngineHost::create(
+      {.max_cached_graphs = max_cached_graphs,
+       .f32_attention_kv_for_testing = true});
+}
+
 // What the cache should hold: K and V [Hkv, D] per position, written by each
 // step, attended causally by naive softmax attention once per entry of
 // `windows`, over the last `window` positions when it is nonzero, and summed.
 class OffGraphReference {
  public:
-  explicit OffGraphReference(std::vector<int> windows = {0})
-      : windows_(std::move(windows)) {}
+  // With `codec`, the cache holds each K/V row rounded through that storage's
+  // quantize and dequantize, as emulated quantized storage writes it.
+  explicit OffGraphReference(
+      std::vector<int> windows = {0},
+      int64_t dim = kOffGraphDim,
+      std::optional<kv::KVStorage> codec = std::nullopt)
+      : windows_(std::move(windows)), dim_(dim), codec_(codec) {}
 
   // Runs `tokens` tokens from `start` through `executable`, with inputs that
   // depend on the position and `seed`, and returns the largest difference
@@ -2429,9 +3104,9 @@ class OffGraphReference {
       int64_t start,
       int64_t tokens,
       int seed = 0) {
-    const int64_t kv_row = kOffGraphKvHeads * kOffGraphDim;
-    std::vector<float> q(kOffGraphHeads * tokens * kOffGraphDim);
-    std::vector<float> k(kOffGraphKvHeads * tokens * kOffGraphDim);
+    const int64_t kv_row = kOffGraphKvHeads * dim_;
+    std::vector<float> q(kOffGraphHeads * tokens * dim_);
+    std::vector<float> k(kOffGraphKvHeads * tokens * dim_);
     std::vector<float> v(k.size());
     std::vector<int64_t> positions(tokens);
     for (int64_t t = 0; t < tokens; ++t) {
@@ -2442,21 +3117,30 @@ class OffGraphReference {
         v_.resize(pos + 1, std::vector<float>(kv_row));
       }
       for (int64_t h = 0; h < kOffGraphHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
-          q[(h * tokens + t) * kOffGraphDim + d] = static_cast<float>(
+        for (int64_t d = 0; d < dim_; ++d) {
+          q[(h * tokens + t) * dim_ + d] = static_cast<float>(
               std::sin(0.17 * pos + 0.9 * h - 0.21 * d + seed));
         }
       }
       for (int64_t h = 0; h < kOffGraphKvHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           const auto key = static_cast<float>(
               std::sin(0.3 * pos + 0.7 * h + 0.13 * d + 2 * seed));
           const auto value = static_cast<float>(
               std::cos(0.2 * pos - 0.5 * h + 0.31 * d + seed) * (1 + pos % 3));
-          k[(h * tokens + t) * kOffGraphDim + d] = key;
-          v[(h * tokens + t) * kOffGraphDim + d] = value;
-          k_[pos][h * kOffGraphDim + d] = key;
-          v_[pos][h * kOffGraphDim + d] = value;
+          k[(h * tokens + t) * dim_ + d] = key;
+          v[(h * tokens + t) * dim_ + d] = value;
+          k_[pos][h * dim_ + d] = key;
+          v_[pos][h * dim_ + d] = value;
+        }
+      }
+      for (int64_t h = 0; codec_ && h < kOffGraphKvHeads; ++h) {
+        std::vector<uint8_t> bytes(
+            kv::encoded_row_bytes(*codec_, dim_).value());
+        for (std::vector<float>* row : {&k_[pos], &v_[pos]}) {
+          float* head = row->data() + h * dim_;
+          kv::encode_row(*codec_, head, bytes.data(), static_cast<int>(dim_));
+          kv::decode_row(*codec_, bytes.data(), head, static_cast<int>(dim_));
         }
       }
     }
@@ -2473,9 +3157,9 @@ class OffGraphReference {
     for (int64_t h = 0; h < kOffGraphHeads; ++h) {
       const int64_t kv_head = h / (kOffGraphHeads / kOffGraphKvHeads);
       for (int64_t t = 0; t < tokens; ++t) {
-        const float* query = &q[(h * tokens + t) * kOffGraphDim];
+        const float* query = &q[(h * tokens + t) * dim_];
         const int64_t keys = start + t + 1;
-        std::vector<double> want(kOffGraphDim, 0.0);
+        std::vector<double> want(dim_, 0.0);
         for (const int window : windows_) {
           const int64_t first =
               window > 0 ? std::max<int64_t>(0, keys - window) : 0;
@@ -2483,27 +3167,24 @@ class OffGraphReference {
           for (int64_t s = first; s < keys; ++s) {
             weights[s] = std::exp(
                 std::inner_product(
-                    query,
-                    query + kOffGraphDim,
-                    &k_[s][kv_head * kOffGraphDim],
-                    0.0) *
+                    query, query + dim_, &k_[s][kv_head * dim_], 0.0) *
                 kOffGraphScale);
           }
           const double total =
               std::accumulate(weights.begin() + first, weights.end(), 0.0);
-          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          for (int64_t d = 0; d < dim_; ++d) {
             double sum = 0.0;
             for (int64_t s = first; s < keys; ++s) {
-              sum += weights[s] * v_[s][kv_head * kOffGraphDim + d];
+              sum += weights[s] * v_[s][kv_head * dim_ + d];
             }
             want[d] += sum / total;
           }
         }
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           worst = std::max(
               worst,
               std::abs(
-                  out[(h * tokens + t) * kOffGraphDim + d] -
+                  out[(h * tokens + t) * dim_ + d] -
                   static_cast<float>(want[d])));
         }
       }
@@ -2513,6 +3194,8 @@ class OffGraphReference {
 
  private:
   std::vector<int> windows_;
+  int64_t dim_;
+  std::optional<kv::KVStorage> codec_;
   std::vector<std::vector<float>> k_;
   std::vector<std::vector<float>> v_;
 };
@@ -2529,7 +3212,7 @@ TEST(GgmlEngineTest, OffGraphAttentionMatchesReferenceAsTheCacheGrows) {
           "graphs " + std::to_string(graphs) + ", " +
           std::string(scalar_type_name(dtype)));
       InstalledCache cache = install_cache(64, 1, dtype);
-      auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+      auto host = f32_attention_host(graphs);
       auto prefill_context =
           make_context(*host, make_update_and_attend_program(3), cache.options);
       auto decode_context =
@@ -2546,11 +3229,108 @@ TEST(GgmlEngineTest, OffGraphAttentionMatchesReferenceAsTheCacheGrows) {
   }
 }
 
+// By default an F32 cache's keys and values reach flash attention cast to F16,
+// as the reference GGUF runtime does, a few 1e-4 from F32 attention;
+// f32_attention_kv_for_testing feeds them as they are.
+TEST(GgmlEngineTest, OffGraphAttentionCastsF32KeysAndValuesToF16ByDefault) {
+  for (const bool f32 : {false, true}) {
+    SCOPED_TRACE(f32 ? "f32_attention_kv_for_testing" : "default");
+    InstalledCache cache = install_cache(64, 4);
+    auto host = GgmlEngineHost::create({.f32_attention_kv_for_testing = f32});
+    auto prefill_context =
+        make_context(*host, make_update_and_attend_program(3), cache.options);
+    auto decode_context =
+        make_context(*host, make_update_and_attend_program(1), cache.options);
+    auto prefill = prefill_context->compile("forward");
+    auto decode = decode_context->compile("forward");
+    OffGraphReference reference;
+    std::vector<float> errors{reference.step(*prefill, 0, 3)};
+    for (int64_t pos = 3; pos < 8; ++pos) {
+      errors.push_back(reference.step(*decode, pos, 1));
+    }
+    const float worst = *std::max_element(errors.begin(), errors.end());
+    if (f32) {
+      EXPECT_LT(worst, 1e-4f);
+    } else {
+      EXPECT_GT(worst, 1e-4f);
+      EXPECT_LT(worst, 2e-3f);
+    }
+  }
+}
+
+TEST(GgmlEngineTest, OffGraphAttentionPolicyDoesNotChangeTheSharedHost) {
+  const auto bytes = make_update_and_attend_program(3);
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::from_vector(testing::make_zip({{kProgramEntry, bytes}}))));
+  auto host = GgmlEngineHost::create({.cpu_threads = 1});
+  auto f32_cache = install_cache(64, 4);
+  auto inherited_cache = install_cache(64, 4);
+  const EngineExecutionPolicy requested{
+      .cpu_threads = 2, .f32_attention_kv_for_testing = true};
+  auto f32 = host->create_context_with_policy(
+      program, package, f32_cache.options, requested);
+  auto inherited = host->create_context_with_options(
+      program, package, inherited_cache.options);
+  auto f32_forward = f32->compile("forward");
+  auto inherited_forward = inherited->compile("forward");
+  EXPECT_LT(OffGraphReference().step(*f32_forward, 0, 3), 1e-4f);
+  EXPECT_GT(OffGraphReference().step(*inherited_forward, 0, 3), 1e-4f);
+
+  auto half_cache = install_cache(64, 4, ScalarType::Half);
+  EXPECT_THROW(
+      host->create_context_with_policy(
+          program, package, half_cache.options, requested),
+      std::runtime_error);
+  EXPECT_THROW(
+      host->create_context_with_policy(program, package, {}, requested),
+      std::runtime_error);
+}
+
+TEST(GgmlEngineTest, OffGraphF32PolicyChecksEveryLayerStorageType) {
+  constexpr int kDim = 32;
+  const auto bytes = make_update_and_attend_program(3, 0, false, kDim);
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::from_vector(testing::make_zip({{kProgramEntry, bytes}}))));
+  auto host = GgmlEngineHost::create();
+  const EngineExecutionPolicy policy{.f32_attention_kv_for_testing = true};
+  auto mixed_cache = install_cache(
+      64,
+      4,
+      ScalarType::Float,
+      kDim,
+      {0, 0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::FP32, kv::KVStorage::Q4_1});
+  EXPECT_THROW(
+      host->create_context_with_policy(
+          program, package, mixed_cache.options, policy),
+      std::runtime_error);
+
+  // Emulation rounds rows on write, but their physical inputs remain F32.
+  auto emulated_cache = install_cache(
+      64,
+      4,
+      ScalarType::Float,
+      kDim,
+      {0, 0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::FP32, kv::KVStorage::Q4_1},
+      kv::KVQuantImpl::Emulated);
+  EXPECT_NO_THROW(host->create_context_with_policy(
+      program, package, emulated_cache.options, policy));
+}
+
 // After a clear, the old rows are masked out, including in an executable
 // whose storage binding went stale when another regrew the cache.
 TEST(GgmlEngineTest, OffGraphAttentionReplaysFromEmptyAfterClear) {
   InstalledCache cache = install_cache(64, 2);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2574,7 +3354,7 @@ TEST(GgmlEngineTest, OffGraphAttentionReplaysFromEmptyAfterClear) {
 // nothing past them.
 TEST(GgmlEngineTest, OffGraphAttentionContinuesFromARewind) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2595,7 +3375,7 @@ TEST(GgmlEngineTest, OffGraphAttentionContinuesFromARewind) {
 // nothing wrote, and running earlier positions again takes an explicit rewind.
 TEST(GgmlEngineTest, OffGraphStepsStartAtTheLength) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2618,7 +3398,7 @@ TEST(GgmlEngineTest, OffGraphStepsStartAtTheLength) {
 // length where it was.
 TEST(GgmlEngineTest, FailedOffGraphStepLeavesTheSequence) {
   InstalledCache cache = install_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2648,7 +3428,7 @@ TEST(GgmlEngineTest, FailedOffGraphStepLeavesTheSequence) {
 
 TEST(GgmlEngineTest, RejectsOffGraphStepsPastCapacityOrNotConsecutive) {
   InstalledCache cache = install_cache(4, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2686,7 +3466,7 @@ TEST(GgmlEngineTest, OffGraphRingAttentionMatchesReference) {
             std::string(scalar_type_name(dtype)));
         InstalledCache cache = install_cache(
             64, 1, dtype, static_cast<int>(kOffGraphDim), {window}, 3);
-        auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+        auto host = f32_attention_host(graphs);
         auto prefill_context = make_context(
             *host, make_update_and_attend_program(3), cache.options);
         auto decode_context = make_context(
@@ -2709,7 +3489,7 @@ TEST(GgmlEngineTest, OffGraphRingAttentionMatchesReference) {
 TEST(GgmlEngineTest, OffGraphFlatAndRingLayersShareASequence) {
   InstalledCache cache = install_cache(
       64, 1, ScalarType::Float, static_cast<int>(kOffGraphDim), {0, 3}, 3);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_layered_attention_program(3, 2), cache.options);
   auto decode_context =
@@ -2728,7 +3508,7 @@ TEST(GgmlEngineTest, OffGraphFlatAndRingLayersShareASequence) {
 TEST(GgmlEngineTest, OffGraphRingRewindsWithinTheRowsItHolds) {
   InstalledCache cache = install_cache(
       64, 1, ScalarType::Float, static_cast<int>(kOffGraphDim), {4}, 3);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2753,8 +3533,13 @@ TEST(GgmlEngineTest, OffGraphRingRewindsWithinTheRowsItHolds) {
 // last `window` positions when it is nonzero, and summed.
 class CellReference {
  public:
-  explicit CellReference(std::vector<int> windows = {0})
-      : windows_(std::move(windows)) {}
+  // With `codec`, the cache holds each K/V row rounded through that storage's
+  // quantize and dequantize, as emulated quantized storage writes it.
+  explicit CellReference(
+      std::vector<int> windows = {0},
+      int64_t dim = kOffGraphDim,
+      std::optional<kv::KVStorage> codec = std::nullopt)
+      : windows_(std::move(windows)), dim_(dim), codec_(codec) {}
 
   void clone(int32_t source, int32_t target, int upto) {
     history_[target].assign(
@@ -2773,9 +3558,9 @@ class CellReference {
       const std::vector<std::pair<int32_t, int64_t>>& tokens,
       int seed = 0) {
     const auto n = static_cast<int64_t>(tokens.size());
-    const int64_t kv_row = kOffGraphKvHeads * kOffGraphDim;
-    std::vector<float> q(kOffGraphHeads * n * kOffGraphDim);
-    std::vector<float> k(kOffGraphKvHeads * n * kOffGraphDim);
+    const int64_t kv_row = kOffGraphKvHeads * dim_;
+    std::vector<float> q(kOffGraphHeads * n * dim_);
+    std::vector<float> k(kOffGraphKvHeads * n * dim_);
     std::vector<float> v(k.size());
     std::vector<int64_t> positions;
     std::vector<int32_t> seq_ids;
@@ -2790,21 +3575,30 @@ class CellReference {
       }
       history.emplace_back(2 * kv_row);
       for (int64_t h = 0; h < kOffGraphHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
-          q[(h * n + t) * kOffGraphDim + d] = static_cast<float>(
+        for (int64_t d = 0; d < dim_; ++d) {
+          q[(h * n + t) * dim_ + d] = static_cast<float>(
               std::sin(0.17 * pos + 0.9 * h - 0.21 * d + salt));
         }
       }
       for (int64_t h = 0; h < kOffGraphKvHeads; ++h) {
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           const auto key = static_cast<float>(
               std::sin(0.3 * pos + 0.7 * h + 0.13 * d + 2 * salt));
           const auto value = static_cast<float>(
               std::cos(0.2 * pos - 0.5 * h + 0.31 * d + salt) * (1 + pos % 3));
-          k[(h * n + t) * kOffGraphDim + d] = key;
-          v[(h * n + t) * kOffGraphDim + d] = value;
-          history.back()[h * kOffGraphDim + d] = key;
-          history.back()[kv_row + h * kOffGraphDim + d] = value;
+          k[(h * n + t) * dim_ + d] = key;
+          v[(h * n + t) * dim_ + d] = value;
+          history.back()[h * dim_ + d] = key;
+          history.back()[kv_row + h * dim_ + d] = value;
+        }
+      }
+      if (codec_) {
+        std::vector<uint8_t> bytes(
+            kv::encoded_row_bytes(*codec_, dim_).value());
+        for (int64_t row = 0; row < 2 * kOffGraphKvHeads; ++row) {
+          float* head = history.back().data() + row * dim_;
+          kv::encode_row(*codec_, head, bytes.data(), static_cast<int>(dim_));
+          kv::decode_row(*codec_, bytes.data(), head, static_cast<int>(dim_));
         }
       }
     }
@@ -2826,8 +3620,8 @@ class CellReference {
       const std::vector<std::vector<float>>& history = history_[seq];
       for (int64_t h = 0; h < kOffGraphHeads; ++h) {
         const int64_t kv_head = h / (kOffGraphHeads / kOffGraphKvHeads);
-        const float* query = &q[(h * n + t) * kOffGraphDim];
-        std::vector<double> want(kOffGraphDim, 0.0);
+        const float* query = &q[(h * n + t) * dim_];
+        std::vector<double> want(dim_, 0.0);
         for (const int window : windows_) {
           const int64_t first =
               window > 0 ? std::max<int64_t>(0, pos + 1 - window) : 0;
@@ -2836,28 +3630,23 @@ class CellReference {
           for (int64_t s = first; s <= pos; ++s) {
             weights[s] = std::exp(
                 std::inner_product(
-                    query,
-                    query + kOffGraphDim,
-                    &history[s][kv_head * kOffGraphDim],
-                    0.0) *
+                    query, query + dim_, &history[s][kv_head * dim_], 0.0) *
                 kOffGraphScale);
             total += weights[s];
           }
-          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          for (int64_t d = 0; d < dim_; ++d) {
             double sum = 0.0;
             for (int64_t s = first; s <= pos; ++s) {
-              sum +=
-                  weights[s] * history[s][kv_row + kv_head * kOffGraphDim + d];
+              sum += weights[s] * history[s][kv_row + kv_head * dim_ + d];
             }
             want[d] += sum / total;
           }
         }
-        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+        for (int64_t d = 0; d < dim_; ++d) {
           worst = std::max(
               worst,
               std::abs(
-                  out[(h * n + t) * kOffGraphDim + d] -
-                  static_cast<float>(want[d])));
+                  out[(h * n + t) * dim_ + d] - static_cast<float>(want[d])));
         }
       }
     }
@@ -2866,6 +3655,8 @@ class CellReference {
 
  private:
   std::vector<int> windows_;
+  int64_t dim_;
+  std::optional<kv::KVStorage> codec_;
   std::map<int32_t, std::vector<std::vector<float>>> history_;
 };
 
@@ -2896,7 +3687,7 @@ TEST(GgmlEngineTest, CellCacheServesInterleavedSequences) {
           "graphs " + std::to_string(graphs) + ", " +
           std::string(scalar_type_name(dtype)));
       InstalledCache cache = install_cell_cache(64, 1, dtype);
-      auto host = GgmlEngineHost::create({.max_cached_graphs = graphs});
+      auto host = f32_attention_host(graphs);
       auto prefill_context =
           make_context(*host, make_update_and_attend_program(3), cache.options);
       auto decode_context =
@@ -2927,7 +3718,7 @@ TEST(GgmlEngineTest, CellCacheServesInterleavedSequences) {
 // own; a rewind drops the positions it passes.
 TEST(GgmlEngineTest, CellCacheClonesAndRewindsSequences) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -2974,7 +3765,7 @@ TEST(GgmlEngineTest, CellCacheMasksSlidingWindows) {
     SCOPED_TRACE(window);
     InstalledCache cache =
         install_cell_cache(64, 2, ScalarType::Float, {window});
-    auto host = GgmlEngineHost::create();
+    auto host = f32_attention_host();
     auto prefill_context =
         make_context(*host, make_update_and_attend_program(3), cache.options);
     auto decode_context =
@@ -3002,7 +3793,7 @@ TEST(GgmlEngineTest, CellCacheMasksSlidingWindows) {
 // sequence.
 TEST(GgmlEngineTest, CellCacheRefusesUndeclaredSteps) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto context =
       make_context(*host, make_update_and_attend_program(1), cache.options);
   auto executable = context->compile("forward");
@@ -3026,7 +3817,7 @@ TEST(GgmlEngineTest, CellCacheRefusesUndeclaredSteps) {
 // One forward serves a sliding and a full layer from the same cells.
 TEST(GgmlEngineTest, CellCacheServesSlidingAndFullLayersInOneForward) {
   InstalledCache cache = install_cell_cache(64, 2, ScalarType::Float, {3, 0});
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_layered_attention_program(3, 2), cache.options);
   auto decode_context =
@@ -3050,7 +3841,7 @@ TEST(GgmlEngineTest, CellCacheServesSlidingAndFullLayersInOneForward) {
 // A full pool refuses a step until a rewind frees cells.
 TEST(GgmlEngineTest, CellCacheRefusesStepsPastAFullPool) {
   InstalledCache cache = install_cell_cache(4, 1);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto decode_context =
@@ -3083,7 +3874,7 @@ TEST(GgmlEngineTest, CellCacheRefusesStepsPastAFullPool) {
 // output, gives its cells back, so the sequences continue where they were.
 TEST(GgmlEngineTest, FailedCellStepGivesBackItsCells) {
   InstalledCache cache = install_cell_cache(64, 4);
-  auto host = GgmlEngineHost::create();
+  auto host = f32_attention_host();
   auto prefill_context =
       make_context(*host, make_update_and_attend_program(3), cache.options);
   auto gather_context = make_context(
@@ -3140,6 +3931,699 @@ TEST(GgmlEngineTest, CellStepEndsWithItsForward) {
   EXPECT_EQ(cache.batch().pos(a), 1);
 }
 
+// positions = raw[order] of a [1, tokens] raw: each of the tokens rows is all
+// of raw, so the gather holds tokens * tokens values.
+std::vector<uint8_t> make_square_gathered_position_program(int64_t tokens) {
+  TestProgram program;
+  program.input(
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input("raw", fbs::ScalarType::LONG, {1, tokens});
+  program.input("order", fbs::ScalarType::LONG, {tokens});
+  program.call(
+      "position",
+      "torch.ops.aten.index.Tensor",
+      {{"self", std::string("raw")}, {"indices", TestOptionalTensors{"order"}}},
+      fbs::ScalarType::LONG,
+      {tokens, tokens});
+  program.call(
+      "attention",
+      "torch.ops.kvcache.update_and_attend.default",
+      {{"q", std::string("q")},
+       {"k", std::string("k")},
+       {"v", std::string("v")},
+       {"position", std::string("position")},
+       {"layer_id", int64_t{0}},
+       {"scale", kOffGraphScale}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, tokens, kOffGraphDim});
+  return program.finish("attention");
+}
+
+// make_update_and_attend_program whose positions [T, 1] gather a [T] input
+// by a second [T] input, as a draft reorders its K/V rows.
+std::vector<uint8_t> make_gathered_position_attention_program(int64_t tokens) {
+  TestProgram program;
+  program.input(
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+  program.input("raw", fbs::ScalarType::LONG, {tokens});
+  program.input("order", fbs::ScalarType::LONG, {tokens});
+  program.call(
+      "gathered",
+      "torch.ops.aten.index.Tensor",
+      {{"self", std::string("raw")}, {"indices", TestOptionalTensors{"order"}}},
+      fbs::ScalarType::LONG,
+      {tokens});
+  program.call(
+      "position",
+      "torch.ops.aten.unsqueeze.default",
+      {{"self", std::string("gathered")}, {"dim", int64_t{-1}}},
+      fbs::ScalarType::LONG,
+      {tokens, 1});
+  program.call(
+      "attention",
+      "torch.ops.kvcache.update_and_attend.default",
+      {{"q", std::string("q")},
+       {"k", std::string("k")},
+       {"v", std::string("v")},
+       {"position", std::string("position")},
+       {"layer_id", int64_t{0}},
+       {"scale", kOffGraphScale}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, tokens, kOffGraphDim});
+  return program.finish("attention");
+}
+
+// The host reads off-graph positions through a gather of inputs, attending as
+// if they were given directly, and refuses a gather outside its source,
+// negative rows included.
+TEST(GgmlEngineTest, OffGraphPositionsMayGatherInputs) {
+  InstalledCache direct_cache = install_cache(16, 16);
+  InstalledCache gathered_cache = install_cache(16, 16);
+  auto host = GgmlEngineHost::create();
+  auto direct_context = make_context(
+      *host, make_update_and_attend_program(3), direct_cache.options);
+  auto gathered_context = make_context(
+      *host,
+      make_gathered_position_attention_program(3),
+      gathered_cache.options);
+  auto direct = direct_context->compile("forward");
+  auto gathered = gathered_context->compile("forward");
+  std::vector<float> q(kOffGraphHeads * 3 * kOffGraphDim);
+  std::vector<float> kv(kOffGraphKvHeads * 3 * kOffGraphDim);
+  const std::vector<int64_t> order = {1, 2, 0};
+  for (const int64_t start : {0, 3}) {
+    for (size_t i = 0; i < q.size(); ++i) {
+      q[i] = static_cast<float>(std::sin(0.37 * i + start));
+    }
+    for (size_t i = 0; i < kv.size(); ++i) {
+      kv[i] = static_cast<float>(std::cos(0.23 * i - start));
+    }
+    const std::vector<int64_t> positions = {start, start + 1, start + 2};
+    // raw[order] is positions.
+    const std::vector<int64_t> raw = {start + 2, start, start + 1};
+    std::vector<float> want(q.size());
+    std::vector<float> got(q.size());
+    for (EngineExecutable* run : {direct.get(), gathered.get()}) {
+      run->set_input(0, q.data(), q.size(), ScalarType::Float);
+      run->set_input(1, kv.data(), kv.size(), ScalarType::Float);
+      run->set_input(2, kv.data(), kv.size(), ScalarType::Float);
+    }
+    direct->set_input(3, positions.data(), 3, ScalarType::Long);
+    gathered->set_input(3, raw.data(), 3, ScalarType::Long);
+    gathered->set_input(4, order.data(), 3, ScalarType::Long);
+    direct->execute();
+    gathered->execute();
+    direct->get_output(0, want.data(), want.size(), ScalarType::Float);
+    gathered->get_output(0, got.data(), got.size(), ScalarType::Float);
+    EXPECT_EQ(got, want);
+  }
+  for (const std::vector<int64_t>& outside :
+       {std::vector<int64_t>{0, 1, 3}, std::vector<int64_t>{0, 1, -1}}) {
+    gathered->set_input(4, outside.data(), 3, ScalarType::Long);
+    EXPECT_THROW(gathered->execute(), std::runtime_error);
+  }
+}
+
+// The peak resident set in KiB: Linux reports ru_maxrss in KiB, macOS in
+// bytes.
+int64_t peak_rss_kib() {
+  rusage usage{};
+  if (getrusage(RUSAGE_SELF, &usage) != 0) {
+    return -1;
+  }
+#ifdef __APPLE__
+  return usage.ru_maxrss / 1024;
+#else
+  return usage.ru_maxrss;
+#endif
+}
+
+// Runs make_square_gathered_position_program(4096) once and exits 0 if execute
+// threw while the peak resident set grew by less than 64 MiB.
+[[noreturn]] void run_gather_over_the_budget() {
+  constexpr int64_t kTokens = 4096;
+  InstalledCache cache = install_cache(kTokens, kTokens);
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(
+      *host, make_square_gathered_position_program(kTokens), cache.options);
+  auto executable = context->compile("forward");
+  const std::vector<float> q(kOffGraphHeads * kTokens * kOffGraphDim);
+  const std::vector<float> kv(kOffGraphKvHeads * kTokens * kOffGraphDim);
+  std::vector<int64_t> raw(kTokens);
+  std::iota(raw.begin(), raw.end(), 0);
+  const std::vector<int64_t> order(kTokens, 0);
+  executable->set_input(0, q.data(), q.size(), ScalarType::Float);
+  executable->set_input(1, kv.data(), kv.size(), ScalarType::Float);
+  executable->set_input(2, kv.data(), kv.size(), ScalarType::Float);
+  executable->set_input(3, raw.data(), raw.size(), ScalarType::Long);
+  executable->set_input(4, order.data(), order.size(), ScalarType::Long);
+  const int64_t before = peak_rss_kib();
+  bool threw = false;
+  try {
+    executable->execute();
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  const int64_t after = peak_rss_kib();
+  std::exit(threw && before >= 0 && after - before < 64 * 1024 ? 0 : 1);
+}
+
+// A gather of inputs within the host budget whose result is not (4096 x 4096
+// values) is refused before it is built: execute throws without the 128 MiB
+// the result would take. It runs in a fresh child process, whose peak
+// resident set no earlier test has raised.
+TEST(GgmlEngineTest, OffGraphPositionsRefuseAGatherOverTheBudget) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(run_gather_over_the_budget(), ::testing::ExitedWithCode(0), "");
+}
+
+// A gather of exactly the host budget (256 x 256 values) is evaluated, and so
+// refused as positions of the wrong shape; one more row is over the budget
+// and refused as not computable.
+TEST(GgmlEngineTest, OffGraphPositionsGatherUpToTheBudget) {
+  for (const int tokens : {256, 257}) {
+    SCOPED_TRACE(tokens);
+    InstalledCache cache = install_cache(tokens, tokens);
+    auto host = GgmlEngineHost::create();
+    auto context = make_context(
+        *host, make_square_gathered_position_program(tokens), cache.options);
+    auto executable = context->compile("forward");
+    const std::vector<float> q(kOffGraphHeads * tokens * kOffGraphDim);
+    const std::vector<float> kv(kOffGraphKvHeads * tokens * kOffGraphDim);
+    std::vector<int64_t> raw(tokens);
+    std::iota(raw.begin(), raw.end(), 0);
+    const std::vector<int64_t> order(tokens, 0);
+    executable->set_input(0, q.data(), q.size(), ScalarType::Float);
+    executable->set_input(1, kv.data(), kv.size(), ScalarType::Float);
+    executable->set_input(2, kv.data(), kv.size(), ScalarType::Float);
+    executable->set_input(3, raw.data(), raw.size(), ScalarType::Long);
+    executable->set_input(4, order.data(), order.size(), ScalarType::Long);
+    try {
+      executable->execute();
+      ADD_FAILURE() << "execute accepted [T, T] positions";
+    } catch (const std::exception& error) {
+      EXPECT_NE(
+          std::string(error.what())
+              .find(
+                  tokens == 256 ? "must be [T] or [T, 1]"
+                                : "computable on the host"),
+          std::string::npos)
+          << error.what();
+    }
+  }
+}
+
+// where(raw[order] < 2, a, b): the comparison needs the gathered integers
+// exact in F32, which the host bounds by the values of raw.
+std::vector<uint8_t> make_gathered_comparison_program(int64_t raw_rows = 4) {
+  TestProgram program;
+  program.input("raw", fbs::ScalarType::LONG, {raw_rows});
+  program.input("order", fbs::ScalarType::LONG, {4});
+  program.input("a", fbs::ScalarType::FLOAT, {4});
+  program.input("b", fbs::ScalarType::FLOAT, {4});
+  program.call(
+      "gathered",
+      "torch.ops.aten.index.Tensor",
+      {{"self", std::string("raw")}, {"indices", TestOptionalTensors{"order"}}},
+      fbs::ScalarType::LONG,
+      {4});
+  program.call(
+      "small",
+      "torch.ops.aten.lt.Scalar",
+      {{"self", std::string("gathered")}, {"other", int64_t{2}}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("small")},
+       {"self", std::string("a")},
+       {"other", std::string("b")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  return program.finish("y");
+}
+
+TEST(GgmlEngineTest, GatheredIntegersAreBoundedByTheirSource) {
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_gathered_comparison_program());
+  auto executable = context->compile("forward");
+  const std::vector<int64_t> order = {3, 0, 2, 1};
+  const std::vector<float> a(4, 1.0f);
+  const std::vector<float> b(4, 0.0f);
+  executable->set_input(1, order.data(), order.size(), ScalarType::Long);
+  executable->set_input(2, a.data(), a.size(), ScalarType::Float);
+  executable->set_input(3, b.data(), b.size(), ScalarType::Float);
+  const std::vector<int64_t> raw = {0, 1, 2, 3};
+  executable->set_input(0, raw.data(), raw.size(), ScalarType::Long);
+  executable->execute();
+  std::vector<float> y(4);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{0.0f, 1.0f, 0.0f, 1.0f}));
+  // 2^24 + 1 is not an F32 integer.
+  const std::vector<int64_t> wide = {0, 1, 2, (int64_t{1} << 24) + 1};
+  executable->set_input(0, wide.data(), wide.size(), ScalarType::Long);
+  EXPECT_THROW(executable->execute(), std::out_of_range);
+}
+
+// A source over the host budget is not evaluated, so the gather is bounded by
+// every value of its source: one the order never reads still counts.
+TEST(GgmlEngineTest, GatheredIntegersOfALargeSourceAreBoundedByIt) {
+  constexpr int64_t kRows = int64_t{1} << 16 | 1;
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_gathered_comparison_program(kRows));
+  auto executable = context->compile("forward");
+  const std::vector<int64_t> order = {3, 0, 2, 1};
+  const std::vector<float> a(4, 1.0f);
+  const std::vector<float> b(4, 0.0f);
+  executable->set_input(1, order.data(), order.size(), ScalarType::Long);
+  executable->set_input(2, a.data(), a.size(), ScalarType::Float);
+  executable->set_input(3, b.data(), b.size(), ScalarType::Float);
+  std::vector<int64_t> raw(kRows, 0);
+  std::iota(raw.begin(), raw.begin() + 4, 0);
+  executable->set_input(0, raw.data(), raw.size(), ScalarType::Long);
+  executable->execute();
+  std::vector<float> y(4);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{0.0f, 1.0f, 0.0f, 1.0f}));
+  raw.back() = (int64_t{1} << 24) + 1;
+  executable->set_input(0, raw.data(), raw.size(), ScalarType::Long);
+  EXPECT_THROW(executable->execute(), std::out_of_range);
+}
+
+// The DFlash cell cache tests use the experimental cache API, as
+// cache_test.cpp does.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
+// What a DFlash cell cache should hold and attend: per sequence, the K/V of
+// the positions it keeps. A step appends each owner's rows, its context then
+// its block, at the positions continuing the owner's history. Its queries are
+// the owner's last `block` rows (the last row when `block` is 0), and each
+// attends every kept row of its owner, or on a windowed layer the rows
+// strictly within `window` positions of it either way, by naive softmax
+// attention.
+class DFlashReference {
+ public:
+  struct Run {
+    int32_t seq;
+    int64_t rows;
+  };
+
+  DFlashReference(int block, int window) : block_(block), window_(window) {}
+
+  void rewind(int32_t seq, int position) {
+    history_[seq].resize(static_cast<size_t>(position));
+  }
+
+  // `target` keeps `source`'s first `upto` rows, and its later rows are the
+  // ones `source` would write, so the two draft alike.
+  void clone(int32_t source, int32_t target, int upto) {
+    history_[target].assign(
+        history_[source].begin(), history_[source].begin() + upto);
+    salt_seq_[target] = salt_seq(source);
+  }
+
+  // Runs `runs` through `executable` after `batch` declares them, and returns
+  // the largest difference from the reference.
+  float step(
+      EngineExecutable& executable,
+      kv::BatchControl& batch,
+      const std::vector<Run>& runs,
+      int seed = 0) {
+    const int64_t per_owner = std::max(block_, 1);
+    int64_t n = 0;
+    for (const Run& run : runs) {
+      n += run.rows;
+    }
+    const auto queries = static_cast<int64_t>(runs.size()) * per_owner;
+    const int64_t kv_row = kOffGraphKvHeads * kOffGraphDim;
+    std::vector<float> q(kOffGraphHeads * queries * kOffGraphDim);
+    std::vector<float> k(kOffGraphKvHeads * n * kOffGraphDim);
+    std::vector<float> v(k.size());
+    std::vector<int64_t> positions;
+    std::vector<int32_t> seq_ids;
+    // Per query, its sequence and position.
+    std::vector<std::pair<int32_t, int64_t>> asked;
+    for (const Run& run : runs) {
+      std::vector<std::vector<float>>& history = history_[run.seq];
+      for (int64_t r = 0; r < run.rows; ++r) {
+        const auto t = static_cast<int64_t>(positions.size());
+        const auto pos = static_cast<int64_t>(history.size());
+        const double salt = 1.3 * salt_seq(run.seq) + seed;
+        positions.push_back(pos);
+        seq_ids.push_back(run.seq);
+        history.emplace_back(2 * kv_row);
+        for (int64_t h = 0; h < kOffGraphKvHeads; ++h) {
+          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+            const auto key = static_cast<float>(
+                std::sin(0.3 * pos + 0.7 * h + 0.13 * d + 2 * salt));
+            const auto value = static_cast<float>(
+                std::cos(0.2 * pos - 0.5 * h + 0.31 * d + salt) *
+                (1 + pos % 3));
+            k[(h * n + t) * kOffGraphDim + d] = key;
+            v[(h * n + t) * kOffGraphDim + d] = value;
+            history.back()[h * kOffGraphDim + d] = key;
+            history.back()[kv_row + h * kOffGraphDim + d] = value;
+          }
+        }
+        if (r < run.rows - per_owner) {
+          continue;
+        }
+        const auto i = static_cast<int64_t>(asked.size());
+        asked.emplace_back(run.seq, pos);
+        for (int64_t h = 0; h < kOffGraphHeads; ++h) {
+          for (int64_t d = 0; d < kOffGraphDim; ++d) {
+            q[(h * queries + i) * kOffGraphDim + d] = static_cast<float>(
+                std::sin(0.17 * pos + 0.9 * h - 0.21 * d + salt));
+          }
+        }
+      }
+    }
+    if (!batch.declare_step(seq_ids)) {
+      throw std::runtime_error("reference: the cache refused the step");
+    }
+    executable.set_input(0, q.data(), q.size(), ScalarType::Float);
+    executable.set_input(1, k.data(), k.size(), ScalarType::Float);
+    executable.set_input(2, v.data(), v.size(), ScalarType::Float);
+    executable.set_input(
+        3, positions.data(), positions.size(), ScalarType::Long);
+    executable.execute();
+    std::vector<float> out(q.size());
+    executable.get_output(0, out.data(), out.size(), ScalarType::Float);
+
+    float worst = 0.0f;
+    for (int64_t i = 0; i < queries; ++i) {
+      const auto [seq, pos] = asked[i];
+      const std::vector<std::vector<float>>& history = history_[seq];
+      for (int64_t h = 0; h < kOffGraphHeads; ++h) {
+        const int64_t kv_head = h / (kOffGraphHeads / kOffGraphKvHeads);
+        const float* query = &q[(h * queries + i) * kOffGraphDim];
+        std::vector<double> weights(history.size(), 0.0);
+        double total = 0.0;
+        for (size_t s = 0; s < history.size(); ++s) {
+          if (window_ > 0 &&
+              std::abs(static_cast<int64_t>(s) - pos) >= window_) {
+            continue;
+          }
+          weights[s] = std::exp(
+              std::inner_product(
+                  query,
+                  query + kOffGraphDim,
+                  &history[s][kv_head * kOffGraphDim],
+                  0.0) *
+              kOffGraphScale);
+          total += weights[s];
+        }
+        for (int64_t d = 0; d < kOffGraphDim; ++d) {
+          double sum = 0.0;
+          for (size_t s = 0; s < history.size(); ++s) {
+            sum += weights[s] * history[s][kv_row + kv_head * kOffGraphDim + d];
+          }
+          worst = std::max(
+              worst,
+              std::abs(
+                  out[(h * queries + i) * kOffGraphDim + d] -
+                  static_cast<float>(sum / total)));
+        }
+      }
+    }
+    return worst;
+  }
+
+ private:
+  int32_t salt_seq(int32_t seq) const {
+    const auto it = salt_seq_.find(seq);
+    return it == salt_seq_.end() ? seq : it->second;
+  }
+
+  int block_;
+  int window_;
+  std::map<int32_t, std::vector<std::vector<float>>> history_;
+  std::map<int32_t, int32_t> salt_seq_;
+};
+
+InstalledCache install_dflash_cache(
+    int block,
+    int window = 0,
+    ScalarType kv_dtype = ScalarType::Float) {
+  return install_cache(
+      64,
+      1,
+      kv_dtype,
+      static_cast<int>(kOffGraphDim),
+      {window},
+      std::nullopt,
+      kv::kind::kBatchedCell,
+      {},
+      kv::KVQuantImpl::Auto,
+      block);
+}
+
+// Owners of unequal contexts, the larger id first, draft their blocks in one
+// forward: each block attends its owner's context and whole block, including
+// later rows, and nothing of the other owner. Rewinding the blocks keeps the
+// context for the next round, across graph caching modes and both storage
+// types.
+TEST(GgmlEngineTest, DFlashCellCacheAttendsContextAndBlocksNonCausally) {
+  for (const size_t graphs : {size_t{0}, size_t{4}}) {
+    for (const auto& [dtype, tol] :
+         {std::pair{ScalarType::Float, 1e-4f},
+          std::pair{ScalarType::Half, 2e-2f}}) {
+      SCOPED_TRACE(
+          "graphs " + std::to_string(graphs) + ", " +
+          std::string(scalar_type_name(dtype)));
+      InstalledCache cache = install_dflash_cache(2, 0, dtype);
+      auto host = f32_attention_host(graphs);
+      auto context = make_context(
+          *host, make_dflash_attention_program(4, 8), cache.options);
+      auto draft = context->compile("forward");
+      const int32_t a = *cache.batch().seq_new();
+      const int32_t b = *cache.batch().seq_new();
+      DFlashReference reference(2, 0);
+      for (int round = 0; round < 3; ++round) {
+        SCOPED_TRACE(round);
+        // Contexts of 3 and 1 rows on the first round, 1 and 3 after.
+        const int64_t b_rows = round == 0 ? 5 : 3;
+        EXPECT_LT(
+            reference.step(
+                *draft, cache.batch(), {{b, b_rows}, {a, 8 - b_rows}}, round),
+            tol);
+        for (const int32_t seq : {a, b}) {
+          const int kept = cache.batch().pos(seq) - 2;
+          ASSERT_TRUE(cache.batch().rewind(seq, kept));
+          reference.rewind(seq, kept);
+        }
+      }
+      EXPECT_EQ(cache.batch().pos(b), 3 + 1 + 1);
+      EXPECT_EQ(cache.batch().pos(a), 1 + 3 + 3);
+    }
+  }
+}
+
+// On a windowed layer a query attends the rows strictly within the window on
+// either side, so a block's first query sees later block rows and the newest
+// context, and not the oldest.
+TEST(GgmlEngineTest, DFlashCellCacheWindowsAreSymmetric) {
+  InstalledCache cache = install_dflash_cache(4, 3);
+  auto host = f32_attention_host();
+  auto first_context =
+      make_context(*host, make_dflash_attention_program(4, 10), cache.options);
+  auto next_context =
+      make_context(*host, make_dflash_attention_program(4, 6), cache.options);
+  auto first = first_context->compile("forward");
+  auto next = next_context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  DFlashReference reference(4, 3);
+  EXPECT_LT(reference.step(*first, cache.batch(), {{a, 10}}), 1e-4f);
+  ASSERT_TRUE(cache.batch().rewind(a, 6));
+  reference.rewind(a, 6);
+  EXPECT_LT(reference.step(*next, cache.batch(), {{a, 6}}, 3), 1e-4f);
+}
+
+// A clone of a drafting sequence keeps its context and never its block, cloned
+// while the block is in the cache or after the block's rewind, and then drafts
+// as its source does.
+TEST(GgmlEngineTest, DFlashCellCacheClonesContextWithoutTheBlock) {
+  InstalledCache cache = install_dflash_cache(2);
+  auto host = f32_attention_host();
+  auto first_context =
+      make_context(*host, make_dflash_attention_program(2, 5), cache.options);
+  auto next_context =
+      make_context(*host, make_dflash_attention_program(2, 3), cache.options);
+  auto first = first_context->compile("forward");
+  auto next = next_context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  DFlashReference reference(2, 0);
+  EXPECT_LT(reference.step(*first, cache.batch(), {{a, 5}}), 1e-4f);
+  const std::optional<int32_t> during = cache.batch().seq_clone(a, 3);
+  ASSERT_TRUE(cache.batch().rewind(a, 3));
+  reference.rewind(a, 3);
+  const std::optional<int32_t> after = cache.batch().seq_clone(a, std::nullopt);
+  ASSERT_TRUE(during.has_value());
+  ASSERT_TRUE(after.has_value());
+  std::vector<float> drafted;
+  for (const int32_t seq : {a, *during, *after}) {
+    SCOPED_TRACE(seq);
+    EXPECT_EQ(cache.batch().pos(seq), 3);
+    if (seq != a) {
+      reference.clone(a, seq, 3);
+    }
+    EXPECT_LT(reference.step(*next, cache.batch(), {{seq, 3}}, 1), 1e-4f);
+    std::vector<float> out(kOffGraphHeads * 2 * kOffGraphDim);
+    next->get_output(0, out.data(), out.size(), ScalarType::Float);
+    if (seq == a) {
+      drafted = out;
+    } else {
+      EXPECT_EQ(out, drafted);
+    }
+    ASSERT_TRUE(cache.batch().rewind(seq, 4));
+    reference.rewind(seq, 4);
+  }
+}
+
+// A zero block keeps every row it writes and queries each owner's last row.
+TEST(GgmlEngineTest, DFlashCellCacheZeroBlockKeepsItsRows) {
+  InstalledCache cache = install_dflash_cache(0);
+  auto host = f32_attention_host();
+  auto prefill_context =
+      make_context(*host, make_dflash_attention_program(2, 5), cache.options);
+  auto step_context =
+      make_context(*host, make_dflash_attention_program(2, 2), cache.options);
+  auto prefill = prefill_context->compile("forward");
+  auto step = step_context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  const int32_t b = *cache.batch().seq_new();
+  DFlashReference reference(0, 0);
+  EXPECT_LT(reference.step(*prefill, cache.batch(), {{a, 3}, {b, 2}}), 1e-4f);
+  EXPECT_LT(reference.step(*step, cache.batch(), {{b, 1}, {a, 1}}), 1e-4f);
+  EXPECT_EQ(cache.batch().pos(a), 4);
+  EXPECT_EQ(cache.batch().pos(b), 3);
+}
+
+// A step whose declared owners query more rows than q holds is refused, and
+// gives back its cells: both owners then fill the whole cache.
+TEST(GgmlEngineTest, DFlashCellCacheRefusesAQShortOfTheDeclaredQueries) {
+  InstalledCache cache = install_dflash_cache(2);
+  auto host = f32_attention_host();
+  auto context =
+      make_context(*host, make_dflash_attention_program(2, 4), cache.options);
+  auto draft = context->compile("forward");
+  const int32_t a = *cache.batch().seq_new();
+  const int32_t b = *cache.batch().seq_new();
+  const std::vector<float> q(kOffGraphHeads * 2 * kOffGraphDim);
+  const std::vector<float> kv_rows(kOffGraphKvHeads * 4 * kOffGraphDim);
+  const std::vector<int64_t> positions = {0, 1, 0, 1};
+  ASSERT_TRUE(cache.batch().declare_step({a, a, b, b}));
+  draft->set_input(0, q.data(), q.size(), ScalarType::Float);
+  draft->set_input(1, kv_rows.data(), kv_rows.size(), ScalarType::Float);
+  draft->set_input(2, kv_rows.data(), kv_rows.size(), ScalarType::Float);
+  draft->set_input(3, positions.data(), positions.size(), ScalarType::Long);
+  EXPECT_THROW(draft->execute(), std::invalid_argument);
+  EXPECT_EQ(cache.batch().pos(a), 0);
+  EXPECT_EQ(cache.batch().pos(b), 0);
+  auto fill_context =
+      make_context(*host, make_dflash_attention_program(4, 64), cache.options);
+  auto fill = fill_context->compile("forward");
+  DFlashReference reference(2, 0);
+  EXPECT_LT(reference.step(*fill, cache.batch(), {{a, 32}, {b, 32}}), 1e-4f);
+}
+
+// A single-sequence cache cannot hold a DFlash geometry, and a method whose q
+// holds fewer rows than its K/V needs one: it compiles over a DFlash cell
+// cache only.
+TEST(GgmlEngineTest, DFlashAttentionNeedsADFlashCellCache) {
+  kv::CacheGeometry geometry;
+  geometry.layers.push_back(kv::LayerGeometry{
+      .n_kv_heads = static_cast<int>(kOffGraphKvHeads),
+      .head_dim = static_cast<int>(kOffGraphDim)});
+  geometry.dflash_block_size = 2;
+  const kv::CacheConfig cfg{
+      .capacity = 16, .kv_dtype = static_cast<int>(ScalarType::Float)};
+  EXPECT_THROW(GgmlSequenceCache(geometry, cfg), std::invalid_argument);
+  InstalledCache cells = install_cell_cache(16, 4);
+  auto host = GgmlEngineHost::create();
+  EXPECT_THROW(
+      make_context(*host, make_dflash_attention_program(2, 4), cells.options)
+          ->compile("forward"),
+      std::runtime_error);
+  InstalledCache dflash = install_dflash_cache(2);
+  EXPECT_NO_THROW(
+      make_context(*host, make_dflash_attention_program(2, 4), dflash.options)
+          ->compile("forward"));
+}
+
+// Every update_and_attend of a DFlash method must query the same rows.
+TEST(GgmlEngineTest, DFlashAttentionsOfAMethodQueryTheSameRows) {
+  InstalledCache cache = install_cache(
+      64,
+      1,
+      ScalarType::Float,
+      kOffGraphDim,
+      {0, 0},
+      std::nullopt,
+      kv::kind::kBatchedCell,
+      {},
+      kv::KVQuantImpl::Auto,
+      2);
+  TestProgram program;
+  program.input(
+      "q2", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, 2, kOffGraphDim});
+  program.input(
+      "q4", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, 4, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
+  program.input("position", fbs::ScalarType::LONG, {4, 1});
+  for (const int64_t layer : {0, 1}) {
+    program.call(
+        "attention" + std::to_string(layer),
+        "torch.ops.kvcache.update_and_attend.default",
+        {{"q", std::string(layer == 0 ? "q2" : "q4")},
+         {"k", std::string("k")},
+         {"v", std::string("v")},
+         {"position", std::string("position")},
+         {"layer_id", layer},
+         {"scale", kOffGraphScale}},
+        fbs::ScalarType::FLOAT,
+        {1, kOffGraphHeads, layer == 0 ? 2 : 4, kOffGraphDim});
+  }
+  for (const int64_t layer : {0, 1}) {
+    program.call(
+        "rows" + std::to_string(layer),
+        "torch.ops.aten.sum.dim_IntList",
+        {{"self", "attention" + std::to_string(layer)},
+         {"dim", std::vector<int64_t>{2}},
+         {"keepdim", BoolValue{true}}},
+        fbs::ScalarType::FLOAT,
+        {1, kOffGraphHeads, 1, kOffGraphDim});
+  }
+  program.call(
+      "sum",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("rows0")}, {"other", std::string("rows1")}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, 1, kOffGraphDim});
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish("sum"), cache.options);
+  expect_compile_error(*context, "must see the same tokens and query rows");
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
 TEST(GgmlEngineTest, OffGraphAttentionNeedsAMatchingCache) {
   auto host = GgmlEngineHost::create();
   // No cache option.
@@ -3169,6 +4653,261 @@ TEST(GgmlEngineTest, OffGraphAttentionNeedsAMatchingCache) {
       make_context(*host, make_update_and_attend_program(1), narrow.options)
           ->compile("forward"),
       std::runtime_error);
+}
+
+// The largest difference from the Q4_1 codec reference over steps that keep
+// regrowing a Q4_1 off-graph cache that already holds rows: a 3-token prefill
+// and decode to position 12 (from 1 row it grows at 4 and 8), a 72-token
+// chunk (to 128 rows), then decode.
+float q4_1_cache_error(
+    const GgmlEngineOptions& options,
+    ScalarType kv_dtype,
+    kv::KVQuantImpl impl,
+    const char* kind,
+    int64_t dim = 32) {
+  constexpr int64_t kChunk = 72;
+  InstalledCache cache = install_cache(
+      128,
+      1,
+      kv_dtype,
+      dim,
+      {0},
+      std::nullopt,
+      kind,
+      {kv::KVStorage::Q4_1},
+      impl);
+  auto host = GgmlEngineHost::create(options);
+  const int64_t sizes[] = {3, 1, kChunk};
+  std::vector<std::unique_ptr<GgmlEngineContext>> contexts;
+  std::vector<std::unique_ptr<EngineExecutable>> executables;
+  for (const int64_t tokens : sizes) {
+    contexts.push_back(make_context(
+        *host,
+        make_update_and_attend_program(tokens, 0, false, dim),
+        cache.options));
+    executables.push_back(contexts.back()->compile("forward"));
+  }
+  const auto executable = [&](int64_t tokens) -> EngineExecutable& {
+    return *executables
+        [std::find(std::begin(sizes), std::end(sizes), tokens) -
+         std::begin(sizes)];
+  };
+  std::vector<std::pair<int64_t, int64_t>> steps = {{0, 3}};
+  for (int64_t pos = 3; pos < 12; ++pos) {
+    steps.emplace_back(pos, 1);
+  }
+  steps.emplace_back(12, kChunk);
+  for (int64_t pos = 12 + kChunk; pos < 16 + kChunk; ++pos) {
+    steps.emplace_back(pos, 1);
+  }
+  float worst = 0.0f;
+  if (std::string_view(kind) == kv::kind::kSingle) {
+    OffGraphReference reference({0}, dim, kv::KVStorage::Q4_1);
+    for (const auto& [start, tokens] : steps) {
+      worst =
+          std::max(worst, reference.step(executable(tokens), start, tokens));
+    }
+    return worst;
+  }
+  const int32_t seq = *cache.batch().seq_new();
+  CellReference reference({0}, dim, kv::KVStorage::Q4_1);
+  for (const auto& [start, tokens] : steps) {
+    std::vector<std::pair<int32_t, int64_t>> cells;
+    for (int64_t t = 0; t < tokens; ++t) {
+      cells.emplace_back(seq, start + t);
+    }
+    worst = std::max(
+        worst, reference.step(executable(tokens), cache.batch(), cells));
+  }
+  return worst;
+}
+
+// Q4_1 storage matches attention over K/V rounded through the Q4_1 codec, in
+// a single-sequence and a cell cache, while the cache regrows around stored
+// rows. Emulated rows are dequantized into a floating cache: F32 attention
+// over an F32 cache matches at 1e-4, and an F16 cache adds F16 rounding of the
+// stored values. Auto stores the blocks: the 72-token chunk converts them to
+// F32 for the tiled kernels, which then round them to F16 by default, and
+// decode reads them directly, which also rounds Q to 8 bits (measured error
+// about 1.3e-3; storing the unrounded values would miss by 0.17). With flash
+// attention off or the F32 attention knob set, blocks are converted to F32
+// and match like emulated rows.
+TEST(GgmlEngineTest, OffGraphQ4_1StorageMatchesTheCodecReference) {
+  const GgmlEngineOptions f32_attention{.f32_attention_kv_for_testing = true};
+  const GgmlEngineOptions no_flash{.flash_attention = GgmlFlashAttention::Off};
+  struct Case {
+    const char* name;
+    kv::KVQuantImpl impl;
+    ScalarType kv_dtype;
+    GgmlEngineOptions options;
+    float tol;
+  };
+  const Case cases[] = {
+      {"emulated",
+       kv::KVQuantImpl::Emulated,
+       ScalarType::Float,
+       f32_attention,
+       1e-4f},
+      {"emulated F16",
+       kv::KVQuantImpl::Emulated,
+       ScalarType::Half,
+       f32_attention,
+       5e-3f},
+      {"auto, F32 attention",
+       kv::KVQuantImpl::Auto,
+       ScalarType::Float,
+       f32_attention,
+       1e-4f},
+      {"auto, no flash",
+       kv::KVQuantImpl::Auto,
+       ScalarType::Float,
+       no_flash,
+       1e-4f},
+      {"auto, packed",
+       kv::KVQuantImpl::Auto,
+       ScalarType::Float,
+       GgmlEngineOptions{},
+       5e-3f},
+  };
+  for (const Case& c : cases) {
+    for (const char* kind : {kv::kind::kSingle, kv::kind::kBatchedCell}) {
+      SCOPED_TRACE(std::string(c.name) + ", " + kind);
+      EXPECT_LT(q4_1_cache_error(c.options, c.kv_dtype, c.impl, kind), c.tol);
+    }
+  }
+}
+
+// Auto stores Q4_1 blocks, 20 bytes per 32 values against F32's 128;
+// emulated stores the rounded rows as kv_dtype values, as floating storage
+// does.
+TEST(GgmlEngineTest, OffGraphQ4_1AutoStoresBlocks) {
+  constexpr int64_t kDim = 32;
+  const auto bytes = [&](std::vector<kv::KVStorage> storage,
+                         kv::KVQuantImpl impl) {
+    std::optional<kv::KVStorage> codec;
+    if (!storage.empty()) {
+      codec = storage.front();
+    }
+    InstalledCache cache = install_cache(
+        64,
+        64,
+        ScalarType::Float,
+        kDim,
+        {0},
+        std::nullopt,
+        kv::kind::kSingle,
+        std::move(storage),
+        impl);
+    auto host = GgmlEngineHost::create({});
+    auto context = make_context(
+        *host,
+        make_update_and_attend_program(3, 0, false, kDim),
+        cache.options);
+    OffGraphReference reference({0}, kDim, codec);
+    EXPECT_LT(reference.step(*context->compile("forward"), 0, 3), 5e-3f);
+    return context->offgraph_kv_cache_bytes();
+  };
+  const size_t floating = bytes({}, kv::KVQuantImpl::Auto);
+  ASSERT_GT(floating, 0u);
+  EXPECT_EQ(bytes({kv::KVStorage::Q4_1}, kv::KVQuantImpl::Emulated), floating);
+  EXPECT_EQ(
+      bytes({kv::KVStorage::Q4_1}, kv::KVQuantImpl::Auto) * 128, floating * 20);
+}
+
+// kv_codec.h's Q4_1 is ggml's block_q4_1 byte for byte, ties included, and
+// decodes like ggml's dequantizer.
+TEST(GgmlEngineTest, Q4_1CodecMatchesGgmlByteForByte) {
+  constexpr int kDim = 256;
+  const ggml_type_traits* traits = ggml_get_type_traits(GGML_TYPE_Q4_1);
+  std::mt19937 gen(3);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  for (int row = 0; row < 64; ++row) {
+    SCOPED_TRACE(row);
+    std::vector<float> x(kDim);
+    for (int j = 0; j < kDim; ++j) {
+      // Every fourth row sits on halves of a 0..15 grid, so codes hit ties.
+      x[j] = row % 4 == 0 ? 0.5f * static_cast<float>(j % 31) : normal(gen);
+    }
+    const size_t bytes =
+        kv::encoded_row_bytes(kv::KVStorage::Q4_1, kDim).value();
+    ASSERT_EQ(bytes, ggml_row_size(GGML_TYPE_Q4_1, kDim));
+    std::vector<uint8_t> ours(bytes);
+    std::vector<uint8_t> theirs(bytes);
+    ASSERT_TRUE(
+        kv::encode_row(kv::KVStorage::Q4_1, x.data(), ours.data(), kDim));
+    traits->from_float_ref(x.data(), theirs.data(), kDim);
+    EXPECT_EQ(ours, theirs);
+    std::vector<float> ours_back(kDim);
+    std::vector<float> theirs_back(kDim);
+    ASSERT_TRUE(kv::decode_row(
+        kv::KVStorage::Q4_1, ours.data(), ours_back.data(), kDim));
+    traits->to_float(theirs.data(), theirs_back.data(), kDim);
+    // ggml's q * d + m may be contracted to a fused multiply-add.
+    for (int j = 0; j < kDim; ++j) {
+      EXPECT_NEAR(
+          ours_back[j],
+          theirs_back[j],
+          std::abs(theirs_back[j]) * 0x1p-23f + 0x1p-126f)
+          << j;
+    }
+  }
+}
+
+// One packed Q4_1 cache serves contexts with every attention mode: each
+// reads the blocks the first one wrote, directly or converted to F32.
+TEST(GgmlEngineTest, OffGraphPackedQ4_1ServesEveryAttentionMode) {
+  constexpr int64_t kDim = 32;
+  InstalledCache packed = install_cache(
+      16,
+      16,
+      ScalarType::Float,
+      kDim,
+      {0},
+      std::nullopt,
+      kv::kind::kSingle,
+      {kv::KVStorage::Q4_1});
+  OffGraphReference reference({0}, kDim, kv::KVStorage::Q4_1);
+  auto first = GgmlEngineHost::create({});
+  auto prefill = make_context(
+      *first,
+      make_update_and_attend_program(3, 0, false, kDim),
+      packed.options);
+  EXPECT_LT(reference.step(*prefill->compile("forward"), 0, 3), 5e-3f);
+  int64_t pos = 3;
+  for (const GgmlEngineOptions& options :
+       {GgmlEngineOptions{.f32_attention_kv_for_testing = true},
+        GgmlEngineOptions{.flash_attention = GgmlFlashAttention::Off}}) {
+    auto host = GgmlEngineHost::create(options);
+    auto decode = make_context(
+        *host,
+        make_update_and_attend_program(1, 0, false, kDim),
+        packed.options);
+    EXPECT_LT(reference.step(*decode->compile("forward"), pos++, 1), 1e-4f);
+  }
+}
+
+// The ggml engine stores no Q4_GS32_ZPF16 layer, packed or emulated: the cache
+// refuses it at creation rather than storing floats.
+TEST(GgmlEngineTest, OffGraphCacheRefusesQ4Gs32Zpf16Storage) {
+  register_ggml_cache_builders();
+  kv::CacheGeometry geometry;
+  geometry.layers.push_back(kv::LayerGeometry{
+      .n_kv_heads = static_cast<int>(kOffGraphKvHeads), .head_dim = 32});
+  for (const kv::KVQuantImpl impl :
+       {kv::KVQuantImpl::Auto, kv::KVQuantImpl::Emulated}) {
+    for (const char* kind :
+         {kv::kind::kSingle, kv::kind::kBatched, kv::kind::kBatchedCell}) {
+      const kv::CacheConfig cfg{
+          .capacity = 8,
+          .kv_dtype = static_cast<int>(ScalarType::Float),
+          .layer_storage = {kv::KVStorage::Q4_GS32_ZPF16},
+          .kv_quant_impl = impl};
+      EXPECT_FALSE(kv::CacheFactory::global()
+                       .build(kGgmlCacheBackendId, kind, geometry, cfg)
+                       .ok())
+          << kind;
+    }
+  }
 }
 
 // x[:, rows] of a [1, T, D] x, as Hugging Face selects logits_to_keep rows.
@@ -3643,6 +5382,184 @@ TEST(GgmlEngineTest, SharedConstantLivesWithItsLastExecutable) {
   EXPECT_EQ(context->materialized_constant_bytes(), 2 * kQ4KBlockBytes);
 }
 
+SharedConstantCandidates share_weight(
+    std::shared_ptr<const SharedConstants> source,
+    SharePolicy policy,
+    std::string source_key = "weight") {
+  return {
+      .source = std::move(source),
+      .keys = {{"weight", std::move(source_key)}},
+      .policy = policy};
+}
+
+// A context that shares another's packed weight uses its storage instead of
+// loading it, under either policy, and only the source lends it (the engine
+// contract checks what sharing contexts compute and keep).
+TEST(GgmlEngineTest, SharedConstantsReuseIdenticalStorage) {
+  for (const SharePolicy policy :
+       {SharePolicy::kIfIdentical, SharePolicy::kRequired}) {
+    auto host = GgmlEngineHost::create(kAllowActivationQuant);
+    const std::vector<uint8_t> program = make_linear_program();
+    auto source = make_context(*host, program);
+    auto source_linear = source->compile("forward");
+    std::unique_ptr<EngineContext> context =
+        host->create_context_sharing_constants(
+            load_program(program),
+            make_package(program),
+            {},
+            share_weight(source->export_constants({"weight"}), policy));
+    auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+    auto linear = sharing.compile("forward");
+    EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+    EXPECT_EQ(sharing.deduped_constant_bytes(), kQ4KBlockBytes);
+    EXPECT_EQ(source->deduped_constant_bytes(), 0);
+    try {
+      sharing.export_constants({"weight"});
+      ADD_FAILURE() << "a borrower lent the source's weight";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(
+          std::string(error.what()).find("only that context lends"),
+          std::string::npos)
+          << error.what();
+    }
+  }
+}
+
+// Keys that alias one stored constant, as a tied head's do, use one copy of
+// the source's storage (the engine contract checks their bindings).
+TEST(GgmlEngineTest, SharedConstantsServeAliasedKeys) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  auto source = make_context(*host, make_linear_program());
+  auto source_linear = source->compile("forward");
+  const std::vector<uint8_t> program =
+      make_q4k_linear_methods({{"a", "a/weight"}, {"b", "b/weight"}});
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(program),
+          make_package(program, "a/weight", R"({"b/weight":"a/weight"})"),
+          {},
+          {.source = source->export_constants({"weight"}),
+           .keys = {{"a/weight", "weight"}, {"b/weight", "weight"}},
+           .policy = SharePolicy::kRequired});
+  auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+  auto a = sharing.compile("a");
+  auto b = sharing.compile("b");
+  EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+  EXPECT_EQ(sharing.deduped_constant_bytes(), kQ4KBlockBytes);
+}
+
+// A context sharing constants runs on the CPU threads its policy names, F32
+// attention inputs change its attention as they do a context's without
+// sharing, and that policy is refused over an F16 cache or none (the engine
+// contract checks that it still shares and computes alike).
+TEST(GgmlEngineTest, SharingContextsRunUnderAnExecutionPolicy) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  const std::vector<uint8_t> linear_program = make_linear_program();
+  auto source = make_context(*host, linear_program);
+  auto source_linear = source->compile("forward");
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants_with_policy(
+          load_program(linear_program),
+          make_package(linear_program),
+          {},
+          share_weight(
+              source->export_constants({"weight"}), SharePolicy::kRequired),
+          {.cpu_threads = 2});
+  auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+  auto linear = sharing.compile("forward");
+  EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+  EXPECT_EQ(sharing.cpu_threads(), 2);
+  EXPECT_EQ(source->cpu_threads(), 0);
+
+  const auto bytes = make_update_and_attend_program(3);
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  auto package = std::make_shared<const Package>(Package::load(
+      OwnedBytes::from_vector(testing::make_zip({{kProgramEntry, bytes}}))));
+  const EngineExecutionPolicy f32{.f32_attention_kv_for_testing = true};
+  auto f32_cache = install_cache(64, 4);
+  auto inherited_cache = install_cache(64, 4);
+  auto f32_context = host->create_context_sharing_constants_with_policy(
+      program, package, f32_cache.options, {}, f32);
+  auto inherited = host->create_context_sharing_constants(
+      program, package, inherited_cache.options, {});
+  auto f32_forward = f32_context->compile("forward");
+  auto inherited_forward = inherited->compile("forward");
+  EXPECT_LT(OffGraphReference().step(*f32_forward, 0, 3), 1e-4f);
+  EXPECT_GT(OffGraphReference().step(*inherited_forward, 0, 3), 1e-4f);
+
+  auto half_cache = install_cache(64, 4, ScalarType::Half);
+  for (const EngineContextOptions& options :
+       {half_cache.options, EngineContextOptions{}}) {
+    try {
+      host->create_context_sharing_constants_with_policy(
+          program, package, options, {}, f32);
+      ADD_FAILURE() << "F32 attention inputs ran without an FP32 cache";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(
+          std::string(error.what())
+              .find("F32 attention inputs require CPU and an off-graph "
+                    "FP32 KV cache"),
+          std::string::npos)
+          << error.what();
+    }
+  }
+}
+
+// A weight of another checkpoint, with the same metadata and other bytes,
+// loads its own storage (the engine contract checks what it computes and
+// that required sharing refuses it).
+TEST(GgmlEngineTest, SharedConstantsOfOtherBytesLoadTheirOwn) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  const std::vector<uint8_t> program = make_linear_program();
+  auto source = make_context(*host, program);
+  auto source_linear = source->compile("forward");
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(program),
+          make_package(program, "weight", "", /*nibbles=*/0x31),
+          {},
+          share_weight(
+              source->export_constants({"weight"}), SharePolicy::kIfIdentical));
+  auto& own = dynamic_cast<GgmlEngineContext&>(*context);
+  auto linear = own.compile("forward");
+  EXPECT_EQ(own.materialized_constant_bytes(), kQ4KBlockBytes);
+  EXPECT_EQ(own.deduped_constant_bytes(), 0);
+}
+
+// Constants are lent only self-contained: an AffineGroup weight's values
+// depend on its scales. Candidates with no source name none (the engine
+// contract checks the other mismatches).
+TEST(GgmlEngineTest, SharedConstantsMustMatchTheSourceExactly) {
+  auto host = GgmlEngineHost::create(kAllowActivationQuant);
+  const std::vector<uint8_t> program = make_linear_program();
+  try {
+    host->create_context_sharing_constants(
+        load_program(program),
+        make_package(program),
+        {},
+        share_weight(nullptr, SharePolicy::kRequired));
+    ADD_FAILURE() << "kRequired accepted candidates with no source";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("name no source"), std::string::npos)
+        << error.what();
+  }
+  const std::vector<uint8_t> int4_program = make_linear_program(
+      "torch.ops.aten.linear.default", /*with_cache=*/false, /*affine=*/true);
+  std::vector<uint8_t> safetensors =
+      testing::make_safetensors(kQ4_0SafeTensorsHeader, 16 + 128);
+  auto int4 = host->create_ggml_context(
+      load_program(int4_program),
+      std::make_shared<const Package>(
+          Package::load(OwnedBytes::from_vector(testing::make_zip({
+              {kProgramEntry, int4_program},
+              {kSafeTensorsEntry, std::move(safetensors)},
+          })))));
+  auto int4_linear = int4->compile("forward");
+  EXPECT_THROW(int4->export_constants({"weight"}), std::invalid_argument);
+}
+
 // An embedding-only weight loads as unit-scale blocks with float row scales,
 // a linear's as blocks holding the scales, so each method keeps its own copy.
 TEST(GgmlEngineTest, MethodsTransformingAConstantDifferentlyKeepCopies) {
@@ -3768,47 +5685,267 @@ TEST(GgmlEngineTest, MethodsShareNarrowedInt64Constants) {
   }
 }
 
-struct FloatConstant {
-  std::string name;
-  std::string shape;
-  std::vector<float> values;
+// A file removed when it goes out of scope.
+struct TempPath {
+  std::filesystem::path path;
+  ~TempPath() {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+  }
 };
+
+// A package of `program_bytes` and a safetensors member of `header` and
+// `payload`, written to `path` and mapped, its payload starting
+// `misalignment` bytes past a multiple of 64 in the file, and so in the
+// page-aligned mapping.
+Package load_mapped_package(
+    const std::filesystem::path& path,
+    const std::vector<uint8_t>& program_bytes,
+    std::string header,
+    ByteSpan payload,
+    size_t misalignment,
+    const std::string& metadata = "") {
+  // The safetensors member comes first, so its payload starts right after the
+  // local header, name, size prefix and JSON header.
+  const size_t payload_offset =
+      30 + std::strlen(kSafeTensorsEntry) + sizeof(uint64_t) + header.size();
+  header.append((64 + misalignment - payload_offset % 64) % 64, ' ');
+  std::vector<uint8_t> safetensors =
+      testing::make_safetensors(header, payload.size());
+  std::ranges::copy(payload, safetensors.end() - payload.size());
+  std::vector<testing::StoredMember> members = {
+      {kSafeTensorsEntry, std::move(safetensors)},
+      {kProgramEntry, program_bytes},
+  };
+  if (!metadata.empty()) {
+    members.push_back(
+        {kMetadataEntry,
+         std::vector<uint8_t>(metadata.begin(), metadata.end())});
+  }
+  const std::vector<uint8_t> zip = testing::make_zip(members);
+  std::ofstream(path, std::ios::binary)
+      .write(
+          reinterpret_cast<const char*>(zip.data()),
+          static_cast<std::streamsize>(zip.size()));
+  return Package::load(path.string());
+}
+
+std::shared_ptr<const Package> make_mapped_package(
+    const std::filesystem::path& path,
+    const std::vector<uint8_t>& program_bytes,
+    std::string header,
+    ByteSpan payload,
+    size_t misalignment) {
+  return std::make_shared<const Package>(load_mapped_package(
+      path, program_bytes, std::move(header), payload, misalignment));
+}
+
+template <typename T>
+ByteSpan bytes_of(const std::vector<T>& values) {
+  return ByteSpan(
+      reinterpret_cast<const uint8_t*>(values.data()),
+      values.size() * sizeof(T));
+}
 
 // A context for `program_bytes` whose package holds float `constants`.
 std::unique_ptr<GgmlEngineContext> make_float_constant_context(
     GgmlEngineHost& host,
     const std::vector<uint8_t>& program_bytes,
     const std::vector<FloatConstant>& constants) {
-  std::string header = "{";
-  size_t offset = 0;
-  for (const auto& [name, shape, values] : constants) {
-    const size_t end = offset + values.size() * sizeof(float);
-    header += offset == 0 ? "\"" : ",\"";
-    header += name;
-    header += R"(":{"dtype":"F32","shape":[)";
-    header += shape;
-    header += R"(],"data_offsets":[)";
-    header += std::to_string(offset);
-    header += ',';
-    header += std::to_string(end);
-    header += "]}";
-    offset = end;
-  }
-  header += "}";
-  std::vector<uint8_t> safetensors = testing::make_safetensors(header, offset);
-  uint8_t* payload = safetensors.data() + safetensors.size() - offset;
-  for (const auto& [name, shape, values] : constants) {
-    std::memcpy(payload, values.data(), values.size() * sizeof(float));
-    payload += values.size() * sizeof(float);
-  }
   return host.create_ggml_context(
-      std::make_shared<const Program>(
-          Program::load(program_bytes.data(), program_bytes.size())),
-      std::make_shared<const Package>(
-          Package::load(OwnedBytes::from_vector(testing::make_zip({
-              {kProgramEntry, program_bytes},
-              {kSafeTensorsEntry, std::move(safetensors)},
-          })))));
+      load_program(program_bytes),
+      make_float_constant_package(program_bytes, constants));
+}
+
+// scaled = 2 * table[tokens] over [1, 3, 4], hidden = scaled + bias, and
+// out = 3 * hidden: an embedding a prepared method may take as an input.
+std::vector<uint8_t> make_embedding_program() {
+  TestProgram program;
+  program.input("tokens", fbs::ScalarType::LONG, {1, 3});
+  program.input("bias", fbs::ScalarType::FLOAT, {1, 3, 4});
+  program.float_constant("table", {5, 4});
+  const std::vector<int64_t> rows = {1, 3, 4};
+  program.call(
+      "embedded",
+      "torch.ops.aten.embedding.default",
+      {{"weight", std::string("table")}, {"indices", std::string("tokens")}},
+      fbs::ScalarType::FLOAT,
+      rows);
+  program.call(
+      "scaled",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("embedded")}, {"other", 2.0}},
+      fbs::ScalarType::FLOAT,
+      rows);
+  program.call(
+      "hidden",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("scaled")}, {"other", std::string("bias")}},
+      fbs::ScalarType::FLOAT,
+      rows);
+  program.call(
+      "out",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("hidden")}, {"other", 3.0}},
+      fbs::ScalarType::FLOAT,
+      rows);
+  return program.finish("out");
+}
+
+// out = factor * x over a float input of `shape`.
+std::vector<uint8_t> make_scale_program(
+    const std::vector<int64_t>& shape,
+    double factor) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, shape);
+  program.call(
+      "out",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", factor}},
+      fbs::ScalarType::FLOAT,
+      shape);
+  return program.finish("out");
+}
+
+// An output that computes more columns than it declares cannot write past
+// its rows, drop its column, or write over the columns of the output beside
+// it, even inside the buffer: execute throws instead.
+TEST(GgmlEngineTest, RowsBufferOutputsRefuseColumnsPastTheRow) {
+  const auto declares_4_columns = [](int64_t computed) {
+    TestProgram program;
+    program.input("x", fbs::ScalarType::FLOAT, {2, computed});
+    program.call(
+        "out",
+        "torch.ops.aten.mul.Tensor",
+        {{"self", std::string("x")}, {"other", 2.0}},
+        fbs::ScalarType::FLOAT,
+        {2, 4});
+    return program.finish("out");
+  };
+  for (const auto& [computed, column] :
+       {std::pair<int64_t, int64_t>{8, 2},
+        std::pair<int64_t, int64_t>{6, 3},
+        std::pair<int64_t, int64_t>{6, 0}}) {
+    SCOPED_TRACE(computed);
+    auto host = GgmlEngineHost::create();
+    const std::shared_ptr<RowsBuffer> rows =
+        host->create_rows_buffer(ScalarType::Float, 2, 8);
+    auto neighbour_context = make_context(*host, make_scale_program({2, 4}, 1));
+    auto neighbour = neighbour_context->compile("forward");
+    neighbour->write_output_rows(0, rows, 0, 4);
+    const std::vector<float> theirs = iota_floats(8, 100.0f);
+    neighbour->set_input(0, theirs.data(), theirs.size(), ScalarType::Float);
+    neighbour->execute();
+    auto context = make_context(*host, declares_4_columns(computed));
+    auto executable = context->compile("forward");
+    executable->write_output_rows(0, rows, 0, column);
+    const std::vector<float> x(2 * computed, 1.0f);
+    executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+    EXPECT_THROW(executable->execute(), std::runtime_error);
+    auto reader_context = make_context(*host, make_scale_program({2, 8}, 1));
+    auto reader = reader_context->compile("forward");
+    reader->read_input_rows(0, rows, {{0, 2}});
+    reader->execute();
+    std::vector<float> out(16), kept;
+    reader->get_output(0, out.data(), out.size(), ScalarType::Float);
+    for (size_t row = 0; row < 2; ++row) {
+      const auto first = out.begin() + static_cast<std::ptrdiff_t>(row * 8);
+      kept.insert(kept.end(), first + 4, first + 8);
+    }
+    EXPECT_EQ(kept, theirs);
+  }
+}
+
+// An output whose dynamic last dim is 0 at run time cannot write a rows
+// buffer: execute throws rather than dividing by its width.
+TEST(GgmlEngineTest, RowsBufferOutputsRefuseRunsOfNoColumns) {
+  TestProgram program;
+  program.dynamic_input("x", {1, 4, 0}, {1, 4, 8});
+  program.dynamic_call(
+      "out",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", 2.0}},
+      {1, 4, 0},
+      {1, 4, 8});
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish("out"));
+  auto executable = context->compile("forward");
+  executable->write_output_rows(
+      0, host->create_rows_buffer(ScalarType::Float, 8, 8), 0, 0);
+  executable->resize_input(0, {1, 4, 0});
+  executable->set_input(0, nullptr, 0, ScalarType::Float);
+  EXPECT_THROW(executable->execute(), std::runtime_error);
+}
+
+// forward: off-graph attention over 4 tokens; wide: 64 muls of a 64 x 64
+// input, a larger graph than forward's.
+std::vector<uint8_t> make_attention_and_wide_program() {
+  TestProgram program;
+  program.input(
+      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, 4, kOffGraphDim});
+  program.input(
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
+  program.input(
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
+  program.input("position", fbs::ScalarType::LONG, {4, 1});
+  program.call(
+      "attention",
+      "torch.ops.kvcache.update_and_attend.default",
+      {{"q", std::string("q")},
+       {"k", std::string("k")},
+       {"v", std::string("v")},
+       {"position", std::string("position")},
+       {"layer_id", int64_t{0}},
+       {"scale", kOffGraphScale}},
+      fbs::ScalarType::FLOAT,
+      {1, kOffGraphHeads, 4, kOffGraphDim});
+  program.end_method("forward", "attention");
+  program.input("x", fbs::ScalarType::FLOAT, {64, 64});
+  std::string last = "x";
+  for (int i = 0; i < 64; ++i) {
+    const std::string name = "m" + std::to_string(i);
+    program.call(
+        name,
+        "torch.ops.aten.mul.Tensor",
+        {{"self", last}, {"other", 2.0}},
+        fbs::ScalarType::FLOAT,
+        {64, 64});
+    last = name;
+  }
+  program.end_method("wide", last);
+  return program.finish_program();
+}
+
+// A rows buffer bound while the off-graph cache grows, then unbound and freed:
+// growing the context's scheduler later reserves no graph that writes it.
+TEST(GgmlEngineTest, RowsBuffersFreedAfterTheCacheGrewAreNotReservedAgain) {
+  InstalledCache cache = install_cache(16, 2);
+  GgmlEngineOptions options;
+  options.graph_size = 1;
+  auto host = GgmlEngineHost::create(options);
+  auto context =
+      make_context(*host, make_attention_and_wide_program(), cache.options);
+  auto attention = context->compile("forward");
+  const std::vector<float> q(kOffGraphHeads * 4 * kOffGraphDim, 0.5f);
+  const std::vector<float> kv(kOffGraphKvHeads * 4 * kOffGraphDim, 0.25f);
+  const std::vector<int64_t> positions = {0, 1, 2, 3};
+  attention->set_input(0, q.data(), q.size(), ScalarType::Float);
+  attention->set_input(1, kv.data(), kv.size(), ScalarType::Float);
+  attention->set_input(2, kv.data(), kv.size(), ScalarType::Float);
+  attention->set_input(3, positions.data(), 4, ScalarType::Long);
+  std::shared_ptr<RowsBuffer> rows = host->create_rows_buffer(
+      ScalarType::Float, kOffGraphHeads * 4, kOffGraphDim);
+  attention->write_output_rows(0, rows, 0, 0);
+  attention->execute();
+  attention->write_output_rows(0, nullptr, 0, 0);
+  rows.reset();
+  auto wide = context->compile("wide");
+  const std::vector<float> x(64 * 64, 1.0f);
+  wide->set_input(0, x.data(), x.size(), ScalarType::Float);
+  wide->execute();
+  std::vector<float> out(64 * 64);
+  wide->get_output(0, out.data(), out.size(), ScalarType::Float);
+  EXPECT_EQ(out, std::vector<float>(64 * 64, std::ldexp(1.0f, 64)));
 }
 
 // Each (method, variance key) runs a 1x1 convolution with weight `w`, then a
@@ -3894,6 +6031,399 @@ TEST(GgmlEngineTest, MethodsShareBatchNormScaledWeightsOnlyWhenScaledAlike) {
     std::vector<float> y(8);
     executable->get_output(0, y.data(), y.size(), ScalarType::Float);
     EXPECT_EQ(y, expected);
+  }
+}
+
+// Methods over one conv weight w: "folded" scales it by a batch norm over
+// mean and var, "plain" reads it as stored, "unsupported" ends in an op ggml
+// lacks, and "folded_unsupported" does both.
+std::vector<uint8_t> make_conv_weight_methods(
+    const std::vector<std::string>& methods) {
+  TestProgram program;
+  for (const std::string& name : methods) {
+    program.input("x", fbs::ScalarType::FLOAT, {1, 2, 2, 2});
+    program.float_constant("w", {2, 2, 1, 1});
+    program.call(
+        "c",
+        "torch.ops.aten.convolution.default",
+        {{"input", std::string("x")},
+         {"weight", std::string("w")},
+         {"bias", std::monostate{}},
+         {"stride", std::vector<int64_t>{1, 1}},
+         {"padding", std::vector<int64_t>{0, 0}},
+         {"dilation", std::vector<int64_t>{1, 1}},
+         {"transposed", BoolValue{false}},
+         {"output_padding", std::vector<int64_t>{0, 0}},
+         {"groups", int64_t{1}}},
+        fbs::ScalarType::FLOAT,
+        {1, 2, 2, 2});
+    if (name == "folded" || name == "folded_unsupported") {
+      program.float_constant("mean", {2});
+      program.float_constant("var", {2});
+      program.call(
+          "y",
+          "torch.ops.aten._native_batch_norm_legit_no_training.default",
+          {{"input", std::string("c")},
+           {"weight", std::monostate{}},
+           {"bias", std::monostate{}},
+           {"running_mean", std::string("mean")},
+           {"running_var", std::string("var")},
+           {"momentum", 0.1},
+           {"eps", 0.0}},
+          fbs::ScalarType::FLOAT,
+          {1, 2, 2, 2});
+    } else if (name == "unsupported") {
+      program.call(
+          "y",
+          "torch.ops.aten.unsupported.default",
+          {{"self", std::string("c")}},
+          fbs::ScalarType::FLOAT,
+          {1, 2, 2, 2});
+    }
+    if (name == "folded_unsupported") {
+      program.call(
+          "z",
+          "torch.ops.aten.unsupported.default",
+          {{"self", std::string("y")}},
+          fbs::ScalarType::FLOAT,
+          {1, 2, 2, 2});
+    }
+    program.end_method(
+        name,
+        name == "plain"                    ? "c"
+            : name == "folded_unsupported" ? "z"
+                                           : "y");
+  }
+  return program.finish_program();
+}
+
+// A context lending w from a compiled "plain" method of its own.
+struct ConvWeightSource {
+  std::unique_ptr<GgmlEngineContext> context;
+  std::unique_ptr<EngineExecutable> executable;
+};
+
+ConvWeightSource make_conv_weight_source(
+    GgmlEngineHost& host,
+    const FloatConstant& weight) {
+  ConvWeightSource source;
+  source.context = make_float_constant_context(
+      host, make_conv_weight_methods({"plain"}), {weight});
+  source.executable = source.context->compile("plain");
+  return source;
+}
+
+std::vector<float> run_conv(EngineExecutable& executable) {
+  const std::vector<float> x = {
+      1.0f, -2.0f, 0.5f, 3.0f, 2.0f, 1.0f, -1.0f, 4.0f};
+  executable.set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable.execute();
+  std::vector<float> y(8);
+  executable.get_output(0, y.data(), y.size(), ScalarType::Float);
+  return y;
+}
+
+// A method that loads the lent w another way leaves it to a later method
+// that reads it as lent, in either compile order; each computes what it
+// computes in a context that shares nothing.
+TEST(GgmlEngineTest, SharedConstantsServeLaterMethodsThatMatch) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+  };
+  auto host = GgmlEngineHost::create();
+  ConvWeightSource source = make_conv_weight_source(*host, constants.front());
+  const std::vector<uint8_t> methods =
+      make_conv_weight_methods({"folded", "plain"});
+  for (const auto& [first, second] :
+       {std::pair<std::string, std::string>{"folded", "plain"},
+        std::pair<std::string, std::string>{"plain", "folded"}}) {
+    SCOPED_TRACE(first);
+    std::unique_ptr<EngineContext> context =
+        host->create_context_sharing_constants(
+            load_program(methods),
+            make_float_constant_package(methods, constants),
+            {},
+            {.source = source.context->export_constants({"w"}),
+             .keys = {{"w", "w"}},
+             .policy = SharePolicy::kIfIdentical});
+    auto a = context->compile(first);
+    auto b = context->compile(second);
+    EXPECT_EQ(context->shared_constant_keys(), std::vector<std::string>{"w"});
+    EXPECT_EQ(
+        dynamic_cast<GgmlEngineContext&>(*context).deduped_constant_bytes(),
+        4 * sizeof(float));
+    auto alone = make_float_constant_context(*host, methods, constants);
+    EXPECT_EQ(run_conv(*a), run_conv(*alone->compile(first)));
+    EXPECT_EQ(run_conv(*b), run_conv(*alone->compile(second)));
+  }
+}
+
+// A buffer a method writes back through an output is state even where its
+// binding is not marked mutated: required sharing refuses it by name, and
+// optional sharing leaves it its own storage, so the lender keeps its value.
+TEST(GgmlEngineTest, BuffersWrittenBackAreNeverShared) {
+  const std::vector<FloatConstant> constants = {
+      {"state", "4", {1.0f, 2.0f, 3.0f, 4.0f}}};
+  TestProgram reader;
+  reader.input("s", fbs::ScalarType::FLOAT, {4});
+  reader.float_constant("state", {4});
+  reader.call(
+      "z",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("s")}, {"other", std::string("state")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  const std::vector<uint8_t> reader_bytes = reader.finish("z");
+  TestProgram writer;
+  writer.input("x", fbs::ScalarType::FLOAT, {4});
+  writer.persistent_buffer("state", {4}, /*mutated=*/false);
+  writer.call(
+      "sum",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("state")}, {"other", std::string("x")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  writer.mutate("state", "sum");
+  const std::vector<uint8_t> writer_bytes = writer.finish("sum");
+  auto host = GgmlEngineHost::create();
+  auto source = make_float_constant_context(*host, reader_bytes, constants);
+  auto scale = source->compile("forward");
+  const auto share = [&](SharePolicy policy) {
+    return host->create_context_sharing_constants(
+        load_program(writer_bytes),
+        make_float_constant_package(writer_bytes, constants),
+        {},
+        {.source = source->export_constants({"state"}),
+         .keys = {{"state", "state"}},
+         .policy = policy});
+  };
+  try {
+    share(SharePolicy::kRequired);
+    ADD_FAILURE() << "required sharing of written state was accepted";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("'state': it is mutable state"),
+        std::string::npos)
+        << error.what();
+  }
+  auto context = share(SharePolicy::kIfIdentical);
+  auto add = context->compile("forward");
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+  const std::vector<float> ones(4, 1.0f);
+  std::vector<float> y(4);
+  for (int run = 0; run < 2; ++run) {
+    add->set_input(0, ones.data(), ones.size(), ScalarType::Float);
+    add->execute();
+  }
+  add->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{3, 4, 5, 6}));
+  scale->set_input(0, ones.data(), ones.size(), ScalarType::Float);
+  scale->execute();
+  scale->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{1, 2, 3, 4}));
+}
+
+// A compile that loads the lent w another way and then fails still leaves the
+// context holding w, which a later matching method then uses although the
+// source and what it lent are gone.
+TEST(GgmlEngineTest, FailedCompilesKeepHoldingLentConstants) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+  };
+  auto host = GgmlEngineHost::create();
+  ConvWeightSource source = make_conv_weight_source(*host, constants.front());
+  const std::vector<uint8_t> methods =
+      make_conv_weight_methods({"folded_unsupported", "plain"});
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(methods),
+          make_float_constant_package(methods, constants),
+          {},
+          {.source = source.context->export_constants({"w"}),
+           .keys = {{"w", "w"}},
+           .policy = SharePolicy::kIfIdentical});
+  EXPECT_THROW(context->compile("folded_unsupported"), std::runtime_error);
+  source.executable.reset();
+  source.context.reset();
+  auto plain = context->compile("plain");
+  EXPECT_EQ(context->shared_constant_keys(), std::vector<std::string>{"w"});
+  EXPECT_EQ(
+      dynamic_cast<GgmlEngineContext&>(*context).deduped_constant_bytes(),
+      4 * sizeof(float));
+}
+
+// Once a method loads the lent w another way the context only watches it: if
+// the source and what it lent go, a later matching method loads its own.
+TEST(GgmlEngineTest, LentConstantsGoneBeforeACompileLoadAgain) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+  };
+  auto host = GgmlEngineHost::create();
+  ConvWeightSource source = make_conv_weight_source(*host, constants.front());
+  const std::vector<uint8_t> methods =
+      make_conv_weight_methods({"folded", "plain"});
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(methods),
+          make_float_constant_package(methods, constants),
+          {},
+          {.source = source.context->export_constants({"w"}),
+           .keys = {{"w", "w"}},
+           .policy = SharePolicy::kIfIdentical});
+  auto folded = context->compile("folded");
+  source.executable.reset();
+  source.context.reset();
+  auto plain = context->compile("plain");
+  EXPECT_TRUE(context->shared_constant_keys().empty());
+  auto alone = make_float_constant_context(*host, methods, constants);
+  EXPECT_EQ(run_conv(*plain), run_conv(*alone->compile("plain")));
+}
+
+// A candidate identical in bytes and metadata that a method would load
+// otherwise, here a weight its batch norm scales at load, loads its own
+// copy when compiled, or fails to compile when sharing is required.
+TEST(GgmlEngineTest, SharedConstantsLoadedAnotherWayLoadTheirOwn) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+  };
+  TestProgram plain;
+  plain.input("x", fbs::ScalarType::FLOAT, {1, 2, 2, 2});
+  plain.float_constant("w", {2, 2, 1, 1});
+  plain.call(
+      "c",
+      "torch.ops.aten.convolution.default",
+      {{"input", std::string("x")},
+       {"weight", std::string("w")},
+       {"bias", std::monostate{}},
+       {"stride", std::vector<int64_t>{1, 1}},
+       {"padding", std::vector<int64_t>{0, 0}},
+       {"dilation", std::vector<int64_t>{1, 1}},
+       {"transposed", BoolValue{false}},
+       {"output_padding", std::vector<int64_t>{0, 0}},
+       {"groups", int64_t{1}}},
+      fbs::ScalarType::FLOAT,
+      {1, 2, 2, 2});
+  const std::vector<uint8_t> source_program = plain.finish("c");
+  auto host = GgmlEngineHost::create();
+  auto source =
+      make_float_constant_context(*host, source_program, {constants.front()});
+  auto convolution = source->compile("forward");
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"w"});
+  const std::vector<uint8_t> folded =
+      make_conv_batch_norm_methods({{"a", "var"}});
+  const auto create = [&](SharePolicy policy) {
+    return host->create_context_sharing_constants(
+        load_program(folded),
+        make_float_constant_package(folded, constants),
+        {},
+        {.source = shared, .keys = {{"w", "w"}}, .policy = policy});
+  };
+  std::unique_ptr<EngineContext> own = create(SharePolicy::kIfIdentical);
+  auto a = own->compile("a");
+  EXPECT_TRUE(own->shared_constant_keys().empty());
+  EXPECT_EQ(dynamic_cast<GgmlEngineContext&>(*own).deduped_constant_bytes(), 0);
+  std::unique_ptr<EngineContext> required = create(SharePolicy::kRequired);
+  EXPECT_THROW(required->compile("a"), std::invalid_argument);
+  // The refused candidate no longer holds the source's storage once the
+  // source and what it lent are gone.
+  const std::weak_ptr<ggml_tensor> lent =
+      static_cast<const GgmlSharedConstants&>(*shared).constants.at("w").tensor;
+  required.reset();
+  shared.reset();
+  convolution.reset();
+  source.reset();
+  EXPECT_TRUE(lent.expired());
+}
+
+// A constant loaded scaled by another, or loaded two ways, is not lent: its
+// device values are not its package bytes.
+TEST(GgmlEngineTest, ConstantsLoadedScaledOrTwoWaysAreNotExported) {
+  const std::vector<FloatConstant> constants = {
+      {"w", "2,2,1,1", {1.0f, 2.0f, 3.0f, 4.0f}},
+      {"mean", "2", {0.5f, -0.5f}},
+      {"var", "2", {4.0f, 0.25f}},
+      {"unit_var", "2", {1.0f, 1.0f}},
+  };
+  auto host = GgmlEngineHost::create();
+  auto context = make_float_constant_context(
+      *host,
+      make_conv_batch_norm_methods({{"a", "var"}, {"c", "unit_var"}}),
+      constants);
+  const auto expect_refused = [&](const std::string& message) {
+    try {
+      context->export_constants({"w"});
+      FAIL() << "exported w";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(std::string(error.what()).find(message), std::string::npos)
+          << error.what();
+    }
+  };
+  auto a = context->compile("a");
+  expect_refused("its device values depend on other constants");
+  auto c = context->compile("c");
+  expect_refused("it is loaded more than one way");
+}
+
+// kRequired refuses two candidates that lend one stored constant from two
+// sources, saying why (the engine contract checks kIfIdentical).
+TEST(GgmlEngineTest, SharedConstantsTakeOneSourcePerStoredConstant) {
+  TestProgram twins;
+  twins.input("x", fbs::ScalarType::FLOAT, {4});
+  twins.float_constant("w", {4});
+  twins.float_constant("v", {4});
+  twins.call(
+      "p",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("w")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  twins.call(
+      "y",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("p")}, {"other", std::string("v")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  const std::vector<uint8_t> source_program = twins.finish("y");
+  const std::vector<float> values = {1.0f, 2.0f, 3.0f, 4.0f};
+  auto host = GgmlEngineHost::create();
+  auto source = make_float_constant_context(
+      *host, source_program, {{"w", "4", values}, {"v", "4", values}});
+  auto forward = source->compile("forward");
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"w", "v"});
+  TestProgram reader;
+  reader.input("x", fbs::ScalarType::FLOAT, {4});
+  reader.float_constant("w", {4});
+  reader.call(
+      "y",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("w")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  const std::vector<uint8_t> reader_program = reader.finish("y");
+  try {
+    host->create_context_sharing_constants(
+        load_program(reader_program),
+        make_float_constant_package(reader_program, {{"w", "4", values}}),
+        {},
+        {.source = shared,
+         .keys = {{"w", "w"}, {"w", "v"}},
+         .policy = SharePolicy::kRequired});
+    ADD_FAILURE() << "kRequired shared one constant from two sources";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("is a candidate for another"),
+        std::string::npos)
+        << error.what();
   }
 }
 
@@ -4188,6 +6718,338 @@ TEST(GgmlEngineTest, ViewsQ4_0ScalesOfMappedPackage) {
   }
 }
 
+constexpr size_t kTableBytes = 20 * sizeof(float);
+
+std::vector<float> run_prepared(
+    EngineExecutable& executable,
+    const std::vector<int64_t>& longs,
+    const std::vector<float>& floats,
+    const std::vector<float>& embeds) {
+  if (!longs.empty()) {
+    executable.set_input(0, longs.data(), longs.size(), ScalarType::Long);
+  } else {
+    executable.set_input(0, floats.data(), floats.size(), ScalarType::Float);
+  }
+  executable.set_input(1, embeds.data(), embeds.size(), ScalarType::Float);
+  executable.execute();
+  std::vector<float> out(embeds.size());
+  executable.get_output(0, out.data(), out.size(), ScalarType::Float);
+  return out;
+}
+
+std::vector<float> run_embedding(EngineExecutable& executable) {
+  return run_prepared(executable, {4, 0, 2}, {}, iota_floats(12, -3.0f));
+}
+
+// On the CPU, an unconverted constant of a mapped package at an address
+// ggml's buffers can hold stays in the mapping: the context loads none of
+// it, every executable reads it there, and they compute what a package in
+// memory computes. Any other address loads it as before.
+TEST(GgmlEngineTest, CpuConstantsStayInPlaceInAMappedPackage) {
+  const std::vector<uint8_t> program = make_embedding_program();
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  auto host = GgmlEngineHost::create();
+  auto in_memory =
+      make_float_constant_context(*host, program, {{"table", "5,4", table}});
+  const std::vector<float> want = run_embedding(*in_memory->compile("forward"));
+  EXPECT_EQ(in_memory->in_place_constant_bytes(), 0);
+  for (const size_t misalignment : {size_t{0}, size_t{16}}) {
+    SCOPED_TRACE(misalignment);
+    const TempPath file{
+        ::testing::TempDir() + "mapped_table_" + std::to_string(::getpid()) +
+        "_" + std::to_string(misalignment) + ".ptn"};
+    auto package = make_mapped_package(
+        file.path,
+        program,
+        float_constants_header({{"table", "5,4", table}}),
+        bytes_of(table),
+        misalignment);
+    ASSERT_EQ(
+        reinterpret_cast<uintptr_t>(
+            package->view_constant("table")->span().data()) %
+            32,
+        misalignment % 32);
+    auto context =
+        host->create_ggml_context(load_program(program), std::move(package));
+    auto first = context->compile("forward");
+    auto second = context->compile("forward");
+    EXPECT_EQ(run_embedding(*first), want);
+    EXPECT_EQ(run_embedding(*second), want);
+    EXPECT_EQ(
+        context->in_place_constant_bytes(),
+        misalignment == 0 ? kTableBytes : 0);
+    EXPECT_EQ(
+        context->materialized_constant_bytes(),
+        misalignment == 0 ? 0 : kTableBytes);
+    EXPECT_EQ(context->heap_copied_constant_bytes(), 0);
+  }
+}
+
+// On the CPU, an imported constant stays in place in its base's mapping, and
+// the importing package's own constants in its mapping: the context loads
+// neither and computes what one package storing both computes.
+TEST(GgmlEngineTest, CpuImportsStayInPlaceInTheBasesMapping) {
+  TestProgram builder;
+  builder.input("tokens", fbs::ScalarType::LONG, {1, 3});
+  builder.float_constant("table", {5, 4});
+  builder.float_constant("bias", {1, 3, 4});
+  builder.call(
+      "embedded",
+      "torch.ops.aten.embedding.default",
+      {{"weight", std::string("table")}, {"indices", std::string("tokens")}},
+      fbs::ScalarType::FLOAT,
+      {1, 3, 4});
+  builder.call(
+      "out",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("embedded")}, {"other", std::string("bias")}},
+      fbs::ScalarType::FLOAT,
+      {1, 3, 4});
+  const std::vector<uint8_t> program = builder.finish("out");
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  const std::vector<float> bias = iota_floats(12, -3.0f);
+  const std::vector<int64_t> tokens = {4, 0, 2};
+  const auto run = [&tokens](EngineExecutable& executable) {
+    executable.set_input(0, tokens.data(), tokens.size(), ScalarType::Long);
+    executable.execute();
+    std::vector<float> out(12);
+    executable.get_output(0, out.data(), out.size(), ScalarType::Float);
+    return out;
+  };
+  auto host = GgmlEngineHost::create();
+  auto both = make_float_constant_context(
+      *host, program, {{"table", "5,4", table}, {"bias", "1,3,4", bias}});
+  const std::vector<float> want = run(*both->compile("forward"));
+
+  const std::string stem =
+      ::testing::TempDir() + "import_" + std::to_string(::getpid()) + "_";
+  const TempPath base_file{stem + "base.ptn"};
+  const TempPath draft_file{stem + "draft.ptn"};
+  const auto base = make_mapped_package(
+      base_file.path,
+      program,
+      float_constants_header({{"table", "5,4", table}}),
+      bytes_of(table),
+      0);
+  Package draft = load_mapped_package(
+      draft_file.path,
+      program,
+      float_constants_header({{"bias", "1,3,4", bias}}),
+      bytes_of(bias),
+      0,
+      R"({"import.table":"token_embd.weight"})");
+  draft.bind_import("table", base, "table");
+  auto context = host->create_ggml_context(
+      load_program(program), std::make_shared<const Package>(std::move(draft)));
+  EXPECT_EQ(run(*context->compile("forward")), want);
+  EXPECT_EQ(context->in_place_constant_bytes(), (20 + 12) * sizeof(float));
+  EXPECT_EQ(context->materialized_constant_bytes(), 0);
+  EXPECT_EQ(context->heap_copied_constant_bytes(), 0);
+}
+
+// A buffer a method writes back loads into the context's own memory even when
+// its binding does not mark it mutated, rather than staying read-only in the
+// mapping, and each call reads what the last one wrote.
+TEST(GgmlEngineTest, WrittenBuffersOfAMappedPackageLoad) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {16});
+  program.persistent_buffer("state", {16}, /*mutated=*/false);
+  program.call(
+      "sum",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("state")}, {"other", std::string("x")}},
+      fbs::ScalarType::FLOAT,
+      {16});
+  program.mutate("state", "sum");
+  const std::vector<uint8_t> bytes = program.finish("sum");
+  const std::vector<float> initial = iota_floats(16, 1.0f);
+  const TempPath file{
+      ::testing::TempDir() + "mapped_state_" + std::to_string(::getpid()) +
+      ".ptn"};
+  auto host = GgmlEngineHost::create();
+  auto context = host->create_ggml_context(
+      load_program(bytes),
+      make_mapped_package(
+          file.path,
+          bytes,
+          float_constants_header({{"state", "16", initial}}),
+          bytes_of(initial),
+          0));
+  auto forward = context->compile("forward");
+  ASSERT_EQ(context->in_place_constant_bytes(), 0);
+  const std::vector<float> x(16, 1.0f);
+  for (const float calls : {1.0f, 2.0f}) {
+    forward->set_input(0, x.data(), x.size(), ScalarType::Float);
+    forward->execute();
+    std::vector<float> got(16), want(16);
+    forward->get_output(0, got.data(), got.size(), ScalarType::Float);
+    std::ranges::transform(
+        initial, want.begin(), [calls](float value) { return value + calls; });
+    EXPECT_EQ(got, want);
+  }
+}
+
+#if defined(__linux__)
+// Pages of `bytes` the page cache does not hold.
+size_t pages_out_of_memory(ByteSpan bytes) {
+  const auto page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+  const uintptr_t offset =
+      reinterpret_cast<uintptr_t>(bytes.data()) & (page - 1);
+  void* const first = const_cast<uint8_t*>(bytes.data() - offset);
+  const size_t length = bytes.size() + offset;
+  std::vector<unsigned char> resident((length + page - 1) / page);
+  if (::mincore(first, length, resident.data()) != 0) {
+    throw std::runtime_error("mincore failed");
+  }
+  return std::ranges::count_if(
+      resident, [](unsigned char flags) { return (flags & 1) == 0; });
+}
+
+// Drops the clean pages of `path` no process maps from the page cache.
+void evict(const std::filesystem::path& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  ::fdatasync(fd);
+  ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  ::close(fd);
+}
+
+// Compile reads in the pages of a constant it binds in place, unless told
+// not to, when calls fault them in instead. Results are the same either way.
+TEST(GgmlEngineTest, CompilePrefaultsConstantsReadInPlace) {
+  constexpr int64_t kCount = 64 * 1024;
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {kCount});
+  program.float_constant("table", {kCount});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("table")}},
+      fbs::ScalarType::FLOAT,
+      {kCount});
+  program.end_method("forward", "y");
+  const std::vector<uint8_t> bytes = program.finish_program();
+  const std::vector<float> table = iota_floats(kCount, 0.5f);
+  const std::vector<float> x = iota_floats(kCount, -1.0f);
+  std::vector<float> want(kCount);
+  std::ranges::transform(x, table, want.begin(), std::plus<>());
+  for (const bool prefault : {true, false}) {
+    SCOPED_TRACE(prefault);
+    const TempPath file{
+        ::testing::TempDir() + "prefault_" + std::to_string(::getpid()) + "_" +
+        std::to_string(prefault) + ".ptn"};
+    auto package = make_mapped_package(
+        file.path,
+        bytes,
+        float_constants_header({{"table", std::to_string(kCount), table}}),
+        bytes_of(table),
+        0);
+    const ByteSpan mapped = package->view_constant("table")->span();
+    evict(file.path);
+    // The page holding the safetensors header stays, as loading read it.
+    if (pages_out_of_memory(mapped) == 0) {
+      GTEST_SKIP() << "the page cache keeps this file system's pages";
+    }
+    auto host = GgmlEngineHost::create(
+        GgmlEngineOptions{.prefault_mapped_constants = prefault});
+    auto context =
+        host->create_ggml_context(load_program(bytes), std::move(package));
+    auto forward = context->compile("forward");
+    ASSERT_EQ(context->in_place_constant_bytes(), mapped.size());
+    EXPECT_EQ(pages_out_of_memory(mapped) == 0, prefault);
+    forward->set_input(0, x.data(), x.size(), ScalarType::Float);
+    forward->execute();
+    std::vector<float> got(kCount);
+    forward->get_output(0, got.data(), got.size(), ScalarType::Float);
+    EXPECT_EQ(got, want);
+  }
+}
+#endif
+
+// A constant loading converted, such as an int64 narrowed to int32, loads as
+// before however its mapped bytes are aligned.
+TEST(GgmlEngineTest, ConvertedConstantsOfAMappedPackageLoad) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::LONG, {3});
+  program.long_constant("offsets", {3});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("offsets")}},
+      fbs::ScalarType::LONG,
+      {3});
+  const std::vector<uint8_t> bytes = program.finish("y");
+  const std::vector<int64_t> offsets = {10, 20, 30};
+  const TempPath file{
+      ::testing::TempDir() + "mapped_offsets_" + std::to_string(::getpid()) +
+      ".ptn"};
+  auto package = make_mapped_package(
+      file.path,
+      bytes,
+      R"({"offsets":{"dtype":"I64","shape":[3],"data_offsets":[0,24]}})",
+      bytes_of(offsets),
+      0);
+  ASSERT_EQ(
+      reinterpret_cast<uintptr_t>(
+          package->view_constant("offsets")->span().data()) %
+          32,
+      0);
+  auto host = GgmlEngineHost::create();
+  auto context =
+      host->create_ggml_context(load_program(bytes), std::move(package));
+  auto executable = context->compile("forward");
+  const std::vector<int64_t> x = {1, 2, 3};
+  executable->set_input(0, x.data(), x.size(), ScalarType::Long);
+  executable->execute();
+  std::vector<int64_t> y(3);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Long);
+  EXPECT_EQ(y, (std::vector<int64_t>{11, 22, 33}));
+  EXPECT_EQ(context->in_place_constant_bytes(), 0);
+  EXPECT_EQ(context->materialized_constant_bytes(), 3 * sizeof(int32_t));
+}
+
+// A context sharing a constant another binds in place keeps the mapped bytes
+// alive, and computes with them, after the source context, its executable,
+// its package and the file are gone.
+TEST(GgmlEngineTest, ConstantsSharedInPlaceOutliveTheirPackage) {
+  const std::vector<uint8_t> program = make_embedding_program();
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  auto host = GgmlEngineHost::create();
+  const TempPath file{
+      ::testing::TempDir() + "mapped_source_" + std::to_string(::getpid()) +
+      ".ptn"};
+  auto source = host->create_ggml_context(
+      load_program(program),
+      make_mapped_package(
+          file.path,
+          program,
+          float_constants_header({{"table", "5,4", table}}),
+          bytes_of(table),
+          0));
+  auto source_forward = source->compile("forward");
+  ASSERT_EQ(source->in_place_constant_bytes(), kTableBytes);
+  std::shared_ptr<const SharedConstants> shared =
+      source->export_constants({"table"});
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(program),
+          make_float_constant_package(program, {{"table", "5,4", table}}),
+          {},
+          {.source = shared,
+           .keys = {{"table", "table"}},
+           .policy = SharePolicy::kRequired});
+  auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+  auto forward = sharing.compile("forward");
+  EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+  EXPECT_EQ(sharing.deduped_constant_bytes(), kTableBytes);
+  const std::vector<float> want = run_embedding(*source_forward);
+  shared.reset();
+  source_forward.reset();
+  source.reset();
+  std::filesystem::remove(file.path);
+  EXPECT_EQ(run_embedding(*forward), want);
+}
+
 TEST(GgmlEngineTest, CastsInt64ToHalfAndBFloat16) {
   for (const fbs::ScalarType dtype :
        {fbs::ScalarType::HALF, fbs::ScalarType::BFLOAT16}) {
@@ -4276,6 +7138,18 @@ TEST(GgmlEngineTest, RejectsSumOverARepeatedDim) {
   expect_compile_error(program.finish("y"), "sum repeats a dimension");
 }
 
+TEST(GgmlEngineTest, RejectsUnsupportedArgmaxBeforeExecution) {
+  constexpr auto kFloat = fbs::ScalarType::FLOAT;
+  constexpr auto kLong = fbs::ScalarType::LONG;
+  expect_dim_op_rejections(
+      "torch.ops.aten.argmax.default",
+      kLong,
+      {{{0, 3}, kFloat, 1, "empty"},
+       {{2, 4}, kLong, std::nullopt, "floating-point"},
+       {{2, 4}, kFloat, 2, "out of range"},
+       {{}, kFloat, 1, "out of range"}});
+}
+
 TEST(GgmlEngineTest, AmaxOverTrailingDims) {
   const std::vector<int64_t> shape = {2, 3, 4, 5};
   struct Case {
@@ -4325,6 +7199,128 @@ TEST(GgmlEngineTest, AmaxOverTrailingDims) {
       }
     }
   }
+}
+
+// where(condition, self, other) over [4] F32 inputs self and other.
+TestProgram where_program(fbs::ScalarType condition_dtype) {
+  TestProgram program;
+  program.input("condition", condition_dtype, {4});
+  program.input("self", fbs::ScalarType::FLOAT, {4});
+  program.input("other", fbs::ScalarType::FLOAT, {4});
+  return program;
+}
+
+TEST(GgmlEngineTest, WhereRejectsAConditionThatIsNotBool) {
+  TestProgram program = where_program(fbs::ScalarType::FLOAT);
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("condition")},
+       {"self", std::string("self")},
+       {"other", std::string("other")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  expect_compile_error(program.finish("y"), "condition must be a bool");
+}
+
+// A package can declare a bool that holds other values: 2 * (x < 0) here.
+TEST(GgmlEngineTest, WhereKeepsItsGatherInsideTheCandidates) {
+  TestProgram program = where_program(fbs::ScalarType::FLOAT);
+  program.call(
+      "negative",
+      "torch.ops.aten.lt.Scalar",
+      {{"self", std::string("condition")}, {"other", 0.0}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "two",
+      "torch.ops.aten.mul.Tensor",
+      {{"self", std::string("negative")}, {"other", 2.0}},
+      fbs::ScalarType::BOOL,
+      {4});
+  program.call(
+      "y",
+      "torch.ops.aten.where.self",
+      {{"condition", std::string("two")},
+       {"self", std::string("self")},
+       {"other", std::string("other")}},
+      fbs::ScalarType::FLOAT,
+      {4});
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, program.finish("y"));
+  auto executable = context->compile("forward");
+  const std::vector<float> condition{1.0f, -1.0f, 3.0f, 0.0f};
+  const std::vector<float> self{10.0f, 11.0f, 12.0f, 13.0f};
+  const std::vector<float> other{20.0f, 21.0f, 22.0f, 23.0f};
+  executable->set_input(0, condition.data(), 4, ScalarType::Float);
+  executable->set_input(1, self.data(), 4, ScalarType::Float);
+  executable->set_input(2, other.data(), 4, ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(4);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{20.0f, 11.0f, 22.0f, 23.0f}));
+}
+
+// full(size) declared as a [2, 3] F32 output.
+std::vector<uint8_t> make_full_program(const std::vector<int64_t>& size) {
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {2, 3});
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", size}, {"fill_value", 0.5}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  program.call(
+      "y",
+      "torch.ops.aten.add.Tensor",
+      {{"self", std::string("x")}, {"other", std::string("filled")}},
+      fbs::ScalarType::FLOAT,
+      {2, 3});
+  return program.finish("y");
+}
+
+TEST(GgmlEngineTest, FullRefusesASizeItsOutputDoesNotDeclare) {
+  for (const std::vector<int64_t>& size :
+       {std::vector<int64_t>{65536, 65536, 16},
+        std::vector<int64_t>{
+            int64_t{1} << 20, int64_t{1} << 20, 1 << 20, 1 << 20},
+        std::vector<int64_t>{3, 2}}) {
+    SCOPED_TRACE(size.size());
+    expect_compile_error(make_full_program(size), "does not fit its output");
+  }
+  auto host = GgmlEngineHost::create();
+  auto context = make_context(*host, make_full_program({2, 3}));
+  auto executable = context->compile("forward");
+  const std::vector<float> x{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, (std::vector<float>{1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f}));
+}
+
+TEST(GgmlEngineTest, FullFillsF16OutputsDirectly) {
+  // An F16 full is one F16 fill; it holds 0.3 rounded to F16.
+  TestProgram program;
+  program.call(
+      "filled",
+      "torch.ops.aten.full.default",
+      {{"size", std::vector<int64_t>{2, 3}}, {"fill_value", 0.3}},
+      fbs::ScalarType::HALF,
+      {2, 3});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.print_graph_ops = true});
+  auto context = make_context(*host, program.finish("filled"));
+  auto executable = context->compile("forward");
+  ::testing::internal::CaptureStderr();
+  executable->execute();
+  const std::string ops = ::testing::internal::GetCapturedStderr();
+  EXPECT_NE(ops.find(" FILL=1"), std::string::npos) << ops;
+  EXPECT_EQ(ops.find(" CPY="), std::string::npos) << ops;
+  std::vector<float> y(6);
+  executable->get_output(0, y.data(), y.size(), ScalarType::Float);
+  EXPECT_EQ(y, std::vector<float>(6, 1229.0f / 4096));
 }
 
 // A split of an [extent] F32 input into `pieces` declared [1] outputs, with
@@ -5086,9 +8082,45 @@ TEST(GgmlEngineTest, MethodsShareResultsComputedFromConstants) {
   }
 }
 
+#ifdef GGML_BACKEND_DL
+// The first GPU device of the backend modules a CPU host loads, or null.
+ggml_backend_dev_t loaded_gpu_device() {
+  GgmlEngineHost::create();
+  for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+    ggml_backend_dev_t device = ggml_backend_dev_get(i);
+    const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+    if (type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+        type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+      return device;
+    }
+  }
+  return nullptr;
+}
+
+// A GPU module in the module directory gives this CPU build a GPU, which a GPU
+// host then uses.
+TEST(GgmlEngineTest, UsesAGpuModuleOnCpuVariant) {
+  ggml_backend_dev_t device = loaded_gpu_device();
+  if (device == nullptr) {
+    GTEST_SKIP() << "no GPU module in the module directory";
+  }
+  const std::string name =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu})
+          ->device_name();
+  EXPECT_NE(name.find(ggml_backend_dev_name(device)), std::string::npos)
+      << name;
+}
+#endif
+
 TEST(GgmlEngineTest, GpuUnavailableOnCpuVariant) {
   GgmlEngineOptions options;
   options.device = GgmlDevice::Gpu;
+#ifdef GGML_BACKEND_DL
+  if (loaded_gpu_device() != nullptr) {
+    GTEST_SKIP() << "a GPU module in the module directory gives this CPU "
+                    "build a GPU; UsesAGpuModuleOnCpuVariant covers it";
+  }
+#endif
   EXPECT_THROW(GgmlEngineHost::create(options), std::runtime_error);
 }
 
@@ -5270,6 +8302,47 @@ TEST(GgmlEngineTest, KvCachesOfRefusedAttentionShapesKeepF32) {
 }
 
 #ifdef PTN_GGML_TEST_DEVICE_GPU
+TEST(GgmlEngineGpuTest, ArgmaxReturnsFirstMaximumOrNaNInWideRows) {
+  constexpr int64_t kWidth = 1025;
+  constexpr int64_t kRows = 9;
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+  TestProgram program;
+  program.input("x", fbs::ScalarType::FLOAT, {kRows, kWidth});
+  program.call(
+      "y",
+      "torch.ops.aten.argmax.default",
+      {{"self", std::string("x")}, {"dim", int64_t{-1}}},
+      fbs::ScalarType::LONG,
+      {kRows});
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  auto context = make_context(*host, program.finish("y"));
+  auto executable = context->compile("forward");
+
+  std::vector<float> x(kRows * kWidth, -kInf);
+  x[65] = x[1024] = kInf;
+  x[kWidth] = kInf;
+  x[kWidth + 63] = x[kWidth + 1024] = kNaN;
+  x[2 * kWidth + 67] = std::numeric_limits<float>::lowest();
+  x[3 * kWidth + 17] = -0.0f;
+  x[3 * kWidth + 32] = 0.0f;
+  x[5 * kWidth] = std::numeric_limits<float>::min();
+  x[5 * kWidth + 1] = std::nextafter(x[5 * kWidth], kInf);
+  constexpr float kTiny = std::numeric_limits<float>::denorm_min();
+  x[6 * kWidth] = -2 * kTiny;
+  x[6 * kWidth + 1] = -kTiny;
+  x[7 * kWidth] = 0.0f;
+  x[7 * kWidth + 1] = kTiny;
+  x[8 * kWidth] = -kTiny;
+  x[8 * kWidth + 1] = -0.0f;
+  executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  executable->execute();
+  std::vector<int64_t> indices(kRows);
+  executable->get_output(0, indices.data(), indices.size(), ScalarType::Long);
+  EXPECT_EQ(indices, (std::vector<int64_t>{65, 63, 67, 17, 0, 1, 1, 1, 1}));
+}
+
 // CUDA and HIP store caches that only attention reads in F16 by default.
 TEST(GgmlEngineGpuTest, AttentionOnlyKvCachesAreF16) {
   auto host =
@@ -5278,6 +8351,25 @@ TEST(GgmlEngineGpuTest, AttentionOnlyKvCachesAreF16) {
       *host, make_cache_attention_program(true, {1, 1, 2, 64}, {1, 8, 2, 64}));
   run_with_zero_inputs(*context);
   EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
+}
+
+// On a GPU, flash attention reads packed Q4_1 blocks (ggml converts them to
+// F16 itself unless a kernel for the pair is compiled in) and emulated rows
+// cast to F16; both match the codec reference within F16 attention's error
+// (measured about 2e-3) while the cache regrows around stored rows. Head 64:
+// ggml-cuda has no flash-attention kernels for head 32.
+TEST(GgmlEngineGpuTest, OffGraphQ4_1StorageMatchesTheCodecReference) {
+  const GgmlEngineOptions gpu{.device = GgmlDevice::Gpu};
+  for (const auto impl : {kv::KVQuantImpl::Auto, kv::KVQuantImpl::Emulated}) {
+    for (const ScalarType kv_dtype : {ScalarType::Float, ScalarType::Half}) {
+      for (const char* kind : {kv::kind::kSingle, kv::kind::kBatchedCell}) {
+        SCOPED_TRACE(
+            std::to_string(static_cast<int>(impl)) + ", " +
+            std::to_string(static_cast<int>(kv_dtype)) + ", " + kind);
+        EXPECT_LT(q4_1_cache_error(gpu, kv_dtype, impl, kind, 64), 5e-3f);
+      }
+    }
+  }
 }
 
 // Attention shapes the lowering refuses fail to load with its error, rather
@@ -5291,11 +8383,172 @@ TEST(GgmlEngineGpuTest, RefusedAttentionShapesFailToLoad) {
   }
 }
 
-// ggml-cuda's flash attention takes one mask plane: the caches of an attention
-// with a per-head mask, which ggml runs on the CPU, keep F32, while a mask
-// shared by the heads leaves them F16.
-TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
+// The device the report numbers 0 is the one a GPU host takes by default.
+TEST(GgmlEngineGpuTest, BackendReportListsTheGpu) {
+  const GgmlBackendReport report = ggml_backend_report("");
+  const auto gpu = std::ranges::find(
+      report.devices, GgmlDeviceType::Gpu, &GgmlDeviceInfo::type);
+  ASSERT_NE(gpu, report.devices.end());
+  EXPECT_EQ(gpu->gpu_index, 0);
+  EXPECT_GT(gpu->memory_total, 0u);
+  const std::string host_device =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu})
+          ->device_name();
+  EXPECT_NE(host_device.find("(" + gpu->name + ")"), std::string::npos)
+      << host_device;
+  EXPECT_NE(
+      ggml_backend_report_json(report).find(R"("type":"gpu","gpu_index":0)"),
+      std::string::npos);
+}
+
+// Each GPU's report id, and gpu:<gpu_index>, make a host on that GPU, on any
+// mix of GPUs.
+TEST(GgmlEngineGpuTest, EveryReportIdMakesAHostOnItsGpu) {
+  const GgmlBackendReport report = ggml_backend_report("");
+  for (const GgmlDeviceInfo& device : report.devices) {
+    if (device.gpu_index < 0) {
+      continue;
+    }
+    for (const std::string& name :
+         {device.id, "gpu:" + std::to_string(device.gpu_index)}) {
+      SCOPED_TRACE(name);
+      GgmlEngineOptions options;
+      set_ggml_device(options, name);
+      const std::string host_device =
+          GgmlEngineHost::create(options)->device_name();
+      EXPECT_NE(host_device.find("(" + device.name + ")"), std::string::npos)
+          << host_device;
+    }
+  }
+}
+
+// Exits 0 if, with a meta device grouping the first GPU registered beside it,
+// the report lists what it listed before, and gpu:0 still makes a host on
+// that GPU.
+[[noreturn]] void report_beside_a_meta_device() {
+  const GgmlBackendReport before = ggml_backend_report("");
+  const auto gpu =
+      std::ranges::find(before.devices, 0, &GgmlDeviceInfo::gpu_index);
+  if (gpu == before.devices.end()) {
+    std::exit(1);
+  }
+  ggml_backend_dev_t simple = ggml_backend_dev_get(0);
+  for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+    if (gpu->name == ggml_backend_dev_name(ggml_backend_dev_get(i))) {
+      simple = ggml_backend_dev_get(i);
+    }
+  }
+  ggml_backend_device_register(
+      ggml_backend_meta_device(&simple, 1, nullptr, nullptr));
+  const GgmlBackendReport after = ggml_backend_report("");
+  const auto ids = [](const GgmlBackendReport& report) {
+    std::vector<std::string> out;
+    out.reserve(report.devices.size());
+    for (const GgmlDeviceInfo& device : report.devices) {
+      out.push_back(device.id + " " + device.name);
+    }
+    return out;
+  };
+  GgmlEngineOptions options;
+  set_ggml_device(options, "gpu:0");
+  const std::string host_device =
+      GgmlEngineHost::create(options)->device_name();
+  std::exit(
+      ids(after) == ids(before) &&
+              host_device.find("(" + gpu->name + ")") != std::string::npos
+          ? 0
+          : 1);
+}
+
+// ggml's meta device has no backend registry, so naming its backend would
+// abort; listing and GPU numbering skip it. The registration stays in a
+// re-executed child.
+TEST(GgmlEngineGpuTest, SkipsARegisteredMetaDevice) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(report_beside_a_meta_device(), ::testing::ExitedWithCode(0), "");
+}
+
+// "0000:04:00.0", lowercase hex, optionally with "-v<n>" after it, as CUDA
+// and HIP spell a PCI bus id.
+bool is_pci_bus_id(std::string_view id) {
+  constexpr std::string_view kShape = "xxxx:xx:xx.x";
+  if (id.size() < kShape.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < kShape.size(); ++i) {
+    const char c = id[i];
+    const bool hex =
+        std::isdigit(static_cast<unsigned char>(c)) || (c >= 'a' && c <= 'f');
+    if (kShape[i] == 'x' ? !hex : c != kShape[i]) {
+      return false;
+    }
+  }
+  const std::string_view version = id.substr(kShape.size());
+  return version.empty() ||
+      (version.size() > 2 && version.starts_with("-v") &&
+       std::ranges::all_of(version.substr(2), [](char c) {
+         return std::isdigit(static_cast<unsigned char>(c)) != 0;
+       }));
+}
+
+// A GPU's report id, or its backend's registry name in any case, makes a host
+// on that GPU as gpu:0 does; another vendor's name and a missing index refuse.
+// Runs where the GPUs are one backend's, the first of them discrete, as on CI.
+TEST(GgmlEngineGpuTest, SelectsAGpuByItsBackendName) {
+  const GgmlBackendReport report = ggml_backend_report("");
+  std::vector<GgmlDeviceInfo> gpus;
+  std::ranges::copy_if(
+      report.devices,
+      std::back_inserter(gpus),
+      [](const GgmlDeviceInfo& device) { return device.gpu_index >= 0; });
+  ASSERT_FALSE(gpus.empty());
+  std::string ids;
+  std::set<std::string> backends;
+  for (const GgmlDeviceInfo& device : gpus) {
+    ids += (ids.empty() ? "" : ", ") + device.id +
+        (device.type == GgmlDeviceType::Gpu ? "" : " (integrated)");
+    backends.insert(device.backend);
+  }
+  if (backends.size() != 1 || gpus[0].type != GgmlDeviceType::Gpu) {
+    GTEST_SKIP() << "needs the GPUs of one backend with a discrete GPU first; "
+                    "this host has "
+                 << ids;
+  }
+  const GgmlDeviceInfo& gpu = gpus[0];
+  const std::string lowered = ascii_lowercase(gpu.backend);
+  EXPECT_EQ(gpu.id, lowered + ":0");
+  // CUDA and HIP report the PCI bus id, lowercase, of every GPU, and no two
+  // GPUs share one.
+  std::set<std::string> device_ids;
+  for (const GgmlDeviceInfo& device : gpus) {
+    EXPECT_TRUE(is_pci_bus_id(device.device_id))
+        << device.name << ": " << device.device_id;
+    EXPECT_TRUE(device_ids.insert(device.device_id).second) << device.device_id;
+  }
+  for (const std::string& name :
+       {gpu.id, gpu.backend + ":0", std::string("gpu:0")}) {
+    SCOPED_TRACE(name);
+    GgmlEngineOptions options;
+    set_ggml_device(options, name);
+    const std::string host_device =
+        GgmlEngineHost::create(options)->device_name();
+    EXPECT_NE(host_device.find("(" + gpu.name + ")"), std::string::npos)
+        << host_device;
+  }
+  for (const std::string& name :
+       {std::string(lowered == "cuda" ? "rocm:0" : "cuda:0"),
+        lowered + ":1000"}) {
+    SCOPED_TRACE(name);
+    GgmlEngineOptions options;
+    set_ggml_device(options, name);
+    EXPECT_THROW(GgmlEngineHost::create(options), std::runtime_error);
+  }
+}
+
+// CUDA and HIP flash attention support both shared and per-head masks.
+TEST(GgmlEngineGpuTest, KvCachesOfMaskedAttentionAreF16) {
   for (const int64_t mask_heads : {1, 2}) {
+    SCOPED_TRACE(mask_heads);
     auto host =
         GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
     auto context = make_context(
@@ -5303,9 +8556,116 @@ TEST(GgmlEngineGpuTest, KvCachesOfPerHeadMaskedAttentionKeepF32) {
         make_cache_attention_program(
             false, {1, 2, 1, 64}, {1, 2, 8, 64}, {1, mask_heads, 1, 8}));
     run_with_zero_inputs(*context);
-    EXPECT_EQ(
-        context->f16_kv_cache_bytes(),
-        mask_heads == 1 ? 2 * 8 * 2 * 64 * 2 : 0);
+    EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
+  }
+}
+
+// A GPU context reuses another's identical packed weight in device storage.
+TEST(GgmlEngineGpuTest, SharedConstantsReuseIdenticalStorage) {
+  auto host = GgmlEngineHost::create(GgmlEngineOptions{
+      .device = GgmlDevice::Gpu, .dequantize_weight_only_for_testing = false});
+  const std::vector<uint8_t> program = make_linear_program();
+  auto source = make_context(*host, program);
+  auto source_linear = source->compile("forward");
+  std::unique_ptr<EngineContext> context =
+      host->create_context_sharing_constants(
+          load_program(program),
+          make_package(program),
+          {},
+          share_weight(
+              source->export_constants({"weight"}), SharePolicy::kRequired));
+  auto& sharing = dynamic_cast<GgmlEngineContext&>(*context);
+  auto linear = sharing.compile("forward");
+  EXPECT_EQ(sharing.materialized_constant_bytes(), 0);
+  EXPECT_EQ(sharing.deduped_constant_bytes(), kQ4KBlockBytes);
+  const std::vector<float> want = run_linear(*source_linear);
+  source_linear.reset();
+  source.reset();
+  EXPECT_EQ(run_linear(*linear), want);
+}
+
+// A GPU context loads the constants of a mapped package into device memory:
+// it binds none in place, however their bytes are aligned.
+TEST(GgmlEngineGpuTest, MappedConstantsLoadOntoTheDevice) {
+  const std::vector<uint8_t> program = make_embedding_program();
+  const std::vector<float> table = iota_floats(20, 0.5f);
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  auto in_memory =
+      make_float_constant_context(*host, program, {{"table", "5,4", table}});
+  const std::vector<float> want = run_embedding(*in_memory->compile("forward"));
+  const TempPath file{
+      ::testing::TempDir() + "mapped_gpu_table_" + std::to_string(::getpid()) +
+      ".ptn"};
+  auto context = host->create_ggml_context(
+      load_program(program),
+      make_mapped_package(
+          file.path,
+          program,
+          float_constants_header({{"table", "5,4", table}}),
+          bytes_of(table),
+          0));
+  auto forward = context->compile("forward");
+  EXPECT_EQ(context->in_place_constant_bytes(), 0);
+  EXPECT_EQ(context->materialized_constant_bytes(), kTableBytes);
+  EXPECT_EQ(run_embedding(*forward), want);
+}
+
+// A GPU executable refuses a CPU host's rows buffer (the engine contract
+// passes rows between GPU executables).
+TEST(GgmlEngineGpuTest, RowsBuffersPassRowsBetweenExecutables) {
+  auto host =
+      GgmlEngineHost::create(GgmlEngineOptions{.device = GgmlDevice::Gpu});
+  auto context = make_context(*host, make_scale_program({1, 4, 8}, 2));
+  auto executable = context->compile("forward");
+  auto cpu_host = GgmlEngineHost::create();
+  EXPECT_THROW(
+      executable->write_output_rows(
+          0, cpu_host->create_rows_buffer(ScalarType::Float, 8, 8), 0, 0),
+      std::invalid_argument);
+}
+
+// DFlash blocks on the GPU attend their owner's context and whole block within
+// a symmetric window, over both cell storage types. Flash attention reads K
+// and V as F16 either way; without it, over F32 cells and with F32
+// accumulation, the GPU matches the F32 reference.
+TEST(GgmlEngineGpuTest, DFlashCellCacheAttendsContextAndBlocksNonCausally) {
+  struct Setting {
+    std::string name;
+    ScalarType dtype;
+    GgmlEngineOptions options;
+    float tol;
+  };
+  const std::vector<Setting> settings = {
+      {"flash F16", ScalarType::Half, {.device = GgmlDevice::Gpu}, 2e-2f},
+      {"flash F32", ScalarType::Float, {.device = GgmlDevice::Gpu}, 2e-2f},
+      {"no flash F32",
+       ScalarType::Float,
+       {.device = GgmlDevice::Gpu,
+        .cuda_f32_accumulation_for_testing = true,
+        .flash_attention = GgmlFlashAttention::Off},
+       1e-4f},
+  };
+  for (const auto& [name, dtype, options, tol] : settings) {
+    SCOPED_TRACE(name);
+    InstalledCache cache = install_dflash_cache(4, 3, dtype);
+    auto host = GgmlEngineHost::create(options);
+    auto context = make_context(
+        *host, make_dflash_attention_program(8, 16), cache.options);
+    auto draft = context->compile("forward");
+    const int32_t a = *cache.batch().seq_new();
+    const int32_t b = *cache.batch().seq_new();
+    DFlashReference reference(4, 3);
+    for (int round = 0; round < 2; ++round) {
+      SCOPED_TRACE(round);
+      EXPECT_LT(
+          reference.step(*draft, cache.batch(), {{b, 9}, {a, 7}}, round), tol);
+      for (const int32_t seq : {a, b}) {
+        const int kept = cache.batch().pos(seq) - 4;
+        ASSERT_TRUE(cache.batch().rewind(seq, kept));
+        reference.rewind(seq, kept);
+      }
+    }
   }
 }
 #endif

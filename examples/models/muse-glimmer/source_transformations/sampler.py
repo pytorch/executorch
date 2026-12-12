@@ -61,18 +61,19 @@ def argmax_last_dim(values: torch.Tensor) -> torch.Tensor:
     Ties and NaN resolve as in ``torch.argmax``: the first index of the maximum
     wins within each tile, and the first such tile wins across tiles.
     """
-    *batch, vocab = values.shape
+    vocab = values.shape[-1]
     tile = _argmax_tile(vocab)
     tiles = -(-vocab // tile)
-    rows = values.reshape(-1, vocab)
-    padded = F.pad(rows, (0, tiles * tile - vocab), value=float("-inf"))
-    tile_max, tile_arg = padded.view(-1, tiles, tile).max(dim=-1)
+    padded = F.pad(values, (0, tiles * tile - vocab), value=float("-inf"))
+    # Not reshape(-1, vocab).view(-1, tiles, tile): Inductor's pointless-view-pair
+    # check guards a dynamic leading size to `tiles` when their example sizes match.
+    tile_max, tile_arg = padded.unflatten(-1, (tiles, tile)).max(dim=-1)
     best_tile = tile_max.argmax(dim=-1, keepdim=True)
     # A masked sum, not `gather`: Inductor guards an indirect load with a
     # device-side assert, whose first launch stalls the first prefill.
     tile_ids = torch.arange(tiles, device=values.device)
     offset = torch.where(tile_ids == best_tile, tile_arg, 0).sum(dim=-1, keepdim=True)
-    return (best_tile * tile + offset).view(*batch, 1)
+    return best_tile * tile + offset
 
 
 def _argmax_tile(vocab: int) -> int:

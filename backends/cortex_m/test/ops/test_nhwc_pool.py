@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import executorch.backends.cortex_m.ops.operators  # noqa
+import pytest
 import torch
 
 from executorch.backends.cortex_m.test.ops.nhwc_test_utils import (
@@ -16,13 +18,17 @@ from executorch.exir.dialects._ops import ops as exir_ops
 
 
 class AvgPool2dNhwc(torch.nn.Module):
+    def __init__(self, ceil_mode: bool):
+        super().__init__()
+        self.ceil_mode = ceil_mode
+
     def forward(self, x, scratch):
         return torch.ops.cortex_m.quantized_avg_pool2d_nhwc.default(
             x,
             [2, 3],
             [2, 1],
             [0, 1],
-            False,
+            self.ceil_mode,
             0,
             1 << 30,
             1,
@@ -46,10 +52,17 @@ class MaxPool2dNhwc(torch.nn.Module):
         )
 
 
-def test_avg_pool2d_nhwc_runs_on_fvp(cortex_m_target):
+@pytest.mark.parametrize(
+    "shape,ceil_mode",
+    [
+        ((1, 7, 9, 3), False),
+        ((1, 5, 8, 2), True),
+    ],
+)
+def test_avg_pool2d_nhwc_runs_on_fvp(cortex_m_target, shape, ceil_mode):
     run_on_fvp(
-        AvgPool2dNhwc(),
-        int8_values((1, 7, 9, 3)),
+        AvgPool2dNhwc(ceil_mode),
+        int8_values(shape),
         exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default,
         cortex_m_target,
         1,

@@ -27,6 +27,7 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     LastTokenLM,
     native_gdn_rules,
 )
+from executorch.backends.native.test.samples.core_ops import _ScalarTensor
 from executorch.exir.native import to_native
 from executorch.extension.llm.export.gguf import ExportableGGUFTensor
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType
@@ -114,6 +115,25 @@ class Rope(torch.nn.Module):
         cos, sin = self.rotary(x, position_ids)
         q, _ = apply_rotary_pos_emb(x, x, cos, sin)
         return q
+
+
+class PartialRope(torch.nn.Module):
+    """Rotates the first `rotary` dims of each head and passes the rest, so
+    inv_freq holds rotary / 2 frequencies, fewer than the head's pairs."""
+
+    def __init__(self, head_dim: int, rotary: int):
+        super().__init__()
+        config = LlamaConfig(
+            hidden_size=4 * head_dim, num_attention_heads=4, head_dim=rotary
+        )
+        self.rotary = LlamaRotaryEmbedding(config)
+        self.dims = rotary
+
+    def forward(self, x, position_ids):
+        cos, sin = self.rotary(x, position_ids)
+        rotated, rest = x[..., : self.dims], x[..., self.dims :]
+        rotated, _ = apply_rotary_pos_emb(rotated, rotated, cos, sin)
+        return torch.cat([rotated, rest], dim=-1)
 
 
 class RopeOfPermute(torch.nn.Module):
@@ -489,6 +509,7 @@ def _run_ggml(  # noqa: C901
     exact_topk_for_testing: bool = False,
     exact_gelu_for_testing: bool = False,
     f32_gpu_kv_cache_for_testing: bool = False,
+    f32_attention_kv_for_testing: bool = False,
     fold_constants: bool = True,
     constant_bytes: list[int] | None = None,
     memory: list[tuple[str, int, int]] | None = None,
@@ -535,6 +556,8 @@ def _run_ggml(  # noqa: C901
         command.append("--exact_gelu_for_testing")
     if f32_gpu_kv_cache_for_testing:
         command.append("--f32_gpu_kv_cache_for_testing")
+    if f32_attention_kv_for_testing:
+        command.append("--f32_attention_kv_for_testing")
     if not fold_constants:
         command.append("--nofold_constants")
     if constant_bytes is not None or memory is not None:
@@ -560,6 +583,7 @@ def _run_ggml(  # noqa: C901
         elif line.startswith("ggml graph quantized matmuls:"):
             graph_ops["quantized_matmuls"] += int(line.split()[-1])
         elif line.startswith("ggml graph ops:"):
+            graph_ops["graph builds"] += 1
             graph_ops.update(
                 {op: int(n) for op, n in (item.split("=") for item in line.split()[3:])}
             )
@@ -912,6 +936,7 @@ class GgmlOpsTest(unittest.TestCase):
         dequantize_weight_only_for_testing=True,
         exact_topk_for_testing=False,
         exact_gelu_for_testing=False,
+        f32_attention_kv_for_testing=False,
     ):
         model = model.eval()
         # Eager writes buffers in place; the package must keep them as constructed.
@@ -931,6 +956,7 @@ class GgmlOpsTest(unittest.TestCase):
                 dequantize_weight_only_for_testing=(dequantize_weight_only_for_testing),
                 exact_topk_for_testing=exact_topk_for_testing,
                 exact_gelu_for_testing=exact_gelu_for_testing,
+                f32_attention_kv_for_testing=f32_attention_kv_for_testing,
             )
         self.assertEqual(len(outputs), len(expected))
         for (raw, shape), reference in zip(outputs, expected):
@@ -2248,6 +2274,188 @@ class GgmlOpsTest(unittest.TestCase):
             (torch.tensor([[-1.0, 0.0, 0.25, 0.5]]),),
         )
 
+    def test_scalar_tensor_float_values(self):
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for value in (
+                0.0,
+                0.50001,
+                -3.4028234663852886e38,
+                float("inf"),
+                -float("inf"),
+                float("nan"),
+            ):
+                with self.subTest(dtype=dtype, value=value):
+                    self._check(
+                        _ScalarTensor(value, dtype),
+                        (torch.ones(1),),
+                        atol=0,
+                        rtol=0,
+                    )
+
+    def test_scalar_tensor_integer_and_bool_values(self):
+        for dtype in (torch.int32, torch.int64):
+            for value in (-16777216, 16777216, -3.75):
+                with self.subTest(dtype=dtype, value=value):
+                    self._check(
+                        _ScalarTensor(value, dtype),
+                        (torch.ones(1),),
+                        atol=0,
+                        rtol=0,
+                    )
+        for value in (False, True, 0.0, -2.0, float("nan")):
+            with self.subTest(value=value):
+                self._check(
+                    _ScalarTensor(value, torch.bool),
+                    (torch.ones(1),),
+                    atol=0,
+                    rtol=0,
+                )
+
+    def test_integer_scalar_tensor_comparison(self):
+        limit = 1 << 24
+        self._check(
+            Lambda(lambda x: (x < torch.scalar_tensor(limit, dtype=x.dtype)).float()),
+            (torch.tensor([limit - 1, limit], dtype=torch.int64),),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_scalar_tensor_rejects_inexact_integers(self):
+        for value in (-16777217, 16777217):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(AssertionError, r"2\^24"):
+                    self._check(
+                        _ScalarTensor(value, torch.int64),
+                        (torch.ones(1),),
+                    )
+
+    def test_scalar_tensor_scalar_output_shape(self):
+        model = _ScalarTensor(0.75).eval()
+        inputs = (torch.ones(1),)
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "scalar.ptn"
+            to_native(torch.export.export(model, inputs)).save(str(package))
+            for cache in (0, 2):
+                results = _run_ggml(
+                    package, [inputs, inputs], outdir, 2, max_cached_graphs=cache
+                )
+                for [(raw, shape), _] in results:
+                    self.assertEqual(shape, ())
+                    self.assertEqual(
+                        torch.frombuffer(bytearray(raw), dtype=torch.float32).item(),
+                        0.75,
+                    )
+
+    def test_scalar_tensor_dynamic_size_replay(self):
+        class SizeScalar(torch.nn.Module):
+            def forward(self, x):
+                return x + torch.scalar_tensor(x.shape[0], dtype=x.dtype)
+
+        steps = [(torch.ones(n),) for n in (3, 7, 3, 2, 3)]
+        model = SizeScalar()
+        ep = torch.export.export(
+            model, steps[0], dynamic_shapes={"x": {0: Dim("n", min=2, max=8)}}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "size_scalar.ptn"
+            to_native(ep).save(str(package))
+            for cache in (0, 2):
+                results = _run_ggml(
+                    package, steps, outdir, 1, resize=True, max_cached_graphs=cache
+                )
+                for [(raw, shape)], inputs in zip(results, steps, strict=True):
+                    actual = torch.frombuffer(
+                        bytearray(raw), dtype=torch.float32
+                    ).reshape(shape)
+                    torch.testing.assert_close(actual, model(*inputs), atol=0, rtol=0)
+
+    def test_ge_tensor_scalar_and_bool(self):
+        nan, inf = float("nan"), float("inf")
+        x = torch.tensor([[-inf, -1.0, -0.0, 0.0, 0.25, 1.0, inf, nan]])
+        y = torch.tensor([[0.0, nan, 0.0, -0.0, 0.25, 0.5, inf, nan]])
+        self._check(Lambda(lambda x, y: (x >= y).float()), (x, y), atol=0, rtol=0)
+        for scalar in (nan, -inf, inf, 0.25):
+            with self.subTest(scalar=scalar):
+                self._check(
+                    Lambda(lambda x, scalar=scalar: (x >= scalar).float()),
+                    (x,),
+                    atol=0,
+                    rtol=0,
+                )
+        self._check(
+            Lambda(lambda x, y: ((x < 0) >= (y < 0)).float()),
+            (torch.tensor([[-1.0, 1.0]]), torch.tensor([[-1.0], [1.0]])),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_ge_follows_eager_promotion(self):
+        x = torch.tensor([[0.5, 0.25, 0.75]])
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                self._check(
+                    Lambda(lambda x: (x >= 0.50001).float()),
+                    (x.to(dtype),),
+                    atol=0,
+                    rtol=0,
+                )
+        self._check(
+            Lambda(lambda x, y: (x >= y).float()),
+            (x.half(), torch.tensor(0.50001)),
+            atol=0,
+            rtol=0,
+        )
+        self._check(
+            Lambda(lambda i, h: (i >= h).float()),
+            (torch.tensor([[2051, 1, -3]]), torch.tensor([[2052.0, 0.0, -3.0]]).half()),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_ge_checks_traced_integers(self):
+        self._check_traced_integer_compare(torch.ge)
+
+    def test_ge_checks_host_computed_integers(self):
+        self._check_host_computed_integer_compare(torch.ge)
+
+    def test_ge_dynamic_scalar_replay(self):
+        class ScalarGe(torch.nn.Module):
+            def forward(self, positions, tokens):
+                return (positions >= tokens.shape[0] - 4).float()
+
+        positions = torch.tensor([[-3, 0, 1, 5]])
+        steps = [(positions + i, torch.zeros(n)) for i, n in enumerate((5, 2, 5, 8))]
+        model = ScalarGe()
+        ep = torch.export.export(
+            model,
+            steps[0],
+            dynamic_shapes={"positions": None, "tokens": {0: Dim("n", min=2, max=8)}},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp)
+            package = outdir / "ge.ptn"
+            to_native(ep).save(str(package))
+            # Compilation builds one graph before the four executions.
+            for cache, builds in ((0, 5), (2, 4)):
+                ops = collections.Counter()
+                results = _run_ggml(
+                    package,
+                    steps,
+                    outdir,
+                    1,
+                    resize=True,
+                    max_cached_graphs=cache,
+                    graph_ops=ops,
+                )
+                self.assertEqual(ops["graph builds"], builds)
+                for [(raw, shape)], inputs in zip(results, steps, strict=True):
+                    actual = torch.frombuffer(
+                        bytearray(raw), dtype=torch.float32
+                    ).reshape(shape)
+                    torch.testing.assert_close(actual, model(*inputs), atol=0, rtol=0)
+
     # Known ggml GPU numerics, listed in the README. Each test compares with eager
     # at the tolerance the CPU passes and fails on the backend that skips it.
     @unittest.skipIf(_BACKEND == "cuda", "ggml-cuda runs F32 cuBLAS GEMMs in TF32")
@@ -2573,6 +2781,138 @@ class GgmlOpsTest(unittest.TestCase):
                 with self.subTest(op=name, dtype=dtype):
                     self._check(Lambda(fn), (x.to(dtype),), atol=0, rtol=0)
 
+    def test_where(self):
+        cases = {
+            "same shapes": (
+                lambda x, y: torch.where(y < x, x, y),
+                (torch.randn(2, 3, 4), torch.randn(2, 3, 4)),
+            ),
+            "broadcast": (
+                lambda c, a, b: torch.where(c <= 0, b, a),
+                (torch.randn(2, 1, 4), torch.randn(3, 1), torch.randn(())),
+            ),
+            "int64": (
+                lambda x, i, j: torch.where(x <= 0, j, i),
+                (
+                    torch.randn(2, 3),
+                    torch.arange(6).reshape(2, 3),
+                    torch.arange(6).reshape(2, 3) * 2,
+                ),
+            ),
+        }
+        for name, (fn, inputs) in cases.items():
+            with self.subTest(case=name):
+                self._check(Lambda(fn), inputs)
+
+    def test_where_drops_infinities_of_the_branch_not_taken(self):
+        inf, nan = float("inf"), float("nan")
+        self._check(
+            Lambda(lambda c, a, b: torch.where(c <= 0, b, a)),
+            (
+                torch.tensor([1.0, -1.0, 1.0, -1.0, 1.0]),
+                torch.tensor([1.0, inf, 3.0, nan, -inf]),
+                torch.tensor([inf, 5.0, nan, 6.0, 7.0]),
+            ),
+        )
+
+    def test_where_uses_the_current_bool_input_on_replay(self):
+        mask = torch.tensor([[0], [255]], dtype=torch.uint8).view(torch.bool)
+        a = torch.tensor([1.0, 2.0, 3.0])
+        b = torch.tensor(-1.0)
+        self._check_steps(Lambda(torch.where), [(mask, a, b), (~mask, a, b)])
+
+    def test_where_with_constant_and_computed_integer_candidates(self):
+        class SelectIds(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("fallback", torch.tensor(0, dtype=torch.int32))
+
+            def forward(self, mask, ids):
+                return torch.where(mask, ids + 1, self.fallback)
+
+        mask = torch.tensor([False, True])
+        self._check(SelectIds(), (mask, torch.tensor([4, 5], dtype=torch.int32)))
+        with self.assertRaisesRegex(AssertionError, r"2\^24"):
+            self._check(
+                SelectIds(), (mask, torch.tensor([0, 1 << 24], dtype=torch.int32))
+            )
+
+    def test_nested_integer_where(self):
+        model = Lambda(
+            lambda x, i, j, k: torch.where(x <= 1, torch.where(x < 0, i, j), k)
+        )
+        x = torch.tensor([-1.0, 0.0, 2.0])
+        i = torch.tensor([4, 5, 6])
+        self._check(model, (x, i, i + 10, i + 20))
+        with self.assertRaisesRegex(AssertionError, r"2\^24"):
+            self._check(model, (x, i + (1 << 24), i + 10, i + 20))
+
+    def test_where_promotes_a_bool_candidate_to_integer(self):
+        self._check(
+            Lambda(lambda mask, a, b, ids: torch.where(mask, a + b, ids)),
+            (
+                torch.tensor([True, True, False]),
+                torch.tensor([True, False, True]),
+                torch.tensor([True, False, False]),
+                torch.tensor([7, 8, 9]),
+            ),
+        )
+
+    def test_where_of_integers_checks_that_f32_holds_them(self):
+        def where(c, a, b):
+            return torch.where(c <= 0, b, a)
+
+        c = torch.tensor([[1.0, -1.0]])
+        self._check(Lambda(where), (c, torch.tensor([[5, 6]]), torch.tensor([[7, 8]])))
+        with self.assertRaisesRegex(AssertionError, r"2\^24"):
+            self._check(
+                Lambda(where),
+                (c, torch.tensor([[16777217, 6]]), torch.tensor([[7, 8]])),
+            )
+        with self.assertRaisesRegex(AssertionError, "must be an integer"):
+            self._check(
+                Lambda(lambda c, i: torch.where(c <= 0, i * 2, i)),
+                (c, torch.tensor([[5, 6]])),
+            )
+
+    def test_full(self):
+        x = torch.randn(2, 3)
+        cases = {
+            "float": (lambda x: x + torch.full((2, 3), 1.5), (x,)),
+            "bool": (
+                lambda x: x + torch.full((2, 3), True).to(x.dtype),
+                (x,),
+            ),
+            "int64": (
+                lambda i: i + torch.full((2, 3), 7, dtype=torch.long),
+                (torch.arange(6).reshape(2, 3),),
+            ),
+        }
+        for name, (fn, inputs) in cases.items():
+            with self.subTest(case=name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), inputs, graph_ops=ops)
+                self.assertGreater(ops["FILL"], 0)
+
+    def test_full_bool_of_a_nonzero_value(self):
+        # full(..., 2, dtype=bool) is true, i.e. 1 when cast and a valid pick.
+        def forward(x):
+            mask = torch.full((2, 3), 2, dtype=torch.bool)
+            return mask.to(x.dtype) + torch.where(mask, x, -x)
+
+        self._check(Lambda(forward), (torch.randn(2, 3),))
+
+    def test_full_of_an_integer_truncates(self):
+        # Eager truncates the fill value; 1.99999999 also rounds to 2 in F32.
+        def forward(i):
+            fills = [
+                torch.full((2, 3), value, dtype=torch.long)
+                for value in (1.99999999, -1.99999999, 2.7, -2.7)
+            ]
+            return torch.cat([i + fill for fill in fills])
+
+        self._check(Lambda(forward), (torch.arange(6).reshape(2, 3),))
+
     def test_empty_tensors_are_refused(self):
         # Eager splits an empty dim into one empty piece.
         cases = {
@@ -2614,6 +2954,69 @@ class GgmlOpsTest(unittest.TestCase):
                 # gather per built graph, and no NaN key map.
                 self.assertEqual(ops["ARGSORT"], ops["GET_ROWS"])
                 self.assertEqual((ops["CONCAT"], ops["FILL"]), (0, 0))
+
+    def test_top1_of_a_row_of_64_or_more_is_an_argmax(self):
+        # By default ggml_argmax, which agrees with eager on distinct values;
+        # exact_topk_for_testing keeps eager's first of tied maxima.
+        generator = torch.Generator().manual_seed(0)
+        distinct = torch.randperm(3 * 4096, generator=generator).float()
+        ties = torch.randint(-3, 4, (3, 4096), generator=generator).float()
+        for width in (64, 96, 200, 4096):
+            for exact, x in ((False, distinct.reshape(3, 4096)), (True, ties)):
+                with self.subTest(width=width, exact=exact):
+                    ops = collections.Counter()
+                    self._check(
+                        Lambda(lambda x: torch.topk(x, 1)),
+                        (x[:, :width].contiguous(),),
+                        graph_ops=ops,
+                        exact_topk_for_testing=exact,
+                    )
+                    self.assertGreater(ops["ARGMAX"], 0)
+                    self.assertEqual(ops["ARGSORT"], 0)
+
+    def test_top1_of_a_row_of_nan_stays_in_the_row(self):
+        # ggml-cuda's argmax returns -1 for a row of only NaN.
+        x = torch.randperm(256).float().reshape(2, 128)
+        x[0] = float("nan")
+        self._check(Lambda(lambda x: torch.topk(x, 1)), (x,))
+
+    def test_top1_of_a_softmax_is_an_argmax(self):
+        # Not the router pattern's fused sort; with exact_topk_for_testing
+        # tied maxima keep eager's first.
+        generator = torch.Generator().manual_seed(1)
+        ties = torch.randint(-3, 4, (3, 128), generator=generator).float()
+        distinct = torch.randperm(384, generator=generator).float().reshape(3, 128)
+        for exact, x in ((False, distinct / 64), (True, ties)):
+            with self.subTest(exact=exact):
+                ops = collections.Counter()
+                self._check(
+                    Lambda(lambda x: torch.topk(torch.softmax(x, -1), 1)),
+                    (x,),
+                    graph_ops=ops,
+                    exact_topk_for_testing=exact,
+                )
+                self.assertGreater(ops["ARGMAX"], 0)
+                self.assertEqual(ops["ARGSORT"], 0)
+
+    def test_other_topk_still_sorts(self):
+        # A guard: these sorted before the argmax lowering too. Distinct values:
+        # ties may come out in another order.
+        x = torch.randperm(600).float().reshape(3, 200) / 7
+        cases = {
+            "k 2": (lambda x: torch.topk(x, 2), x),
+            "smallest": (lambda x: torch.topk(x, 1, largest=False), x),
+            "row of 63": (lambda x: torch.topk(x, 1), x[:, :63].contiguous()),
+            "softmax k 2": (
+                lambda x: torch.topk(torch.softmax(x, -1), 2),
+                torch.randn(3, 128),
+            ),
+        }
+        for name, (fn, x) in cases.items():
+            with self.subTest(case=name):
+                ops = collections.Counter()
+                self._check(Lambda(fn), (x,), graph_ops=ops)
+                self.assertGreater(ops["ARGSORT"], 0)
+                self.assertEqual(ops["ARGMAX"], 0)
 
     def test_topk_rejects_an_inner_dim(self):
         with self.assertRaisesRegex(AssertionError, "last dimension only"):
@@ -3009,6 +3412,29 @@ class GgmlOpsTest(unittest.TestCase):
             expected = model(*inputs)
         torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
+    def test_sdpa_casts_f32_keys_and_values_to_f16(self):
+        # Flash attention reads F32 keys and values cast to F16 right before
+        # it, as the reference GGUF runtime does, unless
+        # f32_attention_kv_for_testing feeds them as they are.
+        model = Lambda(lambda q, k, v: F.scaled_dot_product_attention(q, k, v))
+        inputs = (
+            torch.randn(1, 2, 3, 32),
+            torch.randn(1, 2, 8, 32),
+            torch.randn(1, 2, 8, 32),
+        )
+        for f32, casts, tol in ((False, 2, 1e-2), (True, 0, 1e-5)):
+            with self.subTest(f32_attention_kv_for_testing=f32):
+                ops = collections.Counter()
+                self._check(
+                    model,
+                    inputs,
+                    atol=tol,
+                    rtol=tol,
+                    graph_ops=ops,
+                    f32_attention_kv_for_testing=f32,
+                )
+                self.assertEqual(ops["CPY"], casts * ops["FLASH_ATTN_EXT"])
+
     def test_sdpa_reuses_computed_bool_mask(self):
         def forward(q, k, v, mask_input):
             mask = mask_input.le(0.7)
@@ -3029,8 +3455,11 @@ class GgmlOpsTest(unittest.TestCase):
             rtol=1e-2,
             graph_ops=ops,
         )
-        # One F16 conversion of the shared mask serves both attention ops.
-        self.assertEqual(ops["CPY"] * 2, ops["FLASH_ATTN_EXT"])
+        # Each attention casts its F32 keys and values to F16, and one F16
+        # conversion of the shared mask serves both attention ops.
+        self.assertEqual(
+            ops["CPY"], 2 * ops["FLASH_ATTN_EXT"] + ops["FLASH_ATTN_EXT"] // 2
+        )
 
     def test_sdpa_reuses_bool_mask_through_views(self):
         def forward(q, k, v, mask_input):
@@ -3076,8 +3505,11 @@ class GgmlOpsTest(unittest.TestCase):
             rtol=1e-2,
             graph_ops=ops,
         )
-        # One F16 conversion of the shared mask serves both attention ops.
-        self.assertEqual(ops["CPY"] * 2, ops["FLASH_ATTN_EXT"])
+        # Each attention casts its F32 keys and values to F16, and one F16
+        # conversion of the shared mask serves both attention ops.
+        self.assertEqual(
+            ops["CPY"], 2 * ops["FLASH_ATTN_EXT"] + ops["FLASH_ATTN_EXT"] // 2
+        )
 
     def test_sdpa_key_prefix_of_a_transposed_key(self):
         # When every query masks the keys past its position, attention covers
@@ -3124,6 +3556,7 @@ class GgmlOpsTest(unittest.TestCase):
                     LongCacheMask(131072, window),
                     (torch.randn(1, 2, 3, 32), torch.tensor([7, 8, 9])),
                     graph_ops=ops,
+                    f32_attention_kv_for_testing=True,
                 )
                 self.assertEqual(ops["host integer checks"], checks)
 
@@ -3140,7 +3573,12 @@ class GgmlOpsTest(unittest.TestCase):
             with self.subTest(rows=rows):
                 ops = collections.Counter()
                 written = inputs if rows is None else (*inputs, rows)
-                self._check(WrittenCacheMask(16), written, graph_ops=ops)
+                self._check(
+                    WrittenCacheMask(16),
+                    written,
+                    graph_ops=ops,
+                    f32_attention_kv_for_testing=True,
+                )
                 self.assertEqual(ops["host integer checks"], checks)
 
     def test_cache_positions_past_the_cache_fail_before_any_compare(self):
@@ -3586,6 +4024,7 @@ class GgmlOpsTest(unittest.TestCase):
                     1,
                     method=";".join(names),
                     max_cached_graphs=graphs,
+                    f32_attention_kv_for_testing=True,
                 )
                 for graphs in (0, 2)
             )
@@ -4183,6 +4622,20 @@ class GgmlOpsTest(unittest.TestCase):
             atol=1e-3,
             rtol=1e-3,
         )
+
+    def test_rope_of_partial_dims(self):
+        # 32 frequencies for a 256-wide head: ggml-cpu reads a factor for
+        # each of the row's 128 pairs, so the table must cover them all
+        # (an address sanitizer build catches a shorter one).
+        ops = collections.Counter()
+        self._check(
+            PartialRope(head_dim=256, rotary=64),
+            (torch.randn(1, 4, 5, 256), torch.tensor([[3, 40, 200, 6, 100]])),
+            atol=1e-3,
+            rtol=1e-3,
+            graph_ops=ops,
+        )
+        self.assertGreater(ops["ROPE"], 0)
 
     def test_rope_zero_frequency_leaves_dims_unrotated(self):
         # Partial RoPE written as zero inverse frequencies, e.g. Gemma 4's

@@ -6,6 +6,8 @@
 
 import importlib
 import json
+import os
+import threading
 import unittest
 import unittest.mock
 
@@ -16,6 +18,7 @@ import torch
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
+    batched_sequence_max_segments,
     cell_step,
     CheckOffGraphKVStepWidthPass,
     LowerOffGraphKVPass,
@@ -30,6 +33,7 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     ring_attention_mask,
     ring_physical_capacity,
 )
+from executorch.backends.cuda.triton.kernels.quant_kv import q4_gs32_zpf16_kv_packed_dim
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -1042,3 +1046,143 @@ class OffGraphKVCellCompileTest(unittest.TestCase):
             },
             compile_config=EdgeCompileConfig(_check_ir_validity=False),
         )
+
+
+def _resident_bytes() -> int:
+    with open("/proc/self/statm") as f:
+        return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
+class _PeakRss:
+    """Samples this process's resident set while the block runs."""
+
+    def __enter__(self):
+        self._stop = threading.Event()
+        self.start = self.peak = _resident_bytes()
+        self._thread = threading.Thread(target=self._sample, daemon=True)
+        self._thread.start()
+        return self
+
+    def _sample(self) -> None:
+        while not self._stop.wait(0.005):
+            self.peak = max(self.peak, _resident_bytes())
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._thread.join()
+        self.peak = max(self.peak, _resident_bytes())
+
+
+class OffGraphKVCompileMemoryTest(unittest.TestCase):
+    """Compiling storage declared at millions of rows costs memory bounded by
+    the autotune's KV length, not by the declaration.
+
+    A flat layer here declares 2 GiB (sequence) or 4 GiB (batched-sequence,
+    two columns) of BF16 K and as much V, or 1.25 GiB of q4_gs32_zpf16 K (two
+    columns) and as much V; a decode and a prefill method compile for each,
+    while the whole compile allocates a small part of it on the device and on
+    the host.
+    """
+
+    CAPACITY = 1 << 23
+    MAX_WRITE = 64
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_cuda()
+
+    def _manifest(self, layout: str, kv_dtype: str) -> bytes:
+        manifest = {
+            "version": 1,
+            "layout": layout,
+            "maximum_capacity": self.CAPACITY,
+            "max_write": self.MAX_WRITE,
+            "layers": [
+                {"layer_id": 0, "policy": "flat", "kv_dtype": kv_dtype},
+                {"layer_id": 1, "policy": "ring", "window": 16},
+            ],
+        }
+        if layout == "batched-sequence":
+            manifest.update(max_seqs=1, max_segments=batched_sequence_max_segments(1))
+        return json.dumps(manifest).encode()
+
+    def _programs(self):
+        def inputs(length):
+            q, k, v, position = _inputs(0, length)
+            return q, k, v, position.reshape(-1, 1)
+
+        t = torch.export.Dim("t", min=2, max=self.MAX_WRITE)
+        return {
+            "decode": torch.export.export(_FlatAndRing(), inputs(1), strict=True),
+            "prefill": torch.export.export(
+                _FlatAndRing(),
+                inputs(self.MAX_WRITE),
+                dynamic_shapes=({2: t}, {2: t}, {2: t}, {0: t}),
+                strict=True,
+            ),
+        }
+
+    def test_compile_memory_does_not_grow_with_declared_capacity(self) -> None:
+        import torch._inductor.config as inductor_config
+
+        for layout, kv_dtype in (
+            ("sequence", "bf16"),
+            ("batched-sequence", "bf16"),
+            ("batched-sequence", "q4_gs32_zpf16"),
+        ):
+            with self.subTest(layout=layout, kv_dtype=kv_dtype):
+                columns = 2 if layout == "batched-sequence" else 1
+                row_bytes = (
+                    q4_gs32_zpf16_kv_packed_dim(HEAD_DIM)
+                    if kv_dtype == "q4_gs32_zpf16"
+                    else 2 * HEAD_DIM
+                )
+                declared = 2 * self.CAPACITY * columns * N_KV_HEADS * row_bytes
+                programs = self._programs()
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                base = torch.cuda.memory_allocated()
+                with inductor_config.patch(
+                    {"aot_inductor.precompile_headers": False}
+                ), _PeakRss() as rss:
+                    lowered = OffGraphKVCellCompileTest._lower(
+                        programs, self._manifest(layout, kv_dtype)
+                    )
+                device = torch.cuda.max_memory_allocated() - base
+                for name in programs:
+                    self.assertTrue(
+                        any(
+                            "executorch_call_delegate" in str(n.target)
+                            for n in lowered.exported_program(name).graph.nodes
+                        ),
+                        name,
+                    )
+                host = rss.peak - rss.start
+                print(
+                    f"{layout} {kv_dtype}: device {device >> 20} MiB, host "
+                    f"{host >> 20} MiB for {declared >> 20} MiB declared"
+                )
+                self.assertLess(device, declared / 4)
+                self.assertLess(host, declared / 4)
+
+    def test_a_copy_of_the_storage_is_rejected(self) -> None:
+        """Without reinplacing, Inductor copies the storage, which would read
+        past its bounded autotune examples, so the compile refuses it."""
+        import torch._inductor.config as inductor_config
+        from torch._inductor.fx_passes import post_grad, reinplace
+
+        def no_reinplacing(*args, **kwargs) -> None:
+            return None
+
+        with inductor_config.patch(
+            {"aot_inductor.precompile_headers": False}
+        ), unittest.mock.patch.object(
+            post_grad, "reinplace_inplaceable_ops", no_reinplacing
+        ), unittest.mock.patch.object(
+            reinplace, "reinplace_inplaceable_ops", no_reinplacing
+        ), self.assertRaisesRegex(
+            Exception, "copies the off-graph KV storage __et_offgraph_kv_layer_0_"
+        ):
+            OffGraphKVCellCompileTest._lower(
+                self._programs(), self._manifest("sequence", "bf16")
+            )

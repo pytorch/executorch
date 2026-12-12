@@ -517,6 +517,31 @@ class LeakyReLUTest(OpTestCase):
         return (x,)
 
 
+@register_test
+class SiluRoundingTest(OpTestCase):
+    name = "silu_rounding"
+    expected_node_counts = {"SiluNode": 1}
+    rtol = 0.0
+    atol = 0.0
+
+    def __init__(self, dtype: torch.dtype):
+        self.dtype = dtype
+        self.name = f"silu_{str(dtype).removeprefix('torch.')}_rounding"
+
+    @classmethod
+    def get_test_configs(cls) -> List["SiluRoundingTest"]:
+        return [cls(torch.float16), cls(torch.bfloat16)]
+
+    def create_model(self) -> nn.Module:
+        return nn.SiLU()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        # At -20 (FP16) and -88 (BF16), SiLU survives a sigmoid underflow.
+        return (
+            torch.tensor([-88.0, -20.0, -6.0, -4.0, -2.0, 0.5, 6.0], dtype=self.dtype),
+        )
+
+
 class GELUModel(nn.Module):
     """Simple model using GELU activation."""
 
@@ -6014,6 +6039,49 @@ for _entry in _REDUCTION_OP_TESTS:
     globals()[_cls.__name__] = _cls
 
 
+class ArgDifferenceModel(nn.Module):
+    def __init__(self, dim: Optional[int], keepdim: bool):
+        super().__init__()
+        self.dim = dim
+        self.keepdim = keepdim
+        self.flip_dims = (0, 1) if dim is None else (dim,)
+
+    def forward(self, x: torch.Tensor):
+        # Comparing x with its flip makes every difference negative somewhere,
+        # which unsigned indices would wrap.
+        flipped = x.flip(self.flip_dims)
+        d, k = self.dim, self.keepdim
+        return (
+            torch.argmax(x, d, k) - torch.argmax(flipped, d, k),
+            torch.argmin(flipped, d, k) - torch.argmin(x, d, k),
+        )
+
+
+@register_test
+class ArgDifferenceTest(OpTestCase):
+    name = "arg_difference"
+    expected_node_counts = {"AsTypeNode": 4, "SubtractNode": 2}
+
+    def __init__(self, dim: Optional[int] = 1, keepdim: bool = False):
+        self.dim = dim
+        self.keepdim = keepdim
+        self.name = f"arg_difference_{'all' if dim is None else f'dim{dim}'}"
+        if keepdim:
+            self.name += "_keepdim"
+
+    @classmethod
+    def get_test_configs(cls) -> List["ArgDifferenceTest"]:
+        return [cls(1), cls(None), cls(None, keepdim=True)]
+
+    def create_model(self) -> nn.Module:
+        return ArgDifferenceModel(self.dim, self.keepdim)
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.arange(24.0, 0.0, -1.0).reshape(4, 6)
+        x[1::2] = x[1::2].flip(1)
+        return (x,)
+
+
 # --- Global max (aten.max.default) - no dim argument ---
 
 
@@ -8255,7 +8323,7 @@ class AllTest(OpTestCase):
 
 
 class RepeatInterleaveModel(nn.Module):
-    def __init__(self, repeats: int, dim: int):
+    def __init__(self, repeats: int, dim: Optional[int]):
         super().__init__()
         self.repeats = repeats
         self.dim = dim
@@ -8274,7 +8342,7 @@ class RepeatInterleaveTest(OpTestCase):
         self,
         shape: Tuple[int, ...] = (2, 3, 4),
         repeats: int = 2,
-        dim: int = 0,
+        dim: Optional[int] = 0,
     ):
         self.shape = shape
         self.repeats = repeats
@@ -8288,6 +8356,10 @@ class RepeatInterleaveTest(OpTestCase):
             cls(shape=(2, 4), repeats=3, dim=0),
             cls(shape=(2, 4), repeats=2, dim=1),
             cls(shape=(1, 8, 4, 16), repeats=4, dim=1),  # GQA-like pattern
+            # dim=None repeats the elements of the flattened input.
+            cls(shape=(6,), repeats=2, dim=None),
+            cls(shape=(2, 3), repeats=2, dim=None),
+            cls(shape=(2, 3, 4), repeats=3, dim=None),
         ]
 
     def create_model(self) -> nn.Module:
@@ -8794,6 +8866,64 @@ class Int4QuantizedLinearTest(OpTestCase):
 
 
 @register_test
+class TorchAO8da4wLinearTest(OpTestCase):
+    """Compare the delegated packed linear with the eager TorchAO tensor subclass."""
+
+    name = "torchao_8da4w_linear"
+    rtol = atol = 0
+    expected_node_counts = {"MetalKernelNode": 3, "QuantizedMatmulNode": 1}
+
+    def __init__(self, rows: int = 2, *, dtype=torch.bfloat16):
+        self.rows = rows
+        self.dtype = dtype
+        self.name = f"torchao_8da4w_linear_m{rows}"
+        if dtype == torch.float32:
+            self.name += "_fp32"
+
+    @classmethod
+    def get_test_configs(cls) -> List["TorchAO8da4wLinearTest"]:
+        return [*(cls(rows) for rows in (1, 4, 5, 16)), cls(2, dtype=torch.float32)]
+
+    def create_model(self) -> nn.Module:
+        from executorch.examples.models.muse_glimmer.export.common import (
+            transform_torchao_model_for_mlx,
+        )
+        from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+            Int4WeightInt8ActTensor,
+        )
+
+        # Exact token scales and affine coefficients let all three kernels
+        # compare directly to eager through the production model transform.
+        codes = torch.zeros(64, 256, dtype=torch.uint8)
+        codes[0, :2] = torch.tensor([0x21, 0x03])
+        codes[1].fill_(0x11)
+        codes[1, :2] = torch.tensor([0x22, 0x10])
+        codes[2, 128:] = 0x43
+        scale = torch.ones(64, 2, dtype=torch.float16)
+        scale[0, 0] = 0.125
+        scale[2] = torch.tensor([0.5, 0.25])
+        offset = torch.zeros_like(scale)
+        offset[1].fill_(-1)
+        offset[2] = torch.tensor([0.5, -1.5])
+        self.reference_weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
+        model = nn.Sequential(nn.Linear(512, 64, bias=False))
+        model[0].weight = nn.Parameter(self.reference_weight, requires_grad=False)
+        transform_torchao_model_for_mlx(model)
+        return model
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.zeros(self.rows, self.reference_weight.shape[1], dtype=self.dtype)
+        x[::2, :4] = torch.tensor([1, -2, 1, 127], dtype=x.dtype)
+        x[1::2, :4] = torch.tensor([0.5, 1.5, -1.5, 12.7], dtype=x.dtype)
+        x[:, 256:258] = torch.tensor([1, -2], dtype=x.dtype)
+        x[:, -1] = 127
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        return nn.functional.linear(test_inputs[0], self.reference_weight)
+
+
+@register_test
 class Int4QuantizedEmbeddingTest(OpTestCase):
     """ExportableInt4Tensor nn.Embedding -> MLX 4-bit affine quantized gather."""
 
@@ -9061,6 +9191,41 @@ class SampleGreedyTest(OpTestCase):
             torch.tensor(self.temperature),
             torch.tensor(0, dtype=torch.int64),
         )
+
+
+class IndexDifferenceModel(nn.Module):
+    def forward(self, x: torch.Tensor, temperature: torch.Tensor):
+        # Comparing x with its flip makes every difference negative somewhere,
+        # which unsigned indices would wrap.
+        flipped = x.flip(1)
+
+        def sample(logits: torch.Tensor) -> torch.Tensor:
+            return torch.ops.mlx.sample(
+                logits, temperature, _KEEP_ALL_TOP_K, _TOP_P_OFF, None
+            )
+
+        return (
+            torch.sort(x, 1)[1] - torch.sort(flipped, 1)[1],
+            torch.argsort(flipped, 1) - torch.argsort(x, 1),
+            torch.topk(x, 3, 1)[1] - torch.topk(flipped, 3, 1)[1],
+            sample(x) - sample(flipped),
+        )
+
+
+@register_test
+class IndexDifferenceTest(OpTestCase):
+    """Indices from sort, argsort, topk and greedy sample stay signed."""
+
+    name = "index_difference"
+    expected_node_counts = {"AsTypeNode": 12, "SubtractNode": 6}
+
+    def create_model(self) -> nn.Module:
+        return IndexDifferenceModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.arange(24.0, 0.0, -1.0).reshape(4, 6)
+        x[1::2] = x[1::2].flip(1)
+        return (x, torch.tensor(0.0))
 
 
 # ---------------------------------------------------------------------------

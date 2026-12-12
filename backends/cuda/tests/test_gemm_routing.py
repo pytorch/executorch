@@ -191,6 +191,12 @@ class _RoutingTest(unittest.TestCase):
         self.assertIn(reason, plan.candidates[1].reason)
 
 
+_requires_nvidia_linear = unittest.skipIf(
+    torch.version.hip is not None, "triton::linear is not supported on ROCm"
+)
+
+
+@_requires_nvidia_linear
 class PlannerTest(_RoutingTest):
     def test_every_form_offers_both_implementations(self):
         for label, (model, shape) in _FORMS.items():
@@ -314,15 +320,12 @@ class PlannerTest(_RoutingTest):
             with self.subTest(api):
                 self.assertRefused(_the_gemm(graph_module), "symbolic shapes")
 
-    def test_tf32_and_rocm_keep_the_regular_lowering(self):
+    def test_tf32_keeps_the_regular_lowering(self):
         from executorch.exir.dialects._ops import ops as exir_ops
 
         node = _graph(exir_ops.edge.aten.linear.default, _fake(5, _K), _fake(_N, _K))
         with _matmul_precision("tf32"):
             self.assertRefused(node, "TF32 matmuls are allowed")
-        with mock.patch.object(torch.version, "hip", "6.0"):
-            plan = self.plan(node)
-            self.assertEqual(plan.candidates[1].reason, "ROCm")
 
     def test_without_measurement_the_static_class_decides(self):
         """Calls of a few and of short rows with a weight in their class are
@@ -367,6 +370,22 @@ class PlannerTest(_RoutingTest):
                     )
 
 
+class RocmFallbackTest(_RoutingTest):
+    def test_rocm_keeps_the_regular_lowering(self):
+        from executorch.exir.dialects._ops import ops as exir_ops
+
+        node = _graph(
+            exir_ops.edge.aten.linear.default, _fake(1, 1024), _fake(64, 1024)
+        )
+        with mock.patch.object(torch.version, "hip", torch.version.hip or "7.2"):
+            plan = self.plan(node)
+        self.assertEqual([c.name for c in plan.legal()], ["inductor"])
+        self.assertEqual(plan.candidates[1].reason, "ROCm")
+        self.assertEqual(plan.static_choice, "inductor")
+        self.assertFalse(plan.measure)
+
+
+@_requires_nvidia_linear
 class StaticClassTest(_RoutingTest):
     """The classes the static choice routes: every corner the benchmark
     measures is routed and one step past each limit is kept."""
@@ -492,8 +511,10 @@ class StaticClassTest(_RoutingTest):
         self.assertEqual(plan.static_choice, "linear")
 
 
-def _cuda(test):
-    return unittest.skipUnless(torch.cuda.is_available(), "CUDA required")(test)
+def _nvidia_cuda(test):
+    return _requires_nvidia_linear(
+        unittest.skipUnless(torch.cuda.is_available(), "CUDA required")(test)
+    )
 
 
 def _inputs(graph_module):
@@ -508,7 +529,7 @@ def _inputs(graph_module):
     return inputs
 
 
-@_cuda
+@_nvidia_cuda
 class ReplacementTest(_RoutingTest):
     def test_either_choice_computes_the_same_outputs(self):
         """Replacing the GEMM node keeps the graph's outputs (within the
@@ -546,7 +567,7 @@ class ReplacementTest(_RoutingTest):
                         torch.testing.assert_close(got, want, atol=1e-4, rtol=1e-4)
 
 
-@_cuda
+@_nvidia_cuda
 class MeasurementSpecTest(_RoutingTest):
     def test_both_materializations_of_every_form(self):
         """The regular lowering is measured on the GEMM node's own operands
@@ -620,7 +641,7 @@ def _entry(ours, theirs):
     }
 
 
-@_cuda
+@_nvidia_cuda
 class MeasuredChoiceTest(_RoutingTest):
     """Both lowering APIs through the backend's passes, with given worker
     results."""
@@ -664,7 +685,7 @@ class MeasuredChoiceTest(_RoutingTest):
                     graph_module.graph.lint()
 
 
-@_cuda
+@_nvidia_cuda
 class RealMeasurementTest(unittest.TestCase):
     """Real measurements in the worker process, and the exported program."""
 

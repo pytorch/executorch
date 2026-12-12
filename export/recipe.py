@@ -14,7 +14,7 @@ import logging
 from abc import ABCMeta, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum, EnumMeta
-from typing import Callable, Dict, Iterable, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 import torch
 from executorch.exir import EdgeProgramManager, ExportedProgram
@@ -127,6 +127,7 @@ class AOQuantizationConfig:
 
     ao_base_config: AOBaseConfig
     filter_fn: Optional[Callable[[torch.nn.Module, str], bool]] = None
+    method_names: frozenset[str] | None = None
 
 
 @dataclass
@@ -146,6 +147,7 @@ class QuantizationRecipe:
         dynamic_batch_size: If True, dimension 0 (batch) of the calibration/QAT
                             training inputs may vary. Otherwise it is fixed to the
                             example inputs' batch size.
+        method_names: Restrict quantization to these named entry points.
         calibration_inputs_fn: Optional callable returning an iterable of input tuples used for
                                PTQ calibration. When None (default), the example inputs are used.
                                Ignored when is_qat=True.
@@ -167,6 +169,14 @@ class QuantizationRecipe:
                       prepare_pt2e / prepare_qat_pt2e see it. Use it when the quantizer
                       matches core ATen ops. When None (default), the capture is not
                       decomposed.
+        convert_kwargs: Keyword arguments forwarded to convert_pt2e on the quantizers
+                        (PT2E) path. Empty by default, using TorchAO's conversion
+                        defaults. Combined recipes merge these arguments and must
+                        agree on any shared keys. A supplied argument applies to
+                        all quantizers and methods in the combined recipe; an
+                        omitted key does not constrain its value. Recipes that
+                        need to restore mutable buffers after calibration can use
+                        pre_convert_passes before folding their storage.
         qat_export_in_eval_mode: When True and is_qat=True, the model is put into eval mode before
                              torch.export.export(). The train_fn is then responsible for calling
                              model.train() internally after prepare_qat_pt2e. This follows the
@@ -196,6 +206,9 @@ class QuantizationRecipe:
         List[Callable[["torch.fx.GraphModule"], "torch.fx.GraphModule"]]
     ] = None
     preserve_ops: Optional[List[torch._ops.OpOverload]] = None
+    convert_kwargs: Dict[str, Any] = field(default_factory=dict)
+
+    method_names: frozenset[str] | None = None
 
     def get_quantizers(self) -> Optional[List[Quantizer]]:
         """
@@ -267,6 +280,7 @@ class _CombineAccumulator:
     dynamic_batch_size_values: list = field(default_factory=list)
     train_fn_values: list = field(default_factory=list)
     qat_export_in_eval_mode_values: list = field(default_factory=list)
+    convert_kwargs: dict = field(default_factory=dict)
     calibration_inputs_fn_values: list = field(default_factory=list)
     preserve_ops_values: list = field(default_factory=list)
     strict_values: list = field(default_factory=list)
@@ -429,9 +443,10 @@ class ExportRecipe:
         all_pre_convert_passes: list,
         all_post_convert_passes: list,
         qat_export_in_eval_mode_values: list,
+        convert_kwargs: dict,
     ) -> "Optional[QuantizationRecipe]":
         """
-        Build the combined QuantizationRecipe from per-recipe collected lists.
+        Build the combined QuantizationRecipe from the collected quantization fields.
 
         Returns None when no recipe contributed any quantization fields, and logs
         an INFO message so callers know quantization is absent from the combination.
@@ -480,10 +495,11 @@ class ExportRecipe:
             or all_post_prepare_passes
             or all_pre_convert_passes
             or all_post_convert_passes
+            or convert_kwargs
         ):
             logging.info(
-                "Combined recipe has no quantizers, quantization configs, or "
-                "quantization passes; quantization_recipe will be None."
+                "Combined recipe has no quantizers, quantization configs, "
+                "passes, or conversion arguments; quantization_recipe will be None."
             )
             return None
 
@@ -499,6 +515,7 @@ class ExportRecipe:
             pre_convert_passes=all_pre_convert_passes or None,
             post_convert_passes=all_post_convert_passes or None,
             preserve_ops=combined_preserve_ops,
+            convert_kwargs=convert_kwargs,
             qat_export_in_eval_mode=(
                 qat_export_in_eval_mode_values[0]
                 if qat_export_in_eval_mode_values
@@ -621,6 +638,12 @@ class ExportRecipe:
         acc.dynamic_batch_size_values.append(qr.dynamic_batch_size)
         acc.train_fn_values.append(qr.train_fn)
         acc.qat_export_in_eval_mode_values.append(qr.qat_export_in_eval_mode)
+        for name, value in qr.convert_kwargs.items():
+            if name in acc.convert_kwargs and acc.convert_kwargs[name] != value:
+                raise ValueError(
+                    f"Cannot combine recipes with conflicting convert_kwargs for '{name}'."
+                )
+            acc.convert_kwargs[name] = value
         acc.calibration_inputs_fn_values.append(qr.calibration_inputs_fn)
         acc.preserve_ops_values.append(qr.preserve_ops)
         if qr.pre_prepare_passes:
@@ -717,7 +740,18 @@ class ExportRecipe:
             all_pre_convert_passes=acc.pre_convert_passes,
             all_post_convert_passes=acc.post_convert_passes,
             qat_export_in_eval_mode_values=acc.qat_export_in_eval_mode_values,
+            convert_kwargs=acc.convert_kwargs,
         )
+
+        if combined_quantization_recipe is not None:
+            active = [
+                r.quantization_recipe
+                for r in backend_recipes
+                if r.quantization_recipe is not None
+            ]
+            scopes = [r.method_names for r in active]
+            cls._assert_scalar_fields_agree("method_names", scopes)
+            combined_quantization_recipe.method_names = scopes[0]
 
         combined_lowering_recipe = cls._combine_lowering_recipe(
             backend_recipes=backend_recipes,

@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-unsafe
-
 import copy
 import hashlib
 import logging
@@ -15,6 +13,7 @@ from typing import Any, cast, Mapping, Optional
 
 import torch
 from executorch.exir import memory
+from executorch.exir.constant_inputs import ConstantInputs
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.operator.util import _QUANT_PRIMITIVES
@@ -23,13 +22,7 @@ from executorch.exir.passes.insert_write_back_for_buffers_pass import (
 )
 from executorch.exir.passes.replace_aten_with_edge_pass import aten_to_edge
 from executorch.exir.tensor import placeholder_constant, TensorSpec
-from torch._export.utils import (
-    get_buffer,
-    get_lifted_tensor_constant,
-    get_param,
-    is_lifted_tensor_constant,
-    is_param,
-)
+from torch._export.utils import is_lifted_tensor_constant, is_param
 from torch._guards import detect_fake_mode
 from torch.export import ExportedProgram
 from torch.export.exported_program import InputKind, InputSpec, TensorArgument
@@ -103,12 +96,18 @@ def get_data(
 
 def is_constant_buffer(program: "ExportedProgram", node: torch.fx.Node) -> bool:
     """Checks if the given node is a constant buffer."""
+    return ConstantInputs.of(program).is_constant_buffer(node)
 
-    if node.target not in program.graph_signature.inputs_to_buffers:
-        return False
-    fqn = program.graph_signature.inputs_to_buffers[node.target]
-    # if the buffer is mutated then record that
-    return fqn not in program.graph_signature.buffers_to_mutate.values()
+
+def _get_buffer(
+    program: ExportedProgram, inputs: ConstantInputs, node: torch.fx.Node
+) -> Optional[torch.Tensor]:
+    fqn = inputs.buffers.get(node.name)
+    if fqn is None:
+        return None
+    if fqn in inputs.non_persistent_buffers:
+        return program.constants[fqn]
+    return program.state_dict[fqn]
 
 
 def get_constant_placeholder_dict(
@@ -117,6 +116,7 @@ def get_constant_placeholder_dict(
     """
     Returns a dictionary of placeholder node -> constant tensor.
     """
+    inputs = ConstantInputs.of(exported_program)
     const_node_to_tensor: OrderedDict[torch.fx.Node, torch.Tensor] = OrderedDict()
     # Before run_decompositions, buffers_to_mutate does not list a buffer that
     # is written in place, so it looks like a constant here.
@@ -124,18 +124,18 @@ def get_constant_placeholder_dict(
     for node in exported_program.graph.find_nodes(op="placeholder"):
         if node in written:
             continue
-        if is_param(exported_program, node):
+        if node.name in inputs.parameters:
+            const_node_to_tensor[node] = exported_program.state_dict[
+                inputs.parameters[node.name]
+            ]
+        elif inputs.is_constant_buffer(node):
             const_node_to_tensor[node] = cast(
-                torch.Tensor, get_param(exported_program, node)
+                torch.Tensor, _get_buffer(exported_program, inputs, node)
             )
-        elif is_constant_buffer(exported_program, node):
-            const_node_to_tensor[node] = cast(
-                torch.Tensor, get_buffer(exported_program, node)
-            )
-        elif is_lifted_tensor_constant(exported_program, node):
-            const_node_to_tensor[node] = cast(
-                torch.Tensor, get_lifted_tensor_constant(exported_program, node)
-            )
+        elif node.name in inputs.lifted_tensor_constants:
+            const_node_to_tensor[node] = exported_program.constants[
+                inputs.lifted_tensor_constants[node.name]
+            ]
     return const_node_to_tensor
 
 
@@ -324,12 +324,10 @@ def get_propagated_const_tensor_dict(
 
 def get_first_user_input(exported_program: ExportedProgram) -> torch.fx.Node:
     """Returns the first user input node in the graph."""
+    user_inputs = set(exported_program.graph_signature.user_inputs)
     first_user_input = None
     for node in exported_program.graph.nodes:
-        if (
-            node.op == "placeholder"
-            and node.name in exported_program.graph_signature.user_inputs
-        ):
+        if node.op == "placeholder" and node.name in user_inputs:
             first_user_input = node
             break
     return first_user_input
@@ -403,14 +401,15 @@ def get_fake_mode(exported_program: ExportedProgram):
 def erase_constant_node(
     exported_program: ExportedProgram,
     node: torch.fx.Node,
+    inputs: Optional[ConstantInputs] = None,
 ) -> None:
     # Remove corresponding tensor from param/constants dict.
-    signature = exported_program.graph_signature
-    if name := signature.inputs_to_parameters.get(node.name, None):
+    inputs = inputs or ConstantInputs.of(exported_program)
+    if name := inputs.parameters.get(node.name, None):
         exported_program.state_dict.pop(name, None)
-    elif name := signature.inputs_to_lifted_tensor_constants.get(node.name, None):
+    elif name := inputs.lifted_tensor_constants.get(node.name, None):
         exported_program.constants.pop(name, None)
-    elif name := signature.inputs_to_buffers.get(node.name, None):
+    elif name := inputs.buffers.get(node.name, None):
         exported_program.constants.pop(name, None)
         exported_program.state_dict.pop(name, None)
 
@@ -429,12 +428,14 @@ def create_constant_nodes_and_return_specs(
 
     fake_mode = get_fake_mode(exported_program)
     first_user_input = get_first_user_input(exported_program)
+    # Erasing nodes leaves the graph signature untouched, so read it once.
+    inputs = ConstantInputs.of(exported_program)
 
     # Iterate over nodes in reverse order.
     for node, prop_constant_tensor in reversed(const_node_to_tensor.items()):
         if all(x in const_node_to_tensor for x in node.users):
             # All users of this constant node are also constant, so we don't need to create a new constant node.
-            erase_constant_node(exported_program, node)
+            erase_constant_node(exported_program, node, inputs)
             continue
 
         if node.op == "placeholder":

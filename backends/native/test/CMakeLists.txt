@@ -9,6 +9,7 @@ add_executable(
   ../runtime/api/test/ApiTypesTest.cpp
   ../runtime/deserialize/test/ReaderBoundsTest.cpp
   ../runtime/deserialize/test/ValidationTest.cpp
+  ../runtime/test/AnnotationsTest.cpp
   ../runtime/test/MethodMetaTest.cpp
   ../runtime/test/ProgramVersionTest.cpp
   runtime/deserialize/test_samples.cpp
@@ -143,10 +144,48 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
 endif()
 
 if(EXECUTORCH_BUILD_NATIVE_GGML)
-  add_executable(native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp)
+  # ggml's output directories stay in its own scope: a target the engine's
+  # directory defines after ggml keeps the per-configuration output directories
+  # its caller set.
+  foreach(_config ${CMAKE_CONFIGURATION_TYPES})
+    string(TOUPPER ${_config} _config)
+    foreach(_kind LIBRARY RUNTIME)
+      get_target_property(
+        _native_dir native_ggml_engine ${_kind}_OUTPUT_DIRECTORY_${_config}
+      )
+      if(NOT _native_dir)
+        set(_native_dir "")
+      endif()
+      if(NOT _native_dir STREQUAL
+         "${CMAKE_${_kind}_OUTPUT_DIRECTORY_${_config}}"
+      )
+        message(
+          FATAL_ERROR
+            "native_ggml_engine's ${_kind}_OUTPUT_DIRECTORY_${_config} is "
+            "'${_native_dir}', not the configured "
+            "'${CMAKE_${_kind}_OUTPUT_DIRECTORY_${_config}}'"
+        )
+      endif()
+    endforeach()
+  endforeach()
+  # With GGML_BACKEND_DIR, an empty backend_dir loads the modules installed
+  # there instead of those built beside the tests.
+  if(GGML_BACKEND_DIR)
+    message(
+      FATAL_ERROR
+        "The native ggml tests load the backend modules built beside them; "
+        "configure EXECUTORCH_BUILD_TESTS without GGML_BACKEND_DIR"
+    )
+  endif()
+  add_executable(
+    native_ggml_engine_test
+    runtime/ggml/test_ggml_engine.cpp runtime/ggml/test_ggml_precision.cpp
+    ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
+  )
   target_link_libraries(
-    native_ggml_engine_test PRIVATE native_ggml_engine native_graph_schema ggml
-                                    extension_llm_cache GTest::gtest_main
+    native_ggml_engine_test
+    PRIVATE native_ggml_engine native_graph_schema ggml extension_llm_cache
+            ${_native_test_gflags} GTest::gtest_main
   )
   add_dependencies(native_ggml_engine_test native_graph_schema_gen)
   add_test(NAME native_ggml_engine_test COMMAND native_ggml_engine_test)
@@ -155,6 +194,123 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
   )
+  # Stand-ins for broken backend modules, for the tests of why one does not
+  # load. PTN_TEST_MODULE_<X> picks a stand-in's code in its source;
+  # PTN_GGML_TEST_MODULE_<X> gives the engine test the built stand-in's path.
+  if(GGML_BACKEND_DL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(_module UNRESOLVED SCORED_ONLY NO_DEVICE)
+      string(TOLOWER ${_module} _name)
+      add_library(
+        native_ggml_test_module_${_name} MODULE
+        runtime/ggml/test_backend_module.cpp
+      )
+      target_compile_definitions(
+        native_ggml_test_module_${_name} PRIVATE PTN_TEST_MODULE_${_module}
+      )
+      target_compile_definitions(
+        native_ggml_engine_test
+        PRIVATE
+          PTN_GGML_TEST_MODULE_${_module}="$<TARGET_FILE:native_ggml_test_module_${_name}>"
+      )
+      add_dependencies(native_ggml_engine_test native_ggml_test_module_${_name})
+    endforeach()
+    target_link_options(
+      native_ggml_test_module_unresolved PRIVATE
+      -Wl,--unresolved-symbols=ignore-all
+    )
+    # The no-device stand-in fills in ggml's private backend registry struct.
+    target_include_directories(
+      native_ggml_test_module_no_device
+      PRIVATE ${EXECUTORCH_ROOT}/backends/native/third-party/llama.cpp/ggml/src
+    )
+    target_link_libraries(native_ggml_test_module_no_device PRIVATE ggml-base)
+  endif()
+
+  # The engine contract (runtime/engine) on ggml's CPU backend.
+  add_executable(
+    native_ggml_engine_contract_test runtime/engine/test_engine_contract.cpp
+                                     runtime/ggml/ggml_contract_engine.cpp
+  )
+  target_link_libraries(
+    native_ggml_engine_contract_test
+    PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+  )
+  add_dependencies(native_ggml_engine_contract_test native_graph_schema_gen)
+  add_test(NAME native_ggml_engine_contract_test
+           COMMAND native_ggml_engine_contract_test
+  )
+  target_compile_options(
+    native_ggml_engine_contract_test
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
+
+  if(TARGET native_batching)
+    # Skips unless ET_NATIVE_BATCHING_PTN names the output of
+    # llm/batching/export_toy_llm.py.
+    add_executable(native_batching_test llm/batching/test_native_executor.cpp)
+    target_link_libraries(
+      native_batching_test PRIVATE native_batching native_ggml_engine
+                                   extension_llm_cache GTest::gtest_main
+    )
+    add_test(NAME native_batching_test COMMAND native_batching_test)
+    target_compile_options(
+      native_batching_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+  endif()
+
+  # The engine's tests of default behavior on ggml's GPU backend, when one is
+  # built (CUDA or HIP).
+  if(TARGET ggml-cuda OR TARGET ggml-hip)
+    add_executable(
+      native_ggml_engine_gpu_test runtime/ggml/test_ggml_engine.cpp
+    )
+    target_compile_definitions(
+      native_ggml_engine_gpu_test PRIVATE PTN_GGML_TEST_DEVICE_GPU
+    )
+    target_link_libraries(
+      native_ggml_engine_gpu_test
+      PRIVATE native_ggml_engine native_graph_schema ggml extension_llm_cache
+              GTest::gtest_main
+    )
+    add_dependencies(native_ggml_engine_gpu_test native_graph_schema_gen)
+    add_test(NAME native_ggml_engine_gpu_test
+             COMMAND native_ggml_engine_gpu_test
+                     --gtest_filter=GgmlEngineGpuTest.*
+    )
+    target_compile_options(
+      native_ggml_engine_gpu_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+
+    # The engine contract on the first GPU of ggml's GPU backend.
+    add_executable(
+      native_ggml_engine_contract_gpu_test
+      runtime/engine/test_engine_contract.cpp
+      runtime/ggml/ggml_contract_engine.cpp
+    )
+    target_compile_definitions(
+      native_ggml_engine_contract_gpu_test PRIVATE PTN_GGML_TEST_DEVICE_GPU
+    )
+    target_link_libraries(
+      native_ggml_engine_contract_gpu_test
+      PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+    )
+    add_dependencies(
+      native_ggml_engine_contract_gpu_test native_graph_schema_gen
+    )
+    add_test(NAME native_ggml_engine_contract_gpu_test
+             COMMAND native_ggml_engine_contract_gpu_test
+    )
+    target_compile_options(
+      native_ggml_engine_contract_gpu_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+  endif()
 
   add_executable(
     native_ggml_sample_test
@@ -184,60 +340,71 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   # runtime/ggml/BUCK).
   set(_native_exact_only
       topk_*.nan_and_inf_*
+      topk_float.top1_ties*
+      topk_float.top1_vocab_ties_*
+      topk_float.dynamic_top1_*_ties_*
       gelu_float.dynamic_tokens_tanh_f32
       gelu_float.gelu_f32_tanh_approximation_0_f32
       gelu_float.gelu_f32_tanh_boundary_values_0_f32
       gelu_float.tanh_f32
       gelu_float.tanh_wide_f32
       moe_float.quantized_gemma4_block_f32
+      sdpa_float.causal_decode_d128_f32
+      sdpa_float.causal_decode_d256_f32
+      sdpa_float.causal_decode_d512_f32
+      sdpa_float.causal_decode_d64_f32
+      sdpa_float.causal_decode_gqa8_f32
+      sdpa_float.causal_prefill_d128_f32
+      sdpa_float.causal_prefill_d256_f32
+      sdpa_float.causal_prefill_d512_f32
+      sdpa_float.causal_prefill_d64_f32
+      sdpa_float.causal_prefill_gqa1_f32
+      sdpa_float.causal_prefill_gqa4_f32
+      sdpa_float.causal_prefill_repeat_kv_f32
+      sdpa_float.dynamic_kv_cache_causal_f32
+      sdpa_float.dynamic_kv_cache_gemma_global_f32
+      sdpa_float.dynamic_kv_cache_sliding_f32
+      sdpa_float.dynamic_tokens_f32
+      sdpa_float.gemma_global_decode_256_keys_f32
+      sdpa_float.gemma_global_decode_f32
+      sdpa_float.gemma_global_prefill_f32
+      sdpa_float.gemma_sliding_decode_f32
+      sdpa_float.shared_masks_decode_f32
+      sdpa_float.shared_masks_prefill_f32
+      sdpa_float.sliding_decode_f32
+      sdpa_float.sliding_prefill_f32
+      sdpa_grouped_float.gqa6_d256_decode_f32
+      sdpa_grouped_float.gqa6_d256_prefill_f32
   )
   list(JOIN _native_exact_only ":" _native_exact_filter)
-  # Samples of ops the engine does not lower yet. test/runtime/ggml/BUCK keeps
-  # the same list.
-  set(_native_ggml_engine_gaps
-      # ggml engine: no lowering for aten.ge.
-      ge_float.arange_positions_bf16
-      ge_float.arange_positions_f16
-      ge_float.arange_positions_f32
-      ge_float.dynamic_tokens_bf16
-      ge_float.dynamic_tokens_f16
-      ge_float.dynamic_tokens_f32
-      ge_float.far_positions_bf16
-      ge_float.far_positions_f16
-      ge_float.far_positions_f32
-      ge_float.floats_bf16
-      ge_float.floats_f16
-      ge_float.floats_f32
-      ge_float.inf_scalar_bf16
-      ge_float.inf_scalar_f16
-      ge_float.inf_scalar_f32
-      ge_float.nan_scalar_bf16
-      ge_float.nan_scalar_f16
-      ge_float.nan_scalar_f32
-      ge_float.offset_arange_bf16
-      ge_float.offset_arange_f16
-      ge_float.offset_arange_f32
-      ge_float.special_pairs_bf16
-      ge_float.special_pairs_f16
-      ge_float.special_pairs_f32
-      ge_float.window_bound_bf16
-      ge_float.window_bound_f16
-      ge_float.window_bound_f32
-  )
-  list(JOIN _native_ggml_engine_gaps ":" _native_ggml_gaps)
   add_test(
     NAME native_ggml_sample_test_act_quant
     COMMAND
       native_ggml_sample_test --packages=${_native_op_samples} --device=cpu
-      --gtest_filter=-elu_float.elu_f32_alpha_*:moe_gguf_q4_1.quantized_gemma4_block_f32:gdn_*.recurrent_*:gdn_*.quantized_layer_decode*:${_native_ggml_gaps}:${_native_exact_filter}
+      --gtest_filter=-elu_float.elu_f32_alpha_*:moe_gguf_q4_1.quantized_gemma4_block_f32:gdn_*.recurrent_*:gdn_*.quantized_layer_decode*:${_native_exact_filter}
   )
   add_test(
     NAME native_ggml_sample_test_no_linear
     COMMAND
       native_ggml_sample_test --packages=${_native_op_samples} --device=cpu
       --dequantize_weight_only_for_testing
-      --gtest_filter=-linear_*:*.quantized_*:elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:${_native_ggml_gaps}:${_native_exact_filter}
+      --gtest_filter=-linear_*:*.quantized_*:elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:${_native_exact_filter}
   )
+  if(GGML_BACKEND_DL)
+    # Beside the backend modules, which an empty backend_dir loads, as an
+    # installed binary is.
+    set(_native_ggml_host_tests
+        native_ggml_engine_test native_ggml_engine_contract_test
+        native_ggml_sample_test
+    )
+    if(TARGET native_batching)
+      list(APPEND _native_ggml_host_tests native_batching_test)
+    endif()
+    set_target_properties(
+      ${_native_ggml_host_tests} PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                            $<1:${NATIVE_GGML_BACKEND_DIR}>
+    )
+  endif()
   target_compile_options(
     native_ggml_sample_test
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
@@ -308,6 +475,14 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
   # CPU-engine gap; remove it once the engine runs it. runtime/cpu/targets.bzl
   # keeps the same list.
   set(_native_cpu_engine_gaps
+      # No linked CPU provider accepts aten.matmul.default with these batch
+      # shapes.
+      matmul_float.filterbank_singleton_batch_bf16
+      matmul_float.filterbank_singleton_batch_f16
+      matmul_float.filterbank_singleton_batch_f32
+      matmul_float.matmul_leading_singletons_bf16
+      matmul_float.matmul_leading_singletons_f16
+      matmul_float.matmul_leading_singletons_f32
       # CPU engine: topk runtime error 33.
       topk_float.all_bf16
       topk_float.all_f16
@@ -327,6 +502,18 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       topk_float.smallest_bf16
       topk_float.smallest_f16
       topk_float.smallest_f32
+      topk_float.top1_ties_bf16
+      topk_float.top1_ties_f16
+      topk_float.top1_ties_f32
+      topk_float.top1_ties_width_64_bf16
+      topk_float.top1_ties_width_64_f16
+      topk_float.top1_ties_width_64_f32
+      topk_float.top1_vocab_bf16
+      topk_float.top1_vocab_f16
+      topk_float.top1_vocab_f32
+      topk_float.top1_vocab_ties_bf16
+      topk_float.top1_vocab_ties_f16
+      topk_float.top1_vocab_ties_f32
       # CPU engine: mutable buffers are not supported.
       gdn_float.quantized_layer_decode_f32
       gdn_float.quantized_layer_decode_restart_f32
@@ -335,6 +522,12 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       # CPU engine: functionalize_aliases rejects the select.int view.
       gdn_float.recurrent_qwen35_f32
       gdn_float.recurrent_small_f32
+      # CPU engine has no provider for aten.silu.default.
+      silu_float.activation_bf16
+      silu_float.activation_f16
+      silu_float.activation_f32
+      moe_float.quantized_experts_top2_f32
+      moe_float.quantized_experts_top8_f32
       # CPU engine: functionalize_aliases rejects the expand view.
       moe_float.quantized_experts_top1_f32
       # CPU engine: provider selection fails (error 16).

@@ -221,6 +221,10 @@ class ToEdgeTransformAndLower(BaseStages.ToEdgeTransformAndLower):
         self, artifact: ExportedProgram, inputs=None, generate_etrecord: bool = False
     ) -> None:
         artifact_to_run = copy.deepcopy(artifact)
+        # Deepcopy can rename FX nodes; keep the copied export signature in sync.
+        artifact_to_run = _update_exported_program_graph_module(
+            artifact_to_run, artifact_to_run.graph_module
+        )
         self.edge_dialect_program = to_edge_transform_and_lower(
             artifact_to_run,
             transform_passes=self.transform_passes,
@@ -403,6 +407,14 @@ class ArmTester(tester.Tester):
         self._run_stage(InitialModel(self.original_module))
         self.use_portable_ops = use_portable_ops
         self.timeout = timeout
+
+    def dump_debug_info(
+        self,
+        debug_mode: ArmCompileSpec.DebugMode | list[ArmCompileSpec.DebugMode] | None,
+    ):
+        """Enable debug features to debug info during lowering."""
+        self.compile_spec.dump_debug_info(debug_mode)
+        return self
 
     @no_type_check
     def quantize(

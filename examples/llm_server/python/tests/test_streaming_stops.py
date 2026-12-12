@@ -232,6 +232,44 @@ def test_plain_chat_nonstreaming_matches_streaming_visible():
     assert choice["finish_reason"] == "stop"
 
 
+def test_buffered_stop_across_chunks():
+    """Keep the matching chunk for parsing and drain subsequent chunks."""
+    serving, _ = _serving([])
+    drained = False
+
+    async def chunks():
+        nonlocal drained
+        for chunk in ["visible S", "T", "O", "P hidden", "more"]:
+            yield chunk
+        drained = True
+
+    result = asyncio.run(serving._collect_until_stop(chunks(), ["!", "STOP"]))
+    assert result == ("visible STOP hidden", True)
+    assert drained
+
+
+def test_buffered_stop_scan_is_bounded(monkeypatch):
+    """Measure scan width rather than relying on wall-clock timing."""
+    serving, _ = _serving([])
+    lengths = []
+
+    def record_scan(text, stops):
+        lengths.append(len(text))
+        return _earliest_stop(text, stops)
+
+    monkeypatch.setattr(
+        "executorch.examples.llm_server.python.serving_chat._earliest_stop", record_scan
+    )
+
+    async def chunks():
+        for _ in range(64):
+            yield "word"
+
+    result = asyncio.run(serving._collect_until_stop(chunks(), ["STOP"]))
+    assert result == ("word" * 64, False)
+    assert max(lengths) <= len("word") + len("STOP") - 1
+
+
 def test_tool_streaming_not_broken_by_broad_special():
     tc = '<tool_call>\n{"name": "get_weather", "arguments": {}}\n</tool_call>'
     serving, _ = _serving([tc])

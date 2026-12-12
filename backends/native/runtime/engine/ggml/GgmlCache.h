@@ -34,6 +34,16 @@ class GgmlKvPool {
     int window = 0;
     // A ring layer attends all its fixed rows; a growing one, a prefix.
     bool ring = false;
+    // Block type floating rows are quantized and dequantized through as they
+    // are written (emulated quantized storage); GGML_TYPE_COUNT for none.
+    ggml_type emulate = GGML_TYPE_COUNT;
+  };
+
+  // A layer's storage type (F32, F16 or a block-quantized type such as Q4_1)
+  // and the block type an emulated layer rounds its rows through.
+  struct LayerType {
+    ggml_type storage;
+    ggml_type emulate = GGML_TYPE_COUNT;
   };
 
   // One allocation of K/V storage. A regrow moves the rows into a new one;
@@ -46,11 +56,12 @@ class GgmlKvPool {
     int rows = 0;
   };
 
-  // `ring_rows` holds each layer's fixed rows, or 0 for a growing layer.
-  // Throws for a kv_dtype other than Float or Half.
+  // `types` holds each layer's storage types; `ring_rows` each layer's fixed
+  // rows, or 0 for a growing layer. The caches validate head_dims against
+  // their storage before building a pool.
   GgmlKvPool(
       const executorch::extension::llm::cache::CacheGeometry& geometry,
-      int kv_dtype,
+      std::vector<LayerType> types,
       int initial_rows,
       int capacity,
       std::vector<int> ring_rows);
@@ -61,6 +72,8 @@ class GgmlKvPool {
   // type.
   void reserve(ggml_backend_t backend, int rows);
 
+  bool stores_f32() const;
+
   // The current storage; null before the first reserve. Graphs built over a
   // storage stay valid while their executable holds it.
   const std::shared_ptr<const Storage>& storage() const {
@@ -70,7 +83,7 @@ class GgmlKvPool {
  private:
   executorch::extension::llm::cache::CacheGeometry geometry_;
   std::vector<int> ring_rows_;
-  ggml_type type_;
+  std::vector<LayerType> types_;
   int initial_rows_;
   int capacity_;
   ggml_backend_buffer_type_t buffer_type_ = nullptr;
@@ -110,9 +123,10 @@ class GgmlSequenceCache final
 // The off-graph KV cache of many sequences for the ggml engine: the neutral
 // CellCache over a GgmlKvPool whose rows are its cells, every layer growing
 // toward the pool's capacity. A step's cells and masks come from place_step; a
-// windowed layer keeps every cell and its mask narrows to the window. Like
-// CellCache, it is not thread-safe: executables bound to one cache must be
-// serialized.
+// windowed layer keeps every cell and its mask narrows to the window. With a
+// DFlash geometry, a step's queries are only its query_rows, and attention
+// within a sequence is non-causal. Like CellCache, it is not thread-safe:
+// executables bound to one cache must be serialized.
 class GgmlCellCache final
     : public executorch::extension::llm::cache::CellCache {
  public:
@@ -130,11 +144,18 @@ class GgmlCellCache final
     return pool_;
   }
 
+  // Whether a step queries only its query_rows (a DFlash geometry) rather
+  // than every token it writes.
+  bool block_queries() const {
+    return block_queries_;
+  }
+
  protected:
   void* face(executorch::extension::llm::cache::FaceId id) override;
 
  private:
   GgmlKvPool pool_;
+  bool block_queries_;
 };
 
 // The off-graph cache an executable binds: its storage and its layout, one of

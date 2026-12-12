@@ -96,10 +96,30 @@ def _q_dq_quantization_param_values_match(
     return dequant_value == quant_value
 
 
-def _q_dq_quantization_params_match(
-    dequant_node: torch.fx.Node,
-    quant_node: torch.fx.Node,
-    ep: ExportedProgram,
+def _folded_qdq_params_match(
+    node: torch.fx.Node, ep: ExportedProgram, *, require_static_per_tensor: bool = False
+) -> bool:
+    # Only a single-user dq -> op -> q is folded into a quantized op.
+    dequant_node = get_input_node(node, 0)
+    if not is_dequant(dequant_node) or len(node.users) != 1:
+        return True
+    quant_node = next(iter(node.users))
+    if not is_quant(quant_node):
+        return True
+
+    if require_static_per_tensor and (
+        format_target_name(dequant_node.target.__name__)
+        != "dequantize_per_tensor.default"
+        or format_target_name(quant_node.target.__name__)
+        != "quantize_per_tensor.default"
+    ):
+        return False
+
+    return _q_dq_params_match(dequant_node, quant_node, ep)
+
+
+def _q_dq_params_match(
+    dequant_node: torch.fx.Node, quant_node: torch.fx.Node, ep: ExportedProgram
 ) -> bool:
     dequant_params = _get_q_dq_quantization_params(dequant_node)
     quant_params = _get_q_dq_quantization_params(quant_node)
@@ -471,6 +491,26 @@ class SiluConfig(GenericNodePartitionerConfig):
         )
 
 
+class MishConfig(GenericNodePartitionerConfig):
+    target_name = "mish.default"
+
+    def supported_precision_types(self) -> List[ConfigPrecisionType]:
+        return [ConfigPrecisionType.FP32]
+
+    def get_original_aten(self) -> Optional[torch._ops.OpOverload]:
+        return torch.ops.aten.mish.default
+
+    def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        # The partitioner only tags the top-level graph. Leave Mish in control
+        # flow subgraphs to the default decomposition.
+        if node.graph is not ep.graph or not self.check_common_constraints(node, ep):
+            return False
+        x = get_input_node(node, 0).meta.get("val")
+        # XNNPACK represents a scalar constant as [1], so broadcasting it with
+        # a scalar input would change the output rank.
+        return isinstance(x, torch.Tensor) and x.dtype == torch.float32 and x.dim() > 0
+
+
 class MulConfig(BroadcastBinaryConfig):
     target_name = "mul.Tensor"
 
@@ -632,6 +672,29 @@ class ViewCopyConfig(GenericNodePartitionerConfig):
         return True
 
 
+class SqueezeDimsConfig(GenericNodePartitionerConfig):
+    target_name = "squeeze_copy.dims"
+
+    def supported_precision_types(self) -> List[ConfigPrecisionType]:
+        return [ConfigPrecisionType.FP32, ConfigPrecisionType.STATIC_QUANT]
+
+    def check_constraints(self, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        if not self.check_common_constraints(node, ep):
+            return False
+        input_node = get_input_node(node, 0)
+        if is_shape_dynamic(input_node):
+            why(node, reason="Squeeze to a fixed reshape requires a static input shape")
+            return False
+        # Squeeze can move a per-channel axis. A folded reshape can only copy bytes.
+        if not _folded_qdq_params_match(node, ep, require_static_per_tensor=True):
+            why(
+                node,
+                reason="Quantized squeeze requires matching static per-tensor qparams",
+            )
+            return False
+        return True
+
+
 class FloorConfig(GenericNodePartitionerConfig):
     target_name = "floor.default"
 
@@ -641,7 +704,6 @@ class FloorConfig(GenericNodePartitionerConfig):
 
 class GeluConfig(GenericNodePartitionerConfig):
     target_name = "gelu.default"
-    supports_bf16 = False
 
     def supported_precision_types(self) -> List[ConfigPrecisionType]:
         return [ConfigPrecisionType.FP32]
@@ -846,18 +908,12 @@ class SliceCopyConfig(GenericNodePartitionerConfig):
         input_node = get_input_node(node, 0)
         output_node = node
 
-        # Only the single-user dq -> slice -> q pattern is serialized as a
-        # quantized slice. Multi-user slices are serialized as FP32.
-        if is_dequant(input_node) and len(node.users) == 1:
-            quant_node = next(iter(node.users))
-            if is_quant(quant_node) and not _q_dq_quantization_params_match(
-                input_node, quant_node, ep
-            ):
-                why(
-                    node,
-                    reason="XNNPACK static slice requires matching input and output quantization parameters",
-                )
-                return False
+        if not _folded_qdq_params_match(node, ep):
+            why(
+                node,
+                reason="XNNPACK static slice requires matching input and output quantization parameters",
+            )
+            return False
 
         input_shape = list(input_node.meta["val"].shape)
         output_shape = list(output_node.meta["val"].shape)

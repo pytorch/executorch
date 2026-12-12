@@ -44,7 +44,11 @@ fi
 
 
 install_ootb_test_requirements() {
-    python3 - <<'PY' || pip install -r "${ootb_requirements}"
+    # Make sure TOSA dependencies is installed.
+    # Resolve them together with Jupyter.
+    python3 -m pip install -r "${ootb_requirements}" \
+        -r backends/arm/requirements-arm-tosa.txt
+    python3 - <<'PY'
 import notebook  # noqa: F401
 import nbconvert  # noqa: F401
 PY

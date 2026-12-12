@@ -41,6 +41,13 @@ find_arg(const Node& node, std::string_view name, size_t positional);
 const NamedArgument&
 require_arg(const Node& node, std::string_view name, size_t positional);
 
+struct FillParameter {
+  std::string_view name;
+  size_t position;
+};
+
+std::optional<FillParameter> fill_parameter(std::string_view op);
+
 std::vector<ValueId> output_ids(const Node& node);
 
 int64_t normalize_dim(int64_t dim, size_t rank);
@@ -67,6 +74,8 @@ struct InputSlot {
   TensorMeta meta;
   std::vector<int64_t> sizes;
   std::vector<uint8_t> bytes;
+
+  std::vector<uint8_t> upload_bytes() const;
 };
 
 struct OutputSlot {
@@ -101,10 +110,17 @@ struct OffGraphCacheBinding {
     int window = 0;
     // A ring layer attends all its rows; any other, the first `keys`.
     bool ring = false;
+    // Block type rows are quantized and dequantized through before they are
+    // written to floating storage (emulated quantized storage);
+    // GGML_TYPE_COUNT for none.
+    ggml_type emulate = GGML_TYPE_COUNT;
   };
   std::vector<Layer> layers;
   // Rows a non-ring layer's attention reads, a prefix of its storage.
   int64_t keys = 0;
+  // A DFlash cell cache: q holds only the step's query_rows, at most the K/V
+  // rows it writes.
+  bool block_queries = false;
 };
 
 // Uploads of a graph's off-graph attention, which the executor fills from the
@@ -116,11 +132,14 @@ struct OffGraphUploads {
     int layer = 0;
     // I32 [tokens]: the cache row each token writes.
     size_t rows = 0;
-    // F16 [tokens, keys]: additive mask of the rows each token attends.
+    // F16 [queries, keys]: additive mask of the rows each query attends.
     size_t mask = 0;
     int64_t keys = 0;
   };
+  // K/V rows the step writes.
   int64_t tokens = 0;
+  // Query rows; equal to tokens unless the cache's block_queries.
+  int64_t queries = 0;
   std::vector<Group> groups;
 };
 
@@ -132,11 +151,27 @@ struct HostIntegerCheck {
   std::string what;
 };
 
+// The row indices a graph reads an input from, or writes an output to, in a
+// rows buffer: an I32 input filled on every run, and the op that uses it.
+struct RowsIndex {
+  ggml_tensor* index = nullptr;
+  ggml_tensor* op = nullptr;
+  bool output = false;
+  size_t slot = 0;
+};
+
+// A rows buffer's tensor, and the column an output's rows start at in it.
+struct RowsColumns {
+  ggml_tensor* rows = nullptr;
+  int64_t first_column = 0;
+};
+
 struct GraphInstance {
   ggml_context_ptr context;
   ggml_cgraph* graph = nullptr;
   std::vector<Upload> uploads;
   std::vector<TensorRef> outputs;
+  std::vector<RowsIndex> rows_indices;
   // Input-driven row indices, rechecked on every replay.
   std::vector<RowIndexCheck> row_index_checks;
   std::optional<OffGraphUploads> offgraph;
@@ -188,6 +223,8 @@ void check_index_bytes(const InputSlot& input, int64_t rows);
 
 // F32 holds every integer within +-2^24 exactly.
 inline constexpr int64_t kExactF32Integer = int64_t{1} << 24;
+// Eager's topk partial-sorts a row of n values when 64 * k <= n.
+inline constexpr int64_t kEagerPartialSortWidth = 64;
 
 bool is_integer(ScalarType dtype);
 bool keeps_integer_values(const std::string& key);
@@ -243,9 +280,17 @@ class GraphBuilder {
       bool exact_topk,
       bool exact_gelu,
       bool f32_accumulation,
+      bool flash_attention,
+      bool f32_attention_kv,
       const OffGraphCacheBinding* offgraph_cache = nullptr);
 
   GraphInstance build();
+
+  // Inputs that gather their rows from, and outputs that set their rows in,
+  // the [row width, rows] tensor at their position; null for the others.
+  void bind_rows(
+      std::vector<ggml_tensor*> input_rows,
+      std::vector<RowsColumns> output_rows);
 
   // A graph of `nodes` alone, which read only persistent tensors, whose
   // outputs are those of `values` that compute something; a value that only
@@ -262,6 +307,7 @@ class GraphBuilder {
   ggml_tensor* write_back(ValueId value_id, ValueId target_id);
   ggml_tensor* snapshot(ggml_tensor* tensor);
   void seed_values();
+  void seed_from_rows(size_t i, ggml_tensor* rows);
   void set(ValueId id, RuntimeValue value);
   ggml_tensor* narrowed_to_declared(ValueId id, ggml_tensor* tensor);
   const RuntimeValue& value(ValueId id) const;
@@ -316,6 +362,7 @@ class GraphBuilder {
   void lower_rms_norm(const Node& node);
   void lower_layer_norm(const Node& node);
   void lower_gelu(const Node& node);
+  void lower_glu(const Node& node);
   void lower_constant_pad(const Node& node);
   void lower_reshape(const Node& node);
   void lower_permute(const Node& node);
@@ -371,6 +418,8 @@ class GraphBuilder {
   void lower_batch_norm(const Node& node);
   void lower_max_pool2d(const Node& node);
   void lower_mean(const Node& node);
+  void lower_reflection_pad(const Node& node, size_t spatial_dims);
+  void lower_log10(const Node& node);
   void lower_sum(const Node& node);
   bool lower_sum_of_slices(const Node& node);
   void lower_amax(const Node& node);
@@ -391,8 +440,16 @@ class GraphBuilder {
   ggml_tensor* nan_where_rows_hold_nan(ggml_tensor* rows, ggml_tensor* values);
   void lower_split(const Node& node, const std::string& key);
   void lower_topk(const Node& node);
+  void lower_argmax(const Node& node);
+  ggml_tensor* first_argmax(ggml_tensor* rows);
+  ggml_tensor* gpu_argmax(ggml_tensor* rows);
   ggml_tensor* softmax_rows(ValueId id) const;
   void set_as_output_type(ValueId id, TensorRef result);
+  void lower_where(const Node& node);
+  ggml_tensor* broadcast_f32(
+      const TensorRef& ref,
+      const std::vector<int64_t>& sizes);
+  void lower_full(const Node& node, const std::vector<int64_t>& sizes);
   ggml_tensor* last_dim_gather(ggml_tensor* table, ggml_tensor* indices);
   void lower_slice(const Node& node, bool copy);
   void lower_select(const Node& node, bool copy);
@@ -405,8 +462,16 @@ class GraphBuilder {
   void lower_update_cache(const Node& node);
   TensorRef active_cache(const TensorRef& cache, int64_t length);
   TensorRef causal_mask(int64_t tokens, int64_t keys, int64_t start);
+  // Attention of q [D, T, H, B] over k, v [D, keys, Hkv, B] under an
+  // additive mask, as [Dv, H, T, B].
+  ggml_tensor* attend(
+      ggml_tensor* q,
+      ggml_tensor* k,
+      ggml_tensor* v,
+      ggml_tensor* mask,
+      float scale);
   void lower_custom_sdpa(const Node& node);
-  enum class Comparison { Le, Lt, Ne };
+  enum class Comparison { Le, Lt, Ge, Ne };
   void lower_compare(const Node& node, Comparison comparison);
   void lower_arange(const Node& node);
   DynamicQuant dynamic_quant_arg(
@@ -424,6 +489,7 @@ class GraphBuilder {
   ggml_tensor*
   attention_mask(ValueId id, int64_t tokens, int64_t start, int64_t keys);
   void lower_sdpa(const Node& node);
+  ggml_tensor* attention_kv(ggml_tensor* kv) const;
   void lower_update_and_attend(const Node& node);
   void lower_sym_size(const Node& node);
   int64_t symbolic_operand(const Argument& arg) const;
@@ -451,6 +517,9 @@ class GraphBuilder {
   bool exact_gelu_;
   // Matrix multiplies with an F16 operand request F32 accumulation.
   bool f32_accumulation_;
+  bool flash_attention_;
+  // GgmlEngineOptions::f32_attention_kv_for_testing.
+  bool f32_attention_kv_;
   const OffGraphCacheBinding* offgraph_cache_;
   std::vector<RuntimeValue> values_;
   std::map<std::pair<ValueId, int64_t>, ggml_tensor*> attention_masks_;
@@ -466,6 +535,8 @@ class GraphBuilder {
   std::unordered_set<ValueId> deferred_;
   mutable std::unordered_map<ValueId, ggml_tensor*> deferred_copies_;
   GraphInstance instance_;
+  std::vector<ggml_tensor*> input_rows_;
+  std::vector<RowsColumns> output_rows_;
 };
 
 } // namespace ggml_detail

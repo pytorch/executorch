@@ -48,7 +48,12 @@ from executorch.backends.native.serialization.graph_serialize import (
     validate_program,
 )
 from executorch.backends.native.serialization.schema import OutputKind, Program
-from executorch.exir._serialize._ptn import _check_metadata, MetadataValue, write_ptn
+from executorch.exir._serialize._ptn import (
+    _check_metadata,
+    _check_mutable_storage_aliases,
+    MetadataValue,
+    write_ptn,
+)
 from torch.export.graph_signature import InputKind
 from torch.utils import _pytree as pytree
 
@@ -66,12 +71,18 @@ class NativeProgramManager:
     deliberately, so the two pipelines read alike. The surface is intentionally
     small, we will expand this later.
 
-    The graph blob is the only source of truth: method names and package-wide
+    ``save`` writes the graph blob, the constants and the metadata. The blob is
+    the only source of truth for the package: method names and package-wide
     mutability are read back out of it on demand rather than carried alongside,
     so a manager cannot describe a package it does not hold.
 
     Constants are held as tensor references returned by lowering. ``save`` may
     normalize device or layout before writing them.
+
+    The programs the methods were lowered from are kept beside these only for
+    tools that run or name the package's graph in Python, such as an
+    annotations writer. They are never saved, and they keep each method's edge
+    program alive as long as the manager.
     """
 
     def __init__(
@@ -79,26 +90,67 @@ class NativeProgramManager:
         ptg: bytes,
         constants: dict[str, torch.Tensor],
         metadata: dict[str, MetadataValue] | None = None,
+        lowered: "dict[str, ExportedProgram] | None" = None,
     ) -> None:
         # TODO add args help
         self._ptg = ptg
         self._constants = constants
         self._metadata = dict(metadata or {})
+        self._lowered = dict(lowered or {})
 
     @property
     def methods(self) -> set[str]:
         """Names of the methods in the program."""
-        return {method.name for method in deserialize_program(self._ptg).methods}
+        return {method.name for method in self.program.methods}
 
-    def save(self, path: str) -> None:
-        """Write the program and its constants to ``path`` as a .ptn package."""
-        mutable_keys = frozenset(_mutable_data_keys(deserialize_program(self._ptg)))
+    @property
+    def program(self) -> Program:
+        """The native Program the package stores."""
+        return deserialize_program(self._ptg)
+
+    def lowered_program(self, method: str) -> "ExportedProgram":
+        """The program ``method`` was lowered from, for tools that run or name
+        the package's graph in Python. Its node names are those the package
+        stores, and each node keeps its nn_module_stack; the package stores
+        neither the program nor the stacks."""
+        # TODO: Save what such tools need, such as the module stacks, with the
+        # package's ETRecord, so a saved package can be annotated without
+        # exporting it again.
+        return self._lowered[method]
+
+    def save(
+        self,
+        path: str,
+        annotations: dict[str, dict[str, object]] | None = None,
+        imports: dict[str, str] | None = None,
+    ) -> None:
+        """Write the program and its constants to ``path`` as a .ptn package,
+        with ``annotations``, when given, as its annotations.json. Each of
+        ``imports``, an immutable constant the program binds, is left out of
+        the package for a base package to supply, from the constant the base's
+        llm annotations give the name it maps to (write_ptn's imports)."""
+        mutable_keys = frozenset(_mutable_data_keys(self.program))
+        _check_mutable_storage_aliases(self._constants, mutable_keys)
+        if imports is None:
+            imports = {}
+        for key in imports:
+            if key not in self._constants or key in mutable_keys:
+                raise ValueError(
+                    f"save: import {key!r} is not an immutable constant of the "
+                    "program."
+                )
         write_ptn(
             path,
             self._ptg,
-            self._constants,
+            {
+                key: value
+                for key, value in self._constants.items()
+                if key not in imports
+            },
             mutable_keys=mutable_keys,
             metadata=self._metadata,
+            annotations=annotations,
+            imports=imports,
         )
 
 
@@ -522,6 +574,7 @@ def to_native(
     # to_executorch or re-exporting.
     method_blobs: dict[str, bytes] = {}
     method_constants: dict[str, dict[str, torch.Tensor]] = {}
+    lowered_programs: dict[str, ExportedProgram] = {}
     for method_name in method_programs:
         method_program = edge.exported_program(method_name)
         lowered = get_lowered_submodules(method_program.graph_module)
@@ -550,6 +603,7 @@ def to_native(
         )
         method_blobs[method_name] = module.processed_bytes
         method_constants[method_name] = _delegate_info(module, method_name).constants
+        lowered_programs[method_name] = module.original_module
 
     program = deserialize_program(merge_programs(method_blobs))
     state_keys = _mutable_data_keys(program) | {
@@ -589,7 +643,10 @@ def to_native(
     _validate_merged_program(program, constants)
 
     return NativeProgramManager(
-        ptg=_compile_to_bytes(program), constants=constants, metadata=metadata
+        ptg=_compile_to_bytes(program),
+        constants=constants,
+        metadata=metadata,
+        lowered=lowered_programs,
     )
 
 

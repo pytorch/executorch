@@ -3,6 +3,21 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
 
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "torchao_8da4w",
+    srcs = ["_quantize_ptq.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer",
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
 # The MLX export paths use the OSS MLX backend. This target packages the CUDA exporter.
 fbcode_target(
     _kind = runtime.python_library,
@@ -14,7 +29,6 @@ fbcode_target(
         "export/export_solo.py",
         "loaders/__init__.py",
         "loaders/checkpoint_loader.py",
-        "loaders/dflash_loader.py",
         "loaders/quantize_and_save.py",
     ],
     _is_external_target = True,
@@ -27,9 +41,11 @@ fbcode_target(
         "//executorch/backends/cuda:cuda_passes",
         "//executorch/backends/cuda:quantize_op_dispatch",
         "//executorch/examples/models/gemma4_31b:quant",
+        "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/examples/models/muse-glimmer/model:dflash_token_sampler",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
         "//executorch/examples/models/muse-glimmer/model:vision_tower",
         "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
         "//executorch/examples/models/muse-glimmer/vision:precompute",

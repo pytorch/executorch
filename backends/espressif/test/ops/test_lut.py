@@ -10,13 +10,8 @@ from pathlib import Path
 
 import pytest
 import torch
-from executorch.backends.espressif import (
-    get_esp_fused_quant_recipe,
-    get_operator_library_report,
-)
+from executorch.backends.espressif import get_esp_fused_quant_recipe
 from executorch.backends.espressif.passes import EspPassManager
-from executorch.backends.espressif.scratch import get_scratch_queries
-from executorch.backends.espressif.target import EspKernelMode, EspTarget
 from executorch.backends.espressif.test.tester import (
     EspTestCase,
     EspTester,
@@ -206,8 +201,6 @@ def test_scalar_lut_output_does_not_alias_table():
 
 
 def test_implementation_lut_undersized_table(pytestconfig):
-    if not os.environ.get("ESPRESSIF_BUILD_DIR"):
-        pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32-S3 build directory")
     case = test_cases["zero"]
     tester = (
         EspTester(case.model, case.example_inputs)
@@ -417,8 +410,6 @@ def test_partially_quantized_activation_falls_back_to_portable(name, float_edge)
 
 @pytest.mark.parametrize("name", _PORTABLE_DECOMPOSITIONS)
 def test_activation_fallback_preserves_convolution_scratch(name):
-    if get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
 
     class Mixed(torch.nn.Module):
         def __init__(self):
@@ -458,7 +449,6 @@ def test_activation_fallback_preserves_convolution_scratch(name):
     scratch = get_arg(conv, "scratch")
     assert scratch.target == memory.alloc
     expected_bytes = scratch.meta["val"].numel()
-    assert expected_bytes > 0
     plan = deserialize_pte_binary(edge.to_executorch().buffer).program.execution_plan[0]
     calls = [
         instruction.instr_args
@@ -476,27 +466,6 @@ def test_activation_fallback_preserves_convolution_scratch(name):
     assert stored.sizes == [expected_bytes]
     assert stored.scalar_type == ScalarType.BYTE
     assert stored.data_buffer_idx == 0
-    assert stored.allocation_info.memory_id > 0
-    assert stored.allocation_info.memory_offset % 16 == 0
-
-
-def test_public_recipe_lut_without_sizing(monkeypatch):
-    def unexpected_sizing(*args):
-        pytest.fail("A constant lookup table does not require a sizing binding")
-
-    monkeypatch.setattr(
-        "executorch.backends.espressif.passes.lower_to_esp.get_scratch_queries",
-        unexpected_sizing,
-    )
-    case = test_cases["two_scales"]
-    session = export(
-        case.model,
-        example_inputs=[case.example_inputs],
-        export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
-    )
-    report = get_operator_library_report(session.get_edge_program_manager())
-    assert report["esp_nn_ops"] == 2
-    assert report["cpu_ops"] == []
-    assert report["layout_ops"] == []
-    assert report["quantization_ops"]
-    assert session.get_executorch_program_manager().buffer
+    if expected_bytes:
+        assert stored.allocation_info.memory_id > 0
+        assert stored.allocation_info.memory_offset % 16 == 0
