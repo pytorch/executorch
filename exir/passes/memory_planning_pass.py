@@ -119,6 +119,21 @@ def _insert_mutable_buffer_specs(
             state.maybe_mutable_buffers[fqn].add(spec)
 
 
+def _check_shared_layouts(fqn: str, specs: List[TensorSpec]) -> None:
+    layouts = {(tuple(spec.shape), spec.dtype, tuple(spec.dim_order)) for spec in specs}
+    if len(layouts) > 1:
+        raise ValueError(
+            f"Cannot share mutable buffer {fqn}: methods give it different "
+            "shapes, dtypes or dim orders: "
+            + ", ".join(
+                sorted(
+                    f"{dtype} {list(shape)} dim order {list(dim_order)}"
+                    for shape, dtype, dim_order in layouts
+                )
+            )
+        )
+
+
 def _check_default_mem_ids(gm: torch.fx.GraphModule):
     for node in gm.graph.nodes:
         for spec in collect_specs_from_nodes(
@@ -206,6 +221,16 @@ class MemoryPlanningPass(PassBase):
         to control if the memory planning algorithm need allocate memory for
         the graph input/output. The default behavior is the algorithm will allocate
         memory for both graph input and output.
+
+        share_mutable_buffers gives a mutable buffer the same memory, in memory
+        id 2, in every method this pass plans, so the methods see each other's
+        changes. to_executorch then requires every method that changes a mutable
+        buffer or uses a shared one to be planned by this one instance, and the
+        methods to agree on each shared buffer's shape, dtype, dim order and
+        stored initial data. A method that stores initial data writes it into
+        the shared memory when it loads, so load every method before running
+        any of them. The C++ Module shares this memory between methods only
+        when it is created with share_memory_arenas=true.
         """
         if memory_planning_algo is None:
             memory_planning_algo = MemoryPlanningAlgorithmSuite()
@@ -364,6 +389,7 @@ class MemoryPlanningPass(PassBase):
                 # If the same buffer appears in mutable and maybe mutable then we know it is in fact mutable.
                 if fqn in self.state.maybe_mutable_buffers.keys():
                     specs.extend(self.state.maybe_mutable_buffers[fqn])
+                _check_shared_layouts(fqn, specs)
                 for spec in specs:
                     # Assume a default memory planning placed all activations on 1, place shared state on 2.
                     spec.mem_id = 2
