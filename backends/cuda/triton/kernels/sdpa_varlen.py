@@ -1162,6 +1162,10 @@ def _decode_tiles(kv_format, head_dim):
     equals, needs more than 99 KB of shared memory."""
     if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
         return ((32, 4, 3),) if head_dim > 128 else ((32, 4, 3), (64, 4, 3))
+    # On ROCm the two-stage BF16 decode's 64-key tile exceeds 99 KiB of LDS
+    # at D = 256. The by-segment launch is checked even with no decode rows.
+    if head_dim > 128 and torch.version.hip is not None:
+        return ((32, 4, 2),)
     return ((64, 4, 2),)
 
 
