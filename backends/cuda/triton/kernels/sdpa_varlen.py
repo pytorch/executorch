@@ -33,7 +33,8 @@ The storage may also hold q4_gs32_zpf16 rows (``kv_format``, see ``quant_kv.py``
 ``uint8 [rows, columns, H_kv, D/2 + D/8]`` packed rows, ``D`` at least 32.
 Their tiles decode to the BF16 values the rows hold and take the BF16 path's
 math, so the output is bit-identical to BF16 storage of those values at the
-same tiles. Decoding a key tile once per query tile leaves a prompt bound by
+same tiles (but for a static step's verify segments, see ``_launch_group``).
+Decoding a key tile once per query tile leaves a prompt bound by
 the decode, so a step over a full-history q4_gs32_zpf16 layer first decodes its
 longest multi-row segment's keys once into a BF16 scratch, if they fit in its
 ``_SCRATCH_BYTES``, and runs that segment as BF16; the other segments, and a
@@ -83,6 +84,12 @@ _TIMING_KEYS = 32768
 # 128k rows at 2 KV heads of 128. Its offsets fit int32.
 _SCRATCH_BYTES = 1 << 27
 _SCRATCH_BLOCK_N = 64
+# The group kernel splits a segment's keys into chunks of at least this many.
+_GROUP_MIN_KEYS = 64
+# A static step's segment of several rows over a full-history layer takes the
+# group kernel from this many rows times keys: below it, the decode kernel's
+# programs per row finish sooner than the group kernel's fewer, longer ones.
+_GROUP_MIN_WORK = 1 << 16
 
 
 @triton.jit
@@ -799,6 +806,7 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     BLOCK_G: tl.constexpr,
     KV_FORMAT: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
+    GROUP_WORK: tl.constexpr,
 ):
     # Program (r, h_kv, split) takes that base split of row r: a token in the
     # per-token mode (zero if no segment covers it), a segment in the
@@ -849,6 +857,12 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     over = owned & (
         _span_blocks(q_len, kv_end, WINDOW, RING, BLOCK_N) * BLOCK_N > base_keys
     )
+    if GROUP_WORK > 0:
+        # The group kernel takes the rows of a segment of several rows and
+        # rows times keys of at least GROUP_WORK: they leave empty base
+        # partials, and their Rows_ptr entry to it.
+        grouped = owned & (q_len > 1) & (q_len * kv_end >= GROUP_WORK)
+        over = over | grouped
     if (BASE_SPLITS > 1) & (split == 0) & (h_kv == 0) & (over == 0):
         entry = Rows_ptr + 1 + 3 * r
         if BY_SEGMENT:
@@ -907,6 +921,9 @@ def _sdpa_varlen_decode_kernel(  # noqa: C901
     blocks = _span_blocks(seg_q_len, seg_kv_end, WINDOW, RING, BLOCK_N)
     blocks = tl.where(blocks * BLOCK_N > base_keys, blocks, 0)
     rows = tl.where(blocks > 0, rows, 0)
+    if GROUP_WORK > 0:
+        grouped = (seg_q_len > 1) & (seg_q_len * seg_kv_end >= GROUP_WORK)
+        rows = tl.where(grouped, 0, rows)
     work = tl.sum(rows * blocks, 0)
     if (p == 0) & (h_kv == 0) & (work == 0):
         tl.store(Rows_ptr, 0)
@@ -1069,15 +1086,21 @@ def _sdpa_varlen_reduce_kernel(
     L_part_ptr,
     O_ptr,
     Rows_ptr,
+    GO_part_ptr,
+    GM_part_ptr,
+    GL_part_ptr,
     stride_oh,
     stride_ot,
     HEAD_DIM: tl.constexpr,
     BASE_SPLITS: tl.constexpr,
     BLOCK_B: tl.constexpr,
     BLOCK_P: tl.constexpr,
+    GROUPED: tl.constexpr,
 ):
     # Program (r, h_q) merges query head h_q of the r-th row the decode
-    # kernel listed: its base splits, then its further ones.
+    # kernel listed: its base splits, then its further ones. With GROUPED, a
+    # negative split count lists the group kernel's partials (GO_part_ptr,
+    # ...) instead.
     r = tl.program_id(0)
     h_q = tl.program_id(1)
     entry = Rows_ptr + 1 + 3 * r
@@ -1104,6 +1127,23 @@ def _sdpa_varlen_reduce_kernel(
         )
     else:
         t = tl.where(r < tl.load(Rows_ptr), t, -1)
+    if GROUPED:
+        group = (t >= 0) & (n_splits < 0)
+        if group:
+            m_run, l_run, acc = _merge_splits(
+                GO_part_ptr,
+                GM_part_ptr,
+                GL_part_ptr,
+                first,
+                -n_splits,
+                h_q,
+                m_run,
+                l_run,
+                acc,
+                HEAD_DIM,
+                BLOCK_P,
+            )
+        n_splits = tl.where(group, 0, n_splits)
     if t >= 0:
         m_run, l_run, acc = _merge_splits(
             O_part_ptr,
@@ -1122,6 +1162,255 @@ def _sdpa_varlen_reduce_kernel(
         tl.store(
             O_ptr + h_q * stride_oh + t * stride_ot + tl.arange(0, HEAD_DIM),
             out.to(O_ptr.dtype.element_ty),
+        )
+
+
+@triton.jit
+def _group_tile(
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    O_ptr,
+    O_part_ptr,
+    M_part_ptr,
+    L_part_ptr,
+    stride_qh,
+    stride_qt,
+    stride_kr,
+    stride_kc,
+    stride_kh,
+    stride_vr,
+    stride_vc,
+    stride_vh,
+    stride_oh,
+    stride_ot,
+    sm_scale,
+    rows_available,
+    h_kv,
+    q_start,
+    q_len,
+    col,
+    kv_end,
+    unit,
+    split,
+    splits,
+    first_slot,
+    IS_CAUSAL: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+):
+    """Rows [unit * ROWS, unit * ROWS + ROWS) of the full-history segment
+    `(q_start, q_len, col, kv_end)` with every query head of KV head h_kv at
+    once, so each key tile is loaded (and decoded) once for all of them: the
+    split-th of `splits` chunks of the keys its last row sees, into partial
+    slot `first_slot + row * splits + split` of each row, or into the output
+    if `splits` is 1."""
+    offs_m = tl.arange(0, ROWS * BLOCK_G)
+    g = offs_m % BLOCK_G
+    r = unit * ROWS + offs_m // BLOCK_G
+    row_valid = (r < q_len) & (g < NUM_GROUPS)
+    h_q = h_kv * NUM_GROUPS + g
+    t = q_start + r
+    pos = kv_end - q_len + r
+    offs_d = tl.arange(0, HEAD_DIM)
+    q_ptrs = Q_ptr + h_q[:, None] * stride_qh + t[:, None] * stride_qt
+    q = tl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
+
+    r_first = unit * ROWS
+    r_last = tl.minimum(q_len - 1, r_first + ROWS - 1)
+    hi = kv_end - q_len + r_last + 1 if IS_CAUSAL else kv_end
+    # Keys at or past rows_available are never read, whatever kv_end.
+    hi = tl.minimum(hi, rows_available)
+    chunk = tl.cdiv(tl.cdiv(tl.maximum(hi, 0), splits), BLOCK_N) * BLOCK_N
+    start = split * chunk
+    stop = tl.minimum(start + chunk, hi)
+    # Every row of the unit sees the keys below inner_hi, so the tiles there
+    # skip the mask.
+    if IS_CAUSAL:
+        inner_hi = tl.minimum(kv_end - q_len + r_first + 1, stop)
+    else:
+        inner_hi = stop
+
+    m_i = tl.full([ROWS * BLOCK_G], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([ROWS * BLOCK_G], dtype=tl.float32)
+    acc = tl.zeros([ROWS * BLOCK_G, HEAD_DIM], dtype=tl.float32)
+    if KV_FORMAT == _BF16:
+        k_base = K_ptr + col * stride_kc + h_kv * stride_kh
+        v_base = V_ptr + col * stride_vc + h_kv * stride_vh
+    else:
+        # A constant head stride keeps the packed rows' alignment known.
+        k_base = K_ptr + col * stride_kc + h_kv * ROW_WIDTH
+        v_base = V_ptr + col * stride_vc + h_kv * ROW_WIDTH
+    for n0 in tl.range(start, stop, BLOCK_N):
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        n_valid = offs_n < stop
+        k = _load_kv_tile(
+            k_base, offs_n, n_valid, stride_kr, BLOCK_N, HEAD_DIM, KV_FORMAT
+        )
+        qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+        # Rows past the segment stay unmasked: their output is never stored.
+        if n0 + BLOCK_N > inner_hi:
+            visible = n_valid[None, :]
+            if IS_CAUSAL:
+                visible = visible & (offs_n[None, :] <= pos[:, None])
+            qk = tl.where(visible, qk, -float("inf"))
+
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        p = tl.where(m_ij[:, None] > -float("inf"), tl.exp(qk - m_ij[:, None]), 0.0)
+        alpha = tl.where(m_ij > -float("inf"), tl.exp(m_i - m_ij), 0.0)
+        v = _load_kv_tile(
+            v_base, offs_n, n_valid, stride_vr, BLOCK_N, HEAD_DIM, KV_FORMAT
+        )
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_ij
+
+    if splits == 1:
+        out = acc * tl.where(l_i > 0, 1.0 / l_i, 0.0)[:, None]
+        tl.store(
+            O_ptr + h_q[:, None] * stride_oh + t[:, None] * stride_ot + offs_d[None, :],
+            out.to(O_ptr.dtype.element_ty),
+            mask=row_valid[:, None],
+        )
+    else:
+        part = (first_slot + r * splits + split) * (tl.num_programs(1) * NUM_GROUPS)
+        part += h_q
+        # A split that saw no key leaves its partial unread (see the reduce).
+        tl.store(
+            O_part_ptr + part[:, None] * HEAD_DIM + offs_d[None, :],
+            acc,
+            mask=(row_valid & (m_i > -float("inf")))[:, None],
+        )
+        tl.store(M_part_ptr + part, m_i, mask=row_valid)
+        tl.store(L_part_ptr + part, l_i, mask=row_valid)
+
+
+@triton.jit
+def _sdpa_varlen_group_kernel(
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    O_ptr,
+    O_part_ptr,
+    M_part_ptr,
+    L_part_ptr,
+    Info_ptr,
+    Rows_ptr,
+    stride_qh,
+    stride_qt,
+    stride_kr,
+    stride_kc,
+    stride_kh,
+    stride_vr,
+    stride_vc,
+    stride_vh,
+    stride_oh,
+    stride_ot,
+    sm_scale,
+    rows_available,
+    NUM_SEGMENTS: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    GROUP_WORK: tl.constexpr,
+    PROGRAMS: tl.constexpr,
+    MIN_BLOCKS: tl.constexpr,
+    MAX_SPLITS: tl.constexpr,
+    IS_CAUSAL: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    KV_FORMAT: tl.constexpr,
+    ROW_WIDTH: tl.constexpr,
+):
+    # Program (p, h_kv) takes every PROGRAMS-th (unit, split) item of the
+    # step's segments of two or more rows whose rows times keys reach
+    # GROUP_WORK (the decode kernel leaves them): a unit is ROWS of a
+    # segment's rows, a split a chunk of its keys of at least MIN_BLOCKS
+    # tiles, sized on the device so that the items give each program about one
+    # chunk. Each of their rows lists (token, or -1 if not split; first slot;
+    # -splits) at its row of Rows_ptr for the decode kernel's reduce, which
+    # merges these partials.
+    sm_scale = sm_scale.to(tl.float32)
+    stride_kr = stride_kr.to(tl.int64)
+    stride_vr = stride_vr.to(tl.int64)
+    pid = tl.program_id(0)
+    h_kv = tl.program_id(1)
+    offs_s = tl.arange(0, BLOCK_S)
+    s_valid = offs_s < NUM_SEGMENTS
+    seg_q_len = tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0)
+    seg_kv_end = tl.load(Info_ptr + offs_s * 4 + 3, mask=s_valid, other=0)
+    grouped = (seg_q_len > 1) & (seg_q_len * seg_kv_end >= GROUP_WORK)
+    units = tl.where(grouped, tl.cdiv(seg_q_len, ROWS), 0)
+    hi = tl.minimum(seg_kv_end, rows_available)
+    blocks = tl.where(grouped, tl.cdiv(tl.maximum(hi, 0), BLOCK_N), 0)
+    chunk = tl.maximum(tl.cdiv(tl.sum(units * blocks, 0), PROGRAMS), MIN_BLOCKS)
+    splits = tl.minimum(tl.maximum(tl.cdiv(blocks, chunk), 1), MAX_SPLITS)
+    items = units * splits
+    split_rows = tl.where(grouped & (splits > 1), seg_q_len, 0)
+    item_end = tl.cumsum(items, 0)
+    slot_end = tl.cumsum(split_rows * splits, 0)
+    for item in tl.range(pid, tl.sum(items, 0), PROGRAMS):
+        mine = (item >= item_end - items) & (item < item_end)
+        seg = tl.sum(tl.where(mine, offs_s, 0), 0)
+        n_splits = tl.sum(tl.where(mine, splits, 0), 0)
+        local = item - tl.sum(tl.where(mine, item_end - items, 0), 0)
+        first_slot = tl.sum(tl.where(mine, slot_end - split_rows * splits, 0), 0)
+        q_start = tl.load(Info_ptr + seg * 4)
+        q_len = tl.load(Info_ptr + seg * 4 + 1)
+        col = tl.load(Info_ptr + seg * 4 + 2)
+        kv_end = tl.load(Info_ptr + seg * 4 + 3)
+        unit = local // n_splits
+        split = local % n_splits
+        if (split == 0) & (h_kv == 0):
+            r = unit * ROWS + tl.arange(0, ROWS)
+            entry = Rows_ptr + 1 + 3 * (q_start + r)
+            listed = r < q_len
+            tl.store(entry, tl.where(n_splits > 1, q_start + r, -1), mask=listed)
+            tl.store(entry + 1, first_slot + r * n_splits, mask=listed)
+            tl.store(entry + 2, -n_splits, mask=listed)
+        _group_tile(
+            Q_ptr,
+            K_ptr,
+            V_ptr,
+            O_ptr,
+            O_part_ptr,
+            M_part_ptr,
+            L_part_ptr,
+            stride_qh,
+            stride_qt,
+            stride_kr,
+            stride_kc,
+            stride_kh,
+            stride_vr,
+            stride_vc,
+            stride_vh,
+            stride_oh,
+            stride_ot,
+            sm_scale,
+            rows_available,
+            h_kv,
+            q_start,
+            q_len,
+            col,
+            kv_end,
+            unit,
+            split,
+            n_splits,
+            first_slot,
+            IS_CAUSAL,
+            ROWS,
+            BLOCK_N,
+            HEAD_DIM,
+            NUM_GROUPS,
+            BLOCK_G,
+            KV_FORMAT,
+            ROW_WIDTH,
         )
 
 
@@ -1150,6 +1439,22 @@ def _generic_tiles(kv_format, head_dim, scratch=False):
     if scratch:
         return ((64, 64, 4, 2), (64, 32, 4, 2))
     return ((64, 64, 4, 2),)
+
+
+def _group_tiles(kv_format, head_dim):
+    """The group kernel's candidate (BLOCK_M, BLOCK_N, num_warps, num_stages,
+    waves) tiles, from sweeps at H_q 32, H_kv 2, D 128; AOTI compile times
+    them on the device, the first runs everywhere else. BLOCK_M is the most
+    (row, query head) pairs a unit takes, so each key tile is decoded once per
+    BLOCK_M of them; waves are of programs per SM. 128 x 64 tiles over eight
+    warps, one program per SM, are the fastest with Hopper's warpgroup MMA and
+    with mma.sync; four-warp tiles two to an SM are a close second with
+    mma.sync. Each takes at most 70 KB of shared memory per block, within the
+    99 KB some GPUs have; larger units decode less but need more. Above D = 128
+    a 64 x 32 tile keeps that bound."""
+    if head_dim > 128:
+        return ((64, 32, 8, 2, 1),)
+    return ((128, 64, 8, 3, 1), (128, 32, 4, 2, 2), (64, 64, 4, 3, 2))
 
 
 def _decode_tiles(kv_format, head_dim):
@@ -1190,6 +1495,13 @@ def _timing_step(args):
         "seq_info": seq_info,
         "available": held,
     }
+    if args.get("group_work"):
+        # The decode kernel's tiles are timed on rows it takes itself, with
+        # none of the group kernel's partials or row list (traced tensors
+        # under export).
+        step["group_work"] = 0
+        step["group_parts"] = None
+        step["split_rows"] = None
     if args.get("scratch") == 2:
         step["scratch_rows"] = 0
     return step
@@ -1306,6 +1618,9 @@ def _launch_decode(
     kv_format,
     by_segment,
     tiles,
+    group_work=0,
+    group_parts=None,
+    split_rows=None,
     *,
     choice,
 ):
@@ -1313,30 +1628,17 @@ def _launch_decode(
     into ``out`` with the decode kernel at ``tiles[choice]`` (see
     ``_decode_tiles``), and merges their splits: of two candidates, the faster
     on the device at AOTI compile, else the first. With one candidate, or
-    rows by segment, the caller passes ``choice=0``."""
+    rows by segment, the caller passes ``choice=0``. With ``group_work``, the
+    rows the group kernel took (see ``_launch_group``) are left to it, and the
+    reduce merges its ``group_parts`` listed in ``split_rows``."""
     _, Hq, T, D = query.shape
-    rows, _, Hkv, row_width = key.shape
+    _, _, Hkv, row_width = key.shape
     num_segments = seq_info.shape[0]
     groups = Hq // Hkv
     block_s = triton.next_power_of_2(num_segments)
-    # Each decode row takes the base share of the splits that fill two waves
-    # of `programs` per KV head, each over at most _DECODE_BASE_KEYS keys: all
-    # a uniform step needs. A longer row is split on the device by its length
-    # (a long context beside short ones), into at most about `programs` items
-    # whose partials fill at most two waves.
     decode_n, decode_warps, decode_stages = tiles[choice]
-    programs = triton.cdiv(_DECODE_WAVES * _sm_count(query.device), Hkv)
     num_rows = num_segments if by_segment else T
-    # A windowed row sees its window plus, at most, a draft block.
-    keys = min(rows, window + _DECODE_MAX_QUERY) if window else rows
-    base = max(
-        1,
-        min(
-            triton.cdiv(programs, num_rows),
-            triton.cdiv(keys, decode_n),
-            _SPLITK_MAX_SPLITS,
-        ),
-    )
+    programs, base = _decode_splits(query, key, window, num_rows, decode_n)
     base_slots = num_rows * base if base > 1 else 0
     slots = (base_slots + 2 * programs, Hq)
     o_part = torch.empty(slots + (D,), device=query.device, dtype=torch.float32)
@@ -1344,7 +1646,10 @@ def _launch_decode(
     l_part = torch.empty(slots, device=query.device, dtype=torch.float32)
     # With base > 1, num_rows < programs.
     listed = min(programs, num_rows)
-    split_rows = torch.empty(1 + 3 * listed, device=query.device, dtype=torch.int32)
+    if split_rows is None:
+        split_rows = torch.empty(1 + 3 * listed, device=query.device, dtype=torch.int32)
+    elif base == 1:
+        raise ValueError("the group kernel's rows need base splits")
     wrap_triton(_sdpa_varlen_decode_kernel)[(num_rows, Hkv, base)](
         query,
         key,
@@ -1386,6 +1691,7 @@ def _launch_decode(
         BLOCK_G=triton.next_power_of_2(groups),
         KV_FORMAT=kv_format,
         ROW_WIDTH=row_width,
+        GROUP_WORK=group_work,
         num_warps=decode_warps,
         num_stages=decode_stages,
     )
@@ -1395,13 +1701,117 @@ def _launch_decode(
         l_part,
         out,
         split_rows,
+        *(group_parts if group_parts is not None else (o_part, m_part, l_part)),
         out.stride(1),
         out.stride(2),
         HEAD_DIM=D,
         BASE_SPLITS=base,
         BLOCK_B=triton.next_power_of_2(base),
         BLOCK_P=_REDUCE_BLOCK,
+        GROUPED=group_parts is not None,
     )
+
+
+@autotune_launch_param("choice", (0, 1, 2), timing_inputs=_timing_step)
+def _launch_group(
+    query,
+    key,
+    value,
+    out,
+    seq_info,
+    scale,
+    available,
+    is_causal,
+    kv_format,
+    min_work,
+    split_rows,
+    tiles,
+    *,
+    choice,
+):
+    """Writes the rows of a static step's segments of two or more rows and
+    rows times keys of at least ``min_work`` over a full-history layer with
+    the group kernel at ``tiles[choice]`` (see ``_group_tiles``): into ``out``
+    where a unit takes all of a row's keys, else into the partials it returns,
+    which it lists in ``split_rows`` for the decode kernel's reduce to merge
+    (see ``_launch_decode``)."""
+    _, Hq, T, D = query.shape
+    _, _, Hkv, row_width = key.shape
+    num_segments = seq_info.shape[0]
+    groups = Hq // Hkv
+    block_g = triton.next_power_of_2(groups)
+    block_m, block_n, num_warps, num_stages, waves = tiles[choice]
+    rows = max(1, min(triton.next_power_of_2(T), block_m // block_g))
+    programs = triton.cdiv(waves * _sm_count(query.device), Hkv)
+    # The items give each program about one chunk, plus at most one per row
+    # of a split segment, so their rows' partials take at most this many slots.
+    slots = (rows * programs + T, Hq)
+    o_part = torch.empty(slots + (D,), device=query.device, dtype=torch.float32)
+    m_part = torch.empty(slots, device=query.device, dtype=torch.float32)
+    l_part = torch.empty(slots, device=query.device, dtype=torch.float32)
+    wrap_triton(_sdpa_varlen_group_kernel)[(programs, Hkv)](
+        query,
+        key,
+        value,
+        out,
+        o_part,
+        m_part,
+        l_part,
+        seq_info,
+        split_rows,
+        query.stride(1),
+        query.stride(2),
+        key.stride(0),
+        key.stride(1),
+        key.stride(2),
+        value.stride(0),
+        value.stride(1),
+        value.stride(2),
+        out.stride(1),
+        out.stride(2),
+        scale,
+        available,
+        NUM_SEGMENTS=num_segments,
+        BLOCK_S=triton.next_power_of_2(num_segments),
+        GROUP_WORK=min_work,
+        PROGRAMS=programs,
+        MIN_BLOCKS=triton.cdiv(_GROUP_MIN_KEYS, block_n),
+        MAX_SPLITS=_SPLITK_MAX_SPLITS,
+        IS_CAUSAL=is_causal,
+        ROWS=rows,
+        BLOCK_N=block_n,
+        HEAD_DIM=D,
+        NUM_GROUPS=groups,
+        BLOCK_G=block_g,
+        KV_FORMAT=kv_format,
+        ROW_WIDTH=row_width,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    return o_part, m_part, l_part
+
+
+def _decode_splits(query, key, window, num_rows, decode_n):
+    """The decode kernel's programs per KV head and base splits per row.
+
+    Each decode row takes the base share of the splits that fill two waves of
+    `programs` per KV head, each over at most _DECODE_BASE_KEYS keys: all a
+    uniform step needs. A longer row is split on the device by its length (a
+    long context beside short ones), into at most about `programs` items whose
+    partials fill at most two waves."""
+    rows, _, Hkv, _ = key.shape
+    programs = triton.cdiv(_DECODE_WAVES * _sm_count(query.device), Hkv)
+    # A windowed row sees its window plus, at most, a draft block.
+    keys = min(rows, window + _DECODE_MAX_QUERY) if window else rows
+    base = max(
+        1,
+        min(
+            triton.cdiv(programs, num_rows),
+            triton.cdiv(keys, decode_n),
+            _SPLITK_MAX_SPLITS,
+        ),
+    )
+    return programs, base
 
 
 @triton_op("triton::sdpa_varlen", mutates_args={})
@@ -1581,10 +1991,37 @@ def sdpa_varlen(  # noqa: C901
         out = torch.empty_like(query)
     tiles = _decode_tiles(kv_format, D)
     step = (query, key, value, out, seq_info, scale, available)
+    tail = (kv_format, by_segment, tiles)
+    group_tiles = _group_tiles(kv_format, D)
+    if (
+        not by_segment
+        and T > 1
+        and kv_format == KV_FORMAT_Q4_GS32_ZPF16
+        and not window
+        and not ring
+        and all(_decode_splits(query, key, window, T, n)[1] > 1 for n, _, _ in tiles)
+        and all(triton.next_power_of_2(Hq // Hkv) <= m for m, *_ in group_tiles)
+    ):
+        # A static step decodes each row on its own, which would decode the
+        # key tiles of a segment of several rows (a verify step's draft block)
+        # once per row. Over a full-history q4_gs32_zpf16 layer, such a
+        # segment with enough rows times keys takes the group kernel instead,
+        # which decodes each key tile once for all its rows and query heads;
+        # the decode kernel takes the other rows and merges its splits. Its
+        # rows are listed at fixed entries, so each needs base splits: a step
+        # of more rows than the decode kernel has programs runs as before.
+        split_rows = torch.empty(1 + 3 * T, device=query.device, dtype=torch.int32)
+        args = (query, key, value, out, seq_info, scale, available, is_causal)
+        args += (kv_format, _GROUP_MIN_WORK, split_rows, group_tiles)
+        if len(group_tiles) > 1:
+            parts = _launch_group(*args)
+        else:
+            parts = _launch_group(*args, choice=0)
+        tail += (_GROUP_MIN_WORK, parts, split_rows)
     if len(tiles) > 1 and not by_segment:
-        _launch_decode(*step, *mask, kv_format, by_segment, tiles)
+        _launch_decode(*step, *mask, *tail)
     else:
-        _launch_decode(*step, *mask, kv_format, by_segment, tiles, choice=0)
+        _launch_decode(*step, *mask, *tail, choice=0)
     return out
 
 
