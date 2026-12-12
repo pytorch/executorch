@@ -17,7 +17,18 @@ namespace ET_RUNTIME_NAMESPACE {
 
 struct EValue;
 
+template <typename T>
+class BoxedEvalueList;
+
 namespace internal {
+
+// Returns the read-only value-table pointers backing a BoxedEvalueList without
+// materializing unwrapped elements. For BoxedEvalueList<std::optional<Tensor>>,
+// individual entries may be nullptr (the serialized form of None, index -1);
+// for BoxedEvalueList<Tensor>, every entry must be non-null.
+template <typename T>
+executorch::aten::ArrayRef<const EValue*> boxed_evalue_list_elements(
+    const BoxedEvalueList<T>& list);
 
 // Tensor gets proper reference treatment because its expensive to copy in aten
 // mode, all other types are just copied.
@@ -97,6 +108,10 @@ class BoxedEvalueList {
   }
 
  private:
+  template <typename U>
+  friend executorch::aten::ArrayRef<const EValue*>
+  internal::boxed_evalue_list_elements(const BoxedEvalueList<U>& list);
+
   static EValue** checkWrappedVals(EValue** wrapped_vals, int size) {
     ET_CHECK_MSG(wrapped_vals != nullptr, "wrapped_vals cannot be null");
     ET_CHECK_MSG(size >= 0, "size cannot be negative");
@@ -853,6 +868,17 @@ Result<executorch::aten::ArrayRef<T>> BoxedEvalueList<T>::tryGet() const {
   }
   return executorch::aten::ArrayRef<T>{unwrapped_vals_, wrapped_vals_.size()};
 }
+
+namespace internal {
+
+template <typename T>
+inline executorch::aten::ArrayRef<const EValue*> boxed_evalue_list_elements(
+    const BoxedEvalueList<T>& list) {
+  return executorch::aten::ArrayRef<const EValue*>(
+      list.wrapped_vals_.data(), list.wrapped_vals_.size());
+}
+
+} // namespace internal
 
 } // namespace ET_RUNTIME_NAMESPACE
 } // namespace executorch

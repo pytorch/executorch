@@ -52,6 +52,13 @@ static_assert(
     "to size_t, silently disabling the infinite-loop guard.");
 static constexpr size_t kMaxInstructions = ET_MAX_INSTRUCTIONS;
 
+// Validate that non-empty tensor arguments have non-null data pointers before
+// KernelCall and DelegateCall execution. Disable on trusted-model or
+// latency-critical builds via -DET_ENABLE_TENSOR_DATA_VALIDATION=0.
+#ifndef ET_ENABLE_TENSOR_DATA_VALIDATION
+#define ET_ENABLE_TENSOR_DATA_VALIDATION 1
+#endif
+
 /**
  * Runtime state for a backend delegate.
  */
@@ -264,6 +271,12 @@ struct Chain {
   Span<InstructionArgs> argument_lists_;
   /// Each instruction will have one kernel (not for delegate).
   OpFunction* kernels_;
+#if ET_ENABLE_TENSOR_DATA_VALIDATION
+  /// Optional flag array (length num_instructions) marking 3-arg
+  /// executorch_prim::et_view.default instructions whose arg[2] Tensor output
+  /// may arrive with a null data pointer. Null when the chain has none.
+  uint8_t* et_view_instrs_;
+#endif
 };
 
 namespace {
@@ -373,6 +386,95 @@ Result<bool> parse_cond_value(const EValue& cond_value) {
 
   return true;
 }
+
+#if ET_ENABLE_TENSOR_DATA_VALIDATION
+Error validate_tensor_list_evalue(const EValue& value) {
+  const bool optional = value.isListOptionalTensor();
+  const executorch::aten::ArrayRef<const EValue*> elements = optional
+      ? internal::boxed_evalue_list_elements(
+            *value.payload.copyable_union.as_list_optional_tensor_ptr)
+      : internal::boxed_evalue_list_elements(
+            *value.payload.copyable_union.as_tensor_list_ptr);
+  for (const EValue* element : elements) {
+    if (element == nullptr) {
+      if (optional) {
+        continue;
+      }
+      return Error::InvalidState;
+    }
+    if (!element->isTensor()) {
+      if (optional && element->isNone()) {
+        continue;
+      }
+      return Error::InvalidType;
+    }
+    const auto& tensor = element->payload.as_tensor;
+    if (tensor.const_data_ptr() == nullptr && tensor.nbytes() > 0) {
+      return Error::InvalidState;
+    }
+  }
+  return Error::Ok;
+}
+
+ET_NOINLINE Error validate_call_tensor_args(
+    InstructionArgs args,
+    bool exempt_et_view_output
+#if ET_LOG_ENABLED
+    ,
+    size_t* failed_arg_idx
+#endif
+) {
+  for (size_t i = 0; i < args.size(); ++i) {
+    const EValue& arg = *args[i];
+    if (arg.isTensor()) {
+      const auto& tensor = arg.payload.as_tensor;
+      if (ET_UNLIKELY(
+              tensor.const_data_ptr() == nullptr && tensor.nbytes() > 0)) {
+        if (exempt_et_view_output && i == 2) {
+          continue;
+        }
+#if ET_LOG_ENABLED
+        *failed_arg_idx = i;
+#endif
+        return Error::InvalidState;
+      }
+    } else if (ET_UNLIKELY(arg.isTensorList() || arg.isListOptionalTensor())) {
+      Error err = validate_tensor_list_evalue(arg);
+      if (err != Error::Ok) {
+#if ET_LOG_ENABLED
+        *failed_arg_idx = i;
+#endif
+        return err;
+      }
+    }
+  }
+  return Error::Ok;
+}
+
+ET_NOINLINE Error mark_et_view_instr_if_match(
+    const executorch_flatbuffer::Operator* op,
+    MemoryAllocator* method_allocator,
+    size_t num_instructions,
+    size_t instr_idx,
+    uint8_t** et_view_instrs) {
+  const auto* overload = op->overload();
+  if (overload == nullptr ||
+      std::strcmp(op->name()->c_str(), "executorch_prim::et_view") != 0 ||
+      std::strcmp(overload->c_str(), "default") != 0) {
+    return Error::Ok;
+  }
+  if (*et_view_instrs == nullptr) {
+    *et_view_instrs =
+        static_cast<uint8_t*>(method_allocator->allocate(num_instructions, 1));
+    if (*et_view_instrs == nullptr) {
+      return Error::MemoryAllocationFailed;
+    }
+    std::memset(*et_view_instrs, 0, num_instructions);
+  }
+  (*et_view_instrs)[instr_idx] = 1;
+  return Error::Ok;
+}
+#endif // ET_ENABLE_TENSOR_DATA_VALIDATION
 
 } // namespace
 
@@ -867,31 +969,35 @@ Error populate_operator_name(
     const executorch_flatbuffer::Operator* const& op,
     const size_t operator_name_size,
     char* operator_name) {
-  const bool has_overload =
-      op->overload() != nullptr && op->overload()->size() > 0;
+  const auto* name = op->name();
+  const auto* overload = op->overload();
+  const char* overload_cstr = (overload != nullptr && overload->size() > 0)
+      ? overload->c_str()
+      : nullptr;
 
   ET_CHECK_OR_RETURN_ERROR(
-      op->name() != nullptr, InvalidProgram, "Missing operator name");
+      name != nullptr, InvalidProgram, "Missing operator name");
+  const char* name_cstr = name->c_str();
   // Avoid pulling printf formatting code into builds that otherwise omit it.
-  const size_t name_size = strlen(op->name()->c_str());
+  const size_t name_size = strlen(name_cstr);
   const size_t overload_size =
-      has_overload ? strlen(op->overload()->c_str()) : 0;
+      overload_cstr != nullptr ? strlen(overload_cstr) : 0;
   const uint64_t needed_size = static_cast<uint64_t>(name_size) +
-      overload_size + (has_overload ? 1 : 0) + 1;
+      overload_size + (overload_cstr != nullptr ? 1 : 0) + 1;
   ET_CHECK_OR_RETURN_ERROR(
       needed_size <= operator_name_size,
       Internal,
       "Operator name %s%s%s exceeds internal buffer limit of %" ET_PRIsize_t,
-      op->name()->c_str(),
-      has_overload ? "." : "",
-      has_overload ? op->overload()->c_str() : "",
+      name_cstr,
+      overload_cstr != nullptr ? "." : "",
+      overload_cstr != nullptr ? overload_cstr : "",
       operator_name_size);
 
-  memcpy(operator_name, op->name()->c_str(), name_size);
+  memcpy(operator_name, name_cstr, name_size);
   size_t pos = name_size;
-  if (has_overload) {
+  if (overload_cstr != nullptr) {
     operator_name[pos++] = '.';
-    memcpy(operator_name + pos, op->overload()->c_str(), overload_size);
+    memcpy(operator_name + pos, overload_cstr, overload_size);
     pos += overload_size;
   }
   operator_name[pos] = '\0';
@@ -1195,6 +1301,9 @@ Error Method::init(
             Error, "Failed to allocate instruction arg lists for chain %zu", i);
         return Error::MemoryAllocationFailed;
       }
+#if ET_ENABLE_TENSOR_DATA_VALIDATION
+      uint8_t* chain_et_view_instrs = nullptr;
+#endif
 
       // Set up the argument lists ahead of time and store pointers to them to
       // use when the instructions are called
@@ -1241,6 +1350,24 @@ Error Method::init(
               // delayed_error is read after the loop; keep the first error.
               delayed_error = err;
             }
+#if ET_ENABLE_TENSOR_DATA_VALIDATION
+            if (err == Error::Ok && arg_idxs->size() == 3) {
+              Error mark_err = mark_et_view_instr_if_match(
+                  serialization_plan_->operators()->Get(
+                      instr_args_as_KernelCall->op_index()),
+                  method_allocator,
+                  num_instructions,
+                  instr_idx,
+                  &chain_et_view_instrs);
+              if (mark_err != Error::Ok) {
+                ET_LOG(
+                    Error,
+                    "Failed to allocate et_view flags for chain %" ET_PRIsize_t,
+                    i);
+                return mark_err;
+              }
+            }
+#endif
           } break;
           case executorch_flatbuffer::InstructionArguments::DelegateCall: {
             const auto* delegate_call =
@@ -1332,6 +1459,9 @@ Error Method::init(
           s_chain,
           Span<InstructionArgs>(chain_instruction_arg_lists, num_instructions),
           chain_instruction_kernels,
+#if ET_ENABLE_TENSOR_DATA_VALIDATION
+          chain_et_view_instrs,
+#endif
       };
     }
     ET_CHECK_OR_RETURN_ERROR(
@@ -1713,6 +1843,7 @@ Error Method::execute_instruction() {
       (size_t)instructions->size());
 
   auto instruction = instructions->Get(step_state_.instr_idx);
+  const void* instr_args = instruction->instr_args();
   size_t next_instr_idx = step_state_.instr_idx + 1;
   Error err = Error::Ok;
 
@@ -1721,6 +1852,43 @@ Error Method::execute_instruction() {
       EXECUTORCH_SCOPE_PROF("OPERATOR_CALL");
       internal::EventTracerProfileOpScope event_tracer_op_scope =
           internal::EventTracerProfileOpScope(event_tracer_, "OPERATOR_CALL");
+#if ET_ENABLE_TENSOR_DATA_VALIDATION
+      const bool exempt_et_view_output = chain.et_view_instrs_ != nullptr &&
+          chain.et_view_instrs_[step_state_.instr_idx] != 0;
+#if ET_LOG_ENABLED
+      size_t failed_arg_idx = 0;
+      err = validate_call_tensor_args(
+          chain.argument_lists_[step_state_.instr_idx],
+          exempt_et_view_output,
+          &failed_arg_idx);
+#else
+      err = validate_call_tensor_args(
+          chain.argument_lists_[step_state_.instr_idx], exempt_et_view_output);
+#endif
+      if (ET_UNLIKELY(err != Error::Ok)) {
+#if ET_LOG_ENABLED
+        auto op_index =
+            static_cast<const executorch_flatbuffer::KernelCall*>(instr_args)
+                ->op_index();
+        auto op = serialization_plan_->operators()->Get(op_index);
+        const bool has_overload =
+            op->overload() != nullptr && op->overload()->size() > 0;
+        ET_LOG(
+            Error,
+            "KernelCall tensor data validation failed at instruction %" ET_PRIsize_t
+            ":%" ET_PRIsize_t " in operator %s%s%s arg %" ET_PRIsize_t
+            ": 0x%" PRIx32,
+            step_state_.chain_idx,
+            step_state_.instr_idx,
+            op->name()->c_str(),
+            has_overload ? "." : "",
+            has_overload ? op->overload()->c_str() : "",
+            failed_arg_idx,
+            static_cast<uint32_t>(err));
+#endif
+        break;
+      }
+#endif
       // TODO(T147221312): Also expose tensor resizer via the context.
       KernelRuntimeContext context(event_tracer_, temp_allocator_);
       auto args = chain.argument_lists_[step_state_.instr_idx];
@@ -1730,7 +1898,9 @@ Error Method::execute_instruction() {
       if (err != Error::Ok) {
         // We know that instr_args_as_KernelCall is non-null because it was
         // checked at init time.
-        auto op_index = instruction->instr_args_as_KernelCall()->op_index();
+        auto op_index =
+            static_cast<const executorch_flatbuffer::KernelCall*>(instr_args)
+                ->op_index();
         ET_UNUSED auto op = serialization_plan_->operators()->Get(op_index);
         ET_LOG(
             Error,
@@ -1760,7 +1930,8 @@ Error Method::execute_instruction() {
       // We know that instr_args_as_DelegateCall is non-null because it was
       // checked at init time.
       auto delegate_idx =
-          instruction->instr_args_as_DelegateCall()->delegate_index();
+          static_cast<const executorch_flatbuffer::DelegateCall*>(instr_args)
+              ->delegate_index();
       ET_CHECK_OR_RETURN_ERROR(
           static_cast<size_t>(delegate_idx) < n_delegate_,
           Internal,
@@ -1769,14 +1940,39 @@ Error Method::execute_instruction() {
           delegate_idx,
           n_delegate_,
           step_state_.instr_idx);
+      auto delegate_args = chain.argument_lists_[step_state_.instr_idx];
+#if ET_ENABLE_TENSOR_DATA_VALIDATION
+#if ET_LOG_ENABLED
+      size_t failed_arg_idx = 0;
+      err = validate_call_tensor_args(
+          delegate_args, /*exempt_et_view_output=*/false, &failed_arg_idx);
+#else
+      err = validate_call_tensor_args(
+          delegate_args, /*exempt_et_view_output=*/false);
+#endif
+      if (ET_UNLIKELY(err != Error::Ok)) {
+#if ET_LOG_ENABLED
+        ET_LOG(
+            Error,
+            "DelegateCall tensor data validation failed at instruction %" ET_PRIsize_t
+            ":%" ET_PRIsize_t " delegate %" PRIu32 " arg %" ET_PRIsize_t
+            ": 0x%" PRIx32,
+            step_state_.chain_idx,
+            step_state_.instr_idx,
+            delegate_idx,
+            failed_arg_idx,
+            static_cast<uint32_t>(err));
+#endif
+        break;
+      }
+#endif
       BackendExecutionContext backend_execution_context(
           /*event_tracer=*/event_tracer_,
           /*temp_allocator=*/temp_allocator_,
           /*method_name=*/serialization_plan_->name()->c_str(),
           /*scratch_buffers=*/delegates_[delegate_idx].scratch());
       err = delegates_[delegate_idx].Execute(
-          backend_execution_context,
-          chain.argument_lists_[step_state_.instr_idx]);
+          backend_execution_context, delegate_args);
       if (err != Error::Ok) {
         ET_LOG(
             Error,
@@ -1806,7 +2002,8 @@ Error Method::execute_instruction() {
           internal::EventTracerProfileOpScope(event_tracer_, "JF_CALL");
       // We know that instr_args_as_JumpFalseCall is non-null because it was
       // checked at init time.
-      auto jf_call = instruction->instr_args_as_JumpFalseCall();
+      auto jf_call =
+          static_cast<const executorch_flatbuffer::JumpFalseCall*>(instr_args);
       // We know that index is a valid values_ index because it was checked at
       // init time.
       auto index = jf_call->cond_value_index();
@@ -1825,7 +2022,8 @@ Error Method::execute_instruction() {
           internal::EventTracerProfileOpScope(event_tracer_, "MOVE_CALL");
       // We know that instr_args_as_MoveCall is non-null because it was checked
       // at init time.
-      auto move_call = instruction->instr_args_as_MoveCall();
+      auto move_call =
+          static_cast<const executorch_flatbuffer::MoveCall*>(instr_args);
       mutable_value(move_call->move_to()) = get_value(move_call->move_from());
     } break;
     case executorch_flatbuffer::InstructionArguments::FreeCall: {
@@ -1834,7 +2032,8 @@ Error Method::execute_instruction() {
           internal::EventTracerProfileOpScope(event_tracer_, "FREE_CALL");
       // We know that instr_args_as_FreeCall is non-null because it was checked
       // at init time.
-      auto free_call = instruction->instr_args_as_FreeCall();
+      auto free_call =
+          static_cast<const executorch_flatbuffer::FreeCall*>(instr_args);
       auto t = mutable_value(free_call->value_index()).tryToTensor();
       if (!t.ok()) {
         ET_LOG(
