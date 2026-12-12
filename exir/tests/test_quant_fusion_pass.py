@@ -8,11 +8,13 @@
 
 import copy
 import unittest
+from typing import Optional
 
 import torch
 from executorch import exir
-from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig, to_edge
 from executorch.exir.passes.constant_prop_pass import constant_prop_pass
+from executorch.exir.passes.memory_planning_pass import MemoryPlanningPass
 from executorch.exir.passes.quant_fusion_pass import (
     _get_node_value_dict,
     quant_fusion_and_const_prop_pass,
@@ -40,6 +42,37 @@ from torch.testing import FileCheck
 from torchao.quantization.granularity import PerAxis, PerGroup
 from torchao.quantization.quant_api import IntxWeightOnlyConfig, MappingType, quantize_
 from torchao.quantization.utils import compute_error
+
+
+class TorchaoEmbedding(torch.nn.Module):
+    """A torchao quantized embedding with a zero point of 0, which fusion may drop."""
+
+    def __init__(
+        self, bit_width: int = 8, output_dtype: Optional[torch.dtype] = None
+    ) -> None:
+        super().__init__()
+        self.quant_max = 2 ** (bit_width - 1) - 1
+        self.output_dtype = output_dtype
+        self.register_buffer("int_data", torch.ones(2, 4, dtype=torch.int8))
+        self.register_buffer("scale", torch.ones(2, 1))
+        self.register_buffer("zero_point", torch.zeros(2, 1, dtype=torch.int64))
+
+    def weights(self) -> torch.Tensor:
+        return self.int_data
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        dtype_args = () if self.output_dtype is None else (self.output_dtype,)
+        weight = torch.ops.torchao.dequantize_affine(
+            self.weights(),
+            [1, 4],
+            self.scale,
+            self.zero_point,
+            torch.int8,
+            -self.quant_max - 1,
+            self.quant_max,
+            *dtype_args,
+        )
+        return torch.ops.aten.embedding(weight, indices)
 
 
 class TestQuantFusionPass(unittest.TestCase):
@@ -442,6 +475,68 @@ class TestQuantFusionPass(unittest.TestCase):
                 mapping_type=mapping_type,
                 dtype=torch.bfloat16,
             )
+
+    def test_embedding_torchao_non_persistent_zero_point(self) -> None:
+        model = TorchaoEmbedding()
+        model.register_buffer("zero_point", torch.full((2, 1), 3), persistent=False)
+        indices = torch.tensor([0, 1])
+        program = to_edge(export(model, (indices,))).exported_program()
+        fused = quant_fusion_and_const_prop_pass(program).module()
+        self.assertTrue(torch.equal(fused(indices), model(indices)))
+
+    def test_embedding_torchao_buffers_changed_by_another_method(self) -> None:
+        class ReadThroughOp(TorchaoEmbedding):
+            def weights(self) -> torch.Tensor:
+                return self.int_data + 0
+
+        def read_operators(
+            bit_width: int,
+            output_dtype: Optional[torch.dtype],
+            bump_weights: bool,
+            reader: type[TorchaoEmbedding] = TorchaoEmbedding,
+        ) -> list[tuple[str, str]]:
+            class Bump(TorchaoEmbedding):
+                def forward(self, indices: torch.Tensor) -> torch.Tensor:
+                    (self.int_data if bump_weights else self.zero_point).add_(1)
+                    return indices + 1
+
+            indices = (torch.tensor([0, 1]),)
+            methods = {
+                "bump": export(Bump(bit_width, output_dtype), indices),
+                "read": export(reader(bit_width, output_dtype), indices),
+            }
+            program = (
+                to_edge(methods)
+                .to_executorch(
+                    ExecutorchBackendConfig(
+                        memory_planning_pass=MemoryPlanningPass(
+                            share_mutable_buffers=True
+                        ),
+                        do_quant_fusion_and_const_prop=True,
+                    )
+                )
+                .executorch_program
+            )
+            (read,) = [plan for plan in program.execution_plan if plan.name == "read"]
+            return [(op.name, op.overload) for op in read.operators]
+
+        for bit_width, name in ((8, "byte"), (4, "4bit"), (2, "2bit")):
+            for output_dtype, overload in ((None, "out"), (torch.float16, "dtype_out")):
+                with self.subTest(bit_width=bit_width, output_dtype=output_dtype):
+                    # read casts and passes the zero point that bump changes,
+                    # instead of fusing its initial value, 0, which drops it.
+                    self.assertEqual(
+                        read_operators(bit_width, output_dtype, bump_weights=False),
+                        [
+                            ("aten::_to_copy", "out"),
+                            (f"quantized_decomposed::embedding_{name}", overload),
+                        ],
+                    )
+                    if bit_width < 8:
+                        with self.assertRaisesRegex(ValueError, "'int_data'"):
+                            read_operators(bit_width, output_dtype, bump_weights=True)
+                        with self.assertRaisesRegex(ValueError, "must be constant"):
+                            read_operators(bit_width, output_dtype, True, ReadThroughOp)
 
     def _test_embedding_torchao(
         self,

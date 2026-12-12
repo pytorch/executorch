@@ -1964,6 +1964,7 @@ class EdgeProgramManager:
         }
         # Taken before constant folding and lowering, which can hide a use.
         uses = {n: _buffer_uses(p) for n, p in programs.items()} if sharing else {}
+        changed = set().union(*(u[1] for u in uses.values()))
         # An earlier export can fail after some of its methods were planned.
         for memory_planning_pass in planning_passes.values():
             if isinstance(memory_planning_pass, MemoryPlanningPass):
@@ -1975,7 +1976,12 @@ class EdgeProgramManager:
                         "Cannot run do_quant_fusion_and_const_prop on a graph with a backward signature intended for on-device training."
                         " Please set do_quant_fusion_and_const_prop to False in the ExecutorchBackendConfig."
                     )
-                program = quant_fusion_and_const_prop_pass(program)
+                # Do not fold a shared buffer that another method can change into a
+                # method that only reads it. One the method never uses is still removed.
+                used = uses[name][0] & changed if sharing else set()
+                program = quant_fusion_and_const_prop_pass(
+                    program, mutable_buffers=used
+                )
             if config.run_reinplace_pass or config.reinplace_extra_ops:
                 extra = config.reinplace_extra_ops or frozenset()
                 program = reinplace_pass(
