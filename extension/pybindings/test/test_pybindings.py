@@ -4855,6 +4855,67 @@ assert ("torch" in sys.modules) == (case != "kept out")
                     ):
                         executor(host_input)
 
+    def _shared_state_program(self, planner):
+        from executorch.exir import EdgeCompileConfig
+        from executorch.exir.capture._capture import patch_forward
+
+        class SharedState(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.ones(1))
+
+            def forward(self, x):
+                return self.state.add_(1) + x
+
+            def get_state(self, x):
+                return self.state + x
+
+            def set_state(self, x):
+                self.state.copy_(x)
+
+        model, methods = SharedState(), {}
+        for name in ("forward", "get_state", "set_state"):
+            with patch_forward(model, getattr(model, name)):
+                methods[name] = export(model, (torch.zeros(1),), strict=True)
+        exported = to_edge(
+            methods, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).to_executorch(ExecutorchBackendConfig(memory_planning_pass=planner))
+        return exported
+
+    def _check_methods_share_state(self, exported):
+        program = self.load_prog_fn(exported.buffer)
+        # Keep all 3 loaded, so a later load cannot reuse a freed arena that
+        # still holds the state.
+        set_state, forward, get_state = (
+            program.load_method(name) for name in ("set_state", "forward", "get_state")
+        )
+        zero = torch.zeros(1)
+        set_state((torch.full((1,), 5.0),))
+        forward((zero,))
+        self.assertEqual(get_state((zero,))[0].item(), 6.0)
+
+    def test_methods_share_state_in_host_memory(self):
+        self._check_methods_share_state(
+            self._shared_state_program(MemoryPlanningPass(share_mutable_buffers=True))
+        )
+
+    def test_methods_share_state_in_device_memory(self):
+        if "CudaBackend" not in self.runtime._get_registered_backend_names():
+            self.skipTest("needs a build with the CUDA backend linked in")
+        if not torch.cuda.is_available():
+            self.skipTest("needs a visible CUDA device")
+        from executorch.exir.backend.test.device_util import BuffersOnDevicePlanningPass
+
+        torch.cuda.init()
+        exported = self._shared_state_program(
+            BuffersOnDevicePlanningPass({"state"}, share_mutable_buffers=True)
+        )
+        self.assertEqual(exported.executorch_program.version, 1)
+        # Memory id 2 holds the state on the device in every method.
+        for plan in exported.executorch_program.execution_plan:
+            self.assertIn(2, {d.buffer_idx for d in plan.non_const_buffer_device or []})
+        self._check_methods_share_state(exported)
+
     def test_device_planned_method_allocates_on_the_device(self):
         # The other device test covers the refusal. This one covers what the
         # refusal is protecting: on a build that does have a device allocator,
