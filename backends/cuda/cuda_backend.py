@@ -887,6 +887,17 @@ def _reject_offgraph_kv_storage_copy(node, bounded_storages) -> None:
         )
 
 
+def _autotune_tensor_arg_node(codegen, arg, raw_arg):
+    """The IR tensor behind a (non-TMA) autotune kernel argument, as
+    ``PythonWrapperCodegen._get_tensor_arg_ir_node`` (Inductor 2.15 and later)
+    resolves it: the named buffer, else the raw argument."""
+    get_node = getattr(codegen, "_get_tensor_arg_ir_node", None)
+    if get_node is not None:
+        return get_node(arg, raw_arg)
+    buffer = codegen.args_to_buffers.get(arg)
+    return raw_arg if buffer is None else buffer
+
+
 @contextlib.contextmanager
 def _bounded_offgraph_kv_autotune_storage():
     """Autotune over the first rows of the off-graph KV storage, not all of it.
@@ -912,7 +923,10 @@ def _bounded_offgraph_kv_autotune_storage():
     from torch._inductor.virtualized import V
 
     codegen = wrapper.PythonWrapperCodegen
-    orig_storage_arg = codegen._get_autotune_storage_arg
+    # Inductor before 2.15 (the ROCm wheels) has no shared autotune storage:
+    # every tensor argument gets its own example from generate_example_arg_value,
+    # which is bounded below, so only that one needs patching there.
+    orig_storage_arg = getattr(codegen, "_get_autotune_storage_arg", None)
     orig_example = codegen.generate_example_arg_value
     bounded_storages = {}
 
@@ -928,7 +942,7 @@ def _bounded_offgraph_kv_autotune_storage():
         if isinstance(arg_type, torch.dtype) and not isinstance(
             raw_arg, ir.TMADescriptor
         ):
-            node = self._get_tensor_arg_ir_node(arg, raw_arg)
+            node = _autotune_tensor_arg_node(self, arg, raw_arg)
         storage = None if node is None else _offgraph_kv_storage(node)
         if storage is None:
             if node is not None:
@@ -957,12 +971,14 @@ def _bounded_offgraph_kv_autotune_storage():
         )
         return name
 
-    codegen._get_autotune_storage_arg = staticmethod(storage_arg)
+    if orig_storage_arg is not None:
+        codegen._get_autotune_storage_arg = staticmethod(storage_arg)
     codegen.generate_example_arg_value = example_arg_value
     try:
         yield
     finally:
-        codegen._get_autotune_storage_arg = staticmethod(orig_storage_arg)
+        if orig_storage_arg is not None:
+            codegen._get_autotune_storage_arg = staticmethod(orig_storage_arg)
         codegen.generate_example_arg_value = orig_example
 
 
