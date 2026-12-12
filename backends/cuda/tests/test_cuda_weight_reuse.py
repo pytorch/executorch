@@ -15,6 +15,7 @@ from unittest import mock
 import torch
 from executorch.backends.cuda import cuda_weight_collector
 from executorch.backends.cuda.cuda_weight_collector import (
+    AOTI_DEVICE_TYPE_CPU,
     AOTI_DEVICE_TYPE_CUDA,
     CudaWeightCollector,
     decode_cuda_aoti_metadata,
@@ -56,20 +57,89 @@ def _counting_writes():
         yield writes
 
 
-class CudaWeightReuseTest(unittest.TestCase):
+class CudaWeightContentAddressingTest(unittest.TestCase):
+    """Exercise collector storage and manifests without compiling an AOTI library."""
+
+    device = "cpu"
+
     def setUp(self) -> None:
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA required")
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
 
     def _method(self, collector, so_key, weights):
         """One method's preprocess: materialize, then add to the shared store."""
-        with collector.capture(lambda _: AOTI_DEVICE_TYPE_CUDA) as capture:
+        with collector.capture(
+            lambda tensor: (
+                AOTI_DEVICE_TYPE_CUDA if tensor.is_cuda else AOTI_DEVICE_TYPE_CPU
+            )
+        ) as capture:
             artifact = collector.materialize(weights, self.directory.name, capture)
         result = _parent_result(so_key)
         collector.add_preprocess_result(result, artifact, "cuda")
         return artifact, result
+
+    def test_library_local_constants_may_hold_different_data(self) -> None:
+        constant = torch.arange(64, dtype=torch.float32)
+        for other_so, original, changed in (
+            ("so-0", constant, constant + 2),
+            ("so-1", torch.ones(()), torch.zeros(())),
+        ):
+            with self.subTest(other_so=other_so):
+                # Reusing the SO key models byte-identical libraries.
+                collector = CudaWeightCollector()
+                _, first = self._method(
+                    collector,
+                    "so-0",
+                    _weights(_lifted_tensor_constant0=original.to(self.device)),
+                )
+                _, second = self._method(
+                    collector,
+                    other_so,
+                    _weights(_lifted_tensor_constant0=changed.to(self.device)),
+                )
+                collector.finish()
+                for result, so_key, expected in (
+                    (first, "so-0", original),
+                    (second, other_so, changed),
+                ):
+                    manifest = decode_cuda_aoti_metadata(result.processed_bytes)
+                    self.assertEqual(manifest.variants[0].so_blob_key, so_key)
+                    (entry,) = manifest.entries
+                    output = result.data_store_output
+                    storage = output.external_data["aoti_cuda_blob"][entry.storage_key]
+                    self.assertEqual(
+                        _as_bytes(output.buffers[storage.buffer_index]),
+                        expected.numpy().tobytes(),
+                    )
+
+    def test_lifted_constant_prefix_lookalike_is_a_model_weight(self) -> None:
+        collector = CudaWeightCollector()
+        scale = torch.arange(64, dtype=torch.float32, device=self.device)
+        _, first = self._method(
+            collector, "so-0", _weights(_lifted_tensor_constant_scale=scale)
+        )
+        _, second = self._method(
+            collector, "so-1", _weights(_lifted_tensor_constant_scale=scale.clone())
+        )
+        self.assertEqual(
+            decode_cuda_aoti_metadata(first.processed_bytes).entries,
+            decode_cuda_aoti_metadata(second.processed_bytes).entries,
+        )
+        with self.assertRaisesRegex(
+            ValueError, "_lifted_tensor_constant_scale.*with different data"
+        ):
+            self._method(
+                collector, "so-2", _weights(_lifted_tensor_constant_scale=scale + 2)
+            )
+
+
+class CudaWeightReuseTest(CudaWeightContentAddressingTest):
+    device = "cuda"
+
+    def setUp(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA required")
+        super().setUp()
 
     def test_a_storage_shared_by_methods_is_written_once(self) -> None:
         weight = torch.randn(1024, 33, device="cuda")
@@ -156,41 +226,6 @@ class CudaWeightReuseTest(unittest.TestCase):
                     second_result.processed_bytes
                 ).entries[0]
                 self.assertNotEqual(first_key.storage_key, second_key.storage_key)
-
-    def test_library_local_constants_may_hold_different_data(self) -> None:
-        # Each method numbers its own lifted constants.
-        collector = CudaWeightCollector()
-        _, first = self._method(
-            collector,
-            "so-0",
-            _weights(_lifted_tensor_constant0=torch.ones((), device="cuda")),
-        )
-        _, second = self._method(
-            collector,
-            "so-1",
-            _weights(_lifted_tensor_constant0=torch.zeros((), device="cuda")),
-        )
-        collector.finish()
-        store = collector._store
-        values = [
-            _as_bytes(
-                store.buffers[
-                    store.key_to_buffer_idx[
-                        decode_cuda_aoti_metadata(result.processed_bytes)
-                        .entries[0]
-                        .storage_key
-                    ]
-                ]
-            )
-            for result in (first, second)
-        ]
-        self.assertEqual(
-            values,
-            [
-                torch.ones(()).numpy().tobytes(),
-                torch.zeros(()).numpy().tobytes(),
-            ],
-        )
 
     def test_storage_differing_in_two_high_bits_is_rejected(self) -> None:
         weight = torch.arange(3 << 20, dtype=torch.int64, device="cuda")
