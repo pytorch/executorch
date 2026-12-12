@@ -387,4 +387,45 @@ TEST(ThreadPoolTest, ForkedChildReleasesInheritedSharedPthreadpool) {
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
       << "wait status " << status;
 }
+
+TEST(ThreadPoolTest, ForkedChildThreadsShareOneNewThreadpool) {
+  executorch::runtime::runtime_init();
+  auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+  const RestoreThreadCount restore{
+      threadpool, static_cast<uint32_t>(threadpool->get_thread_count())};
+  // A bigger pool takes the child longer to replace, so more threads arrive
+  // while it does.
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  ASSERT_TRUE(threadpool->_unsafe_reset_threadpool(32));
+  for (int i = 0; i < 20; ++i) {
+    const pid_t child = fork();
+    ASSERT_NE(child, -1);
+    if (child == 0) {
+      std::atomic<bool> start{false};
+      std::vector<::executorch::extension::threadpool::ThreadPool*> pools(4);
+      std::vector<std::thread> threads;
+      for (auto& pool : pools) {
+        threads.emplace_back([&start, &pool] {
+          while (!start) {
+          }
+          pool = ::executorch::extension::threadpool::get_threadpool();
+        });
+      }
+      start = true;
+      for (auto& thread : threads) {
+        thread.join();
+      }
+      for (auto* pool : pools) {
+        if (pool == nullptr || pool != pools[0] || pool == threadpool) {
+          std::_Exit(EXIT_FAILURE);
+        }
+      }
+      std::_Exit(EXIT_SUCCESS);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
+        << "child " << i << " wait status " << status;
+  }
+}
 #endif

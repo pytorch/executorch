@@ -10,6 +10,7 @@
 #include <executorch/extension/threadpool/threadpool.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 
 #include <executorch/extension/threadpool/threadpool_guard.h>
@@ -42,7 +43,7 @@ namespace {
 // process' thread-pool, but since those threads don't exist, the thread-pool
 // is corrupt. It's leaked in order to prevent segfaults.
 // Ref: https://github.com/pytorch/pytorch/issues/54752#issuecomment-810315302
-bool leak_corrupted_threadpool = false;
+std::atomic<bool> leak_corrupted_threadpool{false};
 // Incremented in every child that fork() creates.
 size_t fork_generation = 0;
 
@@ -149,8 +150,6 @@ void ThreadPool::run(
       0u);
 }
 
-// get_threadpool is not thread safe due to leak_corrupted_threadpool
-// Make this part threadsafe: TODO(kimishpatel)
 ThreadPool* get_threadpool() {
   executorch::runtime::runtime_init();
 
@@ -211,11 +210,17 @@ ThreadPool* get_threadpool() {
   // @lint-ignore CLANGTIDY facebook-hte-std::call_once
   std::call_once(
       flag, []() { pthread_atfork(nullptr, nullptr, child_atfork); });
-  if ET_UNLIKELY (leak_corrupted_threadpool) {
-    leak_corrupted_threadpool = false;
-    if (auto leaked = threadpool.release()) {
-      auto t = leaked->get_thread_count();
-      threadpool = std::make_unique<ThreadPool>(t);
+  if ET_UNLIKELY (leak_corrupted_threadpool.load(std::memory_order_acquire)) {
+    // Several threads of the child can get here at once, and each must get the
+    // new threadpool, so the flag clears only once it is in place.
+    static std::mutex leak_mutex;
+    std::lock_guard<std::mutex> lock(leak_mutex);
+    if (leak_corrupted_threadpool.load(std::memory_order_relaxed)) {
+      if (auto leaked = threadpool.release()) {
+        auto t = leaked->get_thread_count();
+        threadpool = std::make_unique<ThreadPool>(t);
+      }
+      leak_corrupted_threadpool.store(false, std::memory_order_release);
     }
   }
 #endif
