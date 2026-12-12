@@ -6,6 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file tests it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/util/session_table.h>
 
 #include <executorch/extension/llm/cache/cell_cache.h>
@@ -594,6 +599,8 @@ batching::Token exact_top_p_draw(
     total += std::exp(static_cast<double>(logit - max));
   }
   std::vector<std::pair<float, batching::Token>> sorted;
+  // A reference draw over a test-sized row.
+  // @lint-ignore CLANGTIDY performance-inefficient-vector-operation
   for (size_t v = 0; v < logits.size(); ++v) {
     sorted.emplace_back(logits[v], static_cast<batching::Token>(v));
   }
