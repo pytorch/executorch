@@ -90,7 +90,7 @@ A `Method` or `Module` call releases the GIL while the program runs, so other
 Python threads keep running during a long run. A run keeps the GIL when the
 previous run of the same method took less than Python's switch interval
 (`sys.getswitchinterval()` when the method is loaded or first run, 5 ms by
-default): once another thread holds the GIL, taking it back takes at least that
+default): once another thread holds the GIL, taking it back can take that
 interval, longer than such a run. The first run of a method gives up the GIL.
 Builds with the runtime profiler enabled keep the GIL, since the profiler is not
 thread safe. A run also keeps the GIL when it reads or writes the caller's
@@ -111,7 +111,8 @@ While another Python thread is busy, a call that gives up the GIL waits for it
 to come back, so the calling thread gets less done and the other thread gets
 that time. Methods loaded from one `Program` share memory, so they run one at a
 time. `Module` objects and methods of different programs can run at the same
-time.
+time, except for their XNNPACK parts: by default all XNNPACK programs in the
+process share one workspace, and each XNNPACK run holds its lock.
 
 A result returned with `clone_outputs=False` and a view returned by
 `get_attribute()` share memory with the program, so do not read or write them
