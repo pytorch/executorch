@@ -61,8 +61,10 @@ class OpenvinoBackend final : public ::exr::BackendInterface {
   // before the next OpenVINO call that can fail and before any ov_core_free.
   void log_openvino_message(ov_status_e status) const;
   ov_element_type_e convert_to_openvino_type(exa::ScalarType scalar_type) const;
+  // Wraps data, which holds the elements of tensor, without copying it.
   exr::Result<ov_tensor_t*> create_ov_tensor(
       const exa::Tensor& tensor,
+      void* data,
       bool sizes_in_memory_order) const;
   // Creates a buffer OpenVINO owns and grows for an output whose size can
   // change. It starts with the shape OpenVINO compiled for that output.
