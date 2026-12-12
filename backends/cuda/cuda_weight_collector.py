@@ -23,7 +23,6 @@ from executorch.exir.backend.backend_details import PreprocessResult
 from executorch.exir.tensor import scalar_type_enum
 from torch.multiprocessing.reductions import StorageWeakRef
 
-
 CUDA_AOTI_METADATA_MAGIC = b"ETCUDAFQN0"
 
 AOTI_DEVICE_TYPE_CPU = 0
@@ -51,6 +50,7 @@ class CudaWeightArtifact:
     # from the same CPU source view is not re-read: that relies on the source
     # not changing between methods in ways its version counter misses.
     stored: Set[str] = field(default_factory=set)
+    edge_lifted_constants: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -97,6 +97,7 @@ class _MovedSource:
 class _CudaWeightCapture:
     collector: "CudaWeightCollector"
     device_type_for_weight: Callable[[torch.Tensor], int]
+    edge_lifted_constants: frozenset[str] = frozenset()
     artifact: Optional[CudaWeightArtifact] = None
     # This method's moved storage -> the CPU source it was copied from. The
     # StorageWeakRefs (which hash and compare by address) keep both storage
@@ -244,11 +245,8 @@ def _storage_key(
     return f"cuda_fqn_weight:{device}:{fqn}"
 
 
-def _is_aoti_library_local_fqn(fqn: str) -> bool:
-    # PyTorch assigns this prefix to TensorConstant entries that do not have a
-    # model-level FQN. The numbering restarts in every independently compiled
-    # AOTI library, so the library key is part of their global identity.
-    return fqn.startswith("_tensor_constant")
+def _is_aoti_library_local_fqn(fqn: str, edge_lifted_constants: frozenset[str]) -> bool:
+    return fqn.startswith("_tensor_constant") or fqn in edge_lifted_constants
 
 
 def _is_offgraph_kv_fqn(fqn: str) -> bool:
@@ -464,10 +462,15 @@ class CudaWeightCollector:
 
     @contextlib.contextmanager
     def capture(
-        self, device_type_for_weight: Callable[[torch.Tensor], int]
+        self,
+        device_type_for_weight: Callable[[torch.Tensor], int],
+        *,
+        edge_lifted_constants: frozenset[str] = frozenset(),
     ) -> Iterator[_CudaWeightCapture]:
         previous = getattr(self._active, "current", None)
-        capture = _CudaWeightCapture(self, device_type_for_weight)
+        capture = _CudaWeightCapture(
+            self, device_type_for_weight, edge_lifted_constants
+        )
         self._active.current = capture
         try:
             yield capture
@@ -578,7 +581,12 @@ class CudaWeightCollector:
             )
 
         trim_host_memory()
-        return CudaWeightArtifact(entries=entries, storages=storages, stored=stored)
+        return CudaWeightArtifact(
+            entries=entries,
+            storages=storages,
+            stored=stored,
+            edge_lifted_constants=capture.edge_lifted_constants,
+        )
 
     def _write_or_reuse_storage(
         self,
@@ -595,7 +603,9 @@ class CudaWeightCollector:
             raise RuntimeError(f"Duplicate CUDA FQN weight key for {fqn!r}")
         # Library-local constants are keyed per shared library, so only FQN
         # weights can match an earlier method's storage.
-        shareable = tensor.is_cuda and not _is_aoti_library_local_fqn(fqn)
+        shareable = tensor.is_cuda and not _is_aoti_library_local_fqn(
+            fqn, capture.edge_lifted_constants
+        )
         first = self._stored_storages.get(storage_key)
         moved = (
             capture.moved_sources.get(StorageWeakRef(tensor.untyped_storage()))
@@ -697,7 +707,7 @@ class CudaWeightCollector:
         serialized_entries = []
         for entry in artifact.entries:
             data = artifact.storages.get(entry.storage_key)
-            if _is_aoti_library_local_fqn(entry.fqn):
+            if _is_aoti_library_local_fqn(entry.fqn, artifact.edge_lifted_constants):
                 entry = replace(
                     entry,
                     storage_key=_storage_key(
@@ -709,8 +719,11 @@ class CudaWeightCollector:
                 # key carries the content: another program's file then fails to
                 # load instead of running this program with its weights.
                 content_key = f"{entry.storage_key}:{data.sha256().hex()}"
+                # An identical SO can carry different Edge-lifted constants.
+                # Keep the existing check for all other weights.
                 if (
-                    self._content_keys.setdefault(entry.storage_key, content_key)
+                    entry.fqn not in artifact.edge_lifted_constants
+                    and self._content_keys.setdefault(entry.storage_key, content_key)
                     != content_key
                 ):
                     data.close()

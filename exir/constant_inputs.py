@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from torch.export import ExportedProgram
 from torch.fx import Node
 
+EDGE_LIFTED_TENSOR_CONSTANT_META = "edge_lifted_tensor_constant"
+
 
 @dataclass(frozen=True)
 class ConstantInputs:

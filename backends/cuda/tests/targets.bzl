@@ -960,9 +960,12 @@ def define_common_targets(is_fbcode = False):
         ],
         deps = [
             "//caffe2:torch",
+            "//executorch/backends/aoti:aoti_backend",
             "//executorch/backends/cuda:cuda_backend",
             "//executorch/backends/cuda:cuda_partitioner",
             "//executorch/exir:lib",
+            "//executorch/exir/passes:remove_mixed_type_operators",
+            "//executorch/exir/passes:scalar_to_tensor_pass",
         ],
         keep_gpu_sections = True,
         remote_execution = re_test_utils.remote_execution(
