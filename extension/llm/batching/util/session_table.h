@@ -119,6 +119,23 @@ enum class ET_EXPERIMENTAL SamplingCuts {
   kTopKThenTopP,
 };
 
+// What kTopKThenTopP draws reuse from one draw to the next.
+struct ET_EXPERIMENTAL SamplingScratch {
+  std::vector<std::pair<float, Token>> candidates;
+  std::vector<double> weights;
+  std::vector<float> dense;
+};
+
+// The kTopKThenTopP draw at `coin`, in [0, 1), from one row of logits.
+// `params.temperature` must be finite; at or below 0 the draw is the greedy
+// token, the first of the highest logits.
+ET_EXPERIMENTAL Token draw_top_k_then_top_p(
+    const float* logits,
+    std::int32_t vocab_size,
+    const SamplingParams& params,
+    float coin,
+    SamplingScratch& scratch);
+
 class ET_EXPERIMENTAL SessionTable {
  public:
   // `control` must outlive the table. `max_sessions` counts every resident
@@ -218,8 +235,7 @@ class ET_EXPERIMENTAL SessionTable {
   const std::int32_t vocab_size_;
   const SamplingDraws draws_;
   const SamplingCuts cuts_;
-  // kTopKThenTopP's candidates, reused across draws.
-  std::vector<std::pair<float, Token>> candidates_;
+  SamplingScratch scratch_;
   SessionId next_session_ = 1;
   std::unordered_map<SessionId, Session> sessions_;
 };
