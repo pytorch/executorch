@@ -220,7 +220,8 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         config.max_sessions,
         state->max_session_tokens,
         state->vocab_size,
-        batching::util::SamplingDraws::kPositional);
+        batching::util::SamplingDraws::kPositional,
+        batching::util::SamplingCuts::kTopKThenTopP);
 
     state->guard = std::make_unique<cache::InstallGuard>(state->cache);
     executorch::runtime::BackendOptions<1> options;
