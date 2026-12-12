@@ -591,6 +591,86 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
             self.assertTrue(torch.equal(method.execute([x, mask])[0], model(x, mask)))
 
 
+class TestMLXPartitionerEmptyArgReduce(unittest.TestCase):
+    def test_empty_input_gives_empty_indices(self):
+        # MLX rejects argmax and argmin on an empty array. Every dynamic dim
+        # here accepts 0 at run time, even though export records a min of 2
+        # for Dim.AUTO and Dim.DYNAMIC. argmin uses keepdim and a negative dim,
+        # which each take their own path in empty_arg_reduce. The reductions of
+        # x.t() reduce dim 0, so a helper that always drops the last dim fails.
+        class ArgMaxMin(nn.Module):
+            def forward(self, x):
+                return (
+                    x.argmax(1),
+                    x.argmin(-1, keepdim=True),
+                    x.t().argmax(0),
+                    x.t().argmin(0, keepdim=True),
+                )
+
+        model = ArgMaxMin()
+        for size, dim in (
+            ((0, 3), None),
+            ((4, 3), Dim("batch", max=16)),
+            ((4, 3), Dim.AUTO(max=16)),
+            ((4, 3), Dim.DYNAMIC(max=16)),
+        ):
+            with self.subTest(size=size, dim=dim):
+                ep = export(
+                    model,
+                    (torch.randn(size),),
+                    dynamic_shapes=None if dim is None else {"x": {0: dim}},
+                    strict=False,
+                )
+                program = to_edge_transform_and_lower(
+                    ep, partitioner=[MLXPartitioner()]
+                ).to_executorch()
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for run_size in sorted({(0, 3), size}):
+                    x = torch.randn(run_size)
+                    # One output per op, so a wrong shape from any op fails.
+                    for out, ref in zip(method.execute([x]), model(x), strict=True):
+                        self.assertTrue(torch.equal(out, ref))
+
+    def test_empty_reduced_dim_raises(self):
+        # Eager raises when the reduced dim is 0, so the delegate must too.
+        # One op per program, so an op cannot pass because another one raised.
+        class Op(nn.Module):
+            def __init__(self, op_fn):
+                super().__init__()
+                self.op_fn = op_fn
+
+            def forward(self, x):
+                return self.op_fn(x)
+
+        for name, op_fn in (
+            ("argmax", lambda x: x.argmax(1)),
+            ("argmin", lambda x: x.argmin(-1, keepdim=True)),
+        ):
+            with self.subTest(op=name):
+                model = Op(op_fn)
+                ep = export(
+                    model,
+                    (torch.randn(4, 3),),
+                    dynamic_shapes={"x": {1: Dim("n", max=16)}},
+                    strict=False,
+                )
+                program = to_edge_transform_and_lower(
+                    ep, partitioner=[MLXPartitioner()]
+                ).to_executorch()
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for size in ((4, 1), (4, 3)):
+                    x = torch.randn(size)
+                    self.assertTrue(torch.equal(method.execute([x])[0], model(x)))
+                with self.assertRaisesRegex(RuntimeError, "Cannot .* reduce"):
+                    method.execute([torch.randn(4, 0)])
+
+
 class TestMLXPartitionerCpuFallback(unittest.TestCase):
     def test_descending_sort_runs_on_the_cpu(self):
         class Sort(nn.Module):
