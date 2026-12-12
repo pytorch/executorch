@@ -106,6 +106,13 @@ python -m executorch.examples.models.muse_glimmer.export.export_solo --torchao a
 Helion at `90bede6d5` on main captures the kernels the target pins. Other
 Helion revisions may capture different code.
 
+Such a program carries the operator's lowering beside the kernels, so a
+process can run it without them: with `ET_MLX_ENABLE_HELION_LINEAR_KERNELS=0`,
+every linear runs the operator's lowering (unset, or any other value, runs the
+kernels where the GPU matches). Set it before the process loads the program:
+the runtime reads it once per process, the first time a program asks, and for
+kernels of GPUs without NAX that is the load's init chain.
+
 ## Tests
 
 `test/test_helion.py` covers the registry with stub kernels and the reference

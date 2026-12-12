@@ -18,9 +18,15 @@ does.
     python -m pytest examples/models/muse-glimmer/tests/test_helion_8da4w_kernels.py
 """
 
+import argparse
 import ast
+import importlib
 import importlib.util
+import os
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
 import torch
 from executorch.backends.mlx.helion.test.test_packed_8da4w_kernels import (
@@ -57,6 +63,60 @@ class M5Max8da4wTargetTest(unittest.TestCase):
                     self.assertEqual(module, m5_max_8da4w.KERNEL_MODULE)
                     self.assertIn(kernel, defs, launch["kernel"])
                     self.assertIn("block_sizes", launch["config"])
+
+    def test_export_captures_the_target_pinned_for_its_gpu(self):
+        from executorch.backends.mlx.helion.tools import (
+            generate_packed_int4_kernels as gen,
+        )
+        from executorch.examples.models.muse_glimmer.export import common
+
+        m5 = common.HELION_8DA4W_TARGETS["Apple M5 Max"]
+        self.assertEqual(m5, m5_max_8da4w.__name__)
+        self.assertEqual(m5_max_8da4w.GPU, "Apple M5 Max")
+        self.assertRegex(m5_max_8da4w.HELION, "^[0-9a-f]{40}$")
+        self.assertEqual(common.helion_8da4w_target("auto", "Apple M5 Max"), m5)
+        with self.assertRaisesRegex(ValueError, "no 8da4w Helion target"):
+            common.helion_8da4w_target("auto", "Apple M3 Pro")
+        # The capture checks the imported target's own pins, by whatever name
+        # it was imported (muse-glimmer reaches the same file, where it exists).
+        targets = [m5_max_8da4w]
+        try:
+            targets.append(
+                importlib.import_module(m5.replace("muse_glimmer", "muse-glimmer"))
+            )
+        except ImportError:
+            pass
+        with mock.patch.object(gen, "helion_commit", return_value=m5_max_8da4w.HELION):
+            for target in targets:
+                with self.subTest(target=target.__name__):
+                    gen.check_capture(target, "Apple M5 Max")
+                    with self.assertRaisesRegex(
+                        RuntimeError, "pinned for Apple M5 Max"
+                    ):
+                        gen.check_capture(target, "Apple M4 Max")
+        with mock.patch.object(gen, "helion_commit", return_value="0" * 40):
+            with self.assertRaisesRegex(RuntimeError, "pins Helion"):
+                gen.check_capture(m5_max_8da4w, "Apple M5 Max")
+
+    def test_export_takes_helion_kernels_on_mlx_only(self):
+        """Off MLX the flag is refused before MLX is imported or a kernels
+        file is written."""
+        from executorch.examples.models.muse_glimmer.export import common
+
+        parser = argparse.ArgumentParser()
+        with tempfile.TemporaryDirectory() as d:
+            args = argparse.Namespace(
+                torchao_helion_kernels="auto", backend="cuda", output_dir=d
+            )
+            with mock.patch.object(
+                parser, "error", side_effect=SystemExit
+            ) as error, mock.patch.dict(sys.modules, {"mlx": None, "mlx.core": None}):
+                with self.assertRaises(SystemExit):
+                    common.load_torchao_helion_kernels(parser, args, d)
+            error.assert_called_once_with(
+                "--torchao-helion-kernels needs --backend mlx."
+            )
+            self.assertEqual(os.listdir(d), [])
 
     @unittest.skipUnless(CAPTURE, "needs Helion and an MPS device")
     def test_pipelines_match_formula(self):
