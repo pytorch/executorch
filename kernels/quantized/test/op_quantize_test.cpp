@@ -22,6 +22,7 @@ using executorch::aten::Tensor;
 using torch::executor::native::quantize_per_channel_out;
 using torch::executor::native::quantize_per_tensor_out;
 using torch::executor::native::quantize_per_tensor_tensor_args_out;
+using torch::executor::native::quantize_per_token_out;
 using torch::executor::testing::TensorFactory;
 
 /// A generic smoke test that works for any dtype that supports ones() and
@@ -70,6 +71,7 @@ void test_input_dtype() {
 TEST(OpQuantizeOutTest, AllInputDtypesSupported) {
   test_input_dtype<ScalarType::Float>();
   test_input_dtype<ScalarType::Half>();
+  test_input_dtype<ScalarType::BFloat16>();
   test_input_dtype<ScalarType::Double>();
 }
 
@@ -208,6 +210,7 @@ TEST(OpQuantizeOutTest, NonFiniteValuesHaveDeterministicOutputs) {
   test_non_finite_values<ScalarType::Float, ScalarType::Bits16>();
   test_non_finite_values<ScalarType::Float, ScalarType::Int>();
   test_non_finite_values<ScalarType::Half, ScalarType::Char>();
+  test_non_finite_values<ScalarType::BFloat16, ScalarType::Char>();
   test_non_finite_values<ScalarType::Double, ScalarType::Char>();
 }
 
@@ -468,6 +471,305 @@ TEST(OpQuantizeOutTest, QuantizePerChannelDifferentInputTypes) {
       input, scale, zero_point, 1, quant_min, quant_max, ScalarType::Char, out);
 
   EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST(OpQuantizeOutTest, QuantizePerChannelBFloat16Input) {
+  TensorFactory<ScalarType::BFloat16> tf_bf16;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  Tensor input = tf_bf16.full({2, 2}, 3);
+  Tensor scale = tf_double.make({2}, {0.5, 1.0});
+  Tensor zero_point = tf_long.make({2}, {0, 10});
+  int64_t quant_min = -128;
+  int64_t quant_max = 127;
+
+  TensorFactory<ScalarType::Char> tfo;
+  Tensor out = tfo.zeros({2, 2});
+  // Channel 0: 3 / 0.5 + 0 = 6
+  // Channel 1: 3 / 1.0 + 10 = 13
+  Tensor expected = tfo.make({2, 2}, {6, 13, 6, 13});
+  quantize_per_channel_out(
+      input, scale, zero_point, 1, quant_min, quant_max, ScalarType::Char, out);
+
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
+template <ScalarType INPUT_DTYPE>
+void test_scale_reciprocal_precision() {
+  TensorFactory<INPUT_DTYPE> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  // With 1.0 / scale taken in double, 3 * (1 / 0.24) is 12.5 and rounds to 12,
+  // as in eager. The reciprocal of the float-rounded scale gives 12.500001.
+  Tensor out = tfo.zeros({1});
+  quantize_per_tensor_out(
+      tf.make({1}, {3}), 0.24, 0, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.make({1}, {12}));
+
+  out = tfo.zeros({1});
+  quantize_per_channel_out(
+      tf.make({1}, {3}),
+      tf_double.make({1}, {0.24}),
+      tf_long.make({1}, {0}),
+      0,
+      -128,
+      127,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(out, tfo.make({1}, {12}));
+
+  // The eager per-channel op multiplies by a float64 tensor: 13 * (1 / 0.208)
+  // is 62.5 in double and rounds to 62. Per tensor the product is taken in
+  // float, 62.500004, and rounds to 63. Sixteen values reach a vectorized
+  // path.
+  out = tfo.zeros({1, 16});
+  quantize_per_channel_out(
+      tf.full({1, 16}, 13),
+      tf_double.make({1}, {0.208}),
+      tf_long.make({1}, {0}),
+      0,
+      -128,
+      127,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(out, tfo.full({1, 16}, 62));
+
+  out = tfo.zeros({1, 16});
+  quantize_per_tensor_out(
+      tf.full({1, 16}, 13), 0.208, 0, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({1, 16}, 63));
+}
+
+TEST(OpQuantizeOutTest, ScaleReciprocalPrecision) {
+  test_scale_reciprocal_precision<ScalarType::Float>();
+  test_scale_reciprocal_precision<ScalarType::BFloat16>();
+}
+
+template <ScalarType INPUT_DTYPE>
+void test_quantize_per_channel_channels_last() {
+  TensorFactory<INPUT_DTYPE> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  Tensor input = tf.channels_last_like(tf.ones({1, 2, 1, 2}));
+  Tensor scale = tf_double.make({2}, {1.0, 0.5});
+  Tensor zero_point = tf_long.make({2}, {0, 0});
+  Tensor out = tfo.channels_last_like(tfo.zeros({1, 2, 1, 2}));
+  // Channel 0: 1 / 1.0 = 1, channel 1: 1 / 0.5 = 2
+  Tensor expected =
+      tfo.channels_last_like(tfo.make({1, 2, 1, 2}, {1, 1, 2, 2}));
+  quantize_per_channel_out(
+      input, scale, zero_point, 1, -128, 127, ScalarType::Char, out);
+
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST(OpQuantizeOutTest, QuantizePerChannelChannelsLast) {
+  test_quantize_per_channel_channels_last<ScalarType::Float>();
+  test_quantize_per_channel_channels_last<ScalarType::BFloat16>();
+}
+
+#ifndef USE_ATEN_LIB
+// A portable tensor built without a dim order or strides is contiguous.
+TEST(OpQuantizeOutTest, InputWithoutLayoutMetadata) {
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  float data[4] = {1, 1, 1, 1};
+  executorch::aten::SizesType sizes[2] = {2, 2};
+  executorch::aten::TensorImpl impl(ScalarType::Float, 2, sizes, data);
+  Tensor input(&impl);
+  Tensor scale = tf_double.make({2}, {1.0, 0.5});
+  Tensor zero_point = tf_long.make({2}, {0, 0});
+
+  Tensor out = tfo.zeros({2, 2});
+  quantize_per_channel_out(
+      input, scale, zero_point, 0, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.make({2, 2}, {1, 1, 2, 2}));
+
+  out = tfo.zeros({2, 2});
+  quantize_per_channel_out(
+      input, scale, zero_point, 1, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.make({2, 2}, {1, 2, 1, 2}));
+
+  out = tfo.zeros({2, 2});
+  quantize_per_token_out(
+      input, scale, zero_point, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.make({2, 2}, {1, 1, 2, 2}));
+
+  out = tfo.zeros({2, 2});
+  quantize_per_tensor_out(input, 0.5, 0, -128, 127, ScalarType::Char, out);
+  EXPECT_TENSOR_EQ(out, tfo.full({2, 2}, 2));
+}
+#endif
+
+template <ScalarType INPUT_DTYPE>
+void test_quantize_per_token() {
+  TensorFactory<INPUT_DTYPE> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  // The eager per-token op adds the zero point before rounding: 0.5 + 1 rounds
+  // to 2, where rounding first would give 0 + 1.
+  Tensor out = tfo.zeros({1, 1});
+  quantize_per_token_out(
+      tf.make({1, 1}, {0.5}),
+      tf_double.make({1, 1}, {1.0}),
+      tf_long.make({1, 1}, {1}),
+      -128,
+      127,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(out, tfo.make({1, 1}, {2}));
+
+  // Nine values per token reach a vectorized path and its scalar tail. In the
+  // second token, 13 * (1 / 0.208) is 62.5 in double and 62.500004 in float.
+  out = tfo.zeros({2, 9});
+  quantize_per_token_out(
+      tf.make(
+          {2, 9},
+          {0.5,
+           1.5,
+           2.5,
+           -0.5,
+           13,
+           3,
+           -1.5,
+           200,
+           -200,
+           13,
+           13,
+           13,
+           13,
+           13,
+           13,
+           13,
+           13,
+           13}),
+      tf_double.make({2}, {1.0, 0.208}),
+      tf_long.make({2}, {1, 0}),
+      -128,
+      127,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(
+      out,
+      tfo.make(
+          {2, 9},
+          {2,
+           2,
+           4,
+           0,
+           14,
+           4,
+           0,
+           127,
+           -128,
+           62,
+           62,
+           62,
+           62,
+           62,
+           62,
+           62,
+           62,
+           62}));
+
+  // 512 values reach the parallel path, with a Byte output.
+  TensorFactory<ScalarType::Byte> tfo_byte;
+  std::vector<double> scales = {0.5, 1.0, 0.208, 2.0, 0.25, 4.0, 0.125, 8.0};
+  std::vector<int64_t> zero_points = {0, 1, 2, 3, 4, 5, 6, 7};
+  std::vector<uint8_t> expected(512);
+  for (int i = 0; i < 512; ++i) {
+    const int token = i / 64;
+    const double rounded = std::nearbyint(13 * (1.0 / scales[token]) + token);
+    expected[i] = static_cast<uint8_t>(std::min(255.0, rounded));
+  }
+  Tensor out_byte = tfo_byte.zeros({8, 64});
+  quantize_per_token_out(
+      tf.full({8, 64}, 13),
+      tf_double.make({8}, scales),
+      tf_long.make({8}, zero_points),
+      0,
+      255,
+      ScalarType::Byte,
+      out_byte);
+  EXPECT_TENSOR_EQ(out_byte, tfo_byte.make({8, 64}, expected));
+}
+
+TEST(OpQuantizeOutTest, QuantizePerToken) {
+  test_quantize_per_token<ScalarType::Float>();
+  test_quantize_per_token<ScalarType::BFloat16>();
+}
+
+TEST(OpQuantizeOutTest, QuantizePerTokenNonFiniteValues) {
+  TensorFactory<ScalarType::Float> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+
+  // NaN maps to the zero point, as in the per-tensor and per-channel ops.
+  Tensor out = tfo.zeros({1, 9});
+  quantize_per_token_out(
+      tf.make({1, 9}, {nan, inf, -inf, 1, nan, inf, -inf, 1, nan}),
+      tf_double.make({1}, {1.0}),
+      tf_long.make({1}, {5}),
+      -128,
+      127,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(
+      out, tfo.make({1, 9}, {5, 127, -128, 6, 5, 127, -128, 6, 5}));
+}
+
+template <ScalarType INPUT_DTYPE>
+void test_quantize_per_token_channels_last() {
+  TensorFactory<INPUT_DTYPE> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  // A token spans the last dimension, so here each channel is one token.
+  Tensor out = tfo.channels_last_like(tfo.zeros({1, 2, 1, 2}));
+  quantize_per_token_out(
+      tf.channels_last_like(tf.ones({1, 2, 1, 2})),
+      tf_double.make({2}, {1.0, 0.5}),
+      tf_long.make({2}, {0, 0}),
+      -128,
+      127,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(
+      out, tfo.channels_last_like(tfo.make({1, 2, 1, 2}, {1, 1, 2, 2})));
+
+  // With the token index as zero point, each output is 1 + its token.
+  out = tfo.channels_last_like(tfo.zeros({2, 2, 2, 3}));
+  quantize_per_token_out(
+      tf.channels_last_like(tf.ones({2, 2, 2, 3})),
+      tf_double.make({8}, {1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}),
+      tf_long.make({8}, {0, 1, 2, 3, 4, 5, 6, 7}),
+      -128,
+      127,
+      ScalarType::Char,
+      out);
+  EXPECT_TENSOR_EQ(
+      out,
+      tfo.channels_last_like(
+          tfo.make({2, 2, 2, 3}, {1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4,
+                                  5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8})));
+}
+
+TEST(OpQuantizeOutTest, QuantizePerTokenChannelsLast) {
+  test_quantize_per_token_channels_last<ScalarType::Float>();
+  test_quantize_per_token_channels_last<ScalarType::BFloat16>();
 }
 
 TEST(OpQuantizeOutTest, QuantizePerChannelDifferentOutputTypes) {
@@ -1004,14 +1306,14 @@ TEST(OpQuantizeOutTest, VeryLargePerChannel2DUInt8) {
   // Compute expected values
   std::vector<uint8_t> expected_data(total_elements);
   for (int ch = 0; ch < num_channels; ch++) {
-    float inv_scale = 1.0f / static_cast<float>(scales[ch]);
+    double inv_scale = 1.0 / scales[ch];
     int64_t ch_zero_point = zero_points[ch];
 
     for (int i = 0; i < block_size; i++) {
       int idx = ch * block_size + i;
-      float val = input_data[idx] * inv_scale;
+      double val = input_data[idx] * inv_scale;
       // Clamp before converting to avoid overflow
-      val = std::max(-1000.0f, std::min(1000.0f, val));
+      val = std::max(-1000.0, std::min(1000.0, val));
       int32_t qval = static_cast<int32_t>(std::nearbyint(val)) +
           static_cast<int32_t>(ch_zero_point);
 
