@@ -151,11 +151,34 @@ def kernels_reached(graph, chain):
     return names
 
 
+def gates(graph, node_name):
+    """The IfNodes on a value a node_name node writes, each with its chain."""
+    chains = [c["instructions"] for c in graph["instruction_chains"]]
+    values = [n["out"] for c in chains for n in c if n.get("op_name") == node_name]
+    return [
+        (i, n)
+        for i, c in enumerate(chains)
+        for n in c
+        if n.get("op_name") == "IfNode" and n["cond"] in values
+    ]
+
+
+def switch_gate(graph):
+    """The main chain's IfNode on the process's Helion linear kernels switch."""
+    main = graph.get("main_chain_idx", 0)
+    (gate,) = (
+        n for c, n in gates(graph, "HelionLinearKernelsEnabledNode") if c == main
+    )
+    return gate
+
+
 def device_gate(graph):
-    """The main chain's IfNode on the runtime's NAX check."""
-    main = graph["instruction_chains"][graph.get("main_chain_idx", 0)]["instructions"]
-    nax = [n["out"] for n in main if n.get("op_name") == "DeviceHasNaxNode"]
-    (gate,) = (n for n in main if n.get("op_name") == "IfNode" and n["cond"] in nax)
+    """The IfNode on the runtime's NAX check that the switch's on side runs."""
+    (gate,) = (
+        n
+        for c, n in gates(graph, "DeviceHasNaxNode")
+        if c == switch_gate(graph)["then_chain_idx"]
+    )
     return gate
 
 
@@ -178,15 +201,18 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
         # Each Helion branch runs the operator's activation codes, then its
         # kernel, behind the rows check and an exact check per row count.
         # Every other row count jumps to the operator's own lowering of the
-        # same linear, emitted once, which the device branch also selects. At
-        # load, on GPUs with NAX, the operator's group-major coefficients.
+        # same linear, emitted once, which the device branch and the process
+        # switch also select. At load, on GPUs with NAX, the operator's
+        # group-major coefficients.
         operator = node_counts(OperatorLinear())
         self.load(KERNELS)
         counts = node_counts(Linear())
         self.assertEqual(
             counts.get("MetalKernelNode"), 2 * 2 + operator["MetalKernelNode"]
         )
-        self.assertEqual(counts.get("IfNode"), 1 + 2 + 1 + 1 + 1 + operator["IfNode"])
+        self.assertEqual(
+            counts.get("IfNode"), 1 + 2 + 1 + 1 + 1 + 1 + operator["IfNode"]
+        )
 
     def test_kernels_and_operator_read_one_copy_of_the_codes(self):
         _, operator_graph = lowered_graph(OperatorLinear())
@@ -222,6 +248,53 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
             kernels_reached(graph, main) - operator_kernels,
             helion_kernels - operator_kernels,
         )
+
+    def test_helion_kernels_run_only_where_the_process_enables_them(self):
+        # The main chain ends in a branch on the process's switch
+        # (ET_MLX_ENABLE_HELION_LINEAR_KERNELS): off, the operator's lowering
+        # alone; on, the NAX branch.
+        _, operator_graph = lowered_graph(OperatorLinear())
+        self.load(KERNELS)
+        _, graph = lowered_graph(Linear())
+        gate = switch_gate(graph)
+        self.assertEqual(
+            kernels_reached(graph, gate["else_chain_idx"]),
+            kernels_reached(operator_graph, operator_graph.get("main_chain_idx", 0)),
+        )
+        self.assertLessEqual(
+            KERNEL_NAMES, kernels_reached(graph, gate["then_chain_idx"])
+        )
+        self.assertEqual(
+            kernels_reached(graph, graph.get("main_chain_idx", 0)),
+            kernels_reached(graph, gate["then_chain_idx"])
+            | kernels_reached(graph, gate["else_chain_idx"]),
+        )
+
+    def test_load_transposes_for_kernels_without_nax_only_when_enabled(self):
+        # The load's transpose of the coefficients for GPUs without NAX runs
+        # behind the switch, then on the NAX check's other side.
+        self.load({f"{N},{K},{GROUP}": {"exact": [PIPELINE2], "nax": False}})
+        _, graph = lowered_graph(Linear())
+        chains = graph["instruction_chains"]
+        init = graph["init_chain_idx"]
+
+        def transposes(chain):
+            return sum(
+                n.get("op_name") == "TransposeNode"
+                for n in chains[chain]["instructions"]
+            )
+
+        (switch,) = (
+            n for c, n in gates(graph, "HelionLinearKernelsEnabledNode") if c == init
+        )
+        (nax,) = (
+            n
+            for c, n in gates(graph, "DeviceHasNaxNode")
+            if c == switch["then_chain_idx"]
+        )
+        self.assertEqual(transposes(switch["else_chain_idx"]), 0)
+        self.assertEqual(transposes(nax["then_chain_idx"]), 0)
+        self.assertEqual(transposes(nax["else_chain_idx"]), 2)
 
     def test_pipeline_launches_read_earlier_launches(self):
         # An exact row count may hold a pipeline: its launches in order, each

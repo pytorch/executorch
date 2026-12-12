@@ -710,8 +710,9 @@ def capture_gpu() -> str:
 
 
 def helion_commit() -> str:
-    """The installed Helion's commit, from its git checkout (``-dirty`` with
-    local changes to the package) or from pip's record of a git install."""
+    """The imported Helion's commit, from its git checkout (``-dirty`` with
+    local changes to the package) or from pip's record of a git install, which
+    must be the install the imported package comes from."""
     spec = importlib.util.find_spec("helion")
     if spec is None or spec.origin is None:
         raise RuntimeError("Helion is not installed")
@@ -730,9 +731,21 @@ def helion_commit() -> str:
         dirty = git("status", "--porcelain", "--untracked-files=no", "--", "helion")
         return git("rev-parse", "HEAD") + ("-dirty" if dirty else "")
     try:
-        record = importlib.metadata.distribution("helion").read_text("direct_url.json")
+        dist = importlib.metadata.distribution("helion")
     except importlib.metadata.PackageNotFoundError:
-        record = None
+        dist = None
+    origin = Path(spec.origin).resolve()
+    if dist is not None and not any(
+        f.as_posix() == "helion/__init__.py"
+        and Path(dist.locate_file(f)).resolve() == origin
+        for f in dist.files or ()
+    ):
+        raise RuntimeError(
+            f"the Helion imported from {origin} is not the pip install whose "
+            "record names its commit: put that install or a git checkout first "
+            "on the path"
+        )
+    record = dist.read_text("direct_url.json") if dist is not None else None
     commit = json.loads(record or "{}").get("vcs_info", {}).get("commit_id")
     if not commit:
         raise RuntimeError(
