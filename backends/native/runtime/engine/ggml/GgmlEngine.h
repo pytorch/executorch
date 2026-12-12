@@ -149,6 +149,15 @@ struct GgmlEngineOptions {
   // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
   // F32 before attention.
   GgmlFlashAttention flash_attention = GgmlFlashAttention::Auto;
+  // Directory a ggml built with GGML_BACKEND_DL loads its backend modules
+  // (libggml-<backend>*.so) from. They load once per process, from the first
+  // host's directory: a later host naming another directory throws
+  // std::invalid_argument, and one leaving this empty uses that load. Empty
+  // for the first host searches ggml's defaults, the executable's and the
+  // working directory, so a program that may run in a directory it does not
+  // trust names its own. A ggml that links its backends refuses a directory.
+  // A CPU host also loads and initializes the GPU modules there.
+  std::string backend_dir;
 };
 
 class GgmlEngineContext;

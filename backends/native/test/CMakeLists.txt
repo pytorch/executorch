@@ -144,6 +144,30 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
 endif()
 
 if(EXECUTORCH_BUILD_NATIVE_GGML)
+  # ggml's output directories stay in its own scope: a target the engine's
+  # directory defines after ggml keeps the per-configuration output directories
+  # its caller set.
+  foreach(_config ${CMAKE_CONFIGURATION_TYPES})
+    string(TOUPPER ${_config} _config)
+    foreach(_kind LIBRARY RUNTIME)
+      get_target_property(
+        _native_dir native_ggml_engine ${_kind}_OUTPUT_DIRECTORY_${_config}
+      )
+      if(NOT _native_dir)
+        set(_native_dir "")
+      endif()
+      if(NOT _native_dir STREQUAL
+         "${CMAKE_${_kind}_OUTPUT_DIRECTORY_${_config}}"
+      )
+        message(
+          FATAL_ERROR
+            "native_ggml_engine's ${_kind}_OUTPUT_DIRECTORY_${_config} is "
+            "'${_native_dir}', not the configured "
+            "'${CMAKE_${_kind}_OUTPUT_DIRECTORY_${_config}}'"
+        )
+      endif()
+    endforeach()
+  endforeach()
   add_executable(
     native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp
                             runtime/ggml/test_ggml_precision.cpp
@@ -324,6 +348,21 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
       --dequantize_weight_only_for_testing
       --gtest_filter=-linear_*:*.quantized_*:elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:${_native_exact_filter}
   )
+  if(GGML_BACKEND_DL)
+    # ggml searches the working directory for its backend modules.
+    set(_native_ggml_host_tests
+        native_ggml_engine_test native_ggml_engine_contract_test
+        native_ggml_sample_test native_ggml_sample_test_act_quant
+        native_ggml_sample_test_no_linear
+    )
+    if(TARGET native_batching)
+      list(APPEND _native_ggml_host_tests native_batching_test)
+    endif()
+    set_tests_properties(
+      ${_native_ggml_host_tests} PROPERTIES WORKING_DIRECTORY
+                                            ${NATIVE_GGML_BACKEND_DIR}
+    )
+  endif()
   target_compile_options(
     native_ggml_sample_test
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>

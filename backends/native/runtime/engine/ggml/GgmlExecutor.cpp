@@ -34,7 +34,9 @@
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml-cpp.h>
+#ifndef GGML_BACKEND_DL
 #include <ggml-cpu.h>
+#endif
 #include <ggml.h>
 
 #include <executorch/backends/native/runtime/Method.h>
@@ -864,12 +866,33 @@ class GgmlExecutable final : public EngineExecutable {
         }
         backends.push_back(std::move(backend));
       }
+#ifdef GGML_BACKEND_DL
+      // A CPU backend loaded as a module is reached through the registry.
+      ggml_backend_dev_t cpu_device =
+          ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+      ggml_backend_ptr cpu(
+          cpu_device == nullptr ? nullptr
+                                : ggml_backend_dev_init(cpu_device, nullptr));
+#else
       ggml_backend_ptr cpu(ggml_backend_cpu_init());
+#endif
       if (!cpu) {
         throw std::runtime_error("ggml: failed to initialize CPU backend");
       }
       if (options_.cpu_threads > 0) {
+#ifdef GGML_BACKEND_DL
+        auto set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+            ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(cpu_device),
+                "ggml_backend_set_n_threads"));
+        if (set_n_threads == nullptr) {
+          throw std::runtime_error(
+              "ggml: the CPU backend cannot set its thread count");
+        }
+        set_n_threads(cpu.get(), options_.cpu_threads);
+#else
         ggml_backend_cpu_set_n_threads(cpu.get(), options_.cpu_threads);
+#endif
       }
       backends.push_back(std::move(cpu));
       state_.backends = std::move(backends);

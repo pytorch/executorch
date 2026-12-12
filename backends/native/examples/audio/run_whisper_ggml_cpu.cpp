@@ -19,12 +19,19 @@ DEFINE_int32(
     1,
     "Graphs kept per executable by input shapes; 0 rebuilds every call.");
 
+DEFINE_string(
+    backend_dir,
+    "",
+    "Directory a ggml built with GGML_BACKEND_DL loads its backend modules "
+    "from; empty searches ggml's defaults.");
+
 int main(int argc, char** argv) {
   gflags::SetUsageMessage(
       "Transcribe a Whisper .ptn with the native ggml CPU engine.");
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   return ptn::run_whisper([] {
     ptn::GgmlEngineOptions options;
+    options.backend_dir = FLAGS_backend_dir;
     options.cpu_threads = FLAGS_cpu_threads;
     if (FLAGS_max_cached_graphs < 0) {
       throw std::invalid_argument("--max_cached_graphs must be non-negative");
