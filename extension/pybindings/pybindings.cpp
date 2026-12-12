@@ -183,8 +183,10 @@ struct DeferredLogs final {
   // writer's saved one.
   bool writer_entering = false;
   // Binding calls that gave up the GIL to wait for a lock or to run a program.
-  // Exit waits until they have it back (see GilRelease).
+  // Exit and os.fork() wait until they have it back (see GilRelease).
   int calls_without_gil = 0;
+  // os.fork() calls waiting for those calls. Meanwhile new runs keep the GIL.
+  int forks = 0;
   bool exiting = false;
 };
 
@@ -637,6 +639,19 @@ void write_deferred_logs_at_exit() noexcept {
   }
 }
 
+// A run that gave up the GIL can hold the program's lock and a backend's,
+// which a child of fork() would inherit locked, so os.fork() waits for the
+// calls that gave it up. Python does not run these hooks for a fork() that C
+// code makes. The child's state starts over (see set_up_log_routing).
+void wait_for_runs_to_fork() {
+  DeferredLogs& deferred = deferred_logs();
+  py::gil_scoped_release release;
+  std::unique_lock<std::mutex> lock(deferred.mutex);
+  ++deferred.forks;
+  deferred.writer_changed.wait(
+      lock, [&deferred] { return deferred.calls_without_gil == 0; });
+}
+
 // Sets up what the routing of runtime logs relies on, once, with the GIL held.
 // A setup that raised runs again on the next call.
 void set_up_log_routing() {
@@ -656,6 +671,15 @@ void set_up_log_routing() {
                          .cast<unsigned long>();
     py::module_::import("atexit").attr("register")(
         py::cpp_function([]() { write_deferred_logs_at_exit(); }));
+#ifndef _WIN32
+    py::module_::import("os").attr("register_at_fork")(
+        py::arg("before") = py::cpp_function([]() { wait_for_runs_to_fork(); }),
+        py::arg("after_in_parent") = py::cpp_function([]() {
+          DeferredLogs& deferred = deferred_logs();
+          std::lock_guard<std::mutex> lock(deferred.mutex);
+          --deferred.forks;
+        }));
+#endif
   } catch (...) {
     set_up = false;
     throw;
@@ -886,18 +910,20 @@ bool python_exiting() {
   return deferred.exiting;
 }
 
-// Gives up the GIL until it is destroyed, unless Python began to exit. Exit
-// waits until every thread that gave up the GIL here has it back: Python ends a
-// thread that takes the GIL after exit, which aborts the process on Linux
-// before Python 3.13.8, and C++ static destructors run after exit can free what
-// a run still uses.
+// Gives up the GIL until it is destroyed, unless Python began to exit or, for a
+// run, os.fork() waits. Exit waits until every thread that gave up the GIL here
+// has it back: Python ends a thread that takes the GIL after exit, which aborts
+// the process on Linux before Python 3.13.8, and C++ static destructors run
+// after exit can free what a run still uses.
 class GilRelease final {
  public:
-  GilRelease() {
+  // A lock wait gives up the GIL even while os.fork() waits, since the holder
+  // of the lock may need the GIL to let it go.
+  explicit GilRelease(bool for_run) {
     {
       DeferredLogs& deferred = deferred_logs();
       std::lock_guard<std::mutex> lock(deferred.mutex);
-      if (deferred.exiting) {
+      if (deferred.exiting || (for_run && deferred.forks != 0)) {
         return;
       }
       ++deferred.calls_without_gil;
@@ -937,7 +963,7 @@ class ObjectLock final {
     if (lock_.try_lock()) {
       return;
     }
-    GilRelease release;
+    GilRelease release(/*for_run=*/false);
     if (release.released()) {
       // Exit waits for this thread and the holder may never let go, so the
       // wait ends once exit begins. Going on with the lock would make exit
@@ -975,10 +1001,10 @@ struct RunTiming final {
 // long run. A run keeps the GIL when the one before it took less than Python's
 // switch interval, since taking the GIL back from a busy thread can take that
 // long. A first run gives up the GIL, so that a single long call does not stop
-// other threads. It also keeps the GIL once Python began to exit (see
-// GilRelease), and when `keep_gil` says the run reads or writes memory of the
-// caller, which another thread could free under it, or uses a backend that is
-// not thread safe.
+// other threads. It also keeps the GIL once Python began to exit and while
+// os.fork() waits (see GilRelease), and when `keep_gil` says the run reads or
+// writes memory of the caller, which another thread could free under it, or
+// uses a backend that is not thread safe.
 template <typename Run>
 auto execute_without_gil(bool keep_gil, RunTiming& timing, Run&& run) {
 #ifdef PROFILING_ENABLED
@@ -988,7 +1014,7 @@ auto execute_without_gil(bool keep_gil, RunTiming& timing, Run&& run) {
   const auto start = std::chrono::steady_clock::now();
   std::optional<GilRelease> release;
   if (!keep_gil && timing.last_run >= timing.interval) {
-    release.emplace();
+    release.emplace(/*for_run=*/true);
   }
   auto result = run();
   timing.last_run = std::chrono::steady_clock::now() - start;

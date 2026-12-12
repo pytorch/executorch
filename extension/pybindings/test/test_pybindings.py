@@ -1903,6 +1903,74 @@ time.sleep(0.05)
                 self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
                 self.assertEqual(completed.stdout, "")
 
+    @unittest.skipUnless(hasattr(os, "fork"), "needs os.fork()")
+    def test_fork_waits_for_a_run_that_gave_up_the_gil(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(16):
+                    x = x @ x
+                return x
+
+        program = to_edge(
+            export(Squares(), (torch.full((512, 512), 1 / 512),))
+        ).to_executorch()
+        # A fork during the run would leave the program's lock held in the
+        # child, so the child's call would never get it.
+        script = """
+import os
+import signal
+import sys
+import threading
+import time
+
+os.environ["EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT"] = "executorch"
+
+import numpy as np
+from executorch.extension.pybindings import portable_lib
+
+method = portable_lib._load_program(sys.argv[1]).load_method("forward")
+x = np.full((512, 512), 1 / 512, dtype=np.float32)
+span = []
+
+
+def run():
+    span.append(time.monotonic())
+    method((x,))
+    span.append(time.monotonic())
+
+
+thread = threading.Thread(target=run)
+thread.start()
+time.sleep(0.02)
+pid = os.fork()
+if pid == 0:
+    signal.alarm(10)
+    method((x,))
+    os._exit(0)
+thread.join()
+_, status = os.waitpid(pid, 0)
+if span[1] - span[0] < 0.05:
+    print("the run is too short for the fork to land during it")
+    sys.exit(0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program_path = os.path.join(directory, "program.pte")
+            with open(program_path, "wb") as handle:
+                handle.write(program.buffer)
+            completed = subprocess.run(
+                [sys.executable, "-c", script, program_path],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+            if "too short" in completed.stdout:
+                self.skipTest("the run is too short for the fork to land during it")
+
     def test_caller_tensor_resized_during_a_run(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")

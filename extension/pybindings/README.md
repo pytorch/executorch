@@ -116,15 +116,15 @@ time.
 
 A result returned with `clone_outputs=False` and a view returned by
 `get_attribute()` share memory with the program, so do not read or write them
-while another thread runs a method of the same program. A `fork()` from another
-thread during a call, as `multiprocessing` can do with its default start method
-on Linux before Python 3.14, leaves the call's lock held in the child process.
-A call on that `Module` or program in the child then never gets the lock, and if
-the call is on a non-daemon thread, such as the main thread, the child never
-exits either. A run of a program that uses XNNPACK also holds XNNPACK's
-workspace lock, which by default all XNNPACK programs in the process share, so
-in the child a load or run of any XNNPACK program can hang the same way. Use
-the `spawn` or `forkserver` start method instead.
+while another thread runs a method of the same program.
+
+`os.fork()`, which `multiprocessing` uses with its default start method on Linux
+before Python 3.14, waits for the calls that gave up the GIL, and runs that
+start meanwhile keep it. So the child does not inherit a lock that a run holds.
+A `fork()` that C code makes does not wait, so its child can inherit such a
+lock. If Python code that runs inside a call, such as an input's `__dlpack__()`,
+calls `os.fork()` while another thread waits for the lock of the same method,
+both threads wait forever.
 
 A run may reuse the memory of inputs that export planned, or write an input in
 place. So each `execute` installs such inputs again from what the caller
