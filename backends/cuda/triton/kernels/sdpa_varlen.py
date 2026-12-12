@@ -1146,6 +1146,10 @@ def _generic_tiles(kv_format, head_dim, scratch=False):
     if head_dim > 128:
         return ((64, 32, 4, 2),)
     if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
+        # The 256 x 32 tile can produce incorrect output on gfx950. Use
+        # the existing 64 x 64 tile for packed Q4 generic attention on ROCm.
+        if torch.version.hip is not None:
+            return ((64, 64, 4, 2),)
         return ((256, 32, 8, 1), (64, 64, 4, 2))
     if scratch:
         return ((64, 64, 4, 2), (64, 32, 4, 2))
@@ -1162,6 +1166,10 @@ def _decode_tiles(kv_format, head_dim):
     equals, needs more than 99 KB of shared memory."""
     if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
         return ((32, 4, 3),) if head_dim > 128 else ((32, 4, 3), (64, 4, 3))
+    # On ROCm the two-stage BF16 decode's 64-key tile exceeds 99 KiB of LDS
+    # at D = 256. The by-segment launch is checked even with no decode rows.
+    if head_dim > 128 and torch.version.hip is not None:
+        return ((32, 4, 2),)
     return ((64, 4, 2),)
 
 
