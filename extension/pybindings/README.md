@@ -86,6 +86,38 @@ Calls on a shared method or module are serialized. A sequence of separate
 held by the caller around the whole sequence: `set_inputs` hides the outputs
 until the next `execute`, so another thread's call can land in between.
 
+A `Method` or `Module` call releases the GIL while the program runs, so other
+Python threads keep running during a long run. A run keeps the GIL when the
+previous run of the same method took less than Python's switch interval
+(`sys.getswitchinterval()` when the method is loaded or first run, 5 ms by
+default): once another thread holds the GIL, taking it back takes at least that
+interval, longer than such a run. The first run of a method gives up the GIL.
+Builds with the runtime profiler enabled keep the GIL, since the profiler is not
+thread safe. A run also keeps the GIL when it reads or writes the caller's
+memory directly, that is when an input was not memory planned by export or an
+output is bound with `set_output()`, since another thread could free that memory
+during the run. A run of a method that uses the CUDA, Metal or WebGPU backend
+keeps the GIL too, since those backends keep state that all programs share
+without a lock. WebGPU registers under the Vulkan backend's name, so this covers
+Vulkan too. Once Python starts to exit, runs and lock waits keep the GIL, and
+the exit waits for those that gave it up to take it back, so that a daemon
+thread in a run or a lock wait does not crash the process. A call that would
+then wait for a lock that another thread holds raises a `RuntimeError` instead,
+and so does a call that was waiting for one. While another Python thread is
+busy, a call that gives up the GIL waits for it to come back, so the calling
+thread gets less done and the other thread gets that time. Methods loaded from
+one `Program` share memory, so they run one at a time. `Module` objects and
+methods of different programs can run at the same time.
+
+A result returned with `clone_outputs=False` and a view returned by
+`get_attribute()` share memory with the program, so do not read or write them
+while another thread runs a method of the same program. A `fork()` from another
+thread during a call, as `multiprocessing` can do with its default start method
+on Linux before Python 3.14, leaves the call's lock held in the child process,
+so a call on that `Module` or program in the child blocks forever, and so does
+the child's exit if the call is on a daemon thread. Use the `spawn` or
+`forkserver` start method instead.
+
 A run may reuse the memory of inputs that export planned, or write an input in
 place. So each `execute` installs such inputs again from what the caller
 passed, or from the copy the bindings made when an input needed converting. A

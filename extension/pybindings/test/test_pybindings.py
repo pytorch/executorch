@@ -882,6 +882,222 @@ if case in ("restored", "missing"):
                     self.assertEqual(output.stride(), (24, 1, 8, 2))
                     self.assertEqual(executor(output)[0].stride(), (24, 1, 8, 2))
 
+    def test_execution_lets_other_python_threads_run(self):
+        import threading
+
+        # Only a build with the runtime profiler records a block.
+        self.runtime._create_profile_block("probe")
+        if self.runtime._dump_profile_results():
+            self.skipTest("builds with the runtime profiler keep the GIL")
+
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(16):
+                    x = x @ x
+                return x
+
+        # Every product of this matrix with itself is the same matrix.
+        x = torch.full((512, 512), 1 / 512)
+        program = to_edge(export(Squares(), (x,))).to_executorch()
+        module = self.load_fn(program.buffer)
+        method = self.load_prog_fn(program.buffer).load_method("forward")
+
+        def tick(ticks, stop):
+            while not stop.is_set():
+                ticks.append(time.monotonic())
+                time.sleep(0.001)
+
+        for executor in (module, method):
+            # The first run and a run after a long run follow different rules.
+            for run in ("first", "after a long run"):
+                with self.subTest(executor=type(executor), run=run):
+                    ticks = []
+                    stop = threading.Event()
+                    ticker = threading.Thread(target=tick, args=(ticks, stop))
+                    ticker.start()
+                    try:
+                        start = time.monotonic()
+                        output = executor((x,))[0]
+                        end = time.monotonic()
+                    finally:
+                        stop.set()
+                        ticker.join()
+                    torch.testing.assert_close(output, x)
+                    if end - start < 0.05:
+                        self.skipTest("the run is too short to see a pause")
+                    during = [start] + [t for t in ticks if start < t < end] + [end]
+                    longest_pause = max(b - a for a, b in zip(during, during[1:]))
+                    self.assertLess(longest_pause, (end - start) / 2)
+
+    def test_run_after_a_short_run_keeps_the_gil(self):
+        import threading
+
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(16):
+                    x = x @ x
+                return x
+
+        x = torch.full((512, 512), 1 / 512)
+        program = to_edge(export(Squares(), (x,))).to_executorch()
+        # A method reads the switch interval when it is loaded or first run, so
+        # under a long interval its runs count as short.
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(10)
+        try:
+            module = self.load_fn(program.buffer)
+            method = self.load_prog_fn(program.buffer).load_method("forward")
+            for executor in (module, method):
+                executor((x,))
+        finally:
+            sys.setswitchinterval(interval)
+
+        def tick(ticks, stop):
+            while not stop.is_set():
+                ticks.append(time.monotonic())
+                time.sleep(0.001)
+
+        checked = 0
+        for executor in (module, method):
+            with self.subTest(executor=type(executor)):
+                ticks = []
+                stop = threading.Event()
+                ticker = threading.Thread(target=tick, args=(ticks, stop))
+                ticker.start()
+                try:
+                    start = time.monotonic()
+                    executor((x,))
+                    end = time.monotonic()
+                finally:
+                    stop.set()
+                    ticker.join()
+                if end - start < 0.05:
+                    continue
+                checked += 1
+                during = [start] + [t for t in ticks if start < t < end] + [end]
+                longest_pause = max(b - a for a, b in zip(during, during[1:]))
+                self.assertGreater(longest_pause, (end - start) / 2)
+        if not checked:
+            self.skipTest("every run is too short to see a pause")
+
+    def test_different_programs_run_at_the_same_time(self):
+        import threading
+
+        # Only a build with the runtime profiler records a block.
+        self.runtime._create_profile_block("probe")
+        if self.runtime._dump_profile_results():
+            self.skipTest("builds with the runtime profiler keep the GIL")
+
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(16):
+                    x = x @ x
+                return x
+
+        class Double(torch.nn.Module):
+            def forward(self, x):
+                return x + x
+
+        x = torch.full((512, 512), 1 / 512)
+        long_program = to_edge(export(Squares(), (x,))).to_executorch().buffer
+        short_program = to_edge(export(Double(), (x,))).to_executorch().buffer
+        loads = {
+            "module": self.load_fn,
+            "method": lambda buffer: self.load_prog_fn(buffer).load_method("forward"),
+        }
+
+        def run(executor, ends):
+            executor((x,))
+            ends["long"] = time.monotonic()
+
+        checked = 0
+        for kind, load in loads.items():
+            with self.subTest(kind=kind):
+                long_run, short_run = load(long_program), load(short_program)
+                start = time.monotonic()
+                long_run((x,))
+                if time.monotonic() - start < 0.05:
+                    continue
+                checked += 1
+                ends = {}
+                thread = threading.Thread(target=run, args=(long_run, ends))
+                thread.start()
+                time.sleep(0.01)
+                short_run((x,))
+                ends["short"] = time.monotonic()
+                thread.join()
+                self.assertLess(ends["short"], ends["long"])
+        if not checked:
+            self.skipTest("every run is too short to overlap another")
+
+    def test_methods_of_one_program_do_not_run_at_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(16):
+                    x = x @ x
+                return x
+
+        # Both matrices are their own squares, so each method returns its input.
+        inputs = (torch.full((512, 512), 1 / 512), torch.zeros(512, 512))
+        program = to_edge(export(Squares(), inputs[:1])).to_executorch()
+        loaded = self.load_prog_fn(program.buffer)
+        methods = [loaded.load_method("forward") for _ in inputs]
+
+        def run(method, x):
+            for _ in range(4):
+                torch.testing.assert_close(method((x,))[0], x)
+
+        with ThreadPoolExecutor(max_workers=len(inputs)) as pool:
+            for future in [pool.submit(run, *args) for args in zip(methods, inputs)]:
+                future.result()
+
+    def test_sibling_methods_wait_for_a_run_to_use_shared_memory(self):
+        import threading
+
+        class Powers(torch.nn.Module):
+            def forward(self, x):
+                y = x
+                for _ in range(16):
+                    y = y @ x
+                return y
+
+        # Every value in a run is a matrix of one repeated number, so a mix of
+        # two values shows up as a matrix with two numbers.
+        x = torch.full((512, 512), 2 / 512)
+        zeros = torch.zeros(512, 512)
+        program = to_edge(export(Powers(), (x,))).to_executorch()
+        loaded = self.load_prog_fn(program.buffer)
+        running, writer, reader = (loaded.load_method("forward") for _ in range(3))
+        expected = running((x,))[0]
+        reader((zeros,))
+        stop = threading.Event()
+        mixed = []
+
+        def write():
+            while not stop.is_set():
+                writer.set_inputs((zeros,))
+                time.sleep(0.001)
+
+        def read():
+            while not stop.is_set():
+                output = reader.get_outputs()[0]
+                mixed.append(bool(output.min() != output.max()))
+                time.sleep(0.001)
+
+        threads = [threading.Thread(target=target) for target in (write, read)]
+        for thread in threads:
+            thread.start()
+        try:
+            for _ in range(4):
+                torch.testing.assert_close(running((x,))[0], expected)
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+        self.assertFalse(any(mixed))
+
     def test_torch_inputs_are_safe_across_threads(self):
         if self.kernel_mode != "portable":
             self.skipTest("only portable bindings use the Python torch adapter")
@@ -1190,6 +1406,270 @@ print("lines through Python:", "".join(Sink.text).count("Program identifier"))
             if mode == "replaced":
                 # The lines logged after the bindings' exit hook go to fd 2.
                 self.assertIn("Program identifier", completed.stderr)
+
+    def test_daemon_threads_that_run_methods_do_not_crash_at_exit(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(16):
+                    x = x @ x
+                return x
+
+        class Sigmoids(torch.nn.Module):
+            # Runs on the thread pool, which exit destroys.
+            def forward(self, x):
+                for _ in range(300):
+                    x = torch.sigmoid(x)
+                return x
+
+        programs = {
+            "squares": to_edge(
+                export(Squares(), (torch.full((512, 512), 1 / 512),))
+            ).to_executorch(),
+            "sigmoids": to_edge(
+                export(Sigmoids(), (torch.full((1024, 1024), 1 / 1024),))
+            ).to_executorch(),
+        }
+        # NumPy in and out, and no torch, since a torch operator that releases
+        # the GIL can abort a daemon thread at exit on its own, and importing
+        # torch makes the exit long enough for most runs to end before it.
+        script = """
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+
+os.environ["EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT"] = "executorch"
+from executorch.extension.pybindings import portable_lib
+
+case, path = sys.argv[1], sys.argv[2]
+size = 1024 if case == "loop" else 512
+x = np.full((size, size), 1 / size, dtype=np.float32)
+executors = {
+    "module": portable_lib._load_for_executorch(path),
+    "method": portable_lib._load_program(path).load_method("forward"),
+}
+
+
+def run(executor):
+    while True:
+        executor((x,))
+        time.sleep(0.02)
+
+
+def run_later(executor):
+    time.sleep(0.03)
+    executor((x,))
+
+
+if case == "loop":
+    for executor in executors.values():
+        threading.Thread(target=run, args=(executor,), daemon=True).start()
+    time.sleep(0.3)
+else:
+    # The script ends while a daemon thread waits for the lock of this run.
+    threading.Thread(target=run_later, args=(executors[case],), daemon=True).start()
+    executors[case]((x,))
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = {}
+            for name, program in programs.items():
+                paths[name] = os.path.join(directory, f"{name}.pte")
+                with open(paths[name], "wb") as handle:
+                    handle.write(program.buffer)
+            for case, name in (
+                ("loop", "sigmoids"),
+                ("module", "squares"),
+                ("method", "squares"),
+            ):
+                for _ in range(3):
+                    try:
+                        completed = subprocess.run(
+                            [sys.executable, "-c", script, case, paths[name]],
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                        )
+                    except subprocess.TimeoutExpired:
+                        self.fail(f"{case}: hung at exit")
+                    self.assertEqual(
+                        completed.returncode, 0, f"{case}: {completed.stderr[-2000:]}"
+                    )
+
+    def test_call_that_waits_for_a_lock_at_exit_raises(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+        inputs = ModuleAddWithAttributes().get_inputs()
+        program = to_edge(export(ModuleAddWithAttributes(), inputs)).to_executorch(
+            ExecutorchBackendConfig(
+                memory_planning_pass=MemoryPlanningPass(alloc_graph_output=False)
+            )
+        )
+        # A daemon thread holds the program lock in Python code that the call
+        # runs, and never lets go. A sibling call then starts to wait for the
+        # lock after exit began, or was already waiting when exit began.
+        script = """
+import atexit
+import os
+import sys
+import threading
+
+import torch
+from torch.overrides import TorchFunctionMode
+
+case = sys.argv[1]
+# Made here, since a torch operator that releases the GIL can abort a daemon
+# thread at exit on its own.
+holder_output, sibling_output = torch.empty(2, 2), torch.empty(2, 2)
+
+
+def call_sibling():
+    try:
+        sibling.set_output(sibling_output, 0)
+        os.write(1, b"called")
+    except RuntimeError as error:
+        os.write(1, str(error).encode())
+
+
+if case == "after":
+    # Runs after the exit hook that the bindings register when they load.
+    atexit.register(call_sibling)
+
+from executorch.extension.pybindings import portable_lib
+
+program = portable_lib._load_program(sys.argv[2])
+holder, sibling = (program.load_method("forward") for _ in range(2))
+inside = threading.Event()
+
+
+class Hold(TorchFunctionMode):
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if not inside.is_set():
+            inside.set()
+            threading.Event().wait()
+        return func(*args, **(kwargs or {}))
+
+
+def hold():
+    with Hold():
+        holder.set_output(holder_output, 0)
+
+
+threading.Thread(target=hold, daemon=True).start()
+inside.wait()
+if case == "waiting":
+    # Python then gives this thread the GIL back only when the sibling call
+    # gives it up to wait for the lock.
+    sys.setswitchinterval(1000)
+    threading.Thread(target=call_sibling, daemon=True).start()
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program_path = os.path.join(directory, "program.pte")
+            with open(program_path, "wb") as handle:
+                handle.write(program.buffer)
+            for case in ("after", "waiting"):
+                try:
+                    completed = subprocess.run(
+                        [sys.executable, "-c", script, case, program_path],
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{case}: hung at exit")
+                self.assertEqual(
+                    completed.returncode, 0, f"{case}: {completed.stderr[-2000:]}"
+                )
+                self.assertEqual(
+                    completed.stdout, "cannot wait for a lock while Python exits", case
+                )
+
+    def test_caller_tensor_resized_during_a_run(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+
+        class Sums(torch.nn.Module):
+            def forward(self, x):
+                y = x
+                for _ in range(16):
+                    y = y + x
+                return y
+
+        x = torch.ones(1 << 22)
+        exported = export(Sums(), (x,))
+        programs = {
+            # The run reads the caller's input, or writes the caller's output.
+            name: to_edge(exported)
+            .to_executorch(
+                ExecutorchBackendConfig(memory_planning_pass=MemoryPlanningPass(**plan))
+            )
+            .buffer
+            for name, plan in (
+                ("input", {"alloc_graph_input": False}),
+                ("output", {"alloc_graph_output": False}),
+            )
+        }
+        script = """
+import sys
+import threading
+import time
+
+import torch
+from executorch.extension.pybindings import portable_lib
+
+x = torch.ones(1 << 22)
+out = torch.empty(1 << 22)
+kind, path = sys.argv[1], sys.argv[2]
+if kind == "module":
+    executor = portable_lib._load_for_executorch(path)
+else:
+    executor = portable_lib._load_program(path).load_method("forward")
+caller = x
+if kind == "bound output":
+    executor.set_output(out, 0)
+    caller = out
+executor((x,))
+running = threading.Event()
+
+
+def resize():
+    running.wait()
+    time.sleep(0.02)
+    # Frees the memory the run uses, unless the run keeps the GIL.
+    caller.resize_(1 << 23)
+
+
+resizer = threading.Thread(target=resize)
+resizer.start()
+running.set()
+output = executor((x,))[0]
+resizer.join()
+assert torch.equal(output[: 1 << 22], torch.full((1 << 22,), 17.0)), output
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = {}
+            for name, buffer in programs.items():
+                paths[name] = os.path.join(directory, f"{name}.pte")
+                with open(paths[name], "wb") as handle:
+                    handle.write(buffer)
+            for kind, program in (
+                ("module", "input"),
+                ("method", "input"),
+                ("bound output", "output"),
+            ):
+                completed = subprocess.run(
+                    [sys.executable, "-c", script, kind, paths[program]],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(
+                    completed.returncode, 0, f"{kind}: {completed.stderr[-2000:]}"
+                )
 
     def test_runtime_logs_outside_a_call_reach_sys_stderr(self):
         if self.kernel_mode != "portable":
