@@ -484,6 +484,21 @@ class TestQuantFusionPass(unittest.TestCase):
         fused = quant_fusion_and_const_prop_pass(program).module()
         self.assertTrue(torch.equal(fused(indices), model(indices)))
 
+    def test_embedding_torchao_zero_point_changed_by_its_method(self) -> None:
+        class ReadThenChange(TorchaoEmbedding):
+            def forward(self, indices: torch.Tensor) -> torch.Tensor:
+                out = super().forward(indices)
+                self.zero_point.add_(1)
+                return out
+
+        model, indices = ReadThenChange(), torch.tensor([0, 1])
+        program = to_edge(export(copy.deepcopy(model), (indices,))).exported_program()
+        fused = quant_fusion_and_const_prop_pass(program).module()
+        # The second call must read the zero point that the first call changed,
+        # not its initial value, 0.
+        for _ in range(2):
+            self.assertTrue(torch.equal(fused(indices), model(indices)))
+
     def test_embedding_torchao_buffers_changed_by_another_method(self) -> None:
         class ReadThroughOp(TorchaoEmbedding):
             def weights(self) -> torch.Tensor:

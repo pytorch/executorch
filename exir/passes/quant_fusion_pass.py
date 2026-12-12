@@ -111,15 +111,17 @@ def _remove_dtype_getattr_nodes(model: GraphModule) -> None:
 def _get_node_value_dict(program, *, mutable_buffers: Collection[str] = ()):
     """
     Returns a dict of real tensor values for buffers/parameters in the program,
-    except for buffers in mutable_buffers.
+    except for buffers that the program changes or that are in mutable_buffers.
     """
     node_value_dict = {}
+    mutated = set(program.graph_signature.buffers_to_mutate.values())
     for input_ in program.graph_signature.input_specs:
         if (
             input_.kind in (InputKind.BUFFER, InputKind.PARAMETER)
             and isinstance(input_.arg, TensorArgument)
             and input_.target in program.state_dict
             and input_.target not in mutable_buffers
+            and input_.target not in mutated
         ):
             node_value_dict[input_.arg.name] = program.state_dict[input_.target]
     return node_value_dict
