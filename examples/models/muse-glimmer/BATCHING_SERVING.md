@@ -576,8 +576,8 @@ selectable as a GPU), its selector `id` (for example `cpu` or `cuda:0`), and
 its backend-reported `device_id` (empty if unavailable). Pass a selector
 `id`, not `device_id`, to the worker's `--native_device`.
 
-`--dflash` speculates greedily with a DFlash or DFlash2 draft, which the
-native backend loads from its own package, exported for this `.ptn`:
+`--dflash` speculates with a DFlash or DFlash2 draft, which the native
+backend loads from its own package, exported for this `.ptn`:
 
 ```sh
 python -m executorch.backends.native.examples.hf_llm.export_dflash \
@@ -588,9 +588,13 @@ python -m executorch.backends.native.examples.hf_llm.export_dflash \
 
 Serve it by adding `--dflash --dflash-draft /path/to/models/mg-native/draft.ptn`.
 The draft package sets the block size, candidates, taps and mask token, and
-`--dflash-n-draft` 0 (the default) drafts a block less one token. Greedy
-requests produce the tokens the `.ptn` produces alone, except for rare flips
-where two tokens nearly tie; others decode plainly.
+`--dflash-n-draft` 0 (the default) drafts a block less one token. Drafts are
+greedy, and requests with a temperature speculate too: a draft token is kept
+while the `.ptn`'s own seeded draw at its position equals it. Requests
+produce the tokens the `.ptn` produces alone for their seed, except for rare
+flips where two tokens nearly tie.
 Drafting on the CPU can be slower than decoding alone, so the CPU device also
-needs `--dflash-on-cpu`. The worker exits at startup, naming the check, for a
+needs `--dflash-on-cpu`. For diagnosis, `--dflash-stats` prints to the
+worker's stderr, for each generation that produces output, as it ends, its
+draft tokens proposed and accepted, its verify steps and the running totals. The worker exits at startup, naming the check, for a
 draft that is missing or does not pair with the `.ptn`.

@@ -8,6 +8,7 @@ def define_common_targets():
         deps = [
             "//executorch/extension/llm/batching:batching",
             "//executorch/extension/llm/batching/speculative:speculative",
+            "//executorch/extension/llm/sampler:sampler",
             "//executorch/runtime/platform:platform",
         ],
     )
