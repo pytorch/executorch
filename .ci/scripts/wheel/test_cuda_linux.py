@@ -703,6 +703,7 @@ if __name__ == "__main__":
     print("✓ OpenvinoBackend is registered")
 
     test_base.test_cmsis_nn_install()
+    test_base.test_esp_nn_scratch_install()
 
     # The packaging and linking checks a CPU wheel is held to still apply: one owner per
     # component, no build-tree paths, and a C++ application able to link what the wheel
