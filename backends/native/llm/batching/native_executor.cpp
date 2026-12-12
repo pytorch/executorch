@@ -4,6 +4,11 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file implements it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/backends/native/llm/batching/native_executor.h>
 
 #include <algorithm>
@@ -214,7 +219,8 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         *state->control,
         config.max_sessions,
         state->max_session_tokens,
-        state->vocab_size);
+        state->vocab_size,
+        batching::util::SamplingDraws::kPositional);
 
     state->guard = std::make_unique<cache::InstallGuard>(state->cache);
     executorch::runtime::BackendOptions<1> options;
@@ -362,6 +368,19 @@ batching::Position NativeExecutor::frontier(batching::SessionId sid) const {
 
 size_t NativeExecutor::max_step_rows() const {
   return preferred_batch_tokens();
+}
+
+bool NativeExecutor::samples_by_position() const {
+  return true;
+}
+
+std::optional<batching::Token> NativeExecutor::sample(
+    batching::SessionId sid,
+    float* logits,
+    batching::Position position) {
+  auto row =
+      executorch::extension::make_tensor_ptr({1, state_->vocab_size}, logits);
+  return state_->sessions->sample(sid, *row, 0, position);
 }
 
 bool NativeExecutor::taps_on_host() const {
@@ -580,8 +599,10 @@ bool NativeExecutor::run_impl(
       for (size_t row = 0; row < rows.inputs.size(); ++row) {
         const size_t input = rows.inputs[row];
         const batching::SessionId session = batch.inputs[input].sid;
-        const auto token =
-            state_->sessions->sample(session, *selected, static_cast<int>(row));
+        const auto position = static_cast<batching::Position>(
+            step->positions[step->logit_indices[input]] + 1);
+        const auto token = state_->sessions->sample(
+            session, *selected, static_cast<int>(row), position);
         if (!token) {
           return false;
         }
