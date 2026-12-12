@@ -90,16 +90,19 @@ void keep_top_k(
 }
 
 // Keeps every token that can reach the top_p nucleus of the row's
-// distribution and returns the row's weight, relative to `max`.
+// distribution, records each token's weight relative to `max`, and returns
+// the row's.
 double keep_nucleus_candidates(
     const float* logits,
     std::int32_t vocab_size,
     float top_p,
     float max,
-    std::vector<Candidate>& candidates) {
+    SamplingScratch& scratch) {
+  scratch.weights.resize(vocab_size);
   double total = 0.0;
   for (std::int32_t v = 0; v < vocab_size; ++v) {
-    total += std::exp(static_cast<double>(logits[v] - max));
+    scratch.weights[v] = std::exp(static_cast<double>(logits[v] - max));
+    total += scratch.weights[v];
   }
   // Tokens less likely than this hold less than 1 - top_p all together. At
   // or below max, so a near-flat row with top_p under 1 / vocab_size keeps
@@ -112,26 +115,56 @@ double keep_nucleus_candidates(
               std::max<std::int32_t>(vocab_size - 1, 1)));
   for (std::int32_t v = 0; v < vocab_size; ++v) {
     if (logits[v] >= floor) {
-      candidates.emplace_back(logits[v], static_cast<Token>(v));
+      scratch.candidates.emplace_back(logits[v], static_cast<Token>(v));
     }
   }
   return total;
+}
+
+// Sorts a head of `candidates` that, by its weight, likely holds the
+// nucleus; it is the sorted order's head, so a cut within it is the one a
+// full sort gives. Returns its length.
+std::size_t sort_nucleus_head(
+    std::vector<Candidate>& candidates,
+    const std::vector<double>& weights,
+    double target) {
+  std::size_t head = std::min<std::size_t>(64, candidates.size());
+  while (head < candidates.size()) {
+    std::nth_element(
+        candidates.begin(),
+        candidates.begin() + head,
+        candidates.end(),
+        higher);
+    double mass = 0.0;
+    for (std::size_t i = 0; i < head; ++i) {
+      mass += weights[candidates[i].second];
+    }
+    if (mass >= target) {
+      break;
+    }
+    head = std::min(candidates.size(), 4 * head);
+  }
+  std::sort(candidates.begin(), candidates.begin() + head, higher);
+  return head;
 }
 
 Token draw_dense(
     const float* logits,
     std::int32_t vocab_size,
     float temperature,
-    float coin) {
+    float coin,
+    std::vector<float>& weights) {
   const float max = *std::max_element(logits, logits + vocab_size);
-  double weights = 0.0;
+  weights.resize(vocab_size);
+  double total = 0.0;
   for (std::int32_t v = 0; v < vocab_size; ++v) {
-    weights += std::exp((logits[v] - max) / temperature);
+    weights[v] = std::exp((logits[v] - max) / temperature);
+    total += weights[v];
   }
-  const double target = static_cast<double>(coin) * weights;
+  const double target = static_cast<double>(coin) * total;
   double cdf = 0.0;
   for (std::int32_t v = 0; v < vocab_size; ++v) {
-    cdf += std::exp((logits[v] - max) / temperature);
+    cdf += weights[v];
     if (target < cdf) {
       return static_cast<Token>(v);
     }
@@ -162,18 +195,26 @@ Token draw_candidates(
   return candidates.back().second;
 }
 
-// SamplingCuts::kTopKThenTopP over one row of logits.
+} // namespace
+
 Token draw_top_k_then_top_p(
     const float* logits,
     std::int32_t vocab_size,
     const SamplingParams& params,
     float coin,
-    std::vector<Candidate>& candidates) {
+    SamplingScratch& scratch) {
+  if (!(params.temperature > 0.0f)) {
+    // The greedy path's token: the first of the highest logits.
+    return static_cast<Token>(
+        std::max_element(logits, logits + vocab_size) - logits);
+  }
   const bool top_k = params.top_k > 0 && params.top_k < vocab_size;
   const bool top_p = params.top_p > 0.0f && params.top_p < 1.0f;
   if (!top_k && !top_p) {
-    return draw_dense(logits, vocab_size, params.temperature, coin);
+    return draw_dense(
+        logits, vocab_size, params.temperature, coin, scratch.dense);
   }
+  auto& candidates = scratch.candidates;
   candidates.clear();
   float max = 0.0f;
   double total = 0.0;
@@ -182,21 +223,31 @@ Token draw_top_k_then_top_p(
     max = std::max_element(
               candidates.begin(),
               candidates.end(),
-              [](auto& a, auto& b) { return a.first < b.first; })
+              [](const auto& a, const auto& b) { return a.first < b.first; })
               ->first;
     for (const auto& candidate : candidates) {
       total += std::exp(static_cast<double>(candidate.first - max));
     }
   } else {
     max = *std::max_element(logits, logits + vocab_size);
-    total = keep_nucleus_candidates(
-        logits, vocab_size, params.top_p, max, candidates);
+    total =
+        keep_nucleus_candidates(logits, vocab_size, params.top_p, max, scratch);
   }
   if (top_p) {
-    std::sort(candidates.begin(), candidates.end(), higher);
+    const double target = params.top_p * total;
+    std::size_t sorted = candidates.size();
+    if (top_k) {
+      std::sort(candidates.begin(), candidates.end(), higher);
+    } else {
+      sorted = sort_nucleus_head(candidates, scratch.weights, target);
+    }
     double mass = 0.0;
     std::size_t keep = 0;
-    while (keep < candidates.size() && mass < params.top_p * total) {
+    while (keep < candidates.size() && mass < target) {
+      if (keep == sorted) {
+        std::sort(candidates.begin() + sorted, candidates.end(), higher);
+        sorted = candidates.size();
+      }
       mass += std::exp(static_cast<double>(candidates[keep++].first - max));
     }
     if (keep == 0) {
@@ -209,8 +260,6 @@ Token draw_top_k_then_top_p(
   }
   return draw_candidates(candidates, max, params.temperature, coin);
 }
-
-} // namespace
 
 SliceRows select_rows(const PackedStep& step, int offset, int length) {
   SliceRows rows;
@@ -676,7 +725,7 @@ std::optional<Token> SessionTable::sample(
         vocab_size_,
         params,
         next_draw(it->second, position.value_or(0)),
-        candidates_);
+        scratch_);
   }
   std::optional<Token> token;
   if (draws_ == SamplingDraws::kPositional) {

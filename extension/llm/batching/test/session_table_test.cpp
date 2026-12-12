@@ -749,6 +749,144 @@ TEST_F(SessionTableTest, ANarrowNucleusDrawsItsOneToken) {
   }
 }
 
+// A full sort's top-p draw, as kTopKThenTopP first drew it; `early` cuts one
+// token before the one that reaches top_p, for a control.
+batching::Token full_sort_draw(
+    const std::vector<float>& logits,
+    const batching::SamplingParams& params,
+    float coin,
+    bool early = false) {
+  const int vocab = static_cast<int>(logits.size());
+  const float max = *std::max_element(logits.begin(), logits.end());
+  if (!(params.top_p > 0.0f && params.top_p < 1.0f)) {
+    double total = 0.0;
+    for (const float logit : logits) {
+      total += std::exp((logit - max) / params.temperature);
+    }
+    double cdf = 0.0;
+    for (int v = 0; v < vocab; ++v) {
+      cdf += std::exp((logits[v] - max) / params.temperature);
+      if (static_cast<double>(coin) * total < cdf) {
+        return v;
+      }
+    }
+    return vocab - 1;
+  }
+  double total = 0.0;
+  for (const float logit : logits) {
+    total += std::exp(static_cast<double>(logit - max));
+  }
+  const double floor = std::min(
+      static_cast<double>(max),
+      max + std::log(total * (1.0 - params.top_p) / (vocab - 1)));
+  std::vector<std::pair<float, batching::Token>> kept;
+  for (int v = 0; v < vocab; ++v) {
+    if (logits[v] >= floor) {
+      kept.emplace_back(logits[v], v);
+    }
+  }
+  std::sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) {
+    return a.first > b.first || (a.first == b.first && a.second < b.second);
+  });
+  double mass = 0.0;
+  size_t keep = 0;
+  while (keep < kept.size() && mass < params.top_p * total) {
+    mass += std::exp(static_cast<double>(kept[keep++].first - max));
+  }
+  kept.resize(std::max<size_t>(early && keep > 1 ? keep - 1 : keep, 1));
+  double weights = 0.0;
+  for (auto& [logit, token] : kept) {
+    logit = static_cast<float>(
+        std::exp(static_cast<double>(logit - max) / params.temperature));
+    weights += logit;
+  }
+  double cdf = 0.0;
+  for (const auto& [weight, token] : kept) {
+    cdf += weight;
+    if (static_cast<double>(coin) * weights < cdf) {
+      return token;
+    }
+  }
+  return kept.back().second;
+}
+
+// Top-p alone, and no cuts, draw exactly the tokens a full sort draws, over
+// rows of several spreads, temperatures, top_p values and coins; the control,
+// a cut one token early, differs.
+TEST(SamplingCutsTest, TopPAloneDrawsMatchAFullSort) {
+  constexpr int kRowVocab = 8000;
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+  util::SamplingScratch scratch;
+  int draws = 0, early_differs = 0;
+  for (const float spread : {1.0f, 2.0f, 4.0f}) {
+    for (int row = 0; row < 4; ++row) {
+      std::normal_distribution<float> normal(0.0f, spread);
+      std::vector<float> logits(kRowVocab);
+      for (float& logit : logits) {
+        logit = normal(rng);
+      }
+      logits[row * 97] += 4.0f * row;
+      for (const float temperature : {0.8f, 1.0f}) {
+        for (const float top_p : {0.5f, 0.9f, 0.95f, 0.99f, 1.0f}) {
+          batching::SamplingParams params;
+          params.temperature = temperature;
+          params.top_p = top_p;
+          for (int c = 0; c < 8; ++c) {
+            const float coin = uniform(rng);
+            const auto want = full_sort_draw(logits, params, coin);
+            ASSERT_EQ(
+                util::draw_top_k_then_top_p(
+                    logits.data(), kRowVocab, params, coin, scratch),
+                want)
+                << "spread " << spread << " row " << row << " top_p " << top_p;
+            ++draws;
+            early_differs += full_sort_draw(logits, params, coin, true) != want;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_EQ(draws, 960);
+  EXPECT_GT(early_differs, 0);
+}
+
+// At temperature 0 a draw is the greedy path's token, whatever the cuts and
+// the coin, the first of tied highest logits included.
+TEST_F(SessionTableTest, ZeroTemperatureDrawsTheGreedyToken) {
+  constexpr int kRowVocab = 16;
+  auto cells = make_cells();
+  util::SessionTable greedy(*cells, 1, 16, kRowVocab);
+  const auto sid = *greedy.open();
+  greedy.set_sampling(sid, batching::SamplingParams{}, 1);
+  std::mt19937 rng(3);
+  std::uniform_int_distribution<int> level(0, 3);
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+  util::SamplingScratch scratch;
+  int ties = 0;
+  for (int row = 0; row < 200; ++row) {
+    std::vector<float> logits(kRowVocab);
+    for (float& logit : logits) {
+      logit = static_cast<float>(level(rng));
+    }
+    ties += std::count(logits.begin(), logits.end(), 3.0f) > 1;
+    auto tensor = make_tensor_ptr({1, kRowVocab}, logits);
+    const auto want = *greedy.sample(sid, *tensor, 0);
+    for (const auto& [top_k, top_p] :
+         std::vector<std::pair<int, float>>{{0, 1.0f}, {4, 0.9f}, {0, 0.5f}}) {
+      batching::SamplingParams params;
+      params.top_k = top_k;
+      params.top_p = top_p;
+      EXPECT_EQ(
+          util::draw_top_k_then_top_p(
+              logits.data(), kRowVocab, params, uniform(rng), scratch),
+          want)
+          << "row " << row << " top_k " << top_k << " top_p " << top_p;
+    }
+  }
+  EXPECT_GT(ties, 100);
+}
+
 TEST(SelectRowsTest, KeepsOnlyTheSlicesWantedRows) {
   util::PackedStep step;
   step.logit_indices = {2, -1, 5, 9};
