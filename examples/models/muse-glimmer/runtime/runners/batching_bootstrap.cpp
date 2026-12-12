@@ -58,7 +58,8 @@ DEFINE_string(backend, "native", "Executor backend");
 DEFINE_string(
     native_device,
     "cpu",
-    "Native backend ggml device: cpu, or gpu with a ggml GPU backend built");
+    "Native ggml device: cpu, gpu[:index], or a backend selector such as "
+    "cuda:0 or rocm:0");
 DEFINE_string(
     native_kv_dtype,
     "auto",
@@ -92,6 +93,16 @@ DEFINE_bool(
     false,
     "Native backend, testing only: require F32 off-graph attention inputs "
     "(ggml CPU with an FP32 cache)");
+DEFINE_string(
+    backend_dir,
+    "",
+    "Native backend: directory a ggml built to load its backends at runtime "
+    "loads them from; empty uses this executable's directory");
+DEFINE_bool(
+    native_list_devices,
+    false,
+    "Native backend: print ggml's devices, and why any backend has none, as "
+    "one JSON line, then exit; the status is nonzero without a CPU device");
 DEFINE_int32(max_sessions, 4, "Maximum logical sessions");
 DEFINE_int32(
     max_session_tokens,
@@ -144,6 +155,7 @@ create_muse_glimmer_batching_runtime() {
           "native_cpu_threads",
           "native_dequantize_weight_only_for_testing",
           "native_f32_attention_kv_for_testing",
+          "backend_dir",
           "dflash_draft",
           "dflash_on_cpu",
           "dflash_max_verify_rows"}) {
@@ -259,6 +271,7 @@ create_muse_glimmer_batching_runtime() {
       FLAGS_native_dequantize_weight_only_for_testing;
   backend.native_f32_attention_kv_for_testing =
       FLAGS_native_f32_attention_kv_for_testing;
+  backend.native_backend_dir = FLAGS_backend_dir;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(

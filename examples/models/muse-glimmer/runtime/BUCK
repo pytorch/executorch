@@ -140,6 +140,7 @@ fbcode_target(
         deps = [
             "//executorch/backends/native/llm/batching:native_executor",
             "//executorch/backends/native/llm/dflash:native_dflash_executor",
+            "//executorch/backends/native/runtime/engine:ggml_backend_report_json_" + v["engine"],
             "//executorch/backends/native/runtime/engine:ggml_engine_" + v["engine"],
             "//executorch/extension/llm/runner:runner_lib",
             "//executorch/runtime/platform:platform",

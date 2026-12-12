@@ -28,6 +28,64 @@ _SPECIALS = {
     "requires native batching runner and worker binaries",
 )
 class NativeStartupTest(unittest.TestCase):
+    def test_native_device_report_from_another_directory(self):
+        worker = Path(os.environ["ET_NATIVE_BATCHING_WORKER"]).resolve()
+        args = [worker, "--native_list_devices"]
+        with tempfile.TemporaryDirectory() as directory:
+
+            def report(*extra, backend="native"):
+                return subprocess.run(
+                    [*args, f"--backend={backend}", *extra],
+                    cwd=directory,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    # A cold GPU device probe can take longer than CPU startup.
+                    timeout=125 if _DEVICE == "gpu" and backend == "native" else 10,
+                )
+
+            result = report()
+            self.assertEqual(len(result.stdout.splitlines()), 1, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["schema"], 1)
+            cpus = [d for d in payload["devices"] if d["type"] == "cpu"]
+            for device in payload["devices"]:
+                self.assertIs(type(device["gpu_index"]), int)
+                self.assertIsInstance(device["id"], str)
+                self.assertIsInstance(device["device_id"], str)
+                if device["type"] == "cpu":
+                    self.assertEqual(device["id"], "cpu")
+                if device["gpu_index"] >= 0:
+                    self.assertRegex(device["id"], r"^[a-z0-9_]+:[0-9]+$")
+                if device["type"] in ("cpu", "accel"):
+                    self.assertEqual(device["gpu_index"], -1)
+            self.assertEqual(result.returncode, 0 if cpus else 1, result.stderr)
+
+            for backend in ("cuda", "mlx"):
+                with self.subTest(backend=backend):
+                    pte = report(backend=backend)
+                    self.assertEqual(pte.returncode, 1)
+                    self.assertEqual(pte.stdout, "")
+                    self.assertIn(
+                        "--native_list_devices requires --backend=native", pte.stderr
+                    )
+
+            explicit = report(f"--backend_dir={directory}")
+            self.assertEqual(explicit.returncode, 1)
+            if payload["dynamic"]:
+                self.assertEqual(Path(payload["backend_dir"]), worker.parent)
+                missing = json.loads(explicit.stdout)
+                self.assertEqual(Path(missing["backend_dir"]), Path(directory))
+                self.assertEqual(missing["devices"], [])
+                self.assertTrue(any(i["module"] == "CPU" for i in missing["issues"]))
+            else:
+                self.assertTrue(cpus)
+                self.assertEqual(payload["backend_dir"], "")
+                self.assertEqual(explicit.stdout, "")
+                self.assertIn(
+                    "backend_dir needs ggml built with GGML_BACKEND_DL", explicit.stderr
+                )
+
     def test_non_native_rejects_explicit_native_flags(self):
         options = {
             "native_device": "cpu",
@@ -88,7 +146,7 @@ class NativeStartupTest(unittest.TestCase):
                         [
                             os.environ[f"ET_NATIVE_BATCHING_{kind}"],
                             "--backend=native",
-                            "--native_device=invalid",
+                            "--native_device=gpu:-1",
                             f"--tokenizer={tokenizer}",
                             f"--pte={Path(directory) / 'unused.ptn'}",
                         ],
@@ -98,7 +156,9 @@ class NativeStartupTest(unittest.TestCase):
                         timeout=10,
                     )
                     self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("--native_device must be cpu or gpu", result.stderr)
+                    self.assertIn(
+                        "is not cpu, gpu[:<n>] or <backend>[:<n>]", result.stderr
+                    )
 
 
 def _write_tokenizer(path: Path) -> None:
@@ -392,8 +452,8 @@ class NativeDFlashWorkerTest(unittest.TestCase):
                 "draft.ptn: Program::get_method: no method named 'forward'",
             ),
             (
-                self.command("--native_device=invalid"),
-                "--native_device must be cpu or gpu",
+                self.command("--native_device=gpu:-1"),
+                "is not cpu, gpu[:<n>] or <backend>[:<n>]",
             ),
             (
                 self.command("--native_cpu_threads=-1"),

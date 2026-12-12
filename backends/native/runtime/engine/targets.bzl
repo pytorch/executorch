@@ -120,6 +120,9 @@ def define_common_targets():
             exported_deps = [":ggml_engine_" + variant],
             labels = ggml_ci_labels(variant),
             platforms = None if variant == "cpu" else [CXX],
-            visibility = ["//executorch/backends/native/..."],
+            visibility = [
+                "//executorch/backends/native/...",
+                "//executorch/examples/models/muse-glimmer/...",
+            ],
             **compat
         )
