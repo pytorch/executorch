@@ -82,12 +82,12 @@ std::string join_issues(const std::vector<GgmlBackendIssue>& issues) {
 class LogCapture {
  public:
   LogCapture() {
-    static std::once_flag installed;
-    std::call_once(installed, [] {
+    [[maybe_unused]] static const bool installed = [] {
       Previous& previous = previous_logger();
       ggml_log_get(&previous.callback, &previous.user_data);
       ggml_log_set(&LogCapture::log, nullptr);
-    });
+      return true;
+    }();
     active_ = this;
   }
   ~LogCapture() {
@@ -458,6 +458,7 @@ static_assert(
 
 } // namespace
 
+// cppcheck-suppress unusedFunction ; called by GgmlExecutor.cpp
 std::string ggml_backend_issue_summary() {
   BackendState& state = backend_state();
   const std::lock_guard<std::mutex> lock(state.mutex);

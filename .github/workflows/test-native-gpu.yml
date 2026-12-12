@@ -40,6 +40,9 @@ on:
       - backends/native/**
       - '!backends/native/**.md'
   workflow_dispatch:
+  # Nightly, only the ROCm job's pip-10.0 entry (see native-run-decision).
+  schedule:
+    - cron: '0 10 * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}
@@ -65,12 +68,14 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run-native: ${{ steps.decide.outputs.run-native }}
+      rocm-runtimes: ${{ steps.decide.outputs.rocm-runtimes }}
     steps:
       - name: Select native GGML GPU runs
         id: decide
         env:
           CHANGED_FILES: ${{ needs.changed-files.outputs.changed-files }}
           FULL_RUN: ${{ needs.run-decision.outputs.is-full-run }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -efu
           RUN_NATIVE=false
@@ -117,11 +122,32 @@ jobs:
 
           echo "run-native=$RUN_NATIVE" >> "$GITHUB_OUTPUT"
 
+          # The ROCm job's pip-10.0 entry runs nightly, on pushes and
+          # ciflow/rocm tags, and on pull requests that change the job;
+          # system-7.2 runs whenever the jobs run, except nightly.
+          ROCM_RUNTIMES='["system-7.2", "pip-10.0"]'
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            ROCM_RUNTIMES='["pip-10.0"]'
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            ROCM_RUNTIMES='["system-7.2"]'
+            for path in $CHANGED_FILES; do
+              case "$path" in
+                .github/workflows/test-native-gpu.yml | \
+                .ci/scripts/test-native.sh)
+                  ROCM_RUNTIMES='["system-7.2", "pip-10.0"]'
+                  break
+                  ;;
+              esac
+            done
+          fi
+          echo "rocm-runtimes=$ROCM_RUNTIMES" >> "$GITHUB_OUTPUT"
+
   native-ggml-cuda:
     name: native-ggml-cuda
     needs: native-run-decision
     if: |
-      needs.native-run-decision.outputs.run-native == 'true' && (
+      needs.native-run-decision.outputs.run-native == 'true' &&
+      github.event_name != 'schedule' && (
         !startsWith(github.ref, 'refs/tags/ciflow/') ||
         startsWith(github.ref, 'refs/tags/ciflow/cuda/')
       )
@@ -147,7 +173,10 @@ jobs:
         NATIVE_CUDA_ARCHITECTURES=86 bash .ci/scripts/test-native.sh ggml-cuda
 
   native-ggml-rocm:
-    name: native-ggml-rocm
+    # system-7.2 builds and runs on the image's ROCm. pip-10.0 builds and runs
+    # on AMD's ROCm 10 Python packages instead, the runtime users get from pip,
+    # with compressed device code; native-run-decision picks the entries.
+    name: native-ggml-rocm${{ matrix.rocm-runtime == 'pip-10.0' && ' (pip-10.0)' || '' }}
     needs: native-run-decision
     # A fork cannot be issued the OIDC token that reaches the ROCm runners.
     if: |
@@ -158,6 +187,10 @@ jobs:
         !startsWith(github.ref, 'refs/tags/ciflow/') ||
         startsWith(github.ref, 'refs/tags/ciflow/rocm/')
       )
+    strategy:
+      fail-fast: false
+      matrix:
+        rocm-runtime: ${{ fromJSON(needs.native-run-decision.outputs.rocm-runtimes) }}
     uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
     permissions:
       id-token: write
@@ -183,13 +216,70 @@ jobs:
         ./install_requirements.sh
         pip install cmake ninja flatbuffers ruamel.yaml tabulate \
           -r backends/native/requirements.txt
-        NATIVE_HIP_ARCHITECTURES=gfx950 bash .ci/scripts/test-native.sh ggml-rocm
+        rocm_runtime="${{ matrix.rocm-runtime }}"
+        # Build for, and install kernels for, the GPU the kernel driver reports
+        # (gfx_target_version 90500 is gfx950). The container can read only
+        # its own GPUs' nodes.
+        gpu_arch="$(for node in /sys/class/kfd/kfd/topology/nodes/*/properties; do
+            cat "${node}" 2>/dev/null || true
+          done | awk '$1 == "gfx_target_version" && $2 != 0 {
+            printf "gfx%d%x%x\n", int($2 / 10000), int($2 / 100) % 100, $2 % 100
+          }' | sort -u)"
+        if [[ -z "${gpu_arch}" || "${gpu_arch}" == *$'\n'* ]]; then
+          echo "Expected one GPU arch on the runner, found '${gpu_arch:-no readable GPU node}'" >&2
+          exit 1
+        fi
+        if [[ "${rocm_runtime}" == "pip-10.0" ]]; then
+          amd_index=https://stable.repo.amd.com/rocm/whl-next/  # @lint-ignore
+          # rocBLAS's and hipBLASLt's kernels for a GPU come in its device package.
+          pip install --index-url "${amd_index}" "rocm[libraries,devel]==10.0.0" \
+            "rocm-sdk-device-${gpu_arch}==10.0.0"
+          ROCM_PATH="$(rocm-sdk path --root)"
+          export ROCM_PATH
+          export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH}:${ROCM_PATH}"
+          core_lib="$(python -c 'import os, _rocm_sdk_core as m; print(os.path.dirname(m.__file__))')/lib"
+          libs_lib="$(python -c 'import os, _rocm_sdk_libraries as m; print(os.path.dirname(m.__file__))')/lib"
+          export LD_LIBRARY_PATH="${core_lib}:${libs_lib}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          # A device package keeps them in a directory per arch or in files
+          # named for it.
+          kernels="${libs_lib}/rocblas/library"
+          if ! compgen -G "${kernels}/${gpu_arch}/*" > /dev/null &&
+              ! compgen -G "${kernels}/*_${gpu_arch}.*" > /dev/null; then
+            echo "AMD's pip packages hold no rocBLAS kernels for ${gpu_arch}" >&2
+            exit 1
+          fi
+          export NATIVE_HIP_FLAGS=--offload-compress
+        fi
+        NATIVE_HIP_ARCHITECTURES="${gpu_arch}" bash .ci/scripts/test-native.sh ggml-rocm
+        if [[ "${rocm_runtime}" == "pip-10.0" ]]; then
+          # Under this job's LD_LIBRARY_PATH (RUNPATH is the wheel's concern),
+          # what the runner would load, with symlinks resolved, must come from
+          # AMD's pip packages, and its device code must be compressed.
+          runner=cmake-out/native-ggml-rocm/backends/native/examples/hf_llm/runtime/run_hf_llm_ggml
+          ldd_out="$(ldd "${runner}")"
+          for lib in libamdhip64.so.7 libhipblas.so.3 librocblas.so.5; do
+            real="$(readlink -f "$(awk -v lib="${lib}" '$1 == lib { print $3 }' <<< "${ldd_out}")")"
+            case "${real}" in
+              "$(readlink -f "${core_lib}")"/* | "$(readlink -f "${libs_lib}")"/*) ;;
+              *) echo "${lib} resolves to '${real}', not AMD's pip packages" >&2; exit 1 ;;
+            esac
+          done
+          if grep -F '=> /opt/rocm' <<< "${ldd_out}"; then
+            echo "the runner would load a library from the image's ROCm" >&2
+            exit 1
+          fi
+          if ! grep -qa CCOB "${runner}" || grep -qa __CLANG_OFFLOAD_BUNDLE__ "${runner}"; then
+            echo "the runner's device code is not all compressed" >&2
+            exit 1
+          fi
+        fi
 
   native-ggml-metal:
     name: native-ggml-metal
     needs: native-run-decision
     if: |
-      needs.native-run-decision.outputs.run-native == 'true' && (
+      needs.native-run-decision.outputs.run-native == 'true' &&
+      github.event_name != 'schedule' && (
         !startsWith(github.ref, 'refs/tags/ciflow/') ||
         startsWith(github.ref, 'refs/tags/ciflow/metal/')
       )
