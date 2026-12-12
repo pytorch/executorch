@@ -272,6 +272,29 @@ def _check_shared_initial_data(
                 )
 
 
+def _check_shared_arena_is_free(
+    programs: Dict[str, ExportedProgram], sharing: Set[str]
+) -> None:
+    """Refuses a method that another pass planned with data of its own in
+    memory id 2, where every method finds the shared mutable buffers.
+
+    Module with share_memory_arenas=true gives all methods one arena 2, so that
+    data, such as delegate scratch or a device arena, would overwrite the
+    shared state.
+    """
+    for name, program in programs.items():
+        if name in sharing:
+            continue
+        sizes = program.graph_module.meta.get("non_const_buffer_sizes", [])
+        if len(sizes) > 2 and sizes[2] > 0:
+            raise ValueError(
+                f"Method {name} plans {sizes[2]} bytes of its own in memory id 2, "
+                "where methods that share mutable buffers keep them. Plan it "
+                "with the sharing MemoryPlanningPass, which keeps memory id 2 "
+                "free for them."
+            )
+
+
 def _copy_module(new_prog, new_gm):
     new_prog.meta.update(new_gm.meta)
     new_prog.graph = new_gm.graph
@@ -1923,6 +1946,7 @@ class EdgeProgramManager:
                 "MemoryPlanningPass(share_mutable_buffers=True) instance"
             )
         initial_data: Dict[str, Dict[str, torch.Tensor]] = defaultdict(dict)
+        planned_graph_modules: Dict[str, torch.fx.GraphModule] = {}
         for name, program in programs.items():
             if config.do_quant_fusion_and_const_prop:
                 if program.graph_signature.backward_signature is not None:
@@ -2008,6 +2032,7 @@ class EdgeProgramManager:
 
             _copy_module(program.graph_module, new_gm)
             execution_programs[name] = program
+            planned_graph_modules[name] = new_gm
         # A folded program was lowered on a copy. Hand it to this manager too,
         # as every other program is lowered in place.
         self._folded_methods.update(folded)
@@ -2020,6 +2045,12 @@ class EdgeProgramManager:
                 memory_planning_pass.run_multimethod()
         # After run_multimethod, which reports a layout mismatch first.
         _check_shared_initial_data(initial_data)
+        # run_multimethod changes the planned graph modules after their
+        # metadata was copied above.
+        for name, program in execution_programs.items():
+            program.graph_module.meta.update(planned_graph_modules[name].meta)
+        if shared:
+            _check_shared_arena_is_free(execution_programs, sharing)
 
         et_pm = ExecutorchProgramManager(
             execution_programs,
