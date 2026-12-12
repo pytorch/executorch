@@ -152,3 +152,19 @@ class TestDimOrder(BaseOpenvinoOpTest):
                     more_inputs=((torch.randn(2, 3, 3, 5),),),
                     dynamic_shapes=({2: Dim("h", min=2, max=8)},),
                 )
+
+    def test_program_lowered_before_the_header_in_another_dim_order(self):
+        # Such a blob reads and writes every tensor in the default dim order,
+        # so the runtime copies the tensors stored in another one.
+        class Gather(torch.nn.Module):
+            def forward(self, x, index):
+                return torch.gather(x, 0, index)
+
+        # Stored column by column, as programs declare the result of nonzero.
+        index = torch.tensor([[0, 1], [0, 2], [1, 0]]).t().contiguous().t()
+        with lowered_as_before_the_header():
+            for name in ("input to mean", "input to conv", "conv output"):
+                with self.subTest(case=name):
+                    self.check_case(name, (torch.randn(2, 3, 6, 5),))
+            with self.subTest(case="column-major index"):
+                self.check(Gather(), (torch.arange(10.0).reshape(5, 2), index))

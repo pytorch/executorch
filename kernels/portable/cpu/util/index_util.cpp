@@ -13,6 +13,38 @@
 namespace torch {
 namespace executor {
 
+using namespace executorch::ET_RUNTIME_NAMESPACE;
+
+namespace {
+
+// The kernels read the index through its strides, so check the values they
+// read rather than the first index.numel() values in memory.
+bool check_index_values(const Tensor& index, int64_t dim, ssize_t dim_size) {
+  size_t strides[kTensorDimensionLimit];
+  ET_LOG_AND_RETURN_IF_FALSE(get_data_strides(index, strides) == Error::Ok);
+  const bool index_is_default = tensor_data_is_in_default_dim_order(index);
+  const int64_t* index_data = index.const_data_ptr<int64_t>();
+  for (const auto i : c10::irange(index.numel())) {
+    size_t offset = i;
+    if (!index_is_default) {
+      size_t coord[kTensorDimensionLimit];
+      indexToCoordinate(index, i, coord);
+      offset = 0;
+      for (const auto d : c10::irange(index.dim())) {
+        offset += coord[d] * strides[d];
+      }
+    }
+    ET_CHECK_OR_RETURN_FALSE(
+        index_data[offset] >= 0 && index_data[offset] < dim_size,
+        "Index is out of bounds for dimension %zd with size %zd",
+        (size_t)dim,
+        dim_size);
+  }
+  return true;
+}
+
+} // namespace
+
 bool check_gather_args(
     const Tensor& in,
     int64_t dim,
@@ -49,16 +81,7 @@ bool check_gather_args(
           (size_t)dim);
     }
   }
-  const long* index_data = index.const_data_ptr<long>();
-  for (const auto i : c10::irange(index.numel())) {
-    ET_CHECK_OR_RETURN_FALSE(
-        index_data[i] >= 0 && index_data[i] < nonempty_size(in, dim),
-        "Index is out of bounds for dimension %zd with size %zd",
-        (size_t)dim,
-        nonempty_size(index, dim));
-  }
-
-  return true;
+  return check_index_values(index, dim, nonempty_size(in, dim));
 }
 
 bool check_index_select_args(
@@ -190,15 +213,7 @@ bool check_scatter_add_args(
           (size_t)dim);
     }
   }
-  const long* index_data = index.const_data_ptr<long>();
-  for (const auto i : c10::irange(index.numel())) {
-    ET_CHECK_OR_RETURN_FALSE(
-        index_data[i] >= 0 && index_data[i] < nonempty_size(self, dim),
-        "Index is out of bounds for dimension %zd with size %zd",
-        (size_t)dim,
-        nonempty_size(self, dim));
-  }
-  return true;
+  return check_index_values(index, dim, nonempty_size(self, dim));
 }
 
 bool check_scatter_src_args(

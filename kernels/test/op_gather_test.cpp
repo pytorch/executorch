@@ -377,3 +377,137 @@ TEST_F(OpGatherOutTest, InvalidOneDimInputAndZeroDimIndex) {
   ET_EXPECT_KERNEL_FAILURE(
       context_, op_gather_out(self, 0, index, sparse_grad, out));
 }
+
+TEST_F(OpGatherOutTest, ColumnMajorInputs) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  // self is [[1, 2, 3], [4, 5, 6]] and the index is [[2, 0], [1, 1]], both
+  // stored column by column like the result of nonzero.
+  Tensor self = tf_data.make_with_dimorder(
+      {2, 3}, {1, 4, 2, 5, 3, 6}, /*dim_order=*/{1, 0});
+  Tensor index =
+      tf_index.make_with_dimorder({2, 2}, {2, 1, 0, 1}, /*dim_order=*/{1, 0});
+  bool sparse_grad = false;
+  Tensor out = tf_data.zeros({2, 2});
+  op_gather_out(self, 1, index, sparse_grad, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({2, 2}, {3, 1, 5, 5}));
+}
+
+TEST_F(OpGatherOutTest, ColumnMajorInputOnly) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  // self is [[1, 2, 3], [4, 5, 6]], stored column by column.
+  Tensor self = tf_data.make_with_dimorder(
+      {2, 3}, {1, 4, 2, 5, 3, 6}, /*dim_order=*/{1, 0});
+  Tensor index = tf_index.make({2, 2}, {2, 0, 1, 1});
+  Tensor out = tf_data.zeros({2, 2});
+  op_gather_out(self, 1, index, /*sparse_grad=*/false, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({2, 2}, {3, 1, 5, 5}));
+}
+
+TEST_F(OpGatherOutTest, ColumnMajorIndexOnly) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  // The index is [[2, 0], [1, 1]], stored column by column.
+  Tensor self = tf_data.make({2, 3}, {1, 2, 3, 4, 5, 6});
+  Tensor index =
+      tf_index.make_with_dimorder({2, 2}, {2, 1, 0, 1}, /*dim_order=*/{1, 0});
+  Tensor out = tf_data.zeros({2, 2});
+  op_gather_out(self, 1, index, /*sparse_grad=*/false, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({2, 2}, {3, 1, 5, 5}));
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpGatherOutTest, IndexWithGapsInItsStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  // The index is stored column by column with a gap after the first column, so
+  // the bounds check has to read the elements that the kernel reads.
+  TensorImpl::SizesType sizes[2] = {2, 2};
+  TensorImpl::DimOrderType dim_order[2] = {1, 0};
+  TensorImpl::StridesType strides[2] = {1, 3};
+  Tensor self = tf_data.make({2, 3}, {1, 2, 3, 4, 5, 6});
+  Tensor out = tf_data.zeros({2, 2});
+
+  // The index is [[2, 0], [1, 1]]. The gap holds 99, which is never read.
+  int64_t valid_data[5] = {2, 1, 99, 0, 1};
+  TensorImpl valid(ScalarType::Long, 2, sizes, valid_data, dim_order, strides);
+  op_gather_out(self, 1, Tensor(&valid), /*sparse_grad=*/false, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({2, 2}, {3, 1, 5, 5}));
+
+  // The index is [[2, 0], [1, 3]], and 3 is out of bounds.
+  int64_t invalid_data[5] = {2, 1, 0, 0, 3};
+  TensorImpl invalid(
+      ScalarType::Long, 2, sizes, invalid_data, dim_order, strides);
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_gather_out(self, 1, Tensor(&invalid), /*sparse_grad=*/false, out));
+}
+
+TEST_F(OpGatherOutTest, ZeroDimIndexAndInputWithGapsInItsStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  // self is [10, 20, 30], with a gap after each element. The gaps hold -1,
+  // which is never read.
+  TensorImpl::SizesType sizes[1] = {3};
+  TensorImpl::DimOrderType dim_order[1] = {0};
+  TensorImpl::StridesType strides[1] = {2};
+  float self_data[5] = {10, -1, 20, -1, 30};
+  TensorImpl self(ScalarType::Float, 1, sizes, self_data, dim_order, strides);
+  Tensor index = tf_index.make({}, {1});
+  Tensor out = tf_data.zeros({});
+  op_gather_out(Tensor(&self), 0, index, /*sparse_grad=*/false, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({}, {20}));
+}
+#endif // USE_ATEN_LIB
+
+TEST_F(OpGatherOutTest, ChannelsLastInput) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  // self[0, c, h, w] is 4 * c + 2 * h + w, stored channels last.
+  Tensor self =
+      tf_data.make_channels_last({1, 2, 2, 2}, {0, 4, 1, 5, 2, 6, 3, 7});
+  Tensor index = tf_index.make({1, 1, 2, 2}, {1, 0, 0, 1});
+  Tensor out = tf_data.zeros({1, 1, 2, 2});
+  op_gather_out(self, 1, index, /*sparse_grad=*/false, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({1, 1, 2, 2}, {4, 1, 2, 7}));
+}
+
+TEST_F(OpGatherOutTest, OutInAnotherDimOrderDies) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  Tensor self = tf_data.make({2, 3}, {1, 2, 3, 4, 5, 6});
+  Tensor index = tf_index.make({2, 2}, {2, 0, 1, 1});
+  Tensor out = tf_data.make_with_dimorder({2, 2}, {0, 0, 0, 0}, {1, 0});
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen kernel can handle non-default dim order");
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_gather_out(self, 1, index, /*sparse_grad=*/false, out));
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpGatherOutTest, InputWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  TensorImpl::SizesType sizes[2] = {2, 3};
+  float data[6] = {1, 2, 3, 4, 5, 6};
+  TensorImpl impl(ScalarType::Float, 2, sizes, data);
+  Tensor self(&impl);
+  Tensor index = tf_index.make({2, 2}, {2, 0, 1, 1});
+  bool sparse_grad = false;
+  Tensor out = tf_data.zeros({2, 2});
+  op_gather_out(self, 1, index, sparse_grad, out);
+  EXPECT_TENSOR_EQ(out, tf_data.make({2, 2}, {3, 1, 5, 5}));
+}
+#endif // USE_ATEN_LIB

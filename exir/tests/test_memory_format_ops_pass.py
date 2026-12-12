@@ -519,6 +519,28 @@ class TestMemoryFormatOpsPass(unittest.TestCase):
         except AmbiguousDimOrderError:
             pass  # Expected error
 
+    def test_nonzero_result_matches_eager(self) -> None:
+        class Model(torch.nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def forward(self, x):
+                return self.fn(x)
+
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        # The slice checks that a kernel reading the result agrees with nonzero
+        # on its layout.
+        for name, fn in (
+            ("nonzero", torch.nonzero),
+            ("column", lambda t: torch.nonzero(t)[:, 1:]),
+        ):
+            with self.subTest(name):
+                program = to_edge(export(Model(fn), (x,), strict=True)).to_executorch()
+                module = _load_for_executorch_from_buffer(program.buffer)
+                (output,) = module.run_method("forward", (x,))
+                torch.testing.assert_close(output, fn(x))
+
     # Only test dim order replacement result in lean mode test.
     # This test is irrelevant with operator mode.
     def test_dim_order_replacement(self) -> None:

@@ -130,6 +130,17 @@ target_link_libraries(
 No additional steps are necessary to use the backend beyond linking the target.
 Any Vulkan-delegated .pte file will automatically run on the registered backend.
 
+Delegate inputs and outputs follow the dim order (memory layout) that the
+program declares for them. If the model was exported with a channels last
+example input, pass that input in channels last order, for example as a tensor
+with a channels last dim order. A contiguous tensor given to such an input is
+not converted: `Method::set_input()`, which the C++, Android, JavaScript,
+Objective-C and Swift APIs all use, takes its data as already in channels last
+order. The Python runtime copies such a tensor into channels last order first.
+An output declared channels last is written in channels last order.
+Inputs and outputs bound to external GPU memory are used as they are, without
+this reordering.
+
 ## Additional Resources
 
 **→{doc}`/backends/vulkan/vulkan-partitioner`**

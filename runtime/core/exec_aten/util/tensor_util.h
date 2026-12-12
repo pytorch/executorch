@@ -1055,13 +1055,44 @@ inline void indexToCoordinate(
 
 namespace internal {
 
+#ifndef USE_ATEN_LIB
+/**
+ * Returns true if the stride of every dim that moves an element, one whose
+ * size is not 1, is between 0 and INT32_MAX, so 32-bit strides can hold it. A
+ * tensor with no elements always passes.
+ */
+inline bool strides_fit_in_32_bits(
+    const executorch::aten::Tensor& tensor,
+    const int64_t* strides) {
+  bool fits = true;
+  for (const auto d : c10::irange(tensor.dim())) {
+    const auto size = tensor.size(d);
+    if (size == 0) {
+      return true;
+    }
+    fits = fits &&
+        (size == 1 ||
+         (strides[d] >= 0 &&
+          strides[d] <=
+              std::numeric_limits<executorch::aten::StridesType>::max()));
+  }
+  return fits;
+}
+#endif
+
 /**
  * Writes the strides of a tensor, in elements, to `strides`, which must have
  * kTensorDimensionLimit entries. A tensor without strides gets the strides of
  * its dim order, as Method derives them.
  *
  * @returns Error::InvalidArgument if the tensor has more than
- * kTensorDimensionLimit dims, or has no strides and an invalid dim order.
+ * kTensorDimensionLimit dims, has an invalid dim order, or, in the portable
+ * runtime, has a negative stride on a dim of size above 1, or needs a stride
+ * above INT32_MAX in its dim order, which its 32-bit strides cannot hold. A
+ * tensor with strides but no dim order uses its stored 32-bit strides, so only
+ * the negative stride check applies to it, and it must be static, since
+ * resize_tensor() keeps its strides as they were. A tensor with no elements
+ * passes both stride checks.
  */
 ET_NODISCARD inline Error get_strides(
     const executorch::aten::Tensor& tensor,
@@ -1075,21 +1106,52 @@ ET_NODISCARD inline Error get_strides(
       kTensorDimensionLimit);
   const auto tensor_strides = tensor.strides();
 #ifndef USE_ATEN_LIB
-  if (tensor_strides.empty()) {
+  // Portable strides are 32-bit, so check them in 64 bits. A stored stride
+  // may already have wrapped, so a tensor with a dim order is also checked
+  // against the strides of that dim order.
+  const auto dim_order = tensor.dim_order();
+  int64_t wide_strides[kTensorDimensionLimit];
+  if (tensor_strides.empty() || !dim_order.empty()) {
     executorch::aten::DimOrderType default_dim_order[kTensorDimensionLimit];
     for (const auto d : c10::irange(dims)) {
       default_dim_order[d] = static_cast<executorch::aten::DimOrderType>(d);
     }
-    const auto dim_order = tensor.dim_order();
-    return dim_order_to_stride(
+    ET_CHECK_OK_OR_RETURN_ERROR(dim_order_to_stride(
         tensor.sizes().data(),
         dim_order.empty() ? default_dim_order : dim_order.data(),
         dims,
-        strides);
+        wide_strides));
+    ET_CHECK_OR_RETURN_ERROR(
+        strides_fit_in_32_bits(tensor, wide_strides),
+        InvalidArgument,
+        "Tensor needs a stride above INT32_MAX");
   }
-#endif
+  if (!tensor_strides.empty()) {
+    // resize_tensor() recomputes strides only from a dim order.
+    ET_CHECK_OR_RETURN_ERROR(
+        !dim_order.empty() ||
+            tensor.shape_dynamism() ==
+                executorch::aten::TensorShapeDynamism::STATIC,
+        InvalidArgument,
+        "Tensor has strides but no dim order, and its shape can change");
+    std::copy(tensor_strides.begin(), tensor_strides.end(), wide_strides);
+    ET_CHECK_OR_RETURN_ERROR(
+        strides_fit_in_32_bits(tensor, wide_strides),
+        InvalidArgument,
+        "Tensor has a negative stride");
+  }
+  for (const auto d : c10::irange(dims)) {
+    // Only a dim of size 1, or any dim of a tensor with no elements, can be
+    // above the limit here, and their strides are never used.
+    strides[d] = static_cast<executorch::aten::StridesType>(std::min<int64_t>(
+        wide_strides[d],
+        std::numeric_limits<executorch::aten::StridesType>::max()));
+  }
+  return Error::Ok;
+#else
   std::copy(tensor_strides.begin(), tensor_strides.end(), strides);
   return Error::Ok;
+#endif
 }
 
 /**
@@ -1121,9 +1183,14 @@ inline bool strides_are_default(
  * its strides are the default ones once dims of size 1 are skipped, as in
  * channels last with a height and a width of 1. A tensor without strides is
  * judged by the strides of its dim order. A tensor with more than
- * kTensorDimensionLimit dims, or with no strides and an invalid dim order,
- * returns false and logs an error. resize_tensor() recomputes the strides, so
- * check an output after resizing it.
+ * kTensorDimensionLimit dims, with an invalid dim order, or, in the portable
+ * runtime, with a negative stride on a dim of size above 1 or needing a stride
+ * above INT32_MAX in its dim order, returns false and logs an error. A tensor
+ * with strides but no dim order uses its stored 32-bit strides, so only the
+ * negative stride check applies to it, and it must be static, since
+ * resize_tensor() keeps its strides as they were. A tensor with no elements
+ * passes both stride checks. resize_tensor() recomputes the strides of a tensor
+ * that has a dim order, so check an output after resizing it.
  *
  * Its neighbours can give a different answer for the same tensor:
  * tensor_is_default_dim_order() reads the dim order, and
@@ -1142,6 +1209,33 @@ inline bool tensor_data_is_in_default_dim_order(
     return false;
   }
   return tensor.numel() == 0 || internal::strides_are_default(tensor, strides);
+}
+
+/**
+ * Fills an array with the strides of a tensor, in elements, so that the
+ * element at a coordinate is at the sum of coordinate[d] * strides[d] in the
+ * data of the tensor. A tensor without strides gets the strides of its dim
+ * order, as in tensor_data_is_in_default_dim_order().
+ *
+ * @param[in] tensor The tensor whose strides to get.
+ * @param[out] strides An array of kTensorDimensionLimit elements.
+ * @returns Error::InvalidArgument if the tensor has more than
+ * kTensorDimensionLimit dims, has an invalid dim order, or, in the portable
+ * runtime, has a negative stride on a dim of size above 1 or needs a stride
+ * above INT32_MAX in its dim order. A tensor with strides but no dim order uses
+ * its stored 32-bit strides, so only the negative stride check applies to it,
+ * and it must be static, since resize_tensor() keeps its strides as they were.
+ * A tensor with no elements passes both stride checks.
+ */
+ET_NODISCARD inline Error get_data_strides(
+    const executorch::aten::Tensor& tensor,
+    size_t strides[kTensorDimensionLimit]) {
+  executorch::aten::StridesType tensor_strides[kTensorDimensionLimit];
+  ET_CHECK_OK_OR_RETURN_ERROR(internal::get_strides(tensor, tensor_strides));
+  for (const auto d : c10::irange(tensor.dim())) {
+    strides[d] = tensor_strides[d];
+  }
+  return Error::Ok;
 }
 
 namespace internal {
@@ -1249,7 +1343,12 @@ ET_NODISCARD Error copy_with_default_dim_order(
  * @param[out] buffer A buffer of tensor.nbytes() bytes that does not overlap
  * the data of the tensor. It may be null when the tensor holds no bytes.
  * @returns Error::InvalidArgument, with nothing copied, if the tensor has more
- * than kTensorDimensionLimit dims, or has no strides and an invalid dim order.
+ * than kTensorDimensionLimit dims, has an invalid dim order, or, in the
+ * portable runtime, has a negative stride on a dim of size above 1 or needs a
+ * stride above INT32_MAX in its dim order. A tensor with strides but no dim
+ * order uses its stored 32-bit strides, so only the negative stride check
+ * applies to it, and it must be static, since resize_tensor() keeps its strides
+ * as they were. A tensor with no elements passes both stride checks.
  */
 ET_NODISCARD inline Error copy_to_default_dim_order(
     const executorch::aten::Tensor& tensor,
@@ -1270,7 +1369,12 @@ ET_NODISCARD inline Error copy_to_default_dim_order(
  * the data of the tensor. It may be null when the tensor holds no bytes.
  * @param[out] tensor The tensor to write.
  * @returns Error::InvalidArgument, with nothing copied, if the tensor has more
- * than kTensorDimensionLimit dims, or has no strides and an invalid dim order.
+ * than kTensorDimensionLimit dims, has an invalid dim order, or, in the
+ * portable runtime, has a negative stride on a dim of size above 1 or needs a
+ * stride above INT32_MAX in its dim order. A tensor with strides but no dim
+ * order uses its stored 32-bit strides, so only the negative stride check
+ * applies to it, and it must be static, since resize_tensor() keeps its strides
+ * as they were. A tensor with no elements passes both stride checks.
  */
 ET_NODISCARD inline Error copy_from_default_dim_order(
     const void* buffer,

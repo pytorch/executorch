@@ -113,12 +113,14 @@ or output is in another dim order, such as `channels_last`, the lowering adds a
 transpose to it, and the runtime passes OpenVINO its sizes in memory order.
 
 The lowering marks the blob with a header for this. A `.pte` lowered by an
-older ExecuTorch has no header and no transposes, so the runtime runs it as
-before, with the sizes in logical order. An input or output in another dim
-order then comes back right only when its partition does nothing but
-elementwise ops, or when it is in the default dim order apart from size-1
-dimensions. Otherwise its values are wrong, without an error, so export such a
-`.pte` again.
+older ExecuTorch has no header and no transposes. For such a program, the
+runtime copies an input in another dim order into the default dim order before
+inference, and copies such an output back into its own dim order afterwards.
+
+A contiguous tensor given to an input in another dim order is not converted:
+`Method::set_input()`, which the C++, Android, JavaScript, Objective-C and
+Swift APIs all use, takes its data as already in the input's dim order. The
+Python runtime copies such a tensor into that order first.
 
 ## Copies
 

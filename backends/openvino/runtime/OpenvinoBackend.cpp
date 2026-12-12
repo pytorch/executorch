@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -616,6 +617,15 @@ exr::Error OpenvinoBackend::execute(
       num_outputs,
       args.size());
 
+  // A blob without the header reads and writes every tensor in the default dim
+  // order, so a tensor whose data is in another order goes through a buffer.
+  std::vector<std::vector<uint8_t>> reordered(
+      execution_handle->sizes_in_memory_order ? 0 : args.size());
+  const auto needs_reorder = [&](const exa::Tensor& t) {
+    return !execution_handle->sizes_in_memory_order &&
+        !exr::tensor_data_is_in_default_dim_order(t);
+  };
+
   for (size_t i = 0; i < num_inputs; i++) {
     ov_tensor_t* tensor = nullptr;
 
@@ -640,8 +650,15 @@ exr::Error OpenvinoBackend::execute(
       }
     } else if (args[i]->isTensor()) {
       auto input_tensor = args[i]->toTensor();
+      void* data = input_tensor.mutable_data_ptr();
+      if (needs_reorder(input_tensor)) {
+        reordered[i].resize(input_tensor.nbytes());
+        ET_CHECK_OK_OR_RETURN_ERROR(
+            exr::copy_to_default_dim_order(input_tensor, reordered[i].data()));
+        data = reordered[i].data();
+      }
       auto result = create_ov_tensor(
-          input_tensor, execution_handle->sizes_in_memory_order);
+          input_tensor, data, execution_handle->sizes_in_memory_order);
       if (!result.ok()) {
         return result.error();
       }
@@ -678,8 +695,13 @@ exr::Error OpenvinoBackend::execute(
     ov_tensor_t*& owned = execution_handle->owned_outputs[i];
     ov_tensor_t* tensor = nullptr;
     if (output_tensor.shape_dynamism() == exa::TensorShapeDynamism::STATIC) {
+      void* data = output_tensor.mutable_data_ptr();
+      if (needs_reorder(output_tensor)) {
+        reordered[num_inputs + i].resize(output_tensor.nbytes());
+        data = reordered[num_inputs + i].data();
+      }
       auto result = create_ov_tensor(
-          output_tensor, execution_handle->sizes_in_memory_order);
+          output_tensor, data, execution_handle->sizes_in_memory_order);
       if (!result.ok()) {
         return result.error();
       }
@@ -724,6 +746,10 @@ exr::Error OpenvinoBackend::execute(
   for (size_t i = 0; i < num_outputs; i++) {
     auto output_tensor = args[num_inputs + i]->toTensor();
     if (output_tensor.shape_dynamism() == exa::TensorShapeDynamism::STATIC) {
+      if (needs_reorder(output_tensor)) {
+        ET_CHECK_OK_OR_RETURN_ERROR(exr::copy_from_default_dim_order(
+            reordered[num_inputs + i].data(), output_tensor));
+      }
       continue;
     }
     ov_tensor_t* ov_output = nullptr;
@@ -830,6 +856,10 @@ exr::Error OpenvinoBackend::copy_output(
       "OpenVINO: output has %zu bytes, expected %zu",
       nbytes,
       output.nbytes());
+  if (!sizes_in_memory_order) {
+    // A blob without the header writes the default dim order.
+    return exr::copy_from_default_dim_order(data, output);
+  }
   if (nbytes > 0) {
     std::memcpy(output.mutable_data_ptr(), data, nbytes);
   }
@@ -900,6 +930,7 @@ exr::Result<ov_tensor_t*> OpenvinoBackend::create_owned_output(
 
 exr::Result<ov_tensor_t*> OpenvinoBackend::create_ov_tensor(
     const exa::Tensor& tensor,
+    void* data,
     bool sizes_in_memory_order) const {
   ov_element_type_e ov_type = convert_to_openvino_type(tensor.scalar_type());
   if (ov_type == OV_ELEMENT_UNDEFINED) {
@@ -945,8 +976,7 @@ exr::Result<ov_tensor_t*> OpenvinoBackend::create_ov_tensor(
   }
 
   ov_tensor_t* ov_tensor = nullptr;
-  status = ov_.tensor_create_from_host_ptr(
-      ov_type, shape, tensor.mutable_data_ptr(), &ov_tensor);
+  status = ov_.tensor_create_from_host_ptr(ov_type, shape, data, &ov_tensor);
   ov_.shape_free(&shape);
   log_openvino_message(status);
   if (status != OV_STATUS_OK || !ov_tensor) {

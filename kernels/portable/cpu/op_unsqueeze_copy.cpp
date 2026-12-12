@@ -8,7 +8,6 @@
 
 #include <c10/util/irange.h>
 #include <cstdint>
-#include <cstring>
 
 #include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
@@ -18,6 +17,7 @@ namespace executor {
 namespace native {
 
 using Tensor = executorch::aten::Tensor;
+using namespace executorch::ET_RUNTIME_NAMESPACE;
 
 // unsqueeze_copy.out(Tensor self, int dim, *, Tensor(a!) out) -> Tensor(a!)
 // -> Tensor(a!)
@@ -58,14 +58,18 @@ Tensor& unsqueeze_copy_out(
       out);
 
   ET_KERNEL_CHECK(
+      ctx, tensor_data_is_in_default_dim_order(out), InvalidArgument, out);
+
+  ET_KERNEL_CHECK(
       ctx, check_unsqueeze_copy_args(self, dim, out), InvalidArgument, out);
 
-  if (self.nbytes() > 0) {
-    // Note that this check is important. It's valid for a tensor with numel 0
-    // to have a null data pointer, but in some environments it's invalid to
-    // pass a null pointer to memcpy() even when the size is zero.
-    memcpy(out.mutable_data_ptr(), self.const_data_ptr(), self.nbytes());
-  }
+  // self can be in any dim order, while out holds its data in the default dim
+  // order, as PyTorch's unsqueeze_copy returns it.
+  ET_KERNEL_CHECK(
+      ctx,
+      copy_to_default_dim_order(self, out.mutable_data_ptr()) == Error::Ok,
+      InvalidArgument,
+      out);
   return out;
 }
 
