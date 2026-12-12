@@ -648,6 +648,9 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
         self.assertTrue(stores)
         for launch in stores:
             self.assertIn(f"{layer}_k, {layer}_v", launch)
+            # The physical column count, read in place from the runtime's
+            # step buffer.
+            self.assertIn(OFFGRAPH_KV_SEQ_INFO_FQN, launch)
         attention = re.findall(
             r"^\s*call__sdpa_varlen(?:_decode)?_kernel_\d+\((.*)\);$", code, re.M
         )
