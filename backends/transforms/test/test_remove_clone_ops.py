@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import itertools
 import unittest
 
 import torch
@@ -312,6 +313,31 @@ class TestRemoveCloneOpsTransform(TestCase):
             )
             actual = updated_epm.exported_program().module()(x)
             self.assertTrue(is_contiguous_dim_order(actual))
+
+    def test_contiguous_clone_of_nonzero_result_kept(self):
+        """Verify a contiguous clone of a nonzero result is kept, since the
+        result is laid out column by column."""
+
+        class NonzeroModule(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.nonzero(x) + 1
+
+        inputs = (
+            torch.tensor([0.0, 1.0, 2.0]),
+            torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]]),
+        )
+        for (skip_dim_order, clone_op_str), x in itertools.product(
+            self.CLONE_OP_CASES, inputs
+        ):
+            before_epm = self._to_edge(NonzeroModule(), x, skip_dim_order)
+
+            updated_epm = before_epm.transform([RemoveCloneOpsTransform()])
+
+            FileCheck().check_count(clone_op_str, 1, exactly=True).run(
+                updated_epm.exported_program().graph_module.code
+            )
+            actual = updated_epm.exported_program().module()(x)
+            torch.testing.assert_close(actual, NonzeroModule()(x))
 
     def test_clone_memory_format_emits_without_dim_order(self):
         """Verify a channels_last aten.clone serializes once the transform has run."""

@@ -368,3 +368,50 @@ TEST_F(OpAsStridedCopyOutTest, DynamicShapeUnbound) {
   op_as_strided_copy_out(x, size, stride, storage_offset, out);
   EXPECT_TENSOR_EQ(out, expected);
 }
+
+TEST_F(OpAsStridedCopyOutTest, ColumnMajorInput) {
+  TensorFactory<ScalarType::Float> tf;
+  // in is [[1, 2, 3], [4, 5, 6]], stored column by column like the result of
+  // nonzero. The strides index that storage.
+  Tensor in =
+      tf.make_with_dimorder({2, 3}, {1, 4, 2, 5, 3, 6}, /*dim_order=*/{1, 0});
+  Tensor out = tf.zeros({2, 2});
+  int64_t size[2] = {2, 2};
+  int64_t stride[2] = {1, 3};
+  op_as_strided_copy_out(
+      in, ArrayRef<int64_t>{size, 2}, ArrayRef<int64_t>{stride, 2}, {}, out);
+  EXPECT_TENSOR_EQ(out, tf.make({2, 2}, {1, 5, 4, 3}));
+}
+
+TEST_F(OpAsStridedCopyOutTest, OutInAnotherDimOrderDies) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor in = tf.make({2, 3}, {1, 2, 3, 4, 5, 6});
+  Tensor out =
+      tf.make_with_dimorder({2, 2}, {0, 0, 0, 0}, /*dim_order=*/{1, 0});
+  int64_t size[2] = {2, 2};
+  int64_t stride[2] = {1, 3};
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen kernel can handle non-default dim order");
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_as_strided_copy_out(
+          in,
+          ArrayRef<int64_t>{size, 2},
+          ArrayRef<int64_t>{stride, 2},
+          {},
+          out));
+}
+
+TEST_F(OpAsStridedCopyOutTest, OutWithDataInDefaultDimOrder) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor in = tf.make({2, 3}, {1, 2, 3, 4, 5, 6});
+  // A dim order that differs only in dims of size 1 keeps the data in order.
+  Tensor out = tf.full_channels_last({1, 2, 1, 1}, 0);
+  int64_t size[4] = {1, 2, 1, 1};
+  int64_t stride[4] = {6, 3, 1, 1};
+  op_as_strided_copy_out(
+      in, ArrayRef<int64_t>{size, 4}, ArrayRef<int64_t>{stride, 4}, {}, out);
+  EXPECT_TENSOR_EQ(
+      out, tf.make_with_dimorder({1, 2, 1, 1}, {1, 4}, {0, 2, 3, 1}));
+}

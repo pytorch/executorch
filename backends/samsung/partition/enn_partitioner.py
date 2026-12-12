@@ -11,6 +11,7 @@ import executorch.backends.samsung.builders.node_visitor as node_visitor
 import executorch.backends.samsung.python.PyEnnWrapperAdaptor as PyEnnWrapper
 
 import torch
+import torch.utils._pytree as pytree
 
 from executorch.backends.samsung._passes.customized_constant_prop import (
     get_nodes_in_const_subgraph,
@@ -81,6 +82,18 @@ class EnnOperatorSupport(OperatorSupportBase):
         ]:
             return False
 
+        if any(
+            isinstance(dim, torch.SymInt) and dim.node.hint is None
+            for n in (node, *node.all_input_nodes)
+            for val in pytree.tree_leaves(n.meta.get("val"))
+            if isinstance(val, torch.Tensor)
+            for dim in val.shape
+        ):
+            # Every ENN tensor needs a size for each dim. A size that depends
+            # on the data, like the number of rows of a nonzero result, has
+            # none to give, so the node stays on the CPU.
+            return False
+
         if node.target == exir_ops.edge.aten.addmm.default:
             # ENN has no addmm, so take only an addmm that preprocess removes.
             # It folds an addmm of constants away, and AddmmToLinearTransform
@@ -93,6 +106,16 @@ class EnnOperatorSupport(OperatorSupportBase):
                 addmm_can_be_linear(node)
                 and node.args[2] not in self.nodes_in_const_subgraph
             )
+
+        if (
+            node.target == exir_ops.edge.aten.clone.default
+            and node.args[0].target == exir_ops.edge.aten.nonzero.default
+        ):
+            # This clone turns the column-major result of nonzero into the
+            # default dim order. Preprocess removes clones, and the delegate
+            # reads its inputs as row-major bytes, so keep it on the CPU,
+            # where to_executorch folds it into nonzero.
+            return False
 
         if node.target in SUPPORTED_OPS:
             return True

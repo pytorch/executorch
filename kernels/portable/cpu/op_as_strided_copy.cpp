@@ -15,6 +15,7 @@ namespace native {
 
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
+using namespace executorch::ET_RUNTIME_NAMESPACE;
 
 Tensor& as_strided_copy_out(
     KernelRuntimeContext& ctx,
@@ -37,10 +38,10 @@ Tensor& as_strided_copy_out(
       InvalidArgument,
       out);
 
+  // in can be in any dim order, since the stride argument indexes its
+  // storage, as in PyTorch. out is written in the default dim order.
   ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(in, out), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(ctx, tensor_is_default_dim_order(in), InvalidArgument, out);
+      ctx, tensor_data_is_in_default_dim_order(out), InvalidArgument, out);
 
   if (in.numel() == 0) {
     return out;

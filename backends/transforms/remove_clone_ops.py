@@ -15,6 +15,15 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
 from executorch.exir.passes.remove_noop_pass import _DEQUANT_OPS, eliminate_dq_q
+from executorch.exir.tensor import dim_order_from_stride
+from torch._prims_common import is_contiguous_for_memory_format_or_false
+
+
+def _emitted_dim_order(val: torch.Tensor) -> tuple[int, ...]:
+    # The emitter derives the dim order from the strides, so a size-1 dim can
+    # make a contiguous tensor, like the (N, 1) result of nonzero on a 1-D
+    # input, serialize in another order than Tensor.dim_order() reports.
+    return dim_order_from_stride(val.stride(), tuple(val.shape))
 
 
 class RemoveCloneOpsTransform(ExportPass):
@@ -157,10 +166,18 @@ class RemoveCloneOpsTransform(ExportPass):
             memory_format = node.kwargs.get("memory_format")
             if memory_format in (None, torch.preserve_format):
                 return False
-            input_meta = node.args[0].meta
-            return "val" in input_meta and not input_meta["val"].is_contiguous(
-                memory_format=memory_format
-            )
+            input_val = node.args[0].meta.get("val")
+            if input_val is None:
+                return False
+            # Keep the clone when a size that depends on the data, like the
+            # number of rows of a nonzero result, leaves it unknown.
+            if not is_contiguous_for_memory_format_or_false(
+                input_val, memory_format=memory_format
+            ):
+                return True
+            return memory_format == torch.contiguous_format and _emitted_dim_order(
+                input_val
+            ) != tuple(range(input_val.dim()))
 
         # _clone_dim_order: check for dim_order changes
         if node.target == exir_ops.edge.dim_order_ops._clone_dim_order.default:
@@ -168,7 +185,8 @@ class RemoveCloneOpsTransform(ExportPass):
             return (
                 "val" in node.meta
                 and "val" in input_meta
-                and node.meta["val"].dim_order() != input_meta["val"].dim_order()
+                and _emitted_dim_order(node.meta["val"])
+                != _emitted_dim_order(input_meta["val"])
             )
 
         return False

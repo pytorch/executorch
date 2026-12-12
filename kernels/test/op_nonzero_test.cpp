@@ -93,4 +93,73 @@ TEST_F(OpNonzeroTest, DynamicShapeInsufficientBuffer) {
 
   ET_EXPECT_KERNEL_FAILURE(context_, op_nonzero_out(a, out));
 }
+
+TEST_F(OpNonzeroTest, TensorsWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorImpl::SizesType in_sizes[2] = {2, 2};
+  float in_data[4] = {0, 3, 0, 4};
+  // Without strides, the data follows the dim order, as in Method, so in is
+  // [[0, 0], [3, 4]].
+  TensorImpl::DimOrderType dim_order[2] = {1, 0};
+  TensorImpl in_impl(ScalarType::Float, 2, in_sizes, in_data, dim_order);
+  TensorImpl::SizesType out_sizes[2] = {2, 2};
+  int64_t out_data[4] = {};
+  TensorImpl out_impl(ScalarType::Long, 2, out_sizes, out_data, dim_order);
+  Tensor in(&in_impl);
+  Tensor out(&out_impl);
+
+  op_nonzero_out(in, out);
+  // The indices (1, 0) and (1, 1), stored column by column.
+  EXPECT_EQ(
+      std::vector<int64_t>(out_data, out_data + 4),
+      std::vector<int64_t>({1, 1, 0, 1}));
+}
+
+TEST_F(OpNonzeroTest, InputWithGapsInItsStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_long;
+  // in is [1, 1, 1], with its elements 2 apart and zeros in the gaps.
+  TensorImpl::SizesType sizes[1] = {3};
+  TensorImpl::DimOrderType dim_order[1] = {0};
+  TensorImpl::StridesType strides[1] = {2};
+  float data[5] = {1, 0, 1, 0, 1};
+  TensorImpl in(ScalarType::Float, 1, sizes, data, dim_order, strides);
+  Tensor out = tf_long.zeros(
+      {3, 1}, torch::executor::TensorShapeDynamism::DYNAMIC_BOUND);
+
+  op_nonzero_out(Tensor(&in), out);
+  EXPECT_TENSOR_EQ(out, tf_long.make({3, 1}, {0, 1, 2}));
+}
 #endif
+
+TEST_F(OpNonzeroTest, ColumnMajorOut) {
+  TensorFactory<ScalarType::Float> tf_input;
+  TensorFactory<ScalarType::Long> tf_long;
+  // clang-format off
+  Tensor a = tf_input.make(/*sizes=*/{2, 3}, /*data=*/{0, 1, 2,
+                                                       3, 0, 0});
+  // clang-format on
+  Tensor out = tf_long.make_with_dimorder(
+      {4, 2},
+      std::vector<int64_t>(8, 0),
+      /*dim_order=*/{1, 0},
+      torch::executor::TensorShapeDynamism::DYNAMIC_BOUND);
+
+  op_nonzero_out(a, out);
+  // The indices are (0, 1), (0, 2) and (1, 0), stored column by column.
+  EXPECT_TENSOR_EQ(
+      out,
+      tf_long.make_with_dimorder(
+          {3, 2}, {0, 0, 1, 1, 2, 0}, /*dim_order=*/{1, 0}));
+}
+
+TEST_F(OpNonzeroTest, ColumnMajorInput) {
+  TensorFactory<ScalarType::Long> tf;
+  // self is [[0, 1], [0, 2], [1, 0]], stored column by column like the result
+  // of nonzero.
+  Tensor self =
+      tf.make_with_dimorder({3, 2}, {0, 0, 1, 1, 2, 0}, /*dim_order=*/{1, 0});
+  Tensor out = tf.zeros({3, 2});
+  op_nonzero_out(self, out);
+  EXPECT_TENSOR_EQ(out, tf.make({3, 2}, {0, 1, 1, 1, 2, 0}));
+}

@@ -6,6 +6,7 @@
 
 # pyre-unsafe
 
+import logging
 import math
 import sys
 from collections.abc import Sequence
@@ -47,6 +48,8 @@ from tabulate import tabulate
 
 from torch.export import ExportedProgram
 from torch.fx import Node
+
+log: logging.Logger = logging.getLogger(__name__)
 
 FORWARD = "forward"
 EDGE_DIALECT_GRAPH_KEY = "edge_dialect_graph_module"
@@ -209,10 +212,27 @@ def _parse_tensor_value(
     if tensor.offset is None:
         raise ValueError("Tensor offset cannot be None")
 
-    return torch.frombuffer(
+    flat = torch.frombuffer(
         output_buffer[tensor.offset : tensor.offset + tensor_bytes_size],
         dtype=torch_dtype,
-    ).view(tensor.sizes)
+    )
+    # The bytes are stored in the tensor's dim order, such as column by
+    # column for the result of nonzero.
+    if len(tensor.strides) == len(tensor.sizes):
+        # The dump holds only as many elements as the tensor has, so strides
+        # with gaps cannot be followed.
+        needed = 1 + sum(
+            stride * (size - 1) for stride, size in zip(tensor.strides, tensor.sizes)
+        )
+        if min(tensor.strides, default=0) >= 0 and needed <= flat.numel():
+            return flat.as_strided(tensor.sizes, tensor.strides)
+        log.warning(
+            "Reading a logged tensor with sizes %s and strides %s in order, "
+            "since its strides do not fit the logged bytes.",
+            list(tensor.sizes),
+            list(tensor.strides),
+        )
+    return flat.view(tensor.sizes)
 
 
 def inflate_runtime_output(

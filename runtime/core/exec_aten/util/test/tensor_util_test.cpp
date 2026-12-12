@@ -937,7 +937,132 @@ TEST_F(TensorUtilTest, CopyWithDefaultDimOrderAtDimensionLimit) {
         std::vector<float>({10, 12, 11, 13}));
   }
 }
+
+TEST_F(TensorUtilTest, GetDataStridesOfTensorWithoutStrides) {
+  using executorch::ET_RUNTIME_NAMESPACE::get_data_strides;
+  using executorch::runtime::etensor::TensorImpl;
+  TensorImpl::SizesType sizes[2] = {2, 3};
+  TensorImpl impl(ScalarType::Float, 2, sizes);
+  size_t strides[executorch::runtime::kTensorDimensionLimit];
+  ASSERT_EQ(get_data_strides(Tensor(&impl), strides), Error::Ok);
+  EXPECT_EQ(
+      std::vector<size_t>(strides, strides + 2), std::vector<size_t>({3, 1}));
+
+  // The strides come from the dim order, as in Method.
+  TensorImpl::DimOrderType dim_order[2] = {1, 0};
+  TensorImpl column_major(
+      ScalarType::Float, 2, sizes, /*data=*/nullptr, dim_order);
+  ASSERT_EQ(get_data_strides(Tensor(&column_major), strides), Error::Ok);
+  EXPECT_EQ(
+      std::vector<size_t>(strides, strides + 2), std::vector<size_t>({1, 2}));
+}
+
+TEST_F(TensorUtilTest, GetDataStridesOfTensorAboveInt32MaxElements) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  using executorch::runtime::etensor::TensorImpl;
+  // 46341 * 46341 is above INT32_MAX, so the 32-bit stride of dim 0 wraps.
+  TensorImpl::SizesType sizes[3] = {2, 46341, 46341};
+  size_t strides[executorch::runtime::kTensorDimensionLimit];
+  TensorImpl without_strides(ScalarType::Char, 3, sizes);
+  EXPECT_EQ(
+      get_data_strides(Tensor(&without_strides), strides),
+      Error::InvalidArgument);
+
+  TensorImpl::DimOrderType dim_order[3] = {0, 1, 2};
+  TensorImpl::StridesType wrapped_strides[3] = {-2147479015, 46341, 1};
+  TensorImpl with_strides(
+      ScalarType::Char, 3, sizes, /*data=*/nullptr, dim_order, wrapped_strides);
+  EXPECT_EQ(
+      get_data_strides(Tensor(&with_strides), strides), Error::InvalidArgument);
+  EXPECT_EQ(
+      copy_to_default_dim_order(Tensor(&with_strides), /*buffer=*/nullptr),
+      Error::InvalidArgument);
+
+  // 65536 * 65537 wraps to a positive 32-bit stride, so the strides of the dim
+  // order catch it.
+  TensorImpl::SizesType positive_wrap_sizes[3] = {2, 65536, 65537};
+  TensorImpl::StridesType positive_wrap_strides[3] = {65536, 65537, 1};
+  TensorImpl positive_wrap(
+      ScalarType::Char,
+      3,
+      positive_wrap_sizes,
+      /*data=*/nullptr,
+      dim_order,
+      positive_wrap_strides);
+  EXPECT_EQ(
+      get_data_strides(Tensor(&positive_wrap), strides),
+      Error::InvalidArgument);
+
+  // These have more than INT32_MAX elements too, but every stride that moves
+  // an element fits. The data is never read.
+  TensorImpl::SizesType wide_sizes[2] = {4, 1000000000};
+  TensorImpl wide(ScalarType::Char, 2, wide_sizes);
+  ASSERT_EQ(get_data_strides(Tensor(&wide), strides), Error::Ok);
+  EXPECT_EQ(
+      std::vector<size_t>(strides, strides + 2),
+      std::vector<size_t>({1000000000, 1}));
+  EXPECT_TRUE(tensor_data_is_in_default_dim_order(Tensor(&wide)));
+
+  // A dim of size 1 moves no element, so its stride is not checked, even when
+  // it wraps, as when the runtime derives the strides of this tensor.
+  TensorImpl::SizesType leading_1_sizes[3] = {1, 4, 1000000000};
+  TensorImpl leading_1(ScalarType::Char, 3, leading_1_sizes);
+  ASSERT_EQ(get_data_strides(Tensor(&leading_1), strides), Error::Ok);
+  EXPECT_EQ(
+      std::vector<size_t>(strides + 1, strides + 3),
+      std::vector<size_t>({1000000000, 1}));
+  TensorImpl::StridesType leading_1_strides[3] = {-294967296, 1000000000, 1};
+  TensorImpl leading_1_with_strides(
+      ScalarType::Char,
+      3,
+      leading_1_sizes,
+      /*data=*/nullptr,
+      dim_order,
+      leading_1_strides);
+  EXPECT_TRUE(
+      tensor_data_is_in_default_dim_order(Tensor(&leading_1_with_strides)));
+
+  TensorImpl::SizesType middle_1_sizes[3] = {4, 1, 1000000000};
+  TensorImpl middle_1(ScalarType::Char, 3, middle_1_sizes);
+  ASSERT_EQ(get_data_strides(Tensor(&middle_1), strides), Error::Ok);
+  EXPECT_EQ(
+      std::vector<size_t>(strides, strides + 3),
+      std::vector<size_t>({1000000000, 1000000000, 1}));
+
+  TensorImpl::SizesType odd_sizes[3] = {1, 2, 1073741825};
+  TensorImpl odd(ScalarType::Char, 3, odd_sizes);
+  EXPECT_EQ(get_data_strides(Tensor(&odd), strides), Error::Ok);
+}
+
+TEST_F(TensorUtilTest, GetDataStridesOfTensorWithNegativeStride) {
+  using executorch::ET_RUNTIME_NAMESPACE::get_data_strides;
+  using executorch::runtime::etensor::TensorImpl;
+  // A negative stride would put elements before the data of the tensor.
+  TensorImpl::SizesType sizes[2] = {2, 3};
+  TensorImpl::DimOrderType dim_order[2] = {0, 1};
+  TensorImpl::StridesType negative_strides[2] = {-3, 1};
+  TensorImpl tensor(
+      ScalarType::Float,
+      2,
+      sizes,
+      /*data=*/nullptr,
+      dim_order,
+      negative_strides);
+  size_t strides[executorch::runtime::kTensorDimensionLimit];
+  EXPECT_EQ(get_data_strides(Tensor(&tensor), strides), Error::InvalidArgument);
+}
 #endif // USE_ATEN_LIB
+
+TEST_F(TensorUtilTest, GetDataStrides) {
+  using executorch::ET_RUNTIME_NAMESPACE::get_data_strides;
+  size_t strides[executorch::runtime::kTensorDimensionLimit];
+  ASSERT_EQ(
+      get_data_strides(tf_float_.full_channels_last({2, 3, 4, 5}, 1), strides),
+      Error::Ok);
+  EXPECT_EQ(
+      std::vector<size_t>(strides, strides + 4),
+      std::vector<size_t>({60, 1, 15, 3}));
+}
 
 TEST_F(TensorUtilTest, ResizeZeroDimTensor) {
   Tensor a = tf_float_.ones({});

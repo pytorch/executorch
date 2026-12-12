@@ -242,6 +242,155 @@ TEST_F(OpCopyTest, BlockingDie) {
   ET_EXPECT_KERNEL_FAILURE(context_, op_copy_out(self, src, non_blocking, out));
 }
 
+TEST_F(OpCopyTest, ColumnMajorSrc) {
+  TensorFactory<ScalarType::Long> tf;
+  // src is [[0, 1], [0, 2], [1, 0]], stored column by column like the result
+  // of nonzero.
+  Tensor self = tf.zeros({3, 2});
+  Tensor src =
+      tf.make_with_dimorder({3, 2}, {0, 0, 1, 1, 2, 0}, /*dim_order=*/{1, 0});
+  Tensor out = tf.zeros({3, 2});
+  op_copy_out(self, src, /*non_blocking=*/false, out);
+  EXPECT_TENSOR_EQ(out, tf.make({3, 2}, {0, 1, 0, 2, 1, 0}));
+}
+
+TEST_F(OpCopyTest, ChannelsLastOutAndContiguousSrc) {
+  TensorFactory<ScalarType::Float> tf;
+  // src[0, c, h, w] is 4 * c + 2 * h + w. out stores it channels last.
+  Tensor self = tf.zeros_channels_last({1, 2, 2, 2});
+  Tensor src = tf.make({1, 2, 2, 2}, {0, 1, 2, 3, 4, 5, 6, 7});
+  Tensor out = tf.zeros_channels_last({1, 2, 2, 2});
+  op_copy_out(self, src, /*non_blocking=*/false, out);
+  EXPECT_TENSOR_EQ(
+      out, tf.make_channels_last({1, 2, 2, 2}, {0, 4, 1, 5, 2, 6, 3, 7}));
+}
+
+TEST_F(OpCopyTest, ChannelsLastOutAndSrcInAnotherDimOrder) {
+  TensorFactory<ScalarType::Float> tf;
+  // src[0, c, h, w] is 4 * c + 2 * h + w, stored with dim order {3, 2, 1, 0}.
+  Tensor self = tf.zeros_channels_last({1, 2, 2, 2});
+  Tensor src = tf.make_with_dimorder(
+      {1, 2, 2, 2}, {0, 4, 2, 6, 1, 5, 3, 7}, /*dim_order=*/{3, 2, 1, 0});
+  Tensor out = tf.zeros_channels_last({1, 2, 2, 2});
+  op_copy_out(self, src, /*non_blocking=*/false, out);
+  EXPECT_TENSOR_EQ(
+      out, tf.make_channels_last({1, 2, 2, 2}, {0, 4, 1, 5, 2, 6, 3, 7}));
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpCopyTest, TensorsWithDimOrderButNoStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Float> tf;
+
+  // src is [[1, 2, 3], [4, 5, 6]], stored column by column, with no strides.
+  TensorImpl::SizesType sizes[2] = {2, 3};
+  TensorImpl::DimOrderType column_major[2] = {1, 0};
+  float src_data[6] = {1, 4, 2, 5, 3, 6};
+  TensorImpl src(ScalarType::Float, 2, sizes, src_data, column_major);
+  Tensor self = tf.zeros({2, 3});
+  Tensor out = tf.zeros({2, 3});
+  op_copy_out(self, Tensor(&src), /*non_blocking=*/false, out);
+  EXPECT_TENSOR_EQ(out, tf.make({2, 3}, {1, 2, 3, 4, 5, 6}));
+
+  // Channels-last tensors with no strides are copied as they are stored.
+  TensorImpl::SizesType cl_sizes[4] = {1, 2, 2, 2};
+  TensorImpl::DimOrderType channels_last[4] = {0, 2, 3, 1};
+  float in_data[8] = {};
+  float cl_src_data[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+  float out_data[8] = {};
+  TensorImpl cl_in(ScalarType::Float, 4, cl_sizes, in_data, channels_last);
+  TensorImpl cl_src(ScalarType::Float, 4, cl_sizes, cl_src_data, channels_last);
+  TensorImpl cl_out(ScalarType::Float, 4, cl_sizes, out_data, channels_last);
+  Tensor cl_out_tensor(&cl_out);
+  op_copy_out(
+      Tensor(&cl_in), Tensor(&cl_src), /*non_blocking=*/false, cl_out_tensor);
+  EXPECT_EQ(
+      std::vector<float>(out_data, out_data + 8),
+      std::vector<float>(cl_src_data, cl_src_data + 8));
+
+  // A contiguous src with no dim order and no strides into a channels-last
+  // out is written through the strides of out.
+  float contiguous_data[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+  float cl_out_data[8] = {};
+  TensorImpl contiguous_src(ScalarType::Float, 4, cl_sizes, contiguous_data);
+  TensorImpl cl_out_impl(
+      ScalarType::Float, 4, cl_sizes, cl_out_data, channels_last);
+  Tensor cl_out_from_contiguous(&cl_out_impl);
+  op_copy_out(
+      Tensor(&cl_in),
+      Tensor(&contiguous_src),
+      /*non_blocking=*/false,
+      cl_out_from_contiguous);
+  EXPECT_EQ(
+      std::vector<float>(cl_out_data, cl_out_data + 8),
+      std::vector<float>({0, 4, 1, 5, 2, 6, 3, 7}));
+
+  // A src of one element without strides is broadcast, since the
+  // elementwise path reads no stride of a dim of size 1.
+  TensorImpl::SizesType one_size[1] = {1};
+  float one_data[1] = {9};
+  TensorImpl one_src(ScalarType::Float, 1, one_size, one_data);
+  Tensor three = tf.zeros({3});
+  Tensor three_out = tf.zeros({3});
+  op_copy_out(three, Tensor(&one_src), /*non_blocking=*/false, three_out);
+  EXPECT_TENSOR_EQ(three_out, tf.make({3}, {9, 9, 9}));
+
+  // A src stored in yet another order takes the elementwise path, which
+  // reads strides, so a src without them fails cleanly.
+  TensorImpl::DimOrderType reversed[4] = {3, 2, 1, 0};
+  TensorImpl reversed_src(
+      ScalarType::Float, 4, cl_sizes, cl_src_data, reversed);
+  Tensor cl_self = tf.zeros_channels_last({1, 2, 2, 2});
+  Tensor cl_out_with_strides = tf.zeros_channels_last({1, 2, 2, 2});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_copy_out(
+          cl_self,
+          Tensor(&reversed_src),
+          /*non_blocking=*/false,
+          cl_out_with_strides));
+}
+
+// A src of one element broadcast into 3 takes the elementwise path, which
+// reads the strides of out and of an input with more than one element.
+TEST_F(OpCopyTest, InputWithoutStridesOnTheElementwisePathDies) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Float> tf;
+  TensorImpl::SizesType sizes[1] = {3};
+  float data[3] = {};
+  TensorImpl in(ScalarType::Float, 1, sizes, data);
+  Tensor out = tf.zeros({3});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_copy_out(Tensor(&in), tf.make({1}, {9}), /*non_blocking=*/false, out));
+}
+
+TEST_F(OpCopyTest, EmptyTensorsWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorImpl::SizesType sizes[2] = {0, 3};
+  TensorImpl::DimOrderType dim_order[2] = {0, 1};
+  TensorImpl in(ScalarType::Float, 2, sizes, nullptr, dim_order);
+  TensorImpl src(ScalarType::Float, 2, sizes, nullptr, dim_order);
+  TensorImpl out_impl(ScalarType::Float, 2, sizes, nullptr, dim_order);
+  Tensor out(&out_impl);
+  op_copy_out(Tensor(&in), Tensor(&src), /*non_blocking=*/false, out);
+  EXPECT_EQ(out.numel(), 0);
+}
+
+TEST_F(OpCopyTest, OutWithoutStridesOnTheElementwisePathDies) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Float> tf;
+  TensorImpl::SizesType sizes[1] = {3};
+  float data[3] = {};
+  TensorImpl out_impl(ScalarType::Float, 1, sizes, data);
+  Tensor out(&out_impl);
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_copy_out(
+          tf.zeros({3}), tf.make({1}, {9}), /*non_blocking=*/false, out));
+}
+#endif // USE_ATEN_LIB
+
 TEST_F(OpCopyTest, DynamicShapeUpperBoundSameAsExpected) {
   test_dynamic_shape(
       {3, 4}, torch::executor::TensorShapeDynamism::DYNAMIC_BOUND);

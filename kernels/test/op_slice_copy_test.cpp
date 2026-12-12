@@ -737,3 +737,94 @@ TEST_F(OpSliceCopyTensorOutTest, DynamicShapeUnbound) {
   op_slice_copy_tensor_out(x, 1, 1, 5, 2, out);
   EXPECT_TENSOR_EQ(out, expected);
 }
+
+TEST_F(OpSliceCopyTensorOutTest, ChannelsLastSliceAlongChannels) {
+  TensorFactory<ScalarType::Float> tf;
+  // x[0, c, h, w] is 4 * c + 2 * h + w, stored channels last.
+  Tensor x = tf.make_channels_last({1, 2, 2, 2}, {0, 4, 1, 5, 2, 6, 3, 7});
+  Tensor out = tf.zeros_channels_last({1, 1, 2, 2});
+  op_slice_copy_tensor_out(
+      x, /*dim=*/1, /*start=*/1, /*end=*/2, /*step=*/1, out);
+  EXPECT_TENSOR_EQ(out, tf.make_channels_last({1, 1, 2, 2}, {4, 5, 6, 7}));
+}
+
+TEST_F(OpSliceCopyTensorOutTest, ChannelsLastSliceAlongWidthWithStep) {
+  TensorFactory<ScalarType::Float> tf;
+  // x[0, c, h, w] is 8 * c + 4 * h + w, stored channels last.
+  Tensor x = tf.make_channels_last(
+      {1, 2, 2, 4}, {0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15});
+  Tensor out = tf.zeros_channels_last({1, 2, 2, 2});
+  op_slice_copy_tensor_out(
+      x, /*dim=*/3, /*start=*/1, /*end=*/4, /*step=*/2, out);
+  EXPECT_TENSOR_EQ(
+      out, tf.make_channels_last({1, 2, 2, 2}, {1, 9, 3, 11, 5, 13, 7, 15}));
+}
+
+TEST_F(OpSliceCopyTensorOutTest, ChannelsLastSliceAlongBatch) {
+  TensorFactory<ScalarType::Float> tf;
+  // x[n, c, 0, w] is 4 * n + 2 * c + w, stored channels last.
+  Tensor x = tf.make_channels_last({2, 2, 1, 2}, {0, 2, 1, 3, 4, 6, 5, 7});
+  Tensor out = tf.zeros_channels_last({1, 2, 1, 2});
+  op_slice_copy_tensor_out(
+      x, /*dim=*/0, /*start=*/1, /*end=*/2, /*step=*/1, out);
+  EXPECT_TENSOR_EQ(out, tf.make_channels_last({1, 2, 1, 2}, {4, 6, 5, 7}));
+}
+
+TEST_F(OpSliceCopyTensorOutTest, ChannelsLastInputAndContiguousOut) {
+  TensorFactory<ScalarType::Float> tf;
+  // x[0, c, h, w] is 4 * c + 2 * h + w, stored channels last. An exported
+  // x[:, 1:] gives the slice a contiguous out.
+  Tensor x = tf.make_channels_last({1, 2, 2, 2}, {0, 4, 1, 5, 2, 6, 3, 7});
+  Tensor out = tf.zeros({1, 1, 2, 2});
+  op_slice_copy_tensor_out(
+      x, /*dim=*/1, /*start=*/1, /*end=*/2, /*step=*/1, out);
+  EXPECT_TENSOR_EQ(out, tf.make({1, 1, 2, 2}, {4, 5, 6, 7}));
+}
+
+TEST_F(OpSliceCopyTensorOutTest, ColumnMajorInputAndContiguousOut) {
+  TensorFactory<ScalarType::Long> tf;
+  // x is [[0, 1], [0, 2], [1, 0]], stored column by column like the result of
+  // nonzero.
+  Tensor x =
+      tf.make_with_dimorder({3, 2}, {0, 0, 1, 1, 2, 0}, /*dim_order=*/{1, 0});
+  Tensor out = tf.zeros({2, 2});
+  op_slice_copy_tensor_out(
+      x, /*dim=*/0, /*start=*/1, /*end=*/3, /*step=*/1, out);
+  EXPECT_TENSOR_EQ(out, tf.make({2, 2}, {0, 2, 1, 0}));
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpSliceCopyTensorOutTest, InputWithGapsInItsStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Float> tf;
+  // x is [[1, 2, 3], [4, 5, 6]] in the default dim order, with a gap after
+  // each row. The gaps hold 99, which is never read.
+  TensorImpl::SizesType sizes[2] = {2, 3};
+  TensorImpl::DimOrderType dim_order[2] = {0, 1};
+  TensorImpl::StridesType strides[2] = {4, 1};
+  float data[8] = {1, 2, 3, 99, 4, 5, 6, 99};
+  TensorImpl x(ScalarType::Float, 2, sizes, data, dim_order, strides);
+  Tensor out = tf.zeros({1, 3});
+  op_slice_copy_tensor_out(
+      Tensor(&x), /*dim=*/0, /*start=*/1, /*end=*/2, /*step=*/1, out);
+  EXPECT_TENSOR_EQ(out, tf.make({1, 3}, {4, 5, 6}));
+}
+
+TEST_F(OpSliceCopyTensorOutTest, TensorsWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorImpl::SizesType in_sizes[2] = {2, 3};
+  float in_data[6] = {1, 2, 3, 4, 5, 6};
+  TensorImpl in_impl(ScalarType::Float, 2, in_sizes, in_data);
+  TensorImpl::SizesType out_sizes[2] = {2, 2};
+  float out_data[4] = {};
+  TensorImpl out_impl(ScalarType::Float, 2, out_sizes, out_data);
+  Tensor in(&in_impl);
+  Tensor out(&out_impl);
+
+  op_slice_copy_tensor_out(
+      in, /*dim=*/1, /*start=*/1, /*end=*/3, /*step=*/1, out);
+  EXPECT_EQ(
+      std::vector<float>(out_data, out_data + 4),
+      std::vector<float>({2, 3, 5, 6}));
+}
+#endif // USE_ATEN_LIB

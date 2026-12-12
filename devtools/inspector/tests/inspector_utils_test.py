@@ -198,6 +198,48 @@ class TestInspectorUtils(unittest.TestCase):
                     _parse_tensor_value(tensor, None).dtype, expected.dtype
                 )
 
+    def test_parse_tensor_value_follows_strides(self):
+        # The result of nonzero is stored column by column.
+        expected = torch.tensor([[0, 1], [0, 2], [1, 0]])
+        tensor = flatcc.Tensor(
+            scalar_type=flatcc.ScalarType.LONG,
+            sizes=[3, 2],
+            strides=[1, 3],
+            offset=0,
+        )
+        data = bytes(expected.t().contiguous().untyped_storage())
+        self.assertTrue(torch.equal(_parse_tensor_value(tensor, data), expected))
+
+    def test_parse_tensor_value_follows_channels_last_strides(self):
+        expected = torch.arange(8, dtype=torch.float32).reshape(1, 2, 2, 2)
+        tensor = flatcc.Tensor(
+            scalar_type=flatcc.ScalarType.FLOAT,
+            sizes=[1, 2, 2, 2],
+            strides=[8, 1, 4, 2],
+            offset=0,
+        )
+        data = bytes(
+            expected.contiguous(memory_format=torch.channels_last).untyped_storage()
+        )
+        self.assertTrue(torch.equal(_parse_tensor_value(tensor, data), expected))
+
+    def test_parse_tensor_value_with_gaps_in_strides(self):
+        # The dump holds only numel elements, so strides with gaps cannot be
+        # followed. The tensor is read in order, with a warning, rather than
+        # stopping the whole inspection.
+        tensor = flatcc.Tensor(
+            scalar_type=flatcc.ScalarType.FLOAT,
+            sizes=[2, 3],
+            strides=[4, 1],
+            offset=0,
+        )
+        data = bytes(torch.arange(6, dtype=torch.float32).untyped_storage())
+        with self.assertLogs(level="WARNING"):
+            parsed = _parse_tensor_value(tensor, data)
+        self.assertTrue(
+            torch.equal(parsed, torch.arange(6, dtype=torch.float32).view(2, 3))
+        )
+
     def test_parse_tensor_value_rejects_unsupported_scalar_types(self):
         # ETDump stores no scale or zero point, so quantized tensors cannot
         # be decoded from the raw bytes. Float8 types have no decoding
