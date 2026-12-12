@@ -23,6 +23,8 @@ def test_vendor_scratch_queries(target, kernel_mode):
         profile = "esp32s3"
     elif target in (EspTarget.ESP32P4, EspTarget.ESP32S31):
         profile = "riscv_pie"
+    elif target == EspTarget.ESP32:
+        profile = "esp32"
     else:
         profile = "generic"
     assert (
@@ -31,13 +33,14 @@ def test_vendor_scratch_queries(target, kernel_mode):
     )
     conv_args = {
         "input_dims": (11, 7, 16),
-        "filter_dims": (3, 2, 16),
+        "filter_dims": (3, 3, 16),
         "output_dims": (6, 4, 32),
         "stride": (2, 2),
         "padding": (1, 1),
     }
     sizes = (
         queries.conv2d_scratch_size(**conv_args),
+        queries.conv2d_scratch_size(**{**conv_args, "filter_dims": (3, 2, 16)}),
         queries.depthwise_conv2d_scratch_size(**conv_args, channel_multiplier=2),
         queries.softmax_scratch_size(width=32, height=8),
         queries.mean_scratch_size(height=8, width=8, channels=16),
@@ -62,9 +65,10 @@ def test_fc_dimension_bounds(dimension, value):
         (EspTarget.ESP32S3, EspKernelMode.OPTIMIZED),
         (EspTarget.ESP32P4, EspKernelMode.OPTIMIZED),
         (EspTarget.ESP32, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32C3, EspKernelMode.OPTIMIZED),
         (EspTarget.ESP32S3, EspKernelMode.ANSI),
     ],
-    ids=["s3", "pie", "generic", "ansi"],
+    ids=["s3", "pie", "esp32", "generic", "ansi"],
 )
 def scratch_queries(request):
     return get_scratch_queries(*request.param)
@@ -178,7 +182,7 @@ def test_import_without_sizing_bindings():
             "-c",
             """
 import sys
-for profile in ('esp32s3', 'riscv_pie', 'generic', 'ansi'):
+for profile in ('esp32s3', 'riscv_pie', 'esp32', 'generic', 'ansi'):
     sys.modules[f'executorch.backends.espressif._esp_nn_scratch_{profile}'] = None
 from executorch.backends.espressif import get_esp_fused_quant_recipe
 from executorch.backends.espressif.passes import EspPassManager
