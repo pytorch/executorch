@@ -206,6 +206,12 @@ class MemoryPlanningPass(PassBase):
         to control if the memory planning algorithm need allocate memory for
         the graph input/output. The default behavior is the algorithm will allocate
         memory for both graph input and output.
+
+        share_mutable_buffers gives each mutable buffer one place in memory id 2,
+        which holds nothing else. to_executorch refuses methods that disagree on its
+        place, layout or initial data, or use it elsewhere. Load every method before
+        running any; the C++ Module shares this memory only when created with
+        share_memory_arenas=true.
         """
         if memory_planning_algo is None:
             memory_planning_algo = MemoryPlanningAlgorithmSuite()

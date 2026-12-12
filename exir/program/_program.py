@@ -11,7 +11,7 @@ import io
 import logging
 import os
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Type, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Tuple, Type, Union
 
 import torch
 import torch._export
@@ -234,6 +234,92 @@ def _memory_planning_pass(config: ExecutorchBackendConfig, name: str) -> PassTyp
             name, ExecutorchBackendConfig().memory_planning_pass
         )
     return config.memory_planning_pass
+
+
+def _buffer_uses(program: ExportedProgram) -> Tuple[Set[str], ...]:
+    """Buffers the method uses, changes, initializes, and delegates copy or change."""
+    buffers = program.graph_signature.inputs_to_buffers
+    changed = set(program.graph_signature.buffers_to_mutate.values())
+    used, initialized, delegated, owned = set(changed), set(), set(), set()
+    for node in program.graph.find_nodes(op="placeholder"):
+        fqn = buffers.get(node.target)
+        if fqn is not None and node.users:
+            used.add(fqn)
+        if fqn is not None and node.meta.get("et_init_buffer"):
+            initialized.add(fqn)
+    for module in program.graph_module.modules():
+        if is_lowered_module(module):
+            inner = module.original_module.graph_signature
+            mutated = set(inner.buffers_to_mutate.values())
+            delegated.update(set(inner.inputs_to_buffers.values()) - mutated)
+            owned.update(mutated)
+    return used, changed, initialized, delegated, owned
+
+
+def _shared_buffer_problem(  # noqa: C901
+    programs: Dict[str, ExportedProgram],
+    sharing: Set[str],
+    uses: Dict[str, Tuple[Set[str], ...]],
+) -> Optional[str]:
+    """Returns why the planned methods cannot share mutable buffers, or None."""
+    # Sharing loaders give all methods the same arenas 1 and 2, so a changed buffer
+    # must be one arena 2 slot, with one layout and initial data, wherever it is used.
+    changed = set().union(*(u[1] for u in uses.values()))
+    owned = set().union(*(u[4] for u in uses.values()))
+    slots: Dict[str, Tuple[str, Tuple[Any, ...]]] = {}
+    inits: Dict[str, Tuple[str, torch.Tensor]] = {}
+    for name, program in programs.items():
+        in_slot, buffers = set(), program.graph_signature.inputs_to_buffers
+        for node in program.graph.find_nodes(op="placeholder"):
+            fqn = buffers.get(node.target)
+            spec = node.meta.get("spec")
+            if fqn is None or name not in sharing or spec.mem_id != 2:
+                continue
+            in_slot.add(fqn)
+            # Where a size-1 dim sits moves no element; an empty tensor has none.
+            order = [d for d in spec.dim_order if spec.shape[d] != 1]
+            layout = (list(spec.shape), spec.dtype, order if all(spec.shape) else [])
+            slot = (spec.mem_offset, spec.nbytes(), *layout)
+            other, other_slot = slots.setdefault(fqn, (name, slot))
+            if other_slot != slot:
+                return (
+                    f"Methods {other} and {name} give shared buffer {fqn} different "
+                    f"(offset, bytes, shape, dtype, dim order): {other_slot} and {slot}"
+                )
+            if node.meta.get("et_init_buffer"):
+                data = program.state_dict.get(fqn, program.constants.get(fqn))
+                # Bytes, not values, so identical data with NaNs counts as equal.
+                data = data.detach().cpu().contiguous().flatten().view(torch.uint8)
+                other, other_data = inits.setdefault(fqn, (name, data))
+                if not torch.equal(other_data, data):
+                    return (
+                        f"Methods {other} and {name} store different initial data "
+                        f"for shared buffer {fqn}"
+                    )
+            elif node.meta.get("constant_tag") is not None:
+                return f"Shared buffer {fqn} is an external constant in method {name}"
+        sizes = program.graph_module.meta.get("non_const_buffer_sizes", [])
+        if name not in sharing and len(sizes) > 2 and sizes[2] and changed:
+            return f"Method {name} is planned without sharing but uses memory id 2"
+        used, _, _, delegated, _ = uses[name]
+        # A delegate keeps a buffer it changes, so no other user would see the changes.
+        outside = ((used - in_slot) | delegated) & changed | (used | delegated) & owned
+        if outside:
+            return (
+                f"Method {name} uses buffers {sorted(outside)} that a method changes, "
+                "outside the shared memory: it is planned without sharing, a delegate "
+                "keeps them, or do_quant_fusion_and_const_prop folded the read"
+            )
+    # Only a sharing method's slot loads initial data into the shared memory.
+    lost = set().union(*(u[2] for u in uses.values())) & changed - inits.keys()
+    if lost:
+        return f"Shared buffers {sorted(lost)} would lose their initial data"
+    end = 0
+    for offset, nbytes, fqn in sorted((s[0], s[1], f) for f, (_, s) in slots.items()):
+        if nbytes and offset < end:
+            return f"Shared buffer {fqn} overlaps another shared buffer"
+        end = max(end, offset + nbytes)
+    return None
 
 
 def _copy_module(new_prog, new_gm):
@@ -1842,6 +1928,9 @@ class EdgeProgramManager:
                 which is the default, or uses external_constants. Copy the
                 manager before the first call to lower it more than once with
                 different settings.
+            ValueError: If methods cannot share mutable buffers as planned with
+                MemoryPlanningPass(share_mutable_buffers=True). The programs are
+                lowered in place, so later calls with them are refused too.
         """
         config = config if config else ExecutorchBackendConfig()
         # External constants are matched by name, which a fold would change.
@@ -1853,6 +1942,9 @@ class EdgeProgramManager:
                 "lowered again without fold_constant_transposes=True or with "
                 "external_constants. Copy the manager before the first call."
             )
+        for program in self._edge_programs.values():
+            if "shared_buffer_error" in program.graph_module.meta:
+                raise ValueError(program.graph_module.meta["shared_buffer_error"])
         programs = self._edge_programs
         if fold:
             programs = fold_constant_transposes(programs, self._config_methods)
@@ -1865,6 +1957,13 @@ class EdgeProgramManager:
         planning_passes = {
             name: _memory_planning_pass(config, name) for name in programs
         }
+        sharing = {
+            name
+            for name, p in planning_passes.items()
+            if isinstance(p, MemoryPlanningPass) and p.share_mutable_buffers
+        }
+        # Taken before constant folding and lowering, which can hide a use.
+        uses = {n: _buffer_uses(p) for n, p in programs.items()} if sharing else {}
         # An earlier export can fail after some of its methods were planned.
         for memory_planning_pass in planning_passes.values():
             if isinstance(memory_planning_pass, MemoryPlanningPass):
@@ -1952,6 +2051,16 @@ class EdgeProgramManager:
         for memory_planning_pass in distinct_passes.values():
             if hasattr(memory_planning_pass, "run_multimethod"):
                 memory_planning_pass.run_multimethod()
+        if sharing:
+            problem = _shared_buffer_problem(execution_programs, sharing, uses)
+            if problem:
+                problem += (
+                    ". to_executorch lowered the programs in place, so call to_edge "
+                    "again on the programs from torch.export."
+                )
+                for program in execution_programs.values():
+                    program.graph_module.meta["shared_buffer_error"] = problem
+                raise ValueError(problem)
 
         et_pm = ExecutorchProgramManager(
             execution_programs,
