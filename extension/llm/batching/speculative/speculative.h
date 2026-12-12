@@ -135,6 +135,19 @@ class ET_EXPERIMENTAL SpeculativeTarget {
     return 0;
   }
   virtual int32_t vocab_size() const = 0;
+
+  // Whether sample() draws as the target's plain decode does, from the
+  // session's seed and the drawn token's position alone. Only then do
+  // sessions with a temperature speculate.
+  virtual bool samples_by_position() const {
+    return false;
+  }
+  // Draws the session's token at `position` from one verify row of
+  // `vocab_size()` logits, which it may overwrite.
+  virtual std::optional<Token>
+  sample(SessionId /*sid*/, float* /*logits*/, Position /*position*/) {
+    return std::nullopt;
+  }
 };
 
 // What a drafter needs from its target; read when the pair is built.
