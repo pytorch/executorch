@@ -44,6 +44,7 @@ fbcode_target(_kind = runtime.python_library,
         "//executorch/backends/arm/test:etdump_to_chrome_trace",
         "//executorch/backends/cpu/...",
         "//executorch/devtools/...",
+        "//executorch/extension/pybindings/test/...",
         "//executorch/runtime/test/...",
     ],
     deps = [
