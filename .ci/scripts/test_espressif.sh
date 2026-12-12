@@ -192,8 +192,7 @@ if [[ "${espnn_kernels}" == optimized ]]; then
         -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="${esp_python_dir}"
     logged "scratch-build.log" cmake --build "${build_dir}/scratch-sizing" \
         --target _esp_nn_scratch
-    logged "scratch-tests.log" env EXECUTORCH_REQUIRE_ESP_NN_SCRATCH=1 \
-        python -m pytest -q backends/espressif/test/test_scratch.py
+    logged "scratch-tests.log" python -m pytest -q backends/espressif/test/test_scratch.py
     # Pure host exports with no firmware directory, emulator, or other
     # shared writable state, so run them in parallel like the cases below.
     logged "operator-library-host-tests.log" env OMP_NUM_THREADS=1 \

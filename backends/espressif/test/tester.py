@@ -197,7 +197,7 @@ class EspTester(Tester):
             raise ValueError("Specify either inputs or num_inferences, not both")
         build_path = os.environ.get("ESPRESSIF_BUILD_DIR")
         if not build_path:
-            pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32 build directory")
+            pytest.fail("Set ESPRESSIF_BUILD_DIR to the ESP32 build directory")
 
         build_dir = Path(build_path).resolve()
         worker = os.environ.get("PYTEST_XDIST_WORKER", "main")

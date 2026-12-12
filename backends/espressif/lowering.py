@@ -149,7 +149,8 @@ def get_esp_fused_quant_recipe(
     allow_cpu_fallback=False rejects remaining portable compute. Q/DQ and
     structural operations such as views and layout copies remain allowed.
     Set target and kernel_mode to match the device's ESP-NN configuration
-    when planning scratch.
+    when planning scratch. Export requires the selected scratch-size bindings;
+    missing bindings raise ImportError before lowering.
     Use EspNNQuantizer and to_espnn_edge for the EspNNBackend delegate.
     """
     quantizer = quantizer if quantizer is not None else get_esp_fused_quant_quantizer()
