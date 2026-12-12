@@ -1,5 +1,7 @@
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -15,6 +17,43 @@ using executorch::extension::CPUCachingAllocator;
 constexpr auto kDefaultAlignment =
     executorch::extension::kCachingAllocatorDefaultAlignment;
 
+// The ASan, TSan, MSan, HWASan and LSan runtimes bring their own operator new
+// and delete, and some define them strongly, so the counting replacement below
+// would not link there.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_HWADDRESS__)
+#define SANITIZER_OWNS_OPERATOR_NEW 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) ||   \
+    __has_feature(memory_sanitizer) || __has_feature(hwaddress_sanitizer) || \
+    __has_feature(leak_sanitizer)
+#define SANITIZER_OWNS_OPERATOR_NEW 1
+#endif
+#endif
+
+#ifndef SANITIZER_OWNS_OPERATOR_NEW
+// Counts heap allocations made through operator new, which the allocator's
+// containers use.
+static std::atomic<size_t> g_operator_new_calls{0};
+
+void* operator new(size_t size) {
+  ++g_operator_new_calls;
+  void* ptr = std::malloc(size == 0 ? 1 : size);
+  if (ptr == nullptr) {
+    std::abort();
+  }
+  return ptr;
+}
+
+void operator delete(void* ptr) noexcept {
+  std::free(ptr);
+}
+
+void operator delete(void* ptr, size_t) noexcept {
+  std::free(ptr);
+}
+#endif
+
 class CPUCachingAllocatorTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -24,7 +63,7 @@ class CPUCachingAllocatorTest : public ::testing::Test {
   }
 };
 
-bool is_aligned(const void* ptr, size_t alignment) {
+static bool is_aligned(const void* ptr, size_t alignment) {
   uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
   return (addr & (alignment - 1)) == 0;
 }
@@ -307,6 +346,40 @@ TEST_F(CPUCachingAllocatorTest, ResetMultipleTimes) {
     EXPECT_EQ(p, p2);
     allocator.reset();
   }
+}
+
+TEST_F(CPUCachingAllocatorTest, ResetDoesNotAllocate) {
+#ifdef SANITIZER_OWNS_OPERATOR_NEW
+  GTEST_SKIP() << "Allocations cannot be counted under this sanitizer";
+#else
+  CPUCachingAllocator allocator(1024 * 1024); // 1MB max size
+
+  for (int round = 0; round < 3; ++round) {
+    // Hold more blocks of one size than any earlier round, plus a new size.
+    for (int i = 0; i < 20 * (round + 1); ++i) {
+      EXPECT_NE(allocator.allocate(256), nullptr);
+    }
+    EXPECT_NE(allocator.allocate(64 * (round + 1)), nullptr);
+
+    const size_t calls_before_reset = g_operator_new_calls;
+    allocator.reset();
+    EXPECT_EQ(g_operator_new_calls, calls_before_reset);
+  }
+#endif
+}
+
+TEST_F(CPUCachingAllocatorTest, FailedAllocateDoesNotAllocate) {
+#ifdef SANITIZER_OWNS_OPERATOR_NEW
+  GTEST_SKIP() << "Allocations cannot be counted under this sanitizer";
+#else
+  CPUCachingAllocator allocator(1024 * 1024); // 1MB max size
+
+  // When the heap is exhausted, any bookkeeping allocation before malloc would
+  // throw instead of letting allocate() return nullptr.
+  const size_t calls_before = g_operator_new_calls;
+  EXPECT_EQ(allocator.allocate(SIZE_MAX / 2), nullptr);
+  EXPECT_EQ(g_operator_new_calls, calls_before);
+#endif
 }
 
 TEST_F(CPUCachingAllocatorTest, ResetFreesEverythingWhenOverMaxSize) {
