@@ -20,11 +20,14 @@ cross-compile step expect.
 
 import argparse
 import hashlib
+import http.client
 import json
 import shutil
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -35,7 +38,7 @@ _REDIST = "https://developer.download.nvidia.com/compute/cuda/redist"
 # SUPPORTED_CUDA_VERSIONS, which the wheel end-to-end jobs take their matrix from, and in
 # cuda-windows.yml's matrices. A train missing here fails the job at argument parsing rather
 # than testing a different release.
-_RELEASES = {"13.2": "13.2.2", "13.4": "13.4.1"}
+_RELEASES = {"13.2": "13.2.2", "13.4": "13.4.1", "13.5": "13.5.0"}
 
 # What a build of the CUDA backend needs. "a|b" names one component a release publishes
 # under either name (CCCL was renamed between releases).
@@ -55,10 +58,27 @@ _BUILD_COMPONENTS = [
 
 
 def _fetch(url: str, destination: Path) -> None:
-    with urllib.request.urlopen(url, timeout=300) as response, open(
-        destination, "wb"
-    ) as handle:
-        shutil.copyfileobj(response, handle)
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(url, timeout=300) as response, open(
+                destination, "wb"
+            ) as handle:
+                shutil.copyfileobj(response, handle)
+            return
+        except urllib.error.HTTPError as error:
+            if attempt == 3 or (
+                error.code not in (408, 429) and not 500 <= error.code < 600
+            ):
+                raise
+        except (
+            urllib.error.URLError,
+            ConnectionError,
+            TimeoutError,
+            http.client.IncompleteRead,
+        ):
+            if attempt == 3:
+                raise
+        time.sleep(2**attempt)
 
 
 def _extract(archive: Path, into: Path) -> Path:
@@ -87,13 +107,12 @@ def main() -> None:
     arguments = parser.parse_args()
 
     release = _RELEASES[arguments.train]
-    with urllib.request.urlopen(
-        f"{_REDIST}/redistrib_{release}.json", timeout=120
-    ) as response:
-        index = json.load(response)
-    arguments.dest.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
+        manifest = work / "index.json"
+        _fetch(f"{_REDIST}/redistrib_{release}.json", manifest)
+        index = json.loads(manifest.read_text())
+        arguments.dest.mkdir(parents=True, exist_ok=True)
         for choice in arguments.components:
             names = [
                 name

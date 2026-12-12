@@ -86,7 +86,7 @@ def _program(height=4, width=6, normalization=(1.0, 1.0)):
     bias = constant("bias", torch.arange(20, dtype=torch.int32))
     producer = node(
         TOSA.TRANSPOSE_CONV2D.default,
-        (inputs[3], weight, bias, [0, 0, 0, 0], [1, 1]),
+        (inputs[3], weight, bias, [0, 0, 0, 0], [1, 1], 0, 0),
         (1, height // 2, width // 2, 20),
         torch.int32,
     )

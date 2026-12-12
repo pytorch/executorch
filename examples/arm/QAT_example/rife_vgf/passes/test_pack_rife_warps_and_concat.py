@@ -120,7 +120,7 @@ def _program(code=45, width=6, normalization=(1.0, 1.0), height=4):
     bias = constant("bias", torch.tensor([-17, 9, 23], dtype=torch.int32))
     conv = node(
         TOSA.CONV2D.default,
-        (concat, weight, bias, [1, 1], [0, 0, 0, 0], [1, 1]),
+        (concat, weight, bias, [0, 0, 0, 0], [1, 1], [1, 1], -11, 0),
         (1, height, width, 3),
     )
     conv.meta["input_qparams"] = {0: SimpleNamespace(zp=-11), 1: SimpleNamespace(zp=0)}
@@ -270,7 +270,7 @@ def _tail_program():
     with graph.inserting_before(flow_transpose):
         producer = node(
             TOSA.TRANSPOSE_CONV2D.default,
-            (*constants, [0, 0, 0, 0], [1, 1]),
+            (*constants, [0, 0, 0, 0], [1, 1], 0, 0),
             (1, 1, 2, 52),
             torch.int32,
         )
