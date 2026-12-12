@@ -34,6 +34,7 @@ from executorch.devtools.bundled_program.serialize import (
 from executorch.exir import ExecutorchBackendConfig, to_edge
 from executorch.exir.backend.test.device_util import DeviceAwarePartitioner
 from executorch.exir.passes import MemoryPlanningPass
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
 from executorch.exir.schema import DeviceType
 from executorch.export.utils import is_fbcode
 from executorch.extension.pybindings.test.make_test import (
@@ -907,6 +908,7 @@ if case in ("restored", "missing"):
                 ticks.append(time.monotonic())
                 time.sleep(0.001)
 
+        checked = 0
         for executor in (module, method):
             # The first run and a run after a long run follow different rules.
             for run in ("first", "after a long run"):
@@ -924,10 +926,13 @@ if case in ("restored", "missing"):
                         ticker.join()
                     torch.testing.assert_close(output, x)
                     if end - start < 0.05:
-                        self.skipTest("the run is too short to see a pause")
+                        continue
+                    checked += 1
                     during = [start] + [t for t in ticks if start < t < end] + [end]
                     longest_pause = max(b - a for a, b in zip(during, during[1:]))
                     self.assertLess(longest_pause, (end - start) / 2)
+        if not checked:
+            self.skipTest("every run is too short to see a pause")
 
     def test_run_after_a_short_run_keeps_the_gil(self):
         import threading
@@ -1109,6 +1114,221 @@ if case in ("restored", "missing"):
         self.assertEqual(errors, [])
         self.assertTrue(mixed)
         self.assertFalse(any(mixed))
+
+    def test_method_load_waits_for_a_sibling_run(self):
+        import threading
+
+        class Accumulate(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("last", torch.zeros(512, 512))
+
+            def forward(self, x):
+                y = x
+                for _ in range(16):
+                    y = y @ x
+                # Read late in the run, when a load could have reset it.
+                total = y + self.last
+                self.last.copy_(x)
+                return total
+
+        # Every product of this matrix with itself is the same matrix.
+        x = torch.full((512, 512), 1 / 512)
+        # A load writes the initial state into the memory its siblings share.
+        program = to_edge(export(Accumulate(), (x,))).to_executorch(
+            ExecutorchBackendConfig(passes=[InitializedMutableBufferPass(["last"])])
+        )
+        loaded = self.load_prog_fn(program.buffer)
+        method = loaded.load_method("forward")
+        start = time.monotonic()
+        torch.testing.assert_close(method((x,))[0], x)
+        if time.monotonic() - start < 0.05:
+            self.skipTest("the run is too short for a load to land during it")
+        # A load that starts before the run takes the lock resets the state
+        # with no bug, so only a run that returns x every time fails.
+        outputs = []
+        for _ in range(3):
+            method((x,))
+            run = threading.Thread(target=lambda: outputs.append(method((x,))[0]))
+            run.start()
+            time.sleep(0.01)
+            while run.is_alive():
+                loaded.load_method("forward")
+            run.join()
+            if torch.allclose(outputs[-1], 2 * x):
+                break
+        torch.testing.assert_close(outputs[-1], 2 * x)
+
+    def test_python_code_inside_a_locked_call_can_run_a_sibling(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+        inputs = ModuleAddWithAttributes().get_inputs()
+        program = to_edge(export(ModuleAddWithAttributes(), inputs)).to_executorch(
+            ExecutorchBackendConfig(
+                emit_mutable_buffer_names=True,
+                memory_planning_pass=MemoryPlanningPass(alloc_graph_output=False),
+            )
+        )
+        # Python code that a call runs while it holds the program lock runs a
+        # sibling method on the same thread, so the lock must be recursive.
+        # Another thread makes the same call on the sibling, which must wait
+        # for the lock, and give up the GIL while it waits.
+        script = """
+import sys
+import threading
+import time
+
+import torch
+from torch.overrides import TorchFunctionMode
+from executorch.extension.pybindings import portable_lib
+
+program = portable_lib._load_program(sys.argv[2])
+target, sibling = (program.load_method("forward") for _ in range(2))
+for method in (target, sibling):
+    method.set_output(torch.empty(2, 2), 0)
+inputs = (torch.ones(2, 2), torch.ones(2, 2))
+target_output, sibling_output = torch.empty(2, 2), torch.empty(2, 2)
+started = threading.Event()
+threads = []
+errors = []
+
+
+def call(method, output):
+    if sys.argv[1] == "set_output":
+        method.set_output(output, 0)
+    else:
+        method.get_attribute("state")
+
+
+def call_sibling():
+    started.set()
+    try:
+        call(sibling, sibling_output)
+    except Exception as error:
+        errors.append(error)
+
+
+class RunSibling(TorchFunctionMode):
+    ran = False
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if not RunSibling.ran:
+            RunSibling.ran = True
+            threads.append(threading.Thread(target=call_sibling))
+            threads[0].start()
+            started.wait()
+            time.sleep(0.2)
+            assert threads[0].is_alive(), "the call did not wait for the lock"
+            sibling(inputs)
+        return func(*args, **(kwargs or {}))
+
+
+with RunSibling():
+    call(target, target_output)
+for thread in threads:
+    thread.join()
+assert RunSibling.ran, "the call ran no Python code"
+assert not errors, errors
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program_path = os.path.join(directory, "program.pte")
+            with open(program_path, "wb") as handle:
+                handle.write(program.buffer)
+            environment = os.environ.copy()
+            environment.pop("EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT", None)
+            for call in ("set_output", "get_attribute"):
+                try:
+                    completed = subprocess.run(
+                        [sys.executable, "-c", script, call, program_path],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        env=environment,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{call}: deadlocked")
+                self.assertEqual(
+                    completed.returncode, 0, f"{call}: {completed.stderr[-2000:]}"
+                )
+
+    def test_etdump_write_waits_for_a_run(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(16):
+                    x = x @ x
+                return x
+
+        program = to_edge(
+            export(Squares(), (torch.full((512, 512), 1 / 512),))
+        ).to_executorch()
+        # Writing the ETDump reads the tracer that a run writes.
+        script = """
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+
+os.environ["EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT"] = "executorch"
+from executorch.extension.pybindings import portable_lib
+
+program = portable_lib._load_program(sys.argv[1], enable_etdump=True)
+method = program.load_method("forward")
+x = np.full((512, 512), 1 / 512, dtype=np.float32)
+started = finished = 0
+stop = threading.Event()
+errors = []
+
+
+def run():
+    global started, finished
+    try:
+        while not stop.is_set():
+            started += 1
+            method((x,))
+            finished += 1
+    except Exception as error:
+        errors.append(error)
+
+
+thread = threading.Thread(target=run)
+thread.start()
+writes = mark = 0
+try:
+    while writes < 3 and not errors:
+        # A run resets the tracer after a write, so each write waits for a run
+        # that started after the previous write.
+        if finished > mark:
+            program.write_etdump_result_to_file(sys.argv[2], None)
+            writes += 1
+            mark = started
+        time.sleep(0.001)
+finally:
+    stop.set()
+    thread.join()
+assert not errors, errors
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program_path = os.path.join(directory, "program.pte")
+            with open(program_path, "wb") as handle:
+                handle.write(program.buffer)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    script,
+                    program_path,
+                    os.path.join(directory, "run.etdp"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
 
     def test_torch_inputs_are_safe_across_threads(self):
         if self.kernel_mode != "portable":
@@ -1672,22 +1892,28 @@ assert torch.equal(output[: 1 << 22], torch.full((1 << 22,), 17.0)), output
                 paths[name] = os.path.join(directory, f"{name}.pte")
                 with open(paths[name], "wb") as handle:
                     handle.write(buffer)
-            for kind, program in (
+            environment = os.environ.copy()
+            environment.pop("EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT", None)
+            kinds = (
                 ("module", "input"),
                 ("method", "input"),
                 ("bound output", "output"),
-            ):
+            )
+            short = 0
+            for kind, program in kinds:
                 completed = subprocess.run(
                     [sys.executable, "-c", script, kind, paths[program]],
                     capture_output=True,
                     text=True,
                     timeout=120,
+                    env=environment,
                 )
                 self.assertEqual(
                     completed.returncode, 0, f"{kind}: {completed.stderr[-2000:]}"
                 )
-                if "too short" in completed.stdout:
-                    self.skipTest(completed.stdout.strip())
+                short += "too short" in completed.stdout
+            if short == len(kinds):
+                self.skipTest("every run is too short for the resize to land during it")
 
     def test_runtime_logs_outside_a_call_reach_sys_stderr(self):
         if self.kernel_mode != "portable":
