@@ -14,11 +14,15 @@
 #include <executorch/extension/llm/batching/speculative/speculative.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
@@ -81,6 +85,8 @@ class SpeculativeExecutor final : public Executor {
         taps_(!drafter_->requirements().taps.empty()),
         committed_tokens_(drafter_->requirements().committed_tokens),
         plain_drafter_(config.plain_drafter),
+        log_stats_(config.log_stats),
+        on_stats_(std::move(config.on_stats)),
         samples_by_position_(target_->samples_by_position()),
         max_verify_rows_(
             static_cast<size_t>(std::max(0, config.max_verify_rows))),
@@ -126,6 +132,7 @@ class SpeculativeExecutor final : public Executor {
     base_.close_session(session);
     const auto it = sessions_.find(session);
     if (it != sessions_.end()) {
+      log_stats(session, it->second);
       drop(it->second);
       sessions_.erase(it);
     }
@@ -158,6 +165,7 @@ class SpeculativeExecutor final : public Executor {
     base_.set_sampling(session, params, seed);
     const auto it = sessions_.find(session);
     if (it != sessions_.end()) {
+      log_stats(session, it->second);
       it->second.sampling = params;
       it->second.seed = seed;
     }
@@ -234,6 +242,7 @@ class SpeculativeExecutor final : public Executor {
     for (size_t i = 0; i < batch.inputs.size(); ++i) {
       const Input& input = batch.inputs[i];
       Session& session = sessions_.at(input.sid);
+      session.generated = session.generated || input.produce_output;
       // A pending token survives only an append of that same token at the
       // frontier.
       const bool speculates = input.produce_output && input.size == 1 &&
@@ -311,6 +320,12 @@ class SpeculativeExecutor final : public Executor {
   }
 
  private:
+  struct Stats {
+    std::uint64_t proposed = 0;
+    std::uint64_t accepted = 0;
+    std::uint64_t verifies = 0;
+  };
+
   struct Session {
     std::optional<DraftHandle> draft;
     // The last emitted token, not yet in the target cache.
@@ -319,6 +334,9 @@ class SpeculativeExecutor final : public Executor {
     std::optional<std::vector<Token>> proposals;
     SamplingParams sampling;
     std::optional<std::uint64_t> seed;
+    Stats stats;
+    // An output since the last stats line.
+    bool generated = false;
   };
 
   std::optional<SessionId> publish(
@@ -362,6 +380,34 @@ class SpeculativeExecutor final : public Executor {
       session.proposals.reset();
     }
     return session.draft.has_value();
+  }
+
+  void log_stats(SessionId sid, Session& session) {
+    if (!log_stats_ || !session.generated) {
+      return;
+    }
+    char line[256];
+    std::snprintf(
+        line,
+        sizeof(line),
+        "speculative stats: session %" PRId64 " %s proposed %" PRIu64
+        " accepted %" PRIu64 " verifies %" PRIu64 "; totals proposed %" PRIu64
+        " accepted %" PRIu64 " verifies %" PRIu64,
+        static_cast<std::int64_t>(sid),
+        greedy(session) ? "greedy" : "sampled",
+        session.stats.proposed,
+        session.stats.accepted,
+        session.stats.verifies,
+        totals_.proposed,
+        totals_.accepted,
+        totals_.verifies);
+    if (on_stats_) {
+      on_stats_(line);
+    } else {
+      ET_LOG(Info, "%s", line);
+    }
+    session.stats = {};
+    session.generated = false;
   }
 
   bool greedy(const Session& session) const {
@@ -736,6 +782,13 @@ class SpeculativeExecutor final : public Executor {
       output.tokens.push_back(correction);
 
       Session& session = sessions_.at(owner.sid);
+      if (log_stats_) {
+        for (Stats* stats : {&session.stats, &totals_}) {
+          stats->proposed += n;
+          stats->accepted += k;
+          ++stats->verifies;
+        }
+      }
       session.pending = correction;
       session.proposals.reset();
       if (!refresh_draft(session)) {
@@ -805,12 +858,15 @@ class SpeculativeExecutor final : public Executor {
   const bool taps_;
   const bool committed_tokens_;
   const bool plain_drafter_;
+  const bool log_stats_;
+  const std::function<void(const std::string&)> on_stats_;
   const bool samples_by_position_;
   const size_t max_verify_rows_;
   const size_t max_owners_;
   const size_t max_rows_;
   const size_t vocab_;
   int n_draft_ = 0;
+  Stats totals_;
   // Every verify writes here, so a target can reuse its logits' storage.
   VerifyResult verified_;
   std::unordered_map<SessionId, Session> sessions_;
@@ -821,6 +877,8 @@ class SpeculativeExecutor final : public Executor {
 std::unique_ptr<Executor> make_speculative_executor(
     std::unique_ptr<SpeculativeTarget> target,
     std::unique_ptr<Drafter> drafter,
+    // A config is copied once per executor, when it is built.
+    // @lint-ignore CLANGTIDY performance-unnecessary-value-param
     SpeculativeConfig config) {
   if (!target || !drafter) {
     return nullptr;

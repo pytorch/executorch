@@ -33,6 +33,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+// Reported here for the fixture config copied once per executor below.
+// @lint-ignore CLANGTIDY performance-unnecessary-value-param
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -781,7 +783,11 @@ struct Spec {
     target = t.get();
     drafter = d.get();
     executor = speculative::make_speculative_executor(
-        std::move(t), std::move(d), config);
+        std::move(t),
+        std::move(d),
+        // Each fixture builds one executor from one config.
+        // @lint-ignore CLANGTIDY performance-unnecessary-value-param
+        config);
   }
 
   ToyTarget* target;
@@ -1757,6 +1763,79 @@ TEST(SpeculativeSamplingTest, AThrowingDrawFailsTheBatchAndAbandonsTheRest) {
   EXPECT_EQ(spec.target->frontier(c.sid), c_before);
   EXPECT_TRUE(spec.target->sequences.at(b.sid).verified.empty());
   EXPECT_TRUE(spec.target->sequences.at(c.sid).verified.empty());
+}
+#endif
+
+// A generation that never verifies logs zeros; a session that has not
+// generated since its last line, or at all, logs nothing. The line goes to
+// on_stats when it is set.
+TEST(SpeculativeExecutorTest, StatsLogZerosForAGenerationThatNeverVerifies) {
+  std::vector<std::string> lines;
+  speculative::SpeculativeConfig config;
+  config.log_stats = true;
+  config.max_verify_rows = 1;
+  config.on_stats = [&](const std::string& line) { lines.push_back(line); };
+  Spec spec({}, config);
+  Stream s = open(*spec.executor);
+  spec.executor->set_sampling(s.sid, {}, std::nullopt);
+  EXPECT_TRUE(lines.empty());
+  ASSERT_TRUE(turn(*spec.executor, {&s}, {tokens(4)}, 9));
+  EXPECT_EQ(spec.target->verifies[s.sid], 0);
+  spec.executor->set_sampling(s.sid, {}, std::nullopt);
+  spec.executor->close_session(s.sid);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(
+      lines[0].find("greedy proposed 0 accepted 0 verifies 0; totals proposed "
+                    "0 accepted 0 verifies 0"),
+      std::string::npos)
+      << lines[0];
+
+  // A one-token generation finishes in its prefill, before any verify, and
+  // logs zeros too.
+  std::vector<std::string> one;
+  speculative::SpeculativeConfig drafting;
+  drafting.log_stats = true;
+  drafting.on_stats = [&](const std::string& line) { one.push_back(line); };
+  Spec prefill_only({}, drafting);
+  Stream o = open(*prefill_only.executor);
+  ASSERT_TRUE(turn(*prefill_only.executor, {&o}, {tokens(4)}, 1));
+  EXPECT_EQ(o.out.size(), 1u);
+  EXPECT_EQ(prefill_only.target->verifies[o.sid], 0);
+  prefill_only.executor->close_session(o.sid);
+  ASSERT_EQ(one.size(), 1u);
+  EXPECT_NE(
+      one[0].find("greedy proposed 0 accepted 0 verifies 0"), std::string::npos)
+      << one[0];
+}
+
+#if ET_LOG_ENABLED
+// With log_stats, a generation's draft counts are logged when it ends;
+// without it, the default, nothing is.
+TEST(SpeculativeExecutorTest, StatsAreLoggedWhenAGenerationEndsOnlyIfAsked) {
+  executorch::runtime::runtime_init();
+  for (const bool log_stats : {true, false}) {
+    SCOPED_TRACE(log_stats);
+    speculative::SpeculativeConfig config;
+    config.log_stats = log_stats;
+    Spec spec({}, config);
+    Stream s = open(*spec.executor);
+    ASSERT_TRUE(turn(*spec.executor, {&s}, {tokens(4)}, 9));
+    ::testing::internal::CaptureStderr();
+    spec.executor->close_session(s.sid);
+    const std::string log = ::testing::internal::GetCapturedStderr();
+
+    size_t proposed = 0, accepted = 0;
+    for (size_t v = 0; v < spec.drafter->accepts.size(); ++v) {
+      proposed += spec.target->verified_widths[v].at(0);
+      accepted += spec.drafter->accepts[v];
+    }
+    ASSERT_GT(proposed, 0u);
+    const std::string want = "greedy proposed " + std::to_string(proposed) +
+        " accepted " + std::to_string(accepted) + " verifies " +
+        std::to_string(spec.drafter->accepts.size());
+    EXPECT_EQ(log.find(want) != std::string::npos, log_stats) << log;
+    EXPECT_EQ(log.find("speculative stats") != std::string::npos, log_stats);
+  }
 }
 #endif
 
