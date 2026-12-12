@@ -1563,7 +1563,7 @@ inline void exec_full(const FullNode& n, ExecutionState& st, StreamOrDevice s) {
   auto shape = to_shape(n.shape, st);
   auto dtype = resolve_dtype(n.scalar_type);
   check_allocation_bounded(shape, dtype, "full");
-  st.set_tensor(n.out, full(shape, resolve_float(n.v, st), dtype, s));
+  st.set_tensor(n.out, full(shape, resolve_fill(n.v, dtype, st), dtype, s));
 }
 
 inline void
@@ -1572,7 +1572,7 @@ exec_full_like(const FullLikeNode& n, ExecutionState& st, StreamOrDevice s) {
   // Use input dtype if not specified
   auto dtype = n.scalar_type.has_value() ? resolve_dtype(n.scalar_type.value())
                                          : x.dtype();
-  st.set_tensor(n.out, full_like(x, resolve_float(n.v, st), dtype, s));
+  st.set_tensor(n.out, full_like(x, resolve_fill(n.v, dtype, st), dtype, s));
 }
 
 inline void exec_slice_update(

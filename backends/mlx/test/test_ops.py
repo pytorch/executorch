@@ -6357,7 +6357,9 @@ class FullLikeTest(OpTestCase):
 
 
 class FullModel(nn.Module):
-    def __init__(self, shape: Tuple[int, ...], fill_value: float, dtype: torch.dtype):
+    def __init__(
+        self, shape: Tuple[int, ...], fill_value: float, dtype: Optional[torch.dtype]
+    ):
         super().__init__()
         self.shape = shape
         self.fill_value = fill_value
@@ -6399,7 +6401,7 @@ class FullTest(OpTestCase):
         self,
         shape: Tuple[int, ...] = (2, 3, 4),
         fill_value: float = 1.5,
-        dtype: torch.dtype = torch.float32,
+        dtype: Optional[torch.dtype] = torch.float32,
     ):
         self.shape = shape
         self.fill_value = fill_value
@@ -6407,6 +6409,8 @@ class FullTest(OpTestCase):
         shape_str = "x".join(str(s) for s in shape)
         dtype_str = str(dtype).replace("torch.", "")
         self.name = f"full_{shape_str}_{fill_value}_{dtype_str}"
+        if dtype is None or not dtype.is_floating_point:
+            self.rtol = self.atol = 0.0
 
     @classmethod
     def get_test_configs(cls) -> List["FullTest"]:
@@ -6422,6 +6426,15 @@ class FullTest(OpTestCase):
             cls(shape=(2, 3, 4), fill_value=0.0, dtype=torch.float32),
             cls(shape=(2, 3, 4), fill_value=1.0, dtype=torch.float32),
             cls(shape=(2, 3, 4), fill_value=-1.0, dtype=torch.float32),
+            # float32 would hold it as 16777216.
+            cls(shape=(2,), fill_value=16777217, dtype=torch.int64),
+            cls(shape=(2,), fill_value=16777217, dtype=None),
+            # A double would hold it as -2^53.
+            cls(shape=(2,), fill_value=-(2**53 + 1), dtype=torch.int64),
+            # Eager wraps -1 to 255.
+            cls(shape=(4,), fill_value=-1, dtype=torch.uint8),
+            # Through int64, 0.5 would give False.
+            cls(shape=(2,), fill_value=0.5, dtype=torch.bool),
         ]
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
