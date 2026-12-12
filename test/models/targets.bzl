@@ -76,6 +76,8 @@ def define_common_targets():
         "ModuleStaticNoKVCache",
         "ModuleIndex",
         "ModuleIntBool",
+        "ModuleDynamicCat3D",
+        "ModuleDynamicCat3DUnallocatedIO",
         "ModuleDynamicCatUnallocatedIO",
         "ModuleSimpleTrain",
         "ModuleStateful",
