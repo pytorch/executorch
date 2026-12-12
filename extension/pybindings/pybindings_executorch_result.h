@@ -280,6 +280,10 @@ class PyExecuTorchResult final
     return nbytes_;
   }
 
+  executorch::aten::ScalarType scalar_type() const {
+    return scalar_type_;
+  }
+
   // Another library can now get this result's memory, so its drop leaves the
   // memory to the next wait for its device.
   void mark_shared() const {

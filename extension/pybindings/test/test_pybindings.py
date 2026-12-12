@@ -1078,7 +1078,9 @@ if case in ("restored", "missing"):
                 y = x
                 for _ in range(16):
                     y = y @ x
-                return y
+                # Torch can give up the GIL while it makes one output, before
+                # the bindings copy the next.
+                return y, y * 2, y * 3, y * 4, y * 5, y * 6, y * 7, y * 8
 
         # Every value in a run is a matrix of one repeated number, so a mix of
         # two values shows up as a matrix with two numbers.
@@ -1087,9 +1089,10 @@ if case in ("restored", "missing"):
         program = to_edge(export(Powers(), (x,))).to_executorch()
         loaded = self.load_prog_fn(program.buffer)
         running, writer, reader = (loaded.load_method("forward") for _ in range(3))
-        expected = running((x,))[0]
+        expected = running((x,))
         reader((zeros,))
         stop = threading.Event()
+        stop_writes = threading.Event()
         mixed = []
         errors = []
 
@@ -1100,32 +1103,76 @@ if case in ("restored", "missing"):
             output = reader.get_outputs()[0]
             mixed.append(bool(output.min() != output.max()))
 
-        def loop(step):
+        def loop(step, until):
             try:
-                while not stop.is_set():
+                while not until.is_set():
                     step()
                     time.sleep(0.001)
             except Exception as error:
                 errors.append(error)
 
-        threads = [
-            threading.Thread(target=loop, args=(step,)) for step in (write, read)
-        ]
+        writing = threading.Thread(target=loop, args=(write, stop_writes))
+        threads = [writing, threading.Thread(target=loop, args=(read, stop))]
         for thread in threads:
             thread.start()
         try:
-            for _ in range(2):
-                torch.testing.assert_close(running((x,))[0], expected)
-                running.set_inputs((x,))
-                running.execute()
-                torch.testing.assert_close(running.get_outputs()[0], expected)
+            for _ in range(5):
+                torch.testing.assert_close(running((x,)), expected)
+            # An output can share memory with the input, which a sibling writes
+            # between separate execute() and get_outputs() calls.
+            stop_writes.set()
+            writing.join()
+            running.set_inputs((x,))
+            running.execute()
+            torch.testing.assert_close(running.get_outputs(), expected)
         finally:
+            stop_writes.set()
             stop.set()
             for thread in threads:
                 thread.join()
         self.assertEqual(errors, [])
         self.assertTrue(mixed)
         self.assertFalse(any(mixed))
+
+    def test_call_installs_inputs_again_after_a_sibling_wrote_them(self):
+        import threading
+
+        from torch.overrides import TorchFunctionMode
+
+        class Double(torch.nn.Module):
+            def forward(self, x):
+                return x + x
+
+        program = to_edge(export(Double(), (torch.ones(4),))).to_executorch(
+            ExecutorchBackendConfig(
+                memory_planning_pass=MemoryPlanningPass(alloc_graph_output=False)
+            )
+        )
+        loaded = self.load_prog_fn(program.buffer)
+        target, sibling = (loaded.load_method("forward") for _ in range(2))
+        output = torch.empty(4)
+        target.set_output(output, 0)
+        installed = []
+
+        # Sees the call check its bound output, after it installed its input
+        # and before it runs, and lets a sibling install into the same memory.
+        class InstallSibling(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if not installed:
+                    installed.append(True)
+                    zeros = (np.zeros(4, dtype=np.float32),)
+                    thread = threading.Thread(
+                        target=sibling.set_inputs, args=(zeros,), daemon=True
+                    )
+                    thread.start()
+                    thread.join(10)
+                    assert not thread.is_alive(), "the sibling waited for this call"
+                return func(*args, **(kwargs or {}))
+
+        with InstallSibling():
+            target((np.full(4, 3, dtype=np.float32),))
+        self.assertTrue(installed)
+        torch.testing.assert_close(output, torch.full((4,), 6.0))
 
     def test_method_load_waits_for_a_sibling_run(self):
         import threading
@@ -1171,7 +1218,7 @@ if case in ("restored", "missing"):
                 break
         torch.testing.assert_close(outputs[-1], 2 * x)
 
-    def test_python_code_inside_a_locked_call_can_run_a_sibling(self):
+    def test_python_code_inside_a_call_can_wait_for_a_sibling(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
         inputs = ModuleAddWithAttributes().get_inputs()
@@ -1181,66 +1228,70 @@ if case in ("restored", "missing"):
                 memory_planning_pass=MemoryPlanningPass(alloc_graph_output=False),
             )
         )
-        # Python code that a call runs while it holds the program lock runs a
-        # sibling method on the same thread, so the lock must be recursive.
-        # Another thread makes the same call on the sibling, which must wait
-        # for the lock, and give up the GIL while it waits.
+        # Python code that a call runs, such as an input's __dlpack__ or a
+        # TorchFunctionMode, runs a sibling method on its own thread, and then
+        # waits for another thread that runs one. Neither may wait for a lock
+        # that the call holds.
         script = """
 import sys
 import threading
-import time
 
+import numpy as np
 import torch
 from torch.overrides import TorchFunctionMode
 from executorch.extension.pybindings import portable_lib
 
+case = sys.argv[1]
 program = portable_lib._load_program(sys.argv[2])
 target, sibling = (program.load_method("forward") for _ in range(2))
-for method in (target, sibling):
-    method.set_output(torch.empty(2, 2), 0)
+sibling.set_output(torch.empty(2, 2), 0)
 inputs = (torch.ones(2, 2), torch.ones(2, 2))
-target_output, sibling_output = torch.empty(2, 2), torch.empty(2, 2)
-started = threading.Event()
-threads = []
-errors = []
+ran = []
 
 
-def call(method, output):
-    if sys.argv[1] == "set_output":
-        method.set_output(output, 0)
-    else:
-        method.get_attribute("state")
+def run_siblings():
+    if ran:
+        return
+    ran.append(True)
+    sibling(inputs)
+    other = threading.Thread(target=sibling, args=(inputs,), daemon=True)
+    other.start()
+    other.join(10)
+    assert not other.is_alive(), "the sibling call waited for this call"
 
 
-def call_sibling():
-    started.set()
-    try:
-        call(sibling, sibling_output)
-    except Exception as error:
-        errors.append(error)
-
-
-class RunSibling(TorchFunctionMode):
-    ran = False
-
+class RunSiblings(TorchFunctionMode):
     def __torch_function__(self, func, types, args=(), kwargs=None):
-        if not RunSibling.ran:
-            RunSibling.ran = True
-            threads.append(threading.Thread(target=call_sibling))
-            threads[0].start()
-            started.wait()
-            time.sleep(0.2)
-            assert threads[0].is_alive(), "the call did not wait for the lock"
-            sibling(inputs)
+        run_siblings()
         return func(*args, **(kwargs or {}))
 
 
-with RunSibling():
-    call(target, target_output)
-for thread in threads:
-    thread.join()
-assert RunSibling.ran, "the call ran no Python code"
-assert not errors, errors
+class Producer:
+    def __init__(self, array):
+        self.array = array
+
+    def __dlpack_device__(self):
+        return self.array.__dlpack_device__()
+
+    def __dlpack__(self, **kwargs):
+        run_siblings()
+        return self.array.__dlpack__(**kwargs)
+
+
+arrays = [np.ones((2, 2), dtype=np.float32) for _ in range(2)]
+if case == "dlpack input":
+    target([Producer(array) for array in arrays])
+else:
+    output = torch.empty(2, 2)
+    with RunSiblings():
+        if case == "set_output":
+            target.set_output(output, 0)
+        elif case == "get_attribute":
+            target.get_attribute("state")
+        else:
+            # NumPy inputs, so the first torch call makes the torch output.
+            target(arrays)
+assert ran, "the call ran no Python code"
 """
         with tempfile.TemporaryDirectory() as directory:
             program_path = os.path.join(directory, "program.pte")
@@ -1248,19 +1299,19 @@ assert not errors, errors
                 handle.write(program.buffer)
             environment = os.environ.copy()
             environment.pop("EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT", None)
-            for call in ("set_output", "get_attribute"):
+            for case in ("dlpack input", "set_output", "get_attribute", "output"):
                 try:
                     completed = subprocess.run(
-                        [sys.executable, "-c", script, call, program_path],
+                        [sys.executable, "-c", script, case, program_path],
                         capture_output=True,
                         text=True,
                         timeout=60,
                         env=environment,
                     )
                 except subprocess.TimeoutExpired:
-                    self.fail(f"{call}: deadlocked")
+                    self.fail(f"{case}: deadlocked")
                 self.assertEqual(
-                    completed.returncode, 0, f"{call}: {completed.stderr[-2000:]}"
+                    completed.returncode, 0, f"{case}: {completed.stderr[-2000:]}"
                 )
 
     def test_etdump_write_waits_for_a_run(self):
@@ -1767,9 +1818,10 @@ else:
                 memory_planning_pass=MemoryPlanningPass(alloc_graph_output=False)
             )
         )
-        # A daemon thread holds the program lock in Python code that the call
-        # runs, and never lets go. A sibling call then starts to wait for the
-        # lock after exit began, or was already waiting when exit began.
+        # A daemon thread holds a method's lock in Python code that the call
+        # runs, and never lets go. Another call on that method then starts to
+        # wait for the lock after exit began, or was already waiting when exit
+        # began.
         script = """
 import atexit
 import os
@@ -1782,12 +1834,12 @@ from torch.overrides import TorchFunctionMode
 case = sys.argv[1]
 # Made here, since a torch operator that releases the GIL can abort a daemon
 # thread at exit on its own.
-holder_output, sibling_output = torch.empty(2, 2), torch.empty(2, 2)
+holder_output, waiter_output = torch.empty(2, 2), torch.empty(2, 2)
 
 
-def call_sibling():
+def call_holder():
     try:
-        sibling.set_output(sibling_output, 0)
+        holder.set_output(waiter_output, 0)
         os.write(1, b"called")
     except RuntimeError as error:
         os.write(1, str(error).encode())
@@ -1795,12 +1847,12 @@ def call_sibling():
 
 if case == "after":
     # Runs after the exit hook that the bindings register when they load.
-    atexit.register(call_sibling)
+    atexit.register(call_holder)
 
 from executorch.extension.pybindings import portable_lib
 
 program = portable_lib._load_program(sys.argv[2])
-holder, sibling = (program.load_method("forward") for _ in range(2))
+holder = program.load_method("forward")
 inside = threading.Event()
 
 
@@ -1820,10 +1872,10 @@ def hold():
 threading.Thread(target=hold, daemon=True).start()
 inside.wait()
 if case == "waiting":
-    # Python then gives this thread the GIL back only when the sibling call
+    # Python then gives this thread the GIL back only when the waiting call
     # gives it up to wait for the lock.
     sys.setswitchinterval(1000)
-    threading.Thread(target=call_sibling, daemon=True).start()
+    threading.Thread(target=call_holder, daemon=True).start()
 """
         with tempfile.TemporaryDirectory() as directory:
             program_path = os.path.join(directory, "program.pte")

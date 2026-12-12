@@ -3008,6 +3008,42 @@ void mark_owned_results_shared(const py::handle& owner) {
   }
 }
 
+py::object loaded_torch_for_output() {
+  PyObject* loaded_torch = loaded_torch_module();
+  if (loaded_torch == nullptr) {
+    throw std::runtime_error(
+        "PyTorch tensor output was requested, but torch is not imported. "
+        "Import torch before executing the portable bindings or set "
+        "EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT=executorch before importing "
+        "them to receive ExecuTorchResult outputs.");
+  }
+  return py::reinterpret_borrow<py::object>(loaded_torch);
+}
+
+py::object portable_tensor_result(
+    std::shared_ptr<PyExecuTorchResult> result,
+    PortableTensorOutput output) {
+  if (output == PortableTensorOutput::ExecuTorch) {
+    return py::cast(std::move(result));
+  }
+  const auto torch_module = loaded_torch_for_output();
+  const auto dtype =
+      torch_module.attr(python_dtype(result->scalar_type()).torch_name);
+  if (result->nbytes() == 0) {
+    return torch_module.attr("empty_strided")(
+        result->shape(),
+        result->element_strides(),
+        py::arg("dtype") = dtype,
+        py::arg("device") = "cpu");
+  }
+  const auto shape = result->shape();
+  const auto strides = result->element_strides();
+  py::object flat_buffer = py::cast(
+      std::make_shared<PyExecuTorchResultFlatBuffer>(std::move(result)));
+  return torch_module.attr("frombuffer")(flat_buffer, py::arg("dtype") = dtype)
+      .attr("as_strided")(shape, strides);
+}
+
 py::object portable_tensor_result(
     const executorch::aten::Tensor& tensor,
     PortableTensorOutput output,
@@ -3024,16 +3060,7 @@ py::object portable_tensor_result(
         tensor, clone, clone ? py::none() : std::move(owner)));
   }
 
-  PyObject* loaded_torch = loaded_torch_module();
-  if (loaded_torch == nullptr) {
-    throw std::runtime_error(
-        "PyTorch tensor output was requested, but torch is not imported. "
-        "Import torch before executing the portable bindings or set "
-        "EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT=executorch before importing "
-        "them to receive ExecuTorchResult outputs.");
-  }
-
-  const auto torch_module = py::reinterpret_borrow<py::object>(loaded_torch);
+  const auto torch_module = loaded_torch_for_output();
   const auto dtype =
       torch_module.attr(python_dtype(tensor.scalar_type()).torch_name);
   if (!tensor.device().is_cpu()) {
@@ -3067,21 +3094,10 @@ py::object portable_tensor_result(
     }
     return output;
   }
-  auto result = std::make_shared<PyExecuTorchResult>(
-      tensor, clone, clone ? py::none() : std::move(owner));
-  if (result->nbytes() == 0) {
-    return torch_module.attr("empty_strided")(
-        result->shape(),
-        result->element_strides(),
-        py::arg("dtype") = dtype,
-        py::arg("device") = "cpu");
-  }
-  const auto shape = result->shape();
-  const auto strides = result->element_strides();
-  py::object flat_buffer = py::cast(
-      std::make_shared<PyExecuTorchResultFlatBuffer>(std::move(result)));
-  return torch_module.attr("frombuffer")(flat_buffer, py::arg("dtype") = dtype)
-      .attr("as_strided")(shape, strides);
+  return portable_tensor_result(
+      std::make_shared<PyExecuTorchResult>(
+          tensor, clone, clone ? py::none() : std::move(owner)),
+      output);
 }
 #endif
 
@@ -3506,8 +3522,13 @@ struct ProgramState final {
   std::unique_ptr<ETDumpGen> event_tracer_;
   // Host-only methods of a program share its planned memory and temp
   // allocator, and every method shares the tracer. Runs release the GIL, so
-  // methods load and run one at a time under this lock.
+  // methods load, install inputs, run and copy outputs one at a time under
+  // this lock. Code of the caller, such as a tensor's __dlpack__, never runs
+  // under it, since that code may wait for a sibling method on another thread.
   std::recursive_timed_mutex mutex_;
+  // Counts the loads, installs and runs that wrote the shared memory, so that a
+  // call can tell whether the inputs it installed are still in place.
+  uint64_t writes_ = 0;
 
   explicit ProgramState(
       std::unique_ptr<DataLoader> loader,
@@ -4857,7 +4878,7 @@ struct PyMethod final {
   }
 
   void set_inputs(const py::object& python_inputs) {
-    ObjectLock lock(storage_->state->mutex_);
+    ObjectLock lock(mutex_);
     const auto inputs = normalize_inputs(python_inputs);
     const auto inputs_size = py::len(inputs);
     if (inputs_size != storage_->method->inputs_size()) {
@@ -5045,7 +5066,12 @@ struct PyMethod final {
     executorch::aten::ArrayRef<EValue> input_evalue_list(
         cpp_inputs.data(), cpp_inputs.size());
 
-    Error set_inputs_status = storage_->method->set_inputs(input_evalue_list);
+    Error set_inputs_status = Error::Ok;
+    {
+      ObjectLock program_lock(storage_->state->mutex_);
+      set_inputs_status = storage_->method->set_inputs(input_evalue_list);
+      inputs_installed_at_ = ++storage_->state->writes_;
+    }
     if (set_inputs_status != Error::Ok) {
       // set_inputs() installs values one at a time and does not roll back a
       // prefix when a later value fails, so refuse to execute or read
@@ -5083,7 +5109,7 @@ struct PyMethod final {
   // Storage the output used before is kept alive, so tensors already returned
   // for it with clone_outputs=False stay valid.
   void set_output(py::object tensor, size_t index) {
-    ObjectLock lock(storage_->state->mutex_);
+    ObjectLock lock(mutex_);
 #ifdef USE_ATEN_LIB
     // ATen swaps the data pointer of the output's storage in place, so an
     // output returned earlier would read the bound tensor, or freed memory once
@@ -5192,8 +5218,41 @@ struct PyMethod final {
     execute_installed(/*inputs_just_installed=*/false);
   }
 
-  void execute_installed(bool inputs_just_installed) {
-    ObjectLock lock(storage_->state->mutex_);
+#ifdef USE_ATEN_LIB
+  using OutputCopies = std::vector<std::optional<at::Tensor>>;
+#else
+  using OutputCopies = std::vector<std::shared_ptr<PyExecuTorchResult>>;
+#endif
+
+  // Copies the outputs in host memory, which a sibling method's run can
+  // overwrite once the program's lock is let go. Outputs bound with
+  // set_output() are the caller's memory and need no copy.
+  OutputCopies copy_outputs() {
+    const auto num_outputs = storage_->method->outputs_size();
+    OutputCopies copies(num_outputs);
+    for (size_t i = 0; i < num_outputs; ++i) {
+      const auto& value = storage_->method->get_output(i);
+      if (!value.isTensor() ||
+          (i < caller_outputs_.size() && caller_outputs_[i])) {
+        continue;
+      }
+#ifdef USE_ATEN_LIB
+      copies[i] = value.toTensor().clone();
+#else
+      if (value.toTensor().device().is_cpu()) {
+        copies[i] = std::make_shared<PyExecuTorchResult>(value.toTensor());
+      }
+#endif
+    }
+    return copies;
+  }
+
+  // `copies` gets the outputs before the program's lock is let go, since a
+  // sibling's run or input install can write them right after.
+  void execute_installed(
+      bool inputs_just_installed,
+      OutputCopies* copies = nullptr) {
+    ObjectLock lock(mutex_);
     // The output setup below reads inputs through Method::get_input(), which
     // marks them as set and so hides the runtime's own check for unset inputs.
     if (!inputs_set_) {
@@ -5216,21 +5275,6 @@ struct PyMethod final {
     handed_outputs_.clear();
     for (const auto& input : borrowed_inputs_) {
       input.validate(storage_->method->method_meta().name());
-    }
-    // Each run reads the caller's inputs, like inputs that are not memory
-    // planned, since an earlier run may have reused or written their planned
-    // copy.
-    if (has_planned_inputs_ && !inputs_just_installed) {
-      const Error status = storage_->method->set_inputs(
-          executorch::aten::ArrayRef<EValue>(inputs_.data(), inputs_.size()));
-      if (status != Error::Ok) {
-        inputs_failed_ = true;
-        THROW_IF_ERROR(
-            status,
-            "method->set_inputs() for method '%s' failed with error 0x%" PRIx32,
-            storage_->method->method_meta().name(),
-            static_cast<uint32_t>(status));
-      }
     }
     const auto num_outputs = storage_->method->outputs_size();
     allocate_output_storages();
@@ -5275,6 +5319,24 @@ struct PyMethod final {
     c10::impl::ExcludeDispatchKeyGuard no_autograd(
         c10::autograd_dispatch_keyset);
 #endif
+    ObjectLock program_lock(storage_->state->mutex_);
+    // Each run reads the caller's inputs, like inputs that are not memory
+    // planned, since an earlier run may have reused or written their planned
+    // copy.
+    if (has_planned_inputs_ &&
+        (!inputs_just_installed ||
+         storage_->state->writes_ != inputs_installed_at_)) {
+      const Error status = storage_->method->set_inputs(
+          executorch::aten::ArrayRef<EValue>(inputs_.data(), inputs_.size()));
+      if (status != Error::Ok) {
+        inputs_failed_ = true;
+        THROW_IF_ERROR(
+            status,
+            "method->set_inputs() for method '%s' failed with error 0x%" PRIx32,
+            storage_->method->method_meta().name(),
+            static_cast<uint32_t>(status));
+      }
+    }
     setup_output_storage(*storage_->method, output_storage_spans);
 #ifndef USE_ATEN_LIB
     synchronize_tensor_devices(*storage_->method);
@@ -5288,6 +5350,7 @@ struct PyMethod final {
         execute_without_gil(runs_keep_gil_ || bound_output, run_timing_, [&] {
           return storage_->method->execute();
         });
+    ++storage_->state->writes_;
     // Even a run that failed partway may have recorded work into the graph, but
     // a call that a delegate refused before it recorded anything has not.
     recorded_in_graph_ |= caller_stream_capture_is_active() &&
@@ -5300,11 +5363,14 @@ struct PyMethod final {
         execute_status,
         "method->execute() failed with error 0x%" PRIx32,
         static_cast<uint32_t>(execute_status));
+    if (copies != nullptr) {
+      *copies = copy_outputs();
+    }
     outputs_valid_ = true;
   }
 
   py::list get_outputs(bool clone_outputs = true) {
-    ObjectLock lock(storage_->state->mutex_);
+    ObjectLock lock(mutex_);
     refuse_clone_outputs_during_capture(
         clone_outputs, storage_->method->method_meta(), caller_outputs_);
     if (!outputs_valid_) {
@@ -5313,13 +5379,17 @@ struct PyMethod final {
           "' has no outputs to return: it has not executed since its last "
           "set_inputs(), or that execution failed. Call execute() first.");
     }
-    return read_outputs(tensor_output(caller_outputs_), clone_outputs);
+    OutputCopies copies;
+    if (clone_outputs) {
+      ObjectLock program_lock(storage_->state->mutex_);
+      copies = copy_outputs();
+    }
+    return read_outputs(
+        tensor_output(caller_outputs_), clone_outputs, std::move(copies));
   }
 
   py::list call(const py::object& inputs, bool clone_outputs = true) {
-    // Held for the whole call, so no other thread runs a sibling method between
-    // this call's inputs, run and outputs.
-    ObjectLock lock(storage_->state->mutex_);
+    ObjectLock lock(mutex_);
     refuse_clone_outputs_during_capture(
         clone_outputs, storage_->method->method_meta(), bound_outputs_);
     refuse_tensors_on_other_devices_during_capture(
@@ -5327,11 +5397,16 @@ struct PyMethod final {
     refuse_new_device_outputs_during_capture();
     set_inputs(inputs);
     const auto output = tensor_output(bound_outputs_);
-    execute_installed(/*inputs_just_installed=*/true);
-    return read_outputs(output, clone_outputs);
+    OutputCopies copies;
+    execute_installed(
+        /*inputs_just_installed=*/true, clone_outputs ? &copies : nullptr);
+    return read_outputs(output, clone_outputs, std::move(copies));
   }
 
-  py::list read_outputs(PortableTensorOutput output, bool clone_outputs) {
+  py::list read_outputs(
+      PortableTensorOutput output,
+      bool clone_outputs,
+      OutputCopies copies) {
     std::vector<EValue> result(storage_->method->outputs_size());
 
     Error get_outputs_status = storage_->method->get_outputs(
@@ -5366,6 +5441,11 @@ struct PyMethod final {
       }
       result[i] = EValue();
     }
+    for (size_t i = 0; i < copies.size(); ++i) {
+      if (copies[i]) {
+        result[i] = EValue();
+      }
+    }
 
     // Retrieve outputs
     py::list outputs = get_outputs_as_py_list(result, output, clone_outputs);
@@ -5374,11 +5454,20 @@ struct PyMethod final {
         outputs[i] = caller_backed[i];
       }
     }
+    for (size_t i = 0; i < copies.size(); ++i) {
+      if (copies[i]) {
+#ifdef USE_ATEN_LIB
+        outputs[i] = py::cast(std::move(*copies[i]));
+#else
+        outputs[i] = portable_tensor_result(std::move(copies[i]), output);
+#endif
+      }
+    }
     return outputs;
   }
 
   py::object get_attribute(const std::string& name) {
-    ObjectLock lock(storage_->state->mutex_);
+    ObjectLock lock(mutex_);
     Result<executorch::aten::Tensor> attr =
         storage_->method->get_attribute(name);
     THROW_IF_ERROR(
@@ -5424,6 +5513,7 @@ struct PyMethod final {
   }
 
  private:
+  std::recursive_timed_mutex mutex_;
   // False until a set_inputs() succeeds. A method without inputs needs none.
   bool inputs_set_ = false;
   // True after a failed set_inputs() left a mix of new and old inputs
@@ -5434,6 +5524,8 @@ struct PyMethod final {
   // True if any input is memory planned, so its planned memory holds a copy
   // that each run installs again from inputs_.
   bool has_planned_inputs_ = false;
+  // The program's write count right after set_inputs() installed the inputs.
+  uint64_t inputs_installed_at_ = 0;
   // See runs_keep_gil().
   bool runs_keep_gil_ = false;
   RunTiming run_timing_;
@@ -6080,6 +6172,7 @@ struct PyProgram final {
         state_->data_map_.get(),
         &state_->backend_options_,
         kernels);
+    ++state_->writes_;
     THROW_IF_ERROR(
         res.error(),
         "Failed to load method %s, error: 0x%" PRIx32,
