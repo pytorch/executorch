@@ -817,8 +817,8 @@ _BINARY_OPS: List[Tuple[List[Any], Any, str, bool]] = [
 def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
     """Create a handler for a binary op: (a, b) -> node_cls(a, b, out).
 
-    When lift_b is True, scalar b values are lifted to 0-D constant tensors
-    via emit_lifted_constant, using a's dtype.
+    When lift_b is True, a scalar b is lifted to a 0-D tensor in eager's
+    promoted dtype, or in float32 to multiply or divide float16 or bfloat16.
     """
 
     def handler(P: MLXProgramBuilder, n: Node) -> Slot:
@@ -826,12 +826,34 @@ def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
         require_args(args, 2, 2, op_name)
         require_kwargs(P.kwargs(n), set(), op_name)
         a, b = args[0], args[1]
+        cast_back = None
         if lift_b and (not isinstance(b, Slot) or b.id_type != IdType.Tensor):
             input_meta = n.args[0].meta.get("val")
-            dtype = input_meta.dtype if input_meta is not None else torch.float32
+            dtype = torch.float32
+            if input_meta is not None:
+                # An int tensor compares with 0.5 as a float, so 0 >= 0.5 is False.
+                dtype = torch.result_type(
+                    input_meta, n.args[1].meta["val"] if isinstance(b, Slot) else b
+                )
+            if dtype == torch.float64 and n.meta["val"].dtype == torch.bool:
+                # MLX has no float64. int64 compares a whole b like eager up to 2^53.
+                if isinstance(b, float) and b.is_integer():
+                    dtype = torch.int64
+            if node_cls in (MultiplyNode, DivideNode):
+                if dtype in (torch.float16, torch.bfloat16):
+                    # Like eager, use a float32 scalar and round the result once.
+                    cast_back, dtype = dtype, torch.float32
             b = emit_lifted_constant(P, b, dtype)
         out = P.make_or_get_slot(n)
         P.emit(node_cls(a=P.slot_to_tid(a), b=P.slot_to_tid(b), out=P.slot_to_tid(out)))
+        if cast_back is not None:
+            P.emit(
+                AsTypeNode(
+                    x=P.slot_to_tid(out),
+                    out=P.slot_to_tid(out),
+                    scalar_type=torch_dtype_to_scalar_type(cast_back),
+                )
+            )
         return out
 
     handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
@@ -1412,8 +1434,9 @@ def _add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.add.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.add.Tensor")
     a, b = args
-    input_meta = n.args[0].meta.get("val")
-    dtype = input_meta.dtype if input_meta is not None else torch.float32
+    # b and alpha take the output dtype, as int64 + 0.5 gives a float in eager.
+    out_meta = n.meta.get("val")
+    dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
     alpha = P.kwargs(n).get("alpha", 1)
@@ -4096,8 +4119,9 @@ def _sub_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.sub.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.sub.Tensor")
     a, b = args
-    input_meta = n.args[0].meta.get("val")
-    dtype = input_meta.dtype if input_meta is not None else torch.float32
+    # b and alpha take the output dtype, as int64 - 0.5 gives a float in eager.
+    out_meta = n.meta.get("val")
+    dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
     alpha = P.kwargs(n).get("alpha", 1)
@@ -4176,9 +4200,11 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     if x_meta is None:
         raise ValueError("Input tensor metadata not found for leaky_relu")
     dtype = x_meta.dtype
+    # Like eager, multiply float16 and bfloat16 by a float32 slope and round once.
+    slope_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
 
     zero_slot = emit_lifted_constant(P, 0.0, dtype)
-    slope_slot = emit_lifted_constant(P, negative_slope, dtype)
+    slope_slot = emit_lifted_constant(P, negative_slope, slope_dtype)
 
     _, cond_slot = P.make_tmp_slot()
     P.emit(
@@ -4197,6 +4223,14 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             out=P.slot_to_tid(scaled_slot),
         )
     )
+    if slope_dtype != dtype:
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(scaled_slot),
+                out=P.slot_to_tid(scaled_slot),
+                scalar_type=torch_dtype_to_scalar_type(dtype),
+            )
+        )
 
     out = P.make_or_get_slot(n)
     P.emit(
@@ -4332,10 +4366,12 @@ def _clamp_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     min_val = args[1] if len(args) > 1 else None
     max_val = args[2] if len(args) > 2 else None
 
-    x_meta = n.args[0].meta.get("val")
-    if x_meta is None:
-        raise ValueError("Input tensor metadata not found for clamp")
-    dtype = x_meta.dtype
+    out_meta = n.meta.get("val")
+    if out_meta is None:
+        raise ValueError("Output tensor metadata not found for clamp")
+    # The bounds take the output dtype, since eager clamps an int tensor with
+    # min=0.5 as a float.
+    dtype = out_meta.dtype
 
     out = P.make_or_get_slot(n)
 
