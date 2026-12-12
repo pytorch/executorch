@@ -113,10 +113,10 @@ A result returned with `clone_outputs=False` and a view returned by
 `get_attribute()` share memory with the program, so do not read or write them
 while another thread runs a method of the same program. A `fork()` from another
 thread during a call, as `multiprocessing` can do with its default start method
-on Linux before Python 3.14, leaves the call's lock held in the child process,
-so a call on that `Module` or program in the child blocks forever, and so does
-the child's exit if the call is on a daemon thread. Use the `spawn` or
-`forkserver` start method instead.
+on Linux before Python 3.14, leaves the call's lock held in the child process.
+A call on that `Module` or program in the child then never gets the lock, and if
+the call is on a non-daemon thread, such as the main thread, the child never
+exits either. Use the `spawn` or `forkserver` start method instead.
 
 A run may reuse the memory of inputs that export planned, or write an input in
 place. So each `execute` installs such inputs again from what the caller

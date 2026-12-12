@@ -30,6 +30,7 @@ from executorch.devtools.bundled_program.core import BundledProgram
 from executorch.devtools.bundled_program.serialize import (
     serialize_from_bundled_program_to_flatbuffer,
 )
+from executorch.devtools.etdump.serialize import deserialize_from_etdump_flatcc
 
 from executorch.exir import ExecutorchBackendConfig, to_edge
 from executorch.exir.backend.test.device_util import DeviceAwarePartitioner
@@ -1279,6 +1280,11 @@ from executorch.extension.pybindings import portable_lib
 program = portable_lib._load_program(sys.argv[1], enable_etdump=True)
 method = program.load_method("forward")
 x = np.full((512, 512), 1 / 512, dtype=np.float32)
+method((x,))
+program.write_etdump_result_to_file(sys.argv[2] + "alone.etdp", None)
+if not os.path.exists(sys.argv[2] + "alone.etdp"):
+    print("no trace")
+    sys.exit()
 started = finished = 0
 stop = threading.Event()
 errors = []
@@ -1303,7 +1309,7 @@ try:
         # A run resets the tracer after a write, so each write waits for a run
         # that started after the previous write.
         if finished > mark:
-            program.write_etdump_result_to_file(sys.argv[2], None)
+            program.write_etdump_result_to_file(f"{sys.argv[2]}{writes}.etdp", None)
             writes += 1
             mark = started
         time.sleep(0.001)
@@ -1316,19 +1322,28 @@ assert not errors, errors
             program_path = os.path.join(directory, "program.pte")
             with open(program_path, "wb") as handle:
                 handle.write(program.buffer)
+            prefix = os.path.join(directory, "run")
             completed = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    script,
-                    program_path,
-                    os.path.join(directory, "run.etdp"),
-                ],
+                [sys.executable, "-c", script, program_path, prefix],
                 capture_output=True,
                 text=True,
                 timeout=120,
             )
             self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+            if "no trace" in completed.stdout:
+                self.skipTest("this build does not record ETDump events")
+            # A write during a run would keep only part of that run.
+            counts = {}
+            for name in ("alone", "0", "1", "2"):
+                with open(f"{prefix}{name}.etdp", "rb") as dump:
+                    etdump = deserialize_from_etdump_flatcc(dump.read())
+                counts[name] = [
+                    len(run.events) for run in etdump.run_data if run.name == "Execute"
+                ]
+            (complete,) = counts.pop("alone")
+            for name, runs in counts.items():
+                self.assertTrue(runs, f"write {name} has no runs")
+                self.assertEqual(runs, [complete] * len(runs), f"write {name}")
 
     def test_torch_inputs_are_safe_across_threads(self):
         if self.kernel_mode != "portable":
