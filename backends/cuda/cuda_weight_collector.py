@@ -707,10 +707,7 @@ class CudaWeightCollector:
         serialized_entries = []
         for entry in artifact.entries:
             data = artifact.storages.get(entry.storage_key)
-            library_local = _is_aoti_library_local_fqn(
-                entry.fqn, artifact.edge_lifted_constants
-            )
-            if library_local:
+            if _is_aoti_library_local_fqn(entry.fqn, artifact.edge_lifted_constants):
                 entry = replace(
                     entry,
                     storage_key=_storage_key(
@@ -722,10 +719,10 @@ class CudaWeightCollector:
                 # key carries the content: another program's file then fails to
                 # load instead of running this program with its weights.
                 content_key = f"{entry.storage_key}:{data.sha256().hex()}"
-                # An identical SO can be compiled with different external
-                # constants. Only model weights require one value per FQN.
+                # An identical SO can carry different Edge-lifted constants.
+                # Keep the existing check for all other weights.
                 if (
-                    not library_local
+                    entry.fqn not in artifact.edge_lifted_constants
                     and self._content_keys.setdefault(entry.storage_key, content_key)
                     != content_key
                 ):

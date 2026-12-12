@@ -8,6 +8,7 @@
 
 import contextlib
 import gc
+import io
 import tempfile
 import unittest
 from unittest import mock
@@ -135,6 +136,16 @@ class CudaWeightContentAddressingTest(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(ValueError, f"{fqn}.*with different data"):
                     self._method(collector, "so-2", _weights(**{fqn: weight + 2}))
+
+    def test_aoti_prefix_keeps_the_different_data_check_for_one_library(self) -> None:
+        collector = CudaWeightCollector()
+        weight = torch.arange(8, dtype=torch.float32, device=self.device)
+        self._method(collector, "so-0", _weights(_tensor_constant_scale=weight))
+        with self.assertRaisesRegex(
+            ValueError, "_tensor_constant_scale.*with different data"
+        ):
+            self._method(collector, "so-0", _weights(_tensor_constant_scale=weight + 1))
+        self._method(collector, "so-1", _weights(_tensor_constant_scale=weight + 1))
 
 
 class CudaWeightReuseTest(CudaWeightContentAddressingTest):
@@ -407,6 +418,34 @@ class _TwoMethodLinear(torch.nn.Module):
 
 class CudaWeightReuseEdgeTest(unittest.TestCase):
     def test_edge_lifted_constants_survive_partitioning(self) -> None:
+        self._check_edge_lifted_constants(round_trip=False)
+
+    def test_edge_lifted_constants_survive_save_and_load(self) -> None:
+        self._check_edge_lifted_constants(round_trip=True)
+
+    def test_lifted_constant_name_does_not_shadow_user_input(self) -> None:
+        from executorch.exir import to_edge
+
+        class Add(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self._lifted_tensor_constant0 = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, _lifted_tensor_constant1: torch.Tensor) -> torch.Tensor:
+                return _lifted_tensor_constant1 + 3
+
+        x = torch.ones(4)
+        program = to_edge(
+            torch.export.export(Add(), (x,), strict=True)
+        ).exported_program()
+        self.assertIn("_lifted_tensor_constant2", program.graph_signature.buffers)
+        self.assertEqual(
+            program.graph_signature.user_inputs, ("_lifted_tensor_constant1",)
+        )
+        torch.testing.assert_close(program.module()(x), x + 3)
+
+    def _check_edge_lifted_constants(self, *, round_trip: bool) -> None:
+        from executorch import exir
         from executorch.backends.aoti.aoti_backend import AotiBackend
         from executorch.backends.cuda.cuda_backend import CudaBackend
         from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
@@ -456,12 +495,29 @@ class CudaWeightReuseEdgeTest(unittest.TestCase):
                 compile_utils, "_nvcc_arch_as_compile_option", return_value="80"
             ),
         ):
-            to_edge_transform_and_lower(
-                programs,
-                transform_passes=[ScalarToTensorPass(), RemoveMixedTypeOperators()],
-                partitioner={name: [CudaPartitioner([])] for name in programs},
-                compile_config=EdgeCompileConfig(_check_ir_validity=False),
-            )
+            config = EdgeCompileConfig(_check_ir_validity=False)
+            passes = [ScalarToTensorPass(), RemoveMixedTypeOperators()]
+            partitioners = {name: CudaPartitioner([]) for name in programs}
+            if round_trip:
+                edge = to_edge_transform_and_lower(
+                    programs, transform_passes=passes, compile_config=config
+                )
+                reloaded = {}
+                for name in programs:
+                    buffer = io.BytesIO()
+                    exir.save(edge.exported_program(name), buffer)
+                    buffer.seek(0)
+                    reloaded[name] = exir.load(buffer)
+                exir.EdgeProgramManager(reloaded, compile_config=config).to_backend(
+                    partitioners
+                )
+            else:
+                to_edge_transform_and_lower(
+                    programs,
+                    transform_passes=passes,
+                    partitioner={name: [p] for name, p in partitioners.items()},
+                    compile_config=config,
+                )
 
         self.assertEqual(len(results), 2)
         user_entries = []

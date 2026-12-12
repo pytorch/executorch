@@ -75,10 +75,10 @@ from executorch.exir._serialize._cord import FileBackedData
 from executorch.exir._warnings import experimental
 from executorch.exir.backend.backend_details import BackendDetails, PreprocessResult
 from executorch.exir.backend.compile_spec_schema import CompileSpec
+from executorch.exir.constant_inputs import EDGE_LIFTED_TENSOR_CONSTANT_META
 from executorch.exir.passes.replace_complex_with_real_pass import (
     ReplaceComplexWithRealPass,
 )
-from executorch.exir.program._program import EDGE_LIFTED_TENSOR_CONSTANT_META
 from torch._decomp import decomposition_table
 from torch._inductor.custom_graph_pass import (
     CustomGraphPass,
