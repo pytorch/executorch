@@ -183,4 +183,55 @@ TEST(MaximumTest, RejectsRankFive) {
   EXPECT_EQ(ctx.failure_state(), Error::InvalidArgument);
 }
 
+// cppcheck-suppress syntaxError
+TEST(QuantizedMulTest, ChannelBroadcast) {
+  TensorFactory<ScalarType::Char> tf;
+  auto input = tf.full_channels_last({1, 4, 2, 2}, 2);
+  auto channels = tf.make({1, 4, 1, 1}, {1, 2, 3, 4});
+  auto expected = tf.make_with_dimorder(
+      {1, 4, 2, 2},
+      {1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4},
+      {0, 2, 3, 1});
+
+  auto mul = [&](const auto& left, const auto& right, auto& out) {
+    KernelRuntimeContext ctx;
+    cortex_m::native::quantized_mul_out(
+        ctx, left, 0, right, 0, 0, 1 << 30, 0, out);
+    return ctx.failure_state();
+  };
+
+  for (bool swap : {false, true}) {
+    auto out = tf.zeros_channels_last({1, 4, 2, 2});
+    EXPECT_EQ(
+        mul(swap ? channels : input, swap ? input : channels, out), Error::Ok);
+    EXPECT_TENSOR_EQ(out, expected);
+  }
+
+  auto short_out = tf.full({1, 3, 1, 1}, 42);
+  EXPECT_EQ(mul(input, channels, short_out), Error::InvalidArgument);
+  EXPECT_TENSOR_EQ(short_out, tf.full({1, 3, 1, 1}, 42));
+  auto wrong_shape = tf.zeros_channels_last({1, 4, 4, 1});
+  EXPECT_EQ(mul(channels, input, wrong_shape), Error::InvalidArgument);
+  auto oversized = tf.zeros_channels_last({1, 4, 3, 2});
+  EXPECT_EQ(mul(input, channels, oversized), Error::InvalidArgument);
+  auto contiguous = tf.full({1, 4, 2, 2}, 42);
+  EXPECT_EQ(mul(input, channels, contiguous), Error::InvalidArgument);
+  EXPECT_TENSOR_EQ(contiguous, tf.full({1, 4, 2, 2}, 42));
+  EXPECT_EQ(mul(contiguous, channels, input), Error::InvalidArgument);
+
+  auto empty = tf.zeros({0, 4, 2, 2});
+  auto empty_out = tf.zeros({0, 4, 2, 2});
+  EXPECT_EQ(mul(empty, channels, empty_out), Error::Ok);
+  EXPECT_EQ(mul(channels, empty, empty_out), Error::Ok);
+  auto wrong_empty = tf.zeros({0, 4, 3, 2});
+  EXPECT_EQ(mul(empty, channels, wrong_empty), Error::InvalidArgument);
+  auto spatial = tf.zeros({1, 4, 0, 2});
+  auto spatial_out = tf.zeros({1, 4, 0, 2});
+  EXPECT_EQ(mul(spatial, channels, spatial_out), Error::Ok);
+  auto zero_channels = tf.zeros({2, 0, 2, 2});
+  auto zero_operand = tf.zeros({1, 0, 1, 1});
+  auto zero_out = tf.zeros({2, 0, 2, 2});
+  EXPECT_EQ(mul(zero_channels, zero_operand, zero_out), Error::Ok);
+}
+
 } // namespace

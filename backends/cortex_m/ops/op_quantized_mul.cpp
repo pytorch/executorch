@@ -39,6 +39,11 @@ Tensor& quantized_mul_out(
       ScalarType::Char,
       /*require_channels_last=*/channel_broadcast,
       /*require_same_sizes=*/!channel_broadcast);
+  if (channel_broadcast &&
+      !validate_channel_broadcast_output(
+          context, "quantized_mul_out", input1_int8, input2_int8, out)) {
+    return out;
+  }
 
   const int32_t kIdentityMultiplier(/*value=*/1);
   const int32_t kZeroShift(/*value=*/0);
