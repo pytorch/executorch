@@ -1004,6 +1004,9 @@ jobs:
           exit 0
         fi
 
+        # Op lowering tests compare outputs on the device
+        python -m unittest discover -s backends/samsung/test/ops -p "test_*.py"
+
         # Test models
         # TODO: Switch to run_tests.py once CI device provisioning is stable
         # python -m executorch.backends.samsung.test.utils.run_tests --chipset E9955
