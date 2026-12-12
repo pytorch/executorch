@@ -22,6 +22,9 @@ from executorch.exir.sym_util import (
 )
 from executorch.exir.tensor import TensorSpec
 from torch.fx import GraphModule
+from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+from torch.utils._sympy.numbers import int_oo
+from torch.utils._sympy.value_ranges import ValueRanges
 
 upper_bound_shape_inference_table = {}
 
@@ -310,3 +313,37 @@ class ConstraintBasedSymShapeEvalPass(PassBase):
                         spec.shape = concrete_shape
                         spec.stride = concrete_stride  # pyre-ignore[8]: Attribute `stride` declared in class `TensorSpec` has type `Tuple[int]` but is used as type `List[int]`
         return PassResult(graph_module, True)
+
+
+class BoundUnbackedSymIntsPass(PassBase):
+    """
+    Gives data-dependent sizes (unbacked SymInts, e.g. from .item() or nonzero)
+    that have no upper bound a finite one, so that the passes after it can
+    compute an upper bound for every tensor and memory plan it.
+    """
+
+    def __init__(self, upper_bound: int) -> None:
+        super().__init__()
+        if upper_bound < 0:
+            raise ValueError(f"upper_bound must be non-negative, got {upper_bound}")
+        self.upper_bound = upper_bound
+
+    def call(self, graph_module: GraphModule) -> PassResult:
+        for module in graph_module.modules():
+            if not isinstance(module, GraphModule):
+                continue
+            for node in module.graph.nodes:
+                for value in pytree.tree_flatten(node.meta.get("val"))[0]:
+                    sizes = value.shape if isinstance(value, torch.Tensor) else [value]
+                    for size in sizes:
+                        if isinstance(size, torch.SymInt):
+                            self._bound(size.node.shape_env, size.node.expr)
+        return PassResult(graph_module, False)
+
+    def _bound(self, shape_env, expr) -> None:
+        for symbol in free_unbacked_symbols(expr):
+            current = shape_env.var_to_range.get(symbol)
+            if current is not None and current.upper is int_oo:
+                shape_env.var_to_range[symbol] = ValueRanges(
+                    current.lower, max(current.lower, self.upper_bound)
+                )
