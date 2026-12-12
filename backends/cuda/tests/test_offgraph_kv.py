@@ -1186,3 +1186,106 @@ class OffGraphKVCompileMemoryTest(unittest.TestCase):
             OffGraphKVCellCompileTest._lower(
                 self._programs(), self._manifest("sequence", "bf16")
             )
+
+
+class BoundedAutotuneStorageCompatTest(unittest.TestCase):
+    """The bounded off-graph KV autotune examples patch whichever Inductor
+    autotune hooks the installed PyTorch has, and restores them. Inductor
+    before 2.15 (the ROCm wheels) has neither ``_get_autotune_storage_arg``
+    nor ``_get_tensor_arg_ir_node``; every tensor argument's example comes
+    from ``generate_example_arg_value`` there."""
+
+    def _bounded(self):
+        from executorch.backends.cuda import cuda_backend
+
+        return cuda_backend._bounded_offgraph_kv_autotune_storage()
+
+    def test_installed_inductor_hooks_are_patched_and_restored(self) -> None:
+        from torch._inductor.codegen import wrapper
+
+        codegen = wrapper.PythonWrapperCodegen
+        names = ("_get_autotune_storage_arg", "generate_example_arg_value")
+        before = {n: codegen.__dict__.get(n) for n in names}
+        with self._bounded():
+            self.assertIsNot(
+                codegen.__dict__["generate_example_arg_value"],
+                before["generate_example_arg_value"],
+            )
+            if before["_get_autotune_storage_arg"] is not None:
+                self.assertIsNot(
+                    codegen.__dict__["_get_autotune_storage_arg"],
+                    before["_get_autotune_storage_arg"],
+                )
+            else:
+                self.assertNotIn("_get_autotune_storage_arg", codegen.__dict__)
+        for n in names:
+            if before[n] is None:
+                self.assertNotIn(n, codegen.__dict__)
+            else:
+                # staticmethod is re-wrapped: compare the functions it holds.
+                self.assertIs(
+                    getattr(codegen, n),
+                    getattr(before[n], "__func__", before[n]),
+                )
+
+    def test_inductor_without_shared_autotune_storage(self) -> None:
+        from torch._inductor.codegen import wrapper
+
+        calls = []
+
+        class OldCodegen:
+            # Inductor 2.14's autotune hook: positional, no keywords.
+            def generate_example_arg_value(self, arg, arg_type, raw_arg=None):
+                calls.append((arg, arg_type, raw_arg))
+                return f"example_{arg}"
+
+        original = OldCodegen.generate_example_arg_value
+        raw = object()
+        named = object()
+        instance = OldCodegen()
+        instance.args_to_buffers = {"buf0": named}
+        with unittest.mock.patch.object(wrapper, "PythonWrapperCodegen", OldCodegen):
+            with self._bounded():
+                self.assertFalse(hasattr(OldCodegen, "_get_autotune_storage_arg"))
+                # Arguments that view no off-graph KV storage keep Inductor's
+                # examples: a named buffer, a raw node, and a scalar.
+                self.assertEqual(
+                    instance.generate_example_arg_value("buf0", torch.bfloat16),
+                    "example_buf0",
+                )
+                self.assertEqual(
+                    instance.generate_example_arg_value("tmp", torch.float32, raw),
+                    "example_tmp",
+                )
+                self.assertEqual(
+                    instance.generate_example_arg_value(3, int), "example_3"
+                )
+            self.assertFalse(hasattr(OldCodegen, "_get_autotune_storage_arg"))
+        self.assertEqual(
+            calls,
+            [
+                ("buf0", torch.bfloat16, None),
+                ("tmp", torch.float32, raw),
+                (3, int, None),
+            ],
+        )
+        self.assertIs(OldCodegen.generate_example_arg_value, original)
+
+    def test_tensor_arg_node_resolution(self) -> None:
+        from executorch.backends.cuda.cuda_backend import _autotune_tensor_arg_node
+
+        named, raw = object(), object()
+
+        class Old:
+            args_to_buffers = {"buf0": named}
+
+        self.assertIs(_autotune_tensor_arg_node(Old(), "buf0", raw), named)
+        self.assertIs(_autotune_tensor_arg_node(Old(), "tmp", raw), raw)
+
+        class New(Old):
+            def _get_tensor_arg_ir_node(self, arg, raw_arg):
+                return ("resolved", arg, raw_arg)
+
+        self.assertEqual(
+            _autotune_tensor_arg_node(New(), "buf0", raw), ("resolved", "buf0", raw)
+        )
