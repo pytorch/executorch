@@ -444,6 +444,27 @@ class CudaWeightReuseEdgeTest(unittest.TestCase):
         )
         torch.testing.assert_close(program.module()(x), x + 3)
 
+    def test_lifted_constant_name_does_not_shadow_submodule(self) -> None:
+        from executorch.exir import to_edge
+
+        class Add(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self._lifted_tensor_constant1 = torch.nn.Linear(4, 4, bias=False)
+
+            def forward(self, _lifted_tensor_constant0: torch.Tensor) -> torch.Tensor:
+                return self._lifted_tensor_constant1(_lifted_tensor_constant0) + 3
+
+        model, x = Add(), torch.ones(4)
+        program = to_edge(
+            torch.export.export(model, (x,), strict=True)
+        ).exported_program()
+        torch.testing.assert_close(program.module()(x), model(x))
+        self.assertIn("_lifted_tensor_constant2", program.graph_signature.buffers)
+        self.assertIn(
+            "_lifted_tensor_constant1.weight", program.graph_signature.parameters
+        )
+
     def _check_edge_lifted_constants(self, *, round_trip: bool) -> None:
         from executorch import exir
         from executorch.backends.aoti.aoti_backend import AotiBackend

@@ -338,7 +338,12 @@ def lift_constant_tensor_pass(ep):
 
     graph_signature = ep.graph_signature
     buffers = list(graph_signature.buffers)
-    reserved_names = set(ep.state_dict) | set(ep.constants) | placeholder_targets
+    # A lifted buffer is a top-level attribute; it must not shadow a submodule.
+    reserved_names = placeholder_targets | {
+        fqn.partition(".")[0]
+        for state in (ep.state_dict, ep.constants)
+        for fqn in state
+    }
 
     fake_mode = _detect_fake_mode_from_gm(ep.graph_module)
 

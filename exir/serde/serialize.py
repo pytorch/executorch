@@ -805,6 +805,10 @@ def save(
     getitem nodes. Generated getitem nodes inherit independent copies of their
     producer's metadata. Call nodes in lowered modules' original_module are
     included.
+
+    Archives written with Edge-lifted constant provenance require an EXIR
+    reader that supports schema 5.7 or later. Older archives can still be
+    loaded, but provenance that was not saved cannot be recovered.
     """
     if not isinstance(ep_save, ep.ExportedProgram):
         raise TypeError(f"save() expects an ExportedProgram but got {type(ep)}")
