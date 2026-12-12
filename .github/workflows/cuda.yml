@@ -237,7 +237,7 @@ jobs:
             -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON \
             -DPYTHON_EXECUTABLE=python \
             -Bcmake-out .
-        cmake --build cmake-out -j4
+        cmake --build cmake-out -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 ))
 
         for model in linear add add_mul resnet18 conv1d depthwise_conv sdpa mv2 mv3; do
           python -m examples.cuda.scripts.export --model_name="$model" --output_dir "./"
@@ -387,7 +387,7 @@ jobs:
             -DEXECUTORCH_ENABLE_LOGGING=ON \
             -DPYTHON_EXECUTABLE=python \
             -Bcmake-out .
-        cmake --build cmake-out --target executor_runner -j4
+        cmake --build cmake-out --target executor_runner -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 ))
 
         for model in linear sdpa depthwise_conv; do
           model_dir="${RUNNER_ARTIFACT_DIR}/fallback-sm80/${model}"
@@ -457,7 +457,7 @@ jobs:
             -DEXECUTORCH_ENABLE_LOGGING=ON \
             -DPYTHON_EXECUTABLE=python \
             -Bcmake-out .
-        cmake --build cmake-out --target executor_runner -j4
+        cmake --build cmake-out --target executor_runner -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 ))
 
         sm80_ptd="${RUNNER_ARTIFACT_DIR}/native-sm80/linear/aoti_cuda_blob.ptd"
         sm86_ptd="${RUNNER_ARTIFACT_DIR}/native-sm86/linear/aoti_cuda_blob.ptd"

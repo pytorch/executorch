@@ -56,7 +56,7 @@ if (Test-Path -Path $buildDir) {
 New-Item -Path $buildDir -ItemType Directory
 Push-Location $buildDir
 cmake .. --preset windows
-cmake --build . -t executor_runner -j16 --config Release
+cmake --build . -t executor_runner -j $env:NUMBER_OF_PROCESSORS --config Release
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Runner build failed. Exit code: $LASTEXITCODE."
     exit $LASTEXITCODE
