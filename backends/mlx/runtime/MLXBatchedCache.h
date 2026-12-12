@@ -303,19 +303,19 @@ class MLXBatchedCache : public cache::Cache,
     int group_at;
   };
 
-  // One query row per sequence, sliced from [1, heads, rows, head_dim], is not
-  // row-contiguous when heads are strided past rows, so MLX's attention and the
-  // chains' kernels copy each slice separately. Merging (heads, head_dim) on
-  // the token-major transpose copies once into a shared token-major buffer when
-  // heads are strided past head_dim, and stays a zero-copy view when they are
-  // contiguous (including when padding sits only between tokens).
+  // Ensure each single-token slice [1, heads, 1, head_dim] is row-contiguous
+  // without per-sequence copies. Evaluated queries check strides directly;
+  // unscheduled queries flatten (heads, head_dim) via reshape on the
+  // token-major transpose (assuming unit feature stride), which copies once
+  // when heads are strided past head_dim and stays zero-copy when padding
+  // sits only between tokens.
   Tensor splittable_queries(const Tensor& q, StreamOrDevice s) const {
     if (groups_.size() < 2 || q.shape(0) != 1 ||
         q.shape(2) != static_cast<int>(groups_.size())) {
       return q;
     }
-    const int64_t heads = q.shape(1);
-    const int64_t head_dim = q.shape(3);
+    const int heads = q.shape(1);
+    const int head_dim = q.shape(3);
     if (heads <= 0 || head_dim <= 0 || (heads == 1 && head_dim == 1)) {
       return q;
     }
@@ -331,19 +331,12 @@ class MLXBatchedCache : public cache::Cache,
           s);
     }
     const Tensor t = ::mlx::core::transpose(q, swap, s);
-    const int64_t flat_dim = heads * head_dim;
-    if (head_dim == 1 ||
-        flat_dim > std::numeric_limits<::mlx::core::ShapeElem>::max()) {
+    if (head_dim == 1) {
       return ::mlx::core::transpose(
           ::mlx::core::contiguous(t, false, s), swap, s);
     }
     const Tensor packed = ::mlx::core::reshape(
-        ::mlx::core::reshape(
-            t,
-            {q.shape(0),
-             q.shape(2),
-             static_cast<::mlx::core::ShapeElem>(flat_dim)},
-            s),
+        ::mlx::core::reshape(t, {1, q.shape(2), heads * head_dim}, s),
         t.shape(),
         s);
     return ::mlx::core::transpose(packed, swap, s);

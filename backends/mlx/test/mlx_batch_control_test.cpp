@@ -1511,7 +1511,11 @@ TEST(MLXBatchedCacheStagingTest, DecodeRowsReachEachSequenceRowContiguous) {
       return random::normal(
           {1, kHeads, 3, kHeadDim}, float32, 0.0f, 1.0f, random::key(seed++));
     };
-    const array q = rows(), k = rows(), v = rows();
+    array q = rows();
+    if (position == 1) {
+      eval(q);
+    }
+    const array k = rows(), v = rows();
     const std::vector<int32_t> positions(3, position);
     ASSERT_TRUE(staged.declare_step(staged_ids));
     ASSERT_TRUE(plain.declare_step(plain_ids));
@@ -1653,12 +1657,12 @@ TEST(MLXBatchedCacheStagingTest, PaddedTokenMajorDecodeRowsStayCopyFree) {
   }
 }
 
-// Edge cases where reshape alone cannot merge heads and head_dim (head_dim == 1
-// or evaluated non-unit feature stride) still produce one shared row-contiguous
-// token-major copy.
+// Edge cases: head_dim == 1 copies for both lazy and evaluated head-major
+// queries; non-unit feature stride copies when evaluated and still computes
+// bit-exact outputs when lazy (where reshape assumes unit feature stride).
 TEST(MLXBatchedCacheStagingTest, DecodeRowsCopyWhenHeadDimIsOneOrStrided) {
   using namespace ::mlx::core;
-  {
+  for (bool eval_q : {false, true}) {
     auto args =
         flat_config(16, 1, 2, 1, static_cast<int>(ScalarType::Float), 4);
     args.config.max_write = 4;
@@ -1667,8 +1671,11 @@ TEST(MLXBatchedCacheStagingTest, DecodeRowsCopyWhenHeadDimIsOneOrStrided) {
     for (int i = 0; i < 3; ++i) {
       ids.push_back(staged.seq_new().value());
     }
-    const array q =
+    array q =
         random::normal({1, 2, 3, 1}, float32, 0.0f, 1.0f, random::key(20));
+    if (eval_q) {
+      eval(q);
+    }
     const array k =
         random::normal({1, 2, 3, 1}, float32, 0.0f, 1.0f, random::key(21));
     const array v =
@@ -1700,27 +1707,32 @@ TEST(MLXBatchedCacheStagingTest, DecodeRowsCopyWhenHeadDimIsOneOrStrided) {
           static_cast<int64_t>(i) * row_bytes);
     }
   }
-  {
+  for (bool eval_q : {true, false}) {
     auto args =
         flat_config(16, 1, 2, 8, static_cast<int>(ScalarType::Float), 4);
     args.config.max_write = 4;
     MLXBatchedCache staged(args.geometry, args.config);
     std::vector<int32_t> ids;
+    std::vector<std::unique_ptr<MLXSequenceCache>> alone;
     for (int i = 0; i < 3; ++i) {
       ids.push_back(staged.seq_new().value());
+      alone.push_back(
+          std::make_unique<MLXSequenceCache>(args.geometry, args.config));
     }
     const array backing =
         random::normal({3 * 32}, float32, 0.0f, 1.0f, random::key(23));
     eval(backing);
     array q = as_strided(backing, {1, 2, 3, 8}, {3 * 32, 16, 32, 2}, 0);
-    eval(q);
+    if (eval_q) {
+      eval(q);
+    }
     const array k =
         random::normal({1, 2, 3, 8}, float32, 0.0f, 1.0f, random::key(24));
     const array v =
         random::normal({1, 2, 3, 8}, float32, 0.0f, 1.0f, random::key(25));
     ASSERT_TRUE(staged.declare_step(ids));
     std::vector<array> seen_rows;
-    ASSERT_TRUE(staged.attend_staged(
+    const auto got = staged.attend_staged(
         0,
         {0, 0, 0},
         q,
@@ -1732,21 +1744,30 @@ TEST(MLXBatchedCacheStagingTest, DecodeRowsCopyWhenHeadDimIsOneOrStrided) {
           eval(row);
           seen_rows.push_back(row);
           return std::nullopt;
-        }));
+        });
+    ASSERT_TRUE(got);
     ASSERT_EQ(seen_rows.size(), 3u);
     const int64_t row_bytes =
         16 * static_cast<int64_t>(seen_rows[0].itemsize());
     for (int i = 0; i < 3; ++i) {
-      EXPECT_TRUE(seen_rows[static_cast<size_t>(i)].flags().row_contiguous);
-      EXPECT_EQ(
-          seen_rows[static_cast<size_t>(i)].data_shared_ptr(),
-          seen_rows[0].data_shared_ptr());
-      EXPECT_NE(
-          seen_rows[static_cast<size_t>(i)].data_shared_ptr(),
-          backing.data_shared_ptr());
-      EXPECT_EQ(
-          seen_rows[static_cast<size_t>(i)].offset() - seen_rows[0].offset(),
-          static_cast<int64_t>(i) * row_bytes);
+      const array& seen = seen_rows[static_cast<size_t>(i)];
+      if (eval_q) {
+        EXPECT_TRUE(seen.flags().row_contiguous);
+        EXPECT_EQ(seen.data_shared_ptr(), seen_rows[0].data_shared_ptr());
+        EXPECT_NE(seen.data_shared_ptr(), backing.data_shared_ptr());
+        EXPECT_EQ(
+            seen.offset() - seen_rows[0].offset(),
+            static_cast<int64_t>(i) * row_bytes);
+      } else {
+        EXPECT_FALSE(seen.flags().row_contiguous);
+        EXPECT_EQ(seen.data_shared_ptr(), backing.data_shared_ptr());
+      }
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, 2, i + 1, 8}));
+      };
+      const array want = alone[static_cast<size_t>(i)]->attend(
+          0, {0}, row(q), row(k), row(v), 0.5f, {});
+      EXPECT_TRUE(array_equal(row(*got), want).item<bool>());
     }
   }
 }
