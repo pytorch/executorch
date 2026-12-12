@@ -80,6 +80,7 @@ def define_common_targets(is_fbcode=False):
                 deps = [
                     "//executorch/kernels/portable:generated_lib" + aten_suffix,
                     "//executorch/extension/module:module" + aten_suffix,
+                    "//executorch/extension/tensor:tensor" + aten_suffix,
                     "//executorch/runtime/core:device_allocator",
                     "//executorch/runtime/core:device_memory_buffer",
                     "//executorch/runtime/core/test:mock_cuda_allocator",
@@ -87,6 +88,8 @@ def define_common_targets(is_fbcode=False):
                 env = {
                     "ET_MODULE_ADD_WITH_DEVICE_PATH": "$(location fbcode//executorch/test/models:exported_program_with_device_info[ModuleAddWithDevice.pte])",
                     "ET_MODULE_ADD_PATH": "$(location fbcode//executorch/test/models:exported_programs[ModuleAdd.pte])",
+                    "ET_MODULE_SHARED_STATE_WITH_DEVICE_PATH": "$(location fbcode//executorch/test/models:exported_program_with_device_info[ModuleSharedStateWithDevice.pte])",
+                    "ET_MODULE_ADD_ON_TWO_DEVICES_PATH": "$(location fbcode//executorch/test/models:exported_program_with_device_info[ModuleAddOnTwoDevices.pte])",
                 },
                 compiler_flags = [
                     "-Wno-error=deprecated-declarations",

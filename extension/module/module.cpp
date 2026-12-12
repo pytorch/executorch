@@ -8,6 +8,7 @@
 
 #include <executorch/extension/module/module.h>
 
+#include <algorithm>
 #include <functional>
 
 #include <executorch/extension/data_loader/file_data_loader.h>
@@ -467,7 +468,14 @@ Module::make_planned_memory_with_devices(
         device.error(), "Failed to get buffer device for index %zu", i);
     planned->planned_devices.push_back(device.get());
 
-    if (device->is_cpu()) {
+    if (share_memory_arenas_ && i < shared_arenas_.size() && size.get() > 0) {
+      planned->planned_buffers.emplace_back();
+      planned->planned_spans.emplace_back(
+          device->is_cpu()
+              ? runtime::Span<uint8_t>(
+                    shared_arenas_[i].data(), shared_arenas_[i].size())
+              : shared_device_arenas_[i].as_span());
+    } else if (device->is_cpu()) {
       planned->planned_buffers.emplace_back(size.get());
       planned->planned_spans.emplace_back(
           planned->planned_buffers.back().data(), size.get());
@@ -519,25 +527,69 @@ runtime::Result<std::vector<size_t>> Module::get_mem_planned_buffer_sizes(
   return sizes;
 }
 
-runtime::Result<std::vector<size_t>>
-Module::get_max_mem_planned_buffer_sizes() {
-  std::vector<size_t> result;
+runtime::Error Module::make_shared_arenas() {
+  // Only mem_id=1,2 are shared. Methods that leave one of them empty may plan
+  // it anywhere, since they never read it.
+  constexpr size_t kNumSharedArenas = 2;
+  std::vector<size_t> sizes;
+  std::vector<runtime::etensor::Device> devices;
   auto method_names_res = method_names();
   ET_CHECK_OK_OR_RETURN_ERROR(method_names_res.error());
   for (const auto& name : method_names_res.get()) {
-    auto sizes_res = get_mem_planned_buffer_sizes(name);
-    ET_CHECK_OK_OR_RETURN_ERROR(sizes_res.error());
-    auto& sizes = sizes_res.get();
-    if (sizes.size() > result.size()) {
-      result.resize(sizes.size(), 0);
+    auto meta_res = program_->method_meta(name.c_str());
+    ET_CHECK_OK_OR_RETURN_ERROR(meta_res.error());
+    auto& meta = meta_res.get();
+    const size_t count =
+        std::min(meta.num_memory_planned_buffers(), kNumSharedArenas);
+    if (sizes.size() < count) {
+      sizes.resize(count, 0);
+      devices.resize(count, runtime::etensor::DeviceType::CPU);
     }
-    for (size_t i = 0; i < sizes.size(); i++) {
-      if (sizes[i] > result[i]) {
-        result[i] = sizes[i];
+    for (size_t i = 0; i < count; ++i) {
+      auto size = meta.memory_planned_buffer_size(i);
+      ET_CHECK_OK_OR_RETURN_ERROR(size.error());
+      auto device = meta.memory_planned_buffer_device(i);
+      ET_CHECK_OK_OR_RETURN_ERROR(device.error());
+      if (size.get() == 0) {
+        continue;
       }
+      // Methods of a version 0 program with device memory are refused when
+      // they load, so its shared arenas stay on the host, sized as before.
+      const runtime::etensor::Device arena_device = program_->version() >= 1
+          ? device.get()
+          : runtime::etensor::Device(runtime::etensor::DeviceType::CPU);
+      ET_CHECK_OR_RETURN_ERROR(
+          sizes[i] == 0 || devices[i] == arena_device,
+          NotSupported,
+          "Methods plan memory id %zu on different devices, so Module cannot "
+          "share this program's memory with share_memory_arenas.",
+          i + 1);
+      devices[i] = arena_device;
+      sizes[i] = std::max(sizes[i], static_cast<size_t>(size.get()));
     }
   }
-  return result;
+  std::vector<std::vector<uint8_t>> arenas;
+  std::vector<runtime::DeviceMemoryBuffer> device_arenas;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    if (devices[i].is_cpu()) {
+      arenas.emplace_back(sizes[i]);
+      device_arenas.emplace_back();
+    } else {
+      auto buffer = runtime::DeviceMemoryBuffer::create(
+          sizes[i], devices[i].type(), devices[i].index());
+      ET_CHECK_OK_OR_RETURN_ERROR(
+          buffer.error(),
+          "Failed to allocate device memory for shared memory id %zu (device_type=%d, device_index=%d)",
+          i + 1,
+          static_cast<int>(devices[i].type()),
+          static_cast<int>(devices[i].index()));
+      arenas.emplace_back();
+      device_arenas.push_back(std::move(buffer.get()));
+    }
+  }
+  shared_arenas_ = std::move(arenas);
+  shared_device_arenas_ = std::move(device_arenas);
+  return runtime::Error::Ok;
 }
 
 runtime::Error Module::load_method(
@@ -587,17 +639,20 @@ runtime::Error Module::load_method(
         }
       }
 
+      if (share_memory_arenas_ && shared_arenas_.empty()) {
+        ET_CHECK_OK_OR_RETURN_ERROR(make_shared_arenas());
+      }
       if (has_device_buffers) {
-        // Device memory with shared arenas is not yet supported.
+        // A version 0 program keeps data of each method, such as constants,
+        // in its device arenas, so only version 1 shares them.
         ET_CHECK_OR_RETURN_ERROR(
-            !share_memory_arenas_,
+            !share_memory_arenas_ || program_->version() >= 1,
             NotSupported,
             "Device memory buffers are not yet compatible with "
             "share_memory_arenas. Please disable share_memory_arenas "
             "when using models with device-planned memory.");
-
-        // Device-aware path: allocate CPU and device buffers. The device
-        // span is owned by the HierarchicalAllocator inside PlannedMemory.
+        // Device-aware path: allocate CPU and device buffers. A private
+        // device span is owned by PlannedMemory, a shared one by Module.
         auto planned_res = make_planned_memory_with_devices(meta);
         ET_CHECK_OK_OR_RETURN_ERROR(planned_res.error());
         method_holder.planned_memory = std::move(planned_res.get());
@@ -611,16 +666,6 @@ runtime::Error Module::load_method(
         auto sizes_res = get_mem_planned_buffer_sizes(method_name);
         ET_CHECK_OK_OR_RETURN_ERROR(sizes_res.error());
         auto& sizes = sizes_res.get();
-        if (shared_arenas_.empty()) {
-          auto max_res = get_max_mem_planned_buffer_sizes();
-          ET_CHECK_OK_OR_RETURN_ERROR(max_res.error());
-          auto& max_sizes = max_res.get();
-          // Only share for mem_id=1,2.
-          size_t shared = (max_sizes.size() > 2) ? 2 : max_sizes.size();
-          for (size_t i = 0; i < shared; i++) {
-            shared_arenas_.emplace_back(max_sizes[i]);
-          }
-        }
         method_holder.planned_memory =
             make_planned_memory_with_shared_arenas(sizes, shared_arenas_);
         planned_memory = method_holder.planned_memory->planned_memory.get();
