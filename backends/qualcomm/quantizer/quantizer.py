@@ -565,6 +565,8 @@ class QnnQuantizer(Quantizer):
     def transform_for_annotation(self, model: GraphModule) -> GraphModule:
         """
         Applies QNN-specific transformation before annotation during prepare_pt2e.
+        Among others, replaces in-place writes through views, so observers see the
+        written value (pytorch/ao#5040).
 
         Args:
             model (GraphModule): The FX GraphModule to transform.

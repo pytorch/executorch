@@ -120,7 +120,9 @@ from torch.export.graph_signature import ExportGraphSignature
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
 from torch.library import Library
 from torchao.quantization import IntxWeightOnlyConfig, PerAxis, quantize_
+from torchao.quantization.pt2e import MinMaxObserver, MovingAverageMinMaxObserver
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+from torchao.quantization.utils import compute_error
 
 
 class ConstantBranches(torch.nn.Module):
@@ -4560,6 +4562,61 @@ class TestPasses(unittest.TestCase):
                 )
                 self.assertEqual(f"output_{node.name}@0", output.GetName())
                 self.assertEqual(list(output.GetDims()), list(static.GetDims()))
+
+    def test_quantizer_observes_buffer_after_in_place_write(self):
+        # The quantizer also annotates select, so observers used to split the
+        # view chain and copy_ wrote into a dequantized copy of the buffer.
+        class M(torch.nn.Module):
+            def __init__(self, scale=None):
+                super().__init__()
+                self.conv = torch.nn.Conv2d(3, 3, 3)
+                self.scale = scale
+
+            def forward(self, x):
+                buf = x.new_zeros(1, 3, 8, 8)
+                # A value computed after the buffer makes observers see the zeros first.
+                buf.select(0, 0).copy_(x if self.scale is None else x * self.scale)
+                return self.conv(buf)
+
+        def is_dequantize(node):
+            return node.target in (
+                torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+                torch.ops.quantized_decomposed.dequantize_per_tensor.tensor,
+            )
+
+        # The default moving-average observer must not be pulled toward the zeros.
+        cases = [
+            (scale, observer)
+            for scale in (None, 3)
+            for observer in (MinMaxObserver, MovingAverageMinMaxObserver)
+        ]
+        for scale, act_observer in cases:
+            with self.subTest(scale=scale, act_observer=act_observer.__name__):
+                torch.manual_seed(0)
+                eager = M(scale).eval()
+                x = torch.randn(3, 8, 8)
+                m = torch.export.export(eager, (x,), strict=True).module()
+                quantizer = QnnQuantizer()
+                quantizer.set_default_quant_config(
+                    quant_dtype=QuantDtype.use_8a8w, act_observer=act_observer
+                )
+                m = prepare_pt2e(m, quantizer)
+                targets = [n.target for n in m.graph.nodes]
+                self.assertNotIn(torch.ops.aten.copy_.default, targets)
+                self.assertEqual(targets.count(torch.ops.aten.slice_scatter.default), 1)
+                for _ in range(4):
+                    m(torch.randn(3, 8, 8))
+                m = convert_pt2e(m)
+                nodes = {n.target: n for n in m.graph.nodes}
+                copy = nodes[torch.ops.aten.copy.default]
+                conv = nodes[torch.ops.aten.conv2d.default]
+                self.assertTrue(is_dequantize(copy.args[1]))
+                self.assertTrue(is_dequantize(conv.args[0]))
+                self.assertEqual(
+                    conv.args[0].args[0].args[0].target,
+                    torch.ops.aten.slice_scatter.default,
+                )
+                self.assertGreater(compute_error(eager(x), m(x)).item(), 20)
 
 
 # Attributes PT2E compares in _union_input_edge_with when deciding whether an
