@@ -45,6 +45,13 @@ DEFINE_int32(
     0,
     "Native backend: rows every DFlash session of a step verifies together, "
     "each drafting at most its share less one; zero: no limit");
+DEFINE_bool(
+    dflash_stats,
+    false,
+    "Native backend, diagnostic only: for each DFlash generation that "
+    "produces output, print its draft tokens proposed and accepted, its "
+    "verify steps and the running totals to stderr, at the session's next "
+    "generation or close");
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");
 DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
@@ -158,7 +165,8 @@ create_muse_glimmer_batching_runtime() {
           "backend_dir",
           "dflash_draft",
           "dflash_on_cpu",
-          "dflash_max_verify_rows"}) {
+          "dflash_max_verify_rows",
+          "dflash_stats"}) {
       if (!gflags::GetCommandLineFlagInfoOrDie(flag).is_default) {
         throw std::invalid_argument(
             std::string("--") + flag + " requires --backend=native");
@@ -260,6 +268,7 @@ create_muse_glimmer_batching_runtime() {
   backend.dflash_draft_path = FLAGS_dflash_draft;
   backend.dflash_on_cpu = FLAGS_dflash_on_cpu;
   backend.dflash_max_verify_rows = FLAGS_dflash_max_verify_rows;
+  backend.dflash_stats = FLAGS_dflash_stats;
   backend.native_device = FLAGS_native_device;
   backend.native_kv_dtype = FLAGS_native_kv_dtype;
   backend.kv_storage = kv_storage;

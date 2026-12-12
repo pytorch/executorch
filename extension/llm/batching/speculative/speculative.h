@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -235,11 +236,21 @@ struct ET_EXPERIMENTAL SpeculativeConfig {
   // limit. Each of S sessions drafts at most max_verify_rows / S - 1, and
   // decodes plain that step when that is below 1.
   int max_verify_rows = 0;
+  // Diagnostic only: when a session's generation that produced output ends
+  // (its next set_sampling or close), logs its draft tokens proposed and
+  // accepted, its verify steps, whether it was greedy, and the running
+  // totals; a generation that never verifies logs zeros.
+  bool log_stats = false;
+  // Receives each log_stats line; unset, the line goes to ET_LOG(Info),
+  // which a build may compile out.
+  std::function<void(const std::string&)> on_stats;
 };
 
 ET_EXPERIMENTAL std::unique_ptr<Executor> make_speculative_executor(
     std::unique_ptr<SpeculativeTarget> target,
     std::unique_ptr<Drafter> drafter,
+    // A config is copied once per executor, when it is built.
+    // @lint-ignore CLANGTIDY performance-unnecessary-value-param
     SpeculativeConfig config);
 
 } // namespace speculative
