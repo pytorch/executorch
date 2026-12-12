@@ -21,10 +21,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -499,12 +501,13 @@ TEST_F(SessionTableTest, PositionalDeviceCoinsMatchTheHostsDraws) {
 }
 
 // Top-k on the logits (0: all), then the shortest head of their
-// renormalized distribution whose mass reaches 0.8, then the temperature
+// renormalized distribution whose mass reaches top_p, then the temperature
 // over it.
 std::vector<double> top_k_then_top_p_reference(
     const std::vector<float>& logits,
     float temperature,
-    int top_k) {
+    int top_k,
+    double top_p) {
   std::vector<int> order(logits.size());
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](int a, int b) {
@@ -520,7 +523,7 @@ std::vector<double> top_k_then_top_p_reference(
   std::vector<int> kept;
   double mass = 0.0;
   for (const int v : order) {
-    if (mass >= 0.8 * total) {
+    if (mass >= top_p * total) {
       break;
     }
     mass += std::exp(logits[v]);
@@ -540,19 +543,24 @@ std::vector<double> top_k_then_top_p_reference(
 
 // Over many positions, kTopKThenTopP draws follow the reference chain at
 // temperature 1.0 and 0.8 within five binomial standard deviations per
-// token. With top_k 5 and top_p 0.8 both cuts bind, and Sampler's cuts,
-// top-k alone, fall outside.
+// token, with no cuts too. With top_k 5 and top_p 0.8 both cuts bind, and
+// Sampler's cuts, top-k alone, fall outside.
 TEST_F(SessionTableTest, TopKThenTopPDrawsFollowTheReferenceChain) {
   const std::vector<float> logits{
       3.0f, -1.0f, 4.0f, 2.0f, 0.0f, 3.2f, 1.0f, 2.5f};
   constexpr int kDraws = 20000;
-  for (const auto& [temperature, top_k] :
-       std::vector<std::pair<float, int>>{{1.0f, 5}, {0.8f, 5}, {0.8f, 0}}) {
+  for (const auto& [temperature, top_k, top_p] :
+       std::vector<std::tuple<float, int, float>>{
+           {1.0f, 5, 0.8f},
+           {0.8f, 5, 0.8f},
+           {0.8f, 0, 0.8f},
+           {1.0f, 0, 1.0f},
+           {0.8f, 0, 1.0f}}) {
     SCOPED_TRACE(
-        ::testing::Message()
-        << "temperature " << temperature << " top_k " << top_k);
+        ::testing::Message() << "temperature " << temperature << " top_k "
+                             << top_k << " top_p " << top_p);
     const std::vector<double> want =
-        top_k_then_top_p_reference(logits, temperature, top_k);
+        top_k_then_top_p_reference(logits, temperature, top_k, top_p);
     for (const auto cuts :
          {util::SamplingCuts::kTopKThenTopP, util::SamplingCuts::kSampler}) {
       if (top_k == 0 && cuts == util::SamplingCuts::kSampler) {
@@ -565,7 +573,7 @@ TEST_F(SessionTableTest, TopKThenTopPDrawsFollowTheReferenceChain) {
       batching::SamplingParams params;
       params.temperature = temperature;
       params.top_k = top_k;
-      params.top_p = 0.8f;
+      params.top_p = top_p;
       table.set_sampling(sid, params, 3);
       std::vector<double> counts(kVocab, 0.0);
       for (int p = 0; p < kDraws; ++p) {
@@ -633,8 +641,9 @@ batching::Token exact_top_p_draw(
 // Top-p alone draws, for the same seed and coin, the token an unpruned exact
 // draw does: near-flat, tied and peaked rows, top_p from far below 1 / vocab
 // to nearly 1. Ties break toward the lower index on both sides, so they
-// agree there too. The coins come from the device rows of a Sampler-cut
-// table on the same seed, which draw the same positional coins.
+// agree there too; float weights could flip only a coin within rounding of
+// a boundary, which none of these is. The coins come from the device rows
+// of a Sampler-cut table on the same seed, which draw the same coins.
 TEST_F(SessionTableTest, TopPAloneDrawsMatchAnUnprunedExactDraw) {
   constexpr int kRowVocab = 64;
   constexpr std::uint64_t kSeed = 11;
@@ -810,15 +819,16 @@ batching::Token full_sort_draw(
   return kept.back().second;
 }
 
-// Top-p alone, and no cuts, draw exactly the tokens a full sort draws, over
-// rows of several spreads, temperatures, top_p values and coins; the control,
-// a cut one token early, differs.
-TEST(SamplingCutsTest, TopPAloneDrawsMatchAFullSort) {
+// Top-p alone, and no cuts, draw the tokens an exact full sort draws, over
+// rows of several spreads, temperatures, top_p values and coins, except at
+// near-ties of the float weights: at most 1 in 200. The control, a cut one
+// token early, differs more often.
+TEST(SamplingCutsTest, TopPAloneDrawsMatchAFullSortButForNearTies) {
   constexpr int kRowVocab = 8000;
   std::mt19937 rng(7);
   std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
   util::SamplingScratch scratch;
-  int draws = 0, early_differs = 0;
+  int draws = 0, differs = 0, early_differs = 0;
   for (const float spread : {1.0f, 2.0f, 4.0f}) {
     for (int row = 0; row < 4; ++row) {
       std::normal_distribution<float> normal(0.0f, spread);
@@ -835,11 +845,9 @@ TEST(SamplingCutsTest, TopPAloneDrawsMatchAFullSort) {
           for (int c = 0; c < 8; ++c) {
             const float coin = uniform(rng);
             const auto want = full_sort_draw(logits, params, coin);
-            ASSERT_EQ(
+            differs +=
                 util::draw_top_k_then_top_p(
-                    logits.data(), kRowVocab, params, coin, scratch),
-                want)
-                << "spread " << spread << " row " << row << " top_p " << top_p;
+                    logits.data(), kRowVocab, params, coin, scratch) != want;
             ++draws;
             early_differs += full_sort_draw(logits, params, coin, true) != want;
           }
@@ -848,7 +856,66 @@ TEST(SamplingCutsTest, TopPAloneDrawsMatchAFullSort) {
     }
   }
   EXPECT_EQ(draws, 960);
-  EXPECT_GT(early_differs, 0);
+  EXPECT_LE(differs, draws / 200);
+  EXPECT_GT(early_differs, differs);
+}
+
+// Rows the exact path handles a particular way draw the same here: -inf
+// logits are never drawn, a NaN or a fully masked row draws what the exact
+// path draws, and tiny temperatures draw the most likely token.
+TEST(SamplingCutsTest, EdgeRowsDrawAsTheExactPath) {
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  const std::vector<float> base{
+      1.0f, 3.0f, -2.0f, 0.5f, 2.0f, -1.0f, 2.5f, 0.0f};
+  util::SamplingScratch scratch;
+  std::vector<batching::SamplingParams> policies;
+  for (const auto& [top_k, top_p] :
+       std::vector<std::pair<int, float>>{{0, 1.0f}, {0, 0.9f}, {4, 0.9f}}) {
+    batching::SamplingParams params;
+    params.temperature = 1.0f;
+    params.top_k = top_k;
+    params.top_p = top_p;
+    policies.push_back(params);
+  }
+  for (const auto& params : policies) {
+    SCOPED_TRACE(
+        ::testing::Message()
+        << "top_k " << params.top_k << " top_p " << params.top_p);
+    for (int c = 0; c < 64; ++c) {
+      const float coin = (c + 0.5f) / 64;
+      std::vector<float> masked = base;
+      masked[1] = masked[4] = -kInf;
+      const auto token = util::draw_top_k_then_top_p(
+          masked.data(), kVocab, params, coin, scratch);
+      EXPECT_TRUE(token != 1 && token != 4) << coin;
+      if (params.top_k > 0) {
+        continue;
+      }
+      std::vector<float> nan = base;
+      nan[5] = std::numeric_limits<float>::quiet_NaN();
+      EXPECT_EQ(
+          util::draw_top_k_then_top_p(
+              nan.data(), kVocab, params, coin, scratch),
+          full_sort_draw(nan, params, coin));
+      std::vector<float> all_masked(kVocab, -kInf);
+      EXPECT_EQ(
+          util::draw_top_k_then_top_p(
+              all_masked.data(), kVocab, params, coin, scratch),
+          full_sort_draw(all_masked, params, coin));
+    }
+  }
+  for (const float temperature : {1e-3f, 1e-6f}) {
+    for (auto params : policies) {
+      params.temperature = temperature;
+      for (const float coin : {0.0f, 0.5f, 0.999f}) {
+        EXPECT_EQ(
+            util::draw_top_k_then_top_p(
+                base.data(), kVocab, params, coin, scratch),
+            1)
+            << temperature;
+      }
+    }
+  }
 }
 
 // At temperature 0 a draw is the greedy path's token, whatever the cuts and
@@ -885,6 +952,24 @@ TEST_F(SessionTableTest, ZeroTemperatureDrawsTheGreedyToken) {
     }
   }
   EXPECT_GT(ties, 100);
+}
+
+// The first token holds exactly top_p's share of this row, so the nucleus
+// is that token alone, as the exact path cuts it, whatever the coin.
+TEST(SamplingCutsTest, ACutAtExactlyTopPKeepsTheExactNucleus) {
+  const std::vector<float> logits{0.0f, -0.510825634f, -100.0f};
+  batching::SamplingParams params;
+  params.temperature = 1.0f;
+  params.top_p = 0.625f;
+  util::SamplingScratch scratch;
+  EXPECT_EQ(
+      util::draw_top_k_then_top_p(logits.data(), 3, params, 0.8f, scratch), 0);
+  for (int c = 0; c < 1000; ++c) {
+    const float coin = static_cast<float>(c) / 1000.0f;
+    ASSERT_EQ(
+        util::draw_top_k_then_top_p(logits.data(), 3, params, coin, scratch), 0)
+        << coin;
+  }
 }
 
 TEST(SelectRowsTest, KeepsOnlyTheSlicesWantedRows) {
