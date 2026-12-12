@@ -263,6 +263,9 @@ def _find_first_user_input_placeholder(ep) -> Optional[torch.fx.Node]:
     return None
 
 
+EDGE_LIFTED_TENSOR_CONSTANT_META = "edge_lifted_tensor_constant"
+
+
 def _lift_constant_get_attr_node(
     ep,
     node: torch.fx.Node,
@@ -274,11 +277,16 @@ def _lift_constant_get_attr_node(
     if not isinstance(constant_tensor, torch.Tensor):
         return None
 
-    constant_tensor_fqn = f"_lifted_tensor_constant{len(buffers)}"
+    index = len(buffers)
+    constant_tensor_fqn = f"_lifted_tensor_constant{index}"
+    while constant_tensor_fqn in ep.state_dict or constant_tensor_fqn in ep.constants:
+        index += 1
+        constant_tensor_fqn = f"_lifted_tensor_constant{index}"
     with ep.graph.inserting_before(first_user_input):
         const_placeholder_node = ep.graph.placeholder(constant_tensor_fqn)
         for k, v in node.meta.items():
             const_placeholder_node.meta[k] = v
+        const_placeholder_node.meta[EDGE_LIFTED_TENSOR_CONSTANT_META] = True
         if fake_mode is not None:
             const_placeholder_node.meta["val"] = fake_mode.from_tensor(
                 constant_tensor, static_shapes=True

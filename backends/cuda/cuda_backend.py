@@ -78,6 +78,7 @@ from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.passes.replace_complex_with_real_pass import (
     ReplaceComplexWithRealPass,
 )
+from executorch.exir.program._program import EDGE_LIFTED_TENSOR_CONSTANT_META
 from torch._decomp import decomposition_table
 from torch._inductor.custom_graph_pass import (
     CustomGraphPass,
@@ -1570,7 +1571,19 @@ class CudaBackend(AotiBackend, BackendDetails):
         compile_specs: List[CompileSpec],
         collector: CudaWeightCollector,
     ) -> PreprocessResult:
-        with collector.capture(_aoti_device_type_for_weight) as capture:
+        # Use the partition's buffer FQNs; AOTI may retrace the graph and lose
+        # the placeholder metadata, and user buffers can have the same spelling.
+        inputs_to_buffers = edge_program.graph_signature.inputs_to_buffers
+        edge_lifted_constants = frozenset(
+            inputs_to_buffers[node.name]
+            for node in edge_program.graph.nodes
+            if node.op == "placeholder"
+            and node.meta.get(EDGE_LIFTED_TENSOR_CONSTANT_META)
+            and node.name in inputs_to_buffers
+        )
+        with collector.capture(
+            _aoti_device_type_for_weight, edge_lifted_constants=edge_lifted_constants
+        ) as capture:
             result = super().preprocess(edge_program, compile_specs)
         if capture.artifact is None:
             raise RuntimeError("CUDA AOTI did not return a structured Weights output")

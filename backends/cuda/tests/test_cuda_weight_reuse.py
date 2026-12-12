@@ -66,12 +66,13 @@ class CudaWeightContentAddressingTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
 
-    def _method(self, collector, so_key, weights):
+    def _method(self, collector, so_key, weights, *, edge_lifted_constants=frozenset()):
         """One method's preprocess: materialize, then add to the shared store."""
         with collector.capture(
             lambda tensor: (
                 AOTI_DEVICE_TYPE_CUDA if tensor.is_cuda else AOTI_DEVICE_TYPE_CPU
-            )
+            ),
+            edge_lifted_constants=edge_lifted_constants,
         ) as capture:
             artifact = collector.materialize(weights, self.directory.name, capture)
         result = _parent_result(so_key)
@@ -91,11 +92,13 @@ class CudaWeightContentAddressingTest(unittest.TestCase):
                     collector,
                     "so-0",
                     _weights(_lifted_tensor_constant0=original.to(self.device)),
+                    edge_lifted_constants=frozenset({"_lifted_tensor_constant0"}),
                 )
                 _, second = self._method(
                     collector,
                     other_so,
                     _weights(_lifted_tensor_constant0=changed.to(self.device)),
+                    edge_lifted_constants=frozenset({"_lifted_tensor_constant0"}),
                 )
                 collector.finish()
                 for result, so_key, expected in (
@@ -112,25 +115,26 @@ class CudaWeightContentAddressingTest(unittest.TestCase):
                         expected.numpy().tobytes(),
                     )
 
-    def test_lifted_constant_prefix_lookalike_is_a_model_weight(self) -> None:
-        collector = CudaWeightCollector()
-        scale = torch.arange(64, dtype=torch.float32, device=self.device)
-        _, first = self._method(
-            collector, "so-0", _weights(_lifted_tensor_constant_scale=scale)
-        )
-        _, second = self._method(
-            collector, "so-1", _weights(_lifted_tensor_constant_scale=scale.clone())
-        )
-        self.assertEqual(
-            decode_cuda_aoti_metadata(first.processed_bytes).entries,
-            decode_cuda_aoti_metadata(second.processed_bytes).entries,
-        )
-        with self.assertRaisesRegex(
-            ValueError, "_lifted_tensor_constant_scale.*with different data"
-        ):
-            self._method(
-                collector, "so-2", _weights(_lifted_tensor_constant_scale=scale + 2)
-            )
+    def test_user_buffers_with_lifted_constant_names_are_model_weights(self) -> None:
+        weight = torch.arange(64, dtype=torch.float32, device=self.device)
+        for fqn in ("_lifted_tensor_constant7", "_lifted_tensor_constant_scale"):
+            with self.subTest(fqn=fqn):
+                collector = CudaWeightCollector()
+                with _counting_writes() as writes:
+                    _, first = self._method(
+                        collector, "so-0", _weights(**{fqn: weight})
+                    )
+                    _, second = self._method(
+                        collector, "so-1", _weights(**{fqn: weight.clone()})
+                    )
+                if self.device == "cuda":
+                    self.assertEqual(writes, [weight.untyped_storage().nbytes()])
+                self.assertEqual(
+                    decode_cuda_aoti_metadata(first.processed_bytes).entries,
+                    decode_cuda_aoti_metadata(second.processed_bytes).entries,
+                )
+                with self.assertRaisesRegex(ValueError, f"{fqn}.*with different data"):
+                    self._method(collector, "so-2", _weights(**{fqn: weight + 2}))
 
 
 class CudaWeightReuseTest(CudaWeightContentAddressingTest):
@@ -207,14 +211,23 @@ class CudaWeightReuseTest(CudaWeightContentAddressingTest):
 
     def test_library_local_constants_are_written_per_library(self) -> None:
         constant = torch.arange(5, dtype=torch.float32, device="cuda")
-        for fqn in ("_tensor_constant0", "_lifted_tensor_constant0"):
+        for fqn, edge_lifted_constants in (
+            ("_tensor_constant0", frozenset()),
+            ("_lifted_tensor_constant0", frozenset({"_lifted_tensor_constant0"})),
+        ):
             with self.subTest(fqn=fqn):
                 collector = CudaWeightCollector()
                 first, first_result = self._method(
-                    collector, "so-0", _weights(**{fqn: constant})
+                    collector,
+                    "so-0",
+                    _weights(**{fqn: constant}),
+                    edge_lifted_constants=edge_lifted_constants,
                 )
                 second, second_result = self._method(
-                    collector, "so-1", _weights(**{fqn: constant.clone()})
+                    collector,
+                    "so-1",
+                    _weights(**{fqn: constant.clone()}),
+                    edge_lifted_constants=edge_lifted_constants,
                 )
                 self.assertEqual(len(first.storages), 1)
                 self.assertEqual(len(second.storages), 1)
@@ -390,6 +403,103 @@ class _TwoMethodLinear(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.linear(x) * self.scale
+
+
+class CudaWeightReuseEdgeTest(unittest.TestCase):
+    def test_edge_lifted_constants_survive_partitioning(self) -> None:
+        from executorch.backends.aoti.aoti_backend import AotiBackend
+        from executorch.backends.cuda.cuda_backend import CudaBackend
+        from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+        from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
+        from executorch.exir.passes.remove_mixed_type_operators import (
+            RemoveMixedTypeOperators,
+        )
+        from executorch.exir.passes.scalar_to_tensor_pass import ScalarToTensorPass
+        from torch._inductor.codegen.cuda import compile_utils
+
+        class Add(torch.nn.Module):
+            def __init__(self, offset: int) -> None:
+                super().__init__()
+                self.register_buffer("_lifted_tensor_constant1", torch.arange(4.0))
+                self._lifted_tensor_constant2 = torch.nn.Parameter(
+                    torch.full((4,), 7.0)
+                )
+                self.offset = offset
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return (
+                    x + self._lifted_tensor_constant1 + self._lifted_tensor_constant2
+                ) + self.offset
+
+        programs = {
+            name: torch.export.export(Add(offset), (torch.zeros(4),), strict=True)
+            for name, offset in (("first", 3), ("second", 5))
+        }
+        results = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+
+        def materialize(program, _compile_specs):
+            # Use the delegated graph's actual state in place of AOTI output.
+            capture = CudaWeightCollector.current_capture()
+            capture.artifact = capture.collector.materialize(
+                _weights(**program.state_dict), directory.name, capture
+            )
+            result = _parent_result("so-0")
+            results.append(result)
+            return result
+
+        with (
+            mock.patch.object(AotiBackend, "preprocess", side_effect=materialize),
+            mock.patch.object(CudaBackend, "_should_include_ptx", return_value=False),
+            mock.patch.object(
+                compile_utils, "_nvcc_arch_as_compile_option", return_value="80"
+            ),
+        ):
+            to_edge_transform_and_lower(
+                programs,
+                transform_passes=[ScalarToTensorPass(), RemoveMixedTypeOperators()],
+                partitioner={name: [CudaPartitioner([])] for name in programs},
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+            )
+
+        self.assertEqual(len(results), 2)
+        user_entries = []
+        for result, offset in zip(results, (3, 5)):
+            manifest = decode_cuda_aoti_metadata(result.processed_bytes)
+            entries = {entry.fqn: entry for entry in manifest.entries}
+            self.assertEqual(
+                set(entries),
+                {
+                    "_lifted_tensor_constant1",
+                    "_lifted_tensor_constant2",
+                    "_lifted_tensor_constant3",
+                },
+            )
+            user_entries.append(
+                (
+                    entries["_lifted_tensor_constant1"],
+                    entries["_lifted_tensor_constant2"],
+                )
+            )
+            for entry in user_entries[-1]:
+                self.assertTrue(
+                    entry.storage_key.startswith(f"cuda_fqn_weight:cpu:{entry.fqn}:")
+                )
+            output = result.data_store_output
+            for fqn, expected in (
+                ("_lifted_tensor_constant1", torch.arange(4.0)),
+                ("_lifted_tensor_constant2", torch.full((4,), 7.0)),
+                ("_lifted_tensor_constant3", torch.tensor(offset)),
+            ):
+                storage = output.external_data["aoti_cuda_blob"][
+                    entries[fqn].storage_key
+                ]
+                self.assertEqual(
+                    _as_bytes(output.buffers[storage.buffer_index]),
+                    expected.numpy().tobytes(),
+                )
+        self.assertEqual(*user_entries)
 
 
 class CudaWeightReuseExportTest(unittest.TestCase):
