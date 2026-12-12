@@ -785,27 +785,25 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
             self.assertTrue(torch.equal(got, want))
 
     def test_empty_axis(self):
-        # The delegate cannot return an empty tensor yet, so the models whose
-        # result would be empty sum it.
         class IndexPut(nn.Module):
             def forward(self, x, index, values):
-                return torch.ops.aten.index_put.default(x, [index], values).sum(0)
+                return torch.ops.aten.index_put.default(x, [index], values)
 
         class Gather(nn.Module):
             def forward(self, x, index):
-                return torch.gather(x, 1, index).sum(1)
+                return torch.gather(x, 1, index)
 
         class ScatterAdd(nn.Module):
             def forward(self, x, index, src):
-                return x.scatter_add(0, index, src).sum(0)
+                return x.scatter_add(0, index, src)
 
         class Take(nn.Module):
-            def __init__(self, take, sum_dim=0):
+            def __init__(self, take):
                 super().__init__()
-                self.take, self.sum_dim = take, sum_dim
+                self.take = take
 
             def forward(self, x, index):
-                return self.take(x, index).sum(self.sum_dim)
+                return self.take(x, index)
 
         takes = (
             lambda x, index: torch.index_select(x, 0, index),
@@ -815,7 +813,7 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
 
         class Index(nn.Module):
             def forward(self, x, rows, cols):
-                return x[rows, cols].sum()
+                return x[rows, cols]
 
         def run(model, *inputs):
             program = _lower(model, inputs)
@@ -826,27 +824,27 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         # Writing or reading nothing on an empty axis works, as in eager.
         empty, no_index = torch.zeros(0, 4), torch.zeros(0, dtype=torch.long)
         out = run(IndexPut(), empty, no_index, empty)
-        self.assertTrue(torch.equal(out, torch.zeros(4)))
+        self.assertTrue(torch.equal(out, empty))
         out = run(Gather(), torch.zeros(3, 0), torch.zeros(3, 0, dtype=torch.long))
-        self.assertTrue(torch.equal(out, torch.zeros(3)))
+        self.assertTrue(torch.equal(out, torch.zeros(3, 0)))
         out = run(Index(), empty, no_index, no_index.clone())
-        self.assertTrue(torch.equal(out, torch.tensor(0.0)))
+        self.assertTrue(torch.equal(out, torch.zeros(0)))
         out = run(Index(), empty, torch.tensor([0]), no_index)
-        self.assertTrue(torch.equal(out, torch.tensor(0.0)))
+        self.assertTrue(torch.equal(out, torch.zeros(0)))
         for take in takes:
             out = run(Take(take), empty, no_index)
-            self.assertTrue(torch.equal(out, torch.zeros(4)))
+            self.assertTrue(torch.equal(out, empty))
             # An empty dim that is not indexed gives an empty result, as in eager.
-            out = run(Take(take, sum_dim=1), torch.zeros(2, 0), torch.tensor([1]))
-            self.assertTrue(torch.equal(out, torch.zeros(1)))
+            out = run(Take(take), torch.zeros(2, 0), torch.tensor([1]))
+            self.assertTrue(torch.equal(out, torch.zeros(1, 0)))
         # Eager raises on a non-empty write, but there is nowhere to write,
         # so the delegate returns the input.
         out = run(IndexPut(), empty, torch.tensor([0]), torch.ones(1, 4))
-        self.assertTrue(torch.equal(out, torch.zeros(4)))
+        self.assertTrue(torch.equal(out, empty))
         # MLX itself returns an empty x unchanged, before the clamp matters.
         index = torch.zeros(1, 4, dtype=torch.long)
         out = run(ScatterAdd(), empty, index, torch.ones(1, 4))
-        self.assertTrue(torch.equal(out, torch.zeros(4)))
+        self.assertTrue(torch.equal(out, empty))
         # Eager raises; with no element to clamp to, the delegate must too.
         with self.assertRaisesRegex(RuntimeError, "empty axis"):
             run(Gather(), torch.zeros(3, 0), torch.zeros(3, 2, dtype=torch.long))
