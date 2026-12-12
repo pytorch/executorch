@@ -845,7 +845,11 @@ private constructor(
 
   @DoNotStrip private external fun resetContextNative()
 
-  /** Stop current generate() before it finishes. */
+  /**
+   * Stop the current turn: the generate() that is running, or the next generate() when it
+   * continues prefill calls made since the last generate(). Prefill work still runs, but no
+   * further token is emitted. Does nothing when no generate() runs and no prefill is pending.
+   */
   fun stop() {
     if (mDestroyed) return
     stopNative()
