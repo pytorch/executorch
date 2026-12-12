@@ -147,7 +147,15 @@ struct GgmlEngineOptions {
   // reads in place from a mapped package (in_place_constant_bytes), so calls
   // do not fault them in from disk. False: their pages are read on first use,
   // which compiles faster and slows the first calls on a cold page cache.
-  // Affects only those constants.
+  // Affects only those constants. Whether a constant is read in place follows
+  // its backing storage, not how its package was loaded: one a file mapping
+  // backs (a package from a path or from OwnedBytes::from_file, which maps by
+  // default, or an import an in-memory draft resolves through a mapped base)
+  // is read in place, and its file must not be modified in place or
+  // truncated (truncation raises SIGBUS) until the last borrower releases it;
+  // shared constants can outlive the context that made them. Replace such a
+  // file by writing a new one and renaming it. Only heap-backed constants are
+  // copied at compile.
   bool prefault_mapped_constants = true;
   // Ops: scaled_dot_product_attention, the custom SDPA and
   // kvcache.update_and_attend. Off: quantized off-graph K/V are converted to
