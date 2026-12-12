@@ -303,18 +303,43 @@ class MLXBatchedCache : public cache::Cache,
     int group_at;
   };
 
-  // One query row per sequence, sliced from [1, heads, rows, head_dim], is not
-  // row-contiguous, and MLX's attention and the chains' kernels copy it; sliced
-  // from a token-major copy of the step's queries, it is.
+  // Ensure each single-token slice [1, heads, 1, head_dim] is row-contiguous
+  // without per-sequence copies. Evaluated queries check strides directly;
+  // unscheduled queries flatten (heads, head_dim) via reshape on the
+  // token-major transpose (assuming unit feature stride), which copies once
+  // when heads are strided past head_dim and stays zero-copy when padding
+  // sits only between tokens.
   Tensor splittable_queries(const Tensor& q, StreamOrDevice s) const {
-    if (groups_.size() < 2 || q.shape(2) != static_cast<int>(groups_.size())) {
+    if (groups_.size() < 2 || q.shape(0) != 1 ||
+        q.shape(2) != static_cast<int>(groups_.size())) {
+      return q;
+    }
+    const int heads = q.shape(1);
+    const int head_dim = q.shape(3);
+    if (heads <= 0 || head_dim <= 0 || (heads == 1 && head_dim == 1)) {
       return q;
     }
     const std::vector<int> swap{0, 2, 1, 3};
-    return ::mlx::core::transpose(
-        ::mlx::core::contiguous(::mlx::core::transpose(q, swap, s), false, s),
-        swap,
+    if (q.status() != ::mlx::core::array::Status::unscheduled) {
+      const auto& st = q.strides();
+      if ((head_dim == 1 || st[3] == 1) && (heads == 1 || st[1] == head_dim)) {
+        return q;
+      }
+      return ::mlx::core::transpose(
+          ::mlx::core::contiguous(::mlx::core::transpose(q, swap, s), false, s),
+          swap,
+          s);
+    }
+    const Tensor t = ::mlx::core::transpose(q, swap, s);
+    if (head_dim == 1) {
+      return ::mlx::core::transpose(
+          ::mlx::core::contiguous(t, false, s), swap, s);
+    }
+    const Tensor packed = ::mlx::core::reshape(
+        ::mlx::core::reshape(t, {1, q.shape(2), heads * head_dim}, s),
+        t.shape(),
         s);
+    return ::mlx::core::transpose(packed, swap, s);
   }
 
   static Tensor tokens(const Tensor& t, int off, int len, StreamOrDevice s) {
