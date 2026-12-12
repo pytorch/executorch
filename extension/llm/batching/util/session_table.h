@@ -122,8 +122,7 @@ enum class ET_EXPERIMENTAL SamplingCuts {
 // What kTopKThenTopP draws reuse from one draw to the next.
 struct ET_EXPERIMENTAL SamplingScratch {
   std::vector<std::pair<float, Token>> candidates;
-  std::vector<double> weights;
-  std::vector<float> dense;
+  std::vector<float> weights;
 };
 
 // The kTopKThenTopP draw at `coin`, in [0, 1), from one row of logits.
