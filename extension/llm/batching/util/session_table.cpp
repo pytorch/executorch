@@ -8,7 +8,9 @@
 
 #include <executorch/extension/llm/batching/util/session_table.h>
 
+#include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <limits>
 #include <new>
 #include <random>
@@ -17,6 +19,7 @@
 
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/sampler/sampler.h>
+#include <executorch/runtime/platform/assert.h>
 #include <executorch/runtime/platform/log.h>
 
 namespace executorch {
@@ -45,6 +48,163 @@ float next_coin(std::uint64_t& state) {
   return static_cast<float>(bits >> 8) / 16777216.0f;
 }
 
+// SplitMix64 over (seed, position): a generator state for one draw.
+std::uint64_t position_state(std::uint64_t seed, Position position) {
+  std::uint64_t value =
+      seed + 0x9e3779b97f4a7c15ULL * (static_cast<std::uint64_t>(position) + 1);
+  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+  value ^= value >> 31;
+  // xorshift never leaves zero.
+  return value == 0 ? 0x9e3779b97f4a7c15ULL : value;
+}
+
+using Candidate = std::pair<float, Token>;
+
+bool higher(const Candidate& a, const Candidate& b) {
+  return a.first > b.first || (a.first == b.first && a.second < b.second);
+}
+
+void keep_top_k(
+    const float* logits,
+    std::int32_t vocab_size,
+    std::size_t k,
+    std::vector<Candidate>& candidates) {
+  // A heap whose front is the lowest of the k kept so far.
+  for (std::int32_t v = 0; v < vocab_size; ++v) {
+    const Candidate candidate{logits[v], static_cast<Token>(v)};
+    if (candidates.size() < k) {
+      candidates.push_back(candidate);
+      std::push_heap(candidates.begin(), candidates.end(), higher);
+    } else if (higher(candidate, candidates.front())) {
+      std::pop_heap(candidates.begin(), candidates.end(), higher);
+      candidates.back() = candidate;
+      std::push_heap(candidates.begin(), candidates.end(), higher);
+    }
+  }
+}
+
+// Keeps every token that can reach the top_p nucleus of the row's
+// distribution and returns the row's weight, relative to `max`.
+double keep_nucleus_candidates(
+    const float* logits,
+    std::int32_t vocab_size,
+    float top_p,
+    float max,
+    std::vector<Candidate>& candidates) {
+  double total = 0.0;
+  for (std::int32_t v = 0; v < vocab_size; ++v) {
+    total += std::exp(static_cast<double>(logits[v] - max));
+  }
+  // Tokens less likely than this hold less than 1 - top_p all together. At
+  // or below max, so a near-flat row with top_p under 1 / vocab_size keeps
+  // its most likely token.
+  const double floor = std::min(
+      static_cast<double>(max),
+      max +
+          std::log(
+              total * (1.0 - top_p) /
+              std::max<std::int32_t>(vocab_size - 1, 1)));
+  for (std::int32_t v = 0; v < vocab_size; ++v) {
+    if (logits[v] >= floor) {
+      candidates.emplace_back(logits[v], static_cast<Token>(v));
+    }
+  }
+  return total;
+}
+
+Token draw_dense(
+    const float* logits,
+    std::int32_t vocab_size,
+    float temperature,
+    float coin) {
+  const float max = *std::max_element(logits, logits + vocab_size);
+  double weights = 0.0;
+  for (std::int32_t v = 0; v < vocab_size; ++v) {
+    weights += std::exp((logits[v] - max) / temperature);
+  }
+  const double target = static_cast<double>(coin) * weights;
+  double cdf = 0.0;
+  for (std::int32_t v = 0; v < vocab_size; ++v) {
+    cdf += std::exp((logits[v] - max) / temperature);
+    if (target < cdf) {
+      return static_cast<Token>(v);
+    }
+  }
+  return static_cast<Token>(vocab_size - 1);
+}
+
+Token draw_candidates(
+    std::vector<Candidate>& candidates,
+    float max,
+    float temperature,
+    float coin) {
+  ET_DCHECK_MSG(!candidates.empty(), "a draw needs a candidate");
+  double weights = 0.0;
+  for (auto& [logit, token] : candidates) {
+    logit = static_cast<float>(
+        std::exp(static_cast<double>(logit - max) / temperature));
+    weights += logit;
+  }
+  const double target = static_cast<double>(coin) * weights;
+  double cdf = 0.0;
+  for (const auto& [weight, token] : candidates) {
+    cdf += weight;
+    if (target < cdf) {
+      return token;
+    }
+  }
+  return candidates.back().second;
+}
+
+// SamplingCuts::kTopKThenTopP over one row of logits.
+Token draw_top_k_then_top_p(
+    const float* logits,
+    std::int32_t vocab_size,
+    const SamplingParams& params,
+    float coin,
+    std::vector<Candidate>& candidates) {
+  const bool top_k = params.top_k > 0 && params.top_k < vocab_size;
+  const bool top_p = params.top_p > 0.0f && params.top_p < 1.0f;
+  if (!top_k && !top_p) {
+    return draw_dense(logits, vocab_size, params.temperature, coin);
+  }
+  candidates.clear();
+  float max = 0.0f;
+  double total = 0.0;
+  if (top_k) {
+    keep_top_k(logits, vocab_size, params.top_k, candidates);
+    max = std::max_element(
+              candidates.begin(),
+              candidates.end(),
+              [](auto& a, auto& b) { return a.first < b.first; })
+              ->first;
+    for (const auto& candidate : candidates) {
+      total += std::exp(static_cast<double>(candidate.first - max));
+    }
+  } else {
+    max = *std::max_element(logits, logits + vocab_size);
+    total = keep_nucleus_candidates(
+        logits, vocab_size, params.top_p, max, candidates);
+  }
+  if (top_p) {
+    std::sort(candidates.begin(), candidates.end(), higher);
+    double mass = 0.0;
+    std::size_t keep = 0;
+    while (keep < candidates.size() && mass < params.top_p * total) {
+      mass += std::exp(static_cast<double>(candidates[keep++].first - max));
+    }
+    if (keep == 0) {
+      // The clamped floor keeps the most likely token, so only a row whose
+      // highest logit is not finite keeps none; it draws the greedy token.
+      return static_cast<Token>(
+          std::max_element(logits, logits + vocab_size) - logits);
+    }
+    candidates.resize(keep);
+  }
+  return draw_candidates(candidates, max, params.temperature, coin);
+}
+
 } // namespace
 
 SliceRows select_rows(const PackedStep& step, int offset, int length) {
@@ -66,11 +226,15 @@ SessionTable::SessionTable(
     cache::BatchControl& control,
     int max_sessions,
     int max_session_tokens,
-    std::int32_t vocab_size)
+    std::int32_t vocab_size,
+    SamplingDraws draws,
+    SamplingCuts cuts)
     : ctl_(control),
       max_sessions_(max_sessions),
       max_session_tokens_(max_session_tokens),
-      vocab_size_(vocab_size) {}
+      vocab_size_(vocab_size),
+      draws_(draws),
+      cuts_(cuts) {}
 
 SessionTable::~SessionTable() = default;
 
@@ -150,14 +314,24 @@ void SessionTable::set_sampling(
   it->second.sampler->set_topk(params.top_k);
   it->second.params = params;
   it->second.rng_state = rng_seed;
+  it->second.seed = rng_seed;
 }
 
 std::optional<DeviceSamplingRow> SessionTable::device_sampling(
-    SessionId session) {
+    SessionId session,
+    std::optional<Position> position) {
   const auto it = sessions_.find(session);
   if (it == sessions_.end() || it->second.sampler == nullptr) {
     ET_LOG(
         Error, "sample: session %" PRId64 " has no sampling policy", session);
+    return std::nullopt;
+  }
+  if (draws_ == SamplingDraws::kPositional && !position) {
+    ET_LOG(Error, "sample: positional draws need the token's position");
+    return std::nullopt;
+  }
+  if (cuts_ == SamplingCuts::kTopKThenTopP) {
+    ET_LOG(Error, "sample: a device sampler cannot make these cuts");
     return std::nullopt;
   }
   const SamplingParams& params = it->second.params;
@@ -165,9 +339,17 @@ std::optional<DeviceSamplingRow> SessionTable::device_sampling(
   const float temperature =
       params.temperature > 0.0f ? params.temperature : 0.0f;
   const float coin =
-      temperature > 0.0f ? next_coin(it->second.rng_state) : 0.0f;
+      temperature > 0.0f ? next_draw(it->second, position.value_or(0)) : 0.0f;
   return DeviceSamplingRow{
       temperature, params.top_p, static_cast<float>(params.top_k), coin};
+}
+
+float SessionTable::next_draw(Session& session, Position position) const {
+  if (draws_ == SamplingDraws::kPositional) {
+    std::uint64_t state = position_state(session.seed, position);
+    return next_coin(state);
+  }
+  return next_coin(session.rng_state);
 }
 
 bool SessionTable::greedy(SessionId session) const {
@@ -459,7 +641,8 @@ bool SessionTable::abandon_verify(SessionId sid) {
 std::optional<Token> SessionTable::sample(
     SessionId session,
     ::executorch::aten::Tensor& logits,
-    int row) {
+    int row,
+    std::optional<Position> position) {
   const auto it = sessions_.find(session);
   if (it == sessions_.end() || it->second.sampler == nullptr) {
     ET_LOG(
@@ -471,8 +654,37 @@ std::optional<Token> SessionTable::sample(
         Error, "sample: invalid logits shape for vocabulary %d", vocab_size_);
     return std::nullopt;
   }
-  const auto token =
-      batching::sample_from_row(logits, row, *it->second.sampler);
+  const SamplingParams& params = it->second.params;
+  if (draws_ == SamplingDraws::kPositional && !position) {
+    ET_LOG(Error, "sample: positional draws need the token's position");
+    return std::nullopt;
+  }
+  if (cuts_ == SamplingCuts::kTopKThenTopP && params.temperature > 0.0f) {
+    if (logits.scalar_type() != ::executorch::aten::ScalarType::Float ||
+        row < 0 || row >= logits.numel() / vocab_size_) {
+      ET_LOG(Error, "sample: these cuts need a float logits row");
+      return std::nullopt;
+    }
+    return draw_top_k_then_top_p(
+        logits.const_data_ptr<float>() +
+            static_cast<std::size_t>(row) * vocab_size_,
+        vocab_size_,
+        params,
+        next_draw(it->second, position.value_or(0)),
+        candidates_);
+  }
+  std::optional<Token> token;
+  if (draws_ == SamplingDraws::kPositional) {
+    Sampler sampler(
+        vocab_size_,
+        params.temperature,
+        params.top_p,
+        position_state(it->second.seed, *position));
+    sampler.set_topk(params.top_k);
+    token = batching::sample_from_row(logits, row, sampler);
+  } else {
+    token = batching::sample_from_row(logits, row, *it->second.sampler);
+  }
   if (!token) {
     ET_LOG(Error, "sample: could not sample logits row %d", row);
   }
