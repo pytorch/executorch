@@ -36,7 +36,9 @@ class BundledModule : public Module {
    * module with data loader. The bundled program pointer is preserved so that
    * the portion outside of program is accessible.
    *
-   * @param[in] bundled_program_ptr A DataLoader used for loading program data.
+   * @param[in] bundled_program_ptr A pointer to the bundled program data. The
+   * caller owns this memory and must keep it alive as long as this module or
+   * any program taken from program() is in use.
    * @param[in] memory_allocator A MemoryAllocator used for memory management.
    * @param[in] temp_allocator A MemoryAllocator to use when allocating
    * temporary data during kernel or delegate execution.
@@ -56,16 +58,11 @@ class BundledModule : public Module {
   // Disallow copying
   BundledModule(BundledModule&&) = delete;
   BundledModule& operator=(BundledModule&&) = delete;
-  // Default destructor
-  ~BundledModule() {
-    if (is_loaded_from_file_) {
-      delete[] static_cast<const uint8_t*>(bundled_program_ptr_);
-    }
-  }
 
   /**
-   * Constructs an instance by loading a bundled program from a file with
-   * specified memory locking behavior.
+   * Constructs an instance by loading a bundled program from a file. A program
+   * taken from program() keeps the file data alive, even after the module is
+   * destroyed.
    *
    * @param[in] file_path The path to the ExecuTorch bundled program file to
    * load.
@@ -125,8 +122,23 @@ class BundledModule : public Module {
       double atol = 1e-8);
 
  private:
+  /**
+   * Constructs an instance with a program loader for the program inside the
+   * bundled program. The loader may own the memory it reads, or borrow it.
+   */
+  BundledModule(
+      const void* bundled_program_ptr,
+      std::unique_ptr<runtime::DataLoader> program_loader,
+      std::unique_ptr<runtime::MemoryAllocator> memory_allocator,
+      std::unique_ptr<runtime::MemoryAllocator> temp_allocator,
+      std::unique_ptr<runtime::EventTracer> event_tracer,
+      std::unique_ptr<runtime::DataLoader> data_map_loader);
+
   const void* bundled_program_ptr_;
-  bool is_loaded_from_file_ = false;
+  // The file bytes from from_file that bundled_program_ptr_ points to. The
+  // program loader shares them too, but this module reads them itself, so it
+  // keeps its own reference. Empty when the caller owns the bytes.
+  std::shared_ptr<uint8_t[]> file_data_;
 };
 
 } // namespace ET_BUNDLED_MODULE_NAMESPACE

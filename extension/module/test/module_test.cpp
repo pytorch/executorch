@@ -17,12 +17,109 @@
 
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/extension/tensor/tensor.h>
+#include <executorch/extension/testing_util/temp_file.h>
 #include <executorch/runtime/backend/backend_options_map.h>
 #include <executorch/runtime/backend/options.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 
+#ifdef __linux__
+#include <dirent.h>
+#include <unistd.h>
+
+#include <climits>
+#endif
+
 using namespace ::executorch::extension;
+using namespace ::executorch::extension::testing;
 using namespace ::executorch::runtime;
+
+// GCC defines __SANITIZE_*__ but has __has_feature only from version 14.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    defined(__SANITIZE_HWADDRESS__)
+#define MODULE_TEST_SANITIZED
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(leak_sanitizer) ||    \
+    __has_feature(hwaddress_sanitizer)
+#define MODULE_TEST_SANITIZED
+#endif
+#endif
+
+// The scalar operator new below makes a chosen call throw, but not everywhere:
+// - Some toolchains compile with -D_GLIBCXX_RESTRICT_EXCEPTIONS against a
+//   libstdc++ patched to then declare std::allocator allocation noexcept.
+//   There, a bad_alloc from it would call std::terminate.
+// - The address, thread, memory, leak and hwaddress sanitizer runtimes define
+//   these operators themselves. With Clang's static runtimes a second
+//   definition does not link, so those builds do not use it.
+// - The MSVC standard library allocates in the move constructor of
+//   unordered_map, which the noexcept move of MergedDataMap runs, so a
+//   bad_alloc there calls std::terminate.
+#if ET_HAS_EXCEPTIONS && !defined(_GLIBCXX_RESTRICT_EXCEPTIONS) && \
+    !defined(MODULE_TEST_SANITIZED) && !defined(_MSC_VER)
+#define MODULE_TEST_FAILS_ALLOCATIONS
+#endif
+
+#ifdef MODULE_TEST_FAILS_ALLOCATIONS
+namespace {
+// When not negative, how many allocations succeed before one throws.
+thread_local int allocations_before_failure = -1;
+} // namespace
+
+void* operator new(std::size_t size) {
+  if (allocations_before_failure >= 0 && allocations_before_failure-- == 0) {
+    throw std::bad_alloc();
+  }
+  if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+    return pointer;
+  }
+  throw std::bad_alloc();
+}
+
+void operator delete(void* pointer) noexcept {
+  std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept {
+  std::free(pointer);
+}
+
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+  try {
+    return ::operator new(size);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
+void operator delete(void* pointer, const std::nothrow_t&) noexcept {
+  std::free(pointer);
+}
+
+namespace {
+// Fails each scalar operator new call of the first load() in turn, then checks
+// that loading again works.
+template <typename MakeModule>
+void expect_load_survives_failed_allocations(MakeModule make_module) {
+  for (int allocation = 0;; ++allocation) {
+    auto module = make_module();
+    allocations_before_failure = allocation;
+    try {
+      (void)module->load();
+    } catch (const std::bad_alloc&) {
+    }
+    const bool failed = allocations_before_failure < 0;
+    allocations_before_failure = -1;
+    EXPECT_EQ(module->load(), Error::Ok) << "allocation " << allocation;
+    EXPECT_EQ(module->load_method("forward"), Error::Ok)
+        << "allocation " << allocation;
+    if (!failed) {
+      break;
+    }
+  }
+}
+} // namespace
+#endif
 
 class ModuleTest : public ::testing::Test {
  protected:
@@ -424,6 +521,124 @@ TEST_F(ModuleTest, TestProgramPersistenceAndReuseAfterModuleDestruction) {
   EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), *expected.get());
 }
 
+namespace {
+class TrackedLoader final : public DataLoader {
+ public:
+  TrackedLoader(
+      std::unique_ptr<DataLoader> loader,
+      bool& destroyed,
+      bool& freed_after_destroyed)
+      : loader_(std::move(loader)),
+        destroyed_(destroyed),
+        freed_after_destroyed_(freed_after_destroyed) {}
+  ~TrackedLoader() override {
+    destroyed_ = true;
+  }
+  Result<FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const SegmentInfo& segment_info) const override {
+    auto buffer = loader_->load(offset, size, segment_info);
+    if (!buffer.ok()) {
+      return buffer.error();
+    }
+    // A loader may free its buffers through its own state, so the program
+    // must free them before the loader is deleted.
+    auto* held =
+        new Held{std::move(*buffer), destroyed_, freed_after_destroyed_};
+    return FreeableBuffer(
+        held->buffer.data(),
+        held->buffer.size(),
+        [](void* context, void*, size_t) {
+          auto* held = static_cast<Held*>(context);
+          if (held->destroyed) {
+            held->freed_after_destroyed = true;
+          }
+          delete held;
+        },
+        held);
+  }
+  Result<size_t> size() const override {
+    return loader_->size();
+  }
+
+ private:
+  struct Held {
+    FreeableBuffer buffer;
+    const bool& destroyed;
+    bool& freed_after_destroyed;
+  };
+  std::unique_ptr<DataLoader> loader_;
+  bool& destroyed_;
+  bool& freed_after_destroyed_;
+};
+} // namespace
+
+TEST_F(ModuleTest, TestProgramKeepsItsLoaderAlive) {
+  auto file = FileDataLoader::from(model_path_.c_str());
+  ASSERT_EQ(file.error(), Error::Ok);
+  bool destroyed = false;
+  bool freed_after_destroyed = false;
+  std::shared_ptr<Program> program;
+  {
+    Module owner(std::make_unique<TrackedLoader>(
+        std::make_unique<FileDataLoader>(std::move(*file)),
+        destroyed,
+        freed_after_destroyed));
+    ASSERT_EQ(owner.load(), Error::Ok);
+    program = owner.program();
+  }
+  // Programs load delegate and data segments through the loader on demand.
+  EXPECT_FALSE(destroyed);
+  // A weak pointer keeps the control block, but not the program or its loader.
+  std::weak_ptr<Program> weak_program = program;
+  program.reset();
+  EXPECT_TRUE(weak_program.expired());
+  EXPECT_TRUE(destroyed);
+  EXPECT_FALSE(freed_after_destroyed);
+}
+
+TEST_F(ModuleTest, TestLoadRetriesAfterAFailedAllocation) {
+#ifdef MODULE_TEST_FAILS_ALLOCATIONS
+  expect_load_survives_failed_allocations([&] {
+    auto file = FileDataLoader::from(model_path_.c_str());
+    EXPECT_EQ(file.error(), Error::Ok);
+    return std::make_unique<Module>(
+        std::make_unique<FileDataLoader>(std::move(*file)));
+  });
+  expect_load_survives_failed_allocations(
+      [&] { return std::make_unique<Module>(model_path_); });
+  expect_load_survives_failed_allocations([&] {
+    return std::make_unique<Module>(add_mul_path_, add_mul_data_path_);
+  });
+  expect_load_survives_failed_allocations([&] {
+    return std::make_unique<Module>(
+        add_mul_path_,
+        std::vector<std::string>{add_mul_data_path_, linear_data_path_});
+  });
+#else
+  GTEST_SKIP() << "Allocations cannot be failed in this build";
+#endif
+}
+
+namespace {
+class LateModule final : public Module {
+ public:
+  using Module::Module;
+  bool is_loaded() const override {
+    return false;
+  }
+};
+} // namespace
+
+TEST_F(ModuleTest, TestLoadAgainWhenASubclassIsNotReady) {
+  auto file = FileDataLoader::from(model_path_.c_str());
+  ASSERT_EQ(file.error(), Error::Ok);
+  LateModule module(std::make_unique<FileDataLoader>(std::move(*file)));
+  ASSERT_EQ(module.load(), Error::Ok);
+  EXPECT_EQ(module.load(), Error::Ok);
+}
+
 TEST_F(ModuleTest, TestConcurrentExecutionWithSharedProgram) {
   std::shared_ptr<Program> program;
   {
@@ -578,6 +793,234 @@ TEST_F(ModuleTest, TestPTD) {
 
   auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
   ASSERT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestSharedProgramLoadsItsDataMap) {
+  Module owner(add_mul_path_);
+  ASSERT_EQ(owner.load(), Error::Ok);
+  auto loader = FileDataLoader::from(add_mul_data_path_.c_str());
+  ASSERT_EQ(loader.error(), Error::Ok);
+
+  Module module(
+      owner.program(),
+      nullptr,
+      nullptr,
+      nullptr,
+      std::make_unique<FileDataLoader>(std::move(*loader)));
+  ASSERT_EQ(module.load_method("forward"), Error::Ok);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestSharedProgramReportsABadDataMapFromLoad) {
+  Module owner(add_mul_path_);
+  ASSERT_EQ(owner.load(), Error::Ok);
+  const TempFile bad_data_map(std::string(128, 'x'));
+  auto loader = FileDataLoader::from(bad_data_map.path().c_str());
+  ASSERT_EQ(loader.error(), Error::Ok);
+
+  Module module(
+      owner.program(),
+      nullptr,
+      nullptr,
+      nullptr,
+      std::make_unique<FileDataLoader>(std::move(*loader)));
+  EXPECT_EQ(module.load(), Error::InvalidExternalData);
+  EXPECT_TRUE(module.is_loaded());
+  EXPECT_EQ(module.load_method("forward"), Error::InvalidExternalData);
+}
+
+TEST_F(ModuleTest, TestLoaderModuleRetriesAfterABadDataMap) {
+  auto program_loader = FileDataLoader::from(add_mul_path_.c_str());
+  ASSERT_EQ(program_loader.error(), Error::Ok);
+  const TempFile bad_data_map(std::string(128, 'x'));
+  auto data_loader = FileDataLoader::from(bad_data_map.path().c_str());
+  ASSERT_EQ(data_loader.error(), Error::Ok);
+
+  Module module(
+      std::make_unique<FileDataLoader>(std::move(*program_loader)),
+      nullptr,
+      nullptr,
+      nullptr,
+      std::make_unique<FileDataLoader>(std::move(*data_loader)));
+  EXPECT_EQ(module.load(), Error::InvalidExternalData);
+  // A failed load() keeps the loaders the caller passed in.
+  EXPECT_EQ(module.load(), Error::InvalidExternalData);
+  EXPECT_FALSE(module.is_loaded());
+}
+
+namespace {
+void copy_file(const std::string& from, const std::string& to) {
+  std::ifstream source(from, std::ios::binary);
+  ASSERT_TRUE(source) << "cannot open " << from;
+  std::ofstream destination(to, std::ios::binary | std::ios::trunc);
+  destination << source.rdbuf();
+  destination.close();
+  ASSERT_TRUE(destination) << "cannot write " << to;
+}
+
+void copy_broken_program(const std::string& from, const std::string& to) {
+  copy_file(from, to);
+  // Break the file identifier, which follows the 4-byte root offset.
+  std::fstream program(to, std::ios::binary | std::ios::in | std::ios::out);
+  program.seekp(4);
+  program.write("XXXX", 4);
+  ASSERT_TRUE(program);
+}
+#ifdef __linux__
+// Windows cannot replace a file that is still open, so a failed load() must
+// close it. Only Linux can check this, through /proc, so the checks are Linux
+// only.
+bool is_open(const std::string& path) {
+  char real_path[PATH_MAX];
+  DIR* descriptors = opendir("/proc/self/fd");
+  if (realpath(path.c_str(), real_path) == nullptr || descriptors == nullptr) {
+    if (descriptors != nullptr) {
+      closedir(descriptors);
+    }
+    return false;
+  }
+  bool found = false;
+  while (const dirent* entry = readdir(descriptors)) {
+    const std::string link = std::string("/proc/self/fd/") + entry->d_name;
+    char target[PATH_MAX];
+    const ssize_t size = readlink(link.c_str(), target, sizeof(target) - 1);
+    if (size > 0 && std::string(target, size) == real_path) {
+      found = true;
+    }
+  }
+  closedir(descriptors);
+  return found;
+}
+#endif
+
+} // namespace
+
+TEST_F(ModuleTest, TestLoadRetriesAfterAFailedProgramLoad) {
+  const TempFile program_file("");
+  copy_broken_program(add_mul_path_, program_file.path());
+  const TempFile data_file(std::string(128, 'x'));
+  Module module(program_file.path(), data_file.path());
+  // Both files are bad, and the program error wins.
+  EXPECT_EQ(module.load(), Error::InvalidProgram);
+#ifdef __linux__
+  EXPECT_FALSE(is_open(program_file.path()));
+#endif
+
+  ASSERT_EQ(std::remove(program_file.path().c_str()), 0);
+  copy_file(add_mul_path_, program_file.path());
+  ASSERT_EQ(std::remove(data_file.path().c_str()), 0);
+  copy_file(add_mul_data_path_, data_file.path());
+  ASSERT_EQ(module.load(), Error::Ok);
+
+  Module fresh(add_mul_path_, add_mul_data_path_);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  const auto expected = fresh.forward(tensor);
+  ASSERT_EQ(expected.error(), Error::Ok);
+  const auto result = module.forward(tensor);
+  ASSERT_EQ(result.error(), Error::Ok);
+  EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), expected->at(0).toTensor());
+}
+
+TEST_F(ModuleTest, TestLoadRetryDropsTheDataMapsOfAFailedProgramLoad) {
+  const TempFile program_file("");
+  copy_broken_program(add_mul_path_, program_file.path());
+  // A valid .ptd, but not the one the repaired program needs.
+  const TempFile data_file("");
+  copy_file(linear_data_path_, data_file.path());
+  Module module(program_file.path(), data_file.path());
+  EXPECT_EQ(module.load(), Error::InvalidProgram);
+
+  copy_file(add_mul_path_, program_file.path());
+  ASSERT_EQ(std::remove(data_file.path().c_str()), 0);
+  copy_file(add_mul_data_path_, data_file.path());
+  ASSERT_EQ(module.load(), Error::Ok);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestLoadRetriesAfterAMissingDataFile) {
+  // Only the unique name is kept; the file appears after the first attempt.
+  const TempFile late_file("");
+  ASSERT_EQ(std::remove(late_file.path().c_str()), 0);
+  Module module(
+      add_mul_path_,
+      std::vector<std::string>{add_mul_data_path_, late_file.path()});
+  EXPECT_EQ(module.load(), Error::AccessFailed);
+#ifdef __linux__
+  EXPECT_FALSE(is_open(add_mul_path_));
+  EXPECT_FALSE(is_open(add_mul_data_path_));
+#endif
+
+  copy_file(linear_data_path_, late_file.path());
+  // The first file must not be added twice by the second attempt.
+  EXPECT_EQ(module.load(), Error::Ok);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestLoadRetriesAfterBothFilesAreReplaced) {
+  const TempFile program_file("");
+  copy_file(linear_path_, program_file.path());
+  const TempFile data_file(std::string(128, 'x'));
+  Module module(program_file.path(), data_file.path());
+  EXPECT_EQ(module.load(), Error::InvalidExternalData);
+  EXPECT_FALSE(module.is_loaded());
+#ifdef __linux__
+  EXPECT_FALSE(is_open(program_file.path()));
+  EXPECT_FALSE(is_open(data_file.path()));
+#endif
+
+  // New files with new contents, the way a model update writes them.
+  ASSERT_EQ(std::remove(program_file.path().c_str()), 0);
+  copy_file(add_mul_path_, program_file.path());
+  ASSERT_EQ(std::remove(data_file.path().c_str()), 0);
+  copy_file(add_mul_data_path_, data_file.path());
+  ASSERT_EQ(module.load(), Error::Ok);
+
+  Module fresh(add_mul_path_, add_mul_data_path_);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  const auto expected = fresh.forward(tensor);
+  ASSERT_EQ(expected.error(), Error::Ok);
+  const auto result = module.forward(tensor);
+  ASSERT_EQ(result.error(), Error::Ok);
+  EXPECT_TENSOR_CLOSE(result->at(0).toTensor(), expected->at(0).toTensor());
+}
+
+TEST_F(ModuleTest, TestLoadRetriesAfterTheSecondDataFileIsReplaced) {
+  // Both files parse, but their keys clash, so only the merge fails.
+  const TempFile second_file("");
+  copy_file(add_mul_data_path_, second_file.path());
+  Module module(
+      add_mul_path_,
+      std::vector<std::string>{add_mul_data_path_, second_file.path()});
+  EXPECT_EQ(module.load(), Error::InvalidArgument);
+#ifdef __linux__
+  EXPECT_FALSE(is_open(add_mul_path_));
+  EXPECT_FALSE(is_open(add_mul_data_path_));
+  EXPECT_FALSE(is_open(second_file.path()));
+#endif
+
+  copy_file(linear_data_path_, second_file.path());
+  EXPECT_EQ(module.load(), Error::Ok);
+  auto tensor = make_tensor_ptr({2, 2}, {2.f, 3.f, 4.f, 2.f});
+  EXPECT_EQ(module.forward(tensor).error(), Error::Ok);
+}
+
+TEST_F(ModuleTest, TestProgramKeepsItsFileOpen) {
+#ifdef __linux__
+  std::shared_ptr<Program> program;
+  {
+    Module owner(model_path_);
+    ASSERT_EQ(owner.load(), Error::Ok);
+    program = owner.program();
+  }
+  EXPECT_TRUE(is_open(model_path_));
+  program.reset();
+  EXPECT_FALSE(is_open(model_path_));
+#else
+  GTEST_SKIP() << "Open files can only be listed on Linux";
+#endif
 }
 
 TEST_F(ModuleTest, TestPTD_Multiple) {
