@@ -6,6 +6,7 @@
 
 #include <executorch/backends/native/llm/dflash/NativeDFlashExecutor.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -361,6 +362,54 @@ TEST_P(NativeDFlashExecutorTest, MatchesTheTargetAloneAtConcurrency1And4) {
   EXPECT_GE(spec->drafter()->draft_calls(), 2 * kSteps);
 }
 
+// Sampled sessions speculating on Native produce the target's own tokens for
+// their seeds, beside greedy ones, alone and four at a time. That is exact on
+// the CPU. A GPU picks its matmul kernels by a call's row count, so a verify
+// row's logits match a decode row's only within a kernel bucket, and the
+// random target's draws sit near ties those differences move, as they move
+// target-only runs of other shapes: there, over fixed seeds, the speculative
+// tokens must agree with the target's well past the first.
+TEST_P(NativeDFlashExecutorTest, SampledSessionsMatchTheTargetAlone) {
+  constexpr int kSteps = 12;
+  auto spec = make_spec(config(GetParam()));
+  auto target = target_only();
+  size_t total = 0;
+  size_t agreed = 0;
+  for (uint64_t round = 0; round < (on_gpu() ? 8 : 1); ++round) {
+    auto generations = mixed_prompts(kSteps);
+    generations[0].sampling = {
+        .temperature = 1.0f, .top_p = 0.95f, .top_k = 64};
+    generations[1].sampling = {.temperature = 0.8f};
+    generations[3].sampling = generations[0].sampling;
+    for (size_t i = 0; i < generations.size(); ++i) {
+      generations[i].seed = 100 + 1000 * round + i;
+    }
+    const auto want = alone_and_together(*target, generations);
+    const auto got = alone_and_together(*spec, generations);
+    for (size_t run = 0; run < 2; ++run) {
+      SCOPED_TRACE(run == 0 ? "concurrency 1" : "concurrency 4");
+      if (!on_gpu()) {
+        EXPECT_EQ(got[run].tokens, want[run].tokens);
+        EXPECT_EQ(want[run].tokens, want[0].tokens);
+      }
+      for (size_t g = 0; g < generations.size(); ++g) {
+        if (!(generations[g].sampling.temperature > 0.0f)) {
+          continue;
+        }
+        const auto& a = got[run].tokens[g];
+        const auto& b = want[run].tokens[g];
+        total += b.size();
+        agreed += std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first -
+            a.begin();
+      }
+    }
+  }
+  // Of the sampled generations' tokens, at least a quarter before their first
+  // divergence; draws keyed by the wrong position agree on the first alone.
+  EXPECT_GE(4 * agreed, total) << agreed << " of " << total;
+  EXPECT_GE(spec->drafter()->draft_calls(), 2 * kSteps);
+}
+
 // A budget of 12 verify rows a step, 2 drafts each for 4 sessions, keeps the
 // target's tokens.
 TEST_F(NativeDFlashExecutorTest, MatchesTheTargetAloneUnderAVerifyBudget) {
@@ -446,9 +495,9 @@ TEST_F(NativeDFlashExecutorTest, KeepsTheProposalsTheTargetAccepts) {
 }
 
 // A named session that turns greedy, then samples at a temperature, then
-// turns greedy again, decodes as the target alone does, and speculates again
-// in its last turn: its drafter kept up through the plain turn.
-TEST_F(NativeDFlashExecutorTest, SpeculatesAgainAfterATemperatureTurn) {
+// turns greedy again, decodes as the target alone does, and speculates in
+// every turn.
+TEST_F(NativeDFlashExecutorTest, SpeculatesThroughATemperatureTurn) {
   const batching::SamplingParams hot{.temperature = 0.8f};
   const auto run = [&](batching::Executor& executor) {
     const auto sessions = open(executor, 1);
@@ -492,9 +541,9 @@ TEST_F(NativeDFlashExecutorTest, SpeculatesAgainAfterATemperatureTurn) {
     SCOPED_TRACE(turn);
     EXPECT_EQ(got[turn].tokens, want[turn].tokens);
   }
-  EXPECT_GT(got[0].bursts[0], 0);
-  EXPECT_EQ(got[1].bursts[0], 0);
-  EXPECT_GT(got[2].bursts[0], 0);
+  for (size_t turn = 0; turn < 3; ++turn) {
+    EXPECT_GT(got[turn].bursts[0], 0) << turn;
+  }
 }
 
 // A draft call that fails, the third one, which drafts ahead after the
@@ -617,6 +666,8 @@ TEST_F(NativeDFlashExecutorTest, RefusesPackagesThatDoNotPairByName) {
            {"counting_draft", "counting_target_plain", "taps"},
            {"draft", "counting_target", "taps"},
            {"counting_draft", "target", "hidden_width"},
+           {"counting_draft", "counting_target_rank4_tap", "hidden_width"},
+           {"counting_draft", "counting_target_pooled_tap", "hidden_rows"},
            {"counting_draft_vocab", "counting_target", "vocab_size"},
            {"counting_draft_novocab", "counting_target", "vocab_size"},
            {"counting_draft_mask", "counting_target", "mask_token"},

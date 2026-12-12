@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -271,11 +272,14 @@ class Target {
           context_->prepare(FLAGS_target_method, rewrite);
       executable_ = std::move(prepared.executable);
     }
-    if (executable_->num_inputs() != 3 ||
+    // A third input selects the rows whose logits to return; without one,
+    // the method returns its last token's.
+    selected_ = executable_->num_inputs() == 3;
+    if ((!selected_ && executable_->num_inputs() != 2) ||
         executable_->num_outputs() != 1 + taps.size()) {
       throw std::runtime_error(
-          "the target method must take tokens, positions and the rows whose "
-          "logits to return, and return the logits");
+          "the target method must take tokens, positions and optionally the "
+          "rows whose logits to return, and return the logits");
     }
     tap_count_ = taps.size();
     // Before any resize, output sizes are the serialized upper bounds.
@@ -303,6 +307,10 @@ class Target {
   }
   int64_t tap_width() const {
     return tap_width_;
+  }
+  // The tokens of the latest call, each with a row of every tap.
+  int64_t call_rows() const {
+    return call_rows_;
   }
 
   int64_t max_chunk() const {
@@ -334,8 +342,14 @@ class Target {
     executable_->set_input(0, tokens.data(), tokens.size(), kLong);
     executable_->resize_input(1, {n});
     executable_->set_input(1, positions.data(), positions.size(), kLong);
-    executable_->resize_input(2, {static_cast<int64_t>(rows.size())});
-    executable_->set_input(2, rows.data(), rows.size(), kLong);
+    if (selected_) {
+      executable_->resize_input(2, {static_cast<int64_t>(rows.size())});
+      executable_->set_input(2, rows.data(), rows.size(), kLong);
+    } else if (rows != std::vector<int64_t>{n - 1}) {
+      throw std::logic_error(
+          "a target without selected logits returns only its last token's");
+    }
+    call_rows_ = 0;
     executable_->execute();
     for (size_t t = 0; t < tap_count_; ++t) {
       const std::vector<int64_t> sizes =
@@ -348,13 +362,28 @@ class Target {
             " for each");
       }
     }
+    call_rows_ = n;
     const std::vector<int64_t> logit_sizes = executable_->output_sizes(0);
     if (logit_sizes.empty()) {
       throw std::runtime_error("the target's logits must be rows");
     }
     vocab_ = logit_sizes.back();
-    logits.resize(rows.size() * static_cast<size_t>(vocab_));
+    if (selected_) {
+      logits.resize(rows.size() * static_cast<size_t>(vocab_));
+      executable_->get_output(0, logits.data(), logits.size(), kFloat);
+      return;
+    }
+    const auto numel = static_cast<size_t>(std::accumulate(
+        logit_sizes.begin(),
+        logit_sizes.end(),
+        int64_t{1},
+        std::multiplies<>()));
+    if (vocab_ < 1 || numel < static_cast<size_t>(vocab_)) {
+      throw std::runtime_error("the target's logits must be rows");
+    }
+    logits.resize(numel);
     executable_->get_output(0, logits.data(), logits.size(), kFloat);
+    logits.erase(logits.begin(), logits.end() - vocab_);
   }
 
  private:
@@ -369,6 +398,8 @@ class Target {
   int64_t vocab_ = 0;
   size_t tap_count_ = 0;
   int64_t tap_width_ = 0;
+  int64_t call_rows_ = 0;
+  bool selected_ = true;
 };
 
 // The target's taps of its latest call as the draft's context rows: in a
@@ -417,12 +448,17 @@ class Taps {
     }
     const int64_t tap_width = target_.tap_width();
     const auto taps = static_cast<int64_t>(target_.tap_count());
-    const std::vector<int64_t> sizes =
-        target_.executable().output_sizes(kFirstTap);
-    const int64_t count = tap_rows(sizes, tap_width);
+    const int64_t count = target_.call_rows();
     std::vector<float> tap(static_cast<size_t>(count * tap_width));
     host_.resize(static_cast<size_t>(count * tap_width * taps));
     for (int64_t t = 0; t < taps; ++t) {
+      if (tap_rows(
+              target_.executable().output_sizes(kFirstTap + t), tap_width) !=
+          count) {
+        throw std::runtime_error(
+            "the target's tap " + std::to_string(t) + " holds other than the " +
+            std::to_string(count) + " rows of its latest call");
+      }
       target_.executable().get_output(
           kFirstTap + t, tap.data(), tap.size(), kFloat);
       for (int64_t row = 0; row < count; ++row) {
@@ -439,6 +475,13 @@ class Taps {
   owner(int32_t seq, int64_t first, int64_t count, uint64_t anchor) const {
     const int64_t width =
         target_.tap_width() * static_cast<int64_t>(target_.tap_count());
+    const int64_t latest = target_.call_rows();
+    if (first < 0 || count < 0 || first > latest || count > latest - first) {
+      throw std::out_of_range(
+          "context rows [" + std::to_string(first) + ", " +
+          std::to_string(first + count) + ") are outside the target's latest " +
+          std::to_string(latest) + " rows");
+    }
     return {
         .seq = seq,
         .context = on_device() ? nullptr : host_.data() + first * width,
@@ -595,10 +638,11 @@ std::vector<uint64_t> decode_speculative(
   };
   while (!done()) {
     const uint64_t anchor = out.back();
-    const DFlashDraft::Owner owner =
-        taps.owner(seq, fresh_first, fresh_rows, anchor);
-    drafting =
-        drafting && draft.can_draft({owner}, static_cast<int>(proposals));
+    // Once drafting stops, the target's latest call holds no rows to read.
+    drafting = drafting &&
+        draft.can_draft(
+            {taps.owner(seq, fresh_first, fresh_rows, anchor)},
+            static_cast<int>(proposals));
     if (!drafting || position + 1 + proposals > target.capacity()) {
       // The draft cannot hold the context, or there is no room to verify a
       // whole draft: the target goes on alone.
@@ -616,7 +660,12 @@ std::vector<uint64_t> decode_speculative(
     }
     Clock::time_point phase = Clock::now();
     const DFlashDraft::Proposal proposal =
-        draft.step({owner}, static_cast<int>(proposals), taps.rows()).front();
+        draft
+            .step(
+                {taps.owner(seq, fresh_first, fresh_rows, anchor)},
+                static_cast<int>(proposals),
+                taps.rows())
+            .front();
     const std::vector<int64_t> path = proposal.greedy_path();
     stats.draft_ms += elapsed_ms(phase);
 

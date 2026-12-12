@@ -351,6 +351,7 @@ def test_other_backends_reject_native_options(arguments, capsys, extra, message)
         (["--dflash-draft", "FILE"], "require --dflash"),
         (["--dflash-on-cpu"], "require --dflash"),
         (["--dflash-max-verify-rows", "8"], "require --dflash"),
+        (["--dflash-stats"], "require --dflash"),
         (
             ["--dflash", "--dflash-draft", "FILE", "--dflash-max-verify-rows", "-1"],
             "--dflash-max-verify-rows must be nonnegative",
@@ -406,6 +407,20 @@ def test_native_launcher_forwards_its_dflash_draft(arguments, tmp_path, extra, c
     )
 
 
+def test_native_launcher_forwards_dflash_stats_only_if_asked(arguments, tmp_path):
+    draft = tmp_path / "draft.ptn"
+    draft.touch()
+    for extra, stats in (([], None), (["--dflash-stats"], "true")):
+        args = serve_batching._parse_args(
+            arguments
+            + ["--backend", "native", "--dflash", "--dflash-draft", str(draft)]
+            + extra
+        )
+        command = serve_batching._worker_command(args)[1:]
+        flags = dict(arg.split("=", 1) for arg in command)
+        assert flags.get("--dflash_stats") == stats
+
+
 def test_help_lists_the_native_dflash_flags(capsys):
     with pytest.raises(SystemExit) as error:
         serve_batching._parse_args(["--help"])
@@ -413,6 +428,7 @@ def test_help_lists_the_native_dflash_flags(capsys):
     usage = capsys.readouterr().out
     assert "--dflash-draft PATH" in usage and "--dflash-on-cpu" in usage
     assert "--dflash-max-verify-rows ROWS" in usage
+    assert "--dflash-stats" in usage
 
 
 def test_launcher_keeps_dflash_draft_flags_out_by_default(arguments):
@@ -432,6 +448,7 @@ def test_launcher_keeps_dflash_draft_flags_out_by_default(arguments):
         ["--dflash-draft", "FILE"],
         ["--dflash-on-cpu"],
         ["--dflash-max-verify-rows", "8"],
+        ["--dflash-stats"],
     ],
 )
 def test_other_backends_refuse_a_dflash_draft(
