@@ -163,6 +163,10 @@ Error copy_tensor_data(const at::Tensor& t_dst, const at::Tensor& t_src) {
       dst_data_ptr != nullptr || t_dst.nbytes() == 0,
       InvalidArgument,
       "Destination tensor data pointer must not be null.");
+  ET_CHECK_OR_RETURN_ERROR(
+      t_src.const_data_ptr() != nullptr || t_src.nbytes() == 0,
+      InvalidArgument,
+      "Source tensor data pointer must not be null for non-empty tensor.");
 
   // Sources with a size 0 dimension can be nullptr
   if (t_src.const_data_ptr() != nullptr) {
@@ -189,7 +193,9 @@ Error copy_tensor_data(const at::Tensor& t_dst, const at::Tensor& t_src) {
         "Export with MemoryPlanningPass(alloc_graph_input=False) to share the caller's memory.",
         c10::DeviceTypeName(t_dst.device().type()).c_str(),
         c10::DeviceTypeName(t_src.device().type()).c_str());
-    std::memcpy(dst_data_ptr, t_src.const_data_ptr(), t_src.nbytes());
+    if (t_src.nbytes() > 0 && dst_data_ptr != t_src.const_data_ptr()) {
+      std::memcpy(dst_data_ptr, t_src.const_data_ptr(), t_src.nbytes());
+    }
   }
 
   return Error::Ok;
