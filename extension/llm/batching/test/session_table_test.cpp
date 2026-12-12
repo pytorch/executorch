@@ -6,6 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file tests it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/util/session_table.h>
 
 #include <executorch/extension/llm/cache/cell_cache.h>
@@ -15,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -34,12 +40,27 @@ class SessionTableTest : public ::testing::Test {
  protected:
   void SetUp() override {
     ::executorch::runtime::runtime_init();
+    cells_ = make_cells();
+    table_ = std::make_unique<util::SessionTable>(
+        *cells_, /*max_sessions=*/3, /*max_session_tokens=*/16, kVocab);
+  }
+
+  static std::unique_ptr<cache::CellCache> make_cells() {
     cache::CacheGeometry geometry;
     geometry.layers = {{{cache::LayerPolicy::Kind::Flat, 0}, 1, 1}};
     cache::CacheConfig cfg{/*capacity=*/64, /*kv_dtype=*/6};
-    cells_ = std::make_unique<cache::CellCache>(geometry, cfg);
-    table_ = std::make_unique<util::SessionTable>(
-        *cells_, /*max_sessions=*/3, /*max_session_tokens=*/16, kVocab);
+    return std::make_unique<cache::CellCache>(geometry, cfg);
+  }
+
+  // A uniform row: with top_p 1, the token drawn is floor(coin * kVocab),
+  // exactly, so it shows the coin.
+  static std::optional<batching::Token> draw_uniform(
+      util::SessionTable& table,
+      batching::SessionId sid,
+      std::optional<batching::Position> position) {
+    auto logits =
+        make_tensor_ptr({1, kVocab}, std::vector<float>(kVocab, 0.0f));
+    return table.sample(sid, *logits, 0, position);
   }
 
   // Declares and places a step, as a forward would.
@@ -405,6 +426,72 @@ TEST_F(SessionTableTest, DeviceRowsCarryThePolicyAndTheHostsCoins) {
     EXPECT_EQ(table_->device_sampling(c)->coin, 0.0f);
     EXPECT_EQ(table_->device_sampling(c)->temperature, 0.0f);
   }
+}
+
+TEST_F(SessionTableTest, PositionalDrawsDependOnlyOnSeedAndPosition) {
+  auto cells = make_cells();
+  util::SessionTable positional(
+      *cells, 3, 16, kVocab, util::SamplingDraws::kPositional);
+  batching::SamplingParams stochastic;
+  stochastic.temperature = 1.0f;
+  std::vector<batching::SessionId> sids;
+  for (const std::uint64_t seed : {7, 7, 8}) {
+    sids.push_back(*positional.open());
+    positional.set_sampling(sids.back(), stochastic, seed);
+  }
+  constexpr int kPositions = 32;
+  std::vector<batching::Token> forward(kPositions), backward(kPositions),
+      other(kPositions);
+  for (int p = 0; p < kPositions; ++p) {
+    forward[p] = *draw_uniform(positional, sids[0], p);
+  }
+  // Another order, interleaved with another seed's draws.
+  for (int p = kPositions - 1; p >= 0; --p) {
+    other[p] = *draw_uniform(positional, sids[2], p);
+    backward[p] = *draw_uniform(positional, sids[1], p);
+  }
+  EXPECT_EQ(backward, forward);
+  EXPECT_NE(other, forward);
+  EXPECT_FALSE(draw_uniform(positional, sids[0], std::nullopt).has_value());
+
+  // Control: sequential draws follow the order of the calls.
+  const auto a = *table_->open();
+  const auto b = *table_->open();
+  table_->set_sampling(a, stochastic, 7);
+  table_->set_sampling(b, stochastic, 7);
+  std::vector<batching::Token> in_order(kPositions), reversed(kPositions);
+  for (int p = 0; p < kPositions; ++p) {
+    in_order[p] = *draw_uniform(*table_, a, p);
+  }
+  for (int p = kPositions - 1; p >= 0; --p) {
+    reversed[p] = *draw_uniform(*table_, b, p);
+  }
+  EXPECT_NE(reversed, in_order);
+}
+
+TEST_F(SessionTableTest, PositionalDeviceCoinsMatchTheHostsDraws) {
+  auto cells = make_cells();
+  util::SessionTable positional(
+      *cells, 3, 16, kVocab, util::SamplingDraws::kPositional);
+  batching::SamplingParams stochastic;
+  stochastic.temperature = 1.0f;
+  const auto host = *positional.open();
+  const auto device = *positional.open();
+  const auto greedy = *positional.open();
+  positional.set_sampling(host, stochastic, 42);
+  positional.set_sampling(device, stochastic, 42);
+  positional.set_sampling(greedy, batching::SamplingParams{}, 42);
+  for (int p = 63; p >= 0; --p) {
+    const auto row = positional.device_sampling(device, p);
+    ASSERT_TRUE(row.has_value());
+    EXPECT_EQ(
+        *draw_uniform(positional, host, p),
+        static_cast<batching::Token>(row->coin * kVocab))
+        << p;
+    EXPECT_EQ(positional.device_sampling(device, p)->coin, row->coin);
+    EXPECT_EQ(positional.device_sampling(greedy, p)->coin, 0.0f);
+  }
+  EXPECT_FALSE(positional.device_sampling(device).has_value());
 }
 
 TEST(SelectRowsTest, KeepsOnlyTheSlicesWantedRows) {

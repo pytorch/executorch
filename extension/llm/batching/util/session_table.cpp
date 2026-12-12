@@ -6,6 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file implements it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/util/session_table.h>
 
 #include <cinttypes>
@@ -45,6 +50,17 @@ float next_coin(std::uint64_t& state) {
   return static_cast<float>(bits >> 8) / 16777216.0f;
 }
 
+// SplitMix64 over (seed, position): a generator state for one draw.
+std::uint64_t position_state(std::uint64_t seed, Position position) {
+  std::uint64_t value =
+      seed + 0x9e3779b97f4a7c15ULL * (static_cast<std::uint64_t>(position) + 1);
+  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+  value ^= value >> 31;
+  // xorshift never leaves zero.
+  return value == 0 ? 0x9e3779b97f4a7c15ULL : value;
+}
+
 } // namespace
 
 SliceRows select_rows(const PackedStep& step, int offset, int length) {
@@ -66,11 +82,13 @@ SessionTable::SessionTable(
     cache::BatchControl& control,
     int max_sessions,
     int max_session_tokens,
-    std::int32_t vocab_size)
+    std::int32_t vocab_size,
+    SamplingDraws draws)
     : ctl_(control),
       max_sessions_(max_sessions),
       max_session_tokens_(max_session_tokens),
-      vocab_size_(vocab_size) {}
+      vocab_size_(vocab_size),
+      draws_(draws) {}
 
 SessionTable::~SessionTable() = default;
 
@@ -150,22 +168,33 @@ void SessionTable::set_sampling(
   it->second.sampler->set_topk(params.top_k);
   it->second.params = params;
   it->second.rng_state = rng_seed;
+  it->second.seed = rng_seed;
 }
 
 std::optional<DeviceSamplingRow> SessionTable::device_sampling(
-    SessionId session) {
+    SessionId session,
+    std::optional<Position> position) {
   const auto it = sessions_.find(session);
   if (it == sessions_.end() || it->second.sampler == nullptr) {
     ET_LOG(
         Error, "sample: session %" PRId64 " has no sampling policy", session);
     return std::nullopt;
   }
+  const bool positional = draws_ == SamplingDraws::kPositional;
+  if (positional && !position) {
+    ET_LOG(Error, "sample: positional draws need the token's position");
+    return std::nullopt;
+  }
   const SamplingParams& params = it->second.params;
   // Sampler resets a negative temperature to 0.
   const float temperature =
       params.temperature > 0.0f ? params.temperature : 0.0f;
-  const float coin =
-      temperature > 0.0f ? next_coin(it->second.rng_state) : 0.0f;
+  std::uint64_t state = positional ? position_state(it->second.seed, *position)
+                                   : it->second.rng_state;
+  const float coin = temperature > 0.0f ? next_coin(state) : 0.0f;
+  if (!positional) {
+    it->second.rng_state = state;
+  }
   return DeviceSamplingRow{
       temperature, params.top_p, static_cast<float>(params.top_k), coin};
 }
@@ -459,7 +488,8 @@ bool SessionTable::abandon_verify(SessionId sid) {
 std::optional<Token> SessionTable::sample(
     SessionId session,
     ::executorch::aten::Tensor& logits,
-    int row) {
+    int row,
+    std::optional<Position> position) {
   const auto it = sessions_.find(session);
   if (it == sessions_.end() || it->second.sampler == nullptr) {
     ET_LOG(
@@ -471,8 +501,23 @@ std::optional<Token> SessionTable::sample(
         Error, "sample: invalid logits shape for vocabulary %d", vocab_size_);
     return std::nullopt;
   }
-  const auto token =
-      batching::sample_from_row(logits, row, *it->second.sampler);
+  std::optional<Token> token;
+  if (draws_ == SamplingDraws::kPositional) {
+    if (!position) {
+      ET_LOG(Error, "sample: positional draws need the token's position");
+      return std::nullopt;
+    }
+    const SamplingParams& params = it->second.params;
+    Sampler sampler(
+        vocab_size_,
+        params.temperature,
+        params.top_p,
+        position_state(it->second.seed, *position));
+    sampler.set_topk(params.top_k);
+    token = batching::sample_from_row(logits, row, sampler);
+  } else {
+    token = batching::sample_from_row(logits, row, *it->second.sampler);
+  }
   if (!token) {
     ET_LOG(Error, "sample: could not sample logits row %d", row);
   }
