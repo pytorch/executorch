@@ -1624,6 +1624,7 @@ class ServingChat:
         except (
             Exception
         ) as e:  # noqa: BLE001 - emit a structured error event, never drop the socket
+            logger.exception("Chat completion stream failed; sending an error event")
             error = e
         finally:
             await generation.aclose()
