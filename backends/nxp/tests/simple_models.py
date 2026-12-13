@@ -1048,6 +1048,15 @@ class AddScalarModule(torch.nn.Module):
         return x + self.scalar
 
 
+class HardsigmoidModule(torch.nn.Module):
+    def __init__(self, inplace: bool = False):
+        super().__init__()
+        self.hardsigmoid = torch.nn.Hardsigmoid(inplace=inplace)
+
+    def forward(self, x):
+        return self.hardsigmoid(x)
+
+
 class MulScalarModule(torch.nn.Module):
     def __init__(self, scalar: float | int = 2.0):
         super().__init__()

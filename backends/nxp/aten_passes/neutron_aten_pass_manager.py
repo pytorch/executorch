@@ -17,6 +17,9 @@ from executorch.backends.nxp.aten_passes.convert_div_to_mul import ConvertDivToM
 from executorch.backends.nxp.aten_passes.convert_scalar_to_attr import (
     ConvertScalarToAttrPass,
 )
+from executorch.backends.nxp.aten_passes.decompose_hardsigmoid import (
+    DecomposeHardsigmoid,
+)
 from executorch.backends.nxp.aten_passes.decompose_split_to_slices_pass import (
     DecomposeSplitToSlicesPass,
 )
@@ -52,6 +55,7 @@ PassType = type[Callable[[torch.fx.GraphModule], PassResult]]
 def _get_default_passes(neutron_target_spec, qat_mode: bool = False) -> list[PassType]:
     passes = [
         AddBatchSizeFor3DInputPool2DOps(),
+        DecomposeHardsigmoid(),
         DecomposeSplitToSlicesPass(),
         SplitGroupConvolution(),
         SplitGRUBasedOnNumLayers(),
