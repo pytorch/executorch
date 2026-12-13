@@ -12,6 +12,8 @@
 #include <gflags/gflags.h>
 #include <pytorch/tokenizers/tokenizer.h>
 
+#include <optional>
+
 DECLARE_string(backend);
 DECLARE_string(backend_dir);
 DECLARE_bool(native_list_devices);
@@ -27,6 +29,7 @@ struct MuseGlimmerBatchingRuntime {
   std::unique_ptr<serving::ServingRuntime> runtime;
 };
 std::unique_ptr<MuseGlimmerBatchingRuntime>
-create_muse_glimmer_batching_runtime();
+create_muse_glimmer_batching_runtime(
+    std::optional<int> offgraph_initial_capacity = std::nullopt);
 
 } // namespace executorch::extension::llm
