@@ -590,7 +590,6 @@ class Cuda8da4wVisionTest(unittest.TestCase):
             OFFGRAPH_KV_COMPILE_SPEC,
             OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
         )
-        from executorch.exir.lowered_backend_module import get_lowered_submodules
         from executorch.exir.scalar_type import ScalarType
 
         # The native CUDA test consumes serving-compatible artifacts in OSS CI.
@@ -610,15 +609,10 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 self.assertEqual("draft_forward" in program.methods, with_draft)
                 self.assertTrue(os.path.isfile(os.path.join(out, "pos_embed.bin")))
 
-                def delegate(method):
-                    ep = program.exported_program(method)
-                    ((_, lowered, _),) = get_lowered_submodules(ep.graph_module)
-                    return lowered
-
-                token = delegate("forward_1")
-                prefill = delegate("forward_from_embeddings")
-                embed = delegate("embed_text")
-                vision = delegate("vision_encoder")
+                token = self._delegate(program, "forward_1")
+                prefill = self._delegate(program, "forward_from_embeddings")
+                embed = self._delegate(program, "embed_text")
+                vision = self._delegate(program, "vision_encoder")
 
                 for lowered, op in (
                     (prefill, "triton.int8_act_quant"),
@@ -646,7 +640,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 cache = specs(prefill)
                 registry_key = "llm_cache_registry_key"
                 self.assertEqual(cache[OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC], b"1:0")
-                for lowered in (token, delegate("forward_others")):
+                for lowered in (token, self._delegate(program, "forward_others")):
                     self.assertEqual(
                         specs(lowered)[OFFGRAPH_KV_COMPILE_SPEC],
                         cache[OFFGRAPH_KV_COMPILE_SPEC],
@@ -662,42 +656,57 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 )
                 for lowered in (embed, vision):
                     self.assertNotIn(OFFGRAPH_KV_COMPILE_SPEC, specs(lowered))
+                draft = None
                 if with_draft:
-                    draft = delegate("draft_forward")
+                    draft = self._delegate(program, "draft_forward")
                     self.assertEqual(cache[registry_key], b"muse_glimmer_target")
                     self.assertEqual(specs(draft)[registry_key], b"muse_glimmer_draft")
 
-                def weights(lowered, prefix):
-                    return {
-                        entry.fqn: entry.storage_key
-                        for entry in decode_cuda_aoti_metadata(
-                            lowered.processed_bytes
-                        ).entries
-                        if entry.fqn.startswith(prefix)
-                    }
-
-                for prefix, other in (("lm_head.", prefill), ("embed_tokens.", embed)):
-                    shared = weights(token, prefix)
-                    self.assertTrue(shared)
-                    self.assertEqual(weights(other, prefix), shared)
-                    if with_draft:
-                        self.assertEqual(weights(draft, prefix), shared)
-
+                self._assert_shared_decoder_weights(token, prefill, embed, draft)
                 self.assertTrue(os.path.isfile(os.path.join(out, "aoti_cuda_blob.ptd")))
-                plans = {
-                    plan.name: plan
-                    for plan in program.executorch_program.execution_plan
-                }
-                for name, width in (
-                    ("forward_1", 1),
-                    ("forward_from_embeddings", MAX_STEP),
-                ):
-                    plan = plans[name]
-                    self.assertEqual(len(plan.outputs), 2 if with_draft else 1)
-                    if with_draft:
-                        taps = plan.values[plan.outputs[1]].val
-                        self.assertEqual(tuple(taps.sizes), (1, width, 2 * CONFIG.dim))
-                        self.assertEqual(taps.scalar_type, ScalarType.BFLOAT16)
+                self._assert_decoder_outputs(program, with_draft)
+
+    @staticmethod
+    def _delegate(program, method):
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+
+        ep = program.exported_program(method)
+        ((_, lowered, _),) = get_lowered_submodules(ep.graph_module)
+        return lowered
+
+    def _assert_shared_decoder_weights(self, token, prefill, embed, draft):
+        from executorch.backends.cuda.cuda_weight_collector import (
+            decode_cuda_aoti_metadata,
+        )
+
+        def weights(lowered, prefix):
+            return {
+                entry.fqn: entry.storage_key
+                for entry in decode_cuda_aoti_metadata(lowered.processed_bytes).entries
+                if entry.fqn.startswith(prefix)
+            }
+
+        for prefix, other in (("lm_head.", prefill), ("embed_tokens.", embed)):
+            shared = weights(token, prefix)
+            self.assertTrue(shared)
+            self.assertEqual(weights(other, prefix), shared)
+            if draft is not None:
+                self.assertEqual(weights(draft, prefix), shared)
+
+    def _assert_decoder_outputs(self, program, with_draft):
+        from executorch.exir.scalar_type import ScalarType
+
+        plans = {plan.name: plan for plan in program.executorch_program.execution_plan}
+        for name, width in (
+            ("forward_1", 1),
+            ("forward_from_embeddings", MAX_STEP),
+        ):
+            plan = plans[name]
+            self.assertEqual(len(plan.outputs), 2 if with_draft else 1)
+            if with_draft:
+                taps = plan.values[plan.outputs[1]].val
+                self.assertEqual(tuple(taps.sizes), (1, width, 2 * CONFIG.dim))
+                self.assertEqual(taps.scalar_type, ScalarType.BFLOAT16)
 
     @staticmethod
     def _export(out, with_draft, *, serving=False):
