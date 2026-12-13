@@ -54,6 +54,7 @@ struct MuseGlimmerBackendConfig {
   // native: directory a ggml built with GGML_BACKEND_DL loads its backend
   // modules from; empty uses this executable's own directory.
   std::string native_backend_dir;
+  std::optional<int> offgraph_initial_capacity;
 };
 
 struct MuseGlimmerBackend {
