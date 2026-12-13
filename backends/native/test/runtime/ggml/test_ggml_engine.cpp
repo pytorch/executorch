@@ -3198,14 +3198,14 @@ std::vector<uint8_t> make_update_and_attend_program(
 // [0, layers), over the same q, k and v, summed.
 std::vector<uint8_t> make_layered_attention_program(
     int64_t tokens,
-    int64_t layers) {
+    int64_t layers,
+    int64_t dim = kOffGraphDim) {
   TestProgram program;
+  program.input("q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, dim});
   program.input(
-      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input(
-      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
-  program.input(
-      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input("position", fbs::ScalarType::LONG, {tokens, 1});
   std::string sum;
   for (int64_t layer = 0; layer < layers; ++layer) {
@@ -3218,9 +3218,9 @@ std::vector<uint8_t> make_layered_attention_program(
          {"v", std::string("v")},
          {"position", std::string("position")},
          {"layer_id", layer},
-         {"scale", kOffGraphScale}},
+         {"scale", 1.0 / std::sqrt(static_cast<double>(dim))}},
         fbs::ScalarType::FLOAT,
-        {1, kOffGraphHeads, tokens, kOffGraphDim});
+        {1, kOffGraphHeads, tokens, dim});
     if (sum.empty()) {
       sum = attention;
       continue;
@@ -3231,7 +3231,7 @@ std::vector<uint8_t> make_layered_attention_program(
         "torch.ops.aten.add.Tensor",
         {{"self", sum}, {"other", attention}},
         fbs::ScalarType::FLOAT,
-        {1, kOffGraphHeads, tokens, kOffGraphDim});
+        {1, kOffGraphHeads, tokens, dim});
     sum = next;
   }
   return program.finish(sum);
@@ -3326,6 +3326,126 @@ InstalledCache install_cache(
   }
   out.options.emplace(kv::kCacheKeyOption, key);
   return out;
+}
+
+// Mix the two row encodings with both fixed rings and growing flat layers.
+void kv_growth_preserves_bytes_and_decode(const GgmlEngineOptions& options) {
+  constexpr int kDim = 64;
+  constexpr int kInitial = 4;
+  constexpr int kCapacity = 8;
+  const std::vector<int> windows = {0, 4, 0, 4};
+  const std::vector<kv::KVStorage> formats = {
+      kv::KVStorage::FP32,
+      kv::KVStorage::FP32,
+      kv::KVStorage::Q4_1,
+      kv::KVStorage::Q4_1};
+  auto host = GgmlEngineHost::create(options);
+  const bool gpu = options.device == GgmlDevice::Gpu;
+  ggml_backend_ptr backend(ggml_backend_init_by_type(
+      gpu ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_CPU,
+      nullptr));
+  ASSERT_NE(backend, nullptr);
+  const auto make_cache = [&](int rows) {
+    return install_cache(
+        kCapacity,
+        rows,
+        ScalarType::Half,
+        kDim,
+        windows,
+        1,
+        kv::kind::kSingle,
+        formats);
+  };
+  {
+    auto cache = make_cache(kInitial);
+    auto& pool = static_cast<GgmlSequenceCache&>(*cache.cache).pool();
+    pool.reserve(backend.get(), 1);
+    const auto initial = pool.storage();
+    ASSERT_EQ(initial->rows, kInitial);
+    EXPECT_EQ(ggml_backend_buffer_is_host(initial->buffer.get()), !gpu);
+    std::vector<std::vector<uint8_t>> source_bytes;
+    for (size_t layer = 0; layer < initial->layers.size(); ++layer) {
+      for (ggml_tensor* tensor :
+           {initial->layers[layer].k, initial->layers[layer].v}) {
+        ASSERT_EQ(tensor->type, layer < 2 ? GGML_TYPE_F16 : GGML_TYPE_Q4_1);
+        auto& bytes = source_bytes.emplace_back(ggml_nbytes(tensor));
+        const size_t first = source_bytes.size() * 31;
+        for (size_t i = 0; i < bytes.size(); ++i) {
+          bytes[i] = static_cast<uint8_t>(1 + (first + i * 13) % 251);
+        }
+        ggml_backend_tensor_set(tensor, bytes.data(), 0, bytes.size());
+      }
+    }
+    pool.reserve(backend.get(), kInitial + 1);
+    const auto grown = pool.storage();
+    ASSERT_NE(grown, initial);
+    ASSERT_EQ(grown->rows, kCapacity);
+    size_t i = 0;
+    for (size_t layer = 0; layer < grown->layers.size(); ++layer) {
+      const auto& old = initial->layers[layer];
+      const auto& next = grown->layers[layer];
+      for (const auto& [from, to] :
+           {std::pair{old.k, next.k}, std::pair{old.v, next.v}}) {
+        SCOPED_TRACE(i);
+        const auto& old_bytes = source_bytes[i++];
+        const size_t prefix = static_cast<size_t>(from->ne[1]) * from->nb[1];
+        std::vector<uint8_t> expected(ggml_nbytes(to), 0);
+        for (int64_t head = 0; head < from->ne[2]; ++head) {
+          std::memcpy(
+              expected.data() + head * to->nb[2],
+              old_bytes.data() + head * from->nb[2],
+              prefix);
+        }
+        std::vector<uint8_t> actual(expected.size());
+        ggml_backend_tensor_get(to, actual.data(), 0, actual.size());
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+  auto growing = make_cache(kInitial);
+  auto fixed = make_cache(kCapacity);
+  const auto program = make_layered_attention_program(1, windows.size(), kDim);
+  auto a_context = make_context(*host, program, growing.options);
+  auto b_context = make_context(*host, program, fixed.options);
+  auto a = a_context->compile("forward");
+  auto b = b_context->compile("forward");
+  auto& pool = static_cast<GgmlSequenceCache&>(*growing.cache).pool();
+  ASSERT_EQ(pool.storage()->rows, kInitial);
+  std::vector<float> q(kOffGraphHeads * kDim);
+  std::vector<float> k(kOffGraphKvHeads * kDim), v(k.size());
+  for (int64_t position = 0; position < kCapacity; ++position) {
+    SCOPED_TRACE(position);
+    for (size_t i = 0; i < q.size(); ++i) {
+      q[i] = std::sin(0.13 * i + 0.2 * position);
+    }
+    for (size_t i = 0; i < k.size(); ++i) {
+      k[i] = std::cos(0.07 * i + 0.6 * position);
+      v[i] = std::sin(0.21 * i + 0.3 * position);
+    }
+    const auto decode = [&](EngineExecutable& exec) {
+      exec.set_input(0, q.data(), q.size(), ScalarType::Float);
+      exec.set_input(1, k.data(), k.size(), ScalarType::Float);
+      exec.set_input(2, v.data(), v.size(), ScalarType::Float);
+      exec.set_input(3, &position, 1, ScalarType::Long);
+      exec.execute();
+      std::vector<float> out(q.size());
+      exec.get_output(0, out.data(), out.size(), ScalarType::Float);
+      return out;
+    };
+    const auto actual = decode(*a);
+    const auto expected = decode(*b);
+    if (position >= kInitial) {
+      ASSERT_EQ(pool.storage()->rows, kCapacity);
+      EXPECT_EQ(
+          std::memcmp(
+              actual.data(), expected.data(), actual.size() * sizeof(float)),
+          0);
+    }
+  }
+}
+
+TEST(GgmlEngineTest, KvGrowthPreservesBytesAndDecode) {
+  kv_growth_preserves_bytes_and_decode(GgmlEngineOptions{});
 }
 
 // A host whose flash attention reads F32 keys and values as they are, so that
@@ -8633,6 +8753,10 @@ TEST(GgmlEngineTest, KvCachesOfRefusedAttentionShapesKeepF32) {
 }
 
 #ifdef PTN_GGML_TEST_DEVICE_GPU
+TEST(GgmlEngineGpuTest, KvGrowthPreservesBytesAndDecode) {
+  kv_growth_preserves_bytes_and_decode({.device = GgmlDevice::Gpu});
+}
+
 TEST(GgmlEngineGpuTest, ArgmaxReturnsFirstMaximumOrNaNInWideRows) {
   constexpr int64_t kWidth = 1025;
   constexpr int64_t kRows = 9;
