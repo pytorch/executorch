@@ -4,6 +4,10 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+// This file implements the experimental KV cache API.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
 
 #include <algorithm>
@@ -61,6 +65,7 @@ std::vector<GgmlKvPool::LayerType> layer_types(
             emulated ? GgmlKvPool::LayerType{floating, GGML_TYPE_Q4_1}
                      : GgmlKvPool::LayerType{GGML_TYPE_Q4_1});
         break;
+      case cache::KVStorage::Q4_GS32_ZPF16:
       default:
         throw std::invalid_argument(
             "ggml cache: layer " + std::to_string(i) +
