@@ -172,6 +172,10 @@ class NativeExecutor final
   // taps_on_host and whether the engine has rows buffers; before that, the
   // config's taps_on_host.
   bool taps_on_host() const;
+  // Where decode steps stage the rows they sample. Steps reuse the storage
+  // and only grow it, so a step no wider than an earlier one allocates and
+  // clears nothing.
+  const float* decode_logits_data() const;
   std::optional<std::string> annotated_weight(const std::string& name) const;
   // The base package and method a draft imports constants from.
   ImportBase import_base() const;
