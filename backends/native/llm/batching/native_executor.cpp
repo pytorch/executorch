@@ -71,6 +71,9 @@ struct NativeExecutor::State {
   int max_session_tokens = 0;
   int32_t vocab_size = 0;
   int offgraph_initial_capacity = 0;
+  // Decode logits, sampled in place. Grown, never shrunk: resizing a fresh
+  // vector each step cleared megabytes the engine then overwrote.
+  std::vector<float> decode_logits;
 
   std::shared_ptr<NativeTapRows> make_taps(size_t rows);
   bool forward(
@@ -408,6 +411,10 @@ bool NativeExecutor::taps_on_host() const {
   return state_->taps_on_host;
 }
 
+const float* NativeExecutor::decode_logits_data() const {
+  return state_->decode_logits.data();
+}
+
 EngineHost& NativeExecutor::engine_host() const {
   return *state_->host;
 }
@@ -598,7 +605,7 @@ bool NativeExecutor::run_impl(
     // A batch wider than the method runs as several forwards, in order, so a
     // slice attends the cells its predecessors wrote.
     const int total = static_cast<int>(step->tokens.size());
-    std::vector<float> logits;
+    std::vector<float>& logits = state_->decode_logits;
     for (int off = 0; off < total; off += state_->max_step_tokens) {
       const int n = std::min(state_->max_step_tokens, total - off);
       EngineExecutable& executable = *state_->executable;
@@ -612,8 +619,11 @@ bool NativeExecutor::run_impl(
       if (rows.inputs.empty()) {
         continue;
       }
-      logits.resize(static_cast<size_t>(k * state_->vocab_size));
-      executable.get_output(0, logits.data(), logits.size(), ScalarType::Float);
+      const auto elements = static_cast<size_t>(k * state_->vocab_size);
+      if (logits.size() < elements) {
+        logits.resize(elements);
+      }
+      executable.get_output(0, logits.data(), elements, ScalarType::Float);
       // Non-const: the sampler reduces each row in place.
       auto selected = executorch::extension::make_tensor_ptr(
           {static_cast<int32_t>(k), state_->vocab_size}, logits.data());
