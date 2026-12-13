@@ -204,10 +204,11 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
       .max_sessions = config.max_sessions,
       .max_session_tokens = config.max_session_tokens,
       .kv_dtype = kv_dtype,
-      .execution_policy = {
-          .cpu_threads = config.native_cpu_threads,
-          .f32_attention_kv_for_testing =
-              config.native_f32_attention_kv_for_testing}};
+      .execution_policy =
+          {.cpu_threads = config.native_cpu_threads,
+           .f32_attention_kv_for_testing =
+               config.native_f32_attention_kv_for_testing},
+      .offgraph_initial_capacity = config.offgraph_initial_capacity};
   std::unique_ptr<batching::Executor> executor;
   int32_t vocab = 0;
   batching::Position session_tokens = 0;
