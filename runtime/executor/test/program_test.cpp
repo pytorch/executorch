@@ -1323,20 +1323,16 @@ AlignedProgramBuffer build_list_and_delegate_test_program(
     switch (spec.kind) {
       case TestEValueKind::Null: {
         auto null_val = executorch_flatbuffer::CreateNull(builder);
-        evalues.push_back(
-            executorch_flatbuffer::CreateEValue(
-                builder,
-                executorch_flatbuffer::KernelTypes::Null,
-                null_val.Union()));
+        evalues.push_back(executorch_flatbuffer::CreateEValue(
+            builder,
+            executorch_flatbuffer::KernelTypes::Null,
+            null_val.Union()));
         break;
       }
       case TestEValueKind::Int: {
         auto int_val = executorch_flatbuffer::CreateInt(builder, 99);
-        evalues.push_back(
-            executorch_flatbuffer::CreateEValue(
-                builder,
-                executorch_flatbuffer::KernelTypes::Int,
-                int_val.Union()));
+        evalues.push_back(executorch_flatbuffer::CreateEValue(
+            builder, executorch_flatbuffer::KernelTypes::Int, int_val.Union()));
         break;
       }
       case TestEValueKind::Tensor: {
@@ -1354,11 +1350,10 @@ AlignedProgramBuffer build_list_and_delegate_test_program(
             /*layout=*/0,
             executorch_flatbuffer::TensorShapeDynamism::STATIC,
             /*extra_tensor_info=*/0);
-        evalues.push_back(
-            executorch_flatbuffer::CreateEValue(
-                builder,
-                executorch_flatbuffer::KernelTypes::Tensor,
-                tensor.Union()));
+        evalues.push_back(executorch_flatbuffer::CreateEValue(
+            builder,
+            executorch_flatbuffer::KernelTypes::Tensor,
+            tensor.Union()));
         break;
       }
       case TestEValueKind::TensorList: {
@@ -1366,11 +1361,10 @@ AlignedProgramBuffer build_list_and_delegate_test_program(
             spec.has_items ? builder.CreateVector(spec.items) : 0;
         auto list_val =
             executorch_flatbuffer::CreateTensorList(builder, items_off);
-        evalues.push_back(
-            executorch_flatbuffer::CreateEValue(
-                builder,
-                executorch_flatbuffer::KernelTypes::TensorList,
-                list_val.Union()));
+        evalues.push_back(executorch_flatbuffer::CreateEValue(
+            builder,
+            executorch_flatbuffer::KernelTypes::TensorList,
+            list_val.Union()));
         break;
       }
       case TestEValueKind::OptionalTensorList: {
@@ -1378,11 +1372,10 @@ AlignedProgramBuffer build_list_and_delegate_test_program(
             spec.has_items ? builder.CreateVector(spec.items) : 0;
         auto list_val =
             executorch_flatbuffer::CreateOptionalTensorList(builder, items_off);
-        evalues.push_back(
-            executorch_flatbuffer::CreateEValue(
-                builder,
-                executorch_flatbuffer::KernelTypes::OptionalTensorList,
-                list_val.Union()));
+        evalues.push_back(executorch_flatbuffer::CreateEValue(
+            builder,
+            executorch_flatbuffer::KernelTypes::OptionalTensorList,
+            list_val.Union()));
         break;
       }
     }
@@ -1417,12 +1410,11 @@ AlignedProgramBuffer build_list_and_delegate_test_program(
     }
     auto data_ref = executorch_flatbuffer::CreateBackendDelegateDataReference(
         builder, executorch_flatbuffer::DataLocation::INLINE, /*index=*/0);
-    delegates_vec.push_back(
-        executorch_flatbuffer::CreateBackendDelegate(
-            builder,
-            builder.CreateString(kCompileSpecTestBackendId),
-            data_ref,
-            builder.CreateVector(fb_specs)));
+    delegates_vec.push_back(executorch_flatbuffer::CreateBackendDelegate(
+        builder,
+        builder.CreateString(kCompileSpecTestBackendId),
+        data_ref,
+        builder.CreateVector(fb_specs)));
     inline_data_vec.push_back(
         executorch_flatbuffer::CreateBackendDelegateInlineData(
             builder, builder.CreateVector(std::vector<uint8_t>{0x01, 0x02})));
