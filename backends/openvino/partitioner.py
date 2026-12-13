@@ -269,7 +269,6 @@ class OpenvinoPartitioner(Partitioner):
         :return: A tuple consisting of a list of ops to keep and an optional filtering function.
         """
         ops_not_decompose = [
-            torch.ops.aten.pixel_shuffle.default,
             torch.ops.aten.upsample_bilinear2d.default,
             torch.ops.aten.upsample_bilinear2d.vec,
             torch.ops.aten.upsample_nearest2d.default,
