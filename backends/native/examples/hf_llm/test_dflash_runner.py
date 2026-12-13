@@ -323,8 +323,16 @@ class DFlashRunnerTest(unittest.TestCase):
         # Replaying golden samples takes exact_topk_for_testing, which keeps
         # tied values in an unspecified order, as eager does: the DFlash2
         # golden rows hold no tie among their k largest values or with the
-        # next one.
-        self.assertTrue(self.draft2_selections)
+        # next one. The three samples select once each, for 1, 2 and 1 owners
+        # of 15 proposal rows.
+        self.assertEqual(len(self.draft2_selections), 3)
+        self.assertEqual(
+            sum(
+                logits.reshape(-1, logits.shape[-1]).shape[0]
+                for logits, _ in self.draft2_selections
+            ),
+            60,
+        )
         for logits, k in self.draft2_selections:
             rows = logits.reshape(-1, logits.shape[-1])
             top = rows.sort(dim=-1, descending=True).values[:, : k + 1]

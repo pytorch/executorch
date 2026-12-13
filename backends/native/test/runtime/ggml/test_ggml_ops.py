@@ -3071,13 +3071,48 @@ class GgmlOpsTest(unittest.TestCase):
                         exact_topk_for_testing=exact,
                     )
                     self.assertEqual(ops["TOP_K"] > 0, selects and not exact)
+        # A smallest topk of a wide row sorts, and a top 1 of one stays an
+        # argmax, its tied maximum one of the tied columns.
+        x = torch.randperm(2 * 8192, generator=generator).float().reshape(2, 8192)
+        with self.subTest(largest=False):
+            ops = collections.Counter()
+            self._check(
+                Lambda(lambda x: torch.topk(x, 8, largest=False)),
+                (x,),
+                atol=0,
+                rtol=0,
+                graph_ops=ops,
+            )
+            self.assertEqual(ops["TOP_K"], 0)
+        for width in (8192, 202048):
+            x = torch.randperm(2 * width, generator=generator).float()
+            x = x.reshape(2, width) / 7
+            x[:, [5, 100]] = 2.0 * width
+            with tempfile.TemporaryDirectory() as tmp:
+                outdir = Path(tmp)
+                package = outdir / "model.ptn"
+                model = Lambda(lambda x: torch.topk(x, 1))
+                to_native(torch.export.export(model, (x,))).save(str(package))
+                ops = collections.Counter()
+                ((values, indices),) = _run_ggml(
+                    package, [(x,)], outdir, 2, graph_ops=ops
+                )
+            ids = torch.frombuffer(bytearray(indices[0]), dtype=torch.int64)
+            got = torch.frombuffer(bytearray(values[0]), dtype=torch.float32)
+            with self.subTest(width=width, k=1):
+                self.assertGreater(ops["ARGMAX"], 0)
+                self.assertEqual(ops["TOP_K"], 0)
+                self.assertTrue(set(ids.tolist()) <= {5, 100})
+                self.assertTrue(bool((got == 2.0 * width).all()))
 
     def test_topk_selection_orders_ties_by_column_but_kth_ties_differ_by_device(self):
         # The k largest values, by value and then by column: a stable
         # descending sort's first k, but for which columns of a tied k-th value
-        # are kept, the lowest on CUDA and HIP (where 0 ranks above -0) and
-        # those the CPU's partial sort keeps. Within the k -0 ties 0, and
-        # infinities tie themselves.
+        # are kept, the lowest in the vendored radix kernel of CUDA and HIP
+        # (where 0 ranks above -0; CUB's DeviceTopK, which a ggml-cuda built
+        # with CCCL 3.4.3 or newer takes for one or two rows, leaves them
+        # unspecified) and those the CPU's partial sort keeps. Within the k -0
+        # ties 0, and infinities tie themselves.
         generator = torch.Generator().manual_seed(0)
         inf = float("inf")
         for rows, width in ((4, 8192), (1, 8192), (4, 202048)):
@@ -3127,11 +3162,18 @@ class GgmlOpsTest(unittest.TestCase):
                 outdir = Path(tmp)
                 package = outdir / "model.ptn"
                 to_native(ep).save(str(package))
-                results = _run_ggml(package, steps, outdir, 2, resize=True)
+                ops = collections.Counter()
+                results = _run_ggml(
+                    package, steps, outdir, 2, resize=True, graph_ops=ops
+                )
             calls = [[raw for raw, _ in outputs] for outputs in results]
             with self.subTest(width=width):
+                self.assertGreater(ops["TOP_K"], 0)
                 self.assertEqual(calls[0], calls[1])
                 self.assertEqual(calls[0], calls[-1])
+                ids = torch.frombuffer(bytearray(calls[0][1]), dtype=torch.int64)
+                for row in ids.reshape(4, 16).tolist():
+                    self.assertEqual(len(set(row)), len(row))
                 for row in range(4):
                     for out, size in ((0, 4), (1, 8)):
                         whole = calls[0][out][row * 16 * size : (row + 1) * 16 * size]
@@ -3149,11 +3191,52 @@ class GgmlOpsTest(unittest.TestCase):
             package = outdir / "model.ptn"
             model = Lambda(lambda x: torch.topk(x, 8))
             to_native(torch.export.export(model, (x,))).save(str(package))
-            ((values, indices),) = _run_ggml(package, [(x,)], outdir, 2)
+            ops = collections.Counter()
+            ((values, indices),) = _run_ggml(package, [(x,)], outdir, 2, graph_ops=ops)
+        self.assertGreater(ops["TOP_K"], 0)
         ids = torch.frombuffer(bytearray(indices[0]), dtype=torch.int64).reshape(3, 8)
         got = torch.frombuffer(bytearray(values[0]), dtype=torch.float32).reshape(3, 8)
         self.assertTrue(bool(((ids >= 0) & (ids < 8192)).all()))
+        for row in ids.tolist():
+            self.assertEqual(len(set(row)), len(row))
         torch.testing.assert_close(got, x.gather(1, ids), equal_nan=True)
+
+    def test_topk_selection_stops_at_rows_exact_in_f32(self):
+        # The argmax and the selection take column ids through F32, exact up
+        # to 2^24: up to rows of 2^24 a top 1 is an argmax and tied maxima come
+        # out of the selection in column order, and wider rows sort instead,
+        # tied maxima in an unspecified order. Past 2^24 the top 1 sits at an
+        # odd column, which F32 does not hold.
+        exact = 1 << 24
+        cases = (
+            (1, exact, [exact - 1], "argmax"),
+            (1, exact + 64, [exact + 33], "sort"),
+            (16, exact, list(range(exact - 16, exact)), "select"),
+            (16, exact + 64, list(range(exact + 48, exact + 64)), "sort"),
+            (64, exact, list(range(exact - 64, exact)), "select"),
+            (64, exact + 64, list(range(exact, exact + 64)), "sort"),
+        )
+        for k, width, maxima, path in cases:
+            x = torch.zeros(1, width)
+            x[0, maxima] = 1.0
+            with tempfile.TemporaryDirectory() as tmp:
+                outdir = Path(tmp)
+                package = outdir / "model.ptn"
+                model = Lambda(lambda x, k=k: torch.topk(x, k))
+                to_native(torch.export.export(model, (x,))).save(str(package))
+                ops = collections.Counter()
+                ((values, indices),) = _run_ggml(
+                    package, [(x,)], outdir, 2, graph_ops=ops
+                )
+            ids = torch.frombuffer(bytearray(indices[0]), dtype=torch.int64)
+            got = torch.frombuffer(bytearray(values[0]), dtype=torch.float32)
+            with self.subTest(k=k, width=width):
+                self.assertEqual(sorted(ids.tolist()), maxima)
+                self.assertTrue(bool((got == 1.0).all()))
+                if path == "select":
+                    self.assertEqual(ids.tolist(), maxima)
+                self.assertEqual(ops["ARGMAX"] > 0, path == "argmax")
+                self.assertEqual(ops["TOP_K"] > 0, path == "select")
 
     def test_topk_rejects_an_inner_dim(self):
         with self.assertRaisesRegex(AssertionError, "last dimension only"):
