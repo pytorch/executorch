@@ -1140,6 +1140,31 @@ TEST(NativeExecutorCreateTest, ForwardsQuantizedCacheOptions) {
 }
 
 // Two sessions decoded in one batch give each the tokens it gets alone.
+// A step no wider than the widest before it keeps the decode logits storage,
+// and a narrower step samples only its own rows.
+TEST_F(NativeExecutorTest, DecodeStepsReuseTheirLogitsStorage) {
+  const std::vector<Token> a = {3, 14, 15, 92, 65};
+  const std::vector<Token> b = {27, 18, 28};
+  const auto length_a = static_cast<batching::Position>(a.size());
+  const auto length_b = static_cast<batching::Position>(b.size());
+  const std::vector<Token> want_a = generate_alone(a, 3);
+  const std::vector<Token> want_b = generate_alone(b, 2);
+
+  const batching::SessionId sa = open();
+  const batching::SessionId sb = open();
+  const std::vector<Token> first = step({input(sa, a, 0), input(sb, b, 0)});
+  const float* storage = executor_->decode_logits_data();
+  ASSERT_NE(storage, nullptr);
+  const Token second_a = step({input(sa, {first[0]}, length_a)})[0];
+  EXPECT_EQ(executor_->decode_logits_data(), storage);
+  const std::vector<Token> both = step(
+      {input(sa, {second_a}, length_a + 1), input(sb, {first[1]}, length_b)});
+  EXPECT_EQ(executor_->decode_logits_data(), storage);
+
+  EXPECT_EQ((std::vector<Token>{first[0], second_a, both[0]}), want_a);
+  EXPECT_EQ((std::vector<Token>{first[1], both[1]}), want_b);
+}
+
 TEST_F(NativeExecutorTest, BatchedSessionsMatchSessionsAlone) {
   const std::vector<Token> a = {3, 14, 15, 92, 65};
   const std::vector<Token> b = {27, 18, 28};
