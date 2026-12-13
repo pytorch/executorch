@@ -86,6 +86,28 @@ class NativeStartupTest(unittest.TestCase):
                     "backend_dir needs ggml built with GGML_BACKEND_DL", explicit.stderr
                 )
 
+    def test_worker_rejects_invalid_initial_kv_capacity(self):
+        worker = os.environ["ET_NATIVE_BATCHING_WORKER"]
+        for value in (0, -2):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [
+                        worker,
+                        "--backend=native",
+                        f"--offgraph_initial_capacity={value}",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(
+                    "--offgraph_initial_capacity must be -1 or a positive row count",
+                    result.stderr,
+                )
+
     def test_non_native_rejects_explicit_native_flags(self):
         options = {
             "native_device": "cpu",

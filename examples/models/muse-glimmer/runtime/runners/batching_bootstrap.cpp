@@ -151,7 +151,8 @@ DEFINE_uint64(eos_id, 200001, "Additional EOS token ID (never eom)");
 
 namespace executorch::extension::llm {
 std::unique_ptr<MuseGlimmerBatchingRuntime>
-create_muse_glimmer_batching_runtime() {
+create_muse_glimmer_batching_runtime(
+    std::optional<int> offgraph_initial_capacity) {
 #ifdef EXECUTORCH_BUILD_NATIVE
   executorch::runtime::runtime_init();
 #endif
@@ -281,6 +282,7 @@ create_muse_glimmer_batching_runtime() {
   backend.native_f32_attention_kv_for_testing =
       FLAGS_native_f32_attention_kv_for_testing;
   backend.native_backend_dir = FLAGS_backend_dir;
+  backend.offgraph_initial_capacity = offgraph_initial_capacity;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(

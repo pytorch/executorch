@@ -501,6 +501,49 @@ TEST(NativeExecutorCreateTest, DoesNotRetryFailedInitialization) {
   EXPECT_EQ(host.compile_attempts, 1);
 }
 
+TEST(NativeExecutorCreateTest, PresizedCompileFailureNamesRowsAndDoesNotRetry) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset";
+  }
+  executorch::runtime::runtime_init();
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  static const auto registered = cache::CacheFactory::global().register_builder(
+      "presized-failure-test",
+      cache::kind::kBatched,
+      [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+        EXPECT_EQ(cfg.initial_capacity, cfg.capacity);
+        EXPECT_EQ(cfg.capacity, 1024);
+        return std::make_shared<DtypeRecordingCache>(geometry, cfg);
+      });
+  ASSERT_EQ(registered, executorch::runtime::Error::Ok);
+  int default_queries = 0;
+  int resolved_dtype = -1;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host =
+           [&] {
+             return std::make_unique<DtypeTestHost>(
+                 default_queries, resolved_dtype);
+           },
+       .cache_backend_id = "presized-failure-test",
+       .max_sessions = 4,
+       .max_session_tokens = 256,
+       .offgraph_initial_capacity = 1024});
+  ASSERT_TRUE(created.ok());
+  auto& executor = *created.get();
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(executor.initialize());
+  EXPECT_FALSE(executor.initialize());
+  const auto diagnostic = testing::internal::GetCapturedStderr();
+  EXPECT_NE(
+      diagnostic.find("startup with 1024 initial off-graph K/V rows failed: "
+                      "dtype test only creates the context"),
+      std::string::npos);
+  EXPECT_EQ(
+      static_cast<DtypeTestHost&>(executor.engine_host()).compile_attempts, 1);
+}
+
 TEST(NativeExecutorCreateTest, RefusesUnsupportedExecutionPolicy) {
   const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
   if (path == nullptr) {
@@ -1097,6 +1140,31 @@ TEST(NativeExecutorCreateTest, ForwardsQuantizedCacheOptions) {
 }
 
 // Two sessions decoded in one batch give each the tokens it gets alone.
+// A step no wider than the widest before it keeps the decode logits storage,
+// and a narrower step samples only its own rows.
+TEST_F(NativeExecutorTest, DecodeStepsReuseTheirLogitsStorage) {
+  const std::vector<Token> a = {3, 14, 15, 92, 65};
+  const std::vector<Token> b = {27, 18, 28};
+  const auto length_a = static_cast<batching::Position>(a.size());
+  const auto length_b = static_cast<batching::Position>(b.size());
+  const std::vector<Token> want_a = generate_alone(a, 3);
+  const std::vector<Token> want_b = generate_alone(b, 2);
+
+  const batching::SessionId sa = open();
+  const batching::SessionId sb = open();
+  const std::vector<Token> first = step({input(sa, a, 0), input(sb, b, 0)});
+  const float* storage = executor_->decode_logits_data();
+  ASSERT_NE(storage, nullptr);
+  const Token second_a = step({input(sa, {first[0]}, length_a)})[0];
+  EXPECT_EQ(executor_->decode_logits_data(), storage);
+  const std::vector<Token> both = step(
+      {input(sa, {second_a}, length_a + 1), input(sb, {first[1]}, length_b)});
+  EXPECT_EQ(executor_->decode_logits_data(), storage);
+
+  EXPECT_EQ((std::vector<Token>{first[0], second_a, both[0]}), want_a);
+  EXPECT_EQ((std::vector<Token>{first[1], both[1]}), want_b);
+}
+
 TEST_F(NativeExecutorTest, BatchedSessionsMatchSessionsAlone) {
   const std::vector<Token> a = {3, 14, 15, 92, 65};
   const std::vector<Token> b = {27, 18, 28};

@@ -4,6 +4,10 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+// This suite tests the experimental KV cache API.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/backends/native/runtime/engine/ggml/GgmlBackendReportJson.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 
@@ -973,6 +977,254 @@ TEST(GgmlEngineTest, BackendReportNamesTheCpuVariantGgmlTried) {
       "");
 }
 #endif // PTN_GGML_TEST_MODULE_UNRESOLVED && ...
+
+// Exits 0 if a report from `bad` says once why no module can load from it,
+// ggml logs nothing while it looks, host creation refuses for that reason,
+// and a later report from `good` still registers a CPU backend.
+[[noreturn]] void report_from_an_unusable_dir(
+    const std::filesystem::path& bad,
+    const std::string& why,
+    const std::filesystem::path& good,
+    const std::filesystem::path& scratch) {
+  unsetenv("GGML_BACKEND_PATH");
+  static std::string received;
+  ggml_log_set(
+      [](ggml_log_level, const char* text, void*) { received += text; },
+      nullptr);
+  const GgmlBackendReport report = ggml_backend_report(bad.string());
+  const auto lines = static_cast<size_t>(std::ranges::count(received, '\n'));
+  const bool says_why =
+      std::ranges::any_of(report.issues, [&](const GgmlBackendIssue& issue) {
+        return issue.module == "backend_dir" && issue.reason.starts_with(why);
+      });
+  bool refused = false;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = bad.string()});
+  } catch (const std::runtime_error& error) {
+    refused = std::string_view(error.what()).find(why) != std::string::npos;
+  }
+  const GgmlBackendReport retried = ggml_backend_report(good.string());
+  const bool has_cpu =
+      std::ranges::any_of(retried.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  std::fprintf(
+      stderr,
+      "ggml_lines=%zu says_why=%d refused=%d has_cpu=%d\n",
+      lines,
+      says_why,
+      refused,
+      has_cpu);
+  std::error_code ec;
+  std::filesystem::permissions(bad, std::filesystem::perms::owner_all, ec);
+  std::filesystem::remove_all(scratch, ec);
+  exit_removing(
+      good,
+      report.devices.empty() && lines == 0 && says_why && refused && has_cpu);
+}
+
+std::filesystem::path cpu_modules(const std::string& name) {
+  return linked_module_dir(name, [](const std::string& linked) {
+    return linked.starts_with("libggml-cpu");
+  });
+}
+
+// `name` in a new private directory, not created: nobody else can make it
+// first.
+std::filesystem::path private_temp_path(const std::string& name) {
+  std::string parent =
+      (std::filesystem::path(::testing::TempDir()) / (name + ".XXXXXX"))
+          .string();
+  if (mkdtemp(parent.data()) == nullptr) {
+    throw std::runtime_error("mkdtemp failed for " + parent);
+  }
+  return std::filesystem::path(parent) / name;
+}
+
+// The CPU module in `dir` that loads on any host of its architecture, or
+// empty if the build names its modules otherwise.
+std::filesystem::path baseline_cpu_module(const std::filesystem::path& dir) {
+  for (const char* name :
+       {"libggml-cpu.so", "libggml-cpu-x64.so", "libggml-cpu-armv8.0_1.so"}) {
+    if (std::filesystem::exists(dir / name)) {
+      return dir / name;
+    }
+  }
+  return {};
+}
+
+TEST(GgmlEngineTest, MissingBackendDirIsReportedOnce) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path missing =
+            private_temp_path("ptn_ggml_missing_dir");
+        report_from_an_unusable_dir(
+            missing,
+            "does not exist",
+            cpu_modules("ptn_ggml_after_missing"),
+            missing.parent_path());
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+TEST(GgmlEngineTest, BackendDirThatIsAFileIsReportedOnce) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path file =
+            private_temp_path("ptn_ggml_file_dir");
+        std::ofstream(file) << "not a directory\n";
+        report_from_an_unusable_dir(
+            file,
+            "is not a directory",
+            cpu_modules("ptn_ggml_after_file"),
+            file.parent_path());
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, with backend_dir unusable, the CPU module GGML_BACKEND_PATH names
+// still loads, as ggml loads it whatever the directory holds: the report has
+// a CPU device and no missing-CPU issue, and a host starts.
+[[noreturn]] void load_the_backend_path_module(
+    const std::filesystem::path& bad,
+    const std::filesystem::path& modules,
+    const std::filesystem::path& scratch) {
+  const std::filesystem::path module = baseline_cpu_module(modules);
+  std::error_code ec;
+  if (module.empty()) {
+    std::filesystem::remove_all(scratch, ec);
+    exit_removing(modules, false);
+  }
+  setenv("GGML_BACKEND_PATH", module.c_str(), 1);
+  const GgmlBackendReport report = ggml_backend_report(bad.string());
+  const auto issues = [&](std::string_view module_name) {
+    return std::ranges::count_if(
+        report.issues, [&](const GgmlBackendIssue& issue) {
+          return issue.module == module_name;
+        });
+  };
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  bool started = true;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = bad.string()});
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "host: %s\n", error.what());
+    started = false;
+  }
+  std::fprintf(
+      stderr,
+      "has_cpu=%d cpu_issues=%td backend_dir_issues=%td started=%d\n",
+      has_cpu,
+      issues("CPU"),
+      issues("backend_dir"),
+      started);
+  std::filesystem::remove_all(scratch, ec);
+  exit_removing(
+      modules,
+      has_cpu && issues("CPU") == 0 && issues("backend_dir") <= 1 && started);
+}
+
+TEST(GgmlEngineTest, BackendPathModuleLoadsWhenBackendDirIsUnusable) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path missing =
+            private_temp_path("ptn_ggml_env_missing");
+        load_the_backend_path_module(
+            missing,
+            cpu_modules("ptn_ggml_env_modules"),
+            missing.parent_path());
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path file =
+            private_temp_path("ptn_ggml_env_file");
+        std::ofstream(file) << "not a directory\n";
+        load_the_backend_path_module(
+            file, cpu_modules("ptn_ggml_env_modules"), file.parent_path());
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+TEST(GgmlEngineTest, BackendDirThatCannotBeSearchedIsReportedOnce) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "permissions do not bind root";
+  }
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  // Listable or not, a directory that cannot be searched has no module ggml
+  // could open.
+  for (const std::filesystem::perms perms :
+       {std::filesystem::perms::owner_read |
+            std::filesystem::perms::owner_write,
+        std::filesystem::perms::none}) {
+    EXPECT_EXIT(
+        {
+          const std::filesystem::path dir = cpu_modules("ptn_ggml_no_search");
+          std::filesystem::permissions(dir, perms);
+          report_from_an_unusable_dir(
+              dir,
+              "cannot be searched",
+              cpu_modules("ptn_ggml_after_search"),
+              dir);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+  }
+}
+
+// Exits 0 if a directory that can be searched but not listed is still left to
+// ggml, which opens a module there by its plain name. It passes without the
+// check too: it guards against refusing a directory ggml can still load from.
+[[noreturn]] void load_from_a_searchable_dir(const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  std::filesystem::permissions(dir, std::filesystem::perms::owner_exec);
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+  const bool refused =
+      std::ranges::any_of(report.issues, [](const GgmlBackendIssue& issue) {
+        return issue.module == "backend_dir";
+      });
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  std::fprintf(stderr, "refused=%d has_cpu=%d\n", refused, has_cpu);
+  exit_removing(dir, !refused && has_cpu);
+}
+
+TEST(GgmlEngineTest, BackendDirThatCanOnlyBeSearchedIsLeftToGgml) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "permissions do not bind root";
+  }
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        // ggml opens a module by its plain name without listing the
+        // directory, so give the CPU module one.
+        const std::filesystem::path dir = cpu_modules("ptn_ggml_search_only");
+        const std::filesystem::path cpu = baseline_cpu_module(dir);
+        if (cpu.empty()) {
+          exit_removing(dir, false);
+        }
+        if (cpu.filename() != "libggml-cpu.so") {
+          std::filesystem::create_symlink(
+              std::filesystem::read_symlink(cpu), dir / "libggml-cpu.so");
+        }
+        load_from_a_searchable_dir(dir);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
 #endif // GGML_BACKEND_DL
 
 // Exits 0 if, while another thread keeps logging through ggml's logger, the
@@ -2946,14 +3198,14 @@ std::vector<uint8_t> make_update_and_attend_program(
 // [0, layers), over the same q, k and v, summed.
 std::vector<uint8_t> make_layered_attention_program(
     int64_t tokens,
-    int64_t layers) {
+    int64_t layers,
+    int64_t dim = kOffGraphDim) {
   TestProgram program;
+  program.input("q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, dim});
   program.input(
-      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, kOffGraphDim});
+      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input(
-      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
-  program.input(
-      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, kOffGraphDim});
+      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
   program.input("position", fbs::ScalarType::LONG, {tokens, 1});
   std::string sum;
   for (int64_t layer = 0; layer < layers; ++layer) {
@@ -2966,9 +3218,9 @@ std::vector<uint8_t> make_layered_attention_program(
          {"v", std::string("v")},
          {"position", std::string("position")},
          {"layer_id", layer},
-         {"scale", kOffGraphScale}},
+         {"scale", 1.0 / std::sqrt(static_cast<double>(dim))}},
         fbs::ScalarType::FLOAT,
-        {1, kOffGraphHeads, tokens, kOffGraphDim});
+        {1, kOffGraphHeads, tokens, dim});
     if (sum.empty()) {
       sum = attention;
       continue;
@@ -2979,7 +3231,7 @@ std::vector<uint8_t> make_layered_attention_program(
         "torch.ops.aten.add.Tensor",
         {{"self", sum}, {"other", attention}},
         fbs::ScalarType::FLOAT,
-        {1, kOffGraphHeads, tokens, kOffGraphDim});
+        {1, kOffGraphHeads, tokens, dim});
     sum = next;
   }
   return program.finish(sum);
@@ -3074,6 +3326,126 @@ InstalledCache install_cache(
   }
   out.options.emplace(kv::kCacheKeyOption, key);
   return out;
+}
+
+// Mix the two row encodings with both fixed rings and growing flat layers.
+void kv_growth_preserves_bytes_and_decode(const GgmlEngineOptions& options) {
+  constexpr int kDim = 64;
+  constexpr int kInitial = 4;
+  constexpr int kCapacity = 8;
+  const std::vector<int> windows = {0, 4, 0, 4};
+  const std::vector<kv::KVStorage> formats = {
+      kv::KVStorage::FP32,
+      kv::KVStorage::FP32,
+      kv::KVStorage::Q4_1,
+      kv::KVStorage::Q4_1};
+  auto host = GgmlEngineHost::create(options);
+  const bool gpu = options.device == GgmlDevice::Gpu;
+  ggml_backend_ptr backend(ggml_backend_init_by_type(
+      gpu ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_CPU,
+      nullptr));
+  ASSERT_NE(backend, nullptr);
+  const auto make_cache = [&](int rows) {
+    return install_cache(
+        kCapacity,
+        rows,
+        ScalarType::Half,
+        kDim,
+        windows,
+        1,
+        kv::kind::kSingle,
+        formats);
+  };
+  {
+    auto cache = make_cache(kInitial);
+    auto& pool = static_cast<GgmlSequenceCache&>(*cache.cache).pool();
+    pool.reserve(backend.get(), 1);
+    const auto initial = pool.storage();
+    ASSERT_EQ(initial->rows, kInitial);
+    EXPECT_EQ(ggml_backend_buffer_is_host(initial->buffer.get()), !gpu);
+    std::vector<std::vector<uint8_t>> source_bytes;
+    for (size_t layer = 0; layer < initial->layers.size(); ++layer) {
+      for (ggml_tensor* tensor :
+           {initial->layers[layer].k, initial->layers[layer].v}) {
+        ASSERT_EQ(tensor->type, layer < 2 ? GGML_TYPE_F16 : GGML_TYPE_Q4_1);
+        auto& bytes = source_bytes.emplace_back(ggml_nbytes(tensor));
+        const size_t first = source_bytes.size() * 31;
+        for (size_t i = 0; i < bytes.size(); ++i) {
+          bytes[i] = static_cast<uint8_t>(1 + (first + i * 13) % 251);
+        }
+        ggml_backend_tensor_set(tensor, bytes.data(), 0, bytes.size());
+      }
+    }
+    pool.reserve(backend.get(), kInitial + 1);
+    const auto grown = pool.storage();
+    ASSERT_NE(grown, initial);
+    ASSERT_EQ(grown->rows, kCapacity);
+    size_t i = 0;
+    for (size_t layer = 0; layer < grown->layers.size(); ++layer) {
+      const auto& old = initial->layers[layer];
+      const auto& next = grown->layers[layer];
+      for (const auto& [from, to] :
+           {std::pair{old.k, next.k}, std::pair{old.v, next.v}}) {
+        SCOPED_TRACE(i);
+        const auto& old_bytes = source_bytes[i++];
+        const size_t prefix = static_cast<size_t>(from->ne[1]) * from->nb[1];
+        std::vector<uint8_t> expected(ggml_nbytes(to), 0);
+        for (int64_t head = 0; head < from->ne[2]; ++head) {
+          std::memcpy(
+              expected.data() + head * to->nb[2],
+              old_bytes.data() + head * from->nb[2],
+              prefix);
+        }
+        std::vector<uint8_t> actual(expected.size());
+        ggml_backend_tensor_get(to, actual.data(), 0, actual.size());
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+  auto growing = make_cache(kInitial);
+  auto fixed = make_cache(kCapacity);
+  const auto program = make_layered_attention_program(1, windows.size(), kDim);
+  auto a_context = make_context(*host, program, growing.options);
+  auto b_context = make_context(*host, program, fixed.options);
+  auto a = a_context->compile("forward");
+  auto b = b_context->compile("forward");
+  auto& pool = static_cast<GgmlSequenceCache&>(*growing.cache).pool();
+  ASSERT_EQ(pool.storage()->rows, kInitial);
+  std::vector<float> q(kOffGraphHeads * kDim);
+  std::vector<float> k(kOffGraphKvHeads * kDim), v(k.size());
+  for (int64_t position = 0; position < kCapacity; ++position) {
+    SCOPED_TRACE(position);
+    for (size_t i = 0; i < q.size(); ++i) {
+      q[i] = std::sin(0.13 * i + 0.2 * position);
+    }
+    for (size_t i = 0; i < k.size(); ++i) {
+      k[i] = std::cos(0.07 * i + 0.6 * position);
+      v[i] = std::sin(0.21 * i + 0.3 * position);
+    }
+    const auto decode = [&](EngineExecutable& exec) {
+      exec.set_input(0, q.data(), q.size(), ScalarType::Float);
+      exec.set_input(1, k.data(), k.size(), ScalarType::Float);
+      exec.set_input(2, v.data(), v.size(), ScalarType::Float);
+      exec.set_input(3, &position, 1, ScalarType::Long);
+      exec.execute();
+      std::vector<float> out(q.size());
+      exec.get_output(0, out.data(), out.size(), ScalarType::Float);
+      return out;
+    };
+    const auto actual = decode(*a);
+    const auto expected = decode(*b);
+    if (position >= kInitial) {
+      ASSERT_EQ(pool.storage()->rows, kCapacity);
+      EXPECT_EQ(
+          std::memcmp(
+              actual.data(), expected.data(), actual.size() * sizeof(float)),
+          0);
+    }
+  }
+}
+
+TEST(GgmlEngineTest, KvGrowthPreservesBytesAndDecode) {
+  kv_growth_preserves_bytes_and_decode(GgmlEngineOptions{});
 }
 
 // A host whose flash attention reads F32 keys and values as they are, so that
@@ -4892,18 +5264,26 @@ TEST(GgmlEngineTest, OffGraphPackedQ4_1ServesEveryAttentionMode) {
 // refuses it at creation rather than storing floats.
 TEST(GgmlEngineTest, OffGraphCacheRefusesQ4Gs32Zpf16Storage) {
   register_ggml_cache_builders();
-  kv::CacheGeometry geometry;
-  geometry.layers.push_back(kv::LayerGeometry{
-      .n_kv_heads = static_cast<int>(kOffGraphKvHeads), .head_dim = 32});
+  const kv::LayerGeometry layer{
+      .n_kv_heads = static_cast<int>(kOffGraphKvHeads), .head_dim = 32};
+  const kv::CacheGeometry geometry{{layer, layer}};
   for (const kv::KVQuantImpl impl :
        {kv::KVQuantImpl::Auto, kv::KVQuantImpl::Emulated}) {
+    const kv::CacheConfig cfg{
+        .capacity = 8,
+        .kv_dtype = static_cast<int>(ScalarType::Float),
+        .layer_storage = {kv::KVStorage::FP32, kv::KVStorage::Q4_GS32_ZPF16},
+        .kv_quant_impl = impl};
+    try {
+      (void)GgmlCellCache(geometry, cfg);
+      ADD_FAILURE() << "accepted unsupported K/V storage";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_STREQ(
+          error.what(),
+          "ggml cache: layer 1 requests unsupported KV storage q4_gs32_zpf16");
+    }
     for (const char* kind :
          {kv::kind::kSingle, kv::kind::kBatched, kv::kind::kBatchedCell}) {
-      const kv::CacheConfig cfg{
-          .capacity = 8,
-          .kv_dtype = static_cast<int>(ScalarType::Float),
-          .layer_storage = {kv::KVStorage::Q4_GS32_ZPF16},
-          .kv_quant_impl = impl};
       EXPECT_FALSE(kv::CacheFactory::global()
                        .build(kGgmlCacheBackendId, kind, geometry, cfg)
                        .ok())
@@ -5916,6 +6296,32 @@ std::vector<uint8_t> make_attention_and_wide_program() {
   }
   program.end_method("wide", last);
   return program.finish_program();
+}
+
+TEST(GgmlEngineTest, FullInitialCellCapacityDoesNotMoveStorage) {
+  auto host = GgmlEngineHost::create();
+  ggml_backend_ptr cpu(
+      ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+  ASSERT_NE(cpu, nullptr);
+  constexpr int kCapacity = 1024;
+  for (const int initial : {512, kCapacity}) {
+    SCOPED_TRACE(initial);
+    auto cache = install_cache(
+        kCapacity,
+        initial,
+        ScalarType::Float,
+        kOffGraphDim,
+        {0},
+        std::nullopt,
+        kv::kind::kBatchedCell);
+    auto& pool = static_cast<GgmlCellCache&>(*cache.cache).pool();
+    pool.reserve(cpu.get(), 1);
+    const auto startup = pool.storage();
+    ASSERT_EQ(startup->rows, initial);
+    pool.reserve(cpu.get(), kCapacity);
+    EXPECT_EQ(pool.storage()->rows, kCapacity);
+    EXPECT_EQ(pool.storage() == startup, initial == kCapacity);
+  }
 }
 
 // A rows buffer bound while the off-graph cache grows, then unbound and freed:
@@ -8347,6 +8753,10 @@ TEST(GgmlEngineTest, KvCachesOfRefusedAttentionShapesKeepF32) {
 }
 
 #ifdef PTN_GGML_TEST_DEVICE_GPU
+TEST(GgmlEngineGpuTest, KvGrowthPreservesBytesAndDecode) {
+  kv_growth_preserves_bytes_and_decode({.device = GgmlDevice::Gpu});
+}
+
 TEST(GgmlEngineGpuTest, ArgmaxReturnsFirstMaximumOrNaNInWideRows) {
   constexpr int64_t kWidth = 1025;
   constexpr int64_t kRows = 9;
