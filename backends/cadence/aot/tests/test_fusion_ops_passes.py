@@ -2166,6 +2166,14 @@ class MixedW8A32EndToEndTest(unittest.TestCase):
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.conv(x)
 
+    class LayerNormModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = torch.nn.LayerNorm(8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.norm(x)
+
     @parameterized.expand(
         [
             (
@@ -2179,6 +2187,12 @@ class MixedW8A32EndToEndTest(unittest.TestCase):
                 Conv2dModel,
                 (1, 4, 1, 8),
                 "cadence.quantized_w8a32_conv2d",
+            ),
+            (
+                "layer_norm",
+                LayerNormModel,
+                (1, 4, 8),
+                "cadence.quantized_w8a32_layernorm",
             ),
         ]
     )
