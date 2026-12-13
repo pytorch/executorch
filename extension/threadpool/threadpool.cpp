@@ -76,8 +76,6 @@ ThreadPool::ThreadPool(size_t thread_count)
           threadpool_ ? pthreadpool_get_threads_count(threadpool_.get()) : 0) {}
 
 size_t ThreadPool::get_thread_count() const {
-  std::lock_guard<std::mutex> lock{mutex_};
-
   return thread_count_;
 }
 

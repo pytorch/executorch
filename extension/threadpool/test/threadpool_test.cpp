@@ -142,7 +142,7 @@ bool may_use_more_than_one_cpu() {
 int query_threadpool_log_calls = 0;
 
 // A log callback that queries the threadpool, which deadlocks any threadpool
-// call that logs while it holds its locks.
+// call that logs while it holds the lock that get_pthreadpool() takes.
 void query_threadpool_on_log(
     et_timestamp_t,
     et_pal_log_level_t,
@@ -152,7 +152,6 @@ void query_threadpool_on_log(
     const char*,
     size_t) {
   ++query_threadpool_log_calls;
-  ::executorch::extension::threadpool::get_threadpool()->get_thread_count();
   ::executorch::extension::threadpool::get_pthreadpool();
 }
 
@@ -524,6 +523,52 @@ TEST(ThreadPoolTest, ResetAndDestroyDoNotLogUnderTheirLocks) {
         reset && resized && query_threadpool_log_calls >= 3 ? EXIT_SUCCESS
                                                             : EXIT_FAILURE);
   }
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
+      << "wait status " << status;
+}
+
+#if defined(__SANITIZE_THREAD__)
+#define THREADPOOL_TEST_THREAD_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define THREADPOOL_TEST_THREAD_SANITIZED 1
+#endif
+#endif
+
+TEST(ThreadPoolTest, ForkedChildReplacesThreadpoolThatIsRunning) {
+#if defined(THREADPOOL_TEST_THREAD_SANITIZED)
+  GTEST_SKIP()
+      << "ThreadSanitizer lets a forked child start threads only if its parent had none";
+#endif
+  executorch::runtime::runtime_init();
+  auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+  std::atomic<bool> running{false};
+  std::atomic<bool> forked{false};
+  std::thread runner([&] {
+    threadpool->run(
+        [&](size_t) {
+          running = true;
+          while (!forked) {
+          }
+        },
+        1);
+  });
+  while (!running) {
+  }
+  const pid_t child = fork();
+  if (child == 0) {
+    // Ends the child if the replacement waits for the parent's run.
+    alarm(10);
+    auto* replaced = ::executorch::extension::threadpool::get_threadpool();
+    std::_Exit(
+        replaced != nullptr && replaced != threadpool ? EXIT_SUCCESS
+                                                      : EXIT_FAILURE);
+  }
+  forked = true;
+  runner.join();
+  ASSERT_NE(child, -1);
   int status = 0;
   ASSERT_EQ(waitpid(child, &status, 0), child);
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
