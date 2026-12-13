@@ -35,9 +35,13 @@ Their tiles decode to the BF16 values the rows hold and take the BF16 path's
 math, so the output is bit-identical to BF16 storage of those values at the
 same tiles. Decoding a key tile once per query tile leaves a prompt bound by
 the decode, so a step over a full-history q4_gs32_zpf16 layer first decodes its
-longest multi-row segment's keys once into a BF16 scratch, if they fit in its
-``_SCRATCH_BYTES``, and runs that segment as BF16; the other segments, and a
-longest one past the scratch, decode in their tiles.
+longest multi-row segment's keys once into a BF16 scratch of the storage's
+rows, up to ``_SCRATCH_BYTES``, and runs that segment as BF16; the other
+segments decode in their tiles. Over storage of more rows than that, a segment
+with more keys than the scratch holds is decoded and attended one
+scratch-sized window at a time: each (tile, split) partial gathers its keys of
+every window, and the partials are merged once the last window ran. A segment
+that fits the scratch runs as it would over storage that fits it.
 """
 
 import torch
@@ -79,9 +83,13 @@ _GENERIC_SPLIT_OVERHEAD = 128
 _GENERIC_SPLIT_WAVES = 3
 # Keys of the prompt segment AOTI compile times the generic kernel's tiles on.
 _TIMING_KEYS = 32768
-# Bytes of the BF16 scratch's K and V, so the longest context it serves:
-# 128k rows at 2 KV heads of 128. Its offsets fit int32.
-_SCRATCH_BYTES = 1 << 27
+# Bytes the BF16 scratch's K and V take at most: a row per storage row, up to
+# 2M rows at 2 KV heads of 128 (1 GiB over 1M rows), paid by every prompt step
+# over such storage. K and V hold at most 2^29 elements each, so offsets fit
+# int32. Larger storage runs a longer segment in windows of that many rows,
+# which also holds FP32 partials of T * H_q * (D + 2) values (65 MiB at T 4096,
+# H_q 32, D 128).
+_SCRATCH_BYTES = 1 << 31
 _SCRATCH_BLOCK_N = 64
 
 
@@ -128,14 +136,15 @@ def _generic_plan(
 
 
 @triton.jit
-def _scratch_segment(seg_q_len, seg_keys, offs_s, SCRATCH_ROWS):
+def _scratch_segment(seg_q_len, seg_keys, offs_s, SCRATCH_KEYS):
     """The segment the step's BF16 scratch holds, or -1: the first with the
     most rows if it has several (the generic kernel's) and its keys (the
-    `seg_keys` it sees) fit. Takes them loaded (see _generic_plan)."""
+    `seg_keys` it sees) fit in the scratch's windows. Takes them loaded (see
+    _generic_plan)."""
     longest = tl.max(seg_q_len, 0)
     first = tl.min(tl.where(seg_q_len == longest, offs_s, offs_s.shape[0]), 0)
     keys = tl.sum(tl.where(offs_s == first, seg_keys, 0), 0)
-    return tl.where((longest > 1) & (keys <= SCRATCH_ROWS), first, -1)
+    return tl.where((longest > 1) & (keys <= SCRATCH_KEYS), first, -1)
 
 
 @triton.jit
@@ -160,6 +169,7 @@ def _generic_tile(  # noqa: C901
     stride_ot,
     sm_scale,
     rows_available,
+    base,
     tiles,
     total,
     tile,
@@ -179,10 +189,14 @@ def _generic_tile(  # noqa: C901
     KV_FORMAT: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
     SCRATCH: tl.constexpr,
+    WINDOW_KEYS: tl.constexpr,
 ):
     """Query tile `tile` of the step, for this program's KV head. MODE 0
     attends all of its keys, MODE 1 its split-th chunk into a partial, and
-    MODE 2 merges its partials."""
+    MODE 2 merges its partials. With WINDOW_KEYS, the scratch holds only the
+    keys [base, base + WINDOW_KEYS): MODE 1 sweeps the split-th chunk of its
+    keys there and adds it to the partial the previous windows left. The
+    first window writes every partial."""
     # The scratch's offsets fit int32 (see _SCRATCH_BYTES), which keeps the
     # key loop's index 32-bit.
     if SCRATCH != 1:
@@ -252,7 +266,11 @@ def _generic_tile(  # noqa: C901
         else:
             # Keys at or past rows_available are never read, whatever kv_end.
             stop = tl.minimum(stop, rows_available)
+        if WINDOW_KEYS > 0:
+            start = tl.maximum(start, base)
+            stop = tl.minimum(stop, base + WINDOW_KEYS)
         if MODE == 1:
+            # A window splits its own keys, so each keeps all splits busy.
             chunk = tl.cdiv(tl.cdiv(tl.maximum(stop - start, 0), splits), BLOCK_N)
             start += split * chunk * BLOCK_N
             stop = tl.minimum(start + chunk * BLOCK_N, stop)
@@ -271,6 +289,17 @@ def _generic_tile(  # noqa: C901
         m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        if WINDOW_KEYS > 0:
+            touched = (start < stop) | (base == 0)
+            held = (first + split * step) * BLOCK_M + offs_m
+            resume = tl.broadcast_to((base > 0) & touched, [BLOCK_M])
+            m_i = tl.load(M_part_ptr + held, mask=resume, other=-float("inf"))
+            l_i = tl.load(L_part_ptr + held, mask=resume, other=0.0)
+            acc = tl.load(
+                O_part_ptr + held[:, None] * HEAD_DIM + offs_d[None, :],
+                mask=(resume & (m_i > -float("inf")))[:, None],
+                other=0.0,
+            )
         if KV_FORMAT == _BF16:
             k_base = K_ptr + col * stride_kc + h_kv * stride_kh
             v_base = V_ptr + col * stride_vc + h_kv * stride_vh
@@ -285,6 +314,8 @@ def _generic_tile(  # noqa: C901
             if RING > 0:
                 rows = offs_n % RING
                 n_valid &= rows < rows_available
+            elif WINDOW_KEYS > 0:
+                rows = offs_n - base
             else:
                 rows = offs_n
             k = _load_kv_tile(
@@ -315,13 +346,22 @@ def _generic_tile(  # noqa: C901
     if MODE == 1:
         part = (first + split * step) * BLOCK_M + offs_m
         # A split that saw no key leaves its partial unread (see the merge).
+        written = m_i > -float("inf")
+        if WINDOW_KEYS > 0:
+            written &= touched
         tl.store(
             O_part_ptr + part[:, None] * HEAD_DIM + offs_d[None, :],
             acc,
-            mask=(m_i > -float("inf"))[:, None],
+            mask=written[:, None],
         )
-        tl.store(M_part_ptr + part, m_i)
-        tl.store(L_part_ptr + part, l_i)
+        if WINDOW_KEYS > 0:
+            # A window the split does not meet leaves its partial as it is.
+            kept = tl.broadcast_to(touched, [BLOCK_M])
+            tl.store(M_part_ptr + part, m_i, mask=kept)
+            tl.store(L_part_ptr + part, l_i, mask=kept)
+        else:
+            tl.store(M_part_ptr + part, m_i)
+            tl.store(L_part_ptr + part, l_i)
     else:
         out = acc * tl.where(l_i > 0, 1.0 / l_i, 0.0)[:, None]
         tl.store(
@@ -353,6 +393,7 @@ def _sdpa_varlen_kernel(
     stride_ot,
     sm_scale,
     rows_available,
+    base,
     NUM_SEGMENTS: tl.constexpr,
     BLOCK_S: tl.constexpr,
     SPLIT: tl.constexpr,
@@ -372,13 +413,16 @@ def _sdpa_varlen_kernel(
     KV_FORMAT: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
     SCRATCH: tl.constexpr,
-    SCRATCH_ROWS: tl.constexpr,
+    SCRATCH_KEYS: tl.constexpr,
+    WINDOW_KEYS: tl.constexpr,
 ):
     # The grid spans the step's tiles rather than every segment times the
     # widest. A split step runs twice: the SPLIT launch's programs loop over
     # its (tile, split) partials, then the other merges each tile's. SCRATCH
     # 1 takes only the segment whose keys the BF16 scratch (K_ptr / V_ptr)
-    # holds, 2 every other one, 0 all of them.
+    # holds, 2 every other one, 0 all of them. With WINDOW_KEYS, the scratch
+    # holds the window at base of a segment with more keys: every tile runs
+    # as split partials, and the last launch merges them.
     sm_scale = sm_scale.to(tl.float32)
     pid0 = tl.program_id(0)
     offs_s = tl.arange(0, BLOCK_S)
@@ -399,12 +443,12 @@ def _sdpa_varlen_kernel(
     )
     if SCRATCH > 0:
         # The split count stays the whole step's, as one pass would plan it.
-        scratch = offs_s == _scratch_segment(
-            seg_q_len,
-            tl.minimum(seg_kv_end, rows_available),
-            offs_s,
-            SCRATCH_ROWS,
-        )
+        seg_keys = tl.minimum(seg_kv_end, rows_available)
+        scratch = offs_s == _scratch_segment(seg_q_len, seg_keys, offs_s, SCRATCH_KEYS)
+        if WINDOW_KEYS > 0:
+            # A segment of at most one window's keys takes the unwindowed
+            # pass, and a window past the segment's keys has no work.
+            scratch &= seg_keys > tl.maximum(base, WINDOW_KEYS)
         if SCRATCH == 1:
             seg_q_len = tl.where(scratch, seg_q_len, 0)
         else:
@@ -423,6 +467,8 @@ def _sdpa_varlen_kernel(
         )
     if SPLIT:
         n_parts = tl.where(splits > 1, splits * total, 0)
+        if WINDOW_KEYS > 0:
+            n_parts = splits * total
         for item in tl.range(pid0, n_parts, tl.num_programs(0)):
             _generic_tile(
                 Q_ptr,
@@ -445,6 +491,7 @@ def _sdpa_varlen_kernel(
                 stride_ot,
                 sm_scale,
                 rows_available,
+                base,
                 tiles,
                 total,
                 item % total,
@@ -464,9 +511,10 @@ def _sdpa_varlen_kernel(
                 KV_FORMAT,
                 ROW_WIDTH,
                 SCRATCH,
+                WINDOW_KEYS,
             )
     elif pid0 < total:
-        if splits > 1:
+        if (splits > 1) or (WINDOW_KEYS > 0):
             _generic_tile(
                 Q_ptr,
                 K_ptr,
@@ -488,6 +536,7 @@ def _sdpa_varlen_kernel(
                 stride_ot,
                 sm_scale,
                 rows_available,
+                base,
                 tiles,
                 total,
                 pid0,
@@ -507,6 +556,7 @@ def _sdpa_varlen_kernel(
                 KV_FORMAT,
                 ROW_WIDTH,
                 SCRATCH,
+                WINDOW_KEYS,
             )
         else:
             _generic_tile(
@@ -530,6 +580,7 @@ def _sdpa_varlen_kernel(
                 stride_ot,
                 sm_scale,
                 rows_available,
+                base,
                 tiles,
                 total,
                 pid0,
@@ -549,6 +600,7 @@ def _sdpa_varlen_kernel(
                 KV_FORMAT,
                 ROW_WIDTH,
                 SCRATCH,
+                WINDOW_KEYS,
             )
 
 
@@ -564,16 +616,19 @@ def _sdpa_varlen_scratch_kernel(
     stride_vr,
     stride_vc,
     rows_available,
+    base,
     NUM_SEGMENTS: tl.constexpr,
     BLOCK_S: tl.constexpr,
     SCRATCH_ROWS: tl.constexpr,
+    SCRATCH_KEYS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     KV_FORMAT: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
 ):
     # Program (p, h_kv) decodes every p-th block of BLOCK_N keys of the
-    # scratch segment, head h_kv, into the [SCRATCH_ROWS, H_kv, D] scratch.
+    # scratch segment, head h_kv, into the [SCRATCH_ROWS, H_kv, D] scratch;
+    # over more rows, those of its window at base.
     offs_s = tl.arange(0, BLOCK_S)
     s_valid = offs_s < NUM_SEGMENTS
     # Keys at or past rows_available are never read, whatever kv_end.
@@ -584,23 +639,28 @@ def _sdpa_varlen_scratch_kernel(
         tl.load(Info_ptr + offs_s * 4 + 1, mask=s_valid, other=0),
         seg_keys,
         offs_s,
-        SCRATCH_ROWS,
+        SCRATCH_KEYS,
     )
     stride_kr = stride_kr.to(tl.int64)
     stride_vr = stride_vr.to(tl.int64)
     if seg >= 0:
         col = tl.load(Info_ptr + seg * 4 + 2)
         end = tl.sum(tl.where(offs_s == seg, seg_keys, 0), 0)
+        lo = tl.program_id(0) * BLOCK_N
+        if SCRATCH_KEYS > SCRATCH_ROWS:
+            end = tl.minimum(end, base + SCRATCH_ROWS)
+            lo += base
         h_kv = tl.program_id(1)
         k_base = K_ptr + col * stride_kc + h_kv * ROW_WIDTH
         v_base = V_ptr + col * stride_vc + h_kv * ROW_WIDTH
         offs_d = tl.arange(0, HEAD_DIM)
-        for n0 in tl.range(
-            tl.program_id(0) * BLOCK_N, end, tl.num_programs(0) * BLOCK_N
-        ):
+        for n0 in tl.range(lo, end, tl.num_programs(0) * BLOCK_N):
             offs_n = n0 + tl.arange(0, BLOCK_N)
             n_valid = offs_n < end
-            out = (offs_n[:, None] * tl.num_programs(1) + h_kv) * HEAD_DIM
+            rows = offs_n
+            if SCRATCH_KEYS > SCRATCH_ROWS:
+                rows -= base
+            out = (rows[:, None] * tl.num_programs(1) + h_kv) * HEAD_DIM
             out += offs_d[None, :]
             k = _load_kv_tile(
                 k_base, offs_n, n_valid, stride_kr, BLOCK_N, HEAD_DIM, KV_FORMAT
@@ -1172,7 +1232,10 @@ def _timing_step(args):
     rows), over storage of only those rows (a declared capacity can be
     millions). A step of more tokens than the storage has rows ends past
     them; the kernels read only the rows ``available`` names. A pass over the
-    segments other than the scratch's is timed on a segment it covers itself."""
+    segments other than the scratch's is timed on a segment it covers itself,
+    and the scratch's windows as the pass over one window of those keys: a
+    segment that fits a window keeps the pick it had, and the windows take it
+    too (on H100 its ranking of the two scratch tiles holds over windows)."""
     query, key = args["query"], args["key"]
     t = _size_hint(query.shape[2])
     rows = _size_hint(key.shape[0])
@@ -1192,7 +1255,51 @@ def _timing_step(args):
     }
     if args.get("scratch") == 2:
         step["scratch_rows"] = 0
+    if args.get("windows", 1) > 1:
+        step.update(
+            windows=1,
+            stored_key=None,
+            stored_value=None,
+            scratch_key=None,
+            scratch_value=None,
+        )
     return step
+
+
+def _launch_scratch(
+    stored_key, stored_value, k_scratch, v_scratch, seq_info, available, base
+):
+    """Decodes the scratch segment's keys [base, base + rows of the scratch)
+    from q4_gs32_zpf16 ``stored_key``/``stored_value`` into the BF16
+    ``[rows, H_kv, D]`` scratch, at most ``available`` (see
+    ``_sdpa_varlen_scratch_kernel``)."""
+    scratch_rows, Hkv, D = k_scratch.shape
+    num_segments = seq_info.shape[0]
+    # Two waves of programs, as the decode kernel's.
+    wrap_triton(_sdpa_varlen_scratch_kernel)[
+        (triton.cdiv(_DECODE_WAVES * _sm_count(k_scratch.device), Hkv), Hkv)
+    ](
+        stored_key,
+        stored_value,
+        k_scratch,
+        v_scratch,
+        seq_info,
+        stored_key.stride(0),
+        stored_key.stride(1),
+        stored_value.stride(0),
+        stored_value.stride(1),
+        available,
+        base,
+        NUM_SEGMENTS=num_segments,
+        BLOCK_S=triton.next_power_of_2(num_segments),
+        SCRATCH_ROWS=scratch_rows,
+        SCRATCH_KEYS=triton.cdiv(available, scratch_rows) * scratch_rows,
+        BLOCK_N=_SCRATCH_BLOCK_N,
+        HEAD_DIM=D,
+        KV_FORMAT=KV_FORMAT_Q4_GS32_ZPF16,
+        ROW_WIDTH=stored_key.shape[3],
+        num_warps=4,
+    )
 
 
 @autotune_launch_param("choice", (0, 1), timing_inputs=_timing_step)
@@ -1212,6 +1319,11 @@ def _launch_generic(
     kv_format,
     scratch,
     scratch_rows,
+    windows,
+    stored_key,
+    stored_value,
+    scratch_key,
+    scratch_value,
     tiles,
     *,
     choice,
@@ -1220,14 +1332,24 @@ def _launch_generic(
     (those of ``scratch`` mode, see ``_sdpa_varlen_kernel``) with the generic
     kernel at ``tiles[choice]`` (see ``_generic_tiles``): of two candidates,
     the faster on the device at AOTI compile, else the first. With one
-    candidate the caller passes ``choice=0``."""
+    candidate the caller passes ``choice=0``. The scratch's pass over
+    ``windows`` > 1 windows of ``scratch_rows`` keys finds the first decoded
+    into ``key``/``value``, views of ``scratch_key``/``scratch_value``, and
+    decodes each later one from ``stored_key``/``stored_value`` there."""
     _, Hq, T, D = query.shape
     Hkv = key.shape[2]
     num_segments = seq_info.shape[0]
     block_m, block_n, num_warps, per_sm = tiles[choice]
     wave_ctas = per_sm * _sm_count(query.device)
     split_tiles = triton.cdiv(_GENERIC_SPLIT_WAVES * wave_ctas, Hkv)
+    n_tiles = triton.cdiv(T * (Hq // Hkv), block_m) + torch.sym_min(
+        num_segments, T // 2
+    )
+    windowed = scratch == 1 and windows > 1
     slots = (split_tiles * Hkv, block_m)
+    if windowed:
+        # Every tile runs as split partials, unsplit ones as a single split.
+        slots = (torch.sym_max(split_tiles, n_tiles) * Hkv, block_m)
     o_part = torch.empty(slots + (D,), device=query.device, dtype=torch.float32)
     m_part = torch.empty(slots, device=query.device, dtype=torch.float32)
     l_part = torch.empty(slots, device=query.device, dtype=torch.float32)
@@ -1235,14 +1357,36 @@ def _launch_generic(
     # the unsplit launch; the SPLIT launch is one wave. It writes only
     # partials: given out, Inductor would zero-fill a copy of it for that
     # launch alone.
-    for split, n, o in (
+    launches = (
         (True, triton.cdiv(wave_ctas, Hkv), query.new_empty(0)),
-        (
-            False,
-            triton.cdiv(T * (Hq // Hkv), block_m) + torch.sym_min(num_segments, T // 2),
-            out,
-        ),
-    ):
+        (False, n_tiles, out),
+    )
+    # (launch, window base, window keys, scratch keys). A scratch segment of
+    # at most one window's keys runs as over storage that fits the scratch.
+    # Over windows, each window's SPLIT launch adds its keys to a longer one's
+    # partials, and the other merges them after the last.
+    keys = scratch_rows * windows
+    plan = [(x, 0, 0, scratch_rows if windowed else keys) for x in launches]
+    if windowed:
+        plan += [
+            (launches[0], w * scratch_rows, scratch_rows, keys) for w in range(windows)
+        ]
+        plan += [(launches[1], 0, scratch_rows, keys)]
+    for (split, n, o), base, window_keys, scratch_keys in plan:
+        if base > 0:
+            _launch_scratch(
+                stored_key,
+                stored_value,
+                scratch_key,
+                scratch_value,
+                seq_info,
+                available,
+                base,
+            )
+            # Views of the decoded scratch, so the next launch reads it after.
+            key, value = (
+                x[:, None].expand(key.shape) for x in (scratch_key, scratch_value)
+            )
         wrap_triton(_sdpa_varlen_kernel)[(n, Hkv)](
             query,
             key,
@@ -1264,6 +1408,7 @@ def _launch_generic(
             out.stride(2),
             scale,
             available,
+            base,
             NUM_SEGMENTS=num_segments,
             BLOCK_S=triton.next_power_of_2(num_segments),
             SPLIT=split,
@@ -1283,7 +1428,8 @@ def _launch_generic(
             KV_FORMAT=kv_format,
             ROW_WIDTH=key.shape[3],
             SCRATCH=scratch,
-            SCRATCH_ROWS=scratch_rows,
+            SCRATCH_KEYS=scratch_keys,
+            WINDOW_KEYS=window_keys,
             num_warps=num_warps,
             num_stages=2,
         )
@@ -1523,10 +1669,16 @@ def sdpa_varlen(  # noqa: C901
         out = torch.zeros_like(query)
         # A full-history q4_gs32_zpf16 layer runs its scratch segment (see the module
         # docstring) as BF16 over the scratch, then the other segments.
-        passes = [(0, key, value, kv_format)]
-        scratch_rows = 0
+        passes = [(0, key, value, kv_format, None)]
+        scratch_rows, windows = 0, 1
         if kv_format == KV_FORMAT_Q4_GS32_ZPF16 and not window and not ring:
             scratch_rows = min(available, _SCRATCH_BYTES // (4 * Hkv * D))
+        if 0 < scratch_rows < available:
+            # Windows start on a key tile of every scratch tile, so a tile's
+            # keys meet the same key tiles as in one pass.
+            block_n = max(n for _, n, _, _ in _generic_tiles(KV_FORMAT_BF16, D, True))
+            scratch_rows -= scratch_rows % max(block_n, _SCRATCH_BLOCK_N)
+            windows = triton.cdiv(available, scratch_rows)
         if scratch_rows > 0:
             k_scratch, v_scratch = (
                 torch.empty(
@@ -1534,42 +1686,22 @@ def sdpa_varlen(  # noqa: C901
                 )
                 for _ in range(2)
             )
-            # Two waves of programs, as the decode kernel's.
-            wrap_triton(_sdpa_varlen_scratch_kernel)[
-                (triton.cdiv(_DECODE_WAVES * _sm_count(query.device), Hkv), Hkv)
-            ](
-                key,
-                value,
-                k_scratch,
-                v_scratch,
-                seq_info,
-                key.stride(0),
-                key.stride(1),
-                value.stride(0),
-                value.stride(1),
-                available,
-                NUM_SEGMENTS=num_segments,
-                BLOCK_S=triton.next_power_of_2(num_segments),
-                SCRATCH_ROWS=scratch_rows,
-                BLOCK_N=_SCRATCH_BLOCK_N,
-                HEAD_DIM=D,
-                KV_FORMAT=kv_format,
-                ROW_WIDTH=row_width,
-                num_warps=4,
-            )
+            _launch_scratch(key, value, k_scratch, v_scratch, seq_info, available, 0)
+            stored = (key, value, k_scratch, v_scratch) if windows > 1 else None
             # Every column reads the one scratch.
             k_scratch, v_scratch = (
                 x[:, None].expand(scratch_rows, key.shape[1], Hkv, D)
                 for x in (k_scratch, v_scratch)
             )
             passes = [
-                (1, k_scratch, v_scratch, KV_FORMAT_BF16),
-                (2, key, value, kv_format),
+                (1, k_scratch, v_scratch, KV_FORMAT_BF16, stored),
+                (2, key, value, kv_format, None),
             ]
-        for mode, k, v, tile_format in passes:
+        for mode, k, v, tile_format, stored in passes:
             tiles = _generic_tiles(tile_format, D, mode == 1)
             args = (query, k, v, out, seq_info, scale, available, *mask)
-            args += (tile_format, mode, scratch_rows, tiles)
+            args += (tile_format, mode, scratch_rows, windows)
+            args += (*(stored or (None,) * 4), tiles)
             if len(tiles) > 1:
                 _launch_generic(*args)
             else:
