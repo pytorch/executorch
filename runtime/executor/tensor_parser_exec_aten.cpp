@@ -294,12 +294,13 @@ ET_NODISCARD Result<void*> getTensorDataPtr(
       // Look up tensor in named data map.
       ET_CHECK_OR_RETURN_ERROR(
           named_data_map != nullptr,
-          InvalidExternalData,
-          "Cannot retrieve external tensor with fqn: %s. The named_data_map is null; most likely no external .ptd file was provided.",
+          NotFound,
+          "Tensor %s is in a .ptd file, but no .ptd data was provided",
           fqn);
       Result<const TensorLayout> tensor_layout_res =
           named_data_map->get_tensor_layout(fqn);
       if (!tensor_layout_res.ok()) {
+        ET_LOG(Error, "Failed to get metadata for key %s", fqn);
         return tensor_layout_res.error();
       }
       const TensorLayout& tensor_layout = tensor_layout_res.get();
