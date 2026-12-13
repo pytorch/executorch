@@ -246,11 +246,11 @@ MuseGlimmerPreparedInput::Backing::Backing(
     return;
   images_.reserve(images.size());
   for (auto& item : images)
-    images_.push_back({item.grid, item.span, {}, std::move(item.image)});
+    images_.push_back({item.grid, item.span, {}, std::move(item.image), {}});
   valid_ = validate_structure();
   if (valid_) {
     for (auto& item : images_)
-      item.key = image_key(std::get<MuseGlimmerRGBImage>(item.data), item.grid);
+      item.key = image_key(*item.rgb, item.grid);
   }
 }
 
@@ -313,7 +313,7 @@ bool MuseGlimmerPreparedInput::Backing::validate_structure() const {
   size_t end = 0;
   for (const auto& item : images_) {
     const auto& span = item.span;
-    const auto& rgb = std::get<MuseGlimmerRGBImage>(item.data);
+    const auto& rgb = *item.rgb;
     if (span.offset < end || span.offset > tokens.size() || !span.size ||
         span.size > tokens.size() - span.offset ||
         !consume_image_pixels(rgb.width, rgb.height, rgb.rgb.size(), remaining))

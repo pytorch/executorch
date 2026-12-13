@@ -45,12 +45,14 @@ runtime::Result<int64_t> check_vision_abi(
 } // namespace muse_glimmer_abi
 
 // The program's embed_text and, when the spec has vision, vision_encoder:
-// prepared slices become one host [1, rows, hidden] tensor of decoder inputs.
+// prepared slices become one host [1, rows, hidden] tensor of decoder inputs,
+// or, with `device_embeddings`, a plan of their tokens and device image rows.
 class MuseGlimmerModelEmbeddings final {
  public:
   MuseGlimmerModelEmbeddings(
       std::shared_ptr<const MuseGlimmerPreparationSpec> spec,
-      std::string pos_embed_path);
+      std::string pos_embed_path,
+      bool device_embeddings = false);
 
   runtime::Error initialize(Module& module);
   bool accepts(const batching::PreparedInput& input) const {
@@ -61,11 +63,18 @@ class MuseGlimmerModelEmbeddings final {
   runtime::Result<TensorPtr> materialize(
       Module& module,
       const std::vector<batching::Input>& inputs);
+  // Encodes images on the device; the executor embeds the token rows.
+  runtime::Result<MuseGlimmerMaterializer::Rows> plan(
+      const std::vector<batching::Input>& inputs);
 
  private:
+  runtime::Result<PreparedMuseGlimmerImage> encode(
+      const MuseGlimmerRGBImage& image);
+
   std::shared_ptr<const MuseGlimmerPreparationSpec> spec_;
   MuseGlimmerMaterializer materializer_;
   std::string pos_embed_path_;
+  const bool device_embeddings_;
   std::mutex vision_mutex_;
   std::unique_ptr<MuseGlimmerVisionRuntime> vision_;
 };

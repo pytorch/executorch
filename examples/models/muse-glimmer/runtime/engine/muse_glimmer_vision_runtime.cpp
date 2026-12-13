@@ -23,6 +23,9 @@
 
 #ifdef EXECUTORCH_BUILD_CUDA
 #include <cuda_runtime.h>
+#include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
+#include <executorch/extension/cuda/device_guard.h>
 #endif
 
 #define STBI_ONLY_JPEG
@@ -416,10 +419,13 @@ MuseGlimmerVisionRuntime::prepare_decoded_image(
     ET_LOG(Error, "Muse Glimmer vision_encoder execution failed");
     return outputs.error();
   }
-  const double vision_encoder_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - encoder_start)
-          .count();
+  const auto elapsed_ms = [&] {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - encoder_start)
+        .count();
+  };
+  // Host outputs are complete: the backend waited to copy them back.
+  const double vision_encoder_ms = elapsed_ms();
   if (outputs->size() != 1 || !(*outputs)[0].isTensor()) {
     ET_LOG(Error, "Muse Glimmer vision_encoder must return exactly one tensor");
     return Error::InvalidProgram;
@@ -457,6 +463,80 @@ MuseGlimmerVisionRuntime::prepare_decoded_image(
   prepared.num_soft_tokens = inputs.num_soft_tokens;
   prepared.hidden_dim = config_.expected_hidden_dim;
   prepared.vision_encoder_ms = vision_encoder_ms;
+  if (config_.device_embeddings) {
+#ifdef EXECUTORCH_BUILD_CUDA
+    if (embeddings.device_type() != executorch::aten::DeviceType::CUDA ||
+        embeddings.strides()[2] != 1 ||
+        embeddings.strides()[1] != config_.expected_hidden_dim) {
+      ET_LOG(Error, "Muse Glimmer vision_encoder must return dense CUDA rows");
+      return Error::InvalidProgram;
+    }
+    using ::executorch::extension::cuda::CudaAllocator;
+    int current = -1;
+    if (const auto status = cudaGetDevice(&current); status != cudaSuccess) {
+      ET_LOG(
+          Error,
+          "Muse Glimmer vision: cudaGetDevice failed: %s",
+          cudaGetErrorString(status));
+      return Error::Internal;
+    }
+    const auto device =
+        static_cast<executorch::runtime::etensor::DeviceIndex>(current);
+    const auto stream =
+        ::executorch::extension::cuda::getCallerStream().value_or(
+            cudaStreamPerThread);
+    const size_t bytes = static_cast<size_t>(num_values) * sizeof(uint16_t);
+    ET_ASSIGN_OR_RETURN(
+        rows, CudaAllocator::allocate_async(bytes, device, stream));
+    // The last owner may be on any thread; a stream-ordered free does not wait
+    // for the device.
+    prepared.device_embeddings = make_tensor_ptr(
+        {1,
+         static_cast<executorch::aten::SizesType>(inputs.num_soft_tokens),
+         static_cast<executorch::aten::SizesType>(config_.expected_hidden_dim)},
+        rows,
+        config_.activation_dtype,
+        executorch::aten::Device(executorch::aten::DeviceType::CUDA, device),
+        executorch::aten::TensorShapeDynamism::STATIC,
+        [device](void* data) {
+          // On the rows' device, whose per-thread stream frees them.
+          const auto guard =
+              ::executorch::extension::cuda::CUDAGuard::create(device);
+          if (!guard.ok()) {
+            ET_LOG(
+                Error,
+                "Muse Glimmer vision: cannot select CUDA device %d to free "
+                "image rows; leaking them",
+                static_cast<int>(device));
+            return;
+          }
+          CudaAllocator::deallocate_async(data, device, cudaStreamPerThread);
+        });
+    // Before another method reuses the encoder's output, and finished before
+    // the rows can be released.
+    auto status = cudaMemcpyAsync(
+        rows,
+        embeddings.const_data_ptr(),
+        bytes,
+        cudaMemcpyDeviceToDevice,
+        stream);
+    if (status == cudaSuccess) {
+      status = cudaStreamSynchronize(stream);
+    }
+    if (status != cudaSuccess) {
+      ET_LOG(
+          Error,
+          "Muse Glimmer vision: copying the encoder's rows failed: %s",
+          cudaGetErrorString(status));
+      return Error::Internal;
+    }
+    // Device outputs are complete only after this synchronize.
+    prepared.vision_encoder_ms = elapsed_ms();
+    return prepared;
+#else
+    return Error::NotSupported;
+#endif
+  }
   prepared.embeddings.resize(static_cast<size_t>(num_values));
   ET_CHECK_OK_OR_RETURN_ERROR(copy_tensor_to_host(
       embeddings,

@@ -53,6 +53,7 @@ from executorch.backends.cuda.triton.kernels.quant_kv import (
 from executorch.examples.models.muse_glimmer.export.export_solo import (
     batched_sequence_manifest,
     cell_manifest,
+    device_residency,
     export_and_lower,
     export_cuda_batching,
     load_prequantized_model,
@@ -629,6 +630,31 @@ def _q4_gs32_zpf16_update(update):
     return lambda input_pos, k, v: update(input_pos, held(k), held(v))
 
 
+class DeviceResidencyTest(unittest.TestCase):
+    """Device embeddings keep image prompt rows on the device end to end."""
+
+    def test_device_embeddings_skip_the_row_copies(self) -> None:
+        forwards = ["forward_1", "forward_others", "forward_from_embeddings"]
+        for device_sampling in (False, True):
+            with self.subTest(device_sampling=device_sampling):
+                host = device_residency(forwards, device_sampling)
+                device = device_residency(
+                    forwards, device_sampling, device_embeddings=True
+                )
+                prefill = device["forward_from_embeddings"]
+                self.assertTrue(prefill.skip_h2d_for_method_inputs)
+                self.assertEqual(prefill.skip_d2h_for_method_outputs, device_sampling)
+                self.assertFalse(
+                    host["forward_from_embeddings"].skip_h2d_for_method_inputs
+                )
+                for name in ("embed_text", "vision_encoder"):
+                    self.assertNotIn(name, host)
+                    self.assertTrue(device[name].skip_d2h_for_method_outputs)
+                    self.assertFalse(device[name].skip_h2d_for_method_inputs)
+                for name in ("forward_1", "forward_others"):
+                    self.assertEqual(device[name], host[name])
+
+
 class BatchingExportTest(unittest.TestCase):
     MAX_STEP = 16
     FORWARD_SIZES = (1, 2, 4, 8)
@@ -656,6 +682,7 @@ class BatchingExportTest(unittest.TestCase):
             build_mmproj_gguf,
         )
         from executorch.exir.lowered_backend_module import get_lowered_submodules
+        from executorch.exir.schema import DeviceType
 
         with (
             tempfile.TemporaryDirectory() as ckpt_dir,
@@ -699,6 +726,21 @@ class BatchingExportTest(unittest.TestCase):
                 {s.key: s.value for s in others}[OFFGRAPH_KV_COMPILE_SPEC],
             )
             self.assertEqual(specs[OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC], b"1:0")
+            # A GGUF-target Solo export assembles image prompts on the device.
+            plans = {p.name: p for p in program.executorch_program.execution_plan}
+            for name, values in (
+                ("forward_from_embeddings", plans["forward_from_embeddings"].inputs),
+                ("embed_text", plans["embed_text"].outputs),
+                ("vision_encoder", plans["vision_encoder"].outputs),
+            ):
+                self.assertEqual(
+                    {
+                        plans[name].values[i].val.extra_tensor_info.device_type
+                        for i in values
+                    },
+                    {DeviceType.CUDA},
+                    name,
+                )
             for name in ("embed_text", "vision_encoder"):
                 sub = get_lowered_submodules(
                     program.exported_program(name).graph_module

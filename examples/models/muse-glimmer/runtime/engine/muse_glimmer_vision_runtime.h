@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <executorch/extension/module/module.h>
+#include <executorch/extension/tensor/tensor_ptr.h>
 #include <executorch/runtime/core/result.h>
 #include <executorch/runtime/core/span.h>
 
@@ -69,6 +70,9 @@ struct PreparedMuseGlimmerImage {
   int64_t num_soft_tokens = 0;
   int64_t hidden_dim = 0;
   double vision_encoder_ms = 0.0;
+  // Set instead of `embeddings` by a runtime that keeps device rows:
+  // [1, num_soft_tokens, hidden_dim] in the CUDA memory it owns.
+  TensorPtr device_embeddings;
 };
 
 struct MuseGlimmerVisionRuntimeConfig {
@@ -82,6 +86,8 @@ struct MuseGlimmerVisionRuntimeConfig {
   size_t max_encoded_bytes = 32 * 1024 * 1024;
   int32_t max_image_dimension = 32768;
   int64_t max_image_pixels = 64 * 1024 * 1024;
+  // For a vision_encoder that returns device rows: keep them on the device.
+  bool device_embeddings = false;
 };
 
 class MuseGlimmerVisionRuntime final {
