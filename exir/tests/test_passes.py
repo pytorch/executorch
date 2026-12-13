@@ -380,7 +380,9 @@ class TestPasses(unittest.TestCase):
         self.assertEqual(
             count(CopyOfAnotherUpdate(), (x, x.clone()), "aten_copy_default"), 2
         )
-        self.assertEqual(count(PlainCopy(), (x, x.clone()), "aten_copy_default"), 2)
+        # Nothing in PlainCopy has a decomposition, so to_edge_transform_and_lower
+        # does not retrace it and adds no second copy writing x back.
+        self.assertEqual(count(PlainCopy(), (x, x.clone()), "aten_copy_default"), 1)
         self.assertEqual(count(CastingCopy(), (x,), "aten_copy_default"), 1)
 
     def test_redundant_slice_copy_removal(self) -> None:
