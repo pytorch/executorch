@@ -30,6 +30,11 @@ endif()
 if(NOT DEFINED GGML_CUDA_GRAPHS)
   set(GGML_CUDA_GRAPHS_DEFAULT ON)
 endif()
+# The engine runs each host on one GPU, and ggml uses NCCL only to reduce across
+# GPUs.
+if(NOT DEFINED GGML_CUDA_NCCL)
+  set(GGML_CUDA_NCCL OFF)
+endif()
 # ggml builds backend modules only as shared libraries; they and ggml's own
 # libraries are shared, and the modules are collected in one directory, also
 # under multi-config generators, which the tests run in; other binaries take its
