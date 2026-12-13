@@ -156,6 +156,10 @@ template preserves developer messages and assistant commentary with tool calls.
 It does not fall back to a
 legacy worker or DFlash.
 
+`--hf-tokenizer` loads the Hugging Face tokenizer with transformers. Muse
+Glimmer's tokenizer config names `TokenizersBackend`, which needs transformers 5
+or newer; with transformers 4 the launcher refuses at startup.
+
 Send `"stream": true` for streaming responses. The MG parser removes model
 framing and emits `reasoning_content` and `content` incrementally. Optional ATEM
 tool parsing is enabled with `--tool-parser atem`. Reasoning preceding tool calls
