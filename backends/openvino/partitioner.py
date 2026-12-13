@@ -6,11 +6,11 @@
 
 # mypy: disable-error-code=import-not-found
 
-from collections import Counter
 from typing import Callable, final, List, Optional, Tuple
 
 import torch
 from executorch.backends.openvino.preprocess import (
+    _copy_source,
     _inference_precision,
     OpenvinoBackend,
 )
@@ -28,13 +28,6 @@ from openvino.frontend.pytorch.torchdynamo.op_support import (  # type: ignore[i
 from torch.export.exported_program import ExportedProgram
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
 from torch.fx.passes.operator_support import OperatorSupportBase
-
-# OpenVINO converts these to nothing, so their output is their input.
-_COPY_OPS = {
-    "aten.alias_copy.default",
-    "aten.clone.default",
-    "dim_order_ops._clone_dim_order.default",
-}
 
 # The runtime binds outputs of these types, and the CPU plugin computes 64-bit
 # types in 32 bits, so only copies of these types can return a constant.
@@ -63,14 +56,6 @@ def _reads_only_bool(node: torch.fx.Node) -> bool:
     vals = [n.meta.get("val") for n in node.all_input_nodes]
     tensors = [val for val in vals if isinstance(val, torch.Tensor)]
     return bool(tensors) and all(t.dtype == torch.bool for t in tensors)
-
-
-def _copy_source(node: torch.fx.Node) -> Optional[torch.fx.Node]:
-    """The node's input, if OpenVINO returns that input as the node's output."""
-    if isinstance(node.target, str) or node.target.__name__ not in _COPY_OPS:
-        return None
-    source = node.args[0]
-    return source if isinstance(source, torch.fx.Node) else None
 
 
 def _constants(program: ExportedProgram) -> set[torch.fx.Node]:
@@ -109,9 +94,7 @@ def _remove_copies_of_inputs(
     Copies used only inside the partition stay. A copy of a constant that only
     this partition reads stays too, since the constant is not a partition
     input. Such a copy still leaves when its type is not in dtypes, the types
-    OpenVINO can return, or when another output also returns that constant,
-    since OpenVINO's PyTorch frontend cannot convert two outputs of one
-    constant.
+    OpenVINO can return.
     """
 
     def copied(node: torch.fx.Node) -> Optional[torch.fx.Node]:
@@ -128,14 +111,12 @@ def _remove_copies_of_inputs(
             for node in partition.nodes
             if any(user not in partition.nodes for user in node.users)
         }
-        returns = Counter(outputs.values())
         leaving = [
             node
             for node, source in outputs.items()
             if source is not None
             and not (
                 source in constants
-                and returns[source] == 1
                 and all(user in partition.nodes for user in source.users)
                 and node.meta["val"].dtype in dtypes
             )
@@ -192,14 +173,21 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         self._op_types_to_skip = op_types_to_skip
         self._op_names_to_skip = op_names_to_skip
         self._enabled_ops_by_name = enabled_ops_by_name
+        self._supported: dict[torch.fx.Node, bool] = {}
 
-    def is_node_supported(self, _, node: torch.fx.Node) -> bool:
+    def is_node_supported(self, submodules, node: torch.fx.Node) -> bool:
         """
         Checks if a given node is supported by OpenVINO.
 
         :param node: The FX graph node representing an operation.
         :return: True if the node is supported, otherwise False.
         """
+        # A getitem asks about its source, so each node is checked, and printed, once.
+        if node not in self._supported:
+            self._supported[node] = self._is_supported(submodules, node)
+        return self._supported[node]
+
+    def _is_supported(self, submodules, node: torch.fx.Node) -> bool:
         if node.op != "call_function":
             return False
 
@@ -209,15 +197,17 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         else:
             op_type = str(node.target)
 
+        if op_type == "getitem":
+            # A partition can neither take nor return a tuple.
+            inputs = node.all_input_nodes
+            return bool(inputs) and self.is_node_supported(submodules, inputs[0])
+
         if node.name in self._enabled_ops_by_name:
             return True
 
         supported_ops = (
             OperatorSupport(options)._support_dict | self.extended_support_dict
         )
-        if op_type == "getitem":
-            return True
-
         if op_type in self.bool_unsupported_ops and _reads_only_bool(node):
             print("Op not supported for bool tensors: ", "torch.ops." + str(op_type))
             return False
