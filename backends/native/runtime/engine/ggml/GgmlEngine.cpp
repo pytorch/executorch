@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@
 
 #if defined(GGML_BACKEND_DL) && !defined(_WIN32)
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -321,6 +323,17 @@ void add_unloaded_backend(
   }
 }
 
+// Why ggml registered nothing from the module GGML_BACKEND_PATH names, which
+// it loads whatever the directory holds.
+void add_unloaded_env_module(std::vector<GgmlBackendIssue>& issues) {
+  const char* env_module = std::getenv("GGML_BACKEND_PATH");
+  if (env_module != nullptr && !is_resident(env_module)) {
+    issues.push_back(
+        {std::filesystem::path(env_module).filename().string(),
+         load_refusal(env_module, "not supported on this system")});
+  }
+}
+
 // Why ggml registered none of the modules it found, as a release ggml does not
 // say: their names and directories are those ggml's search uses, so opening
 // them runs no code ggml would not run.
@@ -331,17 +344,36 @@ void add_unloaded_modules(
   for (const std::string_view name : kModuleBackends) {
     add_unloaded_backend(name, files, issues);
   }
-  const char* env_module = std::getenv("GGML_BACKEND_PATH");
-  if (env_module != nullptr && !is_resident(env_module)) {
-    issues.push_back(
-        {std::filesystem::path(env_module).filename().string(),
-         load_refusal(env_module, "not supported on this system")});
-  }
+  add_unloaded_env_module(issues);
 }
 
 #endif
 
 #ifdef GGML_BACKEND_DL
+// Why ggml can load no module from `dir`, or empty if it may. It lists the
+// directory and opens modules by name, which needs a directory it can search;
+// one it can search but not list still yields the modules it opens by name.
+std::string unusable_module_dir(const std::string& dir) {
+  std::error_code ec;
+  const std::filesystem::file_status status = std::filesystem::status(dir, ec);
+  if (status.type() == std::filesystem::file_type::not_found) {
+    return "does not exist";
+  }
+  if (ec) {
+    return ec.message();
+  }
+  if (!std::filesystem::is_directory(status)) {
+    return "is not a directory";
+  }
+#ifndef _WIN32
+  if (access(dir.c_str(), X_OK) != 0) {
+    return "cannot be searched: " +
+        std::error_code(errno, std::generic_category()).message();
+  }
+#endif
+  return {};
+}
+
 // Where an empty backend_dir loads from: the directory ggml was built to
 // install modules in, else the executable's, never the working directory,
 // which may hold anyone's files.
@@ -387,6 +419,8 @@ BackendLoad load_ggml_backends_locked(
   }
 #ifdef GGML_BACKEND_DL
   BackendLoad load{.dir = dir.empty() ? default_module_dir() : dir};
+  // ggml would log a line for each backend it looks for there.
+  const std::string unusable = unusable_module_dir(load.dir);
 #else
   BackendLoad load;
 #endif
@@ -395,7 +429,12 @@ BackendLoad load_ggml_backends_locked(
     LogCapture capture;
 #ifdef GGML_BACKEND_DL
     registered = ggml_backend_reg_count();
-    ggml_backend_load_all_from_path(load.dir.c_str());
+    if (unusable.empty()) {
+      ggml_backend_load_all_from_path(load.dir.c_str());
+    } else if (const char* env_module = std::getenv("GGML_BACKEND_PATH")) {
+      // ggml loads this module whatever the directory holds.
+      ggml_backend_load(env_module);
+    }
 #endif
     // The first registry access registers the backends a static ggml links,
     // and they log then why they found no device.
@@ -403,9 +442,16 @@ BackendLoad load_ggml_backends_locked(
     load.log = capture.lines();
   }
 #ifdef GGML_BACKEND_DL
+  if (!unusable.empty()) {
+    load.issues.push_back({"backend_dir", unusable});
 #ifndef _WIN32
-  add_unloaded_modules(load.dir, load.issues);
+    add_unloaded_env_module(load.issues);
 #endif
+  } else {
+#ifndef _WIN32
+    add_unloaded_modules(load.dir, load.issues);
+#endif
+  }
   if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) == nullptr) {
     const std::string missing =
         "no CPU backend module loaded from '" + load.dir + "'";
