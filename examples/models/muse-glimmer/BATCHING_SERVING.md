@@ -549,10 +549,14 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
 
 Sessions are sequences of the engine's cell cache: a batch puts several in one
 forward, and prefix snapshots clone a session's cells rather than copy them.
-The pool holds `--max-context` cells for every resident session
-(`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots), and
-its storage grows with the cells in use. `--max-context` must fit the context
-length the package was exported with. The native worker serves text only and
+The target pool can hold `--max-context` cells for each resident session
+(`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots).
+By default (`--offgraph_initial_capacity=-1`), its storage grows as needed.
+A direct Native worker run can pass a positive `--offgraph_initial_capacity`
+to reserve that many rows at startup, up to the pool's capacity. Setting it
+to capacity avoids later copies but uses more memory up front. The worker
+refuses startup if this allocation fails; it does not retry with fewer rows.
+`--max-context` must fit the package's exported context length. The native worker serves text only and
 reads its weights from the `.ptn`: `--pos-embed-path` and `--data-path` are
 rejected. `--native-device` picks `cpu` (default) or
 `gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
