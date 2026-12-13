@@ -5918,6 +5918,32 @@ std::vector<uint8_t> make_attention_and_wide_program() {
   return program.finish_program();
 }
 
+TEST(GgmlEngineTest, FullInitialCellCapacityDoesNotMoveStorage) {
+  auto host = GgmlEngineHost::create();
+  ggml_backend_ptr cpu(
+      ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+  ASSERT_NE(cpu, nullptr);
+  constexpr int kCapacity = 1024;
+  for (const int initial : {512, kCapacity}) {
+    SCOPED_TRACE(initial);
+    auto cache = install_cache(
+        kCapacity,
+        initial,
+        ScalarType::Float,
+        kOffGraphDim,
+        {0},
+        std::nullopt,
+        kv::kind::kBatchedCell);
+    auto& pool = static_cast<GgmlCellCache&>(*cache.cache).pool();
+    pool.reserve(cpu.get(), 1);
+    const auto startup = pool.storage();
+    ASSERT_EQ(startup->rows, initial);
+    pool.reserve(cpu.get(), kCapacity);
+    EXPECT_EQ(pool.storage()->rows, kCapacity);
+    EXPECT_EQ(pool.storage() == startup, initial == kCapacity);
+  }
+}
+
 // A rows buffer bound while the off-graph cache grows, then unbound and freed:
 // growing the context's scheduler later reserves no graph that writes it.
 TEST(GgmlEngineTest, RowsBuffersFreedAfterTheCacheGrewAreNotReservedAgain) {
