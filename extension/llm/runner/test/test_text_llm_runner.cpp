@@ -9,6 +9,7 @@
 
 #include <executorch/extension/llm/runner/io_manager/io_manager.h>
 #include <executorch/extension/llm/runner/irunner.h>
+#include <executorch/extension/llm/runner/test/runner_test_helpers.h>
 #include <executorch/extension/llm/runner/text_llm_runner.h>
 #include <executorch/extension/llm/runner/text_prefiller.h>
 #include <executorch/extension/llm/runner/text_token_generator.h>
@@ -18,7 +19,11 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <future>
 #include <limits>
+#include <mutex>
+#include <thread>
 
 using namespace ::testing;
 using executorch::extension::llm::GenerationConfig;
@@ -28,80 +33,17 @@ using executorch::extension::llm::TextDecoderRunner;
 using executorch::extension::llm::TextLLMRunner;
 using executorch::extension::llm::TextPrefiller;
 using executorch::extension::llm::TextTokenGenerator;
+using executorch::extension::llm::runner_test::CallbackCounter;
+using executorch::extension::llm::runner_test::MockModule;
+using executorch::extension::llm::runner_test::MockTextDecoderRunner;
+using executorch::extension::llm::runner_test::MockTextPrefiller;
+using executorch::extension::llm::runner_test::MockTokenizer;
+using executorch::extension::llm::runner_test::RunnerTest;
 using executorch::runtime::Error;
 using executorch::runtime::Result;
 using executorch::runtime::testing::TensorFactory;
 
 namespace {
-// Mock classes for dependencies
-class MockTokenizer : public ::tokenizers::Tokenizer {
- public:
-  MOCK_METHOD(::tokenizers::Error, load, (const std::string&), (override));
-  MOCK_METHOD(bool, is_loaded, (), (const, override));
-  MOCK_METHOD(
-      ::tokenizers::Result<std::vector<uint64_t>>,
-      encode,
-      (const std::string&, int8_t, int8_t),
-      (const, override));
-  MOCK_METHOD(
-      ::tokenizers::Result<std::string>,
-      decode,
-      (uint64_t, uint64_t, bool),
-      (const, override));
-  MOCK_METHOD(
-      ::tokenizers::Result<std::string>,
-      id_to_piece,
-      (uint64_t),
-      (const, override));
-  MOCK_METHOD(
-      ::tokenizers::Result<uint64_t>,
-      piece_to_id,
-      (const std::string&),
-      (const, override));
-};
-
-class MockModule : public ::executorch::extension::Module {
- public:
-  MockModule() : Module("") {}
-  MOCK_METHOD(
-      Error,
-      load,
-      (const executorch::runtime::Program::Verification),
-      (override));
-  MOCK_METHOD(bool, is_loaded, (), (const, override));
-  MOCK_METHOD(
-      Result<std::vector<executorch::runtime::EValue>>,
-      execute,
-      (const std::string&, const std::vector<executorch::runtime::EValue>&),
-      (override));
-};
-
-class MockTextDecoderRunner : public TextDecoderRunner {
- public:
-  MockTextDecoderRunner() : TextDecoderRunner(nullptr, nullptr) {}
-  MOCK_METHOD(
-      Result<executorch::aten::Tensor>,
-      step,
-      (executorch::extension::TensorPtr&, int64_t),
-      ());
-  MOCK_METHOD(bool, is_method_loaded, (), ());
-  MOCK_METHOD(Result<uint64_t>, prefill, (std::vector<uint64_t>&, int64_t), ());
-  MOCK_METHOD(::executorch::runtime::Error, load, (), ());
-};
-
-class MockTextPrefiller : public TextPrefiller {
- public:
-  explicit MockTextPrefiller(TextDecoderRunner* text_decoder_runner)
-      : TextPrefiller(text_decoder_runner, false, false, 0) {}
-  MOCK_METHOD(
-      Result<uint64_t>,
-      prefill,
-      (std::vector<uint64_t>&, int64_t&),
-      ());
-  MOCK_METHOD(::executorch::runtime::Error, load, (), ());
-  MOCK_METHOD(bool, is_loaded, (), ());
-};
-
 class MaskTokenProcessor : public LogitProcessor {
  public:
   explicit MaskTokenProcessor(int32_t banned_token)
@@ -123,113 +65,6 @@ class MaskTokenProcessor : public LogitProcessor {
 
  private:
   int32_t banned_token_;
-};
-
-// Callback counter class for tests
-class CallbackCounter {
- public:
-  CallbackCounter() : count_(0) {}
-
-  void callback(const std::string& token) {
-    (void)token;
-    count_++;
-  }
-
-  int getCount() const {
-    return count_;
-  }
-
- private:
-  int count_;
-};
-
-// Test fixture for Runner tests - minimal setup
-class RunnerTest : public Test {
- protected:
-  void SetUp() override {
-    executorch::runtime::runtime_init();
-  }
-
-  // Helper functions to create and set up mock objects
-  std::unique_ptr<MockTokenizer> createMockTokenizer() {
-    auto tokenizer = std::make_unique<MockTokenizer>();
-
-    // Set up default behavior for the tokenizer
-    ON_CALL(*tokenizer, is_loaded).WillByDefault(Return(true));
-    ON_CALL(*tokenizer, encode)
-        .WillByDefault([](const std::string&, int8_t, int8_t) {
-          return ::tokenizers::Result<std::vector<uint64_t>>(
-              std::vector<uint64_t>{1, 2, 3});
-        });
-
-    ON_CALL(*tokenizer, decode).WillByDefault([](uint64_t, uint64_t, bool) {
-      return ::tokenizers::Result<std::string>("token");
-    });
-
-    ON_CALL(*tokenizer, id_to_piece).WillByDefault([](uint64_t) {
-      return ::tokenizers::Result<std::string>("piece");
-    });
-
-    ON_CALL(*tokenizer, piece_to_id).WillByDefault([](const std::string&) {
-      return ::tokenizers::Result<uint64_t>(0);
-    });
-
-    return tokenizer;
-  }
-
-  std::unique_ptr<MockTextDecoderRunner> createMockTextDecoderRunner() {
-    auto text_decoder_runner = std::make_unique<MockTextDecoderRunner>();
-    ON_CALL(*text_decoder_runner, step)
-        .WillByDefault([&](executorch::extension::TensorPtr&, int64_t) {
-          return Result<executorch::aten::Tensor>(tensor);
-        });
-    ON_CALL(*text_decoder_runner, is_method_loaded())
-        .WillByDefault(Return(true));
-    return text_decoder_runner;
-  }
-
-  std::unique_ptr<MockTextPrefiller> createMockTextPrefiller(
-      TextDecoderRunner* text_decoder_runner) {
-    auto text_prefiller =
-        std::make_unique<MockTextPrefiller>(text_decoder_runner);
-    ON_CALL(*text_prefiller, is_loaded()).WillByDefault(Return(true));
-    // Set up default behavior for the text prefiller
-    ON_CALL(*text_prefiller, prefill)
-        .WillByDefault([](const std::vector<uint64_t>&, int64_t) {
-          return Result<uint64_t>(4);
-        });
-
-    return text_prefiller;
-  }
-
-  std::unique_ptr<TextTokenGenerator> createTextTokenGenerator(
-      ::tokenizers::Tokenizer* tokenizer,
-      TextDecoderRunner* text_decoder_runner,
-      Stats* stats) {
-    auto eos_ids = std::make_unique<std::unordered_set<uint64_t>>(
-        std::unordered_set<uint64_t>{100});
-    return std::make_unique<TextTokenGenerator>(
-        tokenizer,
-        text_decoder_runner,
-        true, // use_kv_cache
-        std::move(eos_ids),
-        stats);
-  }
-
-  std::unordered_map<std::string, int64_t> createDefaultMetadata() {
-    return {
-        {"enable_dynamic_shape", false},
-        {"get_max_seq_len", 128},
-        {"get_max_context_len", 128},
-        {"use_kv_cache", true},
-    };
-  }
-
- protected:
-  Stats stats_;
-  std::vector<float> return_logits_ = {0.1f, 0.2f, 0.3f, 0.4f};
-  TensorFactory<executorch::aten::ScalarType::Float> tf;
-  executorch::aten::Tensor tensor = tf.make({1, 4}, return_logits_);
 };
 
 // Test that generate() calls the token callback exactly max_new_tokens times
@@ -298,6 +133,432 @@ TEST_F(RunnerTest, GenerateCallsCallbackExactlyMaxNewTokensTimes) {
   // generator
   EXPECT_EQ(counter.getCount(), config.max_new_tokens);
   EXPECT_EQ(err, Error::Ok);
+}
+
+// Builds a TextLLMRunner around mocks the test can still reach.
+class TextRunnerStopTest : public RunnerTest {
+ protected:
+  void SetUp() override {
+    RunnerTest::SetUp();
+    tokenizer_owner_ = createMockTokenizer();
+    tokenizer_ = tokenizer_owner_.get();
+    decoder_owner_ = createMockTextDecoderRunner();
+    decoder_ = decoder_owner_.get();
+    prefiller_owner_ = createMockTextPrefiller(decoder_);
+    prefiller_ = prefiller_owner_.get();
+  }
+
+  std::unique_ptr<TextLLMRunner> build() {
+    auto stats = std::make_unique<executorch::llm::Stats>();
+    auto generator =
+        createTextTokenGenerator(tokenizer_, decoder_, stats.get());
+    auto module = std::make_unique<MockModule>();
+    auto io_manager =
+        std::make_unique<executorch::extension::llm::IOManager>(*module);
+    auto runner = std::make_unique<TextLLMRunner>(
+        createDefaultMetadata(),
+        std::move(tokenizer_owner_),
+        std::move(module),
+        std::move(decoder_owner_),
+        std::move(prefiller_owner_),
+        std::move(io_manager),
+        std::move(generator),
+        std::move(stats));
+    runner->load();
+    return runner;
+  }
+
+  // Runs generate() with up to 10 new tokens; returns how many were emitted.
+  int generate(TextLLMRunner& runner, const std::string& prompt) {
+    GenerationConfig config;
+    config.max_new_tokens = 10;
+    config.echo = false;
+    CallbackCounter counter;
+    EXPECT_EQ(
+        runner.generate(
+            prompt,
+            config,
+            [&counter](const std::string& token) { counter.callback(token); }),
+        Error::Ok);
+    return counter.getCount();
+  }
+
+  std::unique_ptr<MockTokenizer> tokenizer_owner_;
+  std::unique_ptr<MockTextDecoderRunner> decoder_owner_;
+  std::unique_ptr<MockTextPrefiller> prefiller_owner_;
+  MockTokenizer* tokenizer_ = nullptr;
+  MockTextDecoderRunner* decoder_ = nullptr;
+  MockTextPrefiller* prefiller_ = nullptr;
+};
+
+// stop() called while the prompt is being prefilled must end the generation:
+// no token is emitted, and the decoder never runs.
+TEST_F(RunnerTest, StopDuringPrefillEndsGeneration) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  EXPECT_CALL(*text_decoder_runner, step(_, _)).Times(0);
+  auto text_prefiller = createMockTextPrefiller(text_decoder_runner.get());
+
+  TextLLMRunner* runner_ptr = nullptr;
+  ON_CALL(*text_prefiller, prefill(_, _))
+      .WillByDefault([&](std::vector<uint64_t>&, int64_t&) {
+        runner_ptr->stop(); // e.g. the user cancels while the prompt runs
+        return Result<uint64_t>(4);
+      });
+
+  auto stats = std::make_unique<executorch::llm::Stats>();
+  auto text_token_generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto module = std::make_unique<MockModule>();
+  auto io_manager =
+      std::make_unique<executorch::extension::llm::IOManager>(*module);
+  TextLLMRunner runner(
+      createDefaultMetadata(),
+      std::unique_ptr<::tokenizers::Tokenizer>(tokenizer.release()),
+      std::move(module),
+      std::move(text_decoder_runner),
+      std::unique_ptr<::executorch::extension::llm::TextPrefiller>(
+          text_prefiller.release()),
+      std::move(io_manager),
+      std::move(text_token_generator),
+      std::move(stats));
+  runner_ptr = &runner;
+  runner.load();
+
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = false;
+  CallbackCounter counter;
+  Error err = runner.generate(
+      "test prompt", config, [&counter](const std::string& token) {
+        counter.callback(token);
+      });
+
+  EXPECT_EQ(err, Error::Ok);
+  EXPECT_EQ(counter.getCount(), 0);
+}
+
+// A stop() while nothing runs does nothing.
+TEST_F(RunnerTest, StopWhileIdleDoesNothing) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  auto text_prefiller = createMockTextPrefiller(text_decoder_runner.get());
+  auto stats = std::make_unique<executorch::llm::Stats>();
+  auto text_token_generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto module = std::make_unique<MockModule>();
+  auto io_manager =
+      std::make_unique<executorch::extension::llm::IOManager>(*module);
+  TextLLMRunner runner(
+      createDefaultMetadata(),
+      std::unique_ptr<::tokenizers::Tokenizer>(tokenizer.release()),
+      std::move(module),
+      std::move(text_decoder_runner),
+      std::unique_ptr<::executorch::extension::llm::TextPrefiller>(
+          text_prefiller.release()),
+      std::move(io_manager),
+      std::move(text_token_generator),
+      std::move(stats));
+  runner.load();
+  runner.stop();
+
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = false;
+  CallbackCounter counter;
+  Error err = runner.generate(
+      "test prompt", config, [&counter](const std::string& token) {
+        counter.callback(token);
+      });
+
+  EXPECT_EQ(err, Error::Ok);
+  EXPECT_EQ(counter.getCount(), config.max_new_tokens);
+}
+
+// A stop() that ended one generation does not carry into the next.
+TEST_F(RunnerTest, StopThatEndedAGenerationDoesNotCarryIntoTheNext) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  auto text_prefiller = createMockTextPrefiller(text_decoder_runner.get());
+  auto stats = std::make_unique<executorch::llm::Stats>();
+  auto text_token_generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto module = std::make_unique<MockModule>();
+  auto io_manager =
+      std::make_unique<executorch::extension::llm::IOManager>(*module);
+  TextLLMRunner runner(
+      createDefaultMetadata(),
+      std::unique_ptr<::tokenizers::Tokenizer>(tokenizer.release()),
+      std::move(module),
+      std::move(text_decoder_runner),
+      std::unique_ptr<::executorch::extension::llm::TextPrefiller>(
+          text_prefiller.release()),
+      std::move(io_manager),
+      std::move(text_token_generator),
+      std::move(stats));
+  runner.load();
+
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = false;
+  int first_tokens = 0;
+  EXPECT_EQ(
+      runner.generate(
+          "first",
+          config,
+          [&](const std::string&) {
+            ++first_tokens;
+            runner.stop();
+          }),
+      Error::Ok);
+  EXPECT_EQ(first_tokens, 1); // the stop() ended the first generation
+
+  CallbackCounter counter;
+  Error err =
+      runner.generate("second", config, [&counter](const std::string& token) {
+        counter.callback(token);
+      });
+
+  EXPECT_EQ(err, Error::Ok);
+  EXPECT_EQ(counter.getCount(), config.max_new_tokens);
+}
+
+// A stop() during the lazy load() inside generate() ends that generation.
+TEST_F(RunnerTest, StopDuringLazyLoadEndsGeneration) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  EXPECT_CALL(*text_decoder_runner, step(_, _)).Times(0);
+  bool loaded = false;
+  ON_CALL(*text_decoder_runner, is_method_loaded()).WillByDefault([&] {
+    return loaded;
+  });
+  TextLLMRunner* runner_ptr = nullptr;
+  // load() runs once per component; cancel during the first, while the
+  // runner still reports itself unloaded.
+  ON_CALL(*text_decoder_runner, load()).WillByDefault([&] {
+    if (!loaded) {
+      runner_ptr->stop(); // the user cancels while the model loads
+    }
+    loaded = true;
+    return Error::Ok;
+  });
+  auto text_prefiller = createMockTextPrefiller(text_decoder_runner.get());
+  auto stats = std::make_unique<executorch::llm::Stats>();
+  auto text_token_generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto module = std::make_unique<MockModule>();
+  auto io_manager =
+      std::make_unique<executorch::extension::llm::IOManager>(*module);
+  TextLLMRunner runner(
+      createDefaultMetadata(),
+      std::unique_ptr<::tokenizers::Tokenizer>(tokenizer.release()),
+      std::move(module),
+      std::move(text_decoder_runner),
+      std::unique_ptr<::executorch::extension::llm::TextPrefiller>(
+          text_prefiller.release()),
+      std::move(io_manager),
+      std::move(text_token_generator),
+      std::move(stats));
+  runner_ptr = &runner;
+
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = false;
+  CallbackCounter counter;
+  Error err = runner.generate(
+      "test prompt", config, [&counter](const std::string& token) {
+        counter.callback(token);
+      });
+
+  EXPECT_EQ(err, Error::Ok);
+  EXPECT_EQ(counter.getCount(), 0);
+}
+
+// A stop() during a prefill() call ends the generate() that continues it,
+// even when another prefill() comes in between.
+TEST_F(RunnerTest, StopDuringPrefillCallEndsTheGenerateThatFollows) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  EXPECT_CALL(*text_decoder_runner, step(_, _)).Times(0);
+  auto text_prefiller = createMockTextPrefiller(text_decoder_runner.get());
+
+  TextLLMRunner* runner_ptr = nullptr;
+  int prefill_calls = 0;
+  ON_CALL(*text_prefiller, prefill(_, _))
+      .WillByDefault([&](std::vector<uint64_t>& tokens, int64_t& pos) {
+        if (++prefill_calls == 1) {
+          runner_ptr->stop(); // the user cancels during the first prefill
+        }
+        pos += tokens.size();
+        return Result<uint64_t>(4);
+      });
+
+  auto stats = std::make_unique<executorch::llm::Stats>();
+  auto text_token_generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto module = std::make_unique<MockModule>();
+  auto io_manager =
+      std::make_unique<executorch::extension::llm::IOManager>(*module);
+  TextLLMRunner runner(
+      createDefaultMetadata(),
+      std::unique_ptr<::tokenizers::Tokenizer>(tokenizer.release()),
+      std::move(module),
+      std::move(text_decoder_runner),
+      std::unique_ptr<::executorch::extension::llm::TextPrefiller>(
+          text_prefiller.release()),
+      std::move(io_manager),
+      std::move(text_token_generator),
+      std::move(stats));
+  runner_ptr = &runner;
+  runner.load();
+
+  ASSERT_TRUE(runner.prefill("system prompt", 1, 0).ok());
+  ASSERT_TRUE(runner.prefill("more context", 0, 0).ok());
+
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = false;
+  CallbackCounter counter;
+  Error err = runner.generate("", config, [&counter](const std::string& token) {
+    counter.callback(token);
+  });
+
+  EXPECT_EQ(err, Error::Ok);
+  EXPECT_EQ(prefill_calls, 2);
+  EXPECT_EQ(counter.getCount(), 0);
+}
+
+// A stop() left over from an earlier generation is cleared when a prefill()
+// starts a new turn.
+TEST_F(RunnerTest, StopBeforePrefillCallDoesNotCarryOver) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  auto text_prefiller = createMockTextPrefiller(text_decoder_runner.get());
+  auto stats = std::make_unique<executorch::llm::Stats>();
+  auto text_token_generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), stats.get());
+  auto module = std::make_unique<MockModule>();
+  auto io_manager =
+      std::make_unique<executorch::extension::llm::IOManager>(*module);
+  TextLLMRunner runner(
+      createDefaultMetadata(),
+      std::unique_ptr<::tokenizers::Tokenizer>(tokenizer.release()),
+      std::move(module),
+      std::move(text_decoder_runner),
+      std::unique_ptr<::executorch::extension::llm::TextPrefiller>(
+          text_prefiller.release()),
+      std::move(io_manager),
+      std::move(text_token_generator),
+      std::move(stats));
+  runner.load();
+
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = false;
+  int first_tokens = 0;
+  EXPECT_EQ(
+      runner.generate(
+          "first",
+          config,
+          [&](const std::string&) {
+            ++first_tokens;
+            runner.stop();
+          }),
+      Error::Ok);
+  EXPECT_EQ(first_tokens, 1); // the stop() ended the first generation
+
+  ASSERT_TRUE(runner.prefill("system prompt", 1, 0).ok());
+  CallbackCounter counter;
+  Error err = runner.generate("", config, [&counter](const std::string& token) {
+    counter.callback(token);
+  });
+
+  EXPECT_EQ(err, Error::Ok);
+  EXPECT_EQ(counter.getCount(), config.max_new_tokens);
+}
+
+// A stop() between prefill() and the generate() that continues it ends that
+// generate().
+TEST_F(TextRunnerStopTest, StopBetweenPrefillAndGenerateEndsTheGenerate) {
+  auto runner = build();
+  EXPECT_CALL(*decoder_, step(_, _)).Times(0);
+
+  ASSERT_TRUE(runner->prefill("system prompt", 1, 0).ok());
+  runner->stop();
+
+  EXPECT_EQ(generate(*runner, ""), 0);
+}
+
+// reset() drops the pending prefill, so a stop() after it does nothing.
+TEST_F(TextRunnerStopTest, StopAfterResetDoesNothing) {
+  auto runner = build();
+
+  ASSERT_TRUE(runner->prefill("system prompt", 1, 0).ok());
+  runner->reset();
+  runner->stop();
+
+  EXPECT_EQ(generate(*runner, "test prompt"), 10);
+}
+
+// A generate() that fails still consumes the pending prefill, so a stop()
+// made during that prefill does not carry into the generate() after it.
+TEST_F(TextRunnerStopTest, FailedGenerateDropsThePendingPrefill) {
+  ON_CALL(*tokenizer_, encode)
+      .WillByDefault([](const std::string& text, int8_t, int8_t) {
+        // Longer than the 128-token context for "too long".
+        return ::tokenizers::Result<std::vector<uint64_t>>(
+            std::vector<uint64_t>(text == "too long" ? 200 : 3, 1));
+      });
+  auto runner = build();
+  int prefill_calls = 0;
+  ON_CALL(*prefiller_, prefill(_, _))
+      .WillByDefault([&](std::vector<uint64_t>& tokens, int64_t& pos) {
+        if (++prefill_calls == 1) {
+          runner->stop(); // the user cancels during the first prefill
+        }
+        pos += tokens.size();
+        return Result<uint64_t>(4);
+      });
+
+  ASSERT_TRUE(runner->prefill("system prompt", 1, 0).ok());
+  GenerationConfig config;
+  config.max_new_tokens = 10;
+  config.echo = false;
+  EXPECT_NE(runner->generate("too long", config), Error::Ok);
+
+  EXPECT_EQ(generate(*runner, "test prompt"), 10);
+}
+
+// A stop() from another thread while prefill runs ends the generation.
+TEST_F(TextRunnerStopTest, StopFromAnotherThreadDuringPrefillEndsGeneration) {
+  auto runner = build();
+  EXPECT_CALL(*decoder_, step(_, _)).Times(0);
+  std::promise<void> in_prefill;
+  std::promise<void> stopped;
+  std::future<void> in_prefill_future = in_prefill.get_future();
+  std::future<void> stopped_future = stopped.get_future();
+  std::once_flag entered;
+  ON_CALL(*prefiller_, prefill(_, _))
+      .WillByDefault([&](std::vector<uint64_t>& tokens, int64_t& pos) {
+        std::call_once(entered, [&] { in_prefill.set_value(); });
+        // prefill runs until the stop() returns
+        EXPECT_EQ(
+            stopped_future.wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+        pos += tokens.size();
+        return Result<uint64_t>(4);
+      });
+  std::thread stopper([&] {
+    // Stop only once prefill runs; never wait forever if it does not.
+    if (in_prefill_future.wait_for(std::chrono::seconds(10)) ==
+        std::future_status::ready) {
+      runner->stop();
+    }
+    stopped.set_value();
+  });
+
+  EXPECT_EQ(generate(*runner, "test prompt"), 0);
+  stopper.join();
 }
 
 // Test that warmup() calls generate with the warming flag set
@@ -759,6 +1020,49 @@ TEST_F(RunnerTest, TextTokenGeneratorWithoutProcessorPicksArgmax) {
   EXPECT_TRUE(result.ok());
   const std::vector<uint64_t> expected(3, 3);
   EXPECT_EQ(generated_tokens, expected);
+}
+
+// TextTokenGenerator::generate() clears an earlier stop() by default, so code
+// that calls the generator directly keeps decoding as before.
+TEST_F(RunnerTest, TextTokenGeneratorClearsEarlierStopByDefault) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  EXPECT_CALL(*text_decoder_runner, step(_, _)).Times(3);
+  Stats stats;
+  auto generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), &stats);
+
+  generator->stop();
+  std::vector<uint64_t> tokens = {1, 2, 3};
+  auto result =
+      generator->generate(tokens, 3, 3, 0.0f, [](const std::string&) {});
+
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(result.get(), 3);
+}
+
+// With clear_pending_stop = false, an earlier stop() ends generate() before
+// the decoder runs.
+TEST_F(RunnerTest, TextTokenGeneratorKeepsPendingStopWhenAsked) {
+  auto tokenizer = createMockTokenizer();
+  auto text_decoder_runner = createMockTextDecoderRunner();
+  EXPECT_CALL(*text_decoder_runner, step(_, _)).Times(0);
+  Stats stats;
+  auto generator = createTextTokenGenerator(
+      tokenizer.get(), text_decoder_runner.get(), &stats);
+
+  generator->stop();
+  std::vector<uint64_t> tokens = {1, 2, 3};
+  auto result = generator->generate(
+      tokens,
+      3,
+      3,
+      0.0f,
+      [](const std::string&) {},
+      /*clear_pending_stop=*/false);
+
+  ASSERT_TRUE(result.ok());
+  EXPECT_EQ(result.get(), 0);
 }
 
 } // namespace

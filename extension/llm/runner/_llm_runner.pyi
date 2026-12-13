@@ -396,7 +396,13 @@ class TextLLMRunner:
         ...
 
     def stop(self) -> None:
-        """Stop the current generation process."""
+        """Stop the current turn.
+
+        Ends the generate() that is running, or the next generate() when it
+        continues prefill() calls made since the last generate(). Prefill work
+        still runs, but no further token is emitted. Does nothing when no
+        generate() runs and no prefill is pending.
+        """
         ...
 
     def reset(self) -> None:
@@ -523,7 +529,13 @@ class MultimodalRunner:
         ...
 
     def stop(self) -> None:
-        """Stop the current generation process."""
+        """Stop the current turn.
+
+        Ends the generate() that is running, or the next generate() when it
+        continues prefill() calls made since the last generate(). Prefill work
+        still runs, but no further token is emitted. Does nothing when no
+        generate() runs and no prefill is pending.
+        """
         ...
 
     def reset(self) -> None:

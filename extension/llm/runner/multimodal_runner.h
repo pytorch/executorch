@@ -27,6 +27,7 @@
 #include <executorch/extension/llm/runner/multimodal_input.h>
 #include <executorch/extension/llm/runner/multimodal_prefiller.h>
 #include <executorch/extension/llm/runner/stats.h>
+#include <executorch/extension/llm/runner/stop_control.h>
 #include <executorch/extension/llm/runner/text_decoder_runner.h>
 #include <executorch/extension/llm/runner/text_prefiller.h>
 #include <executorch/extension/llm/runner/text_token_generator.h>
@@ -166,14 +167,26 @@ class ET_EXPERIMENTAL MultimodalRunner : public IRunner {
     return prefill(inputs, num_bos, num_eos);
   }
 
+  /**
+   * Stop the generation process.
+   *
+   * A stop() during a turn ends the turn's generation: generate() emits no
+   * token after it sees the stop. A turn is one generate() call together with
+   * the prefill() calls before it that it continues, so a stop() during those
+   * prefill() calls, or between them and the generate(), also counts. Prefill
+   * work in the turn still runs. A stop() outside a turn does nothing.
+   */
   void stop() override {
-    text_token_generator_->stop();
+    if (text_token_generator_) {
+      stop_control_.stop(*text_token_generator_);
+    }
   }
 
   void reset() override {
     pos_ = 0;
     stats_->reset();
     prefill_next_token_.reset();
+    stop_control_.reset();
   }
 
   ~MultimodalRunner() override = default;
@@ -196,14 +209,9 @@ class ET_EXPERIMENTAL MultimodalRunner : public IRunner {
 
   // Internal state
   std::optional<uint64_t> prefill_next_token_;
+  // Decides which turn a stop() applies to.
+  StopControl stop_control_;
   int64_t pos_;
-
- private:
-  ::executorch::runtime::Error decode_from_token(
-      uint64_t cur_token,
-      const GenerationConfig& config,
-      const std::function<void(const std::string&)>& wrapped_callback,
-      const std::function<void(const Stats&)>& stats_callback);
 };
 
 } // namespace llm

@@ -20,6 +20,8 @@
 #include <pytorch/tokenizers/sentencepiece.h>
 #include <pytorch/tokenizers/tiktoken.h>
 
+#include <utility>
+
 namespace executorch::extension::llm {
 
 using ::executorch::extension::Module;
@@ -89,6 +91,16 @@ Error TextLLMRunner::generate(
     const GenerationConfig& config,
     std::function<void(const std::string&)> token_callback,
     std::function<void(const Stats&)> stats_callback) {
+  // A stop() from here on, including during prefill, ends this generation.
+  // When this generate() continues an earlier prefill() call, a stop() made
+  // since that prefill started still applies, so it is kept.
+  StopControl::Call call(
+      stop_control_, *text_token_generator_, prefill_next_token_);
+  // Take the pending prefill token now, so a call that fails below does not
+  // leave it for the next one.
+  const std::optional<uint64_t> pending_token =
+      std::exchange(prefill_next_token_, std::nullopt);
+
   if (!is_loaded()) {
     stats_->model_load_start_ms = time_in_ms();
     ET_CHECK_OK_OR_RETURN_ERROR(load());
@@ -190,15 +202,13 @@ Error TextLLMRunner::generate(
     auto prefill_res = text_prefiller_->prefill(prompt_tokens, pos_);
     ET_CHECK_OK_OR_RETURN_ERROR(prefill_res.error());
     cur_token = prefill_res.get();
-    prefill_next_token_.reset();
   } else {
     // Empty prompt: consume token from a prior prefill() call
     ET_CHECK_OR_RETURN_ERROR(
-        prefill_next_token_.has_value(),
+        pending_token.has_value(),
         InvalidState,
         "Empty prompt requires a prior prefill() call");
-    cur_token = prefill_next_token_.value();
-    prefill_next_token_.reset();
+    cur_token = pending_token.value();
   }
 
   // Only ring-only caches recycle space occupied by prior tokens.
@@ -224,15 +234,18 @@ Error TextLLMRunner::generate(
   stats_->prompt_eval_end_ms = time_in_ms();
 
   // print the first token from prefill. No prev_token so use cur_token for it.
-  auto decode_result = tokenizer_->decode(cur_token, cur_token);
-  if (!decode_result.ok()) {
-    ET_LOG(
-        Error,
-        "Tokenizers error code %d",
-        static_cast<uint32_t>(decode_result.error()));
-    return ::executorch::runtime::Error::InvalidArgument;
+  // A stop() during prefill ends the generation before this token.
+  if (!text_token_generator_->stop_requested()) {
+    auto decode_result = tokenizer_->decode(cur_token, cur_token);
+    if (!decode_result.ok()) {
+      ET_LOG(
+          Error,
+          "Tokenizers error code %d",
+          static_cast<uint32_t>(decode_result.error()));
+      return ::executorch::runtime::Error::InvalidArgument;
+    }
+    wrapped_callback(std::move(*decode_result));
   }
-  wrapped_callback(std::move(*decode_result));
   RUNNER_ET_LOG(
       config.warming,
       "RSS after prompt prefill: %f MiB (0 if unsupported)",
@@ -250,7 +263,12 @@ Error TextLLMRunner::generate(
 
   // Generate max_new_tokens - 1 because prefill already generated 1 token.
   auto generate_result = text_token_generator_->generate(
-      prompt_tokens, pos_, max_new_tokens - 1, resolved_temp, wrapped_callback);
+      prompt_tokens,
+      pos_,
+      max_new_tokens - 1,
+      resolved_temp,
+      wrapped_callback,
+      /*clear_pending_stop=*/false);
 
   if (!generate_result.ok()) {
     return generate_result.error();
@@ -293,6 +311,11 @@ Result<uint64_t> TextLLMRunner::prefill(
     const std::vector<MultimodalInput>& inputs,
     int32_t num_bos,
     int32_t num_eos) {
+  // A prefill() that starts a new turn clears an earlier stop(); one that
+  // adds to a pending prefill keeps it, so the generate() that follows stops.
+  StopControl::Call call(
+      stop_control_, *text_token_generator_, prefill_next_token_);
+
   if (!is_loaded()) {
     ET_CHECK_OK_OR_RETURN_ERROR(load());
   }
@@ -352,10 +375,8 @@ Error TextLLMRunner::warmup(const std::string& prompt, int32_t max_new_tokens) {
 }
 
 void TextLLMRunner::stop() {
-  if (is_loaded()) {
-    text_token_generator_->stop();
-  } else {
-    ET_LOG(Error, "Token generator is not loaded, cannot stop");
+  if (text_token_generator_) {
+    stop_control_.stop(*text_token_generator_);
   }
 }
 
@@ -363,6 +384,7 @@ void TextLLMRunner::reset() {
   stats_->reset();
   pos_ = 0;
   prefill_next_token_.reset();
+  stop_control_.reset();
 }
 
 } // namespace executorch::extension::llm
