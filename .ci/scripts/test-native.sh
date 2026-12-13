@@ -243,10 +243,17 @@ if [[ "${component}" == ggml* ]]; then
       python backends/native/test/llm/dflash/export_dflash_fixtures.py \
         "${ET_NATIVE_DFLASH_FIXTURES}"
       worker="${mg_dir}/muse_glimmer_batching_worker"
-      # The case that needs a worker built without logging skips.
+      # The cases that need a worker built without logging skip.
       startup_skips=(
+        NativeDFlashWorkerTest::test_draft_statistics_print_without_logging
         NativeDFlashWorkerTest::test_refusals_name_their_check_without_logging
       )
+      if [[ "$(id -u)" -eq 0 ]]; then
+        # Root reads through the unsearchable directory this case needs.
+        startup_skips+=(
+          NativeDFlashWorkerTest::test_refuses_a_missing_draft_by_name
+        )
+      fi
       if [[ "${device}" == "gpu" ]]; then
         # Every case runs the worker with --native_device=gpu, so it must see
         # the GPU first.
