@@ -748,12 +748,16 @@ jobs:
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_worker"
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_smoke"
 
+        # Export serving-compatible synthetic artifacts for the native vision test.
+        export ET_MUSE_8DA4W_VISION_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_8da4w_vision"
         # The batching export on a tiny model, and the CLI's backend dispatch.
         pip install gguf
         python -m pytest -v -o "addopts=" \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
+          examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wVisionTest \
+          examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wValidationTest \
           examples/models/muse-glimmer/tests/test_dflash2.py::DFlash2CheckpointTest::test_unsupported_export_rejects_before_loading_weights \
           examples/models/muse-glimmer/tests/test_dflash_token_sampler.py \
           examples/models/muse-glimmer/tests/test_checkpoint_context.py

@@ -276,6 +276,13 @@ This includes the vision encoder and writes its position-embedding data alongsid
 the model. The resulting export can serve both text-only and image requests;
 a separate text-only export is not required.
 
+On CUDA, a TorchAO 8da4w checkpoint can also be used with `--mmproj`:
+use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`
+instead of `--target-gguf` for DFlash export. Keep `--use-offgraph-kv-cache`
+and BF16 activations. The existing projector and host image preprocessing
+paths are unchanged. CUDA DFlash uses a BF16 KV cache; solo can also use
+`--kv-cache-dtype q4_gs32_zpf16` with `--kv-layout sequence`.
+
 The server's `--max-context` sets the per-session runtime limit and must not
 exceed the exported limit. Runtime cache allocation is separate from that limit.
 For MLX, off-graph exports use the checkpoint's native context limit rather than
