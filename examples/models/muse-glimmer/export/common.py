@@ -14,7 +14,6 @@ import os
 import torch
 import torch.nn as nn
 
-
 # CLI choice -> torch dtype for the activation compute path (and, for the MLX
 # backend, the KV cache + unquantized weights/buffers).
 ACTIVATION_DTYPES: dict[str, torch.dtype] = {
@@ -40,8 +39,6 @@ def validate_torchao_export(
     activation_dtype: torch.dtype,
     *,
     use_offgraph_kv_cache: bool,
-    dflash: bool = False,
-    vision: bool = False,
 ) -> None:
     """Check the supported serving configuration for packed 8da4w export."""
     if not use_offgraph_kv_cache:
@@ -51,11 +48,6 @@ def validate_torchao_export(
     if backend not in ("cuda", "mlx"):
         raise NotImplementedError(
             f"TorchAO 8da4w PTE export for {backend} is not implemented"
-        )
-    if backend == "cuda" and (dflash or vision):
-        raise NotImplementedError(
-            "TorchAO 8da4w CUDA export supports the text decoder only, without "
-            "a DFlash draft or a vision encoder"
         )
 
 
@@ -164,7 +156,7 @@ def load_torchao_helion_kernels(parser, args, torchao_dir) -> None:
     use_kernels(kernels)
 
 
-def activation_dtype_for_cli(parser, args, *, torchao_flag=None, dflash=False):
+def activation_dtype_for_cli(parser, args, *, torchao_flag=None):
     default = "bfloat16" if torchao_flag or args.backend != "mlx" else "float16"
     dtype = ACTIVATION_DTYPES[args.activation_dtype or default]
     if torchao_flag:
@@ -173,8 +165,6 @@ def activation_dtype_for_cli(parser, args, *, torchao_flag=None, dflash=False):
                 args.backend,
                 dtype,
                 use_offgraph_kv_cache=args.use_offgraph_kv_cache,
-                dflash=dflash,
-                vision=args.mmproj is not None,
             )
         except (ValueError, NotImplementedError) as error:
             parser.error(f"{torchao_flag}: {error}")

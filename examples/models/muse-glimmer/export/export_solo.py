@@ -151,7 +151,6 @@ def export_and_lower(
             backend,
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
-            vision=vision_model is not None,
         )
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
@@ -518,31 +517,6 @@ def export_cuda_batching(  # noqa: C901
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
-    torchao_checkpoint = common.has_torchao_8da4w_weights(model)
-    if torchao_checkpoint:
-        common.validate_torchao_export(
-            "cuda",
-            torch.bfloat16,
-            use_offgraph_kv_cache=True,
-            dflash=dflash_draft is not None,
-            vision=has_vision,
-        )
-    if dflash_draft is not None:
-        from executorch.examples.models.muse_glimmer.export.export_dflash import (
-            prepare_cuda_packed_draft,
-        )
-
-        draft_programs, draft_manifest, draft_metadata = prepare_cuda_packed_draft(
-            model,
-            config,
-            dflash_draft,
-            max_step_tokens=max_step_tokens,
-            max_cells=max_cells if draft_max_cells is None else draft_max_cells,
-            max_owners=max_draft_owners,
-            kv_layout=kv_layout,
-            max_kv_seqs=max_kv_seqs,
-        )
-
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
@@ -574,8 +548,25 @@ def export_cuda_batching(  # noqa: C901
     if hasattr(inductor_config, "cpp_cache_precompile_headers"):
         inductor_config.cpp_cache_precompile_headers = False
 
-    if torchao_checkpoint:
+    if common.has_torchao_8da4w_weights(model):
+        # Draft export captures the target's embedding and head by reference.
         replace_8da4w_weights_for_cuda(model)
+    if dflash_draft is not None:
+        from executorch.examples.models.muse_glimmer.export.export_dflash import (
+            prepare_cuda_packed_draft,
+        )
+
+        draft_programs, draft_manifest, draft_metadata = prepare_cuda_packed_draft(
+            model,
+            config,
+            dflash_draft,
+            max_step_tokens=max_step_tokens,
+            max_cells=max_cells if draft_max_cells is None else draft_max_cells,
+            max_owners=max_draft_owners,
+            kv_layout=kv_layout,
+            max_kv_seqs=max_kv_seqs,
+        )
+
     single_manifest = enable_offgraph_kv_cache(model, max_step_tokens, layer_kv_dtypes)
     manifest = (
         batched_sequence_manifest(single_manifest, max_kv_seqs)
@@ -1228,8 +1219,7 @@ def main() -> None:
         "--torchao",
         metavar="DIR",
         help="8da4w directory as written by _quantize_ptq.py (model.pt and "
-        "params.json). Requires --use-offgraph-kv-cache; with --backend cuda, "
-        "text only.",
+        "params.json). Requires BF16 activations and --use-offgraph-kv-cache.",
     )
     src.add_argument(
         "--gguf",
