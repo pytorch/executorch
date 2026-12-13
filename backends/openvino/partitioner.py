@@ -255,7 +255,6 @@ class OpenvinoPartitioner(Partitioner):
         self.delegation_spec = DelegationSpec(OpenvinoBackend.__name__, compile_spec)
         self._op_types_to_skip = op_types_to_skip
         self._op_names_to_skip = op_names_to_skip
-        self._enabled_ops_by_name: set = set()
 
     def ops_to_not_decompose(
         self,
@@ -310,7 +309,7 @@ class OpenvinoPartitioner(Partitioner):
                 return False
         return False
 
-    def capture_nncf_patterns(self, graph_module: torch.fx.GraphModule):
+    def capture_nncf_patterns(self, graph_module: torch.fx.GraphModule) -> set[str]:
         const_node = PatternNode
         const_node.op_types["get_attr"] = None
         const_node.op_types["placeholder"] = None
@@ -328,16 +327,16 @@ class OpenvinoPartitioner(Partitioner):
             bitwise_right_shift_node,
         ]
 
+        enabled_ops_by_name: set[str] = set()
         for node in graph_module.graph.nodes:
             if (
                 str(node.op) == "call_function"
                 and str(node.target.__name__) == "aten.stack.default"
             ):
                 enabled_ops: list = []
-                pattern_match = self.check_pattern(node, stack_node, enabled_ops)
-                if pattern_match:
-                    for pattern_op in enabled_ops:
-                        self._enabled_ops_by_name.add(pattern_op.name)
+                if self.check_pattern(node, stack_node, enabled_ops):
+                    enabled_ops_by_name.update(op.name for op in enabled_ops)
+        return enabled_ops_by_name
 
     def partition(self, exported_program: ExportedProgram) -> PartitionResult:
         """
@@ -346,13 +345,14 @@ class OpenvinoPartitioner(Partitioner):
         :param exported_program: The exported program.
         :return: A PartitionResult containing the partitioned graph and delegation tags.
         """
-        self.capture_nncf_patterns(exported_program.graph_module)
         partitioner = CapabilityBasedPartitioner(
             exported_program.graph_module,
             OpenvinoOperatorsSupport(
                 self._op_types_to_skip,
                 self._op_names_to_skip,
-                self._enabled_ops_by_name,
+                enabled_ops_by_name=self.capture_nncf_patterns(
+                    exported_program.graph_module
+                ),
             ),
             allows_single_node_partition=True,
         )
