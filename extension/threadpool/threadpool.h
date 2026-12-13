@@ -141,6 +141,11 @@ class ThreadPool final {
 
 /**
  * Returns the singleton instance of ThreadPool for ATen/TH multithreading.
+ * If get_threadpool() returned in the parent before fork(), the child replaces
+ * the inherited threadpool on its first call. A child fork handler registered
+ * before the parent's first call can still get the inherited one. In a child of
+ * a forked child, it can also hang if another thread was replacing the
+ * threadpool at fork().
  */
 ThreadPool* get_threadpool();
 

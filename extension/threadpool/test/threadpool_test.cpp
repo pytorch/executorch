@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #if defined(__linux__) && !defined(__ANDROID__)
+#include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -159,6 +160,88 @@ void query_threadpool_on_log(
 constexpr bool kInfoLogsReachCallback = ET_LOG_ENABLED &&
     ::executorch::runtime::LogLevel::ET_MIN_LOG_LEVEL <=
         ::executorch::runtime::LogLevel::Info;
+
+int count_threads() {
+  int threads = 0;
+  if (FILE* status = std::fopen("/proc/self/status", "r")) {
+    char line[128];
+    while (std::fgets(line, sizeof(line), status) != nullptr &&
+           std::sscanf(line, "Threads: %d", &threads) != 1) {
+    }
+    std::fclose(status);
+  }
+  return threads;
+}
+
+// Waits for a child of fork() and tells whether it exited successfully.
+bool exited_successfully(pid_t child) {
+  int status = 0;
+  return child != -1 && waitpid(child, &status, 0) == child &&
+      WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS;
+}
+
+// The handlers below are registered before the threadpool registers its own,
+// and lock a mutex across fork(), as an app can do to keep its own state whole.
+std::mutex app_mutex;
+
+void lock_app_mutex() {
+  app_mutex.lock();
+}
+
+void get_threadpool_in_parent_handler() {
+  app_mutex.unlock();
+  ::executorch::extension::threadpool::get_threadpool();
+}
+
+void get_threadpool_in_child_handler() {
+  app_mutex.unlock();
+  // Ends this child if it hangs later, such as inside its own fork().
+  alarm(10);
+  ::executorch::extension::threadpool::get_threadpool();
+}
+
+// Forks a child in which one thread holds the app's mutex while it gets the
+// threadpool, and another thread forks. That fork() waits in the app's prepare
+// handler until the call returns, so both hang if the call waits for a lock
+// that the threadpool holds across fork().
+[[noreturn]] void fork_twice_with_handlers_that_get_threadpool() {
+  pthread_atfork(
+      lock_app_mutex,
+      get_threadpool_in_parent_handler,
+      get_threadpool_in_child_handler);
+  // AddressSanitizer before clang 18 and GCC 15 does not lock its allocator
+  // around fork(), so a child can inherit that lock held by a thread that is
+  // starting, and hang. The reset joins the workers that get_threadpool()
+  // started, and 1 thread starts none.
+  auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  threadpool->_unsafe_reset_threadpool(1);
+  const pid_t child = fork();
+  if (child == 0) {
+    ::executorch::extension::threadpool::ThreadPool* waited = nullptr;
+    std::atomic<bool> locked{false};
+    std::thread waiter([&waited, &locked] {
+      const std::lock_guard<std::mutex> lock{app_mutex};
+      locked = true;
+      // Gives the fork below time to reach the fork handlers.
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      waited = ::executorch::extension::threadpool::get_threadpool();
+    });
+    while (!locked) {
+    }
+    const pid_t grandchild = fork();
+    if (grandchild == 0) {
+      std::_Exit(EXIT_SUCCESS);
+    }
+    waiter.join();
+    std::_Exit(
+        exited_successfully(grandchild) && waited != nullptr &&
+                waited == ::executorch::extension::threadpool::get_threadpool()
+            ? EXIT_SUCCESS
+            : EXIT_FAILURE);
+  }
+  std::_Exit(exited_successfully(child) ? EXIT_SUCCESS : EXIT_FAILURE);
+}
 #endif
 
 // Puts back the thread count a test changed, also when the test fails early.
@@ -537,6 +620,75 @@ TEST(ThreadPoolTest, ResetAndDestroyDoNotLogUnderTheirLocks) {
 #endif
 #endif
 
+// AddressSanitizer before clang 18 and GCC 15 can hang a child forked while
+// threads start. fork_twice_with_handlers_that_get_threadpool() says why.
+#if defined(__clang__)
+#if __clang_major__ < 18 && __has_feature(address_sanitizer)
+#define THREADPOOL_TEST_OLD_ADDRESS_SANITIZER 1
+#endif
+#elif defined(__SANITIZE_ADDRESS__) && __GNUC__ < 15
+#define THREADPOOL_TEST_OLD_ADDRESS_SANITIZER 1
+#endif
+
+TEST(ThreadPoolTest, ForkedChildThreadsShareOneNewThreadpool) {
+#if defined(THREADPOOL_TEST_THREAD_SANITIZED)
+  GTEST_SKIP()
+      << "ThreadSanitizer lets a forked child start threads only if its parent had none";
+#endif
+  executorch::runtime::runtime_init();
+  auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+  const RestoreThreadCount restore{
+      threadpool, static_cast<uint32_t>(threadpool->get_thread_count())};
+  // A bigger pool takes the child longer to replace, so more threads arrive
+  // while it does.
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  ASSERT_TRUE(threadpool->_unsafe_reset_threadpool(32));
+  // Forks only once every thread of the pool runs, for the reason in
+  // fork_twice_with_handlers_that_get_threadpool(). No thread can finish its
+  // task before all have started, so none runs a second one.
+  std::atomic<size_t> started{0};
+  threadpool->run(
+      [&started](size_t) {
+        ++started;
+        while (started < 32) {
+          std::this_thread::yield();
+        }
+      },
+      32);
+  for (int i = 0; i < 20; ++i) {
+    const pid_t child = fork();
+    ASSERT_NE(child, -1);
+    if (child == 0) {
+      // Ends the child if the replacement hangs.
+      alarm(10);
+      std::atomic<bool> start{false};
+      std::vector<::executorch::extension::threadpool::ThreadPool*> pools(4);
+      std::vector<std::thread> threads;
+      for (auto& pool : pools) {
+        threads.emplace_back([&start, &pool] {
+          while (!start) {
+          }
+          pool = ::executorch::extension::threadpool::get_threadpool();
+        });
+      }
+      start = true;
+      for (auto& thread : threads) {
+        thread.join();
+      }
+      for (auto* pool : pools) {
+        if (pool == nullptr || pool != pools[0] || pool == threadpool) {
+          std::_Exit(EXIT_FAILURE);
+        }
+      }
+      std::_Exit(EXIT_SUCCESS);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
+        << "child " << i << " wait status " << status;
+  }
+}
+
 TEST(ThreadPoolTest, ForkedChildReplacesThreadpoolThatIsRunning) {
 #if defined(THREADPOOL_TEST_THREAD_SANITIZED)
   GTEST_SKIP()
@@ -573,5 +725,91 @@ TEST(ThreadPoolTest, ForkedChildReplacesThreadpoolThatIsRunning) {
   ASSERT_EQ(waitpid(child, &status, 0), child);
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS)
       << "wait status " << status;
+}
+
+TEST(ThreadPoolTest, ForkWhileForkedChildReplacesThreadpool) {
+#if defined(THREADPOOL_TEST_THREAD_SANITIZED)
+  GTEST_SKIP()
+      << "ThreadSanitizer lets a forked child start threads only if its parent had none";
+#endif
+#if defined(THREADPOOL_TEST_OLD_ADDRESS_SANITIZER)
+  GTEST_SKIP()
+      << "AddressSanitizer before clang 18 and GCC 15 can hang a child forked while threads start";
+#endif
+  if (count_threads() == 0) {
+    GTEST_SKIP() << "needs the thread count from /proc/self/status";
+  }
+  executorch::runtime::runtime_init();
+  auto* threadpool = ::executorch::extension::threadpool::get_threadpool();
+  const RestoreThreadCount restore{
+      threadpool, static_cast<uint32_t>(threadpool->get_thread_count())};
+  // A bigger pool takes the child longer to replace.
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  ASSERT_TRUE(threadpool->_unsafe_reset_threadpool(32));
+  // A grandchild exits with this if it was forked after the replacement.
+  constexpr int kForkedAfterReplacement = 2;
+  int forks_during_replacement = 0;
+  for (int i = 0; forks_during_replacement < 20; ++i) {
+    ASSERT_LT(i, 1000) << "too few forks landed during a replacement";
+    const pid_t child = fork();
+    ASSERT_NE(child, -1);
+    if (child == 0) {
+      // Ends the child if fork() or the replacement hangs.
+      alarm(10);
+      std::atomic<bool> replaced{false};
+      std::thread replacer([&replaced] {
+        ::executorch::extension::threadpool::get_threadpool();
+        replaced = true;
+      });
+      // Forks once the new threadpool has a thread. Sleeping, not spinning,
+      // lets the replacement run on a single CPU.
+      while (!replaced && count_threads() < 3) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      }
+      const pid_t grandchild = fork();
+      if (grandchild == 0) {
+        if (replaced) {
+          std::_Exit(kForkedAfterReplacement);
+        }
+        // Shorter than the child's alarm, so that the child reports the hang.
+        alarm(5);
+        // Only a new threadpool has threads in the grandchild.
+        std::_Exit(
+            ::executorch::extension::threadpool::get_threadpool() != nullptr &&
+                    count_threads() > 1
+                ? EXIT_SUCCESS
+                : EXIT_FAILURE);
+      }
+      replacer.join();
+      int status = 0;
+      std::_Exit(
+          grandchild != -1 && waitpid(grandchild, &status, 0) == grandchild &&
+                  WIFEXITED(status)
+              ? WEXITSTATUS(status)
+              : EXIT_FAILURE);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(
+        WIFEXITED(status) &&
+        (WEXITSTATUS(status) == EXIT_SUCCESS ||
+         WEXITSTATUS(status) == kForkedAfterReplacement))
+        << "child " << i << " wait status " << status;
+    forks_during_replacement += WEXITSTATUS(status) == EXIT_SUCCESS;
+  }
+}
+
+TEST(ThreadPoolDeathTest, ForkDoesNotHoldThreadpoolMutex) {
+#if defined(THREADPOOL_TEST_THREAD_SANITIZED)
+  GTEST_SKIP()
+      << "ThreadSanitizer lets a forked child start threads only if its parent had none";
+#endif
+  // Starts the child in a new process, so that the threadpool registers its
+  // fork handlers after the ones the child registers.
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      fork_twice_with_handlers_that_get_threadpool(),
+      ExitedWithCode(EXIT_SUCCESS),
+      "");
 }
 #endif
