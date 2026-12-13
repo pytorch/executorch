@@ -5,6 +5,8 @@
 
 """Muse's template, tool-name translation, and tool-result ordering."""
 
+import json
+import re
 from collections import Counter
 from functools import cached_property
 from pathlib import Path
@@ -94,6 +96,27 @@ def order_repeated_tool_results(messages, *, format_name=wire_tool_name):
         start = end
 
 
+def require_tokenizer_class(hf_tokenizer_path) -> None:
+    """Refuses transformers 4 for a tokenizer config naming `TokenizersBackend`.
+
+    Transformers 4 lacks that class, and its loader then fails with a less
+    direct error. Every other class is left to the loader to resolve.
+    """
+    config_path = Path(hf_tokenizer_path) / "tokenizer_config.json"
+    if not config_path.is_file():
+        return
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if config.get("tokenizer_class") != "TokenizersBackend":
+        return
+    import transformers
+
+    if int(re.match(r"\d+", transformers.__version__).group()) < 5:
+        raise RuntimeError(
+            "This tokenizer config names TokenizersBackend, which needs "
+            f"transformers 5 or newer; found transformers {transformers.__version__}"
+        )
+
+
 class MuseGlimmerChatTemplate(ChatTemplate):
     format_tool_name = staticmethod(wire_tool_name)
 
@@ -101,6 +124,8 @@ class MuseGlimmerChatTemplate(ChatTemplate):
         if preserve_tool_names:
             self.format_tool_name = _preserved_tool_name
         hf_tokenizer_path = args[0] if args else kwargs.get("hf_tokenizer_path")
+        if hf_tokenizer_path:
+            require_tokenizer_class(hf_tokenizer_path)
         if "chat_template" not in kwargs and hf_tokenizer_path:
             kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
         super().__init__(*args, **kwargs)
