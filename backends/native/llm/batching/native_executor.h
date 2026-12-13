@@ -90,6 +90,8 @@ struct NativeExecutorConfig {
   std::vector<executorch::extension::llm::cache::KVStorage> layer_storage;
   executorch::extension::llm::cache::KVQuantImpl kv_quant_impl =
       executorch::extension::llm::cache::KVQuantImpl::Auto;
+  // Optional positive initial row count; unset uses the cache default.
+  std::optional<int> offgraph_initial_capacity;
 };
 
 class NativeExecutor final

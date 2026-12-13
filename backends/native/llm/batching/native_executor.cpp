@@ -70,6 +70,7 @@ struct NativeExecutor::State {
   int max_step_tokens = 0;
   int max_session_tokens = 0;
   int32_t vocab_size = 0;
+  int offgraph_initial_capacity = 0;
 
   std::shared_ptr<NativeTapRows> make_taps(size_t rows);
   bool forward(
@@ -93,7 +94,9 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     return Error::InvalidArgument;
   }
   if (!config.make_host || config.max_sessions <= 0 ||
-      config.max_session_tokens < 0) {
+      config.max_session_tokens < 0 ||
+      (config.offgraph_initial_capacity &&
+       *config.offgraph_initial_capacity <= 0)) {
     ET_LOG(Error, "NativeExecutor: invalid engine or session limits");
     return Error::InvalidArgument;
   }
@@ -182,17 +185,26 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
       return Error::NotSupported;
     }
 
-    // Every resident session may fill its context, so the pool holds them
-    // all; storage grows with the cells in use.
+    // The batched cache API is marked experimental (ET_EXPERIMENTAL); this
+    // executor is its intended user.
+    // @lint-ignore CLANGTIDY clang-diagnostic-deprecated-declarations
+    cache::CacheConfig cache_config{
+        .capacity = config.max_sessions * state->max_session_tokens,
+        .kv_dtype = static_cast<int>(kv_dtype),
+        .layer_storage = std::move(config.layer_storage),
+        .kv_quant_impl = config.kv_quant_impl};
+    if (const auto initial = config.offgraph_initial_capacity) {
+      state->offgraph_initial_capacity =
+          // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+          std::min(*initial, cache_config.capacity);
+      // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+      cache_config.initial_capacity = state->offgraph_initial_capacity;
+    }
     auto built = cache::CacheFactory::global().build(
         config.cache_backend_id,
         cache::kind::kBatched,
         *geometry,
-        cache::CacheConfig{
-            .capacity = config.max_sessions * state->max_session_tokens,
-            .kv_dtype = static_cast<int>(kv_dtype),
-            .layer_storage = std::move(config.layer_storage),
-            .kv_quant_impl = config.kv_quant_impl});
+        cache_config);
     if (!built.ok()) {
       ET_LOG(
           Error,
@@ -308,7 +320,15 @@ bool NativeExecutor::initialize() {
     state_->initialization_result = true;
     return true;
   } catch (const std::exception& error) {
-    ET_LOG(Error, "NativeExecutor: compilation failed: %s", error.what());
+    if (state_->offgraph_initial_capacity > 0) {
+      std::fprintf(
+          stderr,
+          "NativeExecutor: startup with %d initial off-graph K/V rows failed: %s\n",
+          state_->offgraph_initial_capacity,
+          error.what());
+    } else {
+      ET_LOG(Error, "NativeExecutor: compilation failed: %s", error.what());
+    }
     return false;
   }
 }
