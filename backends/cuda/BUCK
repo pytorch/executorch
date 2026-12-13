@@ -244,6 +244,13 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "gguf_config",
+    srcs = ["gguf_config.py"],
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "triton_kernels",
     srcs = [
         "triton/kernels/__init__.py",
@@ -262,6 +269,7 @@ fbcode_target(
         "triton/kernels/gemm/linear.py",
         "triton/kernels/gemm/routing.py",
         "triton/kernels/gemm/tile.py",
+        "triton/kernels/gguf_affine32_linear.py",
         "triton/kernels/int4_quantized_gemm.py",
         "triton/kernels/int5_quantized_gemm.py",
         "triton/kernels/int6_quantized_gemm.py",
@@ -292,6 +300,7 @@ fbcode_target(
     deps = [
         ":autotune",
         ":cpu_count",
+        ":gguf_config",
         ":triton_routing",
         "//caffe2:torch",
         "//executorch/exir/dialects:lib",
