@@ -159,6 +159,7 @@ legacy worker or DFlash.
 `--hf-tokenizer` loads the Hugging Face tokenizer with transformers. Muse
 Glimmer's tokenizer config names `TokenizersBackend`, which needs transformers 5
 or newer; with transformers 4 the launcher refuses at startup.
+Install it with `pip install 'transformers>=5'` after the serving requirements.
 
 Send `"stream": true` for streaming responses. The MG parser removes model
 framing and emits `reasoning_content` and `content` incrementally. Optional ATEM
