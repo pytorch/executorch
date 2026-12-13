@@ -973,6 +973,254 @@ TEST(GgmlEngineTest, BackendReportNamesTheCpuVariantGgmlTried) {
       "");
 }
 #endif // PTN_GGML_TEST_MODULE_UNRESOLVED && ...
+
+// Exits 0 if a report from `bad` says once why no module can load from it,
+// ggml logs nothing while it looks, host creation refuses for that reason,
+// and a later report from `good` still registers a CPU backend.
+[[noreturn]] void report_from_an_unusable_dir(
+    const std::filesystem::path& bad,
+    const std::string& why,
+    const std::filesystem::path& good,
+    const std::filesystem::path& scratch) {
+  unsetenv("GGML_BACKEND_PATH");
+  static std::string received;
+  ggml_log_set(
+      [](ggml_log_level, const char* text, void*) { received += text; },
+      nullptr);
+  const GgmlBackendReport report = ggml_backend_report(bad.string());
+  const auto lines = static_cast<size_t>(std::ranges::count(received, '\n'));
+  const bool says_why =
+      std::ranges::any_of(report.issues, [&](const GgmlBackendIssue& issue) {
+        return issue.module == "backend_dir" && issue.reason.starts_with(why);
+      });
+  bool refused = false;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = bad.string()});
+  } catch (const std::runtime_error& error) {
+    refused = std::string_view(error.what()).find(why) != std::string::npos;
+  }
+  const GgmlBackendReport retried = ggml_backend_report(good.string());
+  const bool has_cpu =
+      std::ranges::any_of(retried.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  std::fprintf(
+      stderr,
+      "ggml_lines=%zu says_why=%d refused=%d has_cpu=%d\n",
+      lines,
+      says_why,
+      refused,
+      has_cpu);
+  std::error_code ec;
+  std::filesystem::permissions(bad, std::filesystem::perms::owner_all, ec);
+  std::filesystem::remove_all(scratch, ec);
+  exit_removing(
+      good,
+      report.devices.empty() && lines == 0 && says_why && refused && has_cpu);
+}
+
+std::filesystem::path cpu_modules(const std::string& name) {
+  return linked_module_dir(name, [](const std::string& linked) {
+    return linked.starts_with("libggml-cpu");
+  });
+}
+
+// `name` in a new private directory, not created: nobody else can make it
+// first.
+std::filesystem::path private_temp_path(const std::string& name) {
+  std::string parent =
+      (std::filesystem::path(::testing::TempDir()) / (name + ".XXXXXX"))
+          .string();
+  if (mkdtemp(parent.data()) == nullptr) {
+    throw std::runtime_error("mkdtemp failed for " + parent);
+  }
+  return std::filesystem::path(parent) / name;
+}
+
+// The CPU module in `dir` that loads on any host of its architecture, or
+// empty if the build names its modules otherwise.
+std::filesystem::path baseline_cpu_module(const std::filesystem::path& dir) {
+  for (const char* name :
+       {"libggml-cpu.so", "libggml-cpu-x64.so", "libggml-cpu-armv8.0_1.so"}) {
+    if (std::filesystem::exists(dir / name)) {
+      return dir / name;
+    }
+  }
+  return {};
+}
+
+TEST(GgmlEngineTest, MissingBackendDirIsReportedOnce) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path missing =
+            private_temp_path("ptn_ggml_missing_dir");
+        report_from_an_unusable_dir(
+            missing,
+            "does not exist",
+            cpu_modules("ptn_ggml_after_missing"),
+            missing.parent_path());
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+TEST(GgmlEngineTest, BackendDirThatIsAFileIsReportedOnce) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path file =
+            private_temp_path("ptn_ggml_file_dir");
+        std::ofstream(file) << "not a directory\n";
+        report_from_an_unusable_dir(
+            file,
+            "is not a directory",
+            cpu_modules("ptn_ggml_after_file"),
+            file.parent_path());
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+// Exits 0 if, with backend_dir unusable, the CPU module GGML_BACKEND_PATH names
+// still loads, as ggml loads it whatever the directory holds: the report has
+// a CPU device and no missing-CPU issue, and a host starts.
+[[noreturn]] void load_the_backend_path_module(
+    const std::filesystem::path& bad,
+    const std::filesystem::path& modules,
+    const std::filesystem::path& scratch) {
+  const std::filesystem::path module = baseline_cpu_module(modules);
+  std::error_code ec;
+  if (module.empty()) {
+    std::filesystem::remove_all(scratch, ec);
+    exit_removing(modules, false);
+  }
+  setenv("GGML_BACKEND_PATH", module.c_str(), 1);
+  const GgmlBackendReport report = ggml_backend_report(bad.string());
+  const auto issues = [&](std::string_view module_name) {
+    return std::ranges::count_if(
+        report.issues, [&](const GgmlBackendIssue& issue) {
+          return issue.module == module_name;
+        });
+  };
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  bool started = true;
+  try {
+    GgmlEngineHost::create(GgmlEngineOptions{.backend_dir = bad.string()});
+  } catch (const std::exception& error) {
+    std::fprintf(stderr, "host: %s\n", error.what());
+    started = false;
+  }
+  std::fprintf(
+      stderr,
+      "has_cpu=%d cpu_issues=%td backend_dir_issues=%td started=%d\n",
+      has_cpu,
+      issues("CPU"),
+      issues("backend_dir"),
+      started);
+  std::filesystem::remove_all(scratch, ec);
+  exit_removing(
+      modules,
+      has_cpu && issues("CPU") == 0 && issues("backend_dir") <= 1 && started);
+}
+
+TEST(GgmlEngineTest, BackendPathModuleLoadsWhenBackendDirIsUnusable) {
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path missing =
+            private_temp_path("ptn_ggml_env_missing");
+        load_the_backend_path_module(
+            missing,
+            cpu_modules("ptn_ggml_env_modules"),
+            missing.parent_path());
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+  EXPECT_EXIT(
+      {
+        const std::filesystem::path file =
+            private_temp_path("ptn_ggml_env_file");
+        std::ofstream(file) << "not a directory\n";
+        load_the_backend_path_module(
+            file, cpu_modules("ptn_ggml_env_modules"), file.parent_path());
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
+
+TEST(GgmlEngineTest, BackendDirThatCannotBeSearchedIsReportedOnce) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "permissions do not bind root";
+  }
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  // Listable or not, a directory that cannot be searched has no module ggml
+  // could open.
+  for (const std::filesystem::perms perms :
+       {std::filesystem::perms::owner_read |
+            std::filesystem::perms::owner_write,
+        std::filesystem::perms::none}) {
+    EXPECT_EXIT(
+        {
+          const std::filesystem::path dir = cpu_modules("ptn_ggml_no_search");
+          std::filesystem::permissions(dir, perms);
+          report_from_an_unusable_dir(
+              dir,
+              "cannot be searched",
+              cpu_modules("ptn_ggml_after_search"),
+              dir);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+  }
+}
+
+// Exits 0 if a directory that can be searched but not listed is still left to
+// ggml, which opens a module there by its plain name. It passes without the
+// check too: it guards against refusing a directory ggml can still load from.
+[[noreturn]] void load_from_a_searchable_dir(const std::filesystem::path& dir) {
+  unsetenv("GGML_BACKEND_PATH");
+  std::filesystem::permissions(dir, std::filesystem::perms::owner_exec);
+  const GgmlBackendReport report = ggml_backend_report(dir.string());
+  std::filesystem::permissions(dir, std::filesystem::perms::owner_all);
+  const bool refused =
+      std::ranges::any_of(report.issues, [](const GgmlBackendIssue& issue) {
+        return issue.module == "backend_dir";
+      });
+  const bool has_cpu =
+      std::ranges::any_of(report.devices, [](const GgmlDeviceInfo& device) {
+        return device.type == GgmlDeviceType::Cpu;
+      });
+  std::fprintf(stderr, "refused=%d has_cpu=%d\n", refused, has_cpu);
+  exit_removing(dir, !refused && has_cpu);
+}
+
+TEST(GgmlEngineTest, BackendDirThatCanOnlyBeSearchedIsLeftToGgml) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "permissions do not bind root";
+  }
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+  EXPECT_EXIT(
+      {
+        // ggml opens a module by its plain name without listing the
+        // directory, so give the CPU module one.
+        const std::filesystem::path dir = cpu_modules("ptn_ggml_search_only");
+        const std::filesystem::path cpu = baseline_cpu_module(dir);
+        if (cpu.empty()) {
+          exit_removing(dir, false);
+        }
+        if (cpu.filename() != "libggml-cpu.so") {
+          std::filesystem::create_symlink(
+              std::filesystem::read_symlink(cpu), dir / "libggml-cpu.so");
+        }
+        load_from_a_searchable_dir(dir);
+      },
+      ::testing::ExitedWithCode(0),
+      "");
+}
 #endif // GGML_BACKEND_DL
 
 // Exits 0 if, while another thread keeps logging through ggml's logger, the
