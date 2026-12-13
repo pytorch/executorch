@@ -19,8 +19,14 @@ on:
       - examples/models/muse-glimmer/model/model.py
       - examples/models/muse-glimmer/tests/__init__.py
       - examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py
+      - examples/models/muse-glimmer/CMakeLists.txt
+      - examples/models/muse-glimmer/CMakePresets.json
+      - examples/models/muse-glimmer/runtime/**
+      - examples/llm_server/cpp/multiplexed_worker.cpp
+      - examples/llm_server/cpp/multiplexed_worker.h
       - .gitmodules
       - CMakeLists.txt
+      - CMakePresets.json
       - install_requirements.py
       - torch_pin.py
       - install_requirements.sh
@@ -58,6 +64,7 @@ on:
       - extension/llm/export/**
       - extension/llm/runner/**
       - extension/llm/batching/**
+      - extension/llm/serving/**
       - extension/llm/cache/**
       - extension/llm/sampler/**
       - extension/tensor/**

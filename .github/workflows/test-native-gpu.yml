@@ -29,6 +29,11 @@ on:
       - examples/models/muse-glimmer/model/model.py
       - examples/models/muse-glimmer/tests/__init__.py
       - examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py
+      - examples/models/muse-glimmer/CMakeLists.txt
+      - examples/models/muse-glimmer/CMakePresets.json
+      - examples/models/muse-glimmer/runtime/**
+      - examples/llm_server/cpp/multiplexed_worker.cpp
+      - examples/llm_server/cpp/multiplexed_worker.h
       - .ci/scripts/setup-conda.sh
       - .ci/docker/conda-env-ci.txt
       - install_requirements.py
@@ -40,7 +45,7 @@ on:
       - backends/native/**
       - '!backends/native/**.md'
   workflow_dispatch:
-  # Nightly, only the ROCm job's pip-10.0 entry (see native-run-decision).
+  # Nightly, the CUDA job and both ROCm entries; not Metal.
   schedule:
     - cron: '0 10 * * *'
 
@@ -105,6 +110,11 @@ jobs:
               examples/models/muse-glimmer/model/model.py | \
               examples/models/muse-glimmer/tests/__init__.py | \
               examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py | \
+              examples/models/muse-glimmer/CMakeLists.txt | \
+              examples/models/muse-glimmer/CMakePresets.json | \
+              examples/models/muse-glimmer/runtime/* | \
+              examples/llm_server/cpp/multiplexed_worker.cpp | \
+              examples/llm_server/cpp/multiplexed_worker.h | \
               .ci/scripts/setup-conda.sh | \
               .ci/docker/conda-env-ci.txt | \
               install_requirements.py | \
@@ -124,11 +134,9 @@ jobs:
 
           # The ROCm job's pip-10.0 entry runs nightly, on pushes and
           # ciflow/rocm tags, and on pull requests that change the job;
-          # system-7.2 runs whenever the jobs run, except nightly.
+          # system-7.2 runs whenever the jobs run.
           ROCM_RUNTIMES='["system-7.2", "pip-10.0"]'
-          if [[ "$EVENT_NAME" == "schedule" ]]; then
-            ROCM_RUNTIMES='["pip-10.0"]'
-          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
             ROCM_RUNTIMES='["system-7.2"]'
             for path in $CHANGED_FILES; do
               case "$path" in
@@ -146,8 +154,7 @@ jobs:
     name: native-ggml-cuda
     needs: native-run-decision
     if: |
-      needs.native-run-decision.outputs.run-native == 'true' &&
-      github.event_name != 'schedule' && (
+      needs.native-run-decision.outputs.run-native == 'true' && (
         !startsWith(github.ref, 'refs/tags/ciflow/') ||
         startsWith(github.ref, 'refs/tags/ciflow/cuda/')
       )
