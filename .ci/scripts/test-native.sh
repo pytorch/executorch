@@ -239,23 +239,40 @@ if [[ "${component}" == ggml* ]]; then
       )
       cmake --build "${mg_dir}" --parallel "${build_jobs}" \
         --target muse_glimmer_batching_runner muse_glimmer_batching_worker
-      startup_tests=examples/models/muse-glimmer/runtime/test_native_startup.py
-      if [[ "${device}" == "cpu" ]]; then
-        export ET_NATIVE_DFLASH_FIXTURES="${PWD}/${build_dir}/dflash_fixtures"
-        python backends/native/test/llm/dflash/export_dflash_fixtures.py \
-          "${ET_NATIVE_DFLASH_FIXTURES}"
-      else
-        startup_tests+="::NativeStartupTest"
+      export ET_NATIVE_DFLASH_FIXTURES="${PWD}/${build_dir}/dflash_fixtures"
+      python backends/native/test/llm/dflash/export_dflash_fixtures.py \
+        "${ET_NATIVE_DFLASH_FIXTURES}"
+      worker="${mg_dir}/muse_glimmer_batching_worker"
+      # The case that needs a worker built without logging skips.
+      startup_skips=(
+        NativeDFlashWorkerTest::test_refusals_name_their_check_without_logging
+      )
+      if [[ "${device}" == "gpu" ]]; then
+        # Every case runs the worker with --native_device=gpu, so it must see
+        # the GPU first.
+        "${worker}" --backend=native --native_list_devices | python -c '
+import json, sys
+devices = json.load(sys.stdin)["devices"]
+if not any(d["gpu_index"] == 0 for d in devices):
+    sys.exit(f"the batching worker reports no GPU 0: {json.dumps(devices)}")
+'
+        startup_skips+=(
+          NativeDFlashWorkerTest::test_the_cpu_needs_an_explicit_opt_in
+        )
       fi
       ET_NATIVE_BATCHING_DEVICE="${device}" \
         ET_NATIVE_BATCHING_RUNNER="${mg_dir}/muse_glimmer_batching_runner" \
-        ET_NATIVE_BATCHING_WORKER="${mg_dir}/muse_glimmer_batching_worker" \
-        python -m pytest -v -rs "${startup_tests}" |
+        ET_NATIVE_BATCHING_WORKER="${worker}" \
+        python -m pytest -v -rs \
+        examples/models/muse-glimmer/runtime/test_native_startup.py |
         tee "${build_dir}/native_startup.log"
-      # Only the case that needs a worker built without logging may skip.
-      if grep '^SKIPPED' "${build_dir}/native_startup.log" |
-        grep -v 'requires the worker built without ET_LOG'; then
-        echo "test_native_startup.py skipped a case" >&2
+      skipped="$(grep -oE '::[A-Za-z0-9_]+::[A-Za-z0-9_]+ SKIPPED' \
+        "${build_dir}/native_startup.log" | sed -E 's/^:://; s/ SKIPPED$//' |
+        sort -u || true)"
+      unexpected="$(grep -vxF -f <(printf '%s\n' "${startup_skips[@]}") \
+        <<<"${skipped}" || true)"
+      if [[ -n "${unexpected}" ]]; then
+        echo "test_native_startup.py skipped: ${unexpected//$'\n'/ }" >&2
         exit 1
       fi
       ;;

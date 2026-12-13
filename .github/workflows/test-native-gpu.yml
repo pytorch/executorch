@@ -42,6 +42,9 @@ on:
       - run_python_script.sh
       - torch_pin.py
       - requirements-dev.txt
+      - CMakePresets.json
+      - tools/cmake/**
+      - extension/llm/serving/**
       - backends/native/**
       - '!backends/native/**.md'
   workflow_dispatch:
@@ -123,6 +126,9 @@ jobs:
               run_python_script.sh | \
               torch_pin.py | \
               requirements-dev.txt | \
+              CMakePresets.json | \
+              tools/cmake/* | \
+              extension/llm/serving/* | \
               backends/native/*)
                 RUN_NATIVE=true
                 break
