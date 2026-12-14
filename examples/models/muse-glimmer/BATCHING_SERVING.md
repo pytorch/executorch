@@ -134,7 +134,9 @@ Preparation/materialization tests can be enabled with
 `MUSE_GLIMMER_BUILD_BATCHING_TESTS=ON`, built as `muse_glimmer_batching_test`, and
 run with CTest's `muse_glimmer_batching` test. Both MG build options default to
 `OFF`; the tests can be built without the batching executor but still require the
-MLX configuration.
+MLX configuration. Building the tests also exports small vision-only programs, so
+it needs a Python with torch and ExecuTorch installed; pass
+`-DPYTHON_EXECUTABLE=<python>` when the first Python CMake finds lacks them.
 
 ## Serve
 

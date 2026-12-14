@@ -12,6 +12,9 @@ dynamic in the device graph.
 
 from __future__ import annotations
 
+import functools
+from typing import Callable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -47,7 +50,7 @@ class MuseGlimmerVisionAttention(nn.Module):
         x: torch.Tensor,  # [1, P, dim]
         cos: torch.Tensor,  # [1, P, 1, head_dim//2]
         sin: torch.Tensor,  # [1, P, 1, head_dim//2]
-        attn_mask: torch.Tensor,  # [1, 1, P, P] bool
+        attend: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         B, P, _ = x.shape
         q = self.q_proj(x).view(B, P, self.n_heads, self.head_dim)
@@ -63,8 +66,7 @@ class MuseGlimmerVisionAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # Default SDPA scale (1/sqrt(head_dim)) matches the eager encoder.
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        out = attend(q, k, v)
         out = out.transpose(1, 2).contiguous().view(B, P, self.n_heads * self.head_dim)
         return self.o_proj(out)
 
@@ -96,9 +98,9 @@ class MuseGlimmerVisionBlock(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-        attn_mask: torch.Tensor,
+        attend: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
-        x = x + self.attn(self.ln_1(x), cos, sin, attn_mask)
+        x = x + self.attn(self.ln_1(x), cos, sin, attend)
         x = x + self.mlp(self.ln_2(x))
         return x
 
@@ -154,6 +156,28 @@ class MuseGlimmerVisionEncoder(nn.Module):
         sparse_mask: torch.Tensor,  # [1, 1, P, P] bool
         pixel_perm: torch.Tensor,  # [P] i64
     ) -> torch.Tensor:  # [1, P//f^2, hidden_size] activation dtype
+        # Default SDPA scale (1/sqrt(head_dim)) matches the eager encoder.
+        def attend(layer, q, k, v):
+            mask = global_mask if self._is_global[layer] else sparse_mask
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+
+        return self.encode(
+            patches, pos_emb, cos_2d, sin_2d, sparse_perm, inv_perm, pixel_perm, attend
+        )
+
+    def encode(
+        self,
+        patches: torch.Tensor,
+        pos_emb: torch.Tensor,
+        cos_2d: torch.Tensor,
+        sin_2d: torch.Tensor,
+        sparse_perm: torch.Tensor,
+        inv_perm: torch.Tensor,
+        pixel_perm: torch.Tensor,
+        attend: Callable[[int, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """``forward`` with each layer's attention given as ``attend(layer, q,
+        k, v)`` over the sparse-permuted tokens."""
         w_dtype = self.conv1_linear.weight.dtype
 
         # Patch embed + host-interpolated positional embedding + pre-norm.
@@ -171,8 +195,7 @@ class MuseGlimmerVisionEncoder(nn.Module):
         sin_b = sin_p.unsqueeze(0).unsqueeze(2)
 
         for i, block in enumerate(self.blocks):
-            mask = global_mask if self._is_global[i] else sparse_mask
-            x = block(x, cos_b, sin_b, mask)
+            x = block(x, cos_b, sin_b, functools.partial(attend, i))
 
         # Undo the sparse permutation, then final norm.
         x = x.index_select(1, inv_perm)

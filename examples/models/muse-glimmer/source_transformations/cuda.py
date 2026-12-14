@@ -12,11 +12,13 @@ TurboQuant KV cache. Sliding-window RoPE layers retain their ring buffers.
 
 from __future__ import annotations
 
+import functools
 import json
 import types
 
 # Register the length-aware global-attention operator.
 import executorch.backends.cuda.triton.kernels.sdpa  # noqa: F401
+import executorch.backends.cuda.triton.kernels.sdpa_key_ranges  # noqa: F401
 
 # Register the TurboQuant attention operator.
 import executorch.backends.cuda.triton.kernels.tq4_sdpa  # noqa: F401
@@ -1241,7 +1243,12 @@ def _make_fp32_encoder_forward(start: int, end: int, out_dtype: torch.dtype):
                 cos_b = cos_b.to(out_dtype)
                 sin_b = sin_b.to(out_dtype)
             mask = global_mask if self._is_global[i] else sparse_mask
-            x = block(x, cos_b, sin_b, mask)
+            x = block(
+                x,
+                cos_b,
+                sin_b,
+                functools.partial(F.scaled_dot_product_attention, attn_mask=mask),
+            )
         if end == len(self.blocks) - 1:
             x = x.to(out_dtype)
 
@@ -1260,6 +1267,48 @@ def _make_fp32_encoder_forward(start: int, end: int, out_dtype: torch.dtype):
         return x_ds.to(w_dtype)
 
     return _forward
+
+
+class KeyRangeVisionEncoder(nn.Module):
+    """The vision encoder with ``key_ranges`` in place of its two dense masks.
+
+    ``key_ranges`` (``Int32[P, 2]``) is each sparse-permuted token's window
+    ``[start, end)``: sparse layers attend only within it and global layers
+    attend everything, through ``triton::sdpa_key_ranges``, which visits only
+    the key tiles a window reaches. The inputs are
+    ``VisionEncoderInputs.as_key_range_args``.
+    """
+
+    def __init__(self, encoder: nn.Module):
+        super().__init__()
+        if "forward" in encoder.__dict__:
+            raise ValueError("the vision encoder's forward is replaced")
+        self.encoder = encoder
+
+    @property
+    def config(self):
+        return self.encoder.config
+
+    def forward(
+        self,
+        patches: torch.Tensor,
+        pos_emb: torch.Tensor,
+        cos_2d: torch.Tensor,
+        sin_2d: torch.Tensor,
+        sparse_perm: torch.Tensor,
+        inv_perm: torch.Tensor,
+        key_ranges: torch.Tensor,
+        pixel_perm: torch.Tensor,
+    ) -> torch.Tensor:
+        scale = self.config.head_dim**-0.5
+
+        def attend(layer, q, k, v):
+            ranges = None if self.config.layer_is_global(layer) else key_ranges
+            return torch.ops.triton.sdpa_key_ranges(q, k, v, ranges, scale)
+
+        return self.encoder.encode(
+            patches, pos_emb, cos_2d, sin_2d, sparse_perm, inv_perm, pixel_perm, attend
+        )
 
 
 def vision_cuda_source_transformations(
@@ -1286,6 +1335,8 @@ def vision_cuda_source_transformations(
     if not (0 <= start <= end < n_blocks):
         raise ValueError(f"invalid F32 block range [{start}, {end}]")
 
+    if "forward" in vision_model.__dict__:
+        raise ValueError("the vision encoder's forward is already replaced")
     out_dtype = vision_model.conv1_linear.weight.dtype
     vision_model.forward = types.MethodType(
         _make_fp32_encoder_forward(start, end, out_dtype), vision_model

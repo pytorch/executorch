@@ -448,7 +448,29 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       muse_glimmer_batching_test PRIVATE muse_glimmer_batching_preparation
                                          extension_llm_serving Threads::Threads
     )
-    add_test(NAME muse_glimmer_batching COMMAND muse_glimmer_batching_test)
+    resolve_python_executable()
+    set(_vision_signatures ${CMAKE_CURRENT_BINARY_DIR}/vision_signatures)
+    set(_vision_signature_ptes
+        vision_masks vision_key_ranges vision_masks_8_inputs
+        vision_key_ranges_9_inputs vision_7_inputs
+    )
+    list(TRANSFORM _vision_signature_ptes PREPEND ${_vision_signatures}/)
+    list(TRANSFORM _vision_signature_ptes APPEND .pte)
+    add_custom_command(
+      OUTPUT ${_vision_signature_ptes}
+      COMMAND
+        ${PYTHON_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/export_vision_signatures.py
+        --output-dir ${_vision_signatures}
+      DEPENDS tests/export_vision_signatures.py
+    )
+    add_custom_target(
+      muse_glimmer_vision_signatures DEPENDS ${_vision_signature_ptes}
+    )
+    add_dependencies(muse_glimmer_batching_test muse_glimmer_vision_signatures)
+    add_test(NAME muse_glimmer_batching COMMAND muse_glimmer_batching_test
+                                                ${_vision_signatures}
+    )
     if(_native_ggml)
       # Keep GoogleTest on the simple-regex ABI; the tokenizer's regex.h shadows
       # the POSIX header in its consumers.

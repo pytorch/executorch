@@ -52,6 +52,18 @@ struct MuseGlimmerImageGrid {
 ::executorch::runtime::Result<MuseGlimmerImageGrid>
 muse_glimmer_image_grid(int32_t width, int32_t height, int64_t max_soft_tokens);
 
+// How vision_encoder takes its attention windows. CUDA off-graph exports (Solo
+// and DFlash, through export_cuda_batching) take Int32 [P, 2] key ranges at
+// input 6 of eight inputs. MLX exports, in-graph CUDA exports and CUDA
+// off-graph exports from before key ranges take Bool [1, 1, P, P] dense masks
+// at inputs 6 and 7 of nine.
+enum class MuseGlimmerVisionMaskLayout { kKeyRanges, kDenseMasks };
+
+// Reads it from vision_encoder's signature; InvalidProgram for any other.
+::executorch::runtime::Result<MuseGlimmerVisionMaskLayout>
+muse_glimmer_vision_mask_layout(
+    const ::executorch::runtime::MethodMeta& encoder);
+
 struct PreparedMuseGlimmerImage {
   std::vector<uint16_t> embeddings;
   int64_t num_soft_tokens = 0;
@@ -98,6 +110,7 @@ class MuseGlimmerVisionRuntime final {
 
  private:
   MuseGlimmerVisionRuntimeConfig config_;
+  MuseGlimmerVisionMaskLayout mask_layout_;
   std::vector<float> pos_embed_table_;
 };
 

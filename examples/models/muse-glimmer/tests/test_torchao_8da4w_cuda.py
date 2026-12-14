@@ -649,6 +649,33 @@ class Cuda8da4wExportTest(unittest.TestCase):
                 self.assertEqual(weights["forward_others"], weights["draft_forward"])
 
 
+def _export_dense_mask_vision(vision, table, out):
+    """A vision-only CUDA program taking the encoder's two dense masks, as
+    exports before key ranges did."""
+    from executorch.backends.cuda.cuda_backend import CudaBackend
+    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+    from executorch.exir import ExecutorchBackendConfig, to_edge_transform_and_lower
+    from executorch.exir.passes import MemoryPlanningPass
+
+    program = to_edge_transform_and_lower(
+        {"vision_encoder": common.export_vision_encoder(vision, table, 128)},
+        partitioner={
+            "vision_encoder": [
+                CudaPartitioner(
+                    [CudaBackend.generate_method_name_compile_spec("vision_encoder")]
+                )
+            ]
+        },
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+        constant_methods={"get_max_vision_patches": 128},
+    ).to_executorch(
+        ExecutorchBackendConfig(
+            memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False)
+        )
+    )
+    common.save_pte(program, out, table)
+
+
 @requires_cuda_and_triton
 class Cuda8da4wVisionTest(unittest.TestCase):
     def test_vision_export_shares_decoder_weights_and_cache(self):
@@ -658,6 +685,9 @@ class Cuda8da4wVisionTest(unittest.TestCase):
         from executorch.backends.cuda.passes.lower_offgraph_kv import (
             OFFGRAPH_KV_COMPILE_SPEC,
             OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
+        )
+        from executorch.examples.models.muse_glimmer.vision.precompute import (
+            MuseGlimmerVisionConfig,
         )
         from executorch.exir.scalar_type import ScalarType
 
@@ -682,6 +712,33 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 prefill = self._delegate(program, "forward_from_embeddings")
                 embed = self._delegate(program, "embed_text")
                 vision = self._delegate(program, "vision_encoder")
+                vision_ops = [str(n.target) for n in vision.original_module.graph.nodes]
+                self.assertFalse(any("scaled_dot_product" in t for t in vision_ops))
+                # The windowed layer attends through the key ranges, the global
+                # layer without them.
+                attention = [
+                    n
+                    for n in vision.original_module.graph.nodes
+                    if "sdpa_key_ranges" in str(n.target)
+                ]
+                vision_cfg = MuseGlimmerVisionConfig(n_layers=2)
+                self.assertEqual(
+                    [n.args[3] is None for n in attention],
+                    [vision_cfg.layer_is_global(i) for i in range(2)],
+                )
+                for node in attention:
+                    if node.args[3] is not None:
+                        self.assertEqual(node.args[3].op, "placeholder")
+                        self.assertEqual(node.args[3].meta["val"].dtype, torch.int32)
+                (plan,) = (
+                    plan
+                    for plan in program.executorch_program.execution_plan
+                    if plan.name == "vision_encoder"
+                )
+                self.assertEqual(len(plan.inputs), 8)
+                key_ranges = plan.values[plan.inputs[6]].val
+                self.assertEqual(key_ranges.scalar_type, ScalarType.INT)
+                self.assertEqual(key_ranges.sizes[1], 2)
 
                 for lowered, op in (
                     (prefill, "triton.int8_act_quant"),
@@ -810,8 +867,9 @@ class Cuda8da4wVisionTest(unittest.TestCase):
         )
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(1)
+            # One sparse layer, then the global last layer.
             vision_cfg = MuseGlimmerVisionConfig(
-                n_layers=1,
+                n_layers=2,
                 mlp_hidden=64,
                 adapter_dim=64,
                 hidden_size=config.dim,
@@ -854,11 +912,48 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 )
             convert_quantized_tensors_for_cuda(vision)
             if serving:
-                image = torch.full((3, 28, 56), (127 / 255 - 0.5) / 0.5)
-                inputs = precompute_vision_inputs(image, table, vision_cfg)
-                with torch.no_grad():
-                    expected = vision(*inputs.as_args()).float().contiguous()
-                expected.numpy().tofile(os.path.join(out, "vision_reference.bin"))
+                # The native test's images: 2x4 patches in one window, and 2x34
+                # and 34x2 patches across two windows of 64 and 4 patches, side
+                # by side and stacked. A 34x66 grid, with windows split in both
+                # directions, checks only preprocessing: it exceeds the encoder's
+                # patch limit.
+                pattern = torch.arange(476 * 924 * 3, dtype=torch.int64) * 37 % 256
+                for name, image, encode in (
+                    ("vision_reference", torch.full((3, 28, 56), 127.0), True),
+                    (
+                        "vision_reference_wide",
+                        pattern[: 28 * 476 * 3].view(28, 476, 3).permute(2, 0, 1),
+                        True,
+                    ),
+                    (
+                        "vision_reference_tall",
+                        pattern[: 28 * 476 * 3].view(476, 28, 3).permute(2, 0, 1),
+                        True,
+                    ),
+                    (
+                        "vision_reference_split",
+                        pattern.view(476, 924, 3).permute(2, 0, 1),
+                        False,
+                    ),
+                ):
+                    inputs = precompute_vision_inputs(
+                        (image.float() / 255 - 0.5) / 0.5, table, vision_cfg
+                    )
+                    if encode:
+                        with torch.no_grad():
+                            expected = vision(*inputs.as_args()).float().contiguous()
+                        expected.numpy().tofile(os.path.join(out, f"{name}.bin"))
+                    for field, tensor in (
+                        ("key_ranges", inputs.key_ranges),
+                        ("sparse_perm", inputs.sparse_perm),
+                        ("inv_perm", inputs.inv_perm),
+                        ("pixel_perm", inputs.pixel_perm),
+                    ):
+                        tensor.numpy().tofile(os.path.join(out, f"{name}_{field}.bin"))
+                if not with_draft:
+                    _export_dense_mask_vision(
+                        vision, table, os.path.join(out, "vision_masks")
+                    )
             draft = None
             if with_draft:
                 model.activation_dtype = torch.bfloat16
@@ -893,7 +988,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
             max_draft_owners=1,
             vision_model=vision,
             pos_embed_table=table,
-            max_vision_patches=64,
+            max_vision_patches=128 if serving else 64,
             kv_layout="sequence",
             max_kv_seqs=1,
             kv_cache_dtype="bf16" if with_draft else "q4_gs32_zpf16",

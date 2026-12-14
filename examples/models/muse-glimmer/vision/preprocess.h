@@ -16,6 +16,7 @@
 
 #include <stb_image_resize.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -51,9 +52,10 @@ struct VisionInputs {
   TensorPtr sin_2d; // (P, 48) float32
   TensorPtr sparse_perm; // (P,) int64
   TensorPtr inv_perm; // (P,) int64
-  TensorPtr global_mask; // (1, 1, P, P) bool
-  TensorPtr sparse_mask; // (1, 1, P, P) bool
+  TensorPtr global_mask; // (1, 1, P, P) bool; null without dense masks
+  TensorPtr sparse_mask; // (1, 1, P, P) bool; null without dense masks
   TensorPtr pixel_perm; // (P,) int64
+  TensorPtr key_ranges; // (P, 2) int32, sparse block [start, end) per token
   int64_t num_patches; // P
   int64_t num_soft_tokens; // P / downsample^2
 };
@@ -531,15 +533,18 @@ pixel_shuffle_perm(int32_t grid_h, int32_t grid_w, std::vector<int64_t>& perm) {
 
 } // namespace detail
 
-// Preprocess a decoded RGB image (HWC uint8) into the 9 vision_encoder inputs.
+// Preprocess a decoded RGB image (HWC uint8) into the vision_encoder inputs.
 // ``pos_table`` is the [pos_tokens(=1024), latent(=1536)] float positional
-// table loaded from pos_embed.bin (written by export.py).
+// table loaded from pos_embed.bin (written by export.py). The dense masks
+// (2 * P * P bytes) are built only with ``dense_masks``, for encoders that take
+// them rather than key_ranges.
 inline VisionInputs preprocess_image(
     const uint8_t* rgb,
     int32_t width,
     int32_t height,
     const std::vector<float>& pos_table,
-    int64_t max_image_tokens = kMaxImageTokens) {
+    int64_t max_image_tokens = kMaxImageTokens,
+    bool dense_masks = true) {
   namespace ext = ::executorch::extension;
   using SizesType = ::executorch::aten::SizesType;
 
@@ -637,24 +642,33 @@ inline VisionInputs preprocess_image(
   std::memcpy(
       inv_t->mutable_data_ptr<int64_t>(), inv.data(), P * sizeof(int64_t));
 
-  // global_mask: all-True (single image); sparse_mask: block-diagonal by slens
-  // in PERMUTED order.
-  auto global_mask = ext::full(
-      {1, 1, static_cast<SizesType>(P), static_cast<SizesType>(P)},
-      true,
-      executorch::aten::ScalarType::Bool);
-  auto sparse_mask = ext::zeros(
-      {1, 1, static_cast<SizesType>(P), static_cast<SizesType>(P)},
-      executorch::aten::ScalarType::Bool);
-  auto* sm = sparse_mask->mutable_data_ptr<bool>();
-  int64_t offset = 0;
+  // In PERMUTED order, sparse layers attend within each slens block; global
+  // layers attend everything (global_mask all-True, single image).
+  auto key_ranges = ext::zeros(
+      {static_cast<SizesType>(P), 2}, executorch::aten::ScalarType::Int);
+  auto* kr = key_ranges->mutable_data_ptr<int32_t>();
+  int32_t start = 0;
   for (int32_t s : slens) {
-    for (int64_t r = 0; r < s; ++r) {
-      for (int64_t c = 0; c < s; ++c) {
-        sm[(offset + r) * P + (offset + c)] = true;
-      }
+    for (int32_t r = start; r < start + s; ++r) {
+      kr[2 * r] = start;
+      kr[2 * r + 1] = start + s;
     }
-    offset += s;
+    start += s;
+  }
+  TensorPtr global_mask;
+  TensorPtr sparse_mask;
+  if (dense_masks) {
+    global_mask = ext::full(
+        {1, 1, static_cast<SizesType>(P), static_cast<SizesType>(P)},
+        true,
+        executorch::aten::ScalarType::Bool);
+    sparse_mask = ext::zeros(
+        {1, 1, static_cast<SizesType>(P), static_cast<SizesType>(P)},
+        executorch::aten::ScalarType::Bool);
+    auto* sm = sparse_mask->mutable_data_ptr<bool>();
+    for (int64_t r = 0; r < P; ++r) {
+      std::fill(sm + r * P + kr[2 * r], sm + r * P + kr[2 * r + 1], true);
+    }
   }
 
   // --- pixel-shuffle perm [P] int64.
@@ -677,6 +691,7 @@ inline VisionInputs preprocess_image(
       std::move(global_mask),
       std::move(sparse_mask),
       std::move(pixel_t),
+      std::move(key_ranges),
       P,
       n_out,
   };

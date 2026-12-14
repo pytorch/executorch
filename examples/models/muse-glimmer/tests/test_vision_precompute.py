@@ -294,6 +294,24 @@ class PrecomputeBundleTest(unittest.TestCase):
         self.assertTrue(out.global_mask.all())
         self.assertTrue(out.sparse_mask.all())
         self.assertEqual(len(out.as_args()), 9)
+        self.assertEqual(len(out.as_key_range_args()), 8)
+
+    def test_key_ranges_describe_the_sparse_mask(self):
+        cfg = _small_config()
+        # A 34x66 grid in 32x32 windows: uneven windows on both edges.
+        image = torch.randn(3, 34 * cfg.patch_size, 66 * cfg.patch_size)
+        table = torch.randn(
+            cfg.pos_emb_grid_h * cfg.pos_emb_grid_w,
+            cfg.latent_dim,
+            dtype=torch.bfloat16,
+        )
+        out = precompute_vision_inputs(image, table, cfg)
+        ranges = out.key_ranges
+        self.assertEqual(ranges.dtype, torch.int32)
+        self.assertEqual(ranges.shape, (34 * 66, 2))
+        keys = torch.arange(ranges.shape[0])
+        mask = (keys >= ranges[:, :1]) & (keys < ranges[:, 1:])
+        self.assertTrue(torch.equal(mask, out.sparse_mask[0, 0]))
 
 
 if __name__ == "__main__":

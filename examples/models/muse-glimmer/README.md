@@ -274,7 +274,13 @@ For CUDA off-graph exports, use `--backend cuda` and
 To enable image input, add `--mmproj "$MMPROJ"` to either export command above.
 This includes the vision encoder and writes its position-embedding data alongside
 the model. The resulting export can serve both text-only and image requests;
-a separate text-only export is not required.
+a separate text-only export is not required. The `vision_encoder` signature
+shows which attention layout an export has: 8 inputs with Int32 `[P, 2]` key
+ranges (each patch's attention window) at input 6, or 9 inputs with two Bool
+`[1, 1, P, P]` masks at inputs 6 and 7. New CUDA off-graph exports take 8 inputs;
+MLX and in-graph CUDA exports take 9. This runtime serves both. A runtime that
+accepts only the 9-input layout refuses an 8-input program at load, so it serves
+none of its requests, text-only requests included.
 
 On CUDA, a TorchAO 8da4w or NVFP4 checkpoint can also be used with `--mmproj`:
 use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`
