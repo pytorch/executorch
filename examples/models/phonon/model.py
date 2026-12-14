@@ -33,7 +33,7 @@ from typing import Any, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
-from executorch.examples.models.llama.rope import hf_apply_rotary_emb
+from executorch.examples.models.llama.rope import hf_rope, hf_rope_qk
 from torch import nn
 
 # Checkpoint tensors the official runtime drops: a training-only loss weighting
@@ -225,15 +225,6 @@ def rope_inv_freq(head_dim: int, max_period: float) -> torch.Tensor:
     half = head_dim // 2
     i = torch.arange(half, dtype=torch.float32)
     return 1.0 / torch.pow(torch.tensor(max_period, dtype=torch.float32), i / half)
-
-
-def rope_tables(n: int, head_dim: int, max_period: float):
-    """cos/sin [n, head_dim] for rotate-half RoPE at positions 0..n-1."""
-    ang = torch.arange(n, dtype=torch.float32)[:, None] * rope_inv_freq(
-        head_dim, max_period
-    )
-    cos, sin = torch.cos(ang), torch.sin(ang)
-    return torch.cat([cos, cos], -1), torch.cat([sin, sin], -1)
 
 
 def interleaved_to_half_split(in_proj: torch.Tensor, num_heads: int) -> torch.Tensor:
@@ -692,9 +683,13 @@ class FlowLMStep(nn.Module):
         with torch.no_grad():
             self.register_buffer("cond", lm.summed_conditions().clone())
             self.register_buffer("t_cond", lm.flow_net.lsd_time_condition().clone())
-        cos, sin = rope_tables(cfg.max_context, cfg.head_dim, cfg.max_period)
-        self.register_buffer("rope_cos", cos)
-        self.register_buffer("rope_sin", sin)
+        self.register_buffer(
+            "rope_inv_freq", rope_inv_freq(cfg.head_dim, cfg.max_period)
+        )
+        # Slicing FP32 positions avoids a runtime arange and cast on WebGPU.
+        self.register_buffer(
+            "rope_positions", torch.arange(cfg.max_context, dtype=torch.float32)
+        )
         if attention == "custom_sdpa":
             from executorch.extension.llm.custom_ops import custom_ops  # noqa: F401
 
@@ -716,9 +711,8 @@ class FlowLMStep(nn.Module):
         start = input_pos[0].item()
         torch._check(start >= 0)
         torch._check(start + seq <= cfg.max_context)
-        cos = self.rope_cos.narrow(0, start, seq)
-        sin = self.rope_sin.narrow(0, start, seq)
-        q, k = hf_apply_rotary_emb(q, k, cos, sin)
+        pos = self.rope_positions.narrow(0, start, seq)
+        q, k = hf_rope_qk(q, k, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
         return torch.ops.llama.sdpa_with_kv_cache(
             q,
             k,
@@ -737,7 +731,8 @@ class FlowLMStep(nn.Module):
         cfg = self.cfg
         seq = q.shape[1]
         pos = input_pos + torch.arange(seq, dtype=torch.long, device=input_pos.device)
-        q, k = hf_apply_rotary_emb(q, k, self.rope_cos[pos], self.rope_sin[pos])
+        q = hf_rope(q, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
+        k = hf_rope(k, pos[None], self.rope_inv_freq, unsqueeze_dim=2)
         k_cache, v_cache = getattr(self, f"k_cache_{i}"), getattr(self, f"v_cache_{i}")
         k_cache.index_copy_(2, pos, k.transpose(1, 2))
         v_cache.index_copy_(2, pos, v.transpose(1, 2))
@@ -830,16 +825,16 @@ class MimiDecodeStep(nn.Module):
         self.decoder = mimi.decoder.model
         t, w = cfg.upsample_stride, cfg.mimi_context
         self.register_buffer(
-            "inv_freq", rope_inv_freq(cfg.mimi_head_dim, cfg.mimi_max_period)[None]
+            "inv_freq", rope_inv_freq(cfg.mimi_head_dim, cfg.mimi_max_period)
         )
-        self.register_buffer("steps", torch.arange(t, dtype=torch.float32)[:, None])
+        self.register_buffer("steps", torch.arange(t, dtype=torch.float32)[None])
         i, j = torch.arange(t)[:, None], torch.arange(w + t)[None, :]
         # Query i sits at window index w + i and sees keys i..w + i.
         band = torch.where((j >= i) & (j <= i + w), 0.0, -1.0e30)
         self.register_buffer("band", band)
         self.register_buffer("ones_seen", torch.ones(1, 1, 1, t))
 
-    def _attention(self, layer, x, k_state, v_state, seen_all, cos, sin):
+    def _attention(self, layer, x, k_state, v_state, seen_all, positions):
         cfg = self.cfg
         t, w, h, hd, d = (
             cfg.upsample_stride,
@@ -849,11 +844,10 @@ class MimiDecodeStep(nn.Module):
             cfg.mimi_dim,
         )
         qkv = layer.self_attn.in_proj(layer.norm1(x))  # [t, 3d]
-        # [1, t, h, hd] is the layout of the rotate-half RoPE pattern.
         q = qkv[:, :d].reshape(1, t, h, hd)
         k = qkv[:, d : 2 * d].reshape(1, t, h, hd)
         v = qkv[:, 2 * d :].reshape(t, h, hd)
-        q, k = hf_apply_rotary_emb(q, k, cos, sin)
+        q, k = hf_rope_qk(q, k, positions, self.inv_freq, unsqueeze_dim=2)
         q, k = q.reshape(t, h, hd), k.reshape(t, h, hd)
         keys = torch.cat([k_state.reshape(h, w, hd), k.permute(1, 0, 2)], 1)
         values = torch.cat([v_state.reshape(h, w, hd), v.permute(1, 0, 2)], 1)
@@ -882,15 +876,13 @@ class MimiDecodeStep(nn.Module):
         x = self.quantizer.output_proj(x.transpose(1, 2))  # [1, d, 1]
         x, up_partial = self.upsample(x, up_partial)  # [1, d, t]
 
-        ang = (self.steps + offset) * self.inv_freq  # [t, hd / 2]
-        cos = torch.cat([torch.cos(ang), torch.cos(ang)], -1)
-        sin = torch.cat([torch.sin(ang), torch.sin(ang)], -1)
+        positions = self.steps + offset
         seen_all = torch.cat([seen, self.ones_seen], 3)
         x = x.reshape(cfg.mimi_dim, t).transpose(0, 1)  # [t, d]
         new_kv = []
         for i, layer in enumerate(self.transformer_layers):
             x, k, v = self._attention(
-                layer, x, kv[2 * i], kv[2 * i + 1], seen_all, cos, sin
+                layer, x, kv[2 * i], kv[2 * i + 1], seen_all, positions
             )
             new_kv += [k, v]
         x = x.transpose(0, 1).reshape(1, cfg.mimi_dim, t)

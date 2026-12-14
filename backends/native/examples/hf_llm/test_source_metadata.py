@@ -8,16 +8,21 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import sys
 import tempfile
 import unittest
+from importlib.util import module_from_spec
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
+
+import huggingface_hub.utils as hub_utils
 
 from executorch.backends.native.examples.hf_llm import source_metadata
 
 from gguf import GGUFReader, GGUFWriter
-from httpx import ProxyError, Request, Response
 from huggingface_hub import HfApi, ModelInfo, ResolvedRevision
+from huggingface_hub.utils import httpx
 
 
 class HFSourceMetadataTest(unittest.TestCase):
@@ -82,15 +87,15 @@ class HFSourceMetadataTest(unittest.TestCase):
             OSError("offline"),
             source_metadata.HfHubHTTPError(
                 "unavailable",
-                response=Response(
+                response=httpx.Response(
                     503,
-                    request=Request(
+                    request=httpx.Request(
                         "GET",
                         "https://huggingface.co/org/model",  # @lint-ignore
                     ),
                 ),
             ),
-            ProxyError("proxy unavailable"),
+            httpx.ProxyError("proxy unavailable"),
         ):
             with (
                 self.subTest(error=type(error).__name__),
@@ -104,6 +109,72 @@ class HFSourceMetadataTest(unittest.TestCase):
                 revision, metadata = source_metadata.resolve_hf_source("org/model")
             self.assertIsNone(revision)
             self.assertNotIn("general.source.revision", metadata)
+
+    def test_transport_fallback_uses_the_hub_transport(self) -> None:
+        repo = "org/model"
+        for error_type in (
+            httpx.TransportError,
+            httpx.ProxyError,
+            httpx.ConnectError,
+            httpx.ReadTimeout,
+        ):
+            with (
+                self.subTest(error_type=error_type),
+                mock.patch.object(
+                    source_metadata, "resolve_revision", return_value=None
+                ),
+                mock.patch.object(
+                    source_metadata,
+                    "hf_hub_download",
+                    side_effect=error_type("offline"),
+                ) as download,
+            ):
+                revision, metadata = source_metadata.resolve_hf_source(repo)
+                self.assertIsNone(revision)
+                self.assertEqual(
+                    metadata,
+                    {"general.source.repo_url": f"https://huggingface.co/{repo}"},
+                )
+                download.assert_called_once_with(repo, "config.json", revision=None)
+
+    def test_separate_hub_transport_without_httpx(self) -> None:
+        class HubTransportError(Exception):
+            pass
+
+        transport = ModuleType("hub_transport")
+        transport.TransportError = HubTransportError
+        # Execute a fresh module without modifying the already imported helper.
+        spec = source_metadata.__spec__
+        if spec is None or spec.loader is None:
+            self.fail("source_metadata must have an import loader")
+        subject = module_from_spec(spec)
+        with (
+            mock.patch.dict(sys.modules, {"httpx": None}),
+            mock.patch.object(hub_utils, "httpx", transport),
+        ):
+            spec.loader.exec_module(subject)
+            with (
+                mock.patch.object(subject, "resolve_revision", return_value=None),
+                mock.patch.object(
+                    subject, "hf_hub_download", side_effect=HubTransportError("offline")
+                ) as download,
+            ):
+                revision, metadata = subject.resolve_hf_source("org/model")
+        self.assertIsNone(revision)
+        self.assertNotIn("general.source.revision", metadata)
+        download.assert_called_once_with("org/model", "config.json", revision=None)
+
+    def test_transport_fallback_does_not_hide_unrelated_errors(self) -> None:
+        with (
+            mock.patch.object(source_metadata, "resolve_revision", return_value=None),
+            mock.patch.object(
+                source_metadata,
+                "hf_hub_download",
+                side_effect=RuntimeError("not transport"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "not transport"),
+        ):
+            source_metadata.resolve_hf_source("org/model")
 
     def test_other_hub_endpoints_do_not_claim_public_hf_provenance(self) -> None:
         commit = "3" * 40

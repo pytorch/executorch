@@ -19,7 +19,7 @@
 #pragma once
 
 // #define _DEBUG
-#ifdef _DEBUG
+#if defined(_DEBUG) && defined(__ANDROID__)
 
 #include <android/trace.h>
 

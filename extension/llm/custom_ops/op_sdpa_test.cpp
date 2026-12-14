@@ -6,7 +6,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+#include <cmath>
+#include <functional>
 #include <limits>
+#include <random>
 
 #include <executorch/extension/llm/custom_ops/op_sdpa.h>
 
@@ -955,4 +958,418 @@ TEST(OpScaledDotProductAttentionTest, CorrectnessTest_51) {
   executorch::aten::Tensor ret = op_scaled_dot_product_attention(
       query, key, value, attn_mask, dropout_p, is_causal, scale, out);
   EXPECT_TENSOR_CLOSE(ret, ret_expected);
+}
+
+namespace {
+constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+
+// Key slots a mask row may attend to, mimicking a ring-buffer KV cache.
+std::vector<bool>
+ring_valid_slots(int32_t kv_len, int32_t begin, int32_t count) {
+  std::vector<bool> valid(kv_len, false);
+  for (int32_t i = 0; i < count; ++i) {
+    valid[(begin + i) % kv_len] = true;
+  }
+  return valid;
+}
+
+// Double-precision softmax(q @ k.T * scale + mask) @ v over [S, H, D] tensors.
+std::vector<float> reference_masked_sdpa(
+    const std::vector<float>& q,
+    const std::vector<float>& k,
+    const std::vector<float>& v,
+    const std::vector<float>& mask,
+    int32_t q_len,
+    int32_t kv_len,
+    int32_t num_heads,
+    int32_t head_dim) {
+  const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
+  std::vector<float> out(q.size());
+  std::vector<double> weights(kv_len);
+  for (int32_t h = 0; h < num_heads; ++h) {
+    for (int32_t i = 0; i < q_len; ++i) {
+      double max_score = -std::numeric_limits<double>::infinity();
+      for (int32_t j = 0; j < kv_len; ++j) {
+        double score = mask[i * kv_len + j];
+        if (std::isinf(score)) {
+          weights[j] = score;
+          continue;
+        }
+        double dot = 0;
+        for (int32_t d = 0; d < head_dim; ++d) {
+          dot += static_cast<double>(q[(i * num_heads + h) * head_dim + d]) *
+              k[(j * num_heads + h) * head_dim + d];
+        }
+        weights[j] = dot * scale + score;
+        max_score = std::max(max_score, weights[j]);
+      }
+      double sum = 0;
+      for (int32_t j = 0; j < kv_len; ++j) {
+        weights[j] = std::exp(weights[j] - max_score);
+        sum += weights[j];
+      }
+      for (int32_t d = 0; d < head_dim; ++d) {
+        double acc = 0;
+        for (int32_t j = 0; j < kv_len; ++j) {
+          acc += weights[j] * v[(j * num_heads + h) * head_dim + d];
+        }
+        out[(i * num_heads + h) * head_dim + d] = static_cast<float>(acc / sum);
+      }
+    }
+  }
+  return out;
+}
+
+// Runs custom_sdpa with an additive -inf mask built from per-row valid slots
+// and compares it with the reference.
+void expect_masked_sdpa_matches_reference(
+    const std::vector<std::vector<bool>>& valid_rows,
+    int32_t head_dim) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  constexpr int32_t kNumHeads = 2;
+  const int32_t q_len = static_cast<int32_t>(valid_rows.size());
+  const int32_t kv_len = static_cast<int32_t>(valid_rows[0].size());
+  std::mt19937 gen(q_len * 1000 + kv_len + head_dim);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto random_values = [&](int32_t seq) {
+    std::vector<float> values(seq * kNumHeads * head_dim);
+    for (auto& x : values) {
+      x = dist(gen);
+    }
+    return values;
+  };
+  const auto q = random_values(q_len);
+  const auto k = random_values(kv_len);
+  const auto v = random_values(kv_len);
+  std::vector<float> mask(q_len * kv_len, kNegInf);
+  for (int32_t i = 0; i < q_len; ++i) {
+    for (int32_t j = 0; j < kv_len; ++j) {
+      if (valid_rows[i][j]) {
+        mask[i * kv_len + j] = 0.0f;
+      }
+    }
+  }
+
+  auto out = tf.zeros({1, q_len, kNumHeads, head_dim});
+  executorch::runtime::KernelRuntimeContext context{};
+  torch::executor::native::custom_sdpa_out(
+      context,
+      tf.make({1, q_len, kNumHeads, head_dim}, q),
+      tf.make({1, kv_len, kNumHeads, head_dim}, k),
+      tf.make({1, kv_len, kNumHeads, head_dim}, v),
+      /*start_pos=*/0,
+      tf.make({q_len, kv_len}, mask),
+      /*dropout_p=*/0.0,
+      /*is_causal=*/false,
+      std::nullopt,
+      out);
+  const auto expected = tf.make(
+      {1, q_len, kNumHeads, head_dim},
+      reference_masked_sdpa(q, k, v, mask, q_len, kv_len, kNumHeads, head_dim));
+  EXPECT_TENSOR_CLOSE_WITH_TOL(out, expected, 1e-5, 1e-5);
+}
+
+// Every row sees the same slots, except that the last q_len valid slots form
+// a causal triangle, as in a streaming chunk written into a ring buffer.
+std::vector<std::vector<bool>>
+ring_chunk_mask(int32_t q_len, int32_t kv_len, int32_t begin, int32_t count) {
+  std::vector<std::vector<bool>> rows;
+  rows.reserve(q_len);
+  for (int32_t i = 0; i < q_len; ++i) {
+    rows.push_back(ring_valid_slots(kv_len, begin, count - (q_len - 1 - i)));
+  }
+  return rows;
+}
+
+void for_each_masked_sdpa_shape(
+    const std::function<void(int32_t, int32_t, int32_t)>& fn) {
+  struct Shape {
+    int32_t q_len;
+    int32_t kv_len;
+    int32_t head_dim;
+  };
+  for (const auto& [q_len, kv_len, head_dim] :
+       {Shape{1, 256, 32}, Shape{4, 512, 64}, Shape{8, 256, 64}}) {
+    SCOPED_TRACE(
+        ::testing::Message() << "q_len=" << q_len << " kv_len=" << kv_len
+                             << " head_dim=" << head_dim);
+    fn(q_len, kv_len, head_dim);
+  }
+}
+} // namespace
+
+TEST(OpScaledDotProductAttentionTest, MaskedPrefixMatchesReference) {
+  for_each_masked_sdpa_shape([](int32_t q_len, int32_t kv_len, int32_t dim) {
+    for (const int32_t count : {8, 25, 100, kv_len - 1}) {
+      expect_masked_sdpa_matches_reference(
+          ring_chunk_mask(q_len, kv_len, 0, count), dim);
+    }
+  });
+}
+
+TEST(OpScaledDotProductAttentionTest, MaskedRingWraparoundMatchesReference) {
+  for_each_masked_sdpa_shape([](int32_t q_len, int32_t kv_len, int32_t dim) {
+    // Valid slots wrap past the end of the cache, leaving a masked gap in the
+    // middle; the second case leaves only a short gap.
+    expect_masked_sdpa_matches_reference(
+        ring_chunk_mask(q_len, kv_len, kv_len - 40, 70), dim);
+    expect_masked_sdpa_matches_reference(
+        ring_chunk_mask(q_len, kv_len, kv_len / 2, kv_len - 5), dim);
+  });
+}
+
+TEST(OpScaledDotProductAttentionTest, MaskedInteriorBlocksMatchReference) {
+  for_each_masked_sdpa_shape([](int32_t q_len, int32_t kv_len, int32_t dim) {
+    // Several valid islands separated by long and short masked gaps.
+    std::vector<std::vector<bool>> rows(q_len, std::vector<bool>(kv_len));
+    for (int32_t i = 0; i < q_len; ++i) {
+      for (int32_t j = 0; j < kv_len; ++j) {
+        rows[i][j] = (j >= 3 && j < 9) || (j >= 100 + i && j < 140) ||
+            j == 150 || j == 170 || j == kv_len - 1;
+      }
+    }
+    expect_masked_sdpa_matches_reference(rows, dim);
+  });
+}
+
+TEST(OpScaledDotProductAttentionTest, MaskedRandomMatchesReference) {
+  for_each_masked_sdpa_shape([](int32_t q_len, int32_t kv_len, int32_t dim) {
+    std::mt19937 gen(q_len + kv_len + dim);
+    for (const double density : {0.02, 0.3, 0.9}) {
+      std::bernoulli_distribution keep(density);
+      std::vector<std::vector<bool>> rows(q_len, std::vector<bool>(kv_len));
+      for (auto& row : rows) {
+        for (int32_t j = 0; j < kv_len; ++j) {
+          row[j] = keep(gen);
+        }
+        row[gen() % kv_len] = true;
+      }
+      expect_masked_sdpa_matches_reference(rows, dim);
+    }
+  });
+}
+
+TEST(OpScaledDotProductAttentionTest, AllValidMaskMatchesReference) {
+  for_each_masked_sdpa_shape([](int32_t q_len, int32_t kv_len, int32_t dim) {
+    expect_masked_sdpa_matches_reference(
+        std::vector<std::vector<bool>>(q_len, std::vector<bool>(kv_len, true)),
+        dim);
+  });
+}
+
+TEST(OpScaledDotProductAttentionTest, MaskedLongAndOddCachesMatchReference) {
+  // 40 queries span two query blocks whose rows see different keys; 300 keys
+  // leave a partial tile, and 1024 keys span two kv blocks.
+  expect_masked_sdpa_matches_reference(ring_chunk_mask(40, 300, 0, 290), 32);
+  expect_masked_sdpa_matches_reference(ring_chunk_mask(40, 1024, 600, 100), 32);
+  expect_masked_sdpa_matches_reference(ring_chunk_mask(40, 1024, 1000, 64), 32);
+}
+
+TEST(OpScaledDotProductAttentionTest, MaskWithCausalMatchesReference) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  constexpr int32_t kSeq = 100;
+  constexpr int32_t kHeadDim = 32;
+  constexpr int32_t kMaskedPrefix = 40;
+  std::mt19937 gen(3);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto random_values = [&]() {
+    std::vector<float> values(kSeq * kHeadDim);
+    for (auto& x : values) {
+      x = dist(gen);
+    }
+    return values;
+  };
+  const auto q = random_values();
+  const auto k = random_values();
+  const auto v = random_values();
+  std::vector<float> mask(kSeq * kSeq, 0.0f);
+  std::vector<float> causal_mask(kSeq * kSeq, 0.0f);
+  for (int32_t i = 0; i < kSeq; ++i) {
+    for (int32_t j = 0; j < kSeq; ++j) {
+      if (j < kMaskedPrefix && j != i) {
+        mask[i * kSeq + j] = kNegInf;
+      }
+      if (j > i || mask[i * kSeq + j] == kNegInf) {
+        causal_mask[i * kSeq + j] = kNegInf;
+      }
+    }
+  }
+  auto out = tf.zeros({1, 1, kSeq, kHeadDim});
+  op_scaled_dot_product_attention(
+      tf.make({1, 1, kSeq, kHeadDim}, q),
+      tf.make({1, 1, kSeq, kHeadDim}, k),
+      tf.make({1, 1, kSeq, kHeadDim}, v),
+      tf.make({kSeq, kSeq}, mask),
+      0.0,
+      /*is_causal=*/true,
+      std::nullopt,
+      out);
+  const auto expected = tf.make(
+      {1, 1, kSeq, kHeadDim},
+      reference_masked_sdpa(q, k, v, causal_mask, kSeq, kSeq, 1, kHeadDim));
+  EXPECT_TENSOR_CLOSE_WITH_TOL(out, expected, 1e-5, 1e-5);
+}
+
+namespace {
+// Single-head custom_sdpa ([1, S, 1, D]) with an explicit additive mask.
+template <executorch::aten::ScalarType DTYPE>
+executorch::aten::Tensor run_single_head_masked_sdpa(
+    TensorFactory<DTYPE>& tf,
+    const std::vector<float>& q,
+    const std::vector<float>& k,
+    const std::vector<float>& v,
+    const std::vector<float>& mask,
+    int32_t q_len,
+    int32_t kv_len,
+    int32_t head_dim) {
+  using CTYPE = typename TensorFactory<DTYPE>::ctype;
+  auto convert = [](const std::vector<float>& values) {
+    return std::vector<CTYPE>(values.begin(), values.end());
+  };
+  TensorFactory<executorch::aten::ScalarType::Float> tf_float;
+  auto out = tf.zeros({1, q_len, 1, head_dim});
+  executorch::runtime::KernelRuntimeContext context{};
+  torch::executor::native::custom_sdpa_out(
+      context,
+      tf.make({1, q_len, 1, head_dim}, convert(q)),
+      tf.make({1, kv_len, 1, head_dim}, convert(k)),
+      tf.make({1, kv_len, 1, head_dim}, convert(v)),
+      /*start_pos=*/0,
+      tf_float.make({q_len, kv_len}, mask),
+      /*dropout_p=*/0.0,
+      /*is_causal=*/false,
+      std::nullopt,
+      out);
+  return out;
+}
+} // namespace
+
+TEST(OpScaledDotProductAttentionTest, MaskedNonFiniteValues) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  constexpr int32_t kKv = 256;
+  constexpr int32_t kDim = 32;
+  const std::vector<float> q(kDim, 0.1f);
+  const std::vector<float> k(kKv * kDim, 0.2f);
+  // Keys 0-19 and 50 are attendable, so the masked gap 20-49 is processed
+  // while the fully masked tiles from key 64 on are skipped.
+  std::vector<float> mask(kKv, kNegInf);
+  std::fill(mask.begin(), mask.begin() + 20, 0.0f);
+  mask[50] = 0.0f;
+  std::vector<float> v(kKv * kDim, 1.0f);
+  const float kNan = std::numeric_limits<float>::quiet_NaN();
+  std::fill(v.begin() + 200 * kDim, v.begin() + 201 * kDim, kNan);
+  auto out = run_single_head_masked_sdpa(tf, q, k, v, mask, 1, kKv, kDim);
+  EXPECT_TENSOR_CLOSE(out, tf.ones({1, 1, 1, kDim}));
+
+  std::fill(v.begin() + 40 * kDim, v.begin() + 41 * kDim, kNan);
+  out = run_single_head_masked_sdpa(tf, q, k, v, mask, 1, kKv, kDim);
+  EXPECT_TRUE(std::isnan(out.const_data_ptr<float>()[0]));
+}
+
+TEST(OpScaledDotProductAttentionTest, MaskedLargeValuesStayFinite) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  constexpr int32_t kKv = 96;
+  constexpr int32_t kDim = 32;
+  // Keys 64-95 dominate the softmax, so the huge values on keys 0-31 only
+  // stay finite if both ranges share one normalization.
+  std::vector<float> mask(kKv, 0.0f);
+  std::fill(mask.begin() + 32, mask.begin() + 64, kNegInf);
+  std::fill(mask.begin() + 64, mask.end(), 100.0f);
+  std::vector<float> v(kKv * kDim, 0.0f);
+  std::fill(v.begin(), v.begin() + 32 * kDim, 1e38f);
+  const auto out = run_single_head_masked_sdpa(
+      tf,
+      std::vector<float>(kDim, 0.0f),
+      std::vector<float>(kKv * kDim, 0.0f),
+      v,
+      mask,
+      1,
+      kKv,
+      kDim);
+  for (int32_t d = 0; d < kDim; ++d) {
+    EXPECT_TRUE(std::isfinite(out.const_data_ptr<float>()[d]));
+  }
+}
+
+TEST(OpScaledDotProductAttentionTest, FullyMaskedRowsStayNaN) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  constexpr int32_t kQ = 4;
+  constexpr int32_t kKv = 256;
+  constexpr int32_t kDim = 32;
+  const std::vector<float> q(kQ * kDim, 0.1f);
+  const std::vector<float> k(kKv * kDim, 0.2f);
+  const std::vector<float> v(kKv * kDim, 1.0f);
+  std::vector<float> mask(kQ * kKv, kNegInf);
+  std::fill(mask.begin(), mask.begin() + 25, 0.0f);
+  auto out = run_single_head_masked_sdpa(tf, q, k, v, mask, kQ, kKv, kDim);
+  EXPECT_FLOAT_EQ(out.const_data_ptr<float>()[0], 1.0f);
+  for (int32_t row = 1; row < kQ; ++row) {
+    EXPECT_TRUE(std::isnan(out.const_data_ptr<float>()[row * kDim]));
+  }
+
+  std::fill(mask.begin(), mask.end(), kNegInf);
+  out = run_single_head_masked_sdpa(tf, q, k, v, mask, kQ, kKv, kDim);
+  EXPECT_TRUE(std::isnan(out.const_data_ptr<float>()[0]));
+}
+
+namespace {
+template <executorch::aten::ScalarType DTYPE>
+void test_reduced_precision_masked_prefix(double tol) {
+  using CTYPE = typename TensorFactory<DTYPE>::ctype;
+  TensorFactory<DTYPE> tf;
+  constexpr int32_t kQ = 4;
+  constexpr int32_t kKv = 256;
+  constexpr int32_t kDim = 32;
+  std::mt19937 gen(5);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto random_values = [&](int32_t n) {
+    std::vector<float> values(n);
+    for (auto& x : values) {
+      x = static_cast<float>(static_cast<CTYPE>(dist(gen)));
+    }
+    return values;
+  };
+  const auto q = random_values(kQ * kDim);
+  const auto k = random_values(kKv * kDim);
+  const auto v = random_values(kKv * kDim);
+  std::vector<float> mask(kQ * kKv, kNegInf);
+  for (int32_t row = 0; row < kQ; ++row) {
+    std::fill(
+        mask.begin() + row * kKv, mask.begin() + row * kKv + 22 + row, 0.0f);
+  }
+  const auto out =
+      run_single_head_masked_sdpa(tf, q, k, v, mask, kQ, kKv, kDim);
+  const auto expected = reference_masked_sdpa(q, k, v, mask, kQ, kKv, 1, kDim);
+  for (int32_t i = 0; i < kQ * kDim; ++i) {
+    EXPECT_NEAR(
+        static_cast<float>(out.template const_data_ptr<CTYPE>()[i]),
+        expected[i],
+        tol)
+        << "index=" << i;
+  }
+}
+} // namespace
+
+TEST(OpScaledDotProductAttentionTest, BFloat16MaskedPrefixMatchesReference) {
+  test_reduced_precision_masked_prefix<executorch::aten::ScalarType::BFloat16>(
+      2e-2);
+}
+
+TEST(OpScaledDotProductAttentionTest, HalfMaskedPrefixMatchesReference) {
+  test_reduced_precision_masked_prefix<executorch::aten::ScalarType::Half>(
+      5e-3);
+}
+
+TEST(OpScaledDotProductAttentionTest, EmptyKeysDoNotCrash) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  auto out = tf.zeros({1, 1, 1, 32});
+  op_scaled_dot_product_attention(
+      tf.ones({1, 1, 1, 32}),
+      tf.zeros({1, 1, 0, 32}),
+      tf.zeros({1, 1, 0, 32}),
+      std::nullopt,
+      0.0,
+      false,
+      std::nullopt,
+      out);
 }
