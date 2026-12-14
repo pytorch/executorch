@@ -4,6 +4,10 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+// This suite tests the experimental KV cache API.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/backends/native/runtime/engine/ggml/GgmlBackendReportJson.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 
@@ -5140,18 +5144,26 @@ TEST(GgmlEngineTest, OffGraphPackedQ4_1ServesEveryAttentionMode) {
 // refuses it at creation rather than storing floats.
 TEST(GgmlEngineTest, OffGraphCacheRefusesQ4Gs32Zpf16Storage) {
   register_ggml_cache_builders();
-  kv::CacheGeometry geometry;
-  geometry.layers.push_back(kv::LayerGeometry{
-      .n_kv_heads = static_cast<int>(kOffGraphKvHeads), .head_dim = 32});
+  const kv::LayerGeometry layer{
+      .n_kv_heads = static_cast<int>(kOffGraphKvHeads), .head_dim = 32};
+  const kv::CacheGeometry geometry{{layer, layer}};
   for (const kv::KVQuantImpl impl :
        {kv::KVQuantImpl::Auto, kv::KVQuantImpl::Emulated}) {
+    const kv::CacheConfig cfg{
+        .capacity = 8,
+        .kv_dtype = static_cast<int>(ScalarType::Float),
+        .layer_storage = {kv::KVStorage::FP32, kv::KVStorage::Q4_GS32_ZPF16},
+        .kv_quant_impl = impl};
+    try {
+      (void)GgmlCellCache(geometry, cfg);
+      ADD_FAILURE() << "accepted unsupported K/V storage";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_STREQ(
+          error.what(),
+          "ggml cache: layer 1 requests unsupported KV storage q4_gs32_zpf16");
+    }
     for (const char* kind :
          {kv::kind::kSingle, kv::kind::kBatched, kv::kind::kBatchedCell}) {
-      const kv::CacheConfig cfg{
-          .capacity = 8,
-          .kv_dtype = static_cast<int>(ScalarType::Float),
-          .layer_storage = {kv::KVStorage::Q4_GS32_ZPF16},
-          .kv_quant_impl = impl};
       EXPECT_FALSE(kv::CacheFactory::global()
                        .build(kGgmlCacheBackendId, kind, geometry, cfg)
                        .ok())
