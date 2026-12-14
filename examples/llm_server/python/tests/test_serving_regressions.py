@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import logging
 
 import pytest
 from executorch.examples.llm_server.python.chat_template import ChatTemplate
@@ -181,6 +182,52 @@ def test_bounded_streaming_preflight_keeps_generation_alive(failed):
             await runtime.aclose_worker()
 
     asyncio.run(scenario())
+
+
+def test_mid_stream_error_is_logged_before_the_error_event(caplog):
+    from executorch.examples.llm_server.python import serving_chat
+    from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
+    from executorch.examples.llm_server.python.session_runtime import SessionRuntime
+    from executorch.examples.llm_server.python.tests.test_concurrent_serving import (
+        _Worker,
+    )
+    from executorch.examples.llm_server.python.worker_client import WorkerError
+
+    class FailsMidStream(_Worker):
+        def generate(self, prompt, config, token_callback, stats_callback, request_id):
+            token_callback("partial")
+            raise WorkerError("worker lost mid-stream", code="invalid_argument")
+
+    async def scenario():
+        runtime = SessionRuntime(FailsMidStream())
+        serving = serving_chat.ServingChat(
+            runtime, ChatTemplate(allow_fallback=True), "test"
+        )
+        stream = await serving.create(
+            ChatCompletionRequest(
+                messages=[ChatMessage(role="user", content="hi")], stream=True
+            )
+        )
+        try:
+            # Like a client that stops reading at the error event and closes.
+            async for chunk in stream:
+                if "invalid_argument" in chunk:
+                    return chunk
+        finally:
+            await stream.aclose()
+            await runtime.aclose_worker()
+
+    with caplog.at_level(logging.ERROR, logger=serving_chat.logger.name):
+        event = asyncio.run(scenario())
+
+    assert event is not None and event.startswith("data: ")
+    errors = [
+        record
+        for record in caplog.records
+        if record.name == serving_chat.logger.name and record.levelno == logging.ERROR
+    ]
+    assert len(errors) == 1
+    assert isinstance(errors[0].exc_info[1], WorkerError)
 
 
 @pytest.mark.parametrize("inline", [False, True])
