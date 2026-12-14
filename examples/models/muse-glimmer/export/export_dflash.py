@@ -244,7 +244,7 @@ def export_dflash(
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
-    draft. TorchAO targets require MLX, BF16 activations and an off-graph KV cache.
+    draft. TorchAO targets require BF16 activations and an off-graph KV cache.
     Supplying ``mmproj`` adds the ordinary target vision encoder.
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
@@ -252,7 +252,9 @@ def export_dflash(
         raise ValueError("Choose exactly one draft checkpoint")
     if target_torchao is not None:
         common.validate_torchao_export(
-            backend, activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+            backend,
+            activation_dtype,
+            use_offgraph_kv_cache=use_offgraph_kv_cache,
         )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
@@ -654,11 +656,7 @@ def _export_dflash_mlx(
         common.validate_torchao_export(
             "mlx", activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
         )
-        from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
-            replace_8da4w_weights,
-        )
-
-        replace_8da4w_weights(target_model)
+        common.transform_torchao_model_for_mlx(target_model)
 
     print("Applying target MLX source transforms (with hidden tapping)...")
     mlx_source_transformations_dflash_target(
@@ -1238,7 +1236,7 @@ def main() -> None:
         "--target-torchao",
         metavar="DIR",
         help="8da4w target directory written by _quantize_ptq.py (model.pt and params.json). "
-        "Requires --backend mlx and --use-offgraph-kv-cache.",
+        "Requires BF16 activations and --use-offgraph-kv-cache.",
     )
     draft_src = parser.add_mutually_exclusive_group(required=True)
     draft_src.add_argument(
@@ -1298,6 +1296,7 @@ def main() -> None:
 
     add_kv_layout_arguments(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
+    common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
     logging.basicConfig()
     logging.getLogger("executorch.backends.cuda.cuda_backend").setLevel(logging.INFO)
@@ -1311,6 +1310,7 @@ def main() -> None:
         args,
         torchao_flag="--target-torchao" if args.target_torchao else None,
     )
+    common.load_torchao_helion_kernels(parser, args, args.target_torchao)
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
     if args.backend == "cuda" and (args.target_mlx or args.draft_mlx):

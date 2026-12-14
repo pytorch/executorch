@@ -56,6 +56,7 @@ from executorch.backends.xnnpack.partition.config.generic_node_configs import (
     SliceCopyConfig,
     SoftmaxConfig,
     SquareRootConfig,
+    SqueezeDimsConfig,
     SubConfig,
     TanhConfig,
     ToCopyConfig,
@@ -69,6 +70,7 @@ from executorch.backends.xnnpack.partition.config.node_configs import (
     BatchNormConfig,
     MaxDimConfig,
     PreluConfig,
+    SplitWithSizesCopyConfig,
 )
 from executorch.backends.xnnpack.partition.config.quant_affine_configs import (
     ChooseQParamsAffineConfig,
@@ -126,7 +128,9 @@ ALL_PARTITIONER_CONFIGS: List[Type[XNNPartitionerConfig]] = [
     CosConfig,
     SliceCopyConfig,
     SoftmaxConfig,
+    SplitWithSizesCopyConfig,
     SquareRootConfig,
+    SqueezeDimsConfig,
     SubConfig,
     UnsqueezeCopyConfig,
     UpsampleBilinear2dConfig,

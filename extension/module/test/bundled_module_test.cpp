@@ -1,12 +1,14 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
 
 #include <executorch/extension/module/bundled_module.h>
+
 #include <gtest/gtest.h>
 
 using namespace ::executorch::extension::ET_BUNDLED_MODULE_NAMESPACE;
@@ -55,11 +57,11 @@ TEST_F(BundledModuleTest, TestNonBPFile) {
 
   auto outputs = bundled_module->execute("forward", /*testset_idx=*/0);
   EXPECT_EQ(bundled_module->Module::is_loaded(), false);
-  EXPECT_EQ(outputs.error(), Error::InvalidArgument);
+  EXPECT_EQ(outputs.error(), Error::InvalidProgram);
 
   auto status =
       bundled_module->verify_method_outputs("forward", /*testset_idx=*/0);
-  EXPECT_EQ(status, Error::InvalidArgument);
+  EXPECT_EQ(status, Error::InvalidProgram);
 }
 
 TEST_F(BundledModuleTest, TestExecuteInvalidMethod) {
@@ -107,4 +109,19 @@ TEST_F(BundledModuleTest, TestVerifyInvalidIdx) {
   auto status =
       bundled_module->verify_method_outputs("forward", /*testset_idx=*/10000);
   EXPECT_EQ(status, Error::InvalidArgument);
+}
+
+TEST_F(BundledModuleTest, TestProgramOutlivesModuleFromFile) {
+  std::shared_ptr<executorch::ET_RUNTIME_NAMESPACE::Program> program;
+  {
+    auto bundled_module_output = BundledModule::from_file(bpte_path_.c_str());
+    ASSERT_EQ(bundled_module_output.error(), Error::Ok);
+    auto& bundled_module = bundled_module_output.get();
+    ASSERT_EQ(bundled_module->load(), Error::Ok);
+    program = bundled_module->program();
+  }
+  ASSERT_NE(program, nullptr);
+  auto method_name = program->get_method_name(0);
+  ASSERT_EQ(method_name.error(), Error::Ok);
+  EXPECT_STREQ(method_name.get(), "forward");
 }

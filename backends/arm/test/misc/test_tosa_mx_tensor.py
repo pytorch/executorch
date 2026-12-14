@@ -44,6 +44,35 @@ def test_tosa_mx_tensor_fake_reconstruction(format_name):
 
 
 @pytest.mark.parametrize("fake", [False, True])
+def test_tosa_mx_tensor_detach(fake):
+    with FakeTensorMode() if fake else nullcontext():
+        value = TosaMxTensor(
+            torch.arange(64, dtype=torch.uint8).reshape(2, 32),
+            torch.ones(2, 2).to(torch.float8_e8m0fnu),
+            TosaMxType.from_payload_format("f4e2m1"),
+        ).requires_grad_(True)
+        result = value.detach()
+
+        assert isinstance(result, TosaMxTensor)
+        assert result is not value
+        assert not result.requires_grad
+        assert value.requires_grad
+        assert result.mx_type == value.mx_type
+        assert result.shape == value.shape
+        assert torch._C._is_alias_of(result, value)
+        assert torch._C._is_alias_of(result.payload, value.payload)
+        assert torch._C._is_alias_of(result.scales, value.scales)
+        if fake:
+            assert isinstance(result.payload, FakeTensor)
+            assert isinstance(result.scales, FakeTensor)
+        else:
+            torch.testing.assert_close(result.payload, value.payload)
+            torch.testing.assert_close(
+                result.scales.view(torch.uint8), value.scales.view(torch.uint8)
+            )
+
+
+@pytest.mark.parametrize("fake", [False, True])
 def test_tosa_mx_tensor_registered_clone(monkeypatch, fake):
     monkeypatch.setattr(TosaMxTensor, "_operator_impls", {})
     clone = torch.ops.aten.clone.default

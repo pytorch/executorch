@@ -191,6 +191,17 @@ fbcode_target(_kind = python_unittest,
     ],
 )
 
+fbcode_target(_kind = python_unittest,
+    name = "test_utils",
+    srcs = [
+        "tests/test_utils.py",
+    ],
+    deps = [
+        ":utils",
+        "//executorch/exir:lib",
+    ],
+)
+
 fbcode_target(_kind = runtime.python_library,
     name = "compiler_utils",
     srcs = [
@@ -712,6 +723,7 @@ fbcode_target(_kind = python_unittest,
         "fbsource//third-party/pypi/parameterized:parameterized",
         "//caffe2:torch",
         "//executorch/backends/test:graph_builder",
+        ":ops_registrations",
         "//executorch/backends/cadence/aot/quantizer:quantizer",
         "//executorch/exir:pass_base",
         "//pytorch/ao:torchao",

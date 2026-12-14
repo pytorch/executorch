@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from executorch.backends.native.test.samples import (
+    argmax,
     attention,
     core_ops,
     elu,
@@ -17,8 +18,10 @@ from executorch.backends.native.test.samples import (
     gdn,
     gelu,
     global_max,
+    glu,
     linear,
     log10,
+    matmul,
     moe,
     pad_pool,
     reflection_pad,
@@ -39,6 +42,7 @@ def ops() -> dict[str, Op]:
         "elu": Op(elu.cases),
         "embedding": Op(embedding.cases),
         "linear": Op(linear.cases),
+        "matmul": Op(matmul.cases),
         "pad": Op(pad_pool.pad_cases),
         "max_pool2d": Op(pad_pool.max_pool2d_cases),
         "gelu": Op(gelu.cases),
@@ -68,5 +72,7 @@ def ops() -> dict[str, Op]:
         "reflection_pad3d": Op(reflection_pad.cases_3d),
         "log10": Op(log10.cases, dtypes=("f32",)),
         "global_max": Op(global_max.cases),
+        "glu": Op(glu.cases, dtypes=("f32",)),
+        "argmax": Op(argmax.cases),
         "silu": Op(silu.cases),
     }

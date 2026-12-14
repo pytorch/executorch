@@ -18,12 +18,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = "backends/arm/test/pytest.ini"
 SUITE = "backends/cortex_m/test"
-HELPER = ".ci/scripts/torchci-report-args.sh"
 
 
 @unittest.skipUnless(
-    sys.platform == "linux" and shutil.which("bash"),
-    "Cortex-M reporting uses Linux Bash",
+    os.name == "posix" and shutil.which("bash"), "Cortex-M workflows use Bash"
 )
 class CortexMReportingTest(unittest.TestCase):
     def test_workflows_keep_the_arm_config_and_repo_relative_test_ids(self):
@@ -34,10 +32,19 @@ class CortexMReportingTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
-            for name in (CONFIG, HELPER):
+            for name in (CONFIG, "tools/__init__.py", "tools/pytest_torchci.py"):
                 target = repo / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, target)
+            torchci = repo / "torch/testing/_internal/torchci"
+            torchci.mkdir(parents=True)
+            (repo / "torch/__init__.py").touch()
+            (torchci / "report.py").write_text("SCHEMA_VERSION = '1.0'\n")
+            (torchci / "plugin.py").write_text(
+                "from pathlib import Path\n"
+                "def pytest_sessionstart(session):\n"
+                "    Path(session.config.option.torchci_report_prefix).touch()\n"
+            )
             # Widening confcutdir would also load ExecuTorch's root seed hook.
             (repo / "conftest.py").write_text(
                 "raise RuntimeError('root hook loaded')\n"
@@ -60,14 +67,17 @@ class CortexMReportingTest(unittest.TestCase):
                 "    assert target == os.environ['EXPECTED_TARGET']\n"
             )
             env = dict(
-                os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHON=sys.executable
+                os.environ,
+                PATH=os.pathsep.join(
+                    (str(Path(sys.executable).parent), os.environ["PATH"])
+                ),
+                PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+                PYTEST_ADDOPTS="-v",
+                RUNNER_TEST_RUN_REPORTS_DIR=str(repo),
+                JOB_ID="1",
+                GITHUB_REPOSITORY="pytorch/executorch",
             )
-            for name in (
-                "PYTEST_ADDOPTS",
-                "PYTEST_PLUGINS",
-                "RUNNER_TEST_RUN_REPORTS_DIR",
-            ):
-                env.pop(name, None)
+            env.pop("PYTEST_PLUGINS", None)
             for workflow, job, target in jobs:
                 with self.subTest(target=target):
                     path = ROOT / ".github/workflows" / workflow
@@ -75,15 +85,12 @@ class CortexMReportingTest(unittest.TestCase):
                         job
                     ]["with"]
                     self.assertIs(inputs["upload-test-run-reports"], True)
-                    tail = inputs["script"].split(f"source {HELPER} ", 1)[1]
-                    tail = tail.replace("${{ matrix.target }}", target)
+                    script = inputs["script"]
+                    command = script[script.index("TORCHCI_REPORT_NAME=") :].replace(
+                        "${{ matrix.target }}", target
+                    )
                     result = subprocess.run(
-                        [
-                            "bash",
-                            "-eu",
-                            "-c",
-                            f'pytest() {{ "$PYTHON" -m pytest -v "$@"; }}\nsource {HELPER} {tail}',
-                        ],
+                        ["bash", "-eu", "-c", command],
                         cwd=repo,
                         env=dict(env, EXPECTED_TARGET=target),
                         capture_output=True,
@@ -96,3 +103,9 @@ class CortexMReportingTest(unittest.TestCase):
                     self.assertIn(
                         f"{SUITE}/ops/test_smoke.py::test_target PASSED", result.stdout
                     )
+                    prefix = (
+                        "cortex-m"
+                        if workflow == "pull.yml"
+                        else f"cortex-m-ops-{target}"
+                    )
+                    self.assertTrue((repo / prefix).is_file(), result.stdout)

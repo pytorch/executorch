@@ -63,6 +63,7 @@ _SUPPORTED_NON_CORE_OPS = [
     torch.ops.kvcache.update_and_attend.default,
     torch.ops.aten.softplus.default,
     torch.ops.aten.silu.default,
+    torch.ops.aten.glu.default,
     *_REFLECTION_PAD_OPS.values(),
     torch.ops.aten.log10.default,
     torch.ops.aten.max.default,

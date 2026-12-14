@@ -171,6 +171,17 @@ def define_common_targets():
             "//executorch/runtime/platform:platform",
         ],
     )
+    for source in [
+        "vgf_neural_statistics_test.cpp",
+        "vgf_shape_utils_test.cpp",
+        "vgf_vulkan_features_test.cpp",
+        "vgf_zero_copy_test.cpp",
+    ]:
+        runtime.export_file(
+            name = source,
+            src = "tests/vgf/" + source,
+            visibility = ["//executorch/backends/arm/test:"],
+        )
     runtime.cxx_library(
         name = "vgf_backend",
         srcs = [
@@ -178,6 +189,7 @@ def define_common_targets():
             "VGFExecutionStats.cpp",
             "VGFNeuralStatistics.cpp",
             "VGFSetup.cpp",
+            "VGFValidation.cpp",
             "VGFZeroCopy.cpp",
             # Volk must be compiled directly into this target so its global
             # function-pointer variables live in the same linkage unit.
@@ -194,6 +206,7 @@ def define_common_targets():
             "VGFNeuralStatistics.h",
             "VGFSetup.h",
             "VGFShapeUtils.h",
+            "VGFValidation.h",
             "VGFVulkanFeatures.h",
             "VGFZeroCopy.h",
             "VGFSharedDevice.h",

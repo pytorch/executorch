@@ -11,6 +11,7 @@ import operator
 import unittest
 from typing import Callable
 
+import executorch.backends.cadence.aot.ops_registrations  # noqa: F401
 import torch
 from executorch.backends.cadence.aot.quantizer import quantizer as quantizer_module
 from executorch.backends.cadence.aot.quantizer.patterns import (
@@ -22,6 +23,9 @@ from executorch.backends.cadence.aot.quantizer.patterns import (
     Conv2dPattern,
     Conv2dReluPattern0,
     LinearPattern,
+    MixedW8A32Conv2dPattern,
+    MixedW8A32LayerNormPattern,
+    MixedW8A32TransposeConv2dPattern,
     QuantizationPattern,
 )
 from executorch.backends.cadence.aot.quantizer.quantizer import (
@@ -307,6 +311,38 @@ W8A32_ANNOTATION_TEST_CASES: list[
             qconfig_A32W8sym_127.bias,
             SharedQuantizationSpec,
         ],
+    ),
+    (
+        "w8a32_transpose_conv2d",
+        lambda self: self._build_w8a32_transpose_conv2d_graph(),
+        CadenceW8A32MixedQuantizer(),
+        [None, qconfig_A32W8sym_127.weight, qconfig_A32W8sym_127.bias],
+    ),
+    (
+        "w8a32_conv2d",
+        lambda self: self._build_w8a32_conv2d_graph(),
+        CadenceW8A32MixedQuantizer(),
+        [None, qconfig_A32W8sym_127.weight, qconfig_A32W8sym_127.bias],
+    ),
+    (
+        "w8a32_layer_norm",
+        lambda self: self._build_w8a32_layer_norm_graph(),
+        CadenceW8A32MixedQuantizer(),
+        [None, qconfig_A32W8sym_127.weight, qconfig_A32W8sym_127.bias],
+    ),
+    (
+        "w8a32_split_gru",
+        lambda self: self._build_w8a32_split_gru_graph(),
+        CadenceW8A32MixedQuantizer(),
+        # [inputs, hidden] + [w_i, w_h, b_i, b_h] for each of the two splits
+        [None, None]
+        + [
+            qconfig_A32W8sym_127.weight,
+            qconfig_A32W8sym_127.weight,
+            qconfig_A32W8sym_127.bias,
+            qconfig_A32W8sym_127.bias,
+        ]
+        * 2,
     ),
 ]
 
@@ -776,6 +812,235 @@ class QuantizerAnnotationTest(unittest.TestCase):
         self.assertEqual(len(gru_nodes), 1, "Should find exactly one gru node")
         return gm, gru_nodes[0]
 
+    def _build_w8a32_transpose_conv2d_graph(
+        self,
+        x_shape: tuple[int, ...] = (1, 4, 1, 8),
+        weight_shape: tuple[int, ...] = (4, 8, 1, 3),
+        with_bias: bool = True,
+    ) -> tuple[torch.fx.GraphModule, torch.fx.Node]:
+        """Build a graph with conv_transpose2d(input, weight, bias, stride)."""
+        builder = GraphBuilder()
+        # MixedW8A32TransposeConv2dPattern needs a [1, C, 1, W] input,
+        # channels % 4 == 0, kH == 1 and H stride 1.
+        x = builder.placeholder("x", torch.randn(x_shape))
+        # Weight shape: (in_channels, out_channels, kH, kW)
+        weight = builder.placeholder("weight", torch.randn(weight_shape))
+        bias = (
+            builder.placeholder("bias", torch.randn(weight_shape[1]))
+            if with_bias
+            else None
+        )
+        transpose_conv2d = builder.call_operator(
+            op=torch.ops.aten.conv_transpose2d.input,
+            args=(x, weight, bias, [1, 2]),
+            meta=NodeMetadata(
+                {
+                    "source_fn_stack": [
+                        ("conv_transpose2d", torch.ops.aten.conv_transpose2d.input)
+                    ]
+                }
+            ),
+        )
+        builder.output([transpose_conv2d])
+        gm = builder.get_graph_module()
+
+        transpose_conv2d_nodes = gm.graph.find_nodes(
+            op="call_function",
+            target=torch.ops.aten.conv_transpose2d.input,
+        )
+        self.assertEqual(
+            len(transpose_conv2d_nodes),
+            1,
+            "Should find exactly one conv_transpose2d node",
+        )
+        return gm, transpose_conv2d_nodes[0]
+
+    def _assert_w8a32_leaves_fp32(
+        self, gm: torch.fx.GraphModule, node: torch.fx.Node
+    ) -> None:
+        for n in gm.graph.nodes:
+            if isinstance(n.meta.get("val"), torch.Tensor):
+                n.meta["tensor_meta"] = _extract_tensor_metadata(n.meta["val"])
+        CadenceW8A32MixedQuantizer().annotate(gm)
+        self.assertNotIn(Q_ANNOTATION_KEY, node.meta)
+
+    @parameterized.expand(
+        [
+            ("ic_not_aligned", (1, 6, 1, 8), (6, 8, 1, 3)),
+            ("batch_2", (2, 4, 1, 8), (4, 8, 1, 3)),
+            ("height_2", (1, 4, 2, 8), (4, 8, 1, 3)),
+        ]
+    )
+    def test_w8a32_transpose_conv2d_unsupported_shape_stays_fp32(
+        self, name: str, x_shape: tuple[int, ...], weight_shape: tuple[int, ...]
+    ) -> None:
+        self._assert_w8a32_leaves_fp32(
+            *self._build_w8a32_transpose_conv2d_graph(x_shape, weight_shape)
+        )
+
+    def test_w8a32_transpose_conv2d_without_bias_stays_fp32(self) -> None:
+        self._assert_w8a32_leaves_fp32(
+            *self._build_w8a32_transpose_conv2d_graph(with_bias=False)
+        )
+
+    def test_w8a32_transpose_conv2d_without_tensor_meta_stays_fp32(self) -> None:
+        gm, node = self._build_w8a32_transpose_conv2d_graph()
+        CadenceW8A32MixedQuantizer().annotate(gm)
+        self.assertNotIn(Q_ANNOTATION_KEY, node.meta)
+
+    def _build_w8a32_conv2d_graph(
+        self,
+        x_shape: tuple[int, ...] = (1, 4, 1, 8),
+        weight_shape: tuple[int, ...] = (8, 4, 1, 3),
+        with_bias: bool = True,
+    ) -> tuple[torch.fx.GraphModule, torch.fx.Node]:
+        """Build a graph with conv2d(input, weight, bias, stride)."""
+        builder = GraphBuilder()
+        # MixedW8A32Conv2dPattern needs a [1, C, 1, W] input, channels % 4 == 0,
+        # kH == 1 and H stride 1.
+        x = builder.placeholder("x", torch.randn(x_shape))
+        # Weight shape: (out_channels, in_channels, kH, kW)
+        weight = builder.placeholder("weight", torch.randn(weight_shape))
+        bias = (
+            builder.placeholder("bias", torch.randn(weight_shape[0]))
+            if with_bias
+            else None
+        )
+        conv2d = builder.call_operator(
+            op=torch.ops.aten.conv2d.default,
+            args=(x, weight, bias, [1, 2]),
+            meta=NodeMetadata(
+                {"source_fn_stack": [("conv2d", torch.ops.aten.conv2d.default)]}
+            ),
+        )
+        builder.output([conv2d])
+        gm = builder.get_graph_module()
+
+        conv2d_nodes = gm.graph.find_nodes(
+            op="call_function",
+            target=torch.ops.aten.conv2d.default,
+        )
+        self.assertEqual(len(conv2d_nodes), 1, "Should find exactly one conv2d node")
+        return gm, conv2d_nodes[0]
+
+    @parameterized.expand(
+        [
+            ("ic_not_aligned", (1, 6, 1, 8), (8, 6, 1, 3)),
+            ("oc_not_aligned", (1, 4, 1, 8), (6, 4, 1, 3)),
+            ("batch_2", (2, 4, 1, 8), (8, 4, 1, 3)),
+            ("height_2", (1, 4, 2, 8), (8, 4, 1, 3)),
+        ]
+    )
+    def test_w8a32_conv2d_unsupported_shape_stays_fp32(
+        self, name: str, x_shape: tuple[int, ...], weight_shape: tuple[int, ...]
+    ) -> None:
+        self._assert_w8a32_leaves_fp32(
+            *self._build_w8a32_conv2d_graph(x_shape, weight_shape)
+        )
+
+    def test_w8a32_conv2d_without_bias_stays_fp32(self) -> None:
+        self._assert_w8a32_leaves_fp32(*self._build_w8a32_conv2d_graph(with_bias=False))
+
+    def test_w8a32_conv2d_without_tensor_meta_stays_fp32(self) -> None:
+        gm, node = self._build_w8a32_conv2d_graph()
+        CadenceW8A32MixedQuantizer().annotate(gm)
+        self.assertNotIn(Q_ANNOTATION_KEY, node.meta)
+
+    def _build_w8a32_layer_norm_graph(
+        self, features: int = 8, kwargs: dict[str, float] | None = None
+    ) -> tuple[torch.fx.GraphModule, torch.fx.Node]:
+        """Build a graph with layer_norm(input, [features], weight, bias)."""
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, features))
+        weight = builder.placeholder("weight", torch.randn(features))
+        bias = builder.placeholder("bias", torch.randn(features))
+        layer_norm = builder.call_operator(
+            op=torch.ops.aten.layer_norm.default,
+            args=(x, [features], weight, bias),
+            kwargs=kwargs,
+            meta=NodeMetadata(
+                {"source_fn_stack": [("layer_norm", torch.ops.aten.layer_norm.default)]}
+            ),
+        )
+        builder.output([layer_norm])
+        gm = builder.get_graph_module()
+
+        layer_norm_nodes = gm.graph.find_nodes(
+            op="call_function",
+            target=torch.ops.aten.layer_norm.default,
+        )
+        self.assertEqual(
+            len(layer_norm_nodes), 1, "Should find exactly one layer_norm node"
+        )
+        return gm, layer_norm_nodes[0]
+
+    def test_w8a32_layer_norm_unaligned_features_stays_fp32(self) -> None:
+        self._assert_w8a32_leaves_fp32(*self._build_w8a32_layer_norm_graph(6))
+
+    def test_w8a32_layer_norm_eps_kwarg_stays_fp32(self) -> None:
+        self._assert_w8a32_leaves_fp32(
+            *self._build_w8a32_layer_norm_graph(kwargs={"eps": 1e-3})
+        )
+
+    def _build_w8a32_split_gru_graph(
+        self,
+        x_shape: tuple[int, ...] = (1, 1, 8),
+        hidden_size: int = 8,
+    ) -> tuple[torch.fx.GraphModule, torch.fx.Node]:
+        """Build a graph with a two-split cadence::split_gru."""
+        builder = GraphBuilder()
+        # By default each split is a gru with 4 input features and 4 hidden
+        # units.
+        x = builder.placeholder("x", torch.randn(x_shape))
+        hidden = builder.placeholder("hidden", torch.randn(1, 1, hidden_size))
+        split_in, split_hidden = x_shape[-1] // 2, hidden_size // 2
+        params = [
+            builder.placeholder(f"{name}_{split}", torch.randn(shape))
+            for split in range(2)
+            for name, shape in (
+                ("w_i", (3 * split_hidden, split_in)),
+                ("w_h", (3 * split_hidden, split_hidden)),
+                ("b_i", (3 * split_hidden,)),
+                ("b_h", (3 * split_hidden,)),
+            )
+        ]
+        split_gru = builder.call_operator(
+            op=torch.ops.cadence.split_gru.default,
+            args=(x, hidden, *params),
+            meta=NodeMetadata(
+                {
+                    "source_fn_stack": [
+                        ("split_gru", torch.ops.cadence.split_gru.default)
+                    ]
+                }
+            ),
+        )
+        builder.output([split_gru])
+        gm = builder.get_graph_module()
+
+        split_gru_nodes = gm.graph.find_nodes(
+            op="call_function",
+            target=torch.ops.cadence.split_gru.default,
+        )
+        self.assertEqual(
+            len(split_gru_nodes), 1, "Should find exactly one split_gru node"
+        )
+        return gm, split_gru_nodes[0]
+
+    @parameterized.expand(
+        [
+            ("seq_2", (1, 2, 8), 8),
+            ("split_input_not_aligned", (1, 1, 12), 8),
+            ("split_hidden_not_aligned", (1, 1, 8), 12),
+        ]
+    )
+    def test_w8a32_split_gru_unsupported_shape_stays_fp32(
+        self, name: str, x_shape: tuple[int, ...], hidden_size: int
+    ) -> None:
+        self._assert_w8a32_leaves_fp32(
+            *self._build_w8a32_split_gru_graph(x_shape, hidden_size)
+        )
+
     def _build_conv1d_relu_graph(
         self,
     ) -> tuple[torch.fx.GraphModule, torch.fx.Node, torch.fx.Node]:
@@ -1035,6 +1300,10 @@ class QuantizerOpsPreserveTest(unittest.TestCase):
             torch.ops.aten.linear.default,
             torch.ops.aten.conv1d.default,
             torch.ops.aten.gru.input,
+            torch.ops.aten.conv_transpose2d.input,
+            torch.ops.aten.conv2d.default,
+            torch.ops.aten.layer_norm.default,
+            torch.ops.cadence.split_gru.default,
         ]
         self.assertCountEqual(actual, expected)
 
@@ -1074,6 +1343,10 @@ class QuantizerOpsPreserveTest(unittest.TestCase):
             torch.ops.aten.linear.default,
             torch.ops.aten.conv1d.default,
             torch.ops.aten.gru.input,
+            torch.ops.aten.conv_transpose2d.input,
+            torch.ops.aten.conv2d.default,
+            torch.ops.aten.layer_norm.default,
+            torch.ops.cadence.split_gru.default,
             torch.ops.aten.addmm.default,
         ]
         self.assertCountEqual(actual, expected)
@@ -1171,6 +1444,144 @@ class ConvBNReluFusionTest(unittest.TestCase):
         self.assertEqual(
             len(fused_nodes), 0, "conv must not be fused while BatchNorm is present"
         )
+
+
+class MixedW8A32FuseTest(unittest.TestCase):
+    """QuantFusionPass calls fuse() for every anchor op, so fuse() rechecks support."""
+
+    def _build(
+        self,
+        op: OpOverload,
+        x_shape: tuple[int, ...],
+        w_shape: tuple[int, ...],
+        b_shape: tuple[int, ...],
+        make_args: Callable[..., tuple[object, ...]],
+    ) -> tuple[torch.fx.GraphModule, torch.fx.Node]:
+        dequantize = torch.ops.quantized_decomposed.dequantize_per_tensor.default
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(x_shape))
+        w_q = builder.placeholder(
+            "w_q", torch.randint(-127, 127, w_shape, dtype=torch.int8)
+        )
+        b_q = builder.placeholder(
+            "b_q", torch.randint(-127, 127, b_shape, dtype=torch.int8)
+        )
+        dq_weight = builder.call_operator(
+            op=dequantize, args=(w_q, 0.05, 0, -127, 127, torch.int8)
+        )
+        dq_bias = builder.call_operator(
+            op=dequantize, args=(b_q, 0.1, 0, -127, 127, torch.int8)
+        )
+        builder.output(
+            [builder.call_operator(op=op, args=make_args(x, dq_weight, dq_bias))]
+        )
+        gm = builder.get_graph_module()
+        for n in gm.graph.nodes:
+            if isinstance(n.meta.get("val"), torch.Tensor):
+                n.meta["tensor_meta"] = _extract_tensor_metadata(n.meta["val"])
+        (node,) = gm.graph.find_nodes(op="call_function", target=op)
+        return gm, node
+
+    @parameterized.expand([("default", (), 1), ("explicit", ([1, 2],), 2)])
+    def test_transpose_conv2d_fuse_reads_width_stride(
+        self, name: str, stride_args: tuple[list[int], ...], expected_stride_w: int
+    ) -> None:
+        gm, node = self._build(
+            torch.ops.aten.conv_transpose2d.input,
+            (1, 4, 1, 8),
+            (4, 8, 1, 3),
+            (8,),
+            lambda x, w, b: (x, w, b, *stride_args),
+        )
+
+        MixedW8A32TransposeConv2dPattern().fuse(gm, node)
+
+        (fused,) = gm.graph.find_nodes(
+            op="call_function",
+            target=torch.ops.cadence.quantized_w8a32_transpose_conv2d.default,
+        )
+        self.assertEqual(fused.args[-1], expected_stride_w)
+
+    @parameterized.expand(
+        [
+            (
+                "transpose_conv2d",
+                MixedW8A32TransposeConv2dPattern(),
+                torch.ops.aten.conv_transpose2d.input,
+                (1, 4, 1, 8),
+                (4, 8, 1, 3),
+                (8,),
+                lambda x, w, b: (x, w, b, [1, 2]),
+                True,
+            ),
+            (
+                "transpose_conv2d_output_padding",
+                MixedW8A32TransposeConv2dPattern(),
+                torch.ops.aten.conv_transpose2d.input,
+                (1, 4, 1, 8),
+                (4, 8, 1, 3),
+                (8,),
+                lambda x, w, b: (x, w, b, [1, 2], [0, 0], [0, 1]),
+                False,
+            ),
+            (
+                "conv2d",
+                MixedW8A32Conv2dPattern(),
+                torch.ops.aten.conv2d.default,
+                (1, 4, 1, 8),
+                (8, 4, 1, 3),
+                (8,),
+                lambda x, w, b: (x, w, b, [1, 2]),
+                True,
+            ),
+            (
+                "conv2d_padding",
+                MixedW8A32Conv2dPattern(),
+                torch.ops.aten.conv2d.default,
+                (1, 4, 1, 8),
+                (8, 4, 1, 3),
+                (8,),
+                lambda x, w, b: (x, w, b, [1, 2], [0, 1]),
+                False,
+            ),
+            (
+                "layer_norm",
+                MixedW8A32LayerNormPattern(),
+                torch.ops.aten.layer_norm.default,
+                (1, 4, 8),
+                (8,),
+                (8,),
+                lambda x, w, b: (x, [8], w, b, 1e-5),
+                True,
+            ),
+            (
+                "layer_norm_eps",
+                MixedW8A32LayerNormPattern(),
+                torch.ops.aten.layer_norm.default,
+                (1, 4, 8),
+                (8,),
+                (8,),
+                lambda x, w, b: (x, [8], w, b, 1e-3),
+                False,
+            ),
+        ]
+    )
+    def test_fuse_rechecks_support(
+        self,
+        name: str,
+        pattern: QuantizationPattern,
+        op: OpOverload,
+        x_shape: tuple[int, ...],
+        w_shape: tuple[int, ...],
+        b_shape: tuple[int, ...],
+        make_args: Callable[..., tuple[object, ...]],
+        expected_fused: bool,
+    ) -> None:
+        gm, node = self._build(op, x_shape, w_shape, b_shape, make_args)
+
+        fused = pattern.fuse(gm, node)
+
+        self.assertEqual(fused is not None, expected_fused)
 
 
 PER_CHANNEL_WEIGHT_QSPEC: QuantizationSpec = QuantizationSpec(

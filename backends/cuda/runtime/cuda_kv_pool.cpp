@@ -55,11 +55,9 @@ auto shape_string(const std::vector<int64_t>& sizes) {
 CudaKVPool::CudaKVPool(
     std::vector<Layer> layers,
     std::vector<SideBuffer> side_buffers,
-    slimc10::ScalarType storage_dtype,
     int64_t initial_rows)
     : layers_(std::move(layers)),
       side_specs_(std::move(side_buffers)),
-      storage_dtype_(storage_dtype),
       initial_rows_(initial_rows) {
   for (const Layer& layer : layers_) {
     if (layer.growable) {
@@ -214,10 +212,9 @@ size_t CudaKVPool::side_buffer_bytes(size_t index) const {
   return contiguous_nbytes(spec.sizes, spec.dtype);
 }
 
-size_t CudaKVPool::row_bytes(const Layer& layer) const {
+size_t CudaKVPool::row_bytes(const Layer& layer) {
   return static_cast<size_t>(layer.n_kv_heads) *
-      static_cast<size_t>(layer.head_dim) *
-      slimc10::elementSize(storage_dtype_);
+      static_cast<size_t>(layer.head_dim) * slimc10::elementSize(layer.dtype);
 }
 
 // BSHD at the declared rows: no stride depends on the rows, so the storage
@@ -492,7 +489,7 @@ Error CudaKVPool::build_descriptors(CudaDelegateHandle* handle) {
           handle,
           it->second.index,
           name,
-          storage_dtype_,
+          layers_[index].dtype,
           layer_sizes(layers_[index])));
       ++found;
       descriptors.push_back(Descriptor{it->second.internal_name, slot, index});
@@ -627,7 +624,7 @@ Error CudaKVPool::bind(CudaDelegateHandle* handle) {
   for (const Descriptor& descriptor : descriptors->second) {
     void* data = nullptr;
     std::vector<int64_t> sizes;
-    slimc10::ScalarType dtype = storage_dtype_;
+    slimc10::ScalarType dtype = slimc10::ScalarType::Undefined;
     if (descriptor.slot == Slot::Side) {
       const SideBuffer& spec = side_specs_[descriptor.index];
       data = side_buffers_[descriptor.index];
@@ -645,6 +642,7 @@ Error CudaKVPool::bind(CudaDelegateHandle* handle) {
           static_cast<long long>(layer.declared_rows));
       data = descriptor.slot == Slot::Value ? allocation.v : allocation.k;
       sizes = layer_sizes(layer);
+      dtype = layer.dtype;
     }
     auto tensor = std::make_unique<SlimTensor>(
         from_blob(data, slim::makeArrayRef(sizes), dtype, device));

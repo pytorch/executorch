@@ -184,6 +184,10 @@ from .mm_to_bmm_pass import ConvertMmToBmmPass  # noqa
 from .move_data_movement_ops_to_smaller_dtype_pass import (  # noqa
     MoveDataMovementOpsToSmallerDtypePass,
 )
+from .narrow_integer_elementwise_pass import (  # noqa
+    NarrowIntegerElementwisePass,
+    SplitQuantizedComparisonsPass,
+)
 from .normalize_delegate_io_layout_pass import NormalizeDelegateIOLayoutPass  # noqa
 from .normalize_index_put_bool_index_tensor_pass import (  # noqa
     NormalizeIndexPutBoolIndexTensorPass,
@@ -196,6 +200,7 @@ from .normalize_max_pool2d_input_rank_pass import (  # noqa
 )
 from .normalize_while_initial_args_pass import NormalizeWhileInitialArgsPass  # noqa
 from .prepare_gather_indices_pass import PrepareGatherIndicesPass  # noqa
+from .prepare_integer_clamp_pass import PrepareIntegerClampPass  # noqa
 from .promote_bool_operands_pass import PromoteBoolOperandsPass  # noqa
 from .propagate_view_copy_permute_pass import (  # noqa
     PropagateViewCopyPermuteDownPass,

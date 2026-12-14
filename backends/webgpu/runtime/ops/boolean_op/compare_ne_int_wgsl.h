@@ -13,7 +13,7 @@
 namespace executorch::backends::webgpu {
 
 // @generated from boolean_op.wgsl - DO NOT EDIT.
-// wgsl-sha256: d6bb6044427e636c74d63fae2f891301e3ffe3f1cb2ac6de721a4523ed686b5d
+// wgsl-sha256: d40629cbdda270dfca9bfc624bdc288f5882cf08d6c486ced0a0c49a3723eecc
 inline constexpr const char* kCompareNeIntWGSL = R"(
 @group(0) @binding(0) var<storage, read> input: array<i32>;
 @group(0) @binding(1) var<storage, read_write> output: array<u32>;
@@ -37,9 +37,12 @@ fn elem_bool(i: u32) -> bool {
 }
 
 // One thread per output u32 word packs 4 bool bytes -> no inter-thread race.
+// The grid folds into 2D past the 65535 per-dimension limit.
 @compute @workgroup_size(wg_size, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let word_idx = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>) {
+    let word_idx = gid.x + gid.y * (num_workgroups.x * wg_size);
     let n_words = (params.num_elements + 3u) / 4u;
     if (word_idx >= n_words) {
         return;

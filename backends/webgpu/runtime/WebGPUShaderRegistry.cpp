@@ -74,6 +74,18 @@
 #include <executorch/backends/webgpu/runtime/ops/index_select/index_select_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/layer_norm/native_layer_norm_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/leaky_relu/leaky_relu_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_fused/qk_norm_rope_split_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_fused/rms_norm_add_norm_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_fused/rms_norm_add_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_fused/short_conv_step_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_fused/sigmoid_gate_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_sample/eos_done_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_sample/hist_push_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_sample/lfm3_sample_compact_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_sample/lfm3_sample_scan_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_sample/lfm3_sample_select_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_sample/step_flags_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/lfm3_sample/swa_mask_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/linear/linear_tiled_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/linear/linear_vec4_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/linear_dq8ca_q4gsw/linear_dq8ca_q4gsw_wgsl.h>
@@ -101,16 +113,40 @@
 #include <executorch/backends/webgpu/runtime/ops/quantize/quantize_per_tensor_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/linear_dW_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_backward_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_128x128_f_splitk_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_128x128_f_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_128x128_h_splitk_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_128x128_h_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_32x128_f_splitk_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_32x128_h_splitk_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_64x128_f_splitk_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_64x128_f_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_64x128_h_splitk_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemm2_64x128_h_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_r16_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_rows8_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_sg4_an_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_sg4_m4_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_sg4_m8_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_sg4_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_sg8_an_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_sg8_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_swiglu_sg_an_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_gemv_swiglu_sg_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_coop4_bicol_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_gemm_shmem_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_gemm_steel_half_pwdq_f16acc_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_gemm_steel_half_pwdq_splitk_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_gemm_steel_half_pwdq_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_gemm_steel_half_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_gemm_steel_splitk_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_gemm_steel_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_linear_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_qkv_bk64_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_requant_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_splitk_reduce_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/quantized_linear/q4gsw_steel_bk64_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/reduce/bool_reduce_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/reduce/reduce_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/relu/relu_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/repeat/repeat_wgsl.h>
@@ -119,6 +155,8 @@
 #include <executorch/backends/webgpu/runtime/ops/rope/apply_rotary_emb_interleaved_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/rope/rotary_embedding_hf_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/rope/rotary_embedding_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa/sdpa_compute_attn_weights_bias_half_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa/sdpa_compute_attn_weights_bias_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa/sdpa_compute_attn_weights_half_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa/sdpa_compute_attn_weights_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa/sdpa_compute_out_half_wgsl.h>
@@ -127,10 +165,22 @@
 #include <executorch/backends/webgpu/runtime/ops/sdpa/streaming_attention_k16_causal_bound_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa/streaming_attention_qwen3_k16_causal_bound_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa/streaming_attention_qwen3_q32_k16_causal_bound_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_decode_sg_bias_gate_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_decode_sg_bias_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_decode_sg_gate_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_decode_sg_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_reduce_gate_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_reduce_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_split_bias_half_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_split_bias_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_split_half_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sdpa_fd_decode/sdpa_fd_split_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/select/select_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/short_conv/short_conv_keep_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/short_conv/short_conv_state_flags_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/short_conv/short_conv_state_keep_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/short_conv/short_conv_state_wgsl.h>
+#include <executorch/backends/webgpu/runtime/ops/short_conv/short_conv_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/sigmoid/sigmoid_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/slice/slice_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/softmax/log_softmax_wgsl.h>
@@ -167,7 +217,7 @@
 namespace executorch::backends::webgpu {
 namespace {
 
-constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
+constexpr std::array<WebGPUShaderInfo, 199> kShaderRegistry = {{
     {
         "abs",
         kAbsWGSL,
@@ -314,6 +364,13 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kBmmVec4WorkgroupSizeX,
         kBmmVec4WorkgroupSizeY,
         kBmmVec4WorkgroupSizeZ,
+    },
+    {
+        "bool_reduce",
+        kBoolReduceWGSL,
+        kBoolReduceWorkgroupSizeX,
+        kBoolReduceWorkgroupSizeY,
+        kBoolReduceWorkgroupSizeZ,
     },
     {
         "cat",
@@ -540,6 +597,13 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kEmbeddingQ4gswWorkgroupSizeZ,
     },
     {
+        "eos_done",
+        kEosDoneWGSL,
+        kEosDoneWorkgroupSizeX,
+        kEosDoneWorkgroupSizeY,
+        kEosDoneWorkgroupSizeZ,
+    },
+    {
         "erf",
         kErfWGSL,
         kErfWorkgroupSizeX,
@@ -652,6 +716,13 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kHardswishWorkgroupSizeZ,
     },
     {
+        "hist_push",
+        kHistPushWGSL,
+        kHistPushWorkgroupSizeX,
+        kHistPushWorkgroupSizeY,
+        kHistPushWorkgroupSizeZ,
+    },
+    {
         "index",
         kIndexWGSL,
         kIndexWorkgroupSizeX,
@@ -671,6 +742,27 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kLeakyReluWorkgroupSizeX,
         kLeakyReluWorkgroupSizeY,
         kLeakyReluWorkgroupSizeZ,
+    },
+    {
+        "lfm3_sample_compact",
+        kLfm3SampleCompactWGSL,
+        kLfm3SampleCompactWorkgroupSizeX,
+        kLfm3SampleCompactWorkgroupSizeY,
+        kLfm3SampleCompactWorkgroupSizeZ,
+    },
+    {
+        "lfm3_sample_scan",
+        kLfm3SampleScanWGSL,
+        kLfm3SampleScanWorkgroupSizeX,
+        kLfm3SampleScanWorkgroupSizeY,
+        kLfm3SampleScanWorkgroupSizeZ,
+    },
+    {
+        "lfm3_sample_select",
+        kLfm3SampleSelectWGSL,
+        kLfm3SampleSelectWorkgroupSizeX,
+        kLfm3SampleSelectWorkgroupSizeY,
+        kLfm3SampleSelectWorkgroupSizeZ,
     },
     {
         "linear_dW",
@@ -813,6 +905,146 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kQ4gswBackwardWorkgroupSizeZ,
     },
     {
+        "q4gsw_gemm2_128x128_f",
+        kQ4gswGemm2128x128FWGSL,
+        kQ4gswGemm2128x128FWorkgroupSizeX,
+        kQ4gswGemm2128x128FWorkgroupSizeY,
+        kQ4gswGemm2128x128FWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_128x128_f_splitk",
+        kQ4gswGemm2128x128FSplitkWGSL,
+        kQ4gswGemm2128x128FSplitkWorkgroupSizeX,
+        kQ4gswGemm2128x128FSplitkWorkgroupSizeY,
+        kQ4gswGemm2128x128FSplitkWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_128x128_h",
+        kQ4gswGemm2128x128HWGSL,
+        kQ4gswGemm2128x128HWorkgroupSizeX,
+        kQ4gswGemm2128x128HWorkgroupSizeY,
+        kQ4gswGemm2128x128HWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_128x128_h_splitk",
+        kQ4gswGemm2128x128HSplitkWGSL,
+        kQ4gswGemm2128x128HSplitkWorkgroupSizeX,
+        kQ4gswGemm2128x128HSplitkWorkgroupSizeY,
+        kQ4gswGemm2128x128HSplitkWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_32x128_f_splitk",
+        kQ4gswGemm232x128FSplitkWGSL,
+        kQ4gswGemm232x128FSplitkWorkgroupSizeX,
+        kQ4gswGemm232x128FSplitkWorkgroupSizeY,
+        kQ4gswGemm232x128FSplitkWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_32x128_h_splitk",
+        kQ4gswGemm232x128HSplitkWGSL,
+        kQ4gswGemm232x128HSplitkWorkgroupSizeX,
+        kQ4gswGemm232x128HSplitkWorkgroupSizeY,
+        kQ4gswGemm232x128HSplitkWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_64x128_f",
+        kQ4gswGemm264x128FWGSL,
+        kQ4gswGemm264x128FWorkgroupSizeX,
+        kQ4gswGemm264x128FWorkgroupSizeY,
+        kQ4gswGemm264x128FWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_64x128_f_splitk",
+        kQ4gswGemm264x128FSplitkWGSL,
+        kQ4gswGemm264x128FSplitkWorkgroupSizeX,
+        kQ4gswGemm264x128FSplitkWorkgroupSizeY,
+        kQ4gswGemm264x128FSplitkWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_64x128_h",
+        kQ4gswGemm264x128HWGSL,
+        kQ4gswGemm264x128HWorkgroupSizeX,
+        kQ4gswGemm264x128HWorkgroupSizeY,
+        kQ4gswGemm264x128HWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemm2_64x128_h_splitk",
+        kQ4gswGemm264x128HSplitkWGSL,
+        kQ4gswGemm264x128HSplitkWorkgroupSizeX,
+        kQ4gswGemm264x128HSplitkWorkgroupSizeY,
+        kQ4gswGemm264x128HSplitkWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_r16",
+        kQ4gswGemvR16WGSL,
+        kQ4gswGemvR16WorkgroupSizeX,
+        kQ4gswGemvR16WorkgroupSizeY,
+        kQ4gswGemvR16WorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_rows8",
+        kQ4gswGemvRows8WGSL,
+        kQ4gswGemvRows8WorkgroupSizeX,
+        kQ4gswGemvRows8WorkgroupSizeY,
+        kQ4gswGemvRows8WorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_sg4",
+        kQ4gswGemvSg4WGSL,
+        kQ4gswGemvSg4WorkgroupSizeX,
+        kQ4gswGemvSg4WorkgroupSizeY,
+        kQ4gswGemvSg4WorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_sg4_an",
+        kQ4gswGemvSg4AnWGSL,
+        kQ4gswGemvSg4AnWorkgroupSizeX,
+        kQ4gswGemvSg4AnWorkgroupSizeY,
+        kQ4gswGemvSg4AnWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_sg4_m4",
+        kQ4gswGemvSg4M4WGSL,
+        kQ4gswGemvSg4M4WorkgroupSizeX,
+        kQ4gswGemvSg4M4WorkgroupSizeY,
+        kQ4gswGemvSg4M4WorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_sg4_m8",
+        kQ4gswGemvSg4M8WGSL,
+        kQ4gswGemvSg4M8WorkgroupSizeX,
+        kQ4gswGemvSg4M8WorkgroupSizeY,
+        kQ4gswGemvSg4M8WorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_sg8",
+        kQ4gswGemvSg8WGSL,
+        kQ4gswGemvSg8WorkgroupSizeX,
+        kQ4gswGemvSg8WorkgroupSizeY,
+        kQ4gswGemvSg8WorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_sg8_an",
+        kQ4gswGemvSg8AnWGSL,
+        kQ4gswGemvSg8AnWorkgroupSizeX,
+        kQ4gswGemvSg8AnWorkgroupSizeY,
+        kQ4gswGemvSg8AnWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_swiglu_sg",
+        kQ4gswGemvSwigluSgWGSL,
+        kQ4gswGemvSwigluSgWorkgroupSizeX,
+        kQ4gswGemvSwigluSgWorkgroupSizeY,
+        kQ4gswGemvSwigluSgWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_gemv_swiglu_sg_an",
+        kQ4gswGemvSwigluSgAnWGSL,
+        kQ4gswGemvSwigluSgAnWorkgroupSizeX,
+        kQ4gswGemvSwigluSgAnWorkgroupSizeY,
+        kQ4gswGemvSwigluSgAnWorkgroupSizeZ,
+    },
+    {
         "q4gsw_linear",
         kQ4gswLinearWGSL,
         kQ4gswLinearWorkgroupSizeX,
@@ -862,6 +1094,20 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kQ4gswLinearGemmSteelHalfPwdqF16accWorkgroupSizeZ,
     },
     {
+        "q4gsw_linear_gemm_steel_half_pwdq_splitk",
+        kQ4gswLinearGemmSteelHalfPwdqSplitkWGSL,
+        kQ4gswLinearGemmSteelHalfPwdqSplitkWorkgroupSizeX,
+        kQ4gswLinearGemmSteelHalfPwdqSplitkWorkgroupSizeY,
+        kQ4gswLinearGemmSteelHalfPwdqSplitkWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_linear_gemm_steel_splitk",
+        kQ4gswLinearGemmSteelSplitkWGSL,
+        kQ4gswLinearGemmSteelSplitkWorkgroupSizeX,
+        kQ4gswLinearGemmSteelSplitkWorkgroupSizeY,
+        kQ4gswLinearGemmSteelSplitkWorkgroupSizeZ,
+    },
+    {
         "q4gsw_qkv_bk64",
         kQ4gswQkvBk64WGSL,
         kQ4gswQkvBk64WorkgroupSizeX,
@@ -874,6 +1120,13 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kQ4gswRequantWorkgroupSizeX,
         kQ4gswRequantWorkgroupSizeY,
         kQ4gswRequantWorkgroupSizeZ,
+    },
+    {
+        "q4gsw_splitk_reduce",
+        kQ4gswSplitkReduceWGSL,
+        kQ4gswSplitkReduceWorkgroupSizeX,
+        kQ4gswSplitkReduceWorkgroupSizeY,
+        kQ4gswSplitkReduceWorkgroupSizeZ,
     },
     {
         "q4gsw_steel_bk64",
@@ -946,6 +1199,13 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kQcs4wLinearWorkgroupSizeZ,
     },
     {
+        "qk_norm_rope_split",
+        kQkNormRopeSplitWGSL,
+        kQkNormRopeSplitWorkgroupSizeX,
+        kQkNormRopeSplitWorkgroupSizeY,
+        kQkNormRopeSplitWorkgroupSizeZ,
+    },
+    {
         "quantize_per_tensor",
         kQuantizePerTensorWGSL,
         kQuantizePerTensorWorkgroupSizeX,
@@ -979,6 +1239,20 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kRmsNormWorkgroupSizeX,
         kRmsNormWorkgroupSizeY,
         kRmsNormWorkgroupSizeZ,
+    },
+    {
+        "rms_norm_add",
+        kRmsNormAddWGSL,
+        kRmsNormAddWorkgroupSizeX,
+        kRmsNormAddWorkgroupSizeY,
+        kRmsNormAddWorkgroupSizeZ,
+    },
+    {
+        "rms_norm_add_norm",
+        kRmsNormAddNormWGSL,
+        kRmsNormAddNormWorkgroupSizeX,
+        kRmsNormAddNormWorkgroupSizeY,
+        kRmsNormAddNormWorkgroupSizeZ,
     },
     {
         "rms_norm_vec4",
@@ -1023,6 +1297,20 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kSdpaComputeAttnWeightsWorkgroupSizeZ,
     },
     {
+        "sdpa_compute_attn_weights_bias",
+        kSdpaComputeAttnWeightsBiasWGSL,
+        kSdpaComputeAttnWeightsBiasWorkgroupSizeX,
+        kSdpaComputeAttnWeightsBiasWorkgroupSizeY,
+        kSdpaComputeAttnWeightsBiasWorkgroupSizeZ,
+    },
+    {
+        "sdpa_compute_attn_weights_bias_half",
+        kSdpaComputeAttnWeightsBiasHalfWGSL,
+        kSdpaComputeAttnWeightsBiasHalfWorkgroupSizeX,
+        kSdpaComputeAttnWeightsBiasHalfWorkgroupSizeY,
+        kSdpaComputeAttnWeightsBiasHalfWorkgroupSizeZ,
+    },
+    {
         "sdpa_compute_attn_weights_half",
         kSdpaComputeAttnWeightsHalfWGSL,
         kSdpaComputeAttnWeightsHalfWorkgroupSizeX,
@@ -1044,6 +1332,34 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kSdpaComputeOutHalfWorkgroupSizeZ,
     },
     {
+        "sdpa_decode_sg",
+        kSdpaDecodeSgWGSL,
+        kSdpaDecodeSgWorkgroupSizeX,
+        kSdpaDecodeSgWorkgroupSizeY,
+        kSdpaDecodeSgWorkgroupSizeZ,
+    },
+    {
+        "sdpa_decode_sg_bias",
+        kSdpaDecodeSgBiasWGSL,
+        kSdpaDecodeSgBiasWorkgroupSizeX,
+        kSdpaDecodeSgBiasWorkgroupSizeY,
+        kSdpaDecodeSgBiasWorkgroupSizeZ,
+    },
+    {
+        "sdpa_decode_sg_bias_gate",
+        kSdpaDecodeSgBiasGateWGSL,
+        kSdpaDecodeSgBiasGateWorkgroupSizeX,
+        kSdpaDecodeSgBiasGateWorkgroupSizeY,
+        kSdpaDecodeSgBiasGateWorkgroupSizeZ,
+    },
+    {
+        "sdpa_decode_sg_gate",
+        kSdpaDecodeSgGateWGSL,
+        kSdpaDecodeSgGateWorkgroupSizeX,
+        kSdpaDecodeSgGateWorkgroupSizeY,
+        kSdpaDecodeSgGateWorkgroupSizeZ,
+    },
+    {
         "sdpa_fd_reduce",
         kSdpaFdReduceWGSL,
         kSdpaFdReduceWorkgroupSizeX,
@@ -1051,11 +1367,32 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kSdpaFdReduceWorkgroupSizeZ,
     },
     {
+        "sdpa_fd_reduce_gate",
+        kSdpaFdReduceGateWGSL,
+        kSdpaFdReduceGateWorkgroupSizeX,
+        kSdpaFdReduceGateWorkgroupSizeY,
+        kSdpaFdReduceGateWorkgroupSizeZ,
+    },
+    {
         "sdpa_fd_split",
         kSdpaFdSplitWGSL,
         kSdpaFdSplitWorkgroupSizeX,
         kSdpaFdSplitWorkgroupSizeY,
         kSdpaFdSplitWorkgroupSizeZ,
+    },
+    {
+        "sdpa_fd_split_bias",
+        kSdpaFdSplitBiasWGSL,
+        kSdpaFdSplitBiasWorkgroupSizeX,
+        kSdpaFdSplitBiasWorkgroupSizeY,
+        kSdpaFdSplitBiasWorkgroupSizeZ,
+    },
+    {
+        "sdpa_fd_split_bias_half",
+        kSdpaFdSplitBiasHalfWGSL,
+        kSdpaFdSplitBiasHalfWorkgroupSizeX,
+        kSdpaFdSplitBiasHalfWorkgroupSizeY,
+        kSdpaFdSplitBiasHalfWorkgroupSizeZ,
     },
     {
         "sdpa_fd_split_half",
@@ -1079,11 +1416,60 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kSelectWorkgroupSizeZ,
     },
     {
+        "short_conv",
+        kShortConvWGSL,
+        kShortConvWorkgroupSizeX,
+        kShortConvWorkgroupSizeY,
+        kShortConvWorkgroupSizeZ,
+    },
+    {
+        "short_conv_keep",
+        kShortConvKeepWGSL,
+        kShortConvKeepWorkgroupSizeX,
+        kShortConvKeepWorkgroupSizeY,
+        kShortConvKeepWorkgroupSizeZ,
+    },
+    {
+        "short_conv_state",
+        kShortConvStateWGSL,
+        kShortConvStateWorkgroupSizeX,
+        kShortConvStateWorkgroupSizeY,
+        kShortConvStateWorkgroupSizeZ,
+    },
+    {
+        "short_conv_state_flags",
+        kShortConvStateFlagsWGSL,
+        kShortConvStateFlagsWorkgroupSizeX,
+        kShortConvStateFlagsWorkgroupSizeY,
+        kShortConvStateFlagsWorkgroupSizeZ,
+    },
+    {
+        "short_conv_state_keep",
+        kShortConvStateKeepWGSL,
+        kShortConvStateKeepWorkgroupSizeX,
+        kShortConvStateKeepWorkgroupSizeY,
+        kShortConvStateKeepWorkgroupSizeZ,
+    },
+    {
+        "short_conv_step",
+        kShortConvStepWGSL,
+        kShortConvStepWorkgroupSizeX,
+        kShortConvStepWorkgroupSizeY,
+        kShortConvStepWorkgroupSizeZ,
+    },
+    {
         "sigmoid",
         kSigmoidWGSL,
         kSigmoidWorkgroupSizeX,
         kSigmoidWorkgroupSizeY,
         kSigmoidWorkgroupSizeZ,
+    },
+    {
+        "sigmoid_gate",
+        kSigmoidGateWGSL,
+        kSigmoidGateWorkgroupSizeX,
+        kSigmoidGateWorkgroupSizeY,
+        kSigmoidGateWorkgroupSizeZ,
     },
     {
         "silu",
@@ -1128,6 +1514,13 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kSqrtWorkgroupSizeZ,
     },
     {
+        "step_flags",
+        kStepFlagsWGSL,
+        kStepFlagsWorkgroupSizeX,
+        kStepFlagsWorkgroupSizeY,
+        kStepFlagsWorkgroupSizeZ,
+    },
+    {
         "streaming_attention_k16_causal_bound",
         kStreamingAttentionK16CausalBoundWGSL,
         kStreamingAttentionK16CausalBoundWorkgroupSizeX,
@@ -1147,6 +1540,13 @@ constexpr std::array<WebGPUShaderInfo, 149> kShaderRegistry = {{
         kStreamingAttentionQwen3Q32K16CausalBoundWorkgroupSizeX,
         kStreamingAttentionQwen3Q32K16CausalBoundWorkgroupSizeY,
         kStreamingAttentionQwen3Q32K16CausalBoundWorkgroupSizeZ,
+    },
+    {
+        "swa_mask",
+        kSwaMaskWGSL,
+        kSwaMaskWorkgroupSizeX,
+        kSwaMaskWorkgroupSizeY,
+        kSwaMaskWorkgroupSizeZ,
     },
     {
         "tanh",

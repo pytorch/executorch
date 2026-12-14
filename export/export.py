@@ -318,6 +318,7 @@ class ExportSession:
             elif stage_type == StageType.QUANTIZE:
                 stage = QuantizeStage(
                     self._quant_recipe,
+                    strict=self._export_recipe.strict,
                     pre_trace_hooks=list(self._export_recipe.pre_trace_hooks or ()),
                 )
             elif stage_type == StageType.TORCH_EXPORT:

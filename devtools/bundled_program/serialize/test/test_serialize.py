@@ -37,7 +37,7 @@ class TestSerialize(unittest.TestCase):
             program,
             [MethodTestSuite("forward", [MethodTestCase(inputs)])],
         )
-        with self.assertRaisesRegex(AssertionError, "does not meet Program"):
+        with self.assertRaisesRegex(AssertionError, r"NoneType.*bool"):
             BundledProgram(
                 program,
                 [

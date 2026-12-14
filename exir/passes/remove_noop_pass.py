@@ -6,7 +6,7 @@
 
 # pyre-strict
 
-from typing import List, Tuple
+from typing import Callable, cast, List, Optional, Tuple
 
 import torch
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -31,6 +31,8 @@ _QUANT_OPS: Tuple[torch._ops.OpOverload] = (
 def eliminate_dq_q(
     graph_module: GraphModule,
     dequant_nodes: List[torch.fx.Node],
+    *,
+    skip_replacement: Optional[Callable[[torch.fx.Node, torch.fx.Node], bool]] = None,
 ) -> None:
     for node in dequant_nodes:
         assert node.target in _DEQUANT_OPS
@@ -41,7 +43,10 @@ def eliminate_dq_q(
                 qparams_q = list(user.args)[1:]
                 if qparams_dq != qparams_q:
                     continue
-                user.replace_all_uses_with(node.args[0])  # pyre-fixme[6]
+                replacement = cast(torch.fx.Node, node.args[0])
+                if skip_replacement is not None and skip_replacement(user, replacement):
+                    continue
+                user.replace_all_uses_with(replacement)
 
 
 class RemoveNoopPass(ExportPass):

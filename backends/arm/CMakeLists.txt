@@ -308,6 +308,7 @@ if(EXECUTORCH_BUILD_VGF)
       backends/arm/runtime/VGFSharedDevice.cpp
       backends/arm/runtime/VGFZeroCopy.cpp
       backends/arm/runtime/VGFNeuralStatistics.cpp
+      backends/arm/runtime/VGFValidation.cpp
   )
   if(NOT EXECUTORCH_BUILD_VULKAN)
     list(APPEND _vgf_backend_sources backends/vulkan/third-party/volk/volk.c)
@@ -336,32 +337,6 @@ if(EXECUTORCH_BUILD_VGF)
       PRIVATE ${EXECUTORCH_ROOT}/backends/arm/runtime/VGFExecutionStats.cpp
     )
     target_compile_definitions(vgf_backend PUBLIC EXECUTORCH_VGF_IO_STATS=1)
-  endif()
-  if(EXECUTORCH_BUILD_TESTS)
-    find_package(Threads REQUIRED)
-    foreach(_stats_mode IN ITEMS enabled disabled)
-      set(_stats_target vgf_execution_stats_${_stats_mode}_test)
-      add_executable(
-        ${_stats_target}
-        ${EXECUTORCH_ROOT}/backends/arm/test/vgf_execution_stats_test.cpp
-        ${EXECUTORCH_ROOT}/backends/arm/runtime/VGFExecutionStats.cpp
-      )
-      target_include_directories(
-        ${_stats_target} PRIVATE ${_common_include_directories}
-      )
-      target_compile_features(${_stats_target} PRIVATE cxx_std_17)
-      target_link_libraries(${_stats_target} PRIVATE Threads::Threads)
-      if(_stats_mode STREQUAL "enabled")
-        target_compile_definitions(
-          ${_stats_target} PRIVATE EXECUTORCH_VGF_IO_STATS=1
-        )
-      else()
-        target_compile_definitions(
-          ${_stats_target} PRIVATE EXECUTORCH_VGF_IO_STATS=0
-        )
-      endif()
-      add_test(NAME ${_stats_target} COMMAND ${_stats_target})
-    endforeach()
   endif()
 
   install(TARGETS vgf_backend EXPORT ExecuTorchTargets)
@@ -402,82 +377,49 @@ if(EXECUTORCH_BUILD_VGF)
 
   if(EXECUTORCH_BUILD_TESTS)
     add_executable(
-      vgf_neural_statistics_test
-      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_neural_statistics_test.cpp
-      ${EXECUTORCH_ROOT}/backends/arm/runtime/VGFNeuralStatistics.cpp
-      ${EXECUTORCH_ROOT}/backends/vulkan/third-party/volk/volk.c
+      vgf_validation_test
+      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_validation_test.cpp
+      ${EXECUTORCH_ROOT}/backends/arm/runtime/VGFValidation.cpp
     )
     target_include_directories(
-      vgf_neural_statistics_test
+      vgf_validation_test PRIVATE ${_common_include_directories}
+    )
+    target_link_libraries(vgf_validation_test PRIVATE executorch_core vgf)
+    if(TARGET GTest::gtest_main)
+      target_link_libraries(vgf_validation_test PRIVATE GTest::gtest_main)
+    else()
+      target_link_libraries(vgf_validation_test PRIVATE gtest gtest_main)
+    endif()
+    add_test(NAME vgf_validation_test COMMAND vgf_validation_test)
+
+    add_executable(
+      vgf_process_validation_test
+      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_process_validation_test.cpp
+    )
+    target_include_directories(
+      vgf_process_validation_test
       PRIVATE ${_common_include_directories} ${VULKAN_HEADERS_PATH}
               ${VOLK_HEADERS_PATH}
     )
     target_compile_options(
-      vgf_neural_statistics_test PRIVATE -DUSE_VULKAN_WRAPPER -DUSE_VULKAN_VOLK
+      vgf_process_validation_test PRIVATE -DUSE_VULKAN_WRAPPER
+                                          -DUSE_VULKAN_VOLK
     )
-    target_link_libraries(
-      vgf_neural_statistics_test PRIVATE executorch_core ${CMAKE_DL_LIBS}
-    )
+    target_link_libraries(vgf_process_validation_test PRIVATE vgf_backend vgf)
     if(TARGET GTest::gtest_main)
       target_link_libraries(
-        vgf_neural_statistics_test PRIVATE GTest::gtest_main
+        vgf_process_validation_test PRIVATE GTest::gtest_main
       )
     else()
-      target_link_libraries(vgf_neural_statistics_test PRIVATE gtest gtest_main)
+      target_link_libraries(
+        vgf_process_validation_test PRIVATE gtest gtest_main
+      )
     endif()
-    add_test(NAME vgf_neural_statistics_test COMMAND vgf_neural_statistics_test)
+    add_test(NAME vgf_process_validation_test
+             COMMAND vgf_process_validation_test
+    )
 
-    add_executable(
-      vgf_shape_utils_test
-      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_shape_utils_test.cpp
-    )
-    target_include_directories(
-      vgf_shape_utils_test PRIVATE ${_common_include_directories}
-    )
-    if(TARGET GTest::gtest_main)
-      target_link_libraries(vgf_shape_utils_test PRIVATE GTest::gtest_main)
-    else()
-      target_link_libraries(vgf_shape_utils_test PRIVATE gtest gtest_main)
-    endif()
-    add_test(NAME vgf_shape_utils_test COMMAND vgf_shape_utils_test)
-
-    add_executable(
-      vgf_vulkan_features_test
-      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_vulkan_features_test.cpp
-    )
-    target_include_directories(
-      vgf_vulkan_features_test
-      PRIVATE ${_common_include_directories} ${VULKAN_HEADERS_PATH}
-              ${VOLK_HEADERS_PATH}
-    )
-    target_compile_options(
-      vgf_vulkan_features_test PRIVATE -DUSE_VULKAN_WRAPPER -DUSE_VULKAN_VOLK
-    )
-    if(TARGET GTest::gtest_main)
-      target_link_libraries(vgf_vulkan_features_test PRIVATE GTest::gtest_main)
-    else()
-      target_link_libraries(vgf_vulkan_features_test PRIVATE gtest gtest_main)
-    endif()
-    add_test(NAME vgf_vulkan_features_test COMMAND vgf_vulkan_features_test)
-
-    add_executable(
-      vgf_zero_copy_test
-      ${EXECUTORCH_ROOT}/backends/arm/test/vgf_zero_copy_test.cpp
-    )
-    target_include_directories(
-      vgf_zero_copy_test PRIVATE ${_common_include_directories}
-                                 ${VULKAN_HEADERS_PATH} ${VOLK_HEADERS_PATH}
-    )
-    target_compile_options(
-      vgf_zero_copy_test PRIVATE -DUSE_VULKAN_WRAPPER -DUSE_VULKAN_VOLK
-    )
-    target_link_libraries(vgf_zero_copy_test PRIVATE vgf_backend)
-    if(TARGET GTest::gtest_main)
-      target_link_libraries(vgf_zero_copy_test PRIVATE GTest::gtest_main)
-    else()
-      target_link_libraries(vgf_zero_copy_test PRIVATE gtest gtest_main)
-    endif()
-    add_test(NAME vgf_zero_copy_test COMMAND vgf_zero_copy_test)
+    add_subdirectory(runtime/tests/vgf)
   endif()
 
   if(EXECUTORCH_BUILD_TESTS)
