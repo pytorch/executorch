@@ -56,7 +56,7 @@ jobs:
         echo "::group::Toolchain"
         sw_vers
         xcodebuild -version
-        xcrun --show-sdk-version
+        xcrun --sdk macosx --show-sdk-version
         echo "::endgroup::"
 
         echo "::group::Install the Metal Toolchain"
