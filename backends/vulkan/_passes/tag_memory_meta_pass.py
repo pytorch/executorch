@@ -204,6 +204,19 @@ class TagMemoryMetaPass(ExportPass):
         # Return false by default
         return False
 
+    def make_op_repsets(self, op_node: torch.fx.Node) -> utils.OpRepSets:
+        features: OpFeatures = get_op_features(op_node.target)
+        op_repsets = features.make_op_repsets(op_node, self.texture_limits)
+        if self.default_storage != VkStorageType.BUFFER:
+            # Bool buffers require optional 8-bit storage support. Prefer
+            # textures before propagating storage constraints across operators.
+            if utils.tensor_node_is_bool(op_node):
+                op_repsets.try_constrain_with_out_repset(utils.ANY_TEXTURE)
+            for i, arg in enumerate(op_node.args):
+                if utils.is_tensor_node(arg) and utils.tensor_node_is_bool(arg):
+                    op_repsets.try_constrain_with_arg_repset(i, utils.ANY_TEXTURE)
+        return op_repsets
+
     def get_node_cached_repsets(self, op_node: torch.fx.Node) -> utils.OpRepSets:
         """
         Implements a cache layer for getting the OpRepSets for a given operator node.
@@ -233,8 +246,7 @@ class TagMemoryMetaPass(ExportPass):
                     self.texture_limits,
                 )
             else:
-                features: OpFeatures = get_op_features(op_node.target)  # noqa
-                op_repsets = features.make_op_repsets(op_node, self.texture_limits)
+                op_repsets = self.make_op_repsets(op_node)
 
             op_node.meta["etvk_node_repsets"] = op_repsets
             return op_repsets
@@ -494,8 +506,7 @@ class TagMemoryMetaPass(ExportPass):
 
         # Get a "fresh" OpRepSets object instead of using the cache. Do this because this
         # class instance will go through the constraining process which may modify it.
-        features: OpFeatures = get_op_features(op_node.target)
-        op_repsets = features.make_op_repsets(op_node, self.texture_limits)
+        op_repsets = self.make_op_repsets(op_node)
 
         self.constrain_op_repsets(op_repsets)
 
