@@ -42,6 +42,7 @@ on:
       - run_python_script.sh
       - torch_pin.py
       - requirements-dev.txt
+      - CMakeLists.txt
       - CMakePresets.json
       - tools/cmake/**
       - extension/llm/serving/**
@@ -126,6 +127,7 @@ jobs:
               run_python_script.sh | \
               torch_pin.py | \
               requirements-dev.txt | \
+              CMakeLists.txt | \
               CMakePresets.json | \
               tools/cmake/* | \
               extension/llm/serving/* | \
