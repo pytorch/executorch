@@ -17,13 +17,15 @@ set(EXECUTORCH_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 
 include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
 
-set(_test_srcs
-    runtime/test_xnnexecutor.cpp
-    runtime/test_workspace_manager.cpp
-    runtime/test_xnn_weights_cache.cpp
-    runtime/test_xnn_weights_cache_manager.cpp
-    ${EXECUTORCH_ROOT}/extension/threadpool/test/threadpool_test.cpp
+set(_test_srcs runtime/test_xnnexecutor.cpp runtime/test_workspace_manager.cpp
+               ${EXECUTORCH_ROOT}/extension/threadpool/test/threadpool_test.cpp
 )
+# The weights cache tests use POSIX headers and the file-backed cache.
+if(NOT WIN32)
+  list(APPEND _test_srcs runtime/test_xnn_weights_cache.cpp
+       runtime/test_xnn_weights_cache_manager.cpp
+  )
+endif()
 
 et_cxx_test(
   backends_xnnpack_test

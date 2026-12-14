@@ -680,46 +680,6 @@ TEST_F(XNNWeightsCacheTest, UnnamedPackingIsOwnedByItsRuntime) {
   ASSERT_TRUE(cache.get_packed_data_names().empty());
 }
 
-// Unnamed packings never reach the cache file: a later load has no name to
-// hit them by, and the slot they would occupy belongs to a runtime that is
-// gone.
-TEST_F(XNNWeightsCacheTest, UnnamedPackingStaysOutOfCacheFile) {
-  std::string cache_path = std::string("/tmp/xnn_weights_cache_unnamed_") +
-      std::to_string(::getpid()) + ".packed_cache";
-  ::unlink(cache_path.c_str());
-  std::vector<std::string> names;
-  {
-    XNNWeightsCache cache;
-    cache.set_packed_cache_path(cache_path);
-    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
-    xnn_weights_cache_provider* provider = cache.get();
-    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
-    ASSERT_TRUE(bias.ok());
-    ASSERT_NE(packUnder(provider, bias.get(), 1), SIZE_MAX);
-    std::array<uint8_t, 64> inline_kernel{};
-    ASSERT_NE(packUnder(provider, inline_kernel.data(), 2), SIZE_MAX);
-    Result<std::vector<std::string>> finalized = cache.finalize_for_runtime();
-    ASSERT_TRUE(finalized.ok());
-    ASSERT_EQ(finalized.get().size(), 2u);
-    names = finalized.get();
-  }
-  {
-    XNNWeightsCache cache;
-    cache.set_packed_cache_path(cache_path);
-    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
-    std::vector<std::string> loaded = cache.get_packed_data_names();
-    ASSERT_EQ(loaded.size(), 1u);
-    ASSERT_EQ(loaded[0], "bias");
-    xnn_weights_cache_provider* provider = cache.get();
-    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
-    ASSERT_TRUE(bias.ok());
-    xnn_weights_cache_look_up_key key = keyFor(bias.get());
-    ASSERT_NE(provider->look_up(provider->context, &key), SIZE_MAX);
-    ASSERT_TRUE(cache.finalize_for_runtime().ok());
-  }
-  ::unlink(cache_path.c_str());
-}
-
 // A packing of another length under a hit name is a mismatch too, decided
 // without reading past the shorter one. Both are stored and the name retired.
 TEST_F(XNNWeightsCacheTest, LookUpOrInsertTreatsSizeDifferenceAsMismatch) {
@@ -738,67 +698,6 @@ TEST_F(XNNWeightsCacheTest, LookUpOrInsertTreatsSizeDifferenceAsMismatch) {
   ASSERT_NE(long_offset, short_offset);
   ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
   ASSERT_TRUE(cache.finalize_for_runtime().ok());
-}
-
-// The retired name must not come back from the cache file either: a program
-// loaded again would otherwise hit it with a matching seed and run on the
-// other node's packing without repacking. A second, clean entry proves the
-// index was written at all: with the conflicted name alone the index would be
-// empty and rejected at load, which would look the same as leaving it out.
-TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
-  std::string cache_path = std::string("/tmp/xnn_weights_cache_conflict_") +
-      std::to_string(::getpid()) + ".packed_cache";
-  ::unlink(cache_path.c_str());
-  {
-    XNNWeightsCache cache;
-    cache.set_packed_cache_path(cache_path);
-    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
-    xnn_weights_cache_provider* provider = cache.get();
-    Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
-    ASSERT_TRUE(kernel.ok());
-    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
-    ASSERT_TRUE(bias.ok());
-    ASSERT_NE(packUnder(provider, bias.get(), 4), SIZE_MAX);
-    ASSERT_NE(packUnder(provider, kernel.get(), 1), SIZE_MAX);
-    ASSERT_NE(packUnder(provider, kernel.get(), 2), SIZE_MAX);
-    // A packing that misses on the retired name is booked as a gap in the
-    // name, not as an unnamed constant.
-    xnn_weights_cache_look_up_key key = keyFor(kernel.get());
-    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
-    ASSERT_NE(packUnder(provider, kernel.get(), 3), SIZE_MAX);
-    const auto stats = cache.stats();
-    EXPECT_EQ(
-        stats.heap_bytes_by_reason[static_cast<size_t>(
-            PackedCacheHeapReason::ConflictedName)],
-        64);
-    EXPECT_EQ(
-        stats.heap_bytes_by_reason[static_cast<size_t>(
-            PackedCacheHeapReason::UnnamedConstant)],
-        0);
-    ASSERT_TRUE(cache.finalize_for_runtime().ok());
-  }
-  {
-    XNNWeightsCache cache;
-    cache.set_packed_cache_path(cache_path);
-    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
-    ASSERT_EQ(cache.get_packed_data_names(), std::vector<std::string>{"bias"});
-    xnn_weights_cache_provider* provider = cache.get();
-    Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
-    ASSERT_TRUE(kernel.ok());
-    xnn_weights_cache_look_up_key key = keyFor(kernel.get());
-    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
-    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
-    ASSERT_TRUE(bias.ok());
-    xnn_weights_cache_look_up_key bias_key = keyFor(bias.get());
-    const size_t bias_offset = provider->look_up(provider->context, &bias_key);
-    ASSERT_NE(bias_offset, SIZE_MAX);
-    ASSERT_EQ(
-        *static_cast<uint8_t*>(
-            provider->offset_to_addr(provider->context, bias_offset)),
-        4);
-    ASSERT_TRUE(cache.finalize_for_runtime().ok());
-  }
-  ::unlink(cache_path.c_str());
 }
 
 TEST_F(XNNWeightsCacheTest, ConvertedCopyIsPackedUnderItsOwnName) {
@@ -919,6 +818,107 @@ TEST_F(XNNWeightsCacheTest, InitializeForRuntimeClearsLeftoverUnpackedData) {
 }
 
 #ifndef _WIN32
+// Unnamed packings never reach the cache file: a later load has no name to
+// hit them by, and the slot they would occupy belongs to a runtime that is
+// gone.
+TEST_F(XNNWeightsCacheTest, UnnamedPackingStaysOutOfCacheFile) {
+  std::string cache_path = std::string("/tmp/xnn_weights_cache_unnamed_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+  std::vector<std::string> names;
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    xnn_weights_cache_provider* provider = cache.get();
+    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    ASSERT_NE(packUnder(provider, bias.get(), 1), SIZE_MAX);
+    std::array<uint8_t, 64> inline_kernel{};
+    ASSERT_NE(packUnder(provider, inline_kernel.data(), 2), SIZE_MAX);
+    Result<std::vector<std::string>> finalized = cache.finalize_for_runtime();
+    ASSERT_TRUE(finalized.ok());
+    ASSERT_EQ(finalized.get().size(), 2u);
+    names = finalized.get();
+  }
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    std::vector<std::string> loaded = cache.get_packed_data_names();
+    ASSERT_EQ(loaded.size(), 1u);
+    ASSERT_EQ(loaded[0], "bias");
+    xnn_weights_cache_provider* provider = cache.get();
+    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    xnn_weights_cache_look_up_key key = keyFor(bias.get());
+    ASSERT_NE(provider->look_up(provider->context, &key), SIZE_MAX);
+    ASSERT_TRUE(cache.finalize_for_runtime().ok());
+  }
+  ::unlink(cache_path.c_str());
+}
+
+// The retired name must not come back from the cache file either: a program
+// loaded again would otherwise hit it with a matching seed and run on the
+// other node's packing without repacking. A second, clean entry proves the
+// index was written at all: with the conflicted name alone the index would be
+// empty and rejected at load, which would look the same as leaving it out.
+TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
+  std::string cache_path = std::string("/tmp/xnn_weights_cache_conflict_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    xnn_weights_cache_provider* provider = cache.get();
+    Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+    ASSERT_TRUE(kernel.ok());
+    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    ASSERT_NE(packUnder(provider, bias.get(), 4), SIZE_MAX);
+    ASSERT_NE(packUnder(provider, kernel.get(), 1), SIZE_MAX);
+    ASSERT_NE(packUnder(provider, kernel.get(), 2), SIZE_MAX);
+    // A packing that misses on the retired name is booked as a gap in the
+    // name, not as an unnamed constant.
+    xnn_weights_cache_look_up_key key = keyFor(kernel.get());
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    ASSERT_NE(packUnder(provider, kernel.get(), 3), SIZE_MAX);
+    const auto stats = cache.stats();
+    EXPECT_EQ(
+        stats.heap_bytes_by_reason[static_cast<size_t>(
+            PackedCacheHeapReason::ConflictedName)],
+        64);
+    EXPECT_EQ(
+        stats.heap_bytes_by_reason[static_cast<size_t>(
+            PackedCacheHeapReason::UnnamedConstant)],
+        0);
+    ASSERT_TRUE(cache.finalize_for_runtime().ok());
+  }
+  {
+    XNNWeightsCache cache;
+    cache.set_packed_cache_path(cache_path);
+    cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+    ASSERT_EQ(cache.get_packed_data_names(), std::vector<std::string>{"bias"});
+    xnn_weights_cache_provider* provider = cache.get();
+    Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+    ASSERT_TRUE(kernel.ok());
+    xnn_weights_cache_look_up_key key = keyFor(kernel.get());
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
+    ASSERT_TRUE(bias.ok());
+    xnn_weights_cache_look_up_key bias_key = keyFor(bias.get());
+    const size_t bias_offset = provider->look_up(provider->context, &bias_key);
+    ASSERT_NE(bias_offset, SIZE_MAX);
+    ASSERT_EQ(
+        *static_cast<uint8_t*>(
+            provider->offset_to_addr(provider->context, bias_offset)),
+        4);
+    ASSERT_TRUE(cache.finalize_for_runtime().ok());
+  }
+  ::unlink(cache_path.c_str());
+}
+
 // Verify pack-and-run works when packed weight allocations go to a
 // MAP_SHARED file instead of heap. The cache path is unique per test so
 // flock won't collide.
