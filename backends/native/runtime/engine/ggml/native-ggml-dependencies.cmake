@@ -7,6 +7,15 @@
 # The native ggml engine's dependencies, for find_package(executorch).
 
 find_dependency(ggml 1.0 CONFIG)
+# A static ggml loads backends with dlopen, which glibc before 2.34 keeps in
+# libdl, but ggml's package config does not link it.
+if(NOT GGML_SHARED_LIB)
+  set_property(
+    TARGET ggml::ggml
+    APPEND
+    PROPERTY INTERFACE_LINK_LIBRARIES ${CMAKE_DL_LIBS}
+  )
+endif()
 # ggml's package config links a static ggml-cuda to the CUDA driver alone unless
 # ggml was built with GGML_STATIC, but ggml-cuda then also links the shared CUDA
 # runtime and cuBLAS.
