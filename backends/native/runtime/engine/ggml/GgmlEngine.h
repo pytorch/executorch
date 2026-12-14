@@ -216,8 +216,9 @@ struct GgmlDeviceInfo {
 };
 
 // Why a backend contributes no device: a module ggml does not load, with the
-// loader's reason; a backend that registered no device; or, as module "CPU",
-// no CPU backend at all, which host creation refuses.
+// loader's reason; a backend that registered no device; as module
+// "backend_dir", a directory ggml can load no module from; or, as module
+// "CPU", no CPU backend at all, which host creation refuses.
 struct GgmlBackendIssue {
   std::string module;
   std::string reason;
