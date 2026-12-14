@@ -83,7 +83,6 @@ from executorch.exir.passes.replace_view_copy_with_view_pass import (
     ReplaceViewCopyWithViewPass,
 )
 from executorch.exir.passes.spec_prop_pass import SpecPropPass
-from executorch.exir.passes.sym_shape_eval_pass import BoundUnbackedSymIntsPass
 from executorch.exir.passes.weights_to_outputs_pass import weights_to_outputs_pass
 from executorch.exir.print_program import pretty_print, print_program
 from executorch.exir.schema import Program
@@ -805,7 +804,7 @@ def pre_memory_planning_passes(
             f"sym_shape_eval_pass must be a dict or a PassBase, got {config.sym_shape_eval_pass}"
         )
     if config.remove_view_copy:
-        passes = [
+        return [
             NormalizeViewCopyBasePass(),
             dead_code_elimination_pass,
             ReplaceViewCopyWithViewPass(),
@@ -814,15 +813,11 @@ def pre_memory_planning_passes(
             DelegateScratchSpecPass(),
         ]
     else:
-        passes = [
+        return [
             sym_shape_eval_pass,
             config.to_out_var_pass,
             DelegateScratchSpecPass(),
         ]
-    if config.unbacked_symint_upper_bound is not None:
-        # Bound unbacked sizes before anything evaluates their upper bounds.
-        passes.insert(0, BoundUnbackedSymIntsPass(config.unbacked_symint_upper_bound))
-    return passes
 
 
 def edge_to_executorch_passes(
