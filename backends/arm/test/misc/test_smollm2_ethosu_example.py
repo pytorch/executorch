@@ -6,6 +6,7 @@
 import subprocess  # nosec B404 - test launches fixed local shell scripts
 import sys
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
@@ -340,6 +341,93 @@ def test_generate_main_kv_smoke(
     assert "=== Generation complete ===" in stdout
     assert "<bos>hello world" in stdout
     assert "<bos>hello world" in output_path.read_text(encoding="utf-8")
+
+
+def test_fvp_runner_session_accepts_clean_server_exit(tmp_path: Path) -> None:
+    class _FakeStdIn:
+        def write(self, text: str) -> None:
+            assert text == "go\n"
+
+        def flush(self) -> None:
+            return None
+
+    class _FakeStdOut:
+        def __init__(self) -> None:
+            self._read_called = False
+
+        def read(self) -> str:
+            if self._read_called:
+                return ""
+            self._read_called = True
+            return "SERVER_INFERENCE_DONE 0\n"
+
+        def readline(self) -> str:
+            return ""
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStdIn()
+            self.stdout = _FakeStdOut()
+            self._poll_count = 0
+
+        def poll(self) -> int | None:
+            self._poll_count += 1
+            return None if self._poll_count == 1 else 0
+
+    runner = generate_module.FvpRunnerSession(
+        "fake-fvp", "fake-runner", None, timeout=1
+    )
+    assert runner._output_prefix is not None
+    output_path = runner._output_prefix.with_name(runner._output_prefix.name + "-0.bin")
+    np.array([1.0, 2.0], dtype=np.float32).tofile(output_path)
+    runner._proc = cast(subprocess.Popen[str], _FakeProc())
+
+    outputs = runner._run_server_once(output_path)
+
+    np.testing.assert_array_equal(outputs, np.array([1.0, 2.0], dtype=np.float32))
+    runner._proc = None
+    runner.close()
+
+
+def test_fvp_runner_session_rejects_stale_server_done_marker(tmp_path: Path) -> None:
+    class _FakeStdIn:
+        def write(self, text: str) -> None:
+            assert text == "go\n"
+
+        def flush(self) -> None:
+            return None
+
+    class _FakeStdOut:
+        def read(self) -> str:
+            return "partial output\n"
+
+        def readline(self) -> str:
+            return ""
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStdIn()
+            self.stdout = _FakeStdOut()
+            self._poll_count = 0
+
+        def poll(self) -> int | None:
+            self._poll_count += 1
+            return None if self._poll_count == 1 else 1
+
+    runner = generate_module.FvpRunnerSession(
+        "fake-fvp", "fake-runner", None, timeout=1
+    )
+    runner._recent_stdout.append("SERVER_INFERENCE_DONE 0\n")
+    assert runner._output_prefix is not None
+    output_path = runner._output_prefix.with_name(runner._output_prefix.name + "-0.bin")
+    np.array([1.0, 2.0], dtype=np.float32).tofile(output_path)
+    runner._proc = cast(subprocess.Popen[str], _FakeProc())
+
+    with pytest.raises(RuntimeError, match="FVP runner exited unexpectedly"):
+        runner._run_server_once(output_path)
+
+    runner._proc = None
+    runner.close()
 
 
 def test_generate_main_requires_pte_without_embedded_mode(

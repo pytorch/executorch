@@ -52,7 +52,7 @@ A `.ptn` is an uncompressed zip with fixed entry names:
 | `program.ptg` | Methods as graphs; FlatBuffer defined by `serialization/native_graph.fbs`. |
 | `program.safetensors` | Constants. Byte-identical immutable tensors are stored once. |
 | `aliases.json` | Deduplicated key to owner key; present only when needed. |
-| `metadata.json` | Producer-defined values by name; present only when given. |
+| `metadata.json` | Producer-defined values by name; present only when given. `import.<data key>` names belong to the format: only `write_ptn(imports=)` writes them, each naming the base `llm` name whose bytes the key reads. |
 | `annotations.json` | Optional names for model boundaries; see [Annotations](#annotations-optional). |
 
 Each constant's data starts 64-byte aligned in the file, so a runtime that
@@ -408,17 +408,68 @@ weights: ggml's F32 testing option must match its tokens, and each token of
 ggml's default quantized path must be within 0.05 of eager's best logit, eager
 following those tokens. On a GPU, the script also fails if ggml schedules any
 graph node on the CPU.
+The GGML job also runs the DFlash draft tests: `test_export_dflash.py` and
+`test_dflash_runner.py` in `backends/native/examples/hf_llm`, the second
+driving `run_dflash_ggml` with a tiny synthetic draft. The CUDA and HIP jobs
+run `test_dflash_runner.py` with `DFLASH_DEVICE=gpu`, each runner call through
+`.ci/scripts/ggml_gpu_only.py`, which fails it if ggml schedules a graph node on
+the CPU, and `native_ggml_engine_gpu_test`. On HIP, DFlash2's top-k ARGSORT
+still runs on the CPU, so the HIP job allows that op, by name, in runs that
+report a top-k above 1 or verify draft samples, and prints each node it
+allows. Every job but the Vulkan one also fails if a GoogleTest case skips
+under ctest, other than the host-dependent skips `test-native.sh` lists.
 The CUDA and HIP architectures default to the CI runners'
 (`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
+`NATIVE_HIP_FLAGS` sets `CMAKE_HIP_FLAGS`, replacing any HIP flags CMake would
+take from the environment, for example `--offload-compress`. The ROCm job runs
+on the CI image's ROCm and, nightly, on pushes and on pull requests that change
+the job, also on AMD's ROCm 10 Python packages with compressed device code.
 
 ### GGML engine
 
 Native GGML builds the GGML subtree of the llama.cpp submodule at
 `backends/native/third-party/llama.cpp`, pinned to
 `171527522610996f5f0acf12334e185156ca8f44`. This matches the Buck dependency
-used to validate this CMake integration. The build requires `GGML_CPU=ON`
-and `GGML_BACKEND_DL=OFF`, which are the defaults.
+used to validate this CMake integration. The build requires `GGML_CPU=ON`,
+the default.
+
+With `GGML_BACKEND_DL=ON`, ggml builds each backend as a module that the
+engine loads when the first `GgmlEngineHost` is created. On x86 it also needs
+`GGML_NATIVE=OFF` or `GGML_CPU_ALL_VARIANTS=ON`, which builds one CPU module
+per instruction set level and loads the best one the host supports. On ARM,
+`GGML_CPU_ALL_VARIANTS=ON` needs `GGML_NATIVE=OFF` too: otherwise ggml builds
+the variants without the score it picks one by, and none loads. The build
+collects the modules in one directory, with the tests beside them, and installs
+the modules next to the binaries, with ggml's shared libraries in the library
+directory; on Windows, their DLLs go next to the binaries too, and the library
+directory holds their import libraries. A multi-config generator puts every
+configuration's modules in that one directory, so build one configuration per
+build directory. Modules load once per process, from the directory the first
+host's `GgmlEngineOptions::backend_dir` names (`--backend_dir` in the runners);
+later hosts name the same directory or none. Without one, they load from
+`GGML_BACKEND_DIR` when ggml was built with one, else from the executable's
+directory, never the working directory, which may hold anyone's files; the
+directory they load from must be trusted, and only Linux and macOS find the
+executable's. The tests load the modules beside them, so they refuse to
+configure with `GGML_BACKEND_DIR`. A load that registers no backend is tried
+again by the next host. Every host, a CPU host too, loads and initializes every
+module in that directory, so a GPU module there starts its GPU runtime even in
+a program that uses only the CPU.
+
+`ggml_backend_report()` loads the backends the same way, without a host; the
+first report or host picks the module directory, so a tool that reports before
+it creates a host passes the directory it will use. The report lists the devices
+the backends registered with their backend, type, memory in bytes and
+`gpu_index`, the `device_index` a GPU host takes for the device when
+`gpu_backend` is empty (-1 for devices a GPU host does not take), and why any
+backend registered none: the loader's error for a module ggml does not load,
+found by opening the modules ggml's search tried again, a backend that registered no device, with what ggml logged
+kept once in `log`, and a missing CPU backend, which host creation refuses. A
+release ggml does not say why a module failed to load, so this is where those
+reasons show. For tools, `ggml_backend_report_json()` in
+`GgmlBackendReportJson.h` returns the report as one line of JSON. A GPU host
+that finds no GPU device names the same reasons.
 
 ```sh
 git submodule update --init backends/native/third-party/llama.cpp
@@ -445,6 +496,8 @@ numerics default to llama.cpp's behaviour; the testing ones end in
 | --- | --- | --- | --- | --- |
 | `dequantize_weight_only_for_testing` | quantizes the activations of matmuls with weight-only quantized weights in their block format | those weights load dequantized to F32, about 4-12x their packed size by type (q8_0 ~3.8x, q4_k ~7x, q2_k ~12x), and their matmuls run without activation quantization | `linear`, expert gathers | all |
 | `exact_topk_for_testing` | one argsort (`ggml_argsort_top_k`), which leaves a row holding NaN unordered | NaN ranks above every value, +inf included, at a NaN key map and a second argsort | `topk`, the softmax router pattern included | all |
+| `exact_topk_for_testing`, top 1 | a largest top 1 of rows of 64 to 2^24 values is `ggml_argmax`, the reference runtime's greedy pick: the last tied maximum on the CPU, an unspecified tied one on CUDA and HIP; a row holding NaN gets an unspecified index (0 for a row of only NaN). Only in-graph top 1s take it, such as a draft's selection; serving samples on the host, so output tokens do not change | eager's first maximum or first NaN, on every device | `topk` with `k=1` and `largest`, softmax inputs included | all |
+| `exact_topk_for_testing`, wide rows | a largest topk of up to 64 of rows of 8192 or more is `ggml_top_k`, the reference runtime's selection, then a sort of the k by value and column. Which columns of a tied k-th value it keeps differs by device: the lowest on CUDA and HIP, where 0 ranks above -0 there, and those the CPU's partial sort keeps. GPUs tie values closer than 2^-126, and a row holding NaN keeps an unspecified k | NaN ranks above every value, at a NaN key map and a second argsort, on every device | `topk` with `largest`, `k` up to 64 and rows of 8192 or more | all |
 | `exact_gelu_for_testing` | one `ggml_gelu`, which ggml-cpu reads from an F16 table, a few 1e-4 off eager | the CPU builds tanh GELU from exact ops, at five more kernels | `gelu` (`approximate="tanh"`) | CPU |
 | `cuda_f32_accumulation_for_testing` | matrix multiplies with an F16 operand accumulate in F16 | they accumulate in F32, at 2-3x prefill and 4x decode GEMM time | F16 `linear`, `matmul`, `mm`, `bmm`, `convolution` | CUDA |
 | `f32_attention_kv_for_testing` | F32 keys and values are cast to F16 right before flash attention, a few 1e-4 RMS off eager | the CPU's flash attention reads them as F32; CUDA and HIP flash attention reads F16 keys and values either way | `scaled_dot_product_attention`, the custom SDPA, `update_and_attend` | all (numerics change on the CPU) |
@@ -571,9 +624,16 @@ install/bin/run_hf_llm_ggml --device cpu --cpu_threads 4 \
   --prompt "The capital of France is" --max_new_tokens 32
 ```
 
-The GGML runner accepts `--device cpu|gpu`, `--device_index`, `--cpu_threads`,
-and `--max_cached_graphs` (default 1, 0 rebuilds each call). For GPU execution,
-enable the desired `GGML_*` backend when configuring ExecuTorch, as above.
+The GGML runner accepts `--device`, `--device_index`, `--cpu_threads`, and
+`--max_cached_graphs` (default 1, 0 rebuilds each call). `--device` is `cpu`,
+`gpu` or `gpu:<n>` for the n-th GPU of any backend, or a backend name such as
+`cuda` or `rocm:<n>` for that backend's, as the backend report's `id` spells
+it (the registry name lowercased; any case matches). `gpu:<n>` numbers GPUs in
+registry order, which with two GPU backends follows the order ggml loads them
+in, so a backend name, and the report's `device_id` to tell its GPUs apart, is
+the stable pick. After a backend name without `:<n>`, `--device_index` counts
+only that backend's GPUs. For GPU execution, enable the desired `GGML_*` backend when
+configuring ExecuTorch, as above.
 GGML quantizes the activations of its quantized matmuls, as llama.cpp does.
 For debugging, `--dequantize_weight_only_for_testing` dequantizes weight-only
 quantized weights (int4 or GGUF) that linears and expert gathers read to F32

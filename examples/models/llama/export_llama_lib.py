@@ -1131,7 +1131,12 @@ def _qmode_type(value):
     )
 
 
-def _validate_static_kv_cache_args(llm_config):
+def _validate_kv_cache_args(llm_config):
+    if (
+        llm_config.model.quantize_kv_cache or llm_config.model.static_quantize_kv_cache
+    ) and llm_config.model_identity.family == ModelFamily.gemma4:
+        raise ValueError("KV-cache quantization is not supported for Gemma 4 export.")
+
     # from_args mutates ModelConfig after __post_init__, so validate again here.
     if not llm_config.model.static_quantize_kv_cache:
         return
@@ -1209,7 +1214,14 @@ def _validate_cuda_args(llm_config: LlmConfig) -> None:
 def _validate_args(llm_config):
     if llm_config.backend.cuda.enabled:
         _validate_cuda_args(llm_config)
-    _validate_static_kv_cache_args(llm_config)
+
+    _validate_kv_cache_args(llm_config)
+
+    if (
+        llm_config.quantization.pt2e_quantize is not None
+        and llm_config.model_identity.family == ModelFamily.gemma4
+    ):
+        raise ValueError("PT2E quantization is not supported for Gemma 4 export.")
 
     if llm_config.export.max_context_length < llm_config.export.max_seq_length:
         raise ValueError(
@@ -2197,6 +2209,16 @@ def _load_llama_model_metadata(
     return metadata
 
 
+def _get_eager_model_class(model_family: ModelFamily) -> tuple[str, str]:
+    if model_family in EXECUTORCH_DEFINED_MODEL_FAMILIES:
+        return "llama", "Llama2Model"
+    if model_family == ModelFamily.gemma4:
+        return "gemma4", "Gemma4Model"
+    if model_family == ModelFamily.llama3_2_vision:
+        return "llama3_2_vision", "Llama3_2Decoder"
+    raise ValueError(f"{model_family.value} is not a valid Llama model.")
+
+
 def _load_llama_model(llm_config: LlmConfig) -> "LLMEdgeManager":
     """
     A helper util that builds a Llama2 model. It returns a LLMEdgeManager that
@@ -2208,17 +2230,7 @@ def _load_llama_model(llm_config: LlmConfig) -> "LLMEdgeManager":
     model_identity = llm_config.model_identity
     model_family = model_identity.family
     modelname = model_identity.model_id or model_family.value
-    if model_family in EXECUTORCH_DEFINED_MODEL_FAMILIES:
-        module_name = "llama"
-        model_class_name = "Llama2Model"  # TODO: Change to "LlamaModel" in examples/models/llama/model.py.
-    elif model_family in TORCHTUNE_DEFINED_MODEL_FAMILIES:
-        if model_family == ModelFamily.llama3_2_vision:
-            module_name = "llama3_2_vision"
-            model_class_name = "Llama3_2Decoder"
-        else:
-            raise ValueError(f"{model_family.value} is not a valid Llama model.")
-    else:
-        raise ValueError(f"{model_family.value} is not a valid Llama model.")
+    module_name, model_class_name = _get_eager_model_class(model_family)
 
     (
         model,

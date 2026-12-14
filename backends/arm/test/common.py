@@ -102,7 +102,6 @@ def maybe_get_tosa_collate_path(*, allow_unresolved: bool = False) -> str | None
 def get_tosa_compile_spec(
     tosa_spec: str | TosaSpecification,
     custom_path: Optional[str] = None,
-    tosa_debug_mode: TosaCompileSpec.DebugMode | None = None,
 ) -> TosaCompileSpec:
     """Get the compile spec for default TOSA tests."""
     if not custom_path:
@@ -110,10 +109,8 @@ def get_tosa_compile_spec(
     if custom_path is not None:
         os.makedirs(custom_path, exist_ok=True)
 
-    compile_spec = (
-        TosaCompileSpec(tosa_spec)
-        .dump_intermediate_artifacts_to(custom_path)
-        .dump_debug_info(tosa_debug_mode)
+    compile_spec = TosaCompileSpec(tosa_spec).dump_intermediate_artifacts_to(
+        custom_path
     )
     return compile_spec
 
@@ -125,7 +122,6 @@ def get_u55_compile_spec(
     extra_flags: str = "--arena-cache-size=2097152",
     custom_path: Optional[str] = None,
     config: Optional[str] = None,
-    tosa_debug_mode: EthosUCompileSpec.DebugMode | None = None,
 ) -> EthosUCompileSpec:
     """Default compile spec for Ethos-U55 tests."""
     if not custom_path:
@@ -147,18 +143,14 @@ def get_u55_compile_spec(
         and config in (None, "Arm/vela.ini")
     ):
         max_scratch_size = 2 * 1024 * 1024
-    compile_spec = (
-        EthosUCompileSpec(
-            f"ethos-u55-{macs}",
-            system_config=system_config,
-            memory_mode=memory_mode,
-            extra_flags=extra_flags_list,
-            config_ini=config,
-            max_scratch_size=max_scratch_size,
-        )
-        .dump_intermediate_artifacts_to(custom_path)
-        .dump_debug_info(tosa_debug_mode)
-    )
+    compile_spec = EthosUCompileSpec(
+        f"ethos-u55-{macs}",
+        system_config=system_config,
+        memory_mode=memory_mode,
+        extra_flags=extra_flags_list,
+        config_ini=config,
+        max_scratch_size=max_scratch_size,
+    ).dump_intermediate_artifacts_to(custom_path)
     return compile_spec
 
 
@@ -169,7 +161,6 @@ def get_u85_compile_spec(
     extra_flags="--output-format=raw --arena-cache-size=2097152",
     custom_path: Optional[str] = None,
     config: Optional[str] = None,
-    tosa_debug_mode: EthosUCompileSpec.DebugMode | None = None,
 ) -> EthosUCompileSpec:
     """Default compile spec for Ethos-U85 tests."""
     if not custom_path:
@@ -184,17 +175,13 @@ def get_u85_compile_spec(
     else:
         extra_flags_list = []
 
-    compile_spec = (
-        EthosUCompileSpec(
-            f"ethos-u85-{macs}",
-            system_config=system_config,
-            memory_mode=memory_mode,
-            extra_flags=extra_flags_list,
-            config_ini=config,
-        )
-        .dump_intermediate_artifacts_to(custom_path)
-        .dump_debug_info(tosa_debug_mode)
-    )
+    compile_spec = EthosUCompileSpec(
+        f"ethos-u85-{macs}",
+        system_config=system_config,
+        memory_mode=memory_mode,
+        extra_flags=extra_flags_list,
+        config_ini=config,
+    ).dump_intermediate_artifacts_to(custom_path)
     return compile_spec  # type: ignore[return-value]
 
 
@@ -205,7 +192,6 @@ def get_u65_compile_spec(
     extra_flags: str = "--arena-cache-size=393216",
     custom_path: Optional[str] = None,
     config: Optional[str] = None,
-    tosa_debug_mode: EthosUCompileSpec.DebugMode | None = None,
 ) -> EthosUCompileSpec:
     """Default compile spec for Ethos-U65 tests."""
     if not custom_path:
@@ -220,17 +206,13 @@ def get_u65_compile_spec(
     else:
         extra_flags_list = []
 
-    compile_spec = (
-        EthosUCompileSpec(
-            f"ethos-u65-{macs}",
-            system_config=system_config,
-            memory_mode=memory_mode,
-            extra_flags=extra_flags_list,
-            config_ini=config,
-        )
-        .dump_intermediate_artifacts_to(custom_path)
-        .dump_debug_info(tosa_debug_mode)
-    )
+    compile_spec = EthosUCompileSpec(
+        f"ethos-u65-{macs}",
+        system_config=system_config,
+        memory_mode=memory_mode,
+        extra_flags=extra_flags_list,
+        config_ini=config,
+    ).dump_intermediate_artifacts_to(custom_path)
     return compile_spec
 
 
@@ -238,7 +220,6 @@ def get_vgf_compile_spec(
     tosa_spec: str | TosaSpecification,
     compiler_flags: Optional[str] = "",
     custom_path: Optional[str] = None,
-    tosa_debug_mode: VgfCompileSpec.DebugMode | None = None,
     preserve_io_quantization: bool = False,
     alias_buffer_mutations: bool = False,
 ) -> VgfCompileSpec:
@@ -262,15 +243,11 @@ def get_vgf_compile_spec(
     else:
         compiler_flags_list = []
 
-    compile_spec = (
-        VgfCompileSpec(
-            tosa_spec,
-            compiler_flags_list,
-            alias_buffer_mutations=alias_buffer_mutations,
-        )
-        .dump_intermediate_artifacts_to(custom_path)
-        .dump_debug_info(tosa_debug_mode)
-    )
+    compile_spec = VgfCompileSpec(
+        tosa_spec,
+        compiler_flags_list,
+        alias_buffer_mutations=alias_buffer_mutations,
+    ).dump_intermediate_artifacts_to(custom_path)
 
     if preserve_io_quantization:
         compile_spec._set_preserve_io_quantization(True)

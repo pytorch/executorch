@@ -16,6 +16,7 @@
 #include "MLXCacheKernels.h"
 #include "MLXCellCache.h"
 #include "MLXInterpreter.h"
+#include "MLXKVCodec.h"
 #include "MLXSequenceCache.h"
 #include "utils.h"
 
@@ -28,12 +29,19 @@
 
 using namespace ::executorch::backends::mlx;
 using ::mlx::core::array;
+namespace cache = ::executorch::extension::llm::cache;
 
 namespace {
 
 constexpr int kDim = 4;
 constexpr int kSlots = 8;
 constexpr int8_t kFloat = static_cast<int8_t>(ScalarType::Float);
+constexpr int8_t kHalf = static_cast<int8_t>(ScalarType::Half);
+constexpr int8_t kBFloat16 = static_cast<int8_t>(ScalarType::BFloat16);
+constexpr int8_t kInt = static_cast<int8_t>(ScalarType::Int);
+// A compressed row's head dim: one group of 32, its codes 16 bytes (4 int32
+// words) and its parameters 2 float16.
+constexpr int kDimQ = 32;
 
 // One launch, out = q + the staged key at the call's position, over a full
 // layer of one KV head: q [1, 1, 1, kDim], K [1, 1, kSlots, kDim].
@@ -138,6 +146,46 @@ CacheAttentionKernel generic_chain() {
   return k;
 }
 
+// One launch over a full layer of one KV head kept compressed in
+// Q4_GS32_ZPF16, for q of `q_dtype`: out (int32) = what it reads of the
+// call's position, K's codes as int32 words, then V's, then the bits of K's
+// parameters and of V's.
+CacheAttentionKernel compressed_chain(int8_t q_dtype) {
+  CacheAttentionKernel k = chain();
+  CacheKernelLaunch& l = k.launches[0];
+  l.name = "staged_codes";
+  l.source =
+      "uint i = thread_position_in_grid.x;\n"
+      "uint p = uint(pos[0]);\n"
+      "int x = 0;\n"
+      "if (i < 4) {\n"
+      "  x = kc[p * 4 + i];\n"
+      "} else if (i < 8) {\n"
+      "  x = vc[p * 4 + i - 4];\n"
+      "} else if (i < 10) {\n"
+      "  x = as_type<ushort>(kp[p * 2 + i - 8]);\n"
+      "} else if (i < 12) {\n"
+      "  x = as_type<ushort>(vp[p * 2 + i - 10]);\n"
+      "}\n"
+      "out[i] = x;\n";
+  l.input_names = {"kc", "kp", "vc", "vp", "pos"};
+  l.inputs = {
+      {CacheKernelSource::K, exact_shape({kSlots * 4}), 0, 0, kInt},
+      {CacheKernelSource::KParams, exact_shape({kSlots * 2})},
+      {CacheKernelSource::V, exact_shape({kSlots * 4}), 0, 0, kInt},
+      {CacheKernelSource::VParams, exact_shape({kSlots * 2})},
+      {CacheKernelSource::Positions, exact_shape({1})}};
+  l.output_shapes = {exact_shape({kDimQ})};
+  l.output_dtypes = {kInt};
+  l.grid = exact_grid({kDimQ, 1, 1});
+  l.threadgroup = {kDimQ, 1, 1};
+  k.head_dim = kDimQ;
+  k.q_dtype = q_dtype;
+  k.kv_dtype = static_cast<int8_t>(ScalarType::Byte);
+  k.kv_storage = static_cast<int8_t>(cache::KVStorage::Q4_GS32_ZPF16);
+  return k;
+}
+
 } // namespace
 
 // A generated source's registration adds its set to the backend's.
@@ -191,6 +239,42 @@ TEST(MLXCacheKernelMatch, ComparesEveryCallField) {
       nullptr);
   EXPECT_EQ(
       ops::match_cache_kernel(kernels, StagedView{kv, fewer, 3, 0}, q, 0.5f),
+      nullptr);
+}
+
+// A chain over compressed K/V matches only a view of its storage format, of
+// the head dim its codes hold two to a byte, whose rows decode to q's dtype.
+TEST(MLXCacheKernelMatch, CompressedComparesStorageHeadDimAndDtype) {
+  using namespace ::mlx::core;
+  const CacheAttentionKernel k = compressed_chain(kFloat);
+  const std::vector<const CacheAttentionKernel*> kernels{&k};
+  const auto codes = zeros({1, 1, kSlots, kDimQ / 2}, uint8);
+  const auto params = zeros({1, 1, kSlots, kDimQ / 16}, float16);
+  const auto q = zeros({1, 1, 1, kDimQ}, float32);
+  const auto compressed = [&](int8_t storage, std::optional<Dtype> rows) {
+    return StagedView{codes, codes, 3, 0, storage, params, params, rows};
+  };
+  EXPECT_EQ(
+      ops::match_cache_kernel(kernels, compressed(1, float32), q, 0.5f), &k);
+  EXPECT_EQ(
+      ops::match_cache_kernel(kernels, compressed(2, float32), q, 0.5f),
+      nullptr);
+  EXPECT_EQ(
+      ops::match_cache_kernel(kernels, StagedView{codes, codes, 3, 0}, q, 0.5f),
+      nullptr);
+  EXPECT_EQ(
+      ops::match_cache_kernel(kernels, compressed(1, float16), q, 0.5f),
+      nullptr);
+  EXPECT_EQ(
+      ops::match_cache_kernel(kernels, compressed(1, std::nullopt), q, 0.5f),
+      nullptr);
+  const auto narrow = zeros({1, 1, kSlots, kDimQ / 4}, uint8);
+  EXPECT_EQ(
+      ops::match_cache_kernel(
+          kernels,
+          StagedView{narrow, narrow, 3, 0, 1, params, params, float32},
+          q,
+          0.5f),
       nullptr);
 }
 
@@ -285,6 +369,47 @@ MLXSequenceCache flat_cache(int max_write = 2) {
 
 array filled(float value) {
   return ::mlx::core::full({1, 1, 1, kDim}, value, ::mlx::core::float32);
+}
+
+// A full layer of kSlots slots of head dim kDimQ and rows of `dtype`, kept
+// compressed in Q4_GS32_ZPF16.
+MLXSequenceCache compressed_cache(int8_t dtype) {
+  auto args = flat_config(kSlots, 1, 1, kDimQ, dtype, kSlots);
+  args.config.max_write = 1;
+  args.config.layer_storage = {cache::KVStorage::Q4_GS32_ZPF16};
+  args.config.kv_quant_impl = cache::KVQuantImpl::Auto;
+  return make_cache<MLXSequenceCache>(args);
+}
+
+// One row at `position` through r's UpdateAndAttendNode.
+template <class Cache>
+array attend_row(
+    Runner<Cache>& r,
+    int position,
+    const array& q,
+    const array& k,
+    const array& v) {
+  using namespace ::mlx::core;
+  r.st.reset();
+  r.st.set_tensor(Tid{0}, q);
+  r.st.set_tensor(Tid{1}, k);
+  r.st.set_tensor(Tid{2}, v);
+  r.st.set_tensor(
+      Tid{3}, reshape(arange(position, position + 1, int64), {1, 1}));
+  Interpreter().run(r.program, r.st);
+  const auto& out = r.st.tensors[r.st.tensor_index(Tid{4})].value();
+  eval(out);
+  return out;
+}
+
+// [1, 1, 1, kDimQ] of `dtype`, a ramp from `first` by `step`.
+array ramp(float first, float step, ::mlx::core::Dtype dtype) {
+  using namespace ::mlx::core;
+  return astype(
+      reshape(
+          add(multiply(arange(kDimQ, float32), array(step)), array(first)),
+          {1, 1, 1, kDimQ}),
+      dtype);
 }
 
 } // namespace
@@ -409,9 +534,9 @@ TEST(MLXCacheKernelRun, ShapeGenericChainRunsEveryRowCount) {
   }
 }
 
-// A call the cache declines to stage, here one of a step of two sequences,
-// attends with the cache's own attention even with chains bound.
-TEST(MLXCacheKernelRun, DeclinedStagingAttends) {
+// A step of two sequences stages each one's write for the chain, which runs
+// over that sequence's storage with its own query row.
+TEST(MLXCacheKernelRun, BatchedCacheStagesEachSequenceForTheChain) {
   using namespace ::mlx::core;
   const CacheAttentionKernel k = chain();
   auto args = flat_config(kSlots, 1, 1, kDim, kFloat, kSlots);
@@ -428,8 +553,45 @@ TEST(MLXCacheKernelRun, DeclinedStagingAttends) {
   r.st.set_tensor(Tid{3}, zeros({2, 1}, int64));
   Interpreter().run(r.program, r.st);
   const auto& out = r.st.tensors[r.st.tensor_index(Tid{4})].value();
-  EXPECT_TRUE(allclose(out, full({1, 1, 2, kDim}, 7.0f, float32), 1e-5f));
+  // Each row is its query plus its own sequence's key at position 0.
+  EXPECT_TRUE(allclose(
+      out,
+      add(ones({1, 1, 2, kDim}, float32),
+          Runner<MLXBatchedCache>::by_row(10.0f, 2)),
+      1e-5f));
   EXPECT_EQ(cache.pos(a), 1);
+  EXPECT_EQ(cache.pos(b), 1);
+}
+
+// A step the batched cache does not stage, an owner with two spans, runs the
+// cache's own attention though a chain is bound, as attend() would.
+TEST(MLXCacheKernelRun, UnstagedBatchedStepFallsBackToAttend) {
+  using namespace ::mlx::core;
+  const CacheAttentionKernel k = chain();
+  auto args = flat_config(kSlots, 1, 1, kDim, kFloat, kSlots);
+  args.config.max_write = 2;
+  MLXBatchedCache cache(args.geometry, args.config),
+      plain(args.geometry, args.config);
+  const int32_t a = cache.seq_new().value(), b = cache.seq_new().value();
+  const int32_t pa = plain.seq_new().value(), pb = plain.seq_new().value();
+  const auto rows = [](uint32_t seed) {
+    return random::normal(
+        {1, 1, 3, kDim}, float32, 0.0f, 1.0f, random::key(seed));
+  };
+  const array q = rows(1), keys = rows(2), values = rows(3);
+  Runner r(cache, {&k});
+  ASSERT_TRUE(cache.declare_step({a, b, a}));
+  ASSERT_TRUE(plain.declare_step({pa, pb, pa}));
+  r.st.reset();
+  r.st.set_tensor(Tid{0}, q);
+  r.st.set_tensor(Tid{1}, keys);
+  r.st.set_tensor(Tid{2}, values);
+  r.st.set_tensor(Tid{3}, reshape(astype(array({0, 0, 1}), int64), {3, 1}));
+  Interpreter().run(r.program, r.st);
+  const auto& out = r.st.tensors[r.st.tensor_index(Tid{4})].value();
+  EXPECT_TRUE(allclose(
+      out, plain.attend(0, {0, 0, 1}, q, keys, values, 0.5f, {}), 1e-5f));
+  EXPECT_EQ(cache.pos(a), 2);
   EXPECT_EQ(cache.pos(b), 1);
 }
 
@@ -459,6 +621,68 @@ TEST(MLXCacheKernelRun, LaunchesReadEarlierOutputs) {
   for (int position : {0, 1}) {
     const float key = 10.0f * (position + 1);
     EXPECT_TRUE(allclose(r.step(position, key), filled(2.0f - key), 1e-5f));
+  }
+}
+
+// Over a layer kept compressed, run_cache_kernel hands a chain the staged
+// K and V codes, read as int32 words, and the K and V parameters, each from
+// its own plane, at the call's position.
+TEST(MLXCacheKernelRun, CompressedChainReadsCodesAndParameters) {
+  using namespace ::mlx::core;
+  const CacheAttentionKernel k = compressed_chain(kFloat);
+  auto cache = compressed_cache(kFloat);
+  Runner r(cache, {&k});
+  const auto q = zeros({1, 1, 1, kDimQ}, float32);
+  const auto words = [](const array& codes) {
+    return reshape(view(codes, int32), {4});
+  };
+  const auto bits = [](const array& params) {
+    return astype(reshape(view(params, uint16), {2}), int32);
+  };
+  for (int position : {0, 1, 2}) {
+    const auto key = ramp(-3.0f + position, 0.25f, float32);
+    const auto value = ramp(5.0f, -0.5f - position, float32);
+    const array out = attend_row(r, position, q, key, value);
+    const auto storage = cache::KVStorage::Q4_GS32_ZPF16;
+    const CompressedKV kc = compress_kv_storage(key, storage, Device::gpu);
+    const CompressedKV vc = compress_kv_storage(value, storage, Device::gpu);
+    const auto want = concatenate(
+        {words(kc.codes),
+         words(vc.codes),
+         bits(kc.params),
+         bits(vc.params),
+         zeros({kDimQ - 12}, int32)});
+    EXPECT_TRUE(out.dtype() == int32);
+    EXPECT_TRUE(array_equal(reshape(out, {kDimQ}), want).item<bool>());
+    EXPECT_EQ(cache.length(), position + 1);
+  }
+}
+
+// A chain over compressed K/V decodes them to q's dtype, the cache's own
+// attention to the cache's. A BF16 q over a cache of another dtype attends
+// as if no chain were bound: over an FP16 cache, a V of 65536 rounds to
+// infinity in the cache's attention, which a chain decoding to BF16 would
+// not reproduce.
+TEST(MLXCacheKernelRun, CompressedChainServesOnlyACacheOfQsDtype) {
+  using namespace ::mlx::core;
+  const CacheAttentionKernel k = compressed_chain(kBFloat16);
+  const auto q = full({1, 1, 1, kDimQ}, 0.5f, bfloat16);
+  // The call's K/V come in q's dtype; the cache stores them in its own.
+  const auto key = ramp(-3.0f, 0.25f, bfloat16);
+  const auto value = full({1, 1, 1, kDimQ}, 65536.0f, bfloat16);
+  for (const int8_t dtype : {kHalf, kBFloat16}) {
+    SCOPED_TRACE(static_cast<int>(dtype));
+    auto bound = compressed_cache(dtype);
+    auto unbound = compressed_cache(dtype);
+    Runner with(bound, {&k});
+    Runner without(unbound, {});
+    const array out = attend_row(with, 0, q, key, value);
+    const array own = attend_row(without, 0, q, key, value);
+    if (dtype == kBFloat16) {
+      EXPECT_TRUE(out.dtype() == int32);
+    } else {
+      EXPECT_TRUE(array_equal(out, own, /*equal_nan=*/true).item<bool>());
+    }
   }
 }
 

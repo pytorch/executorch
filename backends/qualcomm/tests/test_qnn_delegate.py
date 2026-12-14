@@ -7685,7 +7685,7 @@ class TestQNNFloatingPointUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_profile_events=30,
+            expected_profile_events=29 if self.enable_x86_64 else 32,
         )
         TestQNN.profile_level = 0
 
@@ -7824,7 +7824,7 @@ class TestQNNFloatingPointUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_profile_events=30,
+            expected_profile_events=29 if self.enable_x86_64 else 32,
             extra_cmds=runtime_commands,
         )
         TestQNN.profile_level = 0
@@ -8817,7 +8817,7 @@ class TestQNNQuantizedUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_profile_events=30,
+            expected_profile_events=32 if self.enable_x86_64 else 35,
         )
         TestQNN.profile_level = 0
 
@@ -8960,7 +8960,7 @@ class TestQNNQuantizedUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_profile_events=30,
+            expected_profile_events=32 if self.enable_x86_64 else 35,
             extra_cmds=runtime_commands,
         )
         TestQNN.profile_level = 0
@@ -10791,6 +10791,16 @@ class TestExampleMultimodalityScript(TestQNN):
                 encoder_pte_size=110_000_000,  # 110MB
                 tok_embedding_pte_size=100_000_000,  # 100MB
                 decoder_pte_size=400_000_000,  # 400MB
+                image_path="https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg",  # New York Bay
+                golden_image_feature="city",
+            ),
+            "smolvlm_256m_instruct": TestExampleMultimodalityScript.VLMSpecs(
+                max_seq_len=1024,
+                sm8650_token_rate=85,
+                sm8750_token_rate=100,
+                encoder_pte_size=110_000_000,  # 110MB
+                tok_embedding_pte_size=60_000_000,  # 60MB
+                decoder_pte_size=150_000_000,  # 150MB
                 image_path="https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg",  # New York Bay
                 golden_image_feature="city",
             ),
