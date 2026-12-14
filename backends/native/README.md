@@ -426,8 +426,9 @@ The CUDA and HIP architectures default to the CI runners'
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
 `NATIVE_HIP_FLAGS` sets `CMAKE_HIP_FLAGS`, replacing any HIP flags CMake would
 take from the environment, for example `--offload-compress`. The ROCm job runs
-on the CI image's ROCm and, nightly, on pushes and on pull requests that change
-the job, also on AMD's ROCm 10 Python packages with compressed device code.
+on the CI image's ROCm and, on pushes and on pull requests that change the job,
+also on AMD's ROCm 10 Python packages with compressed device code. The CUDA job
+and both ROCm entries also run nightly; the Metal job does not.
 
 ### GGML engine
 
