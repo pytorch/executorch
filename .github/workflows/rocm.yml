@@ -1,273 +1,352 @@
-# Test ExecuTorch AOTI ROCm support.
-# Use gfx950 for routine functional coverage and reserve scarce gfx1100 RDNA
-# runners for changes that directly affect the Voxtral ROCm path.
-
+# Disposable workflow for exact-source validation, not part of the candidate.
 name: Test ROCm AOTI
 
 on:
-  push:
-    branches:
-      - main
-      - release/*
-    tags:
-      - ciflow/rocm/*
-  pull_request:
-    paths:
-      - .github/workflows/rocm.yml
-      - .github/workflows/_ci-run-decision.yml
-      - .github/workflows/_get-changed-files.yml
-      - .ci/scripts/test-rocm-aoti.sh
-      - .ci/scripts/test-rocm-voxtral.sh
-      - CMakeLists.txt
-      - CMakePresets.json
-      - Makefile
-      - install_requirements.py
-      - torch_pin.py
-      - backends/aoti/**
-      - '!backends/aoti/**.md'
-      - backends/cuda/**
-      - '!backends/cuda/**.md'
-      - extension/cuda/**
-      - examples/cuda/**
-      - '!examples/cuda/**.md'
-      - examples/models/voxtral_realtime/**
-      - '!examples/models/voxtral_realtime/**.md'
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full SHA of the reviewed diagnostic workflow commit
+        required: true
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  changed-files:
-    name: Get changed files
-    uses: ./.github/workflows/_get-changed-files.yml
-    with:
-      include-push-diff: true
-
-  run-decision:
-    name: CI run decision
-    uses: ./.github/workflows/_ci-run-decision.yml
-
-  aoti-run-decision:
-    name: AOTI CI run decision
-    needs: [changed-files, run-decision]
+  verify-diagnostic-ref:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
-      run-aoti: ${{ steps.decide.outputs.run-aoti }}
+      source-sha: ${{ steps.source.outputs.sha }}
     steps:
-      - name: Select AOTI runs
-        id: decide
+      - name: Verify exact repository, ref and dispatch SHA
+        shell: bash
         env:
-          CHANGED_FILES: ${{ needs.changed-files.outputs.changed-files }}
-          FULL_RUN: ${{ needs.run-decision.outputs.is-full-run }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
-          set -efu
-          RUN_AOTI=false
-
-          if [[ "$CHANGED_FILES" == "*" || "$FULL_RUN" == "true" ]]; then
-            RUN_AOTI=true
-          fi
-
-          for path in $CHANGED_FILES; do
-            case "$path" in
-              backends/aoti/*.md | backends/cuda/*.md | examples/cuda/*.md)
-                continue
-                ;;
-              .github/workflows/rocm.yml | \
-              .github/workflows/_ci-run-decision.yml | \
-              .github/workflows/_get-changed-files.yml | \
-              .ci/scripts/test-rocm-aoti.sh | \
-              CMakeLists.txt | \
-              CMakePresets.json | \
-              install_requirements.py | \
-              torch_pin.py | \
-              backends/aoti/* | \
-              backends/cuda/* | \
-              extension/cuda/* | \
-              examples/cuda/*)
-                RUN_AOTI=true
-                break
-                ;;
-            esac
-          done
-
-          echo "run-aoti=$RUN_AOTI" >> "$GITHUB_OUTPUT"
-
-  voxtral-run-decision:
-    name: Voxtral CI run decision
-    needs: [changed-files, run-decision]
-    runs-on: ubuntu-latest
-    outputs:
-      run-voxtral: ${{ steps.decide.outputs.run-voxtral }}
-      run-gfx1100: ${{ steps.decide.outputs.run-gfx1100 }}
-    steps:
-      - name: Select Voxtral runs
-        id: decide
-        env:
-          CHANGED_FILES: ${{ needs.changed-files.outputs.changed-files }}
-          EVENT_NAME: ${{ github.event_name }}
-          FULL_RUN: ${{ needs.run-decision.outputs.is-full-run }}
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+             "$GITHUB_REPOSITORY" == pytorch/executorch &&
+             "$GITHUB_REF" == refs/heads/diagnostic/rocm-aoti-gates-3vQ8nM6R &&
+             "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ &&
+             "$GITHUB_SHA" == "$EXPECTED_SHA" ]]
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify that both GPU jobs will use the clean parent
+        id: source
+        shell: bash
         run: |
-          set -efu
-          RUN_VOXTRAL=false
-          RUN_GFX1100=false
-
-          if [[ "$CHANGED_FILES" == "*" || "$FULL_RUN" == "true" ]]; then
-            RUN_VOXTRAL=true
-          fi
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            RUN_GFX1100=true
-          fi
-
-          for path in $CHANGED_FILES; do
-            case "$path" in
-              examples/models/voxtral_realtime/*.md)
-                continue
-                ;;
-              examples/models/voxtral_realtime/* | \
-              backends/cuda/aoti_packed_int4_tensor.py | \
-              backends/cuda/triton/kernels/int4_matmul.py | \
-              backends/cuda/triton/replacement_pass.py | \
-              .ci/scripts/test-rocm-voxtral.sh | \
-              .github/workflows/rocm.yml)
-                RUN_GFX1100=true
-                RUN_VOXTRAL=true
-                ;;
-              Makefile | \
-              CMakeLists.txt | \
-              CMakePresets.json | \
-              backends/aoti/* | \
-              backends/cuda/* | \
-              extension/cuda/* | \
-              .github/workflows/_ci-run-decision.yml | \
-              .github/workflows/_get-changed-files.yml | \
-              install_requirements.py | \
-              torch_pin.py)
-                RUN_VOXTRAL=true
-                ;;
-            esac
-          done
-
-          echo "run-voxtral=$RUN_VOXTRAL" >> "$GITHUB_OUTPUT"
-          echo "run-gfx1100=$RUN_GFX1100" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          source_sha=9da70721351d9fc74e91b47183e85d71ce9fbe4c
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD^)" == "$source_sha" ]]
+          [[ "$(git diff --name-only "$source_sha" HEAD)" == .github/workflows/rocm.yml ]]
+          printf 'Reviewed workflow SHA: %s\nClean source SHA: %s\n' "$GITHUB_SHA" "$source_sha"
+          printf 'sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
 
   unittest-rocm-gfx950:
-    name: unittest-rocm-gfx950-rocm${{ matrix.rocm-version }}
-    needs: [aoti-run-decision]
-    # Skipped on pull requests from a fork: the job requests an OIDC token to
-    # reach the ROCm runners, which a fork cannot be issued, so it fails while
-    # starting rather than running anything. The ROCm jobs below already carry
-    # this condition.
-    if: |
-      needs.aoti-run-decision.outputs.run-aoti == 'true' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
-    strategy:
-      fail-fast: false
-      matrix:
-        rocm-version: ["7.2"]
+    name: Full stock AOTI (gfx950, ROCm 7.2)
+    needs: verify-diagnostic-ref
     uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
     permissions:
       id-token: write
       contents: read
     with:
-      # Since #23603 the quantized GEMM kernels compile and run here instead of
-      # failing fast; the job takes ~80 min, ~37 of them Int4AutotunePickTest's
-      # CPU-saturated AOTI compile.
       timeout: 150
       no-sudo: true
       runner: linux.rocm.gpu.gfx950.1
       gpu-arch-type: rocm
-      gpu-arch-version: ${{ matrix.rocm-version }}
+      gpu-arch-version: "7.2"
       use-custom-docker-registry: false
-      docker-image: pytorch/manylinux2_28-builder:rocm${{ matrix.rocm-version }}
+      docker-image: pytorch/manylinux2_28-builder:rocm7.2
       submodules: recursive
-      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      # A blank filter exports all available secrets in the reusable helper.
+      secrets-env: AOTI_DIAGNOSTIC_UNUSED_SECRET
+      ref: ${{ needs.verify-diagnostic-ref.outputs.source-sha }}
       script: |
-        set -eux
+        set +x
+        set -euo pipefail
+        actual_sha=$(git rev-parse HEAD)
+        [[ "$actual_sha" == '${{ needs.verify-diagnostic-ref.outputs.source-sha }}' ]]
+        printf '[diagnostic] ROCm clean source SHA: %s\n' "$actual_sha"
+        tmp=$(mktemp -d)
+        trap 'rm -rf -- "$tmp"' EXIT
+        # Keep runner setup credentials out of the test process and its checkouts.
+        unset ALL_SECRETS GITHUB_TOKEN GH_TOKEN SECRET_GITHUB_TOKEN SECRET_AOTI_DIAGNOSTIC_UNUSED_SECRET
+        unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+        strip_checkout_auth() {
+          local key keys path paths
+          local cred_re='/git-credentials-[0-9a-f-]+[.]config$'
+          git config --local --unset-all http.https://github.com/.extraheader || [[ $? == 5 ]] || return 1
+          keys=$(git config --local --no-includes --name-only --get-regexp '^includeif\.gitdir:.*\.path$') || [[ $? == 1 ]] || return 1
+          while IFS= read -r key; do
+            [[ -n "$key" ]] || continue
+            paths=$(git config --local --no-includes --get-all "$key" "$cred_re") || [[ $? == 1 ]] || return 1
+            while IFS= read -r path; do
+              [[ -e "$path" || -L "$path" ]] || continue
+              [[ "${path%/*}" == "${RUNNER_TEMP:-}" || "${path%/*}" == /github/runner_temp ]] || return 1
+              rm -f -- "$path" || return 1
+            done <<< "$paths"
+            git config --local --unset-all "$key" "$cred_re" || [[ $? == 5 ]] || return 1
+          done <<< "$keys"
+        }
+        export -f strip_checkout_auth
+        for checkout in . /test-infra "${GITHUB_WORKSPACE:-/}/test-infra"; do
+          [[ -e "$checkout/.git" ]] || continue
+          (
+            cd "$checkout" && strip_checkout_auth &&
+              git submodule foreach --quiet --recursive 'bash -c strip_checkout_auth' >/dev/null
+          ) || { echo 'Diagnostic checkout auth cleanup failed' >&2; exit 1; }
+        done 2>/dev/null
+        export -n -f strip_checkout_auth
+        unset PYTEST_ADDOPTS PYTEST_PLUGINS
+        unset CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER CMAKE_CUDA_COMPILER_LAUNCHER CMAKE_HIP_COMPILER_LAUNCHER
+        export AWS_EC2_METADATA_DISABLED=true CCACHE_DISABLE=1
+        export TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE=0 TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE=0
+        export TORCHINDUCTOR_BUNDLED_AUTOTUNE_REMOTE_CACHE=0 TORCHINDUCTOR_AUTOGRAD_REMOTE_CACHE=0
+        mkdir "$tmp/bin"
+        # shellcheck disable=SC2016
+        printf '%s\n' '#!/bin/sh' 'case "${1-}" in ""|-*) exit 2 ;; esac' 'exec "$@"' > "$tmp/bin/sccache"
+        chmod +x "$tmp/bin/sccache"
+        export PATH="$tmp/bin:$PATH"
         eval "$(conda shell.bash hook)"
         conda create -n executorch-rocm-ci python=3.11 -y
         conda activate executorch-rocm-ci
-        ROCM_VERSION=${{ matrix.rocm-version }} bash .ci/scripts/test-rocm-aoti.sh
+        log="$tmp/rocm.log"
+        report="$tmp/rocm.xml"
+        status=0
+        # Add reporting only: the stock script still owns every test selector.
+        ROCM_VERSION=7.2 PYTEST_ADDOPTS="--junitxml=$report" \
+          bash .ci/scripts/test-rocm-aoti.sh 2>&1 | tee "$log" || status=$?
+        report_ok=0
+        if [[ -s "$report" ]] && python - "$report" <<'PY'
+        import sys
+        import xml.etree.ElementTree as ET
 
-  test-voxtral-realtime-rocm-gfx950:
-    name: test-voxtral-realtime-rocm-gfx950-rocm${{ matrix.rocm-version }}
-    needs: [voxtral-run-decision]
-    if: |
-      needs.voxtral-run-decision.outputs.run-voxtral == 'true' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
-    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
-    permissions:
-      id-token: write
-      contents: read
-    secrets: inherit
-    strategy:
-      fail-fast: false
-      matrix:
-        rocm-version: ["7.2"]
-    with:
-      timeout: 180
-      no-sudo: true
-      secrets-env: EXECUTORCH_HF_TOKEN
-      runner: linux.rocm.gpu.gfx950.1
-      gpu-arch-type: rocm
-      gpu-arch-version: ${{ matrix.rocm-version }}
-      use-custom-docker-registry: false
-      docker-image: pytorch/manylinux2_28-builder:rocm${{ matrix.rocm-version }}
-      submodules: recursive
-      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-      script: |
-        set -eux
-        eval "$(conda shell.bash hook)"
-        conda create -n executorch-rocm-ci python=3.11 -y
-        conda activate executorch-rocm-ci
-        EXPECTED_ROCM_ARCH=gfx950 EXPECTED_WARP_SIZE=64 \
-          ROCM_VERSION=${{ matrix.rocm-version }} \
-          bash .ci/scripts/test-rocm-voxtral.sh
+        from collections import defaultdict
 
-  # This scarce RDNA runner is limited to manual runs and direct changes to the
-  # Voxtral ROCm execution path; it does not participate in broad sampling.
-  # Temporarily disabled while the self-hosted runner teardown is unstable.
-  test-voxtral-realtime-rocm-gfx1100:
-    name: test-voxtral-realtime-rocm-gfx1100-rocm${{ matrix.rocm-version }}
-    needs: [voxtral-run-decision]
-    if: |
-      false && needs.voxtral-run-decision.outputs.run-gfx1100 == 'true' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
-    concurrency:
-      group: rocm-gfx1100-${{ github.event.pull_request.number || github.ref_name }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
+        prefix = "backends.cuda.tests."
+        kv = prefix + "test_offgraph_kv."
+        q4 = prefix + "test_offgraph_kv_q4_gs32_zpf16."
+        norm = prefix + "test_q4_gs32_zpf16_kv."
+        sdpa = prefix + "test_sdpa_varlen."
+        storage_reason = "ROCm off-graph KV compile needs the Inductor autotune storage API in PyTorch 2.15"
+        launcher_reason = "ROCm projection needs the AOTI launcher fix in PyTorch 2.16 (pytorch/pytorch#199627)"
+        expected = {
+            (kv + "OffGraphKVCellCompileTest", "test_decode_and_prefill_from_two_tokens_lower"): storage_reason,
+            (kv + "OffGraphKVCompileMemoryTest", "test_a_copy_of_the_storage_is_rejected"): storage_reason,
+            (kv + "OffGraphKVCompileMemoryTest", "test_compile_memory_does_not_grow_with_declared_capacity"): storage_reason,
+            (q4 + "Q4Gs32Zpf16CompileTest", "test_store_and_attention_use_the_storage_in_place"): storage_reason,
+            (q4 + "Q4Gs32Zpf16CompileTest", "test_fused_store_reads_the_projection_in_place"): launcher_reason,
+        }
+        cases = defaultdict(list)
+        gated = []
+        for case in ET.parse(sys.argv[1]).getroot().findall(".//testcase"):
+            key = (case.get("classname", ""), case.get("name", ""))
+            cases[key].append(case)
+            skipped = case.find("skipped")
+            if skipped is not None and skipped.get("message") in (storage_reason, launcher_reason):
+                gated.append((key, skipped.get("message")))
+        gated_ok = sorted(gated) == sorted(expected.items()) and all(len(cases[key]) == 1 for key in expected)
+        print(f"[diagnostic] ROCm version-gated skips: {len(gated)}/{len(expected)} (match={gated_ok})")
+        for key, reason in sorted(gated):
+            print(f"[diagnostic] {'::'.join(key)}: {reason}")
+
+        def passed(key):
+            return len(cases[key]) == 1 and all(cases[key][0].find(state) is None
+                                                for state in ("error", "failure", "skipped"))
+
+        sdpa_tests = [key for key in cases if key[0].startswith(sdpa)]
+        norm_tests = [key for key in cases if key[0] == norm + "FusedKNormTest"]
+        required = [
+            (norm + "FusedKNormCompileTest", "test_compiles_for_rocm_gfx950"),
+            (q4 + "FusedKNormLoweringTest", "test_lowered_program_matches_the_unfused_lowering"),
+            (kv + "LowerOffGraphKVPassTest", "test_lowered_program_matches_the_neutral_op"),
+            (kv + "LowerOffGraphKVCellPassTest", "test_lowered_program_matches_the_neutral_op"),
+            (q4 + "LowerQ4Gs32Zpf16Test", "test_lowered_program_matches_the_step_and_the_oracle"),
+            (q4 + "OffGraphKVVersionGateTest", "test_rocm_gates_require_the_final_torch_release"),
+        ]
+        checks = (len(sdpa_tests) == 64 and len(norm_tests) == 5 and
+                  all(passed(key) for key in sdpa_tests + norm_tests + required))
+        print(f"[diagnostic] ROCm required results: SDPA={sum(map(passed, sdpa_tests))}/64; "
+              f"fused K norm={sum(map(passed, norm_tests))}/5; controls={sum(map(passed, required))}/{len(required)}")
+        for key in sdpa_tests + norm_tests + required:
+            if not passed(key):
+                print(f"[diagnostic] Required ROCm case did not pass: {'::'.join(key)}")
+        sys.exit(0 if gated_ok and checks else 1)
+        PY
+        then
+          report_ok=1
+        fi
+        summary=$(printf 'Full stock ROCm at `%s`: script exit=%s; exact five version skips and required passing tests verified=%s (expected 1).' "$actual_sha" "$status" "$report_ok")
+        printf '[diagnostic] %s\n' "$summary"
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -w "$GITHUB_STEP_SUMMARY" ]]; then
+          printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        grep -E '^=+ .* (passed|failed|skipped|error)[ ,=]' "$log" || true
+        if [[ "$status" != 0 ]]; then exit "$status"; fi
+        [[ "$report_ok" == 1 ]]
+
+  unittest-cuda-a10g:
+    name: Focused AOTI compatibility and variable-length SDPA (A10G, CUDA 13.2)
+    needs: verify-diagnostic-ref
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
     permissions:
-      id-token: write
       contents: read
-    secrets: inherit
-    strategy:
-      fail-fast: false
-      matrix:
-        rocm-version: ["7.2"]
     with:
-      timeout: 180
-      no-sudo: true
-      secrets-env: EXECUTORCH_HF_TOKEN
-      runner: linux.rocm.gpu.gfx1100
-      gpu-arch-type: rocm
-      gpu-arch-version: ${{ matrix.rocm-version }}
-      use-custom-docker-registry: false
-      docker-image: pytorch/manylinux2_28-builder:rocm${{ matrix.rocm-version }}
+      timeout: 120
+      runner: mt-l-x86aavx2-11-41-a10g
+      gpu-arch-type: cuda
+      gpu-arch-version: "13.2"
       submodules: recursive
-      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      secrets-env: AOTI_DIAGNOSTIC_UNUSED_SECRET
+      hf-cache: false
+      upload-test-run-reports: false
+      ref: ${{ needs.verify-diagnostic-ref.outputs.source-sha }}
       script: |
-        set -eux
-        eval "$(conda shell.bash hook)"
-        conda create -n executorch-rocm-ci python=3.11 -y
-        conda activate executorch-rocm-ci
-        EXPECTED_ROCM_ARCH=gfx1100 EXPECTED_WARP_SIZE=32 \
-          ROCM_VERSION=${{ matrix.rocm-version }} \
-          bash .ci/scripts/test-rocm-voxtral.sh
+        set +x
+        set -euo pipefail
+        actual_sha=$(git rev-parse HEAD)
+        [[ "$actual_sha" == '${{ needs.verify-diagnostic-ref.outputs.source-sha }}' ]]
+        printf '[diagnostic] CUDA clean source SHA: %s\n' "$actual_sha"
+        tmp=$(mktemp -d)
+        trap 'rm -rf -- "$tmp"' EXIT
+        # Keep runner setup credentials out of the test process and its checkouts.
+        unset ALL_SECRETS GITHUB_TOKEN GH_TOKEN SECRET_GITHUB_TOKEN SECRET_AOTI_DIAGNOSTIC_UNUSED_SECRET
+        unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+        unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+        strip_checkout_auth() {
+          local key keys path paths
+          local cred_re='/git-credentials-[0-9a-f-]+[.]config$'
+          git config --local --unset-all http.https://github.com/.extraheader || [[ $? == 5 ]] || return 1
+          keys=$(git config --local --no-includes --name-only --get-regexp '^includeif\.gitdir:.*\.path$') || [[ $? == 1 ]] || return 1
+          while IFS= read -r key; do
+            [[ -n "$key" ]] || continue
+            paths=$(git config --local --no-includes --get-all "$key" "$cred_re") || [[ $? == 1 ]] || return 1
+            while IFS= read -r path; do
+              [[ -e "$path" || -L "$path" ]] || continue
+              [[ "${path%/*}" == "${RUNNER_TEMP:-}" || "${path%/*}" == /github/runner_temp ]] || return 1
+              rm -f -- "$path" || return 1
+            done <<< "$paths"
+            git config --local --unset-all "$key" "$cred_re" || [[ $? == 5 ]] || return 1
+          done <<< "$keys"
+        }
+        export -f strip_checkout_auth
+        for checkout in . /test-infra "${GITHUB_WORKSPACE:-/}/test-infra"; do
+          [[ -e "$checkout/.git" ]] || continue
+          (
+            cd "$checkout" && strip_checkout_auth &&
+              git submodule foreach --quiet --recursive 'bash -c strip_checkout_auth' >/dev/null
+          ) || { echo 'Diagnostic checkout auth cleanup failed' >&2; exit 1; }
+        done 2>/dev/null
+        export -n -f strip_checkout_auth
+        unset PYTEST_ADDOPTS PYTEST_PLUGINS
+        unset CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER CMAKE_CUDA_COMPILER_LAUNCHER CMAKE_HIP_COMPILER_LAUNCHER
+        export AWS_EC2_METADATA_DISABLED=true CCACHE_DISABLE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+        export TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE=0 TORCHINDUCTOR_AUTOTUNE_REMOTE_CACHE=0
+        export TORCHINDUCTOR_BUNDLED_AUTOTUNE_REMOTE_CACHE=0 TORCHINDUCTOR_AUTOGRAD_REMOTE_CACHE=0
+        mkdir "$tmp/bin"
+        # shellcheck disable=SC2016
+        printf '%s\n' '#!/bin/sh' 'case "${1-}" in ""|-*) exit 2 ;; esac' 'exec "$@"' > "$tmp/bin/sccache"
+        chmod +x "$tmp/bin/sccache"
+        export PATH="$tmp/bin:$PATH"
+        nvcc_version=$(nvcc --version)
+        printf '%s\n' "$nvcc_version"
+        [[ "$nvcc_version" == *'release 13.2,'* ]]
+        conda install -y -n base -c conda-forge 'libstdcxx-ng=16.2.0' 'libgcc-ng=16.2.0'
+        export LD_LIBRARY_PATH="/opt/conda/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        EXECUTORCH_BUILD_MINIMAL=1 bash ./install_executorch.sh --minimal --editable
+        export PYTHONPATH="$PWD/src"
+        python - <<'PY'
+        import torch
+        import torchao
+        import triton
+        from install_requirements import TORCHAO_NIGHTLY_VERSION, get_torch_version
+        from triton.backends import backends
+
+        assert torch.version.hip is None and torch.version.cuda == "13.2"
+        assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        device = torch.cuda.get_device_properties(0)
+        assert "A10G" in device.name and (device.major, device.minor) == (8, 6), device
+        assert torch.__version__ == get_torch_version("cu132") + "+cu132", torch.__version__
+        assert torchao.__version__ == f"{TORCHAO_NIGHTLY_VERSION}+cu132", torchao.__version__
+        assert {"amd", "nvidia"} <= backends.keys(), sorted(backends)
+        print(f"[diagnostic] torch={torch.__version__} torchao={torchao.__version__} "
+              f"Triton={triton.__version__} CUDA={torch.version.cuda} {device!r}")
+        PY
+        status=0
+        run_phase() {
+          local phase="$1" count="$2" pytest_status=0
+          shift 2
+          printf '\n[diagnostic] CUDA phase: %s\n' "$phase"
+          TORCHINDUCTOR_CACHE_DIR="$tmp/$phase-inductor" TRITON_CACHE_DIR="$tmp/$phase-triton" \
+            python -m pytest -v -ra -o addopts= -o xfail_strict=true \
+              --junitxml="$tmp/$phase.xml" "$@" || pytest_status=$?
+          if ! python - "$phase" "$count" "$pytest_status" "$tmp/$phase.xml" <<'PY'
+        import sys
+        import xml.etree.ElementTree as ET
+
+        phase, expected, rc, report = sys.argv[1:]
+        try:
+            root = ET.parse(report).getroot()
+        except (OSError, ET.ParseError) as exc:
+            sys.exit(f"[diagnostic] {phase}: no valid report (pytest exit {rc}): {exc}")
+        cases = root.findall(".//testcase")
+        counts = {state: len(root.findall(f".//testcase/{state}"))
+                  for state in ("failure", "error", "skipped")}
+        print(f"[diagnostic] {phase}: pytest_exit={rc} collected={len(cases)} {counts}")
+        # Require every selected CUDA test to pass, including all SDPA cases.
+        if rc != "0" or any(counts.values()) or len(cases) != int(expected):
+            sys.exit(1)
+        PY
+          then
+            status=1
+          fi
+        }
+
+        kv=backends/cuda/tests/test_offgraph_kv.py
+        lower=backends/cuda/tests/test_offgraph_kv_q4_gs32_zpf16.py
+        norm=backends/cuda/tests/test_q4_gs32_zpf16_kv.py
+        run_phase cpu-controls 4 \
+          "$norm::SummationOrderNearTieTest::test_a_near_tie_move_is_explained" \
+          "$norm::SummationOrderNearTieTest::test_other_differences_are_not_explained" \
+          "$norm::FusedKNormChecksControlTest::test_wrong_eps_fails_the_exact_and_the_capped_checks" \
+          "$lower::OffGraphKVVersionGateTest::test_rocm_gates_require_the_final_torch_release"
+        run_phase compile-metadata 4 \
+          "$norm::FusedKNormCompileTest::test_compiles_for_rocm_gfx950" \
+          "$norm::FusedKNormCompileTest::test_compiles_for_cuda_sm80" \
+          "$lower::FusedKNormLoweringTest::test_store_takes_over_the_global_layers_k_norm" \
+          "$lower::FusedKNormLoweringTest::test_k_norm_stays_in_the_graph_past_the_fused_norms_head_dim"
+        run_phase offgraph-kv 5 \
+          "$kv::OffGraphKVCellCompileTest::test_decode_and_prefill_from_two_tokens_lower" \
+          "$kv::OffGraphKVCompileMemoryTest::test_a_copy_of_the_storage_is_rejected" \
+          "$kv::OffGraphKVCompileMemoryTest::test_compile_memory_does_not_grow_with_declared_capacity" \
+          "$lower::FusedKNormLoweringTest::test_lowered_program_matches_the_unfused_lowering" \
+          "$lower::Q4Gs32Zpf16CompileTest::test_store_and_attention_use_the_storage_in_place"
+        run_phase fused-k-norm 4 \
+          "$norm::FusedKNormTest::test_decode_tile_and_eager_differ_in_few_rows" \
+          "$norm::FusedKNormTest::test_fused_store_follows_the_slot_rule" \
+          "$norm::FusedKNormTest::test_store_is_the_fused_order_norm" \
+          "$norm::FusedKNormTest::test_rejects_eps_it_cannot_apply"
+        run_phase rounding 1 "$norm::FusedKNormTest::test_store_matches_the_prefill_norm"
+        run_phase projection 1 "$lower::Q4Gs32Zpf16CompileTest::test_fused_store_reads_the_projection_in_place"
+        run_phase unrelated-offgraph 3 \
+          "$kv::LowerOffGraphKVPassTest::test_lowered_program_matches_the_neutral_op" \
+          "$kv::LowerOffGraphKVCellPassTest::test_lowered_program_matches_the_neutral_op" \
+          "$lower::LowerQ4Gs32Zpf16Test::test_lowered_program_matches_the_step_and_the_oracle"
+        run_phase sdpa-varlen 64 backends/cuda/tests/test_sdpa_varlen.py
+        summary=$(printf 'Focused CUDA compatibility and SDPA at `%s`: exit=%s (not the full CUDA system shard).' "$actual_sha" "$status")
+        printf '[diagnostic] %s\n' "$summary"
+        if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -w "$GITHUB_STEP_SUMMARY" ]]; then
+          printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$status"
