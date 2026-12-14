@@ -601,13 +601,14 @@ size_t packUnder(
 }
 } // namespace
 
-// Deconvolution packs its kernel first and only then calls look_up_or_insert,
-// so a second kernel can arrive under an already packed name with different
-// bytes. The cache must store it separately: XNNPACK takes the returned offset
-// as the operator's packed weights, so a miss here would send the operator to
-// an invalid offset. The name itself cannot tell the two apart, so from then
-// on it must miss: a hit would hand a later consumer whichever packing the
-// name happens to point at.
+// An operator that packs its kernel without a look_up of its own (as
+// deconvolution did before XNNPACK looked its weights up first) reaches
+// look_up_or_insert with a second kernel under an already packed name and
+// different bytes. The cache must store it separately: XNNPACK takes the
+// returned offset as the operator's packed weights, so a miss here would send
+// the operator to an invalid offset. The name itself cannot tell the two
+// apart, so from then on it must miss: a hit would hand a later consumer
+// whichever packing the name happens to point at.
 TEST_F(XNNWeightsCacheTest, LookUpOrInsertStoresMismatchedPackingApart) {
   XNNWeightsCache cache;
   cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
@@ -893,6 +894,14 @@ TEST_F(XNNWeightsCacheTest, MismatchedPackingNameStaysOutOfCacheFile) {
         stats.heap_bytes_by_reason[static_cast<size_t>(
             PackedCacheHeapReason::UnnamedConstant)],
         0);
+    // A packing that reserves space without a look_up of its own is not
+    // booked under the previous one's miss.
+    std::array<uint8_t, 64> other_kernel{};
+    ASSERT_NE(packUnder(provider, other_kernel.data(), 5), SIZE_MAX);
+    EXPECT_EQ(
+        cache.stats().heap_bytes_by_reason[static_cast<size_t>(
+            PackedCacheHeapReason::ConflictedName)],
+        64);
     ASSERT_TRUE(cache.finalize_for_runtime().ok());
   }
   {

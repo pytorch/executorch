@@ -563,11 +563,15 @@ size_t XNNWeightsCache::look_up(
 void* XNNWeightsCache::reserve_space(XNNWeightsCache* context, size_t n) {
 #ifndef _WIN32
   // XNNPACK also re-packs for a different runtime context by calling
-  // reserve_space with no preceding look_up, so consume the flag here:
-  // only the re-pack directly following a seed-mismatch look_up may take
-  // the file-backed path.
+  // reserve_space with no preceding look_up, so consume the flags here:
+  // only the re-pack directly following a look_up is routed and booked by
+  // its outcome.
   const bool seed_mismatch_repack = context->last_lookup_seed_mismatch_;
+  const bool unnamed = context->last_lookup_unnamed_;
+  const bool conflicted = context->last_lookup_conflicted_;
   context->last_lookup_seed_mismatch_ = false;
+  context->last_lookup_unnamed_ = false;
+  context->last_lookup_conflicted_ = false;
 
   // Unnamed constants never reload by name, and an incidental re-pack of an
   // already-valid loaded cache needn't persist — both go to heap. A
@@ -575,12 +579,11 @@ void* XNNWeightsCache::reserve_space(XNNWeightsCache* context, size_t n) {
   // upgrade), so it must take the file-backed path below, letting
   // save_packed_index persist the refreshed seed so the next launch hits
   // instead of re-packing into heap (dirty memory) every time.
-  if (context->last_lookup_unnamed_ ||
-      (context->loaded_from_disk_ && !seed_mismatch_repack)) {
+  if (unnamed || (context->loaded_from_disk_ && !seed_mismatch_repack)) {
     PackedCacheHeapReason reason = PackedCacheHeapReason::RepackAfterLoad;
-    if (context->last_lookup_conflicted_) {
+    if (conflicted) {
       reason = PackedCacheHeapReason::ConflictedName;
-    } else if (context->last_lookup_unnamed_) {
+    } else if (unnamed) {
       reason = PackedCacheHeapReason::UnnamedConstant;
     }
     context->record_heap_alloc(n, reason);
@@ -680,6 +683,10 @@ size_t XNNWeightsCache::look_up_or_insert(
     void* ptr,
     size_t size) {
   size_t offset = context->look_up(context, cache_key);
+  // This look_up belongs to a packing that already has its space.
+  context->last_lookup_seed_mismatch_ = false;
+  context->last_lookup_unnamed_ = false;
+  context->last_lookup_conflicted_ = false;
 
   // XNNPACK calls with ptr==nullptr after a cache hit (no packing
   // happened, nothing to validate against). Return the offset as-is.
@@ -719,9 +726,10 @@ size_t XNNWeightsCache::look_up_or_insert(
   if (offset != SIZE_MAX) {
     // The name maps to different packed bytes: XNNPACK packed something with
     // this kernel that its cache name does not capture, so the name cannot
-    // serve either packing. Operators that pack before they consult the cache
-    // (deconvolution) take the returned offset as final, so this packing is
-    // stored, but unnamed; the earlier operators keep the packing they hold.
+    // serve either packing. An operator that packs without a look_up of its
+    // own (deconvolution, before XNNPACK looked its weights up first) takes
+    // the returned offset as final, so this packing is stored, but unnamed;
+    // the earlier operators keep the packing they hold.
     // The name is retired: it misses while any runtime holds the entry and
     // stays out of the index this process writes, so a later load cannot hand
     // one node the other's packing. A name already in a loaded file remains
