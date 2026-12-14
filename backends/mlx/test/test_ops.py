@@ -90,6 +90,8 @@ class AddTest(OpTestCase):
             self.name = "add_scalar"
         else:
             self.name = "add"
+        if shape != (2, 16, 64):
+            self.name += "_" + "x".join(str(s) for s in shape)
 
     @classmethod
     def get_test_configs(cls) -> List["AddTest"]:
@@ -97,6 +99,8 @@ class AddTest(OpTestCase):
             cls(),  # tensor + tensor
             cls(scalar=2.5),  # tensor + scalar
             cls(alpha=2.0),  # tensor + alpha * tensor
+            # Empty tensor output (#25606): MLX empty arrays expose null data().
+            cls(shape=(0, 5), scalar=1.0),
         ]
 
     def create_model(self) -> nn.Module:
@@ -8571,6 +8575,13 @@ class TopKTest(OpTestCase):
             # Dynamic k
             cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k"),
             cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k", largest=False),
+            # Empty outputs (k=0): MLX empty arrays have null data(); write_output
+            # must early-return when nbytes==0 (#25606).
+            cls(shape=(3, 5), k=0, dim=-1, output="values"),
+            cls(shape=(3, 5), k=0, dim=-1, output="indices"),
+            cls(shape=(3, 5), k=0, dim=-1, output="both"),
+            cls(shape=(3, 5), k=0, dim=-1, output="values", largest=False),
+            cls(shape=(3, 5), k=0, dim=-1, output="both", largest=False),
         ]
 
     def create_model(self) -> nn.Module:
@@ -8592,6 +8603,62 @@ class TopKTest(OpTestCase):
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
         if self.output == "dynamic_k":
             return (torch.randn(self.shape), torch.randn(self.k))
+        return (torch.randn(self.shape),)
+
+
+class EmptySliceMulModel(nn.Module):
+    """Produce an empty-strided slice then multiply — empty MLX write path (#25606)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x[:, 2:2] * 2
+
+
+@register_test
+class EmptySliceMulTest(OpTestCase):
+    name = "empty_slice_mul"
+    rtol = 1e-5
+    atol = 1e-5
+
+    def __init__(self, shape: Tuple[int, ...] = (3, 5)):
+        self.shape = shape
+        self.name = f"empty_slice_mul_{'x'.join(str(s) for s in shape)}"
+
+    @classmethod
+    def get_test_configs(cls) -> List["EmptySliceMulTest"]:
+        return [cls()]
+
+    def create_model(self) -> nn.Module:
+        return EmptySliceMulModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        return (torch.randn(self.shape),)
+
+
+class MixedEmptyOutputModel(nn.Module):
+    """Non-empty and empty outputs in one graph (#25606)."""
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        return x + 1, x[:, 2:2] * 2
+
+
+@register_test
+class MixedEmptyOutputTest(OpTestCase):
+    name = "mixed_empty_output"
+    rtol = 1e-5
+    atol = 1e-5
+
+    def __init__(self, shape: Tuple[int, ...] = (3, 5)):
+        self.shape = shape
+        self.name = f"mixed_empty_output_{'x'.join(str(s) for s in shape)}"
+
+    @classmethod
+    def get_test_configs(cls) -> List["MixedEmptyOutputTest"]:
+        return [cls()]
+
+    def create_model(self) -> nn.Module:
+        return MixedEmptyOutputModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
         return (torch.randn(self.shape),)
 
 
