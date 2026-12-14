@@ -35,7 +35,7 @@ install_buck() {
   # team for help.
   BUCK2_VERSION=$(cat ci_commit_pins/buck2.txt)
   BUCK2=buck2-aarch64-apple-darwin-${BUCK2_VERSION}.zst
-  curl -s --retry 3 --retry-all-errors "https://ossci-macos.s3.amazonaws.com/${BUCK2}" -o "${BUCK2}"
+  download_url "https://ossci-macos.s3.amazonaws.com/${BUCK2}" "${BUCK2}"
 
   zstd -d "${BUCK2}" -o buck2
 
@@ -72,8 +72,12 @@ install_sccache() {
   # NB: The function is adopted from PyTorch MacOS build workflow
   # https://github.com/pytorch/pytorch/blob/main/.github/workflows/_mac-build.yml
   if ! command -v sccache &> /dev/null; then
-    sudo curl --retry 3 --retry-all-errors "https://s3.amazonaws.com/ossci-macos/sccache/sccache-v0.4.1-${RUNNER_ARCH}" --output "${SCCACHE_PATH}/sccache"
-    sudo chmod +x "${SCCACHE_PATH}/sccache"
+    (
+      sccache_tmp=$(mktemp -d)
+      trap 'rm -f -- "${sccache_tmp}/sccache"; rmdir -- "${sccache_tmp}"' EXIT
+      download_url "https://s3.amazonaws.com/ossci-macos/sccache/sccache-v0.4.1-${RUNNER_ARCH}" "${sccache_tmp}/sccache"
+      sudo install -m 0755 "${sccache_tmp}/sccache" "${SCCACHE_PATH}/sccache"
+    )
   fi
 
   export PATH="${SCCACHE_PATH}:${PATH}"

@@ -508,14 +508,22 @@ TEST_F(MmapDataLoaderTest, FailedLockUnmapsEveryPageItMapped) {
       tf.path().c_str(), MmapDataLoader::MlockConfig::UseMlock);
   ASSERT_EQ(mdl.error(), Error::Ok);
 
+  // Each outcome has its own exit status, so a failure shows which check broke.
+  enum : int {
+    kLockAllowed = 2,
+    kSetrlimitFailed = 3,
+    kProbeNotMapped = 4,
+    kWrongLoadError = 5,
+    kMapsNotRead = 6,
+    kStillMapped = 7,
+  };
   // A child process, so that lowering its lock limit leaves the test alone.
-  constexpr int kLockAllowed = 2;
   const pid_t child = fork();
   ASSERT_NE(child, -1);
   if (child == 0) {
     const rlimit no_locking{0, 0};
     if (setrlimit(RLIMIT_MEMLOCK, &no_locking) != 0) {
-      std::_Exit(EXIT_FAILURE);
+      std::_Exit(kSetrlimitFailed);
     }
     // Privileged processes may lock memory regardless of the limit, and
     // AddressSanitizer's mlock does not lock. Decide before the load, so that
@@ -528,7 +536,7 @@ TEST_F(MmapDataLoaderTest, FailedLockUnmapsEveryPageItMapped) {
         -1,
         0);
     if (probe == MAP_FAILED) {
-      std::_Exit(EXIT_FAILURE);
+      std::_Exit(kProbeNotMapped);
     }
     if (mlock(probe, page_size_) == 0) {
       std::_Exit(kLockAllowed);
@@ -537,25 +545,29 @@ TEST_F(MmapDataLoaderTest, FailedLockUnmapsEveryPageItMapped) {
         page_size_ - 16,
         32,
         DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+    if (fb.error() != Error::NotSupported) {
+      std::_Exit(kWrongLoadError);
+    }
     std::ifstream maps("/proc/self/maps");
     std::string line;
     bool mapped = false;
     while (std::getline(maps, line)) {
       mapped = mapped || line.find(tf.path()) != std::string::npos;
     }
-    std::_Exit(
-        fb.error() == Error::NotSupported && maps.eof() && !mapped
-            ? EXIT_SUCCESS
-            : EXIT_FAILURE);
+    if (!maps.eof()) {
+      std::_Exit(kMapsNotRead);
+    }
+    std::_Exit(mapped ? kStillMapped : EXIT_SUCCESS);
   }
   int status = 0;
   ASSERT_EQ(waitpid(child, &status, 0), child);
-  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_TRUE(WIFEXITED(status))
+      << "wait status " << status << ", signal " << WTERMSIG(status);
   if (WEXITSTATUS(status) == kLockAllowed) {
     GTEST_SKIP() << "This process may lock memory past its limit, or mlock "
                     "does not lock (as under AddressSanitizer)";
   }
-  EXPECT_EQ(WEXITSTATUS(status), EXIT_SUCCESS);
+  EXPECT_EQ(WEXITSTATUS(status), EXIT_SUCCESS) << "wait status " << status;
 }
 #endif
 

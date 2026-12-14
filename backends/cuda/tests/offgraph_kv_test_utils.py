@@ -13,6 +13,7 @@ from unittest import mock
 
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 from torch._inductor import config as inductor_config
 from torch._inductor.runtime import triton_heuristics
 
@@ -26,6 +27,15 @@ BATCHED_SEQUENCE_STEPS = (
     ((2, 0, 6), (0, 7, 1), (1, 8, 1)),
     ((0, 8, 1), (2, 6, 1)),
 )
+
+
+ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON = (
+    "ROCm off-graph KV compile needs the Inductor autotune storage API in PyTorch 2.15"
+)
+
+
+def rocm_torch_before(hip: str | None, torch_version: str, minimum: str) -> bool:
+    return hip is not None and Version(torch_version) < Version(minimum)
 
 
 def batched_sequence_plan(seq_ids, position, width, max_segments, scratch):

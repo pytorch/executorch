@@ -787,12 +787,12 @@ class LowerOffGraphKVPass:
 
     @staticmethod
     def _compile_storage(shape, dtype: torch.dtype, device):
-        storage = torch.empty(shape, dtype=dtype, device=device)
         # AOTI needs the logical metadata, while the runtime supplies storage.
         # Nothing can run on it, so lowering must keep AOTI's compile-time
         # autotune (generated inputs) rather than the JIT pass on real constants.
-        storage.untyped_storage().resize_(0)
-        return storage
+        empty = torch.empty(0, dtype=dtype, device=device)
+        strides = torch._prims_common.make_contiguous_strides_for(shape)
+        return torch.ops.aten._reshape_alias(empty, shape, strides).detach()
 
     @staticmethod
     def _check_supported(node) -> None:

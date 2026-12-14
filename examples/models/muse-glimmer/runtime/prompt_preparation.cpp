@@ -526,10 +526,10 @@ serving::ModelPreparationResult prepare_muse_glimmer_input(
       if (!grid.ok())
         return invalid("image grid exceeds vision patch limit");
       const MuseGlimmerImageSpan span{
-          positions, static_cast<size_t>(grid->soft_tokens)};
+          positions + 1, static_cast<size_t>(grid->soft_tokens)};
       if (!first_token)
-        first_token = spec->patch_id;
-      positions += span.size;
+        first_token = spec->image_start_id;
+      positions += span.size + 2;
       if (positions <= limit) {
         const auto& chw = source->get_uint8_data();
         MuseGlimmerRGBImage image{
@@ -541,7 +541,9 @@ serving::ModelPreparationResult prepare_muse_glimmer_input(
           for (size_t c = 0; c < 3; ++c)
             image.rgb[p * 3 + c] = chw[c * pixels + p];
         images.push_back({std::move(image), *grid, span});
+        tokens.push_back(spec->image_start_id);
         tokens.insert(tokens.end(), span.size, spec->patch_id);
+        tokens.push_back(spec->image_end_id);
       }
     } else {
       return invalid("unsupported prompt modality");

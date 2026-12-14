@@ -25,6 +25,7 @@ from executorch.backends.qualcomm._passes import (
     InsertReshapeForReduceOps,
     LayoutTransform,
     LiftConstantScalarOperands,
+    LpaiPartitionFallbackSupport,
     RecomposeRmsNorm,
     Remove0DTensor,
     RemoveRedundancy,
@@ -84,6 +85,7 @@ from executorch.backends.qualcomm.tests.models import (
 from executorch.backends.qualcomm.tests.tester import ToEdgeTransformAndLower
 from executorch.backends.qualcomm.utils.constants import (
     QCOM_AXIS_ORDER,
+    QCOM_BYPASS_NODE,
     QCOM_DATA,
     QCOM_DTYPE,
     QCOM_ENCODING,
@@ -2208,6 +2210,43 @@ class TestPasses(unittest.TestCase):
         with mode:
             self.assertEqual(graph_module(x)[0].device, x.device)
 
+    def test_lpai_partition_fallback_support_preserve_io_qdq_normalizes_16a8w_boundary_dtype(
+        self,
+    ):
+        class AddSelf(torch.nn.Module):
+            def forward(self, x):
+                return x + x
+
+        edge_program = to_edge(
+            torch.export.export(AddSelf(), (torch.randn(2, 2),), strict=True)
+        ).exported_program()
+
+        input_node = next(n for n in edge_program.graph.nodes if n.op == "placeholder")
+        # 16a8w activations (QuantDtype.use_16a8w) declare quant_min=0/quant_max=65535
+        # but get stored with dtype=torch.int32, PyTorch's container for a uint16 range.
+        input_node.meta[QCOM_QUANT_ATTRS] = {
+            QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            QCOM_SCALE: 1 / 65535,
+            QCOM_ZERO_POINT: 0,
+            QCOM_QUANT_MIN: 0,
+            QCOM_QUANT_MAX: 65535,
+            QCOM_DTYPE: torch.int32,
+        }
+
+        LpaiPartitionFallbackSupport(edge_program=edge_program).preserve_io_qdq(
+            edge_program.graph_module
+        )
+
+        q_node = next(
+            n for n in edge_program.graph.nodes if n.meta.get(QCOM_FALLBACK_NODE)
+        )
+        dq_node = next(
+            n for n in edge_program.graph.nodes if n.meta.get(QCOM_BYPASS_NODE)
+        )
+        self.assertEqual(torch.uint16, q_node.meta["val"].dtype)
+        self.assertEqual(torch.uint16, q_node.meta[QCOM_QUANT_ATTRS][QCOM_DTYPE])
+        self.assertEqual(torch.uint16, dq_node.args[-1])
+
     def test_mha_to_sha(self):
         from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
         from executorch.examples.models.llama.model_args import ModelArgs
@@ -3894,6 +3933,42 @@ class TestPasses(unittest.TestCase):
         self._assert_cpu_conv_keeps_its_weight_dequantize(
             QuantDtype.use_fp16a8w, use_fp16=True
         )
+
+    def test_constant_only_partition_stays_on_cpu(self):
+        """An int64 buffer gets an int32 cast from I64toI32. When the buffer's consumer is
+        not delegated, that cast alone would form a partition with no graph input, which
+        QNN cannot compile ("No graph inputs present"). Unlike
+        test_partitioner_keeps_constant_only_subgraph_on_cpu, the constant-only node here
+        is the cast that I64toI32 inserts.
+        """
+
+        class Lookup(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("table", torch.arange(10) % 3)
+
+            def forward(self, x):
+                values, indices = x.topk(4)
+                return values + self.table[indices].float()
+
+        sample_input = (torch.randn(10),)
+        compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=QcomChipset.SM8650,
+            backend_options=generate_htp_compiler_spec(use_fp16=True),
+        )
+        try:
+            edge = to_edge_transform_and_lower_to_qnn(
+                Lookup(),
+                sample_input,
+                compiler_specs,
+                skip_node_op_set={"aten.index.Tensor", "aten.topk.default"},
+            )
+        except RuntimeError as e:
+            if "Failed to initialize QNN backend" in str(e):
+                skip_without_qnn_sdk(self, e)
+            raise
+
+        edge.to_executorch()
 
     def test_fp16a8w_conv_on_cpu_stays_fp16(self):
         """fp16a8w runs conv in fp16, but the HTP only takes it for 1x1 kernels, so a
