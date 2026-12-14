@@ -321,6 +321,11 @@ def test_collate_tests_tosa_INT(test_data: input_t1):
     shutil.rmtree("test_collate_tosa_tests", ignore_errors=True)
 
 
+def _tosa_json_compile_spec(tmp_path: Path):
+    spec = common.get_tosa_compile_spec("TOSA-1.0+FP", str(tmp_path))
+    return spec.dump_debug_info(ArmCompileSpec.DebugMode.JSON)
+
+
 @pytest.mark.parametrize(
     "legacy_api", [False, True], ids=["edge-manager", "to-backend"]
 )
@@ -329,9 +334,7 @@ def test_tosa_debug_json_per_partition(tmp_path, legacy_api):
         def forward(self, x):
             return x.sin().sigmoid().exp()
 
-    spec = common.get_tosa_compile_spec(
-        "TOSA-1.0+FP", str(tmp_path), ArmCompileSpec.DebugMode.JSON
-    )
+    spec = _tosa_json_compile_spec(tmp_path)
     host_op = exir_ops.edge.aten.sigmoid.default
     partitioner = TOSAPartitioner(spec, additional_checks=[DontPartition(host_op)])
     # Reusing a previous single-partition dump must clear its legacy alias.
@@ -365,9 +368,7 @@ def test_tosa_debug_json_per_partition(tmp_path, legacy_api):
 
 
 def test_tosa_debug_json_per_method(tmp_path):
-    spec = common.get_tosa_compile_spec(
-        "TOSA-1.0+FP", str(tmp_path), ArmCompileSpec.DebugMode.JSON
-    )
+    spec = _tosa_json_compile_spec(tmp_path)
     inputs = (torch.ones(4),)
     programs = {
         "encode": torch.export.export(torch.nn.ReLU(), inputs),
@@ -393,9 +394,7 @@ def test_tosa_debug_json_untagged_partitions(tmp_path):
         def forward(self, x):
             return self.op(x)
 
-    specs = common.get_tosa_compile_spec(
-        "TOSA-1.0+FP", str(tmp_path), ArmCompileSpec.DebugMode.JSON
-    )._to_list()
+    specs = _tosa_json_compile_spec(tmp_path)._to_list()
     programs = [
         to_edge(torch.export.export(Unary(op), (torch.ones(4),))).exported_program()
         for op in (torch.sin, torch.exp)
