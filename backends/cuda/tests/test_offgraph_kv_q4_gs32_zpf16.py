@@ -65,6 +65,7 @@ from executorch.extension.llm.cache.reference_cache import (
 )
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
 from executorch.extension.llm.export.model_metadata import OFFGRAPH_KV_FORMATS
+from packaging.version import Version
 from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_functional
 from torch._inductor.utils import run_and_get_cpp_code
 
@@ -598,6 +599,24 @@ class FusedKNormLoweringTest(unittest.TestCase):
                     self.assertLessEqual(int(rows.sum()), budget, (step, name))
 
 
+def _has_unfixed_rocm_aoti_launcher(hip: str | None, torch_version: str) -> bool:
+    return hip is not None and Version(torch_version) < Version("2.16.0")
+
+
+class Q4Gs32Zpf16ProjectionVersionGateTest(unittest.TestCase):
+    def test_only_rocm_before_torch_2_16_is_skipped(self) -> None:
+        for hip, version, expected in (
+            ("7.2", "2.14.0+rocm7.2", True),
+            ("7.2", "2.15.0+rocm7.2", True),
+            (None, "2.15.0+cu132", False),
+            ("7.2", "2.16.0.dev20261213+rocm7.2", True),
+            ("7.2", "2.16.0rc1+rocm7.2", True),
+            ("7.2", "2.16.0+rocm7.2", False),
+        ):
+            with self.subTest(hip=hip, version=version):
+                self.assertEqual(_has_unfixed_rocm_aoti_launcher(hip, version), expected)
+
+
 class Q4Gs32Zpf16CompileTest(unittest.TestCase):
     """AOTI compiles the q4_gs32_zpf16 store into the runtime-owned storage and the
     attention over it, for a static one-token method and a dynamic one: every
@@ -693,6 +712,11 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
             )
         return code
 
+    @unittest.skipIf(
+        _has_unfixed_rocm_aoti_launcher(torch.version.hip, torch.__version__),
+        "ROCm projection needs the AOTI launcher fix in PyTorch 2.16 "
+        "(pytorch/pytorch#199627)",
+    )
     def test_fused_store_reads_the_projection_in_place(self) -> None:
         launches = {}
         for fused in (True, False):
