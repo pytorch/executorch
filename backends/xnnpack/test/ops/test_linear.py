@@ -33,6 +33,7 @@ from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_node_types,
 )
 
+from executorch.export.utils import is_fbcode
 from executorch.runtime import Runtime
 from torch.export.graph_signature import ExportGraphSignature, InputKind
 
@@ -55,12 +56,6 @@ try:
     torchao_installed = True
 except:
     torchao_installed = False
-
-
-def is_fbcode() -> bool:
-    # torch.version.git_version is only set in OSS PyTorch; the internal
-    # Buck-built torch omits it.
-    return not hasattr(torch.version, "git_version")
 
 
 # Pytorch Modules Used for Testing
@@ -749,6 +744,7 @@ class TestLinear(unittest.TestCase):
                         enable_bf16=dtype == torch.bfloat16,
                     )
 
+    @unittest.skipIf(is_fbcode(), "requires the updated XNNPACK BF16 kernels")
     def test_bf16_linear_shared_bias(self):
         class LinearSharedBias(torch.nn.Linear):
             def forward(self, x):
@@ -1296,6 +1292,8 @@ class TestLinear(unittest.TestCase):
             (torch.float16, torch.bfloat16), (False, True), (False, True)
         ):
             with self.subTest(dtype=dtype, bias=use_bias, legacy=legacy):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the updated XNNPACK BF16 kernels")
                 model = torch.nn.Linear(7, 4, bias=use_bias).eval().to(dtype)
                 inputs = (torch.randn(3, 7, dtype=dtype),)
                 partitioner = XnnpackPartitioner(

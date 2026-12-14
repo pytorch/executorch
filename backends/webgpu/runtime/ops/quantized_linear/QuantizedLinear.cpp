@@ -14,7 +14,10 @@
 
 #include <webgpu/webgpu.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -58,6 +61,79 @@ constexpr uint32_t kQ4gswSteelInvocations = 256u;
 
 constexpr const char* kQ4gswLinearShader = "q4gsw_linear";
 constexpr const char* kQ4gswBicolShader = "q4gsw_linear_coop4_bicol";
+constexpr const char* kQ4gswRows8Shader = "q4gsw_gemv_rows8";
+constexpr const char* kQ4gswR16Shader = "q4gsw_gemv_r16";
+constexpr const char* kQ4gswSg4Shader = "q4gsw_gemv_sg4";
+// Small static M (a few tokens): the subgroup GEMV over 4-token tiles.
+constexpr const char* kQ4gswSmallMShader = "q4gsw_gemv_sg4_m4";
+constexpr uint32_t kQ4gswSmallMTokens = 4u;
+constexpr const char* kQ4gswSmallM8Shader = "q4gsw_gemv_sg4_m8";
+constexpr const char* kQ4gswSteelSplitkShader =
+    "q4gsw_linear_gemm_steel_splitk";
+constexpr const char* kQ4gswSteelHalfPwdqSplitkShader =
+    "q4gsw_linear_gemm_steel_half_pwdq_splitk";
+constexpr const char* kQ4gswSplitkReduceShader = "q4gsw_splitk_reduce";
+// Split-K steel: used while the 64x64 tile grid is below the target workgroup
+// count, with at most kQ4gswSplitkMaxSlices K slices of at least
+// kQ4gswSplitkMinChunk.
+constexpr uint32_t kQ4gswSplitkMaxSlices = 8u;
+constexpr uint32_t kQ4gswSplitkMinChunk = 256u;
+// K slices are a multiple of every GEMM's K step (steel 16, gemm2 32).
+constexpr uint32_t kQ4gswSplitkChunkAlign = 64u;
+// gemm2: int4 prefill GEMM with a 64x128 or 128x128 tile
+// (WEBGPU_Q4_GEMM=steel|64x128|128x128).
+constexpr uint32_t kQ4gswGemm2BK = 32u;
+constexpr const char* kQ4gswGemmDefault = "64x128";
+// Short-M route tile (q4gsw_gemm2_32x128_*_splitk) and default max live M
+// (WEBGPU_Q4_SHORT_MAX).
+constexpr uint32_t kQ4gswShortTileM = 32u;
+constexpr uint32_t kQ4gswShortDefaultMax = 64u;
+constexpr const char* kQ4gswShortShaderH = "q4gsw_gemm2_32x128_h_splitk";
+constexpr const char* kQ4gswShortShaderF = "q4gsw_gemm2_32x128_f_splitk";
+constexpr uint32_t kQ4gswShortStorageH = 10240u;
+constexpr uint32_t kQ4gswShortStorageF = 20480u;
+struct Gemm2Variant {
+  const char* name;
+  uint32_t tile_m;
+  const char* shader_h;
+  const char* shader_h_splitk;
+  const char* shader_f;
+  const char* shader_f_splitk;
+  uint32_t storage_h;
+  uint32_t storage_f;
+};
+constexpr Gemm2Variant kGemm2Variants[] = {
+    {"64x128",
+     64u,
+     "q4gsw_gemm2_64x128_h",
+     "q4gsw_gemm2_64x128_h_splitk",
+     "q4gsw_gemm2_64x128_f",
+     "q4gsw_gemm2_64x128_f_splitk",
+     12288u,
+     24576u},
+    {"128x128",
+     128u,
+     "q4gsw_gemm2_128x128_h",
+     "q4gsw_gemm2_128x128_h_splitk",
+     "q4gsw_gemm2_128x128_f",
+     "q4gsw_gemm2_128x128_f_splitk",
+     16384u,
+     32768u},
+};
+constexpr uint32_t kQ4gswSplitkDefaultTarget = 512u;
+constexpr uint32_t kQ4gswSplitkDefaultMaxM = 256u;
+// Upper bound on the partials scratch ([slices, M, N] f32); fewer slices when
+// it would exceed it.
+constexpr uint64_t kQ4gswSplitkMaxScratchBytes = 16ull << 20;
+constexpr uint32_t kQ4gswSmallMMax = 16u;
+// Dynamic-shape graphs: live M in [2, this] runs the small-M kernel
+// (WEBGPU_Q4_SMALL_M_MAX); the lower bound applies when the split-K steel route
+// is recorded (it is faster above it).
+constexpr uint32_t kQ4gswSmallMDynamicMax = 64u;
+constexpr uint32_t kQ4gswSmallMDynamicMaxWithSplitk = 24u;
+constexpr uint32_t kQ4gswSmallMDynamicMaxWithShort = 8u;
+constexpr const char* kQ4gswSg8Shader = "q4gsw_gemv_sg8";
+constexpr uint32_t kQ4gswRows8Invocations = 256u;
 constexpr const char* kQ4gswShmemShader = "q4gsw_linear_gemm_shmem";
 constexpr const char* kQ4gswSteelShader = "q4gsw_linear_gemm_steel";
 constexpr const char* kQ4gswSteelHalfShader = "q4gsw_linear_gemm_steel_half";
@@ -93,6 +169,112 @@ bool steel_supported(WGPUDevice device) {
   WGPULimits limits = {};
   return wgpuDeviceGetLimits(device, &limits) == WGPUStatus_Success &&
       limits.maxComputeInvocationsPerWorkgroup >= kQ4gswSteelInvocations;
+}
+
+// M == 1 GEMV kernel. sg4 / sg8 / r16 / rows8 load one vec4<u32> (32 weights)
+// at a time, so they need whole 32-weight groups and 16-byte aligned rows;
+// otherwise bicol. sg4 / sg8 (subgroup reductions) are the default when the
+// device has subgroups of a fixed size; r16 otherwise.
+// WEBGPU_Q4_GEMV=bicol|rows8|r16|sg overrides the choice; sg<R>:<G> (e.g.
+// sg8:64) forces R rows per thread and row groups of G threads for every shape.
+struct GemvKernel {
+  const char* shader;
+  const char* label;
+  uint32_t rows_per_wg;
+  bool fixed_wg;
+  // Pipeline-overridable constant of the shader other than wg_size, if any.
+  const char* const_key = nullptr;
+  uint32_t const_value = 0u;
+};
+
+constexpr uint32_t kQ4gswSgInvocations = 256u;
+
+// Subgroup GEMV for this shape, or nullptr fields when not eligible. Row-group
+// width and rows per thread were picked on a discrete GPU: the 128k-row LM head
+// wants many rows per workgroup, a long K wants wide row groups.
+GemvKernel select_sg_gemv(
+    WGPUDevice device,
+    uint32_t N,
+    uint32_t K,
+    uint32_t padded_N,
+    uint32_t forced_rpt,
+    uint32_t forced_rg) {
+  const WebGPUContext* ctx = get_default_webgpu_context();
+  const uint32_t sg =
+      ctx != nullptr && ctx->subgroups_supported ? ctx->subgroup_size : 0u;
+  WGPULimits limits = {};
+  if (sg < 4u || sg > 128u || (sg & (sg - 1u)) != 0u || padded_N % 4u != 0u ||
+      wgpuDeviceGetLimits(device, &limits) != WGPUStatus_Success ||
+      limits.maxComputeInvocationsPerWorkgroup < kQ4gswSgInvocations ||
+      limits.maxComputeWorkgroupSizeX < kQ4gswSgInvocations) {
+    return {nullptr, nullptr, 0u, true};
+  }
+  uint32_t rpt = 4u;
+  uint32_t rg = 128u;
+  if (N >= 32768u) {
+    rpt = 8u;
+    rg = 32u;
+  } else if (K < 4096u && N >= 4096u) {
+    rpt = 8u;
+    rg = 64u;
+  }
+  if (forced_rpt == 4u || forced_rpt == 8u) {
+    rpt = forced_rpt;
+  }
+  if (forced_rg == 32u || forced_rg == 64u || forced_rg == 128u ||
+      forced_rg == 256u) {
+    rg = forced_rg;
+  }
+  rg = std::max(rg, sg);
+  const uint32_t rows = (kQ4gswSgInvocations / rg) * rpt;
+  if (rpt == 8u) {
+    return {kQ4gswSg8Shader, "linear_q4gsw_gemv_sg8", rows, true, "RG", rg};
+  }
+  return {kQ4gswSg4Shader, "linear_q4gsw_gemv_sg4", rows, true, "RG", rg};
+}
+
+GemvKernel select_gemv(
+    WGPUDevice device,
+    uint32_t N,
+    uint32_t K,
+    uint32_t gs,
+    uint32_t K_packed,
+    uint32_t padded_N) {
+  static const std::string mode = [] {
+    const char* v = std::getenv("WEBGPU_Q4_GEMV");
+    return std::string(v != nullptr ? v : "");
+  }();
+  const GemvKernel bicol = {
+      kQ4gswBicolShader, "linear_q4gsw_coop4_bicol", 2u, false};
+  if (mode == "bicol" || K % 32u != 0u || gs % 32u != 0u ||
+      K_packed * 2u != K) {
+    return bicol;
+  }
+  if (mode == "rows8") {
+    WGPULimits limits = {};
+    if (wgpuDeviceGetLimits(device, &limits) != WGPUStatus_Success ||
+        limits.maxComputeInvocationsPerWorkgroup < kQ4gswRows8Invocations) {
+      return bicol;
+    }
+    return {kQ4gswRows8Shader, "linear_q4gsw_gemv_rows8", 8u, true};
+  }
+  if (mode.empty() || mode.rfind("sg", 0) == 0) {
+    uint32_t forced_rpt = 0u;
+    uint32_t forced_rg = 0u;
+    const size_t colon = mode.find(':');
+    if (colon != std::string::npos && colon > 2u) {
+      forced_rpt =
+          static_cast<uint32_t>(std::strtoul(mode.c_str() + 2, nullptr, 10));
+      forced_rg = static_cast<uint32_t>(
+          std::strtoul(mode.c_str() + colon + 1, nullptr, 10));
+    }
+    const GemvKernel sg =
+        select_sg_gemv(device, N, K, padded_N, forced_rpt, forced_rg);
+    if (sg.shader != nullptr) {
+      return sg;
+    }
+  }
+  return {kQ4gswR16Shader, "linear_q4gsw_gemv_r16", 16u, true};
 }
 
 bool steel_bk64_eligible(
@@ -154,11 +336,15 @@ uint32_t compute_q4gsw_workgroup_count(
     uint32_t n,
     uint32_t K,
     uint32_t wg_size,
-    const char* op_name) {
+    uint32_t gemv_rows,
+    const char* op_name,
+    uint32_t steel_tile_m = kQ4gswSteelTile,
+    uint32_t steel_tile_n = kQ4gswSteelTile) {
   if (use_gemv) {
-    // bicol: fixed 64 lanes, 2 output columns/workgroup, grid-strided over
-    // ceil(N/2) column-pairs (M == 1 on this decode path).
-    const uint64_t pairs = (static_cast<uint64_t>(n) + 1u) / 2u;
+    // GEMV (M == 1): gemv_rows output columns per workgroup (bicol 2, rows8 8),
+    // grid-strided over the column blocks.
+    const uint64_t pairs =
+        (static_cast<uint64_t>(n) + gemv_rows - 1u) / gemv_rows;
     if (pairs == 0u || pairs > UINT32_MAX) {
       throw std::runtime_error(
           std::string("WebGPU ") + op_name + ": N/2 out of range");
@@ -180,12 +366,13 @@ uint32_t compute_q4gsw_workgroup_count(
     return count;
   }
   if (use_steel) {
-    // steel: one workgroup per 64x64 tile. Over-limit THROWS here -- unlike the
-    // build-time steel_workgroup_count, which returns 0 so the caller falls
-    // back to shmem/tiled. The routed kernel is baked into the pipeline at
-    // build, so the resize path cannot switch kernels for a larger live M.
+    // steel: one workgroup per tile (64x64, or the gemm2 tile). Over-limit
+    // THROWS here -- unlike the build-time steel_workgroup_count, which returns
+    // 0 so the caller falls back to shmem/tiled. The routed kernel is baked
+    // into the pipeline at build, so the resize path cannot switch kernels for
+    // a larger live M.
     return tiled_wg_count(
-        device, m, n, kQ4gswSteelTile, kQ4gswSteelTile, op_name, "steel GEMM");
+        device, m, n, steel_tile_m, steel_tile_n, op_name, "steel GEMM");
   }
   if (use_shmem_gemm) {
     // shmem GEMM: one workgroup per tile.
@@ -214,7 +401,57 @@ struct Q4gswExecutionState {
   std::vector<int64_t> output_dims;
   size_t active_route;
   utils::WgCount active_grid;
+  // Grids of the active route's dispatches (the split-K route has two).
+  std::vector<utils::WgCount> route_grids;
 };
+
+// Optional routes appended to a dynamic q4gsw route group (SIZE_MAX = not
+// recorded).
+struct Q4gswExtraRoutes {
+  size_t small_route = SIZE_MAX;
+  uint32_t small_rows = 0u;
+  uint32_t small_tokens = 4u;
+  uint32_t small_max = 0u;
+  size_t splitk_route = SIZE_MAX;
+  uint32_t splitk_slices = 0u; // max K slices the scratch was sized for
+  uint32_t splitk_target = 0u;
+  uint32_t splitk_max_m = 0u;
+  // Tile of the prefill GEMM (steel 64x64, gemm2 64x128 or 128x128).
+  uint32_t gemm_tile_m = kQ4gswSteelTile;
+  uint32_t gemm_tile_n = kQ4gswSteelTile;
+  // Short-M route: split-K gemm2 with a 32-row tile for live M <= short_max
+  // (always followed by the slice reduce, even with one slice).
+  size_t short_route = SIZE_MAX;
+  uint32_t short_slices = 0u;
+  uint32_t short_max = 0u;
+};
+
+// K slice length for split-K at live m with a tile_m x tile_n tile, or 0 when
+// the plain grid already reaches the target workgroup count (or K is too short
+// to split).
+uint32_t q4gsw_splitk_chunk(
+    uint32_t tile_m,
+    uint32_t tile_n,
+    uint32_t max_slices,
+    uint32_t target,
+    uint32_t m,
+    uint32_t N,
+    uint32_t K) {
+  const uint32_t tiles =
+      ((m + tile_m - 1u) / tile_m) * ((N + tile_n - 1u) / tile_n);
+  if (tiles >= target) {
+    return 0u;
+  }
+  uint32_t slices = std::min(max_slices, (target + tiles - 1u) / tiles);
+  slices = std::min(slices, K / kQ4gswSplitkMinChunk);
+  if (slices < 2u) {
+    return 0u;
+  }
+  const uint32_t chunk =
+      ((K + slices - 1u) / slices + kQ4gswSplitkChunkAlign - 1u) /
+      kQ4gswSplitkChunkAlign * kQ4gswSplitkChunkAlign;
+  return (K + chunk - 1u) / chunk >= 2u ? chunk : 0u;
+}
 
 constexpr size_t kQ4gswBicolRoute = 0;
 constexpr size_t kQ4gswBk64Route = 1;
@@ -239,7 +476,8 @@ Q4gswExecutionState make_q4gsw_execution_state(
     bool record_bk64_route,
     bool bk64_eligible,
     bool prefill_use_steel,
-    bool prefill_use_shmem_gemm) {
+    bool prefill_use_shmem_gemm,
+    const Q4gswExtraRoutes& extra) {
   if (input_dims.empty()) {
     throw std::runtime_error("WebGPU linear_q4gsw(resize): empty input dims");
   }
@@ -271,7 +509,10 @@ Q4gswExecutionState make_q4gsw_execution_state(
       N,
       K,
       wg_size,
-      "linear_q4gsw(resize)");
+      select_gemv(device, N, K, gs, K_packed, padded_N).rows_per_wg,
+      "linear_q4gsw(resize)",
+      extra.gemm_tile_m,
+      extra.gemm_tile_n);
 
   Q4gswExecutionState state = {};
   state.params.M = m;
@@ -290,6 +531,66 @@ Q4gswExecutionState make_q4gsw_execution_state(
                          : kQ4gswPrefillRoute2Way))
       : 0u;
   state.active_grid = {workgroup_count, 1u};
+  state.route_grids = {state.active_grid};
+  if (use_dual_route && !use_gemv) {
+    if (extra.small_route != SIZE_MAX && m <= extra.small_max) {
+      // Small live M: the multi-token GEMV.
+      state.active_route = extra.small_route;
+      state.active_grid = {
+          utils::clamp_workgroup_count(
+              device, (N + extra.small_rows - 1u) / extra.small_rows),
+          (m + extra.small_tokens - 1u) / extra.small_tokens};
+      state.route_grids = {state.active_grid};
+    } else if (
+        !use_bk64 && prefill_use_steel && extra.short_route != SIZE_MAX &&
+        m <= extra.short_max) {
+      // Short live M: split-K gemm2 with the 32-row tile, then the slice
+      // reduce.
+      uint32_t chunk = q4gsw_splitk_chunk(
+          kQ4gswShortTileM,
+          128u,
+          extra.short_slices,
+          extra.splitk_target,
+          m,
+          N,
+          K);
+      if (chunk == 0u) {
+        chunk = K;
+      }
+      state.active_route = extra.short_route;
+      state.params._pad = chunk;
+      state.active_grid = {
+          ((m + kQ4gswShortTileM - 1u) / kQ4gswShortTileM) *
+              ((N + 127u) / 128u),
+          (K + chunk - 1u) / chunk};
+      const uint32_t vec4s = (m * N) / 4u;
+      state.route_grids = {
+          state.active_grid,
+          {utils::clamp_workgroup_count(device, (vec4s + 255u) / 256u), 1u}};
+    } else if (!use_bk64 && prefill_use_steel) {
+      const uint32_t chunk =
+          extra.splitk_route == SIZE_MAX || m > extra.splitk_max_m
+          ? 0u
+          : q4gsw_splitk_chunk(
+                extra.gemm_tile_m,
+                extra.gemm_tile_n,
+                extra.splitk_slices,
+                extra.splitk_target,
+                m,
+                N,
+                K);
+      if (chunk != 0u) {
+        // Split-K steel (K slices on grid y), then the slice reduce.
+        state.active_route = extra.splitk_route;
+        state.params._pad = chunk;
+        state.active_grid = {workgroup_count, (K + chunk - 1u) / chunk};
+        const uint32_t vec4s = (m * N) / 4u;
+        state.route_grids = {
+            state.active_grid,
+            {utils::clamp_workgroup_count(device, (vec4s + 255u) / 256u), 1u}};
+      }
+    }
+  }
   return state;
 }
 
@@ -310,6 +611,7 @@ struct Q4gswResizeContext {
   bool bk64_eligible;
   bool prefill_use_steel;
   bool prefill_use_shmem_gemm;
+  Q4gswExtraRoutes extra;
   size_t dispatch_idx;
   size_t route_group;
   WGPUBuffer params_buffer;
@@ -332,12 +634,13 @@ void resize_q4gsw(WebGPUGraph& graph, const Q4gswResizeContext& context) {
       context.record_bk64_route,
       context.bk64_eligible,
       context.prefill_use_steel,
-      context.prefill_use_shmem_gemm);
+      context.prefill_use_shmem_gemm,
+      context.extra);
   graph.write_params(
       context.params_buffer, 0, &state.params, sizeof(state.params));
   if (context.use_dual_route) {
     graph.select_dispatch_route(
-        context.route_group, state.active_route, {state.active_grid});
+        context.route_group, state.active_route, state.route_grids);
   } else {
     auto& dispatch = graph.dispatch_at(context.dispatch_idx);
     dispatch.workgroup_count_x = state.active_grid.x;
@@ -447,6 +750,71 @@ void q4gsw_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   const uint32_t wg_size = utils::clamp_workgroup_size(
       device, get_webgpu_shader_info(kQ4gswLinearShader).workgroup_size_x);
   const bool bicol_eligible = K % 8u == 0u && gs % 8u == 0u;
+  const GemvKernel gemv = select_gemv(device, N, K, gs, K_packed, padded_N);
+  {
+    // Logs each decode GEMV kernel once, the first time it is chosen.
+    static std::set<std::string> logged;
+    if (logged.insert(gemv.label).second) {
+      const WebGPUContext* ctx = get_default_webgpu_context();
+      ET_LOG(
+          Info,
+          "WebGPU q4gsw decode GEMV: %s (subgroups %d, size %u)",
+          gemv.label,
+          ctx != nullptr && ctx->subgroups_supported ? 1 : 0,
+          ctx != nullptr ? ctx->subgroup_size : 0u);
+    }
+  }
+  const bool use_rows8 = gemv.fixed_wg;
+  // The small-M (multi-token GEMV) routes. Default off on Apple GPUs, where
+  // they measured several times slower than the GEMMs at M = 20.
+  // WEBGPU_Q4_SMALL_M=1 / 0 forces them on / off.
+  static const bool small_m_enabled = [] {
+    const char* v = std::getenv("WEBGPU_Q4_SMALL_M");
+    if (v != nullptr) {
+      return std::string(v) != "0";
+    }
+    const WebGPUContext* ctx = get_default_webgpu_context();
+    const bool on = ctx == nullptr ||
+        ctx->adapter_vendor.find("apple") == std::string::npos;
+    if (!on) {
+      ET_LOG(
+          Info,
+          "WebGPU q4gsw: small-M route off by default for adapter vendor '%s'",
+          ctx->adapter_vendor.c_str());
+    }
+    return on;
+  }();
+  // 0 = unset (the default depends on whether split-K is recorded).
+  static const uint32_t small_m_max_env = [] {
+    const char* v = std::getenv("WEBGPU_Q4_SMALL_M_MAX");
+    return v == nullptr ? 0u
+                        : static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+  }();
+  const bool small_m_max_set = std::getenv("WEBGPU_Q4_SMALL_M_MAX") != nullptr;
+  // Token tile of the dynamic small-M route: 4 or 8 tokens per workgroup row.
+  static const uint32_t small_m_tile = [] {
+    const char* v = std::getenv("WEBGPU_Q4_SMALL_M_TILE");
+    return v != nullptr && std::string(v) == "8" ? 8u : 4u;
+  }();
+  // Split-K steel for dynamic graphs: WEBGPU_Q4_SPLITK=0 disables it;
+  // WEBGPU_Q4_SPLITK_TARGET is the workgroup count it aims for,
+  // WEBGPU_Q4_SPLITK_MAX_M the largest live M it serves.
+  static const bool splitk_enabled = [] {
+    const char* v = std::getenv("WEBGPU_Q4_SPLITK");
+    return v == nullptr || std::string(v) != "0";
+  }();
+  static const uint32_t splitk_target = [] {
+    const char* v = std::getenv("WEBGPU_Q4_SPLITK_TARGET");
+    return v == nullptr ? kQ4gswSplitkDefaultTarget
+                        : static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+  }();
+  static const uint32_t splitk_max_m = [] {
+    const char* v = std::getenv("WEBGPU_Q4_SPLITK_MAX_M");
+    return v == nullptr ? kQ4gswSplitkDefaultMaxM
+                        : static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+  }();
+  const char* gemv_shader_name = gemv.shader;
+  const char* gemv_label = gemv.label;
   const bool use_gemv = M == 1u && bicol_eligible;
   const bool use_dual_route = utils::should_record_q4gsw_dual_route(
       M,
@@ -456,6 +824,14 @@ void q4gsw_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   const bool bk64_eligible =
       steel_bk64_eligible(device, K, N, gs, has_bias != 0u);
   const bool record_bk64_route = use_dual_route && bk64_eligible && M >= 128u;
+  const bool use_small_m = small_m_enabled && !use_dual_route && M >= 2u &&
+      M <= kQ4gswSmallMMax && !graph.has_dynamic_shapes() &&
+      gemv.const_key != nullptr && gemv.const_value >= 32u;
+  const bool record_small_m_route = use_dual_route && small_m_enabled &&
+      (!small_m_max_set || small_m_max_env >= 2u) &&
+      gemv.const_key != nullptr && gemv.const_value >= 32u;
+  const uint32_t small_m_rows =
+      record_small_m_route ? (kQ4gswSgInvocations / gemv.const_value) * 4u : 0u;
   const bool use_bk64 = !use_gemv && bk64_eligible &&
       utils::is_q4gsw_bk64_live_m(M) &&
       steel_bk64_workgroup_count(device, M, N, K) > 0u;
@@ -476,7 +852,7 @@ void q4gsw_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   const char* prefill_shader_name = use_steel ? kQ4gswSteelShader
       : use_shmem_gemm                        ? kQ4gswShmemShader
                                               : kQ4gswLinearShader;
-  const char* shader_name = use_gemv ? kQ4gswBicolShader
+  const char* shader_name = use_gemv ? gemv_shader_name
       : use_bk64                     ? kQ4gswSteelBk64Shader
       : use_steel                    ? kQ4gswSteelShader
       : use_shmem_gemm               ? kQ4gswShmemShader
@@ -513,6 +889,120 @@ void q4gsw_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
     }
   }
 
+  // gemm2 in place of steel (f32-accumulate steel kernels only; the opt-in
+  // f16-accumulate and BK64 kernels keep steel).
+  static const std::string gemm_choice = [] {
+    const char* v = std::getenv("WEBGPU_Q4_GEMM");
+    return std::string(v != nullptr ? v : kQ4gswGemmDefault);
+  }();
+  const Gemm2Variant* gemm2 = nullptr;
+  const char* gemm2_splitk = nullptr;
+  if (use_steel && K % kQ4gswGemm2BK == 0u && gs % kQ4gswGemm2BK == 0u &&
+      N % 4u == 0u &&
+      (prefill_shader_name == kQ4gswSteelHalfPwdqShader ||
+       prefill_shader_name == kQ4gswSteelShader)) {
+    const bool f16 = prefill_shader_name == kQ4gswSteelHalfPwdqShader;
+    WGPULimits limits = {};
+    const bool limits_ok =
+        wgpuDeviceGetLimits(device, &limits) == WGPUStatus_Success;
+    for (const Gemm2Variant& v : kGemm2Variants) {
+      const char* shader = f16 ? v.shader_h : v.shader_f;
+      const uint32_t storage = f16 ? v.storage_h : v.storage_f;
+      if (gemm_choice == v.name && shader != nullptr && limits_ok &&
+          limits.maxComputeWorkgroupStorageSize >= storage &&
+          limits.maxComputeInvocationsPerWorkgroup >= 256u &&
+          limits.maxComputeWorkgroupSizeX >= 256u) {
+        gemm2 = &v;
+        prefill_shader_name = shader;
+        gemm2_splitk = f16 ? v.shader_h_splitk : v.shader_f_splitk;
+        if (!use_bk64) {
+          shader_name = prefill_shader_name;
+        }
+      }
+    }
+  }
+
+  if (use_steel) {
+    // Logs each prefill GEMM kernel once, the first time it is chosen.
+    static std::set<std::string> logged_gemm;
+    if (logged_gemm.insert(prefill_shader_name).second) {
+      ET_LOG(Info, "WebGPU q4gsw prefill GEMM: %s", prefill_shader_name);
+    }
+  }
+  const char* splitk_shader_name = nullptr;
+  const char* short_shader_name = nullptr;
+  Q4gswExtraRoutes extra;
+  if (gemm2 != nullptr) {
+    extra.gemm_tile_m = gemm2->tile_m;
+    extra.gemm_tile_n = 128u;
+  }
+  {
+    size_t next_route = record_bk64_route ? 3u : 2u;
+    if (record_small_m_route) {
+      extra.small_route = next_route++;
+      extra.small_rows = small_m_rows;
+      extra.small_tokens = small_m_tile;
+    }
+    const char* splitk_shader = gemm2 != nullptr ? gemm2_splitk
+        : prefill_shader_name == kQ4gswSteelHalfPwdqShader
+        ? kQ4gswSteelHalfPwdqSplitkShader
+        : (prefill_shader_name == kQ4gswSteelShader ? kQ4gswSteelSplitkShader
+                                                    : nullptr);
+    const uint32_t col_tiles = (N + extra.gemm_tile_n - 1u) / extra.gemm_tile_n;
+    const uint32_t cap_m = std::max(1u, std::min(splitk_max_m, M));
+    const uint64_t slice_bytes =
+        static_cast<uint64_t>(cap_m) * N * sizeof(float);
+    const uint32_t slices = static_cast<uint32_t>(std::min<uint64_t>(
+        std::min(
+            kQ4gswSplitkMaxSlices,
+            std::min(
+                (splitk_target + col_tiles - 1u) / col_tiles,
+                K / kQ4gswSplitkMinChunk)),
+        kQ4gswSplitkMaxScratchBytes / slice_bytes));
+    if (use_dual_route && use_steel && splitk_enabled &&
+        splitk_shader != nullptr && N % 4u == 0u && slices >= 2u &&
+        splitk_max_m >= 2u) {
+      extra.splitk_route = next_route++;
+      extra.splitk_slices = slices;
+      extra.splitk_target = splitk_target;
+      extra.splitk_max_m = std::min(splitk_max_m, M);
+      splitk_shader_name = splitk_shader;
+    }
+    static const uint32_t short_max_env = [] {
+      const char* v = std::getenv("WEBGPU_Q4_SHORT_MAX");
+      return v == nullptr ? kQ4gswShortDefaultMax
+                          : static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+    }();
+    if (gemm2 != nullptr && extra.splitk_route != SIZE_MAX &&
+        short_max_env >= 2u) {
+      const bool f16 = gemm2_splitk == gemm2->shader_h_splitk;
+      WGPULimits limits = {};
+      const uint32_t storage = f16 ? kQ4gswShortStorageH : kQ4gswShortStorageF;
+      const uint32_t short_m = std::min(short_max_env, M);
+      const uint64_t short_slice_bytes =
+          static_cast<uint64_t>(short_m) * N * sizeof(float);
+      const uint32_t short_slices = static_cast<uint32_t>(std::max<uint64_t>(
+          1u,
+          std::min<uint64_t>(
+              std::min(
+                  kQ4gswSplitkMaxSlices,
+                  std::max(1u, K / kQ4gswSplitkMinChunk)),
+              kQ4gswSplitkMaxScratchBytes / short_slice_bytes)));
+      if (wgpuDeviceGetLimits(device, &limits) == WGPUStatus_Success &&
+          limits.maxComputeWorkgroupStorageSize >= storage) {
+        extra.short_route = next_route++;
+        extra.short_slices = short_slices;
+        extra.short_max = short_m;
+        short_shader_name = f16 ? kQ4gswShortShaderH : kQ4gswShortShaderF;
+      }
+    }
+    if (extra.small_route != SIZE_MAX) {
+      extra.small_max = small_m_max_set    ? small_m_max_env
+          : extra.short_route != SIZE_MAX  ? kQ4gswSmallMDynamicMaxWithShort
+          : extra.splitk_route != SIZE_MAX ? kQ4gswSmallMDynamicMaxWithSplitk
+                                           : kQ4gswSmallMDynamicMax;
+    }
+  }
   const Q4gswExecutionState initial_state = make_q4gsw_execution_state(
       device,
       in.dims,
@@ -529,7 +1019,8 @@ void q4gsw_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       record_bk64_route,
       bk64_eligible,
       use_steel,
-      use_shmem_gemm);
+      use_shmem_gemm,
+      extra);
 
   WGPUBuffer params_buffer = graph.create_params_buffer(initial_state.params);
   const std::vector<utils::BindingSpec> bindings = {
@@ -566,20 +1057,38 @@ void q4gsw_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
             fixed_wg ? 0u : 1u);
       };
 
+  // The GEMV pipeline: bicol takes wg_size, the subgroup kernels their
+  // row-group width; r16 / rows8 take no constant.
+  auto make_gemv_bundle = [&]() {
+    WGPUConstantEntry constant = utils::make_wg_size_constant(gemv_wg_size);
+    uint32_t count = use_rows8 ? 0u : 1u;
+    if (gemv.const_key != nullptr) {
+      constant.key = {gemv.const_key, WGPU_STRLEN};
+      constant.value = static_cast<double>(gemv.const_value);
+      count = 1u;
+    }
+    return utils::make_compute_pipeline(
+        device,
+        get_webgpu_shader_info(gemv_shader_name).source,
+        bindings,
+        count != 0u ? &constant : nullptr,
+        count);
+  };
+
   const bool fixed_prefill_wg = use_steel || use_shmem_gemm;
-  const char* prefill_label = use_steel ? "linear_q4gsw_steel"
-      : use_shmem_gemm                  ? "linear_q4gsw_shmem"
-                                        : "linear_q4gsw_tiled";
+  const char* prefill_label = gemm2 != nullptr ? "linear_q4gsw_gemm2"
+      : use_steel                              ? "linear_q4gsw_steel"
+      : use_shmem_gemm                         ? "linear_q4gsw_shmem"
+                                               : "linear_q4gsw_tiled";
   size_t dispatch_idx = 0;
   size_t route_group = 0;
   if (use_dual_route) {
-    utils::ComputePipelineBundle bicol_bundle = make_bundle(
-        get_webgpu_shader_info(kQ4gswBicolShader).source, false, gemv_wg_size);
+    utils::ComputePipelineBundle bicol_bundle = make_gemv_bundle();
     const size_t bicol_idx = graph.add_dispatch(
         {bicol_bundle.pipeline,
          bicol_bundle.bind_group,
          initial_state.active_grid.x,
-         "linear_q4gsw_coop4_bicol",
+         gemv_label,
          initial_state.active_grid.y});
     size_t bk64_idx = 0;
     if (record_bk64_route) {
@@ -606,28 +1115,133 @@ void q4gsw_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
          initial_state.active_grid.x,
          prefill_label,
          initial_state.active_grid.y});
+    std::vector<utils::DispatchRange> routes = {{bicol_idx, bicol_idx + 1}};
     if (record_bk64_route) {
-      route_group = graph.register_dispatch_route_group(
-          {{bicol_idx, bicol_idx + 1},
-           {bk64_idx, bk64_idx + 1},
-           {prefill_idx, prefill_idx + 1}});
-    } else {
-      route_group = graph.register_dispatch_route_group(
-          {{bicol_idx, bicol_idx + 1}, {prefill_idx, prefill_idx + 1}});
+      routes.push_back({bk64_idx, bk64_idx + 1});
     }
+    routes.push_back({prefill_idx, prefill_idx + 1});
+    if (record_small_m_route) {
+      WGPUConstantEntry constant = utils::make_wg_size_constant(0u);
+      constant.key = {gemv.const_key, WGPU_STRLEN};
+      constant.value = static_cast<double>(gemv.const_value);
+      utils::ComputePipelineBundle small_bundle = utils::make_compute_pipeline(
+          device,
+          get_webgpu_shader_info(
+              small_m_tile == 8u ? kQ4gswSmallM8Shader : kQ4gswSmallMShader)
+              .source,
+          bicol_bundle,
+          &constant,
+          1u);
+      const size_t small_idx = graph.add_dispatch(
+          {small_bundle.pipeline,
+           small_bundle.bind_group,
+           initial_state.active_grid.x,
+           small_m_tile == 8u ? "linear_q4gsw_gemv_sg4_m8"
+                              : "linear_q4gsw_gemv_sg4_m4",
+           initial_state.active_grid.y});
+      routes.push_back({small_idx, small_idx + 1});
+    }
+    // A split-K route: the K-slice kernel writing partials [slices, M, N] to
+    // pooled scratch (released when this op is built; the two dispatches are
+    // its only users), then the reduce.
+    auto record_split_route = [&](const char* shader,
+                                  uint64_t part_bytes,
+                                  const char* label) {
+      WebGPUGraph::ScopedScratch part(
+          &graph, graph.acquire_scratch(part_bytes));
+      std::vector<utils::BindingSpec> split_bindings = bindings;
+      split_bindings[0] = {
+          0, WGPUBufferBindingType_Storage, part.buf, part_bytes};
+      utils::ComputePipelineBundle split_bundle = utils::make_compute_pipeline(
+          device, get_webgpu_shader_info(shader).source, split_bindings);
+      const size_t split_idx = graph.add_dispatch(
+          {split_bundle.pipeline,
+           split_bundle.bind_group,
+           initial_state.active_grid.x,
+           label,
+           initial_state.active_grid.y});
+      const std::vector<utils::BindingSpec> reduce_bindings = {
+          {0, WGPUBufferBindingType_Storage, out.buffer, out.nbytes},
+          {1, WGPUBufferBindingType_ReadOnlyStorage, part.buf, part_bytes},
+          {2, WGPUBufferBindingType_ReadOnlyStorage, bias_buffer, bias_size},
+          {3,
+           WGPUBufferBindingType_Uniform,
+           params_buffer,
+           sizeof(Q4gswParams)},
+      };
+      utils::ComputePipelineBundle reduce_bundle = utils::make_compute_pipeline(
+          device,
+          get_webgpu_shader_info(kQ4gswSplitkReduceShader).source,
+          reduce_bindings);
+      graph.add_dispatch(
+          {reduce_bundle.pipeline,
+           reduce_bundle.bind_group,
+           1u,
+           "linear_q4gsw_splitk_reduce",
+           1u});
+      routes.push_back({split_idx, split_idx + 2});
+    };
+    if (extra.splitk_route != SIZE_MAX) {
+      record_split_route(
+          splitk_shader_name,
+          static_cast<uint64_t>(extra.splitk_slices) * extra.splitk_max_m * N *
+              sizeof(float),
+          gemm2 != nullptr ? "linear_q4gsw_gemm2_splitk"
+                           : "linear_q4gsw_steel_splitk");
+    }
+    if (extra.short_route != SIZE_MAX) {
+      record_split_route(
+          short_shader_name,
+          static_cast<uint64_t>(extra.short_slices) * extra.short_max * N *
+              sizeof(float),
+          "linear_q4gsw_gemm2_short");
+    }
+    route_group = graph.register_dispatch_route_group(routes);
     graph.select_dispatch_route(
-        route_group, initial_state.active_route, {initial_state.active_grid});
+        route_group, initial_state.active_route, initial_state.route_grids);
+  } else if (use_small_m) {
+    WGPUConstantEntry constant = utils::make_wg_size_constant(0u);
+    constant.key = {"RG", WGPU_STRLEN};
+    constant.value = static_cast<double>(gemv.const_value);
+    utils::ComputePipelineBundle bundle = utils::make_compute_pipeline(
+        device,
+        get_webgpu_shader_info(kQ4gswSmallMShader).source,
+        bindings,
+        &constant,
+        1u);
+    const uint32_t rows =
+        (kQ4gswSgInvocations / gemv.const_value) * kQ4gswSmallMTokens;
+    const uint32_t blocks =
+        utils::clamp_workgroup_count(device, (N + rows - 1u) / rows);
+    dispatch_idx = graph.add_dispatch(
+        {bundle.pipeline,
+         bundle.bind_group,
+         blocks,
+         "linear_q4gsw_gemv_sg4_m4",
+         (M + kQ4gswSmallMTokens - 1u) / kQ4gswSmallMTokens});
+    graph.add_tensor_resize_hook(
+        in_id,
+        [in_id, out_id, K, M, out_dims = initial_state.output_dims](
+            WebGPUGraph& g) {
+          if (utils::numel_of(g.cur_dims(in_id)) !=
+              static_cast<uint64_t>(M) * K) {
+            throw std::runtime_error(
+                "WebGPU linear_q4gsw: small-M route needs a fixed M");
+          }
+          g.set_cur_dims(out_id, out_dims);
+        });
+    return;
   } else {
-    const bool fixed_wg = use_gemv ? false : (use_bk64 || fixed_prefill_wg);
-    utils::ComputePipelineBundle bundle = make_bundle(
-        get_webgpu_shader_info(shader_name).source,
-        fixed_wg,
-        use_gemv ? gemv_wg_size : wg_size);
+    const bool fixed_wg = use_bk64 || fixed_prefill_wg;
+    utils::ComputePipelineBundle bundle = use_gemv
+        ? make_gemv_bundle()
+        : make_bundle(
+              get_webgpu_shader_info(shader_name).source, fixed_wg, wg_size);
     dispatch_idx = graph.add_dispatch(
         {bundle.pipeline,
          bundle.bind_group,
          initial_state.active_grid.x,
-         use_gemv ? "linear_q4gsw_coop4_bicol"
+         use_gemv ? gemv_label
                   : (use_bk64 ? "linear_q4gsw_bk64" : prefill_label),
          initial_state.active_grid.y});
   }
@@ -651,6 +1265,7 @@ void q4gsw_linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       bk64_eligible,
       use_steel,
       use_shmem_gemm,
+      extra,
       dispatch_idx,
       route_group,
       params_buffer};

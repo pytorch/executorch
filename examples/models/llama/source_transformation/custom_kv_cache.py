@@ -925,6 +925,7 @@ class CustomRingKVCache(CustomKVCache):
         )
         self.cache_positions_manager = CachePositionsManager(self.max_context_length)
         self.is_ring_buffer = True
+        self.supports_shared_ring_state = True
         self.window_size = max_context_length
 
     def create_causal_mask_for_ring_buffer(self, start_pos, seq_len):
@@ -933,9 +934,11 @@ class CustomRingKVCache(CustomKVCache):
             cache_positions, self.window_size, start_pos, seq_len
         )
 
-    def update(self, input_pos, k_val, v_val):
+    def update(self, input_pos, k_val, v_val, indices=None):
         """
         k_val, v_val: [B, H, S, D]
+        indices: write positions from `compute_shared_ring_buffer_states`;
+            computed here (updating cache positions) when None.
         return: [B, H, S, D]
         However the storage is [B, S, H, D] so we incur transpose in, transpose out
         This shall be removed by subsequent post-export graph pass
@@ -948,9 +951,12 @@ class CustomRingKVCache(CustomKVCache):
         assert seq_len <= self.k_cache.size(
             1
         ), f"Update sequence length({seq_len}) for kv cache must be smaller than the cache size({self.k_cache.size(2)})"
-        indices = self.cache_positions_manager.calculate_positions_and_update_indices(
-            input_pos, seq_len
-        )
+        if indices is None:
+            indices = (
+                self.cache_positions_manager.calculate_positions_and_update_indices(
+                    input_pos, seq_len
+                )
+            )
         indices = indices.unsqueeze(0)
 
         return super().update(input_pos, k_val, v_val, indices)

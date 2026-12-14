@@ -30,6 +30,10 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     parse_offgraph_kv_manifest,
     ring_physical_capacity,
 )
+from executorch.backends.cuda.tests.offgraph_kv_test_utils import (
+    batched_sequence_plan,
+    BATCHED_SEQUENCE_STEPS,
+)
 
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     build_dflash_swa_mask,
@@ -65,27 +69,6 @@ def _batch(groups):
     q, k, v = (torch.cat([p[i] for p in parts], dim=2) for i in range(3))
     position = torch.cat([p[3] for p in parts])
     return seq_ids, q, k, v, position
-
-
-def _plan(seq_ids, position, columns, width, max_segments, scratch):
-    """What the runtime cache writes before a forward: each token's column,
-    and one (q_start, q_len, col, kv_end) row per run of one sequence."""
-    seq_cols = [columns[s] for s in seq_ids] + [scratch] * (width - len(seq_ids))
-    info, start = [], 0
-    positions = position.tolist()
-    while start < len(seq_ids):
-        end = start
-        while end < len(seq_ids) and seq_ids[end] == seq_ids[start]:
-            end += 1
-        info.append(
-            (start, end - start, columns[seq_ids[start]], positions[end - 1] + 1)
-        )
-        start = end
-    info += [(0, 0, 0, 0)] * (max_segments - len(info))
-    return (
-        torch.tensor(seq_cols, dtype=torch.long, device="cuda"),
-        torch.tensor(info, dtype=torch.int32, device="cuda"),
-    )
 
 
 class _Oracle:
@@ -133,17 +116,6 @@ def _max_abs_diff(actual, expected) -> float:
     return (actual.float().cpu() - expected).abs().max().item()
 
 
-# Two sequences prefilling in one step, decoding together, then one decoding
-# beside the other's chunk, then a third joining late.
-_STEPS = (
-    ((0, 0, 5), (1, 0, 3)),
-    ((0, 5, 1), (1, 3, 1)),
-    ((1, 4, 4), (0, 6, 1)),
-    ((2, 0, 6), (0, 7, 1), (1, 8, 1)),
-    ((0, 8, 1), (2, 6, 1)),
-)
-
-
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class BatchedSequenceStepTest(unittest.TestCase):
     """batched_sequence_step, fed the runtime's plan, matches the neutral op."""
@@ -155,7 +127,6 @@ class BatchedSequenceStepTest(unittest.TestCase):
         torch.manual_seed(20)
         oracle = _Oracle(4 * capacity, (window,))
         self.addCleanup(oracle.close)
-        columns = {seq: seq for seq in range(self.MAX_SEQS)}
         cols = self.MAX_SEQS + 1
         ring = window > 0
         rows = (
@@ -203,8 +174,8 @@ class BatchedSequenceStepTest(unittest.TestCase):
             kpad = torch.zeros(
                 1, N_KV_HEADS, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16
             )
-            seq_cols, seq_info = _plan(
-                seq_ids, position, columns, self.MAX_WRITE, max_segments, cols - 1
+            seq_cols, seq_info = batched_sequence_plan(
+                seq_ids, position, self.MAX_WRITE, max_segments, cols - 1
             )
             out = batched_sequence_step(
                 torch.cat([q, pad], 2),
@@ -227,10 +198,10 @@ class BatchedSequenceStepTest(unittest.TestCase):
         return k_store, rows, cols
 
     def test_sequences_see_only_their_own_history(self) -> None:
-        self._run(_STEPS, capacity=32)
+        self._run(BATCHED_SEQUENCE_STEPS, capacity=32)
 
     def test_windowed_ring_layer(self) -> None:
-        self._run(_STEPS, capacity=32, window=4)
+        self._run(BATCHED_SEQUENCE_STEPS, capacity=32, window=4)
 
     def test_ring_wrap_matches_the_oracle(self) -> None:
         # Positions past the ring rows (19) wrap; the oracle stays authoritative.
@@ -248,7 +219,7 @@ class BatchedSequenceStepTest(unittest.TestCase):
         )
 
     def test_padding_writes_only_the_scratch_column(self) -> None:
-        k_store, rows, cols = self._run(_STEPS[:1], capacity=16)
+        k_store, rows, cols = self._run(BATCHED_SEQUENCE_STEPS[:1], capacity=16)
         grid = k_store.view(rows, cols, N_KV_HEADS, HEAD_DIM)
         # Sequence 2 never ran; only row 0 of the scratch column took padding.
         self.assertFalse(grid[:, 2].any())
@@ -405,14 +376,12 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
         module = lowered.module()
         oracle = _Oracle(4 * self.CAPACITY, (0, self.WINDOW))
         self.addCleanup(oracle.close)
-        columns = {seq: seq for seq in range(self.MAX_SEQS)}
-        for groups in _STEPS:
+        for groups in BATCHED_SEQUENCE_STEPS:
             seq_ids, q, k, v, position = _batch(groups)
             flat, ring = oracle.step(seq_ids, q, k, v, position)
-            seq_cols, seq_info = _plan(
+            seq_cols, seq_info = batched_sequence_plan(
                 seq_ids,
                 position,
-                columns,
                 self.MAX_WRITE,
                 self.MAX_SEGMENTS,
                 self.MAX_SEQS,
