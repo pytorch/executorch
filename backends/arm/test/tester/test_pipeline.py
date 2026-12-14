@@ -28,7 +28,6 @@ from typing import (
 import executorch.backends.arm.test.tester.arm_tester as arm_tester_module
 
 import torch
-import tosa_serializer as ts
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
 from executorch.backends.arm.ethosu import EthosUCompileSpec
 
@@ -69,7 +68,7 @@ from executorch.exir.pass_base import ExportPass
 from executorch.exir.pass_manager import PassType
 from torch.export.graph_signature import InputKind, OutputKind
 from torchao.quantization.pt2e.quantizer import QuantizationSpec
-from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+from tosa_tools import tosa_serializer as ts
 
 DType = ts.DType
 logger = logging.getLogger(__name__)
@@ -314,6 +313,14 @@ class BasePipeline(Generic[T]):
         kwargs["pos"] = pos
 
         self.add_stage(func, *args, **kwargs)
+        return self
+
+    def dump_debug_info(
+        self,
+        debug_mode: ArmCompileSpec.DebugMode | list[ArmCompileSpec.DebugMode] | None,
+    ):
+        """Enable debug features to debug info during lowering."""
+        self.tester.dump_debug_info(debug_mode)
         return self
 
     def dump_artifact(self, stage_id: str, suffix: str | None = None):
@@ -597,7 +604,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
        is_qat: Whether to prepare the model for quantization-aware training instead of PTQ.
        use_to_edge_transform_and_lower: Selects betweeen two possible ways of lowering the module.
        custom_path : Path to dump intermediate artifacts such as tosa and pte to.
-       tosa_debug_mode: Optional debug mode for TOSA compilation.
        atol: Absolute tolerance for output comparison.
        rtol: Relative tolerance for output comparison.
        qtol: Quantization tolerance for output comparison.
@@ -623,7 +629,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
         per_channel_quantization: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -647,7 +652,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
         compile_spec = common.get_tosa_compile_spec(
             tosa_spec,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         quantizer = TOSAQuantizer(compile_spec)
         # choose 16A8W quantization config when int16 extension is requested
@@ -773,7 +777,6 @@ class TosaPipelineFP(TOSAPipeline, Generic[T]):
         run_on_tosa_ref_model: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 0,
@@ -794,7 +797,6 @@ class TosaPipelineFP(TOSAPipeline, Generic[T]):
         compile_spec = common.get_tosa_compile_spec(
             tosa_specification,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             module,
@@ -969,7 +971,6 @@ class EthosU55PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -978,7 +979,6 @@ class EthosU55PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u55_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -1028,7 +1028,6 @@ class EthosU85PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1037,7 +1036,6 @@ class EthosU85PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u85_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -1087,7 +1085,6 @@ class EthosU65PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1096,7 +1093,6 @@ class EthosU65PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u65_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -1442,7 +1438,6 @@ class VgfPipeline(BasePipeline, Generic[T]):
         per_channel_quantization: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1484,7 +1479,6 @@ class VgfPipeline(BasePipeline, Generic[T]):
             tosa_spec,
             compiler_flags=vgf_compiler_flags,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
             preserve_io_quantization=preserve_io_quantization,
             alias_buffer_mutations=alias_buffer_mutations,
         )
@@ -1632,17 +1626,17 @@ class VgfPipeline(BasePipeline, Generic[T]):
 
         forbidden_tensors = []
         for tosa_path in tosa_paths:
-            tosa_graph = TosaGraph.GetRootAsTosaGraph(tosa_path.read_bytes(), 0)
-            for region_index in range(tosa_graph.RegionsLength()):
-                region = tosa_graph.Regions(region_index)
-                for block_index in range(region.BlocksLength()):
-                    block = region.Blocks(block_index)
-                    for tensor_index in range(block.TensorsLength()):
-                        tensor = block.Tensors(tensor_index)
-                        if tensor.Type() in self.forbidden_tosa_dtypes:
+            tosa_graph = ts.TosaSerializer()
+            if not tosa_graph.deserializeFlatbuffer(tosa_path.read_bytes()):
+                raise ValueError(f"Invalid or unsupported TOSA FlatBuffer: {tosa_path}")
+            for region in tosa_graph.regions:
+                for block in region.basicBlocks:
+                    for name in block.tensors:
+                        tensor = block.tensors[name]
+                        if tensor.dtype in self.forbidden_tosa_dtypes:
                             forbidden_tensors.append(
-                                f"{tosa_path.name}: {tensor.Name().decode()} "
-                                f"({ts.DTypeNames[tensor.Type()]})"
+                                f"{tosa_path.name}: {tensor.name} "
+                                f"({ts.DTypeNames[tensor.dtype]})"
                             )
 
         if forbidden_tensors:

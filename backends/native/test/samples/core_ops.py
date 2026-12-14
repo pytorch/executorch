@@ -148,6 +148,37 @@ def _small_integers(shape, generator: torch.Generator) -> torch.Tensor:
     return torch.randint(-50, 51, shape, generator=generator).float()
 
 
+def _distinct_top(shape, generator: torch.Generator) -> torch.Tensor:
+    """Normal draws whose 32 largest values in each row are distinct integers,
+    exact in every dtype, so the top 16 hold no ties."""
+    x = torch.randn(shape, generator=generator).clamp(-4.0, 4.0)
+    rows = x.reshape(-1, shape[-1])
+    for row in rows:
+        columns = torch.randperm(shape[-1], generator=generator)[:32]
+        row[columns] = 100.0 + torch.randperm(32, generator=generator).float()
+    return x
+
+
+def _select(k: int) -> _Fn:
+    """Indices stay int64, exact past 2^11 columns in f16."""
+    return _Fn(lambda x: torch.topk(x, k))
+
+
+def _nan_select_rows() -> list[Inputs]:
+    """Rows of 8192, wide enough to select, each holding at most one NaN and
+    one infinity: eager orders tied values, NaN included, as its partial sort
+    leaves them."""
+    nan, inf = float("nan"), float("inf")
+    x = _distinct_top((3, 8192), torch.Generator().manual_seed(0))
+    x[0, 700] = nan
+    x[0, 10] = inf
+    x[1, 5] = -inf
+    x[1, 8191] = inf
+    x[2, 8191] = nan
+    x[2, 0] = -inf
+    return [(x,)]
+
+
 def _top1_ties() -> list[Inputs]:
     """Rows of 96, where eager's top 1 is the first maximum or the first NaN."""
     nan, inf = float("nan"), float("inf")
@@ -202,6 +233,15 @@ def topk_cases() -> list[Case]:
             (3, Dim("vocab", min=64, max=300)),
             sampler=_small_integers,
         ),
+        # A largest topk of rows of 8192 or more selects the k, then sorts them.
+        Case("select_vocab", _select(16), draws(1, (3, 202048), sampler=_distinct_top)),
+        chain(
+            "dynamic_select",
+            _select(8),
+            (_tokens(), Dim("vocab", min=8100, max=8300)),
+            sampler=_distinct_top,
+        ),
+        Case("nan_and_inf_select", _select(4), _nan_select_rows()),
         # MoE routing: 8 of 128 experts per token.
         Case("router", _topk(8), _permuted_rows(16, 128, 2)),
         Case("smallest", _topk(4, largest=False), _permuted_rows(4, 256, 2)),

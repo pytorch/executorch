@@ -6,6 +6,11 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file implements it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #pragma once
 
 // What every Executor over a multi-sequence cache does the same way, whatever
@@ -95,6 +100,41 @@ struct ET_EXPERIMENTAL DeviceSamplingRow {
   float coin;
 };
 
+// How a session's draws follow from its seed.
+enum class ET_EXPERIMENTAL SamplingDraws {
+  // One generator per generation, advanced by every draw.
+  kSequential,
+  // The draw for the token at position p depends only on the seed and p, so
+  // batching, chunking and speculation cannot change it. Each draw names p.
+  kPositional,
+};
+
+// Which cuts a draw at a temperature applies when top_k and top_p are set.
+enum class ET_EXPERIMENTAL SamplingCuts {
+  // Sampler's: top-k alone when it is set, else top-p.
+  kSampler,
+  // Top-k on the logits, then top-p over the renormalized top-k
+  // distribution at temperature 1, then the temperature over the tokens
+  // left, then the coin. Host draws of float logits only.
+  kTopKThenTopP,
+};
+
+// What kTopKThenTopP draws reuse from one draw to the next.
+struct ET_EXPERIMENTAL SamplingScratch {
+  std::vector<std::pair<float, Token>> candidates;
+  std::vector<float> weights;
+};
+
+// The kTopKThenTopP draw at `coin`, in [0, 1), from one row of logits.
+// `params.temperature` must be finite; at or below 0 the draw is the greedy
+// token, the first of the highest logits.
+ET_EXPERIMENTAL Token draw_top_k_then_top_p(
+    const float* logits,
+    std::int32_t vocab_size,
+    const SamplingParams& params,
+    float coin,
+    SamplingScratch& scratch);
+
 class ET_EXPERIMENTAL SessionTable {
  public:
   // `control` must outlive the table. `max_sessions` counts every resident
@@ -103,7 +143,9 @@ class ET_EXPERIMENTAL SessionTable {
       cache::BatchControl& control,
       int max_sessions,
       int max_session_tokens,
-      std::int32_t vocab_size);
+      std::int32_t vocab_size,
+      SamplingDraws draws = SamplingDraws::kSequential,
+      SamplingCuts cuts = SamplingCuts::kSampler);
   ~SessionTable();
 
   SessionTable(const SessionTable&) = delete;
@@ -149,14 +191,21 @@ class ET_EXPERIMENTAL SessionTable {
   bool abandon_verify(SessionId session);
 
   // Draws the session's token from `row` of `logits`, [rows, vocab], which
-  // the sampler reduces in place.
-  std::optional<Token>
-  sample(SessionId session, ::executorch::aten::Tensor& logits, int row);
+  // the sampler reduces in place. `position` is the drawn token's, required
+  // by kPositional draws.
+  std::optional<Token> sample(
+      SessionId session,
+      ::executorch::aten::Tensor& logits,
+      int row,
+      std::optional<Position> position = std::nullopt);
 
   // The session's next row for a device sampler. Draws the coin from the same
   // seeded generator, in the same order, as the host sampler would, so a seed
   // reproduces a generation either way; a greedy row draws none, as on host.
-  std::optional<DeviceSamplingRow> device_sampling(SessionId session);
+  // Refused under kTopKThenTopP, whose cuts a device sampler does not make.
+  std::optional<DeviceSamplingRow> device_sampling(
+      SessionId session,
+      std::optional<Position> position = std::nullopt);
   // Whether the session samples greedily (temperature 0).
   bool greedy(SessionId session) const;
 
@@ -171,16 +220,21 @@ class ET_EXPERIMENTAL SessionTable {
     SamplingParams params;
     // The device path's generator: Sampler's xorshift state, seeded alike.
     std::uint64_t rng_state = 0;
+    std::uint64_t seed = 0;
     std::optional<VerifyRange> pending_verify = std::nullopt;
     bool verify_finished = false;
   };
 
   std::optional<SessionId> publish(std::int32_t seq_id, Position position);
+  float next_draw(Session& session, Position position) const;
 
   cache::BatchControl& ctl_;
   const int max_sessions_;
   const int max_session_tokens_;
   const std::int32_t vocab_size_;
+  const SamplingDraws draws_;
+  const SamplingCuts cuts_;
+  SamplingScratch scratch_;
   SessionId next_session_ = 1;
   std::unordered_map<SessionId, Session> sessions_;
 };

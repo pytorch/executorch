@@ -6,14 +6,23 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file implements it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/speculative/speculative.h>
 
 #include <algorithm>
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
@@ -35,10 +44,12 @@ bool attempt(F&& f) {
     return f();
   } catch (const std::exception& error) {
     ET_LOG(
-        Error, "speculative: a drafter or commit call threw: %s", error.what());
+        Error,
+        "speculative: a drafter, sample or commit call threw: %s",
+        error.what());
     return false;
   } catch (...) {
-    ET_LOG(Error, "speculative: a drafter or commit call threw");
+    ET_LOG(Error, "speculative: a drafter, sample or commit call threw");
     return false;
   }
 #else
@@ -56,9 +67,12 @@ std::optional<Position> advance(Position position, size_t n) {
   return position + static_cast<Position>(n);
 }
 
-// Greedy speculative decoding over a target and a drafter. A session without
-// a drafter handle (missing) decodes plain until it closes; a drafter failure
-// only ever drops handles.
+// Speculative decoding over a target and a drafter. Drafts are greedy: a
+// draft token is accepted when the target's own draw at its position equals
+// it, which accepts it with the target's probability for it, and the first
+// draw that differs is emitted instead. A session without a drafter handle
+// (missing) decodes plain until it closes; a drafter failure only ever drops
+// handles.
 class SpeculativeExecutor final : public Executor {
  public:
   SpeculativeExecutor(
@@ -71,6 +85,9 @@ class SpeculativeExecutor final : public Executor {
         taps_(!drafter_->requirements().taps.empty()),
         committed_tokens_(drafter_->requirements().committed_tokens),
         plain_drafter_(config.plain_drafter),
+        log_stats_(config.log_stats),
+        on_stats_(std::move(config.on_stats)),
+        samples_by_position_(target_->samples_by_position()),
         max_verify_rows_(
             static_cast<size_t>(std::max(0, config.max_verify_rows))),
         max_owners_(static_cast<size_t>(std::max(1, drafter_->max_owners()))),
@@ -115,6 +132,7 @@ class SpeculativeExecutor final : public Executor {
     base_.close_session(session);
     const auto it = sessions_.find(session);
     if (it != sessions_.end()) {
+      log_stats(session, it->second);
       drop(it->second);
       sessions_.erase(it);
     }
@@ -147,6 +165,7 @@ class SpeculativeExecutor final : public Executor {
     base_.set_sampling(session, params, seed);
     const auto it = sessions_.find(session);
     if (it != sessions_.end()) {
+      log_stats(session, it->second);
       it->second.sampling = params;
       it->second.seed = seed;
     }
@@ -223,12 +242,13 @@ class SpeculativeExecutor final : public Executor {
     for (size_t i = 0; i < batch.inputs.size(); ++i) {
       const Input& input = batch.inputs[i];
       Session& session = sessions_.at(input.sid);
+      session.generated = session.generated || input.produce_output;
       // A pending token survives only an append of that same token at the
       // frontier.
       const bool speculates = input.produce_output && input.size == 1 &&
           std::holds_alternative<TokenInputPtr>(input.payload) &&
           inputs_per_session[input.sid] == 1 && session.pending &&
-          greedy(session) &&
+          drafts_for(session) &&
           drafts_within_limit(target_->frontier(input.sid)) > 0 &&
           refresh_draft(session);
       if (!speculates) {
@@ -300,6 +320,12 @@ class SpeculativeExecutor final : public Executor {
   }
 
  private:
+  struct Stats {
+    std::uint64_t proposed = 0;
+    std::uint64_t accepted = 0;
+    std::uint64_t verifies = 0;
+  };
+
   struct Session {
     std::optional<DraftHandle> draft;
     // The last emitted token, not yet in the target cache.
@@ -308,6 +334,9 @@ class SpeculativeExecutor final : public Executor {
     std::optional<std::vector<Token>> proposals;
     SamplingParams sampling;
     std::optional<std::uint64_t> seed;
+    Stats stats;
+    // An output since the last stats line.
+    bool generated = false;
   };
 
   std::optional<SessionId> publish(
@@ -353,8 +382,40 @@ class SpeculativeExecutor final : public Executor {
     return session.draft.has_value();
   }
 
+  void log_stats(SessionId sid, Session& session) {
+    if (!log_stats_ || !session.generated) {
+      return;
+    }
+    char line[256];
+    std::snprintf(
+        line,
+        sizeof(line),
+        "speculative stats: session %" PRId64 " %s proposed %" PRIu64
+        " accepted %" PRIu64 " verifies %" PRIu64 "; totals proposed %" PRIu64
+        " accepted %" PRIu64 " verifies %" PRIu64,
+        static_cast<std::int64_t>(sid),
+        greedy(session) ? "greedy" : "sampled",
+        session.stats.proposed,
+        session.stats.accepted,
+        session.stats.verifies,
+        totals_.proposed,
+        totals_.accepted,
+        totals_.verifies);
+    if (on_stats_) {
+      on_stats_(line);
+    } else {
+      ET_LOG(Info, "%s", line);
+    }
+    session.stats = {};
+    session.generated = false;
+  }
+
   bool greedy(const Session& session) const {
     return !(session.sampling.temperature > 0.0f);
+  }
+
+  bool drafts_for(const Session& session) const {
+    return samples_by_position_ || greedy(session);
   }
 
   // Whether rows [first, first + rows) of `lease` are the session's rows from
@@ -457,8 +518,8 @@ class SpeculativeExecutor final : public Executor {
   }
 
   // Runs the plain inputs, then hands every exact session its committed
-  // span while the lease is live: a greedy session that will decode next gets
-  // its proposals drafted, the rest are observed.
+  // span while the lease is live: a session that will decode next gets its
+  // proposals drafted, the rest are observed.
   bool run_plain(
       const BatchInput& batch,
       const std::vector<size_t>& slots,
@@ -567,7 +628,7 @@ class SpeculativeExecutor final : public Executor {
         drop(session);
       } else if (const int max_n =
                      drafts_within_limit(target_->frontier(entry.sid));
-                 entry.output && greedy(session) && max_n > 0) {
+                 entry.output && drafts_for(session) && max_n > 0) {
         const Token anchor = *session.pending;
         requests.emplace_back(
             entry.sid,
@@ -608,7 +669,7 @@ class SpeculativeExecutor final : public Executor {
     return true;
   }
 
-  // Verifies one group, accepts greedily per owner, commits the accepted
+  // Verifies one group, accepts per owner, commits the accepted
   // chain, and drafts the next block from the committed rows before the next
   // target call invalidates the lease.
   bool verify_group(
@@ -676,16 +737,32 @@ class SpeculativeExecutor final : public Executor {
       if (first >= logit_rows || n >= logit_rows - first) {
         return false;
       }
-      const auto argmax = [&](size_t row) {
-        const float* logits = result.logits.data() + row * vocab_;
-        return static_cast<Token>(
-            std::max_element(logits, logits + vocab_) - logits);
+      const bool argmax = greedy(sessions_.at(owner.sid));
+      // Row k predicts the token at frontier + 1 + k.
+      const auto draw = [&](size_t k) -> std::optional<Token> {
+        float* logits = result.logits.data() + (first + k) * vocab_;
+        if (argmax) {
+          return static_cast<Token>(
+              std::max_element(logits, logits + vocab_) - logits);
+        }
+        // A draw that throws fails the batch as a refused one does.
+        std::optional<Token> token;
+        attempt([&] {
+          token = target_->sample(
+              owner.sid, logits, frontiers[j] + 1 + static_cast<Position>(k));
+          return true;
+        });
+        return token;
       };
       size_t k = 0;
-      while (k < n && owner.proposals[k] == argmax(first + k)) {
-        ++k;
+      std::optional<Token> drawn = draw(0);
+      while (drawn && k < n && owner.proposals[k] == *drawn) {
+        drawn = draw(++k);
       }
-      const Token correction = argmax(first + k);
+      if (!drawn) {
+        return false;
+      }
+      const Token correction = *drawn;
       std::vector<int32_t> path(k + 1);
       std::iota(path.begin(), path.end(), 0);
       // A commit that throws fails the batch as a refused one does.
@@ -705,6 +782,13 @@ class SpeculativeExecutor final : public Executor {
       output.tokens.push_back(correction);
 
       Session& session = sessions_.at(owner.sid);
+      if (log_stats_) {
+        for (Stats* stats : {&session.stats, &totals_}) {
+          stats->proposed += n;
+          stats->accepted += k;
+          ++stats->verifies;
+        }
+      }
       session.pending = correction;
       session.proposals.reset();
       if (!refresh_draft(session)) {
@@ -774,11 +858,15 @@ class SpeculativeExecutor final : public Executor {
   const bool taps_;
   const bool committed_tokens_;
   const bool plain_drafter_;
+  const bool log_stats_;
+  const std::function<void(const std::string&)> on_stats_;
+  const bool samples_by_position_;
   const size_t max_verify_rows_;
   const size_t max_owners_;
   const size_t max_rows_;
   const size_t vocab_;
   int n_draft_ = 0;
+  Stats totals_;
   // Every verify writes here, so a target can reuse its logits' storage.
   VerifyResult verified_;
   std::unordered_map<SessionId, Session> sessions_;
@@ -789,6 +877,8 @@ class SpeculativeExecutor final : public Executor {
 std::unique_ptr<Executor> make_speculative_executor(
     std::unique_ptr<SpeculativeTarget> target,
     std::unique_ptr<Drafter> drafter,
+    // A config is copied once per executor, when it is built.
+    // @lint-ignore CLANGTIDY performance-unnecessary-value-param
     SpeculativeConfig config) {
   if (!target || !drafter) {
     return nullptr;

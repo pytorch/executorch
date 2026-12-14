@@ -110,9 +110,11 @@ std::string describe(const BaseLimits& limits) {
 }
 
 // Checks that the base returns selected logits and that its llm annotations
-// name, as activations, every value the draft taps, which together are as
-// wide as a draft context row; then that it has the draft's vocabulary,
-// and room for a block in one call. Returns the base's limits.
+// name, as activations, every value the draft taps, each hidden rows
+// [1, rows, width] whose bound holds a row for each token of the base's
+// widest call, together as wide as a draft context row; then that it has the
+// draft's vocabulary, and room for a block in one call. Returns the base's
+// limits.
 BaseLimits check_base(
     const NativeExecutorConfig& base,
     const DraftFacts& draft) {
@@ -132,6 +134,7 @@ BaseLimits check_base(
         "taps",
         std::string("the base has no llm annotations: ") + error.what());
   }
+  const int64_t step_tokens = max_step_tokens(method);
   int64_t width = 0;
   for (const std::string& tap : draft.taps) {
     AnnotatedValue value;
@@ -148,9 +151,19 @@ BaseLimits check_base(
     }
     const std::vector<int64_t>& sizes =
         method.graph.value(value.value_id).tensor_meta().sizes;
-    if (sizes.empty()) {
+    if (sizes.size() != 3 || sizes[0] != 1) {
       throw NativeDFlashPairingError(
-          "hidden_width", "the base's " + tap + " is a scalar, not rows");
+          "hidden_width",
+          "the base's " + tap + " has " + std::to_string(sizes.size()) +
+              " dimensions, not hidden rows [1, rows, width]");
+    }
+    // Bounds that rows of the calls' sizes can meet are checked at the call.
+    if (sizes[1] < step_tokens) {
+      throw NativeDFlashPairingError(
+          "hidden_rows",
+          "the base's " + tap + " holds at most " + std::to_string(sizes[1]) +
+              " rows a call; its calls take up to " +
+              std::to_string(step_tokens) + " tokens, a row each");
     }
     width += sizes.back();
   }
@@ -192,7 +205,7 @@ BaseLimits check_base(
       .session_tokens = base.max_session_tokens > 0
           ? base.max_session_tokens
           : static_cast<batching::Position>(context),
-      .step_tokens = static_cast<size_t>(max_step_tokens(method))};
+      .step_tokens = static_cast<size_t>(step_tokens)};
 }
 
 struct Pairing {

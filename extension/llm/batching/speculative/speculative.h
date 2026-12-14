@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -135,6 +136,19 @@ class ET_EXPERIMENTAL SpeculativeTarget {
     return 0;
   }
   virtual int32_t vocab_size() const = 0;
+
+  // Whether sample() draws as the target's plain decode does, from the
+  // session's seed and the drawn token's position alone. Only then do
+  // sessions with a temperature speculate.
+  virtual bool samples_by_position() const {
+    return false;
+  }
+  // Draws the session's token at `position` from one verify row of
+  // `vocab_size()` logits, which it may overwrite.
+  virtual std::optional<Token>
+  sample(SessionId /*sid*/, float* /*logits*/, Position /*position*/) {
+    return std::nullopt;
+  }
 };
 
 // What a drafter needs from its target; read when the pair is built.
@@ -222,11 +236,21 @@ struct ET_EXPERIMENTAL SpeculativeConfig {
   // limit. Each of S sessions drafts at most max_verify_rows / S - 1, and
   // decodes plain that step when that is below 1.
   int max_verify_rows = 0;
+  // Diagnostic only: when a session's generation that produced output ends
+  // (its next set_sampling or close), logs its draft tokens proposed and
+  // accepted, its verify steps, whether it was greedy, and the running
+  // totals; a generation that never verifies logs zeros.
+  bool log_stats = false;
+  // Receives each log_stats line; unset, the line goes to ET_LOG(Info),
+  // which a build may compile out.
+  std::function<void(const std::string&)> on_stats;
 };
 
 ET_EXPERIMENTAL std::unique_ptr<Executor> make_speculative_executor(
     std::unique_ptr<SpeculativeTarget> target,
     std::unique_ptr<Drafter> drafter,
+    // A config is copied once per executor, when it is built.
+    // @lint-ignore CLANGTIDY performance-unnecessary-value-param
     SpeculativeConfig config);
 
 } // namespace speculative

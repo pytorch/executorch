@@ -94,6 +94,7 @@ def define_arm_tests():
         "misc/test_arm_runner_server.py",
         "misc/test_version_xfail.py",
         "misc/test_compile_spec.py",
+        "misc/test_runner_utils.py",
         "misc/test_conv1d_activation_partitioning.py",
         "misc/test_diff_pte.py",
         "misc/test_parse_ethosu_delegate_metadata.py",
@@ -104,6 +105,8 @@ def define_arm_tests():
         # "misc/test_evaluate_model.py",
         "misc/test_pass_pipeline_config.py",
         "misc/test_pool_padding_lowering.py",
+        "misc/test_process_node.py",
+        "misc/test_reshape_permute_5d_regression.py",
         "misc/test_tosa_constant_pool.py",
         "misc/test_tosa_mx_tensor.py",
         "misc/test_tosa_operator_support.py",
@@ -114,6 +117,7 @@ def define_arm_tests():
         "misc/tosa_dialect/test_tosa_dialect_mxfp_conv2d.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_linear.py",
         "misc/tosa_dialect/test_tosa_resize.py",
+        "misc/tosa_dialect/test_tosa_shape_node_visitors.py",
         "misc/tosa_dialect/test_tosa_spec.py",
         "misc/test_bn_relu_folding_qat.py",
         "misc/test_custom_partition.py",
@@ -150,6 +154,8 @@ def define_arm_tests():
     for test_file in test_files:
         test_file_name = paths.basename(test_file)
         test_name = test_file_name.replace("test_", "").replace(".py", "")
+        if test_file == "misc/test_runner_utils.py":
+            test_name = "runner_utils_test"
         preload_custom_sdpa = test_file == "passes/test_rewrite_custom_sdpa_to_tosa_custom_pass.py"
         test_env = {
             "TEST_RUNTIME_IS_NOT_OSS": "1" if not runtime.is_oss else "0",
@@ -195,6 +201,7 @@ def define_arm_tests():
             ] if test_file in (
                 "misc/test_tosa_mx_tensor.py",
                 "misc/tosa_dialect/test_data_layout_ops.py",
+                "misc/tosa_dialect/test_tosa_resize.py",
             ) else []) + ([
                 "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
             ] if preload_custom_sdpa else []) + ([
@@ -217,7 +224,6 @@ def define_arm_tests():
                 "fbsource//third-party/pypi/pytest:pytest",
                 "fbsource//third-party/pypi/parameterized:parameterized",
                 "fbsource//third-party/tosa_tools:serializer",
-                "fbsource//third-party/tosa_tools:tosa",
                 "fbsource//third-party/tosa_tools:tosa_reference_model",
             ] + ([
                 # Needed only by the OSS-only public API manifest tests above.
@@ -295,7 +301,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_neural_statistics_test",
-            srcs = ["vgf_neural_statistics_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_neural_statistics_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",
@@ -312,7 +318,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_shape_utils_test",
-            srcs = ["vgf_shape_utils_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_shape_utils_test.cpp"],
             deps = [
                 "//executorch/backends/arm/runtime:vgf_backend",
             ],
@@ -321,7 +327,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_vulkan_features_test",
-            srcs = ["vgf_vulkan_features_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_vulkan_features_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",
@@ -336,7 +342,7 @@ def define_arm_tests():
     if not runtime.is_oss and _ENABLE_VGF:
         runtime.cxx_test(
             name = "vgf_zero_copy_test",
-            srcs = ["vgf_zero_copy_test.cpp"],
+            srcs = ["//executorch/backends/arm/runtime:vgf_zero_copy_test.cpp"],
             compiler_flags = [
                 "-DUSE_VULKAN_WRAPPER",
                 "-DUSE_VULKAN_VOLK",

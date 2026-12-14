@@ -45,6 +45,13 @@ DEFINE_int32(
     0,
     "Native backend: rows every DFlash session of a step verifies together, "
     "each drafting at most its share less one; zero: no limit");
+DEFINE_bool(
+    dflash_stats,
+    false,
+    "Native backend, diagnostic only: for each DFlash generation that "
+    "produces output, print its draft tokens proposed and accepted, its "
+    "verify steps and the running totals to stderr, at the session's next "
+    "generation or close");
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");
 DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
@@ -58,7 +65,8 @@ DEFINE_string(backend, "native", "Executor backend");
 DEFINE_string(
     native_device,
     "cpu",
-    "Native backend ggml device: cpu, or gpu with a ggml GPU backend built");
+    "Native ggml device: cpu, gpu[:index], or a backend selector such as "
+    "cuda:0 or rocm:0");
 DEFINE_string(
     native_kv_dtype,
     "auto",
@@ -92,6 +100,16 @@ DEFINE_bool(
     false,
     "Native backend, testing only: require F32 off-graph attention inputs "
     "(ggml CPU with an FP32 cache)");
+DEFINE_string(
+    backend_dir,
+    "",
+    "Native backend: directory a ggml built to load its backends at runtime "
+    "loads them from; empty uses this executable's directory");
+DEFINE_bool(
+    native_list_devices,
+    false,
+    "Native backend: print ggml's devices, and why any backend has none, as "
+    "one JSON line, then exit; the status is nonzero without a CPU device");
 DEFINE_int32(max_sessions, 4, "Maximum logical sessions");
 DEFINE_int32(
     max_session_tokens,
@@ -133,7 +151,8 @@ DEFINE_uint64(eos_id, 200001, "Additional EOS token ID (never eom)");
 
 namespace executorch::extension::llm {
 std::unique_ptr<MuseGlimmerBatchingRuntime>
-create_muse_glimmer_batching_runtime() {
+create_muse_glimmer_batching_runtime(
+    std::optional<int> offgraph_initial_capacity) {
 #ifdef EXECUTORCH_BUILD_NATIVE
   executorch::runtime::runtime_init();
 #endif
@@ -144,9 +163,11 @@ create_muse_glimmer_batching_runtime() {
           "native_cpu_threads",
           "native_dequantize_weight_only_for_testing",
           "native_f32_attention_kv_for_testing",
+          "backend_dir",
           "dflash_draft",
           "dflash_on_cpu",
-          "dflash_max_verify_rows"}) {
+          "dflash_max_verify_rows",
+          "dflash_stats"}) {
       if (!gflags::GetCommandLineFlagInfoOrDie(flag).is_default) {
         throw std::invalid_argument(
             std::string("--") + flag + " requires --backend=native");
@@ -248,6 +269,7 @@ create_muse_glimmer_batching_runtime() {
   backend.dflash_draft_path = FLAGS_dflash_draft;
   backend.dflash_on_cpu = FLAGS_dflash_on_cpu;
   backend.dflash_max_verify_rows = FLAGS_dflash_max_verify_rows;
+  backend.dflash_stats = FLAGS_dflash_stats;
   backend.native_device = FLAGS_native_device;
   backend.native_kv_dtype = FLAGS_native_kv_dtype;
   backend.kv_storage = kv_storage;
@@ -259,6 +281,8 @@ create_muse_glimmer_batching_runtime() {
       FLAGS_native_dequantize_weight_only_for_testing;
   backend.native_f32_attention_kv_for_testing =
       FLAGS_native_f32_attention_kv_for_testing;
+  backend.native_backend_dir = FLAGS_backend_dir;
+  backend.offgraph_initial_capacity = offgraph_initial_capacity;
   auto created = create_muse_glimmer_backend(backend);
   if (!created.ok())
     throw std::runtime_error(

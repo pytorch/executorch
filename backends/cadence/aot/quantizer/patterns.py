@@ -11,6 +11,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Union
 
+# Registers torch.ops.cadence.split_gru, used in a partition_types.
+import executorch.backends.cadence.aot.ops_registrations  # noqa: F401
+
 import torch
 from executorch.backends.cadence.aot.compiler_utils import get_shape
 from executorch.backends.cadence.aot.pass_utils import get_arg, replace_with_op
@@ -1771,6 +1774,141 @@ class MixedW8A32Conv2dPattern(MixedW8A32TransposeConv2dPattern):
 
     def replacement_op(self) -> OpOverload:
         return torch.ops.cadence.quantized_w8a32_conv2d.default
+
+
+class MixedW8A32LayerNormPattern(QuantizationPattern):
+    def partition_types(self) -> List[OpOverload]:
+        return [torch.ops.aten.layer_norm.default]
+
+    def get_anchors(
+        self, gm: fx.GraphModule, fused_partition: List[fx.GraphModule]
+    ) -> Tuple[PartitionAnchors, fx.Node]:
+        layer_norm_node = fused_partition[0].nodes[-1]
+        if not self.is_supported(layer_norm_node):
+            return (PartitionAnchors(empty=True), layer_norm_node)
+        return (
+            PartitionAnchors(
+                inputs=[],
+                weights=[(layer_norm_node, 2)],
+                biases=[(layer_norm_node, 3)],
+                output=[],
+                others=[(layer_norm_node, 0)],
+            ),
+            layer_norm_node,
+        )
+
+    def is_supported(self, layer_norm_node: fx.Node) -> bool:
+        """Whether the fused kernel computes this node exactly."""
+        if len(layer_norm_node.args) < 4:
+            return False
+
+        if layer_norm_node.args[2] is None or layer_norm_node.args[3] is None:
+            return False
+
+        # The kernel normalizes over a SIMD-aligned last dim with the default
+        # epsilon.
+        normalized_shape = layer_norm_node.args[1]
+        if len(normalized_shape) != 1 or normalized_shape[0] % 4 != 0:
+            return False
+        if layer_norm_node.kwargs or (
+            len(layer_norm_node.args) > 4 and layer_norm_node.args[4] != 1e-5
+        ):
+            return False
+
+        inputs = layer_norm_node.args[0]
+        if not isinstance(inputs, fx.Node) or "tensor_meta" not in inputs.meta:
+            return False
+        return inputs.meta["tensor_meta"].dtype == torch.float32
+
+    def replacement_op(self) -> OpOverload:
+        return torch.ops.cadence.quantized_w8a32_layernorm.default
+
+    def fuse(self, gm: fx.GraphModule, anchor_node: fx.Node) -> fx.Node | None:
+        if not self.is_supported(anchor_node):
+            return None
+        _arg2 = anchor_node.args[2]
+        dq_weight = (
+            _arg2
+            if isinstance(_arg2, fx.Node) and _arg2.target == DQ_PER_TENSOR
+            else None
+        )
+        _arg3 = anchor_node.args[3]
+        dq_bias = (
+            _arg3
+            if isinstance(_arg3, fx.Node) and _arg3.target == DQ_PER_TENSOR
+            else None
+        )
+        if dq_weight is None or dq_bias is None:
+            return None
+        args = (
+            anchor_node.args[0],
+            get_arg(dq_weight, "input", fx.Node),
+            get_arg(dq_weight, "scale", float),
+            get_arg(dq_bias, "input", fx.Node),
+            get_arg(dq_bias, "scale", float),
+        )
+        return replace_with_op(
+            gm, anchor_node, self.replacement_op(), args, {}, anchor_node
+        )
+
+
+class MixedW8A32SplitGruPattern(QuantizationPattern):
+    def partition_types(self) -> List[OpOverload]:
+        return [torch.ops.cadence.split_gru.default]
+
+    def get_anchors(
+        self, gm: fx.GraphModule, fused_partition: List[fx.GraphModule]
+    ) -> Tuple[PartitionAnchors, fx.Node]:
+        node = fused_partition[0].nodes[-1]
+        if not self.is_supported(node):
+            return (PartitionAnchors(empty=True), node)
+        return (
+            PartitionAnchors(
+                inputs=[],
+                weights=[(node, 2), (node, 3), (node, 6), (node, 7)],
+                biases=[(node, 4), (node, 5), (node, 8), (node, 9)],
+                output=[],
+                others=[(node, 0), (node, 1)],
+            ),
+            node,
+        )
+
+    def is_supported(self, node: fx.Node) -> bool:
+        # split_gru positional args:
+        #   0: inputs        1: hidden
+        #   2: w_i_0         3: w_h_0    4: b_i_0   5: b_h_0
+        #   6: w_i_1         7: w_h_1    8: b_i_1   9: b_h_1
+        # The kernel runs a single fp32 frame (batch 1, seq 1), and the input
+        # and hidden sizes of each of the 2 splits must be multiples of 4 (SIMD).
+        for idx in (0, 1):
+            tensor_meta = node.args[idx].meta.get("tensor_meta", None)
+            if (
+                tensor_meta is None
+                or tensor_meta.dtype != torch.float32
+                or tensor_meta.shape[-1] % 8 != 0
+            ):
+                return False
+        return all(dim == 1 for dim in node.args[0].meta["tensor_meta"].shape[:-1])
+
+    def replacement_op(self) -> OpOverload:
+        return torch.ops.cadence.quantized_w8a32_split_gru.default
+
+    def fuse(self, gm: fx.GraphModule, anchor_node: fx.Node) -> fx.Node | None:
+        if not self.is_supported(anchor_node):
+            return None
+        quantized_args = []
+        for dq in anchor_node.args[2:]:
+            if not isinstance(dq, fx.Node) or dq.target != DQ_PER_TENSOR:
+                return None
+            quantized_args += [
+                get_arg(dq, "input", fx.Node),
+                get_arg(dq, "scale", float),
+            ]
+        num_splits = 2
+        args = (*anchor_node.args[:2], *quantized_args, num_splits)
+        return replace_with_op(
+            gm, anchor_node, self.replacement_op(), args, {}, anchor_node
+        )
 
 
 class RmsNormPattern(QuantizationPattern):

@@ -4,6 +4,11 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file tests it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/backends/native/llm/batching/native_executor.h>
 
 #include <algorithm>
@@ -54,10 +59,12 @@ class NativeExecutorTest : public ::testing::Test {
     ASSERT_TRUE(executor_->initialize());
   }
 
-  batching::SessionId open() {
+  batching::SessionId open(
+      const batching::SamplingParams& params = {},
+      uint64_t seed = 0) {
     const auto session = executor_->open_session();
     EXPECT_TRUE(session.has_value());
-    executor_->set_sampling(*session, batching::SamplingParams{}, 0);
+    executor_->set_sampling(*session, params, seed);
     return *session;
   }
 
@@ -88,11 +95,13 @@ class NativeExecutorTest : public ::testing::Test {
     return tokens;
   }
 
-  // Greedy tokens after `prompt`, decoding `steps` more, in a session alone.
+  // Tokens after `prompt`, decoding `steps` more, in a session alone.
   std::vector<Token> generate_alone(
       const std::vector<Token>& prompt,
-      int steps) {
-    const batching::SessionId session = open();
+      int steps,
+      const batching::SamplingParams& params = {},
+      uint64_t seed = 0) {
+    const batching::SessionId session = open(params, seed);
     std::vector<Token> tokens = step({input(session, prompt, 0)});
     for (int i = 1; i < steps; ++i) {
       tokens.push_back(step({input(
@@ -490,6 +499,49 @@ TEST(NativeExecutorCreateTest, DoesNotRetryFailedInitialization) {
   EXPECT_FALSE(executor.initialize());
   EXPECT_FALSE(executor.initialize());
   EXPECT_EQ(host.compile_attempts, 1);
+}
+
+TEST(NativeExecutorCreateTest, PresizedCompileFailureNamesRowsAndDoesNotRetry) {
+  const char* path = std::getenv("ET_NATIVE_BATCHING_PTN");
+  if (path == nullptr) {
+    GTEST_SKIP() << "ET_NATIVE_BATCHING_PTN is unset";
+  }
+  executorch::runtime::runtime_init();
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  static const auto registered = cache::CacheFactory::global().register_builder(
+      "presized-failure-test",
+      cache::kind::kBatched,
+      [](const cache::CacheGeometry& geometry, const cache::CacheConfig& cfg) {
+        EXPECT_EQ(cfg.initial_capacity, cfg.capacity);
+        EXPECT_EQ(cfg.capacity, 1024);
+        return std::make_shared<DtypeRecordingCache>(geometry, cfg);
+      });
+  ASSERT_EQ(registered, executorch::runtime::Error::Ok);
+  int default_queries = 0;
+  int resolved_dtype = -1;
+  auto created = ptn::NativeExecutor::create(
+      {.model_path = path,
+       .make_host =
+           [&] {
+             return std::make_unique<DtypeTestHost>(
+                 default_queries, resolved_dtype);
+           },
+       .cache_backend_id = "presized-failure-test",
+       .max_sessions = 4,
+       .max_session_tokens = 256,
+       .offgraph_initial_capacity = 1024});
+  ASSERT_TRUE(created.ok());
+  auto& executor = *created.get();
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(executor.initialize());
+  EXPECT_FALSE(executor.initialize());
+  const auto diagnostic = testing::internal::GetCapturedStderr();
+  EXPECT_NE(
+      diagnostic.find("startup with 1024 initial off-graph K/V rows failed: "
+                      "dtype test only creates the context"),
+      std::string::npos);
+  EXPECT_EQ(
+      static_cast<DtypeTestHost&>(executor.engine_host()).compile_attempts, 1);
 }
 
 TEST(NativeExecutorCreateTest, RefusesUnsupportedExecutionPolicy) {
@@ -1088,6 +1140,31 @@ TEST(NativeExecutorCreateTest, ForwardsQuantizedCacheOptions) {
 }
 
 // Two sessions decoded in one batch give each the tokens it gets alone.
+// A step no wider than the widest before it keeps the decode logits storage,
+// and a narrower step samples only its own rows.
+TEST_F(NativeExecutorTest, DecodeStepsReuseTheirLogitsStorage) {
+  const std::vector<Token> a = {3, 14, 15, 92, 65};
+  const std::vector<Token> b = {27, 18, 28};
+  const auto length_a = static_cast<batching::Position>(a.size());
+  const auto length_b = static_cast<batching::Position>(b.size());
+  const std::vector<Token> want_a = generate_alone(a, 3);
+  const std::vector<Token> want_b = generate_alone(b, 2);
+
+  const batching::SessionId sa = open();
+  const batching::SessionId sb = open();
+  const std::vector<Token> first = step({input(sa, a, 0), input(sb, b, 0)});
+  const float* storage = executor_->decode_logits_data();
+  ASSERT_NE(storage, nullptr);
+  const Token second_a = step({input(sa, {first[0]}, length_a)})[0];
+  EXPECT_EQ(executor_->decode_logits_data(), storage);
+  const std::vector<Token> both = step(
+      {input(sa, {second_a}, length_a + 1), input(sb, {first[1]}, length_b)});
+  EXPECT_EQ(executor_->decode_logits_data(), storage);
+
+  EXPECT_EQ((std::vector<Token>{first[0], second_a, both[0]}), want_a);
+  EXPECT_EQ((std::vector<Token>{first[1], both[1]}), want_b);
+}
+
 TEST_F(NativeExecutorTest, BatchedSessionsMatchSessionsAlone) {
   const std::vector<Token> a = {3, 14, 15, 92, 65};
   const std::vector<Token> b = {27, 18, 28};
@@ -1110,6 +1187,79 @@ TEST_F(NativeExecutorTest, BatchedSessionsMatchSessionsAlone) {
   }
   EXPECT_EQ(got_a, want_a);
   EXPECT_EQ(got_b, want_b);
+}
+
+// A seeded sampled session draws the same tokens alone, batched beside
+// another, with its prompt chunked, and from verify rows sampled at their
+// positions.
+TEST_F(NativeExecutorTest, SampledDrawsDependOnlyOnTheSeedAndPosition) {
+  const batching::SamplingParams hot{
+      .temperature = 1.0f, .top_p = 0.95f, .top_k = 64};
+  const std::vector<Token> prompt = tokens(9, 4);
+  const auto length = static_cast<batching::Position>(prompt.size());
+  const std::vector<Token> want = generate_alone(prompt, 6, hot, 11);
+  EXPECT_NE(generate_alone(prompt, 6, hot, 12), want);
+
+  const batching::SessionId session = open(hot, 11);
+  const batching::SessionId other = open(hot, 5);
+  batching::Input head =
+      input(session, {prompt.begin(), prompt.begin() + 4}, 0);
+  head.produce_output = false;
+  batching::BatchOutput out;
+  ASSERT_TRUE(executor_->execute(
+      batching::BatchInput{
+          {head,
+           input(other, tokens(3, 9), 0),
+           input(session, {prompt.begin() + 4, prompt.end()}, 4)}},
+      out));
+  ASSERT_TRUE(out.outputs.at(2).has_value());
+  std::vector<Token> got = {out.outputs[2]->tokens.at(0)};
+  for (batching::Position i = 1; i < 3; ++i) {
+    got.push_back(step(
+        {input(other, {7}, 2 + i),
+         input(session, {got.back()}, length + i - 1)})[1]);
+  }
+  EXPECT_EQ(got, std::vector<Token>(want.begin(), want.begin() + 3));
+
+  namespace spec = batching::speculative;
+  spec::VerifyResult verify;
+  ASSERT_TRUE(
+      executor_->verify({{session, want[2], {want[3], want[4]}, {}}}, verify));
+  const size_t vocab = executor_->vocab_size();
+  // Out of order and one row twice: each draw is its position's.
+  for (const size_t k : std::initializer_list<size_t>{2, 0, 1, 0}) {
+    std::vector<float> row(
+        verify.logits.begin() + k * vocab,
+        verify.logits.begin() + (k + 1) * vocab);
+    EXPECT_EQ(
+        executor_->sample(
+            session,
+            row.data(),
+            length + 3 + static_cast<batching::Position>(k)),
+        want[3 + k])
+        << k;
+  }
+  EXPECT_TRUE(executor_->samples_by_position());
+  EXPECT_TRUE(executor_->commit(session, {}));
+}
+
+// Native cuts top-k, then top-p. With top_k 4 and top_p 0.25 the nucleus of
+// these logits is token 1 alone (0.29 of the top-4 mass); top-k alone, the
+// default Sampler's cuts, would draw tokens 2 to 4 about 71% of the time.
+TEST_F(NativeExecutorTest, DrawsCutTopKThenTopP) {
+  const size_t vocab = executor_->vocab_size();
+  ASSERT_GT(vocab, 4u);
+  std::vector<float> logits(vocab, -30.0f);
+  logits[1] = 1.0f;
+  logits[2] = 0.9f;
+  logits[3] = 0.8f;
+  logits[4] = 0.7f;
+  const batching::SessionId session =
+      open({.temperature = 1.0f, .top_p = 0.25f, .top_k = 4}, 5);
+  for (batching::Position p = 0; p < 200; ++p) {
+    std::vector<float> row = logits;
+    ASSERT_EQ(executor_->sample(session, row.data(), p), Token{1}) << p;
+  }
 }
 
 // A clone continues exactly as its source does, and a prompt wider than the

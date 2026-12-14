@@ -25,6 +25,7 @@ from executorch.exir._serialize.data_serializer import DataSerializer
 from executorch.exir._warnings import experimental
 from executorch.exir.backend.partitioner import Partitioner
 from executorch.exir.capture._config import EdgeCompileConfig, ExecutorchBackendConfig
+from executorch.exir.constant_inputs import EDGE_LIFTED_TENSOR_CONSTANT_META
 from executorch.exir.delegate import executorch_call_delegate, is_lowered_module
 from executorch.exir.emit import emit_program, EmitterOutput
 from executorch.exir.emit._emitter import _DelegateDebugIdentifierMap
@@ -269,16 +270,23 @@ def _lift_constant_get_attr_node(
     first_user_input: Optional[torch.fx.Node],
     fake_mode,
     buffers: list[str],
+    reserved_names: set[str],
 ) -> Optional[InputSpec]:
     constant_tensor = getattr(ep.graph_module, node.target)
     if not isinstance(constant_tensor, torch.Tensor):
         return None
 
-    constant_tensor_fqn = f"_lifted_tensor_constant{len(buffers)}"
+    index = len(buffers)
+    constant_tensor_fqn = f"_lifted_tensor_constant{index}"
+    while constant_tensor_fqn in reserved_names:
+        index += 1
+        constant_tensor_fqn = f"_lifted_tensor_constant{index}"
+    reserved_names.add(constant_tensor_fqn)
     with ep.graph.inserting_before(first_user_input):
         const_placeholder_node = ep.graph.placeholder(constant_tensor_fqn)
         for k, v in node.meta.items():
             const_placeholder_node.meta[k] = v
+        const_placeholder_node.meta[EDGE_LIFTED_TENSOR_CONSTANT_META] = True
         if fake_mode is not None:
             const_placeholder_node.meta["val"] = fake_mode.from_tensor(
                 constant_tensor, static_shapes=True
@@ -322,11 +330,20 @@ def lift_constant_tensor_pass(ep):
     Takes an ExportedProgram and returns the ExportedProgram modified in-place,
     with the constant tensors as buffers.
     """
-    if len([node for node in ep.graph.nodes if node.op == "placeholder"]) == 0:
+    placeholder_targets = {
+        node.target for node in ep.graph.nodes if node.op == "placeholder"
+    }
+    if not placeholder_targets:
         return ep
 
     graph_signature = ep.graph_signature
     buffers = list(graph_signature.buffers)
+    # A lifted buffer is a top-level attribute; it must not shadow a submodule.
+    reserved_names = placeholder_targets | {
+        fqn.partition(".")[0]
+        for state in (ep.state_dict, ep.constants)
+        for fqn in state
+    }
 
     fake_mode = _detect_fake_mode_from_gm(ep.graph_module)
 
@@ -339,7 +356,7 @@ def lift_constant_tensor_pass(ep):
         if node.op != "get_attr":
             continue
         lifted_input_spec = _lift_constant_get_attr_node(
-            ep, node, first_user_input, fake_mode, buffers
+            ep, node, first_user_input, fake_mode, buffers, reserved_names
         )
         if lifted_input_spec is not None:
             lifted_constants.append(lifted_input_spec)

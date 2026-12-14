@@ -6,14 +6,21 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file tests it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/runner.h>
 #include <executorch/extension/llm/batching/speculative/speculative.h>
+#include <executorch/extension/llm/sampler/sampler.h>
 #include <executorch/runtime/platform/assert.h>
 #include <executorch/runtime/platform/log.h>
 #include <executorch/runtime/platform/runtime.h>
 
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <functional>
 #include <future>
@@ -26,6 +33,8 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+// Reported here for the fixture config copied once per executor below.
+// @lint-ignore CLANGTIDY performance-unnecessary-value-param
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -68,6 +77,15 @@ batching::Token sampled_token(
     std::uint64_t seed) {
   return (next_token(prefix) + 1 + (seed + prefix.size()) % (kVocab - 1)) %
       kVocab;
+}
+
+// SplitMix64 of (seed, n): one draw's generator state, never zero.
+std::uint64_t draw_state(std::uint64_t seed, std::uint64_t n) {
+  std::uint64_t z = seed + 0x9e3779b97f4a7c15ull * (n + 1);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  z ^= z >> 31;
+  return z == 0 ? 1 : z;
 }
 
 std::vector<batching::Token> greedy(
@@ -129,7 +147,10 @@ class ToyTarget : public speculative::SpeculativeTarget {
   struct Sequence {
     std::vector<batching::Token> history;
     float temperature = 0.0f;
+    batching::SamplingParams params;
     std::uint64_t seed = 0;
+    // Draws so far, for sequential_draws.
+    std::uint64_t draws = 0;
     // Rows the last verify wrote past the frontier, until commit.
     std::vector<batching::Token> verified;
   };
@@ -275,7 +296,18 @@ class ToyTarget : public speculative::SpeculativeTarget {
       std::vector<batching::Token> prefix = sequence.history;
       for (size_t i = 0; i < sequence.verified.size(); ++i) {
         prefix.push_back(sequence.verified[i]);
-        out.logits[tap_tokens.size() * kVocab + next_token(prefix)] = 1.0f;
+        float* row = out.logits.data() + tap_tokens.size() * kVocab;
+        if (shape.empty()) {
+          row[next_token(prefix)] = 1.0f;
+        } else {
+          auto logits = shaped_logits(prefix);
+          std::copy(logits.begin(), logits.end(), row);
+          if (eager_draws && sequence.temperature > 0.0f) {
+            const auto position = to_position(sequence.history.size() + i + 1);
+            eager_[{owners[j].sid, position}] =
+                draw(sequence, logits.data(), position);
+          }
+        }
         map.push_back(
             {j,
              owners[j].sid,
@@ -349,6 +381,45 @@ class ToyTarget : public speculative::SpeculativeTarget {
     return kVocab;
   }
 
+  bool samples_by_position() const override {
+    return !shape.empty();
+  }
+
+  std::optional<batching::Token> sample(
+      batching::SessionId sid,
+      float* logits,
+      batching::Position position) override {
+    const auto it = sequences.find(sid);
+    if (it == sequences.end() || shape.empty()) {
+      return std::nullopt;
+    }
+#if ET_HAS_EXCEPTIONS
+    if (throw_sample && *throw_sample == sid) {
+      throw std::runtime_error("toy sample failure");
+    }
+#endif
+    if (eager_draws) {
+      const auto drawn = eager_.find({sid, position});
+      if (drawn == eager_.end()) {
+        return std::nullopt;
+      }
+      return drawn->second;
+    }
+    return draw(it->second, logits, position);
+  }
+
+  // Logits a shape rotated to peak at next_token(prefix); the same for a
+  // prefix whatever call computes them.
+  std::vector<float> shaped_logits(
+      const std::vector<batching::Token>& prefix) const {
+    std::vector<float> logits(kVocab);
+    const batching::Token peak = next_token(prefix);
+    for (batching::Token j = 0; j < kVocab; ++j) {
+      logits[(peak + j) % kVocab] = shape[j];
+    }
+    return logits;
+  }
+
   int verify_calls() const {
     int total = 0;
     for (const auto& [sid, n] : verifies) {
@@ -365,6 +436,8 @@ class ToyTarget : public speculative::SpeculativeTarget {
   // Refuses this session's non-empty commits.
   std::optional<batching::SessionId> fail_commit;
   std::optional<batching::SessionId> throw_commit;
+  // Throws from every draw of this session's rows.
+  std::optional<batching::SessionId> throw_sample;
   std::optional<batching::SessionId> stick_on_verify;
   std::set<batching::SessionId> stuck;
   // Refuses every verify before writing anything.
@@ -375,6 +448,14 @@ class ToyTarget : public speculative::SpeculativeTarget {
   bool short_lease = false;
   // Reports the first owner's rows at an offset whose logits would wrap.
   bool wrapping_first_row = false;
+  // kVocab logits by distance from next_token(prefix), largest first; set,
+  // the target samples by position from shaped_logits.
+  std::vector<float> shape;
+  // Control: draws follow a per-session counter instead of the position.
+  bool sequential_draws = false;
+  // Draws every sampled verify row when it verifies, as a sampler of all rows
+  // at once would; sample() returns those draws.
+  bool eager_draws = false;
 
   std::map<batching::SessionId, Sequence> sequences;
   std::map<batching::SessionId, int> verifies;
@@ -388,10 +469,30 @@ class ToyTarget : public speculative::SpeculativeTarget {
   int refused_verifies = 0;
 
  private:
-  batching::Token produce(const Sequence& sequence) const {
-    return sequence.temperature > 0.0f
-        ? sampled_token(sequence.history, sequence.seed)
-        : next_token(sequence.history);
+  std::map<std::pair<batching::SessionId, batching::Position>, batching::Token>
+      eager_;
+
+  batching::Token produce(Sequence& sequence) {
+    if (!(sequence.temperature > 0.0f)) {
+      return next_token(sequence.history);
+    }
+    if (shape.empty()) {
+      return sampled_token(sequence.history, sequence.seed);
+    }
+    auto logits = shaped_logits(sequence.history);
+    return draw(sequence, logits.data(), to_position(sequence.history.size()));
+  }
+
+  batching::Token
+  draw(Sequence& sequence, float* logits, batching::Position position) {
+    const std::uint64_t n = sequential_draws
+        ? sequence.draws++
+        : static_cast<std::uint64_t>(position);
+    const batching::SamplingParams& params = sequence.params;
+    ::executorch::extension::llm::Sampler sampler(
+        kVocab, params.temperature, params.top_p, draw_state(sequence.seed, n));
+    sampler.set_topk(params.top_k);
+    return sampler.sample(logits);
   }
 
   // The target-only executor over the same sequences.
@@ -430,7 +531,9 @@ class ToyTarget : public speculative::SpeculativeTarget {
         std::optional<std::uint64_t> seed) override {
       Sequence& sequence = target_.sequences.at(session);
       sequence.temperature = params.temperature;
+      sequence.params = params;
       sequence.seed = seed.value_or(0);
+      sequence.draws = 0;
     }
 
     bool execute(const batching::BatchInput& batch, batching::BatchOutput& out)
@@ -680,7 +783,11 @@ struct Spec {
     target = t.get();
     drafter = d.get();
     executor = speculative::make_speculative_executor(
-        std::move(t), std::move(d), config);
+        std::move(t),
+        std::move(d),
+        // Each fixture builds one executor from one config.
+        // @lint-ignore CLANGTIDY performance-unnecessary-value-param
+        config);
   }
 
   ToyTarget* target;
@@ -1418,6 +1525,319 @@ TEST(SpeculativeExecutorTest, AShortVerifyLeaseDropsTheDrafter) {
   EXPECT_EQ(spec.drafter->open_count(), 0);
   EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
 }
+
+// -- Sampled sessions ------------------------------------------------------
+
+// Distances 0..5 from the toy model's token carry most of the mass.
+std::vector<float> toy_shape() {
+  std::vector<float> shape(kVocab, -2.0f);
+  const std::vector<float> head{3.0f, 2.0f, 1.5f, 1.0f, 0.5f, 0.0f};
+  std::copy(head.begin(), head.end(), shape.begin());
+  return shape;
+}
+
+// The distribution a policy draws from over `shape`, by distance: softmax at
+// the temperature, then the k largest, or else the smallest head whose mass
+// exceeds top_p, renormalized. `shape` must be sorted and untied where a
+// truncation cuts.
+std::vector<double> truncated(
+    const std::vector<float>& shape,
+    const batching::SamplingParams& params) {
+  std::vector<double> p(shape.size());
+  double total = 0;
+  for (size_t j = 0; j < shape.size(); ++j) {
+    p[j] = std::exp(shape[j] / params.temperature);
+    total += p[j];
+  }
+  for (double& v : p) {
+    v /= total;
+  }
+  size_t keep = p.size();
+  if (params.top_k > 0 && params.top_k < static_cast<int>(p.size())) {
+    keep = params.top_k;
+  } else if (params.top_p > 0.0f && params.top_p < 1.0f) {
+    double mass = 0;
+    for (keep = 0; keep < p.size() && mass <= params.top_p; ++keep) {
+      mass += p[keep];
+    }
+  }
+  const double kept = std::accumulate(p.begin(), p.begin() + keep, 0.0);
+  for (size_t j = 0; j < p.size(); ++j) {
+    p[j] = j < keep ? p[j] / kept : 0.0;
+  }
+  return p;
+}
+
+batching::SamplingParams policy(float temperature, int top_k, float top_p) {
+  batching::SamplingParams params;
+  params.temperature = temperature;
+  params.top_k = top_k;
+  params.top_p = top_p;
+  return params;
+}
+
+// Prefills each stream's prompt in two chunks, the first without output,
+// then decodes `n` tokens in shared batches.
+bool chunked_turn(
+    batching::Executor& executor,
+    const std::vector<Stream*>& streams,
+    const std::vector<std::vector<batching::Token>>& prompts,
+    size_t n) {
+  batching::BatchInput first;
+  std::vector<std::vector<batching::Token>> rest;
+  for (size_t k = 0; k < streams.size(); ++k) {
+    const size_t half = prompts[k].size() / 2;
+    batching::Input input =
+        input_for(*streams[k], {prompts[k].begin(), prompts[k].begin() + half});
+    input.produce_output = false;
+    first.inputs.push_back(std::move(input));
+    rest.emplace_back(prompts[k].begin() + half, prompts[k].end());
+    streams[k]->position = to_position(half);
+  }
+  batching::BatchOutput out;
+  return executor.execute(first, out) && turn(executor, streams, rest, n);
+}
+
+// Speculating, every session emits exactly the target-only tokens for its
+// seed: greedy and sampled sessions in one batch, chunked prefill or not,
+// the baseline drawing by the same scheme. Draws keyed by call order survive
+// a target that draws one row per emitted token; a target that draws every
+// verify row at once keeps them only when draws are keyed by position.
+TEST(SpeculativeSamplingTest, SampledTokensMatchTargetOnlyForEachSeed) {
+  const std::vector<batching::SamplingParams> policies{
+      policy(0.0f, 0, 1.0f),
+      policy(1.0f, 0, 1.0f),
+      policy(1.0f, 4, 1.0f),
+      policy(0.8f, 0, 0.8f),
+      policy(0.0f, 0, 1.0f)};
+  const std::vector<std::vector<batching::Token>> prompts{
+      tokens(5), tokens(7, 20), tokens(4, 40), tokens(9, 3), tokens(6, 30)};
+  for (const bool sequential : {false, true}) {
+    for (const bool eager : {false, true}) {
+      for (const std::uint64_t seed : {1u, 2u, 3u, 99u}) {
+        SCOPED_TRACE(
+            ::testing::Message() << "seed " << seed << " sequential "
+                                 << sequential << " eager " << eager);
+        Spec spec([&](ToyTarget& t, ToyDrafter& d) {
+          t.shape = toy_shape();
+          t.sequential_draws = sequential;
+          t.eager_draws = eager;
+          d.hit = [](batching::Position p) { return p % 7 != 0; };
+        });
+        ToyTarget baseline;
+        baseline.shape = toy_shape();
+        baseline.sequential_draws = sequential;
+        std::vector<Stream> s(policies.size()), b(policies.size());
+        std::vector<Stream*> sp, bp;
+        for (size_t k = 0; k < policies.size(); ++k) {
+          s[k].sid = *spec.executor->open_session();
+          b[k].sid = *baseline.executor().open_session();
+          spec.executor->set_sampling(s[k].sid, policies[k], seed + k);
+          baseline.executor().set_sampling(b[k].sid, policies[k], seed + k);
+          sp.push_back(&s[k]);
+          bp.push_back(&b[k]);
+        }
+        ASSERT_TRUE(chunked_turn(*spec.executor, sp, prompts, 40));
+        ASSERT_TRUE(turn(baseline.executor(), bp, prompts, 40));
+
+        const bool keeps_tokens = !(sequential && eager);
+        bool diverged = false;
+        for (size_t k = 0; k < policies.size(); ++k) {
+          EXPECT_GT(spec.target->verifies[s[k].sid], 0) << k;
+          if (keeps_tokens) {
+            EXPECT_EQ(s[k].out, b[k].out) << k;
+          }
+          diverged = diverged || s[k].out != b[k].out;
+        }
+        EXPECT_EQ(diverged, !keeps_tokens);
+        EXPECT_TRUE(spec.drafter->errors.empty())
+            << spec.drafter->errors.front();
+      }
+    }
+  }
+}
+
+// Over many seeds, a draft token is accepted at the rate the policy draws
+// it, and emitted tokens follow the policy's distribution. Bounds are five
+// standard deviations of a binomial count, deterministic for these seeds.
+TEST(SpeculativeSamplingTest, AcceptanceAndTokensFollowThePolicy) {
+  struct Case {
+    batching::SamplingParams params;
+    // The draft's distance from the target's most likely token.
+    batching::Token draft_distance;
+  };
+  const std::vector<Case> cases{
+      {policy(1.0f, 0, 1.0f), 0},
+      {policy(1.0f, 4, 1.0f), 0},
+      {policy(0.8f, 0, 0.8f), 0},
+      {policy(1.0f, 4, 1.0f), 1}};
+  constexpr int kSeeds = 300;
+  constexpr size_t kTokens = 32;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(
+        ::testing::Message()
+        << "temperature " << c.params.temperature << " top_k " << c.params.top_k
+        << " top_p " << c.params.top_p << " draft distance "
+        << c.draft_distance);
+    const std::vector<double> q = truncated(toy_shape(), c.params);
+    Spec spec([&](ToyTarget& t, ToyDrafter& d) {
+      t.shape = toy_shape();
+      d.hit = [&](batching::Position) { return c.draft_distance == 0; };
+    });
+    std::vector<double> counts(kVocab, 0.0);
+    double emitted = 0;
+    for (int seed = 1; seed <= kSeeds; ++seed) {
+      Stream stream;
+      stream.sid = *spec.executor->open_session();
+      spec.executor->set_sampling(stream.sid, c.params, seed);
+      const auto prompt = tokens(4, seed % 50);
+      ASSERT_TRUE(turn(*spec.executor, {&stream}, {prompt}, kTokens));
+      std::vector<batching::Token> prefix = prompt;
+      for (const batching::Token t : stream.out) {
+        ++counts[(t - next_token(prefix) + kVocab) % kVocab];
+        prefix.push_back(t);
+      }
+      emitted += static_cast<double>(stream.out.size());
+      spec.executor->close_session(stream.sid);
+    }
+
+    // A verify of n proposals that accepts k drew k + (k < n) of them.
+    double accepted = 0, drawn = 0;
+    ASSERT_EQ(
+        spec.target->verified_widths.size(), spec.drafter->accepts.size());
+    for (size_t v = 0; v < spec.drafter->accepts.size(); ++v) {
+      const double k = static_cast<double>(spec.drafter->accepts[v]);
+      accepted += k;
+      drawn += k +
+          (spec.drafter->accepts[v] < spec.target->verified_widths[v].at(0));
+    }
+    const double p = q[c.draft_distance];
+    ASSERT_GT(drawn, 1000);
+    EXPECT_NEAR(accepted / drawn, p, 5 * std::sqrt(p * (1 - p) / drawn));
+    for (batching::Token j = 0; j < kVocab; ++j) {
+      const double mean = emitted * q[j];
+      EXPECT_NEAR(counts[j], mean, 5 * std::sqrt(mean * (1 - q[j])))
+          << "distance " << j;
+    }
+    EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+  }
+}
+
+// A target that does not sample by position leaves sampled sessions plain.
+TEST(SpeculativeSamplingTest, TargetWithoutPositionalDrawsDecodesSampledPlain) {
+  Spec spec;
+  Stream t = open(*spec.executor, 0.8f);
+  ASSERT_TRUE(turn(*spec.executor, {&t}, {tokens(5)}, 10));
+  EXPECT_EQ(spec.target->verifies[t.sid], 0);
+}
+
+#if ET_HAS_EXCEPTIONS
+// A draw that throws for a verify row fails the batch as a refused draw does:
+// the owner before it keeps its commit, and the verifies left uncommitted
+// are abandoned.
+TEST(SpeculativeSamplingTest, AThrowingDrawFailsTheBatchAndAbandonsTheRest) {
+  executorch::runtime::runtime_init();
+  Spec spec([](ToyTarget& t, ToyDrafter&) { t.shape = toy_shape(); });
+  Stream a = open(*spec.executor, 1.0f), b = open(*spec.executor, 1.0f),
+         c = open(*spec.executor, 1.0f);
+  ASSERT_TRUE(turn(
+      *spec.executor,
+      {&a, &b, &c},
+      {tokens(4), tokens(5, 20), tokens(6, 40)},
+      1));
+  const batching::Position a_before = spec.target->frontier(a.sid);
+  const batching::Position b_before = spec.target->frontier(b.sid);
+  const batching::Position c_before = spec.target->frontier(c.sid);
+
+  spec.target->throw_sample = b.sid;
+  batching::BatchInput batch;
+  for (const Stream* s : {&a, &b, &c}) {
+    batch.inputs.push_back(input_for(*s, {*s->pending}));
+  }
+  batching::BatchOutput out;
+  bool executed = true;
+  EXPECT_NO_THROW(executed = spec.executor->execute(batch, out));
+  EXPECT_FALSE(executed);
+  EXPECT_GT(spec.target->frontier(a.sid), a_before);
+  EXPECT_EQ(spec.target->frontier(b.sid), b_before);
+  EXPECT_EQ(spec.target->frontier(c.sid), c_before);
+  EXPECT_TRUE(spec.target->sequences.at(b.sid).verified.empty());
+  EXPECT_TRUE(spec.target->sequences.at(c.sid).verified.empty());
+}
+#endif
+
+// A generation that never verifies logs zeros; a session that has not
+// generated since its last line, or at all, logs nothing. The line goes to
+// on_stats when it is set.
+TEST(SpeculativeExecutorTest, StatsLogZerosForAGenerationThatNeverVerifies) {
+  std::vector<std::string> lines;
+  speculative::SpeculativeConfig config;
+  config.log_stats = true;
+  config.max_verify_rows = 1;
+  config.on_stats = [&](const std::string& line) { lines.push_back(line); };
+  Spec spec({}, config);
+  Stream s = open(*spec.executor);
+  spec.executor->set_sampling(s.sid, {}, std::nullopt);
+  EXPECT_TRUE(lines.empty());
+  ASSERT_TRUE(turn(*spec.executor, {&s}, {tokens(4)}, 9));
+  EXPECT_EQ(spec.target->verifies[s.sid], 0);
+  spec.executor->set_sampling(s.sid, {}, std::nullopt);
+  spec.executor->close_session(s.sid);
+  ASSERT_EQ(lines.size(), 1u);
+  EXPECT_NE(
+      lines[0].find("greedy proposed 0 accepted 0 verifies 0; totals proposed "
+                    "0 accepted 0 verifies 0"),
+      std::string::npos)
+      << lines[0];
+
+  // A one-token generation finishes in its prefill, before any verify, and
+  // logs zeros too.
+  std::vector<std::string> one;
+  speculative::SpeculativeConfig drafting;
+  drafting.log_stats = true;
+  drafting.on_stats = [&](const std::string& line) { one.push_back(line); };
+  Spec prefill_only({}, drafting);
+  Stream o = open(*prefill_only.executor);
+  ASSERT_TRUE(turn(*prefill_only.executor, {&o}, {tokens(4)}, 1));
+  EXPECT_EQ(o.out.size(), 1u);
+  EXPECT_EQ(prefill_only.target->verifies[o.sid], 0);
+  prefill_only.executor->close_session(o.sid);
+  ASSERT_EQ(one.size(), 1u);
+  EXPECT_NE(
+      one[0].find("greedy proposed 0 accepted 0 verifies 0"), std::string::npos)
+      << one[0];
+}
+
+#if ET_LOG_ENABLED
+// With log_stats, a generation's draft counts are logged when it ends;
+// without it, the default, nothing is.
+TEST(SpeculativeExecutorTest, StatsAreLoggedWhenAGenerationEndsOnlyIfAsked) {
+  executorch::runtime::runtime_init();
+  for (const bool log_stats : {true, false}) {
+    SCOPED_TRACE(log_stats);
+    speculative::SpeculativeConfig config;
+    config.log_stats = log_stats;
+    Spec spec({}, config);
+    Stream s = open(*spec.executor);
+    ASSERT_TRUE(turn(*spec.executor, {&s}, {tokens(4)}, 9));
+    ::testing::internal::CaptureStderr();
+    spec.executor->close_session(s.sid);
+    const std::string log = ::testing::internal::GetCapturedStderr();
+
+    size_t proposed = 0, accepted = 0;
+    for (size_t v = 0; v < spec.drafter->accepts.size(); ++v) {
+      proposed += spec.target->verified_widths[v].at(0);
+      accepted += spec.drafter->accepts[v];
+    }
+    ASSERT_GT(proposed, 0u);
+    const std::string want = "greedy proposed " + std::to_string(proposed) +
+        " accepted " + std::to_string(accepted) + " verifies " +
+        std::to_string(spec.drafter->accepts.size());
+    EXPECT_EQ(log.find(want) != std::string::npos, log_stats) << log;
+    EXPECT_EQ(log.find("speculative stats") != std::string::npos, log_stats);
+  }
+}
+#endif
 
 // -- Through the runner ----------------------------------------------------
 

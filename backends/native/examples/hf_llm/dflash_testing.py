@@ -229,9 +229,10 @@ def write_dflash_v1_gguf(path: Path, mask_token_id: int = _MASK_TOKEN_ID) -> Non
     writer.close()
 
 
-def export_target(path: str) -> None:
+def export_target(path: str, selected: bool = True) -> None:
     """A random two-layer Llama of the draft's width and vocabulary, exported
-    as any base model is, with its llm annotations."""
+    as any base model is, with its llm annotations; returning the logits of
+    the rows a third input selects, or else of its last token alone."""
     register_offgraph_attention("offgraph")
     torch.manual_seed(3)
     config = LlamaConfig(
@@ -248,23 +249,16 @@ def export_target(path: str) -> None:
     model = AutoModelForCausalLM.from_config(
         config, attn_implementation="offgraph", dtype=torch.float32
     ).eval()
-    wrapper = OffGraphLastTokenLM(model, 128, selected=True).eval()
+    wrapper = OffGraphLastTokenLM(model, 128, selected=selected).eval()
     seq = torch.export.Dim("seq", min=1, max=MAX_TOKENS)
     rows = torch.export.Dim("rows", min=1, max=MAX_TOKENS)
+    args = (torch.zeros((1, 6), dtype=torch.long), torch.arange(6))
+    dynamic_shapes = {"input_ids": {1: seq}, "cache_position": {0: seq}}
+    if selected:
+        args += (torch.tensor([0, 5]),)
+        dynamic_shapes["logits_to_keep"] = {0: rows}
     with torch.no_grad():
-        program = torch.export.export(
-            wrapper,
-            (
-                torch.zeros((1, 6), dtype=torch.long),
-                torch.arange(6),
-                torch.tensor([0, 5]),
-            ),
-            dynamic_shapes={
-                "input_ids": {1: seq},
-                "cache_position": {0: seq},
-                "logits_to_keep": {0: rows},
-            },
-        )
+        program = torch.export.export(wrapper, args, dynamic_shapes=dynamic_shapes)
     package = to_native(program, metadata=wrapper.metadata())
     package.save(path, annotations=llm_annotations(wrapper, model, package))
 

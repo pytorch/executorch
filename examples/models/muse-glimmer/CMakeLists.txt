@@ -81,6 +81,10 @@ elseif(NOT _native_ggml OR NOT (MUSE_GLIMMER_BUILD_BATCHING
 endif()
 if(_native_ggml)
   add_compile_definitions(EXECUTORCH_BUILD_NATIVE)
+  # Set by the installed ggml package when it loads its backends at runtime.
+  if(GGML_BACKEND_DL)
+    add_compile_definitions(GGML_BACKEND_DL)
+  endif()
 endif()
 
 # Use a supplied or local stb checkout before fetching it. The resize header is
@@ -348,6 +352,22 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     elseif(_batching_backend STREQUAL "mlx")
       executorch_target_copy_mlx_metallib(muse_glimmer_batching_runner)
       executorch_target_copy_mlx_metallib(muse_glimmer_batching_worker)
+    elseif(_batching_backend STREQUAL "native")
+      # Installed beside ExecuTorch's runners and ggml's backend modules, which
+      # the worker loads from its own directory.
+      include(GNUInstallDirs)
+      if(APPLE)
+        set(_origin "@loader_path")
+      else()
+        set(_origin "$ORIGIN")
+      endif()
+      set_target_properties(
+        muse_glimmer_batching_worker
+        PROPERTIES INSTALL_RPATH "${_origin}/../${CMAKE_INSTALL_LIBDIR}"
+      )
+      install(TARGETS muse_glimmer_batching_worker
+              RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+      )
     endif()
     if(MUSE_GLIMMER_BUILD_CI_SMOKE)
       add_executable(
