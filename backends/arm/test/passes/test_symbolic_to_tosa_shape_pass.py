@@ -438,6 +438,21 @@ def test_symbolic_to_tosa_shapes_maps_symbolic_arithmetic_ops(
     assert materializer.calls == [(tosa_op, (lhs, rhs), {}, meta)]
 
 
+def test_symbolic_to_tosa_shapes_lowers_symbolic_square() -> None:
+    shape_pass = SymbolicToTosaShapesPass()
+    materializer = _RecordingMaterializer()
+    shape_pass.materializer = materializer
+    builder = GraphBuilder()
+    value = _shape_proxy(builder, 4)
+    meta = NodeMetadata({"val": [16]})
+
+    result = shape_pass.call_sym(operator.pow, (value, 2), meta)
+
+    tosa_op = exir_ops.backend.tosa.MUL_SHAPE.default
+    assert result == tosa_op
+    assert materializer.calls == [(tosa_op, (value, value), {}, meta)]
+
+
 def test_symbolic_to_tosa_shapes_rejects_unsupported_symbolic_op() -> None:
     shape_pass = SymbolicToTosaShapesPass()
     shape_pass.materializer = _RecordingMaterializer()

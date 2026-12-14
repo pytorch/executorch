@@ -6,22 +6,21 @@
 # LICENSE file in the root directory of this source tree.
 #
 
-"""GGUF **Q4_K** linear lowering via MLX's native 4-bit quantized matmul.
-
-Lowers a ``dequantize_gguf -> linear`` pattern to a ``QuantizedMatmulNode``
-(mode "affine"); the GGUF blob is repacked into MLX qparams at export time (see
-:mod:`.repack_mlx`). The group size is 32 by default, or the merged 64/128 when
-adjacent sub-blocks are identical.
-"""
+"""GGUF linear lowering via MLX's native affine quantized matmul."""
 
 from __future__ import annotations
 
 from typing import Optional
 
+import torch
 from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
 from executorch.backends.mlx.builder.slot_manager import Slot
-from executorch.backends.mlx.custom_kernel_ops.gguf.repack_mlx import Q4_K, repack_mlx
+from executorch.backends.mlx.custom_kernel_ops.gguf.repack_mlx import (
+    GgufMlxFormat,
+    Q4_K,
+    repack_mlx,
+)
 from executorch.backends.mlx.serialization.mlx_graph_schema import (
     AddNode,
     AsTypeNode,
@@ -36,17 +35,29 @@ def emit_linear(
     x_node: Node,
     weight_node: Node,
     bias_node: Optional[Node],
+    *,
+    fmt: GgufMlxFormat = Q4_K,
 ) -> Slot:
-    """Lower a Q4_K ``dequantize_gguf -> linear`` pattern to MLX 4-bit matmul.
-
-    ``weight_node`` is the raw GGUF blob constant; ``head`` is the ``aten.linear``
-    node. The blob is repacked into MLX qparams at export time, so only the
-    MLX-format constants are serialized.
-    """
+    """Lower a GGUF linear to the existing MLX affine quantized matmul."""
+    input_dtype = x_node.meta["val"].dtype
     w_slot, scales_slot, biases_slot, group_size = repack_mlx(
-        P, weight_node, Q4_K, scale_dtype=x_node.meta["val"].dtype
+        P, weight_node, fmt, scale_dtype=input_dtype
     )
     x_slot, bias_slot = P.slot_map([x_node, bias_node])
+    compute_dtype = torch.promote_types(
+        input_dtype, fmt.affine_compute_dtype or input_dtype
+    )
+    if input_dtype == torch.float16 and compute_dtype == torch.float32:
+        # Compact Q8_0 parameters must not switch an FP16 input to FP16 math.
+        _, promoted_x = P.make_tmp_slot()
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(x_slot),
+                out=P.slot_to_tid(promoted_x),
+                scalar_type=torch_dtype_to_scalar_type(compute_dtype),
+            )
+        )
+        x_slot = promoted_x
 
     out = P.make_or_get_slot(head)
     P.emit(
@@ -57,7 +68,7 @@ def emit_linear(
             biases=P.slot_to_tid(biases_slot),
             out=P.slot_to_tid(out),
             group_size=group_size,
-            bits=Q4_K.bits,
+            bits=fmt.bits,
             mode="affine",
             transpose=True,
         )
@@ -73,7 +84,7 @@ def emit_linear(
         )
 
     out_dtype = head.meta["val"].dtype
-    if out_dtype != x_node.meta["val"].dtype:
+    if out_dtype != compute_dtype:
         P.emit(
             AsTypeNode(
                 x=P.slot_to_tid(out),

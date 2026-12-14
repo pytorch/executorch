@@ -119,4 +119,16 @@ TEST(OpQuantizeOutTest, AllDtypesSupported) {
   test_dtype_int16_clamp();
 }
 
+// cppcheck-suppress syntaxError
+TEST(OpQuantizeOutTest, RoundsTiesToEvenBeforeAddingZeroPoint) {
+  TensorFactory<ScalarType::Float> floats;
+  TensorFactory<ScalarType::Char> ints;
+  auto input = floats.make({6}, {-10.0f, -0.75f, -0.25f, 0.25f, 0.75f, 10.0f});
+  auto out = ints.zeros({6});
+  KernelRuntimeContext ctx;
+  quantize_per_tensor_out(ctx, input, 0.5, 1, -3, 4, ScalarType::Char, out);
+  ASSERT_EQ(ctx.failure_state(), executorch::runtime::Error::Ok);
+  EXPECT_TENSOR_EQ(out, ints.make({6}, {-3, -1, 1, 1, 3, 4}));
+}
+
 } // namespace

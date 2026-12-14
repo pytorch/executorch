@@ -139,8 +139,109 @@ def _nan_rows() -> list[Inputs]:
     ]
 
 
+def _top1(x: torch.Tensor):
+    """Indices stay int64: an index near 202047 is not exact in f16."""
+    return torch.topk(x, 1)
+
+
+def _small_integers(shape, generator: torch.Generator) -> torch.Tensor:
+    return torch.randint(-50, 51, shape, generator=generator).float()
+
+
+def _distinct_top(shape, generator: torch.Generator) -> torch.Tensor:
+    """Normal draws whose 32 largest values in each row are distinct integers,
+    exact in every dtype, so the top 16 hold no ties."""
+    x = torch.randn(shape, generator=generator).clamp(-4.0, 4.0)
+    rows = x.reshape(-1, shape[-1])
+    for row in rows:
+        columns = torch.randperm(shape[-1], generator=generator)[:32]
+        row[columns] = 100.0 + torch.randperm(32, generator=generator).float()
+    return x
+
+
+def _select(k: int) -> _Fn:
+    """Indices stay int64, exact past 2^11 columns in f16."""
+    return _Fn(lambda x: torch.topk(x, k))
+
+
+def _nan_select_rows() -> list[Inputs]:
+    """Rows of 8192, wide enough to select, each holding at most one NaN and
+    one infinity: eager orders tied values, NaN included, as its partial sort
+    leaves them."""
+    nan, inf = float("nan"), float("inf")
+    x = _distinct_top((3, 8192), torch.Generator().manual_seed(0))
+    x[0, 700] = nan
+    x[0, 10] = inf
+    x[1, 5] = -inf
+    x[1, 8191] = inf
+    x[2, 8191] = nan
+    x[2, 0] = -inf
+    return [(x,)]
+
+
+def _top1_ties() -> list[Inputs]:
+    """Rows of 96, where eager's top 1 is the first maximum or the first NaN."""
+    nan, inf = float("nan"), float("inf")
+    low = torch.finfo(torch.float32).min
+    tied = torch.full((14, 96), -1.0)
+    tied[0] = 1.0
+    tied[1, [0, 95]] = 2.0
+    tied[2, 95] = 2.0
+    tied[3, [17, 40, 81]] = 3.0
+    tied[4, [0, 5]] = inf
+    tied[5] = -inf
+    tied[6] = low
+    tied[7] = torch.tensor([-0.0, 0.0]).repeat(48)
+    tied[8, [10, 60]] = 1e-45
+    tied[8, [0, 95]] = 0.0
+    tied[9, [3, 50]] = nan
+    tied[9, 0] = inf
+    tied[10, 95] = nan
+    tied[11] = nan
+    tied[12, [0, 1]] = -inf
+    tied[13] = torch.arange(96.0).remainder(7)
+    return [(tied,)]
+
+
 def topk_cases() -> list[Case]:
     return [
+        # Distinct values, at widths on both sides of 64.
+        Case("top1_vocab", _Fn(_top1), draws(1, (2, 202048))),
+        chain("dynamic_top1_vocab", _Fn(_top1), (3, Dim("vocab", min=2, max=300))),
+        # Rows of at least 64, where eager's top 1 keeps the first maximum or the
+        # first NaN.
+        Case("top1_ties", _Fn(_top1), _top1_ties()),
+        Case(
+            "top1_ties_width_64",
+            _Fn(_top1),
+            [(_top1_ties()[0][0][:, :64].contiguous(),)],
+        ),
+        Case(
+            "top1_vocab_ties",
+            _Fn(_top1),
+            draws(1, (2, 202048), sampler=_small_integers),
+        ),
+        chain(
+            "dynamic_top1_rows_ties",
+            _Fn(_top1),
+            (_tokens(), 1000),
+            sampler=_small_integers,
+        ),
+        chain(
+            "dynamic_top1_vocab_ties",
+            _Fn(_top1),
+            (3, Dim("vocab", min=64, max=300)),
+            sampler=_small_integers,
+        ),
+        # A largest topk of rows of 8192 or more selects the k, then sorts them.
+        Case("select_vocab", _select(16), draws(1, (3, 202048), sampler=_distinct_top)),
+        chain(
+            "dynamic_select",
+            _select(8),
+            (_tokens(), Dim("vocab", min=8100, max=8300)),
+            sampler=_distinct_top,
+        ),
+        Case("nan_and_inf_select", _select(4), _nan_select_rows()),
         # MoE routing: 8 of 128 experts per token.
         Case("router", _topk(8), _permuted_rows(16, 128, 2)),
         Case("smallest", _topk(4, largest=False), _permuted_rows(4, 256, 2)),

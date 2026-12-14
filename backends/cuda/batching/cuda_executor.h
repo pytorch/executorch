@@ -85,8 +85,18 @@ struct CudaExecutorConfig {
   int max_sessions = 1;
   // Zero divides the available cell pool across sessions, capped by context.
   int max_session_tokens = 0;
+  // The ET ScalarType the floating layers store K/V in.
   int kv_dtype = static_cast<int>(::executorch::aten::ScalarType::BFloat16);
   int initial_capacity = -1;
+  // The storage the caller expects on the full-attention layers (window 0),
+  // the windowed ones storing floating K/V, as cache::full_attention_storage
+  // lays it out over the program's geometry. Unset takes what the program
+  // publishes (llm::kOffGraphKVFormats). The program fixes its storage when it
+  // is compiled, so create() refuses a choice that differs.
+  std::optional<llm_cache::KVStorage> kv_storage;
+  // The CUDA cache stores quantized layers packed and refuses Emulated for
+  // them; FP32 layers ignore it.
+  llm_cache::KVQuantImpl kv_quant_impl = llm_cache::KVQuantImpl::Auto;
   CudaExecutorOptions options;
 };
 
@@ -155,8 +165,10 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   //
   // `max_sessions` counts every resident session, clones included, and each
   // reserves `max_session_tokens` cells; together they must fit the program's
-  // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in; a negative
-  // `initial_capacity` starts the pools at the cache's default.
+  // max_cells. `kv_dtype` is the ET ScalarType the floating layers store K/V
+  // in; a program whose layers store otherwise publishes each layer's storage
+  // (llm::kOffGraphKVFormats). A negative `initial_capacity` starts the pools
+  // at the cache's default.
   static ::executorch::runtime::Result<std::unique_ptr<CudaExecutor>> create(
       std::unique_ptr<::executorch::extension::Module> module,
       int max_sessions,
