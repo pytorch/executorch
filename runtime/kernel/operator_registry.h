@@ -265,7 +265,7 @@ ET_NODISCARD Error register_kernels(const Span<const Kernel>);
  */
 ET_NODISCARD inline Error register_kernel(const Kernel& kernel) {
   return register_kernels({&kernel, 1});
-};
+}
 
 } // namespace ET_RUNTIME_NAMESPACE
 } // namespace executorch

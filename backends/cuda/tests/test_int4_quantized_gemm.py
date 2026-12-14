@@ -1088,7 +1088,7 @@ class AutotuneDoBenchTest(unittest.TestCase):
             triton.testing, "do_bench"
         ) as bench:
             self.assertEqual(autotune_do_bench(kernel_call, None), 1.5)
-        graph.assert_called_once_with(kernel_call)
+        graph.assert_called_once_with(kernel_call, statistic="min", replays=1)
         bench.assert_not_called()
 
     def test_unrestored_parked_tensors_are_not_a_timing_fallback(self) -> None:

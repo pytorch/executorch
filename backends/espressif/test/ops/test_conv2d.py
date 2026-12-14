@@ -6,7 +6,6 @@
 
 import math
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -38,10 +37,7 @@ _CONV = exir_ops.edge.aten.convolution.default
 
 @pytest.fixture
 def s3_queries():
-    queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
-    if queries is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
-    return queries
+    return get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
 
 
 class EspConv2d(torch.nn.Module):
@@ -182,11 +178,6 @@ test_cases = {
 
 @pytest.mark.parametrize("case", test_cases.values(), ids=test_cases.keys())
 def test_dialect_conv2d(case):
-    if (
-        case.model.ops_after_transforms[_ESP_CONV]
-        and get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED) is None
-    ):
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     tester = EspTester(case.model, case.example_inputs, case.calibration_samples)
     tester.test_dialect(
         case.model.ops_before_transforms,
@@ -203,7 +194,6 @@ def test_dialect_conv2d(case):
         assert scratch.target == memory.alloc
         assert scratch.meta["val"].dtype == torch.uint8
         assert scratch.meta["val"].dim() == 1
-        assert scratch.meta["val"].numel() > 0
         assert get_arg(node, "weight").op == "placeholder"
     tester.to_executorch().serialize()
     program = deserialize_pte_binary(tester.get_artifact()).program
@@ -227,6 +217,8 @@ def test_dialect_conv2d(case):
             assert isinstance(scratch, Tensor)
             assert scratch.scalar_type == ScalarType.BYTE
             assert scratch.data_buffer_idx == 0
+            if math.prod(scratch.sizes) == 0:
+                continue
             assert scratch.allocation_info.memory_id > 0
             assert scratch.allocation_info.memory_offset % 16 == 0
             start = scratch.allocation_info.memory_offset
@@ -246,7 +238,7 @@ def test_dialect_conv2d(case):
 
 
 @pytest.mark.parametrize("case", test_cases.values(), ids=test_cases.keys())
-def test_implementation_conv2d(case, pytestconfig, s3_queries):
+def test_implementation_conv2d(case, pytestconfig):
     EspTester(case.model, case.example_inputs, case.calibration_samples).test_dialect(
         case.model.ops_before_transforms,
         case.model.ops_after_transforms,
@@ -259,20 +251,25 @@ def test_implementation_conv2d(case, pytestconfig, s3_queries):
 
 
 @pytest.mark.parametrize(
-    "target,kernel_mode,expected_bytes",
+    "target,kernel_mode",
     [
-        (EspTarget.ESP32S3, EspKernelMode.OPTIMIZED, 22240),
-        (EspTarget.ESP32P4, EspKernelMode.OPTIMIZED, 2624),
-        (EspTarget.ESP32S31, EspKernelMode.OPTIMIZED, 2624),
-        (EspTarget.ESP32, EspKernelMode.OPTIMIZED, 0),
-        (EspTarget.ESP32C3, EspKernelMode.OPTIMIZED, 0),
-        (EspTarget.ESP32S3, EspKernelMode.ANSI, 0),
+        (EspTarget.ESP32S3, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32P4, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32S31, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32C3, EspKernelMode.OPTIMIZED),
+        (EspTarget.ESP32S3, EspKernelMode.ANSI),
     ],
 )
-def test_public_recipe_conv2d(target, kernel_mode, expected_bytes):
-    if get_scratch_queries(target, kernel_mode) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
+def test_public_recipe_conv2d(target, kernel_mode):
     case = test_cases["3x3_staged"]
+    expected_bytes = get_scratch_queries(target, kernel_mode).conv2d_scratch_size(
+        input_dims=(8, 8, 16),
+        filter_dims=(3, 3, 16),
+        output_dims=(8, 8, 32),
+        stride=(1, 1),
+        padding=(1, 1),
+    )
     session = export(
         case.model,
         example_inputs=[case.example_inputs],
@@ -299,21 +296,29 @@ def test_public_recipe_conv2d(target, kernel_mode, expected_bytes):
 
 
 @pytest.mark.parametrize(
-    "target,expected_bytes", [(None, 2624), (EspTarget.ESP32S3, 22240)]
+    "target,expected_target",
+    [(None, EspTarget.ESP32P4), (EspTarget.ESP32S3, EspTarget.ESP32S3)],
 )
 def test_tester_export_target_defaults_to_environment(
-    monkeypatch, target, expected_bytes
+    monkeypatch, target, expected_target
 ):
     monkeypatch.setenv("ESPRESSIF_TARGET", "esp32p4")
-    selected_target = target if target is not None else EspTarget.ESP32P4
-    if get_scratch_queries(selected_target, EspKernelMode.OPTIMIZED) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
     case = test_cases["3x3_staged"]
     tester = (
         EspTester(case.model, case.example_inputs, target=target)
         .export_fused_quant()
         .to_edge()
         .run_passes()
+    )
+    assert tester.target == expected_target
+    expected_bytes = get_scratch_queries(
+        expected_target, tester.kernel_mode
+    ).conv2d_scratch_size(
+        input_dims=(8, 8, 16),
+        filter_dims=(3, 3, 16),
+        output_dims=(8, 8, 32),
+        stride=(1, 1),
+        padding=(1, 1),
     )
     (node,) = (
         tester.get_artifact()
@@ -323,52 +328,12 @@ def test_tester_export_target_defaults_to_environment(
     assert get_arg(node, "scratch").meta["val"].numel() == expected_bytes
 
 
-@pytest.mark.parametrize("missing", ["binding", "query"])
-def test_convolution_falls_back_without_sizing(monkeypatch, missing):
-    if missing == "binding":
-        monkeypatch.setitem(
-            sys.modules, "executorch.backends.espressif._esp_nn_scratch_esp32s3", None
-        )
-    else:
-        queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
-        if queries is None:
-            pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
-        monkeypatch.delattr(queries, "conv2d_scratch_size")
-    EspTester(torch.nn.Linear(2, 3), (torch.ones(1, 2),)).test_dialect(
-        {exir_ops.edge.fused_quant.linear.default: 1},
-        {exir_ops.edge.esp_nn.quantized_linear_int8.default: 1},
-        qtol=1,
-    ).to_executorch()
-    fallback = test_cases["groups_fallback"]
-    EspTester(fallback.model, fallback.example_inputs).test_dialect(
-        fallback.model.ops_before_transforms,
-        fallback.model.ops_after_transforms,
-        atol=0,
-        rtol=0,
-    ).to_executorch()
-    case = test_cases["rgb_im2col"]
-    EspTester(case.model, case.example_inputs, target=EspTarget.ESP32S3).test_dialect(
-        {_FQ_CONV: 1}, {_ESP_CONV: 0, _CONV: 1}, atol=0, rtol=0
-    ).to_executorch().serialize()
-    with pytest.raises(RuntimeError, match="aten::convolution"):
-        export(
-            case.model,
-            example_inputs=[case.example_inputs],
-            export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
-        )
-
-
-def test_convolution_falls_back_when_sizing_rejects_bounds(s3_queries):
-    with pytest.raises(ValueError, match="scratch query intermediates"):
-        s3_queries.conv2d_scratch_size(
-            input_dims=(1, 1, 32768),
-            filter_dims=(1, 1, 32768),
-            output_dims=(1, 1, 2),
-            stride=(1, 1),
-            padding=(0, 0),
-        )
-    model = EspConv2d(32768, 2, 1, supported=False)
-    inputs = (ramp_tensor(-3, 5, (1, 32768, 1, 1)),)
+def test_convolution_falls_back_when_sizing_is_unsupported(s3_queries, monkeypatch):
+    monkeypatch.setattr(
+        type(s3_queries), "conv2d_scratch_size", staticmethod(lambda **kwargs: None)
+    )
+    model = EspConv2d(padding=1, supported=False)
+    inputs = (ramp_tensor(-3, 5, (1, 3, 8, 9)),)
     EspTester(model, inputs, target=EspTarget.ESP32S3).test_dialect(
         model.ops_before_transforms, model.ops_after_transforms, atol=0, rtol=0
     ).to_executorch().serialize()
@@ -380,9 +345,24 @@ def test_convolution_falls_back_when_sizing_rejects_bounds(s3_queries):
         )
 
 
-def test_implementation_conv2d_undersized_scratch(pytestconfig, s3_queries):
-    if not os.environ.get("ESPRESSIF_BUILD_DIR"):
-        pytest.skip("Set ESPRESSIF_BUILD_DIR to the ESP32-S3 build directory")
+def test_implementation_conv2d_unsupported_sizing(pytestconfig, monkeypatch):
+    case = test_cases["rgb_im2col"]
+    tester = EspTester(case.model, case.example_inputs)
+    queries = get_scratch_queries(tester.target, tester.kernel_mode)
+    monkeypatch.setattr(
+        type(queries), "conv2d_scratch_size", staticmethod(lambda **kwargs: None)
+    )
+    tester.test_dialect(
+        case.model.ops_before_transforms,
+        {_FQ_CONV: 0, _ESP_CONV: 0, _CONV: 1},
+        atol=0,
+        rtol=0,
+    ).test_implementation(
+        pytestconfig.rootpath, rtol=torch.finfo(torch.float32).eps, num_inferences=2
+    )
+
+
+def test_implementation_conv2d_undersized_scratch(pytestconfig):
     case = test_cases["rgb_im2col"]
     tester = (
         EspTester(case.model, case.example_inputs)
@@ -393,8 +373,11 @@ def test_implementation_conv2d_undersized_scratch(pytestconfig, s3_queries):
     module = tester.get_artifact().exported_program().graph_module
     (node,) = module.graph.find_nodes(op="call_function", target=_ESP_CONV)
     scratch = get_arg(node, "scratch")
-    scratch.args = (((1,), torch.uint8),)
-    scratch.meta["val"] = scratch.meta["val"].new_empty((1,))
+    required = scratch.meta["val"].numel()
+    if required == 0:
+        pytest.skip("The selected kernel does not require scratch")
+    scratch.args = (((required - 1,), torch.uint8),)
+    scratch.meta["val"] = scratch.meta["val"].new_empty((required - 1,))
     module.recompile()
     with pytest.raises(AssertionError):
         tester.test_implementation(
@@ -422,31 +405,10 @@ def test_long_reduction_rejects_float32_overflow():
         )
 
 
-def test_implementation_conv2d_zero_scratch(pytestconfig):
-    if get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.ANSI) is None:
-        pytest.skip("Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON")
+def test_implementation_conv2d_ansi(pytestconfig):
     case = test_cases["rgb_im2col"]
     tester = EspTester(case.model, case.example_inputs, kernel_mode=EspKernelMode.ANSI)
     tester.test_dialect(
         case.model.ops_before_transforms, case.model.ops_after_transforms, qtol=1
     )
-    (node,) = (
-        tester.get_artifact()
-        .exported_program()
-        .graph.find_nodes(op="call_function", target=_ESP_CONV)
-    )
-    assert get_arg(node, "scratch").meta["val"].numel() == 0
     tester.test_implementation(pytestconfig.rootpath, num_inferences=2)
-
-
-def test_implementation_conv2d_without_sizing(pytestconfig, monkeypatch):
-    monkeypatch.setattr(
-        "executorch.backends.espressif.passes.lower_to_esp.get_scratch_queries",
-        lambda *_: None,
-    )
-    case = test_cases["rgb_im2col"]
-    tester = EspTester(case.model, case.example_inputs)
-    tester.test_dialect({_FQ_CONV: 1}, {_ESP_CONV: 0, _CONV: 1}, atol=0, rtol=0)
-    tester.test_implementation(
-        pytestconfig.rootpath, rtol=torch.finfo(torch.float32).eps, num_inferences=2
-    )

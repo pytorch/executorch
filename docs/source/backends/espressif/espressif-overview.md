@@ -226,14 +226,7 @@ For a BundleIO program (`.bpte`), add `-DET_BUNDLE_IO=ON` with tolerances such a
 
 The example project's defaults suit small programs. Image models need two changes:
 
-- **App partition.** The runner embeds the program in the firmware image, and the project's `partitions.csv` reserves 2 MB for the app. A MobileNetV3-Small program is 2.7 MB, so the build fails with `Part 'factory' 0/0 @ 0x10000 size 0x200000 (overflow ...)`. Use a larger app partition, for example:
-
-  ```
-  # Name,   Type, SubType, Offset,  Size
-  nvs,      data, nvs,     0x9000,  24K,
-  phy_init, data, phy,     0xf000,  4K,
-  factory,  app,  factory, 0x10000, 6M,
-  ```
+- **App partition.** The runner embeds the program in the firmware image, which must fit in an app slot. The default `partitions.csv` keeps two OTA slots. For large-model tests on 8 MiB boards, `examples/espressif/project/partitions_large_models.csv` provides a single 5 MiB app without OTA slots.
 
   To select it, set `CONFIG_PARTITION_TABLE_CUSTOM_FILENAME` to its path, through an extra sdkconfig defaults file (`-DSDKCONFIG_DEFAULTS="sdkconfig.defaults;<your defaults file>"`).
 - **Caches.** ESP-NN reads the weights from PSRAM through the data cache, so its size matters. ESP-IDF's ESP32-S3 defaults are a 32 KB data cache with 32-byte lines and a 16 KB instruction cache. These settings are faster:

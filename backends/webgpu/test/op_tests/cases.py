@@ -1464,7 +1464,11 @@ from executorch.backends.webgpu.test.ops.test_layer_norm import (
     make_layer_norm,
 )
 from executorch.backends.webgpu.test.ops.test_lfm3_layers import (
+    AddNormLinearModule,
+    AttentionPrepModule,
+    PREP_HEAD_DIM,
     RmsNormAddModule,
+    RmsNormAddNormModule,
     ShortConvModule,
     SigmoidGateModule,
     SwaMaskModule,
@@ -3090,4 +3094,69 @@ def _lfm3_swa_mask_suite() -> WebGPUTestSuite:
             ),
         ],
         golden_dtype="float32",
+    )
+
+
+@register_op_test("fusion.rms_norm_add_norm")
+def _fusion_rms_norm_add_norm_suite() -> WebGPUTestSuite:
+    # lfm3.rms_norm_add + rms_norm of its result, fused into one dispatch with
+    # two outputs (the residual sum and its norm).
+    return WebGPUTestSuite(
+        module_factory=RmsNormAddNormModule,
+        cases=[
+            Case(name="t1", inputs=((1, 1, 64), (1, 1, 64))),
+            Case(name="t9", inputs=((1, 9, 64), (1, 9, 64))),
+            Case(
+                name="wide",
+                construct={"width": 2048},
+                inputs=((1, 2, 2048), (1, 2, 2048)),
+            ),
+        ],
+    )
+
+
+def _prep_case(name, tokens, n_q=4, n_kv=2):
+    width = (n_q + 2 * n_kv) * PREP_HEAD_DIM + n_q
+    return Case(
+        name=name,
+        construct={"n_q": n_q, "n_kv": n_kv},
+        inputs=(
+            (1, tokens, width),
+            (tokens, PREP_HEAD_DIM),
+            (tokens, PREP_HEAD_DIM),
+        ),
+    )
+
+
+@register_op_test("fusion.qk_norm_rope_split")
+def _fusion_qk_norm_rope_split_suite() -> WebGPUTestSuite:
+    # split(q|k|v|gate) + q/k rms_norm + HF rope, fused into one dispatch.
+    return WebGPUTestSuite(
+        module_factory=AttentionPrepModule,
+        cases=[_prep_case("t2", 2), _prep_case("t6", 6, n_q=8, n_kv=2)],
+    )
+
+
+@register_op_test("fusion.normgemv")
+def _fusion_normgemv_suite() -> WebGPUTestSuite:
+    # Add-norm folded into the next decode GEMV (plain and gate/up + SwiGLU);
+    # the 3-token cases keep the separate add-norm dispatch.
+    def case(name, tokens, swiglu):
+        return Case(
+            name=name,
+            construct={"swiglu": swiglu},
+            inputs=((1, tokens, 256), (1, tokens, 256)),
+        )
+
+    return WebGPUTestSuite(
+        module_factory=AddNormLinearModule,
+        cases=[
+            case("linear_t1", 1, False),
+            case("linear_t3", 3, False),
+            case("swiglu_t1", 1, True),
+            case("swiglu_t3", 3, True),
+        ],
+        golden_dtype="float32",
+        atol=2e-3,
+        rtol=2e-3,
     )

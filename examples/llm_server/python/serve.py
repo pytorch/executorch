@@ -15,7 +15,11 @@ import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from .chat_template import ChatTemplate
+from .chat_template import (
+    add_template_config_arguments,
+    ChatTemplate,
+    template_config_kwargs,
+)
 from .hud.worker_logs import capture_worker_logs
 from .multiplexed_worker_client import spawn_multiplexed_worker
 from .server import build_app
@@ -101,6 +105,7 @@ def _parse_args(argv=None):
         "--hf-tokenizer",
         help="HF chat-template source; defaults to the tokenizer directory",
     )
+    add_template_config_arguments(parser)
     parser.add_argument("--model-id", default="executorch")
     parser.add_argument(
         "--assistant-header",
@@ -192,6 +197,7 @@ def main(argv=None) -> None:
     template = ChatTemplate(
         hf_tokenizer_path=args.hf_tokenizer,
         assistant_header=args.assistant_header,
+        **template_config_kwargs(args),
     )
     template.generation_preamble()
 

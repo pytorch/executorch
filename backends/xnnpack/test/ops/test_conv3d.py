@@ -21,6 +21,7 @@ from executorch.backends.xnnpack.utils.utils import conv3d_to_linear_rejection_r
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops
 from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
+from executorch.export.utils import is_fbcode
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
@@ -67,6 +68,8 @@ class TestConv3d(unittest.TestCase):
             (torch.bfloat16, True),
         ):
             with self.subTest(dtype=dtype, bias=bias):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the updated XNNPACK BF16 kernels")
                 # Unit stride and nonuniform strides both select the entire patch once.
                 model = TwoInputs(bias=bias, stride=1 if bias else (1, 2, 3)).to(dtype)
                 inputs = tuple(torch.randn(5, 48, dtype=dtype) for _ in range(2))
@@ -267,6 +270,8 @@ class TestConv3d(unittest.TestCase):
             ),  # No bf16 opt-in.
         ):
             with self.subTest(model=model):
+                if sample.dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("BF16 Conv3d coverage is disabled in fbcode")
                 edge = self.lower(torch.export.export(model, (sample,)))
                 self.assertFalse(
                     xnnpack_node_types(edge.exported_program().graph_module)
@@ -280,7 +285,7 @@ class TestConv3d(unittest.TestCase):
                     ],
                 )
 
-    def test_runtime_filter_and_mixed_dtypes(self):
+    def test_runtime_filter_stays_portable(self):
         class RuntimeWeight(torch.nn.Module):
             def forward(self, x, w):
                 return F.conv3d(x, w)
@@ -289,6 +294,8 @@ class TestConv3d(unittest.TestCase):
         edge = self.lower(torch.export.export(RuntimeWeight(), inputs))
         self.assertFalse(xnnpack_node_types(edge.exported_program().graph_module))
 
+    @unittest.skipIf(is_fbcode(), "BF16 Conv3d coverage is disabled in fbcode")
+    def test_mixed_dtypes_stay_portable(self):
         model = PatchProjection()
         program = to_edge(
             torch.export.export(model, (torch.randn(3, 48),))
@@ -419,6 +426,7 @@ class TestConv3d(unittest.TestCase):
             (actual,) = runtime.forward(inputs)
             torch.testing.assert_close(actual, model(*inputs), atol=2e-5, rtol=1e-5)
 
+    @unittest.skipIf(is_fbcode(), "requires the updated XNNPACK BF16 kernels")
     def test_bf16_bias_shared_with_add(self):
         class SharedBias(PatchProjection):
             def __init__(self):

@@ -133,6 +133,36 @@ class TestPackLinearInt8(unittest.TestCase):
             pack_linear_for_cuda(module, {"weight": torch.randn(32, 64)})
 
 
+class TestPackLinearGGUF(unittest.TestCase):
+    def test_preserves_q4_1_and_q8_0_blocks(self):
+        from executorch.extension.llm.export.gguf import ExportableGGUFTensor
+
+        for ggml_type, block_bytes in (("q4_1", 20), ("q8_0", 34)):
+            with self.subTest(ggml_type=ggml_type):
+                raw = torch.arange(4 * block_bytes, dtype=torch.uint8).reshape(2, -1)
+                weight = ExportableGGUFTensor.from_raw(raw, ggml_type)
+                linear = nn.Linear(64, 2, bias=False)
+                linear.weight = nn.Parameter(weight, requires_grad=False)
+                convert_quantized_tensors_for_cuda(linear)
+                self.assertIsInstance(linear.weight, ExportableGGUFTensor)
+                self.assertEqual(linear.weight.ggml_type, ggml_type)
+                self.assertEqual(linear.weight.raw.data_ptr(), raw.data_ptr())
+
+    def test_rejects_large_q4_1_and_q8_0_weights(self):
+        from executorch.extension.llm.export.gguf import ExportableGGUFTensor
+
+        for ggml_type, block_bytes in (("q4_1", 20), ("q8_0", 34)):
+            with self.subTest(ggml_type=ggml_type):
+                raw = torch.empty(
+                    4097, 256 * block_bytes, dtype=torch.uint8, device="meta"
+                )
+                weight = ExportableGGUFTensor.from_raw(raw, ggml_type)
+                linear = nn.Linear(8192, 4097, bias=False, device="meta")
+                linear.weight = nn.Parameter(weight, requires_grad=False)
+                with self.assertRaisesRegex(ValueError, "at most 64 MiB"):
+                    convert_quantized_tensors_for_cuda(linear)
+
+
 class TestPackLinearInt6(unittest.TestCase):
     """pack_linear_for_cuda converts a native Q6_K ExportableGGUFTensor (the
     gguf_loader output) into a CudaDp4aPlanarInt6Tensor.

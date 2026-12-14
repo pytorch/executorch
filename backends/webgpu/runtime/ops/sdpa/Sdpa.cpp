@@ -379,6 +379,7 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   const int is_causal_id = args.at(9);
   const int scale_id = args.at(10);
   const int out_id = args.at(11);
+  const WebGPUGraph::SdpaOutputGate out_gate = graph.take_sdpa_output_gate();
 
   const auto& q = graph.get_tensor(q_id);
   const auto& k = graph.get_tensor(k_id);
@@ -886,8 +887,21 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
   SdpaFdDecodeResources fd_resources = {};
   size_t route_group = 0;
   if (record_fd) {
+    // Optional fused output gate (see WebGPUGraph::SdpaOutputGate); the
+    // decode route then writes the gated attention to out_gate.out_id.
+    const WebGPUTensor* gate = nullptr;
+    const WebGPUTensor* gated_out = &out;
+    if (out_gate.gate_id >= 0 && out_gate.out_id >= 0) {
+      const auto& g_t = graph.get_tensor(out_gate.gate_id);
+      const auto& o_t = graph.get_tensor(out_gate.out_id);
+      if (is_fp32(g_t) && is_fp32(o_t) && o_t.dims == out.dims &&
+          numel(g_t) * static_cast<uint64_t>(D) == numel(out)) {
+        gate = &g_t;
+        gated_out = &o_t;
+      }
+    }
     fd_resources = record_sdpa_fd_decode_dispatches(
-        graph, q, k_cache, v_cache, out, initial_state.fd, mask);
+        graph, q, k_cache, v_cache, *gated_out, initial_state.fd, mask, gate);
   }
   if (dual_route) {
     const utils::DispatchRange prefill_range =
@@ -954,8 +968,7 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
     if (dual_route) {
       const size_t active_route = state.use_fd ? 1 : 0;
       const std::vector<utils::WgCount> active_grids = state.use_fd
-          ? std::vector<
-                utils::WgCount>{state.fd.split_grid, state.fd.reduce_grid}
+          ? sdpa_fd_decode_grids(fd_resources, state.fd)
           : (record_k16
                  ? std::vector<utils::WgCount>{state.streaming_k16_grid}
                  : std::vector<utils::WgCount>{
@@ -965,14 +978,13 @@ void sdpa_with_kv_cache_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       if (!fixed_use_fd) {
         throw std::runtime_error("WebGPU sdpa: static route changed");
       }
-      gr.dispatch_at(fd_resources.dispatch_range.begin).workgroup_count_x =
-          state.fd.split_grid.x;
-      gr.dispatch_at(fd_resources.dispatch_range.begin).workgroup_count_y =
-          state.fd.split_grid.y;
-      gr.dispatch_at(fd_resources.dispatch_range.begin + 1).workgroup_count_x =
-          state.fd.reduce_grid.x;
-      gr.dispatch_at(fd_resources.dispatch_range.begin + 1).workgroup_count_y =
-          state.fd.reduce_grid.y;
+      const std::vector<utils::WgCount> grids =
+          sdpa_fd_decode_grids(fd_resources, state.fd);
+      for (size_t i = 0; i < grids.size(); i++) {
+        auto& dispatch = gr.dispatch_at(fd_resources.dispatch_range.begin + i);
+        dispatch.workgroup_count_x = grids[i].x;
+        dispatch.workgroup_count_y = grids[i].y;
+      }
     } else if (record_k16) {
       if (fixed_use_fd) {
         throw std::runtime_error("WebGPU sdpa: static route changed");

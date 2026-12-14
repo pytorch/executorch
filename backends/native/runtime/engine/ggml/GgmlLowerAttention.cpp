@@ -96,6 +96,11 @@ bool custom_sdpa_shapes_compatible(
       query[2] % key[2] == 0;
 }
 
+// Query rows from which ggml's CPU flash attention runs its tiled kernel
+// (GGML_FA_TILE_Q), which takes only floating K/V. Below it the kernel reads
+// packed blocks faster than converting them.
+constexpr int64_t kCpuTiledAttentionRows = 64;
+
 ggml_tensor* GraphBuilder::attend(
     ggml_tensor* q,
     ggml_tensor* k,
@@ -648,7 +653,8 @@ void GraphBuilder::lower_sdpa(const Node& node) {
 
 // Writes this step's K/V into the cache rows the executor uploads, then
 // attends the layer's rows under the uploaded mask: a prefix, or all of a
-// ring layer. Q/K/V are [B,H,T,D].
+// ring layer. Q/K/V are [B,H,T,D]; with a DFlash cell cache q holds only the
+// step's query rows, so its T may be smaller than K/V's.
 void GraphBuilder::lower_update_and_attend(const Node& node) {
   if (offgraph_cache_ == nullptr) {
     throw std::runtime_error(
@@ -665,7 +671,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
         "ggml: update_and_attend layer_id " + std::to_string(layer) +
         " is outside the cache's " + std::to_string(num_layers) + " layers");
   }
-  const auto [k_cache, v_cache, window, ring] =
+  const auto [k_cache, v_cache, window, ring, emulate] =
       offgraph_cache_->layers[static_cast<size_t>(layer)];
   if (query.sizes.size() != 4 || key.sizes.size() != 4 ||
       val.sizes.size() != 4 || query.sizes[0] != 1 || key.sizes[0] != 1 ||
@@ -673,10 +679,11 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
     throw std::runtime_error(
         "ggml: update_and_attend expects batch-1 [B,H,T,D] q/k/v");
   }
-  const int64_t tokens = query.sizes[2];
-  if (key.sizes != val.sizes || key.sizes[2] != tokens ||
-      key.sizes[3] != query.sizes[3] || key.sizes[1] <= 0 ||
-      query.sizes[1] % key.sizes[1] != 0) {
+  const int64_t tokens = key.sizes[2];
+  const int64_t queries = query.sizes[2];
+  if (key.sizes != val.sizes || key.sizes[3] != query.sizes[3] ||
+      key.sizes[1] <= 0 || query.sizes[1] % key.sizes[1] != 0 ||
+      (offgraph_cache_->block_queries ? queries > tokens : queries != tokens)) {
     throw std::runtime_error(
         "ggml: update_and_attend q/k/v shapes are incompatible");
   }
@@ -688,10 +695,13 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   const int64_t keys = ring ? k_cache->ne[1] : offgraph_cache_->keys;
   ggml_context* ctx = instance_.context.get();
   if (!instance_.offgraph) {
-    instance_.offgraph = OffGraphUploads{.tokens = tokens};
-  } else if (instance_.offgraph->tokens != tokens) {
+    instance_.offgraph = OffGraphUploads{.tokens = tokens, .queries = queries};
+  } else if (
+      instance_.offgraph->tokens != tokens ||
+      instance_.offgraph->queries != queries) {
     throw std::runtime_error(
-        "ggml: every update_and_attend in a method must see the same tokens");
+        "ggml: every update_and_attend in a method must see the same tokens "
+        "and query rows");
   }
   std::vector<OffGraphUploads::Group>& groups = instance_.offgraph->groups;
   auto group =
@@ -700,7 +710,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
     ggml_tensor* rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tokens);
     ggml_format_name(rows, "kv_cache.rows.w%d", window);
     ggml_set_input(rows);
-    ggml_tensor* mask = new_tensor(ctx, GGML_TYPE_F16, {1, 1, tokens, keys});
+    ggml_tensor* mask = new_tensor(ctx, GGML_TYPE_F16, {1, 1, queries, keys});
     ggml_format_name(mask, "kv_cache.mask.w%d", window);
     ggml_set_input(mask);
     groups.push_back(OffGraphUploads::Group{
@@ -723,10 +733,22 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   const auto write = [&](ggml_tensor* cache, ggml_tensor* step) {
     // set_rows converts F32 to either cache type, but not F16 to F32 on
     // every backend.
-    ggml_tensor* source =
-        cache->type == GGML_TYPE_F16 && step->type == GGML_TYPE_F16
-        ? skip_f16_cast(step)
-        : as_f32(step);
+    ggml_tensor* source = nullptr;
+    if (emulate != GGML_TYPE_COUNT) {
+      // Emulated quantized storage: round each row through the block type,
+      // then store the dequantized F32 values in the floating cache. Casts,
+      // unlike copies into new tensors, leave the scratch to the allocator,
+      // which reuses it across layers.
+      source = as_f32(step);
+      if (!ggml_is_contiguous(source)) {
+        source = ggml_cont(ctx, source);
+      }
+      source = ggml_cast(ctx, ggml_cast(ctx, source, emulate), GGML_TYPE_F32);
+    } else if (cache->type == GGML_TYPE_F16 && step->type == GGML_TYPE_F16) {
+      source = skip_f16_cast(step);
+    } else {
+      source = as_f32(step);
+    }
     ggml_tensor* written = ggml_set_rows(ctx, cache, source, rows);
     ggml_build_forward_expand(instance_.graph, written);
     // Viewing the write orders the read after it.
@@ -742,6 +764,17 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   };
   ggml_tensor* k = write(k_cache, key.tensor);
   ggml_tensor* v = write(v_cache, val.tensor);
+  // Packed rows are quantized once as set_rows writes them. Flash attention
+  // reads the blocks directly where that is fastest: on a GPU, which converts
+  // them to F16 itself unless a kernel for the type is compiled in, and on the
+  // CPU below its tiled kernel's rows. Otherwise, and for attention that
+  // cannot take blocks, they are converted to F32 first.
+  if (ggml_is_quantized(k_cache->type) &&
+      !(flash_attention_ && !f32_attention_kv_ &&
+        (gpu_ || queries < kCpuTiledAttentionRows))) {
+    k = ggml_cast(ctx, k, GGML_TYPE_F32);
+    v = ggml_cast(ctx, v, GGML_TYPE_F32);
+  }
 
   ggml_tensor* q = query.tensor;
   if (k_cache->type == GGML_TYPE_F16) {
@@ -752,7 +785,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   // attend returns [Dv, H, T, B]; torch order is [B, H, T, Dv].
   TensorRef out{
       ggml_permute(ctx, result, 0, 2, 1, 3),
-      {query.sizes[0], query.sizes[1], tokens, val.sizes[3]}};
+      {query.sizes[0], query.sizes[1], queries, val.sizes[3]}};
   const std::vector<ValueId> ids = output_ids(node);
   const ggml_type out_type = ids.empty()
       ? GGML_TYPE_F32

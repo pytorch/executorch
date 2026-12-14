@@ -7,9 +7,17 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
+from executorch.backends.cuda.triton.kernels import triton_mutation_cache
+from executorch.backends.cuda.triton.kernels.quant_kv import (
+    kv_format_id,
+    kv_format_spec,
+    KV_FORMATS,
+    Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM,
+    q4_gs32_zpf16_kv_store,
+)
 
 # Imported for its registration side effect: the decomposition calls
 # torch.ops.triton.sdpa, which only exists once this module has been loaded.
@@ -48,6 +56,15 @@ OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 
 # Layouts whose step packs tokens of several sequences on one axis.
 PACKED_LAYOUTS = ("cell", "batched-sequence")
+
+# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 packed rows (quant_kv.py),
+# which only the batched-sequence layout writes and reads. Each layer names its
+# own (the manifest's kv_dtype is the default). The pass only declares the
+# storage; the exporter publishes
+# write_offgraph_kv_formats(offgraph_kv_layer_dtypes(manifest))
+# (extension/llm/export/model_metadata.py) so the runtime allocates the same
+# rows.
+KV_DTYPES = tuple(fmt.name for fmt in KV_FORMATS.values())
 
 
 def batched_sequence_max_segments(max_seqs: int) -> int:
@@ -95,6 +112,9 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
     layout = manifest.setdefault("layout", "sequence")
     if layout not in ("sequence", *PACKED_LAYOUTS):
         raise ValueError(f"invalid off-graph KV layout {layout!r}")
+    kv_dtype = manifest.setdefault("kv_dtype", "bf16")
+    if kv_dtype not in KV_DTYPES:
+        raise ValueError(f"invalid off-graph KV dtype {kv_dtype!r}")
     if layout == "batched-sequence":
         for key in ("max_seqs", "max_segments"):
             if not isinstance(manifest.get(key), int) or manifest[key] <= 0:
@@ -142,9 +162,33 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
             raise ValueError(f"invalid off-graph cache policy {policy!r}")
         if policy == "ring" and (not isinstance(window, int) or window <= 0):
             raise ValueError("off-graph ring cache requires a positive window")
+        layer_dtype = layer.setdefault("kv_dtype", kv_dtype)
+        if layer_dtype not in KV_DTYPES:
+            raise ValueError(
+                f"invalid off-graph KV dtype {layer_dtype!r} for layer {layer_id}"
+            )
+        if layer_dtype != "bf16" and layout != "batched-sequence":
+            raise ValueError(
+                f"off-graph {layer_dtype} storage (layer {layer_id}) needs the "
+                f"batched-sequence layout, not {layout!r}"
+            )
         by_id[layer_id] = layer
     manifest["layers_by_id"] = by_id
     return manifest
+
+
+def offgraph_kv_layer_dtypes(manifest: dict[str, Any]) -> list[str]:
+    """Each layer's storage, indexed by layer_id as the runtime's layers are.
+
+    ``manifest`` is parsed (``parse_offgraph_kv_manifest``); its layer ids must
+    be dense from 0.
+    """
+    by_id = manifest["layers_by_id"]
+    if sorted(by_id) != list(range(len(by_id))):
+        raise ValueError(
+            "off-graph layer ids must be 0..n-1 to publish per-layer storage"
+        )
+    return [by_id[layer_id]["kv_dtype"] for layer_id in range(len(by_id))]
 
 
 def ring_attention_mask(
@@ -306,6 +350,8 @@ def batched_sequence_step(
     out_dtype: torch.dtype | None = None,
     context_window: bool = False,
     symmetric_window: bool = False,
+    kv_dtype: str = "bf16",
+    k_norm_eps: float | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's column, then attend.
 
@@ -321,16 +367,27 @@ def batched_sequence_step(
     ``context_window`` gives every draft block query the same retained context
     before the block; ``symmetric_window`` uses strict per-query distance as in
     DFlash. Ordinary attention uses each query's own past-window bound.
+    ``kv_dtype`` (``KV_DTYPES``) is what the storage holds: a q4_gs32_zpf16 storage row
+    is a token-head's packed bytes, which ``q4_gs32_zpf16_kv_store`` writes, applying
+    K's gainless RMS norm itself when given ``k_norm_eps``.
     """
     position = position.reshape(-1)
-    slots = (position % rows) * columns + seq_cols[: k.shape[2]]
-    _write(k_storage, slots, k)
-    _write(v_storage, slots, v)
-    heads, dim = k_storage.shape[2], k_storage.shape[3]
+    seq_cols = seq_cols[: k.shape[2]]
+    if kv_dtype == "q4_gs32_zpf16":
+        q4_gs32_zpf16_kv_store(
+            k, v, position, k_storage, v_storage, seq_cols, rows, columns, k_norm_eps
+        )
+    else:
+        if k_norm_eps is not None:
+            raise ValueError("BF16 storage does not apply K's RMS norm")
+        slots = (position % rows) * columns + seq_cols
+        _write(k_storage, slots, k)
+        _write(v_storage, slots, v)
+    heads, width = k_storage.shape[2], k_storage.shape[3]
     out = torch.ops.triton.sdpa_varlen(
         q,
-        k_storage.view(rows, columns, heads, dim),
-        v_storage.view(rows, columns, heads, dim),
+        k_storage.view(rows, columns, heads, width),
+        v_storage.view(rows, columns, heads, width),
         seq_info,
         scale,
         causal,
@@ -338,6 +395,7 @@ def batched_sequence_step(
         rows if ring else 0,
         context_window=context_window,
         symmetric_window=symmetric_window,
+        kv_format=kv_format_id(kv_dtype),
     )
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
@@ -354,8 +412,11 @@ def _batched_sequence_step_fn(
     out_dtype,
     context_window: bool = False,
     symmetric_window: bool = False,
+    kv_dtype: str = "bf16",
+    prologue=None,
 ):
     def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info):
+        k, v, k_norm_eps = _store_operands(prologue, k, v)
         return batched_sequence_step(
             q,
             k,
@@ -374,6 +435,8 @@ def _batched_sequence_step_fn(
             out_dtype,
             context_window,
             symmetric_window,
+            kv_dtype,
+            k_norm_eps,
         )
 
     return fn
@@ -506,6 +569,131 @@ def _cell_position_source(node):
     return node
 
 
+class _StorePrologue(NamedTuple):
+    """K before its RMS norm, and V, both [B, T, H_kv, D] graph values.
+
+    The q4_gs32_zpf16 store reads them in place of the neutral op's BHSD K/V and
+    normalizes K itself, reproducing the BF16 norm the graph would compute, so
+    the step runs no separate kernels for them and its storage holds the bytes
+    it would hold without the fusion.
+    """
+
+    k: torch.fx.Node
+    v: torch.fx.Node
+    k_norm_eps: float | None
+    # (start, end, heads) when k / v is the [B, T, W] projection output whose
+    # columns [start, end) are the operand: the step views them itself.
+    k_cols: tuple[int, int, int] | None = None
+    v_cols: tuple[int, int, int] | None = None
+
+
+_SLICES = (exir_ops.edge.aten.slice.Tensor, exir_ops.edge.aten.slice_copy.Tensor)
+
+
+def _call(node, *targets) -> bool:
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target in targets
+    )
+
+
+def _head_transpose_source(node):
+    """``x`` [B, T, H, D] when ``node`` is its BHSD transpose."""
+    edge = exir_ops.edge.aten
+    if _call(node, edge.transpose_copy.int):
+        dims = tuple(sorted(node.args[1:3]))
+    elif _call(node, edge.permute_copy.default):
+        dims = tuple(node.args[1])
+    else:
+        return None
+    if node.meta["val"].dim() != 4 or dims not in ((1, 2), (0, 2, 1, 3)):
+        return None
+    return node.args[0]
+
+
+def _gainless_rms_norm(node, head_dim: int):
+    """``(x, eps)`` when ``node`` is ``F.rms_norm(x, (head_dim,), None, eps)``."""
+    if not _call(node, exir_ops.edge.aten.rms_norm.default):
+        return None
+    x, shape, *rest = node.args
+    weight = rest[0] if rest else node.kwargs.get("weight")
+    eps = rest[1] if len(rest) > 1 else node.kwargs.get("eps")
+    if list(shape) != [head_dim] or weight is not None or not isinstance(eps, float):
+        return None
+    return x, eps
+
+
+def _projection_columns(node):
+    """``(x, (start, end, heads))`` when ``node`` is columns [start, end) of
+    a [B, T, W] ``x`` viewed as [B, T, heads, D], else ``(node, None)``.
+
+    The edge program's ``view_copy`` of a column slice is a copy, which
+    Inductor materializes for the store when the step width is dynamic; the
+    same view taken inside the step is a view of the projection output."""
+    if not _call(node, exir_ops.edge.aten.view_copy.default):
+        return node, None
+    sliced = node.args[0]
+    if not _call(sliced, *_SLICES):
+        return node, None
+    x, dim, start, end, step = (
+        *sliced.args,
+        *(0, None, None, 1)[len(sliced.args) - 1 :],
+    )
+    shape = tuple(node.meta["val"].shape)
+    base = x.meta["val"]
+    if (
+        base.dim() != 3
+        or len(shape) != 4
+        or shape[:2] != tuple(base.shape[:2])
+        or dim not in (-1, 2)
+        or step != 1
+        or not (isinstance(start, int) and isinstance(end, int))
+        or not 0 <= start < min(end, base.shape[2]) == start + shape[2] * shape[3]
+    ):
+        return node, None
+    return x, (start, start + shape[2] * shape[3], shape[2])
+
+
+def _store_prologue(node) -> _StorePrologue | None:
+    """What the q4_gs32_zpf16 store can take over from the graph around ``node``.
+
+    Matches K as an attention layer without rotary embedding computes it: an
+    optional gainless RMS norm over [B, T, H, D] and the head transpose; and
+    V's head transpose. Anything else, a rotated K included, keeps the neutral
+    op's K/V. K's norm stays in the graph past the head dim the store's fused
+    norm takes (``Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM``).
+    """
+    k, v = node.args[1:3]
+    head_dim = k.meta["val"].shape[-1]
+    k, v = _head_transpose_source(k), _head_transpose_source(v)
+    if k is None or v is None:
+        return None
+    eps = None
+    norm = (
+        _gainless_rms_norm(k, head_dim)
+        if head_dim <= Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM
+        else None
+    )
+    if norm is not None:
+        k, eps = norm
+    k, k_cols = _projection_columns(k)
+    v, v_cols = _projection_columns(v)
+    return _StorePrologue(k, v, eps, k_cols, v_cols)
+
+
+def _store_operands(prologue, k, v):
+    """The step's K/V and K's norm eps: the BHSD views of a fused store's
+    [B, T, H, D] operands, or the neutral op's own."""
+    if prologue is None:
+        return k, v, None
+    k, v = (
+        x if cols is None else x[..., cols[0] : cols[1]].unflatten(-1, (cols[2], -1))
+        for x, cols in ((k, prologue.k_cols), (v, prologue.v_cols))
+    )
+    return k.transpose(1, 2), v.transpose(1, 2), prologue.k_norm_eps
+
+
 class CheckOffGraphKVStepWidthPass:
     """Check the declared step width against the delegated program.
 
@@ -599,12 +787,12 @@ class LowerOffGraphKVPass:
 
     @staticmethod
     def _compile_storage(shape, dtype: torch.dtype, device):
-        storage = torch.empty(shape, dtype=dtype, device=device)
         # AOTI needs the logical metadata, while the runtime supplies storage.
         # Nothing can run on it, so lowering must keep AOTI's compile-time
         # autotune (generated inputs) rather than the JIT pass on real constants.
-        storage.untyped_storage().resize_(0)
-        return storage
+        empty = torch.empty(0, dtype=dtype, device=device)
+        strides = torch._prims_common.make_contiguous_strides_for(shape)
+        return torch.ops.aten._reshape_alias(empty, shape, strides).detach()
 
     @staticmethod
     def _check_supported(node) -> None:
@@ -654,6 +842,16 @@ class LowerOffGraphKVPass:
             raise ValueError(
                 f"off-graph KV cache currently requires bfloat16, got {kv.dtype}"
             )
+        head_dim = kv.shape[3]
+        dtype, row = kv.dtype, head_dim
+        if layer["kv_dtype"] != "bf16":
+            fmt = kv_format_spec(kv_format_id(layer["kv_dtype"]))
+            if head_dim < fmt.min_head_dim or head_dim & (head_dim - 1):
+                raise ValueError(
+                    f"the {fmt.name} off-graph KV cache needs a power-of-two "
+                    f"head_dim >= {fmt.min_head_dim}, got {head_dim}"
+                )
+            dtype, row = fmt.storage_dtype, fmt.row_width(head_dim)
         capacity = self._layer_capacity(layer)
         # Declared at the maximum capacity, sequence-major (BSHD). Every access
         # is bounded by kv_len along the sequence dim, and with the sequence
@@ -664,12 +862,12 @@ class LowerOffGraphKVPass:
         if self._batched_sequence_layout:
             # Rows outermost, so the runtime grows every column at once.
             capacity *= self._columns
-        shape = (kv.shape[0], capacity, kv.shape[1], kv.shape[3])
+        shape = (kv.shape[0], capacity, kv.shape[1], row)
         prefix = f"{OFFGRAPH_KV_FQN_PREFIX}layer_{layer_id}"
         names = (f"{prefix}_k", f"{prefix}_v")
         values = (
-            self._compile_storage(shape, kv.dtype, kv.device),
-            self._compile_storage(shape, kv.dtype, kv.device),
+            self._compile_storage(shape, dtype, kv.device),
+            self._compile_storage(shape, dtype, kv.device),
         )
         return [
             self._runtime_buffer(exported_program, name, value)
@@ -754,7 +952,14 @@ class LowerOffGraphKVPass:
             torch.int32,
             device,
         )
-        call_args = (*node.args[0:4], k_storage, v_storage, seq_cols, seq_info)
+        # A q4_gs32_zpf16 store takes over K's norm and the head transposes.
+        prologue = (
+            _store_prologue(node) if layer["kv_dtype"] == "q4_gs32_zpf16" else None
+        )
+        q, k, v = node.args[0:3]
+        if prologue is not None:
+            k, v = prologue.k, prologue.v
+        call_args = (q, k, v, node.args[3], k_storage, v_storage, seq_cols, seq_info)
         example_args = tuple(n.meta["val"] for n in call_args)
         ring = layer["policy"] == "ring"
         fn = _batched_sequence_step_fn(
@@ -767,6 +972,8 @@ class LowerOffGraphKVPass:
             out_dtype,
             self._manifest.get("context_window", False),
             self._manifest.get("symmetric_window", False),
+            layer["kv_dtype"],
+            prologue,
         )
         return fn, call_args, example_args
 
@@ -842,41 +1049,51 @@ class LowerOffGraphKVPass:
         self._cell_buffers = {}
         target = exir_ops.edge.kvcache.update_and_attend.default
         modified = False
-        for node in list(graph_module.graph.nodes):
-            if node.op != "call_function" or node.target != target:
-                continue
-            layer_id = node.args[4]
-            if not isinstance(layer_id, int):
-                raise ValueError("off-graph layer_id must be a graph constant")
-            layer = self._manifest["layers_by_id"].get(layer_id)
-            if layer is None:
-                raise ValueError(f"off-graph manifest has no layer {layer_id}")
+        # Every quantized layer traces the same store kernel.
+        with triton_mutation_cache.enabled():
+            for node in list(graph_module.graph.nodes):
+                if node.op != "call_function" or node.target != target:
+                    continue
+                layer_id = node.args[4]
+                if not isinstance(layer_id, int):
+                    raise ValueError("off-graph layer_id must be a graph constant")
+                layer = self._manifest["layers_by_id"].get(layer_id)
+                if layer is None:
+                    raise ValueError(f"off-graph manifest has no layer {layer_id}")
 
-            self._check_supported(node)
-            out_dtype = (
-                node.args[6] if len(node.args) > 6 else node.kwargs.get("out_dtype")
-            )
-            k_storage, v_storage = self._storage_nodes(exported_program, node, layer)
-            if self._cell_layout:
-                fn, call_args, example_args = self._lower_cell(
-                    exported_program, node, layer, k_storage, v_storage, out_dtype
+                self._check_supported(node)
+                out_dtype = (
+                    node.args[6] if len(node.args) > 6 else node.kwargs.get("out_dtype")
                 )
-            elif self._batched_sequence_layout:
-                fn, call_args, example_args = self._lower_batched_sequence(
-                    exported_program, node, layer, k_storage, v_storage, out_dtype
+                k_storage, v_storage = self._storage_nodes(
+                    exported_program, node, layer
                 )
-            else:
-                fn, call_args, example_args = self._lower_sequence(
-                    graph_module.graph, node, layer, k_storage, v_storage, out_dtype
-                )
+                if self._cell_layout:
+                    fn, call_args, example_args = self._lower_cell(
+                        exported_program, node, layer, k_storage, v_storage, out_dtype
+                    )
+                elif self._batched_sequence_layout:
+                    fn, call_args, example_args = self._lower_batched_sequence(
+                        exported_program, node, layer, k_storage, v_storage, out_dtype
+                    )
+                else:
+                    fn, call_args, example_args = self._lower_sequence(
+                        graph_module.graph, node, layer, k_storage, v_storage, out_dtype
+                    )
+                if layer["kv_dtype"] != "bf16":
+                    # FX counts no Triton kernel call as a side effect, and
+                    # unlifting the program eliminates dead code: trace the
+                    # quantized store functionally, its result copied back into
+                    # the storage, as an aten in-place op would be.
+                    fn = torch.func.functionalize(fn, remove="mutations")
 
-            new_node = self._inline(
-                graph_module.graph, fn, example_args, call_args, node
-            )
-            new_node.meta = node.meta.copy()
-            node.replace_all_uses_with(new_node)
-            graph_module.graph.erase_node(node)
-            modified = True
+                new_node = self._inline(
+                    graph_module.graph, fn, example_args, call_args, node
+                )
+                new_node.meta = node.meta.copy()
+                node.replace_all_uses_with(new_node)
+                graph_module.graph.erase_node(node)
+                modified = True
         if modified:
             graph_module.graph.eliminate_dead_code()
             graph_module.recompile()

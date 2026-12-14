@@ -12,6 +12,7 @@
 #include <executorch/backends/webgpu/runtime/WebGPUUtils.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace executorch::backends::webgpu {
 
@@ -37,6 +38,9 @@ struct SdpaFdDecodeResources {
   WGPUBuffer split_uniform;
   WGPUBuffer reduce_uniform;
   utils::DispatchRange dispatch_range;
+  // One dispatch (sdpa_decode_sg: whole cache per query head, no reduce pass)
+  // instead of split + reduce; split_uniform is its uniform buffer.
+  bool single = false;
 };
 
 SdpaFdDecodeState make_sdpa_fd_decode_state(
@@ -48,7 +52,9 @@ SdpaFdDecodeState make_sdpa_fd_decode_state(
     int64_t g,
     float scale);
 
-// Records split + reduce with retained UBOs. Route selection is owned by the
+// Records split + reduce with retained UBOs, or the single-pass kernel when the
+// device has 32-wide subgroups and the caches are fp32 (WEBGPU_SDPA_DECODE=fd
+// keeps split + reduce). Route selection is owned by the
 // caller so this helper never mutates recorded dispatch counts. `attn_mask`,
 // when set, is an fp32 [S, L] additive mask whose row 0 is added to the scores.
 SdpaFdDecodeResources record_sdpa_fd_decode_dispatches(
@@ -58,10 +64,16 @@ SdpaFdDecodeResources record_sdpa_fd_decode_dispatches(
     const WebGPUTensor& v_cache,
     const WebGPUTensor& out,
     const SdpaFdDecodeState& state,
-    const WebGPUTensor* attn_mask = nullptr);
+    const WebGPUTensor* attn_mask = nullptr,
+    const WebGPUTensor* out_gate = nullptr);
 
 void write_sdpa_fd_decode_uniforms(
     WebGPUGraph& graph,
+    const SdpaFdDecodeResources& resources,
+    const SdpaFdDecodeState& state);
+
+// Workgroup counts of the recorded decode dispatches, in dispatch order.
+std::vector<utils::WgCount> sdpa_fd_decode_grids(
     const SdpaFdDecodeResources& resources,
     const SdpaFdDecodeState& state);
 

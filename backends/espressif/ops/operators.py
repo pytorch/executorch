@@ -97,26 +97,26 @@ lib.define(
 
 lib.define(
     "quantized_conv2d_int8(Tensor input, Tensor weight, Tensor? bias, "
-    "int[2] stride, int[2] padding, Tensor output_multiplier, Tensor output_shift, "
+    "int[2] stride, int[] padding, Tensor output_multiplier, Tensor output_shift, "
     "int input_offset, int output_offset, int activation_min, int activation_max, "
     "Tensor scratch) -> Tensor"
 )
 lib.define(
     "quantized_conv2d_int8.out(Tensor input, Tensor weight, Tensor? bias, "
-    "int[2] stride, int[2] padding, Tensor output_multiplier, Tensor output_shift, "
+    "int[2] stride, int[] padding, Tensor output_multiplier, Tensor output_shift, "
     "int input_offset, int output_offset, int activation_min, int activation_max, "
     "Tensor scratch, *, Tensor(a!) out) -> Tensor(a!)"
 )
 lib.define(
     "quantized_depthwise_conv2d_int8(Tensor input, Tensor weight, Tensor? bias, "
-    "int[2] stride, int[2] padding, int channel_multiplier, "
+    "int[2] stride, int[] padding, int channel_multiplier, "
     "Tensor output_multiplier, Tensor output_shift, "
     "int input_offset, int output_offset, int activation_min, int activation_max, "
     "Tensor scratch) -> Tensor"
 )
 lib.define(
     "quantized_depthwise_conv2d_int8.out(Tensor input, Tensor weight, Tensor? bias, "
-    "int[2] stride, int[2] padding, int channel_multiplier, "
+    "int[2] stride, int[] padding, int channel_multiplier, "
     "Tensor output_multiplier, Tensor output_shift, "
     "int input_offset, int output_offset, int activation_min, int activation_max, "
     "Tensor scratch, *, Tensor(a!) out) -> Tensor(a!)"
@@ -349,6 +349,14 @@ def quantized_linear_int8(
     return (result + output_offset).clamp(activation_min, activation_max).to(torch.int8)
 
 
+def _conv2d_padding(padding):
+    if len(padding) not in (2, 4):
+        raise ValueError(
+            "Convolution padding must be (H, W) or (top, left, bottom, right)"
+        )
+    return tuple(padding) * 2 if len(padding) == 2 else tuple(padding)
+
+
 @register_fake("esp_nn::quantized_conv2d_int8")
 def quantized_conv2d_int8_meta(
     input,
@@ -366,11 +374,12 @@ def quantized_conv2d_int8_meta(
 ):
     batch, height, width, _ = input.shape
     outputs, kernel_h, kernel_w, _ = weight.shape
+    top, left, bottom, right = _conv2d_padding(padding)
     return input.new_empty(
         (
             batch,
-            (height + 2 * padding[0] - kernel_h) // stride[0] + 1,
-            (width + 2 * padding[1] - kernel_w) // stride[1] + 1,
+            (height + top + bottom - kernel_h) // stride[0] + 1,
+            (width + left + right - kernel_w) // stride[1] + 1,
             outputs,
         )
     )
@@ -391,10 +400,9 @@ def quantized_conv2d_int8(
     activation_max,
     scratch,
 ):
+    top, left, bottom, right = _conv2d_padding(padding)
     centered = input.to(torch.int64).permute(0, 3, 1, 2) + input_offset
-    padded = torch.nn.functional.pad(
-        centered, (padding[1], padding[1], padding[0], padding[0])
-    )
+    padded = torch.nn.functional.pad(centered, (left, right, top, bottom))
     windows = padded.unfold(2, weight.shape[1], stride[0]).unfold(
         3, weight.shape[2], stride[1]
     )
@@ -430,11 +438,12 @@ def quantized_depthwise_conv2d_int8_meta(
 ):
     batch, height, width, channels = input.shape
     _, kernel_h, kernel_w, _ = weight.shape
+    top, left, bottom, right = _conv2d_padding(padding)
     return input.new_empty(
         (
             batch,
-            (height + 2 * padding[0] - kernel_h) // stride[0] + 1,
-            (width + 2 * padding[1] - kernel_w) // stride[1] + 1,
+            (height + top + bottom - kernel_h) // stride[0] + 1,
+            (width + left + right - kernel_w) // stride[1] + 1,
             channels * channel_multiplier,
         )
     )
@@ -456,10 +465,9 @@ def quantized_depthwise_conv2d_int8(
     activation_max,
     scratch,
 ):
+    top, left, bottom, right = _conv2d_padding(padding)
     centered = input.to(torch.int64).permute(0, 3, 1, 2) + input_offset
-    padded = torch.nn.functional.pad(
-        centered, (padding[1], padding[1], padding[0], padding[0])
-    )
+    padded = torch.nn.functional.pad(centered, (left, right, top, bottom))
     windows = padded.unfold(2, weight.shape[1], stride[0]).unfold(
         3, weight.shape[2], stride[1]
     )
