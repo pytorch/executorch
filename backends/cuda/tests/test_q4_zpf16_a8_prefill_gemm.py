@@ -33,7 +33,6 @@ from executorch.backends.cuda.triton.kernels.q4_zpf16_a8_quantized_gemm import (
 from executorch.backends.cuda.triton.kernels.q4_zpf16_a8_small_m_gemm import (
     Q4_ZPF16_A8_GEMM,
 )
-from executorch.export.utils import is_fbcode
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from triton.runtime.errors import OutOfResources
@@ -359,6 +358,8 @@ def test_aoti_with_bounded_dynamic_m(tmp_path, group_size):
     """One AOTInductor package with the activation quant, the decode GEMV
     and the small-M bucket (both split along K into a workspace) and the
     prefill GEMM, under a dynamic M up to 64."""
+    from executorch.export.utils import is_fbcode
+
     n, k = 256, 2048
     qdata, scale, offset = random_q4_zpf16_weight(n, k, seed=13, group_size=group_size)
     weight = (qdata, scale, offset)

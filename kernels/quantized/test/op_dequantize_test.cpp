@@ -355,6 +355,39 @@ TEST(OpDequantizeOutTest, DequantizePerChannelBFloat16Output) {
   EXPECT_TENSOR_EQ(out, tfo.make({2}, {129, -129}));
 }
 
+template <ScalarType OUT_DTYPE>
+void test_per_channel_output_dtype_without_out_dtype() {
+  TensorFactory<ScalarType::Char> tf;
+  TensorFactory<ScalarType::Double> tf_double;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<OUT_DTYPE> tfo;
+
+  // Without out_dtype, `out` gives the output dtype.
+  for (const std::vector<int32_t>& sizes :
+       {std::vector<int32_t>{2, 8}, std::vector<int32_t>{2}}) {
+    Tensor out = tfo.zeros(sizes);
+    dequantize_per_channel_out(
+        tf.full(sizes, 100),
+        tf_double.make({2}, {0.5, 0.5}),
+        tf_long.make({2}, {30, 30}),
+        /*axis=*/0,
+        -128,
+        127,
+        ScalarType::Char,
+        optional<ScalarType>(),
+        out);
+
+    // (100 - 30) * 0.5
+    EXPECT_TENSOR_EQ(out, tfo.full(sizes, 35));
+  }
+}
+
+TEST(OpDequantizeOutTest, DequantizePerChannelOutputDtypeFromOut) {
+  et_pal_init();
+  test_per_channel_output_dtype_without_out_dtype<ScalarType::Double>();
+  test_per_channel_output_dtype_without_out_dtype<ScalarType::Half>();
+}
+
 // Per-channel dequantize on a channels-last input. Each element's expected
 // value depends only on its channel, never on where it sits in memory, so this
 // only passes if the kernel honors the tensor's dim order. Before the

@@ -7,12 +7,20 @@
 # pyre-unsafe
 
 import copy
+import os
+import tempfile
 import unittest
 from typing import Any, Dict
 from unittest.mock import patch
 
 import torch
-from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig
+from executorch.exir import (
+    capture,
+    EdgeCompileConfig,
+    ExecutorchBackendConfig,
+    ExecutorchProgram,
+)
+from executorch.exir._serialize._cord import Cord
 from executorch.exir.backend.test.op_partitioner_demo import (
     AddMulPartitionerDemo,
     AllNodesPartitionerDemo,
@@ -33,6 +41,7 @@ from executorch.exir.program._program import (
 from executorch.exir.tracer import _default_decomposition_table
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
 
+from executorch.extension.export_util.utils import save_pte_program
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
@@ -1322,6 +1331,65 @@ class TestProgramManagers(unittest.TestCase):
         with self.assertRaises(ValueError):
             _ = et.save("/tmp/test_save.pt")
 
+    def test_save_raises_when_the_write_fails(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(Cord, "write_to_file", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    et.save(os.path.join(directory, "model.pte"))
+
+    def test_save_pte_program_still_writes_a_legacy_program(self):
+        model = TestLinear()
+        # The deprecated ExecutorchProgram, which has no save.
+        legacy = capture(model, model._get_random_inputs()).to_edge().to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            path = save_pte_program(legacy, "model", directory)
+            with open(path, "rb") as f:
+                self.assertEqual(legacy.buffer, f.read())
+            with patch.object(
+                ExecutorchProgram, "write_to_file", side_effect=OSError("disk full")
+            ), self.assertRaises(OSError):
+                save_pte_program(legacy, "model", directory)
+
+    def test_save_pte_program_writes_the_data_files_and_raises_on_failure(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch(ExecutorchBackendConfig(external_constants=True))
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "model.pte")
+            # An old file at the path must be replaced, not appended to.
+            with open(path, "wb") as f:
+                f.write(b"old")
+            self.assertEqual(path, save_pte_program(et, path, directory))
+            written = {}
+            for name in os.listdir(directory):
+                with open(os.path.join(directory, name), "rb") as f:
+                    written[name] = f.read()
+            self.assertEqual(
+                {
+                    "model.pte": et.buffer,
+                    **{
+                        f"{name}.ptd": bytes(cord)
+                        for name, cord in et._tensor_data.items()
+                    },
+                },
+                written,
+            )
+            failures = {
+                "pte": (ExecutorchProgramManager, "save"),
+                "ptd": (ExecutorchProgramManager, "write_tensor_data_to_file"),
+            }
+            for name, (owner, method) in failures.items():
+                with self.subTest(write=name), patch.object(
+                    owner, method, side_effect=OSError("disk full")
+                ):
+                    with self.assertRaises(OSError):
+                        save_pte_program(et, path, directory)
+
     def test__transform_override_verifiers(self):
         """Test that _transform can override verifiers in the exported program."""
 
@@ -1341,3 +1409,102 @@ class TestProgramManagers(unittest.TestCase):
         )
         self.assertTrue(issubclass(transformed.verifiers[0], MyVerifier))
         self.assertFalse(issubclass(program.verifiers[0], MyVerifier))
+
+    def test_to_edge_decomposes_bernoulli_p(self):
+        class BernoulliP(torch.nn.Module):
+            def __init__(self, p: float):
+                super().__init__()
+                self.p = p
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x * torch.bernoulli(x, p=self.p)
+
+        dtypes = (
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+            torch.float64,
+            torch.int64,
+            torch.bool,
+        )
+        for p in (0.0, 0.5, 1.0):
+            for dtype in dtypes:
+                with self.subTest(p=p, dtype=dtype):
+                    x = (
+                        torch.ones(2, 4, dtype=dtype)
+                        if dtype in (torch.int64, torch.bool)
+                        else torch.rand(2, 4).to(dtype) + 0.5
+                    )
+                    ep = export(BernoulliP(p), (x,), strict=True)
+                    edge = to_edge(ep)
+                    self.assertEqual(
+                        self._count_nodes(
+                            edge.exported_program().graph_module,
+                            [
+                                torch.ops.aten.bernoulli.p,
+                                exir_ops.edge.aten.bernoulli.p,
+                            ],
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        self._count_nodes(
+                            edge.exported_program().graph_module,
+                            [exir_ops.edge.aten.rand.default],
+                        ),
+                        0 if p == 1.0 else 1,
+                    )
+                    et = edge.to_executorch()
+                    executorch_module = _load_for_executorch_from_buffer(et.buffer)
+                    (output,) = executorch_module.run_method("forward", (x,))
+                    if p == 0.0:
+                        torch.testing.assert_close(output, torch.zeros_like(x))
+                    elif p == 1.0:
+                        torch.testing.assert_close(output, x)
+                    else:
+                        self.assertTrue(torch.all((output == 0) | (output == x)))
+
+        # Verify dynamic shapes and to_edge_transform_and_lower.
+        x = torch.rand(2, 4)
+        for p in (0.0, 1.0):
+            with self.subTest(dynamic_p=p):
+                ep = export(
+                    BernoulliP(p),
+                    (x,),
+                    dynamic_shapes=({0: Dim("batch", min=1, max=4)},),
+                    strict=True,
+                )
+                edge_lowered = to_edge_transform_and_lower(ep)
+                self.assertEqual(
+                    self._count_nodes(
+                        edge_lowered.exported_program().graph_module,
+                        [torch.ops.aten.bernoulli.p, exir_ops.edge.aten.bernoulli.p],
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    self._count_nodes(
+                        edge_lowered.exported_program().graph_module,
+                        [exir_ops.edge.aten.rand.default],
+                    ),
+                    0 if p == 1.0 else 1,
+                )
+                et_lowered = edge_lowered.to_executorch()
+                lowered_module = _load_for_executorch_from_buffer(et_lowered.buffer)
+                for batch in (1, 4):
+                    inp = torch.rand(batch, 4) + 0.5
+                    (output,) = lowered_module.run_method("forward", (inp,))
+                    expected = torch.zeros_like(inp) if p == 0.0 else inp
+                    torch.testing.assert_close(output, expected)
+
+        # Preserve op when a generator is supplied.
+        decomp = _default_decomposition_table()[torch.ops.aten.bernoulli.p]
+        self.assertIs(decomp(x, 0.5, generator=torch.Generator()), NotImplemented)
+        self.assertIs(decomp(x, 1.0, generator=torch.Generator()), NotImplemented)
+
+        # Out-of-range or NaN p should raise RuntimeError.
+        for bad_p in (-0.1, 1.5, float("nan")):
+            with self.subTest(bad_p=bad_p):
+                bad_ep = export(BernoulliP(bad_p), (x,), strict=True)
+                with self.assertRaises(RuntimeError):
+                    to_edge(bad_ep)
