@@ -33,6 +33,10 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     ring_attention_mask,
     ring_physical_capacity,
 )
+from executorch.backends.cuda.tests.offgraph_kv_test_utils import (
+    ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON,
+    rocm_torch_before,
+)
 from executorch.backends.cuda.triton.kernels.quant_kv import q4_gs32_zpf16_kv_packed_dim
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
@@ -986,6 +990,10 @@ class OffGraphKVCellCompileTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         _skip_if_no_cuda()
 
+    @unittest.skipIf(
+        rocm_torch_before(torch.version.hip, torch.__version__, "2.15.0"),
+        ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON,
+    )
     def test_decode_and_prefill_from_two_tokens_lower(self) -> None:
         manifest = json.dumps(
             {
@@ -1122,6 +1130,10 @@ class OffGraphKVCompileMemoryTest(unittest.TestCase):
             ),
         }
 
+    @unittest.skipIf(
+        rocm_torch_before(torch.version.hip, torch.__version__, "2.15.0"),
+        ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON,
+    )
     def test_compile_memory_does_not_grow_with_declared_capacity(self) -> None:
         import torch._inductor.config as inductor_config
 
@@ -1165,6 +1177,10 @@ class OffGraphKVCompileMemoryTest(unittest.TestCase):
                 self.assertLess(device, declared / 4)
                 self.assertLess(host, declared / 4)
 
+    @unittest.skipIf(
+        rocm_torch_before(torch.version.hip, torch.__version__, "2.15.0"),
+        ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON,
+    )
     def test_a_copy_of_the_storage_is_rejected(self) -> None:
         """Without reinplacing, Inductor copies the storage, which would read
         past its bounded autotune examples, so the compile refuses it."""
