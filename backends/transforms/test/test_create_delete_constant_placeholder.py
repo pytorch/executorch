@@ -325,9 +325,6 @@ class DeleteUnusedConstantPass:
 
 
 def test_delete_inside_a_pass_after_a_modifying_pass():
-    # After a pass returns modified=True the manager rebuilds the copy's
-    # signature, so the copy no longer shares input_specs with the original
-    # program. The deleting pass must be pointed at the copy to reach it.
     module = EmptyNetwork()
     exported_program = to_edge(
         export(module, args=module.test_data, strict=True)
