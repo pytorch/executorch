@@ -15,8 +15,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <mutex>
 #include <numeric>
 #include <utility>
 
@@ -370,6 +373,155 @@ rt::Result<llm::MuseGlimmerBackend> create_dflash2_fixture(
   config.max_sessions = max_sessions;
   config.max_session_tokens = 48;
   return llm::create_muse_glimmer_backend(config);
+}
+
+void check_8da4w_projector(
+    const std::string& dir,
+    const llm::MuseGlimmerBackendConfig& config,
+    const llm::MuseGlimmerPreparationSpec& spec,
+    const llm::MuseGlimmerRGBImage& image) {
+  Module module(config.model_path, std::vector<std::string>{config.data_path});
+  std::mutex mutex;
+  llm::MuseGlimmerVisionRuntimeConfig vision_config;
+  vision_config.module = &module;
+  vision_config.execution_mutex = &mutex;
+  vision_config.pos_embed_path = config.pos_embed_path;
+  vision_config.expected_hidden_dim = spec.hidden_dim;
+  vision_config.max_image_tokens = spec.max_soft_tokens;
+  llm::MuseGlimmerVisionRuntime vision(vision_config);
+  const auto actual =
+      vision.prepare_decoded_image(image.rgb.data(), image.width, image.height);
+  ASSERT_TRUE(actual.ok());
+  ASSERT_EQ(actual->num_soft_tokens, 2);
+  ASSERT_EQ(
+      actual->embeddings.size(), 2 * static_cast<size_t>(spec.hidden_dim));
+  std::vector<float> expected(actual->embeddings.size());
+  std::ifstream reference(dir + "/vision_reference.bin", std::ios::binary);
+  ASSERT_TRUE(reference.read(
+      reinterpret_cast<char*>(expected.data()),
+      expected.size() * sizeof(float)));
+  double error = 0.0;
+  double norm = 0.0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const float value =
+        aten::BFloat16(actual->embeddings[i], aten::BFloat16::from_bits());
+    ASSERT_TRUE(std::isfinite(value));
+    const double delta = value - expected[i];
+    error += delta * delta;
+    norm += static_cast<double>(expected[i]) * expected[i];
+  }
+  ASSERT_GT(norm, 0.0);
+  // Allow BF16 differences from compiler scheduling and accumulation order.
+  EXPECT_LT(std::sqrt(error / norm), 0.05);
+}
+
+void run_8da4w_image_fixture(const std::string& dir, bool use_dflash) {
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "cuda";
+  config.model_path = dir + "/model.pte";
+  config.data_path = dir + "/aoti_cuda_blob.ptd";
+  config.pos_embed_path = dir + "/pos_embed.bin";
+  config.max_sessions = 1;
+  config.max_session_tokens = 48;
+  config.max_vision_patches = 64;
+  config.use_dflash = use_dflash;
+  config.dflash_n_draft = use_dflash ? 3 : 0;
+  auto backend = llm::create_muse_glimmer_backend(config);
+  ASSERT_TRUE(backend.ok()) << "error=" << static_cast<int>(backend.error());
+  auto& executor = *backend->executor;
+  ASSERT_TRUE(executor.initialize());
+  const auto sid = executor.open_session();
+  ASSERT_TRUE(sid);
+  executor.set_sampling(*sid, {}, 0);
+
+  const auto& spec = backend->preparation;
+  ASSERT_TRUE(spec && spec->has_vision);
+  constexpr int kWidth = 56;
+  constexpr int kHeight = 28;
+  const auto grid =
+      llm::muse_glimmer_image_grid(kWidth, kHeight, spec->max_soft_tokens);
+  ASSERT_TRUE(grid.ok());
+  ASSERT_EQ(grid->soft_tokens, 2);
+  llm::MuseGlimmerRGBImage image{
+      std::vector<std::uint8_t>(kWidth * kHeight * 3, 127), kWidth, kHeight};
+  if (!use_dflash) {
+    ASSERT_NO_FATAL_FAILURE(check_8da4w_projector(dir, config, *spec, image));
+  }
+  b::PreparedInputPtr prompt = std::make_shared<llm::MuseGlimmerPreparedInput>(
+      spec,
+      Tokens{
+          spec->bos_id,
+          spec->image_start_id,
+          spec->patch_id,
+          spec->patch_id,
+          spec->image_end_id,
+          11},
+      std::move(image),
+      *grid,
+      llm::MuseGlimmerImageSpan{2, 2});
+  ASSERT_TRUE(executor.accepts(*prompt));
+  ASSERT_LT(prompt->size(), executor.preferred_batch_tokens());
+
+  b::BatchOutput prefilled;
+  ASSERT_TRUE(executor.execute(
+      {{{*sid, true, 0, prompt->size(), prompt, 0}}}, prefilled));
+  ASSERT_EQ(prefilled.outputs.size(), 1);
+  ASSERT_TRUE(prefilled.outputs[0]);
+  const auto& tokens = prefilled.outputs[0]->tokens;
+  ASSERT_FALSE(tokens.empty());
+  const auto before_decode = use_dflash ? static_cast<DFlash&>(executor).stats()
+                                        : llm::CudaDFlashStats{};
+
+  // Feed back the final, uncommitted prediction at the exact cached frontier.
+  b::BatchOutput decoded;
+  ASSERT_TRUE(executor.execute(
+      {{input(*sid, prompt->size() + tokens.size() - 1, {tokens.back()})}},
+      decoded));
+  ASSERT_EQ(decoded.outputs.size(), 1);
+  ASSERT_TRUE(decoded.outputs[0]);
+  ASSERT_FALSE(decoded.outputs[0]->tokens.empty());
+  for (const auto token : decoded.outputs[0]->tokens) {
+    EXPECT_LT(token, static_cast<b::Token>(spec->vocab_size));
+  }
+  if (use_dflash) {
+    const auto stats = static_cast<DFlash&>(executor).stats();
+    EXPECT_EQ(
+        stats.pending_decode_batches, before_decode.pending_decode_batches + 1);
+    EXPECT_GT(stats.draft_forwards, before_decode.draft_forwards);
+    EXPECT_GT(stats.cycles, before_decode.cycles);
+  } else {
+    const auto methods =
+        static_cast<cb::CudaExecutor&>(executor).method_calls();
+    for (const auto* name : {cb::kEmbeddingsMethod, "forward_1"}) {
+      bool ran = false;
+      for (const auto& method : methods) {
+        ran |= method.name == name && method.calls > 0;
+      }
+      EXPECT_TRUE(ran) << name;
+    }
+  }
+  executor.close_session(*sid);
+}
+
+TEST(Cuda8da4wVision, SoloImagePrefillAndDecode) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  ASSERT_NO_FATAL_FAILURE(
+      run_8da4w_image_fixture(std::string(dir) + "/solo", false));
+}
+
+TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  const auto artifact = std::string(dir) + "/dflash2";
+  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, false));
+  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, true));
 }
 
 // Exercise the production factory (including metadata validation) and the real

@@ -1093,13 +1093,9 @@ class VGFBackend final : public ::executorch::runtime::BackendInterface {
       event_tracer_end_profiling_delegate(event_tracer, vgf_execute_event);
 #endif
       ET_LOG(Error, "Failed to execute the VGF representation");
-      // execute_vgf() may fail after submission, and device loss can also
-      // occur before execute_submission_pending_ is set. Drain explicitly
-      // while the caller's EValue storage is still alive. On device loss,
-      // synchronously destroy this representation's Vulkan children,
-      // including imported VkDeviceMemory, before returning.
-      const VkResult idle_result = repr->wait_for_device_idle_locked();
-      if (idle_result == VK_ERROR_DEVICE_LOST) {
+      // A failed fence wait can leave work referencing the caller's EValues.
+      if (repr->is_execution_valid() &&
+          repr->wait_for_completion_locked() == VK_ERROR_DEVICE_LOST) {
         ET_LOG(
             Error,
             "VGF device lost during execution; tearing down the VGF "

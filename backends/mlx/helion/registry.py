@@ -7,14 +7,15 @@
 """Pinned Helion selections for the MLX backend, per chip.
 
 A ``HelionTarget`` lists, for one chip, the Helion variants chosen offline
-(by the pin tool) for the backend's interface ops. A variant states the
-op's call it serves (``Variant.call``: each tensor's exact shape and dtype,
-each scalar's value, an int's possibly as an ``IntRange``) and the launches,
-in order, that compute it: each a Helion kernel at a config on exact
-arguments, and where each of its tensor arguments comes from (``Arg``,
-``View``, ``Positions``, ``Output``). A call takes the variant whose call it
-matches; every other call runs the backend's own ops. Nothing here tunes or
-times anything.
+(by the pin tool) for the backend's interface ops (``interfaces.py``). A variant states the
+op's call it serves (``Variant.call``: each tensor's shape and dtype, each
+scalar's value, an int's possibly as an ``IntRange``) and the launches, in
+order, that compute it: each a Helion kernel at a config on its arguments,
+and where each of its tensor arguments comes from (``Arg``, ``View``,
+``Positions``, ``Output``). A size is exact, or a ``Dim``: one kernel per
+launch then serves every value of it in the range (a shape-generic capture).
+A call takes the variant whose call it matches; every other call runs the
+backend's own ops. Nothing here tunes or times anything.
 """
 
 from __future__ import annotations
@@ -61,16 +62,38 @@ class KernelRef:
 @dataclass(frozen=True)
 class IntRange:
     """Every value from ``lo`` to ``hi``, inclusive: an int argument a variant
-    takes at any value in the range (attention's ``start``). Tensor sizes are
-    always exact: a launch's grid and shapes are fixed when it is captured."""
+    takes at any value in the range (attention's ``start``)."""
 
     lo: int
     hi: int
 
 
 @dataclass(frozen=True)
+class Dim:
+    """A size a variant takes at every value from ``lo`` to ``hi``,
+    inclusive, times ``coeff``: the size ``name`` of the call, which a launch
+    may read scaled (``16 * Dim("rows", 1, 16)``, q's rows of 16 query heads
+    a group). The same name is the same size throughout a variant, and its
+    launches are captured for all of its values at once (shape-generic), so
+    their kernels read it at run time."""
+
+    name: str
+    lo: int
+    hi: int
+    coeff: int = 1
+
+    def __mul__(self, k: int) -> "Dim":
+        return replace(self, coeff=self.coeff * k)
+
+    __rmul__ = __mul__
+
+
+Size = Union[int, Dim]
+
+
+@dataclass(frozen=True)
 class TensorSpec:
-    shape: tuple[int, ...]
+    shape: tuple[Size, ...]
     dtype: str
 
 
@@ -87,7 +110,7 @@ class View:
     bytes, row-major (a reshape, or a reinterpretation of its elements)."""
 
     name: str
-    shape: tuple[int, ...]
+    shape: tuple[Size, ...]
     dtype: str
 
 
@@ -97,7 +120,7 @@ class Positions:
     argument ``start``."""
 
     start: str
-    length: int
+    length: Size
 
 
 @dataclass(frozen=True)
@@ -114,7 +137,7 @@ CallArg = Union[TensorSpec, IntRange, int, float, bool]
 
 @dataclass(frozen=True)
 class PinnedLaunch:
-    """One tuned kernel launch: kernel, config and exact arguments, in the
+    """One tuned kernel launch: kernel, config and arguments, in the
     kernel's parameter order (a ``TensorSpec`` per tensor, the value of each
     scalar). ``inputs`` wires each tensor parameter the launch reads, by
     name."""
@@ -190,11 +213,38 @@ def thaw(value):
     return value
 
 
+def size_bounds(size: Size) -> tuple[int, int]:
+    """The values a size takes, as an inclusive range."""
+    if isinstance(size, Dim):
+        return (size.lo * size.coeff, size.hi * size.coeff)
+    return (size, size)
+
+
+def dims(shapes) -> list[Dim]:
+    """The ``Dim``s of ``shapes`` (sizes, or tuples of them)."""
+    out = []
+    for s in shapes:
+        out += dims(s) if isinstance(s, tuple) else [s] if isinstance(s, Dim) else []
+    return out
+
+
+def _sizes_overlap(a: Size, b: Size) -> bool:
+    """Whether the ranges ``a`` and ``b`` take intersect: conservative for
+    a scaled ``Dim``, whose values are only the multiples of its
+    coefficient."""
+    (lo1, hi1), (lo2, hi2) = size_bounds(a), size_bounds(b)
+    return max(lo1, lo2) <= min(hi1, hi2)
+
+
 def _overlap(a: CallArg, b: CallArg) -> bool:
     if isinstance(a, TensorSpec) or isinstance(b, TensorSpec):
         if not (isinstance(a, TensorSpec) and isinstance(b, TensorSpec)):
             return False
-        return a.dtype == b.dtype and tuple(a.shape) == tuple(b.shape)
+        return (
+            a.dtype == b.dtype
+            and len(a.shape) == len(b.shape)
+            and all(_sizes_overlap(x, y) for x, y in zip(a.shape, b.shape))
+        )
     if isinstance(a, (int, IntRange)) and isinstance(b, (int, IntRange)):
         if isinstance(a, bool) or isinstance(b, bool):
             return a == b
@@ -256,8 +306,11 @@ def _check_variant(where: str, op: torch._ops.OpOverload, v: Variant) -> None:
     if [k for k, _ in v.call] != schema:
         raise ValueError(f"{where} pins {[k for k, _ in v.call]}, not {schema}")
     for k, arg in v.call:
-        if isinstance(arg, TensorSpec) and any(type(d) is not int for d in arg.shape):
-            raise ValueError(f"{where}: {k} is {arg.shape}; tensor sizes must be exact")
+        if isinstance(arg, TensorSpec) and any(
+            type(d) is not int and not isinstance(d, Dim) for d in arg.shape
+        ):
+            raise ValueError(f"{where}: {k} is {arg.shape}; a size is an int or a Dim")
+    _check_dims(where, v)
     if not v.launches or len(v.results) != results:
         raise ValueError(f"{where} has no launches or not {results} results")
     for j, p in enumerate(v.launches):
@@ -269,6 +322,40 @@ def _check_variant(where: str, op: torch._ops.OpOverload, v: Variant) -> None:
     for r in v.results:
         if not 0 <= r.launch < len(v.launches):
             raise ValueError(f"{where}: result {r} of no launch")
+
+
+def _check_dims(where: str, v: Variant) -> None:
+    """Each ``Dim`` of a variant ranges over positive values, and one name
+    is one range throughout the variant, sized by the call."""
+    found = dims(
+        tuple(a.shape for _, a in v.call if isinstance(a, TensorSpec))
+        + tuple(
+            a.shape if isinstance(a, (TensorSpec, View)) else (a.length,)
+            for p in v.launches
+            for a in (*p.args, *(w for _, w in p.inputs))
+            if isinstance(a, (TensorSpec, View, Positions))
+        )
+    )
+    ranges: dict[str, tuple[int, int]] = {}
+    for d in found:
+        if not 1 <= d.lo <= d.hi or d.coeff < 1:
+            raise ValueError(f"{where}: {d} is not a range of positive sizes")
+        if ranges.setdefault(d.name, (d.lo, d.hi)) != (d.lo, d.hi):
+            raise ValueError(
+                f"{where}: {d.name} ranges over both {ranges[d.name]} and "
+                f"{(d.lo, d.hi)}"
+            )
+    called = {
+        d.name
+        for _, a in v.call
+        if isinstance(a, TensorSpec)
+        for d in dims((a.shape,))
+        if d.coeff == 1
+    }
+    if set(ranges) - called:
+        raise ValueError(
+            f"{where}: {sorted(set(ranges) - called)} size no argument of the call"
+        )
 
 
 def register_helion_target(target: HelionTarget) -> None:
