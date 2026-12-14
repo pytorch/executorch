@@ -13,7 +13,7 @@ from functools import partial
 import executorch.backends.espressif.ops.operators  # noqa: F401
 
 import torch
-from executorch.backends.espressif.scratch import get_scratch_queries
+from executorch.backends.espressif.scratch import get_scratch_queries, ScratchQuery
 from executorch.backends.espressif.target import EspKernelMode, EspTarget
 from executorch.backends.espressif.utils.quantization import (
     quantize_multiplier,
@@ -440,7 +440,7 @@ def _mean_multiplier(input_params, output_params, count):
     return multiplier, shift
 
 
-def _lower_mean(program, node, target, kernel_mode) -> bool:
+def _lower_mean(program, node, scratch_queries: ScratchQuery) -> bool:
     inp = get_arg(node, "inp", torch.fx.Node)
     value = inp.meta.get("val")
     if (
@@ -470,11 +470,12 @@ def _lower_mean(program, node, target, kernel_mode) -> bool:
     multiplier = _mean_multiplier(input_params, output_params, height * width)
     if multiplier is None:
         return False
-    queries = get_scratch_queries(target, kernel_mode)
-    if (
-        queries is None
-        or queries.mean_scratch_size(height=height, width=width, channels=channels) != 0
-    ):
+    scratch_bytes = scratch_queries.mean_scratch_size(
+        height=height,
+        width=width,
+        channels=channels,
+    )
+    if scratch_bytes != 0:
         return False
     graph = node.graph
     with graph.inserting_before(node):
@@ -510,7 +511,7 @@ def _softmax_parameters(input_scale):
     return multiplier, shift, diff_min
 
 
-def _lower_softmax(program, node, target, kernel_mode) -> bool:
+def _lower_softmax(program, node, scratch_queries: ScratchQuery) -> bool:
     inp = get_arg(node, "inp", torch.fx.Node)
     value = inp.meta.get("val")
     if (
@@ -541,17 +542,13 @@ def _lower_softmax(program, node, target, kernel_mode) -> bool:
     parameters = _softmax_parameters(input_params.scale)
     if parameters is None:
         return False
-    queries = get_scratch_queries(target, kernel_mode)
-    if queries is None:
-        return False
-    try:
-        size_query = queries.softmax_scratch_size
-    except AttributeError:
-        return False
     num_rows = value.numel() // width
-    scratch_bytes = size_query(width=width, height=num_rows)
-    if not 0 <= scratch_bytes <= torch.iinfo(torch.int32).max:
-        raise RuntimeError("ESP-NN returned an invalid softmax scratch size")
+    scratch_bytes = scratch_queries.softmax_scratch_size(
+        width=width,
+        height=num_rows,
+    )
+    if scratch_bytes is None:
+        return False
     with node.graph.inserting_before(node):
         scratch = make_alloc_node(
             program.graph_module,
@@ -830,7 +827,13 @@ def _fold_conv_padding(program, node, constants):
 
 
 def _conv2d_kernel_args(
-    program, node, constants, size_query, *, depthwise=False, folded_padding=None
+    program,
+    node,
+    constants,
+    scratch_queries: ScratchQuery,
+    *,
+    depthwise=False,
+    folded_padding=None,
 ):
     if (
         get_arg(node, "transposed")
@@ -875,36 +878,16 @@ def _conv2d_kernel_args(
         outputs,
     ):
         return None
-    # Bound aligned copies, padded input and SIMD staging before the int32 vendor query.
-    aligned_window = (kernel_h * kernel_w * channels + 15) & ~15
-    aligned_channels = (channels + 15) & ~15
-    scratch_bound = (
-        (padded_h + kernel_h) * (padded_w + kernel_w) * aligned_channels
-        + (kernel_w * aligned_channels + 15) * kernel_h * outputs
-        + 40 * aligned_window
-        + 8 * outputs
-        + 16 * 1024
-        + 256
-    )
     if depthwise:
         # Vendor C paths store each window's spatial origin in int16.
+        aligned_channels = (channels + 15) & ~15
         if aligned_channels > 65535 or any(
             pad > 32768 or (out - 1) * step - pad > 32767
             for out, step, pad in zip(output_value.shape[1:3], stride, (top, left))
         ):
             return None
-        scratch_bound = (
-            2 * kernel_h * kernel_w * max(aligned_channels, outputs)
-            + 2
-            * (padded_h + 2 * kernel_h + 2 * stride[0])
-            * (padded_w + 2 * kernel_w + 2 * stride[1])
-            * aligned_channels
-            + output_value.shape[1] * output_value.shape[2] * aligned_channels
-            + 12 * aligned_channels
-            + 128
-        )
     if (
-        max(scratch_bound, input_value.numel(), output_value.numel(), weight.numel())
+        max(input_value.numel(), output_value.numel(), weight.numel())
         > torch.iinfo(torch.int32).max
     ):
         return None
@@ -914,17 +897,22 @@ def _conv2d_kernel_args(
     )
     if input_params is None or output_params is None:
         return None
+    size_query = (
+        scratch_queries.depthwise_conv2d_scratch_size
+        if depthwise
+        else scratch_queries.conv2d_scratch_size
+    )
+    scratch_bytes = size_query(
+        input_dims=(width, height, channels),
+        filter_dims=(kernel_w, kernel_h, outputs if depthwise else channels),
+        output_dims=(output_value.shape[2], output_value.shape[1], outputs),
+        stride=tuple(reversed(stride)),
+        padding=(left, top),
+        **({"channel_multiplier": outputs // channels} if depthwise else {}),
+    )
+    if scratch_bytes is None:
+        return None
     try:
-        scratch_bytes = size_query(
-            input_dims=(width, height, channels),
-            filter_dims=(kernel_w, kernel_h, outputs if depthwise else channels),
-            output_dims=(output_value.shape[2], output_value.shape[1], outputs),
-            stride=tuple(reversed(stride)),
-            padding=(left, top),
-            **({"channel_multiplier": outputs // channels} if depthwise else {}),
-        )
-        if not 0 <= scratch_bytes <= scratch_bound:
-            raise RuntimeError("ESP-NN returned an invalid convolution scratch size")
         multiplier_node, shift_node = _weighted_constants(
             program, node, constants, weight, input_params, output_params
         )
@@ -973,31 +961,20 @@ def _lower_linear(program, node, constants):
     return True
 
 
-def _lower_conv2d(program, node, constants, target, kernel_mode):
-    queries = get_scratch_queries(target, kernel_mode)
-    if queries is None:
-        return False
+def _lower_conv2d(program, node, constants, scratch_queries: ScratchQuery):
     depthwise = get_arg(node, "groups") != 1
-    try:
-        size_query = (
-            queries.depthwise_conv2d_scratch_size
-            if depthwise
-            else queries.conv2d_scratch_size
-        )
-    except AttributeError:
-        return False
     folded_padding = _fold_conv_padding(program, node, constants)
     args = _conv2d_kernel_args(
         program,
         node,
         constants,
-        size_query,
+        scratch_queries,
         depthwise=depthwise,
         folded_padding=folded_padding,
     )
     if args is None and folded_padding is not None:
         args = _conv2d_kernel_args(
-            program, node, constants, size_query, depthwise=depthwise
+            program, node, constants, scratch_queries, depthwise=depthwise
         )
     if args is None:
         return False
@@ -1036,6 +1013,7 @@ class LowerToEsp(ExportedProgramPassBase):
         super().__init__()
         self.target = EspTarget(target)
         self.kernel_mode = EspKernelMode(kernel_mode)
+        self._scratch_queries = get_scratch_queries(self.target, self.kernel_mode)
 
     def call(self, exported_program):
         module = exported_program.graph_module
@@ -1063,23 +1041,21 @@ class LowerToEsp(ExportedProgramPassBase):
                 continue
             if node.target == exir_ops.edge.fused_quant._softmax.default:
                 modified |= _lower_softmax(
-                    exported_program, node, self.target, self.kernel_mode
+                    exported_program, node, self._scratch_queries
                 )
                 continue
             if node.target == exir_ops.edge.fused_quant.linear.default:
                 modified |= _lower_linear(exported_program, node, constants)
                 continue
             if node.target == exir_ops.edge.fused_quant.mean.dim:
-                modified |= _lower_mean(
-                    exported_program, node, self.target, self.kernel_mode
-                )
+                modified |= _lower_mean(exported_program, node, self._scratch_queries)
                 continue
             if (
                 node.target
                 == exir_ops.edge.fused_quant.convolution_channels_last.default
             ):
                 modified |= _lower_conv2d(
-                    exported_program, node, constants, self.target, self.kernel_mode
+                    exported_program, node, constants, self._scratch_queries
                 )
                 continue
             lowering = _BINARY_LOWERINGS.get(node.target)

@@ -310,6 +310,11 @@ macro(find_package_torch)
   endif()
 endmacro()
 
+function(executorch_target_use_torch_headers target)
+  set_target_properties(${target} PROPERTIES NO_SYSTEM_FROM_IMPORTED TRUE)
+  target_include_directories(${target} BEFORE PRIVATE ${TORCH_INCLUDE_DIRS})
+endfunction()
+
 # Modify ${targetName}'s INTERFACE_INCLUDE_DIRECTORIES by wrapping each entry in
 # $<BUILD_INTERFACE:...> so that they work with CMake EXPORT.
 function(executorch_move_interface_include_directories_to_build_time_only

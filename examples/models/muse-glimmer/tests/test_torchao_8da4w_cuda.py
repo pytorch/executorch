@@ -23,7 +23,7 @@ import re
 import tempfile
 import types
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from unittest.mock import patch
 
 import torch
@@ -77,23 +77,34 @@ TOKENS = torch.randint(
 )
 
 
-def write_checkpoint(path, group_size=256):
+def write_checkpoint(path, group_size=256, *, config=CONFIG):
     """Random weights packed by `_quantize_ptq._pack`; FP32 norm gains near 1."""
     generator = torch.Generator().manual_seed(0)
     state = {}
     with torch.device("meta"):
-        shapes = {k: p.shape for k, p in MuseGlimmerModel(CONFIG).named_parameters()}
+        shapes = {k: p.shape for k, p in MuseGlimmerModel(config).named_parameters()}
     for name, shape in shapes.items():
         if len(shape) == 2:
-            weight = torch.randn(*shape, generator=generator) * 0.05
-            state[name] = Int4WeightInt8ActTensor(
-                **_pack(weight, group_size), group_size=group_size
+            # Tile synthetic vocab rows instead of building a full FP32 serving table.
+            rows = (
+                min(CONFIG.vocab_size, shape[0])
+                if shape[0] == config.vocab_size
+                else shape[0]
             )
+            weight = torch.randn(rows, shape[1], generator=generator) * 0.05
+            packed = _pack(weight, group_size)
+            if rows != shape[0]:
+                repeats = (shape[0] + rows - 1) // rows
+                packed = {
+                    key: value.repeat(repeats, 1)[: shape[0]]
+                    for key, value in packed.items()
+                }
+            state[name] = Int4WeightInt8ActTensor(**packed, group_size=group_size)
         else:
             state[name] = 1 + 0.1 * torch.randn(*shape, generator=generator)
     torch.save(state, os.path.join(path, "model.pt"))
     with open(os.path.join(path, "params.json"), "w") as f:
-        json.dump(asdict(CONFIG), f)
+        json.dump(asdict(config), f)
 
 
 def unpack(codes):
@@ -569,54 +580,402 @@ class Cuda8da4wExportTest(unittest.TestCase):
             )
 
 
+@requires_cuda_and_triton
+class Cuda8da4wVisionTest(unittest.TestCase):
+    def test_vision_export_shares_decoder_weights_and_cache(self):
+        from executorch.backends.cuda.cuda_weight_collector import (
+            decode_cuda_aoti_metadata,
+        )
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+            OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
+        )
+        from executorch.exir.scalar_type import ScalarType
+
+        # The native CUDA test consumes serving-compatible artifacts in OSS CI.
+        # The export test also runs independently of a linked CUDA runtime.
+        native_dir = os.environ.get("ET_MUSE_8DA4W_VISION_DIR")
+        for with_draft in (False, True):
+            with self.subTest(
+                with_draft=with_draft
+            ), tempfile.TemporaryDirectory() as tmp:
+                out = tmp
+                if native_dir:
+                    out = os.path.join(native_dir, "dflash2" if with_draft else "solo")
+                    os.makedirs(out, exist_ok=True)
+                program = self._export(out, with_draft, serving=bool(native_dir))
+                expected = {"vision_encoder", "embed_text", "forward_from_embeddings"}
+                self.assertLessEqual(expected, set(program.methods))
+                self.assertEqual("draft_forward" in program.methods, with_draft)
+                self.assertTrue(os.path.isfile(os.path.join(out, "pos_embed.bin")))
+
+                token = self._delegate(program, "forward_1")
+                prefill = self._delegate(program, "forward_from_embeddings")
+                embed = self._delegate(program, "embed_text")
+                vision = self._delegate(program, "vision_encoder")
+
+                for lowered, op in (
+                    (prefill, "triton.int8_act_quant"),
+                    (embed, "triton.q4_zpf16_embedding"),
+                ):
+                    ops = [str(n.target) for n in lowered.original_module.graph.nodes]
+                    self.assertTrue(any(op in target for target in ops), ops)
+                    self.assertFalse(any("dequantize_int4_tensor" in t for t in ops))
+                # The original delegate graph is pre-lowering. Check the packed
+                # Q4_1 and Q8_0 buffers in the compiled artifact instead.
+                self.assertEqual(
+                    {
+                        entry.sizes
+                        for entry in decode_cuda_aoti_metadata(
+                            vision.processed_bytes
+                        ).entries
+                        if entry.dtype == ScalarType.BYTE
+                    },
+                    {(64, 3840 if native_dir else 160), (CONFIG.dim, 68)},
+                )
+
+                def specs(lowered):
+                    return {spec.key: spec.value for spec in lowered.compile_specs}
+
+                cache = specs(prefill)
+                registry_key = "llm_cache_registry_key"
+                self.assertEqual(cache[OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC], b"1:0")
+                for lowered in (token, self._delegate(program, "forward_others")):
+                    self.assertEqual(
+                        specs(lowered)[OFFGRAPH_KV_COMPILE_SPEC],
+                        cache[OFFGRAPH_KV_COMPILE_SPEC],
+                    )
+                    self.assertEqual(
+                        specs(lowered).get(registry_key), cache.get(registry_key)
+                    )
+                manifest = json.loads(cache[OFFGRAPH_KV_COMPILE_SPEC])
+                self.assertEqual(manifest["layout"], "batched-sequence")
+                self.assertEqual(
+                    [layer.get("kv_dtype", "bf16") for layer in manifest["layers"]],
+                    ["bf16", "bf16", "bf16", "bf16" if with_draft else "q4_gs32_zpf16"],
+                )
+                for lowered in (embed, vision):
+                    self.assertNotIn(OFFGRAPH_KV_COMPILE_SPEC, specs(lowered))
+                draft = None
+                if with_draft:
+                    draft = self._delegate(program, "draft_forward")
+                    self.assertEqual(cache[registry_key], b"muse_glimmer_target")
+                    self.assertEqual(specs(draft)[registry_key], b"muse_glimmer_draft")
+
+                self._assert_shared_decoder_weights(token, prefill, embed, draft)
+                self.assertTrue(os.path.isfile(os.path.join(out, "aoti_cuda_blob.ptd")))
+                self._assert_decoder_outputs(program, with_draft)
+
+    @staticmethod
+    def _delegate(program, method):
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+
+        ep = program.exported_program(method)
+        ((_, lowered, _),) = get_lowered_submodules(ep.graph_module)
+        return lowered
+
+    def _assert_shared_decoder_weights(self, token, prefill, embed, draft):
+        from executorch.backends.cuda.cuda_weight_collector import (
+            decode_cuda_aoti_metadata,
+        )
+
+        def weights(lowered, prefix):
+            return {
+                entry.fqn: entry.storage_key
+                for entry in decode_cuda_aoti_metadata(lowered.processed_bytes).entries
+                if entry.fqn.startswith(prefix)
+            }
+
+        for prefix, other in (("lm_head.", prefill), ("embed_tokens.", embed)):
+            shared = weights(token, prefix)
+            self.assertTrue(shared)
+            self.assertEqual(weights(other, prefix), shared)
+            if draft is not None:
+                self.assertEqual(weights(draft, prefix), shared)
+
+    def _assert_decoder_outputs(self, program, with_draft):
+        from executorch.exir.scalar_type import ScalarType
+
+        plans = {plan.name: plan for plan in program.executorch_program.execution_plan}
+        for name, width in (
+            ("forward_1", 1),
+            ("forward_from_embeddings", MAX_STEP),
+        ):
+            plan = plans[name]
+            self.assertEqual(len(plan.outputs), 2 if with_draft else 1)
+            if with_draft:
+                taps = plan.values[plan.outputs[1]].val
+                self.assertEqual(tuple(taps.sizes), (1, width, 2 * CONFIG.dim))
+                self.assertEqual(taps.scalar_type, ScalarType.BFLOAT16)
+
+    @staticmethod
+    def _export(out, with_draft, *, serving=False):
+        from executorch.examples.models.gemma4_31b.cuda_packers import (
+            convert_quantized_tensors_for_cuda,
+        )
+        from executorch.examples.models.muse_glimmer.model.dflash_model import (
+            DFlashConfig,
+            DFlashDraftModel,
+        )
+        from executorch.examples.models.muse_glimmer.model.vision_tower import (
+            MuseGlimmerVisionEncoder,
+        )
+        from executorch.examples.models.muse_glimmer.vision.precompute import (
+            MuseGlimmerVisionConfig,
+            precompute_vision_inputs,
+        )
+        from executorch.extension.llm.export.gguf import ExportableGGUFTensor
+
+        # The production factory requires the existing image-token IDs and the
+        # host vision input widths. Keep the decoder and vision depth tiny.
+        # CUDA sequence pools start at 512 rows by default. The active request
+        # in the native smoke test still uses a short context.
+        fixture_config = (
+            replace(CONFIG, vocab_size=200192, max_seq_len=512) if serving else CONFIG
+        )
+        write_checkpoint(out, config=fixture_config)
+        model, config = load_torchao_model(
+            out,
+            max_seq_len=fixture_config.max_seq_len,
+            defer_runtime_buffers=with_draft,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(1)
+            vision_cfg = MuseGlimmerVisionConfig(
+                n_layers=1,
+                mlp_hidden=64,
+                adapter_dim=64,
+                hidden_size=config.dim,
+            )
+            if not serving:
+                vision_cfg = replace(
+                    vision_cfg,
+                    patch_size=4,
+                    pos_emb_grid_h=8,
+                    pos_emb_grid_w=8,
+                    latent_dim=64,
+                    n_heads=2,
+                    encoder_output_dim=256,
+                )
+            vision = MuseGlimmerVisionEncoder(vision_cfg).to(torch.bfloat16).eval()
+            table = (
+                torch.randn(
+                    vision_cfg.pos_emb_grid_h * vision_cfg.pos_emb_grid_w,
+                    vision_cfg.latent_dim,
+                    dtype=torch.bfloat16,
+                )
+                * 0.01
+            )
+            for linear, fmt, block_bytes, header in (
+                (vision.adapter_fc, "q4_1", 20, (0.01, -0.08)),
+                (vision.vision_proj, "q8_0", 34, (0.001,)),
+            ):
+                raw = torch.randint(
+                    256,
+                    (linear.out_features, linear.in_features // 32, block_bytes),
+                    dtype=torch.uint8,
+                )
+                header_bytes = torch.tensor(header, dtype=torch.float16).view(
+                    torch.uint8
+                )
+                raw[..., : header_bytes.numel()] = header_bytes
+                linear.weight = torch.nn.Parameter(
+                    ExportableGGUFTensor.from_raw(raw.flatten(1), fmt),
+                    requires_grad=False,
+                )
+            convert_quantized_tensors_for_cuda(vision)
+            if serving:
+                image = torch.full((3, 28, 56), (127 / 255 - 0.5) / 0.5)
+                inputs = precompute_vision_inputs(image, table, vision_cfg)
+                with torch.no_grad():
+                    expected = vision(*inputs.as_args()).float().contiguous()
+                expected.numpy().tofile(os.path.join(out, "vision_reference.bin"))
+            draft = None
+            if with_draft:
+                model.activation_dtype = torch.bfloat16
+                draft_cfg = DFlashConfig(
+                    dim=config.dim,
+                    n_layers=1,
+                    n_heads=config.n_heads,
+                    n_kv_heads=config.n_kv_heads,
+                    head_dim=config.head_dim,
+                    ffn_dim=config.dim,
+                    vocab_size=config.vocab_size,
+                    block_size=4,
+                    target_layers=[1, 3],
+                    mask_token_id=config.vocab_size - 1,
+                    max_seq_len=config.max_seq_len,
+                    conv_kernel_size=3,
+                    conv_group_size=32,
+                    selector_rank=8,
+                    selector_top_k=8,
+                )
+                draft = DFlashDraftModel(draft_cfg, max_context_length=32)
+                draft = draft.to(torch.bfloat16).eval()
+        return export_cuda_batching(
+            model,
+            config,
+            out,
+            max_step_tokens=MAX_STEP,
+            max_cells=MAX_STEP + 1,
+            forward_sizes=(1, 4),
+            device_sampling=with_draft,
+            dflash_draft=draft,
+            max_draft_owners=1,
+            vision_model=vision,
+            pos_embed_table=table,
+            max_vision_patches=64,
+            kv_layout="sequence",
+            max_kv_seqs=1,
+            kv_cache_dtype="bf16" if with_draft else "q4_gs32_zpf16",
+        )
+
+
 class Cuda8da4wValidationTest(unittest.TestCase):
     def test_validation(self):
         validate = common.validate_torchao_export
-        validate("cuda", torch.bfloat16, use_offgraph_kv_cache=True)
-        validate("mlx", torch.bfloat16, use_offgraph_kv_cache=True, vision=True)
+        for backend in ("cuda", "mlx"):
+            validate(backend, torch.bfloat16, use_offgraph_kv_cache=True)
         with self.assertRaisesRegex(ValueError, "use-offgraph-kv-cache"):
             validate("cuda", torch.bfloat16, use_offgraph_kv_cache=False)
         with self.assertRaisesRegex(ValueError, "bfloat16"):
             validate("cuda", torch.float16, use_offgraph_kv_cache=True)
-        for option in ("dflash", "vision"):
-            with self.assertRaisesRegex(NotImplementedError, "text decoder only"):
-                validate(
-                    "cuda", torch.bfloat16, use_offgraph_kv_cache=True, **{option: True}
-                )
+        with self.assertRaisesRegex(NotImplementedError, "cpu"):
+            validate("cpu", torch.bfloat16, use_offgraph_kv_cache=True)
 
-    @unittest.skipUnless(HAS_TRITON, "export_cuda_batching imports Triton kernels")
-    def test_export_rejects_vision_and_dflash(self):
-        with tempfile.TemporaryDirectory() as ckpt:
-            write_checkpoint(ckpt)
-            model, config = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
-            options = {"max_step_tokens": MAX_STEP, "max_cells": MAX_STEP + 1}
-            for extra in (
-                {"vision_model": torch.nn.Identity(), "pos_embed_table": torch.ones(1)},
-                {"dflash_draft": torch.nn.Identity()},
-            ):
-                with self.assertRaisesRegex(NotImplementedError, "text decoder only"):
-                    export_cuda_batching(
-                        copy.deepcopy(model), config, ckpt, **options, **extra
-                    )
-
-    def test_cli_rejects_in_graph_and_vision(self):
-        for extra, message in (
-            ([], "requires --use-offgraph-kv-cache"),
-            (
-                ["--use-offgraph-kv-cache", "--mmproj", "vision.gguf"],
-                "text decoder only",
-            ),
+    def test_cli_rejects_in_graph_vision(self):
+        argv = [
+            "export_solo",
+            "--torchao",
+            "target",
+            "--backend",
+            "cuda",
+            "--mmproj",
+            "vision.gguf",
+        ]
+        stderr = io.StringIO()
+        with (
+            patch("sys.argv", argv),
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit),
         ):
-            argv = ["export_solo", "--torchao", "ckpt", "--backend", "cuda", *extra]
-            stderr = io.StringIO()
-            with (
-                patch("sys.argv", argv),
-                contextlib.redirect_stderr(stderr),
-                self.assertRaises(SystemExit),
-            ):
-                main()
-            self.assertIn("--torchao: TorchAO 8da4w", stderr.getvalue())
-            self.assertIn(message, stderr.getvalue())
+            main()
+        self.assertIn("--torchao: TorchAO 8da4w", stderr.getvalue())
+        self.assertIn("requires --use-offgraph-kv-cache", stderr.getvalue())
+
+    def test_solo_cli_routes_vision_to_cuda_batching(self):
+        from executorch.examples.models.muse_glimmer.export import export_solo
+        from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
+
+        target, vision, table = torch.nn.Identity(), object(), object()
+        argv = [
+            "export_solo",
+            "--torchao",
+            "target",
+            "--backend",
+            "cuda",
+            "--use-offgraph-kv-cache",
+            "--mmproj",
+            "vision.gguf",
+            "--max-vision-patches",
+            "64",
+            "--kv-layout",
+            "sequence",
+            "--kv-cache-dtype",
+            "q4_gs32_zpf16",
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("torch.cuda.is_available", return_value=True),
+            patch.object(
+                checkpoint_loader, "load_torchao_model", return_value=(target, CONFIG)
+            ),
+            patch.object(
+                checkpoint_loader,
+                "load_mmproj_vision_model",
+                return_value=(vision, table, None),
+            ) as load_vision,
+            patch.object(common, "has_torchao_8da4w_weights", return_value=True),
+            patch.object(export_solo, "export_cuda_batching") as export,
+        ):
+            main()
+        load_vision.assert_called_once_with(
+            "vision.gguf", backend="cuda", activation_dtype=torch.bfloat16
+        )
+        export.assert_called_once()
+        self.assertEqual(export.call_args.args[:2], (target, CONFIG))
+        kwargs = export.call_args.kwargs
+        self.assertIs(kwargs["vision_model"], vision)
+        self.assertIs(kwargs["pos_embed_table"], table)
+        self.assertEqual(kwargs["max_vision_patches"], 64)
+        self.assertEqual(kwargs["kv_layout"], "sequence")
+        self.assertEqual(kwargs["kv_cache_dtype"], "q4_gs32_zpf16")
+
+    def test_dflash_cli_routes_vision_to_cuda_batching(self):
+        from executorch.examples.models.muse_glimmer.export import (
+            export_dflash,
+            export_solo,
+        )
+        from executorch.examples.models.muse_glimmer.loaders import (
+            checkpoint_loader,
+            dflash_loader,
+        )
+
+        target, draft = torch.nn.Identity(), torch.nn.Identity()
+        vision, table = object(), object()
+        draft_config = types.SimpleNamespace(selector_top_k=0, conv_kernel_size=0)
+        argv = [
+            "export_dflash",
+            "--target-torchao",
+            "target",
+            "--draft-gguf",
+            "draft.gguf",
+            "--backend",
+            "cuda",
+            "--use-offgraph-kv-cache",
+            "--mmproj",
+            "vision.gguf",
+            "--max-vision-patches",
+            "64",
+            "--kv-layout",
+            "sequence",
+            "--max-kv-seqs",
+            "1",
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("torch.cuda.is_available", return_value=True),
+            patch.object(
+                checkpoint_loader, "load_torchao_model", return_value=(target, CONFIG)
+            ) as load_target,
+            patch.object(
+                dflash_loader, "read_dflash_gguf_config", return_value=draft_config
+            ),
+            patch.object(
+                dflash_loader, "load_dflash_gguf", return_value=(draft, draft_config)
+            ),
+            patch.object(
+                checkpoint_loader,
+                "load_mmproj_vision_model",
+                return_value=(vision, table, None),
+            ) as load_vision,
+            patch.object(export_solo, "export_cuda_batching") as export,
+        ):
+            export_dflash.main()
+        self.assertEqual(load_target.call_args.args, ("target",))
+        self.assertTrue(load_target.call_args.kwargs["defer_runtime_buffers"])
+        load_vision.assert_called_once_with(
+            "vision.gguf", backend="cuda", activation_dtype=torch.bfloat16
+        )
+        export.assert_called_once()
+        self.assertEqual(export.call_args.args[:2], (target, CONFIG))
+        kwargs = export.call_args.kwargs
+        self.assertIs(kwargs["dflash_draft"], draft)
+        self.assertIs(kwargs["vision_model"], vision)
+        self.assertIs(kwargs["pos_embed_table"], table)
+        self.assertEqual(kwargs["max_vision_patches"], 64)
+        self.assertEqual(kwargs["kv_layout"], "sequence")
+        self.assertEqual(kwargs["max_kv_seqs"], 1)
 
 
 if __name__ == "__main__":

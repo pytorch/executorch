@@ -233,6 +233,38 @@ class TestMLXPartitionerUnsupportedDtypes(unittest.TestCase):
                 self.assertEqual(err, 0)
 
 
+class TestMLXPartitionerCpuFallback(unittest.TestCase):
+    def test_descending_sort_runs_on_the_cpu(self):
+        class Sort(nn.Module):
+            def forward(self, x):
+                x = x + 1
+                values, indices = torch.sort(x, 1, descending=True)
+                return values + indices + torch.argsort(x, 1, descending=True)
+
+        model, inputs = Sort(), (torch.randn(3, 8),)
+        program = _lower(model, inputs)
+        self.assertEqual(_cpu_ops(program), {"aten.sort.values"})
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
+
+    def test_0d_input_runs_on_the_cpu(self):
+        # MLX rejects any axis on a 0-D array.
+        class ArgAndSort(nn.Module):
+            def forward(self, x):
+                x = x + 1
+                indices = torch.argmax(x, 0) + torch.argmin(x, 0, True)
+                return indices + torch.sort(x)[1] + torch.argsort(x) + torch.sort(x)[0]
+
+        model, inputs = ArgAndSort(), (torch.tensor(2.0),)
+        program = _lower(model, inputs)
+        self.assertEqual(
+            _cpu_ops(program),
+            {"aten.argmax.out", "aten.argmin.out", "aten.sort.values"},
+        )
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
+
+
 class MoeDispatch(nn.Module):
     """The static dispatch of a mixture-of-experts block.
 
