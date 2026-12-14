@@ -50,9 +50,11 @@ struct PackedDataMeta {
   // True once a second kernel packed under this name with different bytes:
   // the name does not tell the two apart, so look_up treats it as a miss
   // while any runtime still holds the entry, and save_packed_index leaves it
-  // out of the file. Nodes under a conflicted name pack unnamed. Once the
-  // last runtime releases the entry it goes like any other, and the next
-  // compile re-detects the conflict the same way.
+  // out of the file. Nodes under a conflicted name pack unnamed. An entry
+  // packed in this process goes with its last runtime, and the next compile
+  // re-detects the conflict the same way. An entry loaded from the cache file
+  // outlives its runtimes, so its name stays retired until the process ends:
+  // the loaded packing is known not to fit every node under that name.
   bool conflicted{false};
   // True for a packing XNNPACK stored without a usable name (an inline
   // constant, a kernel whose consumers disagree on the qualifier, or a
