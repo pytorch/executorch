@@ -103,6 +103,43 @@ class OpCumSumOutTest : public OperatorTest {
   }
 };
 
+#ifndef USE_ATEN_LIB
+// Positive control: a crafted program can hand cumsum.out an input tensor whose
+// dtype is outside REALHBBF16 (here Bits16). The out dtype (Byte) is supported,
+// so dispatch on the out dtype succeeds and the kernel fetches an element loader
+// for the unsupported input dtype -- which is null. Before the fix,
+// check_cumsum_args never looked at the input dtype, so the null loader was then
+// called (a null-deref crash). The added tensor_is_realhbbf16_type(in) check now
+// rejects the input with InvalidArgument before any element is read.
+// @remedimate-generated T274072113
+TEST_F(OpCumSumOutTest, Bits16InputFails) {
+  TensorFactory<ScalarType::Bits16> tf_in;
+  TensorFactory<ScalarType::Byte> tf_out;
+
+  Tensor in = tf_in.zeros({1, 3});
+  Tensor out = tf_out.full({1, 3}, 7);
+
+  ET_EXPECT_KERNEL_FAILURE(context_, op_cumsum_out(in, 0, std::nullopt, out));
+  EXPECT_EQ(context_.failure_state(), torch::executor::Error::InvalidArgument);
+  EXPECT_TENSOR_EQ(out, tf_out.full({1, 3}, 7));
+}
+
+// Negative control: a supported input dtype (Byte is in REALHBBF16) must still
+// compute a cumulative sum. This legitimate path predates the fix and is
+// unchanged by it -- the new check accepts the input and the kernel runs as
+// before, with no error state (verified by the fixture TearDown).
+// @remedimate-generated T274072113
+TEST_F(OpCumSumOutTest, ByteInputComputesCumulativeSum) {
+  TensorFactory<ScalarType::Byte> tf;
+
+  Tensor in = tf.make({1, 3}, {1, 2, 3});
+  Tensor out = tf.zeros({1, 3});
+
+  op_cumsum_out(in, /*dim=*/1, std::nullopt, out);
+  EXPECT_TENSOR_EQ(out, tf.make({1, 3}, {1, 3, 6}));
+}
+#endif
+
 TEST_F(OpCumSumOutTest, MismatchedDimensionsDies) {
   ET_SKIP_IF(
       torch::executor::testing::SupportedFeatures::get()->is_aten,
