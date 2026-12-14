@@ -215,7 +215,9 @@ def create_node(
         raise ValueError("inherit_qparams is only valid when from_node is given")
 
     old_stack_trace = new_meta.get("stack_trace", "")
-    new_meta["stack_trace"] = f"{old_stack_trace}\n{traceback.format_stack()[-2]}"
+    new_meta["stack_trace"] = (
+        f"{old_stack_trace}\n{traceback.format_stack(limit=2)[-2]}"
+    )
     node.meta = new_meta
 
     if quantize and q_params:

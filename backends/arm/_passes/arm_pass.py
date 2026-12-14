@@ -27,6 +27,15 @@ from torch.utils import _pytree as pytree
 class ArmPass(ExportPass):
     """Base class for Arm passes."""
 
+    class ExportInterpreter(ExportPass.ExportInterpreter):
+        def run_node(self, node: Node) -> Any:
+            """Interpret without formatting an unused debug string per node."""
+            # FX placeholders have string targets, complete metadata and no inputs.
+            self.node = node
+            if node.op == "placeholder":
+                return self.placeholder(node.target, node.args, node.kwargs)  # type: ignore[arg-type]
+            return torch.fx.Interpreter.run_node(self, node)
+
     def __init__(self, tfa_pass: bool = False, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.submodule_depth = 0
@@ -85,28 +94,29 @@ class ArmPass(ExportPass):
                 f"Cannot get name for pass: {pass_}. It must be an instance of ExportPass or have a __name__ attribute."
             )
 
+    _ops_without_quantized_fake_kernel = {
+        exir_ops.edge.aten.atan.default,
+        exir_ops.edge.aten.bmm.default,
+        exir_ops.edge.aten.cos.default,
+        exir_ops.edge.aten.erf.default,
+        exir_ops.edge.aten.exp.default,
+        exir_ops.edge.aten.leaky_relu.default,
+        exir_ops.edge.aten.log.default,
+        exir_ops.edge.aten.log1p.default,
+        exir_ops.edge.aten.pow.Tensor_Scalar,
+        exir_ops.edge.aten.reciprocal.default,
+        exir_ops.edge.aten.remainder.Scalar,
+        exir_ops.edge.aten.rsqrt.default,
+        exir_ops.edge.aten.sigmoid.default,
+        exir_ops.edge.aten.sin.default,
+        exir_ops.edge.aten.sinh.default,
+        exir_ops.edge.aten.softplus.default,
+        exir_ops.edge.aten.tanh.default,
+    }
+
     def call_operator(self, op, args, kwargs, meta, updated: Optional[bool] = False):
-        ops_without_quantized_fake_kernel = {
-            exir_ops.edge.aten.atan.default,
-            exir_ops.edge.aten.bmm.default,
-            exir_ops.edge.aten.cos.default,
-            exir_ops.edge.aten.erf.default,
-            exir_ops.edge.aten.exp.default,
-            exir_ops.edge.aten.leaky_relu.default,
-            exir_ops.edge.aten.log.default,
-            exir_ops.edge.aten.log1p.default,
-            exir_ops.edge.aten.pow.Tensor_Scalar,
-            exir_ops.edge.aten.reciprocal.default,
-            exir_ops.edge.aten.remainder.Scalar,
-            exir_ops.edge.aten.rsqrt.default,
-            exir_ops.edge.aten.sigmoid.default,
-            exir_ops.edge.aten.sin.default,
-            exir_ops.edge.aten.sinh.default,
-            exir_ops.edge.aten.softplus.default,
-            exir_ops.edge.aten.tanh.default,
-        }
         if (
-            op in ops_without_quantized_fake_kernel
+            op in self._ops_without_quantized_fake_kernel
             and isinstance(meta, NodeMetadata)
             and len(meta.data.get("input_qparams", {})) > 0
         ):
@@ -116,12 +126,11 @@ class ArmPass(ExportPass):
             return super().call_operator(op, args, kwargs, meta)
 
         # if updated we should update metadata
-        new_meta = {}
-        keys = meta.data.keys()
-        for key in keys:
-            new_meta[key] = meta[key]
+        new_meta = meta.data.copy()
         old_stack_trace = new_meta.get("stack_trace", "")
-        new_meta["stack_trace"] = f"{old_stack_trace}\n{traceback.format_stack()[-2]}"
+        new_meta["stack_trace"] = (
+            f"{old_stack_trace}\n{traceback.format_stack(limit=2)[-2]}"
+        )
         return super().call_operator(op, args, kwargs, NodeMetadata(new_meta))
 
     def _call_quantized_op_without_fake_kernel(
