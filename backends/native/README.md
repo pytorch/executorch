@@ -435,6 +435,17 @@ take from the environment, for example `--offload-compress`. The ROCm job runs
 on the CI image's ROCm and, on pushes and on pull requests that change the job,
 also on AMD's ROCm 10 Python packages with compressed device code. The CUDA job
 and both ROCm entries also run nightly; the Metal job does not.
+The `Test Native GGML GPU` workflow's `native-model-cuda` (A100) and
+`native-model-rocm` (gfx950) jobs run `.ci/scripts/test_native_model_e2e.sh`.
+It downloads the experimental upload of the example's base package from
+Hugging Face at a pinned revision, checks its sha256, builds the batching
+runner as `make muse-glimmer-batching-native` does, for the job's GPU, and asks
+it, greedily, the question `test_model_e2e.sh` asks the exported model. The
+answer must contain the word "Paris", and the run goes through
+`.ci/scripts/ggml_gpu_only.py`, so a graph node on the CPU fails it. The model
+jobs run nightly, on full runs, and on changes to the native paths other than
+Vulkan, tests and docs. Set `NATIVE_CUDA_ARCHITECTURES` for the script's CUDA
+build; the job passes `80`.
 
 ### GGML engine
 
