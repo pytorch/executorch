@@ -179,6 +179,12 @@ OP_CASES = {
         (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
         None,
     ),
+    "swapaxes": OpCase(
+        torch.ops.aten.swapaxes.default,
+        _build_module(lambda x, y: torch.ops.aten.swapaxes.default(x, 2, 3)),
+        (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
+        None,
+    ),
     "transpose_copy": OpCase(
         torch.ops.aten.transpose_copy.int,
         _build_module(lambda x, y: torch.ops.aten.transpose_copy.int(x, 2, 3)),
@@ -219,6 +225,12 @@ OP_CASES = {
         torch.ops.aten.expand.default,
         _build_module(lambda x, y: torch.ops.aten.expand.default(x, [2, 3, 4, 5])),
         (torch.randn(1, 3, 4, 5), torch.randn(1, 3, 4, 5)),
+        None,
+    ),
+    "expand_as": OpCase(
+        torch.ops.aten.expand_as.default,
+        _build_module(lambda x, y: torch.ops.aten.expand_as.default(x, y)),
+        (torch.randn(1, 3, 4, 5), torch.randn(2, 3, 4, 5)),
         None,
     ),
     "select": OpCase(

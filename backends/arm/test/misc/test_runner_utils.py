@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,57 @@ class _FakeExecutorchProgramManager:
 
     def exported_program(self):
         return object()
+
+
+def test_find_infer_shapes_binary_uses_path(monkeypatch) -> None:
+    monkeypatch.setattr(
+        runner_utils.shutil, "which", lambda name, path=None: "/tools/infer_shapes"
+    )
+
+    assert runner_utils._find_infer_shapes_binary() == "/tools/infer_shapes"
+
+
+def test_find_infer_shapes_binary_uses_site_packages(
+    monkeypatch, tmp_path: Path
+) -> None:
+    binary = tmp_path / "bin" / "infer_shapes"
+    binary.parent.mkdir()
+    binary.write_text("")
+    binary.chmod(0o755)
+    monkeypatch.setattr(
+        runner_utils.shutil,
+        "which",
+        lambda name, path=None: str(binary) if path else None,
+    )
+    monkeypatch.setattr(runner_utils.sysconfig, "get_path", lambda name: str(tmp_path))
+
+    assert runner_utils._find_infer_shapes_binary() == str(binary)
+
+
+def test_find_infer_shapes_binary_uses_windows_executable(
+    monkeypatch, tmp_path: Path
+) -> None:
+    binary = tmp_path / "bin" / "infer_shapes.exe"
+    binary.parent.mkdir()
+    binary.write_text("")
+    monkeypatch.setattr(
+        runner_utils.shutil,
+        "which",
+        lambda name, path=None: str(binary) if path == str(binary.parent) else None,
+    )
+    monkeypatch.setattr(runner_utils.sysconfig, "get_path", lambda name: str(tmp_path))
+
+    assert runner_utils._find_infer_shapes_binary() == str(binary)
+
+
+def test_find_infer_shapes_binary_reports_missing_tool(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(runner_utils.shutil, "which", lambda name, path=None: None)
+    monkeypatch.setattr(runner_utils.sysconfig, "get_path", lambda name: str(tmp_path))
+
+    with pytest.raises(FileNotFoundError, match="Install tosa-tools"):
+        runner_utils._find_infer_shapes_binary()
 
 
 def test_run_corstone_uses_short_input_aliases_in_semihosting_cmd(
@@ -85,6 +137,114 @@ def test_run_corstone_uses_short_input_aliases_in_semihosting_cmd(
     assert long_input_paths[1] not in semihosting_cmd_arg
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize(
+    "message, fails",
+    [
+        (
+            "[critical][u_dut.u_npu][1282336 ns] "
+            "Op=9: Invalid data type, ifm=5 ofm=5",
+            True,
+        ),
+        (
+            "[critical][u_dut.u_npu.u_npu_cc.u_npu_cc_tsu.proc][100 ns] "
+            "If LUT is not used, activation and OFM type must match",
+            True,
+        ),
+        ("E: ethosu_driver.c: unsupported operation", True),
+        ("F [executorch:runner] execution failed", True),
+        ("Hard fault detected", True),
+        ("Assertion failed", True),
+        ("[warning ][main@0] Simulation stopped by user", False),
+        ("I [executorch:runner] Program complete, exiting.", False),
+    ],
+)
+def test_run_corstone_checks_diagnostics(monkeypatch, tmp_path, stream, message, fails):
+    monkeypatch.setattr(runner_utils, "save_inputs_to_file", lambda *args: [])
+    monkeypatch.setattr(
+        runner_utils,
+        "_run_cmd",
+        lambda cmd: runner_utils.subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=message.encode() if stream == "stdout" else b"",
+            stderr=message.encode() if stream == "stderr" else b"",
+        ),
+    )
+    output_reads = []
+
+    def read_output(*args):
+        output_reads.append(True)
+        return ["output"]
+
+    monkeypatch.setattr(runner_utils, "get_output_from_file", read_output)
+    elf_path = tmp_path / "runner"
+    elf_path.touch()
+    manager = cast(Any, _FakeExecutorchProgramManager(b"pte"))
+    if fails:
+        with pytest.raises(RuntimeError, match="Corstone simulation failed") as error:
+            runner_utils.run_corstone(manager, (), tmp_path, "corstone-300", elf_path)
+        assert message in str(error.value)
+        assert not output_reads
+    else:
+        assert runner_utils.run_corstone(
+            manager, (), tmp_path, "corstone-300", elf_path
+        ) == ["output"]
+        assert output_reads == [True]
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("npu", ["u_npu", "u_npu_simple"])
+@pytest.mark.parametrize(
+    "target_board", ["corstone-300", "corstone-300-u65", "corstone-320"]
+)
+@pytest.mark.parametrize("extra_error", [False, True])
+@pytest.mark.parametrize("ifm, ofm", [(5, 1), (3, 3), (5, 3)])
+def test_run_corstone_known_u55_diagnostic(
+    monkeypatch, tmp_path, stream, npu, target_board, extra_error, ifm, ofm
+):
+    message = (
+        f"[critical][u_dut.{npu}.u_npu_cc.u_npu_cc_tsu.proc][10730081 ns] "
+        f"Op=4: Invalid data type, ifm={ifm} ofm={ofm}"
+    )
+    if ofm == 3:
+        message += (
+            f"\n[critical][u_dut.{npu}.u_npu_cc.u_npu_cc_tsu.proc][10730082 ns] "
+            "If LUT is not used, activation and OFM type must match"
+            f"\n[critical][u_dut.{npu}.u_npu_cc.u_npu_cc_tsu.proc][10730083 ns] "
+            f"Op=4: Invalid data type, ifm={ifm} ofm={ofm}"
+        )
+    if extra_error:
+        message += (
+            f"\n[critical][u_dut.{npu}.u_npu_cc.u_npu_cc_tsu.proc][10730084 ns] "
+            "Op=9: Invalid data type, ifm=5 ofm=5"
+        )
+    monkeypatch.setattr(runner_utils, "save_inputs_to_file", lambda *args: [])
+    monkeypatch.setattr(
+        runner_utils,
+        "_run_cmd",
+        lambda cmd: runner_utils.subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=message.encode() if stream == "stdout" else b"",
+            stderr=message.encode() if stream == "stderr" else b"",
+        ),
+    )
+    monkeypatch.setattr(runner_utils, "get_output_from_file", lambda *args: ["output"])
+    elf_path = tmp_path / "runner"
+    elf_path.touch()
+    manager = cast(Any, _FakeExecutorchProgramManager(b"pte"))
+    if target_board == "corstone-300" and not extra_error:
+        assert runner_utils.run_corstone(
+            manager, (), tmp_path, target_board, elf_path
+        ) == ["output"]
+    else:
+        with pytest.raises(RuntimeError, match="Corstone simulation failed") as error:
+            runner_utils.run_corstone(manager, (), tmp_path, target_board, elf_path)
+        if extra_error:
+            assert "Op=9: Invalid data type, ifm=5 ofm=5" in str(error.value)
+
+
 def test_get_elf_path_uses_repo_root_candidates(monkeypatch, tmp_path: Path) -> None:
     elf_path = (
         tmp_path
@@ -119,6 +279,14 @@ def test_get_elf_path_accepts_nested_runner_output(monkeypatch, tmp_path: Path) 
     monkeypatch.setattr(runner_utils, "_elf_search_roots", lambda: [tmp_path])
 
     assert runner_utils.get_elf_path("corstone-300") == str(elf_path)
+
+
+def test_qdq_memory_format_op_recognizes_out_overloads() -> None:
+    class _QdqOutOverload:
+        def __str__(self) -> str:
+            return "quantized_decomposed.quantize_per_tensor.out"
+
+    assert runner_utils._is_qdq_memory_format_op(_QdqOutOverload())
 
 
 def test_shape_inference_json_uses_tosa_input_layout(tmp_path: Path) -> None:
@@ -362,3 +530,76 @@ def test_raw_output_preserves_dtype_bytes_and_shape(
     assert tuple(result.shape) == shape
     assert result.is_contiguous()
     torch.testing.assert_close(result.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.int32]
+)
+@pytest.mark.parametrize("channels_last", [False, True])
+@pytest.mark.parametrize("subprocess", [False, True])
+def test_tosa_reference_outputs(monkeypatch, dtype, channels_last, subprocess):
+    if subprocess:
+        monkeypatch.setenv("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS", "1")
+    elif os.environ.get("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS") == "1":
+        pytest.skip("Reference-model subprocess isolation was explicitly requested")
+
+    from executorch.backends.arm.tosa.backend import TOSABackend
+    from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
+    from executorch.exir import to_edge
+
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            return x + x, x - x, x > 0
+
+    value = torch.arange(24).reshape(1, 3, 2, 4).to(dtype)
+    if channels_last:
+        value = value.contiguous(memory_format=torch.channels_last)
+    program = to_edge(torch.export.export(Model(), (value,))).exported_program()
+    output_node = copy.deepcopy(program.graph).output_node()
+    spec = TosaCompileSpec("TOSA-1.0+FP+INT+bf16")
+    result = TOSABackend.preprocess(program, spec._to_list())
+    outputs = runner_utils.run_tosa_graph(
+        result.processed_bytes, spec.tosa_spec, [value], output_node
+    )
+    for actual, expected in zip(outputs, Model()(value), strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("subprocess", [False, True])
+def test_tosa_reference_embedded_variable_initialization(monkeypatch, subprocess):
+    if subprocess:
+        monkeypatch.setenv("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS", "1")
+    elif os.environ.get("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS") == "1":
+        pytest.skip("Reference-model subprocess isolation was explicitly requested")
+
+    from executorch.backends.arm.tosa.specification import TosaSpecification
+    from tosa_tools import tosa_serializer as ts
+
+    initial = torch.tensor([1.0, -2.0, 3.5, -4.5])
+    graph = ts.TosaSerializer(
+        "", targetMajor=1, targetMinor=0, targetPatch=0, targetDraft=False
+    )
+    block = graph.currRegion.currBasicBlock
+    block.addTensor(
+        "state",
+        [4],
+        ts.DType.FP32,
+        data=initial.numpy(),
+        variable=True,
+        variable_name="state",
+    )
+    block.addTensor("output", [4], ts.DType.FP32)
+    block.addOutput("output")
+    attribute = ts.TosaSerializerAttribute()
+    attribute.setAttribute(ts.Op.IDENTITY)
+    graph.addOperator(ts.Op.IDENTITY, ["state"], ["output"], attribute)
+    output_node = torch.export.export(
+        torch.nn.Identity(), (initial,)
+    ).graph.output_node()
+    outputs = runner_utils.run_tosa_graph(
+        bytes(graph.serialize()),
+        TosaSpecification.create_from_string("TOSA-1.0+FP+var"),
+        [],
+        output_node,
+    )
+    torch.testing.assert_close(outputs[0], initial, rtol=0, atol=0)

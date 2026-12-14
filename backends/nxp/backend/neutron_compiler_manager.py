@@ -31,6 +31,8 @@ except ImportError:
             "eIQ Neutron SDK not found. To install it, run 'examples/nxp/setup.sh'."
         )
 
+logger = logging.getLogger(__name__)
+
 
 def _build_compilation_context(compilation_opts):
     """Build a CompilationContext from a plain dict of options."""
@@ -39,6 +41,7 @@ def _build_compilation_context(compilation_opts):
     cctx.compilationOpts.minNumOpsPerGraph = compilation_opts["minNumOpsPerGraph"]
     cctx.compilationOpts.excludeGraphPasses = compilation_opts["excludeGraphPasses"]
     cctx.compilationOpts.fetchConstantsToSRAM = compilation_opts["fetchConstantsToSRAM"]
+    cctx.compilationOpts.useSequencer = compilation_opts["useSequencer"]
     cctx.compilationOpts.dumpKernelSelectionCode = compilation_opts[
         "dumpKernelSelectionCode"
     ]
@@ -101,7 +104,7 @@ class NeutronCompilerManager:
             base_name = "_kernel_selection.c"
             os.rename(base_name, f"_kernel_selection_{delegation_tag}.c")
         except OSError:
-            logging.error("Failed to rename partition kernel selection file.")
+            logger.error("Failed to rename partition kernel selection file.")
 
     def get_compiler(self):
         return neutron_compiler
@@ -125,6 +128,7 @@ class NeutronCompilerManager:
         delegation_tag: str,
         fetch_constants_to_sram: bool = False,
         use_profiling: bool = False,
+        use_sequencer: bool = False,
     ) -> bytes:
         """
         Call Neutron Compiler.
@@ -133,8 +137,9 @@ class NeutronCompilerManager:
         :param target: The target platform.
         :param delegation_tag: The delegation tag of model partition.
         :param fetch_constants_to_sram: Add microcode that fetches weights from external memory.
+            This allows running models which do not fit into SRAM. Applies to Neutron-C only (microcontrollers).
         :param use_profiling: Use profiling for neutron delegated model.
-        This allows running models which do not fit into SRAM. Applies to Neutron-C only (microcontrollers).
+        :param use_sequencer: Generate the model in Neutron sequencer mode.
 
         :return: TFLite model with Neutron microcode as bytes.
         """
@@ -147,6 +152,7 @@ class NeutronCompilerManager:
             "fetchConstantsToSRAM": fetch_constants_to_sram,
             "dumpKernelSelectionCode": self.dump_kernel_selection_code,
             "useProfiling": use_profiling,
+            "useSequencer": use_sequencer,
         }
 
         # Run the compiler in a subprocess to isolate crashes (the Neutron SDK can
@@ -198,7 +204,7 @@ class NeutronCompilerManager:
         except (OSError, TypeError) as e:
             # Multiprocessing not available (e.g. restricted sandbox environment);
             # fall back to running the compiler directly in the current process.
-            logging.warning(
+            logger.warning(
                 f"Multiprocessing not available ({e}), running neutron compiler directly"
             )
             cctx = _build_compilation_context(compilation_opts)

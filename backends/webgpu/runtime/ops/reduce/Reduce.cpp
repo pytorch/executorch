@@ -9,6 +9,7 @@
 #include <executorch/backends/webgpu/runtime/WebGPUGraph.h>
 #include <executorch/backends/webgpu/runtime/WebGPUUtils.h>
 #include <executorch/backends/webgpu/runtime/ops/OperatorRegistry.h>
+#include <executorch/backends/webgpu/runtime/ops/reduce/bool_reduce_wgsl.h>
 #include <executorch/backends/webgpu/runtime/ops/reduce/reduce_wgsl.h>
 
 #include <webgpu/webgpu.h>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace executorch::backends::webgpu {
@@ -31,6 +33,17 @@ struct ReduceParams {
   uint32_t is_mean;
 };
 static_assert(sizeof(ReduceParams) == 16, "ReduceParams must be 16 bytes");
+
+// Uniform layout matching bool_reduce.wgsl's Params.
+struct BoolReduceParams {
+  uint32_t outer;
+  uint32_t r;
+  uint32_t inner;
+  uint32_t float_out;
+};
+static_assert(
+    sizeof(BoolReduceParams) == 16,
+    "BoolReduceParams must be 16 bytes");
 
 // Normalize + validate CONTIGUOUS reduced dims, then fold the tensor into
 // [outer, r, inner] where r spans the reduced range. The kernel reduces r
@@ -82,6 +95,32 @@ void decompose_dims(
   inner = static_cast<uint32_t>(in);
 }
 
+// Output dims of reducing `dims` over `reduce_dims` (kept as 1 or dropped).
+std::vector<int64_t> reduced_dims(
+    const std::vector<int64_t>& dims,
+    const std::vector<int64_t>& reduce_dims,
+    bool keepdim) {
+  const int64_t nd = static_cast<int64_t>(dims.size());
+  std::vector<bool> is_rd(static_cast<size_t>(nd), false);
+  for (int64_t rd : reduce_dims) {
+    const int64_t n2 = rd < 0 ? rd + nd : rd;
+    if (n2 >= 0 && n2 < nd) {
+      is_rd[static_cast<size_t>(n2)] = true;
+    }
+  }
+  std::vector<int64_t> od;
+  for (int64_t i = 0; i < nd; ++i) {
+    if (is_rd[static_cast<size_t>(i)]) {
+      if (keepdim) {
+        od.push_back(1);
+      }
+    } else {
+      od.push_back(dims[i]);
+    }
+  }
+  return od;
+}
+
 void reduce_impl(
     WebGPUGraph& graph,
     const std::vector<int>& args,
@@ -96,10 +135,8 @@ void reduce_impl(
   const auto& in = graph.get_tensor(in_id);
   const auto& out = graph.get_tensor(out_id);
 
-  bool keepdim = false;
-  if (graph.get_value_type(keepdim_id) == WebGPUGraph::ValueType::Int) {
-    keepdim = graph.get_int(keepdim_id) != 0;
-  }
+  const bool keepdim =
+      utils::get_bool_or_int(graph, keepdim_id, "WebGPU reduce: keepdim");
 
   if (in.dims.empty()) {
     throw std::runtime_error("WebGPU reduce: scalar input unsupported");
@@ -118,6 +155,12 @@ void reduce_impl(
   decompose_dims(in.dims, reduce_dims, outer, r, inner);
   if (outer == 0 || r == 0 || inner == 0) {
     throw std::runtime_error("WebGPU reduce: zero-sized reduction");
+  }
+  const size_t expected_out_rank =
+      keepdim ? in.dims.size() : in.dims.size() - reduce_dims.size();
+  if (out.dims.size() != expected_out_rank) {
+    throw std::runtime_error(
+        "WebGPU reduce: output rank does not match keepdim");
   }
 
   uint64_t in_numel = 1;
@@ -213,7 +256,7 @@ void reduce_impl(
         p.r = rr;
         p.inner = n;
         p.is_mean = is_mean_u;
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(),
             static_cast<uint32_t>(live_outputs),
@@ -222,33 +265,151 @@ void reduce_impl(
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
         g.dispatch_at(dispatch_idx).workgroup_count_y = wgc.y;
         // Propagate reduced output dims for downstream resize hooks.
-        int64_t nd = static_cast<int64_t>(d.size());
-        std::vector<bool> is_rd(static_cast<size_t>(nd), false);
-        for (int64_t rd : reduce_dims) {
-          const int64_t n2 = rd < 0 ? rd + nd : rd;
-          if (n2 >= 0 && n2 < nd) {
-            is_rd[static_cast<size_t>(n2)] = true;
-          }
-        }
-        std::vector<int64_t> od;
-        for (int64_t i = 0; i < nd; ++i) {
-          if (is_rd[static_cast<size_t>(i)]) {
-            if (keepdim) {
-              od.push_back(1);
-            }
-          } else {
-            od.push_back(d[i]);
-          }
-        }
-        g.set_cur_dims(out_id, od);
+        g.set_cur_dims(out_id, reduced_dims(d, reduce_dims, keepdim));
       });
 
   // Graph owns it so the resize hook can rewrite it; freed in the dtor.
   graph.own_uniform_buffer(uniform_buffer);
 }
 
+// Reduces a byte-packed bool input over `reduce_dims`: any (byte-packed bool
+// output) or sum (int32 count, or fp32 for a float output).
+void bool_reduce_impl(
+    WebGPUGraph& graph,
+    int in_id,
+    const std::vector<int64_t>& reduce_dims,
+    int keepdim_id,
+    int out_id,
+    bool is_any,
+    const char* op_name) {
+  WGPUDevice device = graph.device();
+  const auto& in = graph.get_tensor(in_id);
+  const auto& out = graph.get_tensor(out_id);
+  const std::string name(op_name);
+  const bool keepdim =
+      utils::get_bool_or_int(graph, keepdim_id, (name + ": keepdim").c_str());
+
+  if (in.dims.empty()) {
+    throw std::runtime_error(name + ": scalar input unsupported");
+  }
+  uint32_t outer = 0, r = 0, inner = 0;
+  decompose_dims(in.dims, reduce_dims, outer, r, inner);
+  if (outer == 0 || r == 0 || inner == 0) {
+    throw std::runtime_error(name + ": zero-sized reduction");
+  }
+  if (out.dims != reduced_dims(in.dims, reduce_dims, keepdim)) {
+    throw std::runtime_error(name + ": output shape does not match keepdim");
+  }
+  const uint64_t outputs = static_cast<uint64_t>(outer) * inner;
+  if (!in.is_bool || in.nbytes != utils::numel_of(in.dims)) {
+    throw std::runtime_error(name + ": input must be bool");
+  }
+  if (is_any ? (!out.is_bool || out.nbytes != outputs)
+             : (out.is_bool || out.nbytes != outputs * sizeof(uint32_t))) {
+    throw std::runtime_error(
+        name + (is_any ? ": output must be bool" : ": output must be 32-bit"));
+  }
+
+  const uint32_t wg_size =
+      utils::clamp_workgroup_size(device, kBoolReduceWorkgroupSizeX);
+  // any packs 4 outputs per thread (one u32 word); sum writes one per thread.
+  auto threads_for = [is_any](uint64_t n) {
+    return static_cast<uint32_t>(is_any ? (n + 3u) / 4u : n);
+  };
+  const utils::WgCount workgroup_count = utils::compute_2d_workgroup_count(
+      device, threads_for(outputs), wg_size, op_name);
+
+  BoolReduceParams params = {};
+  params.outer = outer;
+  params.r = r;
+  params.inner = inner;
+  params.float_out = (is_any || out.is_int) ? 0u : 1u;
+  WGPUBuffer uniform_buffer = graph.create_params_buffer(params);
+
+  WGPUConstantEntry wg_size_constant = utils::make_wg_size_constant(wg_size);
+  utils::ComputePipelineBundle bundle = utils::make_compute_pipeline(
+      device,
+      kBoolReduceWGSL,
+      {
+          {0,
+           WGPUBufferBindingType_ReadOnlyStorage,
+           in.buffer,
+           (in.nbytes + 3) & ~size_t(3)},
+          {1,
+           WGPUBufferBindingType_Storage,
+           out.buffer,
+           (out.nbytes + 3) & ~size_t(3)},
+          {2,
+           WGPUBufferBindingType_Uniform,
+           uniform_buffer,
+           sizeof(BoolReduceParams)},
+      },
+      &wg_size_constant,
+      1,
+      is_any ? "main_any" : "main_sum");
+  const size_t dispatch_idx = graph.add_dispatch_2d(
+      bundle.pipeline, bundle.bind_group, workgroup_count.x, workgroup_count.y);
+
+  graph.add_tensor_resize_hook(
+      in_id,
+      [in_id,
+       out_id,
+       reduce_dims,
+       keepdim,
+       params,
+       wg_size,
+       dispatch_idx,
+       uniform_buffer,
+       threads_for,
+       op_name](WebGPUGraph& g) {
+        const auto& d = g.cur_dims(in_id);
+        BoolReduceParams p = params;
+        decompose_dims(d, reduce_dims, p.outer, p.r, p.inner);
+        g.write_params(uniform_buffer, 0, &p, sizeof(p));
+        const utils::WgCount wgc = utils::compute_2d_workgroup_count(
+            g.device(),
+            threads_for(static_cast<uint64_t>(p.outer) * p.inner),
+            wg_size,
+            op_name);
+        g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
+        g.dispatch_at(dispatch_idx).workgroup_count_y = wgc.y;
+        g.set_cur_dims(out_id, reduced_dims(d, reduce_dims, keepdim));
+      });
+}
+
+// aten.sum.dim_IntList args: [self, dim, keepdim, dtype, out]. A bool self
+// counts its true elements; otherwise the fp32 reduction.
 void sum_dim_impl(WebGPUGraph& graph, const std::vector<int>& args) {
+  if (graph.get_tensor(args.at(0)).is_bool) {
+    if (graph.get_value_type(args.at(1)) != WebGPUGraph::ValueType::IntList) {
+      throw std::runtime_error("WebGPU sum.dim_IntList: dim is not an IntList");
+    }
+    bool_reduce_impl(
+        graph,
+        args.at(0),
+        graph.get_int_list(args.at(1)),
+        args.at(2),
+        args.at(args.size() - 1),
+        /*is_any=*/false,
+        "sum.dim_IntList(bool)");
+    return;
+  }
   reduce_impl(graph, args, /*is_mean=*/false, "sum.dim_IntList");
+}
+
+// aten.any.dim args: [self, dim, keepdim, out].
+void any_dim_impl(WebGPUGraph& graph, const std::vector<int>& args) {
+  if (graph.get_value_type(args.at(1)) != WebGPUGraph::ValueType::Int) {
+    throw std::runtime_error("WebGPU any.dim: dim is not an Int");
+  }
+  bool_reduce_impl(
+      graph,
+      args.at(0),
+      {graph.get_int(args.at(1))},
+      args.at(2),
+      args.at(args.size() - 1),
+      /*is_any=*/true,
+      "any.dim");
 }
 
 void mean_dim_impl(WebGPUGraph& graph, const std::vector<int>& args) {
@@ -260,6 +421,7 @@ void mean_dim_impl(WebGPUGraph& graph, const std::vector<int>& args) {
 WEBGPU_REGISTER_OPERATORS {
   WEBGPU_REGISTER_OP(aten.sum.dim_IntList, sum_dim_impl);
   WEBGPU_REGISTER_OP(aten.mean.dim, mean_dim_impl);
+  WEBGPU_REGISTER_OP(aten.any.dim, any_dim_impl);
 }
 
 } // namespace executorch::backends::webgpu

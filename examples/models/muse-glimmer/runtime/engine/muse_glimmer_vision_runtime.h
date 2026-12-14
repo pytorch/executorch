@@ -19,6 +19,13 @@
 
 namespace executorch::extension::llm {
 
+// <|patch|>. One row of image soft tokens is spliced over each occurrence.
+// <|image_start|> and <|image_end|> frame each image's patch run as ordinary
+// text tokens, matching the Hugging Face processor.
+inline constexpr uint64_t kMuseGlimmerImagePatchTokenId = 200092;
+inline constexpr uint64_t kMuseGlimmerImageStartTokenId = 200080;
+inline constexpr uint64_t kMuseGlimmerImageEndTokenId = 200081;
+
 // CPU-only storage: no planned tensors, masks, module, or backend lifetime.
 struct MuseGlimmerRGBImage {
   std::vector<uint8_t> rgb;

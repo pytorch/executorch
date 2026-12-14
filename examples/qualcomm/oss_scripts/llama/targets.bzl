@@ -8,6 +8,20 @@ load("@fbsource//xplat/executorch/backends/qualcomm/qnn_version.bzl", "get_qnn_l
 load("@fbcode_macros//build_defs:python_binary.bzl", "python_binary")
 
 def define_common_targets(is_fbcode = False):
+    runtime.cxx_library(
+        name = "multimodal_prompt",
+        exported_headers = [
+            "runner/multimodal_runner/audio_chat_template.h",
+            "runner/multimodal_runner/chat_template.h",
+            "runner/multimodal_runner/model_version.h",
+            "runner/multimodal_runner/vision_chat_template.h",
+        ],
+        exported_deps = [
+            "//executorch/extension/llm/runner:multimodal_input",
+            "//executorch/runtime/platform:platform",
+        ],
+        visibility = ["//executorch/examples/qualcomm/oss_scripts/lfm3/tests:"],
+    )
     if not is_fbcode:
         runtime.cxx_library(
             name = "runner_lib",
@@ -68,6 +82,65 @@ def define_common_targets(is_fbcode = False):
             **get_oss_build_kwargs()
         )
 
+        # `qnn_llama_runner`'s CLI with its entry point renamed to
+        # `qnn_llama_runner_main`, for a binary that wraps it.
+        runtime.cxx_library(
+            name = "qnn_llama_runner_main",
+            srcs = [
+                "qnn_llama_runner.cpp",
+            ],
+            compiler_flags = [
+                "-Wno-global-constructors",
+            ],
+            preprocessor_flags = [
+                "-Dmain=qnn_llama_runner_main",
+            ],
+            exported_deps = [
+                ":runner_lib",
+                "//executorch/extension/threadpool:threadpool",
+            ],
+            external_deps = [
+                "gflags",
+            ],
+            platforms = [ANDROID],
+            visibility = ["PUBLIC"],
+            **get_oss_build_kwargs()
+        )
+
+        runtime.cxx_library(
+            name = "multimodal_runner_lib",
+            srcs = glob(["runner/multimodal_runner/*.cpp"]),
+            exported_headers = glob(
+                ["runner/multimodal_runner/*.h"],
+                exclude = [
+                    "runner/multimodal_runner/audio_chat_template.h",
+                    "runner/multimodal_runner/chat_template.h",
+                    "runner/multimodal_runner/model_version.h",
+                    "runner/multimodal_runner/vision_chat_template.h",
+                ],
+            ),
+            exported_deps = [
+                ":multimodal_prompt",
+                ":runner_lib",
+                "//executorch/examples/qualcomm/oss_scripts/lfm3:speech_policy_cpp",
+            ],
+            compiler_flags = ["-Wno-global-constructors"],
+            platforms = [ANDROID],
+        )
+
+        runtime.cxx_binary(
+            name = "qnn_multimodal_runner",
+            srcs = ["qnn_multimodal_runner.cpp"],
+            compiler_flags = ["-Wno-global-constructors"],
+            deps = [
+                ":multimodal_runner_lib",
+                "//executorch/extension/threadpool:threadpool",
+            ],
+            external_deps = ["gflags"],
+            platforms = [ANDROID],
+            **get_oss_build_kwargs()
+        )
+
     else:
         runtime.python_library(
             name = "static_llama",
@@ -82,6 +155,7 @@ def define_common_targets(is_fbcode = False):
                 "model/vision_encoder.py",
             ],
             deps = [
+                ":masking_utils",
                 "//caffe2:torch",
                 "//executorch/examples/qualcomm:utils",
                 "//executorch/examples/models/llama:transformer_modules",
@@ -116,6 +190,7 @@ def define_common_targets(is_fbcode = False):
             deps = [
                 ":static_llama",
                 "//caffe2:torch",
+                "//executorch/examples/qualcomm/oss_scripts/lfm3:lfm3",
             ],
         )
 
@@ -286,6 +361,7 @@ def define_common_targets(is_fbcode = False):
                 ":evaluator",
                 ":inference",
                 ":mix_precision_analyzer",
+                ":model_registry",
                 ":quantize",
                 ":static_llama",
                 ":static_llm_quant_recipe",
@@ -298,20 +374,51 @@ def define_common_targets(is_fbcode = False):
                 "//executorch/devtools/backend_debug:delegation_info",
                 "//executorch/examples/models/llama:hf_download",
                 "//executorch/examples/models/llama:source_transformation",
+                "//executorch/examples/models/lfm3:lfm3",
+                "//executorch/extension/llm/custom_ops:model_sharding_py",
                 "//pytorch/ao:torchao",
                 "fbsource//third-party/pypi/transformers:transformers",
             ],
         )
 
         runtime.python_library(
+            name = "model_registry",
+            srcs = ["__init__.py"],
+            deps = [
+                ":decoder_constants",
+                ":encoder",
+                ":static_llama",
+                ":static_llm_quant_recipe",
+                "//executorch/examples/models/codegen:codegen",
+                "//executorch/examples/models/gemma:gemma",
+                "//executorch/examples/models/gemma2:gemma2",
+                "//executorch/examples/models/gemma3:gemma3",
+                "//executorch/examples/models/gemma4:gemma4",
+                "//executorch/examples/models/glm:glm",
+                "//executorch/examples/models/granite:granite",
+                "//executorch/examples/models/granite_speech:granite_speech",
+                "//executorch/examples/models/internvl3:internvl3",
+                "//executorch/examples/models/lfm3:lfm3",
+                "//executorch/examples/models/phi_4_mini:phi_4_mini",
+                "//executorch/examples/models/qwen2_5:qwen2_5",
+                "//executorch/examples/models/qwen3:qwen3",
+                "//executorch/examples/models/smollm2:smollm2",
+                "//executorch/examples/models/smollm3:smollm3",
+                "//executorch/examples/models/smolvlm:smolvlm",
+                "fbsource//third-party/pypi/tabulate:tabulate",
+            ],
+        )
+
+        runtime.python_library(
             name = "llama_lib",
-            srcs = ["__init__.py", "llama.py"],
+            srcs = ["llama.py"],
             deps = [
                 ":dataset",
                 ":decoder_constants",
                 ":encoder",
                 ":evaluator",
                 ":masking_utils",
+                ":model_registry",
                 ":static_llm_quant_recipe",
                 ":tokenizer",
                 ":wrappers",
@@ -323,18 +430,11 @@ def define_common_targets(is_fbcode = False):
                 "//executorch/devtools/backend_debug:delegation_info",
                 "//executorch/devtools:lib",
                 "//executorch/examples/models:models",
-                "//executorch/examples/models/codegen:codegen",
-                "//executorch/examples/models/gemma:gemma",
-                "//executorch/examples/models/gemma2:gemma2",
-                "//executorch/examples/models/gemma4:gemma4",
-                "//executorch/examples/models/glm:glm",
-                "//executorch/examples/models/granite:granite",
-                "//executorch/examples/models/granite_speech:granite_speech",
-                "//executorch/examples/models/internvl3:internvl3",
-                "//executorch/examples/models/smolvlm:smolvlm",
                 "//executorch/examples/models/llama:hf_download",
+                "//executorch/examples/models/lfm3:lfm3",
                 "//executorch/examples/qualcomm/oss_scripts/llama:range_setting_pt2e",
                 "//executorch/examples/qualcomm/oss_scripts/llama:static_llama",
+                "//executorch/examples/qualcomm/oss_scripts/lfm3:speech_policy",
                 "//executorch/extension/export_util:export_util",
                 "//executorch/extension/llm/export:export_lib",
                 "//executorch/extension/pybindings:aten_lib",

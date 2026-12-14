@@ -6,6 +6,7 @@
 # pyre-unsafe
 
 import unittest
+from dataclasses import replace
 
 from itertools import product
 from typing import Callable, Dict, List, Optional, Tuple
@@ -29,14 +30,25 @@ from executorch.backends.xnnpack.test.tester import Quantize, Tester
 from executorch.backends.xnnpack.test.tester.tester import (
     Partition,
     ToEdgeTransformAndLower,
+    xnnpack_node_types,
 )
 
+from executorch.export.utils import is_fbcode
+from executorch.runtime import Runtime
 from torch.export.graph_signature import ExportGraphSignature, InputKind
+
+# Buck preloads the quantized kernels instead of shipping this module.
+try:
+    import executorch.extension.pybindings.portable_lib  # noqa[F401]
+    import executorch.kernels.quantized  # noqa[F401]
+except ImportError:
+    pass
 
 try:
     from torchao.quantization.granularity import PerGroup
     from torchao.quantization.quant_api import (
         Int8DynamicActivationIntxWeightConfig,
+        IntxWeightOnlyConfig,
         quantize_,
     )
     from torchao.utils import unwrap_tensor_subclass
@@ -44,12 +56,6 @@ try:
     torchao_installed = True
 except:
     torchao_installed = False
-
-
-def is_fbcode() -> bool:
-    # torch.version.git_version is only set in OSS PyTorch; the internal
-    # Buck-built torch omits it.
-    return not hasattr(torch.version, "git_version")
 
 
 # Pytorch Modules Used for Testing
@@ -738,6 +744,25 @@ class TestLinear(unittest.TestCase):
                         enable_bf16=dtype == torch.bfloat16,
                     )
 
+    @unittest.skipIf(is_fbcode(), "requires the updated XNNPACK BF16 kernels")
+    def test_bf16_linear_shared_bias(self):
+        class LinearSharedBias(torch.nn.Linear):
+            def forward(self, x):
+                return super().forward(x + self.bias)
+
+        model = LinearSharedBias(4, 4).eval().bfloat16()
+        (
+            Tester(model, (torch.randn(2, 4, dtype=torch.bfloat16),))
+            .export()
+            .to_edge_transform_and_lower(
+                ToEdgeTransformAndLower([XnnpackPartitioner(enable_bf16=True)])
+            )
+            .check_xnnpack_node_count({"XNNFullyConnected": 1, "XNNAdd": 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs(atol=0.01, rtol=0.01)
+        )
+
     def test_fp16_linear(self):
         for use_bias in (True, False):
             for num_batch_dims in range(1, 3):
@@ -838,6 +863,56 @@ class TestLinear(unittest.TestCase):
                     num_batch_dims=num_batch_dims,
                     quant_type="per_tensor",
                 )
+
+    def test_qs8_linear_shared_by_two_activations(self):
+        # The int32 bias is scaled by the input scale of each use, so a linear
+        # applied to activations with different scales needs one bias per use.
+        class SharedLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(8, 6)
+                with torch.no_grad():
+                    self.linear.bias.copy_(
+                        torch.tensor([3.0, -3.0, 2.0, -2.0, 1.0, -1.0])
+                    )
+
+            def forward(self, x):
+                return self.linear(x), self.linear(x * 4.0)
+
+        for is_per_channel in (False, True):
+            quant_config = get_symmetric_quantization_config(
+                is_per_channel=is_per_channel
+            )
+            (
+                Tester(SharedLinear().eval(), (torch.rand(2, 5, 8) * 2 - 1,))
+                .quantize(Quantize(quantization_config=quant_config))
+                .export()
+                .to_edge_transform_and_lower()
+                .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+                .to_executorch()
+                .serialize()
+                .run_method_and_compare_outputs()
+            )
+
+    def test_qs8_linear_float_output(self):
+        # XNNPACK leaves out a quantized linear whose output is not quantized. The
+        # quantize and dequantize of its input then run in a delegate of their own.
+        quant_config = replace(
+            get_symmetric_quantization_config(is_per_channel=True),
+            output_activation=None,
+        )
+        module = BaseLinear(use_bias=True)
+        (
+            Tester(module.eval(), module.get_inputs(rank=2))
+            .quantize(Quantize(quantization_config=quant_config))
+            .export()
+            .to_edge_transform_and_lower()
+            .check(["executorch_exir_dialects_edge__ops_aten_addmm_default"])
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
 
     # Tests for q[dp]8-f16-qc8w
     def test_qd8_f16_per_channel_linear(self):
@@ -950,6 +1025,78 @@ class TestLinear(unittest.TestCase):
             .serialize()
             .run_method_and_compare_outputs()
         )
+
+    @unittest.skipIf(not torchao_installed, "Requires TorchAO")
+    def test_linear_int4_weight_only_dequant_in_source_partition(self):
+        # An int4 weight-only tensor subclass dequantizes inside the linear
+        # call, so its dequant is inside the linear's source partition and
+        # must not be skipped when looking for the weight.
+        # Activations are quantized by hand so that their quantize and
+        # dequantize stay outside the linear's source partition.
+        class DynamicActivationLinear(torch.nn.Module):
+            def __init__(self, linear):
+                super().__init__()
+                self.linear = linear
+
+            def forward(self, x):
+                block, qmin, qmax = [1, 64], -128, 127
+                scale, zero_point = torch.ops.torchao.choose_qparams_affine(
+                    x,
+                    "ASYMMETRIC",
+                    block,
+                    torch.int8,
+                    qmin,
+                    qmax,
+                    None,
+                    None,
+                    torch.int8,
+                )
+                q = torch.ops.torchao.quantize_affine(
+                    x, block, scale, zero_point, torch.int8, qmin, qmax
+                )
+                dq = torch.ops.torchao.dequantize_affine(
+                    q, block, scale, zero_point, torch.int8, qmin, qmax
+                )
+                return self.linear(dq)
+
+        for use_bias, gemm in (
+            (False, "executorch_exir_dialects_edge__ops_aten_mm_default"),
+            (True, "executorch_exir_dialects_edge__ops_aten_addmm_default"),
+        ):
+            mod = torch.nn.Linear(64, 32, bias=use_bias)
+            quantize_(
+                mod,
+                IntxWeightOnlyConfig(weight_dtype=torch.int4, granularity=PerGroup(32)),
+            )
+            unwrap_tensor_subclass(mod)
+            inputs = (torch.randn(2, 64),)
+            # The XNNPACK partitioner does not delegate float activations with
+            # quantized weights, so the gemm must stay out of the delegate.
+            (
+                Tester(mod, inputs)
+                .export()
+                .to_edge_transform_and_lower()
+                .check_count({gemm: 1})
+            )
+            # With dynamically quantized activations it is delegated and has
+            # to keep the weight scales.
+            (
+                Tester(DynamicActivationLinear(mod), inputs)
+                .export()
+                .to_edge()
+                .partition(
+                    Partition(
+                        XnnpackPartitioner(
+                            config_precisions=ConfigPrecisionType.DYNAMIC_QUANT
+                        )
+                    )
+                )
+                .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+                .check_not([gemm])
+                .to_executorch()
+                .serialize()
+                .run_method_and_compare_outputs(atol=1e-2, rtol=1e-2)
+            )
 
     def test_qd8_per_channel_linear_parallel(self):
         in_size = 2
@@ -1078,6 +1225,143 @@ class TestLinear(unittest.TestCase):
                     "dequantize_per_channel.default": 1,  # 1: weight
                 },
             )
+
+    def test_linear_fp32_precision_with_dequantized_weight(self):
+        class Linear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "weight", torch.arange(12, dtype=torch.int8).reshape(4, 3)
+                )
+
+            def forward(self, x):
+                weight = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    self.weight, 0.25, 0, -128, 127, torch.int8, out_dtype=x.dtype
+                )
+                return torch.nn.functional.linear(x, weight)
+
+        for dtype in (torch.float16, torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                inputs = (torch.arange(6, dtype=dtype).reshape(2, 3),)
+                partitioner = XnnpackPartitioner(
+                    config_precisions=ConfigPrecisionType.FP32, enable_bf16=True
+                )
+                tester = (
+                    Tester(Linear(), inputs)
+                    .export()
+                    .to_edge_transform_and_lower(ToEdgeTransformAndLower([partitioner]))
+                )
+                counts = xnnpack_node_types(
+                    tester.get_artifact().exported_program().graph_module
+                )
+                self.assertEqual(
+                    counts["XNNFullyConnected"], int(dtype != torch.bfloat16)
+                )
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0, rtol=0
+                )
+
+    def test_quantized_linear_with_force_non_static_weights_for_f32_linear(self):
+        # The flag is for float linears. A quantized linear that is decomposed into
+        # a matmul keeps its quantize and dequantize nodes and is delegated whole.
+        partitioner = XnnpackPartitioner(force_non_static_weights_for_f32_linear=True)
+        for is_dynamic in (False, True):
+            module = BaseLinear(use_bias=True)
+            quant_config = get_symmetric_quantization_config(
+                is_per_channel=True, is_dynamic=is_dynamic
+            )
+            (
+                Tester(module.eval(), module.get_inputs(rank=2))
+                .quantize(Quantize(quantization_config=quant_config))
+                .export()
+                .to_edge()
+                .partition(Partition(partitioner=partitioner))
+                .check_not(
+                    [
+                        "executorch_exir_dialects_edge__ops_aten_addmm_default",
+                        "quantized_decomposed",
+                    ]
+                )
+                .to_executorch()
+                .serialize()
+                .run_method_and_compare_outputs(atol=5e-2)
+            )
+
+    def test_non_static_linear_params_fp16_and_bf16(self):
+        for dtype, use_bias, legacy in product(
+            (torch.float16, torch.bfloat16), (False, True), (False, True)
+        ):
+            with self.subTest(dtype=dtype, bias=use_bias, legacy=legacy):
+                if dtype == torch.bfloat16 and is_fbcode():
+                    self.skipTest("requires the updated XNNPACK BF16 kernels")
+                model = torch.nn.Linear(7, 4, bias=use_bias).eval().to(dtype)
+                inputs = (torch.randn(3, 7, dtype=dtype),)
+                partitioner = XnnpackPartitioner(
+                    enable_bf16=True, force_non_static_weights_for_f32_linear=True
+                )
+                tester = Tester(model, inputs).export()
+                logger = "executorch.backends.xnnpack.partition.config.gemm_configs"
+                capture = (
+                    self.assertLogs(logger, level="WARNING")
+                    if dtype == torch.bfloat16
+                    else self.assertNoLogs(logger, level="WARNING")
+                )
+                with capture as logs:
+                    if legacy:
+                        tester.to_edge().partition(Partition(partitioner=partitioner))
+                    else:
+                        tester.to_edge_transform_and_lower(
+                            ToEdgeTransformAndLower([partitioner])
+                        )
+                if dtype == torch.bfloat16:
+                    self.assertEqual(len(logs.output), 1)
+                    self.assertIn(
+                        "force_non_static_weights_for_f32_linear", logs.output[0]
+                    )
+                ep = tester.get_artifact().exported_program()
+                expected_params = (
+                    dict(model.named_parameters()) if dtype == torch.float16 else ()
+                )
+                self.assertCountEqual(ep.graph_signature.parameters, expected_params)
+                self.assertEqual(
+                    xnnpack_node_types(ep.graph_module)["XNNFullyConnected"], 1
+                )
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    inputs=inputs, atol=0.01, rtol=0.01
+                )
+
+    def test_linear_with_runtime_weight_and_bias(self):
+        class Linear(torch.nn.Module):
+            def forward(self, x, weight, bias):
+                return torch.nn.functional.linear(x, weight, bias)
+
+        model = Linear().eval()
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.arange(6, dtype=dtype).reshape(2, 3)
+                weight = torch.eye(2, 3, dtype=dtype)
+                bias = torch.tensor([1, -1], dtype=dtype)
+                partitioner = XnnpackPartitioner(
+                    enable_bf16=True, force_non_static_weights_for_f32_linear=True
+                )
+                tester = (
+                    Tester(model, (x, weight, bias))
+                    .export()
+                    .to_edge_transform_and_lower(ToEdgeTransformAndLower([partitioner]))
+                )
+                if dtype == torch.float16:
+                    tester.check_xnnpack_node_count({"XNNFullyConnected": 1})
+                else:
+                    tester.check_count(
+                        {"executorch_exir_dialects_edge__ops_aten_addmm_default": 1}
+                    )
+                program = Runtime.get().load_program(
+                    tester.to_executorch().serialize().get_artifact()
+                )
+                method = program.load_method("forward")
+                for w, b in ((weight, bias), (-weight, bias), (-weight, -bias)):
+                    actual = method.execute((x, w, b))[0]
+                    torch.testing.assert_close(actual, model(x, w, b), atol=0, rtol=0)
 
     def test_linear_with_force_non_static_weights_for_f32_linear(self):
         def check_signature(

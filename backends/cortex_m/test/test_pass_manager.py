@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -12,7 +13,7 @@ from executorch.backends.cortex_m.edge_compile_config import (
 from executorch.backends.cortex_m.passes.cortex_m_pass_manager import CortexMPassManager
 from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
 from executorch.backends.cortex_m.target_config import CortexM, CortexMTargetConfig
-from executorch.exir import to_edge, to_edge_transform_and_lower
+from executorch.exir import memory, to_edge, to_edge_transform_and_lower
 from executorch.exir._serialize._program import deserialize_pte_binary
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass
@@ -65,9 +66,9 @@ def test_lowers_and_serializes(entry_point, use_explicit_layout):
     program = lowered.exported_program()
     program.validate()
     conv = (
-        exir_ops.edge.cortex_m.quantized_conv2d_nhwc.default
+        exir_ops.edge.cortex_m.quantized_conv2d_packed_nhwc.default
         if use_explicit_layout
-        else exir_ops.edge.cortex_m.quantized_conv2d.default
+        else exir_ops.edge.cortex_m.quantized_conv2d_packed.default
     )
     assert sum(node.target == conv for node in program.graph.nodes) == 1
     assert all(node.op != "get_attr" for node in program.graph.nodes)
@@ -166,3 +167,124 @@ def test_empty_pass_list_preserves_unlifted_constants():
     assert any(node.op == "get_attr" for node in program.graph.nodes)
     assert not program.graph_signature.buffers
     torch.testing.assert_close(program.module()(*inputs), torch.tensor([2.0, 4.0]))
+
+
+@pytest.mark.parametrize(
+    "channels_last,use_explicit_layout",
+    [(False, False), (True, False), (False, True)],
+)
+def test_flatten_preserves_patch_tokens(channels_last, use_explicit_layout):
+    class PatchTokens(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 4, 2, stride=2)
+
+        def forward(self, x):
+            return self.conv(x).flatten(2).transpose(1, 2)
+
+    torch.manual_seed(0)
+    model = PatchTokens().eval()
+    inputs = (torch.randn(1, 3, 6, 6),)
+    if channels_last:
+        model = model.to(memory_format=torch.channels_last)
+        inputs = (inputs[0].to(memory_format=torch.channels_last),)
+    exported, expected, scale = _quantize(model, inputs, use_explicit_layout)
+    edge = to_edge_transform_and_lower(
+        exported,
+        compile_config=cortex_m_edge_compile_config(),
+        transform_passes=CortexMPassManager(use_explicit_layout=use_explicit_layout),
+    )
+    torch.testing.assert_close(
+        edge.exported_program().module()(*inputs), expected, rtol=0, atol=2 * scale
+    )
+    program = edge.to_executorch().exported_program()
+    views = [node for node in program.graph.nodes if node.target == memory.view]
+    view_copies = [
+        node
+        for node in program.graph.nodes
+        if node.target == torch.ops.aten.view_copy.out
+    ]
+    assert views or view_copies
+    for node in views:
+        assert (
+            node.args[0].meta["val"].is_contiguous()
+        ), "Runtime views must not alias channels-last storage as NCHW"
+    if use_explicit_layout:
+        assert not any(
+            node.target == torch.ops.dim_order_ops._to_dim_order_copy.out
+            for node in program.graph.nodes
+        )
+
+
+@pytest.mark.parametrize("use_explicit_layout", [False, True])
+@pytest.mark.parametrize("ceil_mode,output_size", [(False, 2), (True, 3)])
+def test_avg_pool2d_ceil_mode_output_shape(use_explicit_layout, ceil_mode, output_size):
+    model = torch.nn.AvgPool2d(2, stride=2, ceil_mode=ceil_mode)
+    inputs = (torch.arange(50, dtype=torch.float32).reshape(1, 2, 5, 5),)
+    if not use_explicit_layout:
+        model = model.to(memory_format=torch.channels_last)
+        inputs = (inputs[0].to(memory_format=torch.channels_last),)
+    exported, expected, scale = _quantize(model, inputs, use_explicit_layout)
+    edge = to_edge_transform_and_lower(
+        exported,
+        compile_config=cortex_m_edge_compile_config(),
+        transform_passes=CortexMPassManager(use_explicit_layout=use_explicit_layout),
+    )
+    target = (
+        exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default
+        if use_explicit_layout
+        else exir_ops.edge.cortex_m.quantized_avg_pool2d.default
+    )
+    program = edge.exported_program()
+    [pool] = [node for node in program.graph.nodes if node.target == target]
+    shape = (
+        (1, output_size, output_size, 2)
+        if use_explicit_layout
+        else (1, 2, output_size, output_size)
+    )
+    assert tuple(pool.meta["val"].shape) == shape
+    torch.testing.assert_close(
+        program.module()(*inputs), expected, rtol=0, atol=2 * scale
+    )
+
+
+@pytest.mark.parametrize("use_explicit_layout", [False, True])
+def test_avg_pool2d_count_include_pad_ceil_uses_asymmetric_padding(
+    use_explicit_layout,
+):
+    model = torch.nn.AvgPool2d(
+        4, stride=3, padding=2, ceil_mode=True, count_include_pad=True
+    )
+    inputs = (torch.arange(70, dtype=torch.float32).reshape(1, 2, 7, 5),)
+    if not use_explicit_layout:
+        model = model.to(memory_format=torch.channels_last)
+        inputs = (inputs[0].to(memory_format=torch.channels_last),)
+    exported, expected, scale = _quantize(model, inputs, use_explicit_layout)
+    edge = to_edge_transform_and_lower(
+        exported,
+        compile_config=cortex_m_edge_compile_config(),
+        transform_passes=CortexMPassManager(use_explicit_layout=use_explicit_layout),
+    )
+    target = (
+        exir_ops.edge.cortex_m.quantized_avg_pool2d_nhwc.default
+        if use_explicit_layout
+        else exir_ops.edge.cortex_m.quantized_avg_pool2d.default
+    )
+    program = edge.exported_program()
+    [pad] = [
+        node
+        for node in program.graph.nodes
+        if node.target == exir_ops.edge.cortex_m.pad.default
+    ]
+    [pool] = [node for node in program.graph.nodes if node.target == target]
+    assert pad.args[1] == [0, 2, 2, 0]
+    assert pad.args[2] == [0, 1, 2, 0]
+    if use_explicit_layout:
+        assert tuple(pool.meta["val"].shape) == (1, 3, 3, 2)
+    else:
+        assert tuple(pool.meta["val"].shape) == (1, 2, 3, 3)
+    assert pool.args[3] == [0, 0]
+    assert pool.args[4] is True
+    torch.testing.assert_close(
+        program.module()(*inputs), expected, rtol=0, atol=2 * scale
+    )

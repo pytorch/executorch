@@ -8,14 +8,24 @@ import copy
 import inspect
 from typing import Any, Optional, Type
 
+import torch
 from executorch.backends.arm._passes import (
+    ConvertFullLikeToFullPass,
     DeduplicateGetAttrPass,
     FoldAndAnnotateQParamsPass,
     ScalarsToAttributePass,
 )
 from executorch.backends.cortex_m.target_config import CortexM, CortexMTargetConfig
+from executorch.backends.cortex_m.utils import _ACTIVATION_FNS
+from executorch.backends.transforms.aten_to_dialect_pass import AtenToDialectPass
 from executorch.backends.transforms.convert_conv1d_to_conv2d_pass import (
     ConvertConv1dToConv2dPass,
+)
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+)
+from executorch.backends.transforms.fuse_cascaded_transpose_or_permute_ops import (
+    FuseCascadedTransposeOrPermuteOps,
 )
 from executorch.backends.transforms.remove_getitem_op import RemoveGetItemPass
 from executorch.backends.transforms.remove_permutes_around_elementwise_ops import (
@@ -30,10 +40,12 @@ from executorch.backends.transforms.replace_scalar_with_tensor import (
 from executorch.backends.transforms.replace_squeeze_unsqueeze_with_view import (
     ReplaceSqueezeAndUnsqueezeWithViewPass,
 )
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import (
     ExportedProgramPassBase,
     ExportedProgramPassResult,
     ExportPass,
+    ProxyValue,
 )
 from executorch.exir.pass_manager import ExportedProgramPassManager, PassType
 from executorch.exir.program._program import _transform, lift_constant_tensor_pass
@@ -43,6 +55,7 @@ from torch.fx import GraphModule
 from .activation_fusion_pass import ActivationFusionPass
 from .aten_to_cortex_m_pass import AtenToCortexMPass
 from .clamp_hardswish_pass import ClampHardswishPass
+from .compute_quantized_constant_ops_pass import ComputeQuantizedConstantOpsPass
 from .decompose_hardswish_pass import DecomposeHardswishPass
 from .decompose_mean_pass import DecomposeMeanPass
 from .decompose_sdpa_pass import DecomposeSDPAPass
@@ -52,6 +65,7 @@ from .explicit_layout_pass import (
     ValidateCortexMExplicitLayoutPass,
 )
 from .fuse_conv_padding_pass import FuseConvPaddingPass
+from .fuse_elementwise_to_lut_pass import FuseQuantizedElementwiseToLUTPass
 from .initialize_scratch_buffers_pass import InitializeScratchBuffersPass
 from .matmul_to_bmm_pass import MatmulToBmmPass
 from .quantized_clamp_activation_pass import QuantizedClampActivationPass
@@ -82,6 +96,36 @@ class LiftConstantTensorsPass(ExportedProgramPassBase):
         )
 
 
+# Folded ATen activations and division promote int8 to float; a linear bias
+# promotes it to int32. Retracing must retain their logical quantized outputs.
+_DTYPE_PROMOTING_OPS = frozenset(
+    {*_ACTIVATION_FNS, exir_ops.edge.aten.div.Tensor, exir_ops.edge.aten.linear.default}
+)
+
+
+class _PreserveQuantizedDtype(ExportPass):
+    def call_operator(self, op, args, kwargs, meta) -> ProxyValue:
+        result = super().call_operator(op, args, kwargs, meta)
+        input_qparams = meta.data.get("input_qparams")
+        output_qparams = meta.data.get("output_qparams")
+        # Both kernel and LUT lowering require input and output qparams.
+        if op not in _DTYPE_PROMOTING_OPS or not input_qparams or not output_qparams:
+            return result
+        dtype = next(iter(output_qparams.values())).dtype
+        data = torch.empty_like(result.data, dtype=dtype)
+        self.tracer.set_metadata(result.node, data)
+        return ProxyValue(data, result.proxy)
+
+
+def _preserving_quantized_dtype(pass_cls: PassClass) -> PassClass:
+    # Shared passes retrace too, so every pass needs this, except dialect
+    # lowering passes: they lower these ops themselves, and subclassing one
+    # would give it an empty substitution registry.
+    if not issubclass(pass_cls, ExportPass) or issubclass(pass_cls, AtenToDialectPass):
+        return pass_cls
+    return type(pass_cls.__name__, (_PreserveQuantizedDtype, pass_cls), {})
+
+
 class _CortexMLoweringPass(ExportedProgramPassBase):
     def __init__(
         self, pass_classes: list[PassClass], target_config: CortexMTargetConfig
@@ -99,7 +143,10 @@ class _CortexMLoweringPass(ExportedProgramPassBase):
             if "target_config" in signature.parameters:
                 kwargs["target_config"] = self.target_config
 
-            transform_pass = pass_cls(**kwargs)
+            transform_pass = _preserving_quantized_dtype(pass_cls)(**kwargs)
+            if isinstance(transform_pass, FuseQuantizedElementwiseToLUTPass):
+                # Constant creation must update the pass manager's shallow copy.
+                transform_pass = ExportedProgramGraphPassAdapter(transform_pass)
             transformed = _transform(exported_program, transform_pass)
             modified |= transformed is not exported_program
             exported_program = transformed
@@ -116,7 +163,10 @@ class CortexMPassManager(ExportedProgramPassManager):
         FoldAndAnnotateQParamsPass,
         ActivationFusionPass,
         QuantizedClampActivationPass,
+        ConvertFullLikeToFullPass,
+        ComputeQuantizedConstantOpsPass,
         DecomposeHardswishPass,
+        FuseQuantizedElementwiseToLUTPass,
         AtenToCortexMPass,
         # Retrace only after quantized ATen ops have become Cortex-M kernels.
         ReplaceQuantNodesPass,
@@ -132,14 +182,19 @@ class CortexMPassManager(ExportedProgramPassManager):
         ReplaceScalarWithTensorArgPass,
         ActivationFusionPass,
         QuantizedClampActivationPass,
+        ConvertFullLikeToFullPass,
+        ComputeQuantizedConstantOpsPass,
         DecomposeHardswishPass,
         ConvertConv1dToConv2dPass,
         CortexMReplaceOpsWithChannelsLastVariants,
         ReplaceSqueezeAndUnsqueezeWithViewPass,
+        # Merge layout copies with adjacent user transposes before regions claim them.
+        FuseCascadedTransposeOrPermuteOps,
         # Move layout copies across pads before singleton permutations become views.
         RemovePermutesAroundElementwiseOps,
         CortexMCanonicalizeViewCopyPermutePass,
         ValidateCortexMExplicitLayoutPass,
+        FuseQuantizedElementwiseToLUTPass,
         ReplaceQuantNodesPass,
         AtenToCortexMPass,
         FuseConvPaddingPass,

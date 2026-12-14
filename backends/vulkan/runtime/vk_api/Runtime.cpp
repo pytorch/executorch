@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -10,6 +11,7 @@
 
 #include <executorch/backends/vulkan/runtime/vk_api/Adapter.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -29,6 +31,7 @@ std::ostream& operator<<(std::ostream& out, const MemoryAccessType& tag) {
     PRINT_CASE(NONE)
     PRINT_CASE(READ)
     PRINT_CASE(WRITE)
+    PRINT_CASE(STORAGE_IMAGE)
   }
   return out;
 }
@@ -80,7 +83,17 @@ void find_requested_layers_and_extensions(
   }
 }
 
-VkInstance create_instance(const RuntimeConfig& config) {
+VkInstance create_instance(
+    const RuntimeConfig& config,
+    uint32_t& instance_api_version) {
+  uint32_t loader_version = VK_API_VERSION_1_0;
+  const auto enumerate_instance_version =
+      reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+          vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+  if (enumerate_instance_version != nullptr) {
+    VK_CHECK(enumerate_instance_version(&loader_version));
+  }
+  instance_api_version = std::min(loader_version, uint32_t{VK_API_VERSION_1_3});
   const VkApplicationInfo application_info{
       VK_STRUCTURE_TYPE_APPLICATION_INFO, // sType
       nullptr, // pNext
@@ -88,7 +101,7 @@ VkInstance create_instance(const RuntimeConfig& config) {
       0, // applicationVersion
       nullptr, // pEngineName
       0, // engineVersion
-      VK_API_VERSION_1_1, // apiVersion
+      instance_api_version, // Negotiated with the loader.
   };
 
   std::vector<const char*> enabled_layers;
@@ -347,7 +360,8 @@ std::unique_ptr<Runtime> init_global_vulkan_runtime(
 
 Runtime::Runtime(const RuntimeConfig config)
     : config_(config),
-      instance_(create_instance(config_)),
+      instance_api_version_(VK_API_VERSION_1_0),
+      instance_(create_instance(config_, instance_api_version_)),
       device_mappings_(create_physical_devices(instance_)),
       adapters_{},
       default_adapter_i_(UINT32_MAX),
@@ -440,12 +454,12 @@ std::string& set_and_get_pipeline_cache_data_path(
   return global_cache_data_path;
 }
 
-Runtime* runtime() {
+std::shared_ptr<Runtime> runtime_owner() {
   // The global vulkan runtime is declared as a static local variable within a
   // non-static function to ensure it has external linkage. If it were a global
   // static variable there would be one copy per translation unit that includes
   // Runtime.h as it would have internal linkage.
-  static const std::unique_ptr<Runtime> p_runtime =
+  static const std::shared_ptr<Runtime> p_runtime =
       init_global_vulkan_runtime(set_and_get_pipeline_cache_data_path(""));
 
   VK_CHECK_COND(
@@ -453,7 +467,11 @@ Runtime* runtime() {
       "Pytorch Vulkan Runtime: The global runtime could not be retrieved "
       "because it failed to initialize.");
 
-  return p_runtime.get();
+  return p_runtime;
+}
+
+Runtime* runtime() {
+  return runtime_owner().get();
 }
 
 std::unique_ptr<Adapter> init_external_adapter(

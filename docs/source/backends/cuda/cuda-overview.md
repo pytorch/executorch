@@ -6,6 +6,7 @@ The CUDA backend is the ExecuTorch solution for running models on NVIDIA GPUs. I
 
 - **Optimized GPU Execution**: Uses AOTInductor to generate highly optimized CUDA kernels for model operators
 - **Triton Kernel Support**: Leverages Triton for GEMM (General Matrix Multiply), convolution, and SDPA (Scaled Dot-Product Attention) kernels.
+- **Helion Kernel Support**: Models can call [Helion](https://github.com/pytorch/helion) kernels on Helion's Triton or CuTe backend directly. Export compiles each call with its selected config into the program, so the runtime needs neither Python nor Helion.
 - **Quantization Support**: INT4 weight quantization with tile-packed format for improved performance and reduced memory footprint
 - **Cross-Platform**: Runs on Linux, and on Windows from C++. Programs for Windows are exported on Linux.
 - **Multiple Model Support**: Works with various models including LLMs, vision-language models, and audio models
@@ -17,7 +18,7 @@ Below are the requirements for running a CUDA-delegated ExecuTorch model:
 - **Hardware**: NVIDIA GPU with compute capability 8.0 (Ampere) or newer. This is the floor the
   prebuilt packages are built for.
 - **CUDA**: 13 for the prebuilt packages. On Linux they bring the CUDA runtime with them. On
-  Windows it comes from a CUDA 13 toolkit install. A build from source also supports CUDA 12.6.
+  Windows it comes from a CUDA 13 toolkit install. A build from source needs CUDA 13.2, 13.4, or 13.5.
 - **Operating System**: Linux, or Windows from C++ for programs exported on Linux (see
   [CUDA on Windows](../../using-executorch-cpp.md#cuda-on-windows))
 - **Drivers**: An NVIDIA driver that supports the CUDA version you use: CUDA 13 for the prebuilt
@@ -81,7 +82,128 @@ save_pte_program(exec_program, model_name, "./output_dir")
 ```
 This generates `.pte` and `.ptd` files that can be executed on CUDA devices.
 
+By default, the weights go to a data file named `aoti_cuda_blob.ptd`. To export several programs into one folder, give each program its own
+data file name. This partitioner writes `encoder.ptd`:
+
+```python
+partitioner = CudaPartitioner([
+    CudaBackend.generate_method_name_compile_spec("forward"),
+    CudaBackend.generate_data_name_compile_spec("encoder"),
+])
+```
+
+The name can have up to 200 ASCII letters, digits, `_`, `-` and `.`. It cannot start with `.` or `-`, cannot end with `.ptd`
+(the export adds it), and cannot be a Windows device name such as `NUL`. Windows and macOS usually treat names that differ
+only in case, such as `Encoder` and `encoder`, as the same file, so give programs that share a folder names that differ in
+more than case. Load each program with its own data file:
+
+```python
+from executorch.runtime import Runtime
+
+program = Runtime.get().load_program("encoder.pte", data_path="encoder.ptd")
+```
+
+If an export runs out of GPU memory while AOTInductor compiles its kernels, `CompileSpec("low_memory_mode", b"ON")` can help. It changes several compile steps to use less GPU memory, and not every model compiles with all of them, so turn it on only when you need it. One of those steps moves the weights to a file in the Inductor cache directory during the final autotuning pass, instead of keeping them on the GPU. Good to know:
+
+- The move needs PyTorch 2.15, or a nightly from 2026-09-24 or later. Older PyTorch keeps the weights on the GPU.
+- The cache directory needs free space for the weights. If it fills up, the process stops with a bus error. It defaults to a folder under the system temp directory, which on some systems is in RAM. Set `TORCHINDUCTOR_CACHE_DIR` to a disk with room.
+- The earlier template search for matrix multiplies and convolutions still keeps the weights on the GPU.
+- PyTorch skips the move when the last kernel it generates runs on the CPU.
+
+If the model's weights are already on the GPU, lowering normally copies them first, so it needs about twice their size in GPU memory. `CompileSpec("share_weights", b"ON")` makes lowering use the weights where they are instead. The export does not change them. With `CompileSpec("autotune_at_compile_time", b"OFF")`, the GPU buffers and parameters that the graph writes, such as a KV cache, are still copied. Low-memory mode always shares the weights, so setting `share_weights` to OFF with it is an error. Low-memory mode may also move the weights to disk while it autotunes, so they come back at new addresses.
+
 For a complete working example, see the [CUDA export script](https://github.com/pytorch/executorch/blob/main/examples/cuda/scripts/export.py).
+
+### Models with Helion Kernels
+
+A model can call [Helion](https://github.com/pytorch/helion) kernels in its `forward`, and export
+it with the same `CudaPartitioner` flow as any other model. Export needs Helion 1.5.2 or newer (1.5.2 is the newest tested version; newer versions warn)
+installed (`pip install "helion==1.5.2"`; Helion 1.6.0 does not import on Python 3.11); the CUDA
+backend imports it only when a model calls Helion kernels. Give each
+kernel one config that you selected and validated offline for the target GPU:
+
+```python
+import helion
+import helion.language as hl
+import torch
+from executorch.backends.cuda.cuda_backend import CudaBackend
+from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+from executorch.exir import to_edge_transform_and_lower
+
+@helion.kernel(config=helion.Config(block_sizes=[256]), static_shapes=True)
+def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    result = torch.empty_like(x)
+    for tile in hl.tile(x.numel()):
+        result[tile] = x[tile] + y[tile]
+    return result
+
+class Model(torch.nn.Module):
+    def forward(self, x, y):
+        return add(x, y) * 2
+
+example_inputs = (torch.randn(1024, device="cuda"), torch.randn(1024, device="cuda"))
+exported_program = torch.export.export(Model(), example_inputs, strict=True)
+et_program = to_edge_transform_and_lower(
+    exported_program,
+    partitioner=[CudaPartitioner([CudaBackend.generate_method_name_compile_spec("forward")])],
+)
+exec_program = et_program.to_executorch()
+```
+
+Strict `torch.export` (`strict=True`, as in the example above, not torch's default) records each
+call as a Helion higher-order op. While lowering, the CUDA backend's
+`LowerHelionPass` renders the call with its config and replaces the Helion op, according to the
+kernel's Helion backend:
+
+- **Triton** (Helion's default): the pass captures the generated Triton launch, and AOTInductor
+  compiles it like any other Triton kernel.
+- **CuTe** (`@helion.kernel(backend="cute", ...)`): the pass compiles the launch with the CuTe DSL
+  for the export GPU, exports it as an object file with a C entry point, and replaces the Helion op
+  with a custom op whose C implementation AOTInductor links into its shared library. The kernel then
+  lives in the `.pte` like the Triton kernels. Export needs `nvidia-cutlass-dsl` 4.7 or newer and a
+  CUDA 12.6 or newer toolkit matching the CUDA major version PyTorch was built with; the program runs only on GPUs of the export GPU's architecture, and CuTe kernels
+  are Linux-only (they are rejected when exporting for Windows). A CuTe kernel is compiled for the
+  exported sizes, strides and pointer alignments. Root user inputs, parameters, buffers,
+  and intermediates backed by a proven CUDA allocation can use 16-byte alignment if their
+  refreshed storage offset in bytes is a multiple of 16. Other operands, including opaque
+  producers and `torch.cond` branch inputs, are compiled for element alignment only.
+  Outputs allocated by the kernel's host code start at their allocation. Calls of one
+  kernel with the same config and argument layouts share one launch, compiled at the
+  weakest alignment among them. Calls with other layouts, or at a different alignment in
+  another partition or method, get their own launch. A config that needs more than element
+  alignment on an element-aligned operand
+  stages (copies) it, which this lowering rejects, so it cannot be exported at all. At run time
+  each call checks its arguments against the
+  compiled layout and alignment and fails the call, rather than launching, on a mismatch.
+
+The pass runs after the backend's other passes and before AOTInductor. It never tunes or launches
+the kernel: picking the config, for example with Helion's autotuner, is a separate offline step.
+
+Dynamic Triton kernels need a finite `max=` for every dynamic `Dim`. Use `index_dtype=torch.int64` if the bounded range exceeds signed int32 or the generated index expressions cannot be proven safe in int32.
+
+The pass supports:
+
+- Kernels on the Triton or CuTe backend with exactly one config. Triton kernels may use
+  `static_shapes=False` and dynamic exported shapes (for example a dynamic sequence
+  length `M` for prefill): sizes stay runtime arguments, so one `.pte` runs every size
+  in the exported range (subject to the export-time rejections below). CuTe kernels are compiled by the CuTe DSL for one set of sizes,
+  so CuTe still needs static exported shapes and kernels defined with `static_shapes=True`.
+- Tensor arguments, several calls per model, several tensor outputs and calls inside `torch.cond`
+  branches (nested `torch.cond` included; Helion calls inside `while_loop`, `scan` or `map` bodies are rejected). A program may contain any number of distinct launches; each is exported under its
+  own name and, for CuTe, linked from its own archive (Triton kernels are compiled by AOTInductor itself). The CUDA calls the exported CuTe kernels make go through a small runtime of one-line forwards to the public CUDA runtime and driver APIs, written by this backend and linked once per delegate `.so`, however many CuTe launches it contains.
+- Kernels that write their inputs, buffers and dense views of them (for example one row of a
+  larger tensor) in place, on both backends. The copy made for the write keeps the written
+  tensor's strides; written tensors with gaps are rejected.
+
+It rejects, with an error during export, calls it cannot lower exactly: kernels on other Helion
+backends, kernels that leave the choice of config to Helion (no `config=`, so
+Helion autotunes on the first call, or more than one config), scalar, container or defaulted arguments, dynamic shapes on the CuTe backend or with a
+`static_shapes=True` kernel, dynamic shapes for written arguments, dynamic shapes for kernels that specialize a dynamic size with `hl.specialize`, Triton dynamic ranges whose generated index arithmetic (including masked tail lanes) cannot be proven to fit in signed int32 without `index_dtype=torch.int64`, shape assumptions introduced by lowering or replaying downstream layouts that were not in the exported program, a Helion call on a `torch.cond` output whose branches call Helion, a Helion call on a `while_loop` output that carries a restored view, outputs that alias inputs, outputs whose shape or dtype differs
+from the one recorded for the call, more than one launch site, host tensor descriptors, and
+launch options AOTInductor cannot reproduce, such as cooperative grids, clusters or PDL. For CuTe
+kernels it also rejects launches with scalar arguments, workspace tensors, dynamic layouts, empty
+grids, and launches that stage (copy) under-aligned operands. It needs Helion 1.5.2 or newer (newest tested: 1.5.2),
+which records each call's host-semantic fingerprint at export.
 
 
 ----
@@ -164,13 +286,14 @@ overwrite, unless you pass `clone_outputs=False`.
 
 ### Things worth knowing
 
-**The two flags are independent.** Skip only the input copies if you produce data on the GPU but
-want results back on the host, or only the output copies for the reverse.
+**`skip_h2d_for_method_inputs` and `skip_d2h_for_method_outputs` are independent.** Skip only the
+input copies if you produce data on the GPU but want results back on the host, or only the output
+copies for the reverse.
 
-**Both flags need `enable_non_cpu_memory_planning=True`.** It defaults to `True`, so leaving it
-out works, and the snippet above sets it explicitly only to make the requirement visible. Setting
-it to `False` while asking for either skip raises a `ValueError`, because copy insertion happens
-during device-aware memory planning.
+**Every skip flag needs `enable_non_cpu_memory_planning=True`.** It defaults to `True`, so leaving
+it out works, and the snippet above sets it explicitly only to make the requirement visible.
+Setting it to `False` while asking for any skip raises a `ValueError`, because copy insertion
+happens during device-aware memory planning.
 
 **Inputs must be unplanned**, via `MemoryPlanningPass(alloc_graph_input=False)`. Without it the
 program reserves its own input buffer on the device, and the runtime refuses to copy the caller's
@@ -213,7 +336,7 @@ the graph in the delegate.
   `skip_d2h_for_method_outputs`, read a copy in host memory. A delegate on another device then
   gets a second copy, from the host.
 - A constant, such as a weight, that a delegate reads from outside is copied to each device that
-  reads it.
+  reads it. `skip_h2d_for_constants` (below) can remove this copy.
 - A returned output that an operator outside the delegate writes in place, such as a mutable
   custom operator left on the host, is copied to the host and returned there. The method
   metadata gives the device of each output.
@@ -221,11 +344,27 @@ the graph in the delegate.
 Add `error_on_per_call_copies=True` to `PropagateDeviceConfig` to make `to_executorch` fail
 instead of warning. It fails only on a copy that one of the skip flags you set was meant to remove.
 
-**`skip_h2d_for_method_inputs` refuses inputs that the method changes.** `to_executorch` fails if
-the method changes an input, even when the delegate makes the change. This includes a mutable
-buffer, such as a KV cache, even though the caller does not pass it. For a buffer, put it and every
-operator that uses it in the delegate. The CUDA partitioner already moves the buffer in, with
-`tag_mutated_buffer`, once those operators are there.
+**Set `skip_h2d_for_constants=True` to keep constants in device memory.** If only delegates on
+one device read a constant, it is loaded into that device's memory once, when the method loads,
+and not copied on every call. The cost: it takes device memory for as long as the method is
+loaded, and each method that reads it has its own copy. Its data is stored as the initial state
+of that memory, so if the same data is also stored as an ordinary constant, for example for a
+method that reads it on the host, the `.pte` holds it twice. A constant that a host operator or a
+second device also reads is still copied on every call. So is a constant that is changed on the
+host before the delegate reads it, such as by a view, a transpose or a clone, and
+`error_on_per_call_copies` does not catch that copy. Have the partitioner take that change into
+the delegate, so that the delegate reads the constant itself. `share_mutable_buffers` needs every
+planned tensor in host memory, so it does not work with this flag. This flag works on its own: it
+needs neither `skip_h2d_for_method_inputs` nor unplanned inputs.
+
+**`skip_h2d_for_method_inputs` refuses changed inputs that a delegate reads.** `to_executorch` fails
+if the method changes an input that a delegate reads, even when the delegate makes the change. This
+includes a mutable buffer, such as a KV cache, even though the caller does not pass it. For a
+buffer, put it and every operator that uses it in the delegate. The CUDA partitioner already moves
+the buffer in, with `tag_mutated_buffer`, once those operators are there. It keeps the buffer out
+when the method also returns the buffer's new value, or when the new value is a method input, as in
+`self.state.copy_(x)`. For a buffer that stays out, this flag refuses the method only if a delegate
+reads it.
 
 **The choice is baked into the `.pte`.** A program exported with copies expects host tensors; one
 exported without them expects device tensors. Passing the wrong kind is a caller error, not

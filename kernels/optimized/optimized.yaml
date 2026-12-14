@@ -2,6 +2,11 @@
 #
 # This yaml file contains operators that have optimized kernels available.
 
+- op: _embedding_bag.out
+  kernels:
+    - arg_meta: null
+      kernel_name: torch::executor::opt_embedding_bag_out
+
 - op: _fft_c2r.out
   kernels:
     - arg_meta: null
@@ -101,6 +106,16 @@
   kernels:
     - arg_meta: null
       kernel_name: torch::executor::opt_native_layer_norm_out
+
+- op: sort.values
+  kernels:
+    - arg_meta: null
+      kernel_name: torch::executor::opt_sort_values
+
+- op: sort.values_stable
+  kernels:
+    - arg_meta: null
+      kernel_name: torch::executor::opt_sort_values_stable
 
 - op: sub.out
   kernels:

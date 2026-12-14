@@ -7,7 +7,7 @@ import operator
 import warnings
 from collections import defaultdict, OrderedDict
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManagerAdaptor
 import executorch.exir as exir
@@ -359,7 +359,7 @@ def to_edge_transform_and_lower_to_qnn(
         Dict[str, torch.fx.GraphModule],
         Dict[str, ExportedProgram],
     ],
-    inputs: Optional[Union[Tuple[torch.Tensor], Dict[str, Tuple[torch.Tensor]]]],
+    inputs: tuple[torch.Tensor, ...] | Mapping[str, tuple[torch.Tensor, ...]] | None,
     compiler_specs: Union[List[Any], Dict[str, List[Any]]],
     constant_methods: Optional[Dict[str, Any]] = None,
     dynamic_shapes: Optional[Dict] = None,
@@ -378,7 +378,7 @@ def to_edge_transform_and_lower_to_qnn(
         module (Union[torch.nn.Module, torch.fx.GraphModule, ExportedProgram, Dict[str, torch.nn.Module], Dict[str, torch.fx.GraphModule], Dict[str, ExportedProgram]]):
             The PyTorch module or fx.GraphModule to be transformed, or an already captured
             ExportedProgram to lower as-is.
-        inputs (Optional[Union[Tuple[torch.Tensor], Dict[str, Tuple[torch.Tensor]]]]):
+        inputs (tuple[torch.Tensor, ...] | Mapping[str, tuple[torch.Tensor, ...]] | None):
             The input tensors for the module. Ignored, and may be None, for graphs supplied
             as an ExportedProgram: the program already carries its own example inputs.
         compiler_specs (Union[List[Any], Dict[str, List[Any]]]):
@@ -548,6 +548,8 @@ def capture_program(
     dep_table: Optional[Dict] = None,
     passes_job: OrderedDict = None,
     dynamic_shapes: Dict = None,
+    skip_node_id_set: Optional[set] = None,
+    skip_node_op_set: Optional[set] = None,
 ) -> exir.ExirExportedProgram:
     """
     TODO: Deprecated capture_program with to_edge_transform_and_lower_to_qnn
@@ -560,6 +562,12 @@ def capture_program(
         dep_table (Optional[Dict]): Dependency table for the transformation passes.
         passes_job (OrderedDict, optional): Ordered dictionary of transformation passes.
         dynamic_shapes (Dict, optional): Information about dynamic shapes.
+        skip_node_id_set (set, optional): Set of node IDs that QnnPartitioner will skip.
+            Passes that read it, such as RecomposeRmsNorm, then keep those nodes for CPU.
+            Other passes may still rewrite them.
+        skip_node_op_set (set, optional): Set of node operations that QnnPartitioner will skip.
+            Passes that read it, such as RecomposeRmsNorm, then keep those nodes for CPU.
+            Other passes may still rewrite them.
 
     Returns:
         exir.ExirExportedProgram: The transformed Exir exported program ready for lowering to QNN backend.
@@ -586,6 +594,8 @@ def capture_program(
         edge_ep.exported_program,
         passes_job=passes_job,
         dep_table=dep_table,
+        skip_node_id_set=skip_node_id_set,
+        skip_node_op_set=skip_node_op_set,
     )
     edge_ep.transform(*transform_passes)
     return edge_ep
@@ -648,11 +658,11 @@ def _canonicalize_graph_with_lowered_module(gm, subgm_tag, compiler_specs):
                     gm.get_submodule(node.name), tuple(subgm_input), compiler_specs
                 )
             )
-            # replace submodule with lowered module
-            gm.set_submodule(
-                node.name,
-                edge_prog_mgrs[-1].exported_program().graph_module,
-            )
+            lowered_module = edge_prog_mgrs[-1].exported_program().module()
+            # Fused submodules consume flat arguments and return flat outputs.
+            lowered_module.graph.set_codegen(torch.fx.graph.CodeGen())
+            lowered_module.recompile()
+            gm.set_submodule(node.name, lowered_module)
             # if node has multiple outputs, getitems will be default generated
             if all(n.target != operator.getitem for n in node.users):
                 with gm.graph.inserting_after(node):
@@ -1276,19 +1286,21 @@ def generate_qnn_executorch_compiler_spec(  # noqa: C901
 
     Raises:
         ValueError: The requested SoC, target pairing, or backend configuration
-            is unsupported. FCB requires at least two unique HTP SoCs, no online
-            preparation, and no DLBC when reference-weight sharing is enabled.
+            is unsupported. FCB requires at least two unique HTP SoCs, an equal
+            number of SoCs and backend options, no online preparation, and no
+            DLBC when reference-weight sharing is enabled.
     """
     setup_qnn_sdk()
-    # Normalize inputs
     soc_models = soc_model if isinstance(soc_model, list) else [soc_model]
     target_backend_options = (
         backend_options if isinstance(backend_options, list) else [backend_options]
     )
     if len(soc_models) != len(target_backend_options):
         raise ValueError(
-            "soc_model and backend_options must have the same number of entries"
+            "FCB requires equal-length soc_model and backend_options lists"
         )
+    if not soc_models:
+        raise ValueError("soc_model and backend_options lists must not be empty")
     is_fcb = len(soc_models) > 1
     if len(set(soc_models)) != len(soc_models):
         raise ValueError("soc_model must contain unique QcomChipset values")
@@ -1306,8 +1318,9 @@ def generate_qnn_executorch_compiler_spec(  # noqa: C901
         if fcb_reference_weight_sharing and any(
             option.htp_options.use_dlbc for option in target_backend_options
         ):
-            warnings.warn(
-                "FCB reference weight sharing might conflict with DLBC", stacklevel=1
+            raise ValueError(
+                "FCB reference weight sharing does not support DLBC; disable "
+                "use_dlbc or set fcb_reference_weight_sharing=False"
             )
         htp_arches = {_soc_info_table[model].htp_info.htp_arch for model in soc_models}
         has_v6x_target = bool(htp_arches & {HtpArch.V68, HtpArch.V69})

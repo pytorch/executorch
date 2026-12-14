@@ -203,9 +203,9 @@
       ]
     },
     "image_large": {
-      "ids_sha256": "506abf60a1505f948ee5842b6f0c7ef88e3ae200e888804419a6a5e2d31647d4",
+      "ids_sha256": "0403cb839cb67401440f0f190337d4bfe5a28a5ed2fc871dcb678c17c8245a0c",
       "num_soft_tokens": 256,
-      "num_tokens": 268,
+      "num_tokens": 270,
       "prompt": "<|start|>user<|message|>Describe this image: <img><|eot|><|start|>assistant",
       "special_runs": [
         [
@@ -225,25 +225,35 @@
         ],
         [
           9,
+          200080,
+          1
+        ],
+        [
+          10,
           200092,
           256
         ],
         [
-          265,
+          266,
+          200081,
+          1
+        ],
+        [
+          267,
           200008,
           1
         ],
         [
-          266,
+          268,
           200022,
           1
         ]
       ]
     },
     "image_small": {
-      "ids_sha256": "0335689d8708398a95c51637c63c75411308d7619b028945074927210aca8830",
+      "ids_sha256": "c04ab60dd3a05992a7ed18e2bc3866b4a88436c251e49e4c6d3b58e5fae57c1d",
       "num_soft_tokens": 4,
-      "num_tokens": 16,
+      "num_tokens": 18,
       "prompt": "<|start|>user<|message|>Describe this image: <img><|eot|><|start|>assistant",
       "special_runs": [
         [
@@ -263,16 +273,26 @@
         ],
         [
           9,
+          200080,
+          1
+        ],
+        [
+          10,
           200092,
           4
         ],
         [
-          13,
+          14,
+          200081,
+          1
+        ],
+        [
+          15,
           200008,
           1
         ],
         [
-          14,
+          16,
           200022,
           1
         ]

@@ -14,6 +14,7 @@ from executorch.backends.qualcomm.quantizer.observers.per_block_param_observer i
     PerBlockParamObserver,
 )
 from executorch.backends.qualcomm.quantizer.observers.per_channel_param_observer import (
+    MovingAveragePerChannelLiveScaleObserver,
     PerChannelParamObserver,
 )
 from executorch.backends.qualcomm.utils.constants import (
@@ -27,7 +28,6 @@ from torchao.quantization.pt2e import (
     FusedMovingAvgObsFakeQuantize,
     MinMaxObserver,
     MovingAverageMinMaxObserver,
-    MovingAveragePerChannelMinMaxObserver,
 )
 from torchao.quantization.pt2e.quantizer import (
     DerivedQuantizationSpec,
@@ -43,6 +43,10 @@ class QuantizationConfig:
     bias: Optional[QuantizationSpec | Callable]
     block_size: Optional[Tuple] = None
     per_channel_embedding: bool = False
+
+
+# Exact in float32, and one float32 step above it (2**31 - 2**7) is still below 2**31.
+_INT32_BIAS_MAX = 2**31 - 2**8
 
 
 def _derived_bias_quant_spec(node: Node) -> DerivedQuantizationSpec:
@@ -103,8 +107,8 @@ def _derived_bias_quant_spec(node: Node) -> DerivedQuantizationSpec:
         derived_from=[(input_act, node), (weight, node)],
         derive_qparams_fn=_derive_bias_qparams_fn,
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         ch_axis=0,
         qscheme=torch.per_channel_symmetric,
     )
@@ -128,8 +132,8 @@ def get_fp16a8w_qnn_ptq_config(
 
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=MinMaxObserver.with_args(**extra_args),
     )
@@ -194,15 +198,15 @@ def get_fp16a8w_qnn_qat_config(
 
     bias_fake_quant_ctr = FakeQuantize.with_args(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer=MovingAverageMinMaxObserver.with_args(**extra_args),
     )
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=bias_fake_quant_ctr,
     )
@@ -229,7 +233,7 @@ def get_fp16a8w_qat_per_channel_quant_config(
         quant_min=torch.iinfo(torch.int8).min + 1,
         quant_max=torch.iinfo(torch.int8).max,
         qscheme=torch.per_channel_symmetric,
-        observer=MovingAveragePerChannelMinMaxObserver.with_args(**extra_args),
+        observer=MovingAveragePerChannelLiveScaleObserver.with_args(**extra_args),
     )
     weight_quantization_spec = QuantizationSpec(
         dtype=torch.int8,
@@ -283,8 +287,8 @@ def get_8a8w_qnn_ptq_config(
 
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=MinMaxObserver.with_args(**extra_args),
     )
@@ -341,8 +345,8 @@ def get_8a4w_qnn_ptq_config(
 
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=MinMaxObserver.with_args(**extra_args),
     )
@@ -386,8 +390,8 @@ def get_16a2w_qnn_ptq_config(
 
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=MinMaxObserver.with_args(**extra_args),
     )
@@ -431,8 +435,8 @@ def get_16a4w_qnn_ptq_config(
 
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=MinMaxObserver.with_args(**extra_args),
     )
@@ -473,8 +477,8 @@ def get_16a8w_qnn_ptq_config(
 
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=MinMaxObserver.with_args(**extra_args),
     )
@@ -518,8 +522,8 @@ def get_16a16w_qnn_ptq_config(
     # torch does not support uint16 quantization, use int32 to bypass
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=MinMaxObserver.with_args(**extra_args),
     )
@@ -579,15 +583,15 @@ def get_16a8w_qnn_qat_config(
 
     bias_fake_quant_ctr = FakeQuantize.with_args(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer=MovingAverageMinMaxObserver.with_args(**extra_args),
     )
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=bias_fake_quant_ctr,
     )
@@ -600,6 +604,13 @@ def get_16a8w_qnn_qat_config(
     )
 
     return quantization_config
+
+
+def _per_channel_weight_eps(weight_dtype, eps: float = None) -> float:
+    # int16 weights floor at the 16-bit eps, every narrower width at the 8-bit one.
+    if eps:
+        return eps
+    return DEFAULT_EPS_16BIT if weight_dtype == torch.int16 else DEFAULT_EPS_8BIT
 
 
 def get_ptq_per_channel_quant_config(
@@ -670,7 +681,9 @@ def get_ptq_per_channel_quant_config(
         quant_max=q_max,
         qscheme=torch.per_channel_symmetric,
         ch_axis=ch_axis,
-        observer_or_fake_quant_ctr=PerChannelParamObserver.with_args(**extra_args),
+        observer_or_fake_quant_ctr=PerChannelParamObserver.with_args(
+            eps=_per_channel_weight_eps(weight_dtype, eps)
+        ),
     )
 
     bias_quantization_spec = _derived_bias_quant_spec
@@ -867,15 +880,15 @@ def get_8a8w_qnn_qat_config(
 
     bias_fake_quant_ctr = FakeQuantize.with_args(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer=MovingAverageMinMaxObserver.with_args(**extra_args),
     )
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=bias_fake_quant_ctr,
     )
@@ -935,15 +948,15 @@ def get_16a4w_qnn_qat_config(
 
     bias_fake_quant_ctr = FakeQuantize.with_args(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer=MovingAverageMinMaxObserver.with_args(**extra_args),
     )
     bias_quantization_spec = QuantizationSpec(
         dtype=torch.int32,
-        quant_min=torch.iinfo(torch.int32).min,
-        quant_max=torch.iinfo(torch.int32).max,
+        quant_min=-_INT32_BIAS_MAX,
+        quant_max=_INT32_BIAS_MAX,
         qscheme=torch.per_tensor_symmetric,
         observer_or_fake_quant_ctr=bias_fake_quant_ctr,
     )
@@ -1026,7 +1039,9 @@ def get_qat_per_channel_quant_config(
         quant_max=7 if weight_dtype == torch.int4 else torch.iinfo(weight_dtype).max,
         qscheme=torch.per_channel_symmetric,
         ch_axis=ch_axis,
-        observer=PerChannelParamObserver.with_args(**extra_args),
+        observer=PerChannelParamObserver.with_args(
+            eps=_per_channel_weight_eps(weight_dtype, eps)
+        ),
     )
     weight_quantization_spec = QuantizationSpec(
         dtype=torch.int8 if weight_dtype == torch.int4 else weight_dtype,

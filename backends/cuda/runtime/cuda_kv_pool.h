@@ -29,19 +29,23 @@ namespace executorch::backends::cuda {
 // the AOTI bindings that point every compiled program at them. Which rows mean
 // what is the owning cache's business, never this class's.
 //
-// Growable layers share one row count that grows geometrically toward their
-// declared rows, moving their storage; fixed layers and side buffers are
-// allocated once and never move, so a program may capture their addresses.
+// Growable layers share one row count that grows geometrically, each layer
+// holding that many rows up to its declared rows, moving their storage; fixed
+// layers and side buffers are allocated once and never move, so a program may
+// capture their addresses.
 //
 // Not thread-safe: the owning cache serializes every call.
 class CudaKVPool final {
  public:
   struct Layer {
     int64_t n_kv_heads{0};
+    // Elements of `dtype` per token-head row.
     int64_t head_dim{0};
     // Rows the compiled program declares for this layer's storage.
     int64_t declared_rows{0};
     bool growable{false};
+    ::executorch::backends::aoti::slim::c10::ScalarType dtype{
+        ::executorch::backends::aoti::slim::c10::ScalarType::BFloat16};
   };
 
   // A constant the program declares by FQN with a fixed, contiguous shape.
@@ -55,7 +59,6 @@ class CudaKVPool final {
   CudaKVPool(
       std::vector<Layer> layers,
       std::vector<SideBuffer> side_buffers,
-      ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype,
       int64_t initial_rows);
 
   CudaKVPool(const CudaKVPool&) = delete;
@@ -85,6 +88,11 @@ class CudaKVPool final {
   // follow if it runs on another.
   runtime::Error mark_step_done();
 
+  // Orders `stream` behind the previous step's stream, so work issued on
+  // another host thread (where cudaStreamPerThread names another stream) still
+  // sees that step's writes. A step on the same stream is already ordered.
+  runtime::Error follow_previous_step(cudaStream_t stream);
+
   // Host fence on the pool's device before cells can be reclaimed or reset.
   runtime::Error synchronize(bool all_streams = false);
 
@@ -99,13 +107,25 @@ class CudaKVPool final {
   // allocated().
   void* side_buffer(size_t index) const;
   size_t side_buffer_bytes(size_t index) const;
+  // Device pointer of layer `index`'s K or V storage, which moves when a
+  // growable layer grows. Precondition: allocated().
+  void* layer_data(size_t index, bool value) const;
   // The stream of the latest step, on which side-buffer writes must be issued.
   cudaStream_t stream() const {
     return stream_;
   }
 
+  // The device owning the storage. Precondition: allocated().
+  int device() const {
+    return device_;
+  }
+
   int64_t rows() const {
     return rows_;
+  }
+  // Bytes of one storage row (every head) of layer `index`.
+  size_t layer_row_bytes(size_t index) const {
+    return row_bytes(layers_[index]);
   }
   int64_t allocated_bytes() const {
     return allocated_bytes_;
@@ -135,7 +155,7 @@ class CudaKVPool final {
         tensors;
   };
 
-  size_t row_bytes(const Layer& layer) const;
+  static size_t row_bytes(const Layer& layer);
   static std::vector<int64_t> layer_sizes(const Layer& layer);
   runtime::Error allocate_layer(
       const Layer& layer,
@@ -144,7 +164,6 @@ class CudaKVPool final {
       Allocation& out);
   void release(void* ptr, cudaStream_t stream);
   void discard(const Layer& layer, Allocation& allocation, cudaStream_t stream);
-  runtime::Error follow_previous_step(cudaStream_t stream);
   runtime::Error allocate_initial(int64_t required_rows, cudaStream_t stream);
   runtime::Error allocate_side_buffers(cudaStream_t stream);
   runtime::Error grow(int64_t new_rows, int64_t live_rows, cudaStream_t stream);
@@ -158,7 +177,6 @@ class CudaKVPool final {
 
   std::vector<Layer> layers_;
   std::vector<SideBuffer> side_specs_;
-  ::executorch::backends::aoti::slim::c10::ScalarType storage_dtype_;
   int64_t initial_rows_;
   int64_t max_rows_{0};
 

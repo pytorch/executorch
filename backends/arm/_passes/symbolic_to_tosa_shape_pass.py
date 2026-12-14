@@ -14,8 +14,8 @@ from executorch.backends.arm._passes.arm_pass import ArmPass
 from executorch.backends.arm._passes.symbolic_materialization_helper import (
     SymbolMaterializationHelpers,
 )
-from executorch.backends.arm._passes.symbolic_shape_utils import materialize_symints
 from executorch.backends.arm.tosa.dialect.shape import meta_has_shape_mark
+from executorch.backends.transforms.symbolic_shape_utils import materialize_symints
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import NodeMetadata, ProxyValue
 
@@ -227,6 +227,14 @@ class SymbolicToTosaShapesPass(ArmPass):
 
     def call_sym(self, target, args, meta):
         has_shape_arg = any(self._has_shape_proxy_arg(arg) for arg in args)
+        if (
+            target is operator.pow
+            and has_shape_arg
+            and isinstance(args[1], int)
+            and args[1] == 2
+        ):
+            target = operator.mul
+            args = (args[0], args[0])
         if target in _SYMBOLIC_SHAPE_OPS and has_shape_arg:
             self._rewritten_ops += 1
             return self.materializer.materialize_shape_op(

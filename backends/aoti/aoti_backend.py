@@ -7,6 +7,8 @@
 import contextlib
 import hashlib
 import os
+import re
+import threading
 import typing
 from abc import ABC, abstractmethod
 from enum import Enum
@@ -27,6 +29,50 @@ from torch.export.passes import move_to_device_pass
 
 class COMPILE_SPEC_KEYS(Enum):
     METHOD_NAME = "method_name"
+    DATA_NAME = "data_name"
+
+
+# The name becomes a file name on every platform, so keep it short, to portable
+# characters, and clear of Windows device names such as NUL. Without re.ASCII,
+# IGNORECASE lets [A-Za-z] match letters like the Kelvin sign. A leading '-'
+# reads as an option on a command line. Some writers add .ptd only when it is
+# missing, so "encoder" and "encoder.ptd" could both write encoder.ptd.
+_DATA_NAME_PATTERN = re.compile(
+    r"(?!(?:CON|PRN|AUX|NUL|COM\d|LPT\d)(?:\.|$))(?!.*\.ptd$)"
+    r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _checked_data_name(data_name: str) -> str:
+    if not _DATA_NAME_PATTERN.fullmatch(data_name):
+        raise ValueError(
+            f"Invalid data name {data_name!r}: use up to 200 ASCII letters, "
+            "digits, '_', '-' and '.', do not start with '.' or '-', do not end "
+            "with '.ptd', and avoid Windows device names such as NUL"
+        )
+    return data_name
+
+
+def _written_buffer_options(program: ExportedProgram) -> Dict[str, Any]:
+    """Inductor options for a program that writes a buffer.
+
+    They turn off Inductor's joint-graph constant folding for the whole
+    program, not only for the buffers it writes. Before torch 2.15, that
+    folding can turn the update of a one-element buffer, such as a counter,
+    into its value at export, so every call writes that same value
+    (https://github.com/pytorch/pytorch/pull/185077).
+
+    TODO: remove once the pinned torch is 2.15 or newer.
+    """
+    if program.graph_signature.buffers_to_mutate:
+        return {"joint_graph_constant_folding": False}
+    return {}
+
+
+class _CollectorLocal(threading.local):
+    def __init__(self) -> None:
+        self.collectors: list = []
 
 
 @experimental(
@@ -163,57 +209,126 @@ class AotiBackend(ABC):
         """
         return
 
+    _collector_lock = threading.Lock()
+    _collector_local = _CollectorLocal()
+    _collector_refcount: typing.ClassVar[int] = 0
+    _collector_originals: typing.ClassVar[typing.Optional[tuple]] = None
+
+    @classmethod
+    def _collector_stack(cls) -> list:
+        return AotiBackend._collector_local.collectors
+
+    @classmethod
+    def _record_missing_kernel(cls, kernel: str) -> None:
+        # Each collector belongs to the compiling thread that entered it;
+        # hooks installed once dispatch there (and ignore codegen from
+        # threads that are not in a collector scope). The snapshot is taken
+        # when the collector is entered, after the backend's passes have
+        # run, so every kernel this compile may call is already in it.
+        stack = AotiBackend._collector_local.collectors
+        if not stack:
+            return
+        supported_kernels, missing = stack[-1]
+        if kernel not in supported_kernels:
+            missing.add(kernel)
+
+    @classmethod
+    def _install_collector_hooks_locked(cls) -> None:
+        originals = (
+            CppWrapperCpu.generate_c_shim_extern_kernel_call,
+            CppWrapperCpu.generate_fallback_kernel_with_runtime_lookup_aot,
+            CppWrapperCpu._generate_scatter_fallback,
+            CppWrapperCpu._generate_index_put_fallback,
+        )
+        AotiBackend._collector_originals = originals
+        (
+            original_extern,
+            original_lookup,
+            original_scatter,
+            original_index_put,
+        ) = originals
+
+        def generate_extern(self, kernel: str, *args: Any, **kwargs: Any) -> None:
+            AotiBackend._record_missing_kernel(kernel)
+            return original_extern(self, kernel, *args, **kwargs)
+
+        def generate_lookup(self, op_overload: Any, *args: Any, **kwargs: Any) -> None:
+            AotiBackend._record_missing_kernel(
+                getattr(op_overload, "_name", str(op_overload))
+            )
+            return original_lookup(self, op_overload, *args, **kwargs)
+
+        def collect_writes(original: Any) -> Any:
+            # These fallbacks write their shim call directly, so read the
+            # kernel names from the lines they write.
+            def generate_and_collect(self, *args: Any, **kwargs: Any) -> None:
+                lines: List[str] = []
+                writeline = self.writeline
+                self.writeline = lambda line: (
+                    lines.append(str(line)),
+                    writeline(line),
+                )
+                try:
+                    return original(self, *args, **kwargs)
+                finally:
+                    self.writeline = writeline
+                    for line in lines:
+                        for kernel in re.findall(r"\b(aoti_torch_\w+)\(", line):
+                            AotiBackend._record_missing_kernel(kernel)
+
+            return generate_and_collect
+
+        CppWrapperCpu.generate_c_shim_extern_kernel_call = generate_extern
+        CppWrapperCpu.generate_fallback_kernel_with_runtime_lookup_aot = generate_lookup
+        CppWrapperCpu._generate_scatter_fallback = collect_writes(original_scatter)
+        CppWrapperCpu._generate_index_put_fallback = collect_writes(original_index_put)
+
+    @classmethod
+    def _remove_collector_hooks_locked(cls) -> None:
+        originals = AotiBackend._collector_originals
+        assert originals is not None
+        (
+            CppWrapperCpu.generate_c_shim_extern_kernel_call,
+            CppWrapperCpu.generate_fallback_kernel_with_runtime_lookup_aot,
+            CppWrapperCpu._generate_scatter_fallback,
+            CppWrapperCpu._generate_index_put_fallback,
+        ) = originals
+        AotiBackend._collector_originals = None
+
     @classmethod
     @contextlib.contextmanager
     def collect_unsupported_fallback_kernels(cls, missing_fallback_kernels: Set[str]):
         """
         Context manager to collect unsupported fallback kernels during compilation.
-        Monitors both extern kernel calls and runtime lookup.
+        Monitors extern kernel calls, runtime lookup, and the scatter and
+        index_put fallbacks, which call their kernels directly.
+
+        The CppWrapperCpu hooks are class-level, so they are installed once
+        and reference-counted instead of being wrapped per compile; each
+        collector lives on its entering thread's stack, so overlapping
+        compiles record only their own kernels and leave no wrapper behind.
         """
-        supported_kernels = cls.get_supported_fallback_kernels()
-
-        original_generate_c_shim_extern_kernel_call = (
-            CppWrapperCpu.generate_c_shim_extern_kernel_call
+        collector = (
+            cls.get_supported_fallback_kernels(),
+            missing_fallback_kernels,
         )
-        original_generate_fallback_kernel_with_runtime_lookup_aot = (
-            CppWrapperCpu.generate_fallback_kernel_with_runtime_lookup_aot
-        )
-
-        def generate_c_shim_extern_kernel_call_and_collect_unsupported_kernels(
-            self, kernel: str, *args: Any, **kwargs: Any
-        ) -> None:
-            if kernel not in supported_kernels:
-                missing_fallback_kernels.add(kernel)
-
-            return original_generate_c_shim_extern_kernel_call(
-                self, kernel, *args, **kwargs
-            )
-
-        def generate_fallback_kernel_with_runtime_lookup_aot_and_collect_unsupported_kernels(
-            self, op_overload: Any, *args: Any, **kwargs: Any
-        ) -> None:
-            kernel_name = getattr(op_overload, "_name", str(op_overload))
-            if kernel_name not in supported_kernels:
-                missing_fallback_kernels.add(kernel_name)
-
-            return original_generate_fallback_kernel_with_runtime_lookup_aot(
-                self, op_overload, *args, **kwargs
-            )
-
-        CppWrapperCpu.generate_c_shim_extern_kernel_call = (
-            generate_c_shim_extern_kernel_call_and_collect_unsupported_kernels
-        )
-        CppWrapperCpu.generate_fallback_kernel_with_runtime_lookup_aot = generate_fallback_kernel_with_runtime_lookup_aot_and_collect_unsupported_kernels
-
+        with cls._collector_lock:
+            if AotiBackend._collector_refcount == 0:
+                cls._install_collector_hooks_locked()
+            AotiBackend._collector_refcount += 1
+        cls._collector_stack().append(collector)
         try:
             yield
         finally:
-            CppWrapperCpu.generate_c_shim_extern_kernel_call = (
-                original_generate_c_shim_extern_kernel_call
-            )
-            CppWrapperCpu.generate_fallback_kernel_with_runtime_lookup_aot = (
-                original_generate_fallback_kernel_with_runtime_lookup_aot
-            )
+            stack = cls._collector_stack()
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index] is collector:
+                    del stack[index]
+                    break
+            with cls._collector_lock:
+                AotiBackend._collector_refcount -= 1
+                if AotiBackend._collector_refcount == 0:
+                    cls._remove_collector_hooks_locked()
 
     @classmethod
     def preprocess(
@@ -225,9 +340,13 @@ class AotiBackend(ABC):
         Preprocess the edge program and compile it using AOTInductor.
         Weights are always separated from the SO file.
         """
+        # First, so that a backend keeping its data in the .pte refuses a data
+        # name before anything is compiled.
+        data_name = cls.data_name_from_compile_specs(compile_specs)
         device_name = cls.get_device_name()
         decomposition_table = cls.get_decomposition_table()
         options = cls.get_aoti_compile_options(compile_specs)
+        options.update(_written_buffer_options(edge_program))
 
         # Move the edge_program to the target device. Routed through a hook so
         # backends can keep large non-parameter tensors (e.g. KV-cache buffers)
@@ -250,9 +369,9 @@ class AotiBackend(ABC):
                 custom_pass(device_edge_program.graph_module)
 
         # ``run_decompositions`` retraces the complete ExportedProgram even
-        # when none of the table's operators occur in the graph. The in-place
-        # passes above preserve graph inputs and outputs, so the existing graph
-        # signature remains valid when the decomposition table cannot apply.
+        # when none of the table's operators occur in the graph. Nothing else
+        # rebuilds the graph signature, so the in-place passes above must keep
+        # it valid when the decomposition table cannot apply.
         if contains_any_call_fn_target_op(
             device_edge_program.graph_module, decomposition_table
         ):
@@ -329,9 +448,7 @@ class AotiBackend(ABC):
         named_data_store.add_named_data(so_blob_key, so_data, 1, None)
         # Determine whether to save named data externally based on backend setting
         # External: save to separate .ptd file, otherwise merge with .pte file
-        external_tag = (
-            f"aoti_{device_name}_blob" if cls.save_data_externally() else None
-        )
+        external_tag = data_name if cls.save_data_externally() else None
 
         named_data_store.add_named_data(weights_blob_key, blob_data, 1, external_tag)
 
@@ -365,6 +482,38 @@ class AotiBackend(ABC):
             COMPILE_SPEC_KEYS.METHOD_NAME.value,
             method_name.encode("utf-8"),
         )
+
+    @classmethod
+    def generate_data_name_compile_spec(cls, data_name: str) -> CompileSpec:
+        """
+        Generate a CompileSpec that names the external data file, written as
+        ``<data_name>.ptd``, so several programs can share a folder.
+        """
+        cls._check_saves_data_externally()
+        return CompileSpec(
+            COMPILE_SPEC_KEYS.DATA_NAME.value,
+            _checked_data_name(data_name).encode("utf-8"),
+        )
+
+    @classmethod
+    def data_name_from_compile_specs(cls, compile_specs: List[CompileSpec]) -> str:
+        """
+        The external data file name, without ``.ptd``, set by
+        generate_data_name_compile_spec, or ``aoti_<device>_blob`` by default.
+        """
+        for spec in compile_specs:
+            if spec.key == COMPILE_SPEC_KEYS.DATA_NAME.value:
+                cls._check_saves_data_externally()
+                return _checked_data_name(spec.value.decode("utf-8"))
+        return f"aoti_{cls.get_device_name()}_blob"
+
+    @classmethod
+    def _check_saves_data_externally(cls) -> None:
+        if not cls.save_data_externally():
+            raise ValueError(
+                f"{cls.__name__} keeps its data in the .pte file, so it takes no "
+                "data name"
+            )
 
     @classmethod
     def method_name_from_compile_specs(

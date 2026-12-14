@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 [build-system]
 requires = [
   "cmake>=3.26,<4.0.0; sys_platform != 'win32'",  # For building binary targets in the wheel. 4.0.0 breaks third-party CMake build so temporarily pin the version.
@@ -74,22 +79,22 @@ vgf = [
   # surfaced as a VGF preflight warning instead of a package-level restriction.
   "ai_ml_emulation_layer_for_vulkan==0.11.0",
   "ai_ml_sdk_model_converter==0.11.0",
-  "ml_dtypes==0.5.1",
-  "tosa-tools==2026.5.0",
+  "ml_dtypes==0.5.3",
+  "tosa-tools==2026.11.0",
 ]
 ethos_u = [
   # AoT ethos_u dependencies
   # Keep this in sync with AoT deps backends/arm/requirements-arm-ethos-u.txt and
   # backends/arm/requirements-arm-tosa.txt.
   "ethos-u-vela==5.2.0",
-  "ml_dtypes==0.5.1",
-  "tosa-tools==2026.5.0",
+  "ml_dtypes==0.5.3",
+  "tosa-tools==2026.11.0",
 ]
 openvino = [
-  # OpenVINO publishes no build for Python 3.15, and its Linux aarch64 builds for Python
-  # 3.14 need glibc 2.35 while the wheel needs only 2.28. Without these bounds pip fails to
-  # install the extra on Python 3.15 and on those older aarch64 systems.
-  "openvino>=2025.1.0,<2027.0.0; (platform_system == 'Linux' or (platform_system == 'Windows' and platform_machine == 'AMD64')) and python_version < '3.15' and (platform_machine != 'aarch64' or python_version < '3.14')",
+  # OpenVINO publishes no build for Python 3.15. Its Linux aarch64 builds need glibc 2.35 or
+  # newer while the wheel needs only 2.28, so on an older aarch64 system pip installs an older
+  # ExecuTorch for this extra instead; the docs say what to do there.
+  "openvino>=2025.4.0,<2027.0.0; (platform_system == 'Linux' or (platform_system == 'Windows' and platform_machine == 'AMD64')) and python_version < '3.15'",
 ]
 
 [project.urls]
@@ -129,6 +134,9 @@ license-files = ["LICENSE"]
   # Some kernel libraries need their .yaml files.
   "*.yaml",
 ]
+"executorch.examples.models.lfm3" = [
+  "config/*.json",
+]
 "executorch.backends.arm.vgf.shaders" = [
   "*.glsl",
   "*.spirv.b64",
@@ -137,6 +145,8 @@ license-files = ["LICENSE"]
 "executorch.extension.pybindings" = [
   "py.typed",
 ]
+
+"executorch.examples.models.muse_glimmer.serving" = ["*.jinja"]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["*.pyc"]
