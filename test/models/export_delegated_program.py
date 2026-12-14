@@ -251,6 +251,31 @@ class ModuleQuantDoubledConv(nn.Module):
         return _export_pt2e(self, inputs, is_per_channel=True)
 
 
+class ModuleQuantReshapedKernel(nn.Module):
+    """Static per-channel int8: `linear` holds `conv`'s int8 codes and scales
+    in another shape, and both see the same activation quantization."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.conv = nn.Conv2d(4, 4, 3, bias=False)
+        self.linear = nn.Linear(36, 4, bias=False)
+        # XNNPACK takes the convolution kernel as OHWI.
+        ohwi = self.conv.weight.permute(0, 2, 3, 1)
+        _copy_scaled(self.linear.weight, ohwi.reshape(4, 36), 1.0)
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor):
+        return torch.cat([self.conv(x).flatten(1), self.linear(y)], dim=1)
+
+    def get_random_inputs(self):
+        torch.manual_seed(1)
+        x = torch.randn(1, 4, 3, 3)
+        return (x, x.permute(0, 2, 3, 1).reshape(1, 36))
+
+    def export_quantized(self, inputs):
+        return _export_pt2e(self, inputs, is_per_channel=True)
+
+
 class ModuleDynQuantSharedLinear(nn.Module):
     """Dynamic per-channel int8: `doubled` shares `linear`'s int8 codes with
     doubled scales, and `linear` feeds two nodes."""

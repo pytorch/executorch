@@ -276,12 +276,12 @@ class XNNWeightsCache {
   // v2: per-entry seed added — old v1 files don't carry seeds and would
   // load with seed=0, mismatching every fresh look_up with a non-zero
   // seed, causing a stampede of re-packs. Reject v1 outright.
-  // v3: entry names of quantized kernels carry the kernel's quantization and
-  // its consumer's activation quantization (quantizedKernelQualifier in
-  // XNNCompiler.cpp). A v2 file names them without, so every quantized
-  // kernel would miss and, the file having loaded, be re-packed to heap as
-  // RepackAfterLoad on each launch without ever reaching the file. Reject
-  // v2 outright.
+  // v3: entry names of quantized kernels carry the kernel's datatype, shape
+  // and quantization and its consumer's activation quantization
+  // (quantizedKernelQualifier in XNNCompiler.cpp). A v2 file names them
+  // without, so every quantized kernel would miss and, the file having
+  // loaded, be re-packed to heap as RepackAfterLoad on each launch without
+  // ever reaching the file. Reject v2 outright.
   static constexpr uint32_t kCacheVersion = 3;
   bool load_packed_cache();
   void reset_for_fresh_write();

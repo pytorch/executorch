@@ -354,4 +354,26 @@ INSTANTIATE_TEST_SUITE_P(
         "ET_XNNPACK_GENERATED_QUANT_PER_TENSOR_LINEAR_PTE_PATH",
         "ET_XNNPACK_GENERATED_QUANT_DOUBLED_CONV_PTE_PATH",
         "ET_XNNPACK_GENERATED_DYN_QUANT_SHARED_LINEAR_PTE_PATH",
-        "ET_XNNPACK_GENERATED_GROUPWISE_QUANT_LINEAR_PTE_PATH"));
+        "ET_XNNPACK_GENERATED_GROUPWISE_QUANT_LINEAR_PTE_PATH",
+        "ET_XNNPACK_GENERATED_QUANT_RESHAPED_KERNEL_PTE_PATH"));
+
+// A convolution and a fully connected node hold the same kernel bytes, scales
+// and activation quantization in different shapes. XNNPACK packs them apart,
+// so each needs a cache entry of its own: under one name they would replace
+// each other's entry on every load.
+TEST(WeightCacheKernelShape, SameBytesInAnotherShapePackApart) {
+  executorch::runtime::runtime_init();
+
+  const std::string cache_path = ::testing::TempDir() + "reshaped_kernel_" +
+      std::to_string(::getpid()) + ".packed_cache";
+  std::remove(cache_path.c_str());
+  std::vector<std::vector<float>> outputs;
+  run_quantized_model(
+      "ET_XNNPACK_GENERATED_QUANT_RESHAPED_KERNEL_PTE_PATH",
+      true,
+      false,
+      outputs,
+      cache_path);
+  EXPECT_EQ(packed_cache_entry_count(cache_path), 2u);
+  std::remove(cache_path.c_str());
+}

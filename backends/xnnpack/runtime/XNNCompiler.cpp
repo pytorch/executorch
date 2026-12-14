@@ -223,7 +223,9 @@ std::string scaleIdentity(
 
 /*
 The part of a quantized kernel's weights-cache qualifier that comes from the
-kernel's own quantization: the parameters XNNPACK packs together with it.
+kernel itself: its serialized datatype and shape, which the content hash in
+its name does not cover, and the quantization parameters XNNPACK packs
+together with it.
 
 The qualifier, this part and activationQuantSuffix below, is part of the entry
 names in the cache file. Any change to its format needs a kCacheVersion bump
@@ -232,9 +234,16 @@ and every quantized kernel would then miss and re-pack to heap on each launch.
 */
 std::string quantizedKernelQualifier(
     const char* kind,
+    const fb_xnnpack::XNNTensorValue* tensor_value,
+    const std::vector<size_t>& dims,
     const std::string& scales,
     const std::string& extra) {
-  return std::string("|") + kind + ":" + scales + ":" + extra;
+  std::string qualifier = std::string("|") + kind + ":" +
+      std::to_string(static_cast<int>(tensor_value->datatype())) + ":";
+  for (size_t i = 0; i < dims.size(); i++) {
+    qualifier += (i == 0 ? "" : "x") + std::to_string(dims[i]);
+  }
+  return qualifier + ":" + scales + ":" + extra;
 }
 
 /*
@@ -344,8 +353,9 @@ std::optional<PackingNodeIds> getPackingNodeIds(NodePtr node) {
 }
 
 /*
-Appends the node's input and output activation quantization to its kernel's
-cache name when the node packs a quantized constant the cache loaded.
+Qualifies the cache name of the node's kernel with the kernel's own qualifier
+and the node's input and output activation quantization, when the node packs
+a quantized constant the cache loaded.
 */
 void qualifyPackedNodeKernel(const CacheNamingContext& ctx, NodePtr node) {
   if (!ctx.use_weight_cache || ctx.weights_cache == nullptr) {
@@ -692,6 +702,8 @@ Error defineTensor(
           const float scale_value = qparams->scale();
           kernel_qualifier = quantizedKernelQualifier(
               "pt",
+              tensor_value,
+              dims_data,
               hashBytesHex(&scale_value, sizeof(scale_value)),
               std::to_string(qparams->zero_point()));
         }
@@ -761,6 +773,8 @@ Error defineTensor(
         if (use_weight_cache) {
           kernel_qualifier = quantizedKernelQualifier(
               "pc",
+              tensor_value,
+              dims_data,
               scaleIdentity(
                   flatbuffer_graph,
                   qparams->scale_buffer_idx(),
@@ -852,6 +866,8 @@ Error defineTensor(
         if (use_weight_cache) {
           kernel_qualifier = quantizedKernelQualifier(
               "pcg",
+              tensor_value,
+              dims_data,
               scaleIdentity(
                   flatbuffer_graph,
                   qparams->scale_buffer_idx(),
