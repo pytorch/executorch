@@ -80,6 +80,7 @@ def transform_torchao_model_for_mlx(model) -> None:
 #: for, which is also the GPU that must capture it.
 HELION_8DA4W_TARGETS = {
     "Apple M5 Max": "executorch.examples.models.muse_glimmer.helion_kernels.m5_max_8da4w",
+    "Apple M4 Max": "executorch.examples.models.muse_glimmer.helion_kernels.m4_max_8da4w",
 }
 HELION_8DA4W_KERNELS_FILE = "helion_8da4w_kernels.json"
 
