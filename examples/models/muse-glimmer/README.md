@@ -305,7 +305,7 @@ and dtype only; exports are unchanged. `m5_max_offgraph_q4.py` pins decode
 and the DFlash verify (8 or 16 rows) over a full layer kept compressed in 4
 bits (see [4-bit KV cache](#4-bit-kv-cache-mlx)), and
 `m5_max_offgraph_q4_kernels.cpp` is generated from it; `m4_max_offgraph_q4.py`
-pins the decode from 2K live keys for the M4 Max
+pins the decode from 2K live keys and the DFlash verify for the M4 Max
 (`m4_max_offgraph_q4_kernels.cpp`), which the runtime binds only on an Apple
 M4 Max. A chain runs only on its exact dtype
 and storage; build the sources in:
