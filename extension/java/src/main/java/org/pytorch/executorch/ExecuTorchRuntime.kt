@@ -21,7 +21,8 @@ class ExecuTorchRuntime private constructor() {
       if (!NativeLoader.isInitialized()) {
         NativeLoader.init(SystemDelegate())
       }
-      // Loads libexecutorch.so from jniLibs
+      // Loads the ExecuTorch native library through the configured
+      // NativeLoader delegate (see extension/java/README.md, rule 3).
       NativeLoader.loadLibrary("executorch")
     }
 
