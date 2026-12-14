@@ -258,6 +258,10 @@ struct ET_EXPERIMENTAL CacheConfig {
   // layers.
   std::vector<KVStorage> layer_storage;
   KVQuantImpl kv_quant_impl = KVQuantImpl::Auto;
+  // When a batch stores a private history per sequence, each history needs
+  // room for at most this many tokens. Unset uses the whole shared capacity.
+  // This does not change the size of a shared cell pool.
+  std::optional<int> max_sequence_tokens = std::nullopt;
 
   KVStorage storage_for(size_t layer) const {
     return layer_storage.empty() ? KVStorage::FP32 : layer_storage.at(layer);
@@ -308,7 +312,8 @@ ET_EXPERIMENTAL inline bool valid(const CacheConfig& cfg) {
   // byte layer clamps it.
   return cfg.capacity > 0 && cfg.initial_capacity >= 0 &&
       (!cfg.max_write || *cfg.max_write > 0) &&
-      (!cfg.max_seqs || *cfg.max_seqs > 0);
+      (!cfg.max_seqs || *cfg.max_seqs > 0) &&
+      (!cfg.max_sequence_tokens || *cfg.max_sequence_tokens > 0);
 }
 
 ET_EXPERIMENTAL inline bool valid(
