@@ -675,6 +675,8 @@ bool check_cumsum_args(
     int64_t dim,
     optional<ScalarType> dtype,
     Tensor& out) {
+  ET_LOG_AND_RETURN_IF_FALSE(
+      executorch::runtime::tensor_is_realhbbf16_type(in));
   ET_LOG_AND_RETURN_IF_FALSE(dim_is_valid(dim, in.dim()));
 
   if (dtype.has_value()) {
