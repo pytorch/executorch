@@ -444,7 +444,7 @@ Point Pi at the server via `/path/to/home/.pi/agent/models.json`, replacing
           "maxTokens": 32768,
           "compat": {
             "supportsDeveloperRole": false,
-            "supportsReasoningEffort": false,
+            "supportsReasoningEffort": true,
             "thinkingFormat": "chat-template",
             "chatTemplateKwargs": { "return_reasoning": true },
             "sendSessionAffinityHeaders": true
@@ -467,7 +467,8 @@ The model id must match `--model-id`. The `compat` entries:
 
 - `supportsDeveloperRole` — the template renders no `developer` turn, so pi's
   system prompt is otherwise dropped silently.
-- `supportsReasoningEffort` — the server rejects `reasoning_effort` with a 400.
+- `supportsReasoningEffort` — the server accepts `reasoning_effort` values
+  `low`, `medium`, and `high`, or the levels set with `--reasoning-efforts`.
 - `return_reasoning` — defaults to `true`, returning the `to=self` channel as
   `reasoning_content` (or `delta.reasoning_content` when streaming). Set
   `"chatTemplateKwargs": { "return_reasoning": false }` to omit it. This only

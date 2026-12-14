@@ -191,7 +191,7 @@ def _parse_args(argv=None):
     parser.add_argument("--bos-id", type=int, default=200000)
     parser.add_argument("--eos-id", type=int, default=200001)
     parser.add_argument("--tool-parser", choices=("atem", "none"), default="none")
-    legacy._add_tool_name_argument(parser)
+    legacy._add_template_arguments(parser)
     add_template_config_arguments(parser)
     parser.add_argument(
         "--streaming-preflight-timeout",
@@ -388,6 +388,7 @@ def build_app_from_args(args):
         args.hf_tokenizer,
         assistant_header=legacy._ASSISTANT_HEADER,
         preserve_tool_names=args.preserve_tool_names,
+        reasoning_efforts=args.reasoning_efforts,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
         **template_config_kwargs(args),

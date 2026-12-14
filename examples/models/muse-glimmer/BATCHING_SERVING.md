@@ -247,8 +247,13 @@ The model adapter qualifies each declared flat tool name as `name.name` in the
 prompt and maps that exact alias back to the original name in responses. Dotted
 names stay unchanged; colliding aliases are rejected. This mapping is local to
 the Muse model adapter and only accepts declared tools. OpenRouter
-`reasoning: {"effort": "low"}` and `reasoning_effort` map to the template's
-`reasoning_strength`; supported values are `low`, `medium`, and `high`.
+`reasoning: {"effort": "low"}`, top-level `reasoning_effort`, and the
+`reasoning_effort` or `reasoning_strength` chat template kwargs must agree and
+are passed to the template as both `reasoning_effort` and `reasoning_strength`;
+null values are ignored.
+Both launchers accept `low`, `medium`, and `high` by default. For a template
+that supports other levels, list every accepted level with
+`--reasoning-efforts`, for example `--reasoning-efforts low,medium,high,xhigh`.
 
 Streaming intentionally differs from the legacy buffered fallback for incomplete
 `<|` headers, which are suppressed at EOF; bare `to=` suffixes remain literal text
@@ -482,8 +487,8 @@ malformed completed calls still return
 `invalid_tool_output`. Streaming may already have delivered reasoning before that
 error. Tool calls are emitted only after the whole call set passes validation.
 
-Empty reasoning options, null `exclude`/`enabled`, and `enabled=true` are no-ops. `effort` accepts low,
-medium, or high, and `exclude` controls response visibility. Disabling reasoning
+Empty reasoning options, null `exclude`/`enabled`, and `enabled=true` are no-ops. `effort` accepts the
+configured levels described above, and `exclude` controls response visibility. Disabling reasoning
 generation or unsupported reasoning keys returns an explicit parameter error.
 `include_reasoning` is a visibility alias available with both `--api-dialect`
 settings; contradictory visibility controls fail before generation. Reasoning
