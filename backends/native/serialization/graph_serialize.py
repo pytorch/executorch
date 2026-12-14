@@ -396,7 +396,7 @@ def _node_to_arg_value(
     subgraph_map: "dict[str, torch.fx.GraphModule] | None",
 ) -> ArgumentValue:
     # A packed weight consumed through a folded dequantize serializes as the packed
-    # constant itself (see _fold_gguf_dequant, _mark_torchao_q4_weights).
+    # constant itself (see _fold_gguf_dequant, _mark_torchao_affine_weights).
     redirect = v.meta.get("native_serialize_as")
     if redirect is not None:
         return TensorArg(name=redirect)
@@ -924,7 +924,7 @@ def _extract_constants_and_mutable_buffers(
             continue
         tensor = tensor.contiguous()
         pq = packed_quant.get(name)
-        # GGUF entries carry a codec; torchao q4 entries carry scale and
+        # GGUF entries carry a codec; torchao affine entries carry scale and
         # zero-point names.
         if pq is None:
             meta = _tensor_meta(tensor)
@@ -937,10 +937,14 @@ def _extract_constants_and_mutable_buffers(
                 zero_point_data_key, str
             ):
                 raise ValueError(
-                    "native q4 weight quantization parameters must be lifted "
+                    "native affine weight quantization parameters must be lifted "
                     "constants"
                 )
-            tensor = _pack_signed_int4(tensor)
+            tensor = (
+                _pack_signed_int4(tensor)
+                if pq["quant_min"] == -8
+                else tensor.view(torch.uint8)
+            )
             meta = TensorMeta(
                 dtype=ScalarType.BYTE,
                 sizes=[_dim(s) for s in pq["sizes"]],
@@ -950,8 +954,8 @@ def _extract_constants_and_mutable_buffers(
                         scale_dtype=pq["scale_dtype"],
                         zero_point_data_key=zero_point_data_key,
                         zero_point_dtype=pq["zero_point_dtype"],
-                        quant_min=-8,
-                        quant_max=7,
+                        quant_min=pq["quant_min"],
+                        quant_max=pq["quant_max"],
                         group_size=pq["group_size"],
                     )
                 ),
@@ -1091,10 +1095,10 @@ def _is_weight_use(dequantize: torch.fx.Node, user: torch.fx.Node) -> bool:
     )
 
 
-def _mark_torchao_q4_weights(
+def _mark_torchao_affine_weights(
     graph_module: torch.fx.GraphModule, lifted_constants: set[str] | None
 ) -> None:
-    """Mark portable torchao q4 weights for packed PTN storage.
+    """Mark portable torchao int4 and int8 weights for packed PTN storage.
 
     A weight dequantize read only as the weight of `aten.linear` or
     `aten.embedding`, whose output dtype matches its scales and whose operands
@@ -1115,8 +1119,7 @@ def _mark_torchao_q4_weights(
             or len(node.args) < 7
             # input_dtype, quant_min, quant_max
             or node.args[4] != torch.int8
-            or node.args[5] != -8
-            or node.args[6] != 7
+            or (node.args[5], node.args[6]) not in ((-8, 7), (-128, 127))
         ):
             continue
         weight, block_size, scale, zero_point = node.args[:4]
@@ -1151,6 +1154,8 @@ def _mark_torchao_q4_weights(
             "zero_point_name": zero_point.name,
             "zero_point_dtype": _scalar_type(zero_point_value.dtype),
             "group_size": block_size[1],
+            "quant_min": node.args[5],
+            "quant_max": node.args[6],
         }
         if (
             {weight.name, scale.name, zero_point.name} <= lifted_constants
@@ -1204,7 +1209,7 @@ def _build_graph_body(
     dict[str, torch.Tensor],
 ]:
     _fold_gguf_dequant(graph_module)
-    _mark_torchao_q4_weights(graph_module, _lifted_constant_names(graph_signature))
+    _mark_torchao_affine_weights(graph_module, _lifted_constant_names(graph_signature))
     subgraph_map = _subgraph_map(graph_module)
     nodes, val_by_name, output_names = _collect_fx_nodes(graph_module, subgraph_map)
 

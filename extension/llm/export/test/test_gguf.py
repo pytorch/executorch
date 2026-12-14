@@ -40,7 +40,7 @@ from executorch.extension.llm.export.gguf import (
     _Q4_K_BLOCK_BYTES,
     _Q5_K_BLOCK_BYTES,
     _Q6_K_BLOCK_BYTES,
-    _VALIDATED_QUANT_TYPES,
+    validated_quant_types,
     ExportableGGUFTensor,
     Q4_K_GROUP_SIZE,
     Q5_K_GROUP_SIZE,
@@ -322,7 +322,7 @@ class TestExportableGGUFTensor(unittest.TestCase):
             "q5_k": _make_q5k_raw(N=2, nb=1),
             "q6_k": _make_q6k_raw(N=2, nb=1),
         }
-        self.assertEqual(set(raws), _VALIDATED_QUANT_TYPES)
+        self.assertEqual(set(raws), validated_quant_types())
         got = self._iter_gguf_of(raws)
         self.assertEqual(set(got), set(raws))
         for ggml_type, raw in raws.items():
@@ -346,7 +346,7 @@ class TestExportableGGUFTensor(unittest.TestCase):
             self._iter_gguf_of(raws)
 
     def test_gguf_py_block_geometry_matches_ggml_layouts(self):
-        self.assertEqual(set(_GGML_BLOCK_LAYOUTS), _VALIDATED_QUANT_TYPES)
+        self.assertEqual(set(_GGML_BLOCK_LAYOUTS), validated_quant_types())
         for ggml_type, layout in _GGML_BLOCK_LAYOUTS.items():
             qtype = GGMLQuantizationType[ggml_type.upper()]
             self.assertEqual(gguf.GGML_QUANT_SIZES[qtype], layout, ggml_type)

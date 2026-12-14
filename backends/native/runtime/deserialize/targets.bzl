@@ -139,7 +139,11 @@ def define_common_targets():
     runtime.cxx_library(
         name = "package_test_data",
         exported_headers = ["test/PackageTestData.h"],
-        visibility = ["//executorch/backends/native/..."],
+        exported_deps = ["//executorch/backends/native/runtime:native_graph_schema"],
+        visibility = [
+            "//executorch/backends/native/...",
+            "//executorch/extension/audio/...",
+        ],
     )
 
     runtime.cxx_test(

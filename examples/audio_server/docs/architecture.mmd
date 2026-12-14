@@ -1,0 +1,42 @@
+%%{init: {"theme":"base","fontFamily":"Arial, Liberation Sans, sans-serif","flowchart":{"htmlLabels":false,"padding":14,"nodeSpacing":48,"rankSpacing":52,"subGraphTitleMargin":{"top":8,"bottom":18}},"themeVariables":{"lineColor":"#666666","edgeLabelBackground":"#FFFFFF","fontSize":"15px"},"themeCSS":".edgeLabel rect { fill: #FFFFFF; opacity: 1; } .edgeLabel text { fill: #3D3D3D; } .marker { fill: #666666; stroke: #666666; } .cluster rect { rx: 6px; ry: 6px; } #py .cluster-label text { transform: translateX(-180px); font-weight: 600; } #cpp .cluster-label text { font-weight: 600; }"}}%%
+flowchart TB
+  client["HTTP Client<br/>POST /v1/audio/speech · GET /v1/models · GET /health"]
+
+  subgraph py["Python Control Plane (FastAPI)"]
+    direction TB
+    server("server.py + protocol.py<br/>Schema and capability checks · WAV framing or PCM stream")
+    wclient("worker_client.py<br/>Async subprocess transport and disconnect monitor")
+    server --> wclient
+  end
+
+  client <-->|"JSON req / WAV or chunked s16le PCM"| server
+
+  dir["Model directory<br/>phonon.ptn + tokenizer.model + default-voice.safetensors"]
+
+  subgraph cpp["C++ Worker Process (audio_worker)"]
+    direction TB
+    tts("TtsModel (PhononModel)<br/>Shared weights, tokenizer and voice")
+    loop("audio_worker_loop.h<br/>JSONL framing · finite check · float32 to s16le · stats")
+    synth("TtsSession::synthesize<br/>Sentence chunks · FlowLm · mimi::Decoder")
+    ptn("ptn::Session<br/>Runs methods on GgmlEngineHost")
+
+    tts -->|create_session| synth
+    loop -->|"AudioCallback (false stops)"| synth
+    synth -->|owns| ptn
+  end
+
+  dir -->|"AudioModelDir::load + create_tts_model"| tts
+  wclient <-->|"stdin/stdout JSONL (ready · synthesize · pcm_s16le_b64 · done)"| loop
+  wclient -.->|"CONTROL_FD (8-byte cancel ID)"| loop
+
+  linkStyle default stroke:#666666,stroke-width:1.5px
+  classDef entry fill:#B63A20,stroke:#92301C,color:#FFFFFF
+  classDef runtime fill:#FDE3DC,stroke:#C73A1D,color:#262626
+  classDef io fill:#FFFFFF,stroke:#888888,color:#262626
+  classDef native fill:#262626,stroke:#262626,color:#FFFFFF
+  class server,loop entry
+  class wclient,tts,synth runtime
+  class client,dir io
+  class ptn native
+  style py fill:#FFF7F4,stroke:#D59786,color:#262626
+  style cpp fill:#FFF7F4,stroke:#D59786,color:#262626

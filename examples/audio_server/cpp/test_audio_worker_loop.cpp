@@ -1,0 +1,342 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the BSD-style license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+#include <executorch/examples/audio_server/cpp/audio_worker_loop.h>
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if EXECUTORCH_AUDIO_WORKER_POSIX_CONTROL
+#include <unistd.h>
+#endif
+
+namespace executorch::extension::audio {
+namespace {
+
+class FakeTtsSession : public TtsSession {
+ public:
+  using Handler = std::function<TtsStatus(const TtsInput&, const AudioCallback&)>;
+
+  explicit FakeTtsSession(Handler handler) : handler_(std::move(handler)) {}
+
+  TtsStatus synthesize(const TtsInput& input, const AudioCallback& on_audio)
+      override {
+    last_input = input;
+    ++call_count;
+    return handler_(input, on_audio);
+  }
+
+  TtsInput last_input;
+  int call_count = 0;
+
+ private:
+  Handler handler_;
+};
+
+std::vector<nlohmann::json> parse_lines(const std::string& text) {
+  std::vector<nlohmann::json> frames;
+  std::istringstream iss(text);
+  std::string line;
+  while (std::getline(iss, line)) {
+    if (!line.empty()) {
+      frames.push_back(nlohmann::json::parse(line));
+    }
+  }
+  return frames;
+}
+
+std::vector<int16_t> decode_s16le_b64(const std::string& encoded) {
+  static constexpr std::array<int8_t, 256> kTable = [] {
+    std::array<int8_t, 256> t{};
+    t.fill(-1);
+    const char* alpha =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; ++i) {
+      t[static_cast<unsigned char>(alpha[i])] = static_cast<int8_t>(i);
+    }
+    return t;
+  }();
+
+  std::vector<uint8_t> bytes;
+  uint32_t buf = 0;
+  int bits = 0;
+  for (unsigned char c : encoded) {
+    if (c == '=') {
+      break;
+    }
+    const int8_t v = kTable[c];
+    if (v < 0) {
+      throw std::runtime_error("invalid base64 character");
+    }
+    buf = (buf << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push_back(static_cast<uint8_t>((buf >> bits) & 0xFFu));
+    }
+  }
+  EXPECT_EQ(bytes.size() % 2, 0u);
+  std::vector<int16_t> samples(bytes.size() / 2);
+  for (size_t i = 0; i < samples.size(); ++i) {
+    const uint16_t lo = bytes[2 * i];
+    const uint16_t hi = bytes[2 * i + 1];
+    samples[i] = static_cast<int16_t>(lo | (hi << 8));
+  }
+  return samples;
+}
+
+TEST(AudioWorkerLoopTest, ReadyHandshakeAndMultiChunkS16leOutput) {
+  const AudioContract contract{"phonon", 24000};
+  const TtsCapabilities caps{
+      .input = TtsCapabilities::Input::kText,
+      .temperature = true,
+  };
+  FakeTtsSession session([](const TtsInput&, const AudioCallback& on_audio) {
+    const std::array<float, 3> chunk1{-1.5f, 0.0f, 1.5f};
+    const std::array<float, 2> chunk2{-0.5f, 0.5f};
+    EXPECT_TRUE(on_audio(chunk1));
+    EXPECT_TRUE(on_audio(chunk2));
+    return TtsStatus::kComplete;
+  });
+
+  AudioCancellationController no_cancel(-1);
+  std::istringstream in(
+      R"({"op":"synthesize","request_id":7,"voice":"default","temperature":0.25,"seed":42,"text":"Hello."})"
+      "\n");
+  std::ostringstream out;
+
+  run_audio_worker_stdio_loop(contract, caps, session, in, out, &no_cancel);
+
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 4u);
+
+  const auto& ready = frames[0];
+  EXPECT_TRUE(ready.at("ready").get<bool>());
+  EXPECT_EQ(ready.at("task"), "tts");
+  EXPECT_EQ(ready.at("model"), "phonon");
+  EXPECT_EQ(ready.at("sample_rate"), 24000);
+  EXPECT_EQ(ready.at("voices"), nlohmann::json::array({"default"}));
+  EXPECT_EQ(ready.at("input_kind"), "text");
+  EXPECT_TRUE(ready.at("supports_temperature").get<bool>());
+  EXPECT_FALSE(ready.at("supports_speed").get<bool>());
+  EXPECT_FALSE(ready.at("supports_cancel").get<bool>());
+  EXPECT_EQ(ready.at("max_sessions"), 1);
+
+  EXPECT_EQ(frames[1].at("request_id"), 7);
+  EXPECT_EQ(frames[1].at("samples"), 3);
+  EXPECT_EQ(
+      decode_s16le_b64(frames[1].at("pcm_s16le_b64").get<std::string>()),
+      (std::vector<int16_t>{-32767, 0, 32767}));
+
+  EXPECT_EQ(frames[2].at("request_id"), 7);
+  EXPECT_EQ(frames[2].at("samples"), 2);
+  EXPECT_EQ(
+      decode_s16le_b64(frames[2].at("pcm_s16le_b64").get<std::string>()),
+      (std::vector<int16_t>{-16384, 16384}));
+
+  const auto& done = frames[3];
+  EXPECT_EQ(done.at("request_id"), 7);
+  EXPECT_TRUE(done.at("done").get<bool>());
+  EXPECT_EQ(done.at("status"), "complete");
+  EXPECT_FALSE(done.at("cancelled").get<bool>());
+  EXPECT_EQ(done.at("samples"), 5);
+  EXPECT_EQ(done.at("chunks"), 2);
+  EXPECT_NEAR(done.at("audio_ms").get<double>(), 5.0 * 1000.0 / 24000.0, 1e-6);
+  EXPECT_TRUE(done.at("ttfa_ms").is_number());
+  EXPECT_TRUE(done.at("total_ms").is_number());
+  EXPECT_TRUE(done.at("rtf").is_number());
+
+  EXPECT_EQ(std::get<std::string>(session.last_input.text), "Hello.");
+  ASSERT_TRUE(session.last_input.temperature.has_value());
+  EXPECT_FLOAT_EQ(*session.last_input.temperature, 0.25f);
+  EXPECT_EQ(session.last_input.seed, 42u);
+}
+
+TEST(AudioWorkerLoopTest, ReportsTruncatedAndZeroSampleNullMetrics) {
+  const AudioContract contract{"phonon", 24000};
+  const TtsCapabilities caps{.input = TtsCapabilities::Input::kText};
+  FakeTtsSession session([](const TtsInput&, const AudioCallback&) {
+    return TtsStatus::kTruncated;
+  });
+
+  AudioCancellationController no_cancel(-1);
+  std::istringstream in(
+      R"({"op":"synthesize","request_id":1,"text":"Short."})"
+      "\n");
+  std::ostringstream out;
+  run_audio_worker_stdio_loop(contract, caps, session, in, out, &no_cancel);
+
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 2u);
+  const auto& done = frames[1];
+  EXPECT_TRUE(done.at("done").get<bool>());
+  EXPECT_EQ(done.at("status"), "truncated");
+  EXPECT_FALSE(done.at("cancelled").get<bool>());
+  EXPECT_EQ(done.at("samples"), 0);
+  EXPECT_EQ(done.at("chunks"), 0);
+  EXPECT_TRUE(done.at("ttfa_ms").is_null());
+  EXPECT_TRUE(done.at("rtf").is_null());
+}
+
+TEST(AudioWorkerLoopTest, RejectsNonFiniteAudioImmediately) {
+  const AudioContract contract{"phonon", 24000};
+  const TtsCapabilities caps{.input = TtsCapabilities::Input::kText};
+  int callback_calls = 0;
+  FakeTtsSession session([&](const TtsInput&, const AudioCallback& on_audio) {
+    const std::array<float, 2> good{0.0f, 0.25f};
+    const std::array<float, 2> bad{0.1f, std::numeric_limits<float>::quiet_NaN()};
+    ++callback_calls;
+    if (!on_audio(good)) {
+      return TtsStatus::kStopped;
+    }
+    ++callback_calls;
+    if (!on_audio(bad)) {
+      return TtsStatus::kStopped;
+    }
+    ++callback_calls;
+    return TtsStatus::kComplete;
+  });
+
+  AudioCancellationController no_cancel(-1);
+  std::istringstream in(
+      R"({"op":"synthesize","request_id":3,"text":"NaN test."})"
+      "\n");
+  std::ostringstream out;
+  run_audio_worker_stdio_loop(contract, caps, session, in, out, &no_cancel);
+
+  EXPECT_EQ(callback_calls, 2);
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 3u);
+  EXPECT_EQ(frames[1].at("samples"), 2);
+  EXPECT_EQ(frames[2].at("request_id"), 3);
+  EXPECT_EQ(frames[2].at("code"), "non_finite_output");
+  EXPECT_FALSE(frames[2].contains("done"));
+}
+
+TEST(AudioWorkerLoopTest, RejectsInvalidArguments) {
+  const AudioContract contract{"phonon", 24000};
+  const TtsCapabilities caps{
+      .input = TtsCapabilities::Input::kText,
+      .temperature = false,
+  };
+  FakeTtsSession session([](const TtsInput&, const AudioCallback&) {
+    return TtsStatus::kComplete;
+  });
+
+  AudioCancellationController no_cancel(-1);
+  std::istringstream in(
+      "not json\n"
+      R"({"op":"other","request_id":1,"text":"hi"})" "\n"
+      R"({"op":"synthesize","request_id":0,"text":"hi"})" "\n"
+      R"({"op":"synthesize","request_id":2,"text":""})" "\n"
+      R"({"op":"synthesize","request_id":3,"text":"hi","voice":"alloy"})" "\n"
+      R"({"op":"synthesize","request_id":4,"text":"hi","temperature":0.5})" "\n"
+      R"({"op":"synthesize","request_id":5,"phoneme_chunks":["a"]})" "\n"
+      R"({"op":"synthesize","request_id":6,"text":"hi","seed":true})" "\n");
+  std::ostringstream out;
+  run_audio_worker_stdio_loop(contract, caps, session, in, out, &no_cancel);
+
+  EXPECT_EQ(session.call_count, 0);
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 9u);
+  for (size_t i = 1; i < frames.size(); ++i) {
+    EXPECT_EQ(frames[i].at("code"), "invalid_argument") << frames[i].dump();
+    EXPECT_TRUE(frames[i].contains("error"));
+  }
+  EXPECT_TRUE(frames[1].at("request_id").is_null());
+  EXPECT_EQ(frames[2].at("request_id"), 1);
+  EXPECT_TRUE(frames[3].at("request_id").is_null());
+  EXPECT_EQ(frames[4].at("request_id"), 2);
+  EXPECT_EQ(frames[5].at("request_id"), 3);
+  EXPECT_EQ(frames[6].at("request_id"), 4);
+  EXPECT_EQ(frames[7].at("request_id"), 5);
+  EXPECT_EQ(frames[8].at("request_id"), 6);
+}
+
+#if EXECUTORCH_AUDIO_WORKER_POSIX_CONTROL
+TEST(AudioWorkerLoopTest, PosixFifoCancelStopsActiveRequestAndStaysAlive) {
+  int fds[2] = {-1, -1};
+  ASSERT_EQ(::pipe(fds), 0);
+
+  const AudioContract contract{"phonon", 24000};
+  const TtsCapabilities caps{.input = TtsCapabilities::Input::kText};
+  AudioCancellationController controller(fds[0]);
+  ASSERT_TRUE(controller.supported());
+
+  FakeTtsSession session([&](const TtsInput& input, const AudioCallback& on_audio) {
+    const std::string& text = std::get<std::string>(input.text);
+    const std::array<float, 2> chunk{0.25f, -0.25f};
+    if (text == "cancel-me") {
+      if (!on_audio(chunk)) {
+        return TtsStatus::kStopped;
+      }
+      // Write cancel ID 10 to the control FIFO while request 10 is in flight.
+      const uint64_t cancel_id = 10;
+      uint8_t wire[8];
+      for (int i = 0; i < 8; ++i) {
+        wire[i] = static_cast<uint8_t>((cancel_id >> (8 * i)) & 0xFFu);
+      }
+      EXPECT_EQ(::write(fds[1], wire, sizeof(wire)), static_cast<ssize_t>(sizeof(wire)));
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (controller.processed_frame_count_for_testing() < 1 &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if (!on_audio(chunk)) {
+        return TtsStatus::kStopped;
+      }
+      return TtsStatus::kComplete;
+    }
+    EXPECT_TRUE(on_audio(chunk));
+    return TtsStatus::kComplete;
+  });
+
+  std::istringstream in(
+      R"({"op":"synthesize","request_id":10,"text":"cancel-me"})" "\n"
+      R"({"op":"synthesize","request_id":11,"text":"after-cancel"})" "\n");
+  std::ostringstream out;
+  run_audio_worker_stdio_loop(contract, caps, session, in, out, &controller);
+  ::close(fds[1]);
+  controller.shutdown();
+
+  const auto frames = parse_lines(out.str());
+  ASSERT_EQ(frames.size(), 5u);
+  EXPECT_TRUE(frames[0].at("supports_cancel").get<bool>());
+
+  // Request 10: 1 chunk emitted, then stopped + cancelled.
+  EXPECT_EQ(frames[1].at("request_id"), 10);
+  EXPECT_EQ(frames[1].at("samples"), 2);
+  EXPECT_EQ(frames[2].at("request_id"), 10);
+  EXPECT_TRUE(frames[2].at("done").get<bool>());
+  EXPECT_EQ(frames[2].at("status"), "stopped");
+  EXPECT_TRUE(frames[2].at("cancelled").get<bool>());
+  EXPECT_EQ(frames[2].at("chunks"), 1);
+
+  // Request 11: succeeds cleanly after cancellation.
+  EXPECT_EQ(frames[3].at("request_id"), 11);
+  EXPECT_EQ(frames[3].at("samples"), 2);
+  EXPECT_EQ(frames[4].at("request_id"), 11);
+  EXPECT_TRUE(frames[4].at("done").get<bool>());
+  EXPECT_EQ(frames[4].at("status"), "complete");
+  EXPECT_FALSE(frames[4].at("cancelled").get<bool>());
+}
+#endif
+
+} // namespace
+} // namespace executorch::extension::audio

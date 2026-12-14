@@ -211,6 +211,11 @@ cmake_dependent_option(
   "EXECUTORCH_BUILD_NATIVE_GGML" OFF
 )
 cmake_dependent_option(
+  EXECUTORCH_BUILD_NATIVE_TTS_RUNNER
+  "Build et_audio for GGML CPU packages and, with XNNPACK, ExecuTorch programs" OFF
+  "EXECUTORCH_BUILD_NATIVE_GGML" OFF
+)
+cmake_dependent_option(
   EXECUTORCH_BUILD_NATIVE_LLM_RUNNER "Build the native LLM runners" OFF
   "EXECUTORCH_BUILD_NATIVE_VULKAN OR EXECUTORCH_BUILD_NATIVE_GGML" OFF
 )
@@ -219,6 +224,7 @@ announce_configured_options(EXECUTORCH_BUILD_NATIVE_VULKAN)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_GGML)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_VISION_RUNNER)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_AUDIO_RUNNER)
+announce_configured_options(EXECUTORCH_BUILD_NATIVE_TTS_RUNNER)
 announce_configured_options(EXECUTORCH_BUILD_NATIVE_LLM_RUNNER)
 define_overridable_option(
   EXECUTORCH_BUILD_WEBGPU "Build the WebGPU backend" BOOL OFF
@@ -535,6 +541,13 @@ check_required_options_on(
   IF_ON EXECUTORCH_BUILD_XNNPACK REQUIRES EXECUTORCH_BUILD_CPUINFO
   EXECUTORCH_BUILD_PTHREADPOOL
 )
+
+if(EXECUTORCH_BUILD_NATIVE_TTS_RUNNER)
+  check_required_options_on(
+    IF_ON EXECUTORCH_BUILD_XNNPACK REQUIRES EXECUTORCH_BUILD_EXTENSION_MODULE
+    EXECUTORCH_BUILD_EXTENSION_TENSOR EXECUTORCH_BUILD_KERNELS_LLM
+  )
+endif()
 
 # The default composition uses XNNPACK and the full Reference kernel library.
 check_required_options_on(

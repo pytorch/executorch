@@ -519,6 +519,7 @@ class SourceTransformStage(Stage):
             groups[id(configs[0]) if configs else None][name] = model
         for key, group in groups.items():
             if copy_by_scope or (key is not None and len(groups) > 1):
+                # This also duplicates untouched weights shared across groups.
                 group = copy.deepcopy(group)
             if key is None:
                 models.update(group)
@@ -679,6 +680,9 @@ class QuantizeStage(Stage):
 
             quantizer = self._get_quantizer_for_prepare_pt2e(recipe.quantizers)
 
+            if recipe.quantizer_transform is not None:
+                quantizer = recipe.quantizer_transform(method_name, quantizer)
+
             if recipe.is_qat:
                 if recipe.train_fn is None:
                     raise ValueError("train_fn must be provided when is_qat=True")
@@ -701,14 +705,20 @@ class QuantizeStage(Stage):
                     prepared_model, recipe.post_prepare_passes
                 )
 
-                # Use custom calibration inputs when provided; fall back to example inputs.
-                if recipe.calibration_inputs_fn is not None:
-                    calibration_inputs = recipe.calibration_inputs_fn()
+                factory = recipe.calibration_factory_for(method_name)
+                if factory is not None:
+                    calibration_inputs = factory()
                 else:
                     calibration_inputs = example_inputs[method_name]
 
+                count = 0
                 for calibration_input in calibration_inputs:
                     prepared_model(*calibration_input)
+                    count += 1
+                if not count:
+                    raise ValueError(
+                        f"Empty calibration inputs for method {method_name!r}"
+                    )
 
             # Pass 3: pre-convert passes.
             prepared_model = self._apply_passes(

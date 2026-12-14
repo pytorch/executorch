@@ -1,0 +1,33 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "contract_lib",
+    srcs = ["test_openai_audio_contract.py"],
+    base_module = "executorch.examples.audio_server.conformance",
+)
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_phonon_e2e",
+    srcs = ["test_phonon_e2e.py"],
+    env = {
+        "AUDIO_WORKER": "$(location //executorch/examples/audio_server/cpp:audio_worker)",
+        "TOKENIZER_RESOURCES": "$(location //pytorch/tokenizers/test:resources)/resources",
+        "ET_AUDIO": "$(location //executorch/examples/audio/native:et_audio)",
+    },
+    target_compatible_with = ["ovr_config//cpu:x86_64", "ovr_config//os:linux"],
+    deps = [
+        ":contract_lib",
+        "//caffe2:torch",
+        "//executorch/examples/audio_server/python:lib",
+        "//executorch/extension/audio/native/models/components/test:flow_tts_fixture",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/sentencepiece:sentencepiece",
+        "fbsource//third-party/pypi/uvicorn:uvicorn",
+    ],
+)

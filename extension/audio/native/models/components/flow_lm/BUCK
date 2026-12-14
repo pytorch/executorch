@@ -1,0 +1,16 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "flow_lm",
+    srcs = ["FlowLm.cpp"],
+    exported_headers = ["FlowLm.h"],
+    exported_deps = [
+        "//executorch/backends/native/runtime/api:api",
+        "//executorch/extension/audio/native/common:common",
+    ],
+    visibility = ["//executorch/extension/audio/native/..."],
+)

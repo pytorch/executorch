@@ -1,0 +1,58 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+# Helpers model implementations share.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "common",
+    srcs = [
+        "ModelIo.cpp",
+        "NoiseGenerator.cpp",
+        "Program.cpp",
+        "Tensors.cpp",
+        "Text.cpp",
+    ],
+    exported_headers = [
+        "ModelIo.h",
+        "NoiseGenerator.h",
+        "Program.h",
+        "Tensors.h",
+        "Text.h",
+    ],
+    exported_deps = [
+        "//executorch/backends/native/runtime/api:api",
+        "//executorch/extension/audio/native:audio_model_dir",
+        "//pytorch/tokenizers:sentencepiece",
+    ],
+    visibility = ["//executorch/extension/audio/native/..."],
+)
+
+# Program on ExecuTorch's runtime, for a .pte.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "pte_program",
+    srcs = ["PteProgram.cpp"],
+    exported_headers = ["PteProgram.h"],
+    exported_deps = [
+        ":common",
+        "//executorch/extension/module:module",
+        "//executorch/extension/tensor:tensor",
+    ],
+    visibility = ["//executorch/..."],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "noise_generator_test",
+    srcs = ["test/NoiseGeneratorTest.cpp"],
+    deps = [":common"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "text_test",
+    srcs = ["test/TextTest.cpp"],
+    deps = [":common"],
+)

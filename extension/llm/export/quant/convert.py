@@ -134,6 +134,15 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
             f"{[type(t).__name__ for t in tensors]}"
         )
 
+    axis_by_field = _output_axes(first)
+    if axis_by_field is None:
+        raise TypeError(
+            f"fuse_along_output cannot fuse tensors of type {type(first).__name__}"
+        )
+    return _fuse_subclass(tensors, axis_by_field)
+
+
+def _output_axes(weight):
     from executorch.extension.llm.export import (
         ExportableGGUFTensor,
         ExportableInt4Tensor,
@@ -145,19 +154,33 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     # Per-data-field concat axis (the output-channel dim) by subclass layout. An
     # axis of ``None`` means the field is not per-output-channel (e.g. NVFP4's
     # scalar ``per_tensor_scale``): it must match across inputs and is kept as-is.
-    axis_by_field = {
+    return {
         ExportableInt4Tensor: {"qdata": 0, "scale": 1, "zero_point": 1},
         IntxUnpackedToInt8Tensor: {"qdata": 0, "scale": 0, "zero_point": 0},
         ExportableGGUFTensor: {"raw": 0},
         # NVFP4/MX store qdata (N, ...) and scale (N, K//group) N-major.
         ExportableNVFP4Tensor: {"qdata": 0, "scale": 0, "per_tensor_scale": None},
         ExportableMXTensor: {"qdata": 0, "scale": 0},
-    }.get(type(first))
-    if axis_by_field is None:
-        raise TypeError(
-            f"fuse_along_output cannot fuse tensors of type {type(first).__name__}"
+    }.get(type(weight))
+
+
+def reorder_output_rows(weight: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    """Permute logical output channels, keeping quantized data and scales together."""
+    if not _is_quantized(weight):
+        return weight.index_select(0, rows.to(weight.device))
+    axes = _output_axes(weight)
+    if axes is None:
+        raise TypeError(f"Unsupported row permutation for {type(weight).__name__}")
+    fields = {}
+    for name, axis in axes.items():
+        value = getattr(weight, name)
+        fields[name] = (
+            value
+            if value is None or axis is None
+            else value.index_select(axis, rows.to(value.device))
         )
-    return _fuse_subclass(tensors, axis_by_field)
+    attrs = {name: getattr(weight, name) for name in weight.tensor_attribute_names}
+    return type(weight)(**fields, **attrs)
 
 
 def _fuse_subclass(

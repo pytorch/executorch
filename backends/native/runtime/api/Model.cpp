@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -21,7 +23,6 @@
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/Validation.h>
 #include <executorch/backends/native/runtime/api/Session.h>
-#include <executorch/backends/native/runtime/deserialize/CheckedMath.h>
 #include <executorch/backends/native/runtime/deserialize/Limits.h>
 #include <executorch/backends/native/runtime/deserialize/OwnedBytes.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
@@ -81,27 +82,50 @@ bool same_extents(
       std::equal(expected.begin(), expected.end(), actual.begin());
 }
 
-template <typename View>
-void validate_view(const TensorInfo& spec, const View& view) {
-  if (spec.dtype() != view.dtype() ||
-      !same_extents(spec.sizes(), view.sizes()) ||
-      !same_extents(spec.strides(), view.strides())) {
-    throw std::invalid_argument("tensor dtype, shape, or strides do not match");
+size_t validate_dynamic_layout(
+    const TensorInfo& spec,
+    std::span<const int64_t> sizes,
+    std::span<const int64_t> strides) {
+  if (sizes.size() != spec.sizes().size() || strides.size() != sizes.size()) {
+    throw std::invalid_argument("tensor rank does not match");
   }
-  size_t numel = 1;
-  for (const int64_t size : view.sizes()) {
-    if (size < 0 ||
-        !detail::checked_mul(numel, static_cast<size_t>(size), numel)) {
-      throw std::invalid_argument("tensor shape is not representable");
+  int64_t stride = 1;
+  bool empty = false;
+  for (const auto dim : std::views::reverse(spec.dim_order())) {
+    const int64_t extent = sizes[dim];
+    if (extent < spec.lower_bounds()[dim] || extent > spec.sizes()[dim]) {
+      throw std::invalid_argument(
+          "tensor shape is outside the method's bounds");
     }
+    if (strides[dim] != stride) {
+      throw std::invalid_argument("tensor strides do not match its layout");
+    }
+    // TensorInfo checked the stride product at the upper bounds.
+    stride *= std::max<int64_t>(extent, 1);
+    empty |= extent == 0;
   }
-  size_t required = 0;
-  if (!detail::checked_mul(numel, element_size(view.dtype()), required)) {
-    throw std::invalid_argument("tensor byte size overflows");
+  return empty ? 0 : static_cast<size_t>(stride);
+}
+
+template <typename View>
+size_t validate_view(const TensorInfo& spec, const View& view) {
+  if (spec.dtype() != view.dtype()) {
+    throw std::invalid_argument("tensor dtype does not match");
   }
-  if (view.nbytes() < required || (required != 0 && view.data() == nullptr)) {
+  size_t numel = spec.numel();
+  if (spec.lower_bounds().empty()) {
+    if (!same_extents(spec.sizes(), view.sizes()) ||
+        !same_extents(spec.strides(), view.strides())) {
+      throw std::invalid_argument("tensor shape or strides do not match");
+    }
+  } else {
+    numel = validate_dynamic_layout(spec, view.sizes(), view.strides());
+  }
+  const size_t nbytes = numel * element_size(spec.dtype());
+  if (view.nbytes() < nbytes || (nbytes != 0 && view.data() == nullptr)) {
     throw std::invalid_argument("tensor storage is too small or null");
   }
+  return numel;
 }
 
 void validate_executable(
@@ -121,13 +145,22 @@ void validate_executable(
     }
   }
   for (size_t i = 0; i < info.outputs().size(); ++i) {
-    const std::vector<int64_t> sizes = executable.output_sizes(i);
-    if (executable.output_dtype(i) != info.outputs()[i].dtype() ||
-        !same_extents(info.outputs()[i].sizes(), sizes)) {
+    const TensorInfo& output = info.outputs()[i];
+    if (executable.output_dtype(i) != output.dtype() ||
+        (output.lower_bounds().empty() &&
+         !same_extents(output.sizes(), executable.output_sizes(i)))) {
       throw std::runtime_error(
           "engine executable output does not match the method");
     }
   }
+}
+
+const Package& package_of(
+    const std::shared_ptr<const detail::ModelImpl>& impl) {
+  if (impl == nullptr) {
+    throw std::logic_error("model has been moved from");
+  }
+  return *impl->package;
 }
 
 } // namespace
@@ -167,6 +200,23 @@ MethodInfo Model::method_info(std::string_view name) const {
     throw std::invalid_argument("unknown method name");
   }
   return it->second;
+}
+
+std::optional<int64_t> Model::metadata_int(std::string_view name) const {
+  return package_of(impl_).metadata_int(std::string(name));
+}
+
+std::optional<double> Model::metadata_double(std::string_view name) const {
+  return package_of(impl_).metadata_double(std::string(name));
+}
+
+std::optional<std::string> Model::metadata_string(std::string_view name) const {
+  return package_of(impl_).metadata_string(std::string(name));
+}
+
+std::optional<std::vector<int64_t>> Model::metadata_ints(
+    std::string_view name) const {
+  return package_of(impl_).metadata_ints(std::string(name));
 }
 
 Session Model::create_session(EngineHost& host) const {
@@ -242,30 +292,43 @@ void Session::run(
       outputs.size() != info.outputs().size()) {
     throw std::invalid_argument("tensor argument count does not match");
   }
+  std::vector<size_t> input_numel;
+  input_numel.reserve(inputs.size());
   for (size_t i = 0; i < inputs.size(); ++i) {
-    validate_view(info.inputs()[i], inputs[i]);
+    input_numel.push_back(validate_view(info.inputs()[i], inputs[i]));
   }
+  std::vector<size_t> output_numel;
+  output_numel.reserve(outputs.size());
   for (size_t i = 0; i < outputs.size(); ++i) {
-    validate_view(info.outputs()[i], outputs[i]);
+    output_numel.push_back(validate_view(info.outputs()[i], outputs[i]));
   }
 
   prepare(name);
   EngineExecutable& executable = *impl_->executables.at(name);
   for (size_t i = 0; i < inputs.size(); ++i) {
-    const size_t numel =
-        info.inputs()[i].nbytes() / element_size(info.inputs()[i].dtype());
-    executable.set_input(i, inputs[i].data(), numel, info.inputs()[i].dtype());
+    const auto sizes = inputs[i].sizes();
+    if (!info.inputs()[i].lower_bounds().empty() &&
+        !same_extents(executable.input_sizes(i), sizes)) {
+      executable.resize_input(i, {sizes.begin(), sizes.end()});
+    }
+  }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    executable.set_input(
+        i, inputs[i].data(), input_numel[i], inputs[i].dtype());
   }
   executable.execute();
 
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    if (!same_extents(executable.output_sizes(i), outputs[i].sizes())) {
+      throw std::invalid_argument("output shape does not match the result");
+    }
+  }
   std::vector<std::vector<uint8_t>> pending;
   pending.reserve(outputs.size());
   for (size_t i = 0; i < outputs.size(); ++i) {
-    const size_t numel =
-        info.outputs()[i].nbytes() / element_size(info.outputs()[i].dtype());
-    pending.emplace_back(info.outputs()[i].nbytes());
-    executable.get_output(
-        i, pending.back().data(), numel, info.outputs()[i].dtype());
+    const ScalarType dtype = outputs[i].dtype();
+    pending.emplace_back(output_numel[i] * element_size(dtype));
+    executable.get_output(i, pending.back().data(), output_numel[i], dtype);
   }
   for (size_t i = 0; i < outputs.size(); ++i) {
     if (!pending.at(i).empty()) {

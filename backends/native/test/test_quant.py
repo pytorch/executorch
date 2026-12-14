@@ -211,6 +211,20 @@ class TorchaoQ4LinearTest(unittest.TestCase):
         self.assertIn(scheme.scale_data_key, constants)
         self.assertIn(scheme.zero_point_data_key, constants)
 
+    def test_int8_weights_keep_one_signed_byte_per_element(self):
+        for config in (
+            IntxWeightOnlyConfig(weight_dtype=torch.int8, granularity=PerGroup(32)),
+            Int8DynamicActivationIntxWeightConfig(
+                weight_dtype=torch.int8, weight_granularity=PerGroup(32)
+            ),
+        ):
+            method, data = self._serialize(config)
+            [weight] = [c for c in method.constants if c.meta.quant is not None]
+            scheme = weight.meta.quant.scheme
+            self.assertEqual((scheme.quant_min, scheme.quant_max), (-128, 127))
+            self.assertEqual(data[weight.data_key].numel(), self.N * self.K)
+            self.assertEqual(_weight_of(method), weight.name)
+
     def test_8da4w_linear_reads_packed_weight(self):
         method, constants = self._serialize(
             Int8DynamicActivationIntxWeightConfig(

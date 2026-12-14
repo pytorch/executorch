@@ -19,19 +19,15 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import nullcontext
+from copy import deepcopy
 from importlib.resources import as_file, files
 from pathlib import Path
 
 import torch
 from executorch.backends.native import get_default_compile_config
-from executorch.backends.native.examples.audio.export_hf_whisper import (
-    _dump_test_vectors,
-    _greedy_transcript,
-    _load,
-    build_exported_programs,
-    example_input_features,
-    prompt_ids,
-    WhisperDecoder,
+from executorch.backends.native.examples.audio.whisper_runner_inputs import (
+    greedy_transcript,
+    write_runner_inputs,
 )
 from executorch.backends.native.partitioner import NativePartitioner
 from executorch.backends.native.passes import get_default_passes
@@ -40,7 +36,10 @@ from executorch.exir.lowered_backend_module import (
     executorch_call_delegate,
     get_lowered_submodules,
 )
-from executorch.exir.native import to_native
+from executorch.extension.audio.export.adapter import TargetProfile
+from executorch.extension.audio.export.lowering import capture, lower
+from executorch.extension.audio.export.whisper.adapter import Adapter, prompt_ids
+from executorch.extension.audio.export.whisper.spec import WhisperOptions
 from transformers import (
     GenerationConfig,
     WhisperConfig,
@@ -72,34 +71,27 @@ class WhisperNativeExportTest(unittest.TestCase):
         )
         self.model = WhisperForConditionalGeneration(config).eval()
         self.model.generation_config.forced_decoder_ids = [(1, 10)]
-        self.features = example_input_features(config)
-        (
-            self.encoder,
-            self.cross_kv,
-            self.decoder,
-            self.programs,
-        ) = build_exported_programs(self.model, self.features)
+        self.bundle = Adapter().prepare(self.model, TargetProfile.for_backend("native"))
+        self.encoder = self.bundle.modules["encoder"]
+        self.cross_kv = self.bundle.modules["cross_kv"]
+        self.decoder = self.bundle.modules["decoder"]
+        self.features = self.bundle.methods["encoder"].example_inputs[0]
+        self.captured = capture(self.bundle)
+        self.programs = self.captured.programs
 
     def test_random_weights_loads_checkpoint_generation_config(self):
         with tempfile.TemporaryDirectory() as path:
             self.model.config.save_pretrained(path)
             GenerationConfig(forced_decoder_ids=[(1, 10)]).save_pretrained(path)
 
-            loaded = _load(path, 0, 0, random_weights=True)
+            loaded = Adapter().load(Path(path), WhisperOptions(random_weights=True))
 
         self.assertEqual(prompt_ids(loaded), [2, 10])
 
-    def test_random_weights_warns_when_generation_config_is_missing(self):
+    def test_random_weights_defaults_to_start_token_without_generation_config(self):
         with tempfile.TemporaryDirectory() as path:
             self.model.config.save_pretrained(path)
-
-            with self.assertLogs(
-                "executorch.backends.native.examples.audio.export_hf_whisper",
-                level="WARNING",
-            ) as logs:
-                loaded = _load(path, 0, 0, random_weights=True)
-
-        self.assertIn("No generation config found", logs.output[0])
+            loaded = Adapter().load(Path(path), WhisperOptions(random_weights=True))
         self.assertEqual(prompt_ids(loaded), [2])
 
     def test_random_weights_rejects_malformed_generation_config(self):
@@ -109,12 +101,12 @@ class WhisperNativeExportTest(unittest.TestCase):
                 f.write("{invalid json")
 
             with self.assertRaises(OSError):
-                _load(path, 0, 0, random_weights=True)
+                Adapter().load(Path(path), WhisperOptions(random_weights=True))
 
     def test_dump_vectors_without_eos(self):
         self.model.config.eos_token_id = None
         with tempfile.TemporaryDirectory() as path:
-            _dump_test_vectors(path, self.model, self.encoder, self.features, 1)
+            write_runner_inputs(Path(path), self.model, self.features, 1)
 
             with open(os.path.join(path, "expected_ids.txt")) as f:
                 ids = [int(line) for line in f]
@@ -152,8 +144,8 @@ class WhisperNativeExportTest(unittest.TestCase):
         capacity = self.model.config.max_target_positions
         for budget in (0, 1, 32):
             with self.subTest(max_new_tokens=budget):
-                decoder = WhisperDecoder(self.model).eval()
-                transcript = _greedy_transcript(
+                decoder = deepcopy(self.decoder)
+                transcript = greedy_transcript(
                     self.encoder,
                     self.cross_kv,
                     decoder,
@@ -243,7 +235,7 @@ class WhisperNativeExportTest(unittest.TestCase):
         with runner_context as runner, tempfile.TemporaryDirectory() as tmp:
             outdir = Path(tmp)
             package = outdir / "whisper.ptn"
-            to_native(self.programs).save(str(package))
+            lower(self.captured).program.save(str(package))
             features = outdir / "input.bin"
             features.write_bytes(self.features.contiguous().numpy().tobytes())
             prompt = outdir / "prompt.txt"
@@ -252,10 +244,10 @@ class WhisperNativeExportTest(unittest.TestCase):
             expected_path = outdir / "expected.txt"
             for budget, cached_graphs in ((1, 1), (32, 0), (32, 1), (32, 2)):
                 with self.subTest(budget=budget, cached_graphs=cached_graphs):
-                    expected = _greedy_transcript(
+                    expected = greedy_transcript(
                         self.encoder,
                         self.cross_kv,
-                        WhisperDecoder(self.model).eval(),
+                        deepcopy(self.decoder),
                         self.features,
                         prefix,
                         {2},
@@ -288,7 +280,7 @@ class WhisperNativeExportTest(unittest.TestCase):
     def test_three_method_package_saves(self):
         # Regression: each method lifts its own scalar constants under the
         # same auto-generated names; the package must still save.
-        program = to_native(self.programs)
+        program = lower(self.captured).program
         self.assertEqual(program.methods, {"encoder", "cross_kv", "decoder"})
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "whisper.ptn")
