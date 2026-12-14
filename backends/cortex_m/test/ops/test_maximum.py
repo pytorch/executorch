@@ -1,4 +1,4 @@
-# Copyright 2025 Arm Limited and/or its affiliates.
+# Copyright 2025-2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -50,6 +50,15 @@ test_cases = {
         (
             ramp_tensor(-2, 2, (2, 1, 2)),
             ramp_tensor(-3, 3, (1, 2, 1)),
+        ),
+    ),
+    "scalar_lhs_channels_last": McuTestCase(
+        CortexMTensorMaximum(),
+        (
+            torch.tensor(0.0),
+            ramp_tensor(-4, 4, (1, 3, 2, 4)).contiguous(
+                memory_format=torch.channels_last
+            ),
         ),
     ),
     "broadcast_rank4": McuTestCase(

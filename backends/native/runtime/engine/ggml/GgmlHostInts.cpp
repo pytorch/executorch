@@ -329,6 +329,48 @@ std::optional<HostInts> HostIntEvaluator::compute(ValueId id) {
     }
     return out;
   }
+  if (op == "aten.index.Tensor") {
+    // x[rows]: one index tensor, on dim 0.
+    const HostInts* self = arg_tensor(node, "self", 0);
+    const NamedArgument* indices = find_arg(node, "indices", 1);
+    if (self == nullptr || self->sizes.empty() || self->sizes[0] <= 0 ||
+        indices == nullptr || checked_numel(self->sizes) != self->data.size()) {
+      return std::nullopt;
+    }
+    std::vector<ValueId> ids;
+    if (indices->arg.kind() == ArgKind::OptionalTensorList) {
+      ids = indices->arg.as_optional_tensor_list().ids;
+    } else if (indices->arg.kind() == ArgKind::TensorList) {
+      ids = indices->arg.as_tensor_list().ids;
+    }
+    if (ids.size() != 1 || !valid(ids[0])) {
+      return std::nullopt;
+    }
+    const HostInts* rows = tensor(ids[0]);
+    if (rows == nullptr) {
+      return std::nullopt;
+    }
+    const int64_t extent = self->sizes[0];
+    const size_t inner = self->data.size() / static_cast<size_t>(extent);
+    if (inner != 0 && rows->data.size() > max_elements_ / inner) {
+      return std::nullopt;
+    }
+    HostInts out{rows->sizes, {}};
+    out.sizes.insert(
+        out.sizes.end(), self->sizes.begin() + 1, self->sizes.end());
+    out.data.reserve(rows->data.size() * inner);
+    // Like the graph's gather, which refuses rows outside [0, extent).
+    for (const int64_t row : rows->data) {
+      if (row < 0 || row >= extent) {
+        return std::nullopt;
+      }
+      const auto first =
+          self->data.begin() + static_cast<std::ptrdiff_t>(row * inner);
+      out.data.insert(
+          out.data.end(), first, first + static_cast<std::ptrdiff_t>(inner));
+    }
+    return out;
+  }
   if (op == "aten.unsqueeze.default" || op == "aten.unsqueeze_copy.default") {
     const HostInts* self = arg_tensor(node, "self", 0);
     std::optional<int64_t> dim = arg_int(node, "dim", 1);
@@ -507,7 +549,9 @@ std::optional<int64_t> HostIntEvaluator::bound(
         ? std::numeric_limits<int64_t>::max()
         : sum;
   }
-  return keeps_integer_values(op) ? self_bound : std::nullopt;
+  // A gather's values are some of its source's.
+  return (keeps_integer_values(op) || op == "aten.index.Tensor") ? self_bound
+                                                                 : std::nullopt;
 }
 
 std::optional<int64_t> HostIntEvaluator::static_peak_bound(ValueId id) {
@@ -585,7 +629,8 @@ std::optional<int64_t> HostIntEvaluator::static_peak_bound(ValueId id) {
     }
     return std::max(*self_peak, *other_peak);
   }
-  return keeps_integer_values(op) ? self_peak : std::nullopt;
+  return (keeps_integer_values(op) || op == "aten.index.Tensor") ? self_peak
+                                                                 : std::nullopt;
 }
 
 } // namespace ptn::ggml_detail

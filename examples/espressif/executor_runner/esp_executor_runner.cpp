@@ -211,8 +211,6 @@ static size_t model_pte_size = 0;
 #endif
 
 #if defined(ET_BUNDLE_IO)
-static const size_t testset_idx = 0;
-
 #if defined(ET_ATOL)
 static const float et_atol = ET_ATOL;
 #else
@@ -230,6 +228,12 @@ static const float et_rtol = 0.01;
 static const int num_inferences = ET_NUM_INFERENCES;
 #else
 static const int num_inferences = 10;
+#endif
+
+#if defined(ET_BUNDLE_SEQUENCE)
+static const bool bundle_sequence = true;
+#else
+static const bool bundle_sequence = false;
 #endif
 
 namespace {
@@ -467,7 +471,9 @@ struct RunnerContext {
 #endif
 };
 
-Error prepare_inputs(RunnerContext& ctx) {
+Error prepare_inputs(
+    RunnerContext& ctx,
+    [[maybe_unused]] size_t testset_idx = 0) {
 #if defined(ET_BUNDLE_IO)
   if (ctx.bundle_io) {
     return executorch::bundled_program::load_bundled_input(
@@ -834,6 +840,12 @@ void print_outputs(RunnerContext& ctx) {
               i,
               j,
               tensor.const_data_ptr<int>()[j]);
+        } else if (tensor.scalar_type() == ScalarType::Long) {
+          printf(
+              "Output[%d][%d]: (int64) %" PRId64 "\n",
+              i,
+              j,
+              tensor.const_data_ptr<int64_t>()[j]);
         } else if (tensor.scalar_type() == ScalarType::Float) {
           printf(
               "Output[%d][%d]: (float) %f\n",
@@ -900,17 +912,19 @@ void write_etdump(RunnerContext& ctx) {
 #endif
 }
 
-// cppcheck-suppress constParameterReference
-// ET_BUNDLE_IO verification passes ctx.method into devtools/bundled_program
-// helpers, which currently require a non-const Method&.
-bool verify_result(RunnerContext& ctx, const void* model_pte) {
+bool verify_result(
+    // BundleIO helpers require a mutable Method.
+    // cppcheck-suppress constParameterReference
+    RunnerContext& ctx,
+    const void* model_pte,
+    [[maybe_unused]] size_t testset_idx = 0) {
   bool model_ok = false;
 #if defined(ET_BUNDLE_IO)
   if (ctx.bundle_io) {
     ErrorStats stats = compute_method_output_error_stats(
         *ctx.method.value(), model_pte, testset_idx);
     if (stats.status == Error::Ok) {
-      ET_LOG(Info, "=== Error stats for testset %d ===", testset_idx);
+      ET_LOG(Info, "=== Error stats for testset %zu ===", testset_idx);
       ET_LOG(Info, " mean_absolute_error: %f", stats.mean_abs_error);
       ET_LOG(Info, " max_absolute_error:  %f", stats.max_abs_error);
       ET_LOG(Info, " mean_relative_error: %f", stats.mean_relative_error);
@@ -918,7 +932,7 @@ bool verify_result(RunnerContext& ctx, const void* model_pte) {
     } else {
       ET_LOG(
           Info,
-          "=== Error calculating stats for testset %d ERROR:%d ===",
+          "=== Error calculating stats for testset %zu ERROR:%d ===",
           testset_idx,
           static_cast<int>(stats.status));
     }
@@ -927,7 +941,7 @@ bool verify_result(RunnerContext& ctx, const void* model_pte) {
         *ctx.method.value(), model_pte, testset_idx, et_rtol, et_atol);
     if (status == Error::Ok) {
       ET_LOG(Info, "Model output match expected BundleIO bpte ref data.");
-      ET_LOG(Info, "TEST: BundleIO index[%d] Test_result: PASS", testset_idx);
+      ET_LOG(Info, "TEST: BundleIO index[%zu] Test_result: PASS", testset_idx);
       model_ok = true;
     } else {
       ET_LOG(
@@ -935,7 +949,7 @@ bool verify_result(RunnerContext& ctx, const void* model_pte) {
           "Model output don't match expected BundleIO bpte ref data. rtol=%f atol=%f",
           et_rtol,
           et_atol);
-      ET_LOG(Error, "TEST: BundleIO index[%d] Test_result: FAIL", testset_idx);
+      ET_LOG(Error, "TEST: BundleIO index[%zu] Test_result: FAIL", testset_idx);
       model_ok = false;
     }
   } else {
@@ -966,6 +980,11 @@ Error execute_method(RunnerContext& ctx) {
 }
 
 bool run_model(RunnerContext& ctx, const void* model_pte) {
+#if defined(ET_BUNDLE_IO)
+  ET_CHECK_OR_RETURN_FALSE(
+      !bundle_sequence || ctx.bundle_io,
+      "ET_BUNDLE_SEQUENCE requires a bundled program with reference outputs");
+#endif
   Error status = Error::Ok;
   if (num_inferences <= 0) {
     ET_LOG(
@@ -977,10 +996,14 @@ bool run_model(RunnerContext& ctx, const void* model_pte) {
   }
   ET_LOG(Info, "Starting running %d inferences...", num_inferences);
   int successful_inferences = 0;
-  StartMeasurements();
+  bool model_ok = true;
+  if (!bundle_sequence) {
+    StartMeasurements();
+  }
   for (int n = 0; n < num_inferences; n++) {
     ET_LOG(Debug, "Running inference number %d", n);
-    status = prepare_inputs(ctx);
+    const size_t testset_idx = bundle_sequence ? static_cast<size_t>(n) : 0;
+    status = prepare_inputs(ctx, testset_idx);
     if (status != Error::Ok) {
       break;
     }
@@ -989,8 +1012,14 @@ bool run_model(RunnerContext& ctx, const void* model_pte) {
       break;
     }
     successful_inferences++;
+#if defined(ET_BUNDLE_IO)
+    if (bundle_sequence && !verify_result(ctx, model_pte, testset_idx)) {
+      model_ok = false;
+      break;
+    }
+#endif
   }
-  if (successful_inferences > 0) {
+  if (successful_inferences > 0 && !bundle_sequence) {
     StopMeasurements(successful_inferences);
   }
 
@@ -1002,7 +1031,9 @@ bool run_model(RunnerContext& ctx, const void* model_pte) {
 
   ET_LOG(Info, "%d inferences finished", successful_inferences);
   print_outputs(ctx);
-  bool model_ok = verify_result(ctx, model_pte);
+  if (!bundle_sequence) {
+    model_ok = verify_result(ctx, model_pte);
+  }
   ET_LOG(Info, "Model run: %d", model_ok);
 
   return model_ok;

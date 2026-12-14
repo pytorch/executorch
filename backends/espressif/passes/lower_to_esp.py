@@ -13,7 +13,7 @@ from functools import partial
 import executorch.backends.espressif.ops.operators  # noqa: F401
 
 import torch
-from executorch.backends.espressif.scratch import get_scratch_queries
+from executorch.backends.espressif.scratch import get_scratch_queries, ScratchQuery
 from executorch.backends.espressif.target import EspKernelMode, EspTarget
 from executorch.backends.espressif.utils.quantization import (
     quantize_multiplier,
@@ -347,7 +347,7 @@ def _pool_kernel_args(program, node, output_value) -> tuple | None:
             return None
         pairs.append(pair)
     kernel, stride, padding = pairs
-    if get_arg(node, "ceil_mode") or min(*kernel, *stride) == 0:
+    if min(*kernel, *stride) == 0:
         return None
     if any(pad > window // 2 for pad, window in zip(padding, kernel)):
         return None
@@ -356,6 +356,7 @@ def _pool_kernel_args(program, node, output_value) -> tuple | None:
         or input_value.shape[3] != output_value.shape[3]
     ):
         return None
+    # Ceil-mode max pooling is equivalent when it adds no output windows.
     if any(
         (size + 2 * pad - window) // step + 1 != out_size
         for size, pad, window, step, out_size in zip(
@@ -392,7 +393,7 @@ def _lower_max_pool2d(program, node) -> bool:
 
 
 def _lower_avg_pool2d(program, node) -> bool:
-    if get_arg(node, "divisor_override") is not None:
+    if get_arg(node, "ceil_mode") or get_arg(node, "divisor_override") is not None:
         return False
     args = _pool_kernel_args(program, node, node.meta["val"])
     if args is None:
@@ -439,7 +440,7 @@ def _mean_multiplier(input_params, output_params, count):
     return multiplier, shift
 
 
-def _lower_mean(program, node, target, kernel_mode) -> bool:
+def _lower_mean(program, node, scratch_queries: ScratchQuery) -> bool:
     inp = get_arg(node, "inp", torch.fx.Node)
     value = inp.meta.get("val")
     if (
@@ -469,11 +470,12 @@ def _lower_mean(program, node, target, kernel_mode) -> bool:
     multiplier = _mean_multiplier(input_params, output_params, height * width)
     if multiplier is None:
         return False
-    queries = get_scratch_queries(target, kernel_mode)
-    if (
-        queries is None
-        or queries.mean_scratch_size(height=height, width=width, channels=channels) != 0
-    ):
+    scratch_bytes = scratch_queries.mean_scratch_size(
+        height=height,
+        width=width,
+        channels=channels,
+    )
+    if scratch_bytes != 0:
         return False
     graph = node.graph
     with graph.inserting_before(node):
@@ -509,7 +511,7 @@ def _softmax_parameters(input_scale):
     return multiplier, shift, diff_min
 
 
-def _lower_softmax(program, node, target, kernel_mode) -> bool:
+def _lower_softmax(program, node, scratch_queries: ScratchQuery) -> bool:
     inp = get_arg(node, "inp", torch.fx.Node)
     value = inp.meta.get("val")
     if (
@@ -540,17 +542,13 @@ def _lower_softmax(program, node, target, kernel_mode) -> bool:
     parameters = _softmax_parameters(input_params.scale)
     if parameters is None:
         return False
-    queries = get_scratch_queries(target, kernel_mode)
-    if queries is None:
-        return False
-    try:
-        size_query = queries.softmax_scratch_size
-    except AttributeError:
-        return False
     num_rows = value.numel() // width
-    scratch_bytes = size_query(width=width, height=num_rows)
-    if not 0 <= scratch_bytes <= torch.iinfo(torch.int32).max:
-        raise RuntimeError("ESP-NN returned an invalid softmax scratch size")
+    scratch_bytes = scratch_queries.softmax_scratch_size(
+        width=width,
+        height=num_rows,
+    )
+    if scratch_bytes is None:
+        return False
     with node.graph.inserting_before(node):
         scratch = make_alloc_node(
             program.graph_module,
@@ -733,7 +731,110 @@ def _weighted_constants(program, node, constants, weight, input_params, output_p
     return multiplier_node, shift_node
 
 
-def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False):
+def _fold_conv_padding(program, node, constants):
+    inp = get_arg(node, "inp")
+    layout = None
+    if inp.target == exir_ops.edge.aten.permute_copy.default:
+        if get_arg(inp, "dims") != [0, 2, 3, 1] or len(inp.users) != 1:
+            return None
+        layout, inp = inp, inp.args[0]
+    elif inp.target == exir_ops.edge.aten.view_copy.default:
+        source_shape = inp.args[0].meta["val"].shape
+        # Shared FQ replaces N1HW -> NHW1 permutations with views.
+        if (
+            len(source_shape) != 4
+            or any(type(size) is not int for size in source_shape)
+            or source_shape[1] != 1
+            or tuple(inp.meta["val"].shape)
+            != tuple(source_shape[i] for i in (0, 2, 3, 1))
+            or len(inp.users) != 1
+        ):
+            return None
+        layout, inp = inp, inp.args[0]
+    if inp.target != exir_ops.edge.aten.constant_pad_nd.default or len(inp.users) != 1:
+        return None
+    source = inp.args[0]
+    value = source.meta.get("val")
+    params = _qparams(program, node, "inp")
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.dtype != torch.int8
+        or value.dim() != 4
+        or not value.is_contiguous()
+        or any(type(size) is not int or size <= 0 for size in value.shape)
+        or params is None
+        or get_arg(inp, "value") != params.zp
+    ):
+        return None
+    pad = get_arg(inp, "pad")
+    stride, padding = (get_arg(node, name) for name in ("stride", "padding"))
+    weight = constants.get(get_arg(node, "weight"))
+    if (
+        len(pad) > 8
+        or len(pad) % 2
+        or any(type(size) is not int or size < 0 for size in pad)
+        or len(padding) != 2
+        or len(stride) != 2
+        or any(type(size) is not int or size <= 0 for size in stride)
+        or any(type(size) is not int or size < 0 for size in padding)
+        or get_arg(node, "dilation") != [1, 1]
+        or not isinstance(weight, torch.Tensor)
+        or weight.dim() != 4
+    ):
+        return None
+    before, after = [0] * 4, [0] * 4
+    for axis in range(len(pad) // 2):
+        before[3 - axis], after[3 - axis] = pad[2 * axis : 2 * axis + 2]
+    height_dim, width_dim, channel_dim = (2, 3, 1) if layout is not None else (1, 2, 3)
+    if any(before[axis] or after[axis] for axis in (0, channel_dim)):
+        return None
+    fused = [
+        before[height_dim] + padding[0],
+        before[width_dim] + padding[1],
+        after[height_dim] + padding[0],
+        after[width_dim] + padding[1],
+    ]
+    total = [
+        max(((size + step - 1) // step - 1) * step + kernel - size, 0)
+        for size, step, kernel in zip(
+            (value.shape[height_dim], value.shape[width_dim]), stride, weight.shape[1:3]
+        )
+    ]
+    if fused != [
+        total[0] // 2,
+        total[1] // 2,
+        total[0] - total[0] // 2,
+        total[1] - total[1] // 2,
+    ]:
+        return None
+    if layout is not None:
+        value = value.permute(0, 2, 3, 1).contiguous()
+        with node.graph.inserting_before(node):
+            source = node.graph.call_function(
+                layout.target,
+                (
+                    source,
+                    (
+                        list(value.shape)
+                        if layout.target == exir_ops.edge.aten.view_copy.default
+                        else [0, 2, 3, 1]
+                    ),
+                ),
+            )
+        source.meta = layout.meta.copy()
+        source.meta["val"] = value
+    return source, fused[:2] if fused[:2] == fused[2:] else fused
+
+
+def _conv2d_kernel_args(
+    program,
+    node,
+    constants,
+    scratch_queries: ScratchQuery,
+    *,
+    depthwise=False,
+    folded_padding=None,
+):
     if (
         get_arg(node, "transposed")
         or (not depthwise and get_arg(node, "groups") != 1)
@@ -744,6 +845,8 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
     inp, weight_node, bias_node = (
         get_arg(node, name) for name in ("inp", "weight", "bias")
     )
+    stride = get_arg(node, "stride")
+    inp, padding = folded_padding or (inp, get_arg(node, "padding"))
     input_value, output_value = inp.meta.get("val"), node.meta.get("val")
     weight = constants.get(weight_node)
     if not all(
@@ -757,55 +860,34 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
         return None
     batch, height, width, channels = input_value.shape
     outputs, kernel_h, kernel_w, weight_channels = weight.shape
-    stride, padding = (get_arg(node, name) for name in ("stride", "padding"))
     if (
         len(stride) != 2
-        or len(padding) != 2
+        or len(padding) not in (2, 4)
         or any(type(v) is not int or not 0 < v <= 65535 for v in stride)
         or any(type(v) is not int or not 0 <= v <= 65535 for v in padding)
         or weight_channels != (1 if depthwise else channels)
         or (depthwise and (get_arg(node, "groups") != channels or outputs % channels))
-        or output_value.shape
-        != (
-            batch,
-            (height + 2 * padding[0] - kernel_h) // stride[0] + 1,
-            (width + 2 * padding[1] - kernel_w) // stride[1] + 1,
-            outputs,
-        )
     ):
         return None
-    # Bound aligned copies, padded input and SIMD staging before the int32 vendor query.
-    aligned_window = (kernel_h * kernel_w * channels + 15) & ~15
-    aligned_channels = (channels + 15) & ~15
-    scratch_bound = (
-        (height + 2 * padding[0] + kernel_h)
-        * (width + 2 * padding[1] + kernel_w)
-        * aligned_channels
-        + (kernel_w * aligned_channels + 15) * kernel_h * outputs
-        + 40 * aligned_window
-        + 8 * outputs
-        + 16 * 1024
-        + 256
-    )
+    top, left, bottom, right = tuple(padding) * 2 if len(padding) == 2 else padding
+    padded_h, padded_w = height + top + bottom, width + left + right
+    if max(padded_h, padded_w) > 65535 or output_value.shape != (
+        batch,
+        (padded_h - kernel_h) // stride[0] + 1,
+        (padded_w - kernel_w) // stride[1] + 1,
+        outputs,
+    ):
+        return None
     if depthwise:
         # Vendor C paths store each window's spatial origin in int16.
+        aligned_channels = (channels + 15) & ~15
         if aligned_channels > 65535 or any(
             pad > 32768 or (out - 1) * step - pad > 32767
-            for out, step, pad in zip(output_value.shape[1:3], stride, padding)
+            for out, step, pad in zip(output_value.shape[1:3], stride, (top, left))
         ):
             return None
-        scratch_bound = (
-            2 * kernel_h * kernel_w * max(aligned_channels, outputs)
-            + 2
-            * (height + 2 * padding[0] + 2 * kernel_h + 2 * stride[0])
-            * (width + 2 * padding[1] + 2 * kernel_w + 2 * stride[1])
-            * aligned_channels
-            + output_value.shape[1] * output_value.shape[2] * aligned_channels
-            + 12 * aligned_channels
-            + 128
-        )
     if (
-        max(scratch_bound, input_value.numel(), output_value.numel(), weight.numel())
+        max(input_value.numel(), output_value.numel(), weight.numel())
         > torch.iinfo(torch.int32).max
     ):
         return None
@@ -815,17 +897,22 @@ def _conv2d_kernel_args(program, node, constants, size_query, *, depthwise=False
     )
     if input_params is None or output_params is None:
         return None
+    size_query = (
+        scratch_queries.depthwise_conv2d_scratch_size
+        if depthwise
+        else scratch_queries.conv2d_scratch_size
+    )
+    scratch_bytes = size_query(
+        input_dims=(width, height, channels),
+        filter_dims=(kernel_w, kernel_h, outputs if depthwise else channels),
+        output_dims=(output_value.shape[2], output_value.shape[1], outputs),
+        stride=tuple(reversed(stride)),
+        padding=(left, top),
+        **({"channel_multiplier": outputs // channels} if depthwise else {}),
+    )
+    if scratch_bytes is None:
+        return None
     try:
-        scratch_bytes = size_query(
-            input_dims=(width, height, channels),
-            filter_dims=(kernel_w, kernel_h, outputs if depthwise else channels),
-            output_dims=(output_value.shape[2], output_value.shape[1], outputs),
-            stride=tuple(reversed(stride)),
-            padding=tuple(reversed(padding)),
-            **({"channel_multiplier": outputs // channels} if depthwise else {}),
-        )
-        if not 0 <= scratch_bytes <= scratch_bound:
-            raise RuntimeError("ESP-NN returned an invalid convolution scratch size")
         multiplier_node, shift_node = _weighted_constants(
             program, node, constants, weight, input_params, output_params
         )
@@ -874,22 +961,21 @@ def _lower_linear(program, node, constants):
     return True
 
 
-def _lower_conv2d(program, node, constants, target, kernel_mode):
-    queries = get_scratch_queries(target, kernel_mode)
-    if queries is None:
-        return False
+def _lower_conv2d(program, node, constants, scratch_queries: ScratchQuery):
     depthwise = get_arg(node, "groups") != 1
-    try:
-        size_query = (
-            queries.depthwise_conv2d_scratch_size
-            if depthwise
-            else queries.conv2d_scratch_size
-        )
-    except AttributeError:
-        return False
+    folded_padding = _fold_conv_padding(program, node, constants)
     args = _conv2d_kernel_args(
-        program, node, constants, size_query, depthwise=depthwise
+        program,
+        node,
+        constants,
+        scratch_queries,
+        depthwise=depthwise,
+        folded_padding=folded_padding,
     )
+    if args is None and folded_padding is not None:
+        args = _conv2d_kernel_args(
+            program, node, constants, scratch_queries, depthwise=depthwise
+        )
     if args is None:
         return False
     with node.graph.inserting_before(node):
@@ -927,6 +1013,7 @@ class LowerToEsp(ExportedProgramPassBase):
         super().__init__()
         self.target = EspTarget(target)
         self.kernel_mode = EspKernelMode(kernel_mode)
+        self._scratch_queries = get_scratch_queries(self.target, self.kernel_mode)
 
     def call(self, exported_program):
         module = exported_program.graph_module
@@ -954,23 +1041,21 @@ class LowerToEsp(ExportedProgramPassBase):
                 continue
             if node.target == exir_ops.edge.fused_quant._softmax.default:
                 modified |= _lower_softmax(
-                    exported_program, node, self.target, self.kernel_mode
+                    exported_program, node, self._scratch_queries
                 )
                 continue
             if node.target == exir_ops.edge.fused_quant.linear.default:
                 modified |= _lower_linear(exported_program, node, constants)
                 continue
             if node.target == exir_ops.edge.fused_quant.mean.dim:
-                modified |= _lower_mean(
-                    exported_program, node, self.target, self.kernel_mode
-                )
+                modified |= _lower_mean(exported_program, node, self._scratch_queries)
                 continue
             if (
                 node.target
                 == exir_ops.edge.fused_quant.convolution_channels_last.default
             ):
                 modified |= _lower_conv2d(
-                    exported_program, node, constants, self.target, self.kernel_mode
+                    exported_program, node, constants, self._scratch_queries
                 )
                 continue
             lowering = _BINARY_LOWERINGS.get(node.target)
