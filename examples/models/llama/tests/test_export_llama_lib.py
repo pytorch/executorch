@@ -549,12 +549,34 @@ class ExportLlamaLibTest(unittest.TestCase):
 
     def test_registered_model_families_have_eager_routes(self):
         registered_families = {spec.family for spec in MODEL_SPECS.values()}
-        eager_families = set(
-            export_llama_lib.EXECUTORCH_DEFINED_MODEL_FAMILIES
-            + export_llama_lib.TORCHTUNE_DEFINED_MODEL_FAMILIES
-        )
+        for model_family in registered_families:
+            with self.subTest(model_family=model_family):
+                export_llama_lib._get_eager_model_class(model_family)
 
-        self.assertTrue(registered_families <= eager_families)
+    def test_gemma4_export_rejects_pt2e_quantization(self):
+        config = LlmConfig()
+        config.base.model_id = "gemma4_e2b_it"
+        config.quantization.pt2e_quantize = Pt2eQuantize.xnnpack_dynamic
+
+        with self.assertRaisesRegex(ValueError, "PT2E quantization.*Gemma 4"):
+            _export_llama(config)
+
+    def test_gemma4_export_rejects_kv_cache_quantization(self):
+        for static in (False, True):
+            with self.subTest(static=static):
+                config = LlmConfig()
+                config.base.model_id = "gemma4_e2b_it"
+                config.model.use_kv_cache = True
+                config.model.enable_dynamic_shape = False
+                config.model.quantize_kv_cache = not static
+                config.model.static_quantize_kv_cache = static
+
+                with self.assertRaisesRegex(
+                    ValueError, "KV-cache quantization.*Gemma 4"
+                ):
+                    _export_llama(config)
+
+    def test_registered_hf_model_families_have_weight_converters(self):
         hf_model_families = {
             spec.family for spec in MODEL_SPECS.values() if spec.hf_repo_id is not None
         }

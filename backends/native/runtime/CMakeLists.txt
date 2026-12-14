@@ -69,7 +69,8 @@ if(EXECUTORCH_BUILD_NATIVE)
   )
 
   add_library(
-    native_runtime Annotations.cpp MethodMeta.cpp TensorInfo.cpp Validation.cpp
+    native_runtime Annotations.cpp Imports.cpp MethodMeta.cpp TensorInfo.cpp
+                   Validation.cpp
   )
   target_link_libraries(
     native_runtime

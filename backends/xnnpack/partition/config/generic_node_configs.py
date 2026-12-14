@@ -115,6 +115,12 @@ def _folded_qdq_params_match(
     ):
         return False
 
+    return _q_dq_params_match(dequant_node, quant_node, ep)
+
+
+def _q_dq_params_match(
+    dequant_node: torch.fx.Node, quant_node: torch.fx.Node, ep: ExportedProgram
+) -> bool:
     dequant_params = _get_q_dq_quantization_params(dequant_node)
     quant_params = _get_q_dq_quantization_params(quant_node)
     if len(dequant_params) != len(quant_params):
