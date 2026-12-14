@@ -226,6 +226,9 @@ def adjust_pooling_pad_if_needed(
         int | torch.SymInt: Post-padding to satisfy the TOSA formula.
 
     """
+    if not ceil_mode and pad == 0:
+        return 0
+
     numerator = input_size - kernel_size + 2 * pad
     if ceil_mode:
         output_size = (numerator + stride - 1) // stride + 1
