@@ -90,4 +90,17 @@ TEST(OpDequantizeOutTest, AllDtypesSupported) {
   test_dtype_int16();
 }
 
+// cppcheck-suppress syntaxError
+TEST(OpDequantizeOutTest, WidensBeforeSubtractingInt16ZeroPoint) {
+  TensorFactory<ScalarType::Short> ints;
+  TensorFactory<ScalarType::Float> floats;
+  auto input = ints.make({3}, {-32768, 0, 32767});
+  auto out = floats.zeros({3});
+  KernelRuntimeContext ctx;
+  dequantize_per_tensor_out(
+      ctx, input, 0.5, -32768, -32768, 32767, ScalarType::Short, out);
+  ASSERT_EQ(ctx.failure_state(), executorch::runtime::Error::Ok);
+  EXPECT_TENSOR_EQ(out, floats.make({3}, {0.0f, 16384.0f, 32767.5f}));
+}
+
 } // namespace

@@ -9,6 +9,7 @@ add_executable(
   ../runtime/api/test/ApiTypesTest.cpp
   ../runtime/deserialize/test/ReaderBoundsTest.cpp
   ../runtime/deserialize/test/ValidationTest.cpp
+  ../runtime/test/AnnotationsTest.cpp
   ../runtime/test/MethodMetaTest.cpp
   ../runtime/test/ProgramVersionTest.cpp
   runtime/deserialize/test_samples.cpp
@@ -143,18 +144,103 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
 endif()
 
 if(EXECUTORCH_BUILD_NATIVE_GGML)
+  # ggml's output directories stay in its own scope: a target the engine's
+  # directory defines after ggml keeps the per-configuration output directories
+  # its caller set.
+  foreach(_config ${CMAKE_CONFIGURATION_TYPES})
+    string(TOUPPER ${_config} _config)
+    foreach(_kind LIBRARY RUNTIME)
+      get_target_property(
+        _native_dir native_ggml_engine ${_kind}_OUTPUT_DIRECTORY_${_config}
+      )
+      if(NOT _native_dir)
+        set(_native_dir "")
+      endif()
+      if(NOT _native_dir STREQUAL
+         "${CMAKE_${_kind}_OUTPUT_DIRECTORY_${_config}}"
+      )
+        message(
+          FATAL_ERROR
+            "native_ggml_engine's ${_kind}_OUTPUT_DIRECTORY_${_config} is "
+            "'${_native_dir}', not the configured "
+            "'${CMAKE_${_kind}_OUTPUT_DIRECTORY_${_config}}'"
+        )
+      endif()
+    endforeach()
+  endforeach()
+  # With GGML_BACKEND_DIR, an empty backend_dir loads the modules installed
+  # there instead of those built beside the tests.
+  if(GGML_BACKEND_DIR)
+    message(
+      FATAL_ERROR
+        "The native ggml tests load the backend modules built beside them; "
+        "configure EXECUTORCH_BUILD_TESTS without GGML_BACKEND_DIR"
+    )
+  endif()
   add_executable(
-    native_ggml_engine_test runtime/ggml/test_ggml_engine.cpp
-                            runtime/ggml/test_ggml_precision.cpp
+    native_ggml_engine_test
+    runtime/ggml/test_ggml_engine.cpp runtime/ggml/test_ggml_precision.cpp
+    ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
   )
   target_link_libraries(
-    native_ggml_engine_test PRIVATE native_ggml_engine native_graph_schema ggml
-                                    extension_llm_cache GTest::gtest_main
+    native_ggml_engine_test
+    PRIVATE native_ggml_engine native_graph_schema ggml extension_llm_cache
+            ${_native_test_gflags} GTest::gtest_main
   )
   add_dependencies(native_ggml_engine_test native_graph_schema_gen)
   add_test(NAME native_ggml_engine_test COMMAND native_ggml_engine_test)
   target_compile_options(
     native_ggml_engine_test
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
+  # Stand-ins for broken backend modules, for the tests of why one does not
+  # load. PTN_TEST_MODULE_<X> picks a stand-in's code in its source;
+  # PTN_GGML_TEST_MODULE_<X> gives the engine test the built stand-in's path.
+  if(GGML_BACKEND_DL AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(_module UNRESOLVED SCORED_ONLY NO_DEVICE)
+      string(TOLOWER ${_module} _name)
+      add_library(
+        native_ggml_test_module_${_name} MODULE
+        runtime/ggml/test_backend_module.cpp
+      )
+      target_compile_definitions(
+        native_ggml_test_module_${_name} PRIVATE PTN_TEST_MODULE_${_module}
+      )
+      target_compile_definitions(
+        native_ggml_engine_test
+        PRIVATE
+          PTN_GGML_TEST_MODULE_${_module}="$<TARGET_FILE:native_ggml_test_module_${_name}>"
+      )
+      add_dependencies(native_ggml_engine_test native_ggml_test_module_${_name})
+    endforeach()
+    target_link_options(
+      native_ggml_test_module_unresolved PRIVATE
+      -Wl,--unresolved-symbols=ignore-all
+    )
+    # The no-device stand-in fills in ggml's private backend registry struct.
+    target_include_directories(
+      native_ggml_test_module_no_device
+      PRIVATE ${EXECUTORCH_ROOT}/backends/native/third-party/llama.cpp/ggml/src
+    )
+    target_link_libraries(native_ggml_test_module_no_device PRIVATE ggml-base)
+  endif()
+
+  # The engine contract (runtime/engine) on ggml's CPU backend.
+  add_executable(
+    native_ggml_engine_contract_test runtime/engine/test_engine_contract.cpp
+                                     runtime/ggml/ggml_contract_engine.cpp
+  )
+  target_link_libraries(
+    native_ggml_engine_contract_test
+    PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+  )
+  add_dependencies(native_ggml_engine_contract_test native_graph_schema_gen)
+  add_test(NAME native_ggml_engine_contract_test
+           COMMAND native_ggml_engine_contract_test
+  )
+  target_compile_options(
+    native_ggml_engine_contract_test
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
   )
@@ -165,11 +251,62 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
     add_executable(native_batching_test llm/batching/test_native_executor.cpp)
     target_link_libraries(
       native_batching_test PRIVATE native_batching native_ggml_engine
-                                   GTest::gtest_main
+                                   extension_llm_cache GTest::gtest_main
     )
     add_test(NAME native_batching_test COMMAND native_batching_test)
     target_compile_options(
       native_batching_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+  endif()
+
+  # The engine's tests of default behavior on ggml's GPU backend, when one is
+  # built (CUDA or HIP).
+  if(TARGET ggml-cuda OR TARGET ggml-hip)
+    add_executable(
+      native_ggml_engine_gpu_test runtime/ggml/test_ggml_engine.cpp
+    )
+    target_compile_definitions(
+      native_ggml_engine_gpu_test PRIVATE PTN_GGML_TEST_DEVICE_GPU
+    )
+    target_link_libraries(
+      native_ggml_engine_gpu_test
+      PRIVATE native_ggml_engine native_graph_schema ggml extension_llm_cache
+              GTest::gtest_main
+    )
+    add_dependencies(native_ggml_engine_gpu_test native_graph_schema_gen)
+    add_test(NAME native_ggml_engine_gpu_test
+             COMMAND native_ggml_engine_gpu_test
+                     --gtest_filter=GgmlEngineGpuTest.*
+    )
+    target_compile_options(
+      native_ggml_engine_gpu_test
+      PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+              $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+    )
+
+    # The engine contract on the first GPU of ggml's GPU backend.
+    add_executable(
+      native_ggml_engine_contract_gpu_test
+      runtime/engine/test_engine_contract.cpp
+      runtime/ggml/ggml_contract_engine.cpp
+    )
+    target_compile_definitions(
+      native_ggml_engine_contract_gpu_test PRIVATE PTN_GGML_TEST_DEVICE_GPU
+    )
+    target_link_libraries(
+      native_ggml_engine_contract_gpu_test
+      PRIVATE native_ggml_engine native_graph_schema ggml GTest::gtest_main
+    )
+    add_dependencies(
+      native_ggml_engine_contract_gpu_test native_graph_schema_gen
+    )
+    add_test(NAME native_ggml_engine_contract_gpu_test
+             COMMAND native_ggml_engine_contract_gpu_test
+    )
+    target_compile_options(
+      native_ggml_engine_contract_gpu_test
       PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
               $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
     )
@@ -203,6 +340,9 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   # runtime/ggml/BUCK).
   set(_native_exact_only
       topk_*.nan_and_inf_*
+      topk_float.top1_ties*
+      topk_float.top1_vocab_ties_*
+      topk_float.dynamic_top1_*_ties_*
       gelu_float.dynamic_tokens_tanh_f32
       gelu_float.gelu_f32_tanh_approximation_0_f32
       gelu_float.gelu_f32_tanh_boundary_values_0_f32
@@ -250,6 +390,21 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
       --dequantize_weight_only_for_testing
       --gtest_filter=-linear_*:*.quantized_*:elu_float.elu_f32_alpha_*:gdn_*.recurrent_*:${_native_exact_filter}
   )
+  if(GGML_BACKEND_DL)
+    # Beside the backend modules, which an empty backend_dir loads, as an
+    # installed binary is.
+    set(_native_ggml_host_tests
+        native_ggml_engine_test native_ggml_engine_contract_test
+        native_ggml_sample_test
+    )
+    if(TARGET native_batching)
+      list(APPEND _native_ggml_host_tests native_batching_test)
+    endif()
+    set_target_properties(
+      ${_native_ggml_host_tests} PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                            $<1:${NATIVE_GGML_BACKEND_DIR}>
+    )
+  endif()
   target_compile_options(
     native_ggml_sample_test
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
@@ -335,6 +490,9 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       topk_float.nan_and_inf_largest_bf16
       topk_float.nan_and_inf_largest_f16
       topk_float.nan_and_inf_largest_f32
+      topk_float.nan_and_inf_select_bf16
+      topk_float.nan_and_inf_select_f16
+      topk_float.nan_and_inf_select_f32
       topk_float.nan_and_inf_smallest_bf16
       topk_float.nan_and_inf_smallest_f16
       topk_float.nan_and_inf_smallest_f32
@@ -344,9 +502,24 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
       topk_float.router_bf16
       topk_float.router_f16
       topk_float.router_f32
+      topk_float.select_vocab_bf16
+      topk_float.select_vocab_f16
+      topk_float.select_vocab_f32
       topk_float.smallest_bf16
       topk_float.smallest_f16
       topk_float.smallest_f32
+      topk_float.top1_ties_bf16
+      topk_float.top1_ties_f16
+      topk_float.top1_ties_f32
+      topk_float.top1_ties_width_64_bf16
+      topk_float.top1_ties_width_64_f16
+      topk_float.top1_ties_width_64_f32
+      topk_float.top1_vocab_bf16
+      topk_float.top1_vocab_f16
+      topk_float.top1_vocab_f32
+      topk_float.top1_vocab_ties_bf16
+      topk_float.top1_vocab_ties_f16
+      topk_float.top1_vocab_ties_f32
       # CPU engine: mutable buffers are not supported.
       gdn_float.quantized_layer_decode_f32
       gdn_float.quantized_layer_decode_restart_f32

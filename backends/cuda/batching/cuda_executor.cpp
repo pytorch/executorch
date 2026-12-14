@@ -14,6 +14,7 @@
 #include <cctype>
 #include <cinttypes>
 #include <limits>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <unordered_set>
@@ -50,6 +51,11 @@ using llm_batching::Token;
 namespace metadata = ::executorch::extension::llm;
 
 namespace {
+
+const char* storage_name(llm_cache::KVStorage storage) {
+  const auto traits = llm_cache::kv_storage_traits(storage);
+  return traits ? traits->name : "unknown";
+}
 
 bool is_supported_logits_type(::executorch::aten::ScalarType type) {
   using ScalarType = ::executorch::aten::ScalarType;
@@ -526,6 +532,12 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   cfg.capacity =
       static_cast<int>(sequence_layout ? max_context_length : max_cells);
   cfg.kv_dtype = kv_dtype;
+  // A program whose layers store K/V differently names each layer's storage;
+  // its compiled kernels take no other.
+  ET_ASSIGN_OR_RETURN(
+      layer_storage, metadata::read_offgraph_kv_formats(*module));
+  cfg.layer_storage = std::move(layer_storage);
+  cfg.kv_quant_impl = config.kv_quant_impl;
   cfg.max_write = max_step_tokens;
   if (sequence_layout) {
     cfg.max_seqs = static_cast<int>(*declared_seqs);
@@ -537,6 +549,23 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       llm_cache::valid(geometry, cfg),
       InvalidProgram,
       "CudaExecutor: the program's layout is unusable");
+  // The program fixes its storage when it is compiled: a caller's choice
+  // that differs is refused rather than followed.
+  if (config.kv_storage) {
+    const auto requested =
+        llm_cache::full_attention_storage(geometry, *config.kv_storage);
+    for (size_t layer = 0; layer < requested.size(); ++layer) {
+      ET_CHECK_OR_RETURN_ERROR(
+          requested[layer] == cfg.storage_for(layer),
+          InvalidArgument,
+          "CudaExecutor: kv_storage %s asks layer %zu for %s storage, but the "
+          "program stores %s there (fixed when it was compiled)",
+          storage_name(*config.kv_storage),
+          layer,
+          storage_name(requested[layer]),
+          storage_name(cfg.storage_for(layer)));
+    }
+  }
   auto built = llm_cache::CacheFactory::global().build(
       backend_id,
       sequence_layout ? llm_cache::kind::kBatchedSequence

@@ -13,8 +13,8 @@
 
 namespace executorch::extension::llm {
 
-// Executor-private physical slice assembly. Callbacks are synchronous engine
-// operations, also allowing model-independent tests of layout and ownership.
+// Executor-private physical slice assembly. Image encodings are shared by all
+// slices of one prepared input. Both callbacks run on the engine thread.
 class MuseGlimmerMaterializer final {
  public:
   using EncodeImage = std::function<runtime::Result<PreparedMuseGlimmerImage>(

@@ -66,6 +66,7 @@ ops_list_u55=(
     aten::where.self_out
     aten::expand_copy.out
     aten::clamp.out
+    aten::clamp.Tensor_out
     aten::mul.out
     aten::index_select.out
     aten::fmod.Scalar_out
@@ -94,6 +95,7 @@ ops_list_u85=(
     aten::index.Tensor_out
     aten::copy_
     aten::where.self_out
+    dim_order_ops::_clone_dim_order.out
     dim_order_ops::_to_dim_order_copy.out
     "${ops_list_quantized_decomposed[@]}"
 )
