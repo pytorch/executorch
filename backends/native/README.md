@@ -328,6 +328,8 @@ can be enabled together.
 The native runtime requires C++20, a host `flatc`, the vendored FlatBuffers and
 nlohmann JSON headers, and an installed libzip package with the `libzip::zip`
 CMake target. Set `CMAKE_PREFIX_PATH` to the libzip installation if necessary.
+Where a distribution ships libzip's tools apart, such as `libzip-tools` on
+Fedora and CentOS, install them too: libzip's CMake package refers to them.
 Native Vulkan also requires the Vulkan submodules and `glslc`, as described in
 the [Vulkan build instructions](../vulkan/README.md).
 
@@ -486,6 +488,12 @@ Applications link `native_api` and `native_ggml_engine`, then create a
 ExecuTorch with the desired GGML backend (for example, `GGML_CUDA=ON`,
 `GGML_HIP=ON`, or `GGML_METAL=ON`) and set `ptn::GgmlEngineOptions::device` to
 `ptn::GgmlDevice::Gpu`. CPU support is required even when selecting a GPU.
+`GGML_CUDA=ON` needs the CUDA toolkit with cuBLAS and the NVML header
+(`nvml.h`). An application linking a static build gets ggml's GPU libraries
+through `find_package(executorch)`; `test/install` is such an application, to
+build against an install with `CMAKE_PREFIX_PATH` set to its prefix. NCCL is
+off: the engine runs a host on one GPU. A static build with
+`GGML_CUDA_NCCL=ON` also needs NCCL linked into the application.
 
 The ggml runners (`run_hf_llm_ggml`, `ggml_ptn_runner`) share their engine
 flags (`runtime/engine/ggml/GgmlEngineFlags.h`). Engine options that change
