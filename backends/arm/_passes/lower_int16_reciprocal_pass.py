@@ -241,6 +241,14 @@ class LowerInt16ReciprocalPass(ArmPass):
                 )
 
             with graph.inserting_before(node):
+                # The producer can emit -32768, one code below qmin. Its
+                # magnitude would not fit in int16, so clamp first.
+                source = self._op(
+                    graph,
+                    self._CLAMP,
+                    (source, input_qargs.qmin, input_qargs.qmax),
+                    node,
+                )
                 x_i32 = self._op(graph, self._CAST, (source, torch.int32), node)
                 # CLZ of a signed int32: 0 if negative, 32 if zero.
                 sign_clz = self._op(graph, self._CLZ, (x_i32,), node)

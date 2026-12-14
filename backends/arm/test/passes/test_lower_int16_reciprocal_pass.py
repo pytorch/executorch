@@ -98,6 +98,7 @@ def _emulate(
     zero_needs_mask = k < output_qargs.qmax
     bits = pass_cls.INTERMEDIATE_BITS
 
+    codes = codes.clamp(input_qargs.qmin, input_qargs.qmax)
     sign_clz = _clz_i32(codes)
     sign = _table_i8(
         sign_clz, pass_cls.generate_clz_sign_table(0 if zero_needs_mask else 1)
@@ -152,11 +153,12 @@ def test_lower_int16_reciprocal_is_within_one_lsb(saturation_code, input_scale):
     input_qargs = _qargs(input_scale)
     output_qargs = _qargs(1.0 / (saturation_code * _QMAX * input_scale))
     k, _ = LowerInt16ReciprocalPass.lowering_constants(input_qargs, output_qargs)
-    codes = torch.arange(-_QMAX, _QMAX + 1, dtype=torch.int64)
+    # -32768 is one code below qmin; the lowering clamps it to -32767.
+    codes = torch.arange(-_QMAX - 1, _QMAX + 1, dtype=torch.int64)
 
     output = _emulate(codes, input_qargs, output_qargs)
 
-    error = (output - _reference(codes, k)).abs()
+    error = (output - _reference(codes.clamp(-_QMAX, _QMAX), k)).abs()
     assert int(error.max()) <= 1, f"max error {int(error.max())} LSB"
 
 
