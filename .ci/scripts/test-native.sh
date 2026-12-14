@@ -7,7 +7,7 @@
 
 set -euxo pipefail
 
-component="${1:?Usage: test-native.sh <runtime|cpu|ggml-cpu|ggml-cuda|ggml-rocm|ggml-metal|vulkan> [cmake options]}"
+component="${1:?Usage: test-native.sh <runtime|cpu|ggml-cpu|ggml-dl|ggml-cuda|ggml-rocm|ggml-metal|vulkan> [cmake options]}"
 shift
 build_dir="cmake-out/native-${component}"
 # macOS has no nproc.
@@ -52,6 +52,27 @@ case "${component}" in
     # TODO: run the other sample tests once they pass.
     targets+=(run_hf_llm_ggml run_whisper_ggml_cpu native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml)
     test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^native_ggml_sample_test_(act_quant|no_linear)$'
+    ;;
+  ggml-dl)
+    # Its check forces the x86-64 baseline CPU module, libggml-cpu-x64.so.
+    if [[ "$(uname -m)" != "x86_64" ]]; then
+      echo "ggml-dl needs an x86-64 host; this one is $(uname -m)" >&2
+      exit 1
+    fi
+    cmake_args+=(
+      -DEXECUTORCH_BUILD_NATIVE_GGML=ON
+      -DEXECUTORCH_BUILD_NATIVE_LLM_RUNNER=ON
+      -DGGML_NATIVE=OFF
+      -DGGML_BACKEND_DL=ON
+      -DGGML_CPU_ALL_VARIANTS=ON
+      -DEXECUTORCH_BUILD_EXTENSION_LLM=ON
+      -DEXECUTORCH_BUILD_EXTENSION_LLM_RUNNER=ON
+      -DEXECUTORCH_BUILD_EXTENSION_MODULE=ON
+      -DEXECUTORCH_BUILD_EXTENSION_NAMED_DATA_MAP=ON
+      -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON
+    )
+    targets+=(run_hf_llm_ggml native_ggml_engine_test native_batching_test)
+    test_regex='^native_ggml_engine_test$'
     ;;
   ggml-cuda)
     cmake_args+=(
@@ -129,11 +150,15 @@ if [[ -n "${test_regex}" ]]; then
     -R "${test_regex}" --output-on-failure --no-tests=error --timeout 120 \
     | tee "${build_dir}/ctest.log"
   # ctest passes a GoogleTest case that skips. These skip for a reason of the
-  # host, not of the code.
+  # host or the build, not of the code.
   host_skips=(
     # CI's file system keeps the pages the test needs evicted.
     GgmlEngineTest.CompilePrefaultsConstantsReadInPlace
   )
+  if [[ "${component}" == "ggml-dl" ]]; then
+    # It builds CPU modules only; GpuUnavailableOnCpuVariant runs instead.
+    host_skips+=(GgmlEngineTest.UsesAGpuModuleOnCpuVariant)
+  fi
   skipped="$(grep -oE '\[  SKIPPED \] [A-Za-z0-9_/]+\.[A-Za-z0-9_/]+' \
     "${build_dir}/ctest.log" | awk '{print $NF}' | sort -u || true)"
   unexpected="$(grep -vxF -f <(printf '%s\n' "${host_skips[@]}") \
@@ -163,6 +188,7 @@ if [[ "${component}" == ggml* ]]; then
   export FLATC_EXECUTABLE="${FLATC_EXECUTABLE:-${PWD}/${build_dir}/third-party/flatc_ep/bin/flatc}"
   llm_runner="${build_dir}/backends/native/examples/hf_llm/runtime/run_hf_llm_ggml"
   device=gpu
+  glimmer_flags=()
   if [[ "${component}" == "ggml-cpu" ]]; then
     device=cpu
     python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"
@@ -181,8 +207,36 @@ if [[ "${component}" == ggml* ]]; then
       python -m pytest \
       backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
   fi
+  if [[ "${component}" == "ggml-dl" ]]; then
+    device=cpu
+    # The tests are built beside the backend modules, which they load.
+    module_dir="${PWD}/${build_dir}/backends/native/runtime/engine/ggml/ggml/backends"
+    toy_package="${PWD}/${build_dir}/native_batching_toy.ptn"
+    python backends/native/test/llm/batching/export_toy_llm.py "${toy_package}"
+    ET_NATIVE_BATCHING_PTN="${toy_package}" "${module_dir}/native_batching_test" 2>&1 \
+      | tee "${build_dir}/native_batching_test.log"
+    if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
+      echo "native_batching_test skipped a case" >&2
+      exit 1
+    fi
+    grep "load_backend: loaded CPU backend from" "${build_dir}/native_batching_test.log"
+    # A directory holding only the baseline CPU module forces that variant.
+    x64_dir="${PWD}/${build_dir}/ggml_cpu_x64"
+    if [[ ! -f "${module_dir}/libggml-cpu-x64.so" ]]; then
+      echo "ggml-dl built no libggml-cpu-x64.so in ${module_dir}" >&2
+      exit 1
+    fi
+    mkdir -p "${x64_dir}"
+    ln -sf "${module_dir}/libggml-cpu-x64.so" "${x64_dir}/"
+    glimmer_flags=(--runner_flag="--backend_dir=${x64_dir}")
+  fi
   python .ci/scripts/test_native_muse_glimmer.py \
-    --runner "${llm_runner}" --device "${device}"
+    --runner "${llm_runner}" --device "${device}" \
+    ${glimmer_flags[@]+"${glimmer_flags[@]}"} | tee "${build_dir}/muse_glimmer.log"
+  if [[ "${component}" == "ggml-dl" ]]; then
+    grep -F "loaded CPU backend from ${x64_dir}/libggml-cpu-x64.so" \
+      "${build_dir}/muse_glimmer.log"
+  fi
   case "${component}" in
     ggml-cpu | ggml-cuda | ggml-rocm)
       dflash_runner="${PWD}/${build_dir}/backends/native/examples/hf_llm/runtime/run_dflash_ggml"
