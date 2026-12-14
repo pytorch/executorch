@@ -568,16 +568,27 @@ class SdpaVarlenTest(unittest.TestCase):
         ):
             self._run([(0, 2, 0, 130), (2, 9, 1, 9)], hq=hq, hkv=hkv, d=d, t=t)
 
-    def test_head_dim_256_fits_99_kb(self):
-        # At D = 256 the generic kernel takes 32-key tiles, which fit in 99 KB
-        # of shared memory per block; a 64-key one needs more.
-        segments = [(0, 2, 0, 130), (2, 9, 1, 9)]
+    def test_head_dim_256_generic_fits_device(self):
+        # Exercise the default generic tile on both backends. The 99 KiB
+        # emulation and oversized-tile check apply to NVIDIA's SM86/SM89.
+        segments = [(0, 2, 0, 130), (2, 9, 1, 9), (11, 1, 2, 300)]
+        if torch.version.hip is not None:
+            self._run(segments, d=256, t=_GENERIC_T)
+            return
         with shared_memory_capped_at_99_kb():
             self._run(segments, d=256, t=_GENERIC_T)
             with _pinned_tiles(((64, 64, 4, 2), (64, 4, 2))), self.assertRaises(
                 OutOfResources
             ):
                 self._run(segments, d=256, t=_GENERIC_T)
+
+    def test_head_dim_256_decode_fits_device(self):
+        segments = [(0, 1, 1, 300), (1, 1, 0, 400)]
+        if torch.version.hip is not None:
+            self._run(segments, d=256)
+        else:
+            with shared_memory_capped_at_99_kb():
+                self._run(segments, d=256)
 
     def test_graph_replay_reads_new_lengths(self):
         torch.manual_seed(1)
@@ -1076,6 +1087,36 @@ def _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows, tiles=None):
     return want
 
 
+class SdpaVarlenTileRoutingTest(unittest.TestCase):
+    def test_q4_generic_tiles(self):
+        generic_tiles = sdpa_varlen_module._generic_tiles
+        wide, narrow = (256, 32, 8, 1), (64, 64, 4, 2)
+        d256 = (64, 32, 4, 2)
+        for hip, q4 in ((None, (wide, narrow)), ("7.2", (narrow,))):
+            with self.subTest(hip=hip), mock.patch.object(torch.version, "hip", hip):
+                for d in (32, 64, 128):
+                    self.assertEqual(generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, d), q4)
+                self.assertEqual(generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, 256), (d256,))
+                self.assertEqual(generic_tiles(KV_FORMAT_BF16, 128), (narrow,))
+                self.assertEqual(
+                    generic_tiles(KV_FORMAT_BF16, 128, True), (narrow, d256)
+                )
+
+    def test_decode_tiles(self):
+        decode_tiles = sdpa_varlen_module._decode_tiles
+        for hip in (None, "7.2"):
+            with self.subTest(hip=hip), mock.patch.object(torch.version, "hip", hip):
+                self.assertEqual(decode_tiles(KV_FORMAT_BF16, 128), ((64, 4, 2),))
+                self.assertEqual(decode_tiles(KV_FORMAT_BF16, 256), ((64, 4, 2),))
+                self.assertEqual(
+                    decode_tiles(KV_FORMAT_Q4_GS32_ZPF16, 128),
+                    ((32, 4, 3), (64, 4, 3)),
+                )
+                self.assertEqual(
+                    decode_tiles(KV_FORMAT_Q4_GS32_ZPF16, 256), ((32, 4, 3),)
+                )
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
     """q4_gs32_zpf16 storage decodes each tile to the BF16 values its rows hold and
@@ -1366,11 +1407,9 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             )
 
     def test_compile_times_the_candidate_tiles(self):
-        # Inside AOTI compile's launch-parameter timing, a prompt step times the
-        # candidate tiles of each pass, the BF16 scratch's and q4_gs32_zpf16's, on one
-        # prompt segment over the first _TIMING_KEYS rows of their storage (not
-        # its declared size), then runs the faster. The prompt is the scratch
-        # segment, so its rows are BF16's at the scratch's pick.
+        # In a prompt step each pass with two candidates is timed on one
+        # segment over the first _TIMING_KEYS storage rows, then runs the
+        # faster tile. The output here always comes from the scratch.
         torch.manual_seed(36)
         rows, d = 2 * sdpa_varlen_module._TIMING_KEYS, 128
         packed = [
@@ -1389,13 +1428,19 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             wraps=sdpa_varlen_module._random_like,
         ) as timing_storage, autotune_launch_params() as stats:
             got = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
-        scratch, storage = stats.picks
+        scratch, *storage = stats.picks
         self.assertEqual(set(scratch.times_us), {0, 1})
-        self.assertEqual(set(storage.times_us), {0, 1})
         keys = sdpa_varlen_module._TIMING_KEYS
+        timing_shapes = [(keys, 1, 2, d)] * 2
+        packed_tiles = sdpa_varlen_module._generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, d)
+        if len(packed_tiles) > 1:
+            (packed_pick,) = storage
+            self.assertEqual(set(packed_pick.times_us), set(range(len(packed_tiles))))
+            timing_shapes += [(keys, 1, 2, 80)] * len(packed_tiles)
+        else:
+            self.assertEqual(storage, [])
         self.assertEqual(
-            [tuple(c.args[1]) for c in timing_storage.call_args_list],
-            [(keys, 1, 2, d)] * 2 + [(keys, 1, 2, 80)] * 2,
+            [tuple(c.args[1]) for c in timing_storage.call_args_list], timing_shapes
         )
         tiles = sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d, True)
         decode = sdpa_varlen_module._decode_tiles(KV_FORMAT_Q4_GS32_ZPF16, d)[0]
