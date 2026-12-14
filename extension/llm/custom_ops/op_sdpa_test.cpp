@@ -12,6 +12,7 @@
 #include <random>
 
 #include <executorch/extension/llm/custom_ops/op_sdpa.h>
+#include <executorch/extension/llm/custom_ops/row_exact_sdpa.h>
 
 #include <executorch/kernels/test/TestUtil.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
@@ -925,6 +926,206 @@ TEST_F(CustomSdpaTest, RejectsOutputValueDtypeMismatch) {
           /*is_causal=*/false,
           std::nullopt,
           output));
+}
+
+TEST(RowExactSdpaScopeTest, ScopesNestAndRestoreOnExit) {
+  using executorch::extension::llm::RowExactSdpaScope;
+  EXPECT_FALSE(RowExactSdpaScope::active());
+  {
+    RowExactSdpaScope outer;
+    {
+      RowExactSdpaScope inner;
+      EXPECT_TRUE(RowExactSdpaScope::active());
+    }
+    EXPECT_TRUE(RowExactSdpaScope::active());
+  }
+  EXPECT_FALSE(RowExactSdpaScope::active());
+}
+
+namespace {
+constexpr int32_t kRowExactHeads = 2;
+constexpr int32_t kRowExactHeadSize = 32;
+constexpr int32_t kRowExactRowSize = kRowExactHeads * kRowExactHeadSize;
+constexpr int32_t kRowExactCacheSize = 528;
+
+template <typename T>
+std::vector<T> random_values(int64_t count, uint32_t seed) {
+  std::mt19937 gen(seed);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  std::vector<T> values(count);
+  for (T& x : values) {
+    x = T(dist(gen));
+  }
+  return values;
+}
+
+std::vector<int8_t>
+random_int8_values(int64_t count, uint32_t seed, int32_t low, int32_t high) {
+  std::mt19937 gen(seed);
+  std::uniform_int_distribution<int32_t> dist(low, high);
+  std::vector<int8_t> values(count);
+  for (int8_t& x : values) {
+    x = static_cast<int8_t>(dist(gen));
+  }
+  return values;
+}
+
+std::vector<float> random_scales(int64_t count, uint32_t seed) {
+  std::mt19937 gen(seed);
+  std::uniform_real_distribution<float> dist(0.005f, 0.05f);
+  std::vector<float> values(count);
+  for (float& x : values) {
+    x = dist(gen);
+  }
+  return values;
+}
+
+template <typename T>
+std::vector<T> rows_of(
+    const std::vector<T>& data,
+    int32_t first_row,
+    int32_t rows,
+    int32_t row_size) {
+  return std::vector<T>(
+      data.begin() + first_row * row_size,
+      data.begin() + (first_row + rows) * row_size);
+}
+
+std::vector<uint8_t> tensor_bytes(const executorch::aten::Tensor& t) {
+  const auto* data = static_cast<const uint8_t*>(t.const_data_ptr());
+  return std::vector<uint8_t>(data, data + t.nbytes());
+}
+
+// run_sdpa(start_pos, rows) returns the output bytes of a causal call on query
+// rows [start_pos, start_pos + rows). Comparing bytes tells -0.0 from +0.0.
+// The start positions cover short prefixes and prefixes on both sides of the
+// kernel's 512-key KV block.
+template <typename RunSdpa>
+void expect_row_exact_calls_match_single_row_calls(const RunSdpa& run_sdpa) {
+  const executorch::extension::llm::RowExactSdpaScope row_exact;
+  std::vector<int32_t> start_positions;
+  for (int32_t start_pos = 0; start_pos < 8; ++start_pos) {
+    start_positions.push_back(start_pos);
+  }
+  for (int32_t start_pos = 500; start_pos < 514; ++start_pos) {
+    start_positions.push_back(start_pos);
+  }
+  for (const int32_t rows : {2, 3, 8}) {
+    for (const int32_t start_pos : start_positions) {
+      SCOPED_TRACE(
+          ::testing::Message()
+          << "rows=" << rows << " start_pos=" << start_pos);
+      std::vector<uint8_t> single_rows;
+      for (int32_t row = 0; row < rows; ++row) {
+        const std::vector<uint8_t> single = run_sdpa(start_pos + row, 1);
+        single_rows.insert(single_rows.end(), single.begin(), single.end());
+      }
+      EXPECT_EQ(run_sdpa(start_pos, rows), single_rows);
+    }
+  }
+}
+
+template <executorch::aten::ScalarType DTYPE>
+void test_row_exact_calls_match_single_row_calls(
+    executorch::runtime::KernelRuntimeContext& context) {
+  using CTYPE = typename TensorFactory<DTYPE>::ctype;
+  TensorFactory<DTYPE> tf;
+  const std::vector<int32_t> cache_sizes = {
+      1, kRowExactCacheSize, kRowExactHeads, kRowExactHeadSize};
+  constexpr int64_t kCacheValues = kRowExactCacheSize * kRowExactRowSize;
+  const std::vector<CTYPE> query = random_values<CTYPE>(kCacheValues, 0);
+  const auto key = tf.make(cache_sizes, random_values<CTYPE>(kCacheValues, 1));
+  const auto value =
+      tf.make(cache_sizes, random_values<CTYPE>(kCacheValues, 2));
+
+  const auto run_sdpa = [&](int32_t start_pos, int32_t rows) {
+    auto output = tf.zeros({1, rows, kRowExactHeads, kRowExactHeadSize});
+    torch::executor::native::custom_sdpa_out(
+        context,
+        tf.make(
+            {1, rows, kRowExactHeads, kRowExactHeadSize},
+            rows_of(query, start_pos, rows, kRowExactRowSize)),
+        key,
+        value,
+        start_pos,
+        std::nullopt,
+        /*dropout_p=*/0.0,
+        /*is_causal=*/true,
+        std::nullopt,
+        output);
+    return tensor_bytes(output);
+  };
+  expect_row_exact_calls_match_single_row_calls(run_sdpa);
+}
+} // namespace
+
+TEST_F(CustomSdpaTest, RowExactFloatCallsMatchSingleRowCalls) {
+  test_row_exact_calls_match_single_row_calls<
+      executorch::aten::ScalarType::Float>(context_);
+}
+
+TEST_F(CustomSdpaTest, RowExactBFloat16CallsMatchSingleRowCalls) {
+  test_row_exact_calls_match_single_row_calls<
+      executorch::aten::ScalarType::BFloat16>(context_);
+}
+
+TEST_F(CustomSdpaTest, RowExactInt8CallsMatchSingleRowCalls) {
+  TensorFactory<executorch::aten::ScalarType::Char> tf_int8;
+  TensorFactory<executorch::aten::ScalarType::Float> tf_float;
+  const std::vector<int32_t> cache_sizes = {
+      1, kRowExactCacheSize, kRowExactHeads, kRowExactHeadSize};
+  const std::vector<int32_t> cache_param_sizes = {
+      1, kRowExactCacheSize, kRowExactHeads, 1};
+  constexpr int64_t kCacheValues = kRowExactCacheSize * kRowExactRowSize;
+  constexpr int64_t kCacheParams = kRowExactCacheSize * kRowExactHeads;
+  const std::vector<int8_t> query =
+      random_int8_values(kCacheValues, 0, -128, 127);
+  const std::vector<int8_t> query_zero_points =
+      random_int8_values(kCacheParams, 1, -8, 8);
+  const std::vector<float> query_scales = random_scales(kCacheParams, 2);
+  const auto key =
+      tf_int8.make(cache_sizes, random_int8_values(kCacheValues, 3, -128, 127));
+  const auto key_zero_points = tf_int8.make(
+      cache_param_sizes, random_int8_values(kCacheParams, 4, -8, 8));
+  const auto key_scales =
+      tf_float.make(cache_param_sizes, random_scales(kCacheParams, 5));
+  const auto value =
+      tf_int8.make(cache_sizes, random_int8_values(kCacheValues, 6, -128, 127));
+  const auto value_zero_points = tf_int8.make(
+      cache_param_sizes, random_int8_values(kCacheParams, 7, -8, 8));
+  const auto value_scales =
+      tf_float.make(cache_param_sizes, random_scales(kCacheParams, 8));
+
+  const auto run_sdpa = [&](int32_t start_pos, int32_t rows) {
+    const std::vector<int32_t> param_sizes = {1, rows, kRowExactHeads, 1};
+    auto output = tf_float.zeros({1, rows, kRowExactHeads, kRowExactHeadSize});
+    torch::executor::native::custom_quantized_sdpa_out(
+        context_,
+        tf_int8.make(
+            {1, rows, kRowExactHeads, kRowExactHeadSize},
+            rows_of(query, start_pos, rows, kRowExactRowSize)),
+        key,
+        value,
+        start_pos,
+        std::nullopt,
+        /*dropout_p=*/0.0,
+        /*is_causal=*/true,
+        std::nullopt,
+        tf_int8.make(
+            param_sizes,
+            rows_of(query_zero_points, start_pos, rows, kRowExactHeads)),
+        tf_float.make(
+            param_sizes,
+            rows_of(query_scales, start_pos, rows, kRowExactHeads)),
+        key_zero_points,
+        key_scales,
+        value_zero_points,
+        value_scales,
+        false,
+        output);
+    return tensor_bytes(output);
+  };
+  expect_row_exact_calls_match_single_row_calls(run_sdpa);
 }
 
 TEST(OpScaledDotProductAttentionTest, CorrectnessTest_51) {
