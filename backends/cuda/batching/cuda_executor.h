@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <executorch/backends/cuda/batching/step_plan.h>
@@ -236,10 +237,17 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   llm_cache::BatchControl& cache_control() {
     return *ctl_;
   }
+  // Limits the cache's column growth on admission, for a caller that pairs
+  // this executor's sessions with another cache's
+  // (CudaKVCache::set_max_growth_columns).
+  void set_max_growth_kv_columns(int max_columns) {
+    kv_->set_max_growth_columns(max_columns);
+  }
 
   // The cache's pool usage, for memory reporting.
   OffGraphKVMetrics kv_metrics() const;
-
+  // Sequence-layout counters; read between executes, on the engine thread.
+  CudaGraphMetrics graph_metrics(std::string_view method) const;
   // Every method, narrowest first, with how many forwards it ran. Read it
   // between executes, not while one runs.
   std::vector<ForwardMethodCalls> method_calls() const;
@@ -285,7 +293,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   llm_cache::InstallGuard install_guard_;
   std::unique_ptr<::executorch::extension::Module> module_;
   llm_cache::BatchControl* const ctl_;
-  const CudaKVCache* const kv_;
+  CudaKVCache* const kv_;
   std::string backend_id_;
   std::int32_t vocab_size_;
   int max_session_tokens_;
