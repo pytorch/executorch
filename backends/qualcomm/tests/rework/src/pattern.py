@@ -27,6 +27,7 @@ from executorch.backends.qualcomm.serialization.qc_schema import (
     QnnExecuTorchBackendType,
 )
 from executorch.backends.qualcomm.tests.rework.conftest import (
+    calibrate,
     check_exception,
     EXCEPTION_FROM_PASSES,
 )
@@ -4323,6 +4324,8 @@ class FuseBatchNormWithConv:
                     continue
                 m.running_mean.uniform_(-2, 2)
                 m.running_var.uniform_(1e-3, 1e-2)
+                m.weight.uniform_(0.5, 2)
+                m.bias.uniform_(-1, 1)
         return module
 
     @staticmethod
@@ -4356,6 +4359,11 @@ class FuseBatchNormWithConv:
         )
         for msg, module, shape, conv_count in cases:
             with subtests.test(msg=msg):
+                if (
+                    backend_type == QnnExecuTorchBackendType.kLpaiBackend
+                    and isinstance(module, FuseBatchNormWithConv._Conv3dBn)
+                ):
+                    pytest.skip("LPAI quantizer has no aten.conv3d.default annotation")
                 gm = pass_pipeline.lower_edge_ep(
                     module=FuseBatchNormWithConv._seed_batch_norms(module),
                     sample_input=(torch.randn(*shape),),
@@ -4394,6 +4402,11 @@ class FuseBatchNormWithConv:
                 (1, 4, 8, 8),
             ),
             (
+                "conv_transpose2d_bn_equal_channels",
+                FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=8),
+                (1, 8, 8, 8),
+            ),
+            (
                 "conv_transpose2d_bn_no_bias",
                 FuseBatchNormWithConv._ConvTranspose2dBn(cin=8, cout=4, bias=False),
                 (1, 8, 8, 8),
@@ -4421,21 +4434,52 @@ class FuseBatchNormWithConv:
         )
         for msg, module, shape in transpose_cases:
             with subtests.test(msg=msg):
+                if (
+                    backend_type == QnnExecuTorchBackendType.kLpaiBackend
+                    and isinstance(module, FuseBatchNormWithConv._ConvTranspose3dBn)
+                ):
+                    pytest.skip(
+                        "LPAI quantizer has no aten.conv_transpose3d.input annotation"
+                    )
+                if quantizer is not None and module.conv.groups > 1:
+                    pytest.skip(
+                        "torchao prepare_pt2e cannot fold grouped ConvTranspose "
+                        "weights with BatchNorm's per-output-channel scale"
+                    )
                 sample_input = (torch.randn(*shape),)
                 module = FuseBatchNormWithConv._seed_batch_norms(module)
-                expected = module(*sample_input)
+                if quantizer is None:
+                    expected = module(*sample_input)
+                else:
+                    with calibrate(module, [sample_input], quantizer) as quantized:
+                        module = quantized
+                    assertions.assert_target_count_at_least(
+                        module,
+                        torch.ops.quantized_decomposed.quantize_per_tensor.default,
+                        1,
+                    )
+                    assertions.assert_target_count_at_least(
+                        module,
+                        torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+                        1,
+                    )
                 edge_ep = pass_pipeline.lower_edge_ep(
                     module=module,
                     sample_input=sample_input,
                     target_pass=target_pass,
                     backend_type=backend_type,
                     compile_spec=compile_spec,
-                    quantizer=quantizer,
+                    quantizer=None,
                 )
                 gm = edge_ep.graph_module
                 assertions.assert_no_target(gm, FuseBatchNormWithConv._BN_OPS)
                 assertions.assert_target_count(gm, conv, 1)
-                torch.testing.assert_close(edge_ep.module()(*sample_input), expected)
+                # FoldQDQ removes activation rounding before this pass, so PTQ
+                # checks structure; only the FP pipeline has an eager oracle.
+                if quantizer is None:
+                    torch.testing.assert_close(
+                        edge_ep.module()(*sample_input), expected
+                    )
 
 
 class FuseConsecutiveCast:
