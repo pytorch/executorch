@@ -2397,3 +2397,56 @@ class PerChannelEndToEndTest(unittest.TestCase):
         # 0.34 relative RMS off the float model, where its convert_pt2e model
         # is 0.01. The per-tensor linear in PerTensorRequantEndToEndTest
         # tracks float.
+
+
+class SplitGruEndToEndTest(unittest.TestCase):
+    """cadence::split_gru fuses into the W8A32 kernel, or lowers as two GRUs."""
+
+    class SplitGruModel(torch.nn.Module):
+        def __init__(self, input_size: int, hidden_size: int) -> None:
+            super().__init__()
+            self.grus = torch.nn.ModuleList(
+                torch.nn.GRU(input_size // 2, hidden_size // 2, batch_first=True)
+                for _ in range(2)
+            )
+
+        def forward(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+            params = [
+                p
+                for gru in self.grus
+                for p in (
+                    gru.weight_ih_l0,
+                    gru.weight_hh_l0,
+                    gru.bias_ih_l0,
+                    gru.bias_hh_l0,
+                )
+            ]
+            return torch.ops.cadence.split_gru(x, h, *params)
+
+    def _lower(
+        self, seq_len: int
+    ) -> tuple[torch.fx.GraphModule, torch.nn.Module, tuple[torch.Tensor, ...]]:
+        torch.manual_seed(0)
+        model = self.SplitGruModel(16, 16).eval()
+        inputs = (torch.randn(1, seq_len, 16), torch.randn(1, 1, 16))
+        fused = compiler.quantize_pt2(model, inputs, CadenceW8A32MixedQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+        return gm, model, inputs
+
+    def _targets(self, gm: torch.fx.GraphModule) -> list[str]:
+        return [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+
+    def test_single_frame_fuses(self) -> None:
+        gm, _, _ = self._lower(seq_len=1)
+        targets = self._targets(gm)
+        self.assertTrue(
+            any("cadence.quantized_w8a32_split_gru" in t for t in targets), targets
+        )
+        self.assertFalse(any("cadence.split_gru" in t for t in targets), targets)
+
+    def test_unfused_split_gru_lowers_as_float_grus(self) -> None:
+        # seq_len 3 is outside the fused kernel's single-frame contract.
+        gm, model, inputs = self._lower(seq_len=3)
+        targets = self._targets(gm)
+        self.assertFalse(any("split_gru" in t for t in targets), targets)
+        torch.testing.assert_close(gm(*inputs), model(*inputs), rtol=1e-4, atol=1e-5)
