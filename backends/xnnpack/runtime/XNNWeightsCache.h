@@ -48,9 +48,9 @@ struct PackedDataMeta {
   // entries so the next init reuses the saved file instead of re-packing.
   bool from_load{false};
   // True once a second kernel packed under this name with different bytes:
-  // the name does not tell the two apart, so look_up treats it as a miss
-  // while any runtime still holds the entry, and save_packed_index leaves it
-  // out of the file. Nodes under a conflicted name pack unnamed. An entry
+  // the name does not tell the two apart, so look_up treats it as a miss for
+  // as long as the entry lives, and save_packed_index leaves it out of the
+  // file. Nodes under a conflicted name pack unnamed. An entry
   // packed in this process goes with its last runtime, and the next compile
   // re-detects the conflict the same way. An entry loaded from the cache file
   // outlives its runtimes, so its name stays retired until the process ends:

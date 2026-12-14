@@ -737,11 +737,12 @@ size_t XNNWeightsCache::look_up_or_insert(
     // own (deconvolution, before XNNPACK looked its weights up first) takes
     // the returned offset as final, so this packing is stored, but unnamed;
     // the earlier operators keep the packing they hold.
-    // The name is retired: it misses while any runtime holds the entry and
-    // stays out of the index this process writes, so a later load cannot hand
-    // one node the other's packing. A name already in a loaded file remains
-    // there until the file is rewritten; a later load re-detects the conflict
-    // on the first packing under it. The packing that reserved space before
+    // The name is retired (see PackedDataMeta::conflicted): it misses for as
+    // long as the entry lives and stays out of the index this process writes,
+    // so a later load cannot hand one node the other's packing. A name
+    // already in a loaded file remains there until the file is rewritten; a
+    // later load re-detects the conflict when such an operator packs under it
+    // again. The packing that reserved space before
     // this call keeps the heap reason it was booked under; later packings
     // under the name are booked as ConflictedName. This packing's bytes stay
     // in the cache file as dead space once the runtime holding it is gone.

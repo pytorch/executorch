@@ -877,7 +877,11 @@ TEST_F(XNNWeightsCacheTest, UnnamedPackingStaysOutOfCacheFile) {
     Result<const uint8_t*> bias = cache.load_unpacked_data("bias");
     ASSERT_TRUE(bias.ok());
     ASSERT_NE(packUnder(provider, bias.get(), 1), SIZE_MAX);
+    // XNNPACK looks a kernel up before it packs it; the miss on a kernel
+    // without a name sends the packing to heap.
     std::array<uint8_t, 64> inline_kernel{};
+    xnn_weights_cache_look_up_key inline_key = keyFor(inline_kernel.data());
+    ASSERT_EQ(provider->look_up(provider->context, &inline_key), SIZE_MAX);
     ASSERT_NE(packUnder(provider, inline_kernel.data(), 2), SIZE_MAX);
     Result<std::vector<std::string>> finalized = cache.finalize_for_runtime();
     ASSERT_TRUE(finalized.ok());
