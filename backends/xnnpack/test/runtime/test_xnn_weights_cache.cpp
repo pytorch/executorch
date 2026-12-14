@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <xnnpack.h>
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <fstream>
@@ -641,6 +642,47 @@ TEST_F(XNNWeightsCacheTest, LookUpOrInsertStoresMismatchedPackingApart) {
   ASSERT_NE(third_offset, second_offset);
   ASSERT_EQ(provider->look_up(provider->context, &first_key), SIZE_MAX);
   ASSERT_TRUE(cache.finalize_for_runtime().ok());
+}
+
+// A runtime that finds a conflict runs on its own unnamed packing, so it holds
+// no reference on the retired entry: the entry goes with the runtimes that use
+// it, and the name packs again after that. A runtime that also uses the
+// retired entry keeps its reference.
+TEST_F(XNNWeightsCacheTest, ConflictLeavesRetiredEntryToItsUsers) {
+  XNNWeightsCache cache;
+  xnn_weights_cache_provider* provider = cache.get();
+  auto pack_weight = [&](uint8_t fill) {
+    Result<const uint8_t*> kernel = cache.load_unpacked_data("weight");
+    ASSERT_TRUE(kernel.ok());
+    ASSERT_NE(packUnder(provider, kernel.get(), fill), SIZE_MAX);
+  };
+
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  pack_weight(1);
+  Result<std::vector<std::string>> holder = cache.finalize_for_runtime();
+  ASSERT_TRUE(holder.ok());
+  ASSERT_EQ(holder.get(), std::vector<std::string>{"weight"});
+
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  pack_weight(2);
+  Result<std::vector<std::string>> finder = cache.finalize_for_runtime();
+  ASSERT_TRUE(finder.ok());
+  ASSERT_EQ(finder.get().size(), 1u);
+  ASSERT_NE(finder.get()[0], "weight");
+
+  ASSERT_EQ(cache.delete_packed_data(holder.get()), Error::Ok);
+  ASSERT_EQ(cache.get_packed_data_names(), finder.get());
+
+  // The same runtime packs the name and then conflicts with it.
+  cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  pack_weight(3);
+  pack_weight(4);
+  Result<std::vector<std::string>> both = cache.finalize_for_runtime();
+  ASSERT_TRUE(both.ok());
+  ASSERT_EQ(both.get().size(), 2u);
+  ASSERT_NE(
+      std::find(both.get().begin(), both.get().end(), "weight"),
+      both.get().end());
 }
 
 // A packing stored without a name belongs to the runtime that packed it. Its

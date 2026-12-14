@@ -682,6 +682,23 @@ size_t XNNWeightsCache::look_up_or_insert(
     const xnn_weights_cache_look_up_key* cache_key,
     void* ptr,
     size_t size) {
+  auto entry = context->unpacked_data_to_name_.find(cache_key->kernel);
+  std::string weight_bias_name;
+  auto existing = context->name_to_packed_data_metadata_.end();
+  if (entry != context->unpacked_data_to_name_.end()) {
+    weight_bias_name = entry->second;
+    if (cache_key->bias != nullptr) {
+      auto bias_entry = context->unpacked_data_to_name_.find(cache_key->bias);
+      if (bias_entry != context->unpacked_data_to_name_.end()) {
+        weight_bias_name.append(bias_entry->second);
+      }
+    }
+    existing = context->name_to_packed_data_metadata_.find(weight_bias_name);
+  }
+  const bool held_by_current_runtime =
+      existing != context->name_to_packed_data_metadata_.end() &&
+      existing->second.in_current_runtime;
+
   size_t offset = context->look_up(context, cache_key);
   // This look_up belongs to a packing that already has its space.
   context->last_lookup_seed_mismatch_ = false;
@@ -706,7 +723,6 @@ size_t XNNWeightsCache::look_up_or_insert(
   context->packed_data_ptrs_.push_back(ptr);
   context->packed_data_sizes_.push_back(size);
 
-  auto entry = context->unpacked_data_to_name_.find(cache_key->kernel);
   if (entry == context->unpacked_data_to_name_.end()) {
     ET_LOG(
         Info,
@@ -714,15 +730,6 @@ size_t XNNWeightsCache::look_up_or_insert(
         "this will add new cache entries for packed data and may affect performance.");
     return context->insert_unnamed(next_offset, size, cache_key->seed);
   }
-  std::string weight_bias_name = entry->second;
-  if (cache_key->bias != nullptr) {
-    auto bias_entry = context->unpacked_data_to_name_.find(cache_key->bias);
-    if (bias_entry != context->unpacked_data_to_name_.end()) {
-      weight_bias_name.append(bias_entry->second);
-    }
-  }
-
-  auto existing = context->name_to_packed_data_metadata_.find(weight_bias_name);
   if (offset != SIZE_MAX) {
     // The name maps to different packed bytes: XNNPACK packed something with
     // this kernel that its cache name does not capture, so the name cannot
@@ -744,6 +751,9 @@ size_t XNNWeightsCache::look_up_or_insert(
         "packing and retiring the name",
         weight_bias_name.c_str());
     existing->second.conflicted = true;
+    // The look_up above marked the entry as used by this runtime, which runs
+    // on the unnamed packing instead.
+    existing->second.in_current_runtime = held_by_current_runtime;
     return context->insert_unnamed(next_offset, size, cache_key->seed);
   }
   if (existing != context->name_to_packed_data_metadata_.end() &&
