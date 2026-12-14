@@ -195,11 +195,12 @@ if [[ "${component}" == ggml* ]]; then
         dflash_tests+=(backends/native/examples/hf_llm/test_export_dflash.py)
       fi
       if [[ "${component}" == "ggml-rocm" ]]; then
-        # Until HIP runs DFlash2's top-k selector on the device, its ARGSORT
-        # may run on the CPU, only in runs that report a top-k above 1.
+        # Golden draft-sample checks select with exact_topk_for_testing, whose
+        # whole-row ARGSORT HIP runs on the CPU; only those runs may place it
+        # there.
         dflash_env+=(
-          GGML_GPU_ONLY_TOP_K_CPU_OPS=ARGSORT
-          "GGML_GPU_ONLY_TOP_K_CPU_OPS_NOTE=DFlash2's top-k selector has no HIP kernel for its row size yet"
+          GGML_GPU_ONLY_SAMPLE_CPU_OPS=ARGSORT
+          "GGML_GPU_ONLY_SAMPLE_CPU_OPS_NOTE=exact_topk_for_testing (golden draft samples) argsorts whole rows on the CPU on HIP"
         )
       fi
       allowed_log="${PWD}/${build_dir}/ggml_gpu_only_allowed.log"
