@@ -91,6 +91,12 @@ table DeviceHasNaxNode {
     out: Vid (required);
 }
 
+// 1 unless the process sets ET_MLX_ENABLE_HELION_LINEAR_KERNELS=0: whether
+// linears run the Helion kernels their program carries.
+table HelionLinearKernelsEnabledNode {
+    out: Vid (required);
+}
+
 table ItemIntNode {
     x: Tid (required);
     out: Vid (required);
@@ -1237,7 +1243,8 @@ union OpNode {
     FlipNode,
     CummaxNode,
     ScatterNode,
-    DeviceHasNaxNode
+    DeviceHasNaxNode,
+    HelionLinearKernelsEnabledNode
     // BC: Add new op nodes here (append only)
 }
 

@@ -205,6 +205,7 @@ class AtemToolCallDetector:
 
     def __init__(self):
         self._next_index = 0
+        self.emitted_names: list[tuple[str, str]] = []
 
     def detect_and_parse(
         self, text: str, tools: dict, *, finish_reason=None, truncated=False
@@ -262,6 +263,8 @@ class AtemToolCallDetector:
             cursor = invocation.end
             name = invocation.name
             if name not in tools:
+                # Retain the name.name -> name fallback even under --preserve-tool-names
+                # so Muse Glimmer 1.0's qualified-name prior still resolves when unambiguous.
                 matches = [key for key in tools if wire_tool_name(key) == name]
                 if len(matches) == 1:
                     name = matches[0]
@@ -276,6 +279,7 @@ class AtemToolCallDetector:
                     raise ValueError("Duplicate parameter")
                 args[key] = text[begin:stop]
             args = schema.coerce_arguments(name, args, budget=budget)
+            self.emitted_names.append((invocation.name, name))
             calls.append(self._make_item(name, args, tools))
         if "atem:" in text[cursor:end].replace("</atem:function_calls>", ""):
             raise ToolOutputError("Malformed invocation in closed ATEM block")

@@ -4,12 +4,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
 import unittest
 from unittest.mock import MagicMock
 
 import torch
 
+from executorch.examples.models.llama.llama_transformer import construct_transformer
+from executorch.examples.models.llama.model_args import ModelArgs
 from executorch.extension.llm.export.builder import DType, LLMEdgeManager
 
 
@@ -88,8 +89,8 @@ class TestLLMEdgeManager(unittest.TestCase):
         # Check first element (tokens dimension)
         self.assertIsInstance(result[0], dict)
         self.assertIn(1, result[0])
-        # max is max_seq_len - 1 due to export limitation
-        self.assertEqual(result[0][1].max, self.max_seq_len - 1)
+        self.assertEqual(result[0][1].max, self.max_seq_len)
+        self.assertEqual(manager.metadata["get_max_seq_len"], result[0][1].max)
 
         # Check second element (input_pos dimension)
         self.assertIsInstance(result[1], dict)
@@ -97,6 +98,49 @@ class TestLLMEdgeManager(unittest.TestCase):
         self.assertIsInstance(result[1]["input_pos"], dict)
         self.assertIn(0, result[1]["input_pos"])
         self.assertEqual(result[1]["input_pos"][0], 1)
+
+    @torch.no_grad()
+    def test_cached_export_accepts_full_context_prefill(self) -> None:
+        torch.manual_seed(17)
+        args = ModelArgs(
+            dim=32,
+            hidden_dim=64,
+            n_heads=4,
+            n_kv_heads=2,
+            n_layers=1,
+            head_dim=8,
+            vocab_size=97,
+            max_batch_size=1,
+            max_seq_len=8,
+            max_context_len=8,
+            use_kv_cache=True,
+            enable_dynamic_shape=True,
+            generate_full_logits=True,
+        )
+        model = construct_transformer(args).eval()
+        manager = LLMEdgeManager(
+            model=model,
+            modelname="full_context_prefill",
+            max_seq_len=8,
+            use_kv_cache=True,
+            enable_dynamic_shape=True,
+            example_inputs=(
+                torch.ones(1, 3, dtype=torch.long),
+                {"input_pos": torch.tensor([0])},
+            ),
+        )
+        tokens = torch.randint(3, 97, (1, 8))
+        options = {"input_pos": torch.tensor([0])}
+        expected = model(tokens, options)
+        exported = manager._export()
+        self.assertEqual(manager.metadata["get_max_seq_len"], 8)
+        token_name = exported.graph_signature.user_inputs[0]
+        token_input = next(
+            node for node in exported.graph.nodes if node.name == token_name
+        )
+        token_dim = token_input.meta["val"].shape[1].node.expr
+        self.assertEqual(int(exported.range_constraints[token_dim].upper), 8)
+        torch.testing.assert_close(exported.module()(tokens, options), expected)
 
     def test_get_dynamic_shape_with_dynamic_shape_disabled(self) -> None:
         """Test _get_dynamic_shape when enable_dynamic_shape=False."""
