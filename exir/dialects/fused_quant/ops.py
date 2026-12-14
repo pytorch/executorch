@@ -9,6 +9,9 @@ import dataclasses
 from collections.abc import Sequence
 from typing import Callable, cast, Generic, Optional, TypeVar, Union
 
+# Registers the torch.ops.quantized_decomposed.* ops (quantize/dequantize
+# per_tensor/per_channel) used by QuantParamsStruct.
+import executorch.exir._quantized_decomposed  # noqa: F401
 import torch
 
 # Registers torch.ops.torchao.(de)quantize_affine used by QuantParamsStruct.
@@ -19,10 +22,6 @@ from executorch.exir.dialects.fused_quant.ops_utils import (
 )
 from executorch.exir.pass_base import ProxyValue
 from torch import fx
-
-# Importing this registers the torch.ops.quantized_decomposed.* ops
-# (quantize/dequantize per_tensor/per_channel) used by QuantParamsStruct.
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib  # noqa: F401
 from torch.library import Library, register_fake
 
 _lib = Library("fused_quant", "DEF")

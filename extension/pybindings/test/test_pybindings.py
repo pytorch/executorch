@@ -54,6 +54,31 @@ from executorch.extension.pybindings.test.make_test import (
 from torch.export import export
 
 
+def _quantize_uint8(module, example_inputs):
+    # QuantFusionPass only fuses q/dq patterns with uint8 activations.
+    from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import XNNPACKQuantizer
+    from executorch.backends.xnnpack.quantizer.xnnpack_quantizer_utils import (
+        QuantizationConfig,
+    )
+    from torchao.quantization.pt2e import MinMaxObserver
+    from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+    from torchao.quantization.pt2e.quantizer import QuantizationSpec
+
+    act = QuantizationSpec(
+        dtype=torch.uint8,
+        quant_min=0,
+        quant_max=255,
+        qscheme=torch.per_tensor_affine,
+        is_dynamic=False,
+        observer_or_fake_quant_ctr=MinMaxObserver,
+    )
+    quantizer = XNNPACKQuantizer().set_global(
+        QuantizationConfig(act, act, weight=None, bias=None, is_qat=False)
+    )
+    m = prepare_pt2e(export(module, example_inputs, strict=True).module(), quantizer)
+    return convert_pt2e(m)
+
+
 class DLPackOnly:
     def __init__(self, array) -> None:
         self.array = array
@@ -2726,27 +2751,12 @@ print("float8 results round trip through DLPack")
 
         from executorch.exir import EdgeCompileConfig
         from executorch.exir.passes.quant_fusion_pass import QuantFusionPass
-        from torch.ao.quantization import get_default_qconfig_mapping
-        from torch.ao.quantization.backend_config.executorch import (
-            get_executorch_backend_config,
-        )
-        from torch.ao.quantization.quantize_fx import (
-            _convert_to_reference_decomposed_fx,
-            prepare_fx,
-        )
 
-        qconfig_mapping = get_default_qconfig_mapping("qnnpack")
         example_inputs = (
             torch.ones(1, 5, dtype=torch.float32),
             torch.ones(1, 5, dtype=torch.float32),
         )
-        m = prepare_fx(
-            eager_module,
-            qconfig_mapping,
-            example_inputs,
-            backend_config=get_executorch_backend_config(),
-        )
-        m = _convert_to_reference_decomposed_fx(m)
+        m = _quantize_uint8(eager_module, example_inputs)
         config = EdgeCompileConfig(_check_ir_validity=False)
         m = to_edge(export(m, example_inputs, strict=True), compile_config=config)
         m = m.transform([QuantFusionPass(_fix_node_meta_val=True)])
@@ -3401,27 +3411,12 @@ assert "numpy" not in sys.modules and "torch" not in sys.modules
 
         from executorch.exir import EdgeCompileConfig
         from executorch.exir.passes.quant_fusion_pass import QuantFusionPass
-        from torch.ao.quantization import get_default_qconfig_mapping
-        from torch.ao.quantization.backend_config.executorch import (
-            get_executorch_backend_config,
-        )
-        from torch.ao.quantization.quantize_fx import (
-            _convert_to_reference_decomposed_fx,
-            prepare_fx,
-        )
 
-        qconfig_mapping = get_default_qconfig_mapping("qnnpack")
         example_inputs = (
             torch.ones(1, 5, dtype=torch.float32),
             torch.ones(1, 5, dtype=torch.float32),
         )
-        m = prepare_fx(
-            eager_module,
-            qconfig_mapping,
-            example_inputs,
-            backend_config=get_executorch_backend_config(),
-        )
-        m = _convert_to_reference_decomposed_fx(m)
+        m = _quantize_uint8(eager_module, example_inputs)
         config = EdgeCompileConfig(_check_ir_validity=False)
         m = to_edge(export(m, example_inputs, strict=True), compile_config=config)
         m = m.transform([QuantFusionPass(_fix_node_meta_val=True)])

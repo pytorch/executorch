@@ -125,19 +125,15 @@ def _flat_floats(v: Any) -> list[float]:
 
 
 def _sqnr_db(aot_vals: list[float], rt_vals: list[float]) -> float:
-    """Signal-to-quantization-noise ratio in dB. Higher is better.
-
-    Thin wrapper around `torch.ao.ns.fx.utils.compute_sqnr` (the canonical
-    implementation already used by `backends/test/harness/error_statistics.py`).
-    """
-    from torch.ao.ns.fx.utils import compute_sqnr
+    """Signal-to-quantization-noise ratio in dB. Higher is better."""
+    from torchao.quantization.utils import compute_error
 
     n = min(len(aot_vals), len(rt_vals))
     if n == 0:
         return float("nan")
     aot_t = torch.tensor(aot_vals[:n], dtype=torch.float32)
     rt_t = torch.tensor(rt_vals[:n], dtype=torch.float32)
-    return float(compute_sqnr(rt_t, aot_t))
+    return float(compute_error(rt_t, aot_t))
 
 
 def compare_aot_runtime_dataframe(

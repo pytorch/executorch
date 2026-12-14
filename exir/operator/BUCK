@@ -35,6 +35,7 @@ fbcode_target(_kind = runtime.python_library,
         "//caffe2/torchgen:torchgen",
         "//pytorch/ao:torchao",
         "//caffe2:torch",
+        "//executorch/exir:_quantized_decomposed",
     ],
 )
 

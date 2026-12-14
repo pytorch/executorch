@@ -71,6 +71,8 @@ fbcode_target(
     preload_deps = ["//executorch/kernels/quantized:aot_lib"],
     deps = [
         ":make_test",
+        "//executorch/backends/xnnpack/quantizer:xnnpack_quantizer",
+        "//executorch/backends/xnnpack/quantizer:xnnpack_quantizer_utils",
         "//executorch/devtools/bundled_program:config",
         "//executorch/devtools/bundled_program:core",
         "//executorch/devtools/bundled_program/serialize:lib",
@@ -80,6 +82,7 @@ fbcode_target(
         "//executorch/exir/backend/test:device_util",
         "//executorch/extension/pybindings:portable_lib",
         "//executorch/runtime:runtime",
+        "//pytorch/ao:torchao",
     ],
 )
 
@@ -90,6 +93,8 @@ fbcode_target(
     preload_deps = ["//executorch/kernels/quantized:aot_lib"],
     deps = [
         ":make_test",
+        "//executorch/backends/xnnpack/quantizer:xnnpack_quantizer",
+        "//executorch/backends/xnnpack/quantizer:xnnpack_quantizer_utils",
         "//executorch/devtools/bundled_program:config",
         "//executorch/devtools/bundled_program:core",
         "//executorch/devtools/bundled_program/serialize:lib",
@@ -98,6 +103,7 @@ fbcode_target(
         "//executorch/exir/backend/test:device_util",
         "//executorch/extension/pybindings:aten_lib",
         "//executorch/kernels/quantized:aot_lib",
+        "//pytorch/ao:torchao",
     ],
 )
 

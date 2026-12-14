@@ -6,17 +6,13 @@
 
 # pyre-strict
 
+import executorch.exir._quantized_decomposed  # noqa: F401
 import torch
 from executorch.exir.dialects._ops import ops
 
 from executorch.exir.pass_base import ExportPass, ProxyValue
 from torch._subclasses.fake_tensor import FakeTensor
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib
 from torch.utils import _pytree as pytree
-
-__all__ = [
-    "quantized_decomposed_lib",
-]
 
 
 class ConstPropPass(ExportPass):

@@ -65,6 +65,7 @@ def define_common_targets(is_fbcode = False):
         deps = [
             ":verifier",
             "//caffe2:torch",
+            "//executorch/exir:_quantized_decomposed",
             "//executorch/exir:lib",
             "//executorch/exir/dialects:lib",
         ],

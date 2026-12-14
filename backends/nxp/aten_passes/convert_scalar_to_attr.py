@@ -7,11 +7,11 @@ import logging
 
 import torch
 
-from torch.ao.quantization.fx.utils import get_new_attr_name_with_prefix
-
 from torch.export.unflatten import _assign_attr, _AttrKind
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
+
+from torchao.quantization.pt2e.utils import get_new_attr_name_with_prefix
 
 logger = logging.getLogger(__name__)
 
