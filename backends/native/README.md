@@ -328,6 +328,8 @@ can be enabled together.
 The native runtime requires C++20, a host `flatc`, the vendored FlatBuffers and
 nlohmann JSON headers, and an installed libzip package with the `libzip::zip`
 CMake target. Set `CMAKE_PREFIX_PATH` to the libzip installation if necessary.
+Where a distribution ships libzip's tools apart, such as `libzip-tools` on
+Fedora and CentOS, install them too: libzip's CMake package refers to them.
 Native Vulkan also requires the Vulkan submodules and `glslc`, as described in
 the [Vulkan build instructions](../vulkan/README.md).
 
@@ -413,18 +415,37 @@ The GGML job also runs the DFlash draft tests: `test_export_dflash.py` and
 driving `run_dflash_ggml` with a tiny synthetic draft. The CUDA and HIP jobs
 run `test_dflash_runner.py` with `DFLASH_DEVICE=gpu`, each runner call through
 `.ci/scripts/ggml_gpu_only.py`, which fails it if ggml schedules a graph node on
-the CPU, and `native_ggml_engine_gpu_test`. On HIP, DFlash2's top-k ARGSORT
-still runs on the CPU, so the HIP job allows that op, by name, in runs that
-report a top-k above 1 or verify draft samples, and prints each node it
-allows. Every job but the Vulkan one also fails if a GoogleTest case skips
-under ctest, other than the host-dependent skips `test-native.sh` lists.
+the CPU, and `native_ggml_engine_gpu_test`. On HIP, the golden draft-sample
+checks select with `exact_topk_for_testing`, whose whole-row ARGSORT runs on
+the CPU, so the HIP job allows that op, by name, only in runs that verify draft
+samples, and prints each node it allows. Every job but the Vulkan one also
+fails if a GoogleTest case skips under ctest, other than the host-dependent
+skips `test-native.sh` lists.
+The GGML, CUDA and HIP jobs then install the engine as
+`make muse-glimmer-batching-native` does, build the batching example's runner
+and worker against the install, and run
+`examples/models/muse-glimmer/runtime/test_native_startup.py`, its DFlash
+worker cases on fixtures from `export_dflash_fixtures.py`. On a GPU the worker
+must first report GPU 0, and every case then runs with `--native_device=gpu`.
 The CUDA and HIP architectures default to the CI runners'
 (`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
 `NATIVE_HIP_FLAGS` sets `CMAKE_HIP_FLAGS`, replacing any HIP flags CMake would
 take from the environment, for example `--offload-compress`. The ROCm job runs
-on the CI image's ROCm and, nightly, on pushes and on pull requests that change
-the job, also on AMD's ROCm 10 Python packages with compressed device code.
+on the CI image's ROCm and, on pushes and on pull requests that change the job,
+also on AMD's ROCm 10 Python packages with compressed device code. The CUDA job
+and both ROCm entries also run nightly; the Metal job does not.
+The `Test Native GGML GPU` workflow's `native-model-cuda` (A100) and
+`native-model-rocm` (gfx950) jobs run `.ci/scripts/test_native_model_e2e.sh`.
+It downloads the experimental upload of the example's base package from
+Hugging Face at a pinned revision, checks its sha256, builds the batching
+runner as `make muse-glimmer-batching-native` does, for the job's GPU, and asks
+it, greedily, the question `test_model_e2e.sh` asks the exported model. The
+answer must contain the word "Paris", and the run goes through
+`.ci/scripts/ggml_gpu_only.py`, so a graph node on the CPU fails it. The model
+jobs run nightly, on full runs, and on changes to the native paths other than
+Vulkan, tests and docs. Set `NATIVE_CUDA_ARCHITECTURES` for the script's CUDA
+build; the job passes `80`.
 
 ### GGML engine
 
@@ -486,6 +507,12 @@ Applications link `native_api` and `native_ggml_engine`, then create a
 ExecuTorch with the desired GGML backend (for example, `GGML_CUDA=ON`,
 `GGML_HIP=ON`, or `GGML_METAL=ON`) and set `ptn::GgmlEngineOptions::device` to
 `ptn::GgmlDevice::Gpu`. CPU support is required even when selecting a GPU.
+`GGML_CUDA=ON` needs the CUDA toolkit with cuBLAS and the NVML header
+(`nvml.h`). An application linking a static build gets ggml's GPU libraries
+through `find_package(executorch)`; `test/install` is such an application, to
+build against an install with `CMAKE_PREFIX_PATH` set to its prefix. NCCL is
+off: the engine runs a host on one GPU. A static build with
+`GGML_CUDA_NCCL=ON` also needs NCCL linked into the application.
 
 The ggml runners (`run_hf_llm_ggml`, `ggml_ptn_runner`) share their engine
 flags (`runtime/engine/ggml/GgmlEngineFlags.h`). Engine options that change

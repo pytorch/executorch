@@ -110,15 +110,17 @@ case "${component}" in
     ;;
 esac
 
-cmake -S . -B "${build_dir}" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DPYTHON_EXECUTABLE="$(command -v python)" \
-  -DEXECUTORCH_BUILD_TESTS=ON \
-  -DEXECUTORCH_BUILD_EXTENSION_DATA_LOADER=ON \
-  -DEXECUTORCH_BUILD_EXTENSION_FLAT_TENSOR=ON \
-  -DEXECUTORCH_BUILD_EXECUTOR_RUNNER=OFF \
-  -DEXECUTORCH_BUILD_NATIVE=ON \
+configure_args=(
+  -G Ninja
+  -DCMAKE_BUILD_TYPE=Release
+  -DPYTHON_EXECUTABLE="$(command -v python)"
+  -DEXECUTORCH_BUILD_EXTENSION_DATA_LOADER=ON
+  -DEXECUTORCH_BUILD_EXTENSION_FLAT_TENSOR=ON
+  -DEXECUTORCH_BUILD_EXECUTOR_RUNNER=OFF
+  -DEXECUTORCH_BUILD_NATIVE=ON
   "${cmake_args[@]}" "$@"
+)
+cmake -S . -B "${build_dir}" -DEXECUTORCH_BUILD_TESTS=ON "${configure_args[@]}"
 cmake --build "${build_dir}" \
   --parallel "${build_jobs}" \
   --target "${targets[@]}"
@@ -140,6 +142,20 @@ if [[ -n "${test_regex}" ]]; then
     echo "ctest skipped GoogleTest cases: ${unexpected//$'\n'/ }" >&2
     exit 1
   fi
+fi
+
+if [[ "${component}" == "ggml-cuda" ]]; then
+  # An application links the installed engine through find_package(executorch).
+  # The install gets its own configure without tests: their fixtures need the
+  # executorch Python package, which this job doesn't install.
+  install_dir="${build_dir}-install"
+  cmake -S . -B "${install_dir}/build" \
+    -DCMAKE_INSTALL_PREFIX="${PWD}/${install_dir}/prefix" "${configure_args[@]}"
+  cmake --build "${install_dir}/build" --parallel "${build_jobs}" --target install
+  cmake -S backends/native/test/install -B "${install_dir}/test" -G Ninja "$@" \
+    -DCMAKE_PREFIX_PATH="${PWD}/${install_dir}/prefix"
+  cmake --build "${install_dir}/test"
+  "${install_dir}/test/native_ggml_install_test"
 fi
 
 if [[ "${component}" == ggml* ]]; then
@@ -179,11 +195,12 @@ if [[ "${component}" == ggml* ]]; then
         dflash_tests+=(backends/native/examples/hf_llm/test_export_dflash.py)
       fi
       if [[ "${component}" == "ggml-rocm" ]]; then
-        # Until HIP runs DFlash2's top-k selector on the device, its ARGSORT
-        # may run on the CPU, only in runs that report a top-k above 1.
+        # Golden draft-sample checks select with exact_topk_for_testing, whose
+        # whole-row ARGSORT HIP runs on the CPU; only those runs may place it
+        # there.
         dflash_env+=(
-          GGML_GPU_ONLY_TOP_K_CPU_OPS=ARGSORT
-          "GGML_GPU_ONLY_TOP_K_CPU_OPS_NOTE=DFlash2's top-k selector has no HIP kernel for its row size yet"
+          GGML_GPU_ONLY_SAMPLE_CPU_OPS=ARGSORT
+          "GGML_GPU_ONLY_SAMPLE_CPU_OPS_NOTE=exact_topk_for_testing (golden draft samples) argsorts whole rows on the CPU on HIP"
         )
       fi
       allowed_log="${PWD}/${build_dir}/ggml_gpu_only_allowed.log"
@@ -197,6 +214,73 @@ if [[ "${component}" == ggml* ]]; then
       fi
       if [[ "${dflash_rc}" -ne 0 ]]; then
         exit "${dflash_rc}"
+      fi
+      ;;
+  esac
+  case "${component}" in
+    ggml-cpu | ggml-cuda | ggml-rocm)
+      # The batching example's runner and worker on an installed engine,
+      # built as `make muse-glimmer-batching-native` builds them.
+      cmake --preset llm-release "${configure_args[@]}" -DGGML_OPENMP=OFF
+      cmake --build cmake-out --parallel "${build_jobs}" --target install
+      mg_args=()
+      if [[ "${component}" == "ggml-rocm" ]]; then
+        mg_args+=(
+          -DCMAKE_C_COMPILER="${rocm_llvm}/clang"
+          -DCMAKE_CXX_COMPILER="${rocm_llvm}/clang++"
+          -DCMAKE_PREFIX_PATH="${PWD}/cmake-out;${ROCM_PATH:-/opt/rocm}"
+        )
+      fi
+      mg_dir="${PWD}/cmake-out/examples/models/muse-glimmer-batching"
+      (
+        cd examples/models/muse-glimmer
+        cmake --preset muse-glimmer-native -G Ninja -B "${mg_dir}" \
+          "${mg_args[@]}"
+      )
+      cmake --build "${mg_dir}" --parallel "${build_jobs}" \
+        --target muse_glimmer_batching_runner muse_glimmer_batching_worker
+      export ET_NATIVE_DFLASH_FIXTURES="${PWD}/${build_dir}/dflash_fixtures"
+      python backends/native/test/llm/dflash/export_dflash_fixtures.py \
+        "${ET_NATIVE_DFLASH_FIXTURES}"
+      worker="${mg_dir}/muse_glimmer_batching_worker"
+      # The cases that need a worker built without logging skip.
+      startup_skips=(
+        NativeDFlashWorkerTest::test_draft_statistics_print_without_logging
+        NativeDFlashWorkerTest::test_refusals_name_their_check_without_logging
+      )
+      if [[ "$(id -u)" -eq 0 ]]; then
+        # Root reads through the unsearchable directory this case needs.
+        startup_skips+=(
+          NativeDFlashWorkerTest::test_refuses_a_missing_draft_by_name
+        )
+      fi
+      if [[ "${device}" == "gpu" ]]; then
+        # Every case runs the worker with --native_device=gpu, so it must see
+        # the GPU first.
+        "${worker}" --backend=native --native_list_devices | python -c '
+import json, sys
+devices = json.load(sys.stdin)["devices"]
+if not any(d["gpu_index"] == 0 for d in devices):
+    sys.exit(f"the batching worker reports no GPU 0: {json.dumps(devices)}")
+'
+        startup_skips+=(
+          NativeDFlashWorkerTest::test_the_cpu_needs_an_explicit_opt_in
+        )
+      fi
+      ET_NATIVE_BATCHING_DEVICE="${device}" \
+        ET_NATIVE_BATCHING_RUNNER="${mg_dir}/muse_glimmer_batching_runner" \
+        ET_NATIVE_BATCHING_WORKER="${worker}" \
+        python -m pytest -v -rs \
+        examples/models/muse-glimmer/runtime/test_native_startup.py |
+        tee "${build_dir}/native_startup.log"
+      skipped="$(grep -oE '::[A-Za-z0-9_]+::[A-Za-z0-9_]+ SKIPPED' \
+        "${build_dir}/native_startup.log" | sed -E 's/^:://; s/ SKIPPED$//' |
+        sort -u || true)"
+      unexpected="$(grep -vxF -f <(printf '%s\n' "${startup_skips[@]}") \
+        <<<"${skipped}" || true)"
+      if [[ -n "${unexpected}" ]]; then
+        echo "test_native_startup.py skipped: ${unexpected//$'\n'/ }" >&2
+        exit 1
       fi
       ;;
   esac
