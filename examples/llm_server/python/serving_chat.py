@@ -55,6 +55,7 @@ from .worker_client import WorkerError
 
 logger = logging.getLogger(__name__)
 
+_INVALID_TOOL_OUTPUT = "invalid_tool_output"
 _SESSION_ID_MAX_LEN = 128
 
 
@@ -521,9 +522,14 @@ class ServingChat:
         reasoning, text = self._split_reasoning(raw_text)
         tool_calls = None
         if self._tools_active(req):
-            parsed = self._parse_tools(
-                req, text, finish_reason, raw_text, context, request_stopped
-            )
+            try:
+                parsed = self._parse_tools(
+                    req, text, finish_reason, raw_text, context, request_stopped
+                )
+            except APIError as error:
+                if error.code == _INVALID_TOOL_OUTPUT:
+                    self._log_tool_rejection(req, error, raw_text)
+                raise
             context.incomplete = parsed.incomplete
             if parsed.calls:
                 tool_calls = [self._to_openai_tool_call(c) for c in parsed.calls]
@@ -556,6 +562,32 @@ class ServingChat:
                 if reasoning_tokens is not None
                 else None
             ),
+        )
+
+    @staticmethod
+    def _log_tool_rejection(
+        req: ChatCompletionRequest, error: APIError, raw_text: str
+    ) -> None:
+        # The parser builds its message from model output, so default logs get
+        # only the code and sizes; the message and text stay at DEBUG, escaped.
+        logger.warning(
+            "Rejected tool output (code=%s tools_declared=%d output_chars=%d "
+            "message_chars=%d)",
+            error.code,
+            len(req.tools),
+            len(raw_text),
+            len(error.message),
+        )
+        logger.debug(
+            "Rejected tool output: message=%r text=%r", error.message, raw_text
+        )
+
+    def _log_turn_error(self, session_id: Optional[str], error: Exception) -> None:
+        api_error = self._generation_error(error)
+        logger.info(
+            "llm_turn_error session_id=%s error=%s",
+            session_id or "<scratch>",
+            api_error.code or api_error.err_type,
         )
 
     @staticmethod
@@ -1173,6 +1205,7 @@ class ServingChat:
                 )
             except (WorkerError, APIError) as error:
                 if not await self._retry_admission(error, admission):
+                    self._log_turn_error(req.session_id, error)
                     raise
 
     async def _start_response(
@@ -1624,12 +1657,19 @@ class ServingChat:
         except (
             Exception
         ) as e:  # noqa: BLE001 - emit a structured error event, never drop the socket
+            # A rejected tool call was already logged at WARNING, without
+            # generated text.
+            if not (isinstance(e, APIError) and e.code == _INVALID_TOOL_OUTPUT):
+                logger.exception(
+                    "Chat completion stream failed; sending an error event"
+                )
             error = e
         finally:
             await generation.aclose()
 
         if error is not None:
             api_error = self._generation_error(error)
+            self._log_turn_error(req.session_id, api_error)
             record_error(observer, api_error.code or api_error.err_type)
             err = self.error_body(api_error)
             yield f"data: {json.dumps(err)}\n\n"
