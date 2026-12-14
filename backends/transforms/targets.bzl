@@ -101,6 +101,7 @@ def define_common_targets():
             "//caffe2:torch",
             "//executorch/backends/test:graph_builder",
             "//executorch/backends/test:program_builder",
+            "//executorch/exir:pass_manager",
             "//executorch/exir/dialects:lib",
         ],
     )
