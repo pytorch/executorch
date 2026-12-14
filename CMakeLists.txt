@@ -793,8 +793,11 @@ endif()
 if(EXECUTORCH_BUILD_NATIVE_GGML)
   string(
     APPEND _executorch_backend_dependencies
-    "find_dependency(ggml 1.0 CONFIG)\n" "if(NOT TARGET executorch_ggml)\n"
-    "  add_library(executorch_ggml ALIAS ggml::ggml)\n" "endif()\n"
+    "include(\"\${CMAKE_CURRENT_LIST_DIR}/native-ggml-dependencies.cmake\")\n"
+  )
+  install(
+    FILES backends/native/runtime/engine/ggml/native-ggml-dependencies.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
   )
 endif()
 if(EXECUTORCH_BUILD_NATIVE
