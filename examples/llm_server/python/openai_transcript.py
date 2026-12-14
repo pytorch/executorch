@@ -56,6 +56,12 @@ _GEMMA_TOOL_CALL_END = "<tool_call|>"
 _GEMMA_QUOTE = '<|"|>'
 
 
+class _ToolCallPlaceholder(ChatMessage):
+    # Preserve the turn's framing without rendering the calls a second time:
+    # their original tokens will replace the sentinel.
+    replay_tool_call: bool = True
+
+
 def _normalize_tool_args(args):
     """OpenAI tool-call ``arguments`` are JSON strings a client may reserialize
     with different whitespace or key order while preserving the same value (e.g.
@@ -315,8 +321,9 @@ class OpenAITranscriptState:
         ``history_messages`` preserves source content before model normalization,
         such as image URLs replaced with placeholders for rendering, and the
         client's tool-result order for fingerprinting. Normalization must keep
-        non-tool messages at their original indices and finish before this call;
-        sentinel rendering replaces spliced assistants without their tool calls.
+        non-tool messages at their original indices and finish before this call.
+        Tool-call placeholders omit the sampled calls but keep their turn type
+        so the template can render the separator for the current history.
         Falls back to text on a sentinel collision or a render that
         dropped/duplicated a sentinel."""
         stored = self._turns.get(session_id or "")
@@ -373,14 +380,12 @@ class OpenAITranscriptState:
         # A sentinel must not already occur in the rendered output.
         if any(s in rendered_prompt for s in sub):
             return PromptInput(text=rendered_prompt)
-        modified = [
-            (
-                ChatMessage(role="assistant", content=sentinel_at[i])
-                if i in sentinel_at
-                else m
+        modified = list(messages)
+        for pos, sentinel in sentinel_at.items():
+            placeholder = (
+                _ToolCallPlaceholder if messages[pos].tool_calls else ChatMessage
             )
-            for i, m in enumerate(messages)
-        ]
+            modified[pos] = placeholder(role="assistant", content=sentinel)
         rendered = self._template.render(
             modified, tools=tools, template_kwargs=template_kwargs
         )

@@ -1040,6 +1040,82 @@ def test_only_ambiguous_tool_results_are_reordered(
     assert [m.model_dump() for m in history] == original
 
 
+@pytest.mark.parametrize(
+    "ids,commentary",
+    [
+        pytest.param([[701, 702]], False, id="grouped"),
+        pytest.param([[701, 702], [801]], False, id="separate"),
+        pytest.param([None, [801]], False, id="first-without-ids"),
+        pytest.param([[701, 702], None], False, id="second-without-ids"),
+        pytest.param([[701, 702], [801]], True, id="separate-with-commentary"),
+    ],
+)
+def test_tool_replay_keeps_assistant_boundaries(ids, commentary):
+    header = "<|start|>assistant"
+    between = "<|eom|>" + header
+    calls = [
+        " to=edit.edit<|message|>" + _atem("edit.edit", [("q", q)]) for q in ("a", "b")
+    ]
+    if commentary:
+        calls[0] = " to=user<|message|>Checking" + between + calls[0]
+    turns = [between.join(calls)] if len(ids) == 1 else calls
+    outputs = [{"text": turn, "gen_ids": tokens} for turn, tokens in zip(turns, ids)]
+    answer = {"text": " to=user<|message|>Done"}
+    serving, runtime = _glimmer_serving(
+        [*outputs, answer, answer], template=_bundled_template()
+    )
+    serving._tool_detector_cls = AtemToolCallDetector
+    client = TestClient(build_app(serving, "test-model"))
+    body = request({"properties": {"q": {"type": "string"}}})
+
+    def send(session):
+        response = client.post(
+            "/v1/chat/completions", json={**body, "session_id": session}
+        )
+        assert response.status_code == 200, response.text
+        return response_message(response, False)
+
+    results = []
+    for _ in turns:
+        message, finish = send("warm")
+        assert finish == "tool_calls"
+        body["messages"].append(message)
+        for call in message["tool_calls"]:
+            value = json.loads(call["function"]["arguments"])["q"]
+            results.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": value.upper()}
+            )
+    body["messages"].extend(results)
+    for session in ("warm", "cold"):
+        message, finish = send(session)
+        assert (message["content"], finish) == ("Done", "stop")
+
+    prefix = runtime.prompts[0].text
+    suffix = (
+        "<|eot|>"
+        + "".join(
+            f'<|start|>tool edit.edit<|message|><tool_output name="edit.edit">\n{result}\n</tool_output><|eot|>'
+            for result in ("A", "B")
+        )
+        + header
+    )
+    warm, cold = runtime.prompts[-2:]
+    assert cold.text == prefix + between.join(calls) + suffix
+    # Replace each *whole* opaque ID run with its canned output. Everything
+    # else, including framing around a call with no IDs, must already match.
+    assert [s["ids"] for s in warm.segments if "ids" in s] == [
+        i for i in ids if i is not None
+    ]
+    decoded = {tuple(i): turn for i, turn in zip(ids, turns) if i is not None}
+    assert (
+        "".join(
+            s["text"] if "text" in s else decoded[tuple(s["ids"])]
+            for s in warm.segments
+        )
+        == cold.text
+    )
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_repeated_tool_results_keep_token_replay(stream):
     import asyncio
