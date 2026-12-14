@@ -22,28 +22,39 @@ export CUDA_VISIBLE_DEVICES=0
 export TORCHINDUCTOR_CACHE_DIR="${ROCM_CI_TMPDIR}/inductor-cache"
 export TORCHINDUCTOR_COMPILE_THREADS=1
 
-read -r TORCH_VERSION TORCHAO_VERSION < <(
-  python - <<'PY'
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  export TRITON_CACHE_DIR="${ROCM_CI_TMPDIR}/triton-cache"
+  # shellcheck source=/dev/null
+  source .ci/scripts/install-torch216-canary.sh
+  install_torch216_canary rocm
+else
+  read -r TORCH_VERSION TORCHAO_VERSION < <(
+    python - <<'PY'
 from install_requirements import ROCM_TORCH_VERSION, ROCM_TORCHAO_NIGHTLY_VERSION
 
 print(ROCM_TORCH_VERSION, ROCM_TORCHAO_NIGHTLY_VERSION)
 PY
-)
-# TorchAO ROCm wheels are not exposed by the per-version pip index.
-TORCHAO_WHEEL="${TORCHAO_ROCM_WHEEL_BASE}/torchao-${TORCHAO_VERSION}"
-TORCHAO_WHEEL+="%2Brocm${ROCM_VERSION}-cp310-abi3-manylinux_2_28_x86_64.whl"
-python -m pip install "torch==${TORCH_VERSION}" \
-  --index-url "${PYTORCH_ROCM_INDEX}"
-python -m pip install -r requirements-dev.txt \
-  "${TORCHAO_WHEEL}"
+  )
+  # TorchAO ROCm wheels are not exposed by the per-version pip index.
+  TORCHAO_WHEEL="${TORCHAO_ROCM_WHEEL_BASE}/torchao-${TORCHAO_VERSION}"
+  TORCHAO_WHEEL+="%2Brocm${ROCM_VERSION}-cp310-abi3-manylinux_2_28_x86_64.whl"
+  python -m pip install "torch==${TORCH_VERSION}" \
+    --index-url "${PYTORCH_ROCM_INDEX}"
+  python -m pip install -r requirements-dev.txt \
+    "${TORCHAO_WHEEL}"
+fi
 EXECUTORCH_BUILD_MINIMAL=1 \
   python -m pip install --editable . --no-build-isolation
 
-if ! command -v conda >/dev/null; then
-  echo "The ROCm CI image must provide conda for its C++ runtime libraries"
-  exit 1
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  python .ci/scripts/verify-torch216-canary.py rocm
+else
+  if ! command -v conda >/dev/null; then
+    echo "The ROCm CI image must provide conda for its C++ runtime libraries"
+    exit 1
+  fi
+  conda install -y -c conda-forge 'libstdcxx-ng>=12'
 fi
-conda install -y -c conda-forge 'libstdcxx-ng>=12'
 
 python - <<'PY'
 import torch
@@ -84,6 +95,9 @@ TORCH_CMAKE_PREFIX="$(python -c 'import torch; print(torch.utils.cmake_prefix_pa
 export CMAKE_PREFIX_PATH="${TORCH_CMAKE_PREFIX}"
 
 cmake --preset llm-release-rocm -DEXECUTORCH_BUILD_TESTS=ON
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  verify_torch216_hip_cmake cmake-out-rocm-llm/CMakeCache.txt
+fi
 cmake --build cmake-out-rocm-llm \
   --target executor_runner test_cuda_allocator test_cuda_mutable_state \
   --parallel "$(nproc)"
@@ -91,9 +105,17 @@ cmake --build cmake-out-rocm-llm \
 PYTHON_PREFIX="$(python -c 'import sys; print(sys.prefix)')"
 export LD_LIBRARY_PATH="${PYTHON_PREFIX}/lib:${PWD}/cmake-out-rocm-llm/backends/cuda:${PWD}/cmake-out-rocm-llm/extension/cuda:${ROCM_PATH}/lib:${LD_LIBRARY_PATH:-}"
 
-ctest --test-dir cmake-out-rocm-llm \
-  -R 'test_cuda_(allocator|mutable_state)' \
-  -V
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  ctest --test-dir cmake-out-rocm-llm --no-tests=error -V \
+    -R '^test_cuda_(allocator|mutable_state)$' | tee "${ROCM_CI_TMPDIR}/native.log"
+  grep -Eq '\[ *OK *\] CudaAllocatorTest\.CopyRoundtrip ' "${ROCM_CI_TMPDIR}/native.log"
+  grep -Eq '\[ *OK *\] CudaMutableStateTest\.CapturesClonesAndRebindsDeviceBuffer ' \
+    "${ROCM_CI_TMPDIR}/native.log"
+else
+  ctest --test-dir cmake-out-rocm-llm \
+    -R 'test_cuda_(allocator|mutable_state)' \
+    -V
+fi
 
 # Targeted builds leave the shim in the build tree rather than install lib/.
 for ROCM_CI_BINARY in \
@@ -109,9 +131,13 @@ for ROCM_CI_BINARY in \
     echo "Unexpected CUDA runtime dependency in ${ROCM_CI_BINARY}"
     exit 1
   fi
-  if ! grep -q 'libamdhip64' <<<"${ROCM_CI_LINKS}"; then
+  HIP_LINK="$(awk '/libamdhip64\.so/ {print $3}' <<<"${ROCM_CI_LINKS}")"
+  if [[ -z "$HIP_LINK" ]]; then
     echo "HIP runtime dependency missing from ${ROCM_CI_BINARY}"
     exit 1
+  fi
+  if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+    [[ -f "$HIP_LINK" && "$(realpath "$HIP_LINK")" == "${CONDA_PREFIX}/"* ]]
   fi
 done
 
@@ -153,10 +179,18 @@ ROCM_EXCLUDED_TESTS=(
   # 13 main runs (#25397).
   --deselect=backends/cuda/tests/test_autotune_inputs.py::SdpaCellStepAutotuneTest::test_compiled_pick_is_fastest_at_live_extents
 )
+ROCM_JUNIT_ARGS=()
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  ROCM_JUNIT_ARGS=(--junitxml="${ROCM_CI_TMPDIR}/aoti.xml")
+fi
 python -m pytest -v -o 'addopts=' \
+  "${ROCM_JUNIT_ARGS[@]}" \
   "${ROCM_EXCLUDED_TESTS[@]}" \
   backends/cuda/tests \
   backends/cuda/passes/tests
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  python .ci/scripts/verify-torch216-canary.py junit "${ROCM_CI_TMPDIR}/aoti.xml"
+fi
 
 ROCM_POINTWISE_DIR="${ROCM_CI_TMPDIR}/pointwise"
 python -m examples.cuda.scripts.export_amd_pointwise \

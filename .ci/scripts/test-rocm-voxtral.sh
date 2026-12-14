@@ -27,26 +27,36 @@ export EXPECTED_ROCM_ARCH
 export EXPECTED_WARP_SIZE
 export HIP_VISIBLE_DEVICES=0
 export CUDA_VISIBLE_DEVICES=0
-export HF_HOME="${VOXTRAL_CI_TMP_ROOT}/hf-cache"
 export HF_HUB_DISABLE_XET=1
-mkdir -p "${HF_HOME}"
-HF_TOKEN="$(printf '%s' "${SECRET_EXECUTORCH_HF_TOKEN}" | tr -d '\r\n')"
-export HF_TOKEN
-
-read -r TORCH_VERSION TORCHAO_VERSION < <(
-  python - <<'PY'
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  export HF_HOME="${VOXTRAL_CI_TMPDIR}/hf-cache"
+  export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
+  unset HF_TOKEN HUGGING_FACE_HUB_TOKEN
+  export TRITON_CACHE_DIR="${VOXTRAL_CI_TMPDIR}/triton-cache"
+  unset SKIP_BUILD SKIP_EXPORT
+  # shellcheck source=/dev/null
+  source .ci/scripts/install-torch216-canary.sh
+  install_torch216_canary rocm
+else
+  export HF_HOME="${VOXTRAL_CI_TMP_ROOT}/hf-cache"
+  HF_TOKEN="$(printf '%s' "${SECRET_EXECUTORCH_HF_TOKEN}" | tr -d '\r\n')"
+  export HF_TOKEN
+  read -r TORCH_VERSION TORCHAO_VERSION < <(
+    python - <<'PY'
 from install_requirements import ROCM_TORCH_VERSION, ROCM_TORCHAO_NIGHTLY_VERSION
 
 print(ROCM_TORCH_VERSION, ROCM_TORCHAO_NIGHTLY_VERSION)
 PY
-)
-# TorchAO ROCm wheels are not exposed by the per-version pip index.
-TORCHAO_WHEEL="${TORCHAO_ROCM_WHEEL_BASE}/torchao-${TORCHAO_VERSION}"
-TORCHAO_WHEEL+="%2Brocm${ROCM_VERSION}-cp310-abi3-manylinux_2_28_x86_64.whl"
-python -m pip install "torch==${TORCH_VERSION}" \
-  --index-url "${PYTORCH_ROCM_INDEX}"
-python -m pip install -r requirements-dev.txt \
-  "${TORCHAO_WHEEL}"
+  )
+  # TorchAO ROCm wheels are not exposed by the per-version pip index.
+  TORCHAO_WHEEL="${TORCHAO_ROCM_WHEEL_BASE}/torchao-${TORCHAO_VERSION}"
+  TORCHAO_WHEEL+="%2Brocm${ROCM_VERSION}-cp310-abi3-manylinux_2_28_x86_64.whl"
+  python -m pip install "torch==${TORCH_VERSION}" \
+    --index-url "${PYTORCH_ROCM_INDEX}"
+  python -m pip install -r requirements-dev.txt \
+    "${TORCHAO_WHEEL}"
+fi
+mkdir -p "${HF_HOME}"
 # ExecuTorch requires torchao>=TORCHAO_NIGHTLY_VERSION, which has no ROCm build, so
 # install its other dependencies separately to keep the ROCm TorchAO wheel in place.
 python -m pip install --editable . --no-build-isolation --no-deps
@@ -64,11 +74,16 @@ for spec in requires("executorch") or []:
 PY
 python -m pip install -r "${VOXTRAL_CI_TMPDIR}/executorch-deps.txt"
 
-if ! command -v conda >/dev/null; then
-  echo "The ROCm CI image must provide conda for its runtime libraries"
-  exit 1
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  python .ci/scripts/verify-torch216-canary.py rocm
+  python -m pip check
+else
+  if ! command -v conda >/dev/null; then
+    echo "The ROCm CI image must provide conda for its runtime libraries"
+    exit 1
+  fi
+  conda install -y -c conda-forge 'libstdcxx-ng>=12'
 fi
-conda install -y -c conda-forge 'libstdcxx-ng>=12'
 
 python -m pip install 'fsspec[http]<=2025.3.0'
 python -m pip install datasets huggingface_hub mistral-common safetensors soundfile
@@ -143,6 +158,20 @@ VOXTRAL_PYTHON=python \
     w4-bf16 \
     streaming \
     "${VOXTRAL_OUTPUT}" 2>&1 | tee "${VOXTRAL_LOG}"
+
+if [[ "${EXECUTORCH_TORCH216_CANARY:-0}" == 1 ]]; then
+  if [[ "$(grep -Ec 'Packed [1-9][0-9]* linear weights for the AOTI Triton W4 path' "${VOXTRAL_LOG}")" -lt 2 ]]; then
+    echo "Voxtral did not exercise both the encoder and decoder packed Triton W4 exports" >&2
+    exit 1
+  fi
+  verify_torch216_hip_cmake cmake-out-rocm-llm/CMakeCache.txt
+  verify_torch216_hip_cmake cmake-out-rocm-llm/examples/models/voxtral_realtime/CMakeCache.txt
+  test -s "${VOXTRAL_OUTPUT}/w4-bf16/streaming/model.pte"
+  test -s "${VOXTRAL_OUTPUT}/w4-bf16/streaming/aoti_cuda_blob.ptd"
+  VOXTRAL_HIP="$(LD_LIBRARY_PATH="${CONDA_PREFIX}/lib:${PWD}/cmake-out-rocm-llm/lib:${ROCM_PATH}/lib:${LD_LIBRARY_PATH:-}" \
+    ldd cmake-out-rocm-llm/examples/models/voxtral_realtime/voxtral_realtime_runner | awk '/libamdhip64\.so/ {print $3}')"
+  [[ -f "$VOXTRAL_HIP" && "$(realpath "$VOXTRAL_HIP")" == "${CONDA_PREFIX}/"* ]]
+fi
 
 if ! grep -qi 'Quilter' "${VOXTRAL_LOG}"; then
   echo "Voxtral transcript did not contain the expected word: Quilter"
