@@ -24,7 +24,7 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
-compileKotlin {
+tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
     kotlinOptions {
         jvmTarget = "17"
         freeCompilerArgs += ["-Xjvm-default=all"]
