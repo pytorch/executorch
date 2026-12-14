@@ -148,6 +148,7 @@ FUSED_QUANT_ELEMENTWISE: set[EdgeOpOverload] = {
     exir_ops.edge.fused_quant.silu.default,
     exir_ops.edge.fused_quant.hardsigmoid.default,
     exir_ops.edge.fused_quant.gelu.default,
+    exir_ops.edge.fused_quant.elu.default,
     exir_ops.edge.fused_quant.constant_pad_nd.default,
 }
 
