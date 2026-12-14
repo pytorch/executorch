@@ -6039,6 +6039,49 @@ for _entry in _REDUCTION_OP_TESTS:
     globals()[_cls.__name__] = _cls
 
 
+class ArgDifferenceModel(nn.Module):
+    def __init__(self, dim: Optional[int], keepdim: bool):
+        super().__init__()
+        self.dim = dim
+        self.keepdim = keepdim
+        self.flip_dims = (0, 1) if dim is None else (dim,)
+
+    def forward(self, x: torch.Tensor):
+        # Comparing x with its flip makes every difference negative somewhere,
+        # which unsigned indices would wrap.
+        flipped = x.flip(self.flip_dims)
+        d, k = self.dim, self.keepdim
+        return (
+            torch.argmax(x, d, k) - torch.argmax(flipped, d, k),
+            torch.argmin(flipped, d, k) - torch.argmin(x, d, k),
+        )
+
+
+@register_test
+class ArgDifferenceTest(OpTestCase):
+    name = "arg_difference"
+    expected_node_counts = {"AsTypeNode": 4, "SubtractNode": 2}
+
+    def __init__(self, dim: Optional[int] = 1, keepdim: bool = False):
+        self.dim = dim
+        self.keepdim = keepdim
+        self.name = f"arg_difference_{'all' if dim is None else f'dim{dim}'}"
+        if keepdim:
+            self.name += "_keepdim"
+
+    @classmethod
+    def get_test_configs(cls) -> List["ArgDifferenceTest"]:
+        return [cls(1), cls(None), cls(None, keepdim=True)]
+
+    def create_model(self) -> nn.Module:
+        return ArgDifferenceModel(self.dim, self.keepdim)
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.arange(24.0, 0.0, -1.0).reshape(4, 6)
+        x[1::2] = x[1::2].flip(1)
+        return (x,)
+
+
 # --- Global max (aten.max.default) - no dim argument ---
 
 
@@ -8280,7 +8323,7 @@ class AllTest(OpTestCase):
 
 
 class RepeatInterleaveModel(nn.Module):
-    def __init__(self, repeats: int, dim: int):
+    def __init__(self, repeats: int, dim: Optional[int]):
         super().__init__()
         self.repeats = repeats
         self.dim = dim
@@ -8299,7 +8342,7 @@ class RepeatInterleaveTest(OpTestCase):
         self,
         shape: Tuple[int, ...] = (2, 3, 4),
         repeats: int = 2,
-        dim: int = 0,
+        dim: Optional[int] = 0,
     ):
         self.shape = shape
         self.repeats = repeats
@@ -8313,6 +8356,10 @@ class RepeatInterleaveTest(OpTestCase):
             cls(shape=(2, 4), repeats=3, dim=0),
             cls(shape=(2, 4), repeats=2, dim=1),
             cls(shape=(1, 8, 4, 16), repeats=4, dim=1),  # GQA-like pattern
+            # dim=None repeats the elements of the flattened input.
+            cls(shape=(6,), repeats=2, dim=None),
+            cls(shape=(2, 3), repeats=2, dim=None),
+            cls(shape=(2, 3, 4), repeats=3, dim=None),
         ]
 
     def create_model(self) -> nn.Module:
@@ -9144,6 +9191,41 @@ class SampleGreedyTest(OpTestCase):
             torch.tensor(self.temperature),
             torch.tensor(0, dtype=torch.int64),
         )
+
+
+class IndexDifferenceModel(nn.Module):
+    def forward(self, x: torch.Tensor, temperature: torch.Tensor):
+        # Comparing x with its flip makes every difference negative somewhere,
+        # which unsigned indices would wrap.
+        flipped = x.flip(1)
+
+        def sample(logits: torch.Tensor) -> torch.Tensor:
+            return torch.ops.mlx.sample(
+                logits, temperature, _KEEP_ALL_TOP_K, _TOP_P_OFF, None
+            )
+
+        return (
+            torch.sort(x, 1)[1] - torch.sort(flipped, 1)[1],
+            torch.argsort(flipped, 1) - torch.argsort(x, 1),
+            torch.topk(x, 3, 1)[1] - torch.topk(flipped, 3, 1)[1],
+            sample(x) - sample(flipped),
+        )
+
+
+@register_test
+class IndexDifferenceTest(OpTestCase):
+    """Indices from sort, argsort, topk and greedy sample stay signed."""
+
+    name = "index_difference"
+    expected_node_counts = {"AsTypeNode": 12, "SubtractNode": 6}
+
+    def create_model(self) -> nn.Module:
+        return IndexDifferenceModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.arange(24.0, 0.0, -1.0).reshape(4, 6)
+        x[1::2] = x[1::2].flip(1)
+        return (x, torch.tensor(0.0))
 
 
 # ---------------------------------------------------------------------------

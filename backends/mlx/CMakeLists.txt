@@ -343,6 +343,21 @@ set(_mlx_backend__srcs
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/MLXBackend.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mlx_mutable_state.cpp
 )
+
+# Pinned attention kernel chains of the off-graph KV cache to build in: sources
+# backends/mlx/helion/tools/generate_cache_kernels.py generated from Helion
+# targets, relative to the ExecuTorch root. Each registers its chains when the
+# backend loads, and they run on the chip they were pinned for
+# (runtime/MLXCacheKernels.h).
+set(ET_MLX_CACHE_KERNEL_SOURCES
+    ""
+    CACHE STRING "Generated cache kernel sources to build into the MLX backend"
+)
+foreach(_src IN LISTS ET_MLX_CACHE_KERNEL_SOURCES)
+  get_filename_component(_src "${_src}" ABSOLUTE BASE_DIR "${EXECUTORCH_ROOT}")
+  list(APPEND _mlx_backend__srcs "${_src}")
+endforeach()
+
 if(EXECUTORCH_MLX_SWIFTPM_RESOURCES)
   if(NOT APPLE)
     message(

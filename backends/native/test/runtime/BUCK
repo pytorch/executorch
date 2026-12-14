@@ -1,12 +1,10 @@
-load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load(":targets.bzl", "define_common_targets")
 
 oncall("executorch")
 
-non_fbcode_target(_kind = define_common_targets)
-
-fbcode_target(_kind = define_common_targets)
+define_common_targets()
 
 # Declares make_engine_host(), which each engine's host library defines.
 fbcode_target(
@@ -32,4 +30,31 @@ fbcode_target(
         "//executorch/backends/native/runtime/graph:scalar_type",
     ],
     external_deps = ["gflags"],
+)
+
+# TestProgram.h: programs and packages that engine tests assemble value by
+# value.
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "test_program",
+    exported_headers = ["TestProgram.h"],
+    visibility = ["//executorch/backends/native/test/..."],
+    exported_deps = [
+        "//executorch/backends/native/runtime:native_graph_schema",
+        "//executorch/backends/native/runtime:runtime",
+        "//executorch/backends/native/runtime/deserialize:owned_bytes",
+        "//executorch/backends/native/runtime/deserialize:package",
+        "//executorch/backends/native/runtime/deserialize:package_test_data",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "imports_test",
+    srcs = ["test_imports.cpp"],
+    deps = [
+        ":test_program",
+        "//executorch/backends/native/runtime:imports",
+        "//executorch/backends/native/runtime:validation",
+    ],
 )

@@ -15,9 +15,6 @@ from examples.arm.QAT_example.rife_vgf.passes.rife_blend import (
 )
 from examples.arm.QAT_example.rife_vgf.passes.test_fuse_rife_final_warps import _program
 from examples.arm.QAT_example.rife_vgf.shaders import final_warps
-from executorch.backends.arm._passes.arm_pass_manager import (
-    _ExportedProgramGraphPassAdapter,
-)
 from executorch.backends.arm._passes.tosa_lowering_utils import (
     compute_multiplier_and_shift,
     create_rescale_node,
@@ -25,6 +22,9 @@ from executorch.backends.arm._passes.tosa_lowering_utils import (
 from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
+)
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
 )
 from executorch.backends.transforms.utils import create_constant_placeholder
 from torch.export.graph_signature import (
@@ -119,9 +119,7 @@ def test_fuses_blend_and_writes_only_final_rgb(adapted, output_unsigned):
     expected = match_rife_blend(program, warps, sigmoid)
     with patch.object(fuse, "build_final_warps_payload", return_value={}) as build:
         outcome = (
-            _ExportedProgramGraphPassAdapter(fuse.FuseRifeFinalWarpsPass()).call(
-                program
-            )
+            ExportedProgramGraphPassAdapter(fuse.FuseRifeFinalWarpsPass()).call(program)
             if adapted
             else fuse.FuseRifeFinalWarpsPass(program)(program.graph_module)
         )

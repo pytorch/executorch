@@ -94,6 +94,14 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
 #if ET_HAS_EXCEPTIONS
   try {
 #endif
+    const cache::KVStorage kv_storage =
+        config.kv_storage.value_or(cache::KVStorage::FP32);
+    ET_CHECK_OR_RETURN_ERROR(
+        kv_storage == cache::KVStorage::FP32 ||
+            kv_storage == cache::KVStorage::Q4_GS32_ZPF16 ||
+            kv_storage == cache::KVStorage::Q4_1,
+        InvalidArgument,
+        "Muse Glimmer MLX: --kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
     if (config.backend != "mlx" || config.model_path.empty() ||
         config.max_sessions <= 0 || config.max_session_tokens < 0 ||
         config.max_session_tokens == 1 || config.max_vision_patches < 4 ||
@@ -359,6 +367,13 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
           std::numeric_limits<int>::max() - *cache_config.max_write + 1) {
         return Error::InvalidProgram;
       }
+    }
+    // The target's full-attention layers only: the DFlash draft's cache
+    // stores floating K/V.
+    if (kv_storage != cache::KVStorage::FP32) {
+      cache_config.layer_storage =
+          cache::full_attention_storage(geometry, kv_storage);
+      cache_config.kv_quant_impl = config.kv_quant_impl;
     }
     if (!cache::valid(geometry, cache_config)) {
       return Error::InvalidProgram;

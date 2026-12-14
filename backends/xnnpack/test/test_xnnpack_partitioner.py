@@ -6,6 +6,10 @@
 
 import io
 import logging
+import os
+import platform
+import struct
+import tempfile
 import unittest
 
 import torch
@@ -17,7 +21,28 @@ from executorch.export.utils import is_fbcode
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
+from executorch.runtime import Runtime
 from torch.export import export
+
+
+def _saved_cache_entry_names(path):
+    # Footer: [index_start:u64][entry_count:u32][magic:u32][version:u32]. Each
+    # index entry: [name_len:u32][name][file_offset:u64][data_size:u64][seed:u32].
+    if not os.path.exists(path) or os.path.getsize(path) < 20:
+        return []
+    with open(path, "rb") as f:
+        data = f.read()
+    index_start, count, magic, version = struct.unpack_from(
+        "<QIII", data, len(data) - 20
+    )
+    if (magic, version) != (0x58505743, 2):
+        raise ValueError(f"Not a version 2 cache file: {magic:#x}, {version}")
+    names, cursor = [], index_start
+    for _ in range(count):
+        (length,) = struct.unpack_from("<I", data, cursor)
+        names.append(data[cursor + 4 : cursor + 4 + length].decode())
+        cursor += 4 + length + 20
+    return names
 
 
 def _ops_outside_delegates(program):
@@ -189,11 +214,9 @@ class TestXnnpackPartitioner(unittest.TestCase):
                 )
                 torch.testing.assert_close(runtime.forward((x,))[0], module(x))
 
-    def test_enable_bf16_leaves_ops_xnnpack_cannot_define_in_bf16(self):
+    def test_enable_bf16_leaves_unsupported_ops_on_portable_kernels(self):
         """
-        XNNPACK refuses these ops on bf16 tensors when the program loads, so even
-        with enable_bf16 their bf16 nodes must run on the portable kernels. The
-        same modules are delegated in fp32, so bf16 is what keeps them out.
+        These ops run on the portable kernels in bf16 and delegate in fp32.
         """
 
         def lower(module, x):
@@ -205,9 +228,6 @@ class TestXnnpackPartitioner(unittest.TestCase):
         modules = {
             "avg_pool2d": torch.nn.AvgPool2d(2),
             "batch_norm": torch.nn.BatchNorm2d(4),
-            "conv_batch_norm": torch.nn.Sequential(
-                torch.nn.Conv2d(4, 4, 3), torch.nn.BatchNorm2d(4)
-            ),
             "max_pool2d": torch.nn.MaxPool2d(2),
             "upsample_bilinear2d": torch.nn.Upsample(scale_factor=2, mode="bilinear"),
         }
@@ -227,6 +247,34 @@ class TestXnnpackPartitioner(unittest.TestCase):
                     program.to_executorch().buffer
                 ).forward((bf16_x,))[0]
                 torch.testing.assert_close(output, module(bf16_x))
+
+    @unittest.skipIf(is_fbcode(), "requires the XNNPACK BF16 convolution kernels")
+    def test_bf16_conv_delegates_before_portable_batch_norm(self):
+        model = (
+            torch.nn.Sequential(
+                torch.nn.Conv2d(3, 4, 3), torch.nn.BatchNorm2d(4, eps=0)
+            )
+            .eval()
+            .bfloat16()
+        )
+        conv, bn = model
+        with torch.no_grad():
+            conv.weight.fill_(0.25)
+            conv.bias.zero_()
+            bn.running_mean.copy_(torch.tensor([-1, 2, 1, 0]))
+            bn.running_var.copy_(torch.tensor([1, 4, 0.25, 1]))
+            bn.weight.copy_(torch.tensor([0.5, -2, 1, 3]))
+            bn.bias.copy_(torch.tensor([1, 0.5, -0.5, 2]))
+        x = (torch.arange(210) % 5 - 2).reshape(2, 3, 5, 7).bfloat16()
+        program = to_edge_transform_and_lower(
+            export(model, (x,)), partitioner=[XnnpackPartitioner(enable_bf16=True)]
+        )
+        ops = _ops_outside_delegates(program)
+        self.assertEqual(ops.count("executorch_call_delegate"), 1)
+        self.assertNotIn("aten.convolution.default", ops)
+        self.assertIn("aten._native_batch_norm_legit_no_training.default", ops)
+        runtime = _load_for_executorch_from_buffer(program.to_executorch().buffer)
+        torch.testing.assert_close(runtime.forward((x,))[0], model(x), atol=0, rtol=0)
 
     @unittest.skipIf(
         is_fbcode(),
@@ -315,3 +363,96 @@ class TestXnnpackPartitioner(unittest.TestCase):
             program.to_executorch().buffer
         ).forward((x,))[0]
         torch.testing.assert_close(output, module(x), atol=1e-2, rtol=1e-2)
+
+    @unittest.skipIf(
+        is_fbcode(),
+        "skipping for fbcode",
+    )
+    def test_enable_bf16_runs_with_the_weights_cache(self):
+        """
+        With the XNNPACK weights cache on, a bf16 program loads and matches
+        eager bf16, also after another program that shared the cache is
+        destroyed and a new one takes its place. XNNPACK packs fp32 copies of
+        the bf16 weights it has no bf16 kernel for, and the cache has to keep
+        those alive for as long as the bf16 program uses them.
+        """
+
+        def lower(module, x):
+            return (
+                to_edge_transform_and_lower(
+                    export(module, (x,)),
+                    partitioner=[XnnpackPartitioner(enable_bf16=True)],
+                )
+                .to_executorch()
+                .buffer
+            )
+
+        bf16_module = torch.nn.Linear(256, 256).eval().to(torch.bfloat16)
+        x_bf16 = torch.randn(4, 256, dtype=torch.bfloat16)
+        first = torch.nn.Linear(256, 256).eval()
+        second = torch.nn.Linear(256, 256).eval()
+        x = torch.randn(4, 256)
+        options = {"XnnpackBackend": {"weight_cache_enabled": True}}
+        runtime = Runtime.get()
+
+        def load(module, x):
+            return runtime.load_program(
+                lower(module, x), backend_options=options
+            ).load_method("forward")
+
+        bf16_method = load(bf16_module, x_bf16)
+        first_method = load(first, x)
+        del first_method
+        second_method = load(second, x)
+        torch.testing.assert_close(
+            bf16_method.execute([x_bf16])[0],
+            bf16_module(x_bf16),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+        torch.testing.assert_close(
+            second_method.execute([x])[0], second(x), atol=1e-3, rtol=1e-3
+        )
+
+    @unittest.skipIf(
+        is_fbcode(),
+        "skipping for fbcode",
+    )
+    def test_enable_bf16_weights_are_saved_to_the_cache_file(self):
+        """
+        A file-backed weights cache saves the weights of a bf16 program,
+        including the fp32 copies XNNPACK makes of bf16 weights it has no bf16
+        kernel for, which it names after the original weight plus ".fp32".
+        """
+        module = torch.nn.Linear(256, 256).eval().to(torch.bfloat16)
+        x = torch.randn(4, 256, dtype=torch.bfloat16)
+        buffer = (
+            to_edge_transform_and_lower(
+                export(module, (x,)),
+                partitioner=[XnnpackPartitioner(enable_bf16=True)],
+            )
+            .to_executorch()
+            .buffer
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "weights.bin")
+            options = {
+                "XnnpackBackend": {
+                    "weight_cache_enabled": True,
+                    "packed_cache_path": path,
+                }
+            }
+            method = (
+                Runtime.get()
+                .load_program(buffer, backend_options=options)
+                .load_method("forward")
+            )
+            torch.testing.assert_close(
+                method.execute([x])[0], module(x), atol=1e-2, rtol=1e-2
+            )
+            names = _saved_cache_entry_names(path)
+        self.assertTrue(names)
+        # XNNPACK has no bf16 linear on Apple platforms, so it makes the copy.
+        # A weight packed with its bias is saved under both names joined.
+        if platform.system() == "Darwin":
+            self.assertTrue(any(".fp32" in name for name in names), names)

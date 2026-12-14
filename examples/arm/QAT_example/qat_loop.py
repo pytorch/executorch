@@ -719,14 +719,22 @@ def make_quantizer(
     is_qat: bool,
     io_quantization: str,
     accuracy: bool = False,
+    flow_mask: bool = False,
 ) -> VgfQuantizer:
     compile_spec = cast(
         VgfCompileSpec, VgfCompileSpec()._set_preserve_io_quantization(True)
     )
     if accuracy and io_quantization not in ("int8", "uint8"):
         raise ValueError("The accuracy recipe requires INT8 or UINT8 IO.")
-    quantizer_class = FullRangeImageQuantizer if accuracy else VgfQuantizer
-    quantizer = quantizer_class(compile_spec, use_composable_quantizer=True)
+    if flow_mask and not accuracy:
+        raise ValueError("Flow/mask export requires the accuracy recipe.")
+    quantizer = (
+        FullRangeImageQuantizer(
+            compile_spec, use_composable_quantizer=True, flow_mask=flow_mask
+        )
+        if accuracy
+        else VgfQuantizer(compile_spec, use_composable_quantizer=True)
+    )
     global_config: QuantizationConfig = get_vgf_snorm_quantization_config(is_qat=is_qat)
     if is_qat:
         global_config = histogram_qat_config(global_config, learn_scales=accuracy)
@@ -773,6 +781,7 @@ def build_ptq_model(
     io_quantization: str,
     prune_layers: Sequence[str] = (),
     accuracy: bool = False,
+    flow_mask: bool = False,
 ) -> QuantizedModel:
     model = clone_model(model, channels_last=True)
     pruner = TwoOfFourPruner(model, prune_layers)
@@ -788,7 +797,10 @@ def build_ptq_model(
     )
     cast(Any, exported_model).to(memory_format=torch.channels_last)
     quantizer = make_quantizer(
-        is_qat=False, io_quantization=io_quantization, accuracy=accuracy
+        is_qat=False,
+        io_quantization=io_quantization,
+        accuracy=accuracy,
+        flow_mask=flow_mask,
     )
     prepared_model = prepare_pt2e(exported_model, quantizer)
     cast(Any, prepared_model).to(memory_format=torch.channels_last)
@@ -802,7 +814,11 @@ def build_ptq_model(
     converted_model = convert_pt2e(prepared_model)
     cast(Any, converted_model).to(memory_format=torch.channels_last)
     return QuantizedModel(
-        model=RifePrecisionModel(converted_model) if accuracy else converted_model,
+        model=(
+            RifePrecisionModel(converted_model, flow_mask=flow_mask)
+            if accuracy
+            else converted_model
+        ),
         coverage=quantization_coverage(converted_model),
     )
 
@@ -858,6 +874,7 @@ def build_qat_model(
     io_quantization: str,
     prune_layers: Sequence[str] = (),
     accuracy: bool = False,
+    flow_mask: bool = False,
     seed: int = 2029,
     calibration_samples: int | None = None,
 ) -> QuantizedModel:
@@ -878,7 +895,10 @@ def build_qat_model(
     )
     cast(Any, exported_model).to(memory_format=torch.channels_last)
     quantizer = make_quantizer(
-        is_qat=True, io_quantization=io_quantization, accuracy=accuracy
+        is_qat=True,
+        io_quantization=io_quantization,
+        accuracy=accuracy,
+        flow_mask=flow_mask,
     )
     prepared_model = prepare_qat_pt2e(exported_model, quantizer)
     cast(Any, prepared_model).to(memory_format=torch.channels_last)
@@ -892,7 +912,9 @@ def build_qat_model(
     prepared_model.apply(disable_observer)
     prepared_model.apply(enable_fake_quant)
     training_model = (
-        floating_tail(prepared_model, prepared=True) if accuracy else prepared_model
+        floating_tail(prepared_model, prepared=True, flow_mask=flow_mask)
+        if accuracy
+        else prepared_model
     )
     optimizers, scales = qat_optimizers(prepared_model, lr)
     for step in range(steps):
@@ -932,7 +954,11 @@ def build_qat_model(
     converted_model = convert_pt2e(prepared_model)
     cast(Any, converted_model).to(memory_format=torch.channels_last)
     return QuantizedModel(
-        model=RifePrecisionModel(converted_model) if accuracy else converted_model,
+        model=(
+            RifePrecisionModel(converted_model, flow_mask=flow_mask)
+            if accuracy
+            else converted_model
+        ),
         coverage=quantization_coverage(converted_model),
     )
 
@@ -951,7 +977,10 @@ def export_vgf_artifact(
     compile_spec = make_vgf_compile_spec(artifact_dir)
     partitioner = VgfPartitioner(compile_spec)
     precision = model.policy if isinstance(model, RifePrecisionModel) else None
-    final_pass = configure_rife_vgf(partitioner, precision=precision)
+    flow_mask = isinstance(model, RifePrecisionModel) and model.flow_mask
+    final_pass = configure_rife_vgf(
+        partitioner, precision=None if flow_mask else precision
+    )
     if isinstance(model, RifePrecisionModel):
         model = model.export_model
     cast(Any, model).to(memory_format=torch.channels_last)
@@ -974,7 +1003,7 @@ def export_vgf_artifact(
             partitioner=[partitioner],
             compile_config=EdgeCompileConfig(_check_ir_validity=False),
         )
-        if precision is not None and not final_pass.applied:
+        if precision is not None and not flow_mask and not final_pass.applied:
             raise RuntimeError("Requested RIFE precision was not fused.")
     finally:
         configure_rife_vgf()
@@ -985,10 +1014,13 @@ def export_vgf_artifact(
             quantize_input(edge_program, input_index)
             for input_index in range(len(inputs))
         ]
-        output_qparams = [quantize_output(edge_program, 0)]
+        output_qparams = [
+            quantize_output(edge_program, i) for i in range(2 if flow_mask else 1)
+        ]
         edge_program.graph_module.graph.eliminate_dead_code()
         edge_program.graph_module.recompile()
         io_qparams_payload = {
+            "output_kind": "flow-mask" if flow_mask else "image",
             "input_qparams": [
                 quant_args_to_dict(quant_args) for quant_args in input_qparams
             ],
@@ -1295,6 +1327,12 @@ def parse_args() -> argparse.Namespace:
         help="Use full-range INT8 images, learned activation scales, log-MSE QAT and floating shader intermediates.",
     )
     parser.add_argument(
+        "--output-kind",
+        choices=("image", "flow-mask"),
+        default="image",
+        help="Export INT8 flow and mask instead of RGB; accuracy still scores reconstructed images.",
+    )
+    parser.add_argument(
         "--export-vgf",
         choices=("none", "ptq", "qat", "all"),
         default="none",
@@ -1346,6 +1384,10 @@ def data_source(triples: list[FrameTriple]) -> str:
 
 def validate_args(args: argparse.Namespace) -> None:
     validate_input_shape(args.height, args.width)
+    if args.output_kind == "flow-mask" and not args.accuracy_recipe:
+        raise ValueError("--output-kind flow-mask requires --accuracy-recipe.")
+    if args.output_kind == "flow-mask" and args.io_quantization == "none":
+        raise ValueError("--output-kind flow-mask requires int8 or uint8 IO.")
     if args.max_triples <= 0:
         raise ValueError("--max-triples must be positive.")
     if args.calibration_samples <= 0:
@@ -1394,6 +1436,7 @@ def build_requested_quantized_models(
             io_quantization=args.io_quantization,
             prune_layers=args.prune_2_4,
             accuracy=args.accuracy_recipe,
+            flow_mask=args.output_kind == "flow-mask",
         )
         ptq_model = ptq.model
         quantization_reports["ptq"] = ptq.coverage
@@ -1422,6 +1465,7 @@ def build_requested_quantized_models(
             io_quantization=args.io_quantization,
             prune_layers=args.prune_2_4,
             accuracy=args.accuracy_recipe,
+            flow_mask=args.output_kind == "flow-mask",
             seed=args.random_seed,
             calibration_samples=(
                 args.calibration_samples if args.accuracy_recipe else None
@@ -1563,6 +1607,7 @@ def execute_runtime_artifact(
     input_qparams: list[dict[str, Any]] | None,
     output_qparams: list[dict[str, Any]] | None,
     inputs: tuple[torch.Tensor, torch.Tensor],
+    reference_model: torch.nn.Module | None = None,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     runtime_inputs: tuple[torch.Tensor, torch.Tensor]
     if input_qparams is None:
@@ -1575,6 +1620,14 @@ def execute_runtime_artifact(
     outputs = method.execute(runtime_inputs)
     if not outputs:
         raise RuntimeError("Runtime returned no outputs")
+    if isinstance(reference_model, RifePrecisionModel) and reference_model.flow_mask:
+        if len(outputs) != 2 or output_qparams is None or len(output_qparams) != 2:
+            raise RuntimeError("Expected quantized flow and mask runtime outputs.")
+        flow, mask = [
+            dequantize_tensor_from_runtime(torch.as_tensor(value), qparams)
+            for value, qparams in zip(outputs, output_qparams)
+        ]
+        return reference_model.reconstruction(*inputs, flow, mask), runtime_inputs
     output = outputs[0]
     if not isinstance(output, torch.Tensor):
         output = torch.as_tensor(output)
@@ -1667,6 +1720,7 @@ def evaluate_runtime_artifact_rows(
                 input_qparams,
                 output_qparams,
                 inputs,
+                reference_model,
             )
         except Exception as error:
             for processed_row in rows[:index]:
@@ -1908,6 +1962,7 @@ def build_aggregate(
         "prune_2_4": args.prune_2_4,
         "io_quantization": args.io_quantization,
         "accuracy_recipe": args.accuracy_recipe,
+        "output_kind": args.output_kind,
         "data_source": "random" if rows and rows[0].get("synthetic") else "frames",
         "random_seed": args.random_seed,
         "runtime_warnings": runtime_warnings,
