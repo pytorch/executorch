@@ -12,7 +12,6 @@
 
 #include <esp_nn.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <limits>
 
@@ -84,34 +83,16 @@ Tensor& quantized_conv2d_int8_out(
   const uint64_t output_bytes = uint64_t(output_h) * output_w * outputs;
   const uint64_t filter_bytes =
       uint64_t(kernel_h) * kernel_w * channels * outputs;
-  const uint64_t padded_h =
-      std::max<int64_t>(height + top, (output_h - 1) * stride[0] + kernel_h);
-  const uint64_t padded_w =
-      std::max<int64_t>(width + left, (output_w - 1) * stride[1] + kernel_w);
-  const uint64_t aligned_channels = (uint64_t(channels) + 15) & ~uint64_t(15);
-  const uint64_t aligned_filter_bytes =
-      (uint64_t(kernel_w) * aligned_channels + 15) * kernel_h * outputs;
-  const uint64_t staging_bytes =
-      40 * ((uint64_t(kernel_h) * kernel_w * channels + 15) & ~uint64_t(15));
   constexpr auto limit = std::numeric_limits<int32_t>::max();
   ET_KERNEL_CHECK(
       ctx,
       batches >= 0 && input_bytes <= limit && output_bytes <= limit &&
-          filter_bytes <= weight.nbytes() && aligned_filter_bytes <= limit &&
-          staging_bytes <= limit &&
-          padded_h <= limit / (padded_w * aligned_channels) &&
+          filter_bytes <= limit && filter_bytes <= weight.nbytes() &&
           uint64_t(batches) <= input.nbytes() / input_bytes &&
           uint64_t(batches) <= out.nbytes() / output_bytes &&
           uint64_t(outputs) <= output_multiplier.nbytes() / sizeof(int32_t) &&
           uint64_t(outputs) <= output_shift.nbytes() / sizeof(int32_t) &&
           (!bias || uint64_t(outputs) <= bias->nbytes() / sizeof(int32_t)),
-      InvalidArgument,
-      out);
-  ET_KERNEL_CHECK(
-      ctx,
-      padded_h * padded_w * aligned_channels + aligned_filter_bytes +
-              staging_bytes + 8 * outputs + 16 * 1024 + 256 <=
-          limit,
       InvalidArgument,
       out);
 

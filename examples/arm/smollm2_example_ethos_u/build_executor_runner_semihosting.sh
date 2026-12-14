@@ -22,6 +22,7 @@ memory_mode="Dedicated_Sram_512KB"
 method_pool_size="0x01000000"
 scratch_pool_size="0x00800000"
 input_file_pool_size="0x00100000"
+dry_run=0
 
 usage() {
   cat <<EOF
@@ -39,6 +40,7 @@ Options:
   --method_pool_size=HEX Method allocator pool size. Default: ${method_pool_size}
   --scratch_pool_size=HEX Scratch temp allocator pool size. Default: ${scratch_pool_size}
   --input_file_pool_size=HEX Input file allocator pool size. Default: ${input_file_pool_size}
+  --dry-run              Print the build command without executing it.
 EOF
 }
 
@@ -55,6 +57,7 @@ for arg in "$@"; do
     --method_pool_size=*) method_pool_size="${arg#*=}" ;;
     --scratch_pool_size=*) scratch_pool_size="${arg#*=}" ;;
     --input_file_pool_size=*) input_file_pool_size="${arg#*=}" ;;
+    --dry-run) dry_run=1 ;;
     *)
       echo "Unknown option: ${arg}" >&2
       usage
@@ -69,14 +72,24 @@ if [[ -n "${pte_file}" ]]; then
   pte_arg="${pte_file}"
 fi
 
-bash "${repo_root}/backends/arm/scripts/build_executor_runner.sh" \
-  --et_build_root="${et_build_root}" \
-  --output="${output_dir}" \
-  --pte="${pte_arg}" \
-  --build_type=Release \
-  --target="${target}" \
-  --system_config="${system_config}" \
-  --memory_mode="${memory_mode}" \
-  --extra_build_flags="-DSEMIHOSTING=ON -DFETCHCONTENT_UPDATES_DISCONNECTED=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DET_ARM_BAREMETAL_METHOD_ALLOCATOR_POOL_SIZE=${method_pool_size} -DET_ARM_BAREMETAL_SCRATCH_TEMP_ALLOCATOR_POOL_SIZE=${scratch_pool_size} -DET_ARM_BAREMETAL_SEMIHOSTING_FILE_ALLOCATOR_POOL_SIZE=${input_file_pool_size}" \
-  --ethosu_tools_dir="${repo_root}/examples/arm/arm-scratch" \
+cmd=(
+  bash "${repo_root}/backends/arm/scripts/build_executor_runner.sh"
+  --et_build_root="${et_build_root}"
+  --output="${output_dir}"
+  --pte="${pte_arg}"
+  --build_type=Release
+  --target="${target}"
+  --system_config="${system_config}"
+  --memory_mode="${memory_mode}"
+  --extra_build_flags="-DSEMIHOSTING=ON -DFETCHCONTENT_UPDATES_DISCONNECTED=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DET_ARM_BAREMETAL_METHOD_ALLOCATOR_POOL_SIZE=${method_pool_size} -DET_ARM_BAREMETAL_SCRATCH_TEMP_ALLOCATOR_POOL_SIZE=${scratch_pool_size} -DET_ARM_BAREMETAL_SEMIHOSTING_FILE_ALLOCATOR_POOL_SIZE=${input_file_pool_size}"
+  --ethosu_tools_dir="${repo_root}/examples/arm/arm-scratch"
   --toolchain="${toolchain}"
+)
+
+if [[ "${dry_run}" -eq 1 ]]; then
+  printf '[dry-run]'
+  printf ' %q' "${cmd[@]}"
+  printf '\n'
+else
+  "${cmd[@]}"
+fi

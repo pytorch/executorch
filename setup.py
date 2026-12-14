@@ -331,10 +331,11 @@ def _top_level_package_dirs() -> FrozenSet[str]:
     return frozenset(entry.name for entry in root.iterdir() if entry.is_dir())
 
 
-# Named only by a workflow or by a documented command, so no import reaches them. Listed here
+# Named only by a workflow, subprocess or documented command, so no import reaches them. Listed here
 # rather than scanned from .github, which a source distribution does not carry; a test re-derives
 # the list so it cannot drift.
 _CI_ENTRY_POINTS = (
+    "executorch.backends.arm.test.tosa_reference_model_runner",
     "executorch.backends.cuda.batching.test.export_toy_decoder",
     "executorch.backends.mlx.test.run_all_tests",
     "executorch.backends.mlx.test.test_sample",

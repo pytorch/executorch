@@ -42,6 +42,7 @@ from executorch.backends.cuda.triton.kernels.quant_kv import (
     q4_gs32_zpf16_kv_quantize_reference,
     q4_gs32_zpf16_kv_store,
 )
+from triton.language.extra import libdevice
 
 HEAD_DIMS = (32, 64, 128, 256)
 
@@ -526,6 +527,255 @@ def _stored(k, v, k_norm_eps=None, position=None, seq_cols=None, rows=0, columns
     return k_rows, v_rows
 
 
+def _bf16_step_toward(b: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """The BF16 neighbor of ``b`` on ``target``'s side (above when equal)."""
+    bits = b.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+    up = target >= b.double()
+    sign = bits & 0x8000
+    magnitude = bits & 0x7FFF
+    away = up != (sign != 0)  # away from zero: up when positive, down when negative
+    stepped = sign | torch.where(away, magnitude + 1, magnitude - 1)
+    from_zero = torch.where(up, 0x0001, 0x8001)
+    bits = torch.where((magnitude == 0) & ~away, from_zero, stepped)
+    return bits.to(torch.int16).view(torch.bfloat16)
+
+
+def _summation_order_near_tie(x, normed, got, want, eps, max_ties=10) -> bool:
+    """Whether the fused store's packed row ``got`` differs from ``want``, the
+    unfused store of ``normed`` (another kernel's BF16 norm of the BF16 row
+    ``x``), only as summing the squares in another fp32 order can make it.
+
+    Any order sums the ``D`` squares (exact in fp32 for BF16 inputs) within
+    ``D`` units in the last place (u = 2^-24) of the exact sum, so with the
+    rsqrt (within 2 u), the eps add and the final multiply, each kernel's fp32
+    norm lies within (D / 2 + 4) u
+    of the exact one; two orders can round an element to different BF16 values
+    only if its exact norm lies within that of the midpoint between them. So
+    each element of ``normed`` must be a BF16 neighbor of the exact (FP64) norm,
+    and ``got`` must be the bytes of ``normed`` with only elements whose exact
+    norm lies within (D + 8) u (twice the bound) of such a midpoint moved to
+    their other neighbor. A kernel off by more, a wrong slot or a corrupted
+    byte is not explained."""
+    D = x.numel()
+    x64 = x.double().cpu()
+    exact = x64 * torch.rsqrt((x64 * x64).mean() + eps)
+    normed, got, want = normed.cpu(), got.cpu(), want.cpu()
+    if not bool(exact.isfinite().all()):
+        return False
+    if not torch.equal(q4_gs32_zpf16_kv_quantize_reference(normed), want):
+        return False
+    other = _bf16_step_toward(normed, exact)
+    ref64, other64 = normed.double(), other.double()
+    if not bool(((exact - ref64) * (exact - other64) <= 0).all()):
+        return False  # not a BF16 neighbor of the exact norm
+    ties = (exact - (ref64 + other64) / 2).abs() <= (D + 8) * 2.0**-24 * exact.abs()
+    for g in range(D // 32):
+        bytes_g = [
+            *range(16 * g, 16 * g + 16),
+            *range(D // 2 + 4 * g, D // 2 + 4 * g + 4),
+        ]
+        if torch.equal(got[bytes_g], want[bytes_g]):
+            continue
+        candidates = [32 * g + i for i in range(32) if ties[32 * g + i]]
+        if len(candidates) > max_ties:
+            return False
+        for mask in range(1, 1 << len(candidates)):
+            moved = normed.clone()
+            for bit, i in enumerate(candidates):
+                if mask >> bit & 1:
+                    moved[i] = other[i]
+            if torch.equal(
+                q4_gs32_zpf16_kv_quantize_reference(moved)[bytes_g], got[bytes_g]
+            ):
+                break
+        else:
+            return False
+    return True
+
+
+# K row kinds whose squares and sums stay in fp32's normal range: given the
+# device's rsqrt, every device rounds the fused norm of these rows alike.
+EXACT_K_ROW_KINDS = ("normal", "row_scale", "element_scale", "outliers")
+
+# On gfx950 Inductor's multi-row candidates (XBLOCK 4, 8 or 16 with 2 warps, or
+# 2 with 4) combine the lanes with DPP and permlane steps in orders the fused
+# norm does not reproduce, and autotune picks among them by timing: at D = 256
+# they store 2, 2, 2 and 1 of the 2^14 seeded "outliers" K rows differently
+# from it, each a summation-order near tie (``_summation_order_near_tie``).
+GFX950_D256_OUTLIER_ROWS = 4
+
+
+def _order_rows_allowed(device: torch.device, head_dim: int, kind: str) -> int:
+    """K rows past ``fused_k_norm_row_budget`` the comparison with Inductor may
+    differ in, each a near tie: only the measured gfx950 D = 256 outliers case."""
+    if torch.version.hip is None or (head_dim, kind) != (256, "outliers"):
+        return 0
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    return GFX950_D256_OUTLIER_ROWS if arch == "gfx950" else 0
+
+
+def _matches_inductor(rows, normed, got, want, eps, budget, allowed=0) -> bool:
+    """Whether the fused store's packed rows ``got`` [n, P] match ``want``, the
+    unfused store of Inductor's BF16 norm ``normed`` [n, D] of BF16 ``rows``: at
+    most ``budget`` rows differ, or at most ``allowed`` rows that are each a
+    summation-order near tie."""
+    differing = (got != want).any(-1).nonzero().flatten().tolist()
+    if len(differing) <= budget:
+        return True
+    return len(differing) <= allowed and all(
+        _summation_order_near_tie(rows[r], normed[r], got[r], want[r], eps)
+        for r in differing
+    )
+
+
+def _fused_order_sum(rows: torch.Tensor) -> torch.Tensor:
+    """quant_kv._bf16_rms_norm's fp32 sum of squares of BF16 rows [n, D], in its
+    order: element pairs (2m, 2m + 1), adjacent pairs twice, then halves."""
+    x = rows.float()
+    s = x * x  # exact for BF16
+    s = s[:, 0::2] + s[:, 1::2]
+    s = s[:, 0::2] + s[:, 1::2]
+    s = s[:, 0::2] + s[:, 1::2]
+    while s.shape[1] > 1:
+        s = s[:, : s.shape[1] // 2] + s[:, s.shape[1] // 2 :]
+    return s[:, 0]
+
+
+@triton.jit
+def _norm_rsqrt_kernel(S, R, n, eps, D: tl.constexpr, BLOCK: tl.constexpr):
+    """rsqrt(S / D + eps) as _bf16_rms_norm takes it, on this device."""
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = i < n
+    eps = eps.to(tl.float32)
+    tl.store(R + i, libdevice.rsqrt(tl.load(S + i, m, 1.0) / D + eps), m)
+
+
+def _device_norm_rsqrt(s: torch.Tensor, eps: float, D: int) -> torch.Tensor:
+    s = s.cuda()
+    r = torch.empty_like(s)
+    _norm_rsqrt_kernel[(triton.cdiv(s.numel(), 1024),)](
+        s, r, s.numel(), eps, D=D, BLOCK=1024
+    )
+    return r.cpu()
+
+
+def _norm_rows(rows, s, eps, rsqrt=_device_norm_rsqrt) -> torch.Tensor:
+    """Packed rows of BF16 rows [n, D] normed with fp32 sums of squares ``s``:
+    rsqrt(s / D + eps) (by default this device's), times the row, rounded to
+    BF16 and quantized by the reference codec."""
+    rows = rows.cpu()
+    r = rsqrt(s, eps, rows.shape[-1])
+    normed = (rows.float() * r[:, None]).to(torch.bfloat16)
+    return q4_gs32_zpf16_kv_quantize_reference(normed)
+
+
+def _fused_norm_rows(rows: torch.Tensor, eps: float, **kwargs) -> torch.Tensor:
+    """Packed rows the fused store must write for BF16 K rows [n, D]: the norm
+    summed in the kernel's order, with this device's rsqrt."""
+    return _norm_rows(rows, _fused_order_sum(rows.cpu()), eps, **kwargs)
+
+
+class SummationOrderNearTieTest(unittest.TestCase):
+    """The explanation ROCm rows past the fused K norm's row budget must pass
+    (no GPU needed)."""
+
+    def _case(self):
+        """A BF16 row, its BF16 norm, and one element whose exact norm lies
+        within the order bound of a BF16 midpoint and whose move changes the
+        row's bytes."""
+        g = torch.Generator().manual_seed(0)
+        for _ in range(4000):
+            x = torch.randn(256, generator=g).to(torch.bfloat16)
+            x64 = x.double()
+            exact = x64 * torch.rsqrt((x64 * x64).mean() + 1e-5)
+            normed = exact.float().to(torch.bfloat16)
+            other = _bf16_step_toward(normed, exact)
+            mid = (normed.double() + other.double()) / 2
+            for i in (
+                torch.nonzero((exact - mid).abs() <= 2.0**-17 * exact.abs())
+                .flatten()
+                .tolist()
+            ):
+                moved = normed.clone()
+                moved[i] = other[i]
+                want = q4_gs32_zpf16_kv_quantize_reference(normed)
+                got = q4_gs32_zpf16_kv_quantize_reference(moved)
+                if not torch.equal(got, want):
+                    return x, normed, got, want, i
+        self.fail("no near tie found")
+
+    def test_a_near_tie_move_is_explained(self) -> None:
+        x, normed, got, want, _ = self._case()
+        self.assertTrue(_summation_order_near_tie(x, normed, got, want, 1e-5))
+        self.assertTrue(_summation_order_near_tie(x, normed, want, want, 1e-5))
+
+    def test_other_differences_are_not_explained(self) -> None:
+        x, normed, got, want, _ = self._case()
+        x64 = x.double()
+        exact = x64 * torch.rsqrt((x64 * x64).mean() + 1e-5)
+        other = _bf16_step_toward(normed, exact)
+        mid = (normed.double() + other.double()) / 2
+        relative_distance = (exact - mid).abs() / exact.abs().clamp_min(1e-30)
+        # Pick a far move that changes the packed row, far beyond the order bound.
+        for far in (relative_distance > 2.0**-12).nonzero().flatten().tolist():
+            moved = normed.clone()
+            moved[far] = other[far]
+            far_bytes = q4_gs32_zpf16_kv_quantize_reference(moved)
+            if not torch.equal(far_bytes, want):
+                break
+        else:
+            self.fail("no byte-changing move far from a BF16 midpoint")
+        self.assertFalse(_summation_order_near_tie(x, normed, far_bytes, want, 1e-5))
+        corrupted = got.clone()
+        corrupted[-1] ^= 0x40  # a scale or offset byte
+        self.assertFalse(_summation_order_near_tie(x, normed, corrupted, want, 1e-5))
+        # A norm off by more than the summation-order bound is not a neighbor.
+        off = (normed.float() * (1 + 2**-6)).to(torch.bfloat16)
+        self.assertFalse(
+            _summation_order_near_tie(
+                x, off, got, q4_gs32_zpf16_kv_quantize_reference(off), 1e-5
+            )
+        )
+        # Nor are bytes of another row.
+        self.assertFalse(_summation_order_near_tie(x.flip(0), normed, got, want, 1e-5))
+
+
+class FusedKNormChecksControlTest(unittest.TestCase):
+    """On CPU stand-ins (CPU rsqrt, another summation order for Inductor), the
+    two checks pass a correct fused norm and fail one with a wrong eps."""
+
+    @staticmethod
+    def _cpu_rsqrt(s, eps, D):
+        return torch.rsqrt(s.float() / D + torch.tensor(eps, dtype=torch.float32))
+
+    def test_wrong_eps_fails_the_exact_and_the_capped_checks(self) -> None:
+        D, n = 256, 1 << 14
+        for seed in (0, 1):
+            g = torch.Generator().manual_seed(seed)
+            x = torch.randn(n, D, generator=g)
+            idx = torch.randint(0, D, (n, 4), generator=g)
+            x = x.scatter(1, idx, torch.randn(n, 4, generator=g) * 60).bfloat16()
+            correct = _fused_norm_rows(x, EPS, rsqrt=self._cpu_rsqrt)
+            wrong_eps = _fused_norm_rows(x, 4 * EPS, rsqrt=self._cpu_rsqrt)
+            # The exact check: the wrong eps changes stored rows.
+            self.assertGreater(int((wrong_eps != correct).any(-1).sum()), 0, seed)
+            # Inductor stand-in: adjacent pairs all the way down.
+            s = x.float() ** 2
+            while s.shape[1] > 1:
+                s = s[:, 0::2] + s[:, 1::2]
+            s = s[:, 0]
+            want = _norm_rows(x, s, EPS, rsqrt=self._cpu_rsqrt)
+            normed = (x.float() * self._cpu_rsqrt(s, EPS, D)[:, None]).bfloat16()
+            budget, allowed = 1e-4 * n, GFX950_D256_OUTLIER_ROWS
+            self.assertTrue(
+                _matches_inductor(x, normed, correct, want, EPS, budget, allowed), seed
+            )
+            self.assertFalse(
+                _matches_inductor(x, normed, wrong_eps, want, EPS, budget, allowed),
+                seed,
+            )
+
+
 class FusedKNormTest(unittest.TestCase):
     """With ``k_norm_eps`` the q4_gs32_zpf16 store takes K before its gainless RMS
     norm and stores the bytes it stores for the BF16 norm of Inductor's kernel
@@ -537,7 +787,10 @@ class FusedKNormTest(unittest.TestCase):
     quantization step. On SM120 Inductor's multi-row candidates (XBLOCK 8 and
     32, 2 warps) sum the lanes in yet another order: about 2e-5 of rows differ
     there at D = 128 and up to about 1e-4 at D = 256, so that architecture is
-    held to 1e-3 of the rows and the others, unverified, to 1e-4."""
+    held to 1e-3 of the rows and the others, unverified, to 1e-4. On gfx950
+    Inductor's candidates sum in orders of their own (see
+    ``GFX950_D256_OUTLIER_ROWS``). Independently of Inductor, the store must
+    write exactly its own order's norm (``test_store_is_the_fused_order_norm``)."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -562,9 +815,38 @@ class FusedKNormTest(unittest.TestCase):
             normed = _inductor_rms_norm(k, EPS)
             fused = _stored(k.transpose(1, 2), v.transpose(1, 2), EPS)
             unfused = _stored(normed.transpose(1, 2), v.transpose(1, 2))
-            for got, want in zip(fused, unfused):
-                rows = int((got != want).flatten(2).any(-1).sum())
-                self.assertLessEqual(rows, fused_k_norm_row_budget(n), (head_dim, kind))
+            budget = fused_k_norm_row_budget(n)
+            T, P = k.shape[1], fused[0].shape[-1]
+            for index, (got, want) in enumerate(zip(fused, unfused)):
+                got, want = got[0, :T].reshape(-1, P), want[0, :T].reshape(-1, P)
+                allowed = (
+                    _order_rows_allowed(k.device, head_dim, kind) if index == 0 else 0
+                )
+                self.assertTrue(
+                    _matches_inductor(
+                        k.reshape(-1, head_dim),
+                        normed.reshape(-1, head_dim),
+                        got,
+                        want,
+                        EPS,
+                        budget,
+                        allowed,
+                    ),
+                    (head_dim, kind, index, int((got != want).any(-1).sum()), budget),
+                )
+
+    def test_store_is_the_fused_order_norm(self) -> None:
+        """On any device the fused store writes exactly the norm summed in its
+        fixed order with the device's rsqrt, for K rows whose squares and sums
+        stay in fp32's normal range, and V without a norm."""
+        for head_dim, kind in itertools.product(HEAD_DIMS, EXACT_K_ROW_KINDS):
+            k, v = self._kv(kind, 1 << 14, head_dim)
+            fused = _stored(k.transpose(1, 2), v.transpose(1, 2), EPS)
+            plain = _stored(k.transpose(1, 2), v.transpose(1, 2))
+            want = _fused_norm_rows(k.reshape(-1, head_dim), EPS)
+            got = fused[0][0, : k.shape[1]].reshape(want.shape).cpu()
+            self.assertEqual(int((got != want).any(-1).sum()), 0, (head_dim, kind))
+            self.assertTrue(torch.equal(fused[1], plain[1]), (head_dim, kind))
 
     def test_decode_tile_and_eager_differ_in_few_rows(self) -> None:
         n = 1 << 20
@@ -610,6 +892,73 @@ class FusedKNormTest(unittest.TestCase):
         _stored(k.transpose(1, 2), v.transpose(1, 2))
         with self.assertRaisesRegex(ValueError, "at most 256 with k_norm_eps"):
             _stored(k.transpose(1, 2), v.transpose(1, 2), EPS)
+
+
+# Compiles the fused-K-norm store for one GPU target in a fresh interpreter (its
+# own Triton cache), with quant_kv's HIP switch set as that target's PyTorch
+# build sets it; Triton needs no GPU for this.
+_COMPILE_STORE = """
+import sys
+import triton
+import triton.language as tl
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+from executorch.backends.cuda.triton.kernels import quant_kv
+
+backend, arch, warp_size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+quant_kv._HIP = tl.constexpr(backend == "hip")
+signature = {"K_ptr": "*bf16", "V_ptr": "*bf16", "POS_ptr": "*i64",
+             "COL_ptr": "*i64", "KS": "*u8", "VS": "*u8"}
+for side in "kv":
+    signature |= {f"stride_{side}{d}": "i64" for d in "bhtd"}
+signature |= {name: "i32" for name in ("H", "S", "rows", "columns")}
+signature |= {"eps": "fp32", "NORM_K": "constexpr", "D": "constexpr",
+              "ROW": "constexpr"}
+for D in (32, 128, 256):
+    source = ASTSource(
+        quant_kv._q4_gs32_zpf16_kv_store_kernel,
+        signature,
+        {"NORM_K": True, "D": D, "ROW": D // 2 + D // 8},
+    )
+    target = GPUTarget(backend, int(arch) if backend == "cuda" else arch, warp_size)
+    kernel = triton.compile(source, target=target, options={"num_warps": 1})
+    print(D, "rsqrt" in kernel.asm["ttir"])
+"""
+
+
+class FusedKNormCompileTest(unittest.TestCase):
+    """The store with the fused K norm compiles for CUDA and for ROCm: Triton's
+    HIP libdevice has no ``mul_rn``, so the norm's squares take an FMA there."""
+
+    def _compile(self, backend: str, arch: str, warp_size: int) -> None:
+        import os
+        import subprocess
+        import sys
+        import tempfile
+
+        from triton.backends import backends
+
+        triton_backend = {"hip": "amd", "cuda": "nvidia"}[backend]
+        if triton_backend not in backends:
+            self.skipTest(f"Triton has no {triton_backend} backend")
+        with tempfile.TemporaryDirectory() as cache:
+            env = dict(os.environ, TRITON_CACHE_DIR=cache)
+            result = subprocess.run(
+                [sys.executable, "-c", _COMPILE_STORE, backend, arch, str(warp_size)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr[-4000:])
+        self.assertEqual(
+            result.stdout.split(), ["32", "True", "128", "True", "256", "True"]
+        )
+
+    def test_compiles_for_rocm_gfx950(self) -> None:
+        self._compile("hip", "gfx950", 64)
+
+    def test_compiles_for_cuda_sm80(self) -> None:
+        self._compile("cuda", "80", 32)
 
 
 @triton.jit
