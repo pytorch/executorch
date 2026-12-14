@@ -124,18 +124,20 @@ class PassManager(fx.PassManager):
 def _run_graph_pass(
     fn: Callable[[torch.fx.GraphModule], Optional[PassResult]],
     exported_program: ExportedProgram,
+    input_program: ExportedProgram,
 ) -> Optional[PassResult]:
     """Run a GraphModule pass against the program the manager is transforming.
 
-    A pass built from a program (``XNNPACKPass.exported_program``, for one)
-    keeps the original, while the manager edits a shallow copy whose signature
+    A pass built from the program given to the manager (``input_program``)
+    keeps that original, while the manager edits a shallow copy whose signature
     is rebuilt after every modifying pass. Point the pass at the copy for the
     call so signature and state dict edits land on the program being returned.
+    A pass holding no program, or another one, runs as it is.
     """
     # pass_result_wrapper copies the pass's __dict__ onto the wrapper, so the
     # attribute has to be rebound on the pass itself.
     target = inspect.unwrap(fn)
-    if not hasattr(target, "exported_program"):
+    if getattr(target, "exported_program", None) is not input_program:
         return fn(exported_program.graph_module)
     original = target.exported_program
     try:
@@ -222,6 +224,7 @@ class ExportedProgramPassManager(fx.PassManager):
         if not self._validated:
             self.solve_constraints()
 
+        input_program = exported_program
         exported_program = copy.copy(exported_program)
 
         if override_verifiers:
@@ -238,7 +241,7 @@ class ExportedProgramPassManager(fx.PassManager):
                 pass_modified = False
                 try:
                     if not isinstance(fn, ExportedProgramPassBase):
-                        res = _run_graph_pass(fn, exported_program)
+                        res = _run_graph_pass(fn, exported_program, input_program)
                         if res is None:
                             raise TypeError(
                                 f"The result of pass {_get_pass_name(fn)} should be type PassResult. "

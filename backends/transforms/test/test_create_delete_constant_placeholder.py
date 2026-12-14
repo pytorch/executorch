@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
+
 import torch
 from executorch.backends.transforms.utils import (
     create_constant_placeholder,
@@ -352,3 +354,33 @@ def test_delete_inside_a_pass_after_a_modifying_pass():
     assert "const" not in transformed.graph_signature.inputs_to_parameters
     assert len(transformed.state_dict) == 0
     assert transformed.module()(torch.zeros(1)) == 0
+
+
+class RecordProgramPass:
+    def __init__(self, exported_program) -> None:
+        self.exported_program = exported_program
+        self.seen = []
+
+    def __call__(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        self.seen.append(self.exported_program)
+        return PassResult(graph_module, False)
+
+
+def test_manager_rebinds_only_a_pass_holding_its_input_program():
+    module = EmptyNetwork()
+    exported_program = to_edge(
+        export(module, args=module.test_data, strict=True)
+    ).exported_program()
+    other_program = copy.copy(exported_program)
+
+    holds_none = RecordProgramPass(None)
+    holds_other = RecordProgramPass(other_program)
+    holds_input = RecordProgramPass(exported_program)
+    result = ExportedProgramPassManager([holds_none, holds_other, holds_input])(
+        exported_program
+    )
+
+    assert holds_none.seen == [None]
+    assert holds_other.seen[0] is other_program
+    assert holds_input.seen[0] is result.exported_program
+    assert holds_input.exported_program is exported_program
