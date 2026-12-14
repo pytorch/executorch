@@ -303,12 +303,15 @@ class MLXBatchedCache : public cache::Cache,
     int group_at;
   };
 
-  // Ensure each single-token slice [1, heads, 1, head_dim] is row-contiguous
-  // without per-sequence copies. Evaluated queries check strides directly;
-  // unscheduled queries flatten (heads, head_dim) via reshape on the
-  // token-major transpose (assuming unit feature stride), which copies once
-  // when heads are strided past head_dim and stays zero-copy when padding
-  // sits only between tokens.
+  // MLX attention and cache-kernel chains copy single-token [1, heads, 1,
+  // head_dim] slices that are not row-contiguous. Evaluated queries check
+  // strides directly and stay copy-free whenever each slice is already
+  // row-contiguous; unscheduled queries flatten (heads, head_dim) via reshape
+  // on the token-major transpose so padded token-major views stay zero-copy
+  // without forcing evaluation while head-major queries make one shared copy.
+  // Lazy exceptions: head_dim == 1 always uses contiguous() (so padded
+  // head_dim == 1 views still copy when lazy), and a lazy non-unit feature
+  // stride stays a view and relies on downstream per-sequence copies.
   Tensor splittable_queries(const Tensor& q, StreamOrDevice s) const {
     if (groups_.size() < 2 || q.shape(0) != 1 ||
         q.shape(2) != static_cast<int>(groups_.size())) {
@@ -331,7 +334,7 @@ class MLXBatchedCache : public cache::Cache,
           s);
     }
     const Tensor t = ::mlx::core::transpose(q, swap, s);
-    if (head_dim == 1) {
+    if (head_dim == 1 || heads > std::numeric_limits<int>::max() / head_dim) {
       return ::mlx::core::transpose(
           ::mlx::core::contiguous(t, false, s), swap, s);
     }
