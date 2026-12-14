@@ -13,95 +13,85 @@ import argparse
 import base64
 import logging
 import os
-import re
+import uuid
 from pathlib import Path
 
-from executorch.examples.llm_server.python.chat_template import ChatTemplate
-from executorch.examples.llm_server.python.errors import (
-    APIError,
-    ContextLengthExceeded,
-    ModelNotFound,
+from executorch.examples.llm_server.python.chat_template import (
+    add_template_config_arguments,
+    template_config_kwargs,
 )
+from executorch.examples.llm_server.python.errors import APIError, ContextLengthExceeded
+from executorch.examples.llm_server.python.hud.metrics import Turn
 from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
 from executorch.examples.llm_server.python.server import build_app
-from executorch.examples.llm_server.python.serving_chat import ServingChat
+from executorch.examples.llm_server.python.serving_chat import ServingChat, ToolContext
 from executorch.examples.llm_server.python.session_runtime import (
     PromptInput,
     SessionRuntime,
 )
 from executorch.examples.llm_server.python.worker_client import spawn_worker
+from executorch.examples.models.muse_glimmer.serving.chat_template import (
+    MuseGlimmerChatTemplate as ChatTemplate,
+    order_repeated_tool_results,
+    resolve_tool_result_names,
+)
+from executorch.examples.models.muse_glimmer.serving.framing import (
+    ASSISTANT_HEADER as _ASSISTANT_HEADER,
+    body_spans,
+    clean_body,
+    CONTROLS,
+    HEADER_RE,
+    recipient_bodies,
+    wire_tool_name,
+)
 from executorch.examples.models.muse_glimmer.serving.tool_parsers import (
     AtemToolCallDetector,
+)
+from executorch.examples.models.muse_glimmer.serving.tool_parsers.atem import (
+    parameter_value_spans,
+)
+from executorch.examples.models.muse_glimmer.serving.tool_parsers.schema import (
+    ToolOutputBudget,
+    ToolSchema,
 )
 
 logger = logging.getLogger(__name__)
 
 # The template ends at this prefix; the model emits the recipient and message
 # delimiter.
-_ASSISTANT_HEADER = "<|start|>assistant"
 _DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _IMAGE_ERROR_CODE = "invalid_image"
-_IMAGE_PLACEHOLDER = "\x00muse_glimmer_image_placeholder\x00"
-_IMAGE_DATA_URL_RE = re.compile(
-    r"\Adata:(image/(?:jpeg|png));base64,([A-Za-z0-9+/]*={0,2})\Z"
-)
 
-# Harmony recipient headers may recur within one assistant turn. Treat their
-# delimiters as content, then strip every header before returning visible text.
-# The optional leading space handles text already trimmed by the tool parser;
-# the lookbehind avoids matching prose such as "goto=".
-_MUSE_GLIMMER_HEADER_SPECIALS = {"<|start|>", "<|message|>", "<|eom|>"}
-_MUSE_GLIMMER_IDENT = r"[a-zA-Z_][a-zA-Z0-9_-]*"
-_MUSE_GLIMMER_RECIPIENT = rf"{_MUSE_GLIMMER_IDENT}(?:\.{_MUSE_GLIMMER_IDENT})*"
-_MUSE_GLIMMER_HEADER_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])"
-    rf"(?:<\|start\|>assistant)?"
-    rf"\s?to={_MUSE_GLIMMER_RECIPIENT}"
-    rf"(?: constrain={_MUSE_GLIMMER_IDENT})?"
-    rf"<\|message\|>"
-)
-_MUSE_GLIMMER_ADDRESSED_HEADER_RE = re.compile(
-    rf"(?<![A-Za-z0-9_])"
-    rf"(?:<\|start\|>assistant)?"
-    rf"\s?to=({_MUSE_GLIMMER_RECIPIENT})"
-    rf"(?: constrain={_MUSE_GLIMMER_IDENT})?"
-    rf"<\|message\|>"
-)
-# Remove control tokens left without a complete recipient header.
-_MUSE_GLIMMER_STRAY_SPECIAL_RE = re.compile(
-    r"<\|(?:start|message|channel|constrain|end|eom|eot)\|>"
-)
-
-
-def _strip_muse_glimmer_header(text: str) -> str:
-    text = _MUSE_GLIMMER_HEADER_RE.sub("", text)
-    text = _MUSE_GLIMMER_STRAY_SPECIAL_RE.sub("", text)
-    return text.strip()
+# Harmony messages may recur within one assistant turn. The framing parser
+# handles their delimiters without interpreting quoted headers inside a body.
+_MUSE_GLIMMER_HEADER_SPECIALS = set(CONTROLS)
 
 
 def _extract_muse_glimmer_reasoning(text: str) -> tuple[str | None, str]:
     """Split a Harmony turn into private `to=self` bodies and visible messages.
 
     Nonempty thinking bodies retain their whitespace and are joined with a
-    newline without adding channel framing. Interior text is not otherwise
-    sanitized. Warm resume compares any supplied reasoning string against the returned
-    text before splicing stored generated token ids, preserving the original
+    newline without adding channel framing. Stray controls are removed while
+    quoted headers remain literal text. Warm resume compares supplied reasoning
+    against the returned text before splicing stored generated token ids, preserving the original
     channel framing for unchanged echoes or omitted/null reasoning.
     """
-    matches = list(_MUSE_GLIMMER_ADDRESSED_HEADER_RE.finditer(text))
+    protected = parameter_value_spans(text)
+    bodies = list(recipient_bodies(text, protected))
+    matches = [header for header, _, _ in bodies]
     if not matches:
-        return None, text
+        return None, "".join(
+            text[a:b] for a, b in body_spans(text, protected_spans=protected)
+        )
 
     reasoning: list[str] = []
     visible: list[str] = []
-    prefix = text[: matches[0].start()].strip()
+    prefix = clean_body(text[: matches[0].start()]).strip()
     if prefix:
         visible.append(prefix)
 
-    for index, match in enumerate(matches):
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        body = text[match.end() : end]
-        body = re.sub(r"(?:<\|eom\|>|<\|eot\|>)\s*$", "", body)
+    for match, start, end in bodies:
+        body = "".join(text[a:b] for a, b in body_spans(text, start, end, protected))
         if not body.strip():
             continue
         if match.group(1) == "self":
@@ -122,7 +112,7 @@ def _repo_root() -> Path:
                 continue
             seen.add(path)
             if (path / "CMakeLists.txt").exists() and (
-                path / "examples" / "models" / "fb" / "muse_glimmer"
+                path / "examples" / "models" / "muse-glimmer"
             ).is_dir():
                 return path
     raise RuntimeError(
@@ -137,8 +127,7 @@ def _default_worker_bin() -> str:
         / "cmake-out"
         / "examples"
         / "models"
-        / "fb"
-        / "muse_glimmer"
+        / "muse-glimmer"
         / "muse_glimmer_worker"
     )
 
@@ -147,129 +136,254 @@ def _invalid_image(message: str) -> APIError:
     return APIError(400, message, "invalid_request_error", _IMAGE_ERROR_CODE)
 
 
-def _normalize_image_request(  # noqa: C901
-    req: ChatCompletionRequest, max_image_bytes: int
-) -> tuple[ChatCompletionRequest, dict | None]:
-    """Clone the request, replace its image with a marker, and return its payload."""
-    normalized = req.model_copy(deep=True)
-    image_segment = None
+def _inline_image(part: dict, remaining: int, max_image_bytes: int) -> tuple[dict, int]:
+    if set(part) != {"type", "image_url"} or part["type"] != "image_url":
+        raise _invalid_image("image_url parts must contain only type and image_url.")
+    image_url = part["image_url"]
+    if not isinstance(image_url, dict) or set(image_url) != {"url"}:
+        raise _invalid_image("image_url must be an object containing only url.")
+    url = image_url["url"]
+    if not isinstance(url, str):
+        raise _invalid_image("image_url.url must be a data URL string.")
+    for mime_type in ("image/jpeg", "image/png"):
+        prefix = f"data:{mime_type};base64,"
+        if url.startswith(prefix):
+            break
+    else:
+        raise _invalid_image("image_url.url must be a base64 JPEG or PNG data URL.")
 
-    for message in normalized.messages:
+    length = len(url) - len(prefix)
+    if not length:
+        raise _invalid_image("Image data must not be empty.")
+    if length % 4 or url.endswith("==="):
+        raise _invalid_image("Image data is not valid base64.")
+    # Bound the allocation before copying or decoding a potentially large URL.
+    size = length // 4 * 3 - int(url.endswith("=")) - int(url.endswith("=="))
+    if size > remaining:
+        raise _invalid_image(f"Decoded images exceed the {max_image_bytes}-byte limit.")
+    data = url[len(prefix) :]
+    try:
+        base64.b64decode(data, validate=True)
+    except ValueError as error:
+        raise _invalid_image("Image data is not valid base64.") from error
+    return {"image": {"encoding": "base64", "mime_type": mime_type, "data": data}}, size
+
+
+def _normalize_image_request(
+    req: ChatCompletionRequest, max_image_bytes: int, max_images: int = 1
+) -> tuple[ChatCompletionRequest, dict[str, dict]]:
+    """Flatten content parts for rendering, keeping the original history for replay."""
+    messages = req.messages
+    images = {}
+    remaining = max_image_bytes
+    nonce = None
+    for i, message in enumerate(req.messages):
         if not isinstance(message.content, list):
             continue
         text_parts = []
         for part in message.content:
-            if part.get("type") != "image_url" and "image_url" not in part:
-                if part.get("type") == "text":
-                    text_parts.append(str(part.get("text", "")))
-                continue
-            if image_segment is not None:
-                raise _invalid_image(
-                    "Only one image_url part is supported per request."
+            if (
+                part.get("type") in ("video", "video_url", "input_video")
+                or "video" in part
+                or "video_url" in part
+                or "input_video" in part
+            ):
+                raise APIError(
+                    400,
+                    "Video input is not supported.",
+                    "invalid_request_error",
+                    "invalid_value",
                 )
-            if set(part) != {"type", "image_url"} or part.get("type") != "image_url":
-                raise _invalid_image(
-                    "image_url parts must contain only type and image_url."
+            if part.get("type") == "image_url" or "image_url" in part:
+                if len(images) >= max_images:
+                    if max_images == 1:
+                        raise _invalid_image(
+                            "Only one image_url part is supported per request."
+                        )
+                    raise _invalid_image(
+                        f"At most {max_images} image_url parts are supported per request."
+                    )
+                image, size = _inline_image(part, remaining, max_image_bytes)
+                remaining -= size
+                if nonce is None:
+                    nonce = uuid.uuid4().hex
+                marker = f"\x00muse_image_{nonce}_{len(images)}\x00"
+                images[marker] = image
+                text_parts.append(marker)
+            elif part.get("type") == "text" and isinstance(part.get("text"), str):
+                text_parts.append(part["text"])
+            else:
+                raise APIError(
+                    400,
+                    "Expected a text part with a string or an inline image_url part.",
+                    "invalid_request_error",
+                    "invalid_value",
                 )
-            image_url = part.get("image_url")
-            if not isinstance(image_url, dict) or set(image_url) != {"url"}:
-                raise _invalid_image("image_url must be an object containing only url.")
-            url = image_url.get("url")
-            if not isinstance(url, str):
-                raise _invalid_image("image_url.url must be a data URL string.")
-            match = _IMAGE_DATA_URL_RE.fullmatch(url)
-            if match is None:
-                raise _invalid_image(
-                    "image_url.url must be a base64 JPEG or PNG data URL."
-                )
-            mime_type, data = match.groups()
-            if not data:
-                raise _invalid_image("Image data must not be empty.")
-            try:
-                decoded = base64.b64decode(data, validate=True)
-            except ValueError as error:
-                raise _invalid_image("Image data is not valid base64.") from error
-            if not decoded:
-                raise _invalid_image("Image data must not be empty.")
-            if len(decoded) > max_image_bytes:
-                raise _invalid_image(
-                    f"Decoded image exceeds the {max_image_bytes}-byte limit."
-                )
-            image_segment = {
-                "image": {
-                    "encoding": "base64",
-                    "mime_type": mime_type,
-                    "data": data,
-                }
-            }
-            text_parts.append(_IMAGE_PLACEHOLDER)
-        # Muse Glimmer's HF template expects string content rather than OpenAI's
-        # structured content-part list. The marker preserves the image's position
-        # until the rendered Harmony prompt is split into worker segments.
-        message.content = "".join(text_parts)
+        if messages is req.messages:
+            messages = messages.copy()
+        messages[i] = message.model_copy(update={"content": "".join(text_parts)})
 
-    return normalized, image_segment
+    if messages is req.messages:
+        return req, images
+    return req.model_copy(update={"messages": messages}), images
 
 
 class MuseGlimmerServingChat(ServingChat):
     def __init__(
-        self, *args, max_image_bytes: int = _DEFAULT_MAX_IMAGE_BYTES, **kwargs
+        self,
+        *args,
+        max_image_bytes: int = _DEFAULT_MAX_IMAGE_BYTES,
+        max_images: int = 1,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._max_image_bytes = max_image_bytes
+        self._max_images = max_images
+        self._format_tool_name = (
+            self._template.format_tool_name
+            if isinstance(self._template, ChatTemplate)
+            else wire_tool_name
+        )
+
+    def _preamble_for_parser(self, preamble: str | None) -> str:
+        # When an external template already opened a Harmony channel (such as
+        # ` to=self<|message|>`), prime buffered and streaming parsers with that
+        # exact header so reasoning is not misclassified as visible content.
+        if preamble and HEADER_RE.fullmatch(preamble):
+            return preamble
+        return ""
+
+    def _visible_content(self, text: str) -> str:
+        # The recipient-aware extractor already removed framing. Parsing the
+        # resulting bodies again would reinterpret a quoted header at offset 0.
+        cut = min(
+            (
+                text.find(token)
+                for token in self._content_specials
+                if token not in CONTROLS and token in text
+            ),
+            default=len(text),
+        )
+        return text[:cut].strip()
 
     @staticmethod
-    def _with_image(prompt: PromptInput, image_segment: dict | None) -> PromptInput:
-        if image_segment is None:
-            return prompt
-        segments = (
-            [{"text": prompt.text}]
-            if prompt.text is not None
-            else list(prompt.segments or [])
+    def _with_images(prompt: PromptInput, images: dict[str, dict]) -> PromptInput:
+        try:
+            return prompt.bind_images(images)
+        except ValueError as exc:
+            raise _invalid_image(str(exc)) from exc
+
+    def _parse_tools(
+        self, req, text, finish_reason, raw_text, context, request_stopped
+    ):
+        if self._tool_detector_cls is not None and issubclass(
+            self._tool_detector_cls, AtemToolCallDetector
+        ):
+            detector = self._tool_detector_cls()
+            parsed = detector.detect_and_parse(
+                raw_text,
+                context.schemas,
+                finish_reason=finish_reason,
+                truncated=request_stopped,
+            )
+            if any(
+                emitted != self._format_tool_name(resolved)
+                for emitted, resolved in getattr(detector, "emitted_names", ())
+            ):
+                context.skip_replay = True
+            parsed.normal_text = self._split_reasoning(parsed.normal_text)[1]
+            return parsed
+        return super()._parse_tools(
+            req, text, finish_reason, raw_text, context, request_stopped
         )
-        output = []
-        found = False
-        for segment in segments:
-            text = segment.get("text")
-            if not isinstance(text, str) or _IMAGE_PLACEHOLDER not in text:
-                output.append(segment)
-                continue
-            if found or text.count(_IMAGE_PLACEHOLDER) != 1:
-                raise RuntimeError(
-                    "rendered prompt must contain exactly one image marker"
+
+    @staticmethod
+    def _validate_reasoning_options(reasoning):
+        unsupported = set(reasoning) - {"effort", "enabled", "exclude"}
+        if unsupported:
+            raise APIError(
+                400,
+                "Unsupported reasoning keys: " + ", ".join(sorted(unsupported)),
+                "invalid_request_error",
+                "unsupported_parameter",
+            )
+        for key in ("enabled", "exclude"):
+            if reasoning.get(key) is not None and not isinstance(reasoning[key], bool):
+                raise APIError(
+                    400,
+                    f"reasoning.{key} must be a boolean",
+                    "invalid_request_error",
+                    "invalid_value",
                 )
-            before, after = text.split(_IMAGE_PLACEHOLDER)
-            if before:
-                output.append({"text": before})
-            output.append(image_segment)
-            if after:
-                output.append({"text": after})
-            found = True
-        if not found:
-            raise RuntimeError("rendered prompt is missing its image marker")
-        return PromptInput(segments=output)
+        if reasoning.get("enabled") is False:
+            raise APIError(
+                400,
+                "Muse does not support disabling reasoning generation",
+                "invalid_request_error",
+                "unsupported_parameter",
+            )
 
-    def _count_prompt_tokens(self, prompt: PromptInput) -> int | None:
-        if prompt.text is not None:
-            return super()._count_prompt_tokens(prompt)
-        text_segments = [
-            segment for segment in prompt.segments or [] if "image" not in segment
-        ]
-        if not text_segments:
-            return self._prompt_token_offset
-        return super()._count_prompt_tokens(PromptInput(segments=text_segments))
+    def _normalize_reasoning(self, req):
+        if req.reasoning is None and req.reasoning_effort is None:
+            return req
+        reasoning = req.reasoning or {}
+        self._validate_reasoning_options(reasoning)
+        effort = reasoning.get("effort")
+        if effort is None:
+            effort = req.reasoning_effort
+        if effort is not None and effort not in ("low", "medium", "high"):
+            raise APIError(
+                400,
+                "Muse reasoning effort must be low, medium or high",
+                "invalid_request_error",
+                "invalid_value",
+            )
+        kwargs = dict(req.chat_template_kwargs or {})
+        if effort is not None:
+            if (
+                req.reasoning_effort not in (None, effort)
+                or kwargs.get("reasoning_strength", effort) != effort
+            ):
+                raise APIError(
+                    400,
+                    "Conflicting reasoning effort controls",
+                    "invalid_request_error",
+                    "invalid_value",
+                )
+            kwargs["reasoning_strength"] = effort
+        return req.model_copy(
+            update={
+                "reasoning": None,
+                "reasoning_effort": None,
+                "chat_template_kwargs": kwargs,
+            }
+        )
 
-    async def _create(self, req: ChatCompletionRequest, lease):
+    async def _create(
+        self, req: ChatCompletionRequest, lease, admission, observer: Turn | None = None
+    ):
         # The inherited create() owns the transaction around preparation and
         # response cleanup; only image-aware prompt construction differs here.
-        if req.model is not None and req.model != self._model_id:
-            raise ModelNotFound(req.model, self._model_id)
-        self._reject_invalid_values(req)
+        req = self._normalize_reasoning(req)
         self._reject_unsupported_params(req)
+        tool_context = ToolContext()
+        if self._tools_active(req):
+            budget = ToolOutputBudget()
+            tool_context.schemas = {
+                name: ToolSchema(schema, budget=budget)
+                for name, schema in self._tool_schemas(req).items()
+            }
         if req.session_id is not None:
             self._validate_session_id(req.session_id)
 
-        req, image_segment = _normalize_image_request(req, self._max_image_bytes)
+        history_req = req
+        req, images = _normalize_image_request(
+            req, self._max_image_bytes, self._max_images
+        )
+        messages = resolve_tool_result_names(req.messages)
+        # Keep non-tool indices fixed and reorder before build_prompt_input's sentinel render.
+        order_repeated_tool_results(messages, format_name=self._format_tool_name)
+        req = req.model_copy(update={"messages": messages})
         template_tools = None if req.tool_choice == "none" else req.tools
         template_kwargs = dict(req.chat_template_kwargs or {})
         template_kwargs.pop("return_reasoning", None)
@@ -282,27 +396,33 @@ class MuseGlimmerServingChat(ServingChat):
             rendered_prompt=prompt,
             tools=template_tools,
             template_kwargs=template_kwargs,
+            history_messages=history_req.messages,
         )
-        prompt_input = self._with_image(prompt_input, image_segment)
+        prompt_input = self._with_images(prompt_input, images)
         if self._max_context:
             count = self._count_prompt_tokens(prompt_input)
             if count is not None:
-                if count >= self._max_context:
-                    raise ContextLengthExceeded(count, self._max_context)
                 requested = req.resolved_max_tokens()
+                if count >= self._max_context:
+                    raise ContextLengthExceeded(count, self._max_context, requested)
                 if requested > 0 and count + requested > self._max_context:
                     raise ContextLengthExceeded(count, self._max_context, requested)
 
-        if self._tools_active(req):
-            gen_stops = self._stops + self._request_stops(req)
-        else:
-            gen_stops = self._stops + self._content_specials + self._request_stops(req)
+        gen_stops = self._generation_stops(req)
         options = self._options(req, gen_stops)
-        preamble = self._template.generation_preamble(
-            template_kwargs, tools=template_tools
+        preamble = self._resolve_preamble(
+            prompt, req.messages, template_kwargs, template_tools
         )
         return await self._create_response(
-            req, prompt_input, options, preamble, gen_stops, lease
+            history_req,
+            prompt_input,
+            options,
+            preamble,
+            gen_stops,
+            lease,
+            admission,
+            tool_context=tool_context,
+            observer=observer,
         )
 
 
@@ -355,15 +475,28 @@ def _tool_detector(name: str):
     raise ValueError(f"unknown tool parser: {name}")
 
 
+def _add_tool_name_argument(parser):
+    parser.add_argument(
+        "--preserve-tool-names",
+        action="store_true",
+        help="Use API tool names verbatim instead of qualifying bare names as name.name.",
+    )
+
+
 def build_app_from_args(args):
     template = ChatTemplate(
         args.hf_tokenizer,
         assistant_header=_ASSISTANT_HEADER,
+        preserve_tool_names=args.preserve_tool_names,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
+        **template_config_kwargs(args),
     )
+    template.generation_preamble()
     worker = _spawn(args)
     runtime = SessionRuntime(worker)
+    from .stream_parser import MuseGlimmerToolReasoningParser
+
     serving = MuseGlimmerServingChat(
         runtime,
         template,
@@ -371,10 +504,11 @@ def build_app_from_args(args):
         max_context=args.max_context,
         max_image_bytes=args.max_image_bytes,
         tool_detector_cls=_tool_detector(args.tool_parser),
+        tool_reasoning_parser_factory=MuseGlimmerToolReasoningParser,
+        reasoning_token_counter=template.count_reasoning_tokens,
         # The worker prepends the numeric BOS the HF template renders as text and
         # serve.py strips (strip_rendered_bos), so token counts include it.
         prompt_token_offset=1,
-        content_filter=_strip_muse_glimmer_header,
         content_filter_specials=_MUSE_GLIMMER_HEADER_SPECIALS,
         reasoning_extractor=_extract_muse_glimmer_reasoning,
     )
@@ -443,6 +577,8 @@ def main() -> None:
         default=True,
         help="Warm append-only resume for named sessions when available.",
     )
+    _add_tool_name_argument(p)
+    add_template_config_arguments(p)
     p.add_argument(
         "--tool-parser",
         choices=("atem", "none"),

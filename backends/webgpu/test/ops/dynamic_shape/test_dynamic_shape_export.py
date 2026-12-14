@@ -13,14 +13,21 @@ are checked in the native test; this verifies the dynamic export side + writes
 goldens.
 """
 
+import copy
 import math
 import os
 import unittest
 
 import torch
 from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
+from executorch.backends.webgpu.partitioner import WebGPUPartitioner
+from executorch.backends.webgpu.test.ops.test_bool_reduce import (
+    BoolReduceFromFloatModule,
+)
 from executorch.backends.webgpu.test.ops.test_conv1d_pw import Conv1dModule
+from executorch.backends.webgpu.test.ops.test_erf import ErfGeluModule
 from executorch.backends.webgpu.test.ops.test_gelu import GeluModule
+from executorch.backends.webgpu.test.ops.test_mul import MulScalarModule
 from executorch.exir import to_edge_transform_and_lower
 from executorch.exir.backend.utils import get_delegates, get_non_lowered_nodes
 
@@ -97,6 +104,40 @@ class SigmoidModule(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(x)
+
+
+class LayerNormStatsModule(torch.nn.Module):
+    """native_layer_norm returning (out [+ x], mean, rstd), so the live dims of
+    all three outputs are checked; the residual add only resizes if they do."""
+
+    def __init__(self, hidden: int, residual: bool) -> None:
+        super().__init__()
+        self.hidden = hidden
+        self.residual = residual
+        self.weight = torch.nn.Parameter(torch.linspace(0.5, 1.5, hidden))
+        self.bias = torch.nn.Parameter(torch.linspace(-0.25, 0.25, hidden))
+
+    def forward(self, x: torch.Tensor):
+        out, mean, rstd = torch.ops.aten.native_layer_norm.default(
+            x, [self.hidden], self.weight, self.bias, 1e-5
+        )
+        return (out + x if self.residual else out), mean, rstd
+
+
+class MeanKeepdimModule(torch.nn.Module):
+    """mean.dim with keepdim=True over the hidden dim and the dynamic S dim, a
+    broadcast consumer of the kept dim, and a keepdim=False mean."""
+
+    def forward(self, x: torch.Tensor):
+        m = x.mean(dim=-1, keepdim=True)
+        return m, x.mean(dim=2, keepdim=True), x - m, x.mean(dim=-1)
+
+
+class EluSiluModule(torch.nn.Module):
+    """elu(x, alpha=0.5) + silu(x) — both unary resize hooks on a dynamic S."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.elu(x, alpha=0.5) + torch.nn.functional.silu(x)
 
 
 class SwiGluModule(torch.nn.Module):
@@ -184,17 +225,84 @@ class SelectModule(torch.nn.Module):
 
 
 class DynamicExpandCopyModule(torch.nn.Module):
-    """Dynamic expand_copy is rejected until its TensorMeta can be resized."""
+    """expand_copy on a dynamic S: SymInt targets, -1 targets, a bool attention
+    mask expanded to [1, -1, S, S] as Hugging Face builds it, and an input of
+    fixed shape whose output follows a SymInt target."""
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x.expand((4, x.shape[1])).clone()
+    def forward(self, x: torch.Tensor):
+        s = x.shape[2]
+        col = x[:, :, :, :1]
+        return (
+            col.expand(1, 3, s, HIDDEN).clone(),
+            (col > 0).expand(1, -1, s, s).float(),
+            x[:, :, :1, :1].expand(2, -1, s, -1).clone(),
+        )
 
 
-class DynamicExpandCopyInferredModule(torch.nn.Module):
-    """Dynamic expand_copy whose -1 target hides symbolic provenance."""
+class ViewFamilyModule(torch.nn.Module):
+    """view / unsqueeze / squeeze / clone on a dynamic S, including views with
+    two dynamic dims ([S, S]) and a SymInt product (S * S), and flat copies of
+    a bool tensor. The live output shapes come from each op's own shape rule."""
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x.expand((4, -1)).clone()
+    def forward(self, x: torch.Tensor):
+        s = x.shape[2]
+        a = x.view(s, HIDDEN)
+        col = a[:, :1]
+        outer = col * col.view(1, s)
+        mask = (outer > 0.25).unsqueeze(0)
+        return (
+            outer.view(1, 1, s, s),
+            mask.view(1, s * s).float(),
+            outer.view(-1).view(s, s).unsqueeze(0).squeeze(0).clone(),
+        )
+
+
+class SymIntScalarsModule(torch.nn.Module):
+    """Positions arange(S) (a SymInt end) and a mean as sum / S (a SymInt
+    divisor, lowered to scalar_tensor(sym_size)) on a dynamic S."""
+
+    def forward(self, x: torch.Tensor):
+        s = x.shape[2]
+        pos = torch.arange(s).float()
+        return x + pos[None, None, :, None], x.sum(2, keepdim=True) / s
+
+
+ATTN_VOCAB = 33
+ATTN_HEADS = 4
+ATTN_HEAD_DIM = 8
+ATTN_MAXS = 16
+
+
+class TokenAttentionModule(torch.nn.Module):
+    """Token ids -> embedding -> heads (view + permute) -> softmax(q q^T) @ q
+    (the second bmm contracts over the dynamic S) + full_like -> back to
+    [1, S, hidden]: the resize path of a BERT-style encoder block."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        hidden = ATTN_HEADS * ATTN_HEAD_DIM
+        self.emb = torch.nn.Embedding(ATTN_VOCAB, hidden)
+        with torch.no_grad():
+            self.emb.weight.copy_(
+                torch.sin(
+                    torch.arange(ATTN_VOCAB * hidden, dtype=torch.float32)
+                ).reshape(ATTN_VOCAB, hidden)
+            )
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        s = tokens.shape[1]
+        q = self.emb(tokens).view(1, s, ATTN_HEADS, ATTN_HEAD_DIM).permute(0, 2, 1, 3)
+        attn = torch.softmax(q @ q.transpose(-1, -2), dim=-1)
+        out = attn @ q + torch.full_like(q, 0.5)
+        return out.permute(0, 2, 1, 3).reshape(1, s, ATTN_HEADS * ATTN_HEAD_DIM)
+
+
+class SplitWithSizesModule(torch.nn.Module):
+    """split_with_sizes over the static hidden dim of a dynamic-S input."""
+
+    def forward(self, x: torch.Tensor):
+        a, b = torch.split(x, [24, HIDDEN - 24], dim=-1)
+        return a * 2.0, b + 1.0
 
 
 def _ramp(shape) -> torch.Tensor:
@@ -210,10 +318,11 @@ def _lower_fully_delegated(
     compile_options=None,
     *,
     expect_q4_decode_route: bool = False,
+    partitioner_cls=VulkanPartitioner,
 ):
     edge = to_edge_transform_and_lower(
         ep,
-        partitioner=[VulkanPartitioner(compile_options=compile_options)],
+        partitioner=[partitioner_cls(compile_options=compile_options)],
     )
     graph = edge.exported_program().graph_module.graph
     delegates = get_delegates(graph)
@@ -246,9 +355,13 @@ def _lower_fully_delegated(
     return et
 
 
-def _export(model, example_inputs, dynamic_shapes, path: str) -> None:
+def _export(
+    model, example_inputs, dynamic_shapes, path: str, partitioner_cls=None
+) -> None:
     ep = torch.export.export(model, example_inputs, dynamic_shapes=dynamic_shapes)
-    et = _lower_fully_delegated(ep, path)
+    et = _lower_fully_delegated(
+        ep, path, partitioner_cls=partitioner_cls or VulkanPartitioner
+    )
     with open(path, "wb") as f:
         f.write(et.buffer)
     print(f"Exported {path}")
@@ -298,6 +411,83 @@ def export_dynamic_conv1d_cases(out_dir: str) -> None:
         golden.detach().numpy().astype("<f4").tofile(prefix + ".golden.bin")
 
 
+def _wave(shape, s: int) -> torch.Tensor:
+    """Deterministic input whose short rows still have O(1) variance. Phase and
+    sign depend on `s`, so a smaller input is not a prefix of a larger one and a
+    stale output from an earlier run cannot match."""
+    n = 1
+    for d in shape:
+        n *= d
+    i = torch.arange(n, dtype=torch.float64)
+    x = torch.sin(0.37 * i + 0.1 * s) + 0.25 * torch.cos(1.3 * i - 0.05 * s)
+    return ((-1.0) ** s * x).float().reshape(shape)
+
+
+def _export_multi_output_case(
+    model,
+    prefix: str,
+    out_dir: str,
+    shape_of_s,
+    dim: int,
+    s_dim,
+    s_values,
+    partitioner_cls=None,
+) -> None:
+    """Export `model` with input dim `dim` dynamic, then write
+    <prefix>.S<s>.input.bin and one <prefix>.S<s>.golden<i>.bin per output."""
+    _export(
+        model,
+        (_wave(shape_of_s(s_dim.max), s_dim.max),),
+        {"x": {dim: s_dim}},
+        os.path.join(out_dir, f"{prefix}.pte"),
+        partitioner_cls=partitioner_cls,
+    )
+    for s in s_values:
+        x = _wave(shape_of_s(s), s)
+        with torch.no_grad():
+            goldens = copy.deepcopy(model).double()(x.double())
+        base = os.path.join(out_dir, f"{prefix}.S{s}.")
+        x.numpy().astype("<f4").tofile(base + "input.bin")
+        for index, golden in enumerate(goldens):
+            golden.numpy().astype("<f4").tofile(base + f"golden{index}.bin")
+
+
+LAYER_NORM_ROWS_MAX = 70000  # above the 65535 1D grid limit: 2D row grid
+
+
+def export_dynamic_layer_norm_cases(out_dir: str, s_dim) -> None:
+    _export_multi_output_case(
+        LayerNormStatsModule(HIDDEN, residual=True),
+        "dyn_layer_norm",
+        out_dir,
+        lambda s: (1, 1, s, HIDDEN),
+        2,
+        s_dim,
+        (MAXS, 125, 7, 1),
+    )
+    _export_multi_output_case(
+        LayerNormStatsModule(4, residual=False),
+        "dyn_layer_norm_rows",
+        out_dir,
+        lambda s: (1, s, 4),
+        1,
+        torch.export.Dim("ln_rows", min=1, max=LAYER_NORM_ROWS_MAX),
+        (LAYER_NORM_ROWS_MAX, 1000, 1),
+    )
+
+
+def export_dynamic_mean_keepdim_cases(out_dir: str, s_dim) -> None:
+    _export_multi_output_case(
+        MeanKeepdimModule(),
+        "dyn_mean_keepdim",
+        out_dir,
+        lambda s: (1, 1, s, HIDDEN),
+        2,
+        s_dim,
+        (MAXS, 125, 7, 1),
+    )
+
+
 def export_dynamic_gelu_boundary_cases(out_dir: str) -> None:
     """Write a dynamic GELU fixture crossing the old 1D dispatch cap."""
     os.makedirs(out_dir, exist_ok=True)
@@ -312,29 +502,143 @@ def export_dynamic_gelu_boundary_cases(out_dir: str) -> None:
     )
 
 
-def export_dynamic_expand_copy_rejection_case(out_dir: str) -> None:
-    """Write a dynamic expand_copy graph that the runtime must reject at load."""
-    model = DynamicExpandCopyModule().eval()
-    elements_dim = torch.export.Dim("expand_elements", min=1, max=8)
+def export_dynamic_expand_copy_cases(out_dir: str, s_dim) -> None:
+    _export_multi_output_case(
+        DynamicExpandCopyModule(),
+        "dyn_expand_copy",
+        out_dir,
+        lambda s: (1, 1, s, HIDDEN),
+        2,
+        s_dim,
+        (MAXS, 125, 7, 1),
+        partitioner_cls=WebGPUPartitioner,
+    )
+
+
+def export_dynamic_erf_gelu_cases(out_dir: str, s_dim) -> None:
+    erf_gelu = ErfGeluModule()
+    _export(
+        erf_gelu,
+        (_ramp((1, 1, MAXS, HIDDEN)),),
+        {"x": {2: s_dim}},
+        os.path.join(out_dir, "dyn_erf_gelu.pte"),
+        partitioner_cls=WebGPUPartitioner,
+    )
+    _write_goldens(erf_gelu, "dyn_erf_gelu", out_dir, [MAXS, 125, 7, 1])
+
+
+def export_dynamic_mul_scalar_cases(out_dir: str, s_dim) -> None:
+    mul_scalar = MulScalarModule(0.125)
+    _export(
+        mul_scalar,
+        (_ramp((1, 1, MAXS, HIDDEN)),),
+        {"x": {2: s_dim}},
+        os.path.join(out_dir, "dyn_mul_scalar.pte"),
+        partitioner_cls=WebGPUPartitioner,
+    )
+    _write_goldens(mul_scalar, "dyn_mul_scalar", out_dir, [MAXS, 125, 7, 1])
+
+
+def export_dynamic_view_family_cases(out_dir: str, s_dim) -> None:
+    _export_multi_output_case(
+        ViewFamilyModule(),
+        "dyn_view_family",
+        out_dir,
+        lambda s: (1, 1, s, HIDDEN),
+        2,
+        s_dim,
+        (MAXS, 125, 7, 1),
+        partitioner_cls=WebGPUPartitioner,
+    )
+
+
+def export_dynamic_bool_reduce_cases(out_dir: str, s_dim) -> None:
+    _export_multi_output_case(
+        BoolReduceFromFloatModule(),
+        "dyn_bool_reduce",
+        out_dir,
+        lambda s: (1, 1, s, HIDDEN),
+        2,
+        s_dim,
+        (MAXS, 125, 7, 1),
+        partitioner_cls=WebGPUPartitioner,
+    )
+
+
+def export_dynamic_symint_scalars_cases(out_dir: str, s_dim) -> None:
+    _export_multi_output_case(
+        SymIntScalarsModule(),
+        "dyn_symint_scalars",
+        out_dir,
+        lambda s: (1, 1, s, HIDDEN),
+        2,
+        s_dim,
+        (MAXS, 125, 7, 1),
+        partitioner_cls=WebGPUPartitioner,
+    )
+
+
+def export_dynamic_token_attention_cases(out_dir: str) -> None:
+    model = TokenAttentionModule().eval()
+    s_dim = torch.export.Dim("tokens", min=1, max=ATTN_MAXS)
     _export(
         model,
-        (_ramp((1, 8)),),
-        {"x": {1: elements_dim}},
-        os.path.join(out_dir, "dyn_expand_copy.pte"),
+        (torch.zeros(1, ATTN_MAXS, dtype=torch.long),),
+        {"tokens": {1: s_dim}},
+        os.path.join(out_dir, "dyn_token_attention.pte"),
+        partitioner_cls=WebGPUPartitioner,
     )
+    for s in (ATTN_MAXS, 12, 5, 1):
+        tokens = ((torch.arange(s) * 7 + s) % ATTN_VOCAB).reshape(1, s)
+        with torch.no_grad():
+            golden = copy.deepcopy(model).double()(tokens)
+        base = os.path.join(out_dir, f"dyn_token_attention.S{s}.")
+        tokens.numpy().astype("<i8").tofile(base + "idx.bin")
+        golden.float().numpy().astype("<f4").tofile(base + "golden.bin")
+
+
+def export_dynamic_split_with_sizes_cases(out_dir: str, s_dim) -> None:
+    _export_multi_output_case(
+        SplitWithSizesModule(),
+        "dyn_split_with_sizes",
+        out_dir,
+        lambda s: (1, 1, s, HIDDEN),
+        2,
+        s_dim,
+        (MAXS, 125, 7, 1),
+        partitioner_cls=WebGPUPartitioner,
+    )
+
+
+def export_dynamic_8da4w_linear_cases(out_dir: str) -> None:
+    """8da4w linear (choose_qparams_affine + linear_dq8ca_q4gsw) over a
+    dynamic row count; goldens are the converted module's fake-quant forward."""
+    from executorch.backends.webgpu.test.ops.test_linear_dq8ca_q4gsw import (
+        make_linear_dq8ca_q4gsw_module,
+    )
+
+    model = make_linear_dq8ca_q4gsw_module(LIN_K, LIN_N, LIN_MAXM, LIN_GROUP)
+    m_dim = torch.export.Dim("m", min=1, max=LIN_MAXM)
     _export(
-        DynamicExpandCopyInferredModule().eval(),
-        (_ramp((1, 8)),),
-        {"x": {1: elements_dim}},
-        os.path.join(out_dir, "dyn_expand_copy_inferred.pte"),
+        model,
+        (_ramp((LIN_MAXM, LIN_K)),),
+        ({0: m_dim},),
+        os.path.join(out_dir, "dyn_linear_8da4w.pte"),
+        partitioner_cls=WebGPUPartitioner,
     )
+    for m in (LIN_MAXM, 32, 1):
+        x = _ramp((m, LIN_K))
+        with torch.no_grad():
+            golden = model(x)
+        base = os.path.join(out_dir, f"dyn_linear_8da4w.S{m}.")
+        x.numpy().astype("<f4").tofile(base + "input.bin")
+        golden.numpy().astype("<f4").tofile(base + "golden0.bin")
 
 
 def export_dynamic_shape_cases(out_dir: str) -> None:
     """Write the dynamic + static .pte's and per-S goldens for the native test."""
     os.makedirs(out_dir, exist_ok=True)
     export_dynamic_conv1d_cases(out_dir)
-    export_dynamic_expand_copy_rejection_case(out_dir)
     if os.environ.get("WEBGPU_TEST_HEAVY"):
         export_dynamic_gelu_boundary_cases(out_dir)
     s_dim = torch.export.Dim("s", min=1, max=MAXS)
@@ -398,6 +702,7 @@ def export_dynamic_shape_cases(out_dir: str) -> None:
         k=LIN_ALT_K,
         group=LIN_ALT_GROUP,
     )
+    export_dynamic_linear_routes(out_dir)
     _export_static_linear(out_dir, 1, "static_linear_m1")
     _export_static_linear(out_dir, 32, "static_linear_m32")
     _export_dynamic_bk64_linear_cases(out_dir)
@@ -410,6 +715,9 @@ def export_dynamic_shape_cases(out_dir: str) -> None:
     _export_dynamic_sdpa_wide(out_dir)
     _export_static_sdpa(out_dir, 1, "static_sdpa_s1")
     _export_static_sdpa(out_dir, 16, "static_sdpa_s16")
+    # Sliding-window attn_mask: materialized prefill and FlashDecoding decode.
+    _export_masked_sdpa(out_dir, 12, 0, "sdpa_mask_prefill")
+    _export_masked_sdpa(out_dir, 1, 9, "sdpa_mask_decode")
 
     # 2f) 4-bit embedding with a DYNAMIC token count (int64 indices).
     export_dynamic_embedding_cases(out_dir)
@@ -426,6 +734,51 @@ def export_dynamic_shape_cases(out_dir: str) -> None:
         os.path.join(out_dir, "dyn_sigmoid.pte"),
     )
     _write_goldens(sig, "dyn_sigmoid", out_dir, [MAXS, 32, 1])
+
+    # 2h.1) native_layer_norm (out + x, mean, rstd) with a DYNAMIC seq-len S,
+    # and with a dynamic row count past the 1D grid limit.
+    export_dynamic_layer_norm_cases(out_dir, s_dim)
+
+    # 2h.2) mean.dim(keepdim=True/False) over the hidden dim and the DYNAMIC S.
+    export_dynamic_mean_keepdim_cases(out_dir, s_dim)
+
+    # 2h.3) elu + silu with a DYNAMIC seq-len S.
+    elu_silu = EluSiluModule()
+    _export(
+        elu_silu,
+        (_ramp((1, 1, MAXS, HIDDEN)),),
+        {"x": {2: s_dim}},
+        os.path.join(out_dir, "dyn_elu_silu.pte"),
+        partitioner_cls=WebGPUPartitioner,
+    )
+    _write_goldens(elu_silu, "dyn_elu_silu", out_dir, [MAXS, 32, 1])
+
+    # 2h.4) The hand-written exact GELU of ESM-2 / BERT (erf) with a DYNAMIC S.
+    export_dynamic_erf_gelu_cases(out_dir, s_dim)
+
+    # 2h.5) aten.mul.Scalar (from SDPA's math decomposition) with a DYNAMIC S.
+    export_dynamic_mul_scalar_cases(out_dir, s_dim)
+
+    # 2h.5b) expand_copy with SymInt / -1 targets and a bool mask, DYNAMIC S.
+    export_dynamic_expand_copy_cases(out_dir, s_dim)
+
+    # 2h.5c) arange(S) and scalar_tensor(S) from a SymInt, DYNAMIC S.
+    export_dynamic_symint_scalars_cases(out_dir, s_dim)
+
+    # 2h.5d) embedding -> permute -> bmm (dynamic K) -> full_like on tokens.
+    export_dynamic_token_attention_cases(out_dir)
+
+    # 2h.6) view / unsqueeze / squeeze / clone (incl. bool) with a DYNAMIC S.
+    export_dynamic_view_family_cases(out_dir, s_dim)
+
+    # 2h.7) any / true-count over bool tensors with a DYNAMIC S.
+    export_dynamic_bool_reduce_cases(out_dir, s_dim)
+
+    # 2h.8) split_with_sizes over a static dim of a DYNAMIC-S input.
+    export_dynamic_split_with_sizes_cases(out_dir, s_dim)
+
+    # 2h.9) 8da4w linear (dynamic activation quant) with a DYNAMIC row count.
+    export_dynamic_8da4w_linear_cases(out_dir)
 
     # 2i) Dynamic SwiGLU graph patterns. The Llama-width fixture forces a 2D
     # fused dispatch at M=512; compact variants isolate commutative matching and
@@ -620,6 +973,51 @@ def _export_dynamic_linear(
         )
         g.tofile(os.path.join(out_dir, f"{prefix}.S{m}.golden.bin"))
         print(f"  golden {prefix} M={m}")
+
+
+# K = 1024 gives split-K four 256-deep K slices (it needs at least two).
+LIN_ROUTES_K = 1024
+LIN_ROUTES_N = 512
+LIN_ROUTES_MAXM = 300
+# M on both sides of each prefill route boundary: small-M GEMV (2..8), the
+# short-M split-K GEMM (9..64), split-K (65..256), the tiled GEMM above that,
+# and the M = 1 decode GEMV.
+LIN_ROUTES_M = (300, 256, 200, 65, 64, 25, 24, 20, 9, 8, 7, 2, 1)
+
+
+def export_dynamic_linear_routes(out_dir: str) -> None:
+    from executorch.backends.webgpu.test.ops.test_quantized_linear import (
+        _fp64_golden,
+        _make_quantized_model,
+    )
+
+    prefix = "dyn_linear_routes"
+    model = _make_quantized_model(LIN_ROUTES_K, LIN_ROUTES_N, LIN_GROUP)
+    m_dim = torch.export.Dim("m", min=1, max=LIN_ROUTES_MAXM)
+    ep = torch.export.export(
+        model,
+        (_ramp((LIN_ROUTES_MAXM, LIN_ROUTES_K)),),
+        dynamic_shapes=({0: m_dim},),
+    )
+    # A plain linear has no SymInt, so the graph only records the extra
+    # routes when asked to.
+    et = _lower_fully_delegated(
+        ep,
+        prefix,
+        compile_options={_Q4_DECODE_ROUTE_SPEC: True},
+        expect_q4_decode_route=True,
+    )
+    with open(os.path.join(out_dir, f"{prefix}.pte"), "wb") as f:
+        f.write(et.buffer)
+    for m in LIN_ROUTES_M:
+        xm = _ramp((m, LIN_ROUTES_K))
+        _fp64_golden(model, xm).astype("<f4").tofile(
+            os.path.join(out_dir, f"{prefix}.S{m}.golden.bin")
+        )
+        xm.numpy().astype("<f4").tofile(
+            os.path.join(out_dir, f"{prefix}.S{m}.input.bin")
+        )
+    print(f"Exported {prefix}.pte")
 
 
 def _export_dynamic_fp32_linear_case(
@@ -820,11 +1218,12 @@ def _export_dynamic_bk64_qkv_case(
     prefix: str,
     model: Bk64Qkv,
     live_m,
+    max_m: int = BK64_MAXM,
 ) -> None:
-    inputs = (_bk64_input(BK64_MAXM, BK64_K),)
+    inputs = (_bk64_input(max_m, BK64_K),)
     if model.separate_v_input:
         inputs += (torch.flip(inputs[0], dims=[-1]).contiguous(),)
-    m_dim = torch.export.Dim("m", min=1, max=BK64_MAXM)
+    m_dim = torch.export.Dim("m", min=1, max=max_m)
     dynamic_shapes = tuple({0: m_dim} for _ in inputs)
     ep = torch.export.export(model.eval(), inputs, dynamic_shapes=dynamic_shapes)
     if not any(node.target == torch.ops.aten.sym_size.int for node in ep.graph.nodes):
@@ -858,6 +1257,15 @@ def _export_dynamic_bk64_qkv_cases(out_dir: str) -> None:
         "dyn_qkv_bk64",
         Bk64Qkv(),
         BK64_QKV_LIVE_M,
+    )
+    # A max M the fused kernel doesn't cover: the fusion starts inactive and its
+    # resize hook takes the fallback branch while the model loads.
+    _export_dynamic_bk64_qkv_case(
+        out_dir,
+        "dyn_qkv_bk64_maxm511",
+        Bk64Qkv(),
+        [511, 1],
+        max_m=511,
     )
     for prefix, model in (
         ("dyn_qkv_bk64_group32", Bk64Qkv(group=32)),
@@ -1204,7 +1612,7 @@ def _export_dynamic_k16_sdpa_cases(out_dir: str) -> None:
         K16_HQ,
         K16_HKV,
         (),
-        cache_hkv=K16_HKV - 1,
+        cache_hkv=K16_HKV // 2,
         expect_runtime_reject=True,
     )
 
@@ -1428,6 +1836,73 @@ def _export_static_sdpa(out_dir: str, s: int, prefix: str) -> None:
     print(f"Exported {prefix}.pte")
 
 
+SD_MASK_WINDOW = 4
+
+
+class MaskedSdpaModule(torch.nn.Module):
+    """sdpa_with_kv_cache with an additive sliding-window attn_mask [S, CMAX]
+    (is_causal=False, as llama.custom_sdpa requires with a mask)."""
+
+    def __init__(self, input_pos: int, s: int) -> None:
+        super().__init__()
+        self.input_pos = input_pos
+        mask = torch.full((s, SD_CMAX), float("-inf"))
+        for i in range(s):
+            p = input_pos + i
+            mask[i, max(0, p - SD_MASK_WINDOW + 1) : p + 1] = 0.0
+        self.register_buffer("mask", mask)
+
+    def forward(self, q, k, v, k_cache, v_cache):
+        return torch.ops.llama.sdpa_with_kv_cache(
+            q,
+            k,
+            v,
+            k_cache,
+            v_cache,
+            self.input_pos,
+            q.shape[1],
+            self.mask,
+            0.0,
+            False,
+            None,
+        )
+
+
+def _masked_sdpa_golden(cfg, mask, q, k, v, k_cache, v_cache) -> torch.Tensor:
+    context_len = cfg.input_pos + cfg.s
+    g = cfg.hq // cfg.hkv
+    k_full = torch.cat([k_cache[0, : cfg.input_pos], k[0]]).double()
+    v_full = torch.cat([v_cache[0, : cfg.input_pos], v[0]]).double()
+    qh = q[0].double().transpose(0, 1)  # [Hq, S, D]
+    kh = k_full.repeat_interleave(g, dim=1).transpose(0, 1)  # [Hq, C, D]
+    vh = v_full.repeat_interleave(g, dim=1).transpose(0, 1)
+    scores = qh @ kh.transpose(1, 2) / math.sqrt(cfg.d)
+    scores = scores + mask[:, :context_len].double()
+    out = torch.softmax(scores, dim=-1) @ vh  # [Hq, S, D]
+    return out.transpose(0, 1).unsqueeze(0).float()
+
+
+def _export_masked_sdpa(out_dir: str, s: int, input_pos: int, prefix: str) -> None:
+    from executorch.backends.webgpu.test.ops.test_sdpa import _det_inputs, SdpaConfig
+
+    cfg = SdpaConfig(prefix, SD_HQ, SD_HKV, SD_D, s, SD_CMAX, input_pos)
+    inputs = _det_inputs(cfg)
+    model = MaskedSdpaModule(input_pos, s)
+    golden = _masked_sdpa_golden(cfg, model.mask, *inputs)
+    ep = torch.export.export(model, tuple(t.clone() for t in inputs))
+    et = _lower_fully_delegated(ep, prefix, partitioner_cls=WebGPUPartitioner)
+    with open(os.path.join(out_dir, f"{prefix}.pte"), "wb") as f:
+        f.write(et.buffer)
+    for name, tensor in zip(("q", "k", "v", "kc", "vc"), inputs):
+        tensor.detach().numpy().astype("<f4").tofile(
+            os.path.join(out_dir, f"{prefix}.S{s}.{name}.bin")
+        )
+    golden.numpy().astype("<f4").tofile(
+        os.path.join(out_dir, f"{prefix}.S{s}.golden.bin")
+    )
+    print(f"Exported {prefix}.pte")
+
+
 # Dynamic embedding: int64 token ids (dynamic count) -> [N, EMBED] fp32.
 EMB_VOCAB = 64
 EMB_DIM = 64
@@ -1625,6 +2100,43 @@ class TestDynamicShapeExport(unittest.TestCase):
                 "dyn_conv1d.S9.golden.bin",
                 "dyn_conv1d.S5.input.bin",
                 "dyn_conv1d.S5.golden.bin",
+                "dyn_layer_norm.pte",
+                "dyn_layer_norm.S125.input.bin",
+                "dyn_layer_norm.S125.golden0.bin",
+                "dyn_layer_norm.S125.golden2.bin",
+                "dyn_layer_norm.S7.golden1.bin",
+                "dyn_layer_norm_rows.pte",
+                "dyn_layer_norm_rows.S70000.input.bin",
+                "dyn_layer_norm_rows.S1000.golden2.bin",
+                "dyn_mean_keepdim.pte",
+                "dyn_mean_keepdim.S125.input.bin",
+                "dyn_mean_keepdim.S125.golden0.bin",
+                "dyn_mean_keepdim.S125.golden3.bin",
+                "dyn_mean_keepdim.S7.golden2.bin",
+                "dyn_elu_silu.pte",
+                "dyn_elu_silu.S32.input.bin",
+                "dyn_elu_silu.S32.golden.bin",
+                "dyn_erf_gelu.pte",
+                "dyn_erf_gelu.S125.input.bin",
+                "dyn_erf_gelu.S7.golden.bin",
+                "dyn_mul_scalar.pte",
+                "dyn_mul_scalar.S125.input.bin",
+                "dyn_mul_scalar.S7.golden.bin",
+                "dyn_expand_copy.pte",
+                "dyn_expand_copy.S125.input.bin",
+                "dyn_expand_copy.S7.golden1.bin",
+                "dyn_symint_scalars.pte",
+                "dyn_symint_scalars.S125.input.bin",
+                "dyn_symint_scalars.S7.golden1.bin",
+                "dyn_token_attention.pte",
+                "dyn_token_attention.S12.idx.bin",
+                "dyn_token_attention.S5.golden.bin",
+                "dyn_view_family.pte",
+                "dyn_view_family.S125.input.bin",
+                "dyn_view_family.S7.golden2.bin",
+                "dyn_bool_reduce.pte",
+                "dyn_bool_reduce.S125.input.bin",
+                "dyn_bool_reduce.S7.golden2.bin",
                 "dyn_linear_bk64.pte",
                 "dyn_linear_bk64.S512.input.bin",
                 "dyn_linear_bk64.S512.golden.bin",
@@ -1668,6 +2180,9 @@ class TestDynamicShapeExport(unittest.TestCase):
                 "dyn_qkv_bk64_bias.pte",
                 "dyn_qkv_bk64_wrong_width.pte",
                 "dyn_qkv_bk64_different_input.pte",
+                "dyn_qkv_bk64_maxm511.pte",
+                "dyn_qkv_bk64_maxm511.S511.input.bin",
+                "dyn_qkv_bk64_maxm511.S1.q.bin",
                 "sdpa_k16_bad_cache_heads.pte",
                 "sdpa_k16_qwen3.pte",
                 "sdpa_k16_qwen3_near_scale.pte",

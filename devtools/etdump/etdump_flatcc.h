@@ -156,6 +156,10 @@ class ETDumpGen : public ::executorch::runtime::EventTracer {
 
   Result<bool> set_debug_buffer(::executorch::runtime::Span<uint8_t> buffer);
   void set_data_sink(DataSinkBase* data_sink);
+  /**
+   * Finish the trace and return it. Calling this again returns the same trace
+   * until reset() or the next create_event_block().
+   */
   ETDumpResult get_etdump_data();
   size_t get_num_blocks();
   DataSinkBase* get_data_sink();

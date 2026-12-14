@@ -177,10 +177,13 @@ def _parse_tensor_value(
             ScalarType.UINT16: (torch.uint16, 2),
             ScalarType.SHORT: (torch.int16, 2),
             ScalarType.HALF: (torch.float16, 2),
+            ScalarType.BFLOAT16: (torch.bfloat16, 2),
             ScalarType.INT: (torch.int, 4),
+            ScalarType.UINT32: (torch.uint32, 4),
             ScalarType.FLOAT: (torch.float, 4),
             ScalarType.DOUBLE: (torch.double, 8),
             ScalarType.LONG: (torch.long, 8),
+            ScalarType.UINT64: (torch.uint64, 8),
         }
         if scalar_type in get_scalar_type_size_map:
             return get_scalar_type_size_map[scalar_type]
@@ -381,7 +384,7 @@ def display_or_print_df(df: pd.DataFrame, file: IO[str] = sys.stdout):
             return f"font-size: {size}px"
 
         if get_ipython() is not None:
-            styled_df = df.style.applymap(style_text_size)
+            styled_df = df.style.map(style_text_size)
             display(styled_df)
         else:
             raise Exception(

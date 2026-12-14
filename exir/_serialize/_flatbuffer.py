@@ -16,6 +16,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -129,7 +130,9 @@ class _ResourceFiles:
         # Map each name to its contents.
         self._files: Dict[str, bytes] = {}
         for name in resource_names:
-            self._files[name] = importlib.resources.read_binary(__package__, name)
+            self._files[name] = (
+                importlib.resources.files(__package__).joinpath(name).read_bytes()
+            )
 
     def patch_files(self, patch_fn: Callable[[bytes], bytes]) -> None:
         """Uses the provided patching function to update the contents of all
@@ -272,7 +275,12 @@ def _get_flatc_path() -> str:
 
         for package, resource_name in (
             (__package__, _FLATC_RESOURCE_NAME),
-            ("executorch.data.bin", "flatc"),
+            # The wheel installs flatc under the name setup.py's
+            # get_executable_name() gives it, which has a .exe suffix on Windows.
+            (
+                "executorch.data.bin",
+                "flatc.exe" if sys.platform == "win32" else "flatc",
+            ),
         ):
             try:
                 flatc_resource = importlib.resources.files(package).joinpath(

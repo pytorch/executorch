@@ -17,7 +17,7 @@ from executorch.backends.arm.tosa.specification import (
     TosaSpecification,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
-from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 
@@ -152,3 +152,102 @@ def test_resize_accepts_symbolic_scale_and_border_values():
     # As the hegiht is a symbolic expression, we check that the expression is correct by
     # comparing it to the expected expression.
     assert str(_expr(output.shape[1])) == "(((border_y + 2*scale_y_n)//1)) + 1"
+
+
+@pytest.mark.parametrize(
+    "format_name", ["f4e2m1", "fp6e2m3", "fp6e3m2", "f8e4m3", "f8e5m2"]
+)
+@pytest.mark.parametrize(
+    "scale,offset,border,rows,cols",
+    [
+        pytest.param(
+            [2, 1, 2, 1],
+            [0, 0],
+            [1, 1],
+            [0, 1, 1, 2, 2, 2],
+            [0, 1, 1, 2, 2, 3, 3, 3],
+            id="upsample",
+        ),
+        pytest.param(
+            [1, 2, 1, 2],
+            [0, 0],
+            [0, 0],
+            [0, 2],
+            [0, 2],
+            id="downsample",
+        ),
+        pytest.param(
+            [1, 2, 1, 2],
+            [1, 1],
+            [0, 0],
+            [1],
+            [1, 3],
+            id="shifted-downsample",
+        ),
+        pytest.param(
+            [1, 2, 1, 2],
+            [-1, -1],
+            [0, 0],
+            [0, 1],
+            [0, 1, 3],
+            id="negative-offset",
+        ),
+        pytest.param(
+            [2, 3, 2, 3],
+            [1, 1],
+            [1, 1],
+            [1, 2],
+            [1, 2, 3],
+            id="fractional",
+        ),
+    ],
+)
+def test_composite_nearest_copies_paired_blocks(
+    format_name, scale, offset, border, rows, cols
+):
+    from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor, TosaMxType
+
+    tensor_type = TosaMxType.from_payload_format(format_name)
+    packing = 2 if format_name == "f4e2m1" else 1
+    payload = (
+        torch.arange(1 * 3 * 4 * 64 // packing)
+        .to(torch.uint8)
+        .reshape(1, 3, 4, 64 // packing)
+    )
+    scales = torch.arange(24).to(torch.uint8).reshape(1, 3, 4, 2)
+    x = TosaMxTensor(
+        payload.view(tensor_type.payload_dtype),
+        scales.view(torch.float8_e8m0fnu),
+        tensor_type,
+    )
+    spec = TosaSpecification.create_from_string(
+        f"TOSA-1.1+FP+mx_common+{tensor_type.format_extension}"
+    )
+    with TosaLoweringContext(spec):
+        output = exir_ops.backend.tosa.RESIZE.default(
+            x, scale, offset, border, resize_mode="nearest"
+        )
+        with pytest.raises(ValueError, match="nearest"):
+            exir_ops.backend.tosa.RESIZE.default(
+                x, scale, offset, border, resize_mode="bilinear"
+            )
+    # Expected coordinates include upward ties and edge clamping.
+    rows = torch.tensor(rows)
+    cols = torch.tensor(cols)
+    torch.testing.assert_close(
+        output.payload.view(torch.uint8), payload[:, rows][:, :, cols], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        output.scales.view(torch.uint8), scales[:, rows][:, :, cols], rtol=0, atol=0
+    )
+    with FakeTensorMode() as mode, TosaLoweringContext(spec):
+        fake_output = exir_ops.backend.tosa.RESIZE.default(
+            mode.from_tensor(x), scale, offset, border, resize_mode="nearest"
+        )
+        assert isinstance(fake_output, TosaMxTensor)
+        assert isinstance(fake_output.payload, FakeTensor)
+        assert isinstance(fake_output.scales, FakeTensor)
+        assert fake_output.shape == output.shape
+        assert fake_output.mx_type == output.mx_type
+        assert fake_output.payload.shape == output.payload.shape
+        assert fake_output.scales.shape == output.scales.shape

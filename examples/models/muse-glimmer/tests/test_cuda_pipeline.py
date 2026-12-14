@@ -25,6 +25,8 @@ from dataclasses import replace
 import executorch.backends.cuda.quantize_op_dispatch as _quantize_op_dispatch  # noqa: F401
 import torch
 from executorch.backends.cuda.coalesced_int4_tensor import CudaCoalescedInt4Tensor
+from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+from executorch.backends.cuda.passes.lower_offgraph_kv import _store_prologue
 from executorch.examples.models.muse_glimmer.export.common import (
     mutable_buffer_metadata,
 )
@@ -38,7 +40,10 @@ from executorch.examples.models.muse_glimmer.inference import (
     generate,
 )
 from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import _finalize
-from executorch.examples.models.muse_glimmer.model.model import FlatKVCache
+from executorch.examples.models.muse_glimmer.model.model import (
+    FlatKVCache,
+    materialize_runtime_buffers,
+)
 from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
     add_dflash_hidden_tapping,
     add_on_device_sampler,
@@ -53,6 +58,8 @@ from executorch.examples.models.muse_glimmer.tests.test_pipeline import (
     save_checkpoint,
     TINY_CONFIG,
 )
+from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.extension.llm.cache.reference_cache import (
     CacheConfig,
     LayerPolicy,
@@ -118,6 +125,42 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
             [layer.self_attn.is_sliding for layer in model.layers],
             [window > 0 for window in geometry["get_windows"].tolist()],
         )
+
+    def test_offgraph_q4_gs32_zpf16_store_takes_over_the_global_layers_k_norm(self):
+        # LowerOffGraphKVPass matches each global (NoPE) layer's K norm, head
+        # transposes and projection columns in the edge program the CUDA
+        # partitioner keeps whole; a rotated K stays in the graph.
+        model = build_random_tiny_model()
+        enable_offgraph_kv_cache(model, 8)
+        materialize_runtime_buffers(model, dtype=torch.bfloat16)
+        tokens = torch.zeros(1, 4, dtype=torch.long)
+        with torch.no_grad():
+            program = torch.export.export(model, (tokens, torch.arange(4)))
+        preserved, _ = CudaPartitioner([]).ops_to_not_decompose(program)
+        edge = to_edge(
+            program,
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, preserve_ops=preserved
+            ),
+        ).exported_program()
+        target = exir_ops.edge.kvcache.update_and_attend.default
+        prologues = [_store_prologue(n) for n in edge.graph.nodes if n.target == target]
+        self.assertEqual(TINY_CONFIG.n_layers, len(prologues))
+        self.assertIn(None, prologues)
+        self.assertTrue(any(p is not None for p in prologues))
+        for layer, prologue in zip(model.layers, prologues):
+            attn = layer.self_attn
+            if attn.use_rope:
+                self.assertIsNone(prologue)
+                continue
+            self.assertEqual(TINY_CONFIG.norm_eps, prologue.k_norm_eps)
+            # K and V are read in place from the fused [q; k; v; og] projection.
+            self.assertTrue(attn.fuse_qkv and not attn.fuse_qko)
+            k_end = attn.q_dim + attn.kv_dim
+            self.assertEqual((attn.q_dim, k_end, attn.n_kv_heads), prologue.k_cols)
+            self.assertEqual(
+                (k_end, k_end + attn.kv_dim, attn.n_kv_heads), prologue.v_cols
+            )
 
     def test_offgraph_model_matches_the_in_graph_model(self):
         # Swapping the graph-owned caches for the neutral op must not change
@@ -248,8 +291,9 @@ class TestChunkedPrefillTest(unittest.TestCase):
             if layer.is_sliding:
                 window = layer.self_attn.window_size
                 break
-        buf_size = window * 2
-        prompt_len = buf_size + 4
+        chunk_len = 2 * window
+        model_chunk.set_max_prefill_chunk(chunk_len)
+        prompt_len = TINY_CONFIG.max_seq_len
         torch.manual_seed(0)
         prompt = torch.randint(0, config.vocab_size, (1, prompt_len), device="cuda")
 
@@ -260,15 +304,12 @@ class TestChunkedPrefillTest(unittest.TestCase):
                 pos = torch.tensor([i], dtype=torch.long, device="cuda")
                 logits_seq = model_seq(tok, pos)
 
-        # Chunked: two chunks
+        # Chunked: max-size chunks, so later chunks wrap the ring buffer.
         with torch.no_grad():
-            chunk1 = prompt[:, :buf_size]
-            pos1 = torch.arange(buf_size, dtype=torch.long, device="cuda")
-            model_chunk(chunk1, pos1)
-
-            chunk2 = prompt[:, buf_size:]
-            pos2 = torch.arange(buf_size, prompt_len, dtype=torch.long, device="cuda")
-            logits_chunk = model_chunk(chunk2, pos2)
+            for start in range(0, prompt_len, chunk_len):
+                end = min(start + chunk_len, prompt_len)
+                pos = torch.arange(start, end, dtype=torch.long, device="cuda")
+                logits_chunk = model_chunk(prompt[:, start:end], pos)
 
         max_diff = (logits_seq[0, -1].float() - logits_chunk[0, -1].float()).abs().max()
         self.assertTrue(

@@ -23,6 +23,7 @@ from executorch.exir.program import to_edge, to_edge_transform_and_lower
 from executorch.export.recipe import LoweringRecipe, QuantizationRecipe
 from executorch.export.types import StageType
 from torch import nn
+from torch._decomp import remove_decompositions
 from torch._export.pass_base import PassType
 from torch.fx.passes.infra.pass_manager import PassManager as GraphModulePassManager
 from torchao.quantization import quantize_
@@ -47,6 +48,15 @@ def _drop_empty(
     passes_by_method: Dict[str, List[PassType]],
 ) -> Dict[str, List[PassType]]:
     return {method: p for method, p in passes_by_method.items() if p}
+
+
+def _apply_pre_trace_hooks(
+    hooks: list[Callable[[str, nn.Module], None]] | None,
+    method_name: str,
+    model: nn.Module,
+) -> None:
+    for hook in hooks or []:
+        hook(method_name, model)
 
 
 class PipelineArtifact:
@@ -173,11 +183,7 @@ class TorchExportStage(Stage):
         models = artifact.data
         example_inputs = artifact.get_context("example_inputs")
         dynamic_shapes = artifact.get_context("dynamic_shapes", {})
-        pre_trace_hooks = (
-            None
-            if artifact.get_context("pre_trace_hooks_applied", False)
-            else self._pre_trace_hooks
-        )
+        traced = artifact.get_context("pre_trace_hooks_applied", False)
 
         exported_programs = {}
 
@@ -190,8 +196,8 @@ class TorchExportStage(Stage):
 
                 method_dynamic_shapes = dynamic_shapes.get(method_name)
 
-                for hook in pre_trace_hooks or []:
-                    hook(method_name, model)
+                if traced is not True and not (traced and method_name in traced):
+                    _apply_pre_trace_hooks(self._pre_trace_hooks, method_name, model)
 
                 # Export the model
                 exported_programs[method_name] = torch.export.export(
@@ -439,6 +445,25 @@ class SourceTransformStage(Stage):
     def can_start_pipeline(self) -> bool:
         return True
 
+    def _apply_source_transforms(self, models: dict[str, nn.Module]) -> None:
+        transformed_by_id: dict[int, nn.Module] = {}
+        for method_name, model in list(models.items()):
+            original_id = id(model)
+            if original_id in transformed_by_id:
+                models[method_name] = transformed_by_id[original_id]
+                continue
+            for transform in self._source_transform_passes or []:
+                if not callable(transform):
+                    raise TypeError("Source transform passes must be callable")
+                model = transform(model)
+                if not isinstance(model, nn.Module):
+                    raise TypeError(
+                        f"Source transform {transform!r} must return an nn.Module, "
+                        f"got {type(model).__name__}"
+                    )
+            transformed_by_id[original_id] = model
+            models[method_name] = model
+
     def run(self, artifact: PipelineArtifact) -> None:
         """
         Apply source transformations to the model.
@@ -457,36 +482,55 @@ class SourceTransformStage(Stage):
 
         assert isinstance(artifact.data, dict)
 
-        if ao_configs and len(ao_configs) > 1:
+        method_configs = {}
+        for name in artifact.data:
+            selected = [
+                config
+                for config in ao_configs or ()
+                if (
+                    self._quantization_recipe.method_names is None
+                    or name in self._quantization_recipe.method_names
+                )
+                and (config.method_names is None or name in config.method_names)
+            ]
+            method_configs[name] = selected
+
+        if any(len(selected) > 1 for selected in method_configs.values()):
             raise ValueError(
-                "AO quantization configs cannot be reliably composed together, multiple quantization configs are disallowed for source transform at this point"
+                "AO quantization configs cannot be reliably composed together, multiple quantization configs for one method are disallowed"
             )
 
         # A second copy of the model is not affordable for every caller, so
         # large models can opt out and have their own model mutated instead.
-        models = artifact.data if self._in_place else copy.deepcopy(artifact.data)
+        copy_by_scope = not self._in_place and not self._source_transform_passes
+        models = (
+            dict(artifact.data)
+            if copy_by_scope
+            else artifact.data if self._in_place else copy.deepcopy(artifact.data)
+        )
 
-        # Several methods commonly share one model object. Transform each
-        # distinct object once, or a shared model is quantized once per method.
-        transformed_by_id: Dict[int, nn.Module] = {}
-        for method_name, model in list(models.items()):
-            original_id = id(model)
-            if original_id not in transformed_by_id:
-                for transform in self._source_transform_passes or []:
-                    if not callable(transform):
-                        raise TypeError("Source transform passes must be callable")
-                    model = transform(model)
-                    if not isinstance(model, nn.Module):
-                        raise TypeError(
-                            f"Source transform {transform!r} must return an nn.Module, "
-                            f"got {type(model).__name__}"
-                        )
-                if ao_configs:
-                    ao_config = ao_configs[0]
-                    quantize_(model, ao_config.ao_base_config, ao_config.filter_fn)
+        self._apply_source_transforms(models)
+
+        # Different method scopes can share entire models or individual layers.
+        # Copy each distinct configuration group before mutating any of them.
+        groups = defaultdict(dict)
+        for name, model in models.items():
+            configs = method_configs[name]
+            groups[id(configs[0]) if configs else None][name] = model
+        for key, group in groups.items():
+            if copy_by_scope or (key is not None and len(groups) > 1):
+                group = copy.deepcopy(group)
+            if key is None:
+                models.update(group)
+                continue
+            seen = set()
+            for name, model in group.items():
+                if id(model) not in seen:
+                    config = method_configs[name][0]
+                    quantize_(model, config.ao_base_config, config.filter_fn)
                     unwrap_tensor_subclass(model)
-                transformed_by_id[original_id] = model
-            models[method_name] = transformed_by_id[original_id]
+                    seen.add(id(model))
+                models[name] = model
 
         self._transformed_models = models
         self._artifact = artifact.copy_with_new_data(models)
@@ -501,8 +545,10 @@ class QuantizeStage(Stage):
         self,
         quantization_recipe: Optional[QuantizationRecipe],
         pre_trace_hooks: Optional[List[Callable[[str, nn.Module], None]]] = None,
+        strict: bool = True,
     ) -> None:
         super().__init__()
+        self.strict = strict
         self._quantization_recipe = quantization_recipe
         self._pre_trace_hooks = pre_trace_hooks
 
@@ -579,6 +625,12 @@ class QuantizeStage(Stage):
         quantized_models = {}
 
         for method_name, model in models.items():
+            if (
+                recipe.method_names is not None
+                and method_name not in recipe.method_names
+            ):
+                quantized_models[method_name] = model
+                continue
             if method_name not in example_inputs or not example_inputs[method_name]:
                 raise ValueError(
                     f"Example inputs for method {method_name} not found or empty."
@@ -589,7 +641,9 @@ class QuantizeStage(Stage):
             # When dynamic_batch_size is requested, mark dimension 0 of every
             # tensor input as dynamic so that a QAT training loop can feed
             # mini-batches of arbitrary size through the prepared graph.
-            export_dynamic_shapes = None
+            export_dynamic_shapes = artifact.get_context("dynamic_shapes", {}).get(
+                method_name
+            )
             if recipe.dynamic_batch_size:
                 from torch.export import Dim
 
@@ -598,18 +652,25 @@ class QuantizeStage(Stage):
                     {0: batch} if isinstance(t, torch.Tensor) else None for t in inputs
                 )
 
-            # QAT requires the model to be in training mode at capture time so
-            # that batch_norm and dropout decompose with training-mode semantics.
-            if recipe.is_qat:
+            # For PTQ always export in eval mode.
+            # For QAT the default is train mode so that batch_norm and dropout decompose with training-mode
+            # semantics at capture time, or optionally the model can be exported in eval mode.
+            if recipe.is_qat and not recipe.qat_export_in_eval_mode:
                 model.train()
+            else:
+                model.eval()
 
             with torch.no_grad():
-                for hook in self._pre_trace_hooks or []:
-                    hook(method_name, model)
+                _apply_pre_trace_hooks(self._pre_trace_hooks, method_name, model)
 
-            captured_graph = torch.export.export(
-                model, inputs, dynamic_shapes=export_dynamic_shapes, strict=True
-            ).module()
+            program = torch.export.export(
+                model, inputs, dynamic_shapes=export_dynamic_shapes, strict=self.strict
+            )
+            if recipe.preserve_ops is not None:
+                decomp_table = torch.export.default_decompositions()
+                remove_decompositions(decomp_table, recipe.preserve_ops)
+                program = program.run_decompositions(decomp_table)
+            captured_graph = program.module()
 
             # Pass 1: pre-prepare passes.
             captured_graph = self._apply_passes(
@@ -654,7 +715,7 @@ class QuantizeStage(Stage):
                 prepared_model, recipe.pre_convert_passes
             )
 
-            quantized_model = convert_pt2e(prepared_model)
+            quantized_model = convert_pt2e(prepared_model, **recipe.convert_kwargs)
 
             # Pass 4: post-convert passes.
             quantized_model = self._apply_passes(
@@ -665,7 +726,12 @@ class QuantizeStage(Stage):
 
         self._artifact = artifact.copy_with_new_data(quantized_models)
         self._artifact.add_context(
-            "pre_trace_hooks_applied", bool(self._pre_trace_hooks)
+            "pre_trace_hooks_applied",
+            (
+                (recipe.method_names if recipe.method_names is not None else True)
+                if self._pre_trace_hooks
+                else False
+            ),
         )
 
 

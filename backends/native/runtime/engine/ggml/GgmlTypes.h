@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <ggml.h>
@@ -38,7 +39,15 @@ std::vector<uint8_t> affine_int4_to_q4_0(
     ByteSpan packed,
     const std::vector<float>& scales);
 
+// The F32 bytes of a symmetric int4 weight: q * scale of its group.
+std::vector<uint8_t> affine_int4_to_f32(
+    const TensorMeta& meta,
+    ByteSpan packed,
+    const std::vector<float>& scales);
+
 ggml_type compute_type(const TensorMeta& meta);
+
+std::vector<int64_t> fold_leading_ones(const std::vector<int64_t>& sizes);
 
 std::array<int64_t, GGML_MAX_DIMS> reversed_extents(
     const std::vector<int64_t>& sizes);
@@ -49,5 +58,15 @@ ggml_tensor* new_tensor(
     const std::vector<int64_t>& sizes);
 
 std::vector<uint8_t> narrow_to_int32(ByteSpan bytes);
+
+// ggml_set_rows of `values` into `dst` at `index`. More than 2^32 - 1 values
+// throw std::runtime_error naming `what`: the CUDA and HIP kernels index the
+// values in 32 bits, and every device refuses alike.
+ggml_tensor* set_rows_checked(
+    ggml_context* ctx,
+    ggml_tensor* dst,
+    ggml_tensor* values,
+    ggml_tensor* index,
+    const std::string& what);
 
 } // namespace ptn::ggml_detail

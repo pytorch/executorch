@@ -3,9 +3,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import logging
 import os
+import tempfile
 import warnings as _warnings
+from pathlib import Path
 
 from typing import (
     Any,
@@ -65,7 +68,9 @@ from executorch.exir.pass_base import ExportPass
 from executorch.exir.pass_manager import PassType
 from torch.export.graph_signature import InputKind, OutputKind
 from torchao.quantization.pt2e.quantizer import QuantizationSpec
+from tosa_tools import tosa_serializer as ts
 
+DType = ts.DType
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=Tuple[Any, ...])
 """Generic type used for test data in the pipeline.
@@ -308,6 +313,14 @@ class BasePipeline(Generic[T]):
         kwargs["pos"] = pos
 
         self.add_stage(func, *args, **kwargs)
+        return self
+
+    def dump_debug_info(
+        self,
+        debug_mode: ArmCompileSpec.DebugMode | list[ArmCompileSpec.DebugMode] | None,
+    ):
+        """Enable debug features to debug info during lowering."""
+        self.tester.dump_debug_info(debug_mode)
         return self
 
     def dump_artifact(self, stage_id: str, suffix: str | None = None):
@@ -591,7 +604,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
        is_qat: Whether to prepare the model for quantization-aware training instead of PTQ.
        use_to_edge_transform_and_lower: Selects betweeen two possible ways of lowering the module.
        custom_path : Path to dump intermediate artifacts such as tosa and pte to.
-       tosa_debug_mode: Optional debug mode for TOSA compilation.
        atol: Absolute tolerance for output comparison.
        rtol: Relative tolerance for output comparison.
        qtol: Quantization tolerance for output comparison.
@@ -617,7 +629,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
         per_channel_quantization: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -641,7 +652,6 @@ class TosaPipelineINT(TOSAPipeline, Generic[T]):
         compile_spec = common.get_tosa_compile_spec(
             tosa_spec,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         quantizer = TOSAQuantizer(compile_spec)
         # choose 16A8W quantization config when int16 extension is requested
@@ -767,7 +777,6 @@ class TosaPipelineFP(TOSAPipeline, Generic[T]):
         run_on_tosa_ref_model: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 0,
@@ -788,7 +797,6 @@ class TosaPipelineFP(TOSAPipeline, Generic[T]):
         compile_spec = common.get_tosa_compile_spec(
             tosa_specification,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             module,
@@ -906,6 +914,33 @@ class EthosUPipelineINTBase(BasePipeline, Generic[T]):
                 inputs=self.test_data,
             )
 
+    def expect_portable_ops(self, ops: Sequence[str], n_expected_delegates: int):
+        """Check a mixed graph and execute it with the portable-kernel runner.
+
+        Args:
+            ops (Sequence[str]): Edge operators expected outside delegates.
+            n_expected_delegates (int): Expected number of delegate calls.
+
+        """
+        self.tester.use_portable_ops = True
+        if self.has_stage("check_not.exir"):
+            self.change_args(
+                "check_not.exir", [op for op in self.exir_ops if op not in ops]
+            )
+        self.change_args(
+            "check_count.exir",
+            {"torch.ops.higher_order.executorch_call_delegate": n_expected_delegates},
+        )
+        self.add_stage_after(
+            "to_edge_transform_and_lower",
+            self.tester.check,
+            list(ops),
+            suffix="portable",
+        )
+        # Portable operators retain quantize/dequantize boundaries.
+        if self.has_stage("check_not.quant_nodes"):
+            self.pop_stage("check_not.quant_nodes")
+
 
 class EthosU55PipelineINT(EthosUPipelineINTBase, Generic[T]):
     """Lowers a graph to u55 INT TOSA spec and tests it on the Corstone300 FVP,
@@ -936,7 +971,6 @@ class EthosU55PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -945,7 +979,6 @@ class EthosU55PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u55_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -995,7 +1028,6 @@ class EthosU85PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1004,7 +1036,6 @@ class EthosU85PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u85_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -1054,7 +1085,6 @@ class EthosU65PipelineINT(EthosUPipelineINTBase, Generic[T]):
         a16w8_quantization: bool = False,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1063,7 +1093,6 @@ class EthosU65PipelineINT(EthosUPipelineINTBase, Generic[T]):
     ):
         compile_spec = common.get_u65_compile_spec(
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
         )
         super().__init__(
             compile_spec,
@@ -1376,6 +1405,9 @@ class VgfPipeline(BasePipeline, Generic[T]):
        if not using use_edge_to_transform_and_lower.
 
        run_on_vulkan_runtime: Whether to test VGF output on VKML runtime.
+       compare_outputs: Whether to compare VKML runtime outputs with reference
+           outputs. If False, skip reference execution and output comparison.
+           Defaults to True.
 
        vgf_compiler_flags: Optional compiler flags.
        is_qat: Whether to prepare the model for quantization-aware training instead of PTQ.
@@ -1387,6 +1419,9 @@ class VgfPipeline(BasePipeline, Generic[T]):
        custom_path : Path to dump intermediate artifacts such as tosa and pte to.
        n_expected_delegates: Number of delegate calls expected after
        partitioning.
+       forbidden_tosa_dtypes: TOSA DType values to reject in emitted flatbuffers,
+           e.g. [DType.FP32, DType.FP16]. Import DType from this module.
+           Defaults to None, which disables the check.
 
     """
 
@@ -1403,7 +1438,6 @@ class VgfPipeline(BasePipeline, Generic[T]):
         per_channel_quantization: bool = True,
         use_to_edge_transform_and_lower: bool = True,
         custom_path: str | None = None,
-        tosa_debug_mode: Optional[ArmCompileSpec.DebugMode] = None,
         atol: float = 1e-03,
         rtol: float = 1e-03,
         qtol: int = 1,
@@ -1416,11 +1450,17 @@ class VgfPipeline(BasePipeline, Generic[T]):
         tosa_spec: TosaSpecification | str | None = None,
         fold_quantize: bool = True,
         preserve_io_quantization: bool = False,
+        alias_buffer_mutations: bool = False,
         n_expected_delegates: int = 1,
         is_qat: bool = False,
+        compare_outputs: bool = True,
+        forbidden_tosa_dtypes: list[int] | None = None,
     ):
         if is_qat and not quantize:
             raise ValueError("QAT requires quantize=True.")
+
+        self.forbidden_tosa_dtypes = forbidden_tosa_dtypes or []
+        custom_path = self._configure_tosa_dtype_check(custom_path)
 
         if tosa_spec is None:
             if tosa_version is None:
@@ -1439,8 +1479,8 @@ class VgfPipeline(BasePipeline, Generic[T]):
             tosa_spec,
             compiler_flags=vgf_compiler_flags,
             custom_path=custom_path,
-            tosa_debug_mode=tosa_debug_mode,
             preserve_io_quantization=preserve_io_quantization,
+            alias_buffer_mutations=alias_buffer_mutations,
         )
 
         super().__init__(
@@ -1463,6 +1503,8 @@ class VgfPipeline(BasePipeline, Generic[T]):
             if use_to_edge_transform_and_lower
             else "partition"
         )
+
+        self._add_tosa_dtype_check_stage(remove_torch_quant_nodes_stage)
 
         if quantize:
             quantizer = VgfQuantizer(compile_spec)
@@ -1535,5 +1577,133 @@ class VgfPipeline(BasePipeline, Generic[T]):
                 rtol=rtol,
                 qtol=qtol,
                 inputs=self.test_data,
+                compare_outputs=compare_outputs,
             )
         self.run_on_vulkan_runtime = run_on_vulkan_runtime
+
+    def _configure_tosa_dtype_check(self, custom_path: str | None) -> str | None:
+        """Configure a private directory for the optional TOSA dtype check."""
+        self._tosa_dtype_artifact_path: Path | None = None
+        self._tosa_dtype_temporary_directory: tempfile.TemporaryDirectory | None = None
+        if not self.forbidden_tosa_dtypes:
+            return custom_path
+
+        artifact_parent = custom_path or common.maybe_get_tosa_artifact_path(
+            allow_unresolved=True
+        )
+        if artifact_parent is None:
+            self._tosa_dtype_temporary_directory = tempfile.TemporaryDirectory(
+                prefix="vgf_dtype_check_"
+            )
+            self._tosa_dtype_artifact_path = Path(
+                self._tosa_dtype_temporary_directory.name
+            )
+        else:
+            Path(artifact_parent).mkdir(parents=True, exist_ok=True)
+            self._tosa_dtype_artifact_path = Path(
+                tempfile.mkdtemp(prefix="vgf_dtype_check_", dir=artifact_parent)
+            )
+        return str(self._tosa_dtype_artifact_path)
+
+    def _add_tosa_dtype_check_stage(self, stage_id: str) -> None:
+        """Validate datatypes and add the check after lowering."""
+        for dtype in self.forbidden_tosa_dtypes:
+            if dtype not in range(len(ts.DTypeNames)):
+                raise ValueError(f"Expected a TOSA DType value, got {dtype!r}.")
+        if self.forbidden_tosa_dtypes:
+            self.add_stage_after(stage_id, self._assert_no_forbidden_tosa_dtypes)
+
+    def _assert_no_forbidden_tosa_dtypes(self) -> None:
+        """Reject forbidden tensor datatypes in all emitted TOSA flatbuffers."""
+        if self._tosa_dtype_artifact_path is None:
+            raise RuntimeError("No TOSA artifact directory configured for dtype check.")
+
+        tosa_paths = sorted(self._tosa_dtype_artifact_path.glob("*.tosa"))
+        if not tosa_paths:
+            raise AssertionError(
+                f"No TOSA flatbuffers found in {self._tosa_dtype_artifact_path}."
+            )
+
+        forbidden_tensors = []
+        for tosa_path in tosa_paths:
+            tosa_graph = ts.TosaSerializer()
+            if not tosa_graph.deserializeFlatbuffer(tosa_path.read_bytes()):
+                raise ValueError(f"Invalid or unsupported TOSA FlatBuffer: {tosa_path}")
+            for region in tosa_graph.regions:
+                for block in region.basicBlocks:
+                    for name in block.tensors:
+                        tensor = block.tensors[name]
+                        if tensor.dtype in self.forbidden_tosa_dtypes:
+                            forbidden_tensors.append(
+                                f"{tosa_path.name}: {tensor.name} "
+                                f"({ts.DTypeNames[tensor.dtype]})"
+                            )
+
+        if forbidden_tensors:
+            raise AssertionError(
+                "VGF TOSA artifacts contain forbidden tensor datatypes:\n"
+                + "\n".join(forbidden_tensors)
+            )
+
+
+class VgfPipelineFP8(VgfPipeline[T]):
+    """Test FP8 VGF execution and the expected CPU reference availability.
+
+    Cases with a CPU reference compare outputs normally. Cases without one
+    execute VGF first, then check the missing CPU kernel separately. Compiler
+    and runtime errors always fail the test. A newly supported CPU reference
+    also fails, prompting the case to enable output comparison.
+
+    """
+
+    def __init__(
+        self,
+        module: torch.nn.Module,
+        test_data: T,
+        aten_op: str | List[str],
+        exir_op: Optional[str | List[str]] = None,
+        *,
+        expect_missing_reference: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """Configure an unquantized FP8 VGF test.
+
+        Args:
+            module (torch.nn.Module): Module to test.
+            test_data (T): Inputs used for export and execution.
+            aten_op (str | List[str]): Expected ATen operators.
+            exir_op (Optional[str | List[str]]): Expected edge operators.
+            expect_missing_reference (bool): Expect an unsupported FP8 CPU
+                kernel instead of comparing outputs. Defaults to False.
+            **kwargs (Any): Additional VgfPipeline options, excluding runtime
+                enablement, quantization, TOSA extensions, and comparison.
+
+        """
+        super().__init__(
+            module,
+            test_data,
+            aten_op,
+            exir_op,
+            run_on_vulkan_runtime=True,
+            quantize=False,
+            tosa_extensions=["fp8e4m3", "fp8e5m2"],
+            compare_outputs=not expect_missing_reference,
+            **kwargs,
+        )
+        if expect_missing_reference:
+            self.add_stage(self._check_missing_reference)
+
+    def _check_missing_reference(self) -> None:
+        reference_stage = self.tester.stages[StageType.INITIAL_MODEL]
+        assert reference_stage is not None
+        reference_inputs = copy.deepcopy(self.test_data)
+        try:
+            reference_stage.run_artifact(reference_inputs)
+        except NotImplementedError as error:
+            if "not implemented for 'Float8_" not in str(error):
+                raise
+        else:
+            raise AssertionError(
+                "The FP8 CPU reference now succeeds. Set "
+                "expect_missing_reference=False to enable output comparison."
+            )

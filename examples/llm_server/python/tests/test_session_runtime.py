@@ -15,7 +15,6 @@ import logging
 import threading
 
 import pytest
-
 from executorch.examples.llm_server.python import session_runtime as session_runtime_mod
 from executorch.examples.llm_server.python.multiplexed_worker_client import (
     MultiplexedWorkerClient,
@@ -40,6 +39,77 @@ _OPTS = GenerationOptions(max_new_tokens=8)
 
 def _text(s="hi") -> PromptInput:
     return PromptInput(text=s)
+
+
+def test_prompt_bind_images_replaces_markers_and_validates():
+    image_a = {"image": {"data": "a"}}
+    image_b = {"image": {"data": "b"}}
+    ids = {"ids": [11, 12]}
+
+    # Empty image map is a no-op.
+    prompt = PromptInput(segments=[{"text": "left @img@ right"}, ids])
+    assert prompt.bind_images({}) is prompt
+
+    # Segment input preserves non-text segments and empty text segments.
+    assert prompt.bind_images({"@img@": image_a}).segments == [
+        {"text": "left "},
+        image_a,
+        {"text": " right"},
+        ids,
+    ]
+    assert PromptInput(segments=[{"text": ""}, {"text": "@img@"}]).bind_images(
+        {"@img@": image_a}
+    ).segments == [{"text": ""}, image_a]
+
+    # Text input, adjacent markers, and prefix-overlapping markers (longest-first).
+    assert PromptInput(text="@img@@img_long@").bind_images(
+        {"@img@": image_a, "@img_long@": image_b}
+    ).segments == [image_a, image_b]
+
+    # Error cases: empty marker, duplicate marker, omitted marker.
+    with pytest.raises(ValueError, match="non-empty"):
+        PromptInput(text="x").bind_images({"": image_a})
+    with pytest.raises(ValueError, match="duplicated"):
+        PromptInput(text="@img@ @img@").bind_images({"@img@": image_a})
+    with pytest.raises(ValueError, match="omitted"):
+        PromptInput(text="no marker").bind_images({"@img@": image_a})
+
+
+def test_serving_chat_count_prompt_tokens_returns_none_for_image_segments():
+    calls = []
+
+    class _Template:
+        def turn_stop_sequences(self):
+            return []
+
+        def special_tokens(self):
+            return []
+
+        def count_tokens(self, text):
+            calls.append(text)
+            return len(text.split())
+
+    chat = ServingChat(object(), _Template(), "test-model")
+    assert (
+        chat._count_prompt_tokens(
+            PromptInput(segments=[{"text": "one two"}, {"ids": [1, 2]}])
+        )
+        == 4
+    )
+    calls.clear()
+    assert (
+        chat._count_prompt_tokens(
+            PromptInput(
+                segments=[
+                    {"text": "before"},
+                    {"image": {"data": "payload"}},
+                    {"ids": [1, 2]},
+                ]
+            )
+        )
+        is None
+    )
+    assert calls == []
 
 
 class _Worker:
@@ -652,6 +722,7 @@ def test_native_direct_stream_preserves_prefetch_and_final_stats(monkeypatch):
             assert [t async for t in generation] == ["", "buffered"]
             assert generation.stats is stats
             assert stats == GenStats(
+                matched_stop=None,
                 prompt_tokens=2,
                 completion_tokens=2,
                 generated_token_ids=[7, 8],
@@ -665,6 +736,7 @@ def test_native_direct_stream_preserves_prefetch_and_final_stats(monkeypatch):
                 prefill_tok_s=80,
                 decode_tok_s=40,
                 vision_encoder_ms=123.5,
+                terminal_received=True,
             )
             assert not client._requests and not runtime._generations
             await runtime.aclose_worker()

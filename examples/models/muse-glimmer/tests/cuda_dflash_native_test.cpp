@@ -6,6 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 #include <cuda_runtime.h>
+#include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #include <executorch/extension/cuda/caller_stream.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
@@ -14,8 +15,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <mutex>
 #include <numeric>
 #include <utility>
 
@@ -99,7 +103,8 @@ struct CudaDFlashTestPeer {
         32,
         4,
         96,
-        128));
+        128,
+        0));
   }
   static int frontier(DFlash& executor, b::SessionId sid) {
     return executor.sessions_.at(sid).frontier;
@@ -123,7 +128,7 @@ struct CudaDFlashTestPeer {
     const int draft = executor.draft_ctl_->pos(state.draft_id);
     ASSERT_GE(draft, 0);
     ASSERT_LE(draft, expected);
-    EXPECT_EQ(state.hidden.size(), (expected - draft) * 256u);
+    EXPECT_EQ(state.hidden.size(), (expected - draft) * executor.row_bytes_);
   }
   static bool rewind(DFlash& executor, b::SessionId sid, int position) {
     return executor.rewind(executor.sessions_.at(sid), position);
@@ -354,6 +359,335 @@ class CudaDFlashNative : public ::testing::Test {
   FixtureModule* fixture_ = nullptr;
   std::unique_ptr<DFlash> executor_;
 };
+
+rt::Result<llm::MuseGlimmerBackend> create_dflash2_fixture(
+    const std::string& dir,
+    std::optional<int> n_draft,
+    int max_sessions = 2) {
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "cuda";
+  config.model_path = dir + "/model.pte";
+  config.data_path = dir + "/aoti_cuda_blob.ptd";
+  config.use_dflash = n_draft.has_value();
+  config.dflash_n_draft = n_draft.value_or(0);
+  config.max_sessions = max_sessions;
+  config.max_session_tokens = 48;
+  return llm::create_muse_glimmer_backend(config);
+}
+
+void check_8da4w_projector(
+    const std::string& dir,
+    const llm::MuseGlimmerBackendConfig& config,
+    const llm::MuseGlimmerPreparationSpec& spec,
+    const llm::MuseGlimmerRGBImage& image) {
+  Module module(config.model_path, std::vector<std::string>{config.data_path});
+  std::mutex mutex;
+  llm::MuseGlimmerVisionRuntimeConfig vision_config;
+  vision_config.module = &module;
+  vision_config.execution_mutex = &mutex;
+  vision_config.pos_embed_path = config.pos_embed_path;
+  vision_config.expected_hidden_dim = spec.hidden_dim;
+  vision_config.max_image_tokens = spec.max_soft_tokens;
+  llm::MuseGlimmerVisionRuntime vision(vision_config);
+  const auto actual =
+      vision.prepare_decoded_image(image.rgb.data(), image.width, image.height);
+  ASSERT_TRUE(actual.ok());
+  ASSERT_EQ(actual->num_soft_tokens, 2);
+  ASSERT_EQ(
+      actual->embeddings.size(), 2 * static_cast<size_t>(spec.hidden_dim));
+  std::vector<float> expected(actual->embeddings.size());
+  std::ifstream reference(dir + "/vision_reference.bin", std::ios::binary);
+  ASSERT_TRUE(reference.read(
+      reinterpret_cast<char*>(expected.data()),
+      expected.size() * sizeof(float)));
+  double error = 0.0;
+  double norm = 0.0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const float value =
+        aten::BFloat16(actual->embeddings[i], aten::BFloat16::from_bits());
+    ASSERT_TRUE(std::isfinite(value));
+    const double delta = value - expected[i];
+    error += delta * delta;
+    norm += static_cast<double>(expected[i]) * expected[i];
+  }
+  ASSERT_GT(norm, 0.0);
+  // Allow BF16 differences from compiler scheduling and accumulation order.
+  EXPECT_LT(std::sqrt(error / norm), 0.05);
+}
+
+void run_8da4w_image_fixture(const std::string& dir, bool use_dflash) {
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "cuda";
+  config.model_path = dir + "/model.pte";
+  config.data_path = dir + "/aoti_cuda_blob.ptd";
+  config.pos_embed_path = dir + "/pos_embed.bin";
+  config.max_sessions = 1;
+  config.max_session_tokens = 48;
+  config.max_vision_patches = 64;
+  config.use_dflash = use_dflash;
+  config.dflash_n_draft = use_dflash ? 3 : 0;
+  auto backend = llm::create_muse_glimmer_backend(config);
+  ASSERT_TRUE(backend.ok()) << "error=" << static_cast<int>(backend.error());
+  auto& executor = *backend->executor;
+  ASSERT_TRUE(executor.initialize());
+  const auto sid = executor.open_session();
+  ASSERT_TRUE(sid);
+  executor.set_sampling(*sid, {}, 0);
+
+  const auto& spec = backend->preparation;
+  ASSERT_TRUE(spec && spec->has_vision);
+  constexpr int kWidth = 56;
+  constexpr int kHeight = 28;
+  const auto grid =
+      llm::muse_glimmer_image_grid(kWidth, kHeight, spec->max_soft_tokens);
+  ASSERT_TRUE(grid.ok());
+  ASSERT_EQ(grid->soft_tokens, 2);
+  llm::MuseGlimmerRGBImage image{
+      std::vector<std::uint8_t>(kWidth * kHeight * 3, 127), kWidth, kHeight};
+  if (!use_dflash) {
+    ASSERT_NO_FATAL_FAILURE(check_8da4w_projector(dir, config, *spec, image));
+  }
+  b::PreparedInputPtr prompt = std::make_shared<llm::MuseGlimmerPreparedInput>(
+      spec,
+      Tokens{
+          spec->bos_id,
+          spec->image_start_id,
+          spec->patch_id,
+          spec->patch_id,
+          spec->image_end_id,
+          11},
+      std::move(image),
+      *grid,
+      llm::MuseGlimmerImageSpan{2, 2});
+  ASSERT_TRUE(executor.accepts(*prompt));
+  ASSERT_LT(prompt->size(), executor.preferred_batch_tokens());
+
+  b::BatchOutput prefilled;
+  ASSERT_TRUE(executor.execute(
+      {{{*sid, true, 0, prompt->size(), prompt, 0}}}, prefilled));
+  ASSERT_EQ(prefilled.outputs.size(), 1);
+  ASSERT_TRUE(prefilled.outputs[0]);
+  const auto& tokens = prefilled.outputs[0]->tokens;
+  ASSERT_FALSE(tokens.empty());
+  const auto before_decode = use_dflash ? static_cast<DFlash&>(executor).stats()
+                                        : llm::CudaDFlashStats{};
+
+  // Feed back the final, uncommitted prediction at the exact cached frontier.
+  b::BatchOutput decoded;
+  ASSERT_TRUE(executor.execute(
+      {{input(*sid, prompt->size() + tokens.size() - 1, {tokens.back()})}},
+      decoded));
+  ASSERT_EQ(decoded.outputs.size(), 1);
+  ASSERT_TRUE(decoded.outputs[0]);
+  ASSERT_FALSE(decoded.outputs[0]->tokens.empty());
+  for (const auto token : decoded.outputs[0]->tokens) {
+    EXPECT_LT(token, static_cast<b::Token>(spec->vocab_size));
+  }
+  if (use_dflash) {
+    const auto stats = static_cast<DFlash&>(executor).stats();
+    EXPECT_EQ(
+        stats.pending_decode_batches, before_decode.pending_decode_batches + 1);
+    EXPECT_GT(stats.draft_forwards, before_decode.draft_forwards);
+    EXPECT_GT(stats.cycles, before_decode.cycles);
+  } else {
+    const auto methods =
+        static_cast<cb::CudaExecutor&>(executor).method_calls();
+    for (const auto* name : {cb::kEmbeddingsMethod, "forward_1"}) {
+      bool ran = false;
+      for (const auto& method : methods) {
+        ran |= method.name == name && method.calls > 0;
+      }
+      EXPECT_TRUE(ran) << name;
+    }
+  }
+  executor.close_session(*sid);
+}
+
+TEST(Cuda8da4wVision, SoloImagePrefillAndDecode) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  ASSERT_NO_FATAL_FAILURE(
+      run_8da4w_image_fixture(std::string(dir) + "/solo", false));
+}
+
+TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  const auto artifact = std::string(dir) + "/dflash2";
+  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, false));
+  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, true));
+}
+
+// Exercise the production factory (including metadata validation) and the real
+// quantized candidate selector. Compare two packed owners with target-only
+// greedy decoding across repeated rounds and a sliding-window boundary.
+TEST(CudaDFlash2Native, PackedGreedyMatchesTargetOnly) {
+  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
+  }
+  rt::runtime_init();
+  constexpr int kMaxProposals = 16 - 1; // Exclude the anchor.
+  auto generate = [&](std::optional<int> n_draft,
+                      std::vector<Tokens>& generated) {
+    auto backend = create_dflash2_fixture(dir, n_draft);
+    ASSERT_TRUE(backend.ok());
+    auto& executor = *backend.get().executor;
+    ASSERT_TRUE(executor.initialize());
+    std::vector<b::SessionId> owners;
+    const std::vector<Tokens> prompts{{1, 7, 2}, {5, 2, 9, 11, 6, 4}};
+    b::BatchInput batch;
+    for (const auto& prompt : prompts) {
+      auto owner = executor.open_session();
+      ASSERT_TRUE(owner);
+      owners.push_back(*owner);
+      executor.set_sampling(*owner, {}, 0);
+      batch.inputs.push_back(input(*owner, 0, prompt));
+    }
+    generated.resize(owners.size());
+    while (!batch.inputs.empty()) {
+      b::BatchOutput out;
+      ASSERT_TRUE(executor.execute(batch, out));
+      ASSERT_EQ(out.outputs.size(), batch.inputs.size());
+      b::BatchInput next;
+      for (std::size_t i = 0; i < out.outputs.size(); ++i) {
+        const auto owner = batch.inputs[i].sid;
+        const auto idx = owner == owners[0] ? 0 : 1;
+        ASSERT_TRUE(out.outputs[i]);
+        const auto& tokens = out.outputs[i]->tokens;
+        ASSERT_FALSE(tokens.empty());
+        auto& seq = generated[idx];
+        seq.insert(seq.end(), tokens.begin(), tokens.end());
+        if (seq.size() < 18) {
+          next.inputs.push_back(
+              input(owner, prompts[idx].size() + seq.size() - 1, {seq.back()}));
+        } else {
+          seq.resize(18);
+        }
+      }
+      batch = std::move(next);
+    }
+    if (n_draft.has_value()) {
+      const auto& stats = static_cast<DFlash&>(executor).stats();
+      const int effective_proposals = *n_draft == 0 ? kMaxProposals : *n_draft;
+      EXPECT_GT(stats.cycles, 0u);
+      EXPECT_EQ(stats.proposed, stats.cycles * effective_proposals);
+      EXPECT_GT(stats.draft_forwards, 0u);
+    }
+  };
+  std::vector<Tokens> expected;
+  ASSERT_NO_FATAL_FAILURE(generate(std::nullopt, expected));
+  for (const int proposals : {3, 7, kMaxProposals, 0}) {
+    SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << proposals);
+    std::vector<Tokens> actual;
+    ASSERT_NO_FATAL_FAILURE(generate(proposals, actual));
+    EXPECT_EQ(actual, expected);
+  }
+}
+
+TEST(CudaDFlash2Native, PackedOwnersCommitDifferentAcceptedPrefixes) {
+  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
+  }
+  rt::runtime_init();
+  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3);
+  ASSERT_TRUE(backend.ok());
+  auto& executor = static_cast<DFlash&>(*backend.get().executor);
+  ASSERT_TRUE(executor.initialize());
+  const auto partial = executor.open_session();
+  const auto full = executor.open_session();
+  ASSERT_TRUE(partial && full);
+  executor.set_sampling(*partial, {}, 0);
+  executor.set_sampling(*full, {}, 0);
+
+  // Anchor 7 drafts [7, 8, 8] and anchor 8 drafts [8, 8, 8].
+  // Prefill emits the anchor, then the accepted prefix and correction or bonus.
+  b::BatchOutput out;
+  ASSERT_TRUE(executor.execute(
+      {{input(*partial, 0, {1, 7}), input(*full, 0, {2, 3, 8})}}, out));
+  ASSERT_EQ(out.outputs.size(), 2u);
+  ASSERT_TRUE(out.outputs[0] && out.outputs[1]);
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{7, 7, 7}));
+  EXPECT_EQ(out.outputs[1]->tokens, (Tokens{8, 8, 8, 8, 8}));
+  Peer::check(executor, *partial, 4);
+  Peer::check(executor, *full, 7);
+  const auto first = executor.stats();
+  EXPECT_EQ(first.proposed, 6u);
+  EXPECT_EQ(first.accepted, 4u);
+  EXPECT_EQ(first.bonuses, 1u);
+
+  // Reverse the packed rows and refeed only the uncommitted correction/bonus.
+  ASSERT_TRUE(
+      executor.execute({{input(*full, 7, {8}), input(*partial, 4, {7})}}, out));
+  ASSERT_EQ(out.outputs.size(), 2u);
+  ASSERT_TRUE(out.outputs[0] && out.outputs[1]);
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{8, 8, 8, 8}));
+  EXPECT_EQ(out.outputs[1]->tokens, (Tokens{7, 7}));
+  Peer::check(executor, *full, 11);
+  Peer::check(executor, *partial, 6);
+  const auto second = executor.stats();
+  EXPECT_EQ(second.proposed - first.proposed, 6u);
+  EXPECT_EQ(second.accepted - first.accepted, 4u);
+  EXPECT_EQ(second.bonuses - first.bonuses, 1u);
+}
+
+TEST(CudaDFlash2Native, NonFiniteScoreFailsOnlyTheScheduledBatch) {
+  const char* dir = std::getenv("ET_MUSE_DFLASH2_TINY_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_DFLASH2_TINY_DIR to the --dflash2 fixture";
+  }
+  rt::runtime_init();
+  auto backend = create_dflash2_fixture(std::string(dir) + "/controlled", 3, 4);
+  ASSERT_TRUE(backend.ok());
+  auto& executor = static_cast<DFlash&>(*backend.get().executor);
+  ASSERT_TRUE(executor.initialize());
+  const auto idle = executor.open_session();
+  const auto healthy = executor.open_session();
+  const auto bad = executor.open_session();
+  ASSERT_TRUE(idle && healthy && bad);
+  for (auto session : {*idle, *healthy, *bad}) {
+    executor.set_sampling(session, {}, 0);
+  }
+  b::BatchOutput out;
+  ASSERT_TRUE(executor.execute({{input(*idle, 0, {1, 7})}}, out));
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{7, 7, 7}));
+  Peer::check(executor, *idle, 4);
+
+  // Only anchor 9 has a NaN in its selected predecessor row.
+  EXPECT_FALSE(executor.execute(
+      {{input(*healthy, 0, {2, 8}), input(*bad, 0, {2, 9})}}, out));
+  ASSERT_EQ(out.outputs.size(), 2u);
+  EXPECT_FALSE(out.outputs[0]);
+  EXPECT_FALSE(out.outputs[1]);
+  EXPECT_TRUE(Peer::poisoned(executor, *bad));
+  EXPECT_TRUE(Peer::poisoned(executor, *healthy));
+  EXPECT_EQ(executor.stats().failed_batches, 1u);
+  EXPECT_FALSE(executor.execute({{input(*healthy, 0, {2, 8})}}, out));
+
+  Peer::check(executor, *idle, 4);
+  ASSERT_TRUE(executor.execute({{input(*idle, 4, {7})}}, out));
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{7, 7}));
+  Peer::check(executor, *idle, 6);
+
+  const auto fresh = executor.open_session();
+  ASSERT_TRUE(fresh);
+  executor.set_sampling(*fresh, {}, 0);
+  executor.close_session(*healthy);
+  executor.close_session(*bad);
+  ASSERT_TRUE(executor.execute({{input(*fresh, 0, {1, 8})}}, out));
+  ASSERT_TRUE(out.outputs.at(0));
+  EXPECT_EQ(out.outputs[0]->tokens, (Tokens{8, 8, 8, 8, 8}));
+  Peer::check(executor, *fresh, 6);
+}
 
 TEST_F(
     CudaDFlashNative,

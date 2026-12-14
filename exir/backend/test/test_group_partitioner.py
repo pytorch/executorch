@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import operator
+import random
 import unittest
 from typing import List
 
@@ -13,7 +15,8 @@ from executorch.exir.backend.canonical_partitioners.group_partitioner import (
 )
 
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
-from torch.fx.passes.operator_support import OperatorSupportBase
+from torch.fx.passes.operator_support import create_op_support, OperatorSupportBase
+from torch.fx.passes.utils.fuser_utils import fuse_by_partitions, validate_partition
 
 
 class TestGroupPartitioner(unittest.TestCase):
@@ -35,9 +38,6 @@ class TestGroupPartitioner(unittest.TestCase):
                 "tanh",
                 "relu",
             }
-
-        def add_supported_node(self, node_name):
-            self.supported_nodes.add(node_name)
 
         def add_supported_nodes(self, node_names):
             self.supported_nodes.update(node_names)
@@ -1063,12 +1063,10 @@ class TestGroupPartitioner(unittest.TestCase):
         x = self.create_input()
         exported_program = self.export_program(model, x)
 
-        # Create operator support with tanh as allowed single node partition op
         op_support = self.TestOperatorSupport()
-        op_support.add_supported_node("tanh_1")
 
         # Define allowed single node partition ops
-        allowed_single_node_partition_ops = ["tanh_1"]
+        allowed_single_node_partition_ops = ["torch.ops.aten.tanh.default"]
 
         # Create both partitioners with allows_single_node_partition=False but specific ops allowed
         group_partitioner = GroupBasedPartitioner(
@@ -1094,6 +1092,9 @@ class TestGroupPartitioner(unittest.TestCase):
         self.assertTrue(
             self.compare_partitions(group_partitions, capability_partitions),
             "GroupBasedPartitioner and CapabilityBasedPartitioner should produce the same partitions",
+        )
+        self.assertEqual(
+            [[n.name for n in p.nodes] for p in group_partitions], [["tanh"]]
         )
 
     def test_with_complex_dependency_cycles(self):
@@ -1768,3 +1769,519 @@ class TestGroupPartitioner(unittest.TestCase):
             re_exported,
             partitioner=[XnnpackDynamicallyQuantizedPartitioner()],
         )
+
+    def test_dependency_tracking_memory(self):
+        """
+        Test that the partitioner keeps node dependencies compactly. A set of
+        all downstream nodes for every node grows with the square of the graph
+        size, so such sets run out of memory on large models.
+        """
+        import tracemalloc
+
+        def peak_memory(function, *args):
+            # Tracing may already be on, for example with PYTHONTRACEMALLOC.
+            started = not tracemalloc.is_tracing()
+            if started:
+                tracemalloc.start()
+            tracemalloc.reset_peak()
+            before = tracemalloc.get_traced_memory()[0]
+            try:
+                result = function(*args)
+                return result, tracemalloc.get_traced_memory()[1] - before
+            finally:
+                if started:
+                    tracemalloc.stop()
+
+        chain = torch.fx.Graph()
+        x = chain.placeholder("x")
+        for i in range(1000):
+            op = (
+                torch.ops.aten.sub.Tensor if i % 100 == 0 else torch.ops.aten.add.Tensor
+            )
+            x = chain.call_function(op, (x, x))
+        chain.output(x)
+
+        long_chain = torch.fx.Graph()
+        x = long_chain.placeholder("x")
+        for _ in range(1000):
+            x = long_chain.call_function(torch.ops.aten.add.Tensor, (x, x))
+        long_chain.output(x)
+
+        # Two supported nodes among many independent ones joined at the end.
+        wide = torch.fx.Graph()
+        x = wide.placeholder("x")
+        branches = [
+            wide.call_function(torch.ops.aten.add.Tensor, (x, x)) for _ in range(2)
+        ]
+        branches += [
+            wide.call_function(torch.ops.aten.sin.default, (x,)) for _ in range(10000)
+        ]
+        wide.output(wide.call_function(torch.ops.aten.cat.default, (branches,)))
+
+        # One supported node after a long unsupported chain.
+        single = torch.fx.Graph()
+        x = single.placeholder("x")
+        for _ in range(5000):
+            x = single.call_function(torch.ops.aten.sin.default, (x,))
+        single.output(single.call_function(torch.ops.aten.add.Tensor, (x, x)))
+
+        support = create_op_support(
+            lambda _, node: node.target == torch.ops.aten.add.Tensor
+        )
+
+        def partition(graph_module):
+            return GroupBasedPartitioner(graph_module, support).propose_partitions()
+
+        # The parent's sets of downstream nodes took about 21 MiB on the chains.
+        cases = {
+            # Each run of adds between two subs becomes one partition.
+            "chain": (chain, [99] * 10, 8 * 2**20),
+            "long_chain": (long_chain, [1000], 8 * 2**20),
+            # Peaks at about 0.6 MiB, and at about 3.5 MiB with the parent's sets.
+            "wide": (wide, [2], 2 * 2**20),
+            # Nothing to merge, so nothing is built.
+            "single": (single, [], 2**20),
+        }
+        for name, (graph, partition_sizes, budget) in cases.items():
+            with self.subTest(name):
+                graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+                partitions, peak = peak_memory(partition, graph_module)
+                self.assertEqual(
+                    sorted(len(p.nodes) for p in partitions), partition_sizes
+                )
+                self.assertLess(peak, budget)
+
+    def test_inherited_methods(self):
+        """
+        Test that the methods of CapabilityBasedPartitioner, including its
+        propose_partitions, work on a GroupBasedPartitioner, whose constructor
+        stands in for the parent's.
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x = graph.call_function(torch.ops.aten.view.default, (x, [4]))
+        x = graph.call_function(torch.ops.aten.add.Tensor, (x, x))
+        x = graph.call_function(torch.ops.aten.view.default, (x, [2, 2]))
+        graph.output(x)
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        support = create_op_support(lambda _, node: node.op == "call_function")
+
+        def without_bookends(**kwargs):
+            partitioner = GroupBasedPartitioner(
+                graph_module, support, allows_single_node_partition=True, **kwargs
+            )
+            partitions = partitioner.propose_partitions()
+            partitioner.remove_bookend_non_compute_ops(partitions)
+            return [sorted(str(n.target) for n in p.nodes) for p in partitions]
+
+        self.assertEqual(
+            without_bookends(),
+            [["aten.add.Tensor", "aten.view.default", "aten.view.default"]],
+        )
+        self.assertEqual(
+            without_bookends(non_compute_ops=["torch.ops.aten.view.default"]),
+            [["aten.add.Tensor"]],
+        )
+
+        partitioner = GroupBasedPartitioner(
+            graph_module, support, allows_single_node_partition=True
+        )
+        self.assertEqual(
+            [
+                sorted(str(n.target) for n in p.nodes)
+                for p in CapabilityBasedPartitioner.propose_partitions(partitioner)
+            ],
+            [["aten.add.Tensor", "aten.view.default", "aten.view.default"]],
+        )
+
+        fused = GroupBasedPartitioner(
+            graph_module, support, allows_single_node_partition=True
+        ).partition_and_fuse()
+        self.assertEqual(
+            [n.op for n in fused.graph.nodes], ["placeholder", "call_module", "output"]
+        )
+
+        # An add, 2 unsupported nodes and another add, so direct users are not
+        # enough to see the cycle, plus 2 independent branches: the result
+        # depends on the full dependency sets and on horizontal fusion.
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        y = graph.call_function(torch.ops.aten.add.Tensor, (x, x))
+        y = graph.call_function(torch.ops.aten.sin.default, (y,))
+        y = graph.call_function(torch.ops.aten.cos.default, (y,))
+        y = graph.call_function(torch.ops.aten.add.Tensor, (y, y))
+        relu = graph.call_function(torch.ops.aten.relu.default, (x,))
+        tanh = graph.call_function(torch.ops.aten.tanh.default, (x,))
+        graph.output((y, relu, tanh))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        unsupported = {torch.ops.aten.sin.default, torch.ops.aten.cos.default}
+        support = create_op_support(
+            lambda _, node: node.op == "call_function"
+            and node.target not in unsupported
+        )
+        partitioner = GroupBasedPartitioner(
+            graph_module, support, allows_single_node_partition=True
+        )
+        capability_partitioner = CapabilityBasedPartitioner(
+            graph_module, support, allows_single_node_partition=True
+        )
+        self.assertTrue(
+            self.compare_partitions(
+                CapabilityBasedPartitioner.propose_partitions(partitioner),
+                capability_partitioner.propose_partitions(),
+            ),
+            "GroupBasedPartitioner and CapabilityBasedPartitioner should produce the same partitions",
+        )
+
+    def test_constructor_matches_parent(self):
+        """
+        Test that the constructor sets the same attributes to the same values
+        as CapabilityBasedPartitioner.__init__, except the ones it leaves out
+        or adds.
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        graph.output(graph.call_function(torch.ops.aten.add.Tensor, (x, x)))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        support = create_op_support(lambda _, node: node.op == "call_function")
+        ignored = {
+            "dependency_viewer",
+            "skip_horizontal_fusion",
+            "node_groups",
+            "node_to_group",
+            "all_nodes_in_groups",
+        }
+
+        for kwargs in (
+            {},
+            {
+                "allows_single_node_partition": True,
+                "non_compute_ops": ["torch.ops.aten.view.default"],
+                "allowed_single_node_partition_ops": ["torch.ops.aten.add.Tensor"],
+            },
+        ):
+            with self.subTest(kwargs=kwargs):
+                group = vars(GroupBasedPartitioner(graph_module, support, **kwargs))
+                parent = vars(
+                    CapabilityBasedPartitioner(graph_module, support, **kwargs)
+                )
+                self.assertEqual(
+                    {k: v for k, v in group.items() if k not in ignored},
+                    {k: v for k, v in parent.items() if k not in ignored},
+                )
+                # Fails once torch's constructor stops setting dependency_viewer,
+                # as it would with the lazy viewer the TODO in __init__ waits for.
+                self.assertIn("dependency_viewer", parent)
+
+    def test_group_merges_with_supported_user(self):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        a = graph.call_function(torch.ops.aten.add.Tensor, (x, x))
+        b = graph.call_function(torch.ops.aten.add.Tensor, (a, a))
+        c = graph.call_function(torch.ops.aten.add.Tensor, (b, b))
+        graph.output(c)
+        partitioner = GroupBasedPartitioner(
+            torch.fx.GraphModule(torch.nn.Module(), graph),
+            create_op_support(lambda _, node: node.op == "call_function"),
+            node_groups=[[a, b]],
+        )
+        partitions = partitioner.propose_partitions()
+        self.assertEqual([set(p.nodes) for p in partitions], [{a, b, c}])
+
+    def test_partitions_follow_graph_changes(self):
+        """
+        Test that proposing partitions again after the graph changed checks
+        cycles in the changed graph.
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        a = graph.call_function(torch.ops.aten.add.Tensor, (x, x))
+        b = graph.call_function(torch.ops.aten.add.Tensor, (a, a))
+        graph.output(b)
+        partitioner = GroupBasedPartitioner(
+            torch.fx.GraphModule(torch.nn.Module(), graph),
+            create_op_support(lambda _, node: node.target == torch.ops.aten.add.Tensor),
+            allows_single_node_partition=True,
+        )
+        partitions = partitioner.propose_partitions()
+        self.assertEqual([set(p.nodes) for p in partitions], [{a, b}])
+
+        with graph.inserting_after(a):
+            sin = graph.call_function(torch.ops.aten.sin.default, (a,))
+        b.args = (sin, sin)
+        partitions = partitioner.propose_partitions()
+        # Merging a and b now would make a cycle through the unsupported sin.
+        self.assertCountEqual([set(p.nodes) for p in partitions], [{a}, {b}])
+
+    def test_random_graphs_give_partitions_without_cycles(self):
+        """
+        Test that no proposed partition has a dependency cycle, on random
+        graphs with random operator support and random node groups.
+        """
+
+        def reachable(node, next_nodes):
+            seen, stack = set(), [node]
+            while stack:
+                for other in next_nodes(stack.pop()):
+                    if other not in seen:
+                        seen.add(other)
+                        stack.append(other)
+            return seen
+
+        def supports(nodes):
+            return create_op_support(lambda _, node: node in nodes)
+
+        rng = random.Random(0)
+        for _ in range(300):
+            graph = torch.fx.Graph()
+            nodes = [graph.placeholder("x"), graph.placeholder("y")]
+            for _ in range(rng.randint(2, 40)):
+                inputs = (rng.choice(nodes), rng.choice(nodes))
+                nodes.append(graph.call_function(torch.ops.aten.add.Tensor, inputs))
+            graph.output(nodes[-1])
+            graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+            compute_nodes = nodes[2:]
+
+            node_groups, grouped = [], set()
+            for _ in range(rng.randint(0, 3)):
+                first, last = sorted(
+                    rng.sample(compute_nodes, 2), key=compute_nodes.index
+                )
+                # Every node on a path between the two ends, so that the group
+                # alone has no cycle.
+                group = {first, last} | (
+                    reachable(first, lambda n: n.users)
+                    & reachable(last, lambda n: n.all_input_nodes)
+                )
+                if not group & grouped:
+                    node_groups.append(list(group))
+                    grouped |= group
+            supported = grouped | {n for n in compute_nodes if rng.random() < 0.7}
+
+            partitioner = GroupBasedPartitioner(
+                graph_module,
+                supports(supported),
+                allows_single_node_partition=rng.random() < 0.5,
+                node_groups=node_groups,
+            )
+            for partition in partitioner.propose_partitions():
+                self.assertTrue(validate_partition(list(partition.nodes)))
+
+    def test_no_cycle_through_another_partition(self):
+        """
+        Test that merging stops when the merged partition and another partition
+        would depend on each other once both are fused:
+
+            x -> a -> sin -> c        (c and d are one node group)
+            x -> d -> sin -> b        (a and b would be merged)
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        add, sin = torch.ops.aten.add.Tensor, torch.ops.aten.sin.default
+        a = graph.call_function(add, (x, x))
+        c = graph.call_function(add, (graph.call_function(sin, (a,)), x))
+        d = graph.call_function(add, (x, x))
+        b = graph.call_function(add, (graph.call_function(sin, (d,)), x))
+        graph.output((b, c))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        partitions = GroupBasedPartitioner(
+            graph_module,
+            create_op_support(lambda _, node: node.target == add),
+            node_groups=[[c, d]],
+            allows_single_node_partition=True,
+        ).propose_partitions()
+
+        self.assertCountEqual([set(p.nodes) for p in partitions], [{a}, {b}, {c, d}])
+        # Before the fix this raised "Invalid partition, found dependency cycles".
+        fuse_by_partitions(graph_module, [p.nodes for p in partitions])
+
+    def test_merge_check_through_node_groups_that_depend_on_each_other(self):
+        """
+        Test that a merge check can walk through node groups that depend on
+        each other until they are merged ({d, g} and {e, f}: d -> f, e -> g):
+
+            x -> a -> b -> c, b -> d, b -> e, c -> e      (a and c are one group)
+            d -> f, e -> f, e -> g, b -> g, f -> h, c -> h
+
+        Before the fix, a, b and c merged, but {d, g} and {e, f, h} were left
+        depending on each other and fusing raised "Invalid partition, found
+        dependency cycles".
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        add = torch.ops.aten.add.Tensor
+        a = graph.call_function(add, (x, x))
+        b = graph.call_function(add, (x, a))
+        c = graph.call_function(add, (b, b))
+        d = graph.call_function(add, (b, b))
+        e = graph.call_function(add, (c, b))
+        f = graph.call_function(add, (d, e))
+        g = graph.call_function(add, (b, e))
+        h = graph.call_function(add, (f, c))
+        graph.output((g, h))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        partitions = GroupBasedPartitioner(
+            graph_module,
+            create_op_support(lambda _, node: node.target == add),
+            node_groups=[[a, c], [d, g], [e, f]],
+            allows_single_node_partition=True,
+        ).propose_partitions()
+
+        self.assertCountEqual(
+            [set(p.nodes) for p in partitions], [{a, b, c}, {d, e, f, g}, {h}]
+        )
+        fuse_by_partitions(graph_module, [p.nodes for p in partitions])
+
+    def test_cycle_check_through_chained_and_filtered_partitions(self):
+        """
+        Test that the path from a to b is followed through two node groups in a
+        row, so a and b are not merged:
+
+            x -> a -> sin -> c1       (c1 and d1 are one node group)
+            x -> d1 -> sin -> c2      (c2 and d2 are one node group)
+            x -> d2 -> sin -> b
+
+        and that a path through a node group that is filtered out (one add and
+        one non-compute mul) does not stop a and b from merging:
+
+            x -> a -> sin -> c        (c and m are one node group)
+            x -> m -> sin -> b
+        """
+        add, mul, sin = (
+            torch.ops.aten.add.Tensor,
+            torch.ops.aten.mul.Tensor,
+            torch.ops.aten.sin.default,
+        )
+        supported = create_op_support(lambda _, node: node.target in (add, mul))
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        a = graph.call_function(add, (x, x))
+        c1 = graph.call_function(add, (graph.call_function(sin, (a,)), x))
+        d1 = graph.call_function(add, (x, x))
+        c2 = graph.call_function(add, (graph.call_function(sin, (d1,)), x))
+        d2 = graph.call_function(add, (x, x))
+        b = graph.call_function(add, (graph.call_function(sin, (d2,)), x))
+        graph.output((b, c1, c2))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        partitions = GroupBasedPartitioner(
+            graph_module,
+            supported,
+            node_groups=[[c1, d1], [c2, d2]],
+            allows_single_node_partition=True,
+        ).propose_partitions()
+        self.assertCountEqual(
+            [set(p.nodes) for p in partitions], [{a}, {b}, {c1, d1}, {c2, d2}]
+        )
+        fuse_by_partitions(graph_module, [p.nodes for p in partitions])
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        a = graph.call_function(add, (x, x))
+        c = graph.call_function(add, (graph.call_function(sin, (a,)), x))
+        m = graph.call_function(mul, (x, x))
+        b = graph.call_function(add, (graph.call_function(sin, (m,)), x))
+        graph.output((b, c))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        partitions = GroupBasedPartitioner(
+            graph_module,
+            supported,
+            non_compute_ops=["torch.ops.aten.mul.Tensor"],
+            node_groups=[[c, m]],
+        ).propose_partitions()
+        self.assertCountEqual([set(p.nodes) for p in partitions], [{a, b}])
+        fuse_by_partitions(graph_module, [p.nodes for p in partitions])
+
+    def test_merge_node_groups_that_already_depend_on_each_other(self):
+        """
+        Test that node groups which already depend on each other in a cycle
+        ({a, d} -> {b, e} -> {c, f} -> {a, d}) are merged until it is gone:
+
+            x -> a -> e, x -> b -> f, x -> c -> d
+        """
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        add = torch.ops.aten.add.Tensor
+        a = graph.call_function(add, (x, x))
+        b = graph.call_function(add, (x, x))
+        c = graph.call_function(add, (x, x))
+        d = graph.call_function(add, (c, x))
+        e = graph.call_function(add, (a, x))
+        f = graph.call_function(add, (b, x))
+        graph.output((d, e, f))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        partitions = GroupBasedPartitioner(
+            graph_module,
+            create_op_support(lambda _, node: node.target == add),
+            node_groups=[[e, b], [a, d], [c, f]],
+        ).propose_partitions()
+
+        self.assertCountEqual([set(p.nodes) for p in partitions], [{a, b, c, d, e, f}])
+        fuse_by_partitions(graph_module, [p.nodes for p in partitions])
+
+    def test_filtered_node_group_merged_only_where_it_closes_a_cycle(self):
+        """
+        Test that a node group which is filtered out (one add and one getitem)
+        is merged when it already lies on a cycle with the other partition:
+
+            x -> a -> b -> c, a -> split -> getitem -> d -> f, b -> f
+            ({a, c}, {b, f} and {getitem, d} are node groups)
+
+        {a, c} and {b, f} depend on each other and only fuse together with
+        split, getitem and d. Before the fix, merging {getitem, d} was refused
+        and fusing raised "Invalid partition, found dependency cycles".
+
+        And that it is not merged otherwise:
+
+            x -> a -> a3, x -> split -> getitem -> a2 -> a3, a -> a4
+            ({a, a3} and {a4, getitem} are node groups, split is not supported)
+
+        a2 reaches {a4, getitem} only at a4, through {a, a3}, so merging them
+        would make a partition that depends on {a, a3} both ways.
+        """
+        add, split = torch.ops.aten.add.Tensor, torch.ops.aten.split.Tensor
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        a = graph.call_function(add, (x, x))
+        b = graph.call_function(add, (a, x))
+        c = graph.call_function(add, (b, x))
+        s = graph.call_function(split, (a, 1))
+        getitem = graph.call_function(operator.getitem, (s, 0))
+        d = graph.call_function(add, (getitem, x))
+        f = graph.call_function(add, (d, b))
+        graph.output((c, f))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        partitions = GroupBasedPartitioner(
+            graph_module,
+            create_op_support(
+                lambda _, node: node.target in (add, split, operator.getitem)
+            ),
+            node_groups=[[a, c], [b, f], [getitem, d]],
+        ).propose_partitions()
+        self.assertCountEqual(
+            [set(p.nodes) for p in partitions], [{a, b, c, s, getitem, d, f}]
+        )
+        fuse_by_partitions(graph_module, [p.nodes for p in partitions])
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        a = graph.call_function(add, (x, x))
+        getitem = graph.call_function(
+            operator.getitem, (graph.call_function(split, (x, 1)), 0)
+        )
+        a2 = graph.call_function(add, (getitem, getitem))
+        a3 = graph.call_function(add, (a2, a))
+        a4 = graph.call_function(add, (a, x))
+        graph.output((a3, a4))
+        graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+        partitions = GroupBasedPartitioner(
+            graph_module,
+            create_op_support(lambda _, node: node.target in (add, operator.getitem)),
+            node_groups=[[a, a3], [a4, getitem]],
+        ).propose_partitions()
+        self.assertCountEqual([set(p.nodes) for p in partitions], [{a, a2, a3}])
+        fuse_by_partitions(graph_module, [p.nodes for p in partitions])

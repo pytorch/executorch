@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from executorch.backends.qualcomm.genai_pipeline.configs.compilation_output_config import (
@@ -12,6 +13,10 @@ from executorch.backends.qualcomm.genai_pipeline.configs.compilation_output_conf
 )
 from executorch.backends.qualcomm.genai_pipeline.configs.inference_output_config import (
     InferenceOutputConfig,
+    InferenceResult,
+)
+from executorch.backends.qualcomm.genai_pipeline.configs.model_preparation_output_config import (
+    ModelPreparationOutputConfig,
 )
 from executorch.backends.qualcomm.genai_pipeline.configs.quantization_output_config import (
     QuantizationOutputConfig,
@@ -31,6 +36,9 @@ from executorch.backends.qualcomm.genai_pipeline.stages.compilation_stage import
 from executorch.backends.qualcomm.genai_pipeline.stages.inference_stage import (
     InferenceStage,
 )
+from executorch.backends.qualcomm.genai_pipeline.stages.model_preparation_stage import (
+    ModelPreparationStage,
+)
 from executorch.backends.qualcomm.genai_pipeline.stages.quantization_stage import (
     QuantizationStage,
 )
@@ -39,6 +47,9 @@ from executorch.backends.qualcomm.genai_pipeline.strategies.compilation.compilat
 )
 from executorch.backends.qualcomm.genai_pipeline.strategies.inference.inference_strategy import (
     InferenceStrategy,
+)
+from executorch.backends.qualcomm.genai_pipeline.strategies.model_preparation.model_preparation_strategy import (
+    ModelPreparationStrategy,
 )
 from executorch.backends.qualcomm.genai_pipeline.strategies.quantization.quantization_strategy import (
     QuantizationStrategy,
@@ -51,11 +62,12 @@ from executorch.backends.qualcomm.genai_pipeline.tests.test_utils import (
 
 TEST_MOCK_GENERATED_TEXT = "Mock generated text"
 TEST_MOCK_TOKENS_PER_SEC = 42.0
+TEST_EVAL_METHOD = "prompt_eval"
 
 
 class _MockQuantizationStrategy(QuantizationStrategy):
     def invoke(self, context, input_config):
-        return QuantizationOutputConfig(quantized_model="mock_quantized_model")
+        return QuantizationOutputConfig(graphs={"mock": "graphs"})
 
 
 class _MockCompilationStrategy(CompilationStrategy):
@@ -66,8 +78,12 @@ class _MockCompilationStrategy(CompilationStrategy):
 class _MockInferenceStrategy(InferenceStrategy):
     def invoke(self, context, input_config):
         return InferenceOutputConfig(
-            inference_results=[TEST_MOCK_GENERATED_TEXT],
-            performance_metrics={"tokens_per_sec": TEST_MOCK_TOKENS_PER_SEC},
+            results={
+                TEST_EVAL_METHOD: InferenceResult(
+                    generations=[TEST_MOCK_GENERATED_TEXT],
+                    performance_metrics={"tokens_per_sec": TEST_MOCK_TOKENS_PER_SEC},
+                )
+            }
         )
 
 
@@ -176,9 +192,11 @@ class TestGenAIPipelineInvoke(unittest.TestCase):
         result = pipeline.invoke(make_test_context())
 
         self.assertIsInstance(result, InferenceOutputConfig)
-        self.assertEqual(result.inference_results, [TEST_MOCK_GENERATED_TEXT])
+        method_result = result.results[TEST_EVAL_METHOD]
+        self.assertEqual(method_result.generations, [TEST_MOCK_GENERATED_TEXT])
         self.assertEqual(
-            result.performance_metrics["tokens_per_sec"], TEST_MOCK_TOKENS_PER_SEC
+            method_result.performance_metrics["tokens_per_sec"],
+            TEST_MOCK_TOKENS_PER_SEC,
         )
 
     def test_invoke_compile_only(self):
@@ -215,9 +233,7 @@ class TestGenAIPipelineInvoke(unittest.TestCase):
 
     def test_quantization_receives_soc_model(self):
         mock_quant = MagicMock(spec=QuantizationStrategy)
-        mock_quant.invoke.return_value = QuantizationOutputConfig(
-            quantized_model="quantized"
-        )
+        mock_quant.invoke.return_value = QuantizationOutputConfig(graphs={})
 
         test_soc = "SM8650"
         proxy = EngineProxy(
@@ -236,6 +252,58 @@ class TestGenAIPipelineInvoke(unittest.TestCase):
         args, _ = mock_quant.invoke.call_args
         input_config = args[1]
         self.assertEqual(input_config.soc_model, test_soc)
+
+    def test_model_preparation_receives_full_extra_options(self):
+        mock_model_prep = MagicMock(spec=ModelPreparationStrategy)
+        mock_model_prep.invoke.return_value = ModelPreparationOutputConfig()
+        extra_options = {
+            "model_options": {"model_arch": MagicMock(name="model_arch")},
+            "quantize_options": {"quant_dtype": MagicMock(name="quant_dtype")},
+            "dataset_options": MagicMock(name="dataset_options"),
+        }
+        proxy = EngineProxy(
+            {STAGE_MODEL_PREPARATION: EngineType.EXECUTORCH},
+            backend_type=TEST_BACKEND_TYPE,
+        )
+        pipeline = GenAIPipeline(
+            model_preparation_stage=ModelPreparationStage(mock_model_prep),
+            quantization_stage=None,
+            compilation_stage=None,
+            inference_stage=None,
+            engine_proxy=proxy,
+        )
+
+        pipeline.invoke(make_test_context(extra_options=extra_options))
+
+        args, _ = mock_model_prep.invoke.call_args
+        input_config = args[1]
+        self.assertEqual(input_config.extra_options, extra_options)
+
+    def test_quantization_receives_full_extra_options(self):
+        mock_quant = MagicMock(spec=QuantizationStrategy)
+        mock_quant.invoke.return_value = QuantizationOutputConfig(graphs={})
+        extra_options = {
+            "model_options": {"model_arch": MagicMock(name="model_arch")},
+            "quantize_options": {"quant_dtype": MagicMock(name="quant_dtype")},
+            "dataset_options": MagicMock(name="dataset_options"),
+        }
+        proxy = EngineProxy(
+            {STAGE_QUANTIZATION: EngineType.EXECUTORCH},
+            backend_type=TEST_BACKEND_TYPE,
+        )
+        pipeline = GenAIPipeline(
+            model_preparation_stage=None,
+            quantization_stage=QuantizationStage(mock_quant),
+            compilation_stage=None,
+            inference_stage=None,
+            engine_proxy=proxy,
+        )
+
+        pipeline.invoke(make_test_context(extra_options=extra_options))
+
+        args, _ = mock_quant.invoke.call_args
+        input_config = args[1]
+        self.assertEqual(input_config.extra_options, extra_options)
 
     def test_compilation_receives_backend_type(self):
         mock_compile = MagicMock(spec=CompilationStrategy)
@@ -261,11 +329,54 @@ class TestGenAIPipelineInvoke(unittest.TestCase):
         input_config = call_args[0][1]
         self.assertEqual(input_config.backend_type, mock_backend_type)
 
+    def test_compilation_receives_model_preparation_outputs(self):
+        """Without quantization, compilation gets the prepared model as is."""
+        from executorch.backends.qualcomm.genai_pipeline.compilation.model_layout import (
+            ModelLayout,
+        )
+
+        layout = ModelLayout(decoder_layer_prefixes=("model.layers",))
+        prep_output = ModelPreparationOutputConfig(
+            model_module={"text_decoder": MagicMock(name="decoder")},
+            example_inputs={"text_decoder": {"kv_forward": ("tokens",)}},
+            meta={"text_decoder": {"kv_forward": {"get_n_layers": 2}}},
+            num_shardings=None,
+            model_layout=layout,
+        )
+        mock_prep = MagicMock(spec=ModelPreparationStrategy)
+        mock_prep.invoke.return_value = prep_output
+        mock_compile = MagicMock(spec=CompilationStrategy)
+        mock_compile.invoke.return_value = CompilationOutputConfig(
+            artifact_paths=TEST_ARTIFACT_PATHS
+        )
+        proxy = EngineProxy(
+            {
+                STAGE_MODEL_PREPARATION: EngineType.EXECUTORCH,
+                STAGE_COMPILATION: EngineType.EXECUTORCH,
+            },
+            backend_type=TEST_BACKEND_TYPE,
+        )
+        pipeline = GenAIPipeline(
+            model_preparation_stage=ModelPreparationStage(mock_prep),
+            quantization_stage=None,
+            compilation_stage=CompilationStage(mock_compile),
+            inference_stage=None,
+            engine_proxy=proxy,
+        )
+
+        pipeline.invoke(make_test_context())
+
+        input_config = mock_compile.invoke.call_args[0][1]
+        self.assertIsNone(input_config.graphs)
+        self.assertIs(input_config.model, prep_output.model_module)
+        self.assertIs(input_config.example_inputs, prep_output.example_inputs)
+        self.assertIs(input_config.meta, prep_output.meta)
+        self.assertEqual(input_config.num_sharding, 1)
+        self.assertIs(input_config.model_layout, layout)
+
     def test_inference_receives_prompt(self):
         mock_infer = MagicMock(spec=InferenceStrategy)
-        mock_infer.invoke.return_value = InferenceOutputConfig(
-            inference_results=["output"]
-        )
+        mock_infer.invoke.return_value = InferenceOutputConfig()
 
         test_prompt = ["What is AI?"]
         proxy = EngineProxy(
@@ -284,6 +395,43 @@ class TestGenAIPipelineInvoke(unittest.TestCase):
         call_args = mock_infer.invoke.call_args
         input_config = call_args[0][1]
         self.assertEqual(input_config.prompt, test_prompt)
+
+    def _invoke_inference(self, extra_options, model_prep_output):
+        """Run a pipeline of model preparation and inference, returning the inference input."""
+        mock_model_prep = MagicMock(spec=ModelPreparationStrategy)
+        mock_model_prep.invoke.return_value = model_prep_output
+        mock_infer = MagicMock(spec=InferenceStrategy)
+        mock_infer.invoke.return_value = InferenceOutputConfig()
+        proxy = EngineProxy(
+            {
+                STAGE_MODEL_PREPARATION: EngineType.EXECUTORCH,
+                STAGE_INFERENCE: EngineType.EXECUTORCH,
+            },
+            backend_type=TEST_BACKEND_TYPE,
+        )
+        pipeline = GenAIPipeline(
+            model_preparation_stage=ModelPreparationStage(mock_model_prep),
+            quantization_stage=None,
+            compilation_stage=None,
+            inference_stage=InferenceStage(mock_infer),
+            engine_proxy=proxy,
+        )
+        pipeline.invoke(make_test_context(extra_options=extra_options))
+        return mock_infer.invoke.call_args[0][1]
+
+    def test_inference_receives_model_preparation_runtime_tokenizer(self):
+        """The runtime tokenizer passes through as model preparation reported it."""
+        prep_tokenizer = Path("/tmp/prep/tokenizer.json")
+        input_config = self._invoke_inference(
+            extra_options={
+                "runtime_tokenizer_path": "/tmp/override.bin",
+            },
+            model_prep_output=ModelPreparationOutputConfig(
+                runtime_tokenizer_path=prep_tokenizer
+            ),
+        )
+
+        self.assertEqual(input_config.runtime_tokenizer_path, prep_tokenizer)
 
 
 if __name__ == "__main__":

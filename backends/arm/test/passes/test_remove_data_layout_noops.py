@@ -18,6 +18,7 @@ from executorch.backends.arm._passes import (
     SymbolicToTosaShapesPass,
 )
 from executorch.backends.arm._passes.arm_pass_manager import ArmPassManager
+from executorch.backends.arm._passes.tosa_lowering_utils import create_const
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.dialect.lib import TosaValueError
 from executorch.backends.arm.tosa.specification import (
@@ -72,7 +73,11 @@ def _tosa_data_layout_graph(
         )
         for values in shape_values
     ]
-    kwargs = {"value": 0.0} if target == exir_ops.backend.tosa.PAD.default else {}
+    kwargs = (
+        {"value": create_const(graph, 0.0, x.meta["val"].dtype, x)}
+        if target == exir_ops.backend.tosa.PAD.default
+        else {}
+    )
     result = _call(
         graph,
         target,
@@ -773,7 +778,7 @@ def test_rewrite_slice_keeps_slice_with_empty_unsliced_dimension():
     )
 
 
-def test_rewrite_slice_keeps_symbolic_bound():
+def test_rewrite_slice_lowers_symbolic_bound():
     class SymbolicBoundSlice(torch.nn.Module):
         def forward(self, x):
             return torch.ops.aten.slice.Tensor(x, 1, 0, x.shape[0], 1)
@@ -784,10 +789,42 @@ def test_rewrite_slice_keeps_symbolic_bound():
         {"x": {0: torch.export.Dim("batch", min=2, max=5)}},
     )
 
+    assert _count_target(rewritten, exir_ops.backend.tosa.SLICE.default) == 1
+    assert _count_target(rewritten, exir_ops.edge.aten.slice_copy.Tensor) == 0
+
+    spec = TosaSpecification.create_from_string("TOSA-1.1+FP+shape")
+    with TosaLoweringContext(spec):
+        materialized = SymbolicToTosaShapesPass()(rewritten).graph_module
+
+    assert _count_target(materialized, exir_ops.backend.tosa.DIM.default) >= 1
+    assert _count_target(materialized, exir_ops.backend.tosa.CONCAT_SHAPE.default) == 1
+
+
+@pytest.mark.parametrize("is_start", [False, True])
+def test_rewrite_slice_normalizes_negative_symbolic_bound(is_start):
+    class NegativeSymbolicBound(torch.nn.Module):
+        def forward(self, x):
+            bound = x.shape[0] - 10
+            start, end = (bound, None) if is_start else (0, bound)
+            return torch.ops.aten.slice.Tensor(x, 1, start, end, 1)
+
+    rewritten = _rewrite_slice_with_dynamic_shapes(
+        NegativeSymbolicBound(),
+        (torch.ones(4, 12),),
+        {"x": {0: torch.export.Dim("batch", min=2, max=8)}},
+    )
+
     slice_node = next(
         node
         for node in rewritten.graph.nodes
-        if node.target == exir_ops.edge.aten.slice_copy.Tensor
+        if node.target == exir_ops.backend.tosa.SLICE.default
     )
+    bound = slice_node.args[1 if is_start else 2][1]
+    assert isinstance(bound, Node)
+    assert bound.target is max
+    assert int(bound.meta["val"]) == 6
 
-    assert isinstance(slice_node.args[3], Node)
+    spec = TosaSpecification.create_from_string("TOSA-1.1+FP+shape")
+    with TosaLoweringContext(spec):
+        materialized = SymbolicToTosaShapesPass()(rewritten).graph_module
+    assert _count_target(materialized, exir_ops.backend.tosa.ADD_SHAPE.default) >= 1

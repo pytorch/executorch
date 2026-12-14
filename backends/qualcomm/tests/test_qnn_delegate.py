@@ -13,11 +13,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from dataclasses import dataclass
 from functools import partial
 from multiprocessing.connection import Listener
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
+from zipfile import ZipFile
 
 import torch
 from executorch.backends.qualcomm._passes.qnn_pass_manager import (
@@ -35,8 +37,10 @@ from executorch.backends.qualcomm.export_utils import (
     make_quantizer,
     setup_common_args_and_variables,
 )
+from executorch.backends.qualcomm.qnn_preprocess import DEFAULT_GRAPH_NAME, QnnBackend
 from executorch.backends.qualcomm.quantizer.rules import Q_ANNOTATION_KEY
 from executorch.backends.qualcomm.serialization.qc_schema import (
+    HtpArch,
     QcomChipset,
     QnnExecuTorchBackendType,
     QnnExecuTorchHtpPerformanceMode,
@@ -67,6 +71,7 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_QUANT_ATTRS_MAP,
     QCOM_QUANT_DTYPE,
     QCOM_SAMPLE_INPUTS,
+    QCOM_TENSOR_NAME,
 )
 from executorch.backends.qualcomm.utils.utils import (
     capture_program,
@@ -111,7 +116,9 @@ from executorch.examples.models.torchvision_vit.model import TorchVisionViTModel
 
 from executorch.examples.models.wav2letter import Wav2LetterModel
 from executorch.exir import to_edge
-from executorch.exir.backend.backend_api import disable_validation
+from executorch.exir.backend.backend_api import disable_validation, to_backend
+from executorch.exir.backend.backend_details import PreprocessResult
+from executorch.exir.debug_handle_utils import DEBUG_HANDLE_KEY
 from torchao.quantization.pt2e.quantizer import SharedQuantizationSpec
 
 
@@ -523,17 +530,32 @@ class TestQNNFloatingPointOperator(TestQNN):
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_cast(self):
-        modules = [Cast(), CastMultiUsers()]  # noqa: F405
+        modules = [
+            Cast(),  # noqa: F405
+            CastMultiUsers(),  # noqa: F405
+            CastToFloat(),  # noqa: F405
+            CastToFloat(torch.float16),  # noqa: F405
+        ]
         sample_inputs = [
             (10 * torch.rand((9, 4, 5, 3)),),
             (torch.randint(0, 3, size=(3, 3)), torch.randn(3, 3)),
+            (torch.arange(256, dtype=torch.uint8).reshape(16, 16),),
+            (torch.arange(256, dtype=torch.uint8).reshape(16, 16),),
         ]
         for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+        # HTP cannot compile an int64 Cast above rank 4, so it stays on CPU.
+        with self.subTest(msg="rank5_int64"):
+            self.lower_module_and_test_output(
+                CastToLong(),  # noqa: F405
+                (torch.randint(-30000, 30000, (2, 2, 3, 4, 5), dtype=torch.int32),),
+                expected_partitions=0,
+            )
+
     def test_qnn_backend_cat(self):
-        modules = [Cat2(), Cat3(), Cat4(), Cat5()]  # noqa: F405
+        modules = [Cat2(), Cat3(), Cat4(), Cat5(), CatBoolConstant()]  # noqa: F405
         sample_input = (torch.randn(1, 1, 2, 2), torch.randn(1, 1, 4, 2))
         for i, module in enumerate(modules):
             with self.subTest(i=i):
@@ -582,6 +604,11 @@ class TestQNNFloatingPointOperator(TestQNN):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_constant_graph_outputs(self):
+        module = ConstantGraphOutputs()  # noqa: F405
+        sample_input = (torch.randn(2, 3),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_conv1d(self):
         modules = [Conv1dSequential(), Conv1dSequential(bias=False)]  # noqa: F405
         sample_input = (torch.randn([1, 1, 3]),)
@@ -603,6 +630,16 @@ class TestQNNFloatingPointOperator(TestQNN):
         for i, module in enumerate(modules):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_conv_backward(self):
+        if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
+            self.skipTest("convolution_backward is only supported on HTP")
+        option = flatbuffer_to_option(self.compiler_specs[0].value)
+        if option.soc_info.htp_info.htp_arch < HtpArch.V69:
+            self.skipTest("convolution_backward requires HTP V69 or later")
+        module = ConvBackward()  # noqa: F405
+        sample_input = (torch.randn(1, 4, 4, 4), torch.randn(1, 3, 8, 8))
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_conv2d_channel_last(self):
         modules = [
@@ -829,6 +866,15 @@ class TestQNNFloatingPointOperator(TestQNN):
                     ),
                 ],
             },
+            {
+                QCOM_MODULE: [DivMode(rounding_mode="floor")],  # noqa: F405
+                QCOM_SAMPLE_INPUTS: [
+                    (
+                        torch.randint(-30000, 30000, (2, 3)),
+                        torch.tensor([80, -7, 3, 100, 9, -80]).reshape(2, 3),
+                    ),
+                ],
+            },
         ]
 
         index = 0
@@ -838,6 +884,18 @@ class TestQNNFloatingPointOperator(TestQNN):
                     with self.subTest(i=index):
                         index += 1
                         self.lower_module_and_test_output(module, sample_input)
+
+        # HTP's Mod and int64 Cast stop at rank 4, so all of it stays on CPU.
+        rank5 = (2, 2, 3, 4, 5)
+        with self.subTest(msg="rank5"):
+            self.lower_module_and_test_output(
+                DivMode(rounding_mode="floor"),  # noqa: F405
+                (
+                    torch.randint(-30000, 30000, rank5),
+                    torch.full(rank5, -7),
+                ),
+                expected_partitions=0,
+            )
 
     def test_qnn_backend_div_scalar_mode(self):
         test_comb = [
@@ -1144,6 +1202,21 @@ class TestQNNFloatingPointOperator(TestQNN):
                 )
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_fp16a8w_conv2d_cpu_fallback(self):
+        # the HTP rejects the fp16a8w 3x3 conv, which then runs in fp16 on CPU
+        module = torch.nn.Sequential(
+            torch.nn.Conv2d(8, 16, 1),
+            torch.nn.ReLU(),
+            torch.nn.Conv2d(16, 16, 3, padding=1),
+            torch.nn.ReLU(),
+            torch.nn.Conv2d(16, 8, 1),
+        ).eval()
+        sample_input = (torch.randn([1, 8, 16, 16]),)
+        module = self.get_qdq_module(
+            module, sample_input, quant_dtype=QuantDtype.use_fp16a8w
+        )
+        self.lower_module_and_test_output(module, sample_input, expected_partitions=2)
+
     def test_qnn_backend_fp16a8w_conv2d_qat(self):
         # fp16a8w QAT: FP16 activation + INT8 weight; weight kernel must be [1,1]
         # QAT fake quantize (FusedMovingAvgObsFakeQuantize) requires float32 tensors,
@@ -1217,6 +1290,11 @@ class TestQNNFloatingPointOperator(TestQNN):
         module = Flip()  # noqa: F405
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_float64(self):
+        module = Float64Math()  # noqa: F405
+        sample_input = (torch.linspace(0, 1, 8),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_floor(self):
         sample_input = (torch.randn(3, 4),)
         module = Floor()  # noqa: F405
@@ -1233,8 +1311,9 @@ class TestQNNFloatingPointOperator(TestQNN):
                         torch.randint(-100, 100, (10, 10)).float(),
                         torch.full((10, 10), 2.5),
                     ),
-                    # TODO: this test case exists rounding issue
-                    # (torch.randint(-1000, 1000, (10, 10)), torch.full((10, 10), 100)),
+                    (torch.randint(-1000, 1000, (10, 10)), torch.full((10, 10), 100)),
+                    (torch.randint(0, 24000, (300,)), torch.full((300,), 80)),
+                    (torch.randint(-30000, 30000, (10, 10)), torch.full((10, 10), -7)),
                     (torch.tensor([10]), torch.arange(1, 5)),  # Failed
                     (torch.arange(-10, 10), torch.tensor([2])),
                     (torch.randint(-100, 100, (20,)), torch.full((20,), 2)),
@@ -1252,6 +1331,13 @@ class TestQNNFloatingPointOperator(TestQNN):
                 QCOM_MODULE: [FloorDivConstantFloat()],  # noqa: F405
                 QCOM_SAMPLE_INPUTS: [(torch.randn(2, 5, 1, 3),)],
             },
+            {
+                QCOM_MODULE: [
+                    FloorDivConstantInt(),  # noqa: F405
+                    FloorDivConstantInt(constant=-4),  # noqa: F405
+                ],
+                QCOM_SAMPLE_INPUTS: [(torch.randint(-24000, 24000, (300,)),)],
+            },
         ]
 
         index = 0
@@ -1261,6 +1347,18 @@ class TestQNNFloatingPointOperator(TestQNN):
                     with self.subTest(i=index):
                         index += 1
                         self.lower_module_and_test_output(module, sample_input)
+
+        # HTP's Mod and int64 Cast stop at rank 4, so all of it stays on CPU.
+        rank5 = (2, 2, 3, 4, 5)
+        with self.subTest(msg="rank5"):
+            self.lower_module_and_test_output(
+                FloorDiv(),  # noqa: F405
+                (
+                    torch.randint(-30000, 30000, rank5),
+                    torch.full(rank5, -7),
+                ),
+                expected_partitions=0,
+            )
 
     def test_qnn_backend_fold(self):
         sample_input = (torch.randn(3, 512, 256),)
@@ -1277,6 +1375,20 @@ class TestQNNFloatingPointOperator(TestQNN):
         module = FullLike(0.5)  # noqa: F405
         sample_input = (torch.randn(1, 2, 3, 4),)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_full_like_shape_only(self):
+        sample_input = (torch.randn(2, 3), torch.randn(2, 3))
+        module = FullLikeShapeOnly()  # noqa: F405
+        self.lower_module_and_test_output(module, sample_input)
+        # I64toI32 would cast an int64 full to int32 and wrap this fill.
+        module = FullLikeShapeOnly(fill=2**40, dtype=torch.int64)  # noqa: F405
+        self.lower_module_and_test_output(module, sample_input)
+        # A full alone reads nothing at runtime, so HTP leaves it on CPU.
+        is_htp = get_backend_type(self.backend) == QnnExecuTorchBackendType.kHtpBackend
+        module = FullLikeShapeOnly(scale_y=False)  # noqa: F405
+        self.lower_module_and_test_output(
+            module, sample_input, expected_partitions=0 if is_htp else 1
+        )
 
     def test_qnn_backend_gather(self):
         modules = [
@@ -1723,6 +1835,11 @@ class TestQNNFloatingPointOperator(TestQNN):
 
         for sample_input in sample_inputs:
             self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_int64_mutable_buffer(self):
+        module = Int64Counter()  # noqa: F405
+        sample_input = (torch.tensor([[0.1, 0.9, 0.2], [0.7, 0.1, 0.3]]),)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_interpolate_bicubic(self):
         modules = [
@@ -2310,7 +2427,17 @@ class TestQNNFloatingPointOperator(TestQNN):
                     (
                         torch.tensor([7.0, 5.0, 4.0, -3.0, 8.0, 1.0]).reshape(2, 3),
                         torch.tensor([2.0, 3.0, 1.5, 2.0, 3.0, 4.0]).reshape(2, 3),
-                    )
+                    ),
+                    (
+                        torch.randint(-30000, 30000, (2, 3)),
+                        torch.tensor([80, -7, 3, 100, 9, -80]).reshape(2, 3),
+                    ),
+                ],
+            },
+            {
+                QCOM_MODULE: [RemainderScalarTensor()],  # noqa: F405
+                QCOM_SAMPLE_INPUTS: [
+                    (torch.tensor([80, -7, 3, 100, 9, -80]).reshape(2, 3),)
                 ],
             },
             {
@@ -2332,6 +2459,18 @@ class TestQNNFloatingPointOperator(TestQNN):
                         index += 1
                         self.lower_module_and_test_output(module, sample_input)
 
+        # HTP's Mod and int64 Cast stop at rank 4, so all of it stays on CPU.
+        rank5 = (2, 2, 3, 4, 5)
+        with self.subTest(msg="rank5"):
+            self.lower_module_and_test_output(
+                RemainderTensor(),  # noqa: F405
+                (
+                    torch.randint(-30000, 30000, rank5),
+                    torch.full(rank5, -7),
+                ),
+                expected_partitions=0,
+            )
+
     def test_qnn_backend_reshape(self):
         module = Reshape()  # noqa: F405
         sample_input = (torch.randn([3, 4]),)
@@ -2347,6 +2486,34 @@ class TestQNNFloatingPointOperator(TestQNN):
         for i, module in enumerate(modules):
             with self.subTest(i=i):
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_fp32_rms_norm(self):
+        if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
+            self.skipTest("validates HTP FP32 RMSNorm accumulation")
+        module = UpcastRmsNorm(torch.float16, dim=16)  # noqa: F405
+        module.weight = torch.nn.Parameter(torch.ones(16, dtype=torch.float16))
+        sample_input = (
+            torch.linspace(-4096, 4096, 16, dtype=torch.float16).reshape(1, 1, 1, 16),
+        )
+        self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_rms_norm_upcast(self):
+        # Qwen-style norms, which normalize in float32: a float16 one, and a
+        # float32 one with a bfloat16 weight and values whose squares pass the
+        # largest float16 value.
+        for dtype, x in (
+            (torch.float16, torch.randn(4, 32, dtype=torch.float16)),
+            (torch.bfloat16, torch.linspace(-1000, 1000, 128).reshape(4, 32)),
+        ):
+            with self.subTest(dtype=dtype):
+                module = UpcastRmsNorm(dtype)  # noqa: F405
+                self.lower_module_and_test_output(module, (x,))
+
+    def test_qnn_backend_rms_norm_large_values(self):
+        # A norm whose squares pass the largest float16 value.
+        module = ScaledRmsNorm()  # noqa: F405
+        sample_input = (torch.linspace(-1000, 1000, 128).reshape(4, 32),)
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_roll(self):
         modules = [
@@ -2484,6 +2651,27 @@ class TestQNNFloatingPointOperator(TestQNN):
         module = Sin()  # noqa: F405
         sample_input = (torch.randn(2, 5, 1, 3),)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_sin_cos_large_angle(self):
+        if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
+            self.skipTest("Only HTP keeps sin and cos in float32")
+        module = SinusoidalEmbedding()  # noqa: F405
+        # A batch of timesteps, and a single one as at inference.
+        for t in (torch.tensor([[1.0], [0.9], [0.5], [0.1]]), torch.tensor([[1.0]])):
+            with self.subTest(batch=t.shape[0]):
+                self.lower_module_and_test_output(module, (t,))
+
+    def test_qnn_backend_sin_cos_integer_positions(self):
+        if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
+            self.skipTest("Only HTP keeps sin and cos in float32")
+        modules = [
+            RotaryPositions(),  # noqa: F405
+            RotaryPositions(return_positions=True),  # noqa: F405
+        ]
+        sample_input = (torch.ones(1, 300, dtype=torch.int64),)
+        for i, module in enumerate(modules):
+            with self.subTest(i=i):
+                self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_sinh(self):
         module = Sinh()  # noqa: F405
@@ -3098,10 +3286,28 @@ class TestQNNFloatingPointModel(TestQNN):
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_sort_indices(self):
+        module = SortIndices()  # noqa: F405
+        sample_input = (torch.randn(3, 10),)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_topk_and_index(self):
         module = TopKandIndex()  # noqa: F405
         sample_input = (torch.randn(3, 10),)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_topk_indices(self):
+        module = TopKIndices()  # noqa: F405
+        sample_input = (torch.randn(3, 10),)
+        self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_topk_on_cpu_and_index(self):
+        # int64 indices from a TopK left on CPU feed the delegated index
+        module = TopKandIndex()  # noqa: F405
+        sample_input = (torch.randn(3, 10),)
+        self.lower_module_and_test_output(
+            module, sample_input, skip_node_op_set={"aten.topk.default"}
+        )
 
     def test_qnn_backend_view_permute_matmul(self):
         module = ViewPermuteMatMul()  # noqa: F405
@@ -3710,13 +3916,44 @@ class TestQNNQuantizedOperator(TestQNN):
                 self.lower_module_and_test_output(qdq_module, sample_input)
 
     def test_qnn_backend_cast(self):
-        module = CastMultiUsers()  # noqa: F405
-        sample_input = (torch.randint(0, 3, size=(3, 3)), torch.randn(3, 3))
-        module = self.get_qdq_module(module, sample_input)
-        self.lower_module_and_test_output(module, sample_input)
+        # With rtol 1, any output between 0 and twice the reference passes, so
+        # a uint8 cast that gives only 0 or 1 would pass too.
+        self.rtol = 1e-1
+        modules = [CastMultiUsers(), CastToFloat()]  # noqa: F405
+        sample_inputs = [
+            (torch.randint(0, 3, size=(3, 3)), torch.randn(3, 3)),
+            (torch.arange(256, dtype=torch.uint8).reshape(16, 16),),
+        ]
+        for i, (module, sample_input) in enumerate(zip(modules, sample_inputs)):
+            with self.subTest(i=i):
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_cast_int_to_float(self):
+        # absolute: the class rtol of 1 accepts the raw integer copied into the
+        # fixed-point tensor
+        self.atol, self.rtol = 1, 0
+        y = torch.randn(3, 3)
+        cases = {
+            # x + 1 runs after I64toI32, so the cast reads int32
+            "int32": (True, torch.randint(0, 80, size=(3, 3))),
+            # the int32 cast I64toI32 adds is fused into this one
+            "int64": (False, torch.randint(0, 80, size=(3, 3))),
+            "uint8": (False, torch.randint(0, 80, size=(3, 3), dtype=torch.uint8)),
+        }
+        for quant_dtype in (QuantDtype.use_8a8w, QuantDtype.use_16a8w):
+            for name, (add_one, x) in cases.items():
+                with self.subTest(quant_dtype=quant_dtype, input=name):
+                    sample_input = (x, y)
+                    module = self.get_qdq_module(
+                        CastIntToFloat(add_one),  # noqa: F405
+                        sample_input,
+                        quant_dtype=quant_dtype,
+                    )
+                    self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_cat(self):
-        modules = [Cat2(), Cat3(), Cat4(), Cat5()]  # noqa: F405
+        modules = [Cat2(), Cat3(), Cat4(), Cat5(), CatBoolConstant()]  # noqa: F405
         sample_input = (torch.randn(1, 1, 2, 2), torch.randn(1, 1, 4, 2))
         for i, module in enumerate(modules):
             with self.subTest(i=i):
@@ -4419,6 +4656,14 @@ class TestQNNQuantizedOperator(TestQNN):
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_float64(self):
+        # The default rtol of 1 would pass a float64 result of zeros.
+        self.rtol = 1e-1
+        module = Float64Math()  # noqa: F405
+        sample_input = (torch.linspace(0, 1, 8),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_floor(self):
         sample_input = (torch.randn(3, 4),)
         module = Floor()  # noqa: F405
@@ -4437,6 +4682,8 @@ class TestQNNQuantizedOperator(TestQNN):
                         torch.full((10, 10), 2.5),
                     ),
                     (torch.randint(-1000, 1000, (10, 10)), torch.full((10, 10), 100)),
+                    (torch.randint(0, 24000, (300,)), torch.full((300,), 80)),
+                    (torch.randint(-30000, 30000, (10, 10)), torch.full((10, 10), -7)),
                     (torch.tensor([10]), torch.arange(1, 5)),
                     (torch.arange(-10, 10), torch.tensor([2])),
                     (torch.randint(-100, 100, (20,)), torch.full((20,), 2)),
@@ -4453,6 +4700,13 @@ class TestQNNQuantizedOperator(TestQNN):
             {
                 QCOM_MODULE: [FloorDivConstantFloat()],  # noqa: F405
                 QCOM_SAMPLE_INPUTS: [(torch.randn(2, 5, 1, 3),)],
+            },
+            {
+                QCOM_MODULE: [
+                    FloorDivConstantInt(),  # noqa: F405
+                    FloorDivConstantInt(constant=-4),  # noqa: F405
+                ],
+                QCOM_SAMPLE_INPUTS: [(torch.randint(-24000, 24000, (300,)),)],
             },
         ]
 
@@ -4486,6 +4740,18 @@ class TestQNNQuantizedOperator(TestQNN):
         sample_input = (torch.randn(1, 2, 3, 4),)
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_full_like_shape_only(self):
+        # The default rtol of 1 would pass a full of zeros.
+        self.rtol = 1e-1
+        sample_input = (torch.randn(2, 3), torch.randn(2, 3))
+        module = FullLikeShapeOnly(scale_y=False)  # noqa: F405
+        module = self.get_qdq_module(module, sample_input)
+        # A full alone reads nothing at runtime, so HTP leaves it on CPU.
+        is_htp = get_backend_type(self.backend) == QnnExecuTorchBackendType.kHtpBackend
+        self.lower_module_and_test_output(
+            module, sample_input, expected_partitions=0 if is_htp else 1
+        )
 
     def test_qnn_backend_gather(self):
         modules = [
@@ -4642,13 +4908,13 @@ class TestQNNQuantizedOperator(TestQNN):
                     pte_path = f"{tmp_dir}/model.pte"
                     with open(pte_path, "wb") as f:
                         edge_prog_mgr.write_to_file(f)
-                    adb = self.get_adb_tool(pte_path)
+                    device = self.get_device_tool(pte_path)
                     artifacts = generate_htp_profile_result(
                         artifact_dir=tmp_dir,
                         soc_id=self.chipset_table[TestQNN.soc_model],
                         pte_path=pte_path,
                         inputs=[sample_input],
-                        adb=adb,
+                        device=device,
                     )
                     htp_ops = []
                     for artifact in artifacts:
@@ -4703,13 +4969,13 @@ class TestQNNQuantizedOperator(TestQNN):
                     pte_path = f"{tmp_dir}/model.pte"
                     with open(pte_path, "wb") as f:
                         edge_prog_mgr.write_to_file(f)
-                    adb = self.get_adb_tool(pte_path)
+                    device = self.get_device_tool(pte_path)
                     artifacts = generate_htp_profile_result(
                         artifact_dir=tmp_dir,
                         soc_id=self.chipset_table[TestQNN.soc_model],
                         pte_path=pte_path,
                         inputs=[sample_input],
-                        adb=adb,
+                        device=device,
                     )
                     htp_ops = []
                     for artifact in artifacts:
@@ -4758,13 +5024,13 @@ class TestQNNQuantizedOperator(TestQNN):
             pte_path = f"{tmp_dir}/model.pte"
             with open(pte_path, "wb") as f:
                 edge_prog_mgr.write_to_file(f)
-            adb = self.get_adb_tool(pte_path)
+            device = self.get_device_tool(pte_path)
             artifacts = generate_htp_profile_result(
                 artifact_dir=tmp_dir,
                 soc_id=self.chipset_table[TestQNN.soc_model],
                 pte_path=pte_path,
                 inputs=[sample_input],
-                adb=adb,
+                device=device,
             )
             htp_ops = []
             for artifact in artifacts:
@@ -5083,6 +5349,17 @@ class TestQNNQuantizedOperator(TestQNN):
             with self.subTest(i=i):
                 module = self.get_qdq_module(module, sample_input)
                 self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_int64_mutable_buffer(self):
+        # The default rtol of 1 would pass a counter that never updates.
+        self.rtol = 1e-1
+        module = Int64Counter()  # noqa: F405
+        sample_input = (torch.tensor([[0.1, 0.9, 0.2], [0.7, 0.1, 0.3]]),)
+        module = self.get_qdq_module(module, sample_input)
+        # Calibration ran the counter once. The lowered program starts its
+        # buffer from zero, so the reference has to as well.
+        module.count.zero_()
+        self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_interpolate_bicubic(self):
         modules = [
@@ -5987,6 +6264,15 @@ class TestQNNQuantizedOperator(TestQNN):
                 )
                 self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_rms_norm_upcast(self):
+        # Quantization capture rebuilds a float32 norm with a bfloat16 weight.
+        # The default rtol of 1 would pass a norm output of zeros.
+        self.rtol = 1e-1
+        module = UpcastRmsNorm(torch.bfloat16)  # noqa: F405
+        sample_input = (torch.randn(4, 32),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_roll(self):
         modules = [
             Roll(shifts=(3, 3), dims=(1, 2)),  # noqa: F405
@@ -6739,13 +7025,13 @@ class TestQNNQuantizedModel(TestQNN):
                     pte_path = f"{tmp_dir}/model.pte"
                     with open(pte_path, "wb") as f:
                         edge_prog_mgr.write_to_file(f)
-                    adb = self.get_adb_tool(pte_path)
+                    device = self.get_device_tool(pte_path)
                     artifacts = generate_htp_profile_result(
                         artifact_dir=tmp_dir,
                         soc_id=self.chipset_table[TestQNN.soc_model],
                         pte_path=pte_path,
                         inputs=[tc[QCOM_SAMPLE_INPUTS]],
-                        adb=adb,
+                        device=device,
                     )
                     htp_ops = []
                     for a in artifacts:
@@ -6869,13 +7155,13 @@ class TestQNNQuantizedModel(TestQNN):
             pte_path = f"{tmp_dir}/model.pte"
             with open(pte_path, "wb") as f:
                 edge_prog_mgr.write_to_file(f)
-            adb = self.get_adb_tool(pte_path)
+            device = self.get_device_tool(pte_path)
             artifacts = generate_htp_profile_result(
                 artifact_dir=tmp_dir,
                 soc_id=self.chipset_table[self.soc_model],
                 pte_path=pte_path,
                 inputs=[sample_input],
-                adb=adb,
+                device=device,
             )
             has_masked_softmax = False
             for a in artifacts:
@@ -6948,11 +7234,34 @@ class TestQNNQuantizedModel(TestQNN):
         )
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_sort_indices(self):
+        module = SortIndices()  # noqa: F405
+        # values stay distinct after quantization, so the order is well defined
+        sample_input = (torch.randperm(30, dtype=torch.float).reshape(3, 10),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_topk_and_index(self):
         module = TopKandIndex()  # noqa: F405
         sample_input = (torch.randn(3, 10),)
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_topk_indices(self):
+        module = TopKIndices()  # noqa: F405
+        # values stay distinct after quantization, so the order is well defined
+        sample_input = (torch.randperm(30, dtype=torch.float).reshape(3, 10),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_topk_on_cpu_and_index(self):
+        # int64 indices from a TopK left on CPU feed the delegated index
+        module = TopKandIndex()  # noqa: F405
+        sample_input = (torch.randn(3, 10),)
+        module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(
+            module, sample_input, skip_node_op_set={"aten.topk.default"}
+        )
 
     def test_qnn_backend_view_permute_matmul(self):
         module = ViewPermuteMatMul()  # noqa: F405
@@ -7073,7 +7382,7 @@ class TestQNNFloatingPointUtils(TestQNN):
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
 
         def output_callback(log_msg):
-            msg = log_msg.stdout
+            msg = log_msg
             # Refer to HtpDevice.cpp for the following values
             min_voltage = "coreVoltageCornerMin 80"
             self.assertTrue(min_voltage in msg, f"Expecting '{min_voltage} ' in log")
@@ -7100,7 +7409,7 @@ class TestQNNFloatingPointUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_compared_events=3,
+            expected_compared_events=4,
         )
 
     def test_qnn_backend_dump_intermediate_outputs_simple_model(self):
@@ -7376,7 +7685,7 @@ class TestQNNFloatingPointUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_profile_events=30,
+            expected_profile_events=29 if self.enable_x86_64 else 32,
         )
         TestQNN.profile_level = 0
 
@@ -7431,7 +7740,7 @@ class TestQNNFloatingPointUtils(TestQNN):
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
 
         def output_callback(log_msg, is_burst):
-            msg = log_msg.stdout
+            msg = log_msg
             # Refer to HtpDevice.cpp for the following values
             min_voltage = (
                 "coreVoltageCornerMin 160" if is_burst else "coreVoltageCornerMin 80"
@@ -7479,7 +7788,7 @@ class TestQNNFloatingPointUtils(TestQNN):
         runtime_commands = " --log_level 4"  # kLogLevelVerbose
 
         def output_callback(log_msg):
-            msg = log_msg.stdout
+            msg = log_msg
             # Check log prefix, different QNN version will have slightly different message format.
             self.assertTrue(
                 any(
@@ -7515,7 +7824,7 @@ class TestQNNFloatingPointUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_profile_events=30,
+            expected_profile_events=29 if self.enable_x86_64 else 32,
             extra_cmds=runtime_commands,
         )
         TestQNN.profile_level = 0
@@ -7532,10 +7841,15 @@ class TestQNNFloatingPointUtils(TestQNN):
         )
         module = SimpleModel()  # noqa: F405
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
+
+        def output_callback(log_msg):
+            self.assertIn("Shared buffer initialized via libcdsprpc", log_msg)
+
         self.lower_module_and_test_output(
             module,
             sample_input,
             expected_partitions=1,
+            output_callback=output_callback,
         )
 
     def test_qnn_backend_online_prepare(self):
@@ -7738,7 +8052,9 @@ class TestQNNFloatingPointUtils(TestQNN):
         )
         nodes_to_wrappers = defaultdict(dict)
         node_visitors = get_node_visitors(
-            delegated_program.exported_program, enable_tensor_dump=False
+            delegated_program.exported_program,
+            enable_tensor_dump=False,
+            backend_type=QnnExecuTorchBackendType.kHtpBackend,
         )
 
         py_op_wrapper_list = []
@@ -7806,13 +8122,13 @@ class TestQNNFloatingPointUtils(TestQNN):
                 with open(pte_path, "wb") as f:
                     edge_prog_mgr.write_to_file(f)
 
-                adb = self.get_adb_tool(pte_path)
+                device = self.get_device_tool(pte_path)
                 artifacts = generate_htp_profile_result(
                     artifact_dir=tmp_dir,
                     soc_id=self.chipset_table[self.soc_model],
                     pte_path=pte_path,
                     inputs=[sample_input],
-                    adb=adb,
+                    device=device,
                 )
                 for a in artifacts:
                     with open(a.chrometrace_json, "r") as f:
@@ -7863,7 +8179,7 @@ class TestQNNQuantizedUtils(TestQNN):
         module = self.get_qdq_module(module, sample_input)
 
         def output_callback(log_msg):
-            msg = log_msg.stdout
+            msg = log_msg
             # Refer to HtpDevice.cpp for the following values
             min_voltage = "coreVoltageCornerMin 80"
             self.assertTrue(min_voltage in msg, f"Expecting '{min_voltage} ' in log")
@@ -7953,7 +8269,7 @@ class TestQNNQuantizedUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_compared_events=3,
+            expected_compared_events=4,
         )
 
     @unittest.skip("Test failing after QNN 2.45")
@@ -8501,7 +8817,7 @@ class TestQNNQuantizedUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_profile_events=30,
+            expected_profile_events=32 if self.enable_x86_64 else 35,
         )
         TestQNN.profile_level = 0
 
@@ -8558,7 +8874,7 @@ class TestQNNQuantizedUtils(TestQNN):
         module = self.get_qdq_module(module, sample_input)
 
         def output_callback(log_msg, is_burst):
-            msg = log_msg.stdout
+            msg = log_msg
             # Refer to HtpDevice.cpp for the following values
             min_voltage = (
                 "coreVoltageCornerMin 160" if is_burst else "coreVoltageCornerMin 80"
@@ -8607,7 +8923,7 @@ class TestQNNQuantizedUtils(TestQNN):
         runtime_commands = " --log_level 4"  # kLogLevelVerbose
 
         def output_callback(log_msg):
-            msg = log_msg.stdout
+            msg = log_msg
             # Check log prefix, different QNN version will have slightly different message format.
             self.assertTrue(
                 any(
@@ -8644,7 +8960,7 @@ class TestQNNQuantizedUtils(TestQNN):
             module,
             sample_input,
             expected_partitions=1,
-            expected_profile_events=30,
+            expected_profile_events=32 if self.enable_x86_64 else 35,
             extra_cmds=runtime_commands,
         )
         TestQNN.profile_level = 0
@@ -8662,10 +8978,15 @@ class TestQNNQuantizedUtils(TestQNN):
         module = SimpleModel()  # noqa: F405
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
         module = self.get_qdq_module(module, sample_input)
+
+        def output_callback(log_msg):
+            self.assertIn("Shared buffer initialized via libcdsprpc", log_msg)
+
         self.lower_module_and_test_output(
             module,
             sample_input,
             expected_partitions=1,
+            output_callback=output_callback,
         )
 
     def test_qnn_backend_online_prepare(self):
@@ -8900,7 +9221,9 @@ class TestQNNQuantizedUtils(TestQNN):
         )
         nodes_to_wrappers = defaultdict(dict)
         node_visitors = get_node_visitors(
-            delegated_program.exported_program, enable_tensor_dump=False
+            delegated_program.exported_program,
+            enable_tensor_dump=False,
+            backend_type=QnnExecuTorchBackendType.kHtpBackend,
         )
 
         py_op_wrapper_list = []
@@ -8971,13 +9294,13 @@ class TestQNNQuantizedUtils(TestQNN):
                 with open(pte_path, "wb") as f:
                     edge_prog_mgr.write_to_file(f)
 
-                adb = self.get_adb_tool(pte_path)
+                device = self.get_device_tool(pte_path)
                 artifacts = generate_htp_profile_result(
                     artifact_dir=tmp_dir,
                     soc_id=self.chipset_table[self.soc_model],
                     pte_path=pte_path,
                     inputs=[sample_input],
-                    adb=adb,
+                    device=device,
                 )
                 for a in artifacts:
                     with open(a.chrometrace_json, "r") as f:
@@ -9080,6 +9403,95 @@ class TestQNNQuantizedUtils(TestQNN):
                 self.lower_module_and_test_output(converted, sample_input)
 
 
+class StaticLLMTest(unittest.TestCase):
+    def test_lfm3_rejects_unsupported_modes_before_export(self):
+        from executorch.examples.qualcomm.oss_scripts.llama.decoder_constants import (
+            LFM3_DECODER_MODELS,
+            validate_lfm3_mode,
+        )
+
+        for model in LFM3_DECODER_MODELS:
+            with self.subTest(model=model):
+                for mode in ("kv", "hybrid"):
+                    self.assertIsNone(validate_lfm3_mode(model, mode, None))
+                with self.assertRaisesRegex(ValueError, "lookahead"):
+                    validate_lfm3_mode(model, "lookahead", None)
+                with self.assertRaisesRegex(ValueError, "attention sink"):
+                    validate_lfm3_mode(model, "kv", "4,32")
+        self.assertIsNone(
+            validate_lfm3_mode("llama3_2-1b_instruct", "lookahead", "4,32")
+        )
+
+    def test_conv_state_tagging_uses_io_position(self):
+        from executorch.examples.qualcomm.oss_scripts.llama.wrappers.llm_wrappers import (
+            TextDecoder,
+        )
+
+        graph = torch.fx.Graph()
+        graph.placeholder("p_lifted_weight")
+        inputs = [
+            graph.placeholder(name)
+            for name in (
+                "tokens",
+                "mask",
+                "window_mask",
+                "input_pos",
+                "args_0",
+                "args_1",
+                "args_2",
+                "args_3",
+                "args_4",
+            )
+        ]
+        outputs = [
+            graph.call_function(torch.ops.aten.neg.default, (inputs[0],))
+            for _ in range(8)
+        ]
+        # Same-shaped hidden/extra outputs and a same-shaped non-state input
+        # must not acquire the recurrent-state encoding.
+        for node in inputs + outputs:
+            node.meta["val"] = torch.zeros(1, 4, 32)
+        graph.output(tuple(outputs))
+        decoder = TextDecoder.__new__(TextDecoder)
+        decoder.meta = {
+            "get_n_self_layers": 2,
+            "get_n_conv_layers": 1,
+            "get_max_batch_size": 1,
+            "get_ar_len": 4,
+            "get_max_context_len": 20,
+            "get_head_dim": 8,
+        }
+        decoder.control_args = Namespace(decoder_model="lfm3-1_7b")
+        decoder.io_shape = {(1, 4, 50)}
+        decoder.kv_cache_shape = {(8, 20), (20, 8), (8, 4), (4, 8)}
+        types = {"io_type": torch.uint16, "kv_type": torch.uint8}
+        self.assertEqual(decoder._tag_conv_state_ios(inputs[8], types), torch.uint16)
+        self.assertIsNone(decoder._tag_conv_state_ios(inputs[4], types))
+        self.assertEqual(decoder._tag_conv_state_ios(outputs[5], types), torch.uint16)
+        self.assertIsNone(decoder._tag_conv_state_ios(outputs[6], types))
+        self.assertEqual(decoder._tag_ios(outputs[5], types), torch.uint16)
+        self.assertIsNone(decoder._tag_ios(outputs[6], types))
+        self.assertIsNone(decoder._tag_ios(inputs[4], types))
+        decoder.meta["get_output_hidden"] = 1
+        self.assertIsNone(decoder._tag_conv_state_ios(outputs[1], types))
+        self.assertEqual(decoder._tag_conv_state_ios(outputs[6], types), torch.uint16)
+        self.assertIsNone(decoder._tag_conv_state_ios(outputs[7], types))
+        output = next(n for n in graph.nodes if n.op == "output")
+        with graph.inserting_before(output):
+            selected = graph.call_function(operator.getitem, (outputs[6], 0))
+        output.args = (tuple(outputs[:6]) + (selected, outputs[7]),)
+        self.assertEqual(decoder._tag_conv_state_ios(outputs[6], types), torch.uint16)
+
+    def test_static_llm_conv_state(self):
+        TestExampleLLMScript.test_static_llm_conv_state(self)
+
+    def test_static_llm_lfm3_checkpoint(self):
+        TestExampleLLMScript.test_static_llm_lfm3_checkpoint(self)
+
+    def test_static_llm_hf_lfm3_parity(self):
+        TestExampleLLMScript.test_static_llm_hf_lfm3_parity(self)
+
+
 class TestExampleLLMScript(TestQNN):
 
     @dataclass(frozen=True)
@@ -9150,6 +9562,14 @@ class TestExampleLLMScript(TestQNN):
                 wikitext_ppl=14,
                 hellaswag_acc_norm=None,
                 sqnr=20,
+            ),
+            "lfm3-1_7b": TestExampleLLMScript.LlmSpecs(
+                SM8650=33,
+                SM8750=38,
+                pte_size=1_700_000_000,  # 1.7 GB
+                wikitext_ppl=15,
+                hellaswag_acc_norm=None,
+                sqnr=10,
             ),
             "llama3_2-1b_instruct": TestExampleLLMScript.LlmSpecs(
                 SM8650=37,
@@ -9378,6 +9798,495 @@ class TestExampleLLMScript(TestQNN):
                         self.assertGreaterEqual(
                             device_inference_speed, expected_inference_speed
                         )
+
+    def test_static_llm_conv_state(self):  # noqa: C901
+        # Chunked prefill + decode, with the conv state shifted the way the runner's
+        # ConvStateManager does it, must match one forward over the whole sequence.
+        # The initial state is garbage: rows before position 0 are masked in-graph.
+        from executorch.backends.qualcomm.quantizer.custom_annotation import (
+            annotate_conv_state,
+        )
+        from executorch.backends.qualcomm.utils.utils import convert_linear_to_conv2d
+        from executorch.examples.models.llama.model_args import ModelArgs
+        from executorch.examples.qualcomm.oss_scripts.llama.model.static_llama import (
+            ShortConvHybridLlamaModel,
+        )
+        from executorch.examples.qualcomm.oss_scripts.llama.static_llm_quant_recipe import (
+            Lfm3QuantRecipe,
+        )
+
+        ctx, window, kv_heads, head_dim, dim = 32, 8, 2, 16, 64
+        layer_types = ["conv", "full_attention", "conv", "sliding_attention"]
+
+        def model(ar_len, use_kv_cache=True):
+            args = ModelArgs(
+                dim=dim,
+                hidden_dim=128,
+                n_heads=4,
+                n_kv_heads=kv_heads,
+                head_dim=head_dim,
+                n_layers=len(layer_types),
+                vocab_size=97,
+                use_hf_rope=True,
+                use_qk_norm=True,
+                qk_norm_before_rope=True,
+                headwise_attn_output_gate=True,
+                post_attention_norm=True,
+                post_ffn_norm=True,
+                conv_L_cache=7,
+                sliding_window=window,
+                layer_types=layer_types,
+                rope_parameters={
+                    "full_attention": {
+                        "rope_theta": 1000.0,
+                        "partial_rotary_factor": 0.5,
+                    },
+                    "sliding_attention": {"rope_theta": 10000.0},
+                },
+                max_seq_len=ctx,
+                max_context_len=ctx,
+                use_kv_cache=use_kv_cache,
+            )
+            args.ar_len = ar_len
+            torch.manual_seed(0)
+            return ShortConvHybridLlamaModel(args, ar_len=ar_len).eval()
+
+        def run(model, tokens, n_past, k, v, conv):
+            ar, n_valid = model.ar_len, len(tokens)
+            cache_len = ctx - ar
+            q_pos = n_past + torch.arange(ar)
+            k_pos = torch.cat([torch.arange(cache_len), q_pos])
+            valid = torch.cat(
+                [torch.arange(cache_len) < n_past, torch.ones(ar, dtype=torch.bool)]
+            )
+            causal = valid[None] & (k_pos[None] <= q_pos[:, None])
+            sliding = causal & (q_pos[:, None] - k_pos[None] < window)
+            toks = torch.zeros(1, ar, dtype=torch.int32)
+            toks[0, :n_valid] = torch.tensor(tokens)
+            with torch.no_grad():
+                logits, k_out, v_conv = model(
+                    toks,
+                    torch.where(causal, 0.0, -255.0)[None, None],
+                    torch.where(sliding, 0.0, -255.0)[None, None],
+                    q_pos[None].int(),
+                    *[c[..., :cache_len] for c in k],
+                    *[c[:, :, :cache_len] for c in v],
+                    *conv,
+                )
+            for i in range(len(k_out) if cache_len else 0):
+                k[i][..., n_past : n_past + n_valid] = k_out[i][..., :n_valid]
+                v[i][:, :, n_past : n_past + n_valid] = v_conv[i][:, :, :n_valid]
+            for i, rows in enumerate(v_conv[len(k_out) :]):
+                conv[i] = torch.cat([conv[i], rows[:, :n_valid]], dim=1)[
+                    :, -model.conv_state_len :
+                ]
+            return logits[0, :n_valid]
+
+        def state(model):
+            k = [torch.zeros(1, kv_heads, head_dim, ctx - 1) for _ in range(2)]
+            v = [torch.zeros(1, kv_heads, ctx - 1, head_dim) for _ in range(2)]
+            conv = [torch.randn(1, model.conv_state_len, dim) * 100 for _ in range(2)]
+            return k, v, conv
+
+        with self.assertRaisesRegex(ValueError, "LFM3 requires KV caching"):
+            model(8, use_kv_cache=False)
+
+        tokens = torch.randint(3, 97, (20,)).tolist()
+        one_shot = model(ctx)
+        k, v, conv = state(one_shot)
+        ref = run(one_shot, tokens, 0, k, v, conv)
+
+        prefill, decode = model(8), model(1)
+        k, v, conv = state(decode)
+        out, n_past = [], 0
+        for chunk in (tokens[:8], tokens[8:13]):
+            out.append(run(prefill, chunk, n_past, k, v, conv))
+            n_past += len(chunk)
+        for t in tokens[13:]:
+            out.append(run(decode, [t], n_past, k, v, conv))
+            n_past += 1
+        self.assertLess((torch.cat(out) - ref).abs().max().item(), 1e-3)
+
+        # Only the conv-state concats share an encoding; KV concats keep theirs.
+        k, v, conv = state(prefill)
+        mask = torch.zeros(1, 1, 8, ctx)
+        inputs = (
+            torch.zeros(1, 8, dtype=torch.int32),
+            mask,
+            mask,
+            torch.arange(8, dtype=torch.int32)[None],
+            *[c[..., : ctx - 8] for c in k],
+            *[c[:, :, : ctx - 8] for c in v],
+            *conv,
+        )
+        gm = torch.export.export(prefill, inputs, strict=False).module()
+        annotate_conv_state(gm)
+        annotated = [
+            n
+            for n in gm.graph.nodes
+            if n.target == torch.ops.aten.cat.default and Q_ANNOTATION_KEY in n.meta
+        ]
+        self.assertEqual(len(annotated), len(prefill.conv_layers))
+
+        for node in annotated:
+            node.args = (node.args[0],)
+            node.kwargs = {"dim": -2}
+        annotate_conv_state(gm)
+
+        output = next(n for n in gm.graph.nodes if n.op == "output")
+        for i, node in enumerate(annotated):
+            rows = node.args[0][1]
+            with gm.graph.inserting_before(output):
+                cloned = gm.graph.call_function(torch.ops.aten.clone.default, (rows,))
+            output.args = torch.fx.map_arg(
+                output.args,
+                lambda n, rows=rows, cloned=cloned: cloned if n is rows else n,
+            )
+            with self.assertRaisesRegex(
+                RuntimeError,
+                f"matched {len(annotated) - i - 1} of {len(annotated)}",
+            ):
+                annotate_conv_state(gm)
+
+        for index in prefill.attention_layers:
+            prefill.layers[index].attention.prepare_attention_conv()
+        for layer in prefill.layers:
+            layer.feed_forward.prepare_feedforward_conv()
+        prefill = convert_linear_to_conv2d(prefill)
+        gm = torch.export.export(prefill, inputs, strict=False).module()
+        quantizer = make_quantizer()
+        quantizer.set_recipe(Lfm3QuantRecipe().recipe)
+        prepared = prepare_pt2e(gm, quantizer)
+        prepared(*inputs)
+        quantized = convert_pt2e(prepared)
+        output = next(n for n in quantized.graph.nodes if n.op == "output")
+        rows = torch.utils._pytree.tree_leaves(output.args[0])[
+            -len(prefill.conv_layers) :
+        ]
+        states = [
+            n
+            for n in quantized.graph.nodes
+            if n.op == "placeholder" and n.meta["val"].ndim == 3
+        ]
+        self.assertEqual(len(states), len(prefill.conv_layers))
+        for state, row in zip(states, rows):
+            state_quant = next(
+                n
+                for n in state.users
+                if n.target
+                == torch.ops.quantized_decomposed.quantize_per_tensor.default
+            )
+            self.assertEqual(
+                row.target, torch.ops.quantized_decomposed.dequantize_per_tensor.default
+            )
+            self.assertEqual(state_quant.args[1:], row.args[1:])
+
+    def test_static_llm_lfm3_checkpoint(self):
+        from executorch.examples.models.lfm3.convert_weights import load_checkpoint
+        from safetensors.torch import save_file
+
+        tensors = {
+            "model.embed_tokens.weight": torch.arange(12).float().reshape(3, 4),
+            "model.layers.0.conv.in_proj.weight": torch.randn(12, 4),
+            "model.embedding_norm.weight": torch.arange(4).float(),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save_file(tensors, str(root / "model.safetensors"))
+            loaded = load_checkpoint(directory)
+            self.assertEqual(loaded.keys(), tensors.keys())
+            for key, value in tensors.items():
+                torch.testing.assert_close(loaded[key], value, rtol=0, atol=0)
+
+            filenames = [
+                "model-00001-of-00002.safetensors",
+                "model-00002-of-00002.safetensors",
+            ]
+            first, *rest = tensors
+            save_file({first: tensors[first]}, str(root / filenames[0]))
+            save_file({key: tensors[key] for key in rest}, str(root / filenames[1]))
+            weight_map = {first: filenames[0], **{key: filenames[1] for key in rest}}
+            index = root / "model.safetensors.index.json"
+            index.write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
+            # A valid index takes precedence even when a single-file checkpoint exists.
+            save_file({"wrong": torch.ones(1)}, str(root / "model.safetensors"))
+            loaded = load_checkpoint(directory)
+            self.assertEqual(loaded.keys(), tensors.keys())
+            for key, value in tensors.items():
+                torch.testing.assert_close(loaded[key], value, rtol=0, atol=0)
+
+            invalid_indices = [
+                "{",
+                "[]",
+                "{}",
+                '{"weight_map": {}}',
+                '{"weight_map": []}',
+                '{"weight_map": {"": "a.safetensors"}}',
+                '{"weight_map": {"x": null}}',
+                '{"weight_map": {"x": 1}}',
+                '{"weight_map": {"x": "a.safetensors", "x": "b.safetensors"}}',
+            ]
+            for contents in invalid_indices:
+                with self.subTest(index=contents):
+                    index.write_text(contents)
+                    with self.assertRaises(ValueError):
+                        load_checkpoint(directory)
+            for filename in (
+                "../a.safetensors",
+                "/tmp/a.safetensors",
+                "a/b.safetensors",
+                "a\\b.safetensors",
+                "C:\\a.safetensors",
+                "a.bin",
+                "",
+            ):
+                with self.subTest(filename=filename):
+                    index.write_text(json.dumps({"weight_map": {first: filename}}))
+                    with self.assertRaisesRegex(ValueError, "Invalid checkpoint shard"):
+                        load_checkpoint(directory)
+
+            index.write_text(json.dumps({"weight_map": {first: "missing.safetensors"}}))
+            with self.assertRaises(FileNotFoundError):
+                load_checkpoint(directory)
+            for incorrect_map in (
+                {**weight_map, "missing_tensor": filenames[0]},
+                {first: filenames[1], **{key: filenames[0] for key in rest}},
+                {first: filenames[0], rest[0]: filenames[1]},
+            ):
+                with self.subTest(weight_map=incorrect_map):
+                    index.write_text(json.dumps({"weight_map": incorrect_map}))
+                    with self.assertRaisesRegex(
+                        ValueError, "disagrees with weight_map"
+                    ):
+                        load_checkpoint(directory)
+
+            # A duplicate tensor in another real shard must not be silently overwritten.
+            index.write_text(json.dumps({"weight_map": weight_map}))
+            save_file(tensors, str(root / filenames[1]))
+            with self.assertRaisesRegex(ValueError, "disagrees with weight_map"):
+                load_checkpoint(directory)
+            with tempfile.TemporaryDirectory() as outside:
+                save_file({first: tensors[first]}, str(Path(outside) / "a.safetensors"))
+                (root / "link.safetensors").symlink_to(Path(outside) / "a.safetensors")
+                index.write_text(
+                    json.dumps({"weight_map": {first: "link.safetensors"}})
+                )
+                with self.assertRaisesRegex(ValueError, "escapes input directory"):
+                    load_checkpoint(directory)
+
+            cache_repo = root / "models--test--tiny"
+            snapshot = cache_repo / "snapshots" / ("a" * 40)
+            blobs = cache_repo / "blobs"
+            snapshot.mkdir(parents=True)
+            blobs.mkdir()
+            for number, filename in enumerate(filenames):
+                blob = blobs / (str(number) * 64)
+                shard = {
+                    key: tensors[key] for key in tensors if weight_map[key] == filename
+                }
+                save_file(shard, str(blob))
+                (snapshot / filename).symlink_to(Path("../../blobs") / blob.name)
+            (snapshot / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+            loaded = load_checkpoint(str(snapshot))
+            self.assertEqual(loaded.keys(), tensors.keys())
+            for key, value in tensors.items():
+                torch.testing.assert_close(loaded[key], value, rtol=0, atol=0)
+
+    def test_static_llm_hf_lfm3_parity(self):  # noqa: C901
+        from executorch.examples.models.lfm3.convert_weights import (
+            lfm_3_to_meta,
+            load_checkpoint,
+        )
+        from executorch.examples.models.llama.model_args import ModelArgs
+        from executorch.examples.qualcomm.oss_scripts.llama.model.static_llama import (
+            ShortConvHybridLlamaModel,
+        )
+
+        try:
+            from transformers import Lfm3Config, Lfm3ForCausalLM
+        except ImportError:
+            reference_dir = os.environ.get("LFM3_HF_REFERENCE_DIR")
+            if not reference_dir:
+                self.skipTest(
+                    "transformers LFM3 unavailable; set LFM3_HF_REFERENCE_DIR to a local pinned HF snapshot"
+                )
+            try:
+                from transformers.dynamic_module_utils import (
+                    get_class_from_dynamic_module,
+                )
+
+                Lfm3Config = get_class_from_dynamic_module(
+                    "configuration_lfm3.Lfm3Config",
+                    reference_dir,
+                    local_files_only=True,
+                )
+                Lfm3ForCausalLM = get_class_from_dynamic_module(
+                    "modeling_lfm3.Lfm3ForCausalLM",
+                    reference_dir,
+                    local_files_only=True,
+                )
+            except ImportError as error:
+                self.skipTest(f"transformers LFM3 unavailable: {error}")
+
+        ctx, window, dim, head_dim, kv_heads = 32, 8, 32, 8, 2
+        layer_types = ["conv", "full_attention", "conv", "sliding_attention"]
+        hf_config = Lfm3Config(
+            hidden_size=dim,
+            intermediate_size=64,
+            num_hidden_layers=len(layer_types),
+            num_attention_heads=4,
+            num_key_value_heads=kv_heads,
+            head_dim=head_dim,
+            vocab_size=97,
+            max_position_embeddings=ctx,
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=2,
+            conv_L_cache=7,
+            conv_bias=False,
+            sliding_window=window,
+            use_sandwich_norm=True,
+            tie_word_embeddings=True,
+            layer_types=layer_types,
+            rope_parameters={
+                "full_attention": {
+                    "rope_type": "default",
+                    "rope_theta": 1000000.0,
+                    "partial_rotary_factor": 0.5,
+                },
+                "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            },
+        )
+        hf_config._attn_implementation = "eager"
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(17)
+            hf = Lfm3ForCausalLM(hf_config).float().eval()
+            with torch.no_grad():
+                # Non-uniform Q/K norm weights expose a missing RoPE permutation.
+                for parameter in hf.parameters():
+                    if parameter.ndim == 1:
+                        parameter.uniform_(0.5, 1.5)
+                    else:
+                        parameter.normal_(mean=0.0, std=0.1)
+            tokens = torch.randint(3, hf_config.vocab_size, (1, 20))
+
+        shared_rope = {
+            name: dict(rope) for name, rope in hf_config.rope_parameters.items()
+        }
+        full_rope = shared_rope["full_attention"]
+        full_rope["rope_theta"] **= full_rope["partial_rotary_factor"]
+        args = ModelArgs(
+            dim=dim,
+            hidden_dim=hf_config.intermediate_size,
+            n_heads=hf_config.num_attention_heads,
+            n_kv_heads=kv_heads,
+            head_dim=head_dim,
+            n_layers=len(layer_types),
+            vocab_size=hf_config.vocab_size,
+            norm_eps=hf_config.norm_eps,
+            use_hf_rope=True,
+            use_qk_norm=True,
+            qk_norm_before_rope=True,
+            headwise_attn_output_gate=True,
+            post_attention_norm=True,
+            post_ffn_norm=True,
+            conv_L_cache=hf_config.conv_L_cache,
+            sliding_window=window,
+            layer_types=layer_types,
+            rope_parameters=shared_rope,
+            max_seq_len=ctx,
+            max_context_len=ctx,
+            use_kv_cache=True,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            hf.save_pretrained(
+                directory, safe_serialization=True, max_shard_size="10KB"
+            )
+            index = json.loads(
+                (Path(directory) / "model.safetensors.index.json").read_text()
+            )
+            self.assertGreater(len(set(index["weight_map"].values())), 1)
+            hf_weights = load_checkpoint(directory)
+        self.assertNotIn("lm_head.weight", hf_weights)
+        converted = lfm_3_to_meta(
+            hf_weights,
+            {
+                "head_dim": head_dim,
+                "layer_types": layer_types,
+                "rope_parameters": hf_config.rope_parameters,
+            },
+        )
+        prefill = ShortConvHybridLlamaModel(args, ar_len=8).float().eval()
+        decode = ShortConvHybridLlamaModel(args, ar_len=1).float().eval()
+        prefill.load_state_dict(converted, strict=True)
+        decode.load_state_dict(converted, strict=True)
+        with torch.no_grad():
+            reference_logits = hf(input_ids=tokens, use_cache=False).logits
+
+        def run_chunks(prefill_model, decode_model):
+            k = [
+                torch.zeros(1, kv_heads, head_dim, ctx - 1)
+                for _ in prefill_model.attention_layers
+            ]
+            v = [
+                torch.zeros(1, kv_heads, ctx - 1, head_dim)
+                for _ in prefill_model.attention_layers
+            ]
+            conv = [
+                torch.full((1, prefill_model.conv_state_len, dim), 123.0)
+                for _ in prefill_model.conv_layers
+            ]
+            outputs, n_past = [], 0
+            for length in (8, 5, *([1] * 7)):
+                model = decode_model if length == 1 else prefill_model
+                ar, cache_len = model.ar_len, ctx - model.ar_len
+                positions = n_past + torch.arange(ar)
+                key_positions = torch.cat([torch.arange(cache_len), positions])
+                valid = torch.cat(
+                    [torch.arange(cache_len) < n_past, torch.ones(ar, dtype=torch.bool)]
+                )
+                causal = valid[None] & (key_positions[None] <= positions[:, None])
+                sliding = causal & (positions[:, None] - key_positions[None] < window)
+                chunk = torch.zeros(1, ar, dtype=torch.int32)
+                chunk[:, :length] = tokens[:, n_past : n_past + length]
+                with torch.no_grad():
+                    logits, new_k, new_v_conv = model(
+                        chunk,
+                        torch.where(causal, 0.0, -255.0)[None, None],
+                        torch.where(sliding, 0.0, -255.0)[None, None],
+                        positions[None].int(),
+                        *[c[..., :cache_len] for c in k],
+                        *[c[:, :, :cache_len] for c in v],
+                        *conv,
+                    )
+                outputs.append(logits[:, :length])
+                for index, rows in enumerate(new_k):
+                    k[index][..., n_past : n_past + length] = rows[..., :length]
+                    v[index][:, :, n_past : n_past + length] = new_v_conv[index][
+                        :, :, :length
+                    ]
+                for index, rows in enumerate(new_v_conv[len(new_k) :]):
+                    conv[index] = torch.cat([conv[index], rows[:, :length]], dim=1)[
+                        :, -model.conv_state_len :
+                    ]
+                n_past += length
+            return torch.cat(outputs, dim=1)
+
+        actual = run_chunks(prefill, decode)
+        torch.testing.assert_close(actual, reference_logits, rtol=1e-4, atol=1e-4)
+
+        # The same weights must still match after the attention/FFN export rewrites.
+        for model in (prefill, decode):
+            for index in model.attention_layers:
+                model.layers[index].attention.prepare_attention_conv()
+            for layer in model.layers:
+                layer.feed_forward.prepare_feedforward_conv()
+            model.prepare_output_conv()
+        torch.testing.assert_close(
+            run_chunks(prefill, decode), reference_logits, rtol=1e-4, atol=1e-4
+        )
 
     def test_static_llm_eval_limit(self):
         # Verify calib and eval are truly separate: compile once with a fixed
@@ -9882,6 +10791,16 @@ class TestExampleMultimodalityScript(TestQNN):
                 encoder_pte_size=110_000_000,  # 110MB
                 tok_embedding_pte_size=100_000_000,  # 100MB
                 decoder_pte_size=400_000_000,  # 400MB
+                image_path="https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg",  # New York Bay
+                golden_image_feature="city",
+            ),
+            "smolvlm_256m_instruct": TestExampleMultimodalityScript.VLMSpecs(
+                max_seq_len=1024,
+                sm8650_token_rate=85,
+                sm8750_token_rate=100,
+                encoder_pte_size=110_000_000,  # 110MB
+                tok_embedding_pte_size=60_000_000,  # 60MB
+                decoder_pte_size=150_000_000,  # 150MB
                 image_path="https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg",  # New York Bay
                 golden_image_feature="city",
             ),
@@ -12120,7 +13039,7 @@ class TestUtilsScript(TestQNN):
             else:
                 svg_path = msg["svg_path"]
                 csv_path = msg["csv_path"]
-                expected_accepted_events = 234
+                expected_accepted_events = 228
                 assert os.path.exists(svg_path), f"Unable to find SVG file: {svg_path}"
                 assert os.path.exists(csv_path), f"Unable to find CSV file: {csv_path}"
 
@@ -12254,6 +13173,87 @@ class TestQNNFcb(TestQNN):
             [target.soc_info.soc_model for target in option.target_options.targets],
             [QcomChipset.SM8650, QcomChipset.SM8750],
         )
+        self.assertEqual(
+            [
+                target.backend_options[0].htp_options.precision
+                for target in option.target_options.targets
+            ],
+            [option.htp_options.precision for option in options],
+        )
+        self.assertTrue(option.target_options.fcb_reference_weight_sharing)
+
+    def test_fcb_rejects_invalid_target_configuration(self):
+        htp = generate_htp_compiler_spec(use_fp16=False)
+        cases = [
+            ({"soc_model": [], "backend_options": []}, "must not be empty"),
+            (
+                {
+                    "soc_model": [QcomChipset.SM8650, QcomChipset.SM8750],
+                    "backend_options": [htp],
+                },
+                "equal-length",
+            ),
+            (
+                {
+                    "soc_model": [QcomChipset.SM8650, QcomChipset.SM8750],
+                    "backend_options": [htp, generate_gpu_compiler_spec()],
+                },
+                "HTP",
+            ),
+            (
+                {
+                    "soc_model": [QcomChipset.SM8650, QcomChipset.SM8750],
+                    "backend_options": [htp, htp],
+                    "online_prepare": True,
+                },
+                "offline_prepare",
+            ),
+            (
+                {"soc_model": QcomChipset.SM8650, "backend_options": [htp, htp]},
+                "equal-length",
+            ),
+            (
+                {
+                    "soc_model": [QcomChipset.SM8650, QcomChipset.SM8750],
+                    "backend_options": htp,
+                },
+                "equal-length",
+            ),
+        ]
+        for kwargs, message in cases:
+            with (
+                self.subTest(kwargs=kwargs),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                generate_qnn_executorch_compiler_spec(**kwargs)
+
+    def test_fcb_rejects_dlbc_with_reference_weight_sharing(self):
+        htp = generate_htp_compiler_spec(use_fp16=False, use_dlbc=True)
+        with self.assertRaisesRegex(ValueError, "DLBC"):
+            generate_qnn_executorch_compiler_spec(
+                soc_model=[QcomChipset.SM8650, QcomChipset.SM8750],
+                backend_options=[htp, htp],
+            )
+
+    def test_fcb_single_target_remains_scalar(self):
+        htp = generate_htp_compiler_spec(use_fp16=False)
+        for soc_model, backend_options in (
+            (QcomChipset.SM8650, htp),
+            ([QcomChipset.SM8650], [htp]),
+            (QcomChipset.SM8650, [htp]),
+            ([QcomChipset.SM8650], htp),
+        ):
+            with self.subTest(soc_model=soc_model, backend_options=backend_options):
+                option = flatbuffer_to_option(
+                    generate_qnn_executorch_compiler_spec(
+                        soc_model=soc_model, backend_options=backend_options
+                    )[0].value
+                )
+                self.assertIsNone(option.target_options)
+                self.assertEqual(
+                    option.backend_options.backend_type,
+                    QnnExecuTorchBackendType.kHtpBackend,
+                )
 
     def test_fcb_manager_cache_is_keyed_by_soc(self):
         managers = [Mock(), Mock(), Mock()]
@@ -12319,6 +13319,299 @@ class TestQNNFcb(TestQNN):
         )
 
         self.verify_output(module, inputs, executorch_program)
+
+    def _reset_active_registry(self):
+        qnn_manager_lifecycle._current_qnn_managers.active_registry = None
+        self.addCleanup(
+            setattr,
+            qnn_manager_lifecycle._current_qnn_managers,
+            "active_registry",
+            None,
+        )
+
+    def _fcb_specs(self):
+        htp = generate_htp_compiler_spec(use_fp16=True)
+        return generate_qnn_executorch_compiler_spec(
+            soc_model=[QcomChipset.SM8650, QcomChipset.SM8750],
+            backend_options=[htp, htp],
+        )
+
+    def _scalar_specs(self):
+        return generate_qnn_executorch_compiler_spec(
+            soc_model=QcomChipset.SM8750,
+            backend_options=generate_htp_compiler_spec(use_fp16=True),
+        )
+
+    def test_fcb_context_creates_each_target_once_and_destroys_them(self):
+        self._reset_active_registry()
+        specs = self._fcb_specs()
+        managers = [Mock(), Mock()]
+        for manager in managers:
+            manager.InitBackend.return_value = Mock(value=0)
+
+        with patch.object(
+            qnn_manager_lifecycle.PyQnnManager, "QnnManager", side_effect=managers
+        ) as create:
+            with qnn_manager_lifecycle.QnnManagerContext({"forward": specs}):
+                first = qnn_manager_lifecycle.get_current_qnn_manager(
+                    specs, QcomChipset.SM8650
+                )
+                second = qnn_manager_lifecycle.get_current_qnn_manager(
+                    specs, QcomChipset.SM8750
+                )
+                self.assertIs(
+                    first,
+                    qnn_manager_lifecycle.get_current_qnn_manager(
+                        specs, QcomChipset.SM8650
+                    ),
+                )
+
+        self.assertEqual(create.call_count, 2)
+        self.assertIs(first, managers[0])
+        self.assertIs(second, managers[1])
+        for manager in managers:
+            manager.Destroy.assert_called_once_with()
+
+    def test_fcb_manager_outside_context_is_not_retained(self):
+        self._reset_active_registry()
+        specs = self._scalar_specs()
+        managers = [Mock(), Mock()]
+        for manager in managers:
+            manager.InitBackend.return_value = Mock(value=0)
+
+        with patch.object(
+            qnn_manager_lifecycle.PyQnnManager, "QnnManager", side_effect=managers
+        ) as create:
+            first = qnn_manager_lifecycle.get_current_qnn_manager(specs)
+            second = qnn_manager_lifecycle.get_current_qnn_manager(specs)
+
+        self.assertIsNot(first, second)
+        self.assertEqual(create.call_count, 2)
+        self.assertIsNone(qnn_manager_lifecycle._current_qnn_managers.active_registry)
+
+    def test_fcb_context_restores_previous_registry_when_cleanup_fails(self):
+        self._reset_active_registry()
+        previous_registry = Mock()
+        qnn_manager_lifecycle._current_qnn_managers.active_registry = previous_registry
+        current_registry = Mock()
+        current_registry.destroy_all.side_effect = RuntimeError("cleanup failed")
+
+        with (
+            patch.object(
+                qnn_manager_lifecycle,
+                "QnnManagerRegistry",
+                return_value=current_registry,
+            ),
+            self.assertRaisesRegex(RuntimeError, "cleanup failed"),
+        ):
+            with qnn_manager_lifecycle.QnnManagerContext({}):
+                self.assertIs(
+                    qnn_manager_lifecycle._current_qnn_managers.active_registry,
+                    current_registry,
+                )
+
+        self.assertIs(
+            qnn_manager_lifecycle._current_qnn_managers.active_registry,
+            previous_registry,
+        )
+
+    def test_fcb_destroy_all_raises_first_failure_and_logs_rest(self):
+        registry = qnn_manager_lifecycle.QnnManagerRegistry()
+        managers = [Mock(), Mock(), Mock()]
+        first_error = RuntimeError("first cleanup failed")
+        managers[0].Destroy.side_effect = first_error
+        managers[2].Destroy.side_effect = ValueError("second cleanup failed")
+        registry._registry = {
+            "first": managers[0],
+            "second": managers[1],
+            "third": managers[2],
+        }
+
+        with (
+            self.assertLogs(level="ERROR") as logs,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            registry.destroy_all()
+
+        self.assertIs(raised.exception, first_error)
+        self.assertIn("second cleanup failed", logs.output[0])
+        for manager in managers:
+            manager.Destroy.assert_called_once_with()
+        self.assertEqual(registry._registry, {})
+
+    def test_fcb_lookup_rejects_unknown_target(self):
+        with self.assertRaisesRegex(ValueError, "do not target SM8850"):
+            qnn_manager_lifecycle.get_current_qnn_manager(
+                self._fcb_specs(), QcomChipset.SM8850
+            )
+
+    def test_fcb_single_program_uses_multimethod_compiler(self):
+        program = Mock()
+        specs = self._fcb_specs()
+        expected = PreprocessResult(processed_bytes=b"fcb", debug_handle_map={})
+
+        with patch.object(
+            QnnBackend,
+            "preprocess_multimethod",
+            return_value={DEFAULT_GRAPH_NAME: [expected]},
+        ) as preprocess_multimethod:
+            actual = QnnBackend.preprocess(program, specs)
+
+        self.assertIs(actual, expected)
+        preprocess_multimethod.assert_called_once_with(
+            {DEFAULT_GRAPH_NAME: [program]},
+            {DEFAULT_GRAPH_NAME: [specs]},
+        )
+
+    def test_fcb_to_backend_produces_dlc(self):
+        def edge_program():
+            torch.manual_seed(0)
+            exported = torch.export.export(
+                Conv2dSingle().eval(),  # noqa: F405
+                (torch.ones(1, 1, 16, 16),),
+                strict=True,
+            )
+            return to_edge(exported).exported_program()
+
+        scalar = to_backend(QnnBackend.__name__, edge_program(), self._scalar_specs())
+        fcb = to_backend(QnnBackend.__name__, edge_program(), self._fcb_specs())
+
+        self.assertGreater(len(scalar.processed_bytes), 0)
+        dlc_bytes = bytes(PyQnnManagerAdaptor.StripProtocol(fcb.processed_bytes))
+        self.assertEqual(dlc_bytes[:4], b"PK\x03\x04")
+        with ZipFile(io.BytesIO(dlc_bytes)) as dlc:
+            members = dlc.namelist()
+        self.assertEqual(
+            sorted(name for name in members if name.startswith("htp.cache.")),
+            ["htp.cache.sm8650.0", "htp.cache.sm8750.0"],
+        )
+        self.assertEqual(
+            sum(name.startswith("htp.shared.weights.") for name in members), 1
+        )
+
+    def _preprocess_fcb_with_managers(self, managers):
+        op_wrapper = Mock()
+        op_wrapper.GetOpWrapper.return_value = Mock()
+        with (
+            patch(
+                "executorch.backends.qualcomm.qnn_preprocess.get_current_qnn_manager",
+                side_effect=managers,
+            ),
+            patch.object(QnnBackend, "_build_op_wrappers", return_value=[op_wrapper]),
+        ):
+            return QnnBackend.preprocess_multimethod(
+                {DEFAULT_GRAPH_NAME: [Mock()]},
+                {DEFAULT_GRAPH_NAME: [self._fcb_specs()]},
+            )
+
+    def _preprocess_scalar_with_manager(self, manager):
+        op_wrapper = Mock()
+        op_wrapper.GetOpWrapper.return_value = Mock()
+        manager.GetGraphNames.return_value = [DEFAULT_GRAPH_NAME]
+        with (
+            patch(
+                "executorch.backends.qualcomm.qnn_preprocess.get_current_qnn_manager",
+                return_value=manager,
+            ),
+            patch.object(QnnBackend, "_build_op_wrappers", return_value=[op_wrapper]),
+        ):
+            return QnnBackend.preprocess(Mock(), self._scalar_specs())
+
+    def test_fcb_scalar_preprocess_releases_context_after_init_failure(self):
+        manager = Mock()
+        manager.InitContext.return_value = Mock(value=1)
+
+        with self.assertRaisesRegex(RuntimeError, "initialize QNN context"):
+            self._preprocess_scalar_with_manager(manager)
+
+        manager.Compile.assert_not_called()
+        manager.DestroyContext.assert_called_once_with()
+
+    def test_fcb_scalar_preprocess_releases_context_after_compile_failure(self):
+        manager = Mock()
+        manager.InitContext.return_value = Mock(value=0)
+        manager.Compile.side_effect = RuntimeError("compile failed")
+
+        with self.assertRaisesRegex(RuntimeError, "compile failed"):
+            self._preprocess_scalar_with_manager(manager)
+
+        manager.DestroyContext.assert_called_once_with()
+
+    def _fcb_managers(self, init_values):
+        managers = [Mock() for _ in init_values]
+        for manager, value in zip(managers, init_values):
+            manager.InitContext.return_value = Mock(value=value)
+        dlc_context = MagicMock()
+        dlc_context.__enter__.return_value = Mock()
+        managers[0].CreateDlc.return_value = dlc_context
+        managers[0].GetDlcBinary.return_value = b"fcb"
+        return managers, dlc_context
+
+    def test_fcb_compile_releases_contexts_and_dlc(self):
+        managers, dlc_context = self._fcb_managers([0, 0])
+
+        result = self._preprocess_fcb_with_managers(managers)
+
+        self.assertEqual(result[DEFAULT_GRAPH_NAME][0].processed_bytes, b"fcb")
+        for manager in managers:
+            manager.CompileToDlc.assert_called_once()
+            manager.DestroyContext.assert_called_once_with()
+        dlc_context.__exit__.assert_called_once()
+
+    def test_fcb_compile_releases_resources_after_compile_failure(self):
+        managers, dlc_context = self._fcb_managers([0, 0])
+        managers[1].CompileToDlc.side_effect = RuntimeError("append failed")
+
+        with self.assertRaisesRegex(RuntimeError, "append failed"):
+            self._preprocess_fcb_with_managers(managers)
+
+        for manager in managers:
+            manager.DestroyContext.assert_called_once_with()
+        dlc_context.__exit__.assert_called_once()
+
+    def test_fcb_compile_releases_resources_after_init_failure(self):
+        managers, dlc_context = self._fcb_managers([0, 1])
+
+        with self.assertRaisesRegex(RuntimeError, "initialize QNN context"):
+            self._preprocess_fcb_with_managers(managers)
+
+        managers[0].CompileToDlc.assert_called_once()
+        managers[1].CompileToDlc.assert_not_called()
+        for manager in managers:
+            manager.DestroyContext.assert_called_once_with()
+        dlc_context.__exit__.assert_called_once()
+
+    def test_fcb_debug_mapping_built_after_wrappers(self):
+        node = Mock(op="call_function", meta={DEBUG_HANDLE_KEY: 7})
+        program = Mock()
+        program.graph.nodes = [node]
+        specs = generate_qnn_executorch_compiler_spec(
+            soc_model=QcomChipset.SM8750,
+            backend_options=generate_htp_compiler_spec(use_fp16=True),
+            dump_intermediate_outputs=True,
+        )
+
+        def build_op_wrappers(*_args):
+            node.meta[QCOM_TENSOR_NAME] = ["tensor_0"]
+            return b"ctx"
+
+        with (
+            patch(
+                "executorch.backends.qualcomm.qnn_preprocess.get_current_qnn_manager",
+                return_value=Mock(),
+            ),
+            patch.object(
+                QnnBackend, "_build_op_wrappers", side_effect=build_op_wrappers
+            ),
+        ):
+            result = QnnBackend.preprocess_multimethod(
+                {DEFAULT_GRAPH_NAME: [program]},
+                {DEFAULT_GRAPH_NAME: [specs]},
+            )
+
+        self.assertEqual(
+            result[DEFAULT_GRAPH_NAME][0].debug_handle_map, {"tensor_0": (7,)}
+        )
 
 
 def setup_environment():

@@ -15,6 +15,18 @@
 
 namespace executorch::extension::llm {
 
+class MuseGlimmerModelEmbeddings;
+
+// The preparation spec for prompts to `target`. When the program has
+// vision_encoder, also installs an image embedder on it; `embeddings` then
+// receives it, for adapters that build their own target steps.
+runtime::Result<std::shared_ptr<const MuseGlimmerPreparationSpec>>
+make_cuda_preparation(
+    ::executorch::backends::cuda::batching::CudaExecutor& target,
+    const MuseGlimmerBackendConfig& config,
+    std::int32_t max_context,
+    std::shared_ptr<MuseGlimmerModelEmbeddings>* embeddings = nullptr);
+
 // Exact packed-export metadata contract. Geometry tensors use the ordinary
 // get_n_caches/get_kv_heads/get_head_dims/get_windows names with get_draft_.
 namespace cuda_dflash_detail {
@@ -22,15 +34,20 @@ inline constexpr char kForward[] = "draft_forward";
 inline constexpr char kBlock[] = "get_block_size";
 inline constexpr char kMask[] = "get_mask_token_id";
 inline constexpr char kTargetLayers[] = "get_n_target_layers";
+inline constexpr char kSelectorTopK[] = "get_dflash_selector_top_k";
 inline constexpr char kMaxOwners[] = "get_draft_max_owners";
 inline constexpr char kMaxWrite[] = "get_draft_max_step_tokens";
 inline constexpr char kMaxCells[] = "get_draft_offgraph_kv_max_cells";
+// Published instead of kMaxCells when the draft keeps a history per sequence.
+inline constexpr char kMaxSeqs[] = "get_draft_offgraph_kv_max_seqs";
+inline constexpr char kSeqCapacity[] = "get_draft_offgraph_kv_seq_capacity";
 // Static draft_forward_{N}: N owners, each with at most one block of context.
 inline constexpr char kStaticForwardPrefix[] = "draft_forward_";
-// On-device verification of [owners, width] candidates; see
-// model/dflash_token_sampler.py.
+// Verify target logits against each owner's proposed tokens.
 inline constexpr char kVerify[] = "dflash_verify";
 inline constexpr char kVerifyArgmax[] = "dflash_verify_argmax";
+// Walk the DFlash2 draft's conditional scores to select those proposals.
+inline constexpr char kDFlash2Sample[] = "dflash2_sample_argmax";
 inline constexpr int kOwnerLimit = 4;
 
 struct Burst {
@@ -160,11 +177,11 @@ struct CudaDFlashStats {
   std::uint64_t failed_batches = 0;
 };
 
-// Text-only model adapter over the existing CUDA target executor. Decode drafts
-// run the static draft_forward_{N} in CUDA graphs, as the target's static
-// methods do; longer contexts drain through the dynamic draft_forward. Drafts
-// are greedy; dflash_verify accepts or resamples them under each session's
-// sampling on the device, so only token IDs return to the host.
+// Image and text prompts feed target hidden states into the same draft cache.
+// Original DFlash can capture fixed-size decode drafts in CUDA graphs.
+// DFlash2 uses one dynamic draft method for every proposal count, including
+// the full block minus its anchor. The worker samples that prefix on device.
+// Both use greedy proposals and the session's target sampling policy.
 class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
  public:
   static runtime::Result<MuseGlimmerBackend> create(
@@ -187,6 +204,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       batching::SessionId session,
       const batching::SamplingParams& params,
       std::optional<std::uint64_t> seed) override;
+  bool accepts(const batching::PreparedInput& input) const override;
   bool execute(const batching::BatchInput& batch, batching::BatchOutput& out)
       override;
   // Engine-thread-only, between executes. Counters measure actual adapter work.
@@ -223,7 +241,8 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       int fresh_context,
       int max_sessions,
       int max_context,
-      int hidden_width);
+      int hidden_width,
+      int selector_top_k);
   bool rewind(State& state, int position);
   bool run_target(
       const RawStep& step,
@@ -239,18 +258,20 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::vector<float> verify_params(const State& state, batching::Position first)
       const;
   bool drain(batching::SessionId owner);
-  bool draft(
+  enum class DraftStatus { Ok, NonFiniteScore, Failed };
+  DraftStatus draft(
       const std::vector<batching::SessionId>& owners,
       const std::vector<batching::Token>& anchors,
       int context_limit,
       std::vector<std::vector<batching::Token>>* proposals);
-  bool speculate(
+  DraftStatus speculate(
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
       bool pending_decode);
   bool fail_batch(
       const batching::BatchInput& batch,
-      batching::BatchOutput& out);
+      batching::BatchOutput& out,
+      DraftStatus cause = DraftStatus::Failed);
 
   // Both guards exist before either cache delegate loads. Destruction releases
   // the target-owned Module/delegates before removing the draft registry entry.
@@ -259,19 +280,20 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::unique_ptr<Target> target_;
   cache::BatchControl* const draft_ctl_;
   int block_, proposals_, max_owners_, fresh_context_, max_sessions_,
-      max_context_, hidden_width_;
+      max_context_, hidden_width_, selector_top_k_;
   batching::Token mask_;
   std::size_t row_bytes_;
   batching::SessionId next_session_ = 1;
   std::unordered_map<batching::SessionId, State> sessions_;
+  // Null for a text-only program.
+  std::shared_ptr<MuseGlimmerModelEmbeddings> embeddings_;
   CudaDFlashStats stats_;
   cuda_dflash_detail::HiddenSnapshot verification_hidden_;
   cuda_dflash_detail::DeviceStaging verify_inputs_;
   // static_drafts_[n]: the program has draft_forward_{n}.
   std::array<bool, cuda_dflash_detail::kOwnerLimit + 1> static_drafts_{};
   bool initialized_ = false;
-  // A failed co-batch invalidates every draft owner. Only model restart
-  // recovers.
+  // An execution or shared-cache error invalidates the executor.
   bool failed_ = false;
 };
 

@@ -145,6 +145,7 @@ def _remove_unsupported_kwargs(kwargs):
     kwargs.pop("resources", None)  # doesn't support resources in python_library/python_binary yet
     kwargs.pop("feature", None)  # internal-only, used for Product-Feature Hierarchy (PFH)
     kwargs.pop("supports_static_listing", None)  # fbcode-only python_test kwarg
+    kwargs.pop("py_version", None)  # fbcode-only Python version selection
     return kwargs
 
 def _patch_headers(kwargs):
@@ -258,6 +259,8 @@ env = struct(
     remove_platform_specific_args = _remove_platform_specific_args,
     remove_unsupported_kwargs = _remove_unsupported_kwargs,
     resolve_external_dep = _resolve_external_dep,
+    sqlite_deps = lambda: [],
+    sqlite_libraries = lambda: ["libsqlite3"],
     struct_to_json = _struct_to_json,
     supported_platforms = [],
     target_needs_patch = _target_needs_patch,
