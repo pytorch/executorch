@@ -421,6 +421,12 @@ the CPU, so the HIP job allows that op, by name, only in runs that verify draft
 samples, and prints each node it allows. Every job but the Vulkan one also
 fails if a GoogleTest case skips under ctest, other than the host-dependent
 skips `test-native.sh` lists.
+The GGML, CUDA and HIP jobs then install the engine as
+`make muse-glimmer-batching-native` does, build the batching example's runner
+and worker against the install, and run
+`examples/models/muse-glimmer/runtime/test_native_startup.py`, its DFlash
+worker cases on fixtures from `export_dflash_fixtures.py`. On a GPU the worker
+must first report GPU 0, and every case then runs with `--native_device=gpu`.
 The CUDA and HIP architectures default to the CI runners'
 (`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
