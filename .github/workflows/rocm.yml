@@ -1,273 +1,87 @@
-# Test ExecuTorch AOTI ROCm support.
-# Use gfx950 for routine functional coverage and reserve scarce gfx1100 RDNA
-# runners for changes that directly affect the Voxtral ROCm path.
-
+# Branch-only scaffold. Never merge this replacement of the registered workflow.
 name: Test ROCm AOTI
 
 on:
-  push:
-    branches:
-      - main
-      - release/*
-    tags:
-      - ciflow/rocm/*
-  pull_request:
-    paths:
-      - .github/workflows/rocm.yml
-      - .github/workflows/_ci-run-decision.yml
-      - .github/workflows/_get-changed-files.yml
-      - .ci/scripts/test-rocm-aoti.sh
-      - .ci/scripts/test-rocm-voxtral.sh
-      - CMakeLists.txt
-      - CMakePresets.json
-      - Makefile
-      - install_requirements.py
-      - torch_pin.py
-      - backends/aoti/**
-      - '!backends/aoti/**.md'
-      - backends/cuda/**
-      - '!backends/cuda/**.md'
-      - extension/cuda/**
-      - examples/cuda/**
-      - '!examples/cuda/**.md'
-      - examples/models/voxtral_realtime/**
-      - '!examples/models/voxtral_realtime/**.md'
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Independently reviewed full canary commit SHA
+        required: true
+        type: string
+
+permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}
+  group: torch216-rocm-followup-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
 jobs:
-  changed-files:
-    name: Get changed files
-    uses: ./.github/workflows/_get-changed-files.yml
-    with:
-      include-push-diff: true
-
-  run-decision:
-    name: CI run decision
-    uses: ./.github/workflows/_ci-run-decision.yml
-
-  aoti-run-decision:
-    name: AOTI CI run decision
-    needs: [changed-files, run-decision]
+  verify-ref:
     runs-on: ubuntu-latest
-    outputs:
-      run-aoti: ${{ steps.decide.outputs.run-aoti }}
     steps:
-      - name: Select AOTI runs
-        id: decide
+      - name: Require the exact same-repository canary ref and reviewed SHA
         env:
-          CHANGED_FILES: ${{ needs.changed-files.outputs.changed-files }}
-          FULL_RUN: ${{ needs.run-decision.outputs.is-full-run }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        shell: bash
         run: |
-          set -efu
-          RUN_AOTI=false
+          shopt -u nocasematch
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+             "$GITHUB_REPOSITORY" == pytorch/executorch &&
+             "$GITHUB_REF" == refs/heads/diagnostic/torch216-rocm101-followup-ac43fca1 &&
+             "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "$EXPECTED_SHA" ]]
 
-          if [[ "$CHANGED_FILES" == "*" || "$FULL_RUN" == "true" ]]; then
-            RUN_AOTI=true
-          fi
-
-          for path in $CHANGED_FILES; do
-            case "$path" in
-              backends/aoti/*.md | backends/cuda/*.md | examples/cuda/*.md)
-                continue
-                ;;
-              .github/workflows/rocm.yml | \
-              .github/workflows/_ci-run-decision.yml | \
-              .github/workflows/_get-changed-files.yml | \
-              .ci/scripts/test-rocm-aoti.sh | \
-              CMakeLists.txt | \
-              CMakePresets.json | \
-              install_requirements.py | \
-              torch_pin.py | \
-              backends/aoti/* | \
-              backends/cuda/* | \
-              extension/cuda/* | \
-              examples/cuda/*)
-                RUN_AOTI=true
-                break
-                ;;
-            esac
-          done
-
-          echo "run-aoti=$RUN_AOTI" >> "$GITHUB_OUTPUT"
-
-  voxtral-run-decision:
-    name: Voxtral CI run decision
-    needs: [changed-files, run-decision]
-    runs-on: ubuntu-latest
-    outputs:
-      run-voxtral: ${{ steps.decide.outputs.run-voxtral }}
-      run-gfx1100: ${{ steps.decide.outputs.run-gfx1100 }}
-    steps:
-      - name: Select Voxtral runs
-        id: decide
-        env:
-          CHANGED_FILES: ${{ needs.changed-files.outputs.changed-files }}
-          EVENT_NAME: ${{ github.event_name }}
-          FULL_RUN: ${{ needs.run-decision.outputs.is-full-run }}
-        run: |
-          set -efu
-          RUN_VOXTRAL=false
-          RUN_GFX1100=false
-
-          if [[ "$CHANGED_FILES" == "*" || "$FULL_RUN" == "true" ]]; then
-            RUN_VOXTRAL=true
-          fi
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            RUN_GFX1100=true
-          fi
-
-          for path in $CHANGED_FILES; do
-            case "$path" in
-              examples/models/voxtral_realtime/*.md)
-                continue
-                ;;
-              examples/models/voxtral_realtime/* | \
-              backends/cuda/aoti_packed_int4_tensor.py | \
-              backends/cuda/triton/kernels/int4_matmul.py | \
-              backends/cuda/triton/replacement_pass.py | \
-              .ci/scripts/test-rocm-voxtral.sh | \
-              .github/workflows/rocm.yml)
-                RUN_GFX1100=true
-                RUN_VOXTRAL=true
-                ;;
-              Makefile | \
-              CMakeLists.txt | \
-              CMakePresets.json | \
-              backends/aoti/* | \
-              backends/cuda/* | \
-              extension/cuda/* | \
-              .github/workflows/_ci-run-decision.yml | \
-              .github/workflows/_get-changed-files.yml | \
-              install_requirements.py | \
-              torch_pin.py)
-                RUN_VOXTRAL=true
-                ;;
-            esac
-          done
-
-          echo "run-voxtral=$RUN_VOXTRAL" >> "$GITHUB_OUTPUT"
-          echo "run-gfx1100=$RUN_GFX1100" >> "$GITHUB_OUTPUT"
-
-  unittest-rocm-gfx950:
-    name: unittest-rocm-gfx950-rocm${{ matrix.rocm-version }}
-    needs: [aoti-run-decision]
-    # Skipped on pull requests from a fork: the job requests an OIDC token to
-    # reach the ROCm runners, which a fork cannot be issued, so it fails while
-    # starting rather than running anything. The ROCm jobs below already carry
-    # this condition.
-    if: |
-      needs.aoti-run-decision.outputs.run-aoti == 'true' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+  rocm:
+    name: ROCm 10.1 Torch 2.16 RC4 gfx950 (${{ matrix.suite }})
+    needs: verify-ref
     strategy:
       fail-fast: false
       matrix:
-        rocm-version: ["7.2"]
-    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
+        include:
+          - suite: voxtral
+            timeout: 180
+          - suite: int6-locator
+            timeout: 45
+    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@c2a8956a16492f41f9af68cbcc5dcb71ab184ba1
     permissions:
       id-token: write
       contents: read
     with:
-      # Since #23603 the quantized GEMM kernels compile and run here instead of
-      # failing fast; the job takes ~80 min, ~37 of them Int4AutotunePickTest's
-      # CPU-saturated AOTI compile.
-      timeout: 150
+      timeout: ${{ matrix.timeout }}
       no-sudo: true
       runner: linux.rocm.gpu.gfx950.1
       gpu-arch-type: rocm
-      gpu-arch-version: ${{ matrix.rocm-version }}
+      gpu-arch-version: '10.1'
       use-custom-docker-registry: false
-      docker-image: pytorch/manylinux2_28-builder:rocm${{ matrix.rocm-version }}
+      docker-image: pytorch/manylinux2_28-builder@sha256:4df7c606e9df4d2a76279c962fdd068ac1103049e0f9a287f044d509bf3e2151
+      test-infra-ref: c2a8956a16492f41f9af68cbcc5dcb71ab184ba1
       submodules: recursive
-      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      secrets-env: TORCH216_CANARY_NO_SECRET
+      ref: ${{ github.sha }}
       script: |
-        set -eux
-        eval "$(conda shell.bash hook)"
-        conda create -n executorch-rocm-ci python=3.11 -y
-        conda activate executorch-rocm-ci
-        ROCM_VERSION=${{ matrix.rocm-version }} bash .ci/scripts/test-rocm-aoti.sh
-
-  test-voxtral-realtime-rocm-gfx950:
-    name: test-voxtral-realtime-rocm-gfx950-rocm${{ matrix.rocm-version }}
-    needs: [voxtral-run-decision]
-    if: |
-      needs.voxtral-run-decision.outputs.run-voxtral == 'true' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
-    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
-    permissions:
-      id-token: write
-      contents: read
-    secrets: inherit
-    strategy:
-      fail-fast: false
-      matrix:
-        rocm-version: ["7.2"]
-    with:
-      timeout: 180
-      no-sudo: true
-      secrets-env: EXECUTORCH_HF_TOKEN
-      runner: linux.rocm.gpu.gfx950.1
-      gpu-arch-type: rocm
-      gpu-arch-version: ${{ matrix.rocm-version }}
-      use-custom-docker-registry: false
-      docker-image: pytorch/manylinux2_28-builder:rocm${{ matrix.rocm-version }}
-      submodules: recursive
-      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-      script: |
-        set -eux
-        eval "$(conda shell.bash hook)"
-        conda create -n executorch-rocm-ci python=3.11 -y
-        conda activate executorch-rocm-ci
-        EXPECTED_ROCM_ARCH=gfx950 EXPECTED_WARP_SIZE=64 \
-          ROCM_VERSION=${{ matrix.rocm-version }} \
-          bash .ci/scripts/test-rocm-voxtral.sh
-
-  # This scarce RDNA runner is limited to manual runs and direct changes to the
-  # Voxtral ROCm execution path; it does not participate in broad sampling.
-  # Temporarily disabled while the self-hosted runner teardown is unstable.
-  test-voxtral-realtime-rocm-gfx1100:
-    name: test-voxtral-realtime-rocm-gfx1100-rocm${{ matrix.rocm-version }}
-    needs: [voxtral-run-decision]
-    if: |
-      false && needs.voxtral-run-decision.outputs.run-gfx1100 == 'true' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
-    concurrency:
-      group: rocm-gfx1100-${{ github.event.pull_request.number || github.ref_name }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
-    permissions:
-      id-token: write
-      contents: read
-    secrets: inherit
-    strategy:
-      fail-fast: false
-      matrix:
-        rocm-version: ["7.2"]
-    with:
-      timeout: 180
-      no-sudo: true
-      secrets-env: EXECUTORCH_HF_TOKEN
-      runner: linux.rocm.gpu.gfx1100
-      gpu-arch-type: rocm
-      gpu-arch-version: ${{ matrix.rocm-version }}
-      use-custom-docker-registry: false
-      docker-image: pytorch/manylinux2_28-builder:rocm${{ matrix.rocm-version }}
-      submodules: recursive
-      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-      script: |
-        set -eux
-        eval "$(conda shell.bash hook)"
-        conda create -n executorch-rocm-ci python=3.11 -y
-        conda activate executorch-rocm-ci
-        EXPECTED_ROCM_ARCH=gfx1100 EXPECTED_WARP_SIZE=32 \
-          ROCM_VERSION=${{ matrix.rocm-version }} \
-          bash .ci/scripts/test-rocm-voxtral.sh
+        set +x
+        set -euo pipefail
+        [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+        echo "[torch216-canary] tested_source_sha=$(git rev-parse HEAD)"
+        unset ALL_SECRETS SECRET_TORCH216_CANARY_NO_SECRET GITHUB_TOKEN GH_TOKEN
+        unset ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL
+        unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+        export SCCACHE_S3_NO_CREDENTIALS=true
+        python3 .ci/scripts/scrub-torch216-checkout-auth.py /test-infra
+        export PYTHONNOUSERSITE=1
+        unset HSA_OVERRIDE_GFX_VERSION
+        uname -r
+        df -h / /tmp "$PWD"
+        work="$(mktemp -d /tmp/torch216-rocm-followup.XXXXXX)"
+        trap 'rm -rf "$work"' EXIT
+        # Keep generated native and editable-build files off the mounted checkout.
+        cp -R --reflink=auto . "$work/executorch"
+        cd "$work/executorch"
+        status=$(git status --porcelain)
+        [[ -z "$status" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+        python3 .ci/scripts/scrub-torch216-checkout-auth.py --check-only
+        mkdir "$work/tmp"
+        export RUNNER_TEMP="$work/tmp" TMPDIR="$work/tmp"
+        conda create -y -p "$work/env" python=3.11
+        conda activate "$work/env"
+        EXECUTORCH_TORCH216_CANARY=1 ROCM_VERSION=10.1 \
+          bash .ci/scripts/test-rocm-${{ matrix.suite }}.sh
