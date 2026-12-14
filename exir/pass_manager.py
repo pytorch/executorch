@@ -139,15 +139,20 @@ def _run_graph_pass(
     target = inspect.unwrap(fn)
     if getattr(target, "exported_program", None) is not input_program:
         return fn(exported_program.graph_module)
-    original = target.exported_program
     try:
         target.exported_program = exported_program
     except AttributeError:
+        logger.warning(
+            "Pass %s holds the program being transformed in a read-only "
+            "exported_program attribute, so its signature and state dict edits "
+            "may not reach the transformed program.",
+            _get_pass_name(fn),
+        )
         return fn(exported_program.graph_module)
     try:
         return fn(exported_program.graph_module)
     finally:
-        target.exported_program = original
+        target.exported_program = input_program
 
 
 class ExportedProgramPassManager(fx.PassManager):

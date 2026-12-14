@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import copy
+import logging
 
 import torch
 from executorch.backends.transforms.utils import (
@@ -384,3 +385,31 @@ def test_manager_rebinds_only_a_pass_holding_its_input_program():
     assert holds_other.seen[0] is other_program
     assert holds_input.seen[0] is result.exported_program
     assert holds_input.exported_program is exported_program
+
+
+class ReadOnlyProgramPass:
+    def __init__(self, exported_program) -> None:
+        self._exported_program = exported_program
+        self.seen = []
+
+    @property
+    def exported_program(self):
+        return self._exported_program
+
+    def __call__(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        self.seen.append(self.exported_program)
+        return PassResult(graph_module, False)
+
+
+def test_manager_warns_about_a_read_only_program_attribute(caplog):
+    module = EmptyNetwork()
+    exported_program = to_edge(
+        export(module, args=module.test_data, strict=True)
+    ).exported_program()
+
+    read_only = ReadOnlyProgramPass(exported_program)
+    with caplog.at_level(logging.WARNING, logger="executorch.exir.pass_manager"):
+        ExportedProgramPassManager([read_only])(exported_program)
+
+    assert read_only.seen[0] is exported_program
+    assert "ReadOnlyProgramPass" in caplog.text
