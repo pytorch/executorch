@@ -2764,9 +2764,9 @@ def _scatter_add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     Maps to mlx::scatter_add_axis(a, indices, updates, axis).
 
     Unlike eager, a bad index does not raise: the runtime clamps it to
-    [-size, size - 1], so a negative index counts from the end. If the axis is
-    empty, the runtime returns self unchanged when the index has the same rank
-    as self, and raises for a 0-d index.
+    [-size, size - 1], so a negative index counts from the end. A 0-d index
+    raises, even where eager accepts one. Otherwise, if the axis is empty, the
+    runtime returns self unchanged.
     """
     args = P.args(n)
     require_args(args, 4, 4, "aten.scatter_add")

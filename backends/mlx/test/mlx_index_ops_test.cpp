@@ -37,12 +37,16 @@ TEST(MLXIndexOpsTest, GatherRejectsWideSliceOnIndexedAxis) {
   for (const auto& [slice_sizes, message] : cases) {
     GatherNode node{Tid{0}, {Tid{1}, Tid{2}}, Tid{3}, {1, 2}, slice_sizes};
     try {
-      ops::exec_gather(node, state, mx::Device::gpu);
+      // ExecuTorch builds MLX without its CPU backend, so building any MLX op
+      // on the CPU throws there. This checks that the guard runs first.
+      ops::exec_gather(node, state, mx::Device::cpu);
       ADD_FAILURE() << "a slice wider than 1 on an indexed axis was not "
                        "rejected: "
                     << message;
     } catch (const std::runtime_error& e) {
       EXPECT_EQ(e.what(), message);
+    } catch (const std::logic_error& e) {
+      ADD_FAILURE() << "an MLX op was built before the guard: " << e.what();
     }
   }
 }

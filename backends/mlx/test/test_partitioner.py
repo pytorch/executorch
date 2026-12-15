@@ -384,11 +384,12 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         program = _lower(Index(), (x, torch.arange(4), torch.arange(4), y))
         self.assertEqual(_cpu_ops(program), set())
         method = Runtime.get().load_program(program.buffer).load_method("forward")
-        # Eager raises on 8, 100, -9, 9 and -5, and index_select and embedding
-        # also on -1.
-        # The delegate counts -1 from the end and clamps the others to the
-        # nearest end instead of reading outside x.
-        rows, cols = torch.tensor([8, 100, -9, -1]), torch.tensor([9, -5, 2, -1])
+        # Eager raises on 8, 2**32, -9, 9 and -(2**32) - 1, and index_select and
+        # embedding also on -1. The delegate counts -1 from the end and clamps
+        # the others to the nearest end instead of reading outside x. An index
+        # cut to 32 bits would pick the wrong end for 2**32 and -(2**32) - 1.
+        rows = torch.tensor([8, 2**32, -9, -1])
+        cols = torch.tensor([9, -(2**32) - 1, 2, -1])
         out = method.execute([x, rows, cols, y])
         expected = Index()(x, torch.tensor([7, 7, 0, 7]), torch.tensor([3, 0, 2, 3]), y)
         self.assertEqual(len(out), len(expected))
@@ -409,11 +410,11 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         program = _lower(ScatterAdd(), (x, rows, cols, src))
         self.assertEqual(_cpu_ops(program), set())
         method = Runtime.get().load_program(program.buffer).load_method("forward")
-        # Eager raises on 8, 100, -9, 5, -5 and -1. The delegate counts -1 from
-        # the end and clamps the others to the nearest end instead of writing
-        # outside x.
-        rows = torch.tensor([[8], [100], [-9], [-1]]).repeat(1, 4)
-        cols = torch.tensor([[5, -1], [-5, 1]]).repeat(4, 1)
+        # Eager raises on 8, 2**32, -9, 5, -(2**32) - 1 and -1. The delegate
+        # counts -1 from the end and clamps the others to the nearest end
+        # instead of writing outside x.
+        rows = torch.tensor([[8], [2**32], [-9], [-1]]).repeat(1, 4)
+        cols = torch.tensor([[5, -1], [-(2**32) - 1, 1]]).repeat(4, 1)
         out = method.execute([x, rows, cols, src])
         expected = ScatterAdd()(
             x,
