@@ -8,6 +8,8 @@ Packed weights use low nibble first. Scales remain N-major; dot_scaled's
 lowering owns the architecture-specific scale operand layout.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -18,18 +20,20 @@ from executorch.backends.cuda.autotune.launch_params import (
     InvalidLaunchParam,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
-    autotune_do_bench,
     launch_nvfp4_kernel,
-    nvfp4_launch_bench,
     prune_nvfp4_stages,
 )
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
     _QUEUING_ONLY,
 )
+from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import (
+    autotune_do_bench,
+)
 from torch._subclasses.fake_tensor import is_fake
 from torch.library import triton_op, wrap_triton
 from torch.utils._sympy.numbers import int_oo
+from triton.language.extra import libdevice
 
 SPLIT_K_CANDIDATES = (1, 2, 4, 8, 16, 32)
 
@@ -121,6 +125,10 @@ def _check_static_scale(static_scale, x):
 
 def _check_operands(x, qdata, scale, per_tensor_scale):
     _check_weight(qdata, scale, per_tensor_scale)
+    if x.dim() != 2:
+        raise ValueError("NVFP4 activation must be 2-D")
+    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"NVFP4 activation must be BF16, FP16 or FP32, got {x.dtype}")
     k = x.shape[-1]
     if qdata.shape[-1] * 2 != k:
         raise ValueError(
@@ -146,51 +154,133 @@ def _fp4(code):
     return (val.to(tl.uint32, bitcast=True) | sign).to(tl.float32, bitcast=True)
 
 
+# float32(1 / 6) (exactly this FP32 value): block scales multiply by it.
+_SIXTH = tl.constexpr(0.1666666716337204)
+# Smallest E4M3 block scale (the subnormal 2**-9): the training convention's
+# lower clamp.
+_MIN_BLOCK_SCALE = tl.constexpr(0.001953125)
+
+
+@torch._dynamo.assume_constant_result
+def nvfp4_training_scale_convention():
+    """``ET_CUDA_NVFP4_SCALE_CONVENTION``, read once when a model is traced:
+    ``qat`` (default) or ``training`` (diagnostic), see ``_nvfp4_block_scale``."""
+    value = os.environ.get("ET_CUDA_NVFP4_SCALE_CONVENTION", "qat")
+    if value not in ("qat", "training"):
+        raise ValueError("ET_CUDA_NVFP4_SCALE_CONVENTION must be qat or training")
+    return value == "training"
+
+
 @triton.jit
-def _row_scale(
-    X, G, STATIC, M, K: tl.constexpr, HAS_STATIC: tl.constexpr, BK: tl.constexpr
+def _nvfp4_block_scale(
+    amax, gs, NATIVE_E4M3: tl.constexpr, TRAINING: tl.constexpr = False
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if HAS_STATIC:
-        g = tl.load(STATIC)
+    """NVFP4 K16 block scale of a block with absolute maximum ``amax`` under
+    the global scale ``gs``, for every NVFP4 quantizer (activations, KV
+    cache), as ``(E4M3 byte, its FP32 value)``, round to nearest even:
+
+    - default: ``e4m3(clamp((amax * float32(1/6)) * gs, 0, 448))``, the
+      fake-quant reference as it runs on CUDA (its division by the Python
+      scalar 6.0 is a multiply by the FP32 reciprocal there). A block whose
+      scale rounds to 0 quantizes to +0 codes.
+    - ``TRAINING`` (``ET_CUDA_NVFP4_SCALE_CONVENTION=training``, diagnostic):
+      ``e4m3(clamp((amax * gs) * float32(1/6), 2**-9, 448))``. The orders
+      differ at E4M3 ties: amax 3.125 at gs 768 gives 416 by default, 384 here.
+
+    The torch twin is ``nvfp4_tensor.nvfp4_block_scale_reference``."""
+    if TRAINING:
+        raw = tl.maximum((amax * gs) * _SIXTH, _MIN_BLOCK_SCALE)
     else:
-        k = tl.arange(0, BK)
-        x = tl.load(X + row * K + k, k < K, 0).to(tl.float32)
-        g = tl.max(tl.abs(x), 0) / (448.0 * 6.0)
-    tl.store(G + row, tl.where(g > 0, g, 1.0))
+        raw = tl.maximum((amax * _SIXTH) * gs, 0.0)
+    scale = _e4m3_encode_nonneg(tl.minimum(raw, 448.0), NATIVE_E4M3)
+    return scale, _e4m3_to_f32(scale, NATIVE_E4M3)
 
 
 @triton.jit
-def _activation(X, G, Q, S, M, K: tl.constexpr, BG: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    group = tl.program_id(1) * BG + tl.arange(0, BG)
-    k = group[:, None] * 16 + tl.arange(0, 16)[None, :]
-    x = tl.load(X + row * K + k, k < K, 0).to(tl.float32)
-    g = tl.load(G + row)
-    scale = (tl.max(tl.abs(x), 1) / (6.0 * g)).to(tl.float8e4nv)
-    sf = scale.to(tl.float32)
-    v = x / tl.where(sf[:, None] > 0, sf[:, None] * g, 1.0)
-    a = tl.abs(v)
-    # Round E2M1 to nearest, ties to even; saturation at 6.
-    c = tl.where(a > 0.25, 1, 0)
-    c = tl.where(a >= 0.75, 2, c)
-    c = tl.where(a > 1.25, 3, c)
-    c = tl.where(a >= 1.75, 4, c)
-    c = tl.where(a > 2.5, 5, c)
-    c = tl.where(a >= 3.5, 6, c)
-    c = tl.where(a > 5.0, 7, c)
-    c = (c | tl.where(v < 0, 8, 0)).to(tl.uint8)
-    pairs = tl.reshape(c, (BG, 8, 2))
-    lo, hi = tl.split(pairs)
-    q = lo | (hi << 4)
-    tl.store(
-        Q + row * (K // 2) + group[:, None] * 8 + tl.arange(0, 8)[None, :],
-        q,
-        group[:, None] < K // 16,
+def _block_scale_values(
+    x, block_max, gs, NATIVE_E4M3: tl.constexpr, TRAINING: tl.constexpr = False
+):
+    """K16 E4M3 block scale bytes ``bs`` of ``x`` for the global scale ``gs``
+    (``_nvfp4_block_scale``) and the values to round to E2M1, ``x * (gs /
+    bs)`` with ``gs / bs`` an IEEE division, +0 where ``bs`` is 0, as the
+    reference."""
+    scale, sf = _nvfp4_block_scale(block_max, gs, NATIVE_E4M3, TRAINING)
+    safe = tl.where(sf != 0, sf, 1.0)
+    return scale, tl.where(sf[:, None] != 0, x * tl.div_rn(gs, safe)[:, None], 0.0)
+
+
+@triton.jit
+def _e2m1_round(v, NATIVE_FP4: tl.constexpr):
+    """E2M1 codes (sign from the sign bit, so -0 is code 8; NaN -> 0) of
+    ``v``, round to nearest even with saturation at 6, packed two per byte
+    along the last axis, low nibble first."""
+    lo, hi = tl.split(tl.reshape(v, (v.shape[0], v.shape[1] // 2, 2)))
+    if NATIVE_FP4:
+        lo = tl.where(lo == lo, lo, 0.0)
+        hi = tl.where(hi == hi, hi, 0.0)
+        return tl.inline_asm_elementwise(
+            "{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp,0,0,0}; }",
+            constraints="=r,f,f",
+            args=[lo, hi],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        ).to(tl.uint8)
+    else:
+        a = tl.abs(v)
+        c = tl.where(a > 0.25, 1, 0)
+        c = tl.where(a >= 0.75, 2, c)
+        c = tl.where(a > 1.25, 3, c)
+        c = tl.where(a >= 1.75, 4, c)
+        c = tl.where(a > 2.5, 5, c)
+        c = tl.where(a >= 3.5, 6, c)
+        c = tl.where(a > 5.0, 7, c)
+        sign = ((v.to(tl.uint32, bitcast=True) >> 28) & 8).to(tl.int32)
+        c = tl.where(v == v, c | sign, 0).to(tl.uint8)
+        lo, hi = tl.split(tl.reshape(c, (v.shape[0], v.shape[1] // 2, 2)))
+        return lo | (hi << 4)
+
+
+@torch._dynamo.assume_constant_result
+def _has_native_e4m3():
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() >= (8, 9)
     )
-    tl.store(
-        S + row * (K // 16) + group, scale.to(tl.uint8, bitcast=True), group < K // 16
-    )
+
+
+@triton.jit
+def _e4m3_to_f32(b, NATIVE_E4M3: tl.constexpr):
+    """E4M3 bytes to FP32: native on SM89+, else built bit-exactly in integer
+    math (no FP32 denormal arithmetic); 0x7F/0xFF decode to NaN either way."""
+    if NATIVE_E4M3:
+        return b.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    else:
+        u = b.to(tl.int32)
+        e = (u >> 3) & 15
+        normal = (((u & 0x7F) << 20) + (120 << 23)).to(tl.float32, bitcast=True)
+        mag = tl.where(e == 0, (u & 7).to(tl.float32) * 0.001953125, normal)
+        nan = tl.full(mag.shape, 0x7FC00000, tl.int32).to(tl.float32, bitcast=True)
+        mag = tl.where((u & 0x7F) == 0x7F, nan, mag)
+        # OR the sign bit in: float negation of +0 does not yield -0 here.
+        sign = (u & 0x80) << 24
+        return (mag.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _e4m3_encode_nonneg(x, NATIVE_E4M3: tl.constexpr):
+    """Non-negative FP32 -> E4M3 byte as ``cvt.rn.satfinite``: round to nearest
+    even (subnormals included), saturating at 448, NaN -> 0x7F. Software below
+    SM89, bit-exact with the native conversion."""
+    if NATIVE_E4M3:
+        return x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    else:
+        u = x.to(tl.uint32, bitcast=True)
+        normal = ((u + 0x7FFFF + ((u >> 20) & 1)) >> 20).to(tl.int32) - (120 << 3)
+        sub = libdevice.rint(x * 512.0).to(tl.int32)
+        code = tl.minimum(tl.where(x < 0.015625, sub, normal), 0x7E)
+        return tl.where(x == x, code, 0x7F).to(tl.uint8)
 
 
 @torch._dynamo.assume_constant_result
@@ -204,7 +294,7 @@ def _has_native_fp4_conversion():
 
 @triton.autotune(
     configs=[triton.Config({}, num_warps=w) for w in (4, 8, 16)],
-    key=["M", "K", "HAS_STATIC"],
+    key=["M", "K", "HAS_STATIC", "QDQ", "NATIVE_FP4", "NATIVE_E4M3"],
     do_bench=autotune_do_bench,
 )
 @triton.jit
@@ -218,43 +308,51 @@ def _fused_activation(
     K: tl.constexpr,
     HAS_STATIC: tl.constexpr,
     BK: tl.constexpr,
+    QDQ: tl.constexpr = False,
+    NATIVE_FP4: tl.constexpr = False,
+    NATIVE_E4M3: tl.constexpr = False,
+    TRAINING: tl.constexpr = False,
+    FOLD_GS: tl.constexpr = False,
 ):
-    # One row load supplies both global amax and K16 scales. The native
-    # conversion packs two E2M1 values in one instruction, low nibble first.
+    """One row per program: the global scale and the K16 scales from one
+    load. The global scale ``gs`` is ``1 / STATIC`` (IEEE) with a static
+    scale, else ``(1 / max(row_amax, 1e-12)) * 2688`` per row, as the
+    reference's per-token quantizer. Stores packed codes (Q) and scale bytes
+    (S), or with ``QDQ`` the dequantized values ``e2m1 * block scale`` to Q
+    (exact in BF16/FP16; the global scale is not folded in). G gets the
+    decode multiplier ``1 / gs`` (IEEE) either way."""
     row = tl.program_id(0).to(tl.int64)
     group = tl.arange(0, BK // 16)
     idx = group[:, None] * 16 + tl.arange(0, 16)[None, :]
     x = tl.load(X + row * K + idx, idx < K, 0).to(tl.float32)
+    x = tl.where(x == x, x, 0.0)
     block_max = tl.max(tl.abs(x), 1)
     if HAS_STATIC:
-        g = tl.load(STATIC)
+        gs = tl.div_rn(1.0, tl.load(STATIC))
     else:
-        g = tl.max(block_max, 0) / (448.0 * 6.0)
-    g = tl.where(g > 0, g, 1.0)
-    sf = (block_max / (6.0 * g)).to(tl.float8e4nv)
-    v = x / tl.where(
-        sf.to(tl.float32)[:, None] > 0, sf.to(tl.float32)[:, None] * g, 1.0
-    )
-    # Match the software threshold quantizer for signed zero and NaN.
-    v = tl.where((v == v) & (v != 0), v, 0.0)
-    lo, hi = tl.split(tl.reshape(v, (BK // 16, 8, 2)))
-    packed = tl.inline_asm_elementwise(
-        "{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp,0,0,0}; }",
-        constraints="=r,f,f",
-        args=[lo, hi],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    ).to(tl.uint8)
-    tl.store(
-        Q + row * (K // 2) + group[:, None] * 8 + tl.arange(0, 8)[None, :],
-        packed,
-        group[:, None] < K // 16,
-    )
-    tl.store(
-        S + row * (K // 16) + group, sf.to(tl.uint8, bitcast=True), group < K // 16
-    )
-    tl.store(G + row, g)
+        # The reference's nan_to_num maps an Inf row amax to FLT_MAX.
+        amax = tl.minimum(tl.max(block_max, 0), 3.4028234663852886e38)
+        gs = tl.div_rn(1.0, tl.maximum(amax, 1e-12)) * 2688.0
+    sf, v = _block_scale_values(x, block_max, gs, NATIVE_E4M3, TRAINING)
+    packed = _e2m1_round(v, NATIVE_FP4)
+    if QDQ:
+        scale = _e4m3_to_f32(sf, NATIVE_E4M3)
+        if FOLD_GS:
+            # The reference's dequantized value e2m1 * fl(bs / gs), rounded
+            # once to the output dtype.
+            scale = tl.div_rn(scale, gs)
+        scale = scale[:, None]
+        y = tl.join(_fp4(packed & 15) * scale, _fp4(packed >> 4) * scale)
+        y = tl.reshape(y, (BK // 16, 16))
+        tl.store(Q + row * K + idx, y.to(Q.dtype.element_ty), idx < K)
+    else:
+        tl.store(
+            Q + row * (K // 2) + group[:, None] * 8 + tl.arange(0, 8)[None, :],
+            packed,
+            group[:, None] < K // 16,
+        )
+        tl.store(S + row * (K // 16) + group, sf, group < K // 16)
+    tl.store(G + row, tl.div_rn(1.0, gs))
 
 
 @triton_op("triton::nvfp4_quantize_activation", mutates_args={})
@@ -263,38 +361,85 @@ def nvfp4_quantize_activation(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``static_scale``: an optional one-element float32 activation global
     scale, read by the kernels at run time (``None``: per-row dynamic)."""
+    _check_activation(x, static_scale)
+    return _quantize_activation(x, static_scale)
+
+
+def _check_activation(x, static_scale):
+    if x.dim() != 2:
+        raise ValueError("NVFP4 activation must be 2-D")
     if x.shape[1] % 16:
         raise ValueError("NVFP4 activation K must be divisible by 16")
     if not x.is_contiguous():
         raise ValueError("NVFP4 activation must be contiguous")
+    if not x.dtype.is_floating_point:
+        raise ValueError(f"NVFP4 activation must be floating point, got {x.dtype}")
     _check_static_scale(static_scale, x)
-    return _quantize_activation(x, static_scale)
+
+
+def _launch_activation(x, static_scale, q, s, fold_global_scale=False):
+    m, k = x.shape
+    g = torch.empty((m,), device=x.device, dtype=torch.float32)
+    has_static = static_scale is not None
+    launch_nvfp4_kernel(
+        _fused_activation,
+        (m,),
+        (
+            x,
+            q,
+            s,
+            g,
+            static_scale if has_static else g,
+            m,
+            k,
+            has_static,
+            triton.next_power_of_2(k),
+        ),
+        5,
+        QDQ=q.dtype != torch.uint8,
+        NATIVE_FP4=_has_native_fp4_conversion(),
+        NATIVE_E4M3=_has_native_e4m3(),
+        TRAINING=nvfp4_training_scale_convention(),
+        FOLD_GS=fold_global_scale,
+    )
+    return g
 
 
 def _quantize_activation(x, static_scale):
-    # Unchecked: the public ops validate once at entry, and launch timing
-    # calls this on random stand-ins whose values mean nothing.
+    """NVFP4 activations ``(codes [M, K/2], E4M3 scales [M, K/16], g [M])``.
+    Unchecked: the public ops validate once at entry, and launch timing calls
+    this on random stand-ins whose values mean nothing."""
     m, k = x.shape
     q = torch.empty((m, k // 2), device=x.device, dtype=torch.uint8)
     s = torch.empty((m, k // 16), device=x.device, dtype=torch.uint8)
-    g = torch.empty((m,), device=x.device, dtype=torch.float32)
-    has_static = static_scale is not None
-    static = static_scale if has_static else g
-    if _has_native_fp4_conversion():
-        launch_nvfp4_kernel(
-            _fused_activation,
-            (m,),
-            (x, q, s, g, static, m, k, has_static, triton.next_power_of_2(k)),
-            5,
-        )
-    else:
-        wrap_triton(_row_scale)[(m,)](
-            x, g, static, m, k, has_static, triton.next_power_of_2(k)
-        )
-        wrap_triton(_activation)[(m, triton.cdiv(k // 16, 32))](
-            x, g, q, s, m, k, 32, num_warps=4
-        )
-    return q, s, g
+    return q, s, _launch_activation(x, static_scale, q, s)
+
+
+def _qdq_activation(x, static_scale, fold_global_scale=False):
+    """The same NVFP4 activations as ``_quantize_activation``, dequantized
+    without the row global scale: ``(y [M, K], g [M])`` with ``y`` in x's
+    dtype (BF16 for FP32 inputs), every value ``e2m1 * block scale`` exactly.
+    With ``fold_global_scale``, ``y`` is the reference's dequantized
+    activation ``e2m1 * fl(block scale / gs)`` rounded once to that dtype
+    (``g`` is still returned, for information). Unchecked, like
+    ``_quantize_activation``."""
+    dtype = torch.bfloat16 if x.dtype == torch.float32 else x.dtype
+    y = torch.empty(x.shape, device=x.device, dtype=dtype)
+    return y, _launch_activation(x, static_scale, y, y, fold_global_scale)
+
+
+@triton_op("triton::nvfp4_act_qdq", mutates_args={})
+def nvfp4_act_qdq(
+    x: torch.Tensor,
+    static_scale: torch.Tensor | None = None,
+    fold_global_scale: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """NVFP4-quantized activations as ``(y, g)``: ``y * g[:, None]`` are the
+    NVFP4 activation values, ``y`` exact in its 16-bit dtype; with
+    ``fold_global_scale`` ``y`` is ``e2m1 * fl(bs / gs)`` rounded to that
+    dtype, the dequantized activation a fake-quantized reference computes."""
+    _check_activation(x, static_scale)
+    return _qdq_activation(x, static_scale, fold_global_scale)
 
 
 _SMALL_M_CONFIGS = [
@@ -493,9 +638,23 @@ def _w4a4(
         pts = tl.load(PTS + n, n < N, 0)[None, :]
     else:
         pts = tl.load(PTS)
-    value = acc if SPLIT_K > 1 else acc * g[:, None] * pts
+    value = acc if SPLIT_K > 1 else _global_scale(acc, g[:, None], pts)
     offsets, _ = _partial_offsets(split, m[:, None] * N + n[None, :], M, N)
     tl.store(C + offsets, value, (m[:, None] < M) & (n[None, :] < N))
+
+
+@triton.jit
+def _global_scale(acc, g, pts):
+    """acc * (g * pts): the activation and weight global scales combined in
+    FP32 first, as vLLM's NVFP4 GEMM alpha. Unsplit epilogues and split-K
+    reducers both scale here, so the split count cannot change the result.
+    Only where g * pts itself leaves FP32's normal range do the two scales
+    apply one at a time."""
+    s = g * pts
+    normal = (tl.abs(s) >= 1.1754943508222875e-38) & (
+        tl.abs(s) <= 3.4028234663852886e38
+    )
+    return tl.where(normal, acc * s, acc * g * pts)
 
 
 @triton.jit
@@ -527,7 +686,7 @@ def _reduce_partials(
             pts = tl.load(PTS + index % N, index < plane, 0)
         else:
             pts = tl.load(PTS)
-        value *= tl.load(G + index // N, index < plane, 0) * pts
+        value = _global_scale(value, tl.load(G + index // N, index < plane, 0), pts)
     tl.store(Y + index, value, index < plane)
 
 
@@ -575,12 +734,11 @@ _launch_w4a4 = autotune_launch_param(
     "split_k",
     SPLIT_K_CANDIDATES,
     candidate_prepass=_compile_every_candidate_at_once,
-    do_bench=nvfp4_launch_bench,
 )(_launch_w4a4_impl)
 
 
-@triton_op("triton::nvfp4_w4a4", mutates_args={})
-def nvfp4_w4a4(
+@triton_op("triton::nvfp4_nvfp4_gemm", mutates_args={})
+def nvfp4_nvfp4_gemm(
     x: torch.Tensor,
     qdata: torch.Tensor,
     scale: torch.Tensor,
@@ -588,6 +746,7 @@ def nvfp4_w4a4(
     static_scale: torch.Tensor | None = None,
     split_k: int = -1,
     output_dtype: torch.dtype | None = None,
+    global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_static_scale(static_scale, x)

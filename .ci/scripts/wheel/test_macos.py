@@ -23,6 +23,7 @@ if __name__ == "__main__":
         test_clean_install.run_tests(Path(work_dir))
 
     test_base.test_cmsis_nn_install()
+    test_base.test_esp_nn_scratch_install()
 
     # The wheel ships the runtime, the kernels, the delegate, the thread pool and
     # the profiler as separate libraries here too, so check that each has exactly

@@ -6,6 +6,8 @@
 
 import io
 import math
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -36,6 +38,29 @@ def test_from_exportable_matches_portable_dequantize(use_per_tensor_scale):
     assert torch.equal(
         packed.dequantize(torch.float32), w.dequantize(output_dtype=torch.float32)
     )
+
+
+def test_importing_the_backend_leaves_cuda_uninitialized():
+    """A process that imports the CUDA backend can still fork CUDA workers.
+    Without a GPU, any device query made at import fails instead."""
+    from executorch.export.utils import is_fbcode
+
+    if is_fbcode():
+        pytest.skip("a Buck test's child interpreter cannot import executorch")
+    script = (
+        "import torch\n"
+        "if not torch.cuda.is_available():\n"
+        "    def refuse():\n"
+        "        raise RuntimeError('CUDA initialized at import')\n"
+        "    torch.cuda.is_available = lambda: True\n"
+        "    torch.cuda._lazy_init = refuse\n"
+        "import executorch.backends.cuda.cuda_backend\n"
+        "assert not torch.cuda.is_initialized()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
 
 
 @pytest.mark.parametrize("row_scales", [False, True])
@@ -82,7 +107,7 @@ def test_fusion_rejects_incompatible_weights():
     float_b = CudaNVFP4Tensor(
         b.qdata, b.scale, b.per_tensor_scale, orig_dtype=torch.float32
     )
-    for weights in ([], [a, k_mismatch], [a, float_b]):
+    for weights in ([], [a, k_mismatch], [a, float_b], [a, a.to("meta")]):
         with pytest.raises(ValueError, match="CUDA NVFP4 fusion"):
             CudaNVFP4Tensor.fuse_along_output(weights)
     with pytest.raises(TypeError, match="CUDA NVFP4 fusion"):
@@ -95,6 +120,39 @@ def test_to_meta_keeps_layout():
     assert meta.device.type == "meta"
     assert meta.qdata.device.type == "meta" and meta.scale.device.type == "meta"
     assert meta.shape == w.shape and meta.unit_scale
+
+
+def test_reloading_the_source_cannot_make_unit_scale_stale():
+    torch.manual_seed(0)
+    source = torch.nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+    quantize_(source, ExportableNVFP4Config(use_per_tensor_scale=False))
+    other = torch.nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+    quantize_(other, ExportableNVFP4Config(use_per_tensor_scale=True))
+    packed = CudaNVFP4Tensor.from_exportable(source.weight)
+    assert packed.unit_scale
+    source.load_state_dict(other.state_dict())
+    assert not torch.equal(source.weight.per_tensor_scale, torch.ones(()))
+    assert torch.equal(packed.per_tensor_scale, torch.ones((1, 1)))
+
+
+def test_reloading_the_source_cannot_change_the_packed_scales():
+    torch.manual_seed(0)
+    source = torch.nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+    quantize_(source, ExportableNVFP4Config())
+    w = source.weight
+    packed = CudaNVFP4Tensor.from_exportable(w)
+    scale, expected = packed.scale.clone(), packed.dequantize()
+    nan_scale = w.scale.clone()
+    nan_scale[3, 1] = 0x7F
+    reloaded = ExportableNVFP4Tensor(
+        w.qdata.clone(), nan_scale, w.per_tensor_scale, w.block_size, w.orig_dtype
+    )
+    source.load_state_dict({"weight": reloaded})
+    assert source.weight.scale[3, 1] == 0x7F
+    # qdata stays shared (no weight-sized copy); the checked scales do not.
+    assert packed.qdata.data_ptr() == source.weight.qdata.data_ptr()
+    assert torch.equal(packed.scale, scale)
+    assert torch.equal(packed.dequantize(), expected)
 
 
 def test_meta_and_fake_weights_check_a_number_scale_but_not_tensor_values():
@@ -122,6 +180,14 @@ def test_meta_and_fake_weights_check_a_number_scale_but_not_tensor_values():
     )
     with pytest.raises(ValueError, match="finite and positive"):
         CudaNVFP4Tensor.from_exportable(meta_portable)
+
+
+def test_number_scales_follow_fake_weights_outside_the_mode():
+    w = shards(192)[0]
+    mode = FakeTensorMode()
+    fake = tuple(mode.from_tensor(t) for t in (w.qdata, w.scale, w.per_tensor_scale))
+    packed = CudaNVFP4Tensor(*fake, act_per_tensor_scale=0.5, global_scale=2.0)
+    assert is_fake(packed.act_per_tensor_scale) and is_fake(packed.global_scale)
 
 
 def test_activation_scale_is_a_scalar_tensor():
@@ -158,10 +224,12 @@ def test_activation_scale_is_a_scalar_tensor():
         math.inf,
         math.nan,
         1e39,
+        1e-39,
         torch.tensor(0.0),
         torch.tensor(-1.0),
         torch.tensor(math.inf),
         torch.tensor(math.nan),
+        torch.tensor(1e-39),
         torch.ones(2),
         torch.ones(1, dtype=torch.bfloat16),
         torch.ones(1, device="meta"),
@@ -283,6 +351,7 @@ def test_dequantize_low_nibble_first(row_scales):
         "global_scale",
         "global_scale_dtype",
         "device",
+        "scale_device",
         "k_multiple",
         "orig_dtype",
     ],
@@ -307,6 +376,8 @@ def test_invalid_layout_rejected(invalid):
         pts = torch.ones(1, dtype=torch.float64)
     elif invalid == "device":
         pts = torch.ones(1, device="meta")
+    elif invalid == "scale_device":
+        s = s.to("meta")
     elif invalid == "k_multiple":
         q = torch.zeros((2, 12), dtype=torch.uint8)
     elif invalid == "orig_dtype":
@@ -315,3 +386,126 @@ def test_invalid_layout_rejected(invalid):
         pts = torch.ones(3)
     with pytest.raises(ValueError, match="NVFP4"):
         CudaNVFP4Tensor(q, s, pts, block_size=block, orig_dtype=orig_dtype)
+
+
+def test_act_dtype_is_validated_preserved_and_serialized():
+    w = shards(192)[0]
+    assert w.act_dtype == "nvfp4"
+    with pytest.raises(ValueError, match="act_dtype"):
+        w.with_act_dtype("fp4")
+    bf16 = w.with_act_dtype("bf16")
+    assert bf16.act_dtype == "bf16" and torch.equal(bf16.qdata, w.qdata)
+    assert bf16.to(dtype=torch.float16).act_dtype == "bf16"
+    assert CudaNVFP4Tensor.fuse_along_output([bf16, bf16]).act_dtype == "bf16"
+    with pytest.raises(ValueError, match="activation dtype"):
+        CudaNVFP4Tensor.fuse_along_output([w, bf16])
+    stream = io.BytesIO()
+    torch.save(bf16, stream)
+    stream.seek(0)
+    assert torch.load(stream, weights_only=True).act_dtype == "bf16"
+    with FakeTensorMode() as mode:
+        assert mode.from_tensor(bf16).act_dtype == "bf16"
+
+
+def _gs_case(n=64, k=256, seed=0):
+    """Random codes and scale bytes with a global scale whose two decode
+    orders (``s / gs`` and ``s * (1 / gs)``) differ in some BF16 weights."""
+    g = torch.Generator().manual_seed(seed)
+    q = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=g)
+    s = torch.randint(0x08, 0x7E, (n, k // 16), dtype=torch.uint8, generator=g)
+    # gs = 2688 / 0.370166: block scale byte 5 decodes differently in the two
+    # orders (rare for random scales; common in fake-quantized checkpoints,
+    # whose weights sit exactly on the s / gs grid).
+    gs = torch.tensor(0x45E2ECDA, dtype=torch.int32).view(torch.float32)
+    s[:, 0] = 5
+    pts = torch.ones(()) / gs
+    return q, s, gs, pts
+
+
+def _spec_decode(q, s, gs):
+    lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+        + [-0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+    )
+    codes = torch.stack((q & 15, q >> 4), -1).reshape(q.shape[0], -1).long()
+    sf = s.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
+    return (lut[codes] * (sf / torch.full_like(sf, float(gs)))).to(torch.bfloat16)
+
+
+def test_global_scale_decodes_in_the_spec_order():
+    q, s, gs, pts = _gs_case()
+    expected = _spec_decode(q, s, gs)
+    legacy = CudaNVFP4Tensor(q, s, pts.reshape(1)).dequantize(torch.bfloat16)
+    # The orders really differ here, so the test tells them apart.
+    assert not torch.equal(legacy.view(torch.int16), expected.view(torch.int16))
+    portable = ExportableNVFP4Tensor(
+        q.view(torch.uint32), s, pts, 16, torch.bfloat16, global_scale=float(gs)
+    )
+    assert portable.global_scale == float(gs)
+    assert torch.equal(
+        portable.dequantize().view(torch.int16), expected.view(torch.int16)
+    )
+    moved = portable.to(dtype=torch.float16)
+    assert moved.global_scale == float(gs)
+    packed = CudaNVFP4Tensor.from_exportable(portable)
+    assert packed.global_scale.shape == (1, 1) and packed.global_scale.item() == float(
+        gs
+    )
+    actual = packed.dequantize(torch.bfloat16)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(packed.with_act_dtype("bf16").global_scale, packed.global_scale)
+    assert packed.to(dtype=torch.float16).global_scale.item() == float(gs)
+
+
+def test_global_scale_fusion_and_serialization():
+    q, s, gs, pts = _gs_case(32, 64)
+    a = CudaNVFP4Tensor(q, s, pts.reshape(1), global_scale=gs)
+    b = CudaNVFP4Tensor(q, s, pts.reshape(1), global_scale=gs * 2)
+    same = CudaNVFP4Tensor.fuse_along_output([a, a])
+    assert same.global_scale.shape == (1, 1)
+    rows = CudaNVFP4Tensor.fuse_along_output([a, b])
+    assert rows.global_scale.shape == (64,)
+    assert torch.equal(rows.global_scale[32:], (gs * 2).expand(32))
+    assert torch.equal(
+        rows.dequantize()[32:].view(torch.int16), b.dequantize().view(torch.int16)
+    )
+    with pytest.raises(ValueError, match="global scales"):
+        CudaNVFP4Tensor.fuse_along_output([a, CudaNVFP4Tensor(q, s, pts.reshape(1))])
+    stream = io.BytesIO()
+    torch.save(rows, stream)
+    stream.seek(0)
+    restored = torch.load(stream, weights_only=True)
+    assert torch.equal(restored.global_scale, rows.global_scale)
+    assert CudaNVFP4Tensor(q, s, pts.reshape(1)).global_scale is None
+    for bad in (0.0, float("inf"), [1.0, 2.0]):
+        with pytest.raises(ValueError):
+            ExportableNVFP4Tensor(
+                q.view(torch.uint32), s, pts, 16, torch.bfloat16, global_scale=bad
+            )
+
+
+def test_global_scale_range_and_unit_scale():
+    """Global scales outside [2**-104, 2**125], where the kernels' e4m3 / gs
+    decode is not exact, are rejected; a global scale other than 1 is never a
+    unit scale, whatever ``per_tensor_scale`` holds."""
+    q, s, _, pts = _gs_case()
+    for bad in (2.0**-105, 2.0**126, float("nan"), -1.0):
+        with pytest.raises(ValueError, match="2\\*\\*-104"):
+            ExportableNVFP4Tensor(
+                q.view(torch.uint32), s, pts, 16, torch.bfloat16, global_scale=bad
+            )
+        with pytest.raises(ValueError, match="2\\*\\*-104"):
+            CudaNVFP4Tensor(q, s, pts.reshape(1), global_scale=bad)
+        with pytest.raises(ValueError, match="2\\*\\*-104"):
+            CudaNVFP4Tensor(
+                q, s, pts.reshape(1), global_scale=torch.tensor([1.0, bad] * 32)
+            )
+    for edge in (2.0**-104, 2.0**125):
+        assert CudaNVFP4Tensor(q, s, pts.reshape(1), global_scale=edge).global_scale
+    one = torch.ones(())
+    s[:] = 0x38
+    for gs, unit in ((None, True), (1.0, True), (2.0, False)):
+        portable = ExportableNVFP4Tensor(
+            q.view(torch.uint32), s, one, 16, torch.bfloat16, global_scale=gs
+        )
+        assert CudaNVFP4Tensor.from_exportable(portable).unit_scale is unit

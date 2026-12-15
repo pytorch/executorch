@@ -43,6 +43,9 @@ from executorch.backends.arm._passes.fuse_quantized_activation_pass import (
     FuseQuantizedActivationPass,
 )
 from executorch.backends.arm._passes.insert_table_ops import TableOps
+from executorch.backends.arm._passes.narrow_integer_elementwise_pass import (
+    is_narrow_quantized_comparison,
+)
 from executorch.backends.arm._passes.prepare_gather_indices_pass import (
     is_safe_int32_to_int64_gather_boundary,
 )
@@ -679,7 +682,7 @@ def _negative_checks(
     )
 
     if tosa_spec.is_U55_subset:
-        checks.append(EthosU55NotSupported(reporter, tosa_spec))
+        checks.append(EthosU55NotSupported(reporter, tosa_spec, exported_program))
         checks.append(EthosU55ResizeCheck(reporter))
         checks.append(EthosU55ReverseCheck(reporter))
         checks.append(EthosU55UnfoldCopyCheck(reporter))
@@ -1192,6 +1195,15 @@ class CheckProperQuantization(OperatorSupportBase):
         and outputs.
 
         """
+        if (
+            node.target == exir_ops.edge.aten.clamp.Tensor
+            and any(n.target in DQ_OPS for n in node.all_input_nodes)
+            and not is_narrow_quantized_comparison(node)
+        ):
+            self.reporter.report_reject(
+                node, "Quantized tensor clamp requires matching narrow input scales."
+            )
+            return False
         output_quantized = False
         input_quantized = False
         if node.target not in self.targeted_ops:

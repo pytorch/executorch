@@ -269,8 +269,13 @@ class LowerDynamicW8A8LinearPass(ArmPass):
             )
             acc_b = self._new_node(
                 graph,
-                exir_ops.edge.tosa.MATMUL.default,
-                args=(x_b, w_b),
+                exir_ops.backend.tosa.MATMUL.default,
+                args=(
+                    x_b,
+                    w_b,
+                    0,
+                    0,
+                ),
                 from_node=node,
             )
             acc_b.meta[ARM_DYNAMIC_W8A8_LINEAR_META_KEY] = {
