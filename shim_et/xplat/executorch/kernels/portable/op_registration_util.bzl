@@ -439,6 +439,7 @@ ATEN_OPS = (
         name = "op_cat",
         deps = [
             "//executorch/kernels/portable/cpu/util:copy_ops_util",
+            "//executorch/kernels/portable/cpu/util:dtype_util",
         ],
     ),
     op_target(
@@ -629,6 +630,7 @@ ATEN_OPS = (
     op_target(
         name = "op_flip",
         deps = [
+            "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:reduce_util",
         ],
     ),

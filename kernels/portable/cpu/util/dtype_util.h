@@ -10,6 +10,8 @@
 
 #include <executorch/runtime/kernel/kernel_includes.h>
 
+#include <executorch/runtime/core/exec_aten/util/dtype_selection.h>
+
 namespace torch {
 namespace executor {
 namespace native {
@@ -322,6 +324,20 @@ enum class SupportedTensorDtypes {
   SAME_AS_COMPUTE,
   SAME_AS_COMMON,
 };
+
+namespace internal {
+
+template <uint64_t selected>
+struct DtypeSelection {
+  static constexpr uint64_t mask = selected;
+};
+
+} // namespace internal
+
+template <ET_OPERATOR_NAME_TYPE op_name>
+using DtypeSelection =
+    internal::DtypeSelection<::executorch::kernels::selected_tensor_dtypes(
+        op_name)>;
 
 namespace internal {
 

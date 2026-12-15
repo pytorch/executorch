@@ -75,6 +75,8 @@ def define_common_targets():
             name = "add_float",
             ops_dict = {
                 "aten::add.out": ["v1/6;0,1"],  # float
+                "aten::cat.out": ["v1/1;0,1"],  # char
+                "aten::flip.out": ["v1/5;0,1"],  # half
             },
         )
 
@@ -93,9 +95,16 @@ def define_common_targets():
 
         runtime.cxx_test(
             name = "dtype_selective_build_test",
-            srcs = ["dtype_selective_build_test.cpp"],
+            srcs = [
+                "dtype_selection_test.cpp",
+                "dtype_selective_build_test.cpp",
+            ],
             deps = [
                 ":add_float_lib",
+                ":add_float_lib_headers",
                 "//executorch/kernels/portable/cpu:scalar_utils",
+                "//executorch/kernels/portable/cpu/util:dtype_util",
+                "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
+                "//executorch/runtime/kernel:kernel_includes",
             ],
         )
