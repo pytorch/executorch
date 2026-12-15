@@ -24,7 +24,7 @@ from executorch.exir.backend.backend_details import ExportedProgram, PreprocessR
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.graph_module import contains_any_call_fn_target_op
 from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
-from torch.export.passes import move_to_device_pass
+from torch._subclasses.fake_tensor import FakeTensor
 
 
 class COMPILE_SPEC_KEYS(Enum):
@@ -52,6 +52,169 @@ def _checked_data_name(data_name: str) -> str:
             "with '.ptd', and avoid Windows device names such as NUL"
         )
     return data_name
+
+
+def _input_shapes(program: ExportedProgram) -> Dict[Any, Any]:
+    """Each symbol of the program's inputs, in their sizes, strides and SymInt
+    values: its shape environment, value range, replacement and the
+    environment's guard count."""
+    shapes = {}
+    for node in program.graph.nodes:
+        value = node.meta.get("val") if node.op == "placeholder" else None
+        if isinstance(value, FakeTensor):
+            shape_env = value.fake_mode.shape_env
+            exprs = [*value.shape, *value.stride()]
+        elif isinstance(value, torch.SymInt):
+            shape_env = value.node.shape_env
+            exprs = [value]
+        else:
+            continue
+        for expr in exprs:
+            if isinstance(expr, torch.SymInt):
+                for symbol in expr.node.expr.free_symbols:
+                    shapes[symbol] = (
+                        shape_env,
+                        shape_env.var_to_range[symbol],
+                        shape_env.replace(symbol),
+                        len(shape_env.guards),
+                    )
+    return shapes
+
+
+def _check_input_shapes(
+    before: Dict[Any, Any], describe: typing.Callable[[], str]
+) -> None:
+    """Fail, naming each change, if an input symbol in ``before`` narrowed its
+    range or gained a replacement, or its shape environment gained a guard,
+    since: the compiled method would keep it."""
+    changes = []
+    added = {}
+    for symbol, (shape_env, expected, replacement, guards) in before.items():
+        added[id(shape_env)] = shape_env.guards[guards:]
+        actual = shape_env.var_to_range[symbol]
+        if actual != expected:
+            changes.append(f"{symbol} narrowed from {expected} to {actual}")
+        if shape_env.replace(symbol) != replacement:
+            changes.append(f"{symbol} replaced by {shape_env.replace(symbol)}")
+    for guards in added.values():
+        changes += [f"guard {guard.expr}" for guard in guards]
+    if changes:
+        raise RuntimeError(
+            f"{describe()} specialized its dynamic input sizes: {'; '.join(changes)}"
+        )
+
+
+def move_graph_to_device(graph_module: torch.fx.GraphModule, location) -> None:
+    """Point the nodes' device arguments and ``meta["val"]`` at ``location``.
+
+    A fake value is rebuilt on ``location`` with its strides rather than
+    moved with ``.to``: ``_to_copy``'s meta kernel compares symbolic strides
+    and so adds guards to the program's shape environment. A placeholder that
+    is not dense at its size hints, such as an example input sliced from a
+    wider tensor, becomes dense in its dim order instead, the layout ExecuTorch
+    passes for it, as ``.to`` would have made it dense.
+    """
+    import torch.utils._pytree as pytree
+    from executorch.exir.tensor import dim_order_from_stride
+    from torch._prims_common import is_non_overlapping_and_dense_or_false
+    from torch.fx.experimental.symbolic_shapes import (
+        has_guarding_hint,
+        optimization_hint,
+    )
+
+    def move_value(value, placeholder):
+        if not isinstance(value, FakeTensor):
+            return value.to(location) if isinstance(value, torch.Tensor) else value
+        strides = [optimization_hint(stride, fallback=1) for stride in value.stride()]
+        keep_strides = (
+            not placeholder
+            or 0 in strides
+            or not all(map(has_guarding_hint, (*value.shape, *value.stride())))
+            or is_non_overlapping_and_dense_or_false(
+                torch.empty_strided(
+                    [optimization_hint(size, fallback=1) for size in value.shape],
+                    strides,
+                    device="meta",
+                )
+            )
+        )
+        with value.fake_mode:
+            if keep_strides:
+                return torch.empty_strided(
+                    value.size(),
+                    value.stride(),
+                    dtype=value.dtype,
+                    device=location,
+                    requires_grad=value.requires_grad,
+                )
+            return torch.empty_permuted(
+                value.size(),
+                dim_order_from_stride(tuple(strides)),
+                dtype=value.dtype,
+                device=location,
+                requires_grad=value.requires_grad,
+            )
+
+    for module in graph_module.modules():
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        for node in module.graph.nodes:
+            if "device" in node.kwargs:
+                node.kwargs = {**node.kwargs, "device": location}
+            if node.op == "call_function" and node.target is torch.ops.aten.to.device:
+                args = list(node.args)
+                args[1] = location
+                node.args = tuple(args)
+            node.meta["val"] = pytree.tree_map(
+                lambda value: move_value(value, node.op == "placeholder"),
+                node.meta.get("val"),
+            )
+
+
+def move_exported_program(
+    program: ExportedProgram,
+    location: str,
+    move_tensor: Optional[typing.Callable[[str, torch.Tensor], torch.Tensor]] = None,
+) -> ExportedProgram:
+    """Move ``program`` to ``location`` in place, as
+    ``torch.export.passes.move_to_device_pass`` does, without guarding its
+    dynamic sizes.
+
+    That pass moves each node's fake ``meta["val"]`` with ``.to``, which
+    guards the program's dynamic sizes; a guard can narrow a size's range or
+    pin it to one value, which the compiled method then keeps. Here the nodes
+    move through ``move_graph_to_device``. ``move_tensor(name, tensor)`` moves
+    each state-dict and constant tensor; it defaults to ``tensor.to(location)``.
+    """
+    import torch.utils._pytree as pytree
+
+    move = move_tensor or (lambda name, tensor: tensor.to(location))
+    for name, tensor in program.state_dict.items():
+        moved = move(name, tensor)
+        program._state_dict[name] = (
+            torch.nn.Parameter(moved, tensor.requires_grad)
+            if isinstance(tensor, torch.nn.Parameter)
+            else moved
+        )
+    for name, value in program.constants.items():
+        if isinstance(value, torch.Tensor):
+            program._constants[name] = move(name, value)
+    if program.example_inputs is not None:
+        args, kwargs = program.example_inputs
+        program._example_inputs = (
+            pytree.tree_map_only(torch.Tensor, lambda t: t.to(location), args),
+            pytree.tree_map_only(torch.Tensor, lambda t: t.to(location), kwargs),
+        )
+
+    move_graph_to_device(program.graph_module, location)
+    try:
+        program.graph_module.recompile()
+    except SyntaxError:
+        # As in move_to_device_pass: some graphs run only through
+        # torch.fx.Interpreter.
+        pass
+    program.validate()
+    return program
 
 
 def _written_buffer_options(program: ExportedProgram) -> Dict[str, Any]:
@@ -186,10 +349,10 @@ class AotiBackend(ABC):
         """Move the exported program to the target device for compilation.
 
         Default implementation moves everything (params, buffers, constants) via
-        ``move_to_device_pass``. Concrete backends may override to keep large
+        ``move_exported_program``. Concrete backends may override to keep large
         non-parameter tensors off the device during a low-memory export.
         """
-        return move_to_device_pass(edge_program, device)
+        return move_exported_program(edge_program, device)
 
     @classmethod
     def release_moved_tensors(
@@ -197,7 +360,7 @@ class AotiBackend(ABC):
         device_edge_program: ExportedProgram,
         compile_specs: List[CompileSpec],
     ) -> None:
-        """Release device memory held by tensors that ``move_to_device_pass``
+        """Release device memory held by tensors that ``move_program_to_device``
         placed on the target device.
 
         Called at the end of ``preprocess`` so that the next ``preprocess``
@@ -347,6 +510,7 @@ class AotiBackend(ABC):
         decomposition_table = cls.get_decomposition_table()
         options = cls.get_aoti_compile_options(compile_specs)
         options.update(_written_buffer_options(edge_program))
+        input_shapes = _input_shapes(edge_program)
 
         # Move the edge_program to the target device. Routed through a hook so
         # backends can keep large non-parameter tensors (e.g. KV-cache buffers)
@@ -379,6 +543,11 @@ class AotiBackend(ABC):
                 decomposition_table
             )
 
+        _check_input_shapes(
+            input_shapes,
+            lambda: f"Preparing {cls.method_name_from_compile_specs(compile_specs)} "
+            f"for {device_name}",
+        )
         edge_program_module = device_edge_program.module()
 
         # Grab all input placeholders from the graph
@@ -455,7 +624,7 @@ class AotiBackend(ABC):
         # Clean up the generated files
         os.remove(so_path)
 
-        # Release device memory held by tensors that ``move_to_device_pass``
+        # Release device memory held by tensors that ``move_program_to_device``
         # placed on the target device. Default impl is a no-op; concrete
         # backends (e.g. CudaBackend) override this to free GPU memory before
         # the next preprocess call (e.g. for the next method).

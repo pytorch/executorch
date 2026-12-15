@@ -764,6 +764,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
 
     def _assert_decoder_outputs(self, program, with_draft):
         from executorch.exir.scalar_type import ScalarType
+        from executorch.exir.schema import TensorShapeDynamism
 
         plans = {plan.name: plan for plan in program.executorch_program.execution_plan}
         for name, width in (
@@ -776,6 +777,14 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 taps = plan.values[plan.outputs[1]].val
                 self.assertEqual(tuple(taps.sizes), (1, width, 2 * CONFIG.dim))
                 self.assertEqual(taps.scalar_type, ScalarType.BFLOAT16)
+        if with_draft:
+            # The candidates follow the proposal count the runtime asks for.
+            draft = plans["draft_forward"]
+            for output in draft.outputs:
+                self.assertNotEqual(
+                    draft.values[output].val.shape_dynamism,
+                    TensorShapeDynamism.STATIC,
+                )
 
     @staticmethod
     def _export(out, with_draft, *, serving=False):
