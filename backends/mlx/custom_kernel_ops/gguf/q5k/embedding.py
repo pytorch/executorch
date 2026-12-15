@@ -47,7 +47,11 @@ from torch.fx.node import Node
 _Q5K_EMBED_SOURCE = """
     const uint j = thread_position_in_grid.x;       // 0..K-1
     const uint r = thread_position_in_grid.y;       // gathered row
-    const int  row = (int) indices[r];
+    const long row = (long) indices[r];
+    if (row < 0 || row >= V) {
+        out[r * (uint)K + j] = (OutT)0;
+        return;
+    }
     const int  nb  = K / QK_K;
     device const block_q5_K * blk =
         ((device const block_q5_K *) weight) + (uint)row * nb + (j / QK_K);
@@ -75,8 +79,9 @@ def _emit_embedding_fused(
             f"gguf q5k embedding: weight must be 2-D (vocab, row_bytes); got "
             f"shape {tuple(weight_meta.shape)}"
         )
+    vocab = weight_meta.shape[0]
     row_bytes = weight_meta.shape[1]
-    if not isinstance(row_bytes, int):
+    if not isinstance(vocab, int) or not isinstance(row_bytes, int):
         raise NotImplementedError(
             "gguf q5k embedding: weight shape must be statically known"
         )
@@ -115,9 +120,9 @@ def _emit_embedding_fused(
             output_shapes_flat=out_shape_flat,
             output_shape_lengths=[len(out_shape_flat)],
             output_dtypes=[out_dtype_int],
-            template_arg_names=["OutT", "K"],
-            template_arg_kinds=[2, 0],  # dtype, int
-            template_arg_values=[out_dtype_int, K],
+            template_arg_names=["OutT", "K", "V"],
+            template_arg_kinds=[2, 0, 0],  # dtype, int, int
+            template_arg_values=[out_dtype_int, K, vocab],
         )
     )
 

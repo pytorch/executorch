@@ -6,7 +6,7 @@
 
 """Tests for CUDA-graph autotune timing (autotune/cuda_graph_timing.py).
 
-python -m pytest backends/cuda/tests/test_cuda_graph_timing.py -v
+    python -m pytest backends/cuda/tests/test_cuda_graph_timing.py -v
 """
 
 import contextlib
@@ -155,10 +155,9 @@ class CudaGraphTimingTest(unittest.TestCase):
                     raise torch.OutOfMemoryError("simulated")
 
                 y = torch.zeros(16, device="cuda")
-                with (
-                    mock.patch.object(cgt, "time_with_cuda_graph_us", side_effect=oom),
-                    mock.patch.object(cgt, "_restore_storage", side_effect=restore),
-                ):
+                with mock.patch.object(
+                    cgt, "time_with_cuda_graph_us", side_effect=oom
+                ), mock.patch.object(cgt, "_restore_storage", side_effect=restore):
                     with self.assertRaises(cgt.ParkedTensorsNotRestored):
                         with cgt.cuda_graph_timing(
                             offload=lambda weights=weights, other=other: [
@@ -366,10 +365,9 @@ class SaturatedCpuExportTest(unittest.TestCase):
     def test_autotune_picks_stay_right_while_the_cpu_is_saturated(self) -> None:
         patched = []
         # Every export must autotune from scratch rather than reuse picks.
-        with (
-            torch.compiler.config.patch(force_disable_caches=True),
-            SaturatedCpu() as cpu,
-        ):
+        with torch.compiler.config.patch(
+            force_disable_caches=True
+        ), SaturatedCpu() as cpu:
             with record_autotune_picks(cpu, patched):
                 _export_and_lower([])
         print("CUDA-graph timing:", summarize(patched))
