@@ -108,3 +108,37 @@ def define_common_targets():
                 "//executorch/runtime/kernel:kernel_includes",
             ],
         )
+
+        et_operator_library(
+            name = "add_low_precision",
+            ops_dict = {
+                "aten::add.out": ["v1/5;0|5;0|5;0"],  # half
+                "aten::add.Scalar_out": ["v1/15;0|15;0"],  # bfloat16
+            },
+        )
+
+        executorch_generated_lib(
+            name = "add_low_precision_lib",
+            functions_yaml_target = "//executorch/kernels/portable:functions.yaml",
+            kernel_deps = [
+                "//executorch/kernels/portable:operators",
+            ],
+            visibility = ["//executorch/..."],
+            deps = [
+                ":add_low_precision",
+            ],
+            dtype_selective_build = True,
+        )
+
+        runtime.cxx_test(
+            name = "add_dtype_selection_test",
+            srcs = [
+                "add_dtype_selection_test.cpp",
+            ],
+            deps = [
+                ":add_low_precision_lib",
+                ":add_low_precision_lib_headers",
+                "//executorch/runtime/core/exec_aten/testing_util:tensor_util",
+                "//executorch/runtime/kernel:kernel_includes",
+            ],
+        )

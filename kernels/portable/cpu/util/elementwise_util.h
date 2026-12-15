@@ -23,6 +23,7 @@
 #endif // ET_USE_PYTORCH_HEADERS
 
 #include <array>
+#include <tuple>
 #include <utility>
 
 namespace torch {
@@ -83,7 +84,9 @@ inline void dtype_specialized_elementwise_fn_impl(
     const Tensor& out,
     Args... inputs) {
   static_assert(
-      (std::is_same_v<Args, std::pair<const Tensor*, SupportedTensorDtypes>> &&
+      (std::is_constructible_v<
+           std::pair<const Tensor*, SupportedTensorDtypes>,
+           Args> &&
        ...));
   static constexpr auto kNumInputs = sizeof...(inputs);
   // All inputs must be of type CTYPE_COMPUTE.
@@ -203,12 +206,16 @@ inline bool validate_elementwise_fn_inputs(
     SupportedTensorDtypes out_dtypes,
     Args... inputs) {
   static_assert(
-      (std::is_same_v<Args, std::pair<const Tensor*, SupportedTensorDtypes>> &&
+      (std::is_constructible_v<
+           std::pair<const Tensor*, SupportedTensorDtypes>,
+           Args> &&
        ...));
   constexpr auto compute_type = CppTypeToScalarType<CTYPE_COMPUTE>::value;
   const auto check_input_dtype = [](auto input, auto compute_type) {
     return internal::check_tensor_dtype(
-        *input.first, input.second, compute_type);
+        *input.first,
+        static_cast<SupportedTensorDtypes>(input.second),
+        compute_type);
   };
   ET_KERNEL_CHECK(
       ctx,
@@ -225,12 +232,13 @@ template <
     ET_OPERATOR_NAME_TYPE op_name,
     bool support_noncontiguous_tensors,
     typename Op,
+    typename OutDtypes,
     typename... Args>
-inline void apply_elementwise_fn_generic_impl(
+inline void apply_elementwise_fn_generic_with_dtypes(
     const Op& compute_fun,
     KernelRuntimeContext& ctx,
     const Tensor& out,
-    SupportedTensorDtypes out_dtypes,
+    OutDtypes out_dtypes,
     Args... inputs) {
   static constexpr auto kNumInputs = sizeof...(inputs);
 
@@ -240,14 +248,14 @@ inline void apply_elementwise_fn_generic_impl(
     ssize_t element_size;
   };
   std::array<InputInfo, kNumInputs> inputs_info = {(InputInfo{
-      internal::get_load_to_compute_fn<CTYPE_COMPUTE, op_name>(
+      get_load_to_compute_fn<CTYPE_COMPUTE, op_name>(
           ctx, *inputs.first, inputs.second),
       reinterpret_cast<const char*>(inputs.first->const_data_ptr()),
       inputs.first->element_size(),
   })...};
 
   const auto store_compute_to_out =
-      internal::get_store_compute_to_tensor_fn<CTYPE_COMPUTE, op_name>(
+      get_store_compute_to_tensor_fn<CTYPE_COMPUTE, op_name>(
           ctx, out, out_dtypes);
   char* const data_out = reinterpret_cast<char*>(out.mutable_data_ptr());
   const auto out_element_size = out.element_size();
@@ -295,7 +303,7 @@ inline void apply_elementwise_fn_runtime_out_dtypes(
     return;
   }
 
-  apply_elementwise_fn_generic_impl<
+  apply_elementwise_fn_generic_with_dtypes<
       CTYPE_COMPUTE,
       op_name,
       /*support_noncontiguous_tensors*/ false>(
@@ -308,11 +316,13 @@ template <
     SupportedTensorDtypes out_dtypes,
     bool support_noncontiguous_tensors,
     typename Op,
+    typename OutDtypes,
     typename... Args>
-inline void apply_elementwise_fn(
+inline void apply_elementwise_fn_with_dtypes(
     const Op& compute_fun,
     KernelRuntimeContext& ctx,
     const Tensor& out,
+    OutDtypes output_types,
     Args... inputs) {
   const bool inputs_valid = validate_elementwise_fn_inputs<CTYPE_COMPUTE>(
       ctx, out, out_dtypes, inputs...);
@@ -323,8 +333,19 @@ inline void apply_elementwise_fn(
   constexpr auto compute_type = CppTypeToScalarType<CTYPE_COMPUTE>::value;
   constexpr ScalarType out_specialized_scalar_type =
       specialized_output_scalar_type<CTYPE_COMPUTE>(out_dtypes);
-  if constexpr (should_include_kernel_dtype(
-                    op_name, out_specialized_scalar_type)) {
+  constexpr bool specialize = [] {
+    if constexpr (std::is_same_v<OutDtypes, SupportedTensorDtypes>) {
+      return should_include_kernel_dtype(op_name, out_specialized_scalar_type);
+    } else {
+      return (OutDtypes::template dtypes<CTYPE_COMPUTE> &
+              executorch::runtime::dtype_bit(out_specialized_scalar_type)) !=
+          0 &&
+          (((Args::second_type::template dtypes<CTYPE_COMPUTE> &
+             executorch::runtime::dtype_bit(compute_type)) != 0) &&
+           ...);
+    }
+  }();
+  if constexpr (specialize) {
     const bool all_inputs_compute_dtype =
         ((inputs.first->scalar_type() == compute_type) && ...);
 
@@ -340,11 +361,11 @@ inline void apply_elementwise_fn(
     }
   }
 
-  apply_elementwise_fn_generic_impl<
+  apply_elementwise_fn_generic_with_dtypes<
       CTYPE_COMPUTE,
       op_name,
       support_noncontiguous_tensors>(
-      compute_fun, ctx, out, out_dtypes, inputs...);
+      compute_fun, ctx, out, output_types, inputs...);
 }
 
 /// DEPRECATED: prefer the variant with out_dtypes in the template argument.
@@ -384,12 +405,12 @@ inline void apply_unitensor_elementwise_fn(
     const Tensor& a,
     SupportedTensorDtypes a_dtypes,
     const Tensor& out) {
-  internal::apply_elementwise_fn<
+  internal::apply_elementwise_fn_with_dtypes<
       CTYPE_COMPUTE,
       op_name,
       out_dtypes,
       /*support_noncontiguous_tensors*/ false>(
-      compute_fun, ctx, out, std::make_pair(&a, a_dtypes));
+      compute_fun, ctx, out, out_dtypes, std::make_pair(&a, a_dtypes));
 }
 
 template <
@@ -404,12 +425,12 @@ inline void apply_unitensor_elementwise_fn(
     SupportedTensorDtypes a_dtypes,
     const Tensor& out,
     SupportNoncontiguousInputTensors) {
-  internal::apply_elementwise_fn<
+  internal::apply_elementwise_fn_with_dtypes<
       CTYPE_COMPUTE,
       op_name,
       out_dtypes,
       /*support_noncontiguous_tensors*/ true>(
-      compute_fun, ctx, out, std::make_pair(&a, a_dtypes));
+      compute_fun, ctx, out, out_dtypes, std::make_pair(&a, a_dtypes));
 }
 
 /**
@@ -454,7 +475,7 @@ inline void apply_bitensor_elementwise_fn(
     const Tensor& b,
     SupportedTensorDtypes b_dtypes,
     const Tensor& out) {
-  internal::apply_elementwise_fn<
+  internal::apply_elementwise_fn_with_dtypes<
       CTYPE_COMPUTE,
       op_name,
       out_dtypes,
@@ -462,6 +483,7 @@ inline void apply_bitensor_elementwise_fn(
       compute_fun,
       ctx,
       out,
+      out_dtypes,
       std::make_pair(&a, a_dtypes),
       std::make_pair(&b, b_dtypes));
 }
@@ -480,7 +502,7 @@ inline void apply_bitensor_elementwise_fn(
     SupportedTensorDtypes b_dtypes,
     const Tensor& out,
     SupportNoncontiguousInputTensors) {
-  internal::apply_elementwise_fn<
+  internal::apply_elementwise_fn_with_dtypes<
       CTYPE_COMPUTE,
       op_name,
       out_dtypes,
@@ -488,6 +510,7 @@ inline void apply_bitensor_elementwise_fn(
       compute_fun,
       ctx,
       out,
+      out_dtypes,
       std::make_pair(&a, a_dtypes),
       std::make_pair(&b, b_dtypes));
 }
@@ -555,7 +578,7 @@ inline void apply_tritensor_elementwise_fn(
     const Tensor& c,
     SupportedTensorDtypes c_dtypes,
     const Tensor& out) {
-  internal::apply_elementwise_fn<
+  internal::apply_elementwise_fn_with_dtypes<
       CTYPE_COMPUTE,
       op_name,
       out_dtypes,
@@ -563,6 +586,7 @@ inline void apply_tritensor_elementwise_fn(
       compute_fun,
       ctx,
       out,
+      out_dtypes,
       std::make_pair(&a, a_dtypes),
       std::make_pair(&b, b_dtypes),
       std::make_pair(&c, c_dtypes));
@@ -584,7 +608,7 @@ inline void apply_tritensor_elementwise_fn(
     SupportedTensorDtypes c_dtypes,
     const Tensor& out,
     SupportNoncontiguousInputTensors) {
-  internal::apply_elementwise_fn<
+  internal::apply_elementwise_fn_with_dtypes<
       CTYPE_COMPUTE,
       op_name,
       out_dtypes,
@@ -592,6 +616,7 @@ inline void apply_tritensor_elementwise_fn(
       compute_fun,
       ctx,
       out,
+      out_dtypes,
       std::make_pair(&a, a_dtypes),
       std::make_pair(&b, b_dtypes),
       std::make_pair(&c, c_dtypes));
@@ -612,6 +637,65 @@ using internal::apply_bitensor_elementwise_fn;
 using internal::apply_tritensor_elementwise_fn;
 using internal::apply_unitensor_elementwise_fn;
 using internal::get_compute_type;
+
+/**
+ * Apply a borrowed callable using selections from DtypeSelection::From.
+ * Inputs default to the output's selection. Compute may be a promoted type
+ * absent from the selection, which overrides legacy dtype selection.
+ * After ordinary validation, reached excluded storage aborts even for an
+ * empty tensor. Unsupported storage fails ctx with InvalidArgument.
+ */
+template <
+    typename Compute,
+    ET_OPERATOR_NAME_TYPE name,
+    typename OutDtypes,
+    typename InDtypes = OutDtypes,
+    typename Op>
+inline void apply_unitensor_elementwise_fn(
+    const Op& fn,
+    KernelRuntimeContext& ctx,
+    const Tensor& in,
+    const Tensor& out) {
+  internal::apply_elementwise_fn_with_dtypes<
+      Compute,
+      name,
+      OutDtypes::supported,
+      false>(fn, ctx, out, OutDtypes{}, std::make_pair(&in, InDtypes{}));
+}
+
+/**
+ * Binary form; both inputs default to the same selection as the output.
+ * If specified, ADtypes becomes the default for BDtypes.
+ * Example (D = SupportedTensorDtypes):
+ * using Selected = DtypeSelection<name>;
+ * apply_bitensor_elementwise_fn<Compute, name, Selected::From<D::REALHBBF16>>(
+ *     fn, ctx, a, b, out);
+ */
+template <
+    typename Compute,
+    ET_OPERATOR_NAME_TYPE name,
+    typename OutDtypes,
+    typename ADtypes = OutDtypes,
+    typename BDtypes = ADtypes,
+    typename Op>
+inline void apply_bitensor_elementwise_fn(
+    const Op& fn,
+    KernelRuntimeContext& ctx,
+    const Tensor& a,
+    const Tensor& b,
+    const Tensor& out) {
+  internal::apply_elementwise_fn_with_dtypes<
+      Compute,
+      name,
+      OutDtypes::supported,
+      false>(
+      fn,
+      ctx,
+      out,
+      OutDtypes{},
+      std::make_pair(&a, ADtypes{}),
+      std::make_pair(&b, BDtypes{}));
+}
 
 } // namespace utils
 } // namespace native
