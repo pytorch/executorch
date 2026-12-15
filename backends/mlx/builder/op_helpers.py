@@ -869,6 +869,7 @@ _TORCH_DTYPE_TO_SCALAR_TYPE: Dict[torch.dtype, int] = {
     torch.float16: ScalarType.HALF,
     torch.float32: ScalarType.FLOAT,
     torch.bfloat16: ScalarType.BFLOAT16,
+    torch.int16: ScalarType.SHORT,
     torch.int32: ScalarType.INT,
     torch.int64: ScalarType.LONG,
     torch.uint32: ScalarType.UINT32,

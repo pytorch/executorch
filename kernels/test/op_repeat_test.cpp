@@ -114,6 +114,18 @@ TEST_F(OpRepeatOutTest, EmptyInputSupported) {
   EXPECT_TENSOR_EQ(ret, expected);
 }
 
+TEST_F(OpRepeatOutTest, RepeatNonAdjacentDimensions) {
+  TensorFactory<ScalarType::Int> tf;
+  Tensor x = tf.make({2, 1, 2, 1}, {1, 2, 3, 4});
+  Tensor out = tf.zeros({2, 2, 2, 3});
+
+  const int64_t repeats[] = {1, 2, 1, 3};
+  op_repeat_out(x, repeats, out);
+  EXPECT_TENSOR_EQ(
+      out, tf.make({2, 2, 2, 3}, {1, 1, 1, 2, 2, 2, 1, 1, 1, 2, 2, 2,
+                                  3, 3, 3, 4, 4, 4, 3, 3, 3, 4, 4, 4}));
+}
+
 TEST_F(OpRepeatOutTest, ZeroDimInputSupported) {
   TensorFactory<ScalarType::Int> tf;
 
@@ -269,6 +281,16 @@ TEST_F(OpRepeatOutTest, TooManyDimensionsDies) {
 }
 
 #if !defined(USE_ATEN_LIB)
+TEST_F(OpRepeatOutTest, OverflowingRepeatDie) {
+  TensorFactory<ScalarType::Int> tf;
+  Tensor x = tf.ones({4});
+  Tensor out = tf.zeros({4});
+  // With +1 the repeat narrows to 1 in calculate_output_size, so resize
+  // succeeds and repeat_tensor checks the overflowing product.
+  const int64_t repeats[] = {(int64_t{1} << 62) + 1};
+  ET_EXPECT_KERNEL_FAILURE(context_, op_repeat_out(x, repeats, out));
+}
+
 TEST_F(OpRepeatOutTest, UpperBoundOutTensor) {
   TensorFactory<ScalarType::Float> tf;
   // clang-format off

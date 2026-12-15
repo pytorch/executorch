@@ -1,9 +1,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
-# pyre-unsafe
 # LICENSE file in the root directory of this source tree.
+
+# pyre-unsafe
 
 """
 Gemma 4 Text Transformer.
@@ -74,18 +76,17 @@ class Gemma4TextModel(nn.Module):
     def _share_masks(self, config: Gemma4Config) -> None:
         """Create causal and sliding window masks once, share across all attention layers.
 
-        All layers use identical masks sized [max_seq_len, max_seq_len].
+        All layers use identical masks sized [context_length, context_length].
         Sharing avoids duplicating these large constant tensors in the PTE.
         """
         # Causal mask (upper triangular -inf)
-        causal_mask = torch.full(
-            (config.max_seq_len, config.max_seq_len), float("-inf")
-        )
+        context_length = config.context_length
+        causal_mask = torch.full((context_length, context_length), float("-inf"))
         causal_mask = torch.triu(causal_mask, diagonal=1)
 
         # Sliding window mask
-        sw_mask = torch.zeros(config.max_seq_len, config.max_seq_len)
-        for i in range(config.max_seq_len):
+        sw_mask = torch.zeros(context_length, context_length)
+        for i in range(context_length):
             window_start = max(0, i - config.sliding_window + 1)
             if window_start > 0:
                 sw_mask[i, :window_start] = float("-inf")
@@ -114,7 +115,8 @@ class Gemma4TextModel(nn.Module):
             inputs_embeds: Optional pre-computed embeddings for audio injection
 
         Returns:
-            logits: Output logits of shape [batch, seq_len, vocab_size]
+            logits: Logits for each input token, or only the final token when
+                full logits are disabled. The token dimension is retained.
         """
         # Self-decoder
         hidden_states, per_layer_inputs, shared_kv = self.self_decoder(
@@ -134,8 +136,8 @@ class Gemma4TextModel(nn.Module):
         # Final normalization
         hidden_states = self.norm(hidden_states)
 
-        # Only compute lm_head for the last token during prefill
-        hidden_states = hidden_states[:, -1:, :]
+        if not self.config.generate_full_logits:
+            hidden_states = hidden_states[:, -1:, :]
 
         # Output projection
         logits = self.lm_head(hidden_states)
