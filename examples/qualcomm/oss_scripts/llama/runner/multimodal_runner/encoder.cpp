@@ -18,8 +18,13 @@ using executorch::runtime::Result;
 
 namespace example {
 
-EncoderRunner::EncoderRunner(executorch::extension::Module* module)
-    : module_(module) {}
+EncoderRunner::EncoderRunner(
+    std::unique_ptr<executorch::extension::Module> module)
+    : module_(std::move(module)) {}
+
+Result<MethodMeta> EncoderRunner::method_meta() {
+  return module_->method_meta(kEncoderForwardName);
+}
 
 bool EncoderRunner::is_method_loaded() const {
   return module_->is_method_loaded(kEncoderForwardName);
@@ -30,26 +35,13 @@ Error EncoderRunner::load() {
     return Error::Ok;
   }
 
-  auto load_result = module_->load_method(kEncoderForwardName);
-  if (load_result != Error::Ok) {
-    ET_LOG(Error, "Failed to load encoder method");
-    return load_result;
-  }
-
-  // Get image sequence length from output metadata
-  Result<MethodMeta> method_meta = module_->method_meta(kEncoderForwardName);
-  if (!method_meta.ok()) {
-    ET_LOG(Error, "Failed to get encoder method metadata");
-    return method_meta.error();
-  }
-
-  return Error::Ok;
+  return module_->load_method(kEncoderForwardName);
 }
 
-Result<Tensor> EncoderRunner::encode(TensorPtr& image_tensor) {
+Result<Tensor> EncoderRunner::encode(TensorPtr& input_tensor) {
   ET_CHECK_MSG(is_method_loaded(), "Encoder method not loaded");
 
-  auto tensor_ptr = image_tensor.get();
+  auto tensor_ptr = input_tensor.get();
   ET_LOG(Info, "Encoding tensor with numel: %zu", tensor_ptr->numel());
 
   std::vector<executorch::runtime::EValue> encoder_inputs;

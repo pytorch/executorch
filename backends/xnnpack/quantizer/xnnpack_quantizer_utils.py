@@ -5,6 +5,7 @@
 
 # mypy: allow-untyped-defs
 import itertools
+import operator
 from typing import Callable, Optional
 
 import torch
@@ -1159,8 +1160,12 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.t_copy.default,
         torch.ops.aten.swapaxes.default,
         torch.ops.aten.swapdims.default,
+        torch.ops.aten.squeeze.default,
         torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.squeeze_copy.default,
         torch.ops.aten.squeeze_copy.dim,
+        torch.ops.aten.squeeze_copy.dims,
         # TODO: remove?
         torch.ops.aten.adaptive_avg_pool2d.default,
         torch.ops.aten.view_copy.default,
@@ -1168,6 +1173,9 @@ def _is_share_obs_or_fq_op(op: Callable) -> bool:
         torch.ops.aten.reshape.default,
         torch.ops.aten.slice.Tensor,
         torch.ops.aten.slice_copy.Tensor,
+        torch.ops.aten.split.Tensor,
+        torch.ops.aten.split_with_sizes.default,
+        torch.ops.aten.split_with_sizes_copy.default,
         torch.ops.aten.flatten.using_ints,
         # Identity once not training, which is how a quantized model is deployed.
         torch.ops.aten.dropout.default,
@@ -1218,6 +1226,11 @@ def propagate_annotation(model: torch.fx.GraphModule) -> None:
             output_qspec=shared_qspec,
             _annotated=True,
         )
+        for user in n.users:
+            if user.target == operator.getitem:
+                user.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+                    output_qspec=shared_qspec, _annotated=True
+                )
 
 
 # TODO: make the list of ops customizable

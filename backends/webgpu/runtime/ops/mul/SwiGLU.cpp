@@ -55,8 +55,7 @@ void resize_silu_mul_fused(
   }
   graph.set_cur_dims(out_id, gate_dims);
   const SiluMulParams params = {live_numel, {0u, 0u, 0u}};
-  wgpuQueueWriteBuffer(
-      graph.queue(), params_buffer, 0, &params, sizeof(params));
+  graph.write_params(params_buffer, 0, &params, sizeof(params));
   const utils::WgCount workgroup_count = utils::compute_2d_workgroup_count(
       graph.device(), live_numel, wg_size, "silu_mul_fused(resize)");
   auto& dispatch = graph.dispatch_at(dispatch_idx);

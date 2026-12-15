@@ -12,21 +12,12 @@ import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
 import pytest
 import torch
 import torch.nn.functional as F
-import triton
 from executorch.backends.cuda.autotune.launch_params import clear_launch_param_cache
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
-    _has_native_fp4,
-    _MODE_STRIDE,
-)
 from executorch.backends.cuda.tests.nvfp4_gemma_test_utils import GemmaPacked
 from executorch.backends.cuda.tests.nvfp4_test_utils import PackedLinear
-from executorch.backends.cuda.triton.kernels import (
-    nvfp4_quantized_gemm,
-    nvfp4_w4a8_gemv,
-)
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     nvfp4_quantize_activation,
 )
@@ -41,34 +32,22 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture(autouse=True)
 def cold_pick_cache():
     clear_launch_param_cache()
-    # Tile picks live in each kernel's triton.autotune cache: without native
-    # FP4, decode-size auto would reuse the GEMV tiles earlier cases tuned and
-    # time none.
-    for module in (nvfp4_quantized_gemm, nvfp4_w4a8_gemv):
-        for value in vars(module).values():
-            if isinstance(value, triton.runtime.Autotuner):
-                value.cache.clear()
 
 
 @pytest.mark.parametrize(
-    "mode,m,dynamic,fp32",
+    "act,m,dynamic,fp32",
     [
-        ("w4a16", 1, False, False),
+        ("bf16", 1, False, False),
         # Hints no other case tunes, so their tiles are timed here.
-        ("w4a16", 37, True, False),
-        ("w4a16", 45, True, True),
-        ("w4a4", 16, False, False),
-        ("w4a8", 1, False, False),
-        ("auto", 1, False, False),
-        ("auto", 16, True, False),
+        ("bf16", 37, True, False),
+        ("bf16", 45, True, True),
+        ("nvfp4", 1, False, False),
+        ("nvfp4", 16, False, False),
+        ("nvfp4", 24, True, False),
+        ("nvfp4", 45, True, True),
     ],
 )
-def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
-    # Decode-size auto times W4A16 against W4A8 without native FP4.
-    if mode == "w4a4" or (mode == "auto" and m > 4):
-        if not _has_native_fp4():
-            pytest.skip("native FP4 required")
-    monkeypatch.setenv("ET_CUDA_NVFP4_ACT", mode)
+def test_packed_linear_pte(act, m, dynamic, fp32, monkeypatch):
     # The FP32 prefill policy is read at export and baked into the program.
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32" if fp32 else "input")
     import executorch.backends.cuda.cuda_backend as cuda_backend
@@ -80,7 +59,6 @@ def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
     original_config_timing = quantized_gemm_utils.time_with_cuda_graph_us_counted
 
     def capture_config_timing(kernel_call, **kwargs):
-        assert kwargs == {"statistic": "mean", "replays": 3}
         result = original_config_timing(kernel_call, **kwargs)
         if quantized_gemm_utils.graph_timing_active():
             config_graph_timings.append(result)
@@ -100,6 +78,7 @@ def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
 
     monkeypatch.setattr(cuda_backend, "autotune_launch_params", capture_tuning)
     module = PackedLinear().eval()
+    module.weight = module.weight.with_act_dtype(act)
     x = torch.randn(m, 192, dtype=torch.bfloat16)
     shapes = ({0: torch.export.Dim("tokens", min=1, max=64)},) if dynamic else None
     ep = torch.export.export(module, (x,), dynamic_shapes=shapes, strict=True)
@@ -112,33 +91,15 @@ def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
     ).to_executorch()
     assert config_graph_timings, (
         "NVFP4 tile candidates must use CUDA graph timing during AOTI, "
-        "as activation mode and split-K candidates do"
+        "as split-K candidates do"
     )
-    if mode == "auto":
-        picks = [pick for pick in observed_picks if pick.param == "mode_split"]
-        assert (
-            len(picks) == 1
-        ), "auto mode must remain an op until AOTI measures activation mode and split-K"
-        selected_mode = ("w4a16", "w4a4", "w4a8")[picks[0].choice // _MODE_STRIDE]
-    else:
-        selected_mode = mode
+    assert any(pick.param == "split_k" for pick in observed_picks)
 
     def reference(value):
-        if fp32:
-            weight = module.weight.dequantize(torch.float32)
-            return F.linear(value.float(), weight, module.bias.float())
-        if selected_mode == "w4a16":
-            return F.linear(value, module.weight.dequantize(), module.bias)
-        if selected_mode == "w4a8":
-            blocks = value.double().reshape(value.shape[0], -1, 16)
-            amax = blocks.abs().amax(-1, keepdim=True)
-            inv = torch.where(amax > 0, 127.0 / amax, 0.0)
-            quantized = (
-                (blocks * inv).round().clamp(-127, 127) * amax / 127.0
-            ).reshape(value.shape)
-            return (
-                quantized @ module.weight.dequantize().double().T
-            ).bfloat16() + module.bias
+        dtype = torch.float32 if fp32 else value.dtype
+        if act == "bf16":
+            weight = module.weight.dequantize(dtype)
+            return F.linear(value.to(dtype), weight, module.bias.to(dtype))
         q, s, pts = nvfp4_quantize_activation(value.cuda())
         quantized = (
             CudaNVFP4Tensor(
@@ -146,9 +107,9 @@ def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
             ).dequantize()
             * pts.cpu().double()[:, None]
         )
-        return (
-            quantized @ module.weight.dequantize().double().T
-        ).bfloat16() + module.bias
+        return (quantized @ module.weight.dequantize().double().T).to(
+            dtype
+        ) + module.bias.to(dtype)
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "nvfp4.pte"
@@ -178,13 +139,10 @@ def test_packed_linear_pte(mode, m, dynamic, fp32, monkeypatch):  # noqa: C901
     torch.testing.assert_close(actual.cpu(), reference(x), rtol=0.03, atol=0.03)
 
 
-@pytest.mark.parametrize("mode", ["w4a16", "w4a4"])
-def test_gemma_packed_modules_pte(mode, monkeypatch):
-    if mode == "w4a4" and not _has_native_fp4():
-        pytest.skip("native FP4 required")
-    monkeypatch.setenv("ET_CUDA_NVFP4_ACT", mode)
+@pytest.mark.parametrize("act", ["bf16", "nvfp4"])
+def test_gemma_packed_modules_pte(act, monkeypatch):
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "input")
-    module = GemmaPacked().eval()
+    module = GemmaPacked(act_dtype=act).eval()
     ids = torch.tensor([[1, 5], [69, 0]])
     x = torch.randn(37, 192, dtype=torch.bfloat16)
     lowered = to_edge_transform_and_lower(
@@ -195,7 +153,7 @@ def test_gemma_packed_modules_pte(mode, monkeypatch):
         compile_config=EdgeCompileConfig(_check_ir_validity=False),
     ).to_executorch()
     weight = module.linear.weight
-    if mode == "w4a16":
+    if act == "bf16":
         expected = F.linear(x, weight.dequantize())
     else:
         q, s, g = nvfp4_quantize_activation(

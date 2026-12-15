@@ -35,6 +35,7 @@ from executorch.backends.cuda.autotune.cuda_graph_timing import (
 from executorch.backends.cuda.autotune.launch_params import InvalidLaunchParam
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.library import wrap_triton
+from torch.utils._sympy.numbers import int_oo
 from triton.language.extra import libdevice
 
 # Fixed when this module is imported, never by querying the driver while a
@@ -352,6 +353,22 @@ def check_split_k(split_k: int, k: int, k_per_split_unit: int = Q8_TILE) -> None
         )
 
 
+def _max_rows(m) -> Optional[int]:
+    """M, or the upper bound of a dynamic M (None when unbounded)."""
+    if m is None or isinstance(m, int):
+        return m
+    upper = m.node.shape_env.bound_sympy(m.node.expr).upper
+    return None if upper == int_oo else int(upper)
+
+
+def _split_workspace_limit() -> int:
+    """The largest FP32 split-K workspace autotuning may pick: half the device
+    memory."""
+    return (
+        torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory // 2
+    )
+
+
 # The window triton.autotune times each config with. Triton's default (25 ms of
 # warmup and 100 ms of timing, whatever the kernel's length) runs these
 # 20-100 us kernels thousands of times per config; this still runs each a few
@@ -464,7 +481,7 @@ def prune_by_main_loop_trips(trips_per_split, configs, named_args, **kwargs):
 
 
 def check_dtypes(
-    named: Sequence[tuple[str, torch.Tensor, Sequence[torch.dtype]]],
+    named: Sequence[tuple[str, torch.Tensor, Sequence[torch.dtype]]]
 ) -> Optional[str]:
     for name, tensor, dtypes in named:
         if tensor.dtype not in dtypes:
