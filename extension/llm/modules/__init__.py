@@ -4,8 +4,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# Submodules are loaded lazily so that importing a leaf module such as
-# .rope does not pull in torchtune via .attention and .kv_cache.
 import importlib
 from typing import Any
 
