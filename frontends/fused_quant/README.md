@@ -369,15 +369,18 @@ rest of the package:
   quantizer must be listed before the general one it overrides. Before annotation, its
   `transform_for_annotation` runs each child's own, in order. Its `fuse` runs after
   `convert_pt2e` and first repairs two gaps in torchao's output that fusion trips on.
-- `get_core_aten_quantizers(config, weighted_config)` — op quantizers every backend can
-  share: the binary ops, `bmm`, the activations, the pools, `convolution` and
+- `get_core_aten_quantizers(config, weighted_config=None)` — op quantizers every backend
+  can share: the binary ops, `bmm`, the activations, the pools, `convolution` and
   `native_layer_norm`. Convolution uses `weighted_config`; everything else uses
-  `config`. Every op they quantize is core ATen, so each one sees its op after
-  decomposition and anything left unclaimed decomposes to portable kernels. It is not
-  every core ATen op. A backend adds its own quantizers for the non-core ops it wants to
-  keep whole.
-- `module_fqn_filter(pattern)` — a `node_filter` that matches nodes by module name, for
-  quantizing part of a model differently.
+  `config`. Without `weighted_config`, convolution uses `config` and a grouped
+  transposed convolution, which cannot have per-channel weights, gets the same weight
+  dtype and range per tensor. Every op they quantize is core ATen, so each one sees its
+  op after decomposition and anything left unclaimed decomposes to portable kernels. It
+  is not every core ATen op. A backend adds its own quantizers for the non-core ops it
+  wants to keep whole.
+- `module_fqn_filter(pattern)` and `module_type_filter(module_type)` — `node_filter`s
+  that match nodes by module name or by module type, for quantizing part of a model
+  differently.
 - `with_node_filter(quantizers, node_filter)` — shallow copies of a list of
   `OpQuantizer`s that own only the nodes `node_filter` accepts, as well as their own
   `node_filter` does. The inputs are left as they are.
@@ -460,6 +463,73 @@ An op kept in float needs a kernel at runtime. A `NoopQuantizer` still reports i
 recipe has to let `to_edge` decompose it. Blockwise qspecs need a backend too:
 `DecomposeFusedQuant` rejects blockwise qparams, so a blockwise op that no backend claims
 fails the compile.
+
+### Quantization schemes
+
+`quantizer/scheme.py` lets the user say how to quantize a model without naming a
+backend's quantizers. A `QuantizationScheme` holds a default `QuantizationConfig` and
+scoped rules over it, and each backend resolves it into its own quantizer:
+
+```python
+import torch
+from executorch.export import export
+from executorch.frontends.fused_quant.quantizer import presets
+from executorch.frontends.fused_quant.quantizer.scheme import QuantizationScheme
+from executorch.frontends.fused_quant.recipe import get_fused_quant_portable_recipe
+
+scheme = (
+    QuantizationScheme(presets.A8W8)
+    .set_module_name(r"layers\.\d+\.attention", presets.A16W8)
+    .set_module_type(torch.nn.LayerNorm, presets.FP)
+    .set_node_target(torch.ops.aten._softmax.default, presets.FP)
+)
+session = export(
+    model=model,
+    example_inputs=calibration_inputs,
+    export_recipe=get_fused_quant_portable_recipe(scheme),
+)
+```
+
+- `QuantizationScheme(default)` — `default` quantizes every node no rule covers; None
+  leaves them in float.
+- `set_module_name(pattern, config)`, `set_module_type(module_type, config)`,
+  `set_node_target(op, config)` and `set_node_filter(node_filter, config)` add a rule for
+  the nodes under a module whose name matches the regex `pattern`, under a module of
+  exactly `module_type`, calling `op`, or accepted by `node_filter`. Each returns the
+  scheme. A rule set later takes precedence over one set earlier, and a config of None
+  keeps the nodes in float.
+- `rules` — the rules in the order they were set, each a `QuantizationRule` with its
+  `node_filter`, `config` and a readable `description`.
+
+A rule matches nodes of the graph the quantizer annotates, core ATen plus the ops the
+backend keeps whole: `set_node_target(torch.ops.aten.linear.default, ...)` only matches
+on a backend that keeps `aten.linear`.
+
+`presets.py` holds backend-neutral configs: `A8W8` (int8 per-tensor affine activations
+from a histogram observer, int8 symmetric per-channel weights on axis 0), `A16W8` (int16
+symmetric activations over -32767..32767, the same weights) and `FP`, which is None.
+Weights only apply to ops that have them, and bias stays in float.
+
+A backend resolves a scheme with
+`build_fused_quant_quantizer(scheme, op_quantizers_for, *, prefix=(), suffix=())`, where
+`op_quantizers_for(config)` returns the backend's `OpQuantizer`s for one config. Each
+rule, latest first, becomes those for its config restricted to its scope, followed by
+those for the default, so the scoped-config convention above is built for it. A rule
+whose config is None becomes `keep_in_float` of the quantizers it takes precedence over,
+so `op_quantizers_for` is never called with None. `prefix` and `suffix` hold the
+backend's quantizers that are not per op, added once:
+
+```python
+def get_my_backend_quantizer(scheme):
+    return build_fused_quant_quantizer(
+        scheme,
+        lambda config: [*my_backend_quantizers(config), *get_core_aten_quantizers(config)],
+        prefix=[MyRewrites()],
+    )
+```
+
+The portable recipe takes a scheme in place of a quantizer and resolves it with
+`get_core_aten_quantizers`.
 
 ## Coloring
 
