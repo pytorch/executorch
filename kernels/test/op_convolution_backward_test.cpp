@@ -348,3 +348,46 @@ TEST_F(OpConvolutionBackwardOutTest, NoInputChannels) {
       grad_bias);
   EXPECT_TENSOR_EQ(grad_bias, tf.zeros({4}));
 }
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpConvolutionBackwardOutTest, GradientsKeepTheirOwnLayout) {
+  TensorFactory<ScalarType::Float> tf;
+
+  // Channels-last operands with contiguous gradients. Indexing a gradient
+  // with its operand's strides would put these values in the wrong places.
+  auto grad_output = tf.make({1, 2, 1, 2}, {1, 10, 100, 1000});
+  auto input = tf.channels_last_like(tf.make({1, 2, 1, 3}, {1, 2, 3, 10, 20, 30}));
+  auto weight = tf.channels_last_like(tf.ones({2, 2, 1, 2}));
+  auto grad_input = tf.zeros({1, 2, 1, 3});
+  auto grad_weight = tf.zeros({2, 2, 1, 2});
+  auto grad_bias = tf.zeros({2});
+  int64_t bias_sizes[1] = {2};
+  int64_t stride[2] = {1, 1};
+  int64_t padding[2] = {0, 0};
+  int64_t dilation[2] = {1, 1};
+  int64_t output_padding[2] = {0, 0};
+
+  op_convolution_backward_out(
+      grad_output,
+      input,
+      weight,
+      IntArrayRef{bias_sizes, 1},
+      IntArrayRef{stride, 2},
+      IntArrayRef{padding, 2},
+      IntArrayRef{dilation, 2},
+      /*transposed=*/false,
+      IntArrayRef{output_padding, 2},
+      /*groups=*/1,
+      std::array<bool, 3>{true, true, true},
+      grad_input,
+      grad_weight,
+      grad_bias);
+  EXPECT_TENSOR_EQ(
+      grad_input, tf.make({1, 2, 1, 3}, {101, 1111, 1010, 101, 1111, 1010}));
+  EXPECT_TENSOR_EQ(
+      grad_weight,
+      tf.make(
+          {2, 2, 1, 2}, {21, 32, 210, 320, 2100, 3200, 21000, 32000}));
+  EXPECT_TENSOR_EQ(grad_bias, tf.make({2}, {11, 1100}));
+}
+#endif // USE_ATEN_LIB
