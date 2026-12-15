@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, final, List
 
 from executorch.backends.arm._passes import (
+    DecomposeGroupedConvPass,
     DecomposeQuantNodesPass,
     EnsureUniqueOutputNodesPass,
     InsertRescaleInt32Pass,
@@ -38,6 +39,7 @@ from executorch.backends.arm.tosa.backend import (
     TOSABackend,
 )
 from executorch.backends.arm.vgf._passes import (
+    DecomposeVgfDepthwiseConv1dPass,
     FuseGridSamplerFlowOffsetPass,
     GroupIndependentCustomShadersPass,
     InsertGridSamplerGridDequantPass,
@@ -164,7 +166,8 @@ def _register_pass_before(target_pass_type: type, pass_: ExportPass) -> None:
 
 
 def _register_vgf_rewrite_passes() -> None:
-    """Register VGF-only custom shader lowering passes."""
+    """Register VGF-only lowering passes."""
+    _register_pass_before(DecomposeGroupedConvPass, DecomposeVgfDepthwiseConv1dPass())
     _register_pass_before(DecomposeQuantNodesPass, InsertGridSamplerGridDequantPass())
     _register_pass_before(
         InsertRescaleInt32Pass,

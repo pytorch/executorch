@@ -22,10 +22,11 @@ Linear layouts:
     split bit-planes, asymmetric).
   * Q6_K ``ExportableGGUFTensor`` -> ``CudaDp4aPlanarInt6Tensor`` (6-bit ql/qh
     split bit-planes).
+  * Q4_1 / Q8_0 ``ExportableGGUFTensor`` -> left packed for CUDA GGUF dequantization
+    (2-D BF16 linears only, up to a 64 MiB dense temporary per weight).
   * genuine INT8 ``IntxUnpackedToInt8Tensor`` -> left unchanged (int8 dp4a path).
   * ``ExportableNVFP4Tensor`` -> ``CudaNVFP4Tensor`` (an already packed
-    ``CudaNVFP4Tensor`` is assigned unchanged). A GGUF NVFP4
-    ``ExportableGGUFTensor`` raises: its per-tensor scale is a separate tensor.
+    ``CudaNVFP4Tensor`` is assigned unchanged).
 
 Embedding layouts:
   * GGUF ``ExportableGGUFTensor`` (e.g. the tied token embedding) -> gatherable
@@ -41,6 +42,11 @@ No CUDA is required for packing. ``load_checkpoint`` lives in
 
 import torch
 import torch.nn as nn
+from executorch.backends.cuda.gguf_config import (
+    GGUF_BLOCK_BYTES,
+    gguf_linear_fits,
+    MAX_GGUF_LINEAR_BF16_BYTES,
+)
 
 from executorch.extension.llm.export.quant.convert import _is_quantized
 
@@ -51,16 +57,8 @@ from executorch.extension.llm.export.quant.convert import _is_quantized
 def _pack_nvfp4(module: nn.Module, w: torch.Tensor) -> bool:
     """Assign an NVFP4 weight as ``CudaNVFP4Tensor``; False for other types."""
     from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-    from executorch.extension.llm.export.gguf import ExportableGGUFTensor
     from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
 
-    if isinstance(w, ExportableGGUFTensor) and w.ggml_type == "nvfp4":
-        # GGUF keeps the per-tensor scale in a separate "<name>.scale" tensor,
-        # which only the checkpoint loader can pair by name.
-        raise ValueError(
-            "GGUF NVFP4 weights need their .scale tensor: convert them with "
-            "to_exportable_nvfp4_tensor(per_tensor_scale=...) before packing"
-        )
     if isinstance(w, ExportableNVFP4Tensor):
         w = CudaNVFP4Tensor.from_exportable(w)
     elif not isinstance(w, CudaNVFP4Tensor):
@@ -74,8 +72,9 @@ def pack_linear_for_cuda(module: nn.Module, weights: dict[str, torch.Tensor]) ->
 
     Routes by weight type: ``ExportableInt4Tensor`` (or Q4_K
     ``ExportableGGUFTensor``) -> coalesced INT4, Q5_K ``ExportableGGUFTensor`` ->
-    packed INT5, Q6_K ``ExportableGGUFTensor`` -> packed INT6, genuine
-    ``IntxUnpackedToInt8Tensor`` -> int8 passthrough, NVFP4 -> ``CudaNVFP4Tensor``.
+    packed INT5, Q6_K ``ExportableGGUFTensor`` -> packed INT6, Q4_1 / Q8_0 ->
+    packed GGUF passthrough, genuine ``IntxUnpackedToInt8Tensor`` -> int8 passthrough,
+    NVFP4 -> ``CudaNVFP4Tensor``.
     """
     from executorch.backends.cuda.coalesced_int4_tensor import CudaCoalescedInt4Tensor
     from executorch.backends.cuda.dp4a_planar_int5_tensor import (
@@ -118,10 +117,13 @@ def pack_linear_for_cuda(module: nn.Module, weights: dict[str, torch.Tensor]) ->
         # bit-planes, 0.75 B/elem) for the W6A8 dp4a decode kernel.
         # from_exportable_gguf reuses the shared Q6_K decode (gguf.py), once.
         w = CudaDp4aPlanarInt6Tensor.from_exportable_gguf(w)
-    elif isinstance(w, ExportableGGUFTensor) and w.ggml_type == "q8_0":
-        # GGUF Q8_0 (e.g. an NVFP4 checkpoint's lm_head): the same int8 values
-        # and 32-wide groups as the int8 dp4a path, with bf16 scales.
-        w = w.to_intx_unpacked_to_int8_tensor(scale_dtype=torch.bfloat16)
+    elif isinstance(w, ExportableGGUFTensor) and w.ggml_type in GGUF_BLOCK_BYTES:
+        # The CUDA backend lowers dequantize_gguf against the original blocks.
+        if w.ndim != 2 or w.dtype != torch.bfloat16 or not gguf_linear_fits(*w.shape):
+            raise ValueError(
+                f"CUDA {w.ggml_type} requires a 2-D BF16 linear weight of at most "
+                f"{MAX_GGUF_LINEAR_BF16_BYTES >> 20} MiB after dequantization"
+            )
     elif isinstance(w, IntxUnpackedToInt8Tensor):
         # Genuine INT8 weight: left unchanged for the int8 dp4a path. The
         # mixed-precision HQQ-INT4 ("sensitive") checkpoint reaches this branch

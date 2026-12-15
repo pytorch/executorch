@@ -15,9 +15,9 @@ These pin the entries directly, which is where the domain handling lives.
 import unittest
 
 import torch
-from executorch.backends.cortex_m.passes.aten_to_cortex_m_pass import (
-    _get_activation_replacement,
-    AtenToCortexMPass,
+from executorch.backends.arm._passes.quant_args import QuantArgs
+from executorch.backends.cortex_m.passes.fuse_elementwise_to_lut_pass import (
+    FuseQuantizedElementwiseToLUTPass,
 )
 from executorch.backends.cortex_m.quantizer.quantizer_support import (
     ACTIVATION_OP_PATTERNS,
@@ -27,6 +27,7 @@ from executorch.backends.cortex_m.utils import (
     _round_half_away_from_zero,
     build_activation_lut,
 )
+from executorch.exir import to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 
 aten = exir_ops.edge.aten
@@ -94,11 +95,28 @@ class ActivationLutEdgeTests(unittest.TestCase):
         lut = build_activation_lut(aten.log.default, 0.02, 0, 0.05, 7)
         self.assertEqual(list(lut), sorted(lut))
 
-    def test_every_registry_lists_the_same_activations(self):
-        """An activation needs a table, a quantizer pattern and a substitution.
-        Missing the table raises, but missing either of the other two only makes
-        the op quietly stay in float, which no end-to-end test would notice for
-        an op nothing exercises yet."""
+    def test_restricted_output_range_preserves_domain_continuation(self):
+        for target, expected in (
+            (aten.log.default, -10),
+            (aten.rsqrt.default, 10),
+            (aten.sqrt.default, 7),
+        ):
+            with self.subTest(target=str(target)):
+                lut = build_activation_lut(
+                    target,
+                    0.02,
+                    0,
+                    0.05,
+                    7,
+                    output_qmin=-10,
+                    output_qmax=10,
+                )
+                self.assertEqual(int(lut[0]), expected)
+                self.assertEqual(int(lut[128]), expected)
+                self.assertGreaterEqual(int(lut.min()), -10)
+                self.assertLessEqual(int(lut.max()), 10)
+
+    def test_every_quantizer_activation_lowers_to_a_table(self):
         # Functional and in-place spellings are matched separately by the
         # quantizer, so neither stands in for the other.
         quantizer = {
@@ -113,13 +131,39 @@ class ActivationLutEdgeTests(unittest.TestCase):
         }
         # gelu is the exception: torch exposes no in-place spelling for it.
         self.assertEqual(in_place, quantizer - {aten.gelu.default})
-        substituted = {
-            target
-            for target, fn in AtenToCortexMPass._DIALECT_SUBSTITUTIONS.items()
-            if fn is _get_activation_replacement
-        }
         self.assertEqual(quantizer, set(_ACTIVATION_FNS))
-        self.assertEqual(quantizer, substituted)
+        for target in quantizer:
+            with self.subTest(target=str(target)):
+                program = to_edge(
+                    torch.export.export(torch.nn.Sigmoid(), (torch.ones(256),))
+                ).exported_program()
+                source = next(
+                    node for node in program.graph.nodes if node.op == "placeholder"
+                )
+                sink = next(
+                    node for node in program.graph.nodes if node.op == "call_function"
+                )
+                source.meta["val"] = torch.empty_like(
+                    source.meta["val"], dtype=torch.int8
+                )
+                sink.meta["val"] = torch.empty_like(sink.meta["val"], dtype=torch.int8)
+                sink.target = target
+                sink.meta["input_qparams"] = {
+                    0: QuantArgs(0.02, 0, -128, 127, torch.int8)
+                }
+                sink.meta["output_qparams"] = {
+                    0: QuantArgs(0.05, 7, -128, 127, torch.int8)
+                }
+
+                result = FuseQuantizedElementwiseToLUTPass(program).call(
+                    program.graph_module
+                )
+
+                self.assertTrue(result.modified)
+                program.validate()
+                self.assertEqual(
+                    sink.target, exir_ops.edge.cortex_m.quantized_activation.default
+                )
 
     def test_in_domain_entries_match_eager(self):
         cases = (

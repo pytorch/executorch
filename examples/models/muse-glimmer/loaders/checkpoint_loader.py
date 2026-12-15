@@ -390,65 +390,7 @@ def _fuse_state_dict(
 # Source heads: produce an atomic (unfused) quantized state dict.
 
 
-def _iter_gguf_nvfp4_paired(gguf_path: str, static_act_scale: bool):
-    """Raw GGUF ``(name, tensor)`` pairs with each NVFP4 weight converted to an
-    ``ExportableNVFP4Tensor`` using its ``.scale`` (and, with
-    ``static_act_scale``, ``.input_scale``) companion."""
-    import numpy as np
-    from executorch.extension.llm.export.gguf import iter_gguf
-    from gguf import GGMLQuantizationType, GGUFReader
-
-    # Companions can occur before or after their weight: read the scalars and
-    # check the pairing first, then stream the weights once.
-    companions = {}
-    nvfp4 = set()
-    for tensor in GGUFReader(gguf_path).tensors:
-        if tensor.name.endswith((".scale", ".input_scale")):
-            if tensor.tensor_type != GGMLQuantizationType.F32 or tensor.data.size != 1:
-                raise ValueError(f"Expected scalar F32 companion: {tensor.name}")
-            companions[tensor.name] = float(np.asarray(tensor.data).reshape(-1)[0])
-        # By name: gguf releases before 0.19 have no NVFP4 member.
-        elif tensor.tensor_type.name == "NVFP4":
-            nvfp4.add(tensor.name)
-    paired = {
-        name.replace(".weight", suffix)
-        for name in nvfp4
-        for suffix in (".scale", ".input_scale")
-    }
-    unpaired = sorted(set(companions) - paired)
-    if unpaired:
-        raise ValueError(f"GGUF scale tensors without an NVFP4 weight: {unpaired}")
-    if static_act_scale:
-        # An embedding lookup has no input activation to scale.
-        missing = sorted(
-            name
-            for name in nvfp4
-            if name.replace(".weight", ".input_scale") not in companions
-            and gguf_to_model_key(name) != "embed_tokens.weight"
-        )
-        if missing:
-            raise ValueError(f"NVFP4 weights without .input_scale: {missing}")
-    for name, weight in iter_gguf(gguf_path):
-        if name in companions:
-            continue
-        if name in nvfp4:
-            # Like llama.cpp, a weight without a .scale companion has a unit
-            # global scale, and activations are quantized dynamically unless
-            # the static .input_scale is requested.
-            weight = weight.to_exportable_nvfp4_tensor(
-                per_tensor_scale=companions.get(name.replace(".weight", ".scale"), 1.0),
-                act_per_tensor_scale=(
-                    companions.get(name.replace(".weight", ".input_scale"))
-                    if static_act_scale
-                    else None
-                ),
-            )
-        yield name, weight
-
-
-def _atomic_sd_from_gguf(
-    gguf_path: str, activation_dtype: torch.dtype, nvfp4_static_act_scale: bool
-) -> dict:
+def _atomic_sd_from_gguf(gguf_path: str, activation_dtype: torch.dtype) -> dict:
     from executorch.extension.llm.export.load import iter_checkpoint
     from executorch.extension.llm.export.quant import to_default
 
@@ -458,7 +400,6 @@ def _atomic_sd_from_gguf(
             key_map=gguf_to_model_key,
             convert=to_default,
             dtype=activation_dtype,
-            raw_iter=lambda path: _iter_gguf_nvfp4_paired(path, nvfp4_static_act_scale),
         )
     )
 
@@ -793,13 +734,8 @@ def load_gguf_model(
     activation_dtype: torch.dtype = torch.bfloat16,
     *,
     defer_runtime_buffers: bool = False,
-    nvfp4_static_act_scale: bool = False,
 ) -> tuple:
-    """Load a GGUF checkpoint into a Muse Glimmer model packed for ``backend``.
-
-    ``nvfp4_static_act_scale`` keeps each NVFP4 weight's ``.input_scale`` as a
-    static activation scale; by default activations are scaled per row.
-    """
+    """Load a GGUF checkpoint into a Muse Glimmer model packed for ``backend``."""
     _validate_backend(backend)
     from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
 
@@ -810,9 +746,7 @@ def load_gguf_model(
             )
         )
     print(f"Loading GGUF from {gguf_path}...")
-    atomic_sd = _atomic_sd_from_gguf(
-        gguf_path, activation_dtype, nvfp4_static_act_scale
-    )
+    atomic_sd = _atomic_sd_from_gguf(gguf_path, activation_dtype)
     return (
         _finalize(
             atomic_sd,
@@ -823,6 +757,18 @@ def load_gguf_model(
         ),
         config,
     )
+
+
+def _prequantized_config(directory, max_seq_len):
+    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
+
+    config = MuseGlimmerConfig.from_json(
+        os.path.join(directory, "params.json"),
+        require_native_context=max_seq_len is None,
+    )
+    if max_seq_len is not None:
+        config.max_seq_len = max_seq_len
+    return config
 
 
 def load_prequantized_model(
@@ -835,15 +781,14 @@ def load_prequantized_model(
 ) -> tuple:
     """Load an atomic quantized safetensors checkpoint, packed for ``backend``."""
     _validate_backend(backend)
-    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
-
-    config = MuseGlimmerConfig.from_json(
-        os.path.join(prequantized_dir, "params.json"),
-        require_native_context=max_seq_len is None,
-    )
-    if max_seq_len is not None:
-        config.max_seq_len = max_seq_len
+    config = _prequantized_config(prequantized_dir, max_seq_len)
     safetensors_path = os.path.join(prequantized_dir, "model.safetensors")
+    if not os.path.isfile(safetensors_path) and os.path.isfile(
+        os.path.join(prequantized_dir, "model.pt")
+    ):
+        raise FileNotFoundError(
+            "--prequantized expects model.safetensors; use --torchao for model.pt"
+        )
     print(f"Loading quantized checkpoint from {safetensors_path}...")
     atomic_sd = _atomic_sd_from_safetensors(safetensors_path, activation_dtype)
     return (
@@ -856,6 +801,44 @@ def load_prequantized_model(
         ),
         config,
     )
+
+
+def load_torchao_model(
+    checkpoint_dir: str,
+    max_seq_len: int | None = None,
+    activation_dtype: torch.dtype = torch.bfloat16,
+    *,
+    defer_runtime_buffers: bool = False,
+) -> tuple:
+    """Load model.pt and params.json produced by the Muse Glimmer 8da4w PTQ converter."""
+    if activation_dtype != torch.bfloat16:
+        raise ValueError("The 8da4w checkpoint requires BF16 activations")
+    from executorch.examples.models.muse_glimmer.model.model import (
+        materialize_runtime_buffers,
+        MuseGlimmerModel,
+    )
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+        Int4WeightInt8ActTensor,
+    )
+
+    config = _prequantized_config(checkpoint_dir, max_seq_len)
+    pt_path = os.path.join(checkpoint_dir, "model.pt")
+    # Already fused in the decoder's native layout; never re-quantize these weights.
+    with torch.serialization.safe_globals([Int4WeightInt8ActTensor]):
+        state = torch.load(pt_path, map_location="cpu", weights_only=True, mmap=True)
+    if not isinstance(state, dict):
+        raise ValueError("Expected an 8da4w tensor-subclass state dict in model.pt")
+    with torch.device("meta"):
+        model = MuseGlimmerModel(config)
+    for name, module in model.named_modules():
+        if isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
+            key = f"{name}.weight"
+            if not isinstance(state.get(key), Int4WeightInt8ActTensor):
+                raise ValueError(f"Expected an 8da4w tensor-subclass weight for {key}")
+    model.load_state_dict(state, strict=True, assign=True)
+    if not defer_runtime_buffers:
+        materialize_runtime_buffers(model, dtype=activation_dtype)
+    return model.eval(), config
 
 
 def load_and_quantize(

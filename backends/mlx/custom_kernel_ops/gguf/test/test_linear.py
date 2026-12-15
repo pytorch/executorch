@@ -29,6 +29,7 @@ Usage::
 """
 
 import os
+import tempfile
 from contextlib import contextmanager
 from typing import List, Tuple
 
@@ -438,6 +439,105 @@ class GGUFLinearTest(OpTestCase):
         return _fp32_linear_reference(model, test_inputs[0])
 
 
+class GGUFMixedLinearFileTest(OpTestCase):
+    """Load a real mixed GGUF and run the exported model against its source values."""
+
+    rtol = atol = 0
+
+    def __init__(self, dtype, overflow=False):
+        self.dtype, self.overflow = dtype, overflow
+        self.name = f"gguf_mixed_linear_file_{_DTYPE_TAG[dtype]}"
+        if overflow:
+            self.name += "_overflow"
+
+    @classmethod
+    def get_test_configs(cls):
+        return [
+            cls(torch.float16),
+            cls(torch.bfloat16),
+            cls(torch.float32, overflow=True),
+        ]
+
+    def get_edge_compile_config(self):
+        return _edge_compile_config()
+
+    def create_model(self):
+        import gguf
+        from executorch.extension.llm.export.gguf import iter_gguf
+
+        rows, cols = 32, 64
+        rng = torch.Generator().manual_seed(7)
+        shape = (rows, 2, 32)
+        q4 = torch.randint(16, shape, generator=rng, dtype=torch.uint8)
+        q8 = torch.randint(-128, 128, shape, generator=rng, dtype=torch.int8)
+        q8[:, 0, :2] = 1
+        q8[:, 1, :2] = torch.tensor([-128, 127], dtype=torch.int8)
+        d4 = torch.tensor([0.5, 0.0], dtype=torch.float16).repeat(rows, 1).unsqueeze(-1)
+        m4 = (
+            torch.tensor([-1.25, 1.5], dtype=torch.float16)
+            .repeat(rows, 1)
+            .unsqueeze(-1)
+        )
+        d8 = (
+            torch.tensor([1.0, -0.25], dtype=torch.float16)
+            .repeat(rows, 1)
+            .unsqueeze(-1)
+        )
+        if self.overflow:
+            d8[0, 1] = 512  # Its affine offset cannot be represented in FP16.
+
+        self.w4 = (d4.float() * q4 + m4.float()).reshape(rows, cols)
+        self.w8 = (d8.float() * q8).reshape(rows, cols)
+        nibbles = q4[..., :16] | (q4[..., 16:] << 4)
+        raw4 = torch.cat((d4.view(torch.uint8), m4.view(torch.uint8), nibbles), dim=-1)
+        raw8 = torch.cat((d8.view(torch.uint8), q8.view(torch.uint8)), dim=-1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "mixed.gguf")
+            writer = gguf.GGUFWriter(path, "test")
+            writer.add_tensor(
+                "q4.weight",
+                raw4.flatten(1).numpy(),
+                raw_dtype=gguf.GGMLQuantizationType.Q4_1,
+            )
+            writer.add_tensor(
+                "q8.weight",
+                raw8.flatten(1).numpy(),
+                raw_dtype=gguf.GGMLQuantizationType.Q8_0,
+            )
+            writer.add_tensor("q8.bias", torch.full((rows,), -1.0).numpy())
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            state = dict(iter_gguf(path))
+
+        class MixedLinear(nn.ModuleDict):
+            def forward(self, x):
+                return self["q4"](x), self["q8"](x)
+
+        model = MixedLinear(
+            {"q4": nn.Linear(cols, rows, bias=False), "q8": nn.Linear(cols, rows)}
+        ).requires_grad_(False)
+        state["q8.bias"] = state["q8.bias"].to(self.dtype)
+        model.load_state_dict(state, assign=True)
+        return model
+
+    def create_inputs(self):
+        # Basis rows check every weight. For the final row, rounding the Q8 dot
+        # before adding its -1 bias would produce 0 instead of 2**-11.
+        x = torch.zeros(66, 64, dtype=self.dtype)
+        x[:64] = torch.eye(64, dtype=self.dtype)
+        # Accumulate mixed signs across both 32-weight groups, without input rounding.
+        x[-2] = (1 + torch.arange(64) % 3) / 4
+        x[-2, 1::2].neg_()
+        x[-1, :2] = torch.tensor([1.0, 2**-11], dtype=self.dtype)
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        x = test_inputs[0].float()
+        return [(x @ self.w4.T).to(self.dtype), (x @ self.w8.T - 1).to(self.dtype)]
+
+
 class GGUFLinearDynamicTest(OpTestCase):
     """Dynamic seqlen: export once with a symbolic M, run with M=1 (decode /
     else chain) and M>1 (prefill / then chain) to exercise both IfNode branches.
@@ -674,6 +774,7 @@ if __name__ == "__main__":  # noqa: C901
 
     configs = (
         GGUFLinearTest.get_test_configs()
+        + GGUFMixedLinearFileTest.get_test_configs()
         + GGUFLinearDynamicTest.get_test_configs()
         + GGUFLinearEmptyContextTest.get_test_configs()
         + GGUFLinearNonemptyContextTest.get_test_configs()
