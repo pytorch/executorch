@@ -22,11 +22,13 @@
 #ifdef ET_BUNDLE_IO_ENABLED
 #include <filesystem>
 #endif // ET_BUNDLE_IO_ENABLED
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 
 #include <gflags/gflags.h>
 
@@ -90,6 +92,13 @@ DEFINE_bool(
     "Run continuously, executing one inference per line read from stdin. "
     "In server mode, input files specified by --inputs are re-read before each "
     "execution and outputs are overwritten under --output_file.");
+DEFINE_string(
+    server_methods,
+    "",
+    "Comma-separated list of methods to load together in --server_mode. "
+    "Requires at least two distinct names and cannot be combined with "
+    "--method_name. Send a method name followed by a newline for every "
+    "execution.");
 
 DEFINE_string(
     print_output,
@@ -99,7 +108,8 @@ DEFINE_uint32(num_executions, 1, "Number of times to run the model.");
 DEFINE_string(
     method_name,
     "",
-    "Name of the method to run. If empty, uses the first method in the program.");
+    "Name of the method to run. If empty, uses the first method in the program. "
+    "Cannot be combined with --server_methods.");
 #ifdef ET_EVENT_TRACER_ENABLED
 DEFINE_string(etdump_path, "model.etdump", "Write ETDump data to this path.");
 #endif // ET_EVENT_TRACER_ENABLED
@@ -564,15 +574,45 @@ int main(int argc, char** argv) {
   }
   ET_LOG(Info, "Model file %s is loaded.", FLAGS_model_path.c_str());
 
+  std::vector<std::string> server_method_names;
+  if (!FLAGS_server_methods.empty()) {
+    ET_CHECK_MSG(FLAGS_server_mode, "--server_methods requires --server_mode");
+    ET_CHECK_MSG(
+        FLAGS_method_name.empty(),
+        "--server_methods cannot be combined with --method_name");
+    size_t begin = 0;
+    while (begin <= FLAGS_server_methods.size()) {
+      const size_t end = FLAGS_server_methods.find(',', begin);
+      const std::string name = FLAGS_server_methods.substr(begin, end - begin);
+      ET_CHECK_MSG(!name.empty(), "--server_methods contains an empty name");
+      ET_CHECK_MSG(
+          std::find(
+              server_method_names.begin(), server_method_names.end(), name) ==
+              server_method_names.end(),
+          "--server_methods contains duplicate method '%s'",
+          name.c_str());
+      server_method_names.push_back(name);
+      if (end == std::string::npos) {
+        break;
+      }
+      begin = end + 1;
+    }
+    ET_CHECK_MSG(
+        server_method_names.size() >= 2,
+        "--server_methods requires at least two distinct methods");
+  }
+
   const char* method_name = nullptr;
-  if (!FLAGS_method_name.empty()) {
+  if (!server_method_names.empty()) {
+    method_name = server_method_names.front().c_str();
+  } else if (!FLAGS_method_name.empty()) {
     method_name = FLAGS_method_name.c_str();
   } else {
     const auto method_name_result = program->get_method_name(0);
     ET_CHECK_MSG(method_name_result.ok(), "Program has no methods");
     method_name = *method_name_result;
   }
-  ET_LOG(Info, "Using method %s", method_name);
+  ET_LOG(Info, "Loading method %s", method_name);
 
   // MethodMeta describes the memory requirements of the method.
   Result<MethodMeta> method_meta = program->method_meta(method_name);
@@ -621,6 +661,12 @@ int main(int argc, char** argv) {
   std::vector<Span<uint8_t>> planned_spans; // Passed to the allocator
   std::vector<Device> planned_devices; // One entry per planned buffer
   size_t num_memory_planned_buffers = method_meta->num_memory_planned_buffers();
+  for (const auto& name : server_method_names) {
+    auto meta = program->method_meta(name.c_str());
+    ET_CHECK_MSG(meta.ok(), "Failed to get method_meta for %s", name.c_str());
+    num_memory_planned_buffers = std::max(
+        num_memory_planned_buffers, meta->num_memory_planned_buffers());
+  }
   planned_spans.reserve(num_memory_planned_buffers);
   planned_devices.reserve(num_memory_planned_buffers);
   // Under device memory planning, some planned buffers are resident on an
@@ -630,16 +676,37 @@ int main(int argc, char** argv) {
   bool has_device_buffers = false;
   for (size_t id = 0; id < num_memory_planned_buffers; ++id) {
     // .get() will always succeed because id < num_memory_planned_buffers.
-    size_t buffer_size =
-        static_cast<size_t>(method_meta->memory_planned_buffer_size(id).get());
-    Result<Device> buffer_device =
-        method_meta->memory_planned_buffer_device(id);
+    size_t buffer_size = 0;
+    std::optional<Device> buffer_device;
+    auto update_buffer_requirements = [&](const MethodMeta& meta) {
+      if (id >= meta.num_memory_planned_buffers()) {
+        return;
+      }
+      buffer_size = std::max(
+          buffer_size,
+          static_cast<size_t>(meta.memory_planned_buffer_size(id).get()));
+      auto device = meta.memory_planned_buffer_device(id);
+      ET_CHECK_MSG(
+          device.ok(), "Failed to get device for planned buffer %zu", id);
+      if (buffer_device.has_value()) {
+        ET_CHECK_MSG(
+            buffer_device->type() == device->type() &&
+                buffer_device->index() == device->index(),
+            "Methods use different devices for planned buffer %zu",
+            id);
+      } else {
+        buffer_device = device.get();
+      }
+    };
+    update_buffer_requirements(method_meta.get());
+    for (const auto& name : server_method_names) {
+      auto meta = program->method_meta(name.c_str());
+      ET_CHECK(meta.ok());
+      update_buffer_requirements(meta.get());
+    }
     ET_CHECK_MSG(
-        buffer_device.ok(),
-        "Failed to get device for planned buffer %zu: 0x%" PRIx32,
-        id,
-        (uint32_t)buffer_device.error());
-    planned_devices.push_back(buffer_device.get());
+        buffer_device.has_value(), "No method uses planned buffer %zu", id);
+    planned_devices.push_back(*buffer_device);
 
     if (buffer_device->is_cpu()) {
       ET_LOG(
@@ -708,6 +775,27 @@ int main(int argc, char** argv) {
       "Loading of method %s failed with status 0x%" PRIx32,
       method_name,
       (uint32_t)method.error());
+  std::vector<std::unique_ptr<Method>> additional_methods;
+  std::unordered_map<std::string, Method*> server_method_map;
+  server_method_map.emplace(method_name, method.operator->());
+  for (const auto& name : server_method_names) {
+    if (name == method_name) {
+      continue;
+    }
+    auto loaded = program->load_method(
+        name.c_str(),
+        &memory_manager,
+        tracer.get_event_tracer(),
+        ptd_data_map.get());
+    ET_CHECK_MSG(
+        loaded.ok(),
+        "Loading of method %s failed with status 0x%" PRIx32,
+        name.c_str(),
+        (uint32_t)loaded.error());
+    additional_methods.push_back(
+        std::make_unique<Method>(std::move(loaded.get())));
+    server_method_map.emplace(name, additional_methods.back().get());
+  }
   {
     const auto load_tick_ratio = et_pal_ticks_to_ns_multiplier();
     ET_LOG(
@@ -723,12 +811,21 @@ int main(int argc, char** argv) {
         !FLAGS_output_file.empty(),
         "--output_file must be set in --server_mode so outputs can be retrieved.");
     ET_LOG(Info, "Running in server mode; waiting for stdin triggers.");
-    std::vector<EValue> outputs(method->outputs_size());
-    ET_LOG(Info, "%zu outputs: ", outputs.size());
 
     std::string line;
     while (std::getline(std::cin, line)) {
-      (void)line;
+      Method* active_method = method.operator->();
+      const char* active_method_name = method_name;
+      if (!server_method_names.empty()) {
+        auto selected = server_method_map.find(line);
+        ET_CHECK_MSG(
+            selected != server_method_map.end(),
+            "Server method '%s' was not loaded",
+            line.c_str());
+        active_method = selected->second;
+        active_method_name = selected->first.c_str();
+      }
+      std::vector<EValue> outputs(active_method->outputs_size());
 
       if (!bundle_io && !file_paths.empty()) {
         const Error load_status =
@@ -745,7 +842,7 @@ int main(int argc, char** argv) {
       if (bundle_io) {
         ET_LOG(Debug, "Getting inputs from bundled IO");
         Error status = executorch::bundled_program::load_bundled_input(
-            *method, model_pte, testset_idx);
+            *active_method, model_pte, testset_idx);
         ET_CHECK_MSG(
             status == Error::Ok,
             "load_bundled_input failed with status 0x%" PRIx32,
@@ -755,7 +852,7 @@ int main(int argc, char** argv) {
       {
         ET_LOG(Debug, "Preparing inputs.");
         auto res = executorch::extension::prepare_input_tensors(
-            *method, {}, input_buffers);
+            *active_method, {}, input_buffers);
         ET_CHECK_MSG(
             res.ok(),
             "Could not prepare inputs: 0x%" PRIx32,
@@ -763,11 +860,11 @@ int main(int argc, char** argv) {
         inputs.emplace(std::move(res.get()));
         ET_LOG(Debug, "Inputs prepared.");
         if (!FLAGS_input_shapes.empty()) {
-          resize_inputs_to(*method, FLAGS_input_shapes);
+          resize_inputs_to(*active_method, FLAGS_input_shapes);
         }
       }
 
-      Error status = method->execute();
+      Error status = active_method->execute();
 
       if (is_expected_vgf_dump_stop(status)) {
         ET_LOG(
@@ -779,10 +876,10 @@ int main(int argc, char** argv) {
       ET_CHECK_MSG(
           status == Error::Ok,
           "Execution of method %s failed with status 0x%" PRIx32,
-          method_name,
+          active_method_name,
           static_cast<uint32_t>(status));
 
-      status = method->get_outputs(outputs.data(), outputs.size());
+      status = active_method->get_outputs(outputs.data(), outputs.size());
       ET_CHECK(status == Error::Ok);
 
       if (FLAGS_output_file.size() > 0) {

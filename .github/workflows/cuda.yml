@@ -1,6 +1,6 @@
 # Test ExecuTorch CUDA Build Compatibility
 # This workflow tests whether ExecuTorch can be successfully built with CUDA support
-# across different CUDA versions (13.2, 13.4) using the command:
+# across different CUDA versions (13.2, 13.4, 13.5) using the command:
 #   ./install_executorch.sh
 #
 # It also runs model accuracy (e2e EXPECTED_OUTPUT checks) and, for the perf
@@ -23,6 +23,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/cuda.yml
+      - Makefile
       - backends/cuda/**
       - backends/aoti/**
       - extension/cuda/**
@@ -141,7 +142,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda-version: ["13.2", "13.4"]
+        cuda-version: ["13.2", "13.4", "13.5"]
 
     name: test-executorch-cuda-build-${{ matrix.cuda-version }}
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -153,10 +154,12 @@ jobs:
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
       gpu-arch-version: ${{ matrix.cuda-version }}
-      submodules: recursive
+      submodules: false
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
         set -eux
+
+        bash .ci/scripts/update_submodules.sh
 
         # AOTI model libraries need a newer C++ runtime than the image's system
         # library; the 13.4 image also needs the thread-local cleanup fix.
@@ -558,6 +561,7 @@ jobs:
           backends/cuda/tests/test_conv_depthwise.py
           backends/cuda/tests/test_conv_implicit_gemm.py
           backends/cuda/tests/test_q4_zpf16_embedding.py
+          backends/cuda/tests/test_q4_gs32_zpf16_kv.py
         )
         # These run in unittest-cuda-quantized-gemm.
         QUANTIZED_GEMM_TESTS=(
@@ -625,6 +629,34 @@ jobs:
             echo "::error::a device placement test skipped in the CUDA job, which means the CUDA backend or a visible GPU is missing"
             exit 1
           fi
+
+          # Helion kernels for backends/cuda/tests/test_lower_helion.py.
+          # Helion does not depend on torch, so this keeps the pinned torch
+          # nightly. 1.6.0 does not import on Python 3.11 (a dataclass with a
+          # mappingproxy default). The probe covers the private modules the
+          # pass reads outside the test's skip guard, so a renamed module is a
+          # collection error, not a skip.
+          pip install "helion==1.5.2"
+          python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel"
+
+          # With Helion installed on this job's runner, the only skips left in
+          # the lowering tests are a missing GPU or CUDA toolkit (the SM80 padded case is
+          # skipped only under the internal Buck runner), and pytest exits 0
+          # on a skip. Run them here, before the long builds, and treat a
+          # skip as a failure like the device placement test above.
+          set +e
+          python -m pytest backends/cuda/tests/test_lower_helion.py -v -rs -o "addopts=" \
+            2>&1 | tee /tmp/lower_helion_test.log
+          lower_helion_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${lower_helion_status}" -ne 0 ]; then
+            echo "::error::a Helion lowering test failed"
+            exit "${lower_helion_status}"
+          fi
+          if grep -qE "[0-9]+ skipped" /tmp/lower_helion_test.log; then
+            echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend, a visible GPU or a CUDA toolkit is missing"
+            exit 1
+          fi
         fi
 
         # Build ExecuTorch with CUDA support
@@ -648,8 +680,10 @@ jobs:
         if [ "${SHARD}" = "kernel" ]; then
           python -m pytest "${KERNEL_TESTS[@]}" -v -o "addopts=" --durations=20
         else
+          # GGUF reference dequantization for the CUDA backend and model tests.
+          pip install gguf
           IGNORES=()
-          for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py; do
+          for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py backends/cuda/tests/test_lower_helion.py; do
             IGNORES+=("--ignore=${t}")
           done
           python -m pytest backends/cuda/tests backends/cuda/passes/tests -v -o "addopts=" --durations=20 \
@@ -659,7 +693,6 @@ jobs:
           python -m pytest examples/models/qwen3_5_moe/test_quantize_roundtrip.py examples/models/qwen3_5_moe/test_turboquant.py examples/models/qwen3_5_moe/test_sampler.py -v -o "addopts="
 
           # Run Gemma 4 31B tests (quant unit tests + pipeline integration tests)
-          pip install gguf
           python -m pytest examples/models/gemma4_31b/tests/ --ignore=examples/models/gemma4_31b/tests/test_mlx_pipeline.py -v -o "addopts="
         fi
 
@@ -679,6 +712,7 @@ jobs:
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/test_muse_glimmer_batching_workload.py') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/tests/muse_glimmer_batching_workload_test.cpp') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/models/muse-glimmer') ||
+      contains(needs.changed-files.outputs.changed-files, 'Makefile') ||
       contains(needs.changed-files.outputs.changed-files, '.github/workflows/cuda.yml') ||
       needs.run-decision.outputs.is-full-run == 'true'
     uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
@@ -705,23 +739,38 @@ jobs:
         # CudaExecutor; MG preparation tests also run on Linux.
         make muse-glimmer-batching-cuda
         BATCHING_BIN_DIR="${PWD}/cmake-out/examples/models/muse-glimmer-batching"
-        cmake -S "${PWD}/examples/models/muse-glimmer" -B "${BATCHING_BIN_DIR}" \
-          -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON
+        cmake -S "${PWD}/examples/models/muse-glimmer" \
+          -B "${BATCHING_BIN_DIR}" -DMUSE_GLIMMER_BUILD_BATCHING=ON \
+          -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON \
+          -DMUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE=ON
         bash .ci/scripts/build_muse_glimmer_batching_smoke.sh "${BATCHING_BIN_DIR}"
         cmake --build "${BATCHING_BIN_DIR}" \
-          --target muse_glimmer_batching_test muse_glimmer_cuda_dflash_test --parallel
+          --target muse_glimmer_batching_runner muse_glimmer_batching_worker \
+          muse_glimmer_batching_test muse_glimmer_cuda_dflash_test \
+          muse_glimmer_runtime_kv_probe --parallel
         ctest --test-dir "${BATCHING_BIN_DIR}" \
           -R '^muse_glimmer_batching$' --output-on-failure --no-tests=error
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_runner"
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_worker"
         test -x "${BATCHING_BIN_DIR}/muse_glimmer_batching_smoke"
 
+        # Export serving-compatible synthetic artifacts for the native vision test.
+        export ET_MUSE_8DA4W_VISION_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_8da4w_vision"
         # The batching export on a tiny model, and the CLI's backend dispatch.
         pip install gguf
+        export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
+        for kv_dtype in bf16 q4_gs32_zpf16; do
+          python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
+            --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
+            --output-dir "${ET_KV_COLUMNS_TINY_DIR}" --kv-cache-dtype "${kv_dtype}"
+        done
+
         python -m pytest -v -o "addopts=" \
           examples/models/muse-glimmer/tests/test_cuda_batching_pipeline.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash2_selection.py \
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
+          examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wVisionTest \
+          examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wValidationTest \
           examples/models/muse-glimmer/tests/test_dflash2.py::DFlash2CheckpointTest::test_unsupported_export_rejects_before_loading_weights \
           examples/models/muse-glimmer/tests/test_dflash_token_sampler.py \
           examples/models/muse-glimmer/tests/test_checkpoint_context.py
@@ -739,6 +788,12 @@ jobs:
         export ET_MUSE_DFLASH2_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_tiny"
         python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
           --dflash2 --output-dir "${ET_MUSE_DFLASH2_TINY_DIR}"
+        export ET_MUSE_DFLASH_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash_sequence_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --output-dir "${ET_MUSE_DFLASH_SEQUENCE_TINY_DIR}" --kv-layout sequence
+        export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_dflash2_sequence_tiny"
+        python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py \
+          --dflash2 --output-dir "${ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR}" --kv-layout sequence
         ctest --test-dir "${BATCHING_BIN_DIR}" -R '^muse_glimmer_cuda_dflash$' \
           --output-on-failure --no-tests=error -V > /tmp/muse_glimmer_cuda_dflash.log 2>&1 \
           || { cat /tmp/muse_glimmer_cuda_dflash.log; exit 1; }
@@ -844,7 +899,12 @@ jobs:
         ctest --test-dir cmake-out -R test_cuda_backend_execute --output-on-failure -V
         ctest --test-dir cmake-out -R test_cuda_sort_rand --output-on-failure -V
         ctest --test-dir cmake-out -R test_cuda_current_stream --output-on-failure -V
-        ctest --test-dir cmake-out -R test_cuda_kv_cache --output-on-failure -V
+        ctest --test-dir cmake-out -R '^test_cuda_kv_cache$' --output-on-failure --no-tests=error -V > /tmp/test_cuda_kv_cache.log 2>&1 || { cat /tmp/test_cuda_kv_cache.log; exit 1; }
+        cat /tmp/test_cuda_kv_cache.log
+        if grep -q "SKIPPED" /tmp/test_cuda_kv_cache.log; then
+          echo "::error::test_cuda_kv_cache skipped"
+          exit 1
+        fi
         ctest --test-dir cmake-out -R test_step_plan --output-on-failure -V
         # CudaExecutor end to end on a toy decoder, against its eager greedy
         # output. The test skips without the model, so fail if it skipped.
@@ -1074,11 +1134,15 @@ jobs:
       runner: ${{ (matrix.model.name == 'Qwen3.5-35B-A3B-HQQ-INT4' || matrix.model.name == 'gemma-4-31B-it-GGUF') && 'mt-l-x86iavx512-11-125-a100' || 'mt-l-x86aavx2-11-41-a10g' }}
       gpu-arch-type: cuda
       gpu-arch-version: "13.2"
-      submodules: recursive
+      submodules: false
       upload-artifact: cuda-bench-${{ matrix.model.repo }}_${{ matrix.model.name }}-${{ matrix.quant }}
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       script: |
         set -eux
+
+        bash .ci/scripts/update_submodules.sh
+
+        export CONDA_REMOTE_MAX_RETRIES=5
 
         # OSDC mounts HF_HOME read-only at /mnt/hf_cache; redirect to a writable dir
         # (RUNNER_TEMP, or /tmp when RUNNER_TEMP isn't writable inside the container).

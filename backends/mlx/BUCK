@@ -1,0 +1,75 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "custom_ops",
+    srcs = ["custom_ops.py"],
+    deps = ["//caffe2:torch"],
+)
+
+fbcode_target(_kind = runtime.python_library,
+    name = "llm_attention",
+    srcs = [
+        "llm/cache.py",
+        "llm/et_attention.py",
+        "llm/source_transformation.py",
+    ],
+    _is_external_target = True,
+    base_module = "executorch.backends.mlx",
+    visibility = ["//executorch/..."],
+    deps = [
+        ":custom_ops",
+        "//caffe2:torch",
+        "//executorch/examples/models/llama:transformer_modules",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.genrule,
+    name = "generate_python_schema",
+    srcs = [
+        "serialization/generate.py",
+        "serialization/schema.fbs",
+        "serialization/MLXLoader.cpp.tmpl",
+        "serialization/MLXLoader.h.tmpl",
+    ],
+    out = "python",
+    cmd = " && ".join([
+        "mkdir -p $TMP/mlx/serialization $TMP/mlx/runtime",
+        "cp $SRCS $TMP/mlx/serialization/",
+        "$(location fbsource//third-party/python:install)/bin/python3 $TMP/mlx/serialization/generate.py --flatc $(exe fbsource//third-party/flatbuffers-23.5.26:flatc)",
+        "test -f $TMP/mlx/serialization/_generated/mlx_delegate/TakeNode.py",
+        "mkdir -p $OUT/executorch/backends/mlx/serialization",
+        "cp -R $TMP/mlx/serialization/_generated $TMP/mlx/serialization/_generated_serializers.py $TMP/mlx/serialization/mlx_graph_schema.py $OUT/executorch/backends/mlx/serialization/",
+    ]),
+)
+
+fbcode_target(
+    _kind = native.prebuilt_python_library,
+    name = "generated_python",
+    source_dir = ":generate_python_schema",
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "partitioner",
+    srcs = [
+        "__init__.py", "_logging.py", "_memprofile.py", "ops.py", "partitioner.py", "passes.py",
+        "pattern_utils.py", "patterns.py", "preprocess.py",
+        "serialization/__init__.py", "serialization/mlx_graph_serialize.py",
+    ] + glob(["builder/*.py", "custom_kernel_ops/**/*.py", "helion/*.py"], exclude = ["**/test/**"]),
+    visibility = ["PUBLIC"],
+    deps = [
+        ":generated_python",
+        ":custom_ops",
+        "//caffe2:torch",
+        "//executorch/backends/transforms:normalize_sdpa_input_rank",
+        "//executorch/exir:lib",
+        "//executorch/extension/llm/export:gguf",
+        "fbsource//third-party/pypi/flatbuffers:flatbuffers",
+    ],
+)

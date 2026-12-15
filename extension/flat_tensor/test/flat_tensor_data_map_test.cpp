@@ -11,6 +11,7 @@
 #include <executorch/extension/flat_tensor/flat_tensor_data_map.h>
 #include <executorch/extension/flat_tensor/serialize/flat_tensor_generated.h>
 #include <executorch/extension/flat_tensor/serialize/flat_tensor_header.h>
+#include <executorch/extension/testing_util/temp_file.h>
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/result.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -177,6 +178,13 @@ TEST_F(FlatTensorDataMapTest, LoadAndCheckSize) {
   Result<FlatTensorDataMap> truncated_program =
       FlatTensorDataMap::load(&truncated_loader);
   ASSERT_EQ(truncated_program.error(), Error::InvalidExternalData);
+}
+
+TEST_F(FlatTensorDataMapTest, DataShorterThanHeaderIsInvalidExternalData) {
+  const uint8_t data[8] = {};
+  BufferDataLoader loader(data, sizeof(data));
+  EXPECT_EQ(
+      FlatTensorDataMap::load(&loader).error(), Error::InvalidExternalData);
 }
 
 namespace {
@@ -352,6 +360,32 @@ class WideOffsetDataLoader final : public DataLoader {
   uint64_t source_size_;
   mutable uint64_t last_offset_{0};
   mutable uint64_t last_size_{0};
+};
+
+// Reports a size of 0 until its first read, like a loader that learns the size
+// of its source when it opens it.
+class SizeAfterFirstReadLoader final : public DataLoader {
+ public:
+  explicit SizeAfterFirstReadLoader(const DataLoader& loader)
+      : loader_(loader) {}
+  Result<FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const SegmentInfo& segment_info) const override {
+    Result<FreeableBuffer> buffer = loader_.load(offset, size, segment_info);
+    read_ = read_ || buffer.ok();
+    return buffer;
+  }
+  Result<size_t> size() const override {
+    if (!read_) {
+      return 0;
+    }
+    return loader_.size();
+  }
+
+ private:
+  const DataLoader& loader_;
+  mutable bool read_ = false;
 };
 
 } // namespace
@@ -696,4 +730,97 @@ TEST_F(FlatTensorDataMapTest, RejectsOverflowingFlatbufferExtent) {
 
   EXPECT_EQ(
       FlatTensorDataMap::load(&loader).error(), Error::InvalidExternalData);
+}
+
+TEST_F(FlatTensorDataMapTest, RejectsFlatbufferPastTheEndOfTheData) {
+  std::vector<uint8_t> data =
+      CreateDataWithVersion(FlatTensorDataMap::kMaxSupportedSchemaVersion);
+
+  const uint64_t flatbuffer_size = data.size();
+  std::memcpy(
+      data.data() + kFlatbufferSizeFieldOffset,
+      &flatbuffer_size,
+      sizeof(flatbuffer_size));
+
+  alignas(std::max_align_t) std::array<uint8_t, 1024> aligned_buffer{};
+  ASSERT_LE(data.size(), aligned_buffer.size());
+  std::memcpy(aligned_buffer.data(), data.data(), data.size());
+  BufferDataLoader loader(aligned_buffer.data(), data.size());
+
+  EXPECT_EQ(
+      FlatTensorDataMap::load(&loader).error(), Error::InvalidExternalData);
+}
+
+TEST_F(FlatTensorDataMapTest, RejectsFlatbufferShorterThanItsIdentifier) {
+  std::vector<uint8_t> data =
+      CreateDataWithVersion(FlatTensorDataMap::kMaxSupportedSchemaVersion);
+  const uint64_t zero = 0;
+  std::memcpy(data.data() + kFlatbufferOffsetFieldOffset, &zero, sizeof(zero));
+  std::memcpy(data.data() + kFlatbufferSizeFieldOffset, &zero, sizeof(zero));
+
+  // FileDataLoader returns no memory for an empty load.
+  executorch::extension::testing::TempFile file(data.data(), data.size());
+  Result<FileDataLoader> loader = FileDataLoader::from(file.path().c_str());
+  ASSERT_EQ(loader.error(), Error::Ok);
+
+  EXPECT_EQ(
+      FlatTensorDataMap::load(&loader.get()).error(),
+      Error::InvalidExternalData);
+}
+
+TEST_F(
+    FlatTensorDataMapTest,
+    RejectsNonEmptyFlatbufferShorterThanItsIdentifier) {
+  std::vector<uint8_t> data =
+      CreateDataWithVersion(FlatTensorDataMap::kMaxSupportedSchemaVersion);
+  const uint64_t flatbuffer_offset = 0;
+  const uint64_t flatbuffer_size = 1;
+  std::memcpy(
+      data.data() + kFlatbufferOffsetFieldOffset,
+      &flatbuffer_offset,
+      sizeof(flatbuffer_offset));
+  std::memcpy(
+      data.data() + kFlatbufferSizeFieldOffset,
+      &flatbuffer_size,
+      sizeof(flatbuffer_size));
+
+  // FileDataLoader gives the region its own 1-byte allocation, so reading the
+  // identifier first would read past it.
+  executorch::extension::testing::TempFile file(data.data(), data.size());
+  Result<FileDataLoader> loader = FileDataLoader::from(file.path().c_str());
+  ASSERT_EQ(loader.error(), Error::Ok);
+
+  EXPECT_EQ(
+      FlatTensorDataMap::load(&loader.get()).error(),
+      Error::InvalidExternalData);
+}
+
+TEST_F(FlatTensorDataMapTest, LoadsFlatbufferThatEndsAtTheEndOfTheData) {
+  std::vector<uint8_t> data =
+      CreateDataWithVersion(FlatTensorDataMap::kMaxSupportedSchemaVersion);
+  uint64_t flatbuffer_offset;
+  std::memcpy(
+      &flatbuffer_offset,
+      data.data() + kFlatbufferOffsetFieldOffset,
+      sizeof(flatbuffer_offset));
+  // Count the padding after the flatbuffer as part of it.
+  const uint64_t flatbuffer_size = data.size() - flatbuffer_offset;
+  std::memcpy(
+      data.data() + kFlatbufferSizeFieldOffset,
+      &flatbuffer_size,
+      sizeof(flatbuffer_size));
+
+  alignas(std::max_align_t) std::array<uint8_t, 1024> aligned_buffer{};
+  ASSERT_LE(data.size(), aligned_buffer.size());
+  std::memcpy(aligned_buffer.data(), data.data(), data.size());
+  BufferDataLoader loader(aligned_buffer.data(), data.size());
+
+  EXPECT_EQ(FlatTensorDataMap::load(&loader).error(), Error::Ok);
+}
+
+TEST_F(
+    FlatTensorDataMapTest,
+    LoadFromLoaderThatReportsItsSizeAfterItsFirstRead) {
+  SizeAfterFirstReadLoader loader(*data_map_loader_);
+  EXPECT_EQ(FlatTensorDataMap::load(&loader).error(), Error::Ok);
 }

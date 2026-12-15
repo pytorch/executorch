@@ -72,38 +72,39 @@ def _has_unquantized_out(node: fx.Node) -> bool:
 # Pure data-movement ops that are transparent to the requantization being
 # absorbed. This is only safe because the pass requires *per-tensor* input or
 # output quantization: a scalar scale/zero_point applies uniformly to every
-# element regardless of layout, so reshapes and permutes leave it untouched. We
-# would need to be more careful if we wanted to support fusion of different
-# types of quantization.
+# element regardless of layout, so reshapes, permutes and slices leave it
+# untouched. We would need to be more careful if we wanted to support fusion of
+# different types of quantization.
 _PASSTHROUGH_TARGETS: set[EdgeOpOverload] = {
     exir_ops.edge.aten.permute_copy.default,
+    exir_ops.edge.aten.slice_copy.Tensor,
     exir_ops.edge.aten.view_copy.default,
 }
 
 
-def _find_dequant_through_passthrough(
+def _find_dequants_through_passthrough(
     node: fx.Node,
-) -> tuple[fx.Node | None, list[fx.Node]]:
-    """Walk single-user passthrough ops from node to find a dequant.
+) -> tuple[list[fx.Node], list[fx.Node]] | None:
+    """Walk passthrough ops from node to the dequants that read its value.
 
-    Returns (dequant_node, passthrough_chain) if found, else (None, []).
-    The passthrough_chain is the ordered list of passthrough nodes between the
-    fused op and the dequant (node is the first element, the immediate
-    predecessor of the dequant is the last). After absorption the quant's users
-    consume passthrough_chain[-1], and every node in the chain carries the
-    fused op's requantized output, so their meta['val'] dtype must follow it.
+    Returns (dequants, passthroughs), or None if a path from node reaches
+    anything but a passthrough op or a dequant. The value can fan out, e.g.
+    through the q, k and v slices of one linear. Every passthrough carries the
+    fused op's quantized output, so its meta['val'] dtype must follow it.
     """
-    chain: list[fx.Node] = []
-    cursor = node
-    while len(cursor.users) == 1:
-        child = next(iter(cursor.users.keys()))
-        chain.append(cursor)
-        if child.target == _DEQUANT_PER_TENSOR:
-            return child, chain
-        if child.target not in _PASSTHROUGH_TARGETS:
-            return None, []
-        cursor = child
-    return None, []
+    dequants: list[fx.Node] = []
+    passthroughs: list[fx.Node] = []
+    frontier = list(node.users)
+    while frontier:
+        user = frontier.pop()
+        if user.target == _DEQUANT_PER_TENSOR:
+            dequants.append(user)
+        elif user.target in _PASSTHROUGH_TARGETS:
+            passthroughs.append(user)
+            frontier.extend(user.users)
+        else:
+            return None
+    return dequants, passthroughs
 
 
 def _find_quant_through_input_passthrough(
@@ -272,6 +273,16 @@ def _compose_input_qparams(
     return replacement_scale, replacement_zp
 
 
+def _float_range(quant: fx.Node) -> tuple[float, float]:
+    """The float range a quantize_per_tensor node can represent."""
+    scale = get_arg(quant, "scale", float)
+    zero_point = get_arg(quant, "zero_point", int)
+    return (
+        (get_arg(quant, "quant_min", int) - zero_point) * scale,
+        (get_arg(quant, "quant_max", int) - zero_point) * scale,
+    )
+
+
 def _try_absorb_output(
     ep: ExportedProgram, node: fx.Node, graph: fx.Graph, absorb_with_fork: bool
 ) -> bool:
@@ -289,6 +300,14 @@ def _try_absorb_output(
                                                               └→ DQ(B) → other float users
               where R = compose(A, D, B)
 
+    Pattern 3 (fan-out, requires absorb_with_fork=True):
+      fused_quant Q(A) → [passthrough]* ┬→ [passthrough]* → DQ(D) → Q(B1) → ...
+                                        └→ [passthrough]* → DQ(D) → Q(B2) → ...
+
+      Result: fused_quant Q(R) → [passthrough]* ┬→ [passthrough]* → former Q(B1) users
+                                                └→ [passthrough]* → DQ(B1) → Q(B2) → ...
+              where B1 has the largest scale and R = compose(A, D, B1)
+
     When A == D, compose(A, D, B) == B, which is the ordinary removal of an
     identity quantize/dequantize boundary. A mismatch between A and D encodes
     a real affine operation and must be retained in the composed qparams.
@@ -299,50 +318,57 @@ def _try_absorb_output(
     would undo the entire composition and incorrectly erase that effect. When
     A == D, R == B, so the distinction is invisible.
 
+    The fan-out case is the forked case with the fork upstream of the dequants,
+    so it needs every dequant to share D. A dequant read by several quantizes
+    is handled the same way. The other branches then requantize from B1 instead
+    of A, which a fused consumer can absorb into its inputs. For example, when
+    the q, k and v slices of one linear each requantize to a symmetric bmm
+    input, absorbing one into the linear leaves symmetric-to-symmetric
+    requantizes on the other two. The other branches read the producer on B1's
+    grid before their own quantize, so the pass gives up unless B1's float
+    range covers each of theirs, as it does when they share a dtype and zero
+    point.
+
     ``out_node`` is the node carrying output 0: the fused op itself for a
     single-output op, or ``getitem(node, 0)`` for a multi-output op (only output 0
     is quantized, and its qparams are the op's ``out_scale`` block). The walk to
     the dequant, and all retyping, run from ``out_node`` -- the op node itself is
     left alone for a multi-output op (its ``meta['val']`` is the output tuple).
 
-    [passthrough]* is an optional chain of single-user data-movement ops
-    (e.g. permute_copy) that are transparent to quantization parameters. The
-    chain's structure is unaffected, but because absorbing the quant can change
-    the output dtype (e.g. int8 → uint8), each passthrough node's meta['val'] is
-    retyped to the absorbed dtype.
+    [passthrough]* is an optional chain of data-movement ops (e.g. permute_copy)
+    that are transparent to quantization parameters. The chain's structure is
+    unaffected, but because absorbing the quant can change the output dtype
+    (e.g. int8 → uint8), each passthrough node's meta['val'] is retyped to the
+    absorbed dtype.
     """
     out_node = _output_zero_node(node)
-    if out_node is None or len(out_node.users) != 1:
+    if out_node is None:
+        return False
+    found = _find_dequants_through_passthrough(out_node)
+    if found is None:
+        return False
+    dequants, passthroughs = found
+
+    quant_nodes = [
+        u for dq in dequants for u in dq.users if u.target == _QUANT_PER_TENSOR
+    ]
+    if not quant_nodes:
+        return False
+    quant_node = max(quant_nodes, key=lambda q: get_arg(q, "scale", float))
+    low, high = _float_range(quant_node)
+    if any(lo < low or hi > high for lo, hi in map(_float_range, quant_nodes)):
+        return False
+    dequant_node = get_arg(quant_node, "input", fx.Node)
+
+    qparam_names = ("scale", "zero_point", "dtype", "quant_min", "quant_max")
+    dequant_qparams = [get_arg(dequant_node, name) for name in qparam_names]
+    if any(
+        [get_arg(dq, name) for name in qparam_names] != dequant_qparams
+        for dq in dequants
+    ):
         return False
 
-    user = next(iter(out_node.users.keys()))
-
-    # passthrough_chain is the (possibly empty) list of data-movement ops
-    # between the fused op and the dequant. Every node in it carries the fused
-    # op's quantized output, so its dtype must follow the new output qparams.
-    passthrough_chain: list[fx.Node] = []
-
-    # Direct case: fused_quant [→ getitem 0] → dequant
-    if user.target == _DEQUANT_PER_TENSOR:
-        dequant_node = user
-        # The node whose quantized output replaces the quant
-        quantized_source = out_node
-    elif user.target in _PASSTHROUGH_TARGETS:
-        # Passthrough case: walk through passthrough ops to find dequant
-        dequant_node, passthrough_chain = _find_dequant_through_passthrough(user)
-        if dequant_node is None:
-            return False
-        quantized_source = passthrough_chain[-1]
-    else:
-        return False
-
-    quant_nodes = [u for u in dequant_node.users if u.target == _QUANT_PER_TENSOR]
-    if len(quant_nodes) != 1:
-        return False
-    quant_node = quant_nodes[0]
-
-    has_other_users = len(dequant_node.users) > 1
-
+    has_other_users = sum(len(dq.users) for dq in dequants) > 1
     if has_other_users and not absorb_with_fork:
         return False
 
@@ -356,8 +382,8 @@ def _try_absorb_output(
     # The downstream quant may target a different dtype than the fused op's
     # original output (e.g. int8 → uint8). Absorbing it means the fused op now
     # produces that dtype, so it must propagate to the fused op's out qparams
-    # and to every node carrying its output (the passthrough chain, and the
-    # kept dequant's input in the forked case).
+    # and to every node carrying its output (the passthroughs, and the kept
+    # dequants' inputs in the forked case).
     new_dtype = get_arg(quant_node, "dtype", torch.dtype)
     new_quant_min = get_arg(quant_node, "quant_min", int)
     new_quant_max = get_arg(quant_node, "quant_max", int)
@@ -373,24 +399,25 @@ def _try_absorb_output(
         quant_max=new_quant_max,
     )
 
-    quant_node.replace_all_uses_with(quantized_source)
+    quant_node.replace_all_uses_with(get_arg(dequant_node, "input", fx.Node))
     graph.erase_node(quant_node)
 
-    if has_other_users:
-        # R includes A, D, and B. DQ(B) undoes just the B part for float users.
-        set_arg(dequant_node, "scale", downstream_scale)
-        set_arg(dequant_node, "zero_point", downstream_zp)
-        set_arg(dequant_node, "dtype", new_dtype)
-        set_arg(dequant_node, "quant_min", new_quant_min)
-        set_arg(dequant_node, "quant_max", new_quant_max)
-    else:
-        graph.erase_node(dequant_node)
+    for dequant in dequants:
+        if not dequant.users:
+            graph.erase_node(dequant)
+            continue
+        # R includes A, D, and B. DQ(B) undoes just the B part for other users.
+        set_arg(dequant, "scale", downstream_scale)
+        set_arg(dequant, "zero_point", downstream_zp)
+        set_arg(dequant, "dtype", new_dtype)
+        set_arg(dequant, "quant_min", new_quant_min)
+        set_arg(dequant, "quant_max", new_quant_max)
 
     # out_node (the fused op for single-output, or its getitem-0 for
     # multi-output) and every passthrough node now carry the requantized value
     # flowing into the quant's former users, so retype their meta['val']. The
     # multi-output op node itself keeps its output-tuple val untouched.
-    for retyped in (out_node, *passthrough_chain):
+    for retyped in (out_node, *passthroughs):
         val = retyped.meta.get("val")
         if isinstance(val, torch.Tensor):
             retyped.meta["val"] = val.to(new_dtype)
@@ -676,10 +703,11 @@ class QuantAbsorptionPass(ExportedProgramPassBase):
 
     Args:
         absorb_with_fork: When True, also absorb dequant→quant pairs where
-            the dequant has additional users (a "forked" dequant). The dequant
-            is kept for the other users, with the downstream quantize's qparams.
-            Off by default: those float users then see values on the quantize's
-            grid instead of the producer's, which can be coarser.
+            the dequant has additional users (a "forked" dequant), or where
+            the fused op's output fans out to several dequants. The dequants
+            are kept for the other users, with the downstream quantize's
+            qparams. Off by default: those users then see values on the
+            quantize's grid instead of the producer's, which can be coarser.
         absorb_into_inputs: When True, also absorb a dequant→quant pair into
             the input qparams of the fused op it feeds. The consumer then reads
             the producer's values on the dequantize's grid, skipping a rounding.
