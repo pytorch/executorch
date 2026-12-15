@@ -8,11 +8,11 @@
 
 ``mlx::packed_8da4w_linear_helion`` takes the raw BF16 activations and
 weights of ``packed_8da4w_linear``. Its lowering reads the kernels
-``helion/tools/generate_packed_int4_kernels.py`` captured for one chip
-(``load_kernels``) and branches on the call's rows (x's leading dims): the
-launches compiled for exactly those rows if there are any, else
-``packed_8da4w_linear``'s own lowering. Weights without Helion kernels lower
-as ``packed_8da4w_linear``.
+``helion/tools/generate_packed_int4_kernels.py`` captured for one chip or for
+both NAX and non-NAX chips (``load_kernels`` / ``use_kernels``) and branches on
+the call's rows (x's leading dims): the launches compiled for exactly those
+rows if there are any, else ``packed_8da4w_linear``'s own lowering. Weights
+without Helion kernels lower as ``packed_8da4w_linear``.
 
 A Helion branch is its launches in order, each reading the activation, its
 FP16 codes and their scales (the operator's ``activation_codes_fp16``,
@@ -21,14 +21,16 @@ constant both lowerings read), its scales and offsets transposed group-major
 at load, or an earlier launch's outputs; the last writes the linear's output.
 
 Kernels tuned against the operator's NAX kernels (``"nax": true``, the M5's)
-run where the runtime's NAX check (``DeviceHasNaxNode``) passes, and the
-operator's lowering, carried beside them, everywhere else; kernels for GPUs
-without NAX (``"nax": false``, the M4's) run only on the check's other side.
-The load transposes the coefficients on the side that runs Helion kernels.
-A process that sets ``ET_MLX_ENABLE_HELION_LINEAR_KERNELS=0``
-(``HelionLinearKernelsEnabledNode``) before it loads the program runs the
-operator's lowering everywhere, and transposes nothing at load: the runtime
-reads the variable once per process, at load for kernels of GPUs without NAX.
+run where the runtime's NAX check (``DeviceHasNaxNode``) passes; kernels for
+GPUs without NAX (``"nax": false``, M1-M4) run on the check's other side. When
+only one side is loaded, the other side runs the operator's lowering; when both
+are loaded, a single ``.pte`` carries both and dispatches at runtime via
+``DeviceHasNaxNode``. Each side's load-time coefficient transpose runs only on
+its own side of the check. A process that sets
+``ET_MLX_ENABLE_HELION_LINEAR_KERNELS=0`` (``HelionLinearKernelsEnabledNode``)
+before it loads the program runs the operator's lowering everywhere, and
+skips the non-NAX load transpose: the runtime reads the variable once per
+process, at load for kernels of GPUs without NAX.
 """
 
 import json
@@ -66,15 +68,41 @@ _KERNELS: dict = {}
 _FIRST = {1: 0, 16: 1, 511: 2, 512: 3}
 
 
-def load_kernels(path) -> None:
-    """Use the kernels of a ``generate_packed_int4_kernels.py`` JSON."""
-    use_kernels(json.loads(Path(path).read_text()))
+def load_kernels(path, *more) -> None:
+    """Use the kernels of one or more ``generate_packed_int4_kernels.py`` JSONs.
+
+    Accepts one path (or comma-separated paths) or multiple path arguments,
+    at most one NAX (``"nax": true``) and one non-NAX (``"nax": false``) set
+    per weight shape.
+    """
+    paths = []
+    for item in (path, *more):
+        if isinstance(item, str) and "," in item:
+            paths.extend(p.strip() for p in item.split(",") if p.strip())
+        elif isinstance(item, (list, tuple)):
+            paths.extend(item)
+        else:
+            paths.append(item)
+    use_kernels(*(json.loads(Path(p).read_text()) for p in paths))
 
 
-def use_kernels(kernels: dict) -> None:
-    """Use kernels as ``generate_packed_int4_kernels.generate`` returns them."""
+def use_kernels(kernels: dict, *more: dict) -> None:
+    """Use kernels as ``generate_packed_int4_kernels.generate`` returns them.
+
+    Accepts one dict (NAX or non-NAX) or two dicts (one NAX and one non-NAX)
+    to embed both in a single program dispatched by ``DeviceHasNaxNode``.
+    """
+    merged: dict[str, dict[bool, dict]] = {}
+    for kdict in (kernels, *more):
+        for shape_key, entry in kdict.items():
+            nax = bool(entry["nax"])
+            slot = merged.setdefault(shape_key, {})
+            if nax in slot:
+                kind = "NAX" if nax else "non-NAX"
+                raise ValueError(f"duplicate {kind} Helion kernels for {shape_key}")
+            slot[nax] = entry
     _KERNELS.clear()
-    _KERNELS.update(kernels)
+    _KERNELS.update(merged)
 
 
 def kernels_loaded() -> bool:
@@ -149,8 +177,8 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
     x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
     operator._validate(x, codes, scale, offset)
     n, k, groups = codes.shape[0], 2 * codes.shape[1], scale.shape[1]
-    kernels = _KERNELS.get(f"{n},{k},{k // groups}")
-    if not kernels:
+    by_nax = _KERNELS.get(f"{n},{k},{k // groups}")
+    if not by_nax:
         return operator._lower(P, node)
     slots = P.args(node)
     out = P.make_or_get_slot(node)
@@ -162,11 +190,15 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
     scale_key = P.get_placeholder_target(node.args[2])
     offset_key = P.get_placeholder_target(node.args[3])
     words = operator._unsigned_codes(P, code_key, codes_t)
-    nax = kernels["nax"]
-    coefficients = (
-        operator._group_major_coefficients if nax else _group_major_without_nax
-    )
-    scales, offsets = coefficients(P, slots[2:], (scale_key, offset_key))
+    coeffs_by_nax = {}
+    if True in by_nax:
+        coeffs_by_nax[True] = operator._group_major_coefficients(
+            P, slots[2:], (scale_key, offset_key)
+        )
+    if False in by_nax:
+        coeffs_by_nax[False] = _group_major_without_nax(
+            P, slots[2:], (scale_key, offset_key)
+        )
 
     def activation_codes(m):
         _, q = P.make_tmp_slot()
@@ -187,7 +219,7 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
         )
         return q, s
 
-    def helion(spec, m):
+    def helion(spec, m, scales, offsets):
         """The spec's launches in order for m rows; a launch reads each tensor
         as bytes, whatever its own shape for them."""
         planes = {"x": slots[0], "codes": words, "scale": scales, "offset": offsets}
@@ -236,54 +268,73 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
             )
             written.append(outs)
 
-    # The operator's lowering, once: the branch the NAX check sends away from
-    # the kernels, and the row counts without kernels jump to it. It releases
-    # the raw codes, so it follows the read of them above.
+    # The operator's lowering, once: the branch a missing NAX/non-NAX side
+    # takes, and the row counts without kernels jump to it. It releases the raw
+    # codes, so it follows the read of them above.
     with P.new_chain() as operator_chain:
         operator._lower(P, node)
 
-    exact = sorted(
-        kernels["exact"], key=lambda s: (_FIRST.get(s["rows"], len(_FIRST)), s["rows"])
-    )
+    def build_helion_chain(entry, scales, offsets):
+        exact = sorted(
+            entry["exact"],
+            key=lambda s: (_FIRST.get(s["rows"], len(_FIRST)), s["rows"]),
+        )
 
-    def from_exact(j):
-        if j == len(exact):
-            return P.emit(
-                IfNode(
-                    cond=lit(1),
-                    then_chain_idx=operator_chain,
-                    else_chain_idx=operator_chain,
+        def from_exact(j):
+            if j == len(exact):
+                return P.emit(
+                    IfNode(
+                        cond=lit(1),
+                        then_chain_idx=operator_chain,
+                        else_chain_idx=operator_chain,
+                    )
                 )
+            r = exact[j]["rows"]
+            # For rows >= 1, rows // r and r // rows are both nonzero only at r.
+            hit = emit_product(
+                P, [emit_floordiv(P, rows, lit(r)), emit_floordiv(P, lit(r), rows)]
             )
-        r = exact[j]["rows"]
-        # For rows >= 1, rows // r and r // rows are both nonzero only at r.
-        hit = emit_product(
-            P, [emit_floordiv(P, rows, lit(r)), emit_floordiv(P, lit(r), rows)]
-        )
-        emit_if_else(
-            P, hit, lambda: helion(exact[j], lit(r)), lambda: from_exact(j + 1)
-        )
+            emit_if_else(
+                P,
+                hit,
+                lambda: helion(exact[j], lit(r), scales, offsets),
+                lambda: from_exact(j + 1),
+            )
 
-    with P.new_chain() as helion_chain:
-        emit_if_else(
-            P,
-            rows,
-            lambda: from_exact(0),
-            lambda: P.emit(
-                ReshapeNode(
-                    x=P.slot_to_tid(slots[0]), out=P.slot_to_tid(out), shape=out_shape
-                )
-            ),
-        )
+        with P.new_chain() as chain:
+            emit_if_else(
+                P,
+                rows,
+                lambda: from_exact(0),
+                lambda: P.emit(
+                    ReshapeNode(
+                        x=P.slot_to_tid(slots[0]),
+                        out=P.slot_to_tid(out),
+                        shape=out_shape,
+                    )
+                ),
+            )
+        return chain
+
+    nax_chain = (
+        build_helion_chain(by_nax[True], *coeffs_by_nax[True])
+        if True in by_nax
+        else operator_chain
+    )
+    no_nax_chain = (
+        build_helion_chain(by_nax[False], *coeffs_by_nax[False])
+        if False in by_nax
+        else operator_chain
+    )
     # NAX kernels run where the runtime finds NAX; kernels for GPUs without it
-    # (M4) only where it does not; neither where the process turns them off.
+    # (M1-M4) only where it does not; neither where the process turns them off.
     has_nax = operator._device_has_nax(P)
     with P.new_chain() as by_device:
         P.emit(
             IfNode(
                 cond=has_nax,
-                then_chain_idx=helion_chain if nax else operator_chain,
-                else_chain_idx=operator_chain if nax else helion_chain,
+                then_chain_idx=nax_chain,
+                else_chain_idx=no_nax_chain,
             )
         )
     P.emit(
