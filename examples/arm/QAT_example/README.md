@@ -227,3 +227,36 @@ activation scales; weight ranges and zero points stay fixed. Tested settings:
 --qat-samples 512 --calibration-samples 96`. Use the same flag for matched PTQ.
 Score exports on held-out data; the script reports on its supplied triples.
 Defaults retain the original precision and training recipe.
+
+### Deploy flow and mask outputs
+
+Add `--output-kind flow-mask --accuracy-recipe` to the `qat_loop.py` command
+to export the trained, uncached `IFNetTwoBlock` with flow and mask outputs
+instead of an interpolated image:
+
+| Output | NHWC shape | Meaning |
+|--------|------------|---------|
+| 0: flow | `[1, H, W, 4]` | Backward sampling displacements in pixels: input 0 x/y, input 1 x/y. |
+| 1: mask | `[1, H, W, 1]` | Input 0 blend probability; input 1 uses `1 - mask`. |
+
+Flow and mask outputs are always signed INT8, including when
+`--io-quantization uint8` selects UINT8 image inputs. Both outputs retain
+NHWC layout. Decode each output using its own entry in
+`rife_<mode>_vgf_io_qparams.json`: `value = (code - zero_point) * scale`.
+Flow uses calibrated/learned scales and zero points; mask uses scale
+`1/254` and zero point `-127`. Full-image export continues to use the
+selected IO dtype for its image output.
+
+QAT still optimizes reconstructed RGB against the real middle frame. Its
+reconstruction consumes the same quantized flow and mask exported for
+deployment, with shared weights and qparams; no second calibration is needed.
+Unlike the image accuracy recipe's floating final flow sum, this mode
+quantizes the final flow and mask, so accuracy must be evaluated for this mode.
+The script's image metrics include those quantization effects.
+
+The deployment graph returns the quantized flow sum and sigmoid mask directly.
+Final RGB warping and blending are removed; earlier image and feature warps
+remain. An application reconstructing RGB should use bilinear sampling with
+border padding and `align_corners=True`.
+For normalized sampling coordinates, multiply x/y displacements by
+`2/(W-1)` and `2/(H-1)` respectively before adding the base pixel grid.

@@ -39,7 +39,8 @@ namespace cache = ::executorch::extension::llm::cache;
 // layer-specific.
 class MLXBatchedCache : public cache::Cache,
                         public cache::BatchControl,
-                        public MLXCache {
+                        public MLXCache,
+                        public MLXCacheStaging {
  public:
   MLXBatchedCache(
       const cache::CacheGeometry& geometry,
@@ -185,12 +186,9 @@ class MLXBatchedCache : public cache::Cache,
     validate_step(positions, q, k, v);
     const auto query_spans = make_query_spans(layer, q.shape(2));
     const auto& queries = query_spans.empty() ? spans_ : query_spans;
+    const Tensor split_q = splittable_queries(q, s);
 
-    if (!placed_) {
-      step_pos_ = positions;
-      declared_ = false;
-      placed_ = true;
-    }
+    place_step(positions);
 
     std::vector<Tensor> outs;
     outs.reserve(groups_.size());
@@ -210,7 +208,7 @@ class MLXBatchedCache : public cache::Cache,
                          .attend(
                              layer,
                              span_positions,
-                             gather(q, group, queries, s),
+                             gather(split_q, group, queries, s),
                              gather(k, group, spans_, s),
                              gather(v, group, spans_, s),
                              scale,
@@ -232,9 +230,69 @@ class MLXBatchedCache : public cache::Cache,
                             : ::mlx::core::concatenate(outs, 2, s);
   }
 
+  // Staging (MLXCacheStaging): a step whose owners each have one span, whose
+  // queries are its K/V rows, stages each owner's write. Every owner's
+  // attention, the step's output and its placement come before any write is
+  // published, and publishing cannot throw, so a throw leaves the step as
+  // declared. Any other step is not staged.
+  std::optional<Tensor> attend_staged(
+      int layer,
+      const std::vector<int32_t>& positions,
+      const Tensor& q,
+      const Tensor& k,
+      const Tensor& v,
+      float scale,
+      StreamOrDevice s,
+      const StagedAttention& attention) override {
+    if (groups_.size() != spans_.size()) {
+      return std::nullopt;
+    }
+    validate_step(positions, q, k, v);
+    if (q.shape(2) != k.shape(2) ||
+        !make_query_spans(layer, q.shape(2)).empty()) {
+      return std::nullopt;
+    }
+    const Tensor split_q = splittable_queries(q, s);
+    std::vector<MLXSequenceCache::Staged> staged;
+    staged.reserve(groups_.size());
+    for (const auto& group : groups_) {
+      const Span& span = spans_[group.front()];
+      // Every row stages a layer alike, so only the first can decline.
+      auto write = rows_.at(span.seq_id)
+                       .stage(
+                           layer,
+                           std::vector<int32_t>(
+                               positions.begin() + span.at,
+                               positions.begin() + span.at + span.q_len),
+                           gather(split_q, group, spans_, s),
+                           gather(k, group, spans_, s),
+                           gather(v, group, spans_, s),
+                           scale,
+                           s,
+                           attention);
+      if (!write) {
+        return std::nullopt;
+      }
+      staged.push_back(std::move(*write));
+    }
+    std::vector<Tensor> outs;
+    outs.reserve(staged.size());
+    for (auto& write : staged) {
+      outs.push_back(std::move(write.output));
+    }
+    Tensor out = outs.size() == 1 ? std::move(outs.front())
+                                  : ::mlx::core::concatenate(outs, 2, s);
+    place_step(positions);
+    for (auto& write : staged) {
+      write.keep();
+    }
+    return out;
+  }
+
  protected:
   void* face(cache::FaceId id) override {
-    return cache::expose<cache::BatchControl, MLXCache>(this, id);
+    return cache::expose<cache::BatchControl, MLXCache, MLXCacheStaging>(
+        this, id);
   }
 
  private:
@@ -244,6 +302,20 @@ class MLXBatchedCache : public cache::Cache,
     size_t group;
     int group_at;
   };
+
+  // One query row per sequence, sliced from [1, heads, rows, head_dim], is not
+  // row-contiguous, and MLX's attention and the chains' kernels copy it; sliced
+  // from a token-major copy of the step's queries, it is.
+  Tensor splittable_queries(const Tensor& q, StreamOrDevice s) const {
+    if (groups_.size() < 2 || q.shape(2) != static_cast<int>(groups_.size())) {
+      return q;
+    }
+    const std::vector<int> swap{0, 2, 1, 3};
+    return ::mlx::core::transpose(
+        ::mlx::core::contiguous(::mlx::core::transpose(q, swap, s), false, s),
+        swap,
+        s);
+  }
 
   static Tensor tokens(const Tensor& t, int off, int len, StreamOrDevice s) {
     if (off == 0 && len == t.shape(2)) {
@@ -392,6 +464,15 @@ class MLXBatchedCache : public cache::Cache,
       ++id;
     }
     return id;
+  }
+
+  // The step's first call places it at its positions.
+  void place_step(const std::vector<int32_t>& positions) {
+    if (!placed_) {
+      step_pos_ = positions;
+      declared_ = false;
+      placed_ = true;
+    }
   }
 
   void invalidate_step() {

@@ -82,6 +82,7 @@ class VulkanSupportedOperators(OperatorSupportBase):
         downcast_64_bit: bool = True,
         constant_nodes: Optional[Set[torch.fx.Node]] = None,
         op_features_overrides: Optional[Dict[OpKey, OpFeatures]] = None,
+        unsupported_dtypes: Optional[Set[torch.dtype]] = None,
     ) -> None:
         super().__init__()
         # Backends that consume the Vulkan serialization but implement less of an
@@ -97,6 +98,10 @@ class VulkanSupportedOperators(OperatorSupportBase):
         self.constant_nodes: Set[torch.fx.Node] = (
             constant_nodes if constant_nodes is not None else set()
         )
+        # Backends that consume the Vulkan serialization but cannot take some
+        # dtypes at all supply them here; no node with such a tensor is
+        # partitioned.
+        self.unsupported_dtypes: Set[torch.dtype] = set(unsupported_dtypes or ())
         self.operator_blocklist: Set[OpKey] = (
             operator_blocklist if operator_blocklist is not None else set()
         )
@@ -108,11 +113,26 @@ class VulkanSupportedOperators(OperatorSupportBase):
         self.fusable_nodes: Set[torch.fx.Node] = set()
         self.unsupported_fusable_nodes: Set[torch.fx.Node] = set()
         for match in self.fusable_subgraphs:
+            # Fused ops that prepack an input only fuse when it is a constant.
+            if any(
+                node not in self.constant_nodes
+                for node in getattr(match, "required_constant_nodes", ())
+            ):
+                continue
             nodes = {
                 node for node in match.all_nodes if isinstance(node, torch.fx.Node)
             }
             self.fusable_nodes.update(nodes)
             inputs = {arg for node in nodes for arg in node.all_input_nodes}
+            if self.unsupported_dtypes and any(
+                isinstance(value, torch.Tensor)
+                and value.dtype in self.unsupported_dtypes
+                for node in nodes | inputs
+                for value in tree_leaves(node.meta.get("val"))
+            ):
+                # Keep the whole pattern outside Vulkan instead of splitting a fusion.
+                self.unsupported_fusable_nodes.update(nodes)
+                continue
             if not downcast_64_bit and any(
                 isinstance(value, torch.Tensor)
                 and value.dtype in (torch.int64, torch.float64)
@@ -251,7 +271,7 @@ class VulkanSupportedOperators(OperatorSupportBase):
 
     def _check_node_support(self, node: torch.fx.Node) -> bool:  # noqa: C901
         if node in self.unsupported_fusable_nodes:
-            self.log_skip(node, "fusable pattern requires 64-bit tensor downcasting")
+            self.log_skip(node, "fusable pattern has an unsupported tensor dtype")
             return False
 
         # Asserts and the symbolic comparisons feeding them are removed during
@@ -278,6 +298,14 @@ class VulkanSupportedOperators(OperatorSupportBase):
         # Check if tensor node dtype is supported by vulkan
         if utils.is_tensor_node(node) and not utils.io_dtypes_are_supported(node):
             self.log_skip(node, "dtype not supported")
+            return False
+
+        if self.unsupported_dtypes and any(
+            isinstance(value, torch.Tensor) and value.dtype in self.unsupported_dtypes
+            for arg in [node, *node.all_input_nodes]
+            for value in tree_leaves(arg.meta.get("val"))
+        ):
+            self.log_skip(node, "tensor dtype not supported by this backend")
             return False
 
         if node.op == "call_function":
@@ -476,8 +504,10 @@ class VulkanPartitioner(Partitioner):
         nn_module_blocklist: Optional[List[str]] = None,
         nn_module_allowlist: Optional[List[str]] = None,
         op_features_overrides: Optional[Dict[OpKey, OpFeatures]] = None,
+        unsupported_dtypes: Optional[Set[torch.dtype]] = None,
     ) -> None:
         self.op_features_overrides = op_features_overrides
+        self.unsupported_dtypes = unsupported_dtypes
         self.options: Dict[str, Any] = {}
         if compile_options is not None:
             self.options = compile_options
@@ -565,6 +595,7 @@ class VulkanPartitioner(Partitioner):
                 else op_features_overrides
             ),
             constant_nodes=constant_nodes,
+            unsupported_dtypes=self.unsupported_dtypes,
         )
 
     def partition(self, exported_program: ExportedProgram) -> PartitionResult:

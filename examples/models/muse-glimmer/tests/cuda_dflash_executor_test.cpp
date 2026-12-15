@@ -19,6 +19,89 @@ namespace aten = executorch::aten;
 namespace df = executorch::extension::llm::cuda_dflash_detail;
 using executorch::extension::llm::batching::Token;
 
+TEST(CudaDFlash, IdleCompactionKeepsPollingTheLaterCache) {
+  using executorch::extension::llm::batching::IdleMaintenanceResult;
+  for (const bool target_fails_first : {false, true}) {
+    SCOPED_TRACE(target_fails_first);
+    df::IdleCompaction maintenance;
+    bool fail = true;
+    int failed_side_attempts = 0;
+    auto failing_side = [&] {
+      ++failed_side_attempts;
+      return !fail;
+    };
+    int tick = 0;
+    int later_side_actual_compactions = 0;
+    auto later_side = [&] {
+      if (tick >= 2 && later_side_actual_compactions == 0) {
+        ++later_side_actual_compactions;
+      }
+      return true;
+    };
+    auto idle = [&] {
+      return target_fails_first ? maintenance.poll(failing_side, later_side)
+                                : maintenance.poll(later_side, failing_side);
+    };
+    EXPECT_EQ(idle(), IdleMaintenanceResult::FailedKeepPolling);
+    EXPECT_EQ(failed_side_attempts, 1);
+    EXPECT_EQ(later_side_actual_compactions, 0);
+    ++tick;
+    EXPECT_EQ(idle(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(later_side_actual_compactions, 0);
+    ++tick;
+    EXPECT_EQ(idle(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(later_side_actual_compactions, 1);
+    EXPECT_EQ(idle(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(failed_side_attempts, 1);
+    EXPECT_EQ(later_side_actual_compactions, 1);
+
+    fail = false;
+    maintenance.resume();
+    EXPECT_EQ(idle(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(failed_side_attempts, 2);
+  }
+}
+
+TEST(CudaDFlash, IdleCompactionReportsOncePerFailedPoll) {
+  using executorch::extension::llm::batching::IdleMaintenanceResult;
+  for (bool same_poll : {false, true}) {
+    SCOPED_TRACE(same_poll);
+    df::IdleCompaction maintenance;
+    int failed_polls = 0;
+    int target_attempts = 0;
+    int draft_attempts = 0;
+    auto target = [&] {
+      ++target_attempts;
+      return false;
+    };
+    bool draft_fails = same_poll;
+    auto draft = [&] {
+      ++draft_attempts;
+      return !draft_fails;
+    };
+    auto poll = [&] {
+      const auto result = maintenance.poll(target, draft);
+      failed_polls += (result != IdleMaintenanceResult::Ok);
+      return result;
+    };
+    EXPECT_EQ(poll(), IdleMaintenanceResult::FailedKeepPolling);
+    draft_fails = true;
+    EXPECT_EQ(
+        poll(),
+        same_poll ? IdleMaintenanceResult::Ok
+                  : IdleMaintenanceResult::FailedKeepPolling);
+    EXPECT_EQ(poll(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(failed_polls, same_poll ? 1 : 2);
+    EXPECT_EQ(target_attempts, 1);
+    EXPECT_EQ(draft_attempts, same_poll ? 1 : 2);
+
+    maintenance.resume_target();
+    EXPECT_EQ(poll(), IdleMaintenanceResult::FailedKeepPolling);
+    EXPECT_EQ(target_attempts, 2);
+    EXPECT_EQ(draft_attempts, same_poll ? 1 : 2);
+  }
+}
+
 TEST(CudaDFlash, FirstRejectionReturnsOnlyCorrection) {
   const auto burst = df::make_burst({11, 12, 13}, 0, 21, 64);
   ASSERT_TRUE(burst);
@@ -59,6 +142,35 @@ TEST(CudaDFlash, PositionalUniformsAreSeededAndIndependentOfBatching) {
   EXPECT_NE(u, df::positional_uniform(8, 100, 2));
   EXPECT_NE(u, df::positional_uniform(7, 101, 2));
   EXPECT_NE(u, df::positional_uniform(7, 100, 3));
+}
+
+TEST(CudaDFlash, ExplicitSequenceLimitCapsDraftBackingRows) {
+  constexpr int kExported = 1024;
+  constexpr int kMaxWrite = 96;
+  constexpr int kRuntime = 47;
+  const auto limited =
+      df::draft_cache_config(kExported, kMaxWrite, 4, kRuntime);
+  EXPECT_EQ(limited.capacity, kRuntime);
+  EXPECT_EQ(limited.initial_capacity, kRuntime);
+  EXPECT_EQ(limited.max_write, kMaxWrite);
+  EXPECT_EQ(limited.max_seqs, 4);
+
+  const auto automatic = df::draft_cache_config(kExported, kMaxWrite, 4, 0);
+  EXPECT_EQ(automatic.capacity, kExported);
+  EXPECT_EQ(automatic.initial_capacity, 512);
+  EXPECT_EQ(automatic.max_write, kMaxWrite);
+  EXPECT_EQ(automatic.max_seqs, 4);
+  const auto small_export = df::draft_cache_config(128, kMaxWrite, 4, 0);
+  EXPECT_EQ(small_export.capacity, 128);
+  EXPECT_EQ(small_export.initial_capacity, 128);
+  EXPECT_EQ(small_export.max_write, kMaxWrite);
+  EXPECT_EQ(small_export.max_seqs, 4);
+  const auto shared =
+      df::draft_cache_config(kExported, kMaxWrite, std::nullopt, kRuntime);
+  EXPECT_EQ(shared.capacity, kExported);
+  EXPECT_EQ(shared.initial_capacity, 512);
+  EXPECT_EQ(shared.max_write, kMaxWrite);
+  EXPECT_FALSE(shared.max_seqs);
 }
 
 TEST(CudaDFlash, StaticPaddingPutsUnusedContextAfterEveryBlock) {

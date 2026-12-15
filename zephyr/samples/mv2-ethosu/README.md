@@ -119,8 +119,10 @@ west build -b mps4/corstone320/fvp modules/lib/executorch/zephyr/samples/mv2-eth
 
 ### Run on FVP
 
+<!-- RUN test_ethos-u85_run -->
 ```
-west build -t run
+west build -t run | tee mv2_u85_run.log
+grep -q "MobileNetV2 Demo Complete" mv2_u85_run.log
 ```
 
 The sample leaves Zephyr running after `MobileNetV2 Demo Complete`.

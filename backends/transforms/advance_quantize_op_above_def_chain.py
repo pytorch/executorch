@@ -41,7 +41,13 @@ class AdvanceQuantizeOpAboveDefChainPass(ExportPass):
        input individually.  A later pass can clean up any redundant
        dequant-quant pairs on the inputs.
 
-    3. Caller-supplied ops: advance the quantize above a value-preserving op by
+    3. Constant pad: if the input to a quantize op is a constant_pad_nd with a
+       single user (the quantize), rewrite pad(x, v) -> quantize as
+       quantize(x) -> pad(quantize(v)). Quantization is elementwise, so the
+       quantized pad value is exactly what the original quantize produced for
+       the padded positions.
+
+    4. Caller-supplied ops: advance the quantize above a value-preserving op by
        quantizing selected direct floating-point tensor inputs. The caller is
        responsible for supplying only inputs that support the quantized dtype.
 
@@ -145,6 +151,44 @@ class AdvanceQuantizeOpAboveDefChainPass(ExportPass):
         quant_node.replace_all_uses_with(new_cat)
         graph.erase_node(quant_node)
 
+    def _advance_above_constant_pad(
+        self, quant_node: torch.fx.Node, pad_node: torch.fx.Node
+    ) -> bool:
+        """Advance a quantize op above a constant pad by quantizing its value."""
+        if any(
+            isinstance(arg, torch.fx.Node)
+            for arg in (*quant_node.args[1:], *quant_node.kwargs.values())
+        ):
+            return False
+        pad_input = pad_node.args[0]
+        assert isinstance(pad_input, torch.fx.Node)
+        quantized_value = quant_node.target(
+            torch.tensor([get_arg(pad_node, "value")], dtype=torch.float32),
+            *quant_node.args[1:],
+            **quant_node.kwargs,
+        ).item()
+
+        graph = quant_node.graph
+        with graph.inserting_before(quant_node):
+            new_quant = graph.call_function(
+                # pyre-ignore[6]
+                quant_node.target,
+                args=(pad_input, *quant_node.args[1:]),
+                kwargs=quant_node.kwargs,
+            )
+            # call() re-propagates fake tensors, fixing this shape and dtype.
+            new_quant.meta = pad_input.meta.copy()
+            new_pad = graph.call_function(
+                # pyre-ignore[6]
+                pad_node.target,
+                args=(new_quant, get_arg(pad_node, "pad"), quantized_value),
+            )
+            new_pad.meta = quant_node.meta.copy()
+
+        quant_node.replace_all_uses_with(new_pad)
+        graph.erase_node(quant_node)
+        return True
+
     def _advance_above_extra_quantizable_op(
         self,
         quant_node: torch.fx.Node,
@@ -210,6 +254,16 @@ class AdvanceQuantizeOpAboveDefChainPass(ExportPass):
                 and len(inp.users) == 1
             ):
                 self._advance_above_cat(node, inp)
+                modified = True
+                continue
+
+            if (
+                isinstance(inp, torch.fx.Node)
+                and get_overload_packet(inp.target)
+                in (exir_ops.edge.aten.constant_pad_nd, torch.ops.aten.constant_pad_nd)
+                and len(inp.users) == 1
+                and self._advance_above_constant_pad(node, inp)
+            ):
                 modified = True
                 continue
 

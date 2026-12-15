@@ -1258,6 +1258,10 @@ ATEN_OPS = (
         ],
     ),
     op_target(
+        name = "op_sort",
+        deps = ["//executorch/kernels/portable/cpu/util:sort_util"],
+    ),
+    op_target(
         name = "op_split_copy",
         deps = [
             "//executorch/kernels/portable/cpu/util:copy_ops_util",

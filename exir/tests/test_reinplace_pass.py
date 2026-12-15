@@ -422,6 +422,33 @@ class TestReinplacePass(unittest.TestCase):
             "accumulate=True must be preserved through the rewrite",
         )
 
+    def test_inplace_node_keeps_metadata(self) -> None:
+        class Act(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.relu(x)
+
+        class Model(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.act = Act()
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.act(x + 1)
+
+        edge_program = to_edge(
+            export(Model(), (torch.randn(4),), strict=True)
+        ).exported_program()
+        (relu,) = _find_nodes(edge_program, "relu")
+        meta = {key: relu.meta.get(key) for key in ("nn_module_stack", "stack_trace")}
+
+        ep = reinplace_pass(
+            edge_program, ops_to_inplace={edge_ops.edge.aten.relu.default}
+        )
+
+        (inplace,) = _find_nodes(ep, "relu_")
+        self.assertEqual({key: inplace.meta.get(key) for key in meta}, meta)
+        self.assertIn("act", [path for path, _ in meta["nn_module_stack"].values()])
+
     def test_ops_to_inplace_extends_with_add(self) -> None:
         """A custom ``ops_to_inplace`` set can extend the pass to ops
         outside the default set. Add the edge-dialect ``add.Tensor`` to
