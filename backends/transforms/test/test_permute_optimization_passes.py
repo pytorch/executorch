@@ -3110,3 +3110,90 @@ class LayoutPermuteVisibilityTest(unittest.TestCase):
             (torch.randn(1, 2, 3, 4),),
             "RemovePermutesAroundElementwiseOps",
         )
+
+    def test_reuses_existing_end_permute_on_non_region_producer(self) -> None:
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, 2, 3, 4))
+        y = builder.placeholder("y", torch.randn(1, 3, 4, 2))
+        x_nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(x, [0, 2, 3, 1]),
+        )
+        y_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(y, [0, 3, 1, 2]),
+        )
+        added = builder.call_operator(
+            op=exir_ops.edge.aten.add.Tensor,
+            args=(x, y_nchw),
+        )
+        added_nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(added, [0, 2, 3, 1]),
+        )
+        builder.output([x_nhwc, added_nhwc])
+        original = builder.get_graph_module()
+        gm_before = copy.deepcopy(original)
+
+        result = cast(PassResult, RemovePermutesAroundElementwiseOps()(original))
+        self.assertTrue(result.modified)
+        gm = result.graph_module
+        self.assertEqual(count_node(gm, exir_ops.edge.aten.permute_copy.default), 1)
+        validate_numerics(
+            gm_before,
+            gm,
+            (torch.randn(1, 2, 3, 4), torch.randn(1, 3, 4, 2)),
+            "RemovePermutesAroundElementwiseOps",
+        )
+
+    def test_region_node_with_outgoing_end_permute_not_treated_as_reused(self) -> None:
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, 3, 4, 2))
+        y = builder.placeholder("y", torch.randn(1, 3, 4, 2))
+        z = builder.placeholder("z", torch.randn(1, 3, 4, 2))
+        x_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(x, [0, 3, 1, 2]),
+        )
+        y_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(y, [0, 3, 1, 2]),
+        )
+        z_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(z, [0, 3, 1, 2]),
+        )
+        a = builder.call_operator(
+            op=exir_ops.edge.aten.add.Tensor,
+            args=(x_nchw, y_nchw),
+        )
+        b = builder.call_operator(
+            op=exir_ops.edge.aten.mul.Tensor,
+            args=(a, z_nchw),
+        )
+        out1 = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(b, [0, 2, 3, 1]),
+        )
+        out2 = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default,
+            args=(a, [0, 2, 3, 1]),
+        )
+        builder.output([out1, out2])
+        original = builder.get_graph_module()
+        gm_before = copy.deepcopy(original)
+
+        result = cast(PassResult, RemovePermutesAroundElementwiseOps()(original))
+        self.assertTrue(result.modified)
+        gm = result.graph_module
+        self.assertEqual(count_node(gm, exir_ops.edge.aten.permute_copy.default), 0)
+        validate_numerics(
+            gm_before,
+            gm,
+            (
+                torch.randn(1, 3, 4, 2),
+                torch.randn(1, 3, 4, 2),
+                torch.randn(1, 3, 4, 2),
+            ),
+            "RemovePermutesAroundElementwiseOps",
+        )

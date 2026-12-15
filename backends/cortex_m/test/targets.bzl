@@ -18,6 +18,7 @@ OPERATOR_TESTS = {
     "quantize_per_tensor": ["dequantize_per_tensor", "quantize_per_tensor"],
     "quantized_batch_matmul": ["quantized_batch_matmul"],
     "quantized_conv2d": ["quantized_conv2d", "quantized_depthwise_conv2d", "quantized_transpose_conv2d"],
+    "quantized_linear": ["quantized_linear"],
     "quantized_pool2d": ["quantized_avg_pool2d", "quantized_max_pool2d"],
     "softmax": ["softmax"],
 }
@@ -30,6 +31,10 @@ def define_operator_test_target(test, operators, is_fbcode):
             "{}/backends/cortex_m/tests/kernels:op_{}_test.cpp".format(executorch_root, test),
         ],
         platforms = CXX,
+        compatible_with = [] if test in ("dequantize_per_tensor", "quantize_per_tensor") else [
+            "ovr_config//cpu:arm32-embedded",
+            "ovr_config//cpu:arm32-embedded-fpu",
+        ],
         deps = [
             "//executorch/runtime/kernel:kernel_includes",
             "//executorch/kernels/test:test_util",
@@ -66,10 +71,35 @@ def define_common_targets(is_fbcode = False):
             ],
             deps = [
                 "//caffe2:torch",
+                "//executorch/backends/arm/_passes:core",
                 "//executorch/backends/cortex_m/passes:cortex_passes",
                 "//executorch/backends/cortex_m:utils",
                 "//executorch/backends/cortex_m/quantizer:quantizer",
+                "//executorch/exir:lib",
                 "//executorch/exir/dialects:lib",
+            ],
+        )
+
+        python_pytest(
+            name = "test_cortex_m_fuse_elementwise_to_lut",
+            srcs = ["test_cortex_m_fuse_elementwise_to_lut.py"],
+            compile = "with-source",
+            typing = False,
+            deps = [
+                "//caffe2:torch",
+                "//pytorch/ao:torchao",  # @manual
+                "//executorch/backends/arm/_passes:core",
+                "//executorch/backends/cortex_m:cmsis_nn",
+                "//executorch/backends/cortex_m:edge_compile_config",
+                "//executorch/backends/cortex_m:target_config",
+                "//executorch/backends/cortex_m:utils",
+                "//executorch/backends/cortex_m/passes:cortex_passes",
+                "//executorch/backends/cortex_m/quantizer:quantizer",
+                "//executorch/backends/transforms:utils",
+                "//executorch/exir:lib",
+                "//executorch/exir/dialects:lib",
+                ":tester",
+                "fbsource//third-party/pypi/pytest:pytest",
             ],
         )
 
