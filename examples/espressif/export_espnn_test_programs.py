@@ -146,7 +146,8 @@ def main() -> int:
             continue
         if any(entry["name"] == name for entry in manifest):
             raise SystemExit(f"duplicate case name: {name}")
-        blob, entry = export_case(name, model, shapes, args.seed)
+        with fallback_cases.host_reference_backend(name):
+            blob, entry = export_case(name, model, shapes, args.seed)
         (args.output_dir / entry["file"]).write_bytes(blob)
         manifest.append(entry)
         operators.update(entry["operators"])

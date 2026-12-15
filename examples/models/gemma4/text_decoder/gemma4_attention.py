@@ -1,9 +1,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
-# pyre-unsafe
 # LICENSE file in the root directory of this source tree.
+
+# pyre-unsafe
 
 """
 Gemma 4 Attention module.
@@ -221,7 +223,7 @@ class Gemma4Attention(nn.Module):
         if config.use_kv_cache and not self.is_kv_shared_layer:
             self.kv_cache = Gemma4KVCache(
                 max_batch_size=config.max_batch_size,
-                max_seq_len=config.max_seq_len,
+                max_seq_len=config.context_length,
                 num_kv_heads=self.num_kv_heads,
                 head_dim=self.head_dim,
                 use_index_copy=self.use_index_copy,
@@ -232,7 +234,7 @@ class Gemma4Attention(nn.Module):
             from executorch.extension.llm.custom_ops import custom_ops  # noqa: F401
 
         # Mask buffers — shared across layers by Gemma4TextModel._share_masks()
-        # to avoid duplicating identical [max_seq_len x max_seq_len] tensors.
+        # to avoid duplicating identical context-sized tensors.
         # Initialized here as fallback for standalone usage.
         self.register_buffer("causal_mask", None, persistent=False)
         self.register_buffer("sliding_window_mask", None, persistent=False)
@@ -286,7 +288,7 @@ class Gemma4Attention(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """Slice K/V/mask along seq dim to actually-valid range.
 
-        The static KV cache is allocated at max_seq_len, but only positions
+        The static KV cache is allocated at the context length, but only positions
         [0, start_pos + seq_len) hold valid content. Custom SDPA / matmul
         attention scan the full K dimension regardless, so slicing here
         eliminates wasted compute on unwritten positions — the dominant
@@ -314,7 +316,7 @@ class Gemma4Attention(nn.Module):
         seq_len: int,
         kv_len: int,
     ) -> torch.Tensor:
-        """Slice a [max_seq_len, max_seq_len] mask to current query positions x cache."""
+        """Slice the full context mask to current query positions and cache length."""
         if self.use_index_copy:
             return torch.index_select(base_mask, 0, input_pos).narrow(1, 0, kv_len)
         start_pos = input_pos[0].item()
