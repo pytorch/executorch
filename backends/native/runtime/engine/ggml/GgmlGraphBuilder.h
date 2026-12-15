@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -74,6 +75,8 @@ struct InputSlot {
   TensorMeta meta;
   std::vector<int64_t> sizes;
   std::vector<uint8_t> bytes;
+  // A floating-point input copied to Long must fit the engine's I32 storage.
+  bool check_long_copy = false;
 
   std::vector<uint8_t> upload_bytes() const;
 };
@@ -177,6 +180,7 @@ struct GraphInstance {
   std::optional<OffGraphUploads> offgraph;
   // Integer inputs some op computes on in F32, rechecked on every replay.
   std::vector<ValueId> exact_integer_checks;
+  std::unordered_set<ValueId> float_to_long_sources;
   std::vector<HostIntegerCheck> host_integer_checks;
   // The nodes in the order built. A backend may reorder a split's nodes in
   // place, as ggml-cuda moves an MoE layer's shared expert next to its routed
@@ -235,6 +239,7 @@ inline constexpr int64_t kSelectTopkMaxK = 64;
 bool is_integer(ScalarType dtype);
 bool keeps_integer_values(const std::string& key);
 void check_exact_integer_bytes(const InputSlot& input);
+void check_long_copy_range(const std::vector<float>& values);
 
 // Whether the attention lowerings accept these query, key and value sizes:
 // [B, H, T, D] for aten SDPA, [B, T, H, D] for custom_sdpa. ggml asserts on
@@ -268,6 +273,10 @@ const Node* expert_matmul(const Method& method, const Node& index);
 // The expert gather whose expert_matmul is `matmul`, or nullptr.
 const Node* expert_gather(const Method& method, const Node& matmul);
 
+// The values of a small integer constant, or nullopt if it has none.
+using ConstantInts =
+    std::function<std::optional<std::vector<int64_t>>(ValueId)>;
+
 class GraphBuilder {
  public:
   GraphBuilder(
@@ -285,6 +294,7 @@ class GraphBuilder {
       bool gpu,
       bool exact_topk,
       bool exact_gelu,
+      ConstantInts constant_ints,
       bool f32_accumulation,
       bool flash_attention,
       bool f32_attention_kv,
@@ -353,6 +363,7 @@ class GraphBuilder {
       bool fallback) const;
   std::vector<int64_t> int_list(const Argument& arg) const;
   void set_single_output(const Node& node, TensorRef result);
+  void check_high_rank_node(const Node& node, const std::string& key) const;
   void lower(const Node& node);
   void lower_linear(const Node& node);
   void lower_row_gather(const Node& node);
@@ -420,6 +431,7 @@ class GraphBuilder {
       size_t positional) const;
   void require_only_first_output_used(const Node& node) const;
   static void require_f32(const Node& node, const ggml_tensor* tensor);
+  void lower_patch_conv3d(const Node& node);
   void lower_convolution(const Node& node);
   void lower_batch_norm(const Node& node);
   void lower_max_pool2d(const Node& node);
@@ -453,10 +465,13 @@ class GraphBuilder {
   ggml_tensor* select_order(ggml_tensor* picked);
   void set_as_output_type(ValueId id, TensorRef result);
   void lower_where(const Node& node);
+  void lower_index_select(const Node& node);
   ggml_tensor* broadcast_f32(
       const TensorRef& ref,
       const std::vector<int64_t>& sizes);
   void lower_full(const Node& node, const std::vector<int64_t>& sizes);
+  void lower_functional_copy(const Node& node);
+  ggml_tensor* in_output_type(ValueId id, ggml_tensor* result);
   ggml_tensor* last_dim_gather(ggml_tensor* table, ggml_tensor* indices);
   void lower_slice(const Node& node, bool copy);
   void lower_select(const Node& node, bool copy);
@@ -527,6 +542,7 @@ class GraphBuilder {
   bool flash_attention_;
   // GgmlEngineOptions::f32_attention_kv_for_testing.
   bool f32_attention_kv_;
+  ConstantInts constant_ints_;
   const OffGraphCacheBinding* offgraph_cache_;
   std::vector<RuntimeValue> values_;
   std::map<std::pair<ValueId, int64_t>, ggml_tensor*> attention_masks_;

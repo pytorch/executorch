@@ -350,6 +350,17 @@ class GgmlExecutable final : public EngineExecutable {
     // context's compute buffers for the largest inputs and key extents.
     worst_case_ = std::make_shared<const GraphInstance>(
         build_graph(full_host_key(), /*bind_rows=*/false));
+    for (const ValueId id : worst_case_->float_to_long_sources) {
+      const auto input = std::ranges::find(inputs_, id, &InputSlot::id);
+      if (input != inputs_.end()) {
+        input->check_long_copy = true;
+      } else if (auto values = constant_floats(id)) {
+        check_long_copy_range(*values);
+      } else {
+        throw std::runtime_error(
+            "ggml: floating copy to Long needs a graph input or an immutable constant");
+      }
+    }
     state_.reserved.push_back(worst_case_);
     check_host_integers_boundable(*worst_case_);
     reserve(*worst_case_);
@@ -1717,7 +1728,8 @@ class GgmlExecutable final : public EngineExecutable {
       const ggml_tensor* live,
       const LoadPlan& recorded,
       const LoadPlan& plan) {
-    const std::array<int64_t, GGML_MAX_DIMS> ne = reversed_extents(plan.sizes);
+    const std::array<int64_t, GGML_MAX_DIMS> ne =
+        reversed_extents(storage_shape(plan.sizes));
     const size_t nbytes = ggml_row_size(plan.type, ne[0]) *
         static_cast<size_t>(ne[1] * ne[2] * ne[3]);
     if (!(recorded == plan) || live->type != plan.type ||
@@ -2394,8 +2406,8 @@ class GgmlExecutable final : public EngineExecutable {
 
   // A folded result bound by key must have the shape it computes.
   void check_shared_fold(const ggml_tensor* live, ValueId result) const {
-    const std::array<int64_t, GGML_MAX_DIMS> ne =
-        reversed_extents(method_.graph.value(result).tensor_meta().sizes);
+    const std::array<int64_t, GGML_MAX_DIMS> ne = reversed_extents(
+        storage_shape(method_.graph.value(result).tensor_meta().sizes));
     if (!std::equal(ne.begin(), ne.end(), live->ne)) {
       throw std::logic_error(
           "ggml: shared constant result '" + method_.graph.value(result).name +
@@ -3666,6 +3678,10 @@ GraphBuilder GgmlExecutable::graph_builder(
       options_.device == GgmlDevice::Gpu,
       options_.exact_topk_for_testing,
       options_.exact_gelu_for_testing,
+      [this](ValueId id) -> std::optional<std::vector<int64_t>> {
+        std::optional<HostInts> c = host_constant(id);
+        return c ? std::optional(std::move(c->data)) : std::nullopt;
+      },
       f32_accumulation_,
       options_.flash_attention != GgmlFlashAttention::Off,
       options_.f32_attention_kv_for_testing,
