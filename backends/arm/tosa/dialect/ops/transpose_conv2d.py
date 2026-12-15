@@ -18,7 +18,7 @@ from executorch.backends.arm.tosa.specification import (
     "Tensor weight, "
     "Tensor bias, "
     "int[4] out_pad, "
-    "int[2] stride) -> Tensor",  # schema
+    "int[2] stride, Scalar input_zp, Scalar weight_zp, *, bool local_bound=False, str acc_type) -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
 )
 def TRANSPOSE_CONV2D(
@@ -27,6 +27,11 @@ def TRANSPOSE_CONV2D(
     bias: torch.Tensor,
     out_pad: list[int],
     stride: list[int],
+    input_zp: int | float,
+    weight_zp: int | float,
+    *,
+    local_bound: bool = False,
+    acc_type: str,
 ) -> torch.Tensor:
     tosa_spec = get_context_spec()
 

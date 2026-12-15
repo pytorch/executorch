@@ -1,0 +1,35 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+mps3/corstone300/fvp:
+  transport: fvp
+  fvp_args:
+    - -C
+    - cpu0.semihosting-enable=1
+    - -C
+    - ethosu.num_macs=128
+  targets:
+    ethos-u55-128:
+      conf: semihost.conf
+
+mps4/corstone320/fvp:
+  transport: fvp
+  fvp_args:
+    - -C
+    - mps4_board.subsystem.cpu0.semihosting-enable=1
+    - -C
+    - mps4_board.subsystem.ethosu.num_macs=256
+  targets:
+    ethos-u85-256:
+      conf: semihost.conf
+
+ensemble_e8_dk/ae822fa0e5597ls0/rtss_hp:
+  transport: jlink
+  runner: jlink
+  targets:
+    ethos-u55-256: {}
+    ethos-u85-256:
+      conf: u85.conf
+      overlay: u85.overlay

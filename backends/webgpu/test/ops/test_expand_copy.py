@@ -24,21 +24,48 @@ import torch
 from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner
 from executorch.exir import to_edge_transform_and_lower
 
-# name -> (input shape, expanded shape).
+# name -> (input shape, expanded shape). -1 keeps the input dim.
 CONFIGS = {
     "broadcast_leading": ((1, 4), (3, 4)),
     "broadcast_middle": ((2, 1, 5), (2, 4, 5)),
     "rank_increase": ((4,), (3, 4)),
+    "inferred_middle": ((2, 1, 5), (2, 4, -1)),
+    "inferred_rank_increase": ((1, 4), (3, -1, -1)),
+}
+
+# name -> (input dtype, input shape, expanded shape) for non-fp32 elements:
+# byte-packed bool (an attention mask expanded to [1, -1, L, L]) and int32.
+TYPED_CONFIGS = {
+    "bool_attention_mask": (torch.bool, (1, 1, 7, 1), (1, -1, 7, 7)),
+    "bool_odd_numel": (torch.bool, (3, 1), (3, 5)),
+    "int32_broadcast": (torch.int32, (1, 5), (4, -1)),
 }
 
 
+def typed_input(dtype: torch.dtype):
+    """Deterministic bool (alternating) or int32 (ramp) input generator."""
+
+    def gen(shape) -> torch.Tensor:
+        n = math.prod(shape)
+        if dtype == torch.bool:
+            return (torch.arange(n) % 2 == 0).reshape(shape)
+        return (torch.arange(n, dtype=torch.int32) * 3 - 7).reshape(shape)
+
+    return gen
+
+
 class ExpandCopyModule(torch.nn.Module):
-    def __init__(self, shape: tuple[int, ...]) -> None:
+    """`as_float` casts the result, for int32 inputs whose int32 output the
+    op-test driver cannot read back."""
+
+    def __init__(self, shape: tuple[int, ...], as_float: bool = False) -> None:
         super().__init__()
         self.shape = shape
+        self.as_float = as_float
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x.expand(self.shape).clone()
+        y = x.expand(self.shape).clone()
+        return y.float() if self.as_float else y
 
 
 def _det_input(shape: tuple[int, ...]) -> torch.Tensor:

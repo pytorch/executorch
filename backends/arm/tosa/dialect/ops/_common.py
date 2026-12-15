@@ -10,10 +10,36 @@ from executorch.backends.arm.tosa.specification import (
     get_context_shape_env,
     get_context_spec,
 )
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor
+from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.symbolic_shapes import FloorDiv
 from torch.types import IntLikeType
 
 _VALID_NAN_MODES = {"PROPAGATE", "IGNORE"}
+
+
+def validate_mx_operand(value: torch.Tensor, op: str) -> TosaMxTensor:
+    """Validate a composite operand for fake dialect execution.
+
+    Args:
+        value (torch.Tensor): Operand carrying MXFP payloads and scales.
+        op (str): Operation to include in validation errors.
+
+    Returns:
+        TosaMxTensor: Operand with supported type and fake storage.
+
+    """
+    if not isinstance(value, TosaMxTensor):
+        raise TosaValueError("Expected a TosaMxTensor operand", op=op)
+    try:
+        value.mx_type.validate_spec(get_context_spec())
+    except ValueError as error:
+        raise TosaValueError(str(error), op=op) from error
+    if not isinstance(value.payload, FakeTensor) or not isinstance(
+        value.scales, FakeTensor
+    ):
+        raise NotImplementedError(f"Composite {op} supports fake execution only")
+    return value
 
 
 def validate_int64_support(op: str) -> None:
