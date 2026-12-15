@@ -1265,6 +1265,51 @@ TEST(CudaDFlash2Native, SequenceMaintenanceRearmsOnRollbackExecuteAndClose) {
   EXPECT_EQ(Peer::poll_idle_compaction(executor, true), both);
 }
 
+TEST(CudaDFlash2Native, SequenceFactoryCapsDraftBackingIncludingBlock) {
+  SKIP_WITHOUT_DFLASH2_FIXTURE(dir, kDFlash2SequenceFixture);
+  rt::runtime_init();
+  // Use the existing controlled sequence fixture: two BF16 draft layers,
+  // one 16-wide KV head each, and a four-token temporary block. The ring
+  // can hold the whole runtime budget (its window plus max_write exceeds it).
+  constexpr int kContext = 19;
+  constexpr int kBlock = 4;
+  constexpr int kCap = kContext + kBlock;
+  constexpr int kRowBytes = 2 * 2 * 16 * sizeof(uint16_t); // layers * K/V
+  const std::string artifact = std::string(dir) + "/controlled";
+  llm::MuseGlimmerBackendConfig config;
+  config.backend = "cuda";
+  config.model_path = artifact + "/model.pte";
+  config.data_path = artifact + "/aoti_cuda_blob.ptd";
+  config.use_dflash = true;
+  config.dflash_n_draft = kBlock - 1;
+  config.max_sessions = 1;
+  config.max_session_tokens = kCap;
+  auto backend = llm::create_muse_glimmer_backend(config);
+  ASSERT_TRUE(backend.ok()) << static_cast<int>(backend.error());
+  auto& executor = static_cast<DFlash&>(*backend->executor);
+  ASSERT_TRUE(executor.initialize());
+  const auto owner = executor.open_session();
+  ASSERT_TRUE(owner);
+  executor.set_sampling(*owner, {}, 0);
+  EXPECT_EQ(Peer::draft_metrics(executor).allocated_bytes, 0);
+
+  // Fill the committed draft prefix up to the point where its next block
+  // reaches the cap exactly. A prefill ending in 8 lets the controlled draft
+  // propose and accept all three tokens in this round.
+  b::BatchOutput out;
+  ASSERT_TRUE(executor.execute({{input(*owner, 0, Tokens(kContext, 8))}}, out));
+  EXPECT_GT(executor.stats().draft_forwards, 0u);
+  EXPECT_EQ(executor.stats().accepted, kBlock - 1);
+  EXPECT_EQ(Peer::draft_position(executor, *owner), kContext);
+  const auto draft = Peer::draft_metrics(executor);
+  EXPECT_EQ(draft.physical_columns, 2); // One owner and scratch.
+  EXPECT_EQ(draft.flat_capacity, kCap);
+  // Passing zero through the factory would allocate the export's history
+  // instead. Allocating only kContext rows would omit the temporary block.
+  EXPECT_EQ(draft.allocated_bytes, kCap * draft.physical_columns * kRowBytes);
+  executor.close_session(*owner);
+}
+
 // The executor admits a session's target owner and then its draft owner.
 // Before the caches hold storage both record only the width their owners
 // need; afterwards the draft never holds columns the target lacks, through
