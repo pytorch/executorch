@@ -67,6 +67,7 @@ _SUPPORTED_NON_CORE_OPS = [
     *_REFLECTION_PAD_OPS.values(),
     torch.ops.aten.log10.default,
     torch.ops.aten.max.default,
+    torch.ops.aten._upsample_bicubic2d_aa.default,
 ]
 
 # A SymInt, and any op arg that references one, is an execution-time value. An

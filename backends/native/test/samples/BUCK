@@ -9,6 +9,7 @@ fbcode_target(
     srcs = [
         "attention.py",
         "cases.py",
+        "conv3d.py",
         "core_ops.py",
         "elu.py",
         "embedding.py",
@@ -26,6 +27,7 @@ fbcode_target(
         "argmax.py",
         "silu.py",
         "record.py",
+        "resize.py",
         "schemes.py",
     ],
     deps = [
