@@ -923,7 +923,8 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   CudaBatchedSequenceCache(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg,
-      const std::vector<RowStorage>& rows)
+      const std::vector<RowStorage>& rows,
+      int declared_capacity)
       : geometry_(geometry),
         cfg_(cfg),
         max_seqs_(*cfg.max_seqs),
@@ -932,7 +933,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
         dflash_block_size_(geometry.dflash_block_size),
         columns_(kInitialSequenceColumns),
         pool_(
-            pool_layers(geometry, cfg, rows),
+            pool_layers(geometry, cfg, rows, declared_capacity),
             {{kSeqColsFqn, slimc10::ScalarType::Long, {*cfg.max_write}},
              {kSeqInfoFqn,
               slimc10::ScalarType::Int,
@@ -942,7 +943,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
             *cfg.max_seqs + 1,
             kInitialSequenceColumns) {
     for (const cache::LayerGeometry& layer : geometry.layers) {
-      layer_rows_.push_back(rows_of(layer, cfg));
+      layer_rows_.push_back(rows_of(layer, cfg.capacity, max_write_));
     }
   }
 
@@ -1473,32 +1474,33 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   };
 
   // A ring never needs more rows than a sequence can hold; it then never wraps.
-  static int64_t rows_of(
-      const cache::LayerGeometry& layer,
-      const cache::CacheConfig& cfg) {
+  static int64_t
+  rows_of(const cache::LayerGeometry& layer, int capacity, int max_write) {
     if (!is_ring(layer)) {
-      return cfg.capacity;
+      return capacity;
     }
     return std::min<int64_t>(
-        cfg.capacity,
-        static_cast<int64_t>(layer.policy.window) + *cfg.max_write - 1);
+        capacity, static_cast<int64_t>(layer.policy.window) + max_write - 1);
   }
 
   static std::vector<CudaKVPool::Layer> pool_layers(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg,
-      const std::vector<RowStorage>& rows) {
+      const std::vector<RowStorage>& rows,
+      int declared_capacity) {
+    const int64_t columns = *cfg.max_seqs + 1;
     std::vector<CudaKVPool::Layer> layers;
     for (size_t index = 0; index < geometry.layers.size(); ++index) {
       const cache::LayerGeometry& layer = geometry.layers[index];
       layers.push_back(CudaKVPool::Layer{
           layer.n_kv_heads,
           rows[index].width,
-          rows_of(layer, cfg) * (*cfg.max_seqs + 1),
-          // A ring cannot wrap before it holds all its rows, so until then it
-          // grows with the flat layers.
+          rows_of(layer, declared_capacity, *cfg.max_write) * columns,
+          // A ring cannot wrap before it holds all its rows, so until then
+          // it grows with the flat layers.
           /*growable=*/true,
-          rows[index].dtype});
+          rows[index].dtype,
+          rows_of(layer, cfg.capacity, *cfg.max_write)});
     }
     return layers;
   }
@@ -1831,6 +1833,14 @@ std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
 std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
+  return make_cuda_batched_sequence_kv_cache_for_program(
+      geometry, cfg, cfg.capacity);
+}
+
+std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache_for_program(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg,
+    int declared_capacity) {
   const auto rows = storage_rows(geometry, cfg);
   if (!rows) {
     return nullptr;
@@ -1840,20 +1850,19 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
   }
-  // The storage is one column per sequence and the step buffers are declared
-  // [max_write] and [segments, 5]. The program declares the maximum width;
-  // runtime admission determines the allocated physical width.
-  if (!cfg.max_seqs || !cfg.max_write || *cfg.max_write > cfg.capacity ||
+  // The step width is for the whole batch, not for one sequence; even a
+  // single sequence can run a wider compiled method with padding.
+  if (!cfg.max_seqs || !cfg.max_write || *cfg.max_write > declared_capacity ||
+      cfg.capacity > declared_capacity ||
       (geometry.dflash_block_size &&
        (*geometry.dflash_block_size <= 0 ||
-        *geometry.dflash_block_size > *cfg.max_write))) {
-    ET_LOG(
-        Error,
-        "offgraph_kv: the batched-sequence layout requires max_seqs and "
-        "max_write");
+        *geometry.dflash_block_size > *cfg.max_write ||
+        *geometry.dflash_block_size > cfg.capacity))) {
+    ET_LOG(Error, "offgraph_kv: invalid batched-sequence layout");
     return nullptr;
   }
-  return std::make_shared<CudaBatchedSequenceCache>(geometry, cfg, *rows);
+  return std::make_shared<CudaBatchedSequenceCache>(
+      geometry, cfg, *rows, declared_capacity);
 }
 
 runtime::Error attach_offgraph_kv_cache(

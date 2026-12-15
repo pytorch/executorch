@@ -296,9 +296,9 @@ inline int batched_sequence_max_segments(int max_seqs) {
 // private history in its own column, for a program lowered in the
 // batched-sequence layout.
 //
-// cfg.capacity is one sequence's capacity (the program's maximum_capacity),
-// cfg.max_seqs its sequence columns and cfg.max_write its widest step; all
-// fix shapes the program declared, so they must match the export exactly.
+// The factory adapter uses cfg.capacity both as the runtime row limit and as
+// the program's declared capacity. cfg.max_seqs and cfg.max_write must match
+// the export's maximum sequence count and widest step.
 // Every layer starts at cfg.initial_capacity rows and grows geometrically: a
 // flat layer to cfg.capacity, a ring layer to min(capacity, window +
 // max_write - 1). Physical owner columns start at one and grow on admission
@@ -319,6 +319,15 @@ inline int batched_sequence_max_segments(int max_seqs) {
 std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);
+
+// The program declares declared_capacity rows per sequence and cfg.max_seqs
+// plus scratch columns. At runtime cfg.capacity limits both admission and
+// backing rows per sequence, using the current physical width. A ring holds
+// at most window + max_write - 1 rows per column in either shape.
+std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache_for_program(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg,
+    int declared_capacity);
 
 // Idle maintenance for a cache with runtime-sized columns, such as a target
 // or DFlash draft cache: below 25% non-scratch occupancy, once `quiet_for` has
