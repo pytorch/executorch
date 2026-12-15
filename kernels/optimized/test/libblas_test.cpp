@@ -185,8 +185,8 @@ TEST(BlasTest, MatmulOnes) {
   TEST_FORALL_SUPPORTED_CTYPES(test_matmul_ones, 25);
 }
 
-// Without ET_BUILD_WITH_BLAS, the double gemm runs the portable
-// implementation, which must accumulate in double.
+// Without ET_BUILD_WITH_BLAS, the double gemm runs the portable fallback,
+// which must accumulate in double.
 TEST(BlasTest, DoubleGemmKeepsDoublePrecision) {
   using executorch::cpublas::TransposeType;
   const TransposeType kTransposes[] = {
@@ -215,33 +215,36 @@ TEST(BlasTest, DoubleGemmKeepsDoublePrecision) {
           &c, 1);
       // clang-format on
       EXPECT_EQ(c, 1.0);
+
+      // alpha and beta must not be rounded to float either.
+      const double scale = 1 + std::ldexp(1.0, -40);
+      const double one = 1;
+      c = 1;
+      // clang-format off
+      executorch::cpublas::gemm(
+          transa, transb,
+          1, 1, 1,
+          scale,
+          &one, 1,
+          &one, 1,
+          scale,
+          &c, 1);
+      // clang-format on
+      EXPECT_EQ(c - 2, std::ldexp(1.0, -39));
     }
   }
-
-  // alpha and beta must not be rounded to float either.
-  const double scale = 1 + std::ldexp(1.0, -40);
-  const double one = 1;
-  double c = 1;
-  // clang-format off
-  executorch::cpublas::gemm(
-      TransposeType::NoTranspose, TransposeType::NoTranspose,
-      1, 1, 1,
-      scale,
-      &one, 1,
-      &one, 1,
-      scale,
-      &c, 1);
-  // clang-format on
-  EXPECT_EQ(c - 2, std::ldexp(1.0, -39));
 }
 
-// Exact small-integer products, with padded leading dimensions and m, n large
-// enough to reach the unrolled loops of the double kernels.
+// Exact small-integer products, with padded leading dimensions, and m and k
+// large enough to reach the unrolled loops of the double kernels and their
+// tails. With beta = 0, the NaN already in c must be ignored.
 TEST(BlasTest, DoubleGemmMatchesReferenceForAllTranspositions) {
   using executorch::cpublas::TransposeType;
   const TransposeType kTransposes[] = {
       TransposeType::NoTranspose, TransposeType::Transpose};
-  constexpr int64_t m = 5, n = 6, k = 3;
+  constexpr int64_t m = 5, n = 6, k = 7;
+  const std::array<std::pair<double, double>, 3> kScales = {
+      {{2, 3}, {1, 1}, {2, 0}}};
 
   for (const auto transa : kTransposes) {
     for (const auto transb : kTransposes) {
@@ -261,30 +264,42 @@ TEST(BlasTest, DoubleGemmMatchesReferenceForAllTranspositions) {
       for (size_t i = 0; i < b.size(); ++i) {
         b[i] = static_cast<double>(static_cast<int64_t>(i % 5) - 2);
       }
-      std::vector<double> c(ldc * n, 1);
-      std::vector<double> expected = c;
-      for (int64_t j = 0; j < n; ++j) {
-        for (int64_t i = 0; i < m; ++i) {
-          double sum = 0;
-          for (int64_t p = 0; p < k; ++p) {
-            const double av = ta ? a[p + i * lda] : a[i + p * lda];
-            const double bv = tb ? b[j + p * ldb] : b[p + j * ldb];
-            sum += av * bv;
+      for (const auto& [alpha, beta] : kScales) {
+        SCOPED_TRACE(
+            "alpha=" + std::to_string(alpha) + " beta=" + std::to_string(beta));
+        std::vector<double> c(ldc * n, 1);
+        if (beta == 0) {
+          for (int64_t j = 0; j < n; ++j) {
+            for (int64_t i = 0; i < m; ++i) {
+              c[i + j * ldc] = std::numeric_limits<double>::quiet_NaN();
+            }
           }
-          expected[i + j * ldc] = 2 * sum + 3 * expected[i + j * ldc];
         }
+        std::vector<double> expected = c;
+        for (int64_t j = 0; j < n; ++j) {
+          for (int64_t i = 0; i < m; ++i) {
+            double sum = 0;
+            for (int64_t p = 0; p < k; ++p) {
+              const double av = ta ? a[p + i * lda] : a[i + p * lda];
+              const double bv = tb ? b[j + p * ldb] : b[p + j * ldb];
+              sum += av * bv;
+            }
+            double& e = expected[i + j * ldc];
+            e = beta == 0 ? alpha * sum : alpha * sum + beta * e;
+          }
+        }
+        // clang-format off
+        executorch::cpublas::gemm(
+            transa, transb,
+            m, n, k,
+            alpha,
+            a.data(), lda,
+            b.data(), ldb,
+            beta,
+            c.data(), ldc);
+        // clang-format on
+        EXPECT_EQ(c, expected);
       }
-      // clang-format off
-      executorch::cpublas::gemm(
-          transa, transb,
-          m, n, k,
-          2.0,
-          a.data(), lda,
-          b.data(), ldb,
-          3.0,
-          c.data(), ldc);
-      // clang-format on
-      EXPECT_EQ(c, expected);
     }
   }
 }
