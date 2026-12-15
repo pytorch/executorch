@@ -170,15 +170,14 @@ if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
   )
 endif()
 
-# Buffer cache limit (kCacheLimitBytesKey). Drives MLXBackend::init with a
-# hand-built empty program; no model/tokenizer needed.
+# Buffer cache limit (kCacheLimitBytesKey). Sets the backend option directly; no
+# model/tokenizer needed.
 et_cxx_test(
   mlx_cache_limit_test
   SOURCES
   ${CMAKE_CURRENT_LIST_DIR}/mlx_cache_limit_test.cpp
   EXTRA_LIBS
   mlxdelegate
-  mlx_schema
   mlx
 )
 if(EXECUTORCH_MLX_ENABLE_SANITIZERS)

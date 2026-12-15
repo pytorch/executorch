@@ -34,11 +34,14 @@ inline constexpr char kMLXBackendId[] = "MLXBackend";
 // realloc. kCacheLimitBytesKey bounds the cache continuously instead.
 inline constexpr char kClearCacheIntervalKey[] = "clear_cache_interval";
 
-// Runtime-spec key. Value N means: call mlx::core::set_cache_limit(N) when the
-// delegate is initialized, capping MLX's cached buffer pool at N bytes. 0 keeps
-// no freed buffer cached; unset leaves MLX's limit alone and is the default.
-// Runtime specs carry the value as an int, so the largest limit that can be
-// set is INT_MAX bytes, just under 2 GiB.
+// Backend option key, not a runtime spec: the buffer cache is a process-global
+// singleton, so the limit is set with
+// executorch::runtime::set_option(kMLXBackendId, ...) rather than per load.
+// Value N calls mlx::core::set_cache_limit(N), capping MLX's cached buffer pool
+// at N bytes for every MLX handle in the process until it is set again. 0
+// keeps no freed buffer cached. get_option returns the last value set, or -1
+// if none was, in which case MLX's own limit is in place. The value is an int,
+// so the largest limit that can be set is INT_MAX bytes, just under 2 GiB.
 //
 // WHY: MLX keeps freed buffers in a cache keyed by size and only starts
 // reclaiming them near its memory limit, which defaults to a multiple of the
@@ -48,11 +51,8 @@ inline constexpr char kClearCacheIntervalKey[] = "clear_cache_interval";
 // reuses almost none of them. Qwen3 1.7B holds 3 GB of cache after eight
 // distinct prefill lengths while its active memory does not move.
 //
-// NOTE on granularity: the cache is a process-global singleton, so the limit
-// applies to every MLX handle in the process even though the key is read per
-// delegate handle, and the most recently initialized handle that carries the
-// key wins. A limit too small for the model's steady-state buffers costs
-// reallocations on every execute(); tune it against measurements.
+// A limit too small for the model's steady-state buffers costs reallocations
+// on every execute(); tune it against measurements.
 inline constexpr char kCacheLimitBytesKey[] = "cache_limit_bytes";
 
 // Per-model runtime-spec key (bool). When true, the handle does not allocate

@@ -37,7 +37,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <optional>
+#include <variant>
 #include <vector>
 
 #include <TargetConditionals.h>
@@ -54,6 +54,8 @@ using ::executorch::runtime::ArrayRef;
 using ::executorch::runtime::Backend;
 using ::executorch::runtime::BackendExecutionContext;
 using ::executorch::runtime::BackendInitContext;
+using ::executorch::runtime::BackendOption;
+using ::executorch::runtime::BackendOptionContext;
 using ::executorch::runtime::CompileSpec;
 using ::executorch::runtime::DelegateHandle;
 using ::executorch::runtime::Error;
@@ -304,7 +306,6 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       return Error::MemoryAllocationFailed;
     }
 
-    std::optional<size_t> cache_limit_bytes;
     try {
       new (handle) MLXHandle();
 
@@ -313,20 +314,6 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       if (auto spec = context.get_runtime_spec<int>(kClearCacheIntervalKey);
           spec.ok() && spec.get() > 0) {
         handle->clear_cache_interval_ = spec.get();
-      }
-
-      // Process-wide cap on MLX's buffer cache (optional runtime spec). Unset
-      // leaves MLX's own limit in place. Applied once init has succeeded, so a
-      // failed load does not change the limit for models already loaded.
-      if (auto spec = context.get_runtime_spec<int>(kCacheLimitBytesKey);
-          spec.ok()) {
-        const int bytes = spec.get();
-        if (bytes < 0) {
-          throw std::runtime_error(
-              std::string(kCacheLimitBytesKey) + " must be >= 0, got " +
-              std::to_string(bytes));
-        }
-        cache_limit_bytes = static_cast<size_t>(bytes);
       }
 
       // Per-model lazy-graph evaluation threshold (optional runtime spec,
@@ -496,9 +483,6 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       return Error::InvalidProgram;
     }
 
-    if (cache_limit_bytes.has_value()) {
-      ::mlx::core::set_cache_limit(*cache_limit_bytes);
-    }
     return handle;
   }
 
@@ -712,6 +696,44 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       mlx_handle->~MLXHandle();
     }
   }
+
+  Error set_option(
+      BackendOptionContext& context,
+      const Span<BackendOption>& backend_options) override {
+    (void)context;
+    for (const auto& option : backend_options) {
+      if (strcmp(option.key, kCacheLimitBytesKey) != 0) {
+        continue;
+      }
+      const int* bytes = std::get_if<int>(&option.value);
+      if (bytes == nullptr || *bytes < 0) {
+        ET_LOG(Error, "%s must be a non-negative int", kCacheLimitBytesKey);
+        return Error::InvalidArgument;
+      }
+      std::lock_guard<std::mutex> lock(mlx_global_mutex());
+      ::mlx::core::set_cache_limit(static_cast<size_t>(*bytes));
+      cache_limit_bytes_ = *bytes;
+    }
+    return Error::Ok;
+  }
+
+  Error get_option(
+      BackendOptionContext& context,
+      Span<BackendOption>& backend_options) override {
+    (void)context;
+    for (auto& option : backend_options) {
+      if (strcmp(option.key, kCacheLimitBytesKey) == 0) {
+        std::lock_guard<std::mutex> lock(mlx_global_mutex());
+        option.value = cache_limit_bytes_;
+      }
+    }
+    return Error::Ok;
+  }
+
+ private:
+  // Last limit set through set_option; -1 until then, i.e. MLX's own limit is
+  // in place. Guarded by mlx_global_mutex().
+  int cache_limit_bytes_ = -1;
 };
 
 namespace {
