@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 from unittest import TestCase
+from unittest.mock import patch
 
 import torch
 
@@ -51,6 +54,69 @@ class DFlashExportOptionsTest(TestCase):
     def test_callable_rejects_unknown_backend(self) -> None:
         with self.assertRaisesRegex(ValueError, "Unsupported DFlash backend: cpu"):
             export_dflash.validate_dflash_export_options("cpu")
+
+    def test_offgraph_context_follows_export_solo(self) -> None:
+        # --max-seq-len for every CUDA target, native context for MLX.
+        loaders = "executorch.examples.models.muse_glimmer.loaders.checkpoint_loader."
+        for backend, max_seq_len in (("cuda", 4096), ("mlx", None)):
+            for source, loader in (
+                ("gguf", "load_gguf_model"),
+                ("torchao", "load_torchao_model"),
+            ):
+                with self.subTest(backend=backend, source=source), patch(
+                    loaders + loader
+                ) as load:
+                    export_dflash._load_target(
+                        "ckpt" if source == "gguf" else None,
+                        None,
+                        "ckpt" if source == "torchao" else None,
+                        backend,
+                        torch.bfloat16,
+                        4096,
+                        True,
+                    )
+                    self.assertEqual(load.call_args.kwargs["max_seq_len"], max_seq_len)
+                    self.assertTrue(load.call_args.kwargs["defer_runtime_buffers"])
+
+    def test_kv_cache_dtype_requires_the_cuda_offgraph_sequence_layout(self) -> None:
+        for backend, offgraph, kv_layout in (
+            ("mlx", True, "sequence"),
+            ("cuda", False, "sequence"),
+            ("cuda", True, "cell"),
+        ):
+            with self.subTest(backend=backend, offgraph=offgraph, kv_layout=kv_layout):
+                with self.assertRaisesRegex(ValueError, "CUDA off-graph KV cache"):
+                    export_dflash.export_dflash(
+                        "unused",
+                        target_gguf="target.gguf",
+                        draft_gguf="draft.gguf",
+                        backend=backend,
+                        use_offgraph_kv_cache=offgraph,
+                        kv_layout=kv_layout,
+                        kv_cache_dtype="q4_gs32_zpf16",
+                    )
+
+    def test_cli_rejects_q4_kv_cache_outside_the_sequence_layout(self) -> None:
+        argv = [
+            "export_dflash",
+            "--target-gguf",
+            "target.gguf",
+            "--draft-gguf",
+            "draft.gguf",
+            "--backend",
+            "cuda",
+            "--use-offgraph-kv-cache",
+            "--kv-cache-dtype",
+            "q4_gs32_zpf16",
+        ]
+        stderr = io.StringIO()
+        with (
+            patch("sys.argv", argv),
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit),
+        ):
+            export_dflash.main()
+        self.assertIn("requires --kv-layout sequence", stderr.getvalue())
 
     def test_cuda_speculative_chain_is_device_resident(self) -> None:
         configs = export_dflash._cuda_propagate_device_config()
