@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -32,9 +33,9 @@ namespace executorch::backends::cuda {
 // what is the owning cache's business, never this class's.
 //
 // Growable layers share one row count that grows geometrically, each layer
-// holding that many rows up to its declared rows, moving their storage; fixed
-// layers and side buffers are allocated once and never move, so a program may
-// capture their addresses.
+// holding that many rows up to its allocation limit, moving their storage;
+// fixed layers and side buffers are allocated once and never move, so a program
+// may capture their addresses.
 //
 // Not thread-safe: the owning cache serializes every call.
 class CudaKVPool final {
@@ -48,6 +49,9 @@ class CudaKVPool final {
     bool growable{false};
     ::executorch::backends::aoti::slim::c10::ScalarType dtype{
         ::executorch::backends::aoti::slim::c10::ScalarType::BFloat16};
+    // Per-sequence backing row limit, independent of the declared shape and
+    // current physical width. Other layouts use the compiled row count.
+    std::optional<int64_t> allocation_rows_per_sequence = std::nullopt;
   };
 
   // A constant the program declares by FQN with a fixed, contiguous shape.
@@ -210,7 +214,7 @@ class CudaKVPool final {
   };
 
   static size_t row_bytes(const Layer& layer);
-  int64_t physical_limit(const Layer& layer) const;
+  int64_t physical_limit(const Layer& layer, int columns) const;
   void invalidate_bindings();
   static std::vector<int64_t> layer_sizes(const Layer& layer);
   runtime::Error allocate_layer(
