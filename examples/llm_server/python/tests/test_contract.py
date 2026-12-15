@@ -466,6 +466,38 @@ def test_finish_reason_stop_when_under_max_tokens(make_client):
     assert resp.json()["choices"][0]["finish_reason"] == "stop"
 
 
+def test_nonstreaming_message_always_has_content(make_client):
+    client, _ = make_client(
+        tokens=["still", " thinking"],
+        reasoning_extractor=lambda text: (text, ""),
+    )
+    resp = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 2,
+        },
+    )
+    choice = resp.json()["choices"][0]
+    assert choice["finish_reason"] == "length"
+    assert choice["message"] == {
+        "role": "assistant",
+        "content": None,
+        "reasoning_content": "still thinking",
+    }
+
+    client, _ = make_client(tokens=["Hello"])
+    resp = client.post(
+        "/v1/chat/completions",
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.json()["choices"][0]["message"] == {
+        "role": "assistant",
+        "content": "Hello",
+    }
+
+
 # Worker-reported finish_reason: the worker may silently clamp max_new to the
 # context window, so the token-count heuristic can't tell a real stop from a
 # truncation. Trust the worker's reason.

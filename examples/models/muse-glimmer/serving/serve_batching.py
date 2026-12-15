@@ -52,6 +52,7 @@ _MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _MAX_REQUEST_BYTES = 32 * 1024 * 1024
 _MAX_MESSAGE_BYTES = 1024 * 1024
 _INT32_MAX = (1 << 31) - 1
+_INT64_MAX = (1 << 63) - 1
 _UINT64_MAX = (1 << 64) - 1
 
 
@@ -73,22 +74,26 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--kv-storage",
         choices=("fp32", "q4_gs32_zpf16", "q4_1"),
-        help="--backend mlx or cuda: the off-graph KV storage of the "
-        "full-attention layers (the windowed layers stay unquantized); the "
-        "worker's default otherwise, fp32 on MLX and the program's own on CUDA, "
-        "which refuses any other.",
+        help="The off-graph KV storage of the full-attention layers (the "
+        "windowed layers stay unquantized); the worker's default otherwise, "
+        "unquantized on MLX and native and the program's own on CUDA, which "
+        "refuses any other. Native takes fp32 (unquantized) or q4_1; its "
+        "unquantized layers and the DFlash draft store --native-kv-dtype.",
     )
     parser.add_argument(
         "--kv-quant-impl",
         choices=("auto", "emulated"),
-        help="--backend mlx or cuda: keep quantized KV layers compressed (auto, "
-        "the worker's default) or store their values unpacked (emulated).",
+        help="Keep quantized KV layers compressed (auto, the worker's default) "
+        "or store their values unpacked (emulated, MLX; native offers q4_1 "
+        "packed only and refuses emulated with it).",
     )
     parser.add_argument(
         "--native-kv-dtype",
         choices=("auto", "fp32", "fp16"),
         help="--backend native: the KV cache storage; auto, the default, is "
-        "fp16 on a GPU and fp32 on the CPU.",
+        "fp16 on a GPU and fp32 on the CPU. An explicit fp32 on a GPU stores "
+        "F32, which flash attention reads as F16: twice the memory, the same "
+        "output.",
     )
     parser.add_argument(
         "--native-cpu-threads",
@@ -133,6 +138,13 @@ def _parse_args(argv=None):
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
     parser.add_argument("--max-sessions", type=int, default=4)
+    parser.add_argument(
+        "--kv-column-compaction-delay-ms",
+        type=int,
+        help="CUDA batched-sequence KV compaction quiet interval (worker default: "
+        "500 ms); -1 disables it, 0 allows the next idle check. Regrowing KV "
+        "can copy history and recapture CUDA graphs.",
+    )
     parser.add_argument(
         "--evict-idle-sessions",
         action="store_true",
@@ -191,7 +203,7 @@ def _parse_args(argv=None):
     parser.add_argument("--bos-id", type=int, default=200000)
     parser.add_argument("--eos-id", type=int, default=200001)
     parser.add_argument("--tool-parser", choices=("atem", "none"), default="none")
-    legacy._add_tool_name_argument(parser)
+    legacy._add_template_arguments(parser)
     add_template_config_arguments(parser)
     parser.add_argument(
         "--streaming-preflight-timeout",
@@ -266,7 +278,20 @@ def _validate_native_dflash(parser, args):
         parser.error("--dflash-max-verify-rows must be nonnegative and below INT32_MAX")
 
 
+def _validate_kv_column_compaction_delay(parser, args):
+    delay = args.kv_column_compaction_delay_ms
+    if delay is None:
+        return
+    if args.backend != "cuda":
+        parser.error("--kv-column-compaction-delay-ms requires --backend cuda")
+    if not -1 <= delay <= _INT64_MAX:
+        parser.error(
+            "--kv-column-compaction-delay-ms must be -1 or a nonnegative int64"
+        )
+
+
 def _validate_backend(parser, args):
+    _validate_kv_column_compaction_delay(parser, args)
     native_options = (args.native_device, args.native_kv_dtype, args.native_cpu_threads)
     if args.backend != "native" and any(o is not None for o in native_options):
         parser.error(
@@ -285,11 +310,7 @@ def _validate_backend(parser, args):
             f"{args.backend} program carries its own draft"
         )
     if args.backend == "native":
-        if args.kv_storage is not None or args.kv_quant_impl is not None:
-            parser.error(
-                "--kv-storage and --kv-quant-impl need --backend mlx or cuda; "
-                "use --native-kv-dtype"
-            )
+        _validate_native_kv(parser, args)
         if args.native_cpu_threads is not None and args.native_cpu_threads < 0:
             parser.error("--native-cpu-threads must be nonnegative")
         if args.dflash and args.dflash_draft is None:
@@ -305,6 +326,16 @@ def _validate_backend(parser, args):
         return
     if args.data_path is None:
         parser.error("--backend cuda requires --data-path (aoti_cuda_blob.ptd)")
+
+
+def _validate_native_kv(parser, args):
+    if args.kv_storage == "q4_gs32_zpf16":
+        parser.error(
+            "--backend native takes --kv-storage fp32 (unquantized: F16 on a GPU "
+            "and FP32 on the CPU by default, per --native-kv-dtype) or q4_1"
+        )
+    if args.kv_storage == "q4_1" and args.kv_quant_impl == "emulated":
+        parser.error("--backend native offers --kv-storage q4_1 packed only")
 
 
 def _validate_paths(parser, args):
@@ -347,6 +378,7 @@ def _worker_command(args):
         ("dflash", str(args.dflash).lower()),
         ("dflash_n_draft", args.dflash_n_draft),
         ("max_sessions", args.max_sessions),
+        ("kv_column_compaction_delay_ms", args.kv_column_compaction_delay_ms),
         ("max_session_tokens", args.max_context),
         ("max_decode_sequences", args.max_decode_sequences),
         ("max_inflight_requests", args.max_inflight_requests),
@@ -388,6 +420,7 @@ def build_app_from_args(args):
         args.hf_tokenizer,
         assistant_header=legacy._ASSISTANT_HEADER,
         preserve_tool_names=args.preserve_tool_names,
+        reasoning_efforts=args.reasoning_efforts,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
         **template_config_kwargs(args),

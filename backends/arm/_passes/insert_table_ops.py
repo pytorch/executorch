@@ -10,6 +10,7 @@ from typing import Callable, cast, Dict, Iterator, Set, Type
 import torch
 from executorch.backends.arm._passes import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     create_node,
     POW_LOG_POSITIVE_LOWER_BOUND_META,
 )
@@ -26,6 +27,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 
 from executorch.exir.pass_base import ExportPass
+from torch.export.graph_signature import InputKind
 from torch.fx.node import Node
 
 
@@ -379,6 +381,19 @@ class InsertTableOpsPass(QuantizedElementwiseToLUTPass, ArmPass):
                 raise ValueError(
                     f"Unsupported output dtype for table: {out_quantargs.dtype}"
                 )
+
+    def _create_table_constant(
+        self, sink: Node, name: str, table: torch.Tensor
+    ) -> Node:
+        return create_constant_placeholder_from_node(
+            self.exported_program,
+            sink.graph,
+            name,
+            InputKind.BUFFER,
+            table,
+            persistent_buffer=True,
+            from_node=sink,
+        )
 
     def _rescale_table(self, region: FusionRegion, sink: Node, lshift: int) -> None:
         input_qparams = sink.meta["input_qparams"]

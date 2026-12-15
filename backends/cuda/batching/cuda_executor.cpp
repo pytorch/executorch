@@ -274,7 +274,8 @@ CudaExecutor::CudaExecutor(
     std::vector<ForwardMethod> methods,
     int min_selected_rows,
     bool has_sampler,
-    bool has_argmax)
+    bool has_argmax,
+    std::optional<std::chrono::milliseconds> column_compaction_delay)
     : install_guard_(cache),
       module_(std::move(module)),
       ctl_(cache->as<llm_cache::BatchControl>()),
@@ -287,7 +288,8 @@ CudaExecutor::CudaExecutor(
       min_selected_rows_(min_selected_rows),
       sessions_(*ctl_, max_sessions, max_session_tokens, vocab_size),
       has_sampler_(has_sampler),
-      has_argmax_(has_argmax) {}
+      has_argmax_(has_argmax),
+      column_compaction_delay_(column_compaction_delay) {}
 
 CudaExecutor::~CudaExecutor() {
   if (device_params_ != nullptr) {
@@ -318,7 +320,8 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
     int max_session_tokens,
     int kv_dtype,
     int initial_capacity,
-    CudaExecutorOptions options) {
+    CudaExecutorOptions options,
+    std::optional<std::chrono::milliseconds> column_compaction_delay) {
   ET_CHECK_OR_RETURN_ERROR(
       max_session_tokens > 0,
       InvalidArgument,
@@ -329,6 +332,7 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   config.kv_dtype = kv_dtype;
   config.initial_capacity = initial_capacity;
   config.options = std::move(options);
+  config.kv_column_compaction_delay = column_compaction_delay;
   return create(std::move(module), config);
 }
 
@@ -340,6 +344,11 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   const int kv_dtype = config.kv_dtype;
   const int initial_capacity = config.initial_capacity;
   const auto& options = config.options;
+  ET_CHECK_OR_RETURN_ERROR(
+      !config.kv_column_compaction_delay ||
+          config.kv_column_compaction_delay->count() >= 0,
+      InvalidArgument,
+      "CudaExecutor: negative compaction delay");
   ET_CHECK_OR_RETURN_ERROR(
       module != nullptr, InvalidArgument, "CudaExecutor: no program");
   ET_CHECK_OR_RETURN_ERROR(
@@ -386,12 +395,6 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
     if (max_session_tokens == 0) {
       max_session_tokens = static_cast<int>(max_context_length);
     }
-    ET_CHECK_OR_RETURN_ERROR(
-        max_session_tokens <= max_context_length,
-        InvalidArgument,
-        "CudaExecutor: %d session tokens exceed the sequence capacity %" PRId64,
-        max_session_tokens,
-        max_context_length);
   } else {
     ET_ASSIGN_OR_RETURN(
         cells,
@@ -524,13 +527,11 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       max_session_tokens,
       max_cells);
 
-  // The pool is the program's: its size and widest step fix the shapes the
-  // program declared for the step buffers.
-  // A sequence's columns hold the program's context; every sequence has its
-  // own.
+  // Cell layout uses the program's shared pool size. Sequence layout can
+  // bound its backing rows per session without changing the declared shape.
   llm_cache::CacheConfig cfg{};
   cfg.capacity =
-      static_cast<int>(sequence_layout ? max_context_length : max_cells);
+      sequence_layout ? max_session_tokens : static_cast<int>(max_cells);
   cfg.kv_dtype = kv_dtype;
   // A program whose layers store K/V differently names each layer's storage;
   // its compiled kernels take no other.
@@ -542,9 +543,10 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   if (sequence_layout) {
     cfg.max_seqs = static_cast<int>(*declared_seqs);
   }
-  if (initial_capacity >= 0) {
-    cfg.initial_capacity = std::min(initial_capacity, cfg.capacity);
-  }
+  // The default initial rows can exceed a short sequence export's capacity.
+  cfg.initial_capacity = std::min(
+      initial_capacity >= 0 ? initial_capacity : cfg.initial_capacity,
+      cfg.capacity);
   ET_CHECK_OR_RETURN_ERROR(
       llm_cache::valid(geometry, cfg),
       InvalidProgram,
@@ -566,14 +568,20 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
           storage_name(cfg.storage_for(layer)));
     }
   }
-  auto built = llm_cache::CacheFactory::global().build(
-      backend_id,
-      sequence_layout ? llm_cache::kind::kBatchedSequence
-                      : llm_cache::kind::kBatchedCell,
-      geometry,
-      cfg);
-  ET_CHECK_OK_OR_RETURN_ERROR(built.error());
-  std::shared_ptr<llm_cache::Cache> cache = built.get();
+  std::shared_ptr<llm_cache::Cache> cache;
+  if (sequence_layout) {
+    cache = make_cuda_batched_sequence_kv_cache_for_program(
+        geometry, cfg, static_cast<int>(max_context_length));
+    ET_CHECK_OR_RETURN_ERROR(
+        cache != nullptr,
+        Internal,
+        "CudaExecutor: could not build sequence cache");
+  } else {
+    auto built = llm_cache::CacheFactory::global().build(
+        backend_id, llm_cache::kind::kBatchedCell, geometry, cfg);
+    ET_CHECK_OK_OR_RETURN_ERROR(built.error());
+    cache = std::move(built.get());
+  }
   auto* const ctl = cache->as<llm_cache::BatchControl>();
   ET_CHECK_OR_RETURN_ERROR(
       ctl != nullptr && cache->as<CudaKVCache>() != nullptr,
@@ -617,7 +625,8 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       std::move(methods),
       min_selected_rows,
       has_sampler,
-      has_argmax));
+      has_argmax,
+      config.kv_column_compaction_delay));
   executor->embeddings_method_ = embeddings_method;
   return executor;
 }
@@ -1116,6 +1125,26 @@ std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
 
 OffGraphKVMetrics CudaExecutor::kv_metrics() const {
   return kv_->metrics();
+}
+
+CudaGraphMetrics CudaExecutor::graph_metrics(std::string_view method) const {
+  return kv_->graph_metrics(method);
+}
+
+Error CudaExecutor::compact_kv_columns(int spare_columns) {
+  ET_CHECK_OR_RETURN_ERROR(
+      !raw_executing_, InvalidState, "CudaExecutor: compact between executes");
+  return kv_->compact_columns(spare_columns, std::chrono::milliseconds{0});
+}
+
+llm_batching::IdleMaintenanceResult CudaExecutor::on_idle() {
+  using llm_batching::IdleMaintenanceResult;
+  if (!column_compaction_delay_ || raw_executing_) {
+    return IdleMaintenanceResult::Ok;
+  }
+  return compact_idle_columns(*kv_, *column_compaction_delay_)
+      ? IdleMaintenanceResult::Ok
+      : IdleMaintenanceResult::Failed;
 }
 
 std::vector<ForwardMethodCalls> CudaExecutor::method_calls() const {

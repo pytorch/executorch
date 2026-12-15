@@ -80,6 +80,7 @@ def transform_torchao_model_for_mlx(model) -> None:
 #: for, which is also the GPU that must capture it.
 HELION_8DA4W_TARGETS = {
     "Apple M5 Max": "executorch.examples.models.muse_glimmer.helion_kernels.m5_max_8da4w",
+    "Apple M4 Max": "executorch.examples.models.muse_glimmer.helion_kernels.m4_max_8da4w",
 }
 HELION_8DA4W_KERNELS_FILE = "helion_8da4w_kernels.json"
 
@@ -87,11 +88,13 @@ HELION_8DA4W_KERNELS_FILE = "helion_8da4w_kernels.json"
 def add_torchao_helion_argument(parser, torchao_flag: str) -> None:
     parser.add_argument(
         "--torchao-helion-kernels",
-        metavar="JSON|auto|TARGET",
+        metavar="JSON|auto|TARGET[,...]",
         help=f"With {torchao_flag}: lower the packed linears to Helion kernels, for "
-        "the GPU they were pinned for, where it has them. A .json file embeds the "
-        "kernels backends/mlx/helion/tools/generate_packed_int4_kernels.py wrote; "
-        "'auto' captures the target pinned for this GPU first, and a target "
+        "the GPU they were pinned for, where it has them. Pass one entry or a "
+        "comma-separated pair (one NAX and one non-NAX) to embed both in a single "
+        "program dispatched at runtime via DeviceHasNaxNode. A .json file embeds "
+        "the kernels backends/mlx/helion/tools/generate_packed_int4_kernels.py "
+        "wrote; 'auto' captures the target pinned for this GPU first, and a target "
         "module captures that one (both need the target's pinned Helion and an "
         f"MPS device, and write the kernels to {HELION_8DA4W_KERNELS_FILE} in "
         "--output-dir to reuse).",
@@ -113,6 +116,37 @@ def helion_8da4w_target(value: str, gpu: str) -> str:
     return HELION_8DA4W_TARGETS[gpu]
 
 
+def _load_torchao_helion_kernel_item(parser, item: str, output_dir: str):
+    if item.endswith(".json") or os.path.isfile(item):
+        with open(item) as f:
+            return json.load(f)
+    import mlx.core as mx
+    from executorch.backends.mlx.helion.tools.generate_packed_int4_kernels import (
+        check_capture,
+        generate,
+    )
+
+    gpu = str(mx.device_info(mx.Device(mx.gpu)).get("device_name", ""))
+    try:
+        target = helion_8da4w_target(item, gpu)
+    except ValueError as e:
+        parser.error(f"--torchao-helion-kernels={item}: {e}")
+    module = importlib.import_module(target)
+    try:
+        check_capture(module, gpu)
+    except RuntimeError as e:
+        parser.error(f"--torchao-helion-kernels={item}: {e}")
+    print(f"Capturing the Helion 8da4w kernels of {target} on {gpu}...")
+    kernels = generate(module)
+    os.makedirs(output_dir, exist_ok=True)
+    path = os.path.join(output_dir, HELION_8DA4W_KERNELS_FILE)
+    with open(path, "w") as f:
+        f.write(json.dumps(kernels, sort_keys=True))
+    count = sum(len(v["exact"]) for v in kernels.values())
+    print(f"  {count} pipelines for {len(kernels)} weight shapes, saved to {path}")
+    return kernels
+
+
 def load_torchao_helion_kernels(parser, args, torchao_dir) -> None:
     value = args.torchao_helion_kernels
     if value is None:
@@ -122,38 +156,20 @@ def load_torchao_helion_kernels(parser, args, torchao_dir) -> None:
     if torchao_dir is None:
         parser.error("--torchao-helion-kernels needs a TorchAO 8da4w checkpoint.")
     from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear_helion import (
-        load_kernels,
         use_kernels,
     )
 
-    if value.endswith(".json") or os.path.isfile(value):
-        load_kernels(value)
-        return
-    import mlx.core as mx
-    from executorch.backends.mlx.helion.tools.generate_packed_int4_kernels import (
-        check_capture,
-        generate,
-    )
-
-    gpu = str(mx.device_info(mx.Device(mx.gpu)).get("device_name", ""))
+    items = [item.strip() for item in value.split(",") if item.strip()]
+    if not items:
+        parser.error("--torchao-helion-kernels must not be empty.")
+    kernel_sets = [
+        _load_torchao_helion_kernel_item(parser, item, args.output_dir)
+        for item in items
+    ]
     try:
-        target = helion_8da4w_target(value, gpu)
+        use_kernels(*kernel_sets)
     except ValueError as e:
         parser.error(f"--torchao-helion-kernels={value}: {e}")
-    module = importlib.import_module(target)
-    try:
-        check_capture(module, gpu)
-    except RuntimeError as e:
-        parser.error(f"--torchao-helion-kernels={value}: {e}")
-    print(f"Capturing the Helion 8da4w kernels of {target} on {gpu}...")
-    kernels = generate(module)
-    os.makedirs(args.output_dir, exist_ok=True)
-    path = os.path.join(args.output_dir, HELION_8DA4W_KERNELS_FILE)
-    with open(path, "w") as f:
-        f.write(json.dumps(kernels, sort_keys=True))
-    count = sum(len(v["exact"]) for v in kernels.values())
-    print(f"  {count} pipelines for {len(kernels)} weight shapes, saved to {path}")
-    use_kernels(kernels)
 
 
 def activation_dtype_for_cli(parser, args, *, torchao_flag=None):

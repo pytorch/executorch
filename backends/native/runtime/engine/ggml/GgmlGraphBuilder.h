@@ -225,8 +225,10 @@ void check_index_bytes(const InputSlot& input, int64_t rows);
 inline constexpr int64_t kExactF32Integer = int64_t{1} << 24;
 // Eager's topk partial-sorts a row of n values when 64 * k <= n.
 inline constexpr int64_t kEagerPartialSortWidth = 64;
-// A largest topk of up to kSelectTopkMaxK of rows this wide selects with
-// ggml_top_k, then sorts the k by comparing each with each.
+// A largest topk of up to kSelectTopkMaxK of rows this wide, up to
+// kExactF32Integer, selects with ggml_top_k, then sorts the k by comparing each
+// with each. 8192 is where the selection overtakes the argsort on an A100;
+// MI300X and the CPU win from 4096, so a per-backend width could follow.
 inline constexpr int64_t kSelectTopkWidth = 8192;
 inline constexpr int64_t kSelectTopkMaxK = 64;
 
