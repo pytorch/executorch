@@ -12,13 +12,13 @@ import torch
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import _has_native_fp4
 from executorch.backends.cuda.tests.nvfp4_test_utils import sweep
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
-    nvfp4_gemv,
+    nvfp4_bf16_decode,
+    nvfp4_bf16_gemm,
+    nvfp4_nvfp4_decode,
+    nvfp4_nvfp4_gemm,
     nvfp4_quantize_activation,
-    nvfp4_w4a16,
-    nvfp4_w4a4,
 )
 from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
 
@@ -43,18 +43,20 @@ class SplitLinear(torch.nn.Module):
         )
 
     def forward(self, x):
-        if self.mode == "gemv":
-            return nvfp4_gemv(x, self.q, self.s, self.pts, split_k=self.split)
-        if self.mode == "w4a16":
-            return nvfp4_w4a16(x, self.q, self.s, self.pts, split_k=self.split)
-        return nvfp4_w4a4(x, self.q, self.s, self.pts, split_k=self.split)
+        if self.mode == "bf16_decode":
+            return nvfp4_bf16_decode(x, self.q, self.s, self.pts, split_k=self.split)
+        if self.mode == "bf16_gemm":
+            return nvfp4_bf16_gemm(x, self.q, self.s, self.pts, split_k=self.split)
+        if self.mode == "nvfp4_decode":
+            return nvfp4_nvfp4_decode(x, self.q, self.s, self.pts, split_k=self.split)
+        return nvfp4_nvfp4_gemm(x, self.q, self.s, self.pts, split_k=self.split)
 
 
 @pytest.mark.parametrize(
     "mode,row_scales,split",
     [
         (mode, rows, split)
-        for mode in ("gemv", "w4a16", "w4a4")
+        for mode in ("bf16_decode", "bf16_gemm", "nvfp4_gemm", "nvfp4_decode")
         for rows, split in sweep(
             [(r, s) for r in (False, True) for s in (1, 2, 4, 8, 16, 32)],
             # Unsplit with a scalar global scale; split with per-row scales.
@@ -63,12 +65,14 @@ class SplitLinear(torch.nn.Module):
     ],
 )
 def test_split_k_pte(mode, row_scales, split):
-    if mode == "w4a4" and not _has_native_fp4():
-        pytest.skip("native FP4 required")
     module = SplitLinear(mode, row_scales, split).eval()
-    x = torch.randn(1 if mode == "gemv" else 17, 4224, dtype=torch.bfloat16)
+    x = torch.randn(
+        1 if mode in ("bf16_decode", "nvfp4_decode") else 17, 4224, dtype=torch.bfloat16
+    )
     dynamic = (
-        None if mode == "gemv" else ({0: torch.export.Dim("tokens", min=1, max=64)},)
+        None
+        if mode in ("bf16_decode", "nvfp4_decode")
+        else ({0: torch.export.Dim("tokens", min=1, max=64)},)
     )
     exported = torch.export.export(module, (x,), dynamic_shapes=dynamic, strict=True)
     lowered = to_edge_transform_and_lower(
@@ -99,10 +103,13 @@ def test_split_k_pte(mode, row_scales, split):
             .load_program(str(path), data_path=str(data))
             .load_method("forward")
         )
-        for rows in (1,) if mode == "gemv" else (1, 5, 17, 37, 64):
+        for rows in (
+            (1,) if mode in ("bf16_decode", "nvfp4_decode") else (1, 5, 17, 37, 64)
+        ):
             value = torch.randn(rows, 4224, dtype=x.dtype)
             activation = value.double()
-            if mode == "w4a4":
+            if mode.startswith("nvfp4"):
+                # Both NVFP4-activation ops quantize the activations first.
                 q, s, scale = nvfp4_quantize_activation(value.cuda())
                 activation = (
                     CudaNVFP4Tensor(

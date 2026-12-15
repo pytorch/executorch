@@ -2,7 +2,7 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""NVFP4 scale and code decoding on GPUs without native FP8/FP4 conversion."""
+"""NVFP4 scale and code decoding, native and software (FP16 bit placement)."""
 
 import pytest
 import torch
@@ -15,9 +15,9 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _e4m3_f16,
     _e4m3_to_f32,
     _fp4_pair_f16,
+    nvfp4_bf16_decode,
+    nvfp4_bf16_gemm,
     nvfp4_embedding,
-    nvfp4_gemv,
-    nvfp4_w4a16,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -61,11 +61,11 @@ def full_range_weight(k, seed=0):
 
 
 def reference_weight(q, s, pts):
-    """FP32 E2M1 * E4M3 * global scale, the product every kernel rounds."""
+    """FP32 E2M1 x (E4M3 x global scale), the product every kernel rounds."""
     codes = torch.stack((q & 15, q >> 4), -1).reshape(q.shape[0], -1).long()
     lut = torch.tensor(E2M1, device=q.device)
     scale = s.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
-    return lut[codes] * scale * pts.reshape(-1, 1)
+    return lut[codes] * (scale * pts.reshape(-1, 1))
 
 
 @triton.jit
@@ -92,6 +92,9 @@ def test_e4m3_decode_is_exact(native):
 def test_kernels_decode_every_scale(row_pts):
     k = 512
     q, s = full_range_weight(k)
+    # Non-negative codes and activations: each row's terms share a sign, so a
+    # one-step scale error exceeds the bound even at m = 1.
+    q = q & 0x77
     n = q.shape[0]
     pts = (
         torch.rand(n, device="cuda") + 0.5
@@ -101,18 +104,21 @@ def test_kernels_decode_every_scale(row_pts):
     w = reference_weight(q, s, pts).to(torch.bfloat16).float()
     cases = [(m, split_k) for m in (1, 3, 37) for split_k in (1, 4)]
     for m, split_k in sweep(cases, [(1, 4), (37, 1)]):
-        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16).abs()
         expected = x.float() @ w.T
         actual = (
-            nvfp4_gemv(x, q, s, pts, split_k=split_k)
+            nvfp4_bf16_decode(x, q, s, pts, split_k=split_k)
             if m <= 4
-            else nvfp4_w4a16(x, q, s, pts, split_k=split_k)
+            else nvfp4_bf16_gemm(x, q, s, pts, split_k=split_k)
         )
         error = relative_error_per_row(actual, expected, x, w)
         assert bool((error < 1e-2).all()), (m, split_k)
 
 
-def test_embedding_decodes_every_scale_exactly():
+@pytest.mark.parametrize("software", [False, True])
+def test_embedding_decodes_every_scale_exactly(software, monkeypatch):
+    if software:
+        monkeypatch.setattr(kernels, "_has_native_e4m3", lambda: False)
     k = 128
     q, s = full_range_weight(k, seed=1)
     n = q.shape[0]
@@ -149,28 +155,32 @@ def test_fp16_bit_placement_is_exact():
 
 
 @triton.jit
-def _decode_pair_kernel(Q, S, LO, HI, NATIVE: tl.constexpr):
+def _decode_pair_kernel(Q, S, LO, HI, pts, NATIVE: tl.constexpr):
     i = tl.program_id(0) * 256 + tl.arange(0, 256)
-    lo, hi = _decode_pair(tl.load(Q + i), tl.load(S + i), NATIVE)
+    lo, hi = _decode_pair(tl.load(Q + i), tl.load(S + i), pts, NATIVE)
     tl.store(LO + i, lo)
     tl.store(HI + i, hi)
 
 
+@pytest.mark.parametrize("pts", [1.0, 0.0014139811974018812, 0.37])
 @pytest.mark.parametrize("native", [False, True])
-def test_decode_pair_is_exact(native):
+def test_decode_pair_is_exact(native, pts):
     """The decode the kernels call: every code byte times every finite scale
-    byte, bit for bit."""
+    byte, bit for bit, the global scale applied as dequantize() does:
+    value x (scale x pts), the scales combined in FP32 first."""
     skip_without_native(native)
     b = torch.arange(256, device="cuda", dtype=torch.int32).to(torch.uint8)
     q = b[:, None].expand(256, 256).contiguous()
     s = b[None, :].expand(256, 256).contiguous()
     lo, hi = (torch.empty(256, 256, device="cuda") for _ in range(2))
-    _decode_pair_kernel[(256,)](q, s, lo, hi, NATIVE=native)
+    _decode_pair_kernel[(256,)](q, s, lo, hi, pts, NATIVE=native)
     lut = torch.tensor(E2M1, device="cuda")
     finite = (b & 0x7F) != 0x7F
-    e4m3 = b.view(torch.float8_e4m3fn).float()[None, finite]
-    assert_bits_equal(lo[:, finite], lut[(b & 15).long()][:, None] * e4m3)
-    assert_bits_equal(hi[:, finite], lut[(b >> 4).long()][:, None] * e4m3)
+    scale = b.view(torch.float8_e4m3fn).float()[None, finite] * torch.tensor(
+        pts, device="cuda"
+    )
+    assert_bits_equal(lo[:, finite], lut[(b & 15).long()][:, None] * scale)
+    assert_bits_equal(hi[:, finite], lut[(b >> 4).long()][:, None] * scale)
 
 
 def fixed_gemv(x, q, s, pts, unit_scale, split_k, config, native):
@@ -189,6 +199,7 @@ def fixed_gemv(x, q, s, pts, unit_scale, split_k, config, native):
         q,
         s,
         pts,
+        pts,
         partial,
         m,
         n,
@@ -203,7 +214,7 @@ def fixed_gemv(x, q, s, pts, unit_scale, split_k, config, native):
     )
     if split_k > 1:
         kernels._reduce_partials[(triton.cdiv(m * n, 256),)](
-            partial, pts, pts, out, m, n, split_k, False, 256, ROW_PTS=pts.numel() != 1
+            partial, pts, pts, out, m, n, split_k, 0, 256, ROW_PTS=pts.numel() != 1
         )
     return out
 
@@ -235,6 +246,9 @@ PTS = {
 }
 # Not a multiple of any BK, so the masked K tail runs.
 TAIL_K = 1040
+# The references use the kernels' exact weights, so only FP32 accumulation
+# order differs: at most about TAIL_K * 2**-24 of |x| @ |w| (about 4e-7 measured).
+ACCUMULATION_BOUND = 1e-4
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -255,7 +269,9 @@ def test_gemv_soft_fp4_matches_reference(native, dtype, pts_kind, unit_scale):
         for config in gemv_configs(half2=False):
             actual = fixed_gemv(x, q, s, pts, unit_scale, split_k, config, native)
             error = relative_error_per_row(actual, expected, x, w)
-            assert bool((error < 1e-2).all()), (m, config, split_k)
+            # Plus one rounding of the 16-bit output.
+            bound = torch.finfo(dtype).eps / 2 + ACCUMULATION_BOUND
+            assert bool((error < bound).all()), (m, config, split_k)
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -281,6 +297,7 @@ def test_w4a16_soft_fp4_matches_reference(native, dtype, row_pts):
             q,
             s,
             pts,
+            pts,
             y,
             m,
             n,
@@ -293,4 +310,4 @@ def test_w4a16_soft_fp4_matches_reference(native, dtype, row_pts):
             **meta,
         )
         error = relative_error_per_row(y, expected, x, w)
-        assert bool((error < 1e-2).all()), config
+        assert bool((error < ACCUMULATION_BOUND).all()), config

@@ -192,6 +192,7 @@ def eval_prompt_nll_kv(
     runner: KvFvpRunnerSession,
     tokenizer,
     prompt: str,
+    prompt_no: int,
     max_context_length: int,
     max_tokens_per_prompt: int,
 ) -> Tuple[float, int]:
@@ -204,7 +205,12 @@ def eval_prompt_nll_kv(
 
     total_nll = 0.0
     for pos, token_id in enumerate(token_ids[:-1]):
-        logits = runner.run(token_id, pos)
+        logits = runner.run(
+            token_id,
+            pos,
+            phase="prefill",
+            prompt_no=prompt_no,
+        )
         target_id = token_ids[pos + 1]
         if target_id >= logits.shape[0]:
             raise RuntimeError(f"Target id {target_id} outside vocab {logits.shape[0]}")
@@ -238,6 +244,7 @@ def eval_model_ppl(
                     runner=session,
                     tokenizer=tokenizer,
                     prompt=prompt,
+                    prompt_no=idx,
                     max_context_length=max_context_length,
                     max_tokens_per_prompt=max_tokens_per_prompt,
                 )
