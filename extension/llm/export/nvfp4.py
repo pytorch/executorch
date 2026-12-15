@@ -46,8 +46,12 @@ def nvfp4_dequantize(
     per_tensor_scale: Tensor,
     block_size: int,
     output_dtype: torch.dtype = torch.float32,
+    global_scale: float | None = None,
 ) -> Tensor:
-    """Dequantize NVFP4 packed data."""
+    """Dequantize NVFP4 packed data: ``e2m1 * (e4m3_scale * per_tensor_scale)``,
+    or with ``global_scale`` (the quantizer's ``gs``) ``e2m1 * (e4m3_scale /
+    global_scale)``, both scale factors combined in FP32 first (the division
+    IEEE), then rounded once to ``output_dtype``."""
     data_unpacked = unpack_uint4(qdata.view(torch.uint8).contiguous())
     data_f32 = f4_unpacked_to_f32(data_unpacked)
 
@@ -57,13 +61,25 @@ def nvfp4_dequantize(
     data_f32 = data_f32.view(M, K // block_size, block_size)
     scale_fp8 = scale.view(torch.float8_e4m3fn)
     scale_f32 = scale_fp8.to(torch.float32).view(M, K // block_size, 1)
-    scale_f32 = per_tensor_scale * scale_f32
+    if global_scale is None:
+        scale_f32 = per_tensor_scale * scale_f32
+    else:
+        # A tensor divisor: CUDA divides by a scalar as a multiply by its
+        # rounded reciprocal, which is not the IEEE division the spec uses.
+        scale_f32 = scale_f32 / torch.full_like(scale_f32, global_scale)
     result = (data_f32 * scale_f32).view(M, K)
     return result.to(output_dtype)
 
 
 @nvfp4_dequantize.register_fake
-def _(qdata, scale, per_tensor_scale, block_size, output_dtype=torch.float32):
+def _(
+    qdata,
+    scale,
+    per_tensor_scale,
+    block_size,
+    output_dtype=torch.float32,
+    global_scale=None,
+):
     M = qdata.shape[0]
     K = qdata.shape[1] * 8  # 8 FP4 values per uint32
     return torch.empty(M, K, dtype=output_dtype, device=qdata.device)
@@ -73,15 +89,35 @@ class ExportableNVFP4Tensor(TorchAOBaseTensor):
     """NVFP4 tensor subclass that dequantizes via a registered custom op.
 
     ``act_per_tensor_scale`` is an optional static activation global scale, a
-    Python float (ModelOpt / GGUF ``input_scale``, i.e. ``amax / (6 * 448)``);
+    Python float (ModelOpt ``input_scale``, i.e. ``amax / (6 * 448)``);
     None means activations are scaled dynamically per row. ``dequantize`` and
     ``linear`` ignore it and ``torchao::dequantize_nvfp4`` has no argument for
     it, so it never reaches an exported graph: backends that quantize
-    activations (W4A4) read it from the tensor when they pack the weight.
+    activations to NVFP4 read it from the tensor when they pack the weight. It
+    is an optional attribute, so tensors serialized before it existed still
+    load, with None.
+
+    ``global_scale`` is the quantizer's optional weight global scale ``gs``
+    (a Python float holding an exact FP32 value; ``per_tensor_scale`` is its
+    decode multiplier ``1 / gs``). With it, decoding computes each block's
+    FP32 factor as ``e4m3_scale / gs`` (IEEE division), the order a
+    fake-quantized checkpoint's BF16 weights were produced in, so they decode
+    back bit-exactly; ``e4m3_scale * per_tensor_scale`` can differ by one
+    BF16 ulp. Also an optional attribute (None: the multiplier order).
     """
 
     tensor_data_names = ["qdata", "scale", "per_tensor_scale"]
-    tensor_attribute_names = ["block_size", "orig_dtype", "act_per_tensor_scale"]
+    tensor_attribute_names = ["block_size", "orig_dtype"]
+    optional_tensor_attribute_names = ["act_per_tensor_scale", "global_scale"]
+    act_per_tensor_scale = None
+    global_scale = None
+
+    @classmethod
+    def __tensor_unflatten__(cls, tensor_data, attributes, outer_size, outer_stride):
+        attributes = {"act_per_tensor_scale": None, "global_scale": None, **attributes}
+        return super().__tensor_unflatten__(
+            tensor_data, attributes, outer_size, outer_stride
+        )
 
     def __new__(
         cls,
@@ -91,6 +127,7 @@ class ExportableNVFP4Tensor(TorchAOBaseTensor):
         block_size,
         orig_dtype,
         act_per_tensor_scale=None,
+        global_scale=None,
     ):
         K = qdata.shape[-1] * 8  # 8 FP4 values per uint32
         shape = (qdata.shape[0], K)
@@ -108,6 +145,15 @@ class ExportableNVFP4Tensor(TorchAOBaseTensor):
                 raise ValueError("NVFP4 act_per_tensor_scale must be a scalar")
             act_per_tensor_scale = float(act)
         self.act_per_tensor_scale = act_per_tensor_scale
+        if global_scale is not None:
+            gs = torch.as_tensor(global_scale, dtype=torch.float32)
+            # The CUDA kernels' e4m3 / gs decode is exact in this range.
+            if gs.numel() != 1 or not 2.0**-104 <= float(gs) <= 2.0**125:
+                raise ValueError(
+                    "NVFP4 global_scale must be a scalar in [2**-104, 2**125]"
+                )
+            global_scale = float(gs)
+        self.global_scale = global_scale
         return self
 
     def dequantize(self, output_dtype=None):
@@ -118,6 +164,7 @@ class ExportableNVFP4Tensor(TorchAOBaseTensor):
             self.per_tensor_scale,
             self.block_size,
             output_dtype=dtype,
+            global_scale=self.global_scale,
         )
 
     def to(self, *args, **kwargs) -> "ExportableNVFP4Tensor":
@@ -141,6 +188,7 @@ class ExportableNVFP4Tensor(TorchAOBaseTensor):
             self.block_size,
             dtype,
             self.act_per_tensor_scale,
+            self.global_scale,
         )
 
     __torch_function__ = torch._C._disabled_torch_function_impl

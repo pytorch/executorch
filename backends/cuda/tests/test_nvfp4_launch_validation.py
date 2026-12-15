@@ -32,6 +32,10 @@ def test_activation_rejects_partial_k16_group(k):
         "pts_len",
         "pts_dtype",
         "pts_strided",
+        "x_3d",
+        "x_int32",
+        "x_device",
+        "scale_device",
     ],
 )
 def test_w4a4_rejects_malformed_operands(invalid):
@@ -52,10 +56,18 @@ def test_w4a4_rejects_malformed_operands(invalid):
         pts = torch.ones(2)
     elif invalid == "pts_dtype":
         pts = torch.ones(1, dtype=torch.bfloat16)
+    elif invalid == "x_3d":
+        x = torch.empty((2, 1, 64), dtype=torch.bfloat16)
+    elif invalid == "x_int32":
+        x = torch.empty((2, 64), dtype=torch.int32)
+    elif invalid == "x_device":
+        x = torch.empty((2, 64), dtype=torch.bfloat16, device="meta")
+    elif invalid == "scale_device":
+        s = torch.empty((3, 4), dtype=torch.uint8, device="meta")
     else:
         pts = torch.ones(1).expand(3)
     with pytest.raises(ValueError, match="NVFP4"):
-        kernels.nvfp4_w4a4(x, q, s, pts)
+        kernels.nvfp4_nvfp4_gemm(x, q, s, pts)
 
 
 @pytest.mark.parametrize(
@@ -77,7 +89,7 @@ def test_activation_rejects_invalid_static_scale(static):
     with pytest.raises(ValueError, match="static activation scale"):
         kernels.nvfp4_quantize_activation(x, static)
     with pytest.raises(ValueError, match="static activation scale"):
-        kernels.nvfp4_w4a4(x, q, s, torch.ones(1), static)
+        kernels.nvfp4_nvfp4_gemm(x, q, s, torch.ones(1), static)
 
 
 def test_static_scale_values_are_not_read_without_data():
@@ -107,7 +119,7 @@ def test_w4a4_requires_native_fp4():
     s = torch.empty((3, 4), dtype=torch.uint8)
     with mock.patch.object(kernels, "_has_native_fp4_conversion", return_value=False):
         with pytest.raises(RuntimeError, match="SM120"):
-            kernels.nvfp4_w4a4(x, q, s, torch.ones(1))
+            kernels.nvfp4_nvfp4_gemm(x, q, s, torch.ones(1))
 
 
 def test_split_workspace_boundary():
@@ -160,7 +172,7 @@ def test_w4a4_passes_traced_m_bound_to_the_autotuned_launch(upper):
         "_launch_w4a4",
         side_effect=lambda x, q, *args: x.new_empty((x.shape[0], q.shape[0])),
     ) as launch:
-        kernels.nvfp4_w4a4(x, q, s, pts)
+        kernels.nvfp4_nvfp4_gemm(x, q, s, pts)
     assert launch.call_args.args[5] == upper
 
 
@@ -169,6 +181,33 @@ def test_unsplit_launch_needs_no_partial_workspace():
         kernels, "_split_workspace_limit", side_effect=AssertionError("queried")
     ):
         assert kernels._check_split_workspace(1, 4096, 39936) is None
+
+
+def test_prune_nvfp4_stages():
+    from executorch.backends.cuda.triton.kernels.nvfp4_tuning import prune_nvfp4_stages
+
+    def config(bk, stages, half2=False):
+        return triton.Config({"BK": bk, "HALF2": half2}, num_stages=stages)
+
+    one, three, wide = config(64, 1), config(64, 3), config(256, 2)
+    half2 = config(64, 1, True)
+    configs = [one, three, wide, half2]
+    # Stages are bounded by the K steps per split; HALF2 needs native FP4.
+    assert prune_nvfp4_stages(configs, {"K": 128}) == [one]
+    assert prune_nvfp4_stages(configs, {"K": 128}, NATIVE=True) == [one, half2]
+    assert prune_nvfp4_stages(configs, {"K": 512}) == [one, three, wide]
+    assert prune_nvfp4_stages(configs, {"K": 512, "SPLIT_K": 2}) == [one, three]
+    assert prune_nvfp4_stages(configs, {"K": 512, "SPLIT": 4}) == [one]
+    # Nothing fits: the fewest-stage eligible config.
+    two = config(64, 2)
+    assert prune_nvfp4_stages([three, two], {"K": 16}) == [two]
+
+
+def test_prune_w4a4_keeps_small_m_configs_only_for_small_m():
+    small = kernels._SMALL_M_CONFIGS[0]
+    large = triton.Config({"BM": 64, "BN": 64, "BK": 64, "GROUP_M": 1}, num_stages=1)
+    for m, expected in ((1, [small, large]), (4, [small, large]), (5, [large])):
+        assert kernels._prune_w4a4([small, large], {"M": m, "K": 4096}) == expected
 
 
 def test_gemm_still_rejects_illegal_short_k_split():

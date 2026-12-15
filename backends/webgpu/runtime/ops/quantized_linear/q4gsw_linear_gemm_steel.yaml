@@ -4,6 +4,7 @@ q4gsw_linear_gemm_steel:
     PWDQ: false
     ACC: float
     BK: 16
+    SPLITK: false
   shader_variants:
     - NAME: q4gsw_linear_gemm_steel
       DTYPE: float
@@ -26,3 +27,13 @@ q4gsw_linear_gemm_steel:
       PWDQ: true
       ACC: half
       BK: 64
+    - NAME: q4gsw_linear_gemm_steel_splitk
+      DTYPE: float
+      PWDQ: false
+      ACC: float
+      SPLITK: true
+    - NAME: q4gsw_linear_gemm_steel_half_pwdq_splitk
+      DTYPE: half
+      PWDQ: true
+      ACC: float
+      SPLITK: true
