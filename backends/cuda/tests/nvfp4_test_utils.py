@@ -11,6 +11,8 @@ from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
 EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
 
 
+# The quick lists run unless EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1 is set (some
+# Buck targets set it) for the full sweeps.
 def sweep(full, quick):
     return full if EXHAUSTIVE else quick
 
@@ -37,6 +39,44 @@ def static_scale(value, device="cuda"):
     return None if value is None else torch.tensor([[value]], device=device)
 
 
+def split_k_scale_case(k, wide=False, n=16):
+    """Inputs on which the FP32 orders of the W4A4 global scales differ: one
+    activation 1.6875 with static scale 1.125 against E2M1 1 x block scale 1
+    and global scale bits 0x3B984BDB (the raw accumulator is exactly 1.5, and
+    ``(acc * g) * pts`` and ``acc * (g * pts)`` round to different BF16), or,
+    with ``wide``, ``acc * g`` overflows FP32 while ``g * pts`` is 1. Returns
+    ``(x, weight, static_scale)``."""
+    x = torch.zeros(1, k, device="cuda", dtype=torch.bfloat16)
+    q = torch.zeros(n, k // 2, device="cuda", dtype=torch.uint8)
+    s = torch.full((n, k // 16), 0x38, device="cuda", dtype=torch.uint8)
+    if wide:
+        g, pts = 2.0**100, 2.0**-100
+        x.fill_(2688 * g)
+        q.fill_(0x77)
+        s.fill_(0x7E)
+    else:
+        g = 1.125
+        pts = torch.tensor(0x3B984BDB, dtype=torch.int32).view(torch.float32).item()
+        x[0, 0] = 1.6875
+        q[:, 0] = 0x02
+    w = CudaNVFP4Tensor(q, s, torch.tensor([pts], device="cuda"))
+    return x, w, static_scale(g)
+
+
+def split_k_scale_accumulator(x, w, static):
+    """The exact FP32 W4A4 accumulator of ``split_k_scale_case`` (global scales
+    excluded) and the dequantization scales ``(g, pts)``."""
+    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+        nvfp4_quantize_activation,
+    )
+
+    q, s, g = nvfp4_quantize_activation(x, static)
+    one = torch.ones(1, device="cuda")
+    a = CudaNVFP4Tensor(q, s, one, orig_dtype=torch.float32).dequantize()
+    b = CudaNVFP4Tensor(w.qdata, w.scale, one, orig_dtype=torch.float32)
+    return a @ b.dequantize().T, g[:, None], w.per_tensor_scale.reshape(1, -1)
+
+
 def portable_weight(pts=1.0, scale_byte=40):
     return ExportableNVFP4Tensor(
         torch.zeros((70, 24), dtype=torch.uint32),
@@ -48,10 +88,12 @@ def portable_weight(pts=1.0, scale_byte=40):
 
 
 def weight(n, k):
-    torch.manual_seed(42)
-    q = torch.randint(0, 256, (n, k // 2), device="cuda", dtype=torch.uint8)
+    generator = torch.Generator("cuda").manual_seed(42)
+    q = torch.randint(
+        0, 256, (n, k // 2), device="cuda", dtype=torch.uint8, generator=generator
+    )
     s = (
-        (0.05 + torch.rand(n, k // 16, device="cuda") * 0.1)
+        (0.05 + torch.rand(n, k // 16, device="cuda", generator=generator) * 0.1)
         .to(torch.float8_e4m3fn)
         .view(torch.uint8)
     )

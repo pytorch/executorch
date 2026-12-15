@@ -1,6 +1,7 @@
 sdpa_fd_split:
   parameter_names_with_default_values:
     DTYPE: float
+    HAS_BIAS: false
   generate_variant_forall:
     DTYPE:
       - VALUE: float
@@ -9,3 +10,5 @@ sdpa_fd_split:
         SUFFIX: half
   shader_variants:
     - NAME: sdpa_fd_split
+    - NAME: sdpa_fd_split_bias
+      HAS_BIAS: true

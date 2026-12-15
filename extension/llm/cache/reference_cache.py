@@ -28,6 +28,7 @@ with sharing and eviction). All store float KV.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -106,24 +107,65 @@ class CacheConfig:
     batch_size: int = 1
     # Per-layer policy: one entry applies to every layer, else one per layer.
     layers: Sequence[LayerPolicy] = (LayerPolicy.flat(),)
+    # Unset is ordinary attention. Set, the cell cache serves a DFlash draft, as
+    # CacheGeometry::dflash_block_size: a step carries each owner's new context
+    # and then its block of this many rows, which alone query (the last row for
+    # a block size of 0), attending their owner's cells non-causally.
+    dflash_block_size: Optional[int] = None
 
     def __post_init__(self):
         if self.capacity <= 0:
             raise ValueError("capacity must be positive")
         if len(self.layers) not in (1, self.n_layers):
             raise ValueError("layers must be one policy, or one per layer")
+        if self.dflash_block_size is not None and self.dflash_block_size < 0:
+            raise ValueError("dflash_block_size must be nonnegative")
 
     def policy_for(self, layer_id: int) -> LayerPolicy:
         return self.layers[0] if len(self.layers) == 1 else self.layers[layer_id]
 
 
+class ReferenceCache:
+    """What ``update_and_attend`` asks of the cache it attends through."""
+
+    def update_and_fetch(
+        self,
+        layer_id: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        position: torch.Tensor,
+    ) -> List[AttendSpec]:
+        raise NotImplementedError
+
+    def query_count(self, layer_id: int, position: torch.Tensor) -> Optional[int]:
+        """The query rows this step will answer, if known before any K/V is
+        written; None, the default, when only ``update_and_fetch`` knows.
+
+        ``update_and_attend`` refuses a q that disagrees with a known count
+        before calling ``update_and_fetch``, so a refused step writes nothing;
+        otherwise it checks the rows the specs answer, after the write.
+        """
+        return None
+
+    def abandon_step(self) -> None:
+        """Undo the step being placed, after the op refused it.
+
+        ``update_and_attend`` calls it when q's rows differ from the query rows
+        the cache answered, before raising. The default does nothing, leaving
+        the step's tokens placed: a cache whose query rows can differ from its
+        tokens must override it, so that the corrected step can be retried.
+        """
+
+
 @experimental(
     "update_and_attend KV cache is experimental and may change without notice."
 )
-class SequenceReferenceCache:
+class SequenceReferenceCache(ReferenceCache):
     """Per-layer contiguous float KV history for a single sequence."""
 
     def __init__(self, config: CacheConfig):
+        if config.dflash_block_size is not None:
+            raise ValueError("a DFlash geometry needs a CellReferenceCache")
         self.config = config
         self._k: List[torch.Tensor] = []
         self._v: List[torch.Tensor] = []
@@ -319,7 +361,7 @@ class _SequenceSpan:
 @experimental(
     "update_and_attend KV cache is experimental and may change without notice."
 )
-class BatchedSequenceReferenceCache:
+class BatchedSequenceReferenceCache(ReferenceCache):
     """A private ``SequenceReferenceCache`` per sequence in a flat batch.
 
     Projections share one model forward over the flattened token axis. Attention
@@ -329,6 +371,8 @@ class BatchedSequenceReferenceCache:
     """
 
     def __init__(self, config: CacheConfig):
+        if config.dflash_block_size is not None:
+            raise ValueError("a DFlash geometry needs a CellReferenceCache")
         if config.batch_size != 1:
             raise ValueError(
                 "batched sequence cache is flat on the token axis: batch_size must be 1"
@@ -493,27 +537,39 @@ class _CellStepPlan:
     """One step's allocation, shared by every layer of that forward.
 
     Layers can differ in window, so the mask is per *policy* rather than per
-    layer: membership and causality are common, and only the lower bound moves.
+    layer: membership and causality are common, and only the window's bounds
+    move: the lower one, and under DFlash, which drops causality, the upper too.
     `masks` memoizes one per distinct window (0 = unwindowed) as layers ask, so
     a mixed model costs two masks a step rather than one per layer.
     """
 
     cells: torch.Tensor  # [n_tok] long -- the cell each query token was given
-    base: torch.Tensor  # [n_tok, read_len] bool -- occupied, same seq, causal
+    # [n_query, read_len] bool -- occupied, same seq, causal unless DFlash.
+    # Only the query rows: every token under ordinary attention, the blocks'
+    # rows under DFlash.
+    base: torch.Tensor
     cell_pos: torch.Tensor  # [read_len] -- the window's positions
     tok_pos: torch.Tensor  # [n_tok, 1] -- this step's positions
+    query_pos: torch.Tensor  # [n_query, 1] -- the query rows' positions
     masks: Dict[int, torch.Tensor]  # window -> mask; 0 is `base` itself
+    # DFlash: the rows that query, and a window bounding both sides.
+    query_rows: Optional[torch.Tensor] = None
 
     def mask_for(self, window: int) -> torch.Tensor:
         if window not in self.masks:
-            self.masks[window] = self.base & (self.cell_pos > self.tok_pos - window)
+            mask = self.base & (self.cell_pos > self.query_pos - window)
+            # Only DFlash steps (query_rows set) attend later cells, so only
+            # they bound the window's far side.
+            if self.query_rows is not None:
+                mask &= self.cell_pos < self.query_pos + window
+            self.masks[window] = mask
         return self.masks[window]
 
 
 @experimental(
     "update_and_attend KV cache is experimental and may change without notice."
 )
-class CellReferenceCache:
+class CellReferenceCache(ReferenceCache):
     """Per-cell KV history for several sequences sharing one pool.
 
     Each cell holds one token's K/V plus that token's position and the set of
@@ -533,6 +589,11 @@ class CellReferenceCache:
     Layers may window differently: the mask is memoized per window rather than
     per layer, over cells they all share. Nothing is evicted -- reclaiming under
     mixed windows needs one cache per policy group.
+
+    With ``dflash_block_size`` set, only each owner's block rows query (a block
+    size of 0 still queries each owner's last row), a query attends its owner's
+    cells on both sides, and a window bounds both sides.
+    The block's cells are kept like any others; a draft rewinds them away.
 
     DYNAMIC sizing grows the pool to the occupied extent, so a short session
     reserves a short pool rather than the whole context. Growth must keep every
@@ -607,6 +668,17 @@ class CellReferenceCache:
             raise ValueError("a step carries at least one token")
         for seq_id in seq_ids:
             self._check_seq_id(seq_id)
+        block = self.config.dflash_block_size
+        if block is not None:
+            runs = [
+                (seq_id, len(list(run))) for seq_id, run in itertools.groupby(seq_ids)
+            ]
+            owners = [seq_id for seq_id, _ in runs]
+            if len(set(owners)) != len(owners) or any(n < block for _, n in runs):
+                raise ValueError(
+                    "a DFlash step carries each owner once, as one run of at "
+                    f"least the block's {block} rows"
+                )
         if not self._has_room(len(seq_ids)):
             raise RuntimeError(
                 f"KV cache full: {len(seq_ids)} tokens need as many cells, "
@@ -691,11 +763,7 @@ class CellReferenceCache:
         apart, so the list is always one long. Args are as
         ``SequenceReferenceCache.update_and_fetch``.
         """
-        if layer_id in self._served:
-            raise RuntimeError(
-                f"layer {layer_id} served twice for one step: "
-                "declare_step must precede every forward"
-            )
+        self._refuse_served(layer_id)
         if self._plan is None:
             self._plan = self._allocate(position)
         self._served.add(layer_id)
@@ -705,17 +773,53 @@ class CellReferenceCache:
         cells = self._plan.cells
         self._k[layer_id][:, :, cells, :] = k.to(self.config.dtype)
         self._v[layer_id][:, :, cells, :] = v.to(self.config.dtype)
+        mask = self._plan.mask_for(self.config.policy_for(layer_id).window)
+        queries = self._plan.query_rows
         return [
             AttendSpec(
                 k=self._k[layer_id][:, :, :read_len, :],
                 v=self._v[layer_id][:, :, :read_len, :],
                 kind=MaskKind.EXPLICIT,
-                q_len=len(cells),
-                mask=self._plan.mask_for(self.config.policy_for(layer_id).window),
+                q_len=len(cells) if queries is None else len(queries),
+                mask=mask,
             )
         ]
 
+    def query_count(self, layer_id: int, position: torch.Tensor) -> int:
+        """Places the step, writing no K/V, and counts its query rows."""
+        self._refuse_served(layer_id)
+        if self._plan is None:
+            self._plan = self._allocate(position)
+        queries = self._plan.query_rows
+        return len(self._plan.cells) if queries is None else len(queries)
+
+    def abandon_step(self) -> None:
+        """End the placed step after its forward failed, as ``CellCache`` does.
+
+        Each of its sequences drops back to its first position in the step,
+        giving back the cells the step claimed; the step must be declared
+        again. Does nothing without a placed step.
+        """
+        if self._plan is None:
+            return
+        starts: Dict[int, int] = {}
+        positions = self._plan.tok_pos.reshape(-1).tolist()
+        for pos, seq_id in zip(positions, self._step_seq_ids):
+            starts[seq_id] = min(starts.get(seq_id, pos), pos)
+        for seq_id, start in starts.items():
+            self._drop_from(seq_id, start)
+        self._served.clear()
+
     # -- internals ----------------------------------------------------------
+
+    def _refuse_served(self, layer_id: int) -> None:
+        # A layer the step already served must not reach its plan again, or a
+        # refusal of the repeat would abandon the step it served.
+        if layer_id in self._served:
+            raise RuntimeError(
+                f"layer {layer_id} served twice for one step: "
+                "declare_step must precede every forward"
+            )
 
     def _allocate(self, position: torch.Tensor) -> _CellStepPlan:
         # The plan indexes and masks the pools, so it is built where they live.
@@ -747,24 +851,43 @@ class CellReferenceCache:
             self._claim(pos, 1 << seq_id)
             for pos, seq_id in zip(positions, self._step_seq_ids)
         ]
-        # Occupied, sharing a sequence, and no newer than the query -- plus, when
-        # windowed, no older than its window. The step's own cells are already
-        # placed, so a query sees itself and any earlier token of its sequence in
-        # the same batch.
+        # Occupied and sharing a sequence -- plus, outside DFlash, no newer than
+        # the query and, when windowed, no older than its window. Under DFlash a
+        # query also sees its owner's newer cells, and the window bounds both
+        # sides. The step's own cells are already placed, so a query sees itself
+        # and the tokens of its sequence in the same batch that this allows.
         n = self._used_end
         cell_pos = torch.tensor(self._pos[:n], device=device)
         cell_owners = torch.tensor(self._owners[:n], device=device)
-        tok_pos = torch.tensor(positions, device=device).unsqueeze(-1)
-        tok_bit = torch.tensor(
-            [1 << seq_id for seq_id in self._step_seq_ids], device=device
-        ).unsqueeze(-1)
-        base = (cell_pos >= 0) & ((cell_owners & tok_bit) != 0) & (cell_pos <= tok_pos)
+        query_rows = None
+        rows = list(range(len(positions)))
+        block = self.config.dflash_block_size
+        if block is not None:
+            rows, end = [], 0
+            for _, run in itertools.groupby(self._step_seq_ids):
+                end += len(list(run))
+                rows.extend(range(end - max(block, 1), end))
+            query_rows = torch.tensor(rows, dtype=torch.long, device=device)
+        # Ownership is tested once per sequence and gathered per query row:
+        # broadcasting the int64 bitset against every row costs 8 bytes a cell.
+        seqs = {seq_id: i for i, seq_id in enumerate(dict.fromkeys(self._step_seq_ids))}
+        owned = torch.stack([(cell_owners & (1 << seq_id)) != 0 for seq_id in seqs])
+        row_seq = torch.tensor(
+            [seqs[self._step_seq_ids[r]] for r in rows], device=device
+        )
+        query_pos = torch.tensor([positions[r] for r in rows], device=device)
+        query_pos = query_pos.unsqueeze(-1)
+        base = (cell_pos >= 0) & owned[row_seq]
+        if block is None:
+            base &= cell_pos <= query_pos
         return _CellStepPlan(
             cells=torch.tensor(cells, dtype=torch.long, device=device),
             base=base,
             cell_pos=cell_pos,
-            tok_pos=tok_pos,
+            tok_pos=torch.tensor(positions, device=device).unsqueeze(-1),
+            query_pos=query_pos,
             masks={0: base},
+            query_rows=query_rows,
         )
 
     def _ensure(self, layer_id: int, rows: int) -> None:

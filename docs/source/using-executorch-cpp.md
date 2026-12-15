@@ -440,8 +440,8 @@ event tracer.
 ### Running on a GPU with the CUDA package
 
 On Linux, the package on PyPI is the CUDA build, for the same CUDA version as the `torch` package
-there. Releases also cover CUDA 13.2 and 13.4 on their own indexes, so you can pick the one
-matching the CUDA version you have (`cu132` or `cu134`). For CUDA 13.2:
+there. Releases also cover CUDA 13.2, 13.4, and 13.5 on their own indexes, so you can pick the one
+matching the CUDA version you have (`cu132`, `cu134`, or `cu135`). For CUDA 13.2:
 
 ```
 pip install executorch torch \

@@ -30,6 +30,7 @@ set(WEBGPU_SRCS
     runtime/WebGPUExecutionOptions.cpp
     runtime/WebGPUGraph.cpp
     runtime/passes/QkvBk64.cpp
+    runtime/passes/OpFusion.cpp
     runtime/WebGPUDelegateHeader.cpp
     runtime/WebGPUDevice.cpp
     runtime/WebGPUQueryPool.cpp
