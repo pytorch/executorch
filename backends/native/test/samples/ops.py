@@ -11,7 +11,9 @@ from dataclasses import dataclass
 
 from executorch.backends.native.test.samples import (
     argmax,
+    bilinear_aa,
     attention,
+    conv3d,
     core_ops,
     elu,
     embedding,
@@ -25,6 +27,7 @@ from executorch.backends.native.test.samples import (
     moe,
     pad_pool,
     reflection_pad,
+    resize,
     silu,
 )
 from executorch.backends.native.test.samples.cases import Case
@@ -35,10 +38,17 @@ from executorch.backends.native.test.samples.record import DTYPES
 class Op:
     cases: Callable[[], list[Case]]
     dtypes: tuple[str, ...] = tuple(DTYPES)
+    include_by_default: bool = True
 
 
 def ops() -> dict[str, Op]:
     return {
+        "conv3d": Op(conv3d.cases, dtypes=("f32",)),
+        "high_rank_shape": Op(conv3d.shape_cases, dtypes=("f32",)),
+        "bilinear_aa": Op(
+            bilinear_aa.cases, dtypes=("f32",)
+        ),
+        "bicubic_aa": Op(resize.resize_cases, dtypes=("f32",)),
         "elu": Op(elu.cases),
         "embedding": Op(embedding.cases),
         "linear": Op(linear.cases),
@@ -46,10 +56,16 @@ def ops() -> dict[str, Op]:
         "pad": Op(pad_pool.pad_cases),
         "max_pool2d": Op(pad_pool.max_pool2d_cases),
         "gelu": Op(gelu.cases),
+        "cos": Op(core_ops.cos_cases),
+        "sin": Op(core_ops.sin_cases),
+        # F16 overflows to inf at these angles.
+        "far_cos": Op(core_ops.far_cos_cases, dtypes=("f32", "bf16")),
+        "far_sin": Op(core_ops.far_sin_cases, dtypes=("f32", "bf16")),
         "ne": Op(core_ops.ne_cases),
         "where": Op(core_ops.where_cases),
         "scalar_tensor": Op(core_ops.scalar_tensor_cases),
         "full": Op(core_ops.full_cases),
+        "copy": Op(core_ops.copy_cases),
         "split": Op(core_ops.split_cases),
         "softplus": Op(core_ops.softplus_cases),
         "topk": Op(core_ops.topk_cases),
@@ -57,6 +73,7 @@ def ops() -> dict[str, Op]:
         "mean": Op(core_ops.mean_cases, ("f32",)),
         "amax": Op(core_ops.amax_cases, ("f32",)),
         "softmax": Op(core_ops.softmax_cases, ("f32",)),
+        "index_select": Op(core_ops.index_select_cases),
         "repeat_interleave": Op(core_ops.repeat_interleave_cases),
         "gdn": Op(gdn.cases, dtypes=("f32",)),
         "moe": Op(moe.cases, dtypes=("f32",)),
