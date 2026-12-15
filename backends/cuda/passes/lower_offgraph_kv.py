@@ -10,12 +10,14 @@ import json
 from typing import Any, NamedTuple
 
 import torch
-
 from executorch.backends.cuda.triton.kernels import triton_mutation_cache
-from executorch.backends.cuda.triton.kernels.nvfp4_kv import (
-    nvfp4_kv_packed_dim,
-    nvfp4_kv_store,
-    nvfp4_kv_unpack,
+from executorch.backends.cuda.triton.kernels.nvfp4_kv import nvfp4_kv_store
+from executorch.backends.cuda.triton.kernels.quant_kv import (
+    kv_format_id,
+    kv_format_spec,
+    KV_FORMATS,
+    Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM,
+    q4_gs32_zpf16_kv_store,
 )
 
 # Imported for its registration side effect: the decomposition calls
@@ -29,7 +31,6 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import ExportedProgram
 from torch.export.graph_signature import InputKind
 from torch.fx.experimental.proxy_tensor import make_fx
-
 
 OFFGRAPH_KV_COMPILE_SPEC = "offgraph_kv_manifest"
 # Consumed by the runtime, not by this pass: "input_index:dim" naming
@@ -56,12 +57,14 @@ OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 # Layouts whose step packs tokens of several sequences on one axis.
 PACKED_LAYOUTS = ("cell", "batched-sequence")
 
-# What the storage holds: BF16 K/V, or NVFP4 packed rows (nvfp4_kv.py) that
-# the same steps write and read. The pass only declares the storage; the
-# exporter publishes write_offgraph_kv_dtype(manifest["kv_dtype"])
+# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 (quant_kv.py) or NVFP4
+# (nvfp4_kv.py) packed rows, which only the batched-sequence layout writes and
+# reads. Each layer names its own (the manifest's kv_dtype is the default). The
+# pass only declares the storage; the exporter publishes
+# write_offgraph_kv_formats(offgraph_kv_layer_dtypes(manifest))
 # (extension/llm/export/model_metadata.py) so the runtime allocates the same
 # rows.
-KV_DTYPES = ("bf16", "nvfp4")
+KV_DTYPES = tuple(fmt.name for fmt in KV_FORMATS.values())
 
 
 def batched_sequence_max_segments(max_seqs: int) -> int:
@@ -109,8 +112,9 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
     layout = manifest.setdefault("layout", "sequence")
     if layout not in ("sequence", *PACKED_LAYOUTS):
         raise ValueError(f"invalid off-graph KV layout {layout!r}")
-    if manifest.setdefault("kv_dtype", "bf16") not in KV_DTYPES:
-        raise ValueError(f"invalid off-graph KV dtype {manifest['kv_dtype']!r}")
+    kv_dtype = manifest.setdefault("kv_dtype", "bf16")
+    if kv_dtype not in KV_DTYPES:
+        raise ValueError(f"invalid off-graph KV dtype {kv_dtype!r}")
     if layout == "batched-sequence":
         for key in ("max_seqs", "max_segments"):
             if not isinstance(manifest.get(key), int) or manifest[key] <= 0:
@@ -158,9 +162,38 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
             raise ValueError(f"invalid off-graph cache policy {policy!r}")
         if policy == "ring" and (not isinstance(window, int) or window <= 0):
             raise ValueError("off-graph ring cache requires a positive window")
+        layer_dtype = layer.setdefault("kv_dtype", kv_dtype)
+        if layer_dtype not in KV_DTYPES:
+            raise ValueError(
+                f"invalid off-graph KV dtype {layer_dtype!r} for layer {layer_id}"
+            )
+        if layer_dtype == "nvfp4" and layout != "batched-sequence":
+            raise NotImplementedError(
+                f"off-graph nvfp4 storage (layer {layer_id}) is implemented only "
+                f"for the batched-sequence layout, not {layout!r}"
+            )
+        if layer_dtype != "bf16" and layout != "batched-sequence":
+            raise ValueError(
+                f"off-graph {layer_dtype} storage (layer {layer_id}) needs the "
+                f"batched-sequence layout, not {layout!r}"
+            )
         by_id[layer_id] = layer
     manifest["layers_by_id"] = by_id
     return manifest
+
+
+def offgraph_kv_layer_dtypes(manifest: dict[str, Any]) -> list[str]:
+    """Each layer's storage, indexed by layer_id as the runtime's layers are.
+
+    ``manifest`` is parsed (``parse_offgraph_kv_manifest``); its layer ids must
+    be dense from 0.
+    """
+    by_id = manifest["layers_by_id"]
+    if sorted(by_id) != list(range(len(by_id))):
+        raise ValueError(
+            "off-graph layer ids must be 0..n-1 to publish per-layer storage"
+        )
+    return [by_id[layer_id]["kv_dtype"] for layer_id in range(len(by_id))]
 
 
 def ring_attention_mask(
@@ -194,81 +227,11 @@ def ring_attention_mask(
     return live.unsqueeze(0).unsqueeze(0)
 
 
-class _Slots(NamedTuple):
-    """The storage row of each token t of a step: ``cells[t]`` where the
-    runtime placed it, else position[t], modulo rows when given, times columns
-    plus seq_cols[t] (without ``seq_cols``, one column)."""
-
-    position: torch.Tensor | None
-    rows: int = 0
-    columns: int = 1
-    seq_cols: torch.Tensor | None = None
-    cells: torch.Tensor | None = None
-
-    def tensor(self) -> torch.Tensor:
-        if self.cells is not None:
-            return self.cells
-        slots = self.position % self.rows if self.rows else self.position
-        if self.seq_cols is None:
-            return slots
-        return slots * self.columns + self.seq_cols
-
-
-def _write(k_storage, v_storage, slots: _Slots, k, v, k_norm_eps, inv_freq) -> None:
-    """Write BHSD ``k``/``v`` into rows ``slots`` of their BSHD storage.
-
-    ``k_norm_eps`` / ``inv_freq`` mean ``k`` is K before its RMS norm / RoPE,
-    which only the NVFP4 store applies (``LowerOffGraphKVPass`` fuses them).
-    """
-    if k_storage.dtype == torch.uint8:
-        nvfp4_kv_store(
-            k,
-            v,
-            slots.position,
-            k_storage,
-            v_storage,
-            slots.rows,
-            slots.columns,
-            slots.seq_cols,
-            slots.cells,
-            inv_freq,
-            k_norm_eps,
-        )
-        return
-    if k_norm_eps is not None or inv_freq is not None:
-        raise ValueError("only NVFP4 storage applies K's RMS norm and RoPE")
-    rows = slots.tensor()
+def _write(storage: torch.Tensor, slots: torch.Tensor, kv: torch.Tensor) -> None:
     # Index the contiguous BSHD buffer directly. Writing through a BHSD
     # transpose of it makes Inductor copy the whole declared buffer out and
     # back every step, which also reaches past what the runtime allocated.
-    k_storage.index_copy_(1, rows, k.transpose(1, 2))
-    v_storage.index_copy_(1, rows, v.transpose(1, 2))
-
-
-def _attend(q, k_storage, v_storage, mask, is_causal, scale, kv_len):
-    """triton::sdpa over BSHD storage, or triton::nvfp4_sdpa over NVFP4 rows."""
-    if k_storage.dtype == torch.uint8:
-        head_dim = q.shape[-1]
-        return torch.ops.triton.nvfp4_sdpa(
-            q,
-            *nvfp4_kv_unpack(k_storage, head_dim),
-            *nvfp4_kv_unpack(v_storage, head_dim),
-            mask,
-            is_causal,
-            scale,
-            kv_len,
-        )
-    return torch.ops.triton.sdpa(
-        q,
-        k_storage.transpose(1, 2),
-        v_storage.transpose(1, 2),
-        mask,
-        0.0,
-        is_causal,
-        scale,
-        True,
-        kv_len,
-    )
+    storage.index_copy_(1, slots, kv.transpose(1, 2))
 
 
 def offgraph_step(
@@ -282,8 +245,6 @@ def offgraph_step(
     buf_size: int,
     mask: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
-    k_norm_eps: float | None = None,
-    inv_freq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into their slots, then attend.
 
@@ -295,10 +256,12 @@ def offgraph_step(
 
     ``k``/``v`` are BHSD; the storage is BSHD (see ``LowerOffGraphKVPass``).
     sdpa returns the query's dtype; ``out_dtype`` is the neutral op's requested
-    output dtype. ``k_norm_eps`` / ``inv_freq``: see ``_write``.
+    output dtype.
     """
     position = position.reshape(-1)
-    _write(k_storage, v_storage, _Slots(position, buf_size), k, v, k_norm_eps, inv_freq)
+    slots = position % buf_size
+    _write(k_storage, slots, k)
+    _write(v_storage, slots, v)
     # A GPU scalar, so the bound still tracks the sequence under CUDA-graph
     # replay while shapes stay static. It is also safe on a ring: before the
     # ring wraps, ring_attention_mask marks every slot at or past
@@ -312,7 +275,17 @@ def offgraph_step(
     # from position data tunes as a one-token context and picks a tile that
     # runs long prefill markedly slower.
     kv_len = position[0] + position.shape[0]
-    out = _attend(q, k_storage, v_storage, mask, mask is None, scale, kv_len)
+    out = torch.ops.triton.sdpa(
+        q,
+        k_storage.transpose(1, 2),
+        v_storage.transpose(1, 2),
+        mask,
+        0.0,
+        mask is None,
+        scale,
+        True,
+        kv_len,
+    )
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
     return out
@@ -329,9 +302,6 @@ def cell_step(
     mask: torch.Tensor,
     scale: float,
     out_dtype: torch.dtype | None = None,
-    position: torch.Tensor | None = None,
-    k_norm_eps: float | None = None,
-    inv_freq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into the cells the cache placed it in, then attend.
 
@@ -346,15 +316,21 @@ def cell_step(
     first K/V-width cells and attention uses the first query-width mask rows.
     ``k``/``v`` are BHSD; the pools are BSHD. sdpa returns
     the query's dtype; ``out_dtype`` is the neutral op's requested output dtype.
-    ``k_norm_eps`` / ``inv_freq``: see ``_write``; RoPE needs ``position``.
     """
     query_width = q.shape[2]
-    if position is not None:
-        position = position.reshape(-1)
-    slots = _Slots(position, cells=cells[: k.shape[2]])
-    _write(k_pool, v_pool, slots, k, v, k_norm_eps, inv_freq)
-    out = _attend(
-        q, k_pool, v_pool, mask[:, :, :query_width, :], False, scale, read_len
+    slots = cells[: k.shape[2]]
+    _write(k_pool, slots, k)
+    _write(v_pool, slots, v)
+    out = torch.ops.triton.sdpa(
+        q,
+        k_pool.transpose(1, 2),
+        v_pool.transpose(1, 2),
+        mask[:, :, :query_width, :],
+        0.0,
+        False,
+        scale,
+        True,
+        read_len,
     )
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
@@ -379,13 +355,15 @@ def batched_sequence_step(
     out_dtype: torch.dtype | None = None,
     context_window: bool = False,
     symmetric_window: bool = False,
+    kv_dtype: str = "bf16",
     k_norm_eps: float | None = None,
     inv_freq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's column, then attend.
 
     The storage is declared ``[1, rows * columns, H, D]``: row ``r`` of
-    column ``c`` is slot ``r * columns + c``, so it is ``[rows, columns, H, D]``
+    column ``c`` is slot ``r * pitch + c``, where ``pitch`` comes from
+    ``seq_info[0, 4]``. It is ``[rows, pitch, H, D]``
     and grows by whole rows, as the sequence layout's does. Token ``i`` lands
     in column ``seq_cols[i]`` at row ``position % rows`` (a ring layer's rows
     wrap; a flat layer's never do). ``seq_info`` names each segment's query
@@ -396,16 +374,55 @@ def batched_sequence_step(
     ``context_window`` gives every draft block query the same retained context
     before the block; ``symmetric_window`` uses strict per-query distance as in
     DFlash. Ordinary attention uses each query's own past-window bound.
-    ``k_norm_eps`` / ``inv_freq``: see ``_write``.
+    ``kv_dtype`` (``KV_DTYPES``) is what the storage holds: a q4_gs32_zpf16 storage row
+    is a token-head's packed bytes, which ``q4_gs32_zpf16_kv_store`` writes, applying
+    K's gainless RMS norm itself when given ``k_norm_eps``; an NVFP4 one those
+    ``nvfp4_kv_store`` writes, applying K's norm and RoPE itself when given
+    ``k_norm_eps`` / ``inv_freq``.
+    Five-field ``seq_info`` supplies the physical pitch for writes and attention
+    in every storage format; ``columns`` remains the declared maximum.
     """
     position = position.reshape(-1)
-    slots = _Slots(position, rows, columns, seq_cols[: k.shape[2]])
-    _write(k_storage, v_storage, slots, k, v, k_norm_eps, inv_freq)
-    heads, dim = k_storage.shape[2], k_storage.shape[3]
+    seq_cols = seq_cols[: k.shape[2]]
+    if kv_dtype == "q4_gs32_zpf16":
+        if inv_freq is not None:
+            raise ValueError("the q4_gs32_zpf16 store does not apply RoPE")
+        q4_gs32_zpf16_kv_store(
+            k,
+            v,
+            position,
+            k_storage,
+            v_storage,
+            seq_cols,
+            rows,
+            seq_info[0, 4:],
+            k_norm_eps,
+        )
+    elif kv_dtype == "nvfp4":
+        nvfp4_kv_store(
+            k,
+            v,
+            position,
+            k_storage,
+            v_storage,
+            rows,
+            seq_info[0, 4:],
+            seq_cols,
+            inv_freq,
+            k_norm_eps,
+        )
+    else:
+        if k_norm_eps is not None:
+            raise ValueError("BF16 storage does not apply K's RMS norm")
+        pitch = seq_info[0, 4].to(torch.int64)
+        slots = (position % rows) * pitch + seq_cols
+        _write(k_storage, slots, k)
+        _write(v_storage, slots, v)
+    heads, width = k_storage.shape[2], k_storage.shape[3]
     out = torch.ops.triton.sdpa_varlen(
         q,
-        k_storage.view(rows, columns, heads, dim),
-        v_storage.view(rows, columns, heads, dim),
+        k_storage.view(rows, columns, heads, width),
+        v_storage.view(rows, columns, heads, width),
         seq_info,
         scale,
         causal,
@@ -413,18 +430,11 @@ def batched_sequence_step(
         rows if ring else 0,
         context_window=context_window,
         symmetric_window=symmetric_window,
+        kv_format=kv_format_id(kv_dtype),
     )
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
     return out
-
-
-def _store_operands(prologue, k, v):
-    """The step's K/V and K's norm eps: the BHSD views of a fused store's
-    [B, T, H, D] operands, or the neutral op's own."""
-    if prologue is None:
-        return k, v, None
-    return k.transpose(1, 2), v.transpose(1, 2), prologue.k_norm_eps
 
 
 def _batched_sequence_step_fn(
@@ -437,6 +447,7 @@ def _batched_sequence_step_fn(
     out_dtype,
     context_window: bool = False,
     symmetric_window: bool = False,
+    kv_dtype: str = "bf16",
     prologue=None,
 ):
     def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info, *inv_freq):
@@ -459,6 +470,7 @@ def _batched_sequence_step_fn(
             out_dtype,
             context_window,
             symmetric_window,
+            kv_dtype,
             k_norm_eps,
             *inv_freq,
         )
@@ -466,24 +478,10 @@ def _batched_sequence_step_fn(
     return fn
 
 
-def _cell_step_fn(scale: float, out_dtype, prologue=None):
-    def fn(q, k, v, k_pool, v_pool, cells, read_len, mask, *rope):
-        k, v, k_norm_eps = _store_operands(prologue, k, v)
-        position, inv_freq = rope or (None, None)
+def _cell_step_fn(scale: float, out_dtype):
+    def fn(q, k, v, k_pool, v_pool, cells, read_len, mask):
         return cell_step(
-            q,
-            k,
-            v,
-            k_pool,
-            v_pool,
-            cells,
-            read_len,
-            mask,
-            scale,
-            out_dtype,
-            position,
-            k_norm_eps,
-            inv_freq,
+            q, k, v, k_pool, v_pool, cells, read_len, mask, scale, out_dtype
         )
 
     return fn
@@ -503,24 +501,37 @@ def _mask_fn(buf_size: int, window: int):
     return fn
 
 
-def _step_fn(scale: float, buf_size: int, masked: bool, out_dtype, prologue=None):
-    def fn(q, k, v, position, k_storage, v_storage, *extra):
-        k, v, k_norm_eps = _store_operands(prologue, k, v)
-        mask = extra[0] if masked else None
-        return offgraph_step(
-            q,
-            k,
-            v,
-            position,
-            k_storage,
-            v_storage,
-            scale,
-            buf_size,
-            mask,
-            out_dtype,
-            k_norm_eps,
-            *extra[masked:],
-        )
+def _step_fn(scale: float, buf_size: int, masked: bool, out_dtype):
+    if masked:
+
+        def fn(q, k, v, position, k_storage, v_storage, mask):
+            return offgraph_step(
+                q,
+                k,
+                v,
+                position,
+                k_storage,
+                v_storage,
+                scale,
+                buf_size,
+                mask,
+                out_dtype,
+            )
+
+    else:
+
+        def fn(q, k, v, position, k_storage, v_storage):
+            return offgraph_step(
+                q,
+                k,
+                v,
+                position,
+                k_storage,
+                v_storage,
+                scale,
+                buf_size,
+                out_dtype=out_dtype,
+            )
 
     return fn
 
@@ -595,18 +606,24 @@ def _cell_position_source(node):
 
 
 class _StorePrologue(NamedTuple):
-    """K before its RMS norm and RoPE, and V, both [B, T, H_kv, D] graph values.
+    """K before its RMS norm (and, for NVFP4, its RoPE), and V, both
+    [B, T, H_kv, D] graph values.
 
-    The NVFP4 store reads them in place of the neutral op's BHSD K/V and
-    normalizes and rotates K itself in fp32, as ``triton::nvfp4_kv_write``
-    does in the in-graph cache, so the off-graph cache holds the same bytes
-    and the step runs no separate kernels for them.
+    The quantized store reads them in place of the neutral op's BHSD K/V and
+    normalizes (and rotates) K itself, reproducing the BF16 K the graph would
+    compute, so the step runs no separate kernels for them and its storage
+    holds the bytes it would hold without the fusion.
     """
 
     k: torch.fx.Node
     v: torch.fx.Node
     k_norm_eps: float | None
-    inv_freq: torch.fx.Node | None
+    # (start, end, heads) when k / v is the [B, T, W] projection output whose
+    # columns [start, end) are the operand: the step views them itself.
+    k_cols: tuple[int, int, int] | None = None
+    v_cols: tuple[int, int, int] | None = None
+    # The [D/2] fp32 RoPE frequencies when K is rotated at the step's positions.
+    inv_freq: torch.fx.Node | None = None
 
 
 _SLICES = (exir_ops.edge.aten.slice.Tensor, exir_ops.edge.aten.slice_copy.Tensor)
@@ -660,6 +677,37 @@ def _gainless_rms_norm(node, head_dim: int):
     if list(shape) != [head_dim] or weight is not None or not isinstance(eps, float):
         return None
     return x, eps
+
+
+def _projection_columns(node):
+    """``(x, (start, end, heads))`` when ``node`` is columns [start, end) of
+    a [B, T, W] ``x`` viewed as [B, T, heads, D], else ``(node, None)``.
+
+    The edge program's ``view_copy`` of a column slice is a copy, which
+    Inductor materializes for the store when the step width is dynamic; the
+    same view taken inside the step is a view of the projection output."""
+    if not _call(node, exir_ops.edge.aten.view_copy.default):
+        return node, None
+    sliced = node.args[0]
+    if not _call(sliced, *_SLICES):
+        return node, None
+    x, dim, start, end, step = (
+        *sliced.args,
+        *(0, None, None, 1)[len(sliced.args) - 1 :],
+    )
+    shape = tuple(node.meta["val"].shape)
+    base = x.meta["val"]
+    if (
+        base.dim() != 3
+        or len(shape) != 4
+        or shape[:2] != tuple(base.shape[:2])
+        or dim not in (-1, 2)
+        or step != 1
+        or not (isinstance(start, int) and isinstance(end, int))
+        or not 0 <= start < min(end, base.shape[2]) == start + shape[2] * shape[3]
+    ):
+        return node, None
+    return x, (start, start + shape[2] * shape[3], shape[2])
 
 
 def _angle_table(node, trig):
@@ -742,31 +790,48 @@ def _interleaved_rope(node, head_dim: int):
     return x, position, inv_freq
 
 
-def _store_prologue(node) -> _StorePrologue | None:
-    """What the NVFP4 store can take over from the graph around ``node``.
+def _store_prologue(node, rope: bool = False) -> _StorePrologue | None:
+    """What a quantized store can take over from the graph around ``node``.
 
-    Matches the K of the Muse Glimmer attention (``_offgraph_attention_forward``
-    in examples/models/muse-glimmer/source_transformations/cuda.py): an
-    optional gainless RMS norm over [B, T, H, D], the head transpose, then an
-    optional interleaved RoPE at the step's positions; and V's head transpose.
-    Anything else keeps the neutral op's K/V.
+    Matches K as an attention layer computes it: an optional gainless RMS norm
+    over [B, T, H, D] and the head transpose, then, with ``rope`` (the NVFP4
+    store), an optional interleaved RoPE at the step's own positions; and V's
+    head transpose. Anything else, a rotated K without ``rope`` included, keeps
+    the neutral op's K/V. K's norm stays in the graph past the head dim the
+    store's fused norm takes (``Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM``).
     """
     k, v, position = node.args[1:4]
     head_dim = k.meta["val"].shape[-1]
-    v = _head_transpose_source(v)
-    rope = _interleaved_rope(k, head_dim)
     inv_freq = None
-    if rope is not None:
-        k, rope_position, inv_freq = rope
+    rotated = _interleaved_rope(k, head_dim) if rope else None
+    if rotated is not None:
+        k, rope_position, inv_freq = rotated
         if _source_input(rope_position) is not _source_input(position):
             return None
-    k = _head_transpose_source(k)
+    k, v = _head_transpose_source(k), _head_transpose_source(v)
     if k is None or v is None:
         return None
-    norm = _gainless_rms_norm(k, head_dim)
-    if norm is None:
-        return _StorePrologue(k, v, None, inv_freq)
-    return _StorePrologue(norm[0], v, norm[1], inv_freq)
+    eps = None
+    norm = (
+        _gainless_rms_norm(k, head_dim)
+        if head_dim <= Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM
+        else None
+    )
+    if norm is not None:
+        k, eps = norm
+    k, k_cols = _projection_columns(k)
+    v, v_cols = _projection_columns(v)
+    return _StorePrologue(k, v, eps, k_cols, v_cols, inv_freq)
+
+
+def _quantized_store_prologue(node, layer) -> _StorePrologue | None:
+    """What the store of ``layer``'s storage takes over: K's norm and the head
+    transposes for q4_gs32_zpf16, also K's RoPE for NVFP4; nothing for BF16."""
+    if layer["kv_dtype"] == "bf16":
+        return None
+    if layer["kv_dtype"] == "nvfp4":
+        return _store_prologue(node, rope=True)
+    return _store_prologue(node)
 
 
 def _qkv(node, prologue):
@@ -779,6 +844,18 @@ def _rope_args(prologue):
     if prologue is None or prologue.inv_freq is None:
         return ()
     return (prologue.inv_freq,)
+
+
+def _store_operands(prologue, k, v):
+    """The step's K/V and K's norm eps: the BHSD views of a fused store's
+    [B, T, H, D] operands, or the neutral op's own."""
+    if prologue is None:
+        return k, v, None
+    k, v = (
+        x if cols is None else x[..., cols[0] : cols[1]].unflatten(-1, (cols[2], -1))
+        for x, cols in ((k, prologue.k_cols), (v, prologue.v_cols))
+    )
+    return k.transpose(1, 2), v.transpose(1, 2), prologue.k_norm_eps
 
 
 class CheckOffGraphKVStepWidthPass:
@@ -868,22 +945,18 @@ class LowerOffGraphKVPass:
         return self._manifest.get("layout", "sequence") == "batched-sequence"
 
     @property
-    def _nvfp4(self) -> bool:
-        return self._manifest.get("kv_dtype") == "nvfp4"
-
-    @property
     def _columns(self) -> int:
         # One per sequence, and a scratch column static-width padding writes.
         return self._manifest["max_seqs"] + 1
 
     @staticmethod
     def _compile_storage(shape, dtype: torch.dtype, device):
-        storage = torch.empty(shape, dtype=dtype, device=device)
         # AOTI needs the logical metadata, while the runtime supplies storage.
         # Nothing can run on it, so lowering must keep AOTI's compile-time
         # autotune (generated inputs) rather than the JIT pass on real constants.
-        storage.untyped_storage().resize_(0)
-        return storage
+        empty = torch.empty(0, dtype=dtype, device=device)
+        strides = torch._prims_common.make_contiguous_strides_for(shape)
+        return torch.ops.aten._reshape_alias(empty, shape, strides).detach()
 
     @staticmethod
     def _check_supported(node) -> None:
@@ -935,13 +1008,14 @@ class LowerOffGraphKVPass:
             )
         head_dim = kv.shape[3]
         dtype, row = kv.dtype, head_dim
-        if self._nvfp4:
-            if head_dim < 32 or head_dim & (head_dim - 1):
+        if layer["kv_dtype"] != "bf16":
+            fmt = kv_format_spec(kv_format_id(layer["kv_dtype"]))
+            if head_dim < fmt.min_head_dim or head_dim & (head_dim - 1):
                 raise ValueError(
-                    "the NVFP4 off-graph KV cache needs a power-of-two head_dim "
-                    f">= 32, got {head_dim}"
+                    f"the {fmt.name} off-graph KV cache needs a power-of-two "
+                    f"head_dim >= {fmt.min_head_dim}, got {head_dim}"
                 )
-            dtype, row = torch.uint8, nvfp4_kv_packed_dim(head_dim)
+            dtype, row = fmt.storage_dtype, fmt.row_width(head_dim)
         capacity = self._layer_capacity(layer)
         # Declared at the maximum capacity, sequence-major (BSHD). Every access
         # is bounded by kv_len along the sequence dim, and with the sequence
@@ -994,7 +1068,7 @@ class LowerOffGraphKVPass:
         return node
 
     def _lower_cell(
-        self, exported_program, node, layer, k_storage, v_storage, out_dtype, prologue
+        self, exported_program, node, layer, k_storage, v_storage, out_dtype
     ):
         max_write = self._manifest["max_write"]
         max_cells = self._manifest["max_cells"]
@@ -1013,22 +1087,19 @@ class LowerOffGraphKVPass:
             torch.bool,
             device,
         )
-        rope = _rope_args(prologue)
         call_args = (
-            *_qkv(node, prologue),
+            *node.args[0:3],  # q, k, v
             k_storage,
             v_storage,
             cells,
             read_len,
             mask,
-            *((node.args[3], *rope) if rope else ()),
         )
         example_args = tuple(n.meta["val"] for n in call_args)
-        fn = _cell_step_fn(node.args[5], out_dtype, prologue)
-        return fn, call_args, example_args
+        return _cell_step_fn(node.args[5], out_dtype), call_args, example_args
 
     def _lower_batched_sequence(
-        self, exported_program, node, layer, k_storage, v_storage, out_dtype, prologue
+        self, exported_program, node, layer, k_storage, v_storage, out_dtype
     ):
         device = node.args[1].meta["val"].device
         seq_cols = self._cell_buffer(
@@ -1041,10 +1112,14 @@ class LowerOffGraphKVPass:
         seq_info = self._cell_buffer(
             exported_program,
             OFFGRAPH_KV_SEQ_INFO_FQN,
-            (self._manifest["max_segments"], 4),
+            (
+                self._manifest["max_segments"],
+                5,
+            ),
             torch.int32,
             device,
         )
+        prologue = _quantized_store_prologue(node, layer)
         call_args = (
             *_qkv(node, prologue),
             node.args[3],
@@ -1066,6 +1141,7 @@ class LowerOffGraphKVPass:
             out_dtype,
             self._manifest.get("context_window", False),
             self._manifest.get("symmetric_window", False),
+            layer["kv_dtype"],
             prologue,
         )
         return fn, call_args, example_args
@@ -1092,26 +1168,18 @@ class LowerOffGraphKVPass:
         self._masks[key] = mask
         return mask
 
-    def _lower_sequence(
-        self, graph, node, layer, k_storage, v_storage, out_dtype, prologue
-    ):
-        position = node.args[3]
+    def _lower_sequence(self, graph, node, layer, k_storage, v_storage, out_dtype):
+        inputs = list(node.args[0:4])  # q, k, v, position
+        call_args = (*inputs, k_storage, v_storage)
+        example_args = tuple(n.meta["val"] for n in call_args)
         buf_size = self._layer_capacity(layer)
         masked = layer["policy"] == "ring"
-        mask = ()
         if masked:
-            mask = (self._ring_mask(graph, position, buf_size, layer["window"], node),)
-        call_args = (
-            *_qkv(node, prologue),
-            position,
-            k_storage,
-            v_storage,
-            *mask,
-            *_rope_args(prologue),
-        )
-        example_args = tuple(n.meta["val"] for n in call_args)
+            mask = self._ring_mask(graph, inputs[3], buf_size, layer["window"], node)
+            call_args = (*call_args, mask)
+            example_args = (*example_args, mask.meta["val"])
         return (
-            _step_fn(node.args[5], buf_size, masked, out_dtype, prologue),
+            _step_fn(node.args[5], buf_size, masked, out_dtype),
             call_args,
             example_args,
         )
@@ -1142,31 +1210,6 @@ class LowerOffGraphKVPass:
                 env[traced_node] = graph.node_copy(traced_node, lambda n: env[n])
         return result
 
-    def _lower(self, exported_program: ExportedProgram, node, layer):
-        """The step function replacing ``node``, its graph arguments and their
-        example values."""
-        self._check_supported(node)
-        out_dtype = node.args[6] if len(node.args) > 6 else node.kwargs.get("out_dtype")
-        k_storage, v_storage = self._storage_nodes(exported_program, node, layer)
-        prologue = _store_prologue(node) if self._nvfp4 else None
-        if self._cell_layout:
-            return self._lower_cell(
-                exported_program, node, layer, k_storage, v_storage, out_dtype, prologue
-            )
-        if self._batched_sequence_layout:
-            return self._lower_batched_sequence(
-                exported_program, node, layer, k_storage, v_storage, out_dtype, prologue
-            )
-        return self._lower_sequence(
-            exported_program.graph_module.graph,
-            node,
-            layer,
-            k_storage,
-            v_storage,
-            out_dtype,
-            prologue,
-        )
-
     def __call__(self, exported_program: ExportedProgram) -> ExportedProgram:
         graph_module = exported_program.graph_module
         # Mask and buffer nodes belong to one graph; never carry them into
@@ -1175,7 +1218,7 @@ class LowerOffGraphKVPass:
         self._cell_buffers = {}
         target = exir_ops.edge.kvcache.update_and_attend.default
         modified = False
-        # Every layer traces the same NVFP4 store kernel.
+        # Every quantized layer traces the same store kernel.
         with triton_mutation_cache.enabled():
             for node in list(graph_module.graph.nodes):
                 if node.op != "call_function" or node.target != target:
@@ -1186,13 +1229,33 @@ class LowerOffGraphKVPass:
                 layer = self._manifest["layers_by_id"].get(layer_id)
                 if layer is None:
                     raise ValueError(f"off-graph manifest has no layer {layer_id}")
-                fn, call_args, example_args = self._lower(exported_program, node, layer)
-                if self._nvfp4:
+
+                self._check_supported(node)
+                out_dtype = (
+                    node.args[6] if len(node.args) > 6 else node.kwargs.get("out_dtype")
+                )
+                k_storage, v_storage = self._storage_nodes(
+                    exported_program, node, layer
+                )
+                if self._cell_layout:
+                    fn, call_args, example_args = self._lower_cell(
+                        exported_program, node, layer, k_storage, v_storage, out_dtype
+                    )
+                elif self._batched_sequence_layout:
+                    fn, call_args, example_args = self._lower_batched_sequence(
+                        exported_program, node, layer, k_storage, v_storage, out_dtype
+                    )
+                else:
+                    fn, call_args, example_args = self._lower_sequence(
+                        graph_module.graph, node, layer, k_storage, v_storage, out_dtype
+                    )
+                if layer["kv_dtype"] != "bf16":
                     # FX counts no Triton kernel call as a side effect, and
                     # unlifting the program eliminates dead code: trace the
-                    # NVFP4 store functionally, its result copied back into
+                    # quantized store functionally, its result copied back into
                     # the storage, as an aten in-place op would be.
                     fn = torch.func.functionalize(fn, remove="mutations")
+
                 new_node = self._inline(
                     graph_module.graph, fn, example_args, call_args, node
                 )

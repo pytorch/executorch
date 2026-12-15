@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -282,6 +283,10 @@ class CudaExecutorTest : public ::testing::TestWithParam<const char*> {
   std::vector<Case> cases_;
 };
 
+// The budgets of a shared pool of cells, which only the toy programs in the
+// cell layout have.
+class CudaExecutorCellTest : public CudaExecutorTest {};
+
 } // namespace
 
 TEST_P(CudaExecutorTest, ConcurrentGenerationsMatchEagerGreedy) {
@@ -399,65 +404,6 @@ TEST_P(
   }
 }
 
-// Without an initial capacity the pool starts at the cache's default, plus
-// the padding scratch row, which for this program is the whole pool, so
-// serving never grows it. initialize() has already run every forward on it,
-// leaving no call, cell or sequence behind.
-TEST_P(CudaExecutorTest, DefaultCapacityStartsAtTheCacheDefault) {
-  ASSERT_EQ(cases_.size(), 4u);
-  constexpr int kSessions = 4;
-  constexpr int kBudget = 63;
-  auto created =
-      cb::CudaExecutor::create(module(), kSessions, kBudget, kBFloat16);
-  ASSERT_EQ(created.error(), Error::Ok);
-  auto exec = std::move(created.get());
-  ASSERT_TRUE(exec->initialize());
-  const auto warmed = exec->kv_metrics();
-  EXPECT_EQ(
-      warmed.flat_capacity,
-      std::min(
-          kMaxCells,
-          ::executorch::extension::llm::cache::CacheConfig{}.initial_capacity +
-              1));
-  EXPECT_EQ(warmed.logical_length, 0);
-  int64_t static_methods = 0;
-  for (const auto& method : exec->method_calls()) {
-    EXPECT_EQ(method.calls, 0u) << method.name;
-    static_methods += method.name != "forward_others";
-  }
-  // Every static method fits the 63-token budget, so each was captured.
-  EXPECT_EQ(warmed.captured_graphs, static_methods);
-  const std::vector<Step> schedule = {{{3, 20}}, {{0, 1}, {1, 3}, {2, 7}}};
-  const auto generated = run_schedule(*exec, schedule);
-  for (size_t i = 0; i < cases_.size(); ++i) {
-    EXPECT_EQ(generated[i], cases_[i].expected) << "prompt " << i;
-  }
-  EXPECT_EQ(exec->kv_metrics().growth_count, 0);
-}
-
-// With 3 tokens per session, the widest static methods need several scratch
-// sequences to prewarm; prewarm off leaves every capture to serving.
-TEST_P(CudaExecutorTest, PrewarmCapturesStaticMethodsWiderThanASession) {
-  for (const bool prewarm : {true, false}) {
-    SCOPED_TRACE(prewarm ? "prewarm" : "no prewarm");
-    cb::CudaExecutorOptions options;
-    options.prewarm = prewarm;
-    auto created = cb::CudaExecutor::create(
-        module(), 4, 3, kBFloat16, /*initial_capacity=*/-1, options);
-    ASSERT_EQ(created.error(), Error::Ok);
-    auto exec = std::move(created.get());
-    ASSERT_TRUE(exec->initialize());
-    int64_t static_methods = 0;
-    for (const auto& method : exec->method_calls()) {
-      EXPECT_EQ(method.calls, 0u) << method.name;
-      static_methods += method.name != "forward_others";
-    }
-    const auto metrics = exec->kv_metrics();
-    EXPECT_EQ(metrics.captured_graphs, prewarm ? static_methods : 0);
-    EXPECT_EQ(metrics.logical_length, 0);
-  }
-}
-
 // Only the device_sampling program has the device samplers, so this suite is
 // instantiated for it alone: a skipped instance would read, in CI, as the toy
 // programs missing.
@@ -549,7 +495,7 @@ TEST_P(CudaExecutorTest, PrefixCacheResumesFromACapturedPrompt) {
   EXPECT_EQ(runner.metrics().steps_failed, 0u);
 }
 
-TEST_P(CudaExecutorTest, RefusesLimitsThePoolCannotHold) {
+TEST_P(CudaExecutorCellTest, RefusesLimitsThePoolCannotHold) {
   // 8 sessions of the full 64-token context need 512 cells; the program has
   // 256.
   EXPECT_EQ(
@@ -578,7 +524,137 @@ TEST(CudaExecutorConfigTest, InvalidConfigIsRejectedBeforeLoading) {
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
 }
 
-TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
+TEST(CudaExecutorConfigTest, SequenceBudgetAboveExportIsRejectedBeforeInit) {
+  const char* dir = std::getenv("ET_CUDA_BATCHING_TOY_DIR");
+  if (dir == nullptr || *dir == '\0') {
+    GTEST_SKIP() << "ET_CUDA_BATCHING_TOY_DIR is not set";
+  }
+  cb::CudaExecutorConfig config;
+  config.model_path = std::string(dir) + "/sequence/model.pte";
+  config.load_mode = Module::LoadMode::File;
+  config.max_session_tokens = kMaxContext + 1;
+  // No CUDA device or external weights are needed to reject a metadata limit.
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);
+}
+
+namespace {
+class CudaExecutorSequenceTest : public CudaExecutorTest {};
+} // namespace
+
+TEST_P(CudaExecutorSequenceTest, SequenceBudgetCapsBackingRows) {
+  // K and V each use two 16-wide BF16 heads, per physical column.
+  constexpr int kRowBytes = 2 * 2 * 16 * sizeof(uint16_t);
+  constexpr int kRingRows = 4 + kMaxStep - 1;
+  constexpr int kRuntimeCap = 47;
+  ASSERT_GE(cases_.size(), 2u);
+  const Case& short_case = cases_[1];
+  ASSERT_EQ(short_case.prompt.size(), 3u);
+  ASSERT_FALSE(short_case.expected.empty());
+  std::vector<std::vector<float>> reference_logits;
+  for (const int token_budget : {0, kMaxContext, kRuntimeCap, 3}) {
+    SCOPED_TRACE(token_budget);
+    cb::CudaExecutorConfig config;
+    config.model_path = dir_ + "/model.pte";
+    config.data_files = {dir_ + "/aoti_cuda_blob.ptd"};
+    config.load_mode = Module::LoadMode::File;
+    config.max_session_tokens = token_budget;
+    // Keep the uncapped reference fully allocated: if both runs grew, a copy
+    // bug common to both could lose the same history and still compare equal.
+    config.initial_capacity = token_budget == 0 ? kMaxContext
+        : token_budget == 3                     ? -1
+                                                : 16;
+    config.options.cuda_graph_for_static_methods = false;
+    auto created = cb::CudaExecutor::create(config);
+    ASSERT_EQ(created.error(), Error::Ok);
+    auto& exec = *created.get();
+    ASSERT_TRUE(exec.initialize());
+    const auto seq = exec.cache_control().seq_new();
+    ASSERT_TRUE(seq.has_value());
+    EXPECT_EQ(
+        exec.max_session_tokens(),
+        token_budget == 0 ? kMaxContext : token_budget);
+    EXPECT_EQ(exec.preferred_batch_tokens(), static_cast<size_t>(kMaxStep));
+    size_t logits_index = 0;
+    auto compare_logits = [&](const cb::RawTargetOutput& out,
+                              const std::vector<size_t>& selected) {
+      EXPECT_EQ(out.selected_indices, selected);
+      if (out.selected_indices != selected ||
+          out.logits.scalar_type() != executorch::aten::ScalarType::Float ||
+          out.logits.device_type() != executorch::aten::DeviceType::CPU ||
+          out.logits.numel() <
+              static_cast<int64_t>(selected.size()) * exec.vocab_size()) {
+        return false;
+      }
+      const auto* logits = out.logits.const_data_ptr<float>();
+      for (const size_t index : selected) {
+        const auto* start = logits + index * exec.vocab_size();
+        std::vector<float> row(start, start + exec.vocab_size());
+        if (token_budget == 0) {
+          reference_logits.push_back(std::move(row));
+        } else {
+          EXPECT_EQ(row, reference_logits.at(logits_index));
+        }
+        ++logits_index;
+      }
+      if (selected.size() == 2 && token_budget == 0) {
+        // Catch an export that returns the same row for both selectors.
+        EXPECT_NE(
+            reference_logits[logits_index - 2],
+            reference_logits[logits_index - 1]);
+      }
+      return true;
+    };
+
+    // The three-token prompt must run in forward_4 with padding, even when
+    // one session has room for only three positions.
+    cb::RawTargetStep step;
+    step.tokens.assign(short_case.prompt.begin(), short_case.prompt.end());
+    step.positions = {0, 1, 2};
+    step.seq_ids = {*seq, *seq, *seq};
+    step.logit_indices = {2};
+    ASSERT_TRUE(exec.execute_raw(step, [&](const cb::RawTargetOutput& out) {
+      const auto tokens = exec.argmax_rows(out.logits, 1);
+      return tokens && tokens->front() == short_case.expected.front() &&
+          compare_logits(out, {0});
+    }));
+    int position = 3;
+    if (token_budget != 3) {
+      // The equal budget grows 16 -> 32 -> 64, while the smaller one stops
+      // at 47. The last step crosses the windowed layer's ring boundary.
+      for (const int width : {13, 16, 15}) {
+        step.tokens.assign(width, 1);
+        step.positions.resize(width);
+        std::iota(step.positions.begin(), step.positions.end(), position);
+        step.seq_ids.assign(width, *seq);
+        // The last token sees only this forward's writes (window 4, width
+        // at least 13). The first also depends on history kept across growth.
+        step.logit_indices = {0, width - 1};
+        ASSERT_TRUE(exec.execute_raw(step, [&](const cb::RawTargetOutput& out) {
+          return compare_logits(out, {0, 1});
+        }));
+        position += width;
+      }
+    }
+    const auto kv = exec.kv_metrics();
+    const int allocated = token_budget == 0 ? kMaxContext : token_budget;
+    EXPECT_EQ(kv.logical_length, position);
+    EXPECT_EQ(kv.flat_capacity, allocated);
+    EXPECT_EQ(kv.physical_columns, 2); // One owner and scratch.
+    EXPECT_EQ(
+        kv.allocated_bytes,
+        kv.physical_columns * kRowBytes *
+            (allocated + std::min(allocated, kRingRows)));
+    EXPECT_EQ(logits_index, token_budget == 3 ? 1u : 7u);
+    EXPECT_EQ(kv.growth_count, token_budget == 0 || token_budget == 3 ? 0 : 2);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Toy,
+    CudaExecutorSequenceTest,
+    ::testing::Values("sequence"));
+
+TEST_P(CudaExecutorCellTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
   const std::vector<std::pair<int, int>> limits = {
       {1, kMaxContext}, {4, 63}, {8, 31}};
   for (const auto& [sessions, expected_budget] : limits) {
@@ -601,7 +677,7 @@ TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
   }
 }
 
-TEST_P(CudaExecutorTest, ConfiguredBudgetsMatchEagerGreedy) {
+TEST_P(CudaExecutorCellTest, ConfiguredBudgetsMatchEagerGreedy) {
   ASSERT_EQ(cases_.size(), 4u);
   for (const int token_budget : {0, 32}) {
     SCOPED_TRACE(token_budget);
@@ -632,7 +708,7 @@ TEST_P(CudaExecutorTest, ConfiguredBudgetsMatchEagerGreedy) {
   }
 }
 
-TEST_P(CudaExecutorTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
+TEST_P(CudaExecutorCellTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
   cb::CudaExecutorConfig config;
   config.model_path = dir_ + "/model.pte";
   config.data_files = {dir_ + "/aoti_cuda_blob.ptd"};
@@ -652,138 +728,70 @@ TEST_P(CudaExecutorTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
       Error::InvalidArgument);
 }
 
+TEST_P(CudaExecutorTest, KVStorageMustMatchTheProgram) {
+  using ::executorch::extension::llm::cache::KVQuantImpl;
+  using ::executorch::extension::llm::cache::KVStorage;
+  cb::CudaExecutorConfig config;
+  config.model_path = dir_ + "/model.pte";
+  config.data_files = {dir_ + "/aoti_cuda_blob.ptd"};
+  config.load_mode = Module::LoadMode::File;
+  config.max_sessions = 4;
+  config.initial_capacity = 16;
+  config.options.cuda_graph_for_static_methods = false;
+  // The toy stores floating K/V on its windowed layer, and on its
+  // full-history one unless that stores NVFP4.
+  const bool nvfp4 = std::string(GetParam()) == "nvfp4";
+  const KVStorage held = nvfp4 ? KVStorage::NVFP4 : KVStorage::FP32;
+  const std::string held_name = nvfp4 ? "nvfp4" : "fp32";
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
+  config.kv_storage = held;
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
+  for (const auto& [storage, name] :
+       std::initializer_list<std::pair<KVStorage, const char*>>{
+           {KVStorage::FP32, "fp32"},
+           {KVStorage::Q4_GS32_ZPF16, "q4_gs32_zpf16"},
+           {KVStorage::Q4_1, "q4_1"},
+           {KVStorage::NVFP4, "nvfp4"}}) {
+    if (storage == held) {
+      continue;
+    }
+    const std::string message = std::string("asks layer 0 for ") + name +
+        " storage, but the program stores " + held_name;
+    SCOPED_TRACE(message);
+    config.kv_storage = storage;
+    ::testing::internal::CaptureStderr();
+    const Error error = cb::CudaExecutor::create(config).error();
+    const std::string log = ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(error, Error::InvalidArgument);
+#if ET_LOG_ENABLED
+    EXPECT_NE(log.find(message), std::string::npos) << log;
+#endif
+  }
+  // FP32 layers ignore kv_quant_impl; the CUDA cache stores quantized layers
+  // packed and refuses to emulate them.
+  config.kv_storage.reset();
+  config.kv_quant_impl = KVQuantImpl::Emulated;
+  if (nvfp4) {
+    EXPECT_NE(cb::CudaExecutor::create(config).error(), Error::Ok);
+    return;
+  }
+  EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorTest,
     ::testing::Values("dense", "sparse", "device_sampling", "nvfp4"));
 
-// dynamic_from_min/: forward_others takes any width from five tokens, so the
-// static methods above a width may be left out, and its samplers take two
-// rows, so four decodes sample in two calls.
-class CudaExecutorDynamicTest : public CudaExecutorTest {};
-
-TEST_P(CudaExecutorDynamicTest, LeftOutStaticMethodsRunThroughForwardOthers) {
-  ASSERT_EQ(cases_.size(), 4u);
-  // Steps of 20, 1, 4, 2, 4, 7 and 3 tokens, then four decodes together.
-  const std::vector<Step> schedule = {
-      {{3, 20}},
-      {{3, 1}},
-      {{1, 3}, {3, 1}},
-      {{0, 1}, {1, 1}},
-      {{2, 3}, {3, 1}},
-      {{2, 4}, {0, 1}, {1, 1}, {3, 1}},
-      {{0, 1}, {1, 1}, {3, 1}},
-  };
-  // Every static method, those up to 4 and 1 tokens, and none: below five
-  // tokens forward_others pads. The all-static run comes first.
-  const std::map<int, size_t> kept = {{-1, 4}, {4, 3}, {1, 1}, {0, 0}};
-  std::map<std::string, size_t> baseline;
-  for (const auto& [max_static, statics] : kept) {
-    SCOPED_TRACE(max_static);
-    cb::CudaExecutorOptions options;
-    options.max_static_method_tokens = max_static;
-    auto exec = executor(options);
-    ASSERT_NE(exec, nullptr);
-    ASSERT_TRUE(exec->initialize());
-    const auto generated = run_schedule(*exec, schedule);
-    for (size_t i = 0; i < cases_.size(); ++i) {
-      EXPECT_EQ(generated[i], cases_[i].expected) << "prompt " << i;
-    }
-    const auto calls = exec->method_calls();
-    ASSERT_EQ(calls.size(), statics + 1);
-    EXPECT_EQ(calls.back().name, "forward_others");
-    EXPECT_GT(calls.back().calls, 0u);
-    if (max_static < 0) {
-      for (const auto& method : calls) {
-        baseline[method.name] = method.calls;
-      }
-      continue;
-    }
-    // Every step fits one slice, so each step of a left-out static method
-    // runs once through forward_others instead.
-    size_t moved = baseline["forward_others"];
-    for (const auto& [name, count] : baseline) {
-      if (name != "forward_others" && std::stoi(name.substr(8)) > max_static) {
-        moved += count;
-      }
-    }
-    EXPECT_EQ(calls.back().calls, moved);
-    for (size_t m = 0; m < statics; ++m) {
-      const int width = std::stoi(calls[m].name.substr(8));
-      EXPECT_LE(width, max_static) << calls[m].name;
-      EXPECT_EQ(calls[m].calls, baseline[calls[m].name]) << calls[m].name;
-    }
-  }
-}
-
-// forward_others selects at most six rows: one step may decode at most that
-// many sessions.
-TEST_P(
-    CudaExecutorDynamicTest,
-    RefusesMoreSessionsThanTheDynamicSelectorHolds) {
-  for (const int sessions : {7, 6}) {
-    auto created = cb::CudaExecutor::create(
-        module(),
-        sessions,
-        std::min((kMaxCells - 1) / sessions, kMaxContext),
-        kBFloat16,
-        16,
-        {});
-    EXPECT_EQ(
-        created.error(), sessions > 6 ? Error::InvalidArgument : Error::Ok);
-  }
-}
-
-TEST_P(CudaExecutorDynamicTest, RawStepsSelectingPastTheDynamicSelectorFail) {
-  auto exec = executor();
-  ASSERT_NE(exec, nullptr);
-  ASSERT_TRUE(exec->initialize());
-  for (const int first : {0, 6}) {
-    SCOPED_TRACE(first);
-    const auto seq = exec->cache_control().seq_new();
-    ASSERT_TRUE(seq.has_value());
-    cb::RawTargetStep step;
-    step.tokens.assign(12, 0);
-    for (int row = 0; row < 12; ++row) {
-      step.positions.push_back(row);
-    }
-    step.seq_ids.assign(12, *seq);
-    for (int row = first; row < 12 && row < first + 7; ++row) {
-      step.logit_indices.push_back(row);
-    }
-    // Seven selected rows exceed the selector; six fit.
-    EXPECT_EQ(
-        exec->execute_raw(
-            step, [](const cb::RawTargetOutput&) { return true; }),
-        first != 0);
-    EXPECT_TRUE(exec->cache_control().seq_rm(*seq));
-  }
-}
-
-// None of these programs publishes forward_others' fewest tokens, so leaving
-// out static methods is refused.
-TEST_P(
-    CudaExecutorTest,
-    RefusesLeftOutStaticMethodsWithoutAPublishedDynamicMinimum) {
-  for (const int max_static : {1, 1000}) {
-    cb::CudaExecutorOptions options;
-    options.max_static_method_tokens = max_static;
-    auto created =
-        cb::CudaExecutor::create(module(), 4, 63, kBFloat16, 16, options);
-    EXPECT_EQ(
-        created.error(), max_static == 1 ? Error::InvalidArgument : Error::Ok);
-  }
-}
+INSTANTIATE_TEST_SUITE_P(
+    Toy,
+    CudaExecutorCellTest,
+    ::testing::Values("dense", "sparse", "device_sampling"));
 
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorDeviceSamplingTest,
-    ::testing::Values("device_sampling", "dynamic_from_min"));
-
-INSTANTIATE_TEST_SUITE_P(
-    Toy,
-    CudaExecutorDynamicTest,
-    ::testing::Values("dynamic_from_min"));
+    ::testing::Values("device_sampling"));
 
 namespace {
 

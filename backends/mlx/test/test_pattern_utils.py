@@ -11,6 +11,7 @@ Tests for pattern_utils.py - shared pattern matching utilities.
 
 import unittest
 
+import executorch.backends.mlx.custom_ops  # noqa: F401
 import torch
 from torch.export import export
 
@@ -586,6 +587,137 @@ class TestPatternMatch(unittest.TestCase):
 
         # neg should still exist because it has a user
         self.assertIn(neg_node, graph.nodes)
+
+
+class ETKVCacheUpdatePatternTest(unittest.TestCase):
+    def _export_update(self):
+        class CacheUpdateModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("cache", torch.zeros(1, 1, 8, 4))
+
+            def forward(self, new_values):
+                torch.ops.mlx.kv_cache_update(self.cache, new_values, 0)
+                return self.cache.clone()
+
+        ep = export(
+            CacheUpdateModule(), (torch.randn(1, 1, 2, 4),)
+        ).run_decompositions()
+        auto_func = find_node_by_target(ep.graph, "auto_functionalized")
+        self.assertIsNotNone(auto_func)
+        head = next(node for node in auto_func.users if node.args[1] == 1)
+        return ep, auto_func, head
+
+    def test_functionalization_versions_preserve_cache_inputs(self):
+        from executorch.backends.mlx.patterns import ETKVCacheUpdateHandler
+
+        for version in (1, 2):
+            with self.subTest(version=version):
+                ep, auto_func, head = self._export_update()
+                cache = auto_func.kwargs.get("cache")
+                if cache is None:
+                    cache = auto_func.kwargs["_all_bases"][0]
+                new_values = auto_func.kwargs["new_values"]
+                kwargs = {"new_values": new_values, "start_pos": 0, "ring_size": 0}
+                if version == 1:
+                    auto_func.target = torch.ops.higher_order.auto_functionalized
+                    kwargs["cache"] = cache
+                else:
+                    auto_func.target = torch.ops.higher_order.auto_functionalized_v2
+                    kwargs["_all_bases"] = [cache]
+                    kwargs["_cache_base_index"] = 0
+                auto_func.kwargs = kwargs
+                matched = ETKVCacheUpdateHandler.maybe_create(ep, head)
+                self.assertIsNotNone(matched)
+                self.assertIs(matched.cache, cache)
+                self.assertIs(matched.update, new_values)
+                self.assertEqual(matched.start_pos, 0)
+                self.assertEqual(matched.ring_size, 0)
+                self.assertEqual(matched.body, [auto_func])
+
+    @torch.no_grad()
+    def test_symbolic_cache_bounds_survive_post_partition_pass(self):
+        from executorch.backends.mlx.llm.et_attention import MLXAttentionMHA
+        from executorch.backends.mlx.partitioner import MLXPartitioner
+        from executorch.backends.mlx.passes import get_default_passes
+        from executorch.backends.xnnpack._passes.convert_to_linear import (
+            ConvertToLinearPass,
+        )
+        from executorch.examples.models.llama.model_args import ModelArgs
+        from executorch.examples.models.llama.rope import Rope
+        from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
+
+        class CacheStep(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                args = ModelArgs(
+                    dim=16,
+                    n_heads=2,
+                    n_kv_heads=1,
+                    head_dim=8,
+                    n_layers=1,
+                    max_batch_size=1,
+                    max_seq_len=4,
+                    max_context_len=16,
+                    use_kv_cache=True,
+                    enable_dynamic_shape=True,
+                    use_hf_rope=True,
+                    headwise_attn_output_gate=True,
+                    sliding_window=4,
+                    layer_types=["sliding_attention"],
+                )
+                self.attention = MLXAttentionMHA(args, 0, Rope(args))
+
+            def forward(self, x, input_pos):
+                cos, sin = self.attention.rope.get_freqs(input_pos, x.shape[1])
+                return self.attention(x, cos, sin, input_pos=input_pos)[0]
+
+        for start in (0, 5):
+            with self.subTest(start=start):
+                seq = torch.export.Dim("seq", min=1, max=4)
+                ep = export(
+                    CacheStep().eval(),
+                    (torch.randn(1, 3, 16), torch.tensor([start])),
+                    dynamic_shapes=({1: seq}, None),
+                    strict=True,
+                )
+                edge = to_edge_transform_and_lower(
+                    ep,
+                    partitioner=[MLXPartitioner()],
+                    transform_passes=get_default_passes(),
+                    compile_config=EdgeCompileConfig(
+                        _check_ir_validity=False, _skip_dim_order=True
+                    ),
+                )
+                edge.transform([ConvertToLinearPass()])
+                program = edge.exported_program()
+                self.assertEqual(len(program.graph_signature.user_inputs), 2)
+                delegates = [
+                    node
+                    for node in program.graph.nodes
+                    if node.op == "call_function"
+                    and "executorch_call_delegate" in str(node.target)
+                ]
+                self.assertEqual(len(delegates), 1)
+
+    def test_missing_cache_or_update_is_not_matched(self):
+        from executorch.backends.mlx.patterns import ETKVCacheUpdateHandler
+
+        for missing in ("cache", "new_values"):
+            with self.subTest(missing=missing):
+                ep, auto_func, head = self._export_update()
+                cache = auto_func.kwargs.get("cache")
+                if cache is None:
+                    cache = auto_func.kwargs["_all_bases"][0]
+                kwargs = {
+                    "cache": cache,
+                    "new_values": auto_func.kwargs["new_values"],
+                    "start_pos": 0,
+                }
+                kwargs.pop(missing)
+                auto_func.target = torch.ops.higher_order.auto_functionalized
+                auto_func.kwargs = kwargs
+                self.assertIsNone(ETKVCacheUpdateHandler.maybe_create(ep, head))
 
 
 if __name__ == "__main__":

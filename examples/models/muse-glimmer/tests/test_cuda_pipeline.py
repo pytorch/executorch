@@ -103,7 +103,6 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
         self.assertEqual(1, manifest["version"])
         self.assertEqual(TINY_CONFIG.max_seq_len, manifest["maximum_capacity"])
         self.assertEqual(8, manifest["max_write"])
-        self.assertEqual("bf16", manifest["kv_dtype"])
         self.assertEqual(TINY_CONFIG.n_layers, len(manifest["layers"]))
         self.assertFalse(
             any(hasattr(layer.self_attn, "kv_cache") for layer in model.layers)
@@ -111,10 +110,6 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
         self.assertEqual(
             {"flat", "ring"}, {layer["policy"] for layer in manifest["layers"]}
         )
-        nvfp4 = json.loads(
-            enable_offgraph_kv_cache(build_random_tiny_model(), 8, "nvfp4")
-        )
-        self.assertEqual("nvfp4", nvfp4["kv_dtype"])
 
     def test_offgraph_geometry_matches_the_model_layers(self):
         model = build_random_tiny_model()
@@ -131,9 +126,10 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
             [window > 0 for window in geometry["get_windows"].tolist()],
         )
 
-    def test_offgraph_nvfp4_store_takes_over_k_norm_and_rope(self):
-        # LowerOffGraphKVPass matches the attention's K norm and RoPE in the
-        # edge program the CUDA partitioner keeps whole.
+    def test_offgraph_q4_gs32_zpf16_store_takes_over_the_global_layers_k_norm(self):
+        # LowerOffGraphKVPass matches each global (NoPE) layer's K norm, head
+        # transposes and projection columns in the edge program the CUDA
+        # partitioner keeps whole; a rotated K stays in the graph.
         model = build_random_tiny_model()
         enable_offgraph_kv_cache(model, 8)
         materialize_runtime_buffers(model, dtype=torch.bfloat16)
@@ -149,6 +145,45 @@ class TestMutableBufferMetadataTest(unittest.TestCase):
         ).exported_program()
         target = exir_ops.edge.kvcache.update_and_attend.default
         prologues = [_store_prologue(n) for n in edge.graph.nodes if n.target == target]
+        self.assertEqual(TINY_CONFIG.n_layers, len(prologues))
+        self.assertIn(None, prologues)
+        self.assertTrue(any(p is not None for p in prologues))
+        for layer, prologue in zip(model.layers, prologues):
+            attn = layer.self_attn
+            if attn.use_rope:
+                self.assertIsNone(prologue)
+                continue
+            self.assertEqual(TINY_CONFIG.norm_eps, prologue.k_norm_eps)
+            # K and V are read in place from the fused [q; k; v; og] projection.
+            self.assertTrue(attn.fuse_qkv and not attn.fuse_qko)
+            k_end = attn.q_dim + attn.kv_dim
+            self.assertEqual((attn.q_dim, k_end, attn.n_kv_heads), prologue.k_cols)
+            self.assertEqual(
+                (k_end, k_end + attn.kv_dim, attn.n_kv_heads), prologue.v_cols
+            )
+
+    def test_offgraph_nvfp4_store_takes_over_k_norm_and_rope(self):
+        # The NVFP4 store also takes over a rotated K's RoPE: every layer's
+        # K norm is matched, and every RoPE layer's rotation.
+        model = build_random_tiny_model()
+        enable_offgraph_kv_cache(model, 8)
+        materialize_runtime_buffers(model, dtype=torch.bfloat16)
+        tokens = torch.zeros(1, 4, dtype=torch.long)
+        with torch.no_grad():
+            program = torch.export.export(model, (tokens, torch.arange(4)))
+        preserved, _ = CudaPartitioner([]).ops_to_not_decompose(program)
+        edge = to_edge(
+            program,
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, preserve_ops=preserved
+            ),
+        ).exported_program()
+        target = exir_ops.edge.kvcache.update_and_attend.default
+        prologues = [
+            _store_prologue(n, rope=True)
+            for n in edge.graph.nodes
+            if n.target == target
+        ]
         self.assertEqual(TINY_CONFIG.n_layers, len(prologues))
         for layer, prologue in zip(model.layers, prologues):
             self.assertEqual(TINY_CONFIG.norm_eps, prologue.k_norm_eps)
@@ -441,7 +476,13 @@ class TestNVFP4KVCacheTest(unittest.TestCase):
         )
 
         bf16, nvfp4 = self._models()
-        assert all(isinstance(x.self_attn.kv_cache, NVFP4KVCache) for x in nvfp4.layers)
+        # Only the full-attention layers store NVFP4.
+        for layer in nvfp4.layers:
+            attn = layer.self_attn
+            self.assertEqual(
+                isinstance(attn.kv_cache, NVFP4KVCache), not attn.is_sliding
+            )
+        self.assertTrue(any(not x.self_attn.is_sliding for x in nvfp4.layers))
         torch.manual_seed(3)
         prompt = torch.randint(0, TINY_CONFIG.vocab_size, (1, 60), device="cuda")
         # Prefill, decode, then chunks that wrap the sliding-window rings.
@@ -470,9 +511,13 @@ class TestNVFP4KVCacheTest(unittest.TestCase):
                 ckpt_dir, max_seq_len=TINY_CONFIG.max_seq_len
             )
             export_and_lower(model, config, out_dir, kv_cache_dtype="nvfp4")
-            # A BF16 export would leave the model's caches as they were.
+            # A BF16 export would leave the model's caches as they were; the
+            # sliding-window layers keep theirs.
             for layer in model.layers:
-                self.assertIsInstance(layer.self_attn.kv_cache, NVFP4KVCache)
+                attn = layer.self_attn
+                self.assertEqual(
+                    isinstance(attn.kv_cache, NVFP4KVCache), not attn.is_sliding
+                )
             pte = os.path.join(out_dir, "model.pte")
             program = Runtime.get().load_program(pte, verification=Verification.Minimal)
             self.assertIn("forward_from_embeddings", program.method_names)

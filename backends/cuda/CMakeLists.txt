@@ -361,7 +361,7 @@ install(
 # CUDA backend implementation
 set(_aoti_cuda_backend_sources
     runtime/cuda_backend.cpp runtime/cuda_mutable_state.cpp
-    runtime/cuda_virtual_buffer.cpp runtime/cuda_weight_cache.cpp
+    runtime/cuda_weight_cache.cpp
 )
 # The off-graph KV cache builds on the LLM extension's neutral cache.
 if(EXECUTORCH_BUILD_EXTENSION_LLM)
@@ -506,6 +506,11 @@ if(BUILD_TESTING)
     runtime/test/test_cuda_backend_execute.cpp EXTRA_LIBS aoti_cuda_backend
   )
   target_compile_definitions(test_cuda_backend_execute PRIVATE CUDA_AVAILABLE=1)
+  if(EXECUTORCH_BUILD_EXTENSION_LLM)
+    target_compile_definitions(
+      test_cuda_backend_execute PRIVATE EXECUTORCH_BUILD_EXTENSION_LLM
+    )
+  endif()
   # sort.cu and rand.cu are compiled only under this condition (see
   # _aoti_cuda_shim_sources), so the test that calls them is too.
   if(NOT EXECUTORCH_BUILD_ROCM AND CMAKE_CUDA_COMPILER)

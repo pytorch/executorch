@@ -107,8 +107,9 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     * ``IntxUnpackedToInt8Tensor`` / ``ExportableGGUFTensor`` -> every packed
       field on dim 0 (all are ``N``-major).
     * ``ExportableNVFP4Tensor`` / ``ExportableMXTensor`` -> ``qdata``/``scale`` on
-      dim 0; NVFP4's scalar ``per_tensor_scale`` must match (see the module
-      docstring for CUDA's per-row alternative).
+      dim 0; NVFP4's scalar ``per_tensor_scale`` and its optional
+      ``global_scale`` and ``act_per_tensor_scale`` must match and are kept
+      (see the module docstring for CUDA's per-row alternative).
 
     Exact: ``scale``/``zero_point`` are per-(group, output-channel) and each
     packed row is an independent group / GGUF super-block, so concatenating
@@ -150,12 +151,6 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     )
     from torchao.quantization import IntxUnpackedToInt8Tensor
 
-    if isinstance(first, ExportableGGUFTensor) and first.ggml_type == "nvfp4":
-        raise TypeError(
-            "fuse_along_output cannot fuse GGUF NVFP4 blocks without their "
-            ".scale tensors; convert with to_exportable_nvfp4_tensor first"
-        )
-
     # Per-data-field concat axis (the output-channel dim) by subclass layout. An
     # axis of ``None`` means the field is not per-output-channel (e.g. NVFP4's
     # scalar ``per_tensor_scale``): it must match across inputs and is kept as-is.
@@ -180,16 +175,25 @@ def _fuse_subclass(
     """Rebuild a TorchAO subclass from its data fields concatenated per axis.
 
     Relies on the ``(*tensor_data_names, *tensor_attribute_names)`` constructor
-    convention shared by these subclasses; attributes must match across inputs.
+    convention shared by these subclasses, with any
+    ``optional_tensor_attribute_names`` passed by keyword; attributes, optional
+    ones included, must match across inputs.
     """
     first = tensors[0]
     attrs = [getattr(first, name) for name in first.tensor_attribute_names]
+    optional = {
+        name: getattr(first, name, None)
+        for name in getattr(first, "optional_tensor_attribute_names", ())
+    }
     for t in tensors[1:]:
-        for name, ref in zip(first.tensor_attribute_names, attrs):
-            if getattr(t, name) != ref:
+        for name, ref in (
+            *zip(first.tensor_attribute_names, attrs),
+            *optional.items(),
+        ):
+            if getattr(t, name, None) != ref:
                 raise ValueError(
                     "fuse_along_output: cannot fuse tensors with different "
-                    f"'{name}' ({getattr(t, name)!r} != {ref!r})"
+                    f"'{name}' ({getattr(t, name, None)!r} != {ref!r})"
                 )
     fused_data = []
     for name in first.tensor_data_names:
@@ -207,7 +211,7 @@ def _fuse_subclass(
             fused_data.append(ref)
         else:
             fused_data.append(torch.cat([getattr(t, name) for t in tensors], dim=axis))
-    return type(first)(*fused_data, *attrs)
+    return type(first)(*fused_data, *attrs, **optional)
 
 
 def _to_exportable_int4(w: torch.Tensor, *, repack_intx: bool) -> torch.Tensor:

@@ -17,7 +17,7 @@ import executorch.exir.serde.schema as export_schema
 from executorch.exir.serde.union import _Union
 
 # NOTE: Please update this value if any modifications are made to the schema
-SCHEMA_VERSION = (5, 6)
+SCHEMA_VERSION = (5, 7)
 TREESPEC_VERSION = 1
 
 
@@ -39,6 +39,7 @@ class ScalarType(IntEnum):
     UINT16 = 14
     FLOAT8E5M2 = 15
     FLOAT8E4M3FN = 16
+
 
 class Layout(IntEnum):
     Unknown = 0
@@ -219,6 +220,8 @@ class Graph:
     # list.
     is_single_tensor_return: bool = False
     custom_obj_values: Dict[str, CustomObjArgument] = field(default_factory=dict)
+    # FX input names whose buffer placeholders were created by Edge lowering.
+    edge_lifted_tensor_constant_inputs: Optional[List[str]] = None
 
 
 @dataclass

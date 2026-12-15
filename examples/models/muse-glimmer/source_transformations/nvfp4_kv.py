@@ -6,21 +6,23 @@
 
 """NVFP4 KV cache for the CUDA Muse Glimmer export.
 
-Replaces every layer's BF16 ``RingKVCache`` / ``FlatKVCache`` with an NVFP4
-cache (see ``backends/cuda/triton/kernels/nvfp4_kv.py`` for the layout) and
-swaps the attention forward so that
+Replaces the full-attention (global) layers' BF16 ``FlatKVCache`` with an
+NVFP4 cache (see ``backends/cuda/triton/kernels/nvfp4_kv.py`` for the layout)
+and swaps their attention forward so that
 
   * K-norm + RoPE + NVFP4 quantization + cache store run as ONE fused kernel
     (``triton::nvfp4_kv_write``) straight from the K/V projection outputs
     (works for NVFP4 and BF16 projections alike: it only sees their outputs);
   * attention reads the NVFP4 cache directly (``triton::nvfp4_sdpa``): split-K
     decode, small-query split-K, chunked prefill; global (causal, kv_len
-    bounded) and sliding-window layers. K and V are decoded exactly to FP16
-    in registers; both products run on FP16 MMAs with FP32 accumulation.
+    bounded) and sliding-window layers. K and V are decoded exactly to BF16
+    in registers; both products run on BF16 MMAs with FP32 accumulation, the
+    probabilities rounded to BF16, as BF16 SDPA over the dequantized cache.
 
-Sliding-window layers keep the model's ring geometry (``RingKVCache``: slot
-``pos % capacity``); the kernel derives the dense ring mask's visibility from
-the absolute positions, so the ring capacity is the only geometry parameter.
+The sliding-window layers keep their BF16 ring caches and attention. The
+kernels also serve ring caches (slot ``pos % capacity``, the dense ring mask's
+visibility derived from the absolute positions), which this transformation
+does not install.
 
 Enabled by ``export_solo.py --kv-cache-dtype nvfp4``
 (``cuda_source_transformations(use_nvfp4_kv_cache=True)``).
@@ -152,17 +154,23 @@ def _nvfp4_kv_attention_forward(
 
 
 def check_nvfp4_kv_cache_supported(model: nn.Module) -> None:
-    """The unit global scale relies on the gainless K norm bounding K."""
+    """The unit global scale relies on the gainless K norm bounding the K of
+    the full-attention layers, which store NVFP4."""
     for layer in model.layers:
-        if not isinstance(layer.self_attn.k_norm, RMSNormNoWeight):
+        attn = layer.self_attn
+        if not attn.is_sliding and not isinstance(attn.k_norm, RMSNormNoWeight):
             raise ValueError("The NVFP4 KV cache requires the gainless QK norm")
 
 
 def install_nvfp4_kv_cache(model: nn.Module) -> None:
-    """Swap every layer to the NVFP4 KV cache (same lengths as the BF16 caches)."""
+    """Swap the full-attention layers to the NVFP4 KV cache (same lengths as
+    their BF16 caches); the sliding-window layers keep BF16."""
     check_nvfp4_kv_cache_supported(model)
+    n_swapped = 0
     for layer in model.layers:
         attn = layer.self_attn
+        if attn.is_sliding:
+            continue
         old = attn.kv_cache
         device = old.k_cache.device if old.k_cache.device.type != "meta" else "cpu"
         attn.kv_cache = NVFP4KVCache(
@@ -174,4 +182,8 @@ def install_nvfp4_kv_cache(model: nn.Module) -> None:
             device,
         )
         attn.forward = types.MethodType(_nvfp4_kv_attention_forward, attn)
-    print(f"[muse_glimmer cuda] NVFP4 KV cache: {len(model.layers)} layers")
+        n_swapped += 1
+    print(
+        f"[muse_glimmer cuda] NVFP4 KV cache: {n_swapped} full-attention layers "
+        f"(of {len(model.layers)})"
+    )

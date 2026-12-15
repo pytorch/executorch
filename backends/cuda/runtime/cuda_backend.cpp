@@ -88,8 +88,8 @@ constexpr char kSkipCopyOutputToCpuForMethod[] =
 constexpr char kUseSharedCudaStream[] = "use_shared_cuda_stream";
 
 constexpr char kEnableCudaGraphForMethod[] = "enable_cuda_graph_for_method";
+constexpr int kCudaGraphWarmupSteps = 3;
 constexpr char kWeightSharingAcrossMethods[] = "weight_sharing_across_methods";
-constexpr char kOffGraphKVInPlaceGrowth[] = "offgraph_kv_in_place_growth";
 } // anonymous namespace
 
 bool CudaGraphState::start_warmup() {
@@ -100,6 +100,54 @@ bool CudaGraphState::start_warmup() {
   warmup_remaining = kCudaGraphWarmupSteps;
   return true;
 }
+
+namespace {
+Error wait_for_previous_run(CudaDelegateHandle& handle, cudaStream_t stream) {
+  if (handle.last_run_done == nullptr) {
+    return Error::Ok;
+  }
+  const cudaError_t err = cudaStreamWaitEvent(stream, handle.last_run_done, 0);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    ET_LOG(
+        Error,
+        "Method '%s' cannot wait for its previous run: %s",
+        handle.method_name.c_str(),
+        cudaGetErrorString(err));
+    return Error::Internal;
+  }
+  return Error::Ok;
+}
+
+// Also after a failed run, whose work may still be queued.
+void record_run_done(CudaDelegateHandle& handle, cudaStream_t stream) {
+  cudaError_t err = cudaSuccess;
+  if (handle.last_run_done == nullptr) {
+    err =
+        cudaEventCreateWithFlags(&handle.last_run_done, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+      handle.last_run_done = nullptr;
+    }
+  }
+  if (err == cudaSuccess) {
+    err = cudaEventRecord(handle.last_run_done, stream);
+  }
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    // The next call cannot wait for this run without the event, so this call
+    // waits for it.
+    const cudaError_t synced = cudaStreamSynchronize(stream);
+    (void)cudaGetLastError();
+    ET_LOG(
+        Error,
+        "Method '%s' could not record the end of its run (%s), so it %s",
+        handle.method_name.c_str(),
+        cudaGetErrorString(err),
+        synced == cudaSuccess ? "waited for the run"
+                              : "may overlap its next call");
+  }
+}
+} // namespace
 
 // Advances the off-graph KV cache past a step's tokens. Every successful exit
 // of execute() ends here, and only those: a run that failed never wrote its
@@ -306,6 +354,9 @@ class ET_EXPERIMENTAL CudaBackend final
     LOAD_OPTIONAL_SYMBOL(
         extract_constants_map, AOTInductorModelContainerExtractConstantsMap);
     LOAD_OPTIONAL_SYMBOL(
+        extract_constants_map_entries,
+        AOTInductorModelContainerExtractConstantsMapEntries);
+    LOAD_OPTIONAL_SYMBOL(
         update_user_managed_constant_buffer_pairs,
         AOTInductorModelContainerUpdateUserManagedConstantBufferPairs);
 #undef LOAD_OPTIONAL_SYMBOL
@@ -363,14 +414,6 @@ class ET_EXPERIMENTAL CudaBackend final
               Error,
               "Option %s must be a boolean.",
               kWeightSharingAcrossMethods);
-          return Error::InvalidArgument;
-        }
-      } else if (std::strcmp(option.key, kOffGraphKVInPlaceGrowth) == 0) {
-        if (auto* val = std::get_if<bool>(&option.value)) {
-          offgraph_kv_in_place_growth_.store(*val, std::memory_order_relaxed);
-        } else {
-          ET_LOG(
-              Error, "Option %s must be a boolean.", kOffGraphKVInPlaceGrowth);
           return Error::InvalidArgument;
         }
       } else if (std::strcmp(option.key, kEnableCudaGraphForMethod) == 0) {
@@ -570,6 +613,7 @@ class ET_EXPERIMENTAL CudaBackend final
         handle->create_with_device(&container_handle, 1, "cuda", nullptr));
 
     ET_LOG(Info, "container_handle = %p", container_handle);
+    ET_CUDA_CHECK_OR_RETURN_ERROR(cudaGetDevice(&handle->run_device));
 
     handle->container_handle = container_handle;
     if (has_fqn_weights) {
@@ -592,11 +636,8 @@ class ET_EXPERIMENTAL CudaBackend final
     const char* cache_key =
         resolved_cache_key->empty() ? nullptr : resolved_cache_key->c_str();
     if (cache_key != nullptr) {
-      ET_CHECK_OK_OR_RETURN_ERROR(attach_offgraph_kv_cache(
-          *handle,
-          cache_key,
-          kv_step_width,
-          offgraph_kv_in_place_growth_.load(std::memory_order_relaxed)));
+      ET_CHECK_OK_OR_RETURN_ERROR(
+          attach_offgraph_kv_cache(*handle, cache_key, kv_step_width));
     }
 #endif
     const auto needs_offgraph_kv = requires_offgraph_kv_storage(*handle);
@@ -646,11 +687,12 @@ class ET_EXPERIMENTAL CudaBackend final
         handle->get_cuda_stream(),
         method_name.c_str());
 
+    handle->host_constants = cuda::describe_host_constants(*handle);
+
     // Initialize CUDA graph state if enabled for this method. Not on a device
     // without memory pools, where the method runs without a graph.
     if (should_use_cuda_graph_for_method(method_name)) {
-      const std::string host_constants = describe_host_constants(handle);
-      if (!host_constants.empty()) {
+      if (!handle->host_constants.empty()) {
         // A graph records only the device work of the capture call. Host code,
         // such as the choice of a torch.cond branch on a flag in host memory,
         // would be fixed at its value from that call.
@@ -659,7 +701,7 @@ class ET_EXPERIMENTAL CudaBackend final
             "CUDA graph requested for method '%s', but %s; running without a "
             "CUDA graph",
             method_name.c_str(),
-            host_constants.c_str());
+            handle->host_constants.c_str());
       } else if (handle->cuda_graph_state.start_warmup()) {
         ET_LOG(
             Info,
@@ -714,20 +756,173 @@ class ET_EXPERIMENTAL CudaBackend final
         NotSupported,
         "CUDA graph is not supported together with a caller-provided CUDA stream.");
 
+    // A run inside a capture that already failed fails too, and its first
+    // allocation would abort the process. Without the single-threaded entry
+    // point every call uses run(), whose completion event a capture would take
+    // into the graph, which breaks every later call of this method, so a call
+    // inside a capture that this backend did not start is refused then.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    const auto query_capture = [&]() {
+      const cudaError_t err = cudaStreamIsCapturing(
+          caller_stream.value_or(handle->get_cuda_stream()), &capture);
+      if (err != cudaSuccess) {
+        // Cleared, or the next launch check would report it.
+        (void)cudaGetLastError();
+        ET_LOG(
+            Error,
+            "Method '%s' cannot run: its CUDA graph capture query failed: %s",
+            handle->method_name.c_str(),
+            cudaGetErrorString(err));
+        return Error::Internal;
+      }
+      return Error::Ok;
+    };
+
+    // The method's container, event and memory are on the device it was
+    // loaded on, so the call borrows that device and gives the caller's back
+    // on return. cudaStreamPerThread names a stream of the current device, so
+    // it is queried on both devices.
+    int caller_device = -1;
+    ET_CUDA_CHECK_OR_RETURN_ERROR(cudaGetDevice(&caller_device));
+    ET_CHECK_OK_OR_RETURN_ERROR(query_capture());
+    const auto device_guard =
+        executorch::extension::cuda::CUDAGuard::create(handle->run_device);
+    ET_CHECK_OK_OR_RETURN_ERROR(device_guard.error());
+    if (capture == cudaStreamCaptureStatusNone &&
+        caller_device != handle->run_device) {
+      ET_CHECK_OK_OR_RETURN_ERROR(query_capture());
+    }
+    ET_CHECK_OR_RETURN_ERROR(
+        capture != cudaStreamCaptureStatusInvalidated,
+        Internal,
+        "Method '%s' cannot run: the CUDA graph capture on its stream has "
+        "already failed",
+        handle->method_name.c_str());
+    // A caller captures on a stream of its current device. The method's
+    // kernels cannot be launched there, and the failed launch would end the
+    // capture.
+    ET_CHECK_OR_RETURN_ERROR(
+        capture == cudaStreamCaptureStatusNone ||
+            caller_device == handle->run_device,
+        NotSupported,
+        "Method '%s' was loaded on CUDA device %d, and cannot run inside a "
+        "CUDA graph capture while device %d is current",
+        handle->method_name.c_str(),
+        handle->run_device,
+        caller_device);
+    ET_CHECK_OR_RETURN_ERROR(
+        capture == cudaStreamCaptureStatusNone ||
+            handle->run_single_threaded != nullptr,
+        NotSupported,
+        "Method '%s' cannot run inside a CUDA graph capture: its AOTI library "
+        "has no single-threaded entry point. Re-export it with a newer torch",
+        handle->method_name.c_str());
+    // The capture would take the cache's step event into its graph, which
+    // fails the next step, and a growth of the cache would free memory the
+    // graph still reads.
+    ET_CHECK_OR_RETURN_ERROR(
+        capture == cudaStreamCaptureStatusNone || handle->kv_cache == nullptr,
+        NotSupported,
+        "Method '%s' cannot run inside a CUDA graph capture this backend did "
+        "not start: it uses an off-graph key/value cache",
+        handle->method_name.c_str());
+    // Its replay ends with a stream sync, which would end the capture, and its
+    // own capture step cannot begin inside one.
+    ET_CHECK_OR_RETURN_ERROR(
+        capture == cudaStreamCaptureStatusNone ||
+            handle->cuda_graph_state.phase == CudaGraphPhase::Disabled,
+        NotSupported,
+        "Method '%s' cannot run inside a CUDA graph capture this backend did "
+        "not start: it uses a CUDA graph of its own",
+        handle->method_name.c_str());
+    // Without memory pools the allocator refuses to allocate inside a capture,
+    // and AOTI's first allocation would then abort the process.
+    ET_CHECK_OR_RETURN_ERROR(
+        capture == cudaStreamCaptureStatusNone ||
+            CudaAllocator::memory_pools_supported(handle->run_device),
+        NotSupported,
+        "Method '%s' cannot run inside a CUDA graph capture: CUDA device %d "
+        "has no memory pools",
+        handle->method_name.c_str(),
+        handle->run_device);
+    ET_CHECK_OR_RETURN_ERROR(
+        capture == cudaStreamCaptureStatusNone || handle->has_run,
+        NotSupported,
+        "Method '%s' cannot run inside a CUDA graph capture before a call has "
+        "succeeded outside one",
+        handle->method_name.c_str());
+    // The graph would keep host work, such as a torch.cond branch chosen on a
+    // flag in host memory, at its value from this call, as for init's graph.
+    ET_CHECK_OR_RETURN_ERROR(
+        capture == cudaStreamCaptureStatusNone ||
+            handle->host_constants.empty(),
+        NotSupported,
+        "Method '%s' cannot run inside a CUDA graph capture: %s",
+        handle->method_name.c_str(),
+        handle->host_constants.c_str());
+
+    // A launch on a stream of another device fails with a CUDA error that does
+    // not name the mismatch. During a capture the device check above covers
+    // it, and cudaStreamGetDevice would end the capture. That call came in
+    // CUDA 12.8, so a CUDA 12 build may load a runtime without it.
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    if (caller_stream && capture == cudaStreamCaptureStatusNone) {
+      int stream_device = -1;
+      const cudaError_t err =
+          cudaStreamGetDevice(*caller_stream, &stream_device);
+      if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        ET_LOG(
+            Error,
+            "Method '%s' cannot run: the device of its CUDA stream could not "
+            "be found: %s",
+            handle->method_name.c_str(),
+            cudaGetErrorString(err));
+        return Error::Internal;
+      }
+      ET_CHECK_OR_RETURN_ERROR(
+          stream_device == handle->run_device,
+          NotSupported,
+          "Method '%s' was loaded on CUDA device %d, and cannot run on a "
+          "stream of device %d",
+          handle->method_name.c_str(),
+          handle->run_device,
+          stream_device);
+    }
+#endif
+
     // Snapshot the prior selection with peek, not get, so the restore is exact.
     std::optional<cudaStream_t> prev_stream;
     if (caller_stream) {
-      prev_stream = peekCurrentCUDAStream(0);
+      prev_stream = peekCurrentCUDAStream(handle->run_device);
     }
-    setCurrentCUDAStream(caller_stream.value_or(handle->get_cuda_stream()), 0);
+    const cudaStream_t run_stream =
+        caller_stream.value_or(handle->get_cuda_stream());
+    // Installed for the method's device, where the allocator and the shims
+    // look it up.
+    setCurrentCUDAStream(run_stream, handle->run_device);
     executorch::backends::aoti::ScopeGuard restore_stream([&]() noexcept {
       if (!caller_stream) {
         return;
       }
       if (prev_stream) {
-        setCurrentCUDAStream(*prev_stream, 0);
+        setCurrentCUDAStream(*prev_stream, handle->run_device);
       } else {
-        clearCurrentCUDAStream(0);
+        clearCurrentCUDAStream(handle->run_device);
+      }
+    });
+
+    // Inside a capture the event can be neither waited for nor recorded: a
+    // recorded event would belong to the graph and fail later waits, as run()'s
+    // own event does. The capture orders the call on its stream instead. The
+    // wait is made even on the same stream handle, since cudaStreamPerThread
+    // names another stream on each thread.
+    if (capture == cudaStreamCaptureStatusNone) {
+      ET_CHECK_OK_OR_RETURN_ERROR(wait_for_previous_run(*handle, run_stream));
+    }
+    executorch::backends::aoti::ScopeGuard record_run([&]() noexcept {
+      if (capture == cudaStreamCaptureStatusNone) {
+        record_run_done(*handle, run_stream);
       }
     });
 
@@ -802,6 +997,16 @@ class ET_EXPERIMENTAL CudaBackend final
     // the step is driven from here rather than by the runner.
     int64_t kv_step_width = 0;
 #if defined(EXECUTORCH_BUILD_EXTENSION_LLM)
+    bool kv_prepared = false;
+    executorch::backends::aoti::ScopeGuard abort_kv_step([&]() noexcept {
+      if (kv_prepared) {
+        const Error error = handle->kv_cache->abort_step();
+        ET_CHECK_OR_LOG_ERROR(
+            error == Error::Ok,
+            "offgraph_kv: failed to abort prepared forward");
+        (void)error;
+      }
+    });
     if (handle->kv_cache != nullptr) {
       const auto step_width = read_offgraph_kv_step_width(
           handle->kv_step_width, Span<EValue*>(args.data(), n_inputs));
@@ -809,20 +1014,31 @@ class ET_EXPERIMENTAL CudaBackend final
       kv_step_width = step_width.get();
       // Growth is ordered on the stream this step runs on, which was just
       // installed as current above.
-      const Result<cudaStream_t> step_stream = getCurrentCUDAStream(0);
+      const Result<cudaStream_t> step_stream =
+          getCurrentCUDAStream(handle->run_device);
       ET_CHECK_OK_OR_RETURN_ERROR(step_stream.error());
       ET_CHECK_OK_OR_RETURN_ERROR(
           handle->kv_cache->prepare_step(kv_step_width, step_stream.get()));
+      kv_prepared = true;
       ET_CHECK_OK_OR_RETURN_ERROR(handle->kv_cache->rebind_for_execute(handle));
     }
 #endif
     ET_CHECK_OK_OR_RETURN_ERROR(mutable_state_rebind_for_execute(handle));
+    const auto commit_kv_step = [&]() {
+      const Error error = commit_offgraph_kv_step(handle, kv_step_width);
+#if defined(EXECUTORCH_BUILD_EXTENSION_LLM)
+      if (error == Error::Ok) {
+        kv_prepared = false;
+      }
+#endif
+      return error;
+    };
 
     // ---------------------------------------------------------------
     // CUDA graph REPLAY path — skip all tensor setup and just replay
     // ---------------------------------------------------------------
     if (handle->cuda_graph_state.phase == CudaGraphPhase::Replay) {
-      Result<cudaStream_t> csr = getCurrentCUDAStream(0);
+      Result<cudaStream_t> csr = getCurrentCUDAStream(handle->run_device);
       ET_CHECK_OK_OR_RETURN_ERROR(csr.error());
       cudaStream_t cs = csr.get();
 
@@ -865,12 +1081,9 @@ class ET_EXPERIMENTAL CudaBackend final
           Internal,
           "cudaGraphLaunch failed: %s",
           cudaGetErrorString(gerr));
+      ++handle->cuda_graph_state.metrics.replays;
 
-      // Copy outputs from static buffers into the planned GPU ET buffers (D2D).
-      // Like an eager run, the replay returns with its work still queued: a
-      // consumer on this stream is ordered behind it, and a host read goes
-      // through a copy that synchronizes, so the host can queue the next
-      // method (a device sampler, say) while the graph runs.
+      // Copy outputs from static buffers into the planned GPU ET buffers (D2D)
       for (size_t i = 0; i < n_outputs; i++) {
         auto* et_output = &(args[i + n_inputs]->toTensor());
         ET_CUDA_CHECK_OR_RETURN_ERROR(cudaMemcpyAsync(
@@ -880,8 +1093,9 @@ class ET_EXPERIMENTAL CudaBackend final
             cudaMemcpyDeviceToDevice,
             cs));
       }
+      ET_CUDA_CHECK_OR_RETURN_ERROR(cudaStreamSynchronize(cs));
 
-      return commit_offgraph_kv_step(handle, kv_step_width);
+      return commit_kv_step();
     }
 
     const bool is_capture_step =
@@ -891,6 +1105,7 @@ class ET_EXPERIMENTAL CudaBackend final
     Error error = run_once(
         handle, args, n_inputs, n_outputs, is_capture_step, graph_launched);
     if (error != Error::Ok && is_capture_step && !graph_launched) {
+      ++handle->cuda_graph_state.metrics.capture_failures;
       // A capture records kernels without running them, so until the new graph
       // runs, the inputs and any state the program updates are untouched. A
       // program that keeps state in host memory, where host code does run
@@ -911,7 +1126,8 @@ class ET_EXPERIMENTAL CudaBackend final
           graph_launched);
     }
     ET_CHECK_OK_OR_RETURN_ERROR(error);
-    return commit_offgraph_kv_step(handle, kv_step_width);
+    handle->has_run = true;
+    return commit_kv_step();
   }
 
   void destroy(DelegateHandle* handle_) const override {
@@ -949,6 +1165,9 @@ class ET_EXPERIMENTAL CudaBackend final
           remove_error.message().c_str());
     }
 
+    if (handle->last_run_done != nullptr) {
+      (void)cudaEventDestroy(handle->last_run_done);
+    }
     delete handle;
 
     // The allocator lets the device pool keep freed memory so that repeated
@@ -976,29 +1195,6 @@ class ET_EXPERIMENTAL CudaBackend final
   }
 
  private:
-  // Names a constant of the program in host memory, or says that the
-  // constants could not be listed, since unknown counts as host memory.
-  // Empty when every constant is on the device.
-  static std::string describe_host_constants(cuda::CudaDelegateHandle* handle) {
-    const char* unlisted = "its constants could not be listed";
-    if (handle->extract_constants_map == nullptr) {
-      return unlisted;
-    }
-    std::unordered_map<std::string, AtenTensorHandle> constants;
-    if (handle->extract_constants_map(
-            handle->container_handle,
-            reinterpret_cast<AOTInductorConstantMapHandle>(&constants),
-            /*use_inactive=*/false) != Error::Ok) {
-      return unlisted;
-    }
-    for (const auto& [fqn, tensor] : constants) {
-      if (reinterpret_cast<SlimTensor*>(tensor)->is_cpu()) {
-        return "constant '" + fqn + "' is in host memory";
-      }
-    }
-    return "";
-  }
-
   // Runs the program once. On the capture step it captures the CUDA graph
   // instead, then launches it once, and sets graph_launched once that launch
   // is queued.
@@ -1182,7 +1378,8 @@ class ET_EXPERIMENTAL CudaBackend final
     // Run the AOTI container.
     // NOTE: run() steals input handles (RAII wraps them at the start of
     // run_impl) and may replace output handles with its own.
-    Result<cudaStream_t> cuda_stream_ret = getCurrentCUDAStream(0);
+    Result<cudaStream_t> cuda_stream_ret =
+        getCurrentCUDAStream(handle->run_device);
     ET_CHECK_OK_OR_RETURN_ERROR(cuda_stream_ret.error());
     cudaStream_t cuda_stream = cuda_stream_ret.get();
 
@@ -1203,9 +1400,7 @@ class ET_EXPERIMENTAL CudaBackend final
       end_capture_guard.arm(cuda_stream);
     }
 
-    const auto run =
-        handle->cuda_graph_state.phase != CudaGraphPhase::Disabled &&
-            handle->run_single_threaded != nullptr
+    const auto run = handle->run_single_threaded != nullptr
         ? handle->run_single_threaded
         : handle->run;
     AOTIRuntimeError error =
@@ -1233,14 +1428,10 @@ class ET_EXPERIMENTAL CudaBackend final
       if (is_capture_step) {
         ET_LOG(
             Info,
-            "AOTInductorModelContainerRun failed during CUDA graph capture "
-            "with error code %d",
+            "The AOTI run failed during CUDA graph capture with error code %d",
             error);
       } else {
-        ET_LOG(
-            Error,
-            "AOTInductorModelContainerRun failed with error code %d",
-            error);
+        ET_LOG(Error, "The AOTI run failed with error code %d", error);
       }
       return Error::Internal;
     }
@@ -1312,6 +1503,7 @@ class ET_EXPERIMENTAL CudaBackend final
       }
 
       handle->cuda_graph_state.phase = CudaGraphPhase::Replay;
+      ++handle->cuda_graph_state.metrics.captures;
       ET_LOG(
           Info,
           "CUDA graph: captured and instantiated for '%s'",
@@ -1324,6 +1516,7 @@ class ET_EXPERIMENTAL CudaBackend final
           Internal,
           "cudaGraphLaunch (first replay) failed: %s",
           cudaGetErrorString(gerr));
+      ++handle->cuda_graph_state.metrics.replays;
       graph_launched = true;
       handle->cuda_graph_state.note_graph_allocations();
 
@@ -1409,10 +1602,6 @@ class ET_EXPERIMENTAL CudaBackend final
   // Toggled by the kWeightSharingAcrossMethods runtime backend option. Default
   // OFF; versioned FQN artifacts do not consult this option.
   std::atomic<bool> weight_sharing_across_methods_{false};
-
-  // The kOffGraphKVInPlaceGrowth runtime backend option, handed to the
-  // off-graph KV cache when a program attaches to it. Default ON.
-  std::atomic<bool> offgraph_kv_in_place_growth_{true};
 
   // Delegates alive right now. The device memory pool is shared, so it can only
   // be released once none of them are left.

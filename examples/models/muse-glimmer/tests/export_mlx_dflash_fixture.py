@@ -29,7 +29,10 @@ from executorch.examples.models.muse_glimmer.model.dflash_model import (
 from executorch.examples.models.muse_glimmer.model.model import (
     MuseGlimmerConfig,
     MuseGlimmerModel,
-    RMSNorm,
+)
+from executorch.examples.models.muse_glimmer.tests.dflash_controlled_fixture import (
+    initialize_controlled_weights,
+    RejectByAnchor,
 )
 from executorch.examples.models.muse_glimmer.tests.generate_dflash_gguf_fixture import (
     write_dflash_gguf,
@@ -248,44 +251,6 @@ class RejectAt(torch.nn.Module):
         positions = torch.arange(candidate_ids.shape[1], device=candidate_ids.device)
         reject = (positions[None, :, None] == self.step) & (candidate_ids == 8)
         return scores + reject[:, :, None].float() * 100
-
-
-class RejectByAnchor(torch.nn.Module):
-    def __init__(self, selector):
-        super().__init__()
-        self.selector = selector
-
-    def forward(self, candidate_ids, unary_logits, hidden_states, anchor_token_ids):
-        scores = self.selector(
-            candidate_ids, unary_logits, hidden_states, anchor_token_ids
-        )
-        steps = torch.arange(candidate_ids.shape[1], device=candidate_ids.device)
-        anchors = anchor_token_ids[:, None]
-        selected = torch.where(steps[None] < anchors * 2 - 13, anchors, 15 - anchors)
-        return (
-            scores + (candidate_ids == selected[:, :, None])[:, :, None].float() * 100
-        )
-
-
-def initialize_controlled_weights(target, draft, owner_sensitive):
-    with torch.no_grad():
-        for model in (target, draft):
-            for parameter in model.parameters():
-                parameter.zero_()
-            for module in model.modules():
-                if isinstance(module, RMSNorm):
-                    module.weight.fill_(1)
-        target.embed_tokens.weight.fill_(1)
-        target.lm_head.weight[7].fill_(1)
-        target.lm_head.weight[8].fill_(63 / 64)
-        target.lm_head.weight[9].fill_(31 / 32)
-        if owner_sensitive:
-            target.embed_tokens.weight[7, 0] = 2
-            target.embed_tokens.weight[8, 1] = 2
-            target.lm_head.weight.zero_()
-            target.lm_head.weight[7, 0] = 32
-            target.lm_head.weight[8, 1] = 31
-            target.lm_head.weight[9, 2] = 30
 
 
 def initialize_routing_weights(target, draft):

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <string>
 #include <unordered_set>
 
 namespace executorch::backends::webgpu::passes {
@@ -87,8 +88,7 @@ void resize_qkv_bk64(WebGPUGraph& graph, const QkvBk64ResizeContext& context) {
       kQkvFusedWidth,
       0u,
       0u};
-  wgpuQueueWriteBuffer(
-      graph.queue(), context.params_buffer, 0, &params, sizeof(params));
+  graph.write_params(context.params_buffer, 0, &params, sizeof(params));
 
   const bool use_fused = is_qkv_bk64_live_m(m);
   auto& fused = graph.dispatch_at(context.fused_dispatch);
@@ -108,23 +108,23 @@ void resize_qkv_bk64(WebGPUGraph& graph, const QkvBk64ResizeContext& context) {
       }
     }
   } else {
-    // The separate projections' own resize hooks are registered before this
-    // one (Phase 3 processes each Q/K/V member before this fusion's combined
-    // hook) and unconditionally restore their live grids, so this hook
-    // normally has nothing to do here. That ordering isn't enforced by the
-    // type system, so fail loud rather than silently drop Q/K/V outputs if a
-    // future change ever violates it.
+    // Each member's own resize hook runs before this one and re-selects a
+    // route for the live M. Catch a member that did not, e.g. after a fused-M
+    // resize zeroed all of its dispatches.
     for (size_t member = 0; member < context.separate_begin.size(); member++) {
+      bool any_live = false;
       for (size_t i = context.separate_begin[member];
            i < context.separate_end[member];
            i++) {
         const auto& dispatch = graph.dispatch_at(i);
-        if (dispatch.workgroup_count_x == 0u ||
-            dispatch.workgroup_count_y == 0u) {
-          throw std::runtime_error(
-              "linear_q4gsw_bk64_qkv(resize): separate projection dispatch "
-              "was not restored before the QKV resize hook ran");
-        }
+        any_live |= dispatch.workgroup_count_x != 0u &&
+            dispatch.workgroup_count_y != 0u;
+      }
+      if (!any_live) {
+        throw std::runtime_error(
+            "linear_q4gsw_bk64_qkv(resize): Q/K/V member " +
+            std::to_string(member) +
+            " has no live dispatch at M=" + std::to_string(m));
       }
     }
   }
