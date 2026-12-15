@@ -10,6 +10,7 @@ from typing import ClassVar
 
 import torch
 from executorch.backends.arm.tosa.specification import TosaSpecification
+from torch.utils._python_dispatch import return_and_correct_aliasing
 
 
 class BlockSize(Enum):
@@ -252,3 +253,10 @@ class TosaMxTensor(torch.Tensor):
             f"TosaMxTensor(shape={tuple(self.shape)}, "
             f"type={self.mx_type.type_id}, device={self.device})"
         )
+
+
+@TosaMxTensor.implements(torch.ops.aten.detach.default)
+def _detach(func, types, args, kwargs):
+    value = args[0]
+    result = TosaMxTensor(value.payload.detach(), value.scales.detach(), value.mx_type)
+    return return_and_correct_aliasing(func, args, kwargs, result)

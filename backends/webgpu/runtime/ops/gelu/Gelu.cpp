@@ -109,8 +109,7 @@ void gelu_impl(WebGPUGraph& graph, const std::vector<int>& args) {
 
         GeluParams params = {};
         params.num_elements = num_elements;
-        wgpuQueueWriteBuffer(
-            g.queue(), params_buf, 0, &params, sizeof(GeluParams));
+        g.write_params(params_buf, 0, &params, sizeof(GeluParams));
 
         const uint32_t num_vec4_threads = utils::div_up(num_elements, 4u);
         const utils::WgCount resized_workgroup_count =

@@ -285,6 +285,15 @@ def define_common_targets(is_fbcode = False):
     )
 
     python_unittest(
+        name = "constant_inputs",
+        srcs = ["test_constant_inputs.py"],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/exir:constant_inputs",
+        ],
+    )
+
+    python_unittest(
         name = "common",
         srcs = [
             "test_common.py",

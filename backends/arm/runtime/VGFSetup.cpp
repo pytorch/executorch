@@ -15,6 +15,7 @@
 #include <executorch/backends/arm/runtime/VGFMutableAlias.h>
 #include <executorch/backends/arm/runtime/VGFSetup.h>
 #include <executorch/backends/arm/runtime/VGFShapeUtils.h>
+#include <executorch/backends/arm/runtime/VGFValidation.h>
 
 #include <executorch/runtime/platform/log.h>
 
@@ -527,7 +528,7 @@ static bool is_tensor_like_descriptor_type(VkDescriptorType descriptor_type) {
 
 static VkResult submit_and_wait_with_fence(
     VkDevice device,
-    VkQueue queue,
+    VgfRepr& repr,
     const VkSubmitInfo* submit_info) {
   VkFence fence = VK_NULL_HANDLE;
 
@@ -543,18 +544,22 @@ static VkResult submit_and_wait_with_fence(
     return result;
   }
 
-  result = vkQueueSubmit(queue, 1, submit_info, fence);
-  if (result != VK_SUCCESS) {
-    ET_LOG(Error, "Vulkan queue submit failed, error %d", result);
+  const VkResult submit_result = repr.submit_to_queue(submit_info, fence);
+  if (submit_result != VK_SUCCESS && submit_result != VK_ERROR_DEVICE_LOST) {
+    ET_LOG(Error, "Vulkan queue submit failed, error %d", submit_result);
     vkDestroyFence(device, fence, nullptr);
-    return result;
+    return submit_result;
   }
 
+  // Even a submit reporting device loss may have put the upload in flight.
   result = vkWaitForFences(
       device, 1, &fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
-
+  ET_CHECK_MSG(
+      result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST,
+      "Cannot free VGF upload resources while fence completion is unknown (%d)",
+      static_cast<int>(result));
   vkDestroyFence(device, fence, nullptr);
-  return result;
+  return submit_result == VK_ERROR_DEVICE_LOST ? submit_result : result;
 }
 
 static void record_image_layout_transition(
@@ -1582,7 +1587,7 @@ static bool allocate_resource_sampler(
 VkResult transition_image_layout(
     VkDevice device,
     VkCommandPool command_pool,
-    VkQueue queue,
+    VgfRepr& repr,
     VkImage image,
     VkImageLayout old_layout,
     VkImageLayout new_layout) {
@@ -1680,7 +1685,7 @@ VkResult transition_image_layout(
 
   // creates a temporary one-time command buffer, submits it once, waits, and
   // frees it immediately.
-  result = submit_and_wait_with_fence(device, queue, &submit_info);
+  result = submit_and_wait_with_fence(device, repr, &submit_info);
 
   vkFreeCommandBuffers(device, command_pool, 1, &command_buffer);
   return result;
@@ -1894,17 +1899,22 @@ bool VgfRepr::process_vgf(
     }
   }
 
+  const int segment_count = sequence_decoder->modelSequenceTableSize();
+  if (segment_count <= 0) {
+    ET_LOG(Error, "Expected at least one segment");
+    return false;
+  }
+  if (!validate_vgf_cross_table_references(
+          *sequence_decoder, *resource_decoder, *constant_decoder)) {
+    return false;
+  }
+
   // Parse the sequences in the VGF (there can be multiple segments).
   // Do not even walk decoder metadata unless Debug logging is compiled in.
   if constexpr (vgf_debug_logging_enabled()) {
     VGF_PROFILE_SCOPE(event_tracer, "VGF_INIT_DEBUG_PRINT_SEQUENCE");
 
     debug_print_sequence(sequence_decoder);
-  }
-  const int segment_count = sequence_decoder->modelSequenceTableSize();
-  if (segment_count <= 0) {
-    ET_LOG(Error, "Expected at least one segment");
-    return false;
   }
 
   // Extract modules
@@ -2895,7 +2905,7 @@ bool VgfRepr::process_vgf(
               result = transition_image_layout(
                   vk_device,
                   vk_command_pool,
-                  vk_queue,
+                  *this,
                   image,
                   VK_IMAGE_LAYOUT_UNDEFINED,
                   initial_layout);
@@ -3338,7 +3348,7 @@ bool VgfRepr::process_vgf(
               result = transition_image_layout(
                   vk_device,
                   vk_command_pool,
-                  vk_queue,
+                  *this,
                   image,
                   VK_IMAGE_LAYOUT_UNDEFINED,
                   initial_layout);
@@ -3545,10 +3555,6 @@ bool VgfRepr::process_vgf(
       vector<VkDataGraphPipelineConstantARM> constants;
       auto constant_indexes =
           sequence_decoder->getSegmentConstantIndexes(segment_id);
-      if (!segment.use_data_graph_pipeline && !constant_indexes.empty()) {
-        ET_LOG(Error, "Constants are not supported with compute segments");
-        return false;
-      }
       if (segment.use_data_graph_pipeline) {
         for (uint32_t i : constant_indexes) {
           auto mrt_i = constant_decoder->getConstantMrtIndex(i);
@@ -4715,6 +4721,46 @@ bool VgfRepr::is_import_active(size_t io_index) const {
       zero_copy_binding_states_[io_index].import_active;
 }
 
+VkResult VgfRepr::wait_for_pending_execute() {
+  if (!execute_submission_pending_) {
+    return VK_SUCCESS;
+  }
+  ET_CHECK_MSG(vk_execute_fence != VK_NULL_HANDLE, "Missing pending VGF fence");
+  const VkResult result = vkWaitForFences(
+      vk_device,
+      1,
+      &vk_execute_fence,
+      VK_TRUE,
+      std::numeric_limits<uint64_t>::max());
+  if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
+    execute_submission_pending_ = false;
+  }
+  return result;
+}
+
+VkResult VgfRepr::wait_for_completion_locked() {
+  if (vk_device == VK_NULL_HANDLE) {
+    return VK_SUCCESS;
+  }
+  const VkResult result = uses_shared_device() ? wait_for_pending_execute()
+                                               : vkDeviceWaitIdle(vk_device);
+  ET_CHECK_MSG(
+      result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST,
+      "Cannot release VGF resources while GPU completion is unknown (%d)",
+      static_cast<int>(result));
+  execute_submission_pending_ = false;
+  return result;
+}
+
+void VgfRepr::invalidate_on_device_loss(VkResult result) {
+  if (result == VK_ERROR_DEVICE_LOST) {
+    if (execute_submission_pending_) {
+      wait_for_completion_locked();
+    }
+    invalidate_execution_state();
+  }
+}
+
 bool VgfRepr::release_execution_zero_copy_imports() {
   bool has_imported_slot = false;
   for (size_t io_index = 0; io_index < zero_copy_import_manager_.slot_count();
@@ -4734,7 +4780,7 @@ bool VgfRepr::release_execution_zero_copy_imports() {
   // reference imported EValue storage. execute_vgf() normally waits on its
   // fence, but a failed wait can leave a submission outstanding.
   if (execute_submission_pending_) {
-    const VkResult wait_result = vkQueueWaitIdle(vk_queue);
+    const VkResult wait_result = wait_for_completion_locked();
 
     // Device loss is terminal for this representation, but Vulkan permits its
     // child objects to be destroyed. free_vgf() synchronously ends every
@@ -4747,17 +4793,6 @@ bool VgfRepr::release_execution_zero_copy_imports() {
       invalidate_execution_state();
       return false;
     }
-
-    // Any other failure leaves completion unknown. There is no safe way to
-    // return control while Vulkan may still reference caller-owned memory, so
-    // use a fail-stop path rather than leaking the lifetime obligation across
-    // BackendInterface::execute().
-    ET_CHECK_MSG(
-        wait_result == VK_SUCCESS,
-        "Cannot establish VGF queue completion while caller-owned zero-copy "
-        "memory is imported (vkQueueWaitIdle=%d)",
-        static_cast<int>(wait_result));
-    execute_submission_pending_ = false;
   }
 
   // From this point no submitted work can reference the imported resources.
@@ -4848,6 +4883,7 @@ bool VgfRepr::flush_boundary_bindings(
           Error,
           "Failed to query VGF execute fence before binding refresh, error %d",
           fence_status);
+      invalidate_on_device_loss(fence_status);
       return false;
     }
 
@@ -5376,40 +5412,37 @@ bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
     result = vkResetFences(vk_device, 1, &vk_execute_fence);
     if (result != VK_SUCCESS) {
       ET_LOG(Error, "VGF/VkFence reset failed, error %d", result);
+      invalidate_on_device_loss(result);
       return false;
     }
 
     // Submit + fence wait only; reset is above.
     VGF_STATS_TIME(submit_wait_ns);
-    result = vkQueueSubmit(vk_queue, 1, &submit, vk_execute_fence);
+    result = submit_to_queue(&submit, vk_execute_fence);
+    // A submit reporting device loss still counts as pending for lifetimes.
+    execute_submission_pending_ =
+        result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
     if (fused != nullptr) {
       fused->submit_result = result;
       fused->submitted = result == VK_SUCCESS;
     }
     if (result != VK_SUCCESS) {
-      ET_LOG(Error, "VGF/VkFence wait failed, error %d", result);
+      ET_LOG(Error, "VGF queue submit failed, error %d", result);
+      invalidate_on_device_loss(result);
       return false;
     }
-    execute_submission_pending_ = true;
 
-    result = vkWaitForFences(
-        vk_device,
-        1,
-        &vk_execute_fence,
-        VK_TRUE,
-        std::numeric_limits<uint64_t>::max());
+    result = wait_for_pending_execute();
     if (fused != nullptr) {
       fused->wait_result = result;
       fused->completed = result == VK_SUCCESS;
-    }
-    if (result == VK_SUCCESS) {
-      execute_submission_pending_ = false;
     }
   }
 
   if (result != VK_SUCCESS) {
     ET_LOG(
         Error, "VGF/VkCommandBuffer command submission or fence wait failed");
+    invalidate_on_device_loss(result);
     return false;
   }
 
@@ -5478,6 +5511,16 @@ void VgfRepr::invalidate_execution_state() {
   // execute is allowed to observe or reuse this torn-down representation.
   execution_valid_ = false;
   free_vgf();
+}
+
+VgfRepr::~VgfRepr() {
+  wait_for_completion_locked();
+  free_vgf();
+  if (vk_pipeline_cache != VK_NULL_HANDLE) {
+    // This cache is private to the representation.
+    vkDestroyPipelineCache(vk_device, vk_pipeline_cache, nullptr);
+    vk_pipeline_cache = VK_NULL_HANDLE;
+  }
 }
 
 void VgfRepr::free_vgf() {

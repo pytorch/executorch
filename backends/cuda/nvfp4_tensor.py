@@ -2,26 +2,39 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""CUDA NVFP4 weights: byte-packed E2M1 and N-major K16 E4M3 scales."""
+"""CUDA NVFP4 weights: byte-packed E2M1 and N-major K16 E4M3 scales.
+
+``act_dtype`` is the exact activation dtype every linear of the weight
+computes with; the weights are always the exact NVFP4 values:
+
+- ``nvfp4`` (default): activations quantized to NVFP4 (E2M1, one E4M3 scale
+  per 16 elements along K, one FP32 global scale per row: dynamic, or the
+  static ``act_per_tensor_scale``). Native FP4 tensor cores where they exist,
+  an exact emulation elsewhere.
+- ``bf16``: weight-only; activations keep the model's 16-bit dtype.
+"""
 
 import torch
 from torch._subclasses.fake_tensor import is_fake
-from torchao.prototype.mx_formats.kernels import f4_unpacked_to_f32, unpack_uint4
 from torchao.utils import TorchAOBaseTensor
 
+ACT_DTYPES = ("nvfp4", "bf16")
 
-def _act_scale_tensor(act, device):
-    """``act_per_tensor_scale`` as a checked float32 ``(1, 1)`` tensor."""
+
+def _act_scale_tensor(act, qdata):
+    """``act_per_tensor_scale`` as a checked float32 ``(1, 1)`` tensor: a
+    finite, positive, normal value (a subnormal scale's reciprocal
+    overflows)."""
+    f32 = torch.finfo(torch.float32)
     if not isinstance(act, torch.Tensor):
         # Checked on the host, so meta and fake weights are checked too
         # and nothing is read back from the device.
-        f32 = torch.finfo(torch.float32)
         if not f32.tiny <= act <= f32.max:
             raise ValueError(
                 "CUDA NVFP4 act_per_tensor_scale must be finite and positive"
             )
-        act = torch.tensor(act, dtype=torch.float32, device=device)
-    elif act.numel() != 1 or act.dtype != torch.float32 or act.device != device:
+        act = qdata.new_full((), act, dtype=torch.float32)
+    elif act.numel() != 1 or act.dtype != torch.float32 or act.device != qdata.device:
         raise ValueError(
             "CUDA NVFP4 act_per_tensor_scale must be a scalar or a "
             "one-element float32 tensor on the weight's device"
@@ -30,10 +43,108 @@ def _act_scale_tensor(act, device):
     elif (
         act.device.type != "meta"
         and not is_fake(act)
-        and not bool((torch.isfinite(act) & (act > 0)).all())
+        and not bool(((act >= f32.tiny) & (act <= f32.max)).all())
     ):
         raise ValueError("CUDA NVFP4 act_per_tensor_scale must be finite and positive")
     return act.reshape(1, 1).contiguous()
+
+
+# Global scales the kernels decode exactly: their ``e4m3 / gs`` (a
+# reciprocal and one Markstein correction, the soft-decode path on
+# 2**14-prescaled scales) equals IEEE division for gs in [2**-105, 2**126);
+# one binade of margin on each side.
+NVFP4_GLOBAL_SCALE_MIN = 2.0**-104
+NVFP4_GLOBAL_SCALE_MAX = 2.0**125
+
+
+def _global_scale_tensor(gs, qdata):
+    """``global_scale`` as float32 ``(1, 1)`` (one value) or ``(N,)`` (per
+    output row, after fusing weights with different scales), each value in
+    [``NVFP4_GLOBAL_SCALE_MIN``, ``NVFP4_GLOBAL_SCALE_MAX``]."""
+    message = (
+        "CUDA NVFP4 global_scale must lie in [2**-104, 2**125], where the "
+        "kernels' e4m3 / gs decode is exact"
+    )
+    if not isinstance(gs, torch.Tensor):
+        # Checked on the host, so meta and fake weights are checked too.
+        if not NVFP4_GLOBAL_SCALE_MIN <= float(gs) <= NVFP4_GLOBAL_SCALE_MAX:
+            raise ValueError(message)
+        gs = qdata.new_full((), float(gs), dtype=torch.float32)
+    elif (
+        gs.device.type != "meta"
+        and not is_fake(gs)
+        and gs.dtype == torch.float32
+        and not bool(
+            ((gs >= NVFP4_GLOBAL_SCALE_MIN) & (gs <= NVFP4_GLOBAL_SCALE_MAX)).all()
+        )
+    ):
+        raise ValueError(message)
+    if (
+        gs.dtype != torch.float32
+        or gs.device != qdata.device
+        or gs.numel() not in (1, qdata.shape[0])
+    ):
+        raise ValueError(
+            "CUDA NVFP4 global_scale must be float32 on the weight's device with "
+            "one or N values"
+        )
+    return gs.reshape((1, 1) if gs.numel() == 1 else (-1,)).contiguous()
+
+
+def nvfp4_block_scale_reference(amax, gs, training=None):
+    """NVFP4 block scales as the kernels' ``_nvfp4_block_scale``, as a
+    ``float8_e4m3fn`` tensor (``.view(torch.uint8)``: the bytes, ``.float()``:
+    the values): ``e4m3(clamp((amax * float32(1/6)) * gs, 0, 448))``, the
+    fake-quant reference as it runs on CUDA, or with ``training`` (default:
+    ``ET_CUDA_NVFP4_SCALE_CONVENTION=training``)
+    ``e4m3(clamp((amax * gs) * float32(1/6), 2**-9, 448))``."""
+    if training is None:
+        import os
+
+        training = os.environ.get("ET_CUDA_NVFP4_SCALE_CONVENTION", "qat") == "training"
+    sixth = torch.tensor(1 / 6, dtype=torch.float32, device=amax.device)
+    if training:
+        raw = ((amax.float() * gs) * sixth).clamp(2**-9, 448)
+    else:
+        raw = ((amax.float() * sixth) * gs).clamp(0, 448)
+    return raw.to(torch.float8_e4m3fn)
+
+
+def nvfp4_quantize_activation_reference(x, act_scale=None, training=None):
+    """Torch NVFP4 activation quantizer with the kernels' semantics: ``(codes
+    [M, K/2], E4M3 scale bytes [M, K/16], g [M])``. NaN counts as 0. The
+    global scale ``gs`` is ``1 / act_scale`` (static) or ``(1 / max(row_amax,
+    1e-12)) * 2688`` (an Inf amax counts as FLT_MAX, as the reference's
+    ``nan_to_num``), block scales ``bs`` are ``nvfp4_block_scale_reference``,
+    codes ``rtne_e2m1(x * (gs / bs))`` saturating at 6 (+0 where ``bs`` is 0),
+    and ``g = 1 / gs`` is the decode multiplier. Every division has a tensor
+    divisor: CUDA divides by a Python scalar as a multiply by its rounded
+    reciprocal, not the kernels' IEEE division."""
+    m, k = x.shape
+    x = x.float()
+    blocks = torch.where(x.isnan(), 0.0, x).reshape(m, k // 16, 16)
+    block_max = blocks.abs().amax(2)
+    one = torch.ones_like(block_max[:, :1])
+    if act_scale is None:
+        amax = block_max.amax(1, keepdim=True)
+        amax = amax.clamp(1e-12, torch.finfo(torch.float32).max)
+        gs = (one / amax) * 2688.0
+    else:
+        gs = one / act_scale.float().reshape(1, 1)
+    sf = nvfp4_block_scale_reference(block_max, gs, training)
+    sf32 = sf.float()
+    nz = sf32 != 0
+    multiplier = gs / torch.where(nz, sf32, 1.0)
+    v = torch.where(nz[:, :, None], blocks * multiplier[:, :, None], 0.0)
+    a = v.abs()
+    codes = sum(
+        (a > t) if strict else (a >= t)
+        for t, strict in zip((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0), (1, 0) * 4)
+    )
+    codes = torch.where(v.isnan(), 0, codes | (v.signbit().long() << 3))
+    codes = codes.reshape(m, k).to(torch.uint8)
+    g = (one / gs).reshape(m)
+    return codes[:, ::2] | (codes[:, 1::2] << 4), sf.view(torch.uint8), g
 
 
 class CudaNVFP4Tensor(TorchAOBaseTensor):
@@ -47,12 +158,22 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
     every call. ``act_per_tensor_scale``, the optional static activation
     global scale, is likewise a float32 ``(1, 1)`` tensor: kernels read it from
     memory, so layers with different scales share compiled kernels and tuning.
-    Its value keeps the ``ExportableNVFP4Tensor`` convention, the ModelOpt/GGUF
+    Its value keeps the ``ExportableNVFP4Tensor`` convention, the ModelOpt
     ``input_scale`` ``amax / (6 * 448)`` (not its reciprocal); ``None`` means
     activations are scaled dynamically per row.
 
+    ``global_scale``, optional, is the quantizer's weight global scale ``gs``
+    (float32 ``(1, 1)``, or ``(N,)`` per row after fusing weights with
+    different scales; ``per_tensor_scale`` is ``1 / gs``). With it, every path
+    that produces 16-bit weight values decodes ``e2m1 * (e4m3 / gs)`` with
+    the block factor an IEEE division, the order fake-quantized checkpoints
+    were produced in, so their BF16 weights decode back bit-exactly; without
+    it ``e2m1 * (e4m3 * per_tensor_scale)``. Kernels that keep ``e2m1 * e4m3``
+    exact and scale the FP32 accumulator use ``per_tensor_scale`` either way.
+
     ``unit_scale`` asserts two facts kernels may rely on: ``per_tensor_scale``
-    is 1, so the global-scale multiply can be skipped, and every scale byte is
+    is 1 and ``global_scale`` is None or 1, so the global-scale multiply can
+    be skipped, and every scale byte is
     below 0x7F, a non-negative finite E4M3 value, so each E2M1 x E4M3 product
     is finite with at most 6 significant bits and exact in BF16 without
     rounding. ``from_exportable`` sets it from the values; the constructor
@@ -64,8 +185,9 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
         "block_size",
         "orig_dtype",
         "unit_scale",
+        "act_dtype",
     ]
-    optional_tensor_data_names = ["act_per_tensor_scale"]
+    optional_tensor_data_names = ["act_per_tensor_scale", "global_scale"]
 
     def __new__(
         cls,
@@ -75,7 +197,9 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
         block_size=16,
         orig_dtype=torch.bfloat16,
         unit_scale=False,
+        act_dtype="nvfp4",
         act_per_tensor_scale=None,
+        global_scale=None,
     ):
         if qdata.dtype != torch.uint8 or qdata.ndim != 2 or block_size != 16:
             raise ValueError(
@@ -88,6 +212,8 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             raise ValueError("CUDA NVFP4 scale shape must be (N, K/16) uint8")
         if not orig_dtype.is_floating_point:
             raise ValueError("NVFP4 output dtype must be floating point")
+        if act_dtype not in ACT_DTYPES:
+            raise ValueError(f"CUDA NVFP4 act_dtype must be one of {ACT_DTYPES}")
         if per_tensor_scale.numel() not in (1, n):
             raise ValueError(
                 "CUDA NVFP4 per_tensor_scale must be scalar or have N values"
@@ -97,7 +223,9 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
         if scale.device != qdata.device or per_tensor_scale.device != qdata.device:
             raise ValueError("CUDA NVFP4 fields must be on one device")
         if act_per_tensor_scale is not None:
-            act_per_tensor_scale = _act_scale_tensor(act_per_tensor_scale, qdata.device)
+            act_per_tensor_scale = _act_scale_tensor(act_per_tensor_scale, qdata)
+        if global_scale is not None:
+            global_scale = _global_scale_tensor(global_scale, qdata)
         qdata, scale = qdata.contiguous(), scale.contiguous()
         per_tensor_scale = per_tensor_scale.reshape(
             (1, 1) if per_tensor_scale.numel() == 1 else (-1,)
@@ -112,13 +240,25 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
         obj.qdata, obj.scale, obj.per_tensor_scale = qdata, scale, per_tensor_scale
         obj.block_size, obj.orig_dtype = block_size, orig_dtype
         obj.unit_scale, obj.act_per_tensor_scale = unit_scale, act_per_tensor_scale
+        obj.act_dtype = act_dtype
+        obj.global_scale = global_scale
         return obj
 
     @classmethod
     def from_exportable(cls, w) -> "CudaNVFP4Tensor":
-        """Repack a portable ``ExportableNVFP4Tensor`` (uint32 ``qdata``)."""
+        """Repack a portable ``ExportableNVFP4Tensor`` (uint32 ``qdata``).
+
+        Packing takes ownership of ``w``'s ``qdata``: the packed tensor aliases
+        it without a copy, so mutating or reloading it afterwards is
+        unsupported (the export flow replaces the module's weight, so nothing
+        reloads it). ``scale`` and ``per_tensor_scale``, whose values packing
+        checks once (``unit_scale`` is inferred from them), are copied, so
+        reloading the source can neither bypass those checks nor change the
+        packed weight; a source packed twice (e.g. a tied embedding and LM
+        head) stores two scale copies."""
         # Infer once on materialized weights. Fake reconstruction receives the
         # serialized metadata through __new__, without reading tensor values.
+        global_scale = getattr(w, "global_scale", None)
         unit_scale = (
             w.scale.device.type != "meta"
             and not is_fake(w.scale)
@@ -126,15 +266,17 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             and w.scale.numel() > 0
             and bool(torch.all(w.per_tensor_scale == 1).item())
             and bool(torch.all(w.scale < 127).item())
+            and (global_scale is None or float(global_scale) == 1.0)
         )
         return cls(
             w.qdata.contiguous().view(torch.uint8),
-            w.scale,
-            w.per_tensor_scale,
+            w.scale.clone(),
+            w.per_tensor_scale.clone(),
             w.block_size,
             w.orig_dtype,
             unit_scale,
-            w.act_per_tensor_scale,
+            act_per_tensor_scale=w.act_per_tensor_scale,
+            global_scale=global_scale,
         )
 
     @classmethod
@@ -155,13 +297,29 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             or w.device != first.device
             or (w.act_per_tensor_scale is None) != (act is None)
             or (act is not None and not torch.equal(w.act_per_tensor_scale, act))
+            or w.act_dtype != first.act_dtype
             for w in weights[1:]
         ):
             raise ValueError(
-                "CUDA NVFP4 fusion requires matching K, dtype, device and activation scale"
+                "CUDA NVFP4 fusion requires matching K, dtype, device, activation "
+                "scale and activation dtype"
+            )
+        if any(
+            (w.global_scale is None) != (first.global_scale is None) for w in weights
+        ):
+            raise ValueError(
+                "CUDA NVFP4 fusion requires global scales on all weights or none"
             )
         if len(weights) == 1:
             return first
+        gs = first.global_scale
+        if gs is not None and not all(
+            w.global_scale.numel() == 1 and torch.equal(w.global_scale, gs)
+            for w in weights
+        ):
+            gs = torch.cat(
+                [w.global_scale.reshape(-1).expand(w.shape[0]) for w in weights]
+            )
         pts = first.per_tensor_scale
         if not all(
             w.per_tensor_scale.numel() == 1 and torch.equal(w.per_tensor_scale, pts)
@@ -177,19 +335,45 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             first.block_size,
             first.orig_dtype,
             all(w.unit_scale for w in weights),
-            act,
+            first.act_dtype,
+            act_per_tensor_scale=act,
+            global_scale=gs,
         )
 
     def dequantize(self, output_dtype=None):
+        # Imported on use: torchao's mx_formats kernels may query the device
+        # on import, which would initialize CUDA when the backend is imported.
+        from torchao.prototype.mx_formats.kernels import (
+            f4_unpacked_to_f32,
+            unpack_uint4,
+        )
+
         values = f4_unpacked_to_f32(unpack_uint4(self.qdata))
         s = self.scale.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1)
-        pts = self.per_tensor_scale.reshape(-1, 1)
-        return (values * (s * pts)).to(output_dtype or self.orig_dtype)
+        if self.global_scale is not None:
+            factor = s / self.global_scale.reshape(-1, 1).expand_as(s)
+        else:
+            factor = s * self.per_tensor_scale.reshape(-1, 1)
+        return (values * factor).to(output_dtype or self.orig_dtype)
+
+    def with_act_dtype(self, act_dtype):
+        return type(self)(
+            self.qdata,
+            self.scale,
+            self.per_tensor_scale,
+            self.block_size,
+            self.orig_dtype,
+            self.unit_scale,
+            act_dtype,
+            act_per_tensor_scale=self.act_per_tensor_scale,
+            global_scale=self.global_scale,
+        )
 
     def to(self, *args, **kwargs):
         kwargs = self._get_to_kwargs(*args, **kwargs)
         device, dtype = kwargs["device"], kwargs["dtype"]
         act = self.act_per_tensor_scale
+        gs = self.global_scale
         return type(self)(
             self.qdata.to(device),
             self.scale.to(device),
@@ -197,7 +381,9 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             self.block_size,
             dtype,
             self.unit_scale,
-            None if act is None else act.to(device),
+            self.act_dtype,
+            act_per_tensor_scale=None if act is None else act.to(device),
+            global_scale=None if gs is None else gs.to(device),
         )
 
 

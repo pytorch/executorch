@@ -50,6 +50,7 @@ from . import (  # noqa
     op_skip_ops,
     op_slice_copy,
     op_softmax,
+    op_split_with_sizes_copy,
     op_square,
     op_square_root,
     op_squeeze,

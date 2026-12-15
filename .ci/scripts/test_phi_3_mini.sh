@@ -12,6 +12,9 @@ export HF_HUB_DISABLE_XET=1
 BUILD_TYPE=${1:-Debug}
 BUILD_DIR=${3:-cmake-out}
 MODEL_DIR=examples/models/phi-3-mini
+HF_MODEL_ID=microsoft/Phi-3-mini-4k-instruct
+HF_MODEL_DIR=phi-3-mini-hf
+HF_MODEL_FILES="['config.json', 'model*.safetensors*']"
 
 echo "Building with BUILD_TYPE: $BUILD_TYPE, BUILD_DIR: $BUILD_DIR"
 
@@ -52,10 +55,25 @@ prepare_tokenizer() {
   wget -O tokenizer.model "https://huggingface.co/microsoft/Phi-3-mini-4k-instruct/resolve/main/tokenizer.model?download=true"
 }
 
+# Loading mmaps the safetensors, so a read through a dropped FUSE-mounted HF
+# cache kills the export with SIGBUS. Load a local copy instead, and download
+# it when the cache can't be read. Cache refresh runs populate the cache.
+prepare_checkpoint() {
+  local snapshot local_only=True
+  [ "${HF_CACHE_REFRESH:-0}" != 1 ] || local_only=False
+  rm -rf "${HF_MODEL_DIR}"
+  if snapshot=$(${PYTHON_EXECUTABLE} -c "from huggingface_hub import snapshot_download; print(snapshot_download('${HF_MODEL_ID}', allow_patterns=${HF_MODEL_FILES}, local_files_only=${local_only}))") \
+      && cp -rL --no-preserve=mode "${snapshot}" "${HF_MODEL_DIR}"; then
+    return
+  fi
+  rm -rf "${HF_MODEL_DIR}"
+  ${PYTHON_EXECUTABLE} -c "from huggingface_hub import snapshot_download; snapshot_download('${HF_MODEL_ID}', allow_patterns=${HF_MODEL_FILES}, local_dir='${HF_MODEL_DIR}')"
+}
+
 # Export phi-3-mini model to pte
 export_phi_3_mini () {
   echo "Exporting phi-3-mini. This will take a few minutes"
-  optimum-cli export executorch --model microsoft/Phi-3-mini-4k-instruct --task text-generation --recipe xnnpack --output_dir ./
+  optimum-cli export executorch --model "${HF_MODEL_DIR}" --task text-generation --recipe xnnpack --output_dir ./
 }
 
 run_and_verify() {
@@ -103,6 +121,7 @@ cmake_build_phi_3_mini
 
 # Step 2. Export the model
 prepare_tokenizer
+prepare_checkpoint
 export_phi_3_mini
 
 # Step 3. Run and verify result
