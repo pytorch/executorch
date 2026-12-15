@@ -4,7 +4,7 @@ Build scripts and templates for the `PyTorch::ExecuTorch` CMSIS Pack.
 
 This README is developer-facing. For consuming a released pack from a
 CMSIS-Toolbox project, see
-[CMSIS-Pack Integration](https://docs.pytorch.org/executorch/main/backends/arm-cortex-m/arm-cortex-m-cmsis-pack.html).
+[CMSIS-Pack Integration](../../../docs/source/backends/arm-cortex-m/arm-cortex-m-cmsis-pack.md).
 
 ## Overview
 
@@ -111,9 +111,9 @@ pack-output/
 
 Move the entire output directory to your application project, keeping the
 versioned source directory beside `zephyr/`. Add the **output directory**, rather
-than its `zephyr/` subdirectory, to `ZEPHYR_EXTRA_MODULES` (or
-`EXTRA_ZEPHYR_MODULES` on older Zephyr versions). For example, before
-`find_package(Zephyr ...)` in the application's CMakeLists.txt:
+than its `zephyr/` subdirectory, to `ZEPHYR_EXTRA_MODULES`. Zephyr also accepts
+`EXTRA_ZEPHYR_MODULES`. For example, before `find_package(Zephyr ...)` in the
+application's CMakeLists.txt:
 
 ```cmake
 list(APPEND ZEPHYR_EXTRA_MODULES "${CMAKE_CURRENT_SOURCE_DIR}/cmsis-executorch")
@@ -139,7 +139,7 @@ CONFIG_CMSIS_EXECUTORCH_OP_PORTABLE_MUL=y
 
 Every PDSC component has a corresponding `CONFIG_CMSIS_EXECUTORCH_*` option in
 menuconfig, organized into ExecuTorch runtime settings, Portable Operators,
-Quantized Operators, and Cortex-M operators menus.
+Quantized Operators, and Cortex-M Operators menus.
 Only selected component sources compile. Runtime defaults to enabled; operators
 select Kernel Utils, which selects Runtime. Enable Kernel Registration to register
 the selected operators using the pack's unchanged `RegisterAllKernels.cpp`.
@@ -155,7 +155,7 @@ The Runtime uses the same weak `minimal.cpp` PAL as the CMSIS component;
 applications can provide strong `et_pal_*` implementations for logging, timing,
 and allocation.
 
-Disable Meta's `CONFIG_EXECUTORCH` when using this replacement. The generated
+Disable `CONFIG_EXECUTORCH` for the in-tree ExecuTorch Zephyr module. The generated
 CMake stops with an error if both implementations are enabled, independently of
 the order in which Zephyr processes modules.
 

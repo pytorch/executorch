@@ -11,7 +11,7 @@ menuconfig CMSIS_EXECUTORCH
 	select REQUIRES_FULL_LIBCPP
 	help
 	  Build ExecuTorch using only the sources shipped in this pack.
-	  Replaces Meta's executorch module; disable CONFIG_EXECUTORCH.
+	  Replaces the in-tree ExecuTorch Zephyr module. Disable CONFIG_EXECUTORCH.
 	  Select C++17 or newer in the application's configuration.
 
 if CMSIS_EXECUTORCH
@@ -34,7 +34,7 @@ menu "Quantized Operators"
 
 endmenu
 
-menu "Cortex-M operators"
+menu "Cortex-M Operators"
 
 %{CORTEX_M_COMPONENTS}%
 

@@ -106,6 +106,9 @@ for d in data_loader memory_allocator runner_util tensor; do
     fi
 done
 strip_non_essential "${PACK_SRC}/src/extension"
+# The Cortex-M pack does not use the Windows mmap shim.
+rm -f -- "${PACK_SRC}/src/extension/data_loader/mman_windows.cpp" \
+         "${PACK_SRC}/src/extension/data_loader/mman_windows.h"
 cp -r "${PACK_SRC}/src/extension" "${PACK_SRC}/include/executorch/"
 
 echo "  Copying schema sources..."
@@ -174,6 +177,11 @@ C10_DIR="${PACK_SRC}/src/runtime/core/portable_type/c10/c10"
 TORCH_DIR="${PACK_SRC}/src/runtime/core/portable_type/c10/torch"
 [[ -d "$C10_DIR" ]]   && cp -r "$C10_DIR"   "${PACK_SRC}/include/"
 [[ -d "$TORCH_DIR" ]] && cp -r "$TORCH_DIR" "${PACK_SRC}/include/"
+
+# The runtime includes LLVM-derived headers, which retain the LLVM exception.
+mkdir -p "${PACK_SRC}/licenses"
+cp "${EXECUTORCH_ROOT}/examples/espressif/idf_component_template/THIRD_PARTY_LICENSES/llvm-LICENSE.TXT" \
+   "${PACK_SRC}/licenses/LLVM.txt"
 
 echo "  Copying backend sources..."
 mkdir -p "${PACK_SRC}/src/backends/arm"

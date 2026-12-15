@@ -30,11 +30,11 @@ walks through choosing a target board or device and adding software components f
 In addition to the toolkit you need:
 
 - **CMSIS-Toolbox 2.14.1 or later** — provides `cpackget`, `csolution` and `cbuild`.
-- **`ARM::CMSIS` 6.0.0 or later** — the pack's only declared hard dependency.
+- **`ARM::CMSIS` 6.x** — the pack's only declared hard dependency.
 - **A device family pack (DFP) for your target** — `ARM::Cortex_DFP` covers the generic
   Cortex-M devices.
 - **`ARM::CMSIS-NN`** — only when selecting CMSIS-NN accelerated operators.
-- **`ARM::ethos-u-core-driver`** — only when selecting the Ethos-U delegate.
+- **`ARM::CMSIS-Ethos-U`** — only when selecting the Ethos-U delegate.
 
 Components are gated on the processor core rather than on a specific device, and accept
 Arm Cortex-M0, M0+, M3, M4, M7, M23, M33, M35P, M52, M55 and M85, and the STAR-MC1 and
@@ -57,7 +57,7 @@ solution:
   compiler: GCC
 
   packs:
-    - pack: ARM::CMSIS@>=6.0.0
+    - pack: ARM::CMSIS@^6.0.0
     - pack: ARM::Cortex_DFP@>=1.1.0
     - pack: PyTorch::ExecuTorch
 
@@ -116,7 +116,7 @@ new project.
 | `Machine Learning:ExecuTorch:Kernel Utils` | `Runtime` | Shared kernel helpers — broadcasting, dtype dispatch, shape inference. Required by every operator component. |
 | `Machine Learning:ExecuTorch:Kernel Registration` | `Kernel Utils` | The generated registration table that binds the selected operators into the registry. |
 | `Machine Learning:ExecuTorch:Extension Tensor` | `Runtime` | Optional. `TensorPtr` / `make_tensor_ptr` helpers for constructing tensors. |
-| `Machine Learning:ExecuTorch:Backend EthosU` | An Ethos-U driver component | Optional. Ethos-U NPU delegate for a bare-metal Cortex-M host. |
+| `Machine Learning:ExecuTorch:Backend EthosU` | Runtime + an Ethos-U driver component | Optional. Ethos-U NPU delegate for a bare-metal Cortex-M host. |
 
 `Runtime`, `Kernel Utils` and `Kernel Registration` are always required. Omitting
 `Kernel Registration` still links, but no kernel is visible to the runtime and every method
@@ -284,8 +284,8 @@ Selecting one without `ARM::CMSIS:NN Lib` fails component resolution during
 ### Ethos-U Delegate
 
 `Machine Learning:ExecuTorch:Backend EthosU` runs Ethos-U delegated subgraphs from a
-bare-metal Cortex-M host. It requires an NPU driver component supplied by the
-`ARM::ethos-u-core-driver` pack, and a `.pte` whose subgraphs were compiled for the matching
+bare-metal Cortex-M host. It requires the ExecuTorch Runtime and an NPU driver component
+supplied by the `ARM::CMSIS-Ethos-U` pack. The `.pte` must be compiled for the matching
 NPU configuration. See the {doc}`/backends/arm-ethos-u/arm-ethos-u-overview` for the
 ahead-of-time side of that flow.
 
@@ -343,12 +343,15 @@ directory:
 
 ## Toolchain Support
 
-The pack is built and validated with `arm-none-eabi-gcc` 14.3 and Arm Compiler for Embedded 6
-(6.23) on Cortex-M85; only the GCC build runs in the pack's CI. Arm Compiler 6 projects must
-add `-ffp-mode=full` to the C/C++ options: armclang otherwise assumes finite math, and
-operators that rely on IEEE inf/NaN behaviour (`isinf`, `isnan`, `gelu`) miscompute. The pack
-ships a `sys/types.h` shim used only under Arm Compiler 6. LLVM Embedded Toolchain for Arm
-is accepted by the component conditions but has not been exercised.
+CMSIS-Pack CI runs the Python tests, cross-compiles with GCC to produce pack inputs, and
+validates the pack archive with `packchk`. It also builds a Zephyr smoke application from
+the archive. The CMSIS-Toolbox smoke and all-ops projects are run separately.
+
+Local Cortex-M85 consumer tests used GCC 14.3 and Arm Compiler for Embedded 6.23.
+The `isinf`, `isnan`, and `gelu` kernels also passed Cortex-M85 compile checks with
+Arm Compiler for Embedded 6.24 and LLVM/Clang 23.1.0. With Arm Compiler 6, use
+`-ffp-mode=full` to preserve NaN and infinity handling. The pack includes a
+`sys/types.h` shim for Arm Compiler 6.
 
 ## Reference
 

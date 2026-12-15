@@ -16,8 +16,8 @@ solution:
     - ARM_NN_ENABLE_F16: 1
 
   packs:
-    - pack: ARM::CMSIS@>=6.0.0
-    - pack: ARM::CMSIS-NN@8.0.0
+    - pack: ARM::CMSIS@^6.0.0
+    - pack: ARM::CMSIS-NN@^8.0.0
     - pack: ARM::Cortex_DFP@>=1.1.0
     - pack: PyTorch::ExecuTorch
 

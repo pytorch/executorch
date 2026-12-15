@@ -461,7 +461,6 @@ def main():
 
         release_date = args.date or datetime.date.today().strftime("%Y-%m-%d")
 
-        # Replace placeholders
         history = ""
         if args.release_history:
             with open(args.release_history) as f:
@@ -481,6 +480,7 @@ def main():
                 f'download/v{args.version}/PyTorch.ExecuTorch.{args.version}.pack"'
             )
 
+        # Replace placeholders
         pdsc = template
         pdsc = pdsc.replace("%{RELEASE_ATTRS}%", release_attrs)
         pdsc = pdsc.replace("%{RELEASE_VERSION}%", args.version)

@@ -9,11 +9,11 @@ if(NOT CONFIG_CMSIS_EXECUTORCH)
 endif()
 
 # All module paths are known before Zephyr evaluates module CMakeLists files.
-# Checking CONFIG_EXECUTORCH also catches the case where Meta's module has
+# Checking CONFIG_EXECUTORCH also catches the case where the in-tree module has
 # not created its targets yet.
 if(CONFIG_EXECUTORCH OR TARGET executorch OR TARGET executorch_core OR TARGET libexecutorch)
   message(FATAL_ERROR
-    "cmsis-executorch replaces Meta's executorch Zephyr module. "
+    "cmsis-executorch replaces the in-tree ExecuTorch Zephyr module. "
     "Disable CONFIG_EXECUTORCH or remove the executorch module from ZEPHYR_MODULES.")
 endif()
 if(DEFINED CONFIG_STD_CPP_VERSION AND CONFIG_STD_CPP_VERSION LESS 201703)
@@ -37,5 +37,7 @@ zephyr_include_directories("${CMAKE_CURRENT_BINARY_DIR}/include")
 
 %{COMPONENTS}%
 
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/include/RTE_Components.h"
-  "${_cmsis_executorch_rte}")
+file(CONFIGURE
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/include/RTE_Components.h"
+  CONTENT "@_cmsis_executorch_rte@"
+  @ONLY)

@@ -11,8 +11,8 @@ registration sources are shipped, no duplicate or leaked-Python
 entries, every <file name="..."/> in the PDSC resolves to a real
 entry in the archive (or a directory prefix covering one), no
 component identity attribute exceeds the PACK.xsd 32-character cap,
-and the license metadata (<licenseSets> with an SPDX id and shipped
-license files) is present.
+and all declared licenses have SPDX identifiers and their files are shipped.
+The bundled FlatBuffers and LLVM licenses must also be declared.
 When the CMSIS-Toolbox `packchk` is on PATH, the pack is additionally
 schema-checked with it -- csolution/cbuild parse the PDSC leniently, so
 without packchk a schema violation only surfaces at keil.com ingestion.
@@ -140,12 +140,21 @@ def validate(pack_file: str, *, require_packchk: bool = False) -> None:  # noqa:
         ]
         if not license_entries:
             sys.exit("ERROR: PDSC has no <licenseSets> section")
-        if not any(lic.attrib.get("spdx") for lic in license_entries):
-            sys.exit("ERROR: no licenseSet license carries an spdx identifier")
         for lic in license_entries:
             name = lic.attrib.get("name", "")
             if not exists(name):
                 sys.exit(f"ERROR: licenseSet references missing file: {name}")
+            if not lic.get("spdx", "").strip():
+                sys.exit(
+                    f"ERROR: licenseSet license is missing an SPDX identifier: {name}"
+                )
+        declared = {(lic.get("name"), lic.get("spdx")) for lic in license_entries}
+        for name, spdx in (
+            ("include/flatbuffers/LICENSE", "Apache-2.0"),
+            ("licenses/LLVM.txt", "Apache-2.0 WITH LLVM-exception"),
+        ):
+            if (name, spdx) not in declared:
+                sys.exit(f"ERROR: licenseSet must declare {name} as {spdx}")
 
         # An extracted pack must be a self-contained Zephyr module, with the
         # same component guards and file references as its CMSIS manifest.

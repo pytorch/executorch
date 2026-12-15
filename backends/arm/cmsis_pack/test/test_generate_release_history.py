@@ -78,7 +78,7 @@ def test_entry_fields_come_from_release_and_asset():
         "version": "1.4.0",
         "date": "2026-08-07",
         "tag": "v1.4.0",
-        "url": "https://github.com/pytorch/executorch/releases/download/"
+        "url": "https://github.com/pytorch/executorch/releases/download/"  # @lint-ignore
         "v1.4.0/PyTorch.ExecuTorch.1.4.0.pack",
     }
 
@@ -109,7 +109,7 @@ def test_rendered_xml_shape():
     xml = grh.render_history(grh.pack_releases(_RELEASES, exclude_version=None))
     assert (
         '<release version="1.4.0" date="2026-08-07" tag="v1.4.0" '
-        'url="https://github.com/pytorch/executorch/releases/download/'
+        'url="https://github.com/pytorch/executorch/releases/download/'  # @lint-ignore
         'v1.4.0/PyTorch.ExecuTorch.1.4.0.pack">' in xml
     )
     assert xml.count("<release ") == xml.count("</release>") == 3
@@ -122,9 +122,11 @@ def test_empty_input_renders_empty():
 
 
 def test_published_two_release_world():
-    """Mirror the live repository state after the 1.4.1 release: both 1.4.0 and
-    1.4.1 carry pack assets, and a 1.5.0 build's history must list them newest-
-    first while excluding the version being built.
+    """Use the historical 1.4.0 and 1.4.1 pack releases for a 1.5.0 build.
+
+    Both have a pack and a standalone PDSC, so the history lists them newest
+    first.
+
     """
     live = [
         _release(

@@ -16,6 +16,7 @@ ZEPHYR_SAMPLES_README_PATH="zephyr/samples/hello-executorch/README.md"
 TARGETS_ARG="${TARGET_LIST:-}"
 SKIP_ZEPHYR_SETUP=0
 SETUP_ONLY=0
+CMSIS_PACK=""
 ZEPHYR_DEV_ROOT="${ZEPHYR_DEV_ROOT:-zephyr_dev_root}"
 
 usage() {
@@ -28,6 +29,7 @@ Options:
   --zephyr-dev-root <path>             Zephyr workspace directory (default: ${ZEPHYR_DEV_ROOT})
   --skip-zephyr-setup                  Reuse an existing Zephyr workspace
   --setup-only                         Set up Zephyr workspace and exit without running sample tests
+  --cmsis-pack <path>                  Build a Cortex-M sample from an existing CMSIS-Pack archive
   -h, --help                           Show this help
 EOF
 }
@@ -61,6 +63,15 @@ while [[ $# -gt 0 ]]; do
       SKIP_ZEPHYR_SETUP=1
       shift
       ;;
+    --cmsis-pack)
+      require_value "$1" "${2:-}"
+      if [[ ! -f "$2" ]]; then
+        echo "ERROR: CMSIS-Pack archive not found: $2" >&2
+        exit 1
+      fi
+      CMSIS_PACK="$(realpath "$2")"
+      shift 2
+      ;;
     --setup-only)
       SETUP_ONLY=1
       shift
@@ -83,8 +94,8 @@ if [[ ${SKIP_ZEPHYR_SETUP} -eq 1 && ${SETUP_ONLY} -eq 1 ]]; then
   exit 1
 fi
 
-if [[ ${SETUP_ONLY} -eq 0 && -z "${TARGETS_ARG}" ]]; then
-  echo "ERROR: --targets or TARGET_LIST must be set" >&2
+if [[ ${SETUP_ONLY} -eq 0 && -z "${TARGETS_ARG}" && -z "${CMSIS_PACK}" ]]; then
+  echo "ERROR: --targets, TARGET_LIST, or --cmsis-pack must be set" >&2
   usage >&2
   exit 1
 fi
@@ -206,21 +217,28 @@ setup_zephyr_workspace() {
 
   run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_init -->"
 
-  cp "${EXECUTORCH_PROJ_ROOT}/zephyr/executorch.yaml" zephyr/submanifests/
+  if [[ -n "${CMSIS_PACK}" ]]; then
+    west config manifest.project-filter -- -.*,+zephyr,+cmsis,+cmsis_6
+    west update
+  else
+    cp "${EXECUTORCH_PROJ_ROOT}/zephyr/executorch.yaml" zephyr/submanifests/
 
-  run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_config -->"
+    run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_config -->"
 
-  # Switch to executorch in this PR e.g. replace modules/lib/executorch with the
-  # root folder of this repo instead of doing a re-checkout and figuring out the
-  # correct commit hash.
-  rm -Rf modules/lib/executorch
-  ln -s "${EXECUTORCH_PROJ_ROOT}" modules/lib/executorch
+    # Use this checkout as the in-tree module for the repository sample tests.
+    rm -Rf modules/lib/executorch
+    ln -s "${EXECUTORCH_PROJ_ROOT}" modules/lib/executorch
+  fi
 
   run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_packages_install -->"
 
   # Install through a temporary local proxy so CI can use SDK release assets
   # cached in the Docker image and avoid downloading them in every job.
   run_west_sdk_install_with_proxy_fallback
+
+  if [[ -n "${CMSIS_PACK}" ]]; then
+    return
+  fi
 
   # Setup git local user for Executorch git to allow
   # modules/lib/executorch/examples/arm/setup.sh to run inside CI later.
@@ -251,6 +269,17 @@ else
 fi
 
 if [[ ${SETUP_ONLY} -eq 1 ]]; then
+  exit 0
+fi
+
+if [[ -n "${CMSIS_PACK}" ]]; then
+  smoke_dir="$(mktemp -d "${ZEPHYR_PROJ_ROOT}/cmsis-pack.XXXXXXXX")"
+  python3 -m zipfile -e "${CMSIS_PACK}" "${smoke_dir}/pack"
+  west build -b mps2/an521/cpu0 \
+    -s "${EXECUTORCH_PROJ_ROOT}/backends/arm/cmsis_pack/test/zephyr" \
+    -d "${smoke_dir}/build" -- \
+    "-DZEPHYR_EXTRA_MODULES=${smoke_dir}/pack"
+  test -s "${smoke_dir}/build/zephyr/zephyr.elf"
   exit 0
 fi
 

@@ -142,6 +142,37 @@ def _write_module_files(
     )
 
 
+def _requirements(
+    condition: str,
+    conditions: dict[str, ET.Element],
+    by_name: dict[str, ET.Element],
+) -> tuple[set[str], set[str]]:
+    if condition == "Cortex-M":
+        return set(), {"CPU_CORTEX_M"}
+    selections, dependencies = set(), set()
+    for req in conditions[condition]:
+        if req.tag == "description":
+            continue
+        if req.tag != "require":
+            raise ValueError(
+                f"Unsupported pack condition element <{req.tag}> in {condition!r}"
+            )
+        if "condition" in req.attrib:
+            sel, dep = _requirements(req.attrib["condition"], conditions, by_name)
+            selections.update(sel)
+            dependencies.update(dep)
+        elif req.get("Cgroup") == "NN Lib":
+            dependencies.add("CMSIS_NN")
+            selections.add("CMSIS_EXECUTORCH_CMSIS_NN")
+        elif req.get("Cgroup") == "NPU Support":
+            dependencies.add("(ARM_ETHOS_U || ETHOS_U)")
+        elif req.get("Csub") in by_name:
+            selections.add(symbol(by_name[req.attrib["Csub"]]))
+        else:
+            raise ValueError(f"Unsupported pack requirement: {req.attrib}")
+    return selections, dependencies
+
+
 def generate(pdsc: Path, output: Path) -> None:
     # The pack build generates this manifest before invoking the generator.
     root = ET.parse(pdsc).getroot()  # nosec B314
@@ -149,26 +180,6 @@ def generate(pdsc: Path, output: Path) -> None:
     components = root.findall("./components/component")
     by_name = {c.attrib["Csub"]: c for c in components}
     conditions = {c.attrib["id"]: c for c in root.findall("./conditions/condition")}
-
-    def requirements(condition: str) -> tuple[set[str], set[str]]:
-        if condition == "Cortex-M":
-            return set(), {"CPU_CORTEX_M"}
-        selections, dependencies = set(), set()
-        for req in conditions[condition].findall("require"):
-            if "condition" in req.attrib:
-                sel, dep = requirements(req.attrib["condition"])
-                selections.update(sel)
-                dependencies.update(dep)
-            elif req.get("Cgroup") == "NN Lib":
-                dependencies.add("CMSIS_NN")
-                selections.add("CMSIS_EXECUTORCH_CMSIS_NN")
-            elif req.get("Cgroup") == "NPU Support":
-                dependencies.add("(ARM_ETHOS_U || ETHOS_U)")
-            elif req.get("Csub") in by_name:
-                selections.add(symbol(by_name[req.attrib["Csub"]]))
-            else:
-                raise ValueError(f"Unsupported pack requirement: {req.attrib}")
-        return selections, dependencies
 
     kconfig_groups: dict[str, list[str]] = {
         name: [] for name in ("RUNTIME", "PORTABLE", "QUANTIZED", "CORTEX_M")
@@ -188,11 +199,9 @@ def generate(pdsc: Path, output: Path) -> None:
         if config in seen_symbols:
             raise ValueError(f"Duplicate Kconfig symbol: {config}")
         seen_symbols.add(config)
-        selections, dependencies = requirements(component.attrib["condition"])
-        # Unlike a CMSIS component resolver, Kconfig does not infer this from
-        # selecting Backend EthosU's driver dependency.
-        if config == "CMSIS_EXECUTORCH_BACKEND_ETHOS_U":
-            selections.add("CMSIS_EXECUTORCH_RUNTIME")
+        selections, dependencies = _requirements(
+            component.attrib["condition"], conditions, by_name
+        )
         kconfig_groups[group].extend(
             _render_kconfig(component, config, selections, dependencies)
         )

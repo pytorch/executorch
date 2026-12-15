@@ -19,6 +19,7 @@ large elementwise classes and individually for the structured ops.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import import_module
 from typing import Callable
 
 import torch
@@ -355,6 +356,13 @@ _red("max", lambda x: tuple(torch.max(x, dim=1)))
 _red("min", lambda x: tuple(torch.min(x, dim=1)))
 _red("cumsum", lambda x: torch.cumsum(x, dim=1))
 _red("cummin", lambda x: tuple(torch.cummin(x, dim=1)))
+_portable(
+    "sort",
+    lambda: (
+        _Fn(lambda x: tuple(torch.sort(x, dim=1))),
+        (torch.tensor([[3.0, -1.0, 2.0, 0.0], [4.0, 1.0, -2.0, 3.0]]),),
+    ),
+)
 _red("softmax", lambda x: torch.softmax(x, dim=1))
 _red("log_softmax", lambda x: torch.log_softmax(x, dim=1))
 
@@ -767,7 +775,7 @@ _cm(
 # --------------------------------------------------------------------------
 def _quantize_per_tensor():
     # Registers the quantized_decomposed ops and their out variants.
-    import executorch.kernels.quantized  # noqa: F401
+    import_module("executorch.kernels.quantized")
 
     return (
         _Fn(

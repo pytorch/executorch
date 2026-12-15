@@ -178,7 +178,7 @@ def test_relocated_module_matches_manifest(pack, tmp_path, embedded):
 @pytest.mark.parametrize(
     "target", [None, "executorch", "executorch_core", "libexecutorch"]
 )
-def test_reject_meta_module(pack, tmp_path, target):
+def test_reject_in_tree_module(pack, tmp_path, target):
     module = pack.parent / "zephyr"
     zephyr.generate(pack / "PyTorch.ExecuTorch.pdsc", module)
     settings = {"CONFIG_CMSIS_EXECUTORCH": "y"}
@@ -186,7 +186,7 @@ def test_reject_meta_module(pack, tmp_path, target):
         settings["CONFIG_EXECUTORCH"] = "y"
     result, _ = run_cmake(module, tmp_path, settings, conflicting_target=target)
     assert result.returncode != 0
-    assert "replaces Meta's executorch" in result.stderr
+    assert "replaces the in-tree ExecuTorch Zephyr module" in result.stderr
 
 
 def test_disabled_module_is_inert(pack, tmp_path):
@@ -223,7 +223,12 @@ def test_cmsis_nn_requires_external_library(pack, tmp_path):
 
 def test_kconfig_dependencies_follow_pack(pack):
     module = pack.parent / "zephyr"
-    zephyr.generate(pack / "PyTorch.ExecuTorch.pdsc", module)
+    pdsc = pack / "PyTorch.ExecuTorch.pdsc"
+    manifest = ET.parse(pdsc)  # nosec B314
+    ethos_condition = manifest.find("./conditions/condition[@id='Ethos-U']")
+    assert ethos_condition is not None
+    assert ethos_condition.find("require[@condition='Runtime']") is not None
+    zephyr.generate(pdsc, module)
     text = (module / "Kconfig").read_text()
     configs = dict(re.findall(r"config (\w+)\n(.*?)(?=\nconfig |\Z)", text, re.S))
     assert (
@@ -233,6 +238,9 @@ def test_kconfig_dependencies_follow_pack(pack):
     assert "select CMSIS_EXECUTORCH_RUNTIME" in configs["CMSIS_EXECUTORCH_KERNEL_UTILS"]
     assert (
         "depends on CMSIS_NN" in configs["CMSIS_EXECUTORCH_OP_CORTEX_M_QUANTIZED_ADD"]
+    )
+    assert (
+        "select CMSIS_EXECUTORCH_RUNTIME" in configs["CMSIS_EXECUTORCH_BACKEND_ETHOS_U"]
     )
     assert (
         "depends on (ARM_ETHOS_U || ETHOS_U)"

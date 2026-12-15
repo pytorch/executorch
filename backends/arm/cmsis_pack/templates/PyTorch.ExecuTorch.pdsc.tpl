@@ -18,6 +18,8 @@
   <licenseSets>
     <licenseSet id="all" default="true" gating="false">
       <license name="LICENSE" title="BSD 3-Clause (ExecuTorch)" spdx="BSD-3-Clause"/>
+      <license name="include/flatbuffers/LICENSE" title="Apache 2.0 (FlatBuffers)" spdx="Apache-2.0"/>
+      <license name="licenses/LLVM.txt" title="Apache 2.0 with LLVM Exceptions" spdx="Apache-2.0 WITH LLVM-exception"/>
     </licenseSet>
   </licenseSets>
   <repository type="git">https://github.com/pytorch/executorch.git</repository>
@@ -98,7 +100,7 @@
     
     <condition id="Ethos-U">
       <description>Ethos-U NPU backend (Cortex-M host, bare-metal)</description>
-      <require condition="Cortex-M"/>
+      <require condition="Runtime"/>
       <require Cclass="Machine Learning" Cgroup="NPU Support" Csub="Ethos-U Driver"/>
     </condition>
 
