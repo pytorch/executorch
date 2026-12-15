@@ -36,7 +36,8 @@
 
   <requirements>
     <packages>
-      <package name="CMSIS" vendor="ARM" version="6.0.0:6.99.99"/>
+      <package name="CMSIS" vendor="ARM" version="6.0.0:7.0.0-0"/>
+      <package name="CMSIS-NN" vendor="ARM" version="8.1.0:9.0.0-0"/>
     </packages>
   </requirements>
 
