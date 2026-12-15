@@ -75,20 +75,27 @@ class ThreadPool final {
   /**
    * INTERNAL: Resets the threadpool by creating a new threadpool with requested
    * # of threads. This is not a thread safe call. When calling this method,
-   * threads of the threadpool might be doing some work. A pointer returned by
-   * get_pthreadpool() is no longer valid, while one returned by
-   * get_shared_pthreadpool() keeps the old threadpool alive until it is
-   * released. So the XNNPACK parts of a method loaded before this call keep
-   * the old thread count until the method is destroyed, and its CpuBackend
-   * parts fail to run. Resetting while a CpuBackend part is loading or
-   * running is not safe. This method is a private API, which will later be
-   * replaced by something that allows creating of threadpool with requested
-   * size and use such a threadpool with backend delegates, custom ops or
-   * optimized lib.
+   * threads of the threadpool might be doing some work. If the reset replaces
+   * the threadpool, a pointer returned by get_pthreadpool() is no longer
+   * valid, while one returned by get_shared_pthreadpool() keeps the old
+   * threadpool alive until it is released. So the XNNPACK parts of a method
+   * loaded before this call keep the old thread count until the method is
+   * destroyed, and its CpuBackend parts fail to run. Resetting while a
+   * CpuBackend part is loading or running is not safe. This method is a
+   * private API, which will later be replaced by something that allows
+   * creating of threadpool with requested size and use such a threadpool with
+   * backend delegates, custom ops or optimized lib.
    * For Meta internal use, there is
    * executorch::extension::threadpool::UseNThreadsThreadPoolGuard API that
    * provides a safer way to select a subset of threads, from threadpool, to run
    * the model on.
+   *
+   * @returns false if creating the new threadpool fails, keeping the current
+   *     one if there is one; true otherwise. If worker threads fail to start,
+   *     it still returns true with the requested thread count, and destroying
+   *     that threadpool later, including at process exit, can crash. Some
+   *     older pthreadpool versions hang in the reset instead. On 32-bit
+   *     builds, a huge thread count can crash inside pthreadpool instead.
    */
   [[deprecated(
       "This API is experimental and may change without notice. Consider using UseNThreadsThreadPoolGuard")]]
@@ -139,7 +146,7 @@ ThreadPool* get_threadpool();
  * ThreadPool returned by `get_threadpool()`. Only for use in external libraries
  * so as to unify threading across internal (i.e. ATen, etc.) and external (e.g.
  * NNPACK, QNNPACK, XNNPACK) use cases. The pointer is no longer valid after the
- * next ThreadPool::_unsafe_reset_threadpool() or
+ * next ThreadPool::_unsafe_reset_threadpool() that replaces the threadpool, or
  * ThreadPool::_unsafe_destroy_threadpool(), so a caller that keeps the instance
  * should use get_shared_pthreadpool().
  */

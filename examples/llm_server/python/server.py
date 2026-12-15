@@ -37,7 +37,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
-from .chat_template import ChatTemplate
+from .chat_template import (
+    add_template_config_arguments,
+    ChatTemplate,
+    template_config_kwargs,
+)
 from .errors import APIError
 from .hud import install as install_hud
 from .hud.metrics import record_error, Turn
@@ -282,7 +286,10 @@ async def _chat_response(app, request, req):
             )
             transferred = True
             return response
-        return JSONResponse(result.model_dump(exclude_none=True))
+        body = result.model_dump(exclude_none=True)
+        for choice in body["choices"]:
+            choice["message"].setdefault("content", None)
+        return JSONResponse(body)
     except ClientDisconnect:
         state = "cancelled"
         return Response(status_code=499)
@@ -435,6 +442,7 @@ def main() -> None:
         help="HF tokenizer id/dir for model-correct chat templating (required unless "
         "--allow-chatml-fallback).",
     )
+    add_template_config_arguments(p)
     p.add_argument(
         "--allow-chatml-fallback",
         action="store_true",
@@ -495,6 +503,7 @@ def main() -> None:
         default_template_kwargs=default_template_kwargs,
         allow_fallback=args.allow_chatml_fallback,
         assistant_header=args.assistant_header,
+        **template_config_kwargs(args),
     )
     template.generation_preamble()
     worker = _spawn(args)  # one worker hosting many isolated sessions
