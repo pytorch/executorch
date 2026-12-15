@@ -76,6 +76,10 @@ class LowerNVFP4KVWritePass:
     requires_exported_program = True
 
     def __call__(self, ep: ExportedProgram) -> ExportedProgram:
+        # Under lazy imports the kernel module may not have registered the op
+        # yet; then no program contains it.
+        if not hasattr(torch.ops.triton, "nvfp4_kv_write"):
+            return ep
         gm = ep.graph_module
         graph = gm.graph
         hops = (

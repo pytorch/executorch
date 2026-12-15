@@ -15,13 +15,14 @@ reference, so one run on a new GPU checks every path it can execute.
 * E4M3 encode: every fp32 bit pattern in [0, 448] vs torch float8_e4m3fn (RN-even).
 * E2M1 encode: every non-NaN fp32 bit pattern vs an fp64 nearest-even reference
   with saturation and the sign taken from the sign bit (cvt.rn.satfinite).
-* Tile decode (``_load_kv_tile_f16``): all 256 code bytes x all finite E4M3
+* Tile decode (``_load_kv_tile_bf16``): all 256 code bytes x all finite E4M3
   scales except -0 (never written; the software decode returns +0 for it on
   Triton < 3.8), a distinct scale per K16 group, both scale layouts, vs exact
-  fp64 products (exact in fp16).
-* Fused write: V cache bytes vs a PyTorch emulation of the write kernel (V has
-  no norm/RoPE, and the kernel divides with IEEE round-to-nearest, so every
-  fp32 step is reproducible).
+  fp64 products (exact in bf16).
+* Fused write: V cache bytes vs ``nvfp4_kv_quantize_reference`` (V has no
+  norm/RoPE, and the kernel's reciprocal is IEEE round-to-nearest, so every
+  fp32 step is reproducible), under the default block-scale convention and the
+  diagnostic training one (``ET_CUDA_NVFP4_SCALE_CONVENTION=training``).
 * Cross-architecture write: the four cache tensors after a model-shaped write
   (K norm + RoPE, ring wrap) are identical for every ``ARCH``.
 """
@@ -34,6 +35,9 @@ import executorch.backends.cuda.triton.kernels.nvfp4_kv as K
 import torch
 import triton
 import triton.language as tl
+from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _e4m3_encode_nonneg,
+)
 
 dev = "cuda"
 
@@ -48,7 +52,7 @@ def _e4m3_enc_kernel(Y, base, N, BLOCK: tl.constexpr, ARCH: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = i < N
     x = (base + i).to(tl.uint32).to(tl.float32, bitcast=True)
-    tl.store(Y + i, K._e4m3_encode_nonneg(x, ARCH), mask=m)
+    tl.store(Y + i, _e4m3_encode_nonneg(x, ARCH >= 89), mask=m)
 
 
 @triton.jit
@@ -127,8 +131,8 @@ def _tile_kernel(
 ):
     offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     n_valid = offs_n >= 0
-    lo, hi = K._load_kv_tile_f16(
-        KQ, KS, 0, 0, offs_n, n_valid, D // 2, D // 16, BLOCK_N, D, ARCH, SF_GATHER
+    lo, hi = K._load_kv_tile_bf16(
+        KQ, KS, 0, 0, offs_n, n_valid, BLOCK_N, D, ARCH, SF_GATHER
     )
     half = tl.arange(0, D // 2)
     tl.store(LO + offs_n[:, None] * (D // 2) + half[None, :], lo)
@@ -180,10 +184,10 @@ def _check_tile_decode(tc, arch):
         device=dev,
     )
     sf_b = s.view(torch.float8_e4m3fn).float().repeat_interleave(8, dim=1)
-    r_lo = (lut[(q & 15).long()] * sf_b).half()
-    r_hi = (lut[(q >> 4).long()] * sf_b).half()
+    r_lo = (lut[(q & 15).long()] * sf_b).bfloat16()
+    r_hi = (lut[(q >> 4).long()] * sf_b).bfloat16()
     for gather in (False, True):
-        lo = torch.empty(L, D // 2, dtype=torch.float16, device=dev)
+        lo = torch.empty(L, D // 2, dtype=torch.bfloat16, device=dev)
         hi = torch.empty_like(lo)
         _tile_kernel[(L // 4,)](
             q,
@@ -201,21 +205,13 @@ def _check_tile_decode(tc, arch):
             + (hi.view(torch.int16) != r_hi.view(torch.int16)).sum()
         )
         tc.assertEqual(
-            bad, 0, f"tile decode ARCH={arch} SF_GATHER={gather} (bitwise fp16)"
+            bad, 0, f"tile decode ARCH={arch} SF_GATHER={gather} (bitwise bf16)"
         )
 
 
 def _emulate_quant_row(x):
-    """PyTorch emulation of ``_quantize_row_store`` (IEEE division, as ``div_rn``)."""
-    D = x.shape[-1]
-    xb = x.reshape(*x.shape[:-1], D // 16, 16)
-    sf = (xb.abs().amax(-1) / 6.0).clamp(max=448.0).to(torch.float8_e4m3fn)
-    sff = sf.float()
-    den = torch.where(sff > 0, sff, torch.ones_like(sff))
-    v = xb / den[..., None]
-    codes = _e2m1_ref(v.reshape(-1)).reshape(v.shape).reshape(*x.shape[:-1], D // 2, 2)
-    qb = codes[..., 0] | (codes[..., 1] << 4)
-    return qb, sf.view(torch.uint8)
+    """PyTorch emulation of ``_quantize_row_store``."""
+    return K.nvfp4_kv_quantize_reference(x)
 
 
 def _check_write_v_bytes(tc):
@@ -273,6 +269,15 @@ class TestNVFP4KVBitExact(unittest.TestCase):
         for arch in arches():
             with mock.patch.object(K, "cuda_arch", lambda arch=arch: arch):
                 _check_write_v_bytes(self)
+
+    def test_write_v_bytes_training_convention(self):
+        # The activation quantizer's diagnostic switch reaches the KV write.
+        with mock.patch.dict(
+            "os.environ", {"ET_CUDA_NVFP4_SCALE_CONVENTION": "training"}
+        ):
+            for arch in arches():
+                with mock.patch.object(K, "cuda_arch", lambda arch=arch: arch):
+                    _check_write_v_bytes(self)
 
     def test_e4m3_encode(self):
         for arch in arches():

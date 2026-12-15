@@ -42,7 +42,7 @@ Tensor& quantized_depthwise_conv2d_int8_out(
   ET_KERNEL_CHECK(
       ctx,
       input.dim() == 4 && weight.dim() == 4 && out.dim() == 4 &&
-          stride.size() == 2 && padding.size() == 2,
+          stride.size() == 2 && (padding.size() == 2 || padding.size() == 4),
       InvalidArgument,
       out);
   const auto batches = input.size(0);
@@ -71,13 +71,19 @@ Tensor& quantized_depthwise_conv2d_int8_out(
         InvalidArgument,
         out);
   }
+  const auto top = padding[0];
+  const auto left = padding[1];
   for (size_t axis = 0; axis < 2; ++axis) {
+    // SAME can extend up to half a kernel past the input; legacy padding is
+    // symmetric.
+    const auto trailing_limit =
+        std::max<int64_t>(padding[axis], weight.size(axis + 1) / 2);
     ET_KERNEL_CHECK(
         ctx,
         padding[axis] >= 0 && padding[axis] <= 32768 &&
             (out.size(axis + 1) - 1) * stride[axis] - padding[axis] <= 32767 &&
             (out.size(axis + 1) - 1) * stride[axis] + weight.size(axis + 1) <=
-                input.size(axis + 1) + 2 * padding[axis],
+                input.size(axis + 1) + padding[axis] + trailing_limit,
         InvalidArgument,
         out);
   }
@@ -86,19 +92,10 @@ Tensor& quantized_depthwise_conv2d_int8_out(
   const uint64_t input_bytes = uint64_t(height) * width * channels;
   const uint64_t output_bytes = uint64_t(output_h) * output_w * outputs;
   const uint64_t filter_bytes = uint64_t(kernel_h) * kernel_w * outputs;
-  const uint64_t padded_h =
-      height + 2 * padding[0] + 2 * kernel_h + 2 * stride[0];
-  const uint64_t padded_w =
-      width + 2 * padding[1] + 2 * kernel_w + 2 * stride[1];
-  const uint64_t scratch_bound =
-      2 * uint64_t(kernel_h) * kernel_w * std::max(aligned_channels, outputs) +
-      2 * padded_h * padded_w * aligned_channels +
-      uint64_t(output_h) * output_w * aligned_channels + 12 * aligned_channels +
-      128;
   constexpr auto limit = std::numeric_limits<int32_t>::max();
   ET_KERNEL_CHECK(
       ctx,
-      outputs <= 65535 && aligned_channels <= 65535 && scratch_bound <= limit &&
+      outputs <= 65535 && aligned_channels <= 65535 && filter_bytes <= limit &&
           input_bytes <= limit && output_bytes <= limit && batches >= 0 &&
           filter_bytes <= weight.nbytes() &&
           uint64_t(batches) <= input.nbytes() / input_bytes &&
@@ -120,7 +117,7 @@ Tensor& quantized_depthwise_conv2d_int8_out(
       int32_t(output_offset),
       int32_t(channel_multiplier),
       {int32_t(stride[1]), int32_t(stride[0])},
-      {int32_t(padding[1]), int32_t(padding[0])},
+      {int32_t(left), int32_t(top)},
       {1, 1},
       {int32_t(activation_min), int32_t(activation_max)}};
   const quant_data_t quant{
