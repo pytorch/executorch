@@ -304,12 +304,17 @@ kernels in place of the cache's own attention for those calls, on that chip
 and dtype only; exports are unchanged. `m5_max_offgraph_q4.py` pins decode
 and the DFlash verify (8 or 16 rows) over a full layer kept compressed in 4
 bits (see [4-bit KV cache](#4-bit-kv-cache-mlx)), and
-`m5_max_offgraph_q4_kernels.cpp` is generated from it. A chain runs only on
-its exact dtype and storage; build both sources in:
+`m5_max_offgraph_q4_kernels.cpp` is generated from it; `m4_max_offgraph_q4.py`
+pins the decode from 2K live keys and the DFlash verify for the M4 Max
+(`m4_max_offgraph_q4_kernels.cpp`), and `m4_max_offgraph_bf16.py` its BF16
+cache's decode from 2K live keys (`m4_max_offgraph_bf16_kernels.cpp`), which
+the runtime binds only on an Apple M4 Max; the M4 sources are generated on an
+M4 Max. A chain runs only on its exact dtype
+and storage; build the sources in:
 
 ```bash
 cmake --preset mlx-release \
-  -DET_MLX_CACHE_KERNEL_SOURCES="examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp"
+  -DET_MLX_CACHE_KERNEL_SOURCES="examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m4_max_offgraph_q4_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m4_max_offgraph_bf16_kernels.cpp"
 cmake --build --preset mlx-release-install
 ```
 
@@ -322,7 +327,7 @@ ET_MLX_ENABLE_HELION_CACHE_KERNELS=1 <runner, worker or serve_batching command>
 ```
 
 Each source records the Helion commit and torch version it was generated with
-(Helion `b36ebfa3d`, on main; the 4-bit target's `6b842c2cd`, pytorch/helion#5278)
+(Helion `b36ebfa3d`, on main; the 4-bit targets' `6b842c2cd`)
 and a digest of each input. After editing a
 target or a kernel it launches, `tests/test_helion_kernels.py` fails until the
 source is generated again with `backends/mlx/helion/tools/generate_cache_kernels.py`
@@ -444,7 +449,7 @@ Point Pi at the server via `/path/to/home/.pi/agent/models.json`, replacing
           "maxTokens": 32768,
           "compat": {
             "supportsDeveloperRole": false,
-            "supportsReasoningEffort": false,
+            "supportsReasoningEffort": true,
             "thinkingFormat": "chat-template",
             "chatTemplateKwargs": { "return_reasoning": true },
             "sendSessionAffinityHeaders": true
@@ -467,7 +472,8 @@ The model id must match `--model-id`. The `compat` entries:
 
 - `supportsDeveloperRole` — the template renders no `developer` turn, so pi's
   system prompt is otherwise dropped silently.
-- `supportsReasoningEffort` — the server rejects `reasoning_effort` with a 400.
+- `supportsReasoningEffort` — the server accepts `reasoning_effort` values
+  `low`, `medium`, and `high`, or the levels set with `--reasoning-efforts`.
 - `return_reasoning` — defaults to `true`, returning the `to=self` channel as
   `reasoning_content` (or `delta.reasoning_content` when streaming). Set
   `"chatTemplateKwargs": { "return_reasoning": false }` to omit it. This only

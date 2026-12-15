@@ -23,6 +23,7 @@ from torch import fx
 from torch._ops import OpOverload
 from torch.export import ExportedProgram
 from torch.fx.passes.tools_common import stable_topological_sort
+from torchao.quantization.pt2e import MinMaxObserver
 from torchao.quantization.pt2e.quantizer import (
     ComposableQuantizer,
     QuantizationConfig,
@@ -469,9 +470,28 @@ class GroupedTransposedConvolutionQuantizer(OpQuantizer):
         )
 
 
+def _with_per_tensor_weight(config: QuantizationConfig) -> QuantizationConfig:
+    weight = config.weight
+    if weight is None or weight.qscheme not in _PER_CHANNEL_QSCHEMES:
+        return config
+    return dataclasses.replace(
+        config,
+        weight=dataclasses.replace(
+            weight,
+            qscheme=(
+                torch.per_tensor_symmetric
+                if weight.qscheme == torch.per_channel_symmetric
+                else torch.per_tensor_affine
+            ),
+            ch_axis=None,
+            observer_or_fake_quant_ctr=MinMaxObserver,
+        ),
+    )
+
+
 def get_core_aten_quantizers(
     config: QuantizationConfig,
-    weighted_config: QuantizationConfig,
+    weighted_config: Optional[QuantizationConfig] = None,
 ) -> list[QuantizerBase]:
     """Op quantizers that every backend can share.
 
@@ -488,9 +508,14 @@ def get_core_aten_quantizers(
     channel it uses ``config``, whose weights must then be per tensor (see
     ``GroupedTransposedConvolutionQuantizer``).
 
+    Without ``weighted_config``, convolution uses ``config``, and a grouped
+    transposed convolution gets ``config``'s weight dtype and range per tensor.
+
     An op with a rule of its own has a named quantizer; every other op is a
     plain ``OpQuantizer``.
     """
+    if weighted_config is None:
+        config, weighted_config = _with_per_tensor_weight(config), config
     aten, fused_quant = torch.ops.aten, torch.ops.fused_quant
     return [
         OpQuantizer(
@@ -628,6 +653,22 @@ def module_fqn_filter(pattern: str) -> Callable[[fx.Node], bool]:
         return any(
             regex.search(fqn) is not None
             for fqn, _ in node.meta.get("nn_module_stack", {}).values()
+        )
+
+    return _filter
+
+
+def module_type_filter(module_type: type) -> Callable[[fx.Node], bool]:
+    """A node_filter matching nodes under a module of exactly module_type (not a
+    subclass), from nn_module_stack."""
+    name = f"{module_type.__module__}.{module_type.__qualname__}"
+
+    def _filter(node: fx.Node) -> bool:
+        # torch.export records the type as its qualified name, older captures
+        # as the type itself.
+        return any(
+            (t if isinstance(t, str) else f"{t.__module__}.{t.__qualname__}") == name
+            for _, t in node.meta.get("nn_module_stack", {}).values()
         )
 
     return _filter
