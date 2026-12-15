@@ -76,6 +76,31 @@ bool check_glu_args(const Tensor& in, int64_t dim, Tensor& out) {
   return true;
 }
 
+namespace {
+
+// The dims of size other than 1 are in increasing order in the dim order, so
+// the elements are laid out in memory as with the default dim order.
+bool has_default_memory_layout(const Tensor& t) {
+  executorch::aten::DimOrderType dim_order[kTensorDimensionLimit];
+  if (get_dim_order(t, dim_order, t.dim()) != Error::Ok) {
+    return false;
+  }
+  int64_t previous = -1;
+  for (const auto i : c10::irange(t.dim())) {
+    const int64_t d = dim_order[i];
+    if (t.size(d) == 1) {
+      continue;
+    }
+    if (d < previous) {
+      return false;
+    }
+    previous = d;
+  }
+  return true;
+}
+
+} // namespace
+
 bool check_log_softmax_args(
     const Tensor& in,
     int64_t dim,
@@ -85,8 +110,9 @@ bool check_log_softmax_args(
       !half_to_float, "half to float conversion is not supported on CPU");
   ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(in, out));
   ET_LOG_AND_RETURN_IF_FALSE(tensor_has_dim(in, dim));
-  ET_LOG_AND_RETURN_IF_FALSE(tensor_is_default_or_channels_last_dim_order(in));
-  ET_LOG_AND_RETURN_IF_FALSE(tensor_is_default_or_channels_last_dim_order(out));
+  ET_CHECK_OR_RETURN_FALSE(
+      has_default_memory_layout(in) && has_default_memory_layout(out),
+      "in and out must be laid out in memory as with the default dim order");
   return true;
 }
 

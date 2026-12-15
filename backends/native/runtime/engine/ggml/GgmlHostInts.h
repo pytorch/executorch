@@ -35,12 +35,14 @@ struct HostInts {
   int64_t peak = 0;
 };
 
-// The most elements a host-evaluated tensor, or a constant it reads, holds.
+// The element budget of host-evaluated integers when nothing larger is
+// expected; key positions over a longer cache get one sized by the cache.
 inline constexpr size_t kHostEvalMaxElements = size_t{1} << 16;
 
 // Evaluates small integer subgraphs of graph inputs and constants on the
 // host, e.g. cache positions and key indices, with the current input values.
-// Returns nullopt for anything outside its op set or element budget.
+// Returns nullopt for anything outside its op set or its element budget,
+// `max_elements` per value.
 class HostIntEvaluator {
  public:
   using ConstantReader = std::function<std::optional<HostInts>(ValueId)>;
@@ -51,12 +53,14 @@ class HostIntEvaluator {
       const Method& method,
       const std::vector<InputSlot>& inputs,
       ConstantReader constants,
-      StaticCache& static_values);
+      StaticCache& static_values,
+      size_t max_elements);
 
   const HostInts* tensor(ValueId id);
   // A bound on the magnitude of every integer `id` is computed from: its
   // peak where the host computes it, else from the arguments of an arange or
-  // full, or the bounds of the operands of an add, sub, cast, view or repeat.
+  // full, or the bounds of the operands of an add, sub, cast, view, repeat or
+  // gather.
   // nullopt outside that op set.
   std::optional<int64_t> peak_bound(ValueId id);
   // peak_bound without the values of graph inputs: from constants, integer
@@ -93,6 +97,7 @@ class HostIntEvaluator {
   const std::vector<InputSlot>& inputs_;
   ConstantReader constants_;
   StaticCache& static_values_;
+  size_t max_elements_;
   std::unordered_map<ValueId, std::optional<HostInts>> memo_;
   bool reads_input_ = false;
   int64_t peak_ = 0;

@@ -62,7 +62,7 @@ uint32_t write_meta_from_dims(
   t.dims = dims;
   TensorMeta m;
   fill_tensor_meta(t, &m);
-  wgpuQueueWriteBuffer(g.queue(), buf, 0, &m, sizeof(m));
+  g.write_params(buf, 0, &m, sizeof(m));
   return m.numel;
 }
 
@@ -181,7 +181,7 @@ void select_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         SelectParams p = {};
         p.dim = static_cast<uint32_t>(dim);
         p.index = static_cast<uint32_t>(idx);
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         g.dispatch_at(dispatch_idx).workgroup_count_x =
             utils::compute_1d_workgroup_count(
                 g.device(), out_numel, wg_size, "select(resize)");
