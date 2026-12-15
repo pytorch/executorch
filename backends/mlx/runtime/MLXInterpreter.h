@@ -1165,8 +1165,12 @@ inline void exec_scatter_add(
   const int axis =
       normalize_axis(n.axis, static_cast<int>(x.ndim()), "ScatterAdd");
   const int size = x.shape(axis);
+  if (size == 0) {
+    // x is empty, so there is nowhere to write.
+    st.set_tensor(n.out, x);
+    return;
+  }
   // Clamped like ScatterNode: mlx::scatter_add_axis would write out of range.
-  // It writes nothing into an empty x, so an empty axis needs no check.
   const auto indices = clamp_indices(st.const_tensor_ref(n.indices), size, s);
   const auto& updates = st.const_tensor_ref(n.updates);
   st.set_tensor(n.out, scatter_add_axis(x, indices, updates, axis, s));
