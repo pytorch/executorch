@@ -34,6 +34,7 @@ from executorch.devtools.etdump import schema_flatcc as flatcc
 
 from executorch.devtools.etrecord.tests.etrecord_test import TestETRecord
 from executorch.devtools.inspector._inspector_utils import (
+    _parse_tensor_value,
     calculate_cosine_similarity,
     calculate_mse,
     calculate_snr,
@@ -161,6 +162,59 @@ class TestInspectorUtils(unittest.TestCase):
             profile_event=profile_event, debug_event=debug_event, allocation_event=None
         )
         self.assertEqual(find_populated_event(event), profile_event)
+
+    def test_parse_tensor_value_decodes_half_bfloat16_and_uint(self):
+        cases = [
+            (
+                flatcc.ScalarType.HALF,
+                torch.tensor([1.5, 2.5, 3.5, 4.5], dtype=torch.float16),
+            ),
+            (
+                flatcc.ScalarType.BFLOAT16,
+                torch.tensor([1.5, 2.5, 3.5, 4.5], dtype=torch.bfloat16),
+            ),
+            (
+                flatcc.ScalarType.UINT32,
+                torch.tensor([1, 2, 3, 4000000000], dtype=torch.uint32),
+            ),
+            (
+                flatcc.ScalarType.UINT64,
+                torch.tensor([1, 2, 3, 18000000000000000000], dtype=torch.uint64),
+            ),
+        ]
+        for scalar_type, expected in cases:
+            with self.subTest(scalar_type=scalar_type):
+                tensor = flatcc.Tensor(
+                    scalar_type=scalar_type,
+                    sizes=[4],
+                    strides=[1],
+                    offset=0,
+                )
+                parsed = _parse_tensor_value(tensor, bytes(expected.untyped_storage()))
+                self.assertEqual(parsed.dtype, expected.dtype)
+                self.assertTrue(torch.equal(parsed, expected))
+                # A missing debug buffer still reports the recorded dtype.
+                self.assertEqual(
+                    _parse_tensor_value(tensor, None).dtype, expected.dtype
+                )
+
+    def test_parse_tensor_value_rejects_unsupported_scalar_types(self):
+        # ETDump stores no scale or zero point, so quantized tensors cannot
+        # be decoded from the raw bytes. Float8 types have no decoding
+        # entry yet.
+        for scalar_type in (
+            flatcc.ScalarType.QINT8,
+            flatcc.ScalarType.FLOAT8E4M3FN,
+        ):
+            with self.subTest(scalar_type=scalar_type):
+                tensor = flatcc.Tensor(
+                    scalar_type=scalar_type,
+                    sizes=[4],
+                    strides=[1],
+                    offset=0,
+                )
+                with self.assertRaises(RuntimeError):
+                    _parse_tensor_value(tensor, b"\x01\x02\x03\x04")
 
     def test_is_inference_output_equal_returns_false_for_different_tensor_values(self):
         self.assertFalse(

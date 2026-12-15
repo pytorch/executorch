@@ -19,6 +19,7 @@ using namespace ::testing;
 using executorch::aten::ScalarType;
 using executorch::aten::Tensor;
 using executorch::ET_RUNTIME_NAMESPACE::extract_scalar_tensor;
+using executorch::runtime::Error;
 using executorch::runtime::testing::TensorFactory;
 
 class TensorUtilTest : public ::testing::Test {
@@ -585,6 +586,358 @@ TEST_F(TensorUtilTest, TensorIsContiguous) {
   EXPECT_TRUE(tensor_is_contiguous(c));
   EXPECT_TRUE(tensor_is_contiguous(d));
 }
+
+TEST_F(TensorUtilTest, TensorDataIsInDefaultDimOrder) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  EXPECT_TRUE(
+      tensor_data_is_in_default_dim_order(tf_float_.ones({2, 3, 4, 5})));
+  EXPECT_FALSE(tensor_data_is_in_default_dim_order(
+      tf_float_.full_channels_last({2, 3, 4, 5}, 1)));
+  // These dim orders differ from the default one only in dims of size 1.
+  EXPECT_TRUE(tensor_data_is_in_default_dim_order(
+      tf_float_.full_channels_last({8, 3, 1, 1}, 1)));
+  EXPECT_TRUE(tensor_data_is_in_default_dim_order(
+      tf_float_.make_with_dimorder({3, 1}, {1, 2, 3}, {1, 0})));
+  // A tensor with no dims or no elements has no element out of place.
+  EXPECT_TRUE(tensor_data_is_in_default_dim_order(tf_float_.ones({})));
+  EXPECT_TRUE(tensor_data_is_in_default_dim_order(
+      tf_float_.full_channels_last({0, 3, 2, 2}, 1)));
+}
+
+namespace {
+
+// Copies a [2, 3, 4, 5] tensor stored in each dim order to and from a buffer
+// in the default dim order. With 4 dims, dim 2 wraps around while dim 0 is 1,
+// not only while it is 0.
+template <ScalarType DTYPE>
+void expect_copies_with_default_dim_order() {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  using CTYPE = typename TensorFactory<DTYPE>::ctype;
+  TensorFactory<DTYPE> tf;
+  std::vector<CTYPE> storage(120);
+  for (const auto i : c10::irange(storage.size())) {
+    storage[i] = static_cast<CTYPE>(i);
+  }
+  // Outputs start filled with 0xA5 bytes, which no element holds, so a byte the
+  // copy misses fails the test.
+  std::vector<CTYPE> unwritten(storage.size());
+  std::memset(
+      static_cast<void*>(unwritten.data()),
+      0xA5,
+      unwritten.size() * sizeof(CTYPE));
+  std::vector<uint8_t> dim_order = {0, 1, 2, 3};
+  do {
+    Tensor stored = tf.make_with_dimorder({2, 3, 4, 5}, storage, dim_order);
+    const auto strides = stored.strides();
+    std::vector<CTYPE> expected;
+    for (const auto i : c10::irange(2)) {
+      for (const auto j : c10::irange(3)) {
+        for (const auto k : c10::irange(4)) {
+          for (const auto l : c10::irange(5)) {
+            expected.push_back(storage
+                                   [i * strides[0] + j * strides[1] +
+                                    k * strides[2] + l * strides[3]]);
+          }
+        }
+      }
+    }
+    std::vector<CTYPE> buffer = unwritten;
+    EXPECT_EQ(copy_to_default_dim_order(stored, buffer.data()), Error::Ok);
+    EXPECT_EQ(buffer, expected);
+
+    Tensor written = tf.make_with_dimorder({2, 3, 4, 5}, unwritten, dim_order);
+    EXPECT_EQ(copy_from_default_dim_order(expected.data(), written), Error::Ok);
+    const CTYPE* data = written.const_data_ptr<CTYPE>();
+    EXPECT_EQ(std::vector<CTYPE>(data, data + written.numel()), storage);
+
+    // The same copies with the element size known only at run time.
+    std::vector<CTYPE> runtime_buffer = unwritten;
+    executorch::ET_RUNTIME_NAMESPACE::internal::
+        copy_with_default_dim_order_impl</*kToBuffer=*/true, 0>(
+            stored,
+            stored.strides().data(),
+            static_cast<const char*>(stored.const_data_ptr()),
+            reinterpret_cast<char*>(runtime_buffer.data()));
+    EXPECT_EQ(runtime_buffer, expected);
+    Tensor runtime_written =
+        tf.make_with_dimorder({2, 3, 4, 5}, unwritten, dim_order);
+    executorch::ET_RUNTIME_NAMESPACE::internal::
+        copy_with_default_dim_order_impl</*kToBuffer=*/false, 0>(
+            runtime_written,
+            runtime_written.strides().data(),
+            reinterpret_cast<const char*>(expected.data()),
+            static_cast<char*>(runtime_written.mutable_data_ptr()));
+    data = runtime_written.const_data_ptr<CTYPE>();
+    EXPECT_EQ(
+        std::vector<CTYPE>(data, data + runtime_written.numel()), storage);
+  } while (std::next_permutation(dim_order.begin(), dim_order.end()));
+}
+
+// Copies a float tensor that holds 0, 1, 2 and so on in the given dim order to
+// and from a buffer, which holds `expected` in the default dim order.
+void expect_float_copies_with_default_dim_order(
+    const std::vector<int32_t>& sizes,
+    const std::vector<uint8_t>& dim_order,
+    const std::vector<float>& expected) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  TensorFactory<ScalarType::Float> tf;
+  std::vector<float> storage(expected.size());
+  for (const auto i : c10::irange(storage.size())) {
+    storage[i] = static_cast<float>(i);
+  }
+  Tensor stored = tf.make_with_dimorder(sizes, storage, dim_order);
+  EXPECT_FALSE(tensor_data_is_in_default_dim_order(stored));
+  std::vector<float> buffer(expected.size(), -1);
+  EXPECT_EQ(copy_to_default_dim_order(stored, buffer.data()), Error::Ok);
+  EXPECT_EQ(buffer, expected);
+
+  Tensor written = tf.make_with_dimorder(
+      sizes, std::vector<float>(expected.size(), -1), dim_order);
+  EXPECT_EQ(copy_from_default_dim_order(expected.data(), written), Error::Ok);
+  const float* data = written.const_data_ptr<float>();
+  EXPECT_EQ(std::vector<float>(data, data + written.numel()), storage);
+}
+
+} // namespace
+
+TEST_F(TensorUtilTest, CopyWithDefaultDimOrder) {
+  expect_copies_with_default_dim_order<ScalarType::Byte>();
+  expect_copies_with_default_dim_order<ScalarType::Short>();
+  expect_copies_with_default_dim_order<ScalarType::Float>();
+  expect_copies_with_default_dim_order<ScalarType::Double>();
+  expect_copies_with_default_dim_order<ScalarType::ComplexDouble>();
+}
+
+TEST_F(TensorUtilTest, CopyWithDefaultDimOrderOfOtherRanksAndDimsOfSize1) {
+  // The 2-dim result of nonzero.
+  expect_float_copies_with_default_dim_order(
+      {4, 2}, {1, 0}, {0, 4, 1, 5, 2, 6, 3, 7});
+  // A dim of size 1 between the others, and a last dim of size 1.
+  expect_float_copies_with_default_dim_order(
+      {2, 1, 3}, {2, 1, 0}, {0, 2, 4, 1, 3, 5});
+  expect_float_copies_with_default_dim_order(
+      {3, 4, 1}, {2, 1, 0}, {0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11});
+}
+
+TEST_F(TensorUtilTest, CopyWithDefaultDimOrderOfScalarAndEmptyTensors) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  Tensor scalar = tf_float_.make({}, {5});
+  float value = 0;
+  EXPECT_EQ(copy_to_default_dim_order(scalar, &value), Error::Ok);
+  EXPECT_EQ(value, 5);
+  value = 7;
+  EXPECT_EQ(copy_from_default_dim_order(&value, scalar), Error::Ok);
+  EXPECT_EQ(scalar.const_data_ptr<float>()[0], 7);
+  // An empty tensor reads and writes nothing.
+  Tensor empty = tf_float_.full_channels_last({0, 3, 2, 2}, 1);
+  EXPECT_EQ(copy_to_default_dim_order(empty, nullptr), Error::Ok);
+  EXPECT_EQ(copy_from_default_dim_order(nullptr, empty), Error::Ok);
+  // Its strides are not the default ones, and its last dim is 0.
+  Tensor empty_rows = tf_float_.make_with_dimorder({3, 0}, {}, {1, 0});
+  EXPECT_TRUE(tensor_data_is_in_default_dim_order(empty_rows));
+  EXPECT_EQ(copy_to_default_dim_order(empty_rows, nullptr), Error::Ok);
+  EXPECT_EQ(copy_from_default_dim_order(nullptr, empty_rows), Error::Ok);
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(TensorUtilTest, CopyWithDefaultDimOrderOfTensorWithoutStrides) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  using executorch::runtime::etensor::TensorImpl;
+  TensorImpl::SizesType sizes[2] = {2, 3};
+  // Without a dim order either, the tensor is in the default dim order.
+  float data[6] = {0, 1, 2, 3, 4, 5};
+  TensorImpl impl(ScalarType::Float, 2, sizes, data);
+  Tensor tensor(&impl);
+  EXPECT_TRUE(tensor_data_is_in_default_dim_order(tensor));
+  float buffer[6] = {};
+  EXPECT_EQ(copy_to_default_dim_order(tensor, buffer), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(buffer, buffer + 6),
+      std::vector<float>({0, 1, 2, 3, 4, 5}));
+  const float written[6] = {6, 7, 8, 9, 10, 11};
+  EXPECT_EQ(copy_from_default_dim_order(written, tensor), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(data, data + 6),
+      std::vector<float>({6, 7, 8, 9, 10, 11}));
+  // With a dim order, the tensor is read and written through it, as Method
+  // reads it.
+  float transposed_data[6] = {0, 1, 2, 3, 4, 5};
+  TensorImpl::DimOrderType dim_order[2] = {1, 0};
+  TensorImpl transposed_impl(
+      ScalarType::Float, 2, sizes, transposed_data, dim_order);
+  Tensor transposed(&transposed_impl);
+  EXPECT_FALSE(tensor_data_is_in_default_dim_order(transposed));
+  EXPECT_EQ(copy_to_default_dim_order(transposed, buffer), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(buffer, buffer + 6),
+      std::vector<float>({0, 2, 4, 1, 3, 5}));
+  const float default_order[6] = {0, 1, 2, 3, 4, 5};
+  EXPECT_EQ(copy_from_default_dim_order(default_order, transposed), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(transposed_data, transposed_data + 6),
+      std::vector<float>({0, 3, 1, 4, 2, 5}));
+  // An invalid dim order gives no strides to read or write through.
+  TensorImpl::DimOrderType invalid_dim_order[2] = {0, 0};
+  TensorImpl invalid_impl(
+      ScalarType::Float, 2, sizes, transposed_data, invalid_dim_order);
+  Tensor invalid(&invalid_impl);
+  EXPECT_FALSE(tensor_data_is_in_default_dim_order(invalid));
+  std::fill(buffer, buffer + 6, -1);
+  EXPECT_EQ(copy_to_default_dim_order(invalid, buffer), Error::InvalidArgument);
+  EXPECT_EQ(std::vector<float>(buffer, buffer + 6), std::vector<float>(6, -1));
+  EXPECT_EQ(
+      copy_from_default_dim_order(default_order, invalid),
+      Error::InvalidArgument);
+  EXPECT_EQ(
+      std::vector<float>(transposed_data, transposed_data + 6),
+      std::vector<float>({0, 3, 1, 4, 2, 5}));
+}
+
+TEST_F(TensorUtilTest, CopyWithDefaultDimOrderOfStridesNotFromADimOrder) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  using executorch::runtime::etensor::TensorImpl;
+  TensorImpl::SizesType sizes[2] = {3, 5};
+  TensorImpl::DimOrderType dim_order[2] = {0, 1};
+  // Rows padded to 10 elements, as in a slice of a wider tensor.
+  float padded_data[30];
+  for (const auto i : c10::irange(30)) {
+    padded_data[i] = i;
+  }
+  TensorImpl::StridesType padded_strides[2] = {10, 1};
+  TensorImpl padded_impl(
+      ScalarType::Float, 2, sizes, padded_data, dim_order, padded_strides);
+  Tensor padded(&padded_impl);
+  EXPECT_FALSE(tensor_data_is_in_default_dim_order(padded));
+  std::vector<float> buffer(15, -1);
+  EXPECT_EQ(copy_to_default_dim_order(padded, buffer.data()), Error::Ok);
+  EXPECT_EQ(
+      buffer,
+      std::vector<float>(
+          {0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24}));
+  // Writing it leaves the padding alone.
+  std::fill(padded_data, padded_data + 30, -1);
+  std::vector<float> rows(15);
+  for (const auto i : c10::irange(15)) {
+    rows[i] = i;
+  }
+  EXPECT_EQ(copy_from_default_dim_order(rows.data(), padded), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(padded_data, padded_data + 30),
+      std::vector<float>({0,  1,  2,  3,  4,  -1, -1, -1, -1, -1,
+                          5,  6,  7,  8,  9,  -1, -1, -1, -1, -1,
+                          10, 11, 12, 13, 14, -1, -1, -1, -1, -1}));
+  // One row repeated through a stride of 0, as in an expanded tensor.
+  float row[5] = {0, 1, 2, 3, 4};
+  TensorImpl::StridesType repeated_strides[2] = {0, 1};
+  TensorImpl repeated_impl(
+      ScalarType::Float, 2, sizes, row, dim_order, repeated_strides);
+  Tensor repeated(&repeated_impl);
+  EXPECT_FALSE(tensor_data_is_in_default_dim_order(repeated));
+  std::vector<float> repeated_buffer(15, -1);
+  EXPECT_EQ(
+      copy_to_default_dim_order(repeated, repeated_buffer.data()), Error::Ok);
+  EXPECT_EQ(
+      repeated_buffer,
+      std::vector<float>({0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4}));
+  // Writing it keeps the last row, as the doc says.
+  EXPECT_EQ(copy_from_default_dim_order(rows.data(), repeated), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(row, row + 5),
+      std::vector<float>({10, 11, 12, 13, 14}));
+  // Every other element of 1 dim, as in a strided slice.
+  TensorImpl::SizesType slice_sizes[1] = {3};
+  TensorImpl::DimOrderType slice_dim_order[1] = {0};
+  TensorImpl::StridesType slice_strides[1] = {2};
+  float slice_data[6] = {0, 1, 2, 3, 4, 5};
+  TensorImpl slice_impl(
+      ScalarType::Float,
+      1,
+      slice_sizes,
+      slice_data,
+      slice_dim_order,
+      slice_strides);
+  Tensor slice(&slice_impl);
+  EXPECT_FALSE(tensor_data_is_in_default_dim_order(slice));
+  float slice_buffer[3] = {-1, -1, -1};
+  EXPECT_EQ(copy_to_default_dim_order(slice, slice_buffer), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(slice_buffer, slice_buffer + 3),
+      std::vector<float>({0, 2, 4}));
+  const float slice_values[3] = {10, 11, 12};
+  EXPECT_EQ(copy_from_default_dim_order(slice_values, slice), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(slice_data, slice_data + 6),
+      std::vector<float>({10, 1, 11, 3, 12, 5}));
+}
+
+TEST_F(TensorUtilTest, CopyWithDefaultDimOrderAtDimensionLimit) {
+  using namespace executorch::ET_RUNTIME_NAMESPACE;
+  using executorch::runtime::etensor::TensorImpl;
+  // Dims 0 and 1 are swapped and all the others have size 1.
+  constexpr size_t kDims = kTensorDimensionLimit + 1;
+  TensorImpl::SizesType sizes[kDims];
+  TensorImpl::DimOrderType dim_order[kDims];
+  TensorImpl::StridesType strides[kDims];
+  for (const auto d : c10::irange(kDims)) {
+    sizes[d] = d < 2 ? 2 : 1;
+    dim_order[d] = d;
+    strides[d] = 1;
+  }
+  dim_order[0] = 1;
+  dim_order[1] = 0;
+  strides[1] = 2;
+  float data[4] = {0, 1, 2, 3};
+  float buffer[4] = {-1, -1, -1, -1};
+  TensorImpl at_limit_impl(
+      ScalarType::Float,
+      kTensorDimensionLimit,
+      sizes,
+      data,
+      dim_order,
+      strides);
+  Tensor at_limit(&at_limit_impl);
+  EXPECT_EQ(copy_to_default_dim_order(at_limit, buffer), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(buffer, buffer + 4), std::vector<float>({0, 2, 1, 3}));
+  const float values[4] = {10, 11, 12, 13};
+  EXPECT_EQ(copy_from_default_dim_order(values, at_limit), Error::Ok);
+  EXPECT_EQ(
+      std::vector<float>(data, data + 4), std::vector<float>({10, 12, 11, 13}));
+
+  // Above the limit, nothing is copied, also for the default strides.
+  TensorImpl::DimOrderType default_dim_order[kDims];
+  TensorImpl::StridesType default_strides[kDims];
+  for (const auto d : c10::irange(kDims)) {
+    default_dim_order[d] = d;
+    default_strides[d] = d == 0 ? 2 : 1;
+  }
+  TensorImpl above_limit_impls[2] = {
+      TensorImpl(ScalarType::Float, kDims, sizes, data, dim_order, strides),
+      TensorImpl(
+          ScalarType::Float,
+          kDims,
+          sizes,
+          data,
+          default_dim_order,
+          default_strides)};
+  const float unread[4] = {-1, -1, -1, -1};
+  for (auto& above_limit_impl : above_limit_impls) {
+    Tensor above_limit(&above_limit_impl);
+    EXPECT_FALSE(tensor_data_is_in_default_dim_order(above_limit));
+    std::fill(buffer, buffer + 4, -1);
+    EXPECT_EQ(
+        copy_to_default_dim_order(above_limit, buffer), Error::InvalidArgument);
+    EXPECT_EQ(
+        std::vector<float>(buffer, buffer + 4), std::vector<float>(4, -1));
+    EXPECT_EQ(
+        copy_from_default_dim_order(unread, above_limit),
+        Error::InvalidArgument);
+    EXPECT_EQ(
+        std::vector<float>(data, data + 4),
+        std::vector<float>({10, 12, 11, 13}));
+  }
+}
+#endif // USE_ATEN_LIB
 
 TEST_F(TensorUtilTest, ResizeZeroDimTensor) {
   Tensor a = tf_float_.ones({});

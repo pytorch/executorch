@@ -13,7 +13,7 @@
 namespace executorch::backends::webgpu {
 
 // @generated from q4gsw_linear_gemm_steel.wgsl - DO NOT EDIT.
-// wgsl-sha256: dc25d61a4fe98a3fcfe9c006e7488ad84e2e873e6f66f26ac6cf41fd400da148
+// wgsl-sha256: 2c0c7d52dc50289a371613e1a619eb75bc18f22bf3e3b6e2486a15279b7a7f15
 inline constexpr const char* kQ4gswSteelBk64WGSL = R"(
 enable f16;
 @group(0) @binding(0) var<storage, read_write> t_out: array<vec4<f32>>;
@@ -48,6 +48,8 @@ struct Params {
 //     -- LOSSY, perplexity-gated, opt-in via a runtime spec. ACC=float is f32
 //     accumulate -- BIT-EXACT to the per-nibble half kernel.
 //   BK=64 (PWDQ + ACC=half only) stages a full quantization group at once.
+//   SPLITK (BK=16 only)   workgroup row y covers K in [y * k_chunk, (y + 1) * k_chunk) and
+//     writes its partial tile to t_out[y][M][N] (no bias); a reduce pass sums the slices.
 const BM: u32 = 64u; const BN: u32 = 64u; const BK: u32 = 64u;
 var<workgroup> As: array<f16, 4096>;   // BM*BK
 var<workgroup> Bs: array<f16, 4096>;   // BK*BN
@@ -70,8 +72,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>,
   let ac = (tid % 4u) * 4u;   // 0,4,8,12 (K offset, 4 contiguous)
 
   var k0: u32 = 0u;
+  let k_end = params.K;
   loop {
-    if (k0 >= params.K) { break; }
+    if (k0 >= k_end) { break; }
     // stage activations (edge-masked on M; K is a multiple of BK for our shapes)
     let arow = row0 + ar;
     if (arow < params.M) {

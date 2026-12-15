@@ -20,6 +20,15 @@ namespace executorch::backends::webgpu {
 #ifdef WGPU_BACKEND_ENABLE_PROFILING
 
 namespace {
+// The tables go to stdout natively; Wasm builds route them to stderr, which
+// reaches the browser console (stdout may not be forwarded).
+FILE* profile_out() {
+#ifdef __EMSCRIPTEN__
+  return stderr;
+#else
+  return stdout;
+#endif
+}
 
 struct MapCallbackData {
   WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
@@ -171,8 +180,10 @@ void WebGPUQueryPool::extract_results(WGPUInstance instance) {
       wgpuBufferMapAsync(readback_buf_, WGPUMapMode_Read, 0, bytes, cb_info));
 
   if (cb.status != WGPUMapAsyncStatus_Success) {
-    printf(
-        "WebGPUQueryPool: readback map failed (status %d)\n", (int)cb.status);
+    fprintf(
+        profile_out(),
+        "WebGPUQueryPool: readback map failed (status %d)\n",
+        (int)cb.status);
     return;
   }
   const uint64_t* ticks = static_cast<const uint64_t*>(
@@ -186,13 +197,14 @@ void WebGPUQueryPool::extract_results(WGPUInstance instance) {
 void WebGPUQueryPool::print_results(bool tsv) const {
   const char* sep = tsv ? "\t" : "  ";
   if (tsv) {
-    printf("idx%skernel%sgwg%sduration_us\n", sep, sep, sep);
+    fprintf(profile_out(), "idx%skernel%sgwg%sduration_us\n", sep, sep, sep);
   } else {
-    printf("=== WebGPUQueryPool: per-dispatch GPU time ===\n");
+    fprintf(profile_out(), "=== WebGPUQueryPool: per-dispatch GPU time ===\n");
   }
   for (const auto& d : durations_) {
     const double us = d.execution_duration_ns / 1000.0;
-    printf(
+    fprintf(
+        profile_out(),
         "%u%s%s%s(%u,%u,%u)%s%.3f\n",
         d.idx,
         sep,
@@ -205,6 +217,7 @@ void WebGPUQueryPool::print_results(bool tsv) const {
         us);
   }
   if (tsv) {
+    fflush(profile_out());
     return;
   }
   std::map<std::string, std::pair<uint64_t, uint32_t>> totals;
@@ -213,11 +226,12 @@ void WebGPUQueryPool::print_results(bool tsv) const {
     t.first += d.execution_duration_ns;
     t.second += 1;
   }
-  printf("--- per-kernel mean / total (us) ---\n");
+  fprintf(profile_out(), "--- per-kernel mean / total (us) ---\n");
   for (const auto& kv : totals) {
     const double mean_us = kv.second.first / kv.second.second / 1000.0;
     const double total_us = kv.second.first / 1000.0;
-    printf(
+    fprintf(
+        profile_out(),
         "%s%smean %.3f%stotal %.3f (n=%u)\n",
         kv.first.c_str(),
         sep,
@@ -226,6 +240,7 @@ void WebGPUQueryPool::print_results(bool tsv) const {
         total_us,
         kv.second.second);
   }
+  fflush(profile_out());
 }
 
 uint64_t WebGPUQueryPool::get_mean_shader_ns(

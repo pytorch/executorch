@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace executorch::backends::webgpu {
@@ -121,8 +122,17 @@ void mul_impl(WebGPUGraph& graph, const std::vector<int>& args) {
           const int64_t av = (i + a.size() < r) ? 1 : a[i - (r - a.size())];
           const int64_t bv = (i + b.size() < r) ? 1 : b[i - (r - b.size())];
           if (av != bv && av != 1 && bv != 1) {
+            auto fmt = [](const std::vector<int64_t>& d) {
+              std::string t = "[";
+              for (size_t k = 0; k < d.size(); k++) {
+                t += (k ? "," : "") + std::to_string(d[k]);
+              }
+              return t + "]";
+            };
             throw std::runtime_error(
-                "mul(resize): operands are not broadcast-compatible");
+                "mul(resize): operands are not broadcast-compatible: " +
+                fmt(a) + " (value " + std::to_string(in1_id) + ") vs " +
+                fmt(b) + " (value " + std::to_string(in2_id) + ")");
           }
           out_d[i] = av > bv ? av : bv;
         }
@@ -136,9 +146,9 @@ void mul_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         fill_tensor_meta_broadcast(to, out_ndim, &om);
         fill_tensor_meta_broadcast(ta, out_ndim, &am);
         fill_tensor_meta_broadcast(tb, out_ndim, &bm);
-        wgpuQueueWriteBuffer(g.queue(), o_buf, 0, &om, sizeof(om));
-        wgpuQueueWriteBuffer(g.queue(), a_buf, 0, &am, sizeof(am));
-        wgpuQueueWriteBuffer(g.queue(), b_buf, 0, &bm, sizeof(bm));
+        g.write_params(o_buf, 0, &om, sizeof(om));
+        g.write_params(a_buf, 0, &am, sizeof(am));
+        g.write_params(b_buf, 0, &bm, sizeof(bm));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), om.numel, wg_size, "mul(resize)");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
