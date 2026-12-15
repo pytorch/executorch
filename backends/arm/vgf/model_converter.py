@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess  # nosec B404 - invoked only for trusted local converter tools
+import sys
 import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,8 +16,9 @@ from typing import Optional
 
 from packaging.version import InvalidVersion, Version
 
-MODEL_CONVERTER_BINARY = "model-converter"
-_MODEL_CONVERTER_FALLBACK_BINARY = "model_converter"
+MODEL_CONVERTER_BINARY = (
+    "model_converter.exe" if sys.platform == "win32" else "model_converter"
+)
 MIN_MODEL_CONVERTER_VERSION = Version("0.11.0")
 # Keep the old name as an alias while tests/callers migrate.
 MIN_MODEL_CONVERTER_VERSION_FOR_VGF_TESTS = MIN_MODEL_CONVERTER_VERSION
@@ -82,14 +84,6 @@ def _model_converter_scripts_dir() -> Path:
     return Path(scripts_dir).resolve()
 
 
-def _model_converter_candidate_names() -> tuple[str, ...]:
-    """Return supported model-converter executable names."""
-    return (
-        MODEL_CONVERTER_BINARY,
-        _MODEL_CONVERTER_FALLBACK_BINARY,
-    )
-
-
 def find_model_converter_binary() -> Optional[str]:
     """Return a packaged converter or one from Python's scripts directory.
 
@@ -107,32 +101,13 @@ def find_model_converter_binary() -> Optional[str]:
     except (OSError, RuntimeError):
         return None
 
-    for name in _model_converter_candidate_names():
-        candidate = scripts_dir / name
-
-        # Do not follow a symlink out of the trusted scripts directory.
-        try:
-            if candidate.is_symlink():
-                continue
-        except OSError:
-            continue
-
-        if not _safe_is_file(candidate) or not os.access(candidate, os.X_OK):
-            continue
-
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError:
-            continue
-
-        # Defense in depth: the resolved executable must still belong directly
-        # to the trusted scripts directory.
-        if resolved.parent != scripts_dir:
-            continue
-
-        return str(resolved)
-
-    return None
+    # The resolver rejects symlinks so the launcher cannot point outside scripts_dir.
+    resolved = resolve_model_converter_executable(scripts_dir / MODEL_CONVERTER_BINARY)
+    # Defense in depth: the resolved executable must still belong directly
+    # to the trusted scripts directory.
+    if resolved is None or resolved.parent != scripts_dir:
+        return None
+    return str(resolved)
 
 
 def _safe_is_file(path: Path) -> bool:
@@ -176,7 +151,7 @@ def require_model_converter_binary() -> str:
             location = "<unknown>"
 
         raise RuntimeError(
-            "Unable to locate model-converter in the active Python "
+            f"Unable to locate {MODEL_CONVERTER_BINARY} in the active Python "
             f"environment's scripts directory ({location}). "
             "Install the VGF dependencies into this Python environment. "
             "PATH and MODEL_CONVERTER_PATH are intentionally not used for "
@@ -186,7 +161,7 @@ def require_model_converter_binary() -> str:
     return binary
 
 
-def resolve_model_converter_executable(binary: str) -> Path | None:
+def resolve_model_converter_executable(binary: str | Path) -> Path | None:
     """Validate an already-resolved model-converter executable.
 
     Executable names are deliberately not resolved through PATH here. The caller
@@ -310,7 +285,7 @@ def check_model_converter_environment() -> ModelConverterEnvironmentCheck:
         return ModelConverterEnvironmentCheck(
             "MLSDK model converter",
             STATUS_FAIL,
-            "Could not find model-converter in the active Python "
+            f"Could not find {MODEL_CONVERTER_BINARY} in the active Python "
             f"environment's scripts directory ({location}).",
             "Install VGF AoT dependencies into the active Python environment "
             "with python -m pip install 'executorch[vgf]' or, in a source "

@@ -30,7 +30,7 @@ VEC4_T load_mat1_x4(
 #ifdef INPUT_BUFFER
   return t_mat1[(b * M + m) * K4 + k4];
 #else
-  return texelFetch(t_mat1, ivec3(k4, m, b), 0);
+  return VEC4_T(texelFetch(t_mat1, ivec3(k4, m, b), 0));
 #endif
 }
 
@@ -64,6 +64,25 @@ void load_mat1_tile_with_checks(
       } else {
         tile.data[m][k4] = VEC4_T(0.0);
       }
+    }
+  }
+}
+
+// Loads rows m_start + m * m_step of the tile. Rows past M load row M - 1
+// instead of zeros, which keeps branches out of the load. Use only when the
+// results computed from those rows are discarded. K blocks must be in range.
+void load_mat1_tile_clamped(
+    out FPInputTile tile,
+    const int k4_start,
+    const int m_start,
+    const int m_step,
+    const int b,
+    const int K4,
+    const int M) {
+  [[unroll]] for (int m = 0; m < TILE_M; ++m) {
+    const int row = min(m_start + m * m_step, M - 1);
+    [[unroll]] for (int k4 = 0; k4 < TILE_K4; ++k4) {
+      tile.data[m][k4] = load_mat1_x4(k4_start + k4, row, b, K4, M);
     }
   }
 }

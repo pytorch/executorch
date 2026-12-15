@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -1052,6 +1053,232 @@ inline void indexToCoordinate(
   }
 }
 
+namespace internal {
+
+/**
+ * Writes the strides of a tensor, in elements, to `strides`, which must have
+ * kTensorDimensionLimit entries. A tensor without strides gets the strides of
+ * its dim order, as Method derives them.
+ *
+ * @returns Error::InvalidArgument if the tensor has more than
+ * kTensorDimensionLimit dims, or has no strides and an invalid dim order.
+ */
+ET_NODISCARD inline Error get_strides(
+    const executorch::aten::Tensor& tensor,
+    executorch::aten::StridesType* strides) {
+  const auto dims = tensor.dim();
+  ET_CHECK_OR_RETURN_ERROR(
+      static_cast<size_t>(dims) <= kTensorDimensionLimit,
+      InvalidArgument,
+      "Tensor rank %zd is greater than kTensorDimensionLimit %zu",
+      ssize_t(dims),
+      kTensorDimensionLimit);
+  const auto tensor_strides = tensor.strides();
+#ifndef USE_ATEN_LIB
+  if (tensor_strides.empty()) {
+    executorch::aten::DimOrderType default_dim_order[kTensorDimensionLimit];
+    for (const auto d : c10::irange(dims)) {
+      default_dim_order[d] = static_cast<executorch::aten::DimOrderType>(d);
+    }
+    const auto dim_order = tensor.dim_order();
+    return dim_order_to_stride(
+        tensor.sizes().data(),
+        dim_order.empty() ? default_dim_order : dim_order.data(),
+        dims,
+        strides);
+  }
+#endif
+  std::copy(tensor_strides.begin(), tensor_strides.end(), strides);
+  return Error::Ok;
+}
+
+/**
+ * Returns true if `strides` put every element of the tensor where the default
+ * dim order puts it. The tensor must have at least one element, since a dim of
+ * size 0 can make this return false for an empty tensor.
+ */
+inline bool strides_are_default(
+    const executorch::aten::Tensor& tensor,
+    const executorch::aten::StridesType* strides) {
+  size_t default_stride = 1;
+  for (auto dim = tensor.dim() - 1; dim >= 0; --dim) {
+    const size_t size = tensor.size(dim);
+    // A dim of size 1 moves no element, whatever its stride.
+    if (size != 1 && static_cast<size_t>(strides[dim]) != default_stride) {
+      return false;
+    }
+    default_stride *= size;
+  }
+  return true;
+}
+
+} // namespace internal
+
+/**
+ * Returns true if every element of a tensor is stored where the default dim
+ * order puts it, so its data can be read and written as if the tensor were in
+ * the default dim order. That holds when the tensor has no elements, or when
+ * its strides are the default ones once dims of size 1 are skipped, as in
+ * channels last with a height and a width of 1. A tensor without strides is
+ * judged by the strides of its dim order. A tensor with more than
+ * kTensorDimensionLimit dims, or with no strides and an invalid dim order,
+ * returns false and logs an error. resize_tensor() recomputes the strides, so
+ * check an output after resizing it.
+ *
+ * Its neighbours can give a different answer for the same tensor:
+ * tensor_is_default_dim_order() reads the dim order, and
+ * tensor_is_contiguous() does not skip dims of size 1. For a [3, 1] tensor
+ * with dim order {1, 0} and strides {1, 3}, both of them return false and log
+ * an error, while this returns true.
+ *
+ * @param[in] tensor The tensor to check.
+ * @returns Whether the data of the tensor is laid out as in the default dim
+ * order.
+ */
+inline bool tensor_data_is_in_default_dim_order(
+    const executorch::aten::Tensor& tensor) {
+  executorch::aten::StridesType strides[kTensorDimensionLimit];
+  if (internal::get_strides(tensor, strides) != Error::Ok) {
+    return false;
+  }
+  return tensor.numel() == 0 || internal::strides_are_default(tensor, strides);
+}
+
+namespace internal {
+
+/**
+ * Copies between the data of a tensor and a buffer that holds its elements in
+ * the default dim order: into the buffer when kToBuffer is true, and out of it
+ * otherwise. kElementSize is the element size in bytes, or 0 when it is known
+ * only at run time. `strides` has one stride per dim, in elements. The tensor
+ * must have at least one element and between 1 and kTensorDimensionLimit dims.
+ */
+template <bool kToBuffer, size_t kElementSize>
+void copy_with_default_dim_order_impl(
+    const executorch::aten::Tensor& tensor,
+    const executorch::aten::StridesType* strides,
+    const char* src,
+    char* dst) {
+  const size_t element_size =
+      kElementSize != 0 ? kElementSize : tensor.element_size();
+  const auto dims = tensor.dim();
+  size_t sizes[kTensorDimensionLimit];
+  size_t byte_strides[kTensorDimensionLimit];
+  for (const auto d : c10::irange(dims)) {
+    sizes[d] = tensor.size(d);
+    byte_strides[d] = strides[d] * element_size;
+  }
+  // An odometer over the outer dims avoids a division per element.
+  const size_t inner_size = sizes[dims - 1];
+  const size_t inner_stride = byte_strides[dims - 1];
+  const size_t rows = tensor.numel() / inner_size;
+  size_t coordinate[kTensorDimensionLimit] = {};
+  size_t row_offset = 0;
+  size_t buffer_offset = 0;
+  for (size_t row = 0; row < rows; ++row) {
+    size_t offset = row_offset;
+    for (size_t i = 0; i < inner_size; ++i) {
+      if constexpr (kToBuffer) {
+        std::memcpy(dst + buffer_offset, src + offset, element_size);
+      } else {
+        std::memcpy(dst + offset, src + buffer_offset, element_size);
+      }
+      offset += inner_stride;
+      buffer_offset += element_size;
+    }
+    for (auto d = dims - 2; d >= 0; --d) {
+      row_offset += byte_strides[d];
+      if (++coordinate[d] < sizes[d]) {
+        break;
+      }
+      row_offset -= sizes[d] * byte_strides[d];
+      coordinate[d] = 0;
+    }
+  }
+}
+
+/// Dispatches a copy to a single memcpy or to the impl for its element size.
+template <bool kToBuffer>
+ET_NODISCARD Error copy_with_default_dim_order(
+    const executorch::aten::Tensor& tensor,
+    const void* src,
+    void* dst) {
+  executorch::aten::StridesType strides[kTensorDimensionLimit];
+  ET_CHECK_OK_OR_RETURN_ERROR(get_strides(tensor, strides));
+  // An empty tensor may come with null pointers, which memcpy must not get, and
+  // its last dim may be 0, which the impl divides by.
+  if (tensor.nbytes() == 0) {
+    return Error::Ok;
+  }
+  if (strides_are_default(tensor, strides)) {
+    std::memcpy(dst, src, tensor.nbytes());
+    return Error::Ok;
+  }
+  const char* from = static_cast<const char*>(src);
+  char* to = static_cast<char*>(dst);
+  // A fixed element size lets the compiler turn each copy into a single move.
+  switch (tensor.element_size()) {
+    case 1:
+      copy_with_default_dim_order_impl<kToBuffer, 1>(tensor, strides, from, to);
+      break;
+    case 2:
+      copy_with_default_dim_order_impl<kToBuffer, 2>(tensor, strides, from, to);
+      break;
+    case 4:
+      copy_with_default_dim_order_impl<kToBuffer, 4>(tensor, strides, from, to);
+      break;
+    case 8:
+      copy_with_default_dim_order_impl<kToBuffer, 8>(tensor, strides, from, to);
+      break;
+    default:
+      copy_with_default_dim_order_impl<kToBuffer, 0>(tensor, strides, from, to);
+      break;
+  }
+  return Error::Ok;
+}
+
+} // namespace internal
+
+/**
+ * Copies the elements of a tensor into a buffer in the default dim order,
+ * whatever dim order the tensor is stored in. The tensor is read through its
+ * strides, or through its dim order when it has no strides. When
+ * tensor_data_is_in_default_dim_order() is true, this is a single memcpy.
+ *
+ * @param[in] tensor The tensor to read.
+ * @param[out] buffer A buffer of tensor.nbytes() bytes that does not overlap
+ * the data of the tensor. It may be null when the tensor holds no bytes.
+ * @returns Error::InvalidArgument, with nothing copied, if the tensor has more
+ * than kTensorDimensionLimit dims, or has no strides and an invalid dim order.
+ */
+ET_NODISCARD inline Error copy_to_default_dim_order(
+    const executorch::aten::Tensor& tensor,
+    void* buffer) {
+  return internal::copy_with_default_dim_order</*kToBuffer=*/true>(
+      tensor, tensor.const_data_ptr(), buffer);
+}
+
+/**
+ * Copies a buffer that holds the elements of a tensor in the default dim order
+ * into the tensor, in the dim order the tensor is stored in. The tensor is
+ * written through its strides, or through its dim order when it has no
+ * strides. When tensor_data_is_in_default_dim_order() is true, this is a
+ * single memcpy. No two elements of the tensor may share memory, as through a
+ * stride of 0, or only the last write to them stays.
+ *
+ * @param[in] buffer A buffer of tensor.nbytes() bytes that does not overlap
+ * the data of the tensor. It may be null when the tensor holds no bytes.
+ * @param[out] tensor The tensor to write.
+ * @returns Error::InvalidArgument, with nothing copied, if the tensor has more
+ * than kTensorDimensionLimit dims, or has no strides and an invalid dim order.
+ */
+ET_NODISCARD inline Error copy_from_default_dim_order(
+    const void* buffer,
+    const executorch::aten::Tensor& tensor) {
+  return internal::copy_with_default_dim_order</*kToBuffer=*/false>(
+      tensor, buffer, tensor.mutable_data_ptr());
+}
+
 /**
  * Extracts an integer value from a scalar Tensor.
  *
@@ -1111,18 +1338,18 @@ bool extract_scalar_tensor(executorch::aten::Tensor tensor, FLOAT_T* out_val) {
   if (tensor.numel() != 1) {
     return false;
   }
-#define CASE_REAL_DTYPE(TENSOR_CTYPE, TENSOR_DTYPE)                    \
-  case executorch::aten::ScalarType::TENSOR_DTYPE: {                   \
-    /* ET_FORALL_REAL_TYPES guarantees TENSOR_CTYPE is a real type. */ \
-    double val =                                                       \
-        static_cast<double>(tensor.const_data_ptr<TENSOR_CTYPE>()[0]); \
-    if (std::isfinite(val) &&                                          \
-        (val < std::numeric_limits<FLOAT_T>::lowest() ||               \
-         val > std::numeric_limits<FLOAT_T>::max())) {                 \
-      return false;                                                    \
-    }                                                                  \
-    *out_val = static_cast<FLOAT_T>(val);                              \
-    return true;                                                       \
+#define CASE_REAL_DTYPE(TENSOR_CTYPE, TENSOR_DTYPE)                           \
+  case executorch::aten::ScalarType::TENSOR_DTYPE: {                          \
+    /* ET_FORALL_REAL_TYPES guarantees TENSOR_CTYPE is a real type. */        \
+    double val =                                                              \
+        static_cast<double>(tensor.const_data_ptr<TENSOR_CTYPE>()[0]);        \
+    if (std::isfinite(val) &&                                                 \
+        (val < static_cast<double>(std::numeric_limits<FLOAT_T>::lowest()) || \
+         val > static_cast<double>(std::numeric_limits<FLOAT_T>::max()))) {   \
+      return false;                                                           \
+    }                                                                         \
+    *out_val = static_cast<FLOAT_T>(val);                                     \
+    return true;                                                              \
   }
 
   switch (tensor.scalar_type()) {

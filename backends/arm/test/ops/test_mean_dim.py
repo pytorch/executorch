@@ -7,7 +7,13 @@
 
 import pytest
 import torch
+from executorch.backends.arm.ethosu import EthosUCompileSpec
+from executorch.backends.arm.quantizer import (
+    EthosUQuantizer,
+    get_symmetric_quantization_config,
+)
 from executorch.backends.arm.test import common
+from executorch.backends.arm.test.tester.quantize import ArmQuantize
 from executorch.backends.arm.test.tester.test_pipeline import (
     EthosU55PipelineINT,
     EthosU85PipelineINT,
@@ -15,6 +21,7 @@ from executorch.backends.arm.test.tester.test_pipeline import (
     TosaPipelineINT,
     VgfPipeline,
 )
+from executorch.backends.test.harness.stages import StageType
 
 input_t = tuple[torch.Tensor]
 
@@ -323,10 +330,74 @@ def test_mean_dim_u85_INT(test_data):
     pipeline = EthosU85PipelineINT[input_t](
         MeanDim(dim, keep_dim),
         (test_data,),
-        [],  # Might be sum, avgpool, or both
+        [],
         symmetric_io_quantization=True,
     )
     pipeline.run()
+
+
+# Each mean reduces 2**18 elements. Its reciprocal falls below half the
+# INT8 observer's minimum scale (2**-16). Both layouts retain means -0.5 and 1.
+large_mean_cases = {
+    "channel_width": lambda rows: (rows.repeat(1, 1024, 1, 128), [1, 3]),
+    "height_width": lambda rows: (
+        rows.reshape(1, 2, 1, 2).repeat(1, 1, 512, 256),
+        [2, 3],
+    ),
+}
+
+
+def _check_large_mean(pipeline_type, case):
+    x, dims = case(torch.tensor([[-1.0, 0.0], [0.0, 2.0]]))
+    pipeline = pipeline_type(
+        MeanDim(dims, False), (x,), [], symmetric_io_quantization=True
+    )
+    pipeline.change_args(
+        "run_method_and_compare_outputs",
+        inputs=(x,),
+        reference_stage_type=StageType.INITIAL_MODEL,
+        atol=0.01,
+        rtol=0,
+    )
+    pipeline.run()
+
+
+@pytest.mark.parametrize("composable", [True, False])
+def test_mean_dim_reciprocal_quantization(composable):
+    # An empty dimension list reduces all 2**18 elements.
+    x = torch.ones(512, 512)
+    stage = ArmQuantize(
+        EthosUQuantizer(
+            EthosUCompileSpec("ethos-u85-128"), use_composable_quantizer=composable
+        ),
+        get_symmetric_quantization_config(),
+    )
+    stage.run(MeanDim([], False), (x,))
+    gm = stage.artifact
+    (mul,) = gm.graph.find_nodes(op="call_function", target=torch.ops.aten.mul.Tensor)
+    reciprocal = mul.args[1]
+    dequantize = torch.ops.quantized_decomposed.dequantize_per_tensor.default
+    assert reciprocal.target == dequantize
+    encoded = gm.get_buffer(reciprocal.args[0].target)
+    assert encoded.dtype == torch.int8 and encoded.item() == 1
+    assert dequantize(encoded, *reciprocal.args[1:]).item() == 1 / (512 * 512)
+
+
+@common.parametrize("case", large_mean_cases)
+def test_mean_dim_large_reciprocal_tosa_INT(case):
+    _check_large_mean(TosaPipelineINT, case)
+
+
+@common.parametrize("case", large_mean_cases)
+@common.XfailIfNoCorstone300
+def test_mean_dim_large_reciprocal_u55_INT(case):
+    _check_large_mean(EthosU55PipelineINT, case)
+
+
+@common.parametrize("case", large_mean_cases)
+@common.XfailIfNoCorstone320
+def test_mean_dim_large_reciprocal_u85_INT(case):
+    _check_large_mean(EthosU85PipelineINT, case)
 
 
 @common.parametrize("test_data", MeanDim.test_data_suite)
