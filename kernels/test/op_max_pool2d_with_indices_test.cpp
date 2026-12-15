@@ -65,7 +65,7 @@ class OpMaxPool2DWithIndicesOutTest : public OperatorTest {
     EXPECT_TENSOR_EQ(out, tf.make({1, 1, 2, 2}, {nan, 7, 13, nan}));
     EXPECT_TENSOR_EQ(indices, tfLong.make({1, 1, 2, 2}, {1, 7, 13, 15}));
 
-    // Two NaN in one window: as in eager, the index of the last one.
+    // Two NaNs in one window: as in eager, the index of the last one.
     in = tf.make({1, 1, 2, 2}, {1, nan, nan, 0});
     out = tf.zeros({1, 1, 1, 1});
     indices = tfLong.zeros({1, 1, 1, 1});
@@ -74,8 +74,8 @@ class OpMaxPool2DWithIndicesOutTest : public OperatorTest {
     EXPECT_TENSOR_EQ(out, tf.make({1, 1, 1, 1}, {nan}));
     EXPECT_TENSOR_EQ(indices, tfLong.make({1, 1, 1, 1}, {2}));
 
-    // Padding, dilation and ceil_mode, with NaN in the first, middle and last
-    // positions of the input.
+    // Padding and dilation, with NaN in the first, middle and last positions of
+    // the input.
     executorch::aten::Tensor in5 = tf.make(
         {1, 1, 5, 5}, {nan, 1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, nan,
                        13,  14, 15, 16, 17, 18, 19, 20, 21, 22, 23, nan});
@@ -93,14 +93,19 @@ class OpMaxPool2DWithIndicesOutTest : public OperatorTest {
         indices,
         tfLong.make({1, 1, 3, 3}, {18, 19, 18, 23, 24, 23, 18, 19, 18}));
 
+    // Padding and ceil_mode: the last row and column of windows only exist with
+    // ceil_mode, and NaN is not the first element of the windows that hold it.
+    in = tf.make(
+        {1, 1, 4, 4},
+        {0, 1, 2, 3, 4, nan, 6, 7, 8, 9, 10, 11, 12, 13, 14, nan});
     out = tf.zeros({1, 1, 3, 3});
     indices = tfLong.zeros({1, 1, 3, 3});
     op_max_pool2d_with_indices_out(
-        in5, kernel_size, stride, padding_1, dilation, true, out, indices);
+        in, kernel_3, stride, padding_1, dilation, true, out, indices);
     EXPECT_TENSOR_EQ(
-        out, tf.make({1, 1, 3, 3}, {nan, 2, 4, 10, nan, 14, 20, 22, nan}));
+        out, tf.make({1, 1, 3, 3}, {nan, nan, 7, nan, nan, nan, 13, nan, nan}));
     EXPECT_TENSOR_EQ(
-        indices, tfLong.make({1, 1, 3, 3}, {0, 2, 4, 10, 12, 14, 20, 22, 24}));
+        indices, tfLong.make({1, 1, 3, 3}, {5, 5, 7, 5, 15, 15, 13, 15, 15}));
   }
 
   template <executorch::aten::ScalarType DTYPE>
