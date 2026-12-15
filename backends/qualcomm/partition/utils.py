@@ -373,6 +373,18 @@ def is_quantized(node: torch.fx.Node) -> bool:
     )
 
 
+def has_runtime_scalar_arg(node: torch.fx.Node) -> bool:
+    """
+    Whether a non-tensor argument of the node is only known at runtime (a SymInt
+    such as a dynamic size). QNN takes op parameters at compile time, so the
+    node has to stay on CPU.
+    """
+    return any(
+        isinstance(arg.meta.get("val"), (torch.SymInt, torch.SymFloat, torch.SymBool))
+        for arg in node.all_input_nodes
+    )
+
+
 # Logic to determine whether to skip decompose and has higher priority than get_skip_decomp_table()
 def filter_fn(node: torch.fx.Node) -> bool:
     # The node will stay on CPU, so it must not be kept from decomposition.
