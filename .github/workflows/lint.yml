@@ -83,11 +83,30 @@ jobs:
           exit $RC
 
   lintrunner:
-    needs: [get-changed-files]
+    if: github.repository_owner == 'pytorch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     steps:
+      # Keep this lookup in the required lint job so it does not need a second runner.
+      - name: Get changed files for lintrunner
+        id: lint-files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          files='*'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if ! files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate \
+              --jq '.[] | select(.status != "removed") | .filename' | tr '\n' ' ' | sed 's/ $//'); then
+              echo '::error::Could not list changed files for lintrunner.'
+              exit 1
+            fi
+          fi
+          printf 'changed-files=%s\n' "${files:-*}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -107,7 +126,7 @@ jobs:
 
       - name: Run linters
         env:
-          CHANGED_FILES: ${{ needs.get-changed-files.outputs.changed-files }}
+          CHANGED_FILES: ${{ steps.lint-files.outputs.changed-files }}
         run: |
           RC=0
           if [ "$CHANGED_FILES" = '*' ]; then
