@@ -3,8 +3,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from collections import namedtuple
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -109,7 +111,7 @@ def test_reject_parallel_access(monkeypatch, workers):
 
 
 def test_selection_does_not_prepare_firmware(pytester):
-    pytester.makeini(f"[pytest]\npythonpath = {ROOT / 'src'}\n")
+    pytester.makeini(f'[pytest]\npythonpath = "{(ROOT / "src").as_posix()}"\n')
     pytester.makeconftest(
         'pytest_plugins = ["executorch.backends.test.zephyr_bundleio"]'
     )
@@ -128,32 +130,26 @@ def test_selection_does_not_prepare_firmware(pytester):
     ).assert_outcomes(passed=1)
 
 
-def test_preparation_does_not_consume_test_timeout(pytester):
-    pytester.makeini(f"[pytest]\npythonpath = {ROOT / 'src'}\n")
-    pytester.makeconftest(
-        'pytest_plugins = ["executorch.backends.test.zephyr_bundleio"]'
-    )
-    pytester.makepyfile(
-        """
-        import time
-        from executorch.backends.test import zephyr_bundleio
+def test_preparation_does_not_consume_test_timeout(monkeypatch, tmp_path):
+    now = 12
+    monkeypatch.setattr(bundleio, "time", SimpleNamespace(monotonic=lambda: now))
+    hook = Mock()
+    item = SimpleNamespace(config=SimpleNamespace(hook=hook))
+    settings = namedtuple("Settings", ["timeout"])(5)
+    runner = bundleio.Runner(None, tmp_path, timer=(item, settings, 15))
 
-        def test_prepare(monkeypatch):
-            runner = zephyr_bundleio.runner
-            with runner.setup_time():
-                time.sleep(0.3)
-    """
+    with runner.setup_time():
+        hook.pytest_timeout_cancel_timer.assert_called_once_with(item=item)
+        hook.pytest_timeout_set_timer.assert_not_called()
+        now = 99
+
+    hook.pytest_timeout_set_timer.assert_called_once_with(
+        item=item, settings=settings._replace(timeout=3)
     )
-    pytester.runpytest_subprocess(
-        "--zephyr-bundleio=mps4/corstone320/fvp",
-        "--timeout=0.2",
-        "--timeout-method=signal",
-        "-q",
-    ).assert_outcomes(passed=1)
 
 
 def test_default_collection_with_nested_conftest(pytester):
-    pytester.makeini(f"[pytest]\npythonpath = {ROOT / 'src'}\n")
+    pytester.makeini(f'[pytest]\npythonpath = "{(ROOT / "src").as_posix()}"\n')
     nested = pytester.path / "outer" / "nested"
     nested.mkdir(parents=True)
     (nested / "conftest.py").write_text(

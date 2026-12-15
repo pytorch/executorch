@@ -32,6 +32,9 @@ class ZephyrWorkspaceTest(unittest.TestCase):
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / relative, destination)
 
+            manifest = checkout / "zephyr/executorch.yaml"
+            manifest.write_bytes(manifest.read_text().replace("\n", "\r\n").encode())
+
             workspace = base / "workspace"
             (workspace / ".west").mkdir(parents=True)
             (workspace / ".west/config").touch()
@@ -82,7 +85,7 @@ class ZephyrWorkspaceTest(unittest.TestCase):
                 ],
                 env={
                     **os.environ,
-                    "PATH": f"{commands}:{os.environ['PATH']}",
+                    "PATH": f"{commands}{os.pathsep}{os.environ['PATH']}",
                     "TEST_LOG": str(log),
                     "PROXY_READY": str(base / "ready"),
                     "ZEPHYR_SDK_API_URL": "",
@@ -137,7 +140,7 @@ class ZephyrWorkspaceTest(unittest.TestCase):
                 ],
                 env={
                     **os.environ,
-                    "PATH": f"{commands}:{os.environ['PATH']}",
+                    "PATH": f"{commands}{os.pathsep}{os.environ['PATH']}",
                     "PYTHONPATH": "",
                     "TEST_LOG": str(log),
                     "ZEPHYR_EXTRA_MODULES": "/extra/module",
@@ -149,7 +152,8 @@ class ZephyrWorkspaceTest(unittest.TestCase):
             self.assertEqual(sentinel.read_text(), "keep")
             calls = log.read_text()
             self.assertEqual(calls.count("west build"), 1)
-            self.assertIn(f"module=/extra/module;{ROOT}", calls)
+            module = calls.split("module=/extra/module;", 1)[1].strip()
+            self.assertEqual(Path(module), ROOT)
 
 
 if __name__ == "__main__":

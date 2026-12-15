@@ -3,7 +3,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import os
 import subprocess  # nosec B404
 import sys
 import textwrap
@@ -12,30 +11,24 @@ from pathlib import Path
 import pytest
 
 
-# These checks exercise the source checkout, which is absent from Buck packages.
+# Run the subprocess from a source checkout with ExecuTorch installed.
 pytestmark = pytest.mark.skipif(
     not (Path(__file__).resolve().parents[4] / "src/executorch").is_dir(),
     reason="Requires an ExecuTorch source checkout",
 )
 
 
-def test_quantized_export_without_portable_runtime(tmp_path):
+def test_quantized_export_without_portable_runtime():
     # A subprocess keeps operator registrations from other tests out of this check.
     script = textwrap.dedent(
         """
-        import inspect
         import sys
-        from pathlib import Path
 
         import torch
 
         sys.modules["executorch.extension.pybindings.portable_lib"] = None
 
-        from executorch.backends.arm.quantizer import EthosUQuantizer
-
-        assert Path(inspect.getfile(EthosUQuantizer)).resolve().is_relative_to(
-            Path(sys.argv[1])
-        )
+        import executorch.backends.arm.quantizer
         from executorch.exir import to_edge
 
         class Quantize(torch.nn.Module):
@@ -54,15 +47,9 @@ def test_quantized_export_without_portable_runtime(tmp_path):
         assert ARM_ETHOS_U55_FLOW.name == "arm_ethos_u55"
         """
     )
-    root = Path(__file__).resolve().parents[4]
-    checkout = tmp_path / "review-checkout"
-    checkout.mkdir()
-    (checkout / "src").symlink_to(root / "src", target_is_directory=True)
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(checkout / "src")
+    # Ignore PYTHONPATH so the checkout cannot shadow the installed package.
     result = subprocess.run(  # nosec B603 - Fixed interpreter and test script.
-        [sys.executable, "-c", script, str(root)],
-        env=env,
+        [sys.executable, "-I", "-c", script],
         capture_output=True,
         text=True,
         timeout=120,

@@ -190,7 +190,6 @@ run_setup_with_sdk_cache() (
 
 setup_from_zephyr() (
   run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN install_reqs -->"
-  mkdir -p "${ET_WORKSPACE}"
   cd "${ET_WORKSPACE}"
   if [[ ! -f .west/config ]]; then
     run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN west_init -->"
@@ -210,10 +209,12 @@ setup_from_executorch() {
 }
 
 export ET="${EXECUTORCH_PROJ_ROOT}"
-export ET_WORKSPACE="$(realpath -m "${ZEPHYR_DEV_ROOT}")"
 if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
   verify_zephyr_readme
+  mkdir -p "${ZEPHYR_DEV_ROOT}"
 fi
+ET_WORKSPACE="$(realpath "${ZEPHYR_DEV_ROOT}")"
+export ET_WORKSPACE
 if [[ ${SETUP_FROM} == executorch ]]; then
   setup_from_executorch
 else
