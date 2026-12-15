@@ -27,6 +27,7 @@ fbcode_target(
         "argmax.py",
         "silu.py",
         "record.py",
+        "resize.py",
         "schemes.py",
     ],
     deps = [

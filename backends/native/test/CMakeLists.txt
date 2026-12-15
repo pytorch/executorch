@@ -180,6 +180,7 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   add_executable(
     native_ggml_engine_test
     runtime/ggml/test_ggml_engine.cpp runtime/ggml/test_ggml_precision.cpp
+    runtime/ggml/test_ggml_resize_resources.cpp
     ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
   )
   target_link_libraries(
@@ -475,6 +476,8 @@ if(EXECUTORCH_BUILD_NATIVE_CPU)
   # CPU-engine gap; remove it once the engine runs it. runtime/cpu/targets.bzl
   # keeps the same list.
   set(_native_cpu_engine_gaps
+      # No linked CPU provider accepts aten._upsample_bicubic2d_aa.default.
+      bicubic_aa_float.*
       # No linked CPU provider accepts aten.matmul.default with these batch
       # shapes.
       matmul_float.filterbank_singleton_batch_bf16

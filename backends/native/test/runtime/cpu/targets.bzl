@@ -38,6 +38,8 @@ def define_common_targets():
     # CPU-engine gap; remove it once the engine runs it. test/CMakeLists.txt
     # keeps the same list.
     cpu_engine_gaps = [
+        # No linked CPU provider accepts aten._upsample_bicubic2d_aa.default.
+        "bicubic_aa_float.*",
         # No linked CPU provider accepts aten.matmul.default with these batch shapes.
         "matmul_float.filterbank_singleton_batch_bf16",
         "matmul_float.filterbank_singleton_batch_f16",
