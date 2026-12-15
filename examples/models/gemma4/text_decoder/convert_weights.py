@@ -1,9 +1,11 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
-# pyre-unsafe
 # LICENSE file in the root directory of this source tree.
+
+# pyre-unsafe
 
 """
 Weight conversion from HuggingFace Gemma 4 to custom ExecuTorch format.
@@ -312,3 +314,22 @@ def verify_conversion(
 
     logger.info("Weight conversion verification passed")
     return True
+
+
+def convert_weights(input_dir: str, output_path: str) -> None:
+    """Write text weights in their original dtype, excluding encoder weights."""
+    from .gemma4_transformer import Gemma4ForCausalLM
+
+    config = Gemma4Config.from_json(str(Path(input_dir) / "config.json"))
+    checkpoint = convert_hf_to_custom(input_dir, config)
+    config.use_custom_sdpa = False
+    with torch.device("meta"):
+        model = Gemma4ForCausalLM(config)
+    required = dict(model.named_parameters())
+    missing = required.keys() - checkpoint.keys()
+    if missing:
+        raise ValueError(f"Missing Gemma text weights: {sorted(missing)}")
+    for name, parameter in required.items():
+        if parameter.shape != checkpoint[name].shape:
+            raise ValueError(f"Gemma weight shape mismatch for {name}")
+    torch.save({name: checkpoint[name] for name in required}, output_path)

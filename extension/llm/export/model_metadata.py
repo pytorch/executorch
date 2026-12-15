@@ -33,11 +33,19 @@ N_CACHES_METHOD = "get_n_caches"
 KV_HEADS_METHOD = "get_kv_heads"
 HEAD_DIMS_METHOD = "get_head_dims"
 WINDOWS_METHOD = "get_windows"
-OFFGRAPH_KV_DTYPE_METHOD = "get_offgraph_kv_dtype"
+OFFGRAPH_KV_FORMATS_METHOD = "get_offgraph_kv_formats"
 
 # Serialized logits-to-keep modes. Keep in sync with LogitsToKeepMode in
 # extension/llm/runner/model_metadata.h.
 LOGITS_TO_KEEP_MODES = {"full": 0, "last": 1, "selected": 2}
+
+# Serialized off-graph KV storage, numbered as the cache layer's KVStorage:
+# "bf16" is its unquantized FP32 storage, values in the cache's kv_dtype (BF16
+# here). Keep in sync with KVStorage in extension/llm/cache/cache.h.
+# TODO: the export side names format 0 by its compiled dtype ("bf16") while
+# KVStorage names it FP32; align the names once the cache layer settles on a
+# dtype-neutral name.
+OFFGRAPH_KV_FORMATS = {"bf16": 0, "q4_gs32_zpf16": 1, "nvfp4": 3}
 
 
 def _require_positive(name: str, value: int) -> dict[str, int]:
@@ -78,17 +86,24 @@ def write_activation_dtype(activation_dtype: str) -> dict[str, int]:
         raise ValueError(f"Unsupported activation dtype: {activation_dtype}") from error
 
 
-def write_offgraph_kv_dtype(kv_dtype: str) -> dict[str, int]:
-    """Off-graph KV storage name -> get_offgraph_kv_dtype; BF16 publishes nothing.
+def write_offgraph_kv_formats(kv_dtypes: list[str]) -> dict[str, object]:
+    """Each off-graph KV layer's storage name, in layer order -> its metadata.
 
-    NVFP4 rows are packed E2M1 code pairs, published as ScalarType::Bits4x2
-    (20), which exir's ScalarType does not list.
+    Layers that all store BF16 publish nothing, so such a program reads as
+    before; otherwise get_offgraph_kv_formats holds one OFFGRAPH_KV_FORMATS id
+    per layer.
     """
-    if kv_dtype == "bf16":
+    if not kv_dtypes:
+        raise ValueError("Off-graph KV formats must name at least one layer")
+    unknown = set(kv_dtypes) - OFFGRAPH_KV_FORMATS.keys()
+    if unknown:
+        raise ValueError(
+            f"Unsupported off-graph KV storage format: {sorted(unknown)[0]}"
+        )
+    if set(kv_dtypes) == {"bf16"}:
         return {}
-    if kv_dtype == "nvfp4":
-        return {OFFGRAPH_KV_DTYPE_METHOD: 20}
-    raise ValueError(f"Unsupported off-graph KV dtype: {kv_dtype}")
+    ids = [OFFGRAPH_KV_FORMATS[kv_dtype] for kv_dtype in kv_dtypes]
+    return {OFFGRAPH_KV_FORMATS_METHOD: torch.tensor(ids, dtype=torch.int32)}
 
 
 def write_logits_to_keep_mode(logits_to_keep: str) -> dict[str, int]:

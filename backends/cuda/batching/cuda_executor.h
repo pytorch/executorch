@@ -18,12 +18,14 @@
 // runs the method with the smallest width that holds it; a static method's
 // extra rows are padding.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <executorch/backends/cuda/batching/step_plan.h>
@@ -83,11 +85,29 @@ struct CudaExecutorConfig {
   ::executorch::extension::Module::LoadMode load_mode =
       ::executorch::extension::Module::LoadMode::MmapUseMlockIgnoreErrors;
   int max_sessions = 1;
-  // Zero divides the available cell pool across sessions, capped by context.
+  // Per-session token limit, at most the exported context. Zero uses that
+  // context, or each session's share of the cell pool if smaller. In sequence
+  // layout this also caps the allocated KV rows per column.
   int max_session_tokens = 0;
-  // Overridden by a program that publishes llm::kOffGraphKVDtype.
+  // The ET ScalarType the floating layers store K/V in.
   int kv_dtype = static_cast<int>(::executorch::aten::ScalarType::BFloat16);
   int initial_capacity = -1;
+  // The storage the caller expects on the full-attention layers (window 0),
+  // the windowed ones storing floating K/V, as cache::full_attention_storage
+  // lays it out over the program's geometry. Unset takes what the program
+  // publishes (llm::kOffGraphKVFormats). The program fixes its storage when it
+  // is compiled, so create() refuses a choice that differs.
+  std::optional<llm_cache::KVStorage> kv_storage;
+  // The CUDA cache stores quantized layers packed and refuses Emulated for
+  // them; FP32 layers ignore it.
+  llm_cache::KVQuantImpl kv_quant_impl = llm_cache::KVQuantImpl::Auto;
+  // Idle compaction starts below 25% occupancy of non-scratch columns and keeps
+  // spare columns equal to the live-owner count, retaining at least one
+  // non-scratch column when none are live. Open sessions never expire.
+  // nullopt disables automatic compaction; zero permits the next idle check.
+  // A later burst can regrow columns and recapture CUDA graphs.
+  std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
+      llm_cache::kDefaultColumnCompactionDelay};
   CudaExecutorOptions options;
 };
 
@@ -148,7 +168,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
     return vocab_size_;
   }
 
-  // Builds the cell cache from the layout the program publishes and sets the
+  // Builds the cache from the layout the program publishes and sets the
   // CUDA backend options. The methods load in initialize(); the program must
   // be loaded and its methods must not be, since the delegate resolves the
   // cache while they load. `options` is applied process-wide, as backend
@@ -156,16 +176,20 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   //
   // `max_sessions` counts every resident session, clones included, and each
   // reserves `max_session_tokens` cells; together they must fit the program's
-  // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in, unless the
-  // program publishes llm::kOffGraphKVDtype; a negative `initial_capacity`
-  // starts the pools at the cache's default.
+  // max_cells. `kv_dtype` is the ET ScalarType the floating layers store K/V
+  // in; a program whose layers store otherwise publishes each layer's storage
+  // (llm::kOffGraphKVFormats). A negative `initial_capacity` starts the pools
+  // at the cache's default, clamped to the program's capacity.
+  // `column_compaction_delay` controls idle maintenance; nullopt disables it.
   static ::executorch::runtime::Result<std::unique_ptr<CudaExecutor>> create(
       std::unique_ptr<::executorch::extension::Module> module,
       int max_sessions,
       int max_session_tokens,
       int kv_dtype,
       int initial_capacity = -1,
-      CudaExecutorOptions options = {});
+      CudaExecutorOptions options = {},
+      std::optional<std::chrono::milliseconds> column_compaction_delay =
+          llm_cache::kDefaultColumnCompactionDelay);
 
   // The widest method's step. A wider batch runs as several forwards.
   std::size_t preferred_batch_tokens() const override {
@@ -226,10 +250,25 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   llm_cache::BatchControl& cache_control() {
     return *ctl_;
   }
+  // Limits the cache's column growth on admission, for a caller that pairs
+  // this executor's sessions with another cache's
+  // (CudaKVCache::set_max_growth_columns).
+  void set_max_growth_kv_columns(int max_columns) {
+    kv_->set_max_growth_columns(max_columns);
+  }
 
   // The cache's pool usage, for memory reporting.
   OffGraphKVMetrics kv_metrics() const;
-
+  // Sequence-layout counters; read between executes, on the engine thread.
+  CudaGraphMetrics graph_metrics(std::string_view method) const;
+  // Call on the engine thread between executes, never concurrently with the
+  // Runner. Explicit compaction preserves inactive but still-open owners.
+  ::executorch::runtime::Error compact_kv_columns(int spare_columns = 1);
+  llm_batching::IdleMaintenanceResult on_idle() override;
+  // The quiet interval idle maintenance waits for; nullopt disables it.
+  std::optional<std::chrono::milliseconds> kv_column_compaction_delay() const {
+    return column_compaction_delay_;
+  }
   // Every method, narrowest first, with how many forwards it ran. Read it
   // between executes, not while one runs.
   std::vector<ForwardMethodCalls> method_calls() const;
@@ -254,7 +293,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
       std::vector<ForwardMethod> methods,
       int min_selected_rows,
       bool has_sampler,
-      bool has_argmax);
+      bool has_argmax,
+      std::optional<std::chrono::milliseconds> column_compaction_delay);
 
   // Draws one token per row of `logits`, rows [0, sessions.size()), on the
   // device; returns them in row order.
@@ -275,7 +315,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   llm_cache::InstallGuard install_guard_;
   std::unique_ptr<::executorch::extension::Module> module_;
   llm_cache::BatchControl* const ctl_;
-  const CudaKVCache* const kv_;
+  CudaKVCache* const kv_;
   std::string backend_id_;
   std::int32_t vocab_size_;
   int max_session_tokens_;
@@ -303,6 +343,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   std::optional<bool> device_logits_;
   bool initialized_ = false;
   bool raw_executing_ = false;
+  const std::optional<std::chrono::milliseconds> column_compaction_delay_;
 };
 
 } // namespace executorch::backends::cuda::batching

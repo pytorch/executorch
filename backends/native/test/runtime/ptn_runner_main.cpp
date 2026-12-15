@@ -73,9 +73,11 @@ DEFINE_int32(
     1,
     "Timed executions; above one, prints median and min latency.");
 DEFINE_bool(
-    allow_activation_quant_for_weight_only,
+    dequantize_weight_only_for_testing,
     false,
-    "Let the engine quantize the activations of weight-only quantized linears.");
+    "Testing only. Default: ggml quantizes the activations of weight-only "
+    "quantized linears, as llama.cpp does. Set: it runs them in F32 on "
+    "dequantized weights. Engines that never quantize activations ignore it.");
 
 namespace {
 
@@ -213,8 +215,8 @@ void run() {
   const auto program = std::make_shared<const ptn::Program>(
       ptn::Program::load(program_bytes.data(), program_bytes.size()));
   const auto host = ptn::testing::make_engine_host(
-      {.allow_activation_quant_for_weight_only =
-           FLAGS_allow_activation_quant_for_weight_only});
+      {.dequantize_weight_only_for_testing =
+           FLAGS_dequantize_weight_only_for_testing});
   const auto context = host->create_context(program, package);
 
   const std::vector<std::string> input_steps = split(FLAGS_inputs, ';');

@@ -477,6 +477,45 @@ class FvpRunnerSession:
             f"FVP runner exited unexpectedly (rc={rc}).\n\n[FVP stdout tail]\n{tail}{extra}"
         )
 
+    def _load_server_output(
+        self, output_path: Path, profile_lines: List[str]
+    ) -> np.ndarray:
+        if self._collect_profile:
+            self.last_pmu = parse_ethosu_pmu(profile_lines)
+        if output_path.exists() and output_path.stat().st_size > 0:
+            return np.fromfile(output_path, dtype=np.float32)
+        raise RuntimeError(
+            "FVP server completed inference but did not write output."
+            f"\n\n[FVP stdout tail]\n{''.join(self._recent_stdout)}"
+        )
+
+    def _handle_server_exit(
+        self,
+        rc: int,
+        output_path: Path,
+        profile_lines: List[str],
+        request_stdout: List[str],
+    ) -> np.ndarray:
+        extra = ""
+        assert self._proc is not None
+        assert self._proc.stdout is not None
+        try:
+            extra = self._proc.stdout.read() or ""
+        except Exception:
+            extra = ""
+        if extra:
+            extra_lines = extra.splitlines(keepends=True)
+            self._recent_stdout.extend(extra_lines)
+            request_stdout.extend(extra_lines)
+            if self._collect_profile:
+                profile_lines.extend(extra_lines)
+        if rc == 0 and "SERVER_INFERENCE_DONE" in "".join(request_stdout):
+            return self._load_server_output(output_path, profile_lines)
+        raise RuntimeError(
+            f"FVP runner exited unexpectedly (rc={rc})."
+            f"\n\n[FVP stdout tail]\n{''.join(self._recent_stdout)}"
+        )
+
     def _start_server(self) -> None:
         self._proc = subprocess.Popen(  # nosec B603
             self._build_command(" ".join(self._command_parts())),
@@ -500,10 +539,15 @@ class FvpRunnerSession:
 
         self.last_pmu = None
         profile_lines: List[str] = []
+        request_stdout: List[str] = []
 
         deadline = time.monotonic() + self._timeout
         while time.monotonic() < deadline:
-            self._check_proc()
+            rc = self._proc.poll()
+            if rc is not None:
+                return self._handle_server_exit(
+                    rc, output_path, profile_lines, request_stdout
+                )
             readable, _, _ = select.select([self._proc.stdout], [], [], 1.0)
             if not readable:
                 continue
@@ -516,17 +560,11 @@ class FvpRunnerSession:
                     f"\n\n[FVP stdout tail]\n{''.join(self._recent_stdout)}"
                 )
             self._recent_stdout.append(line)
+            request_stdout.append(line)
             if self._collect_profile:
                 profile_lines.append(line)
             if "SERVER_INFERENCE_DONE" in line:
-                if self._collect_profile:
-                    self.last_pmu = parse_ethosu_pmu(profile_lines)
-                if output_path.exists() and output_path.stat().st_size > 0:
-                    return np.fromfile(output_path, dtype=np.float32)
-                raise RuntimeError(
-                    "FVP server completed inference but did not write output."
-                    f"\n\n[FVP stdout tail]\n{''.join(self._recent_stdout)}"
-                )
+                return self._load_server_output(output_path, profile_lines)
 
         raise TimeoutError(
             "Timed out waiting for FVP server inference."
