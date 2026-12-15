@@ -13,9 +13,6 @@ import torch
 import torch.nn.functional as F
 from examples.arm.QAT_example.rife_vgf.passes import pack_rife_warps_and_concat as pack
 from examples.arm.QAT_example.rife_vgf.shaders import pack_warps
-from executorch.backends.arm._passes.arm_pass_manager import (
-    _ExportedProgramGraphPassAdapter,
-)
 from executorch.backends.arm._passes.tosa_lowering_utils import (
     compute_multiplier_and_shift,
     create_rescale_node,
@@ -26,6 +23,9 @@ from executorch.backends.arm.tosa.specification import (
     TosaSpecification,
 )
 from executorch.backends.arm.vgf.shaders import grid_sampler
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+)
 from executorch.backends.transforms.utils import create_constant_placeholder
 from torch.export.graph_signature import (
     InputKind,
@@ -120,7 +120,7 @@ def _program(code=45, width=6, normalization=(1.0, 1.0), height=4):
     bias = constant("bias", torch.tensor([-17, 9, 23], dtype=torch.int32))
     conv = node(
         TOSA.CONV2D.default,
-        (concat, weight, bias, [1, 1], [0, 0, 0, 0], [1, 1]),
+        (concat, weight, bias, [0, 0, 0, 0], [1, 1], [1, 1], -11, 0),
         (1, height, width, 3),
     )
     conv.meta["input_qparams"] = {0: SimpleNamespace(zp=-11), 1: SimpleNamespace(zp=0)}
@@ -134,7 +134,7 @@ def test_packs_private_warps_and_preserves_convolution(code):
     original = pack._constant_tensor(program, old_weight).clone()
     with patch.object(pack, "build_packed_warp_payload", return_value={}) as build:
         assert (
-            _ExportedProgramGraphPassAdapter(pack.PackRifeWarpsAndConcatPass())
+            ExportedProgramGraphPassAdapter(pack.PackRifeWarpsAndConcatPass())
             .call(program)
             .modified
         )
@@ -270,7 +270,7 @@ def _tail_program():
     with graph.inserting_before(flow_transpose):
         producer = node(
             TOSA.TRANSPOSE_CONV2D.default,
-            (*constants, [0, 0, 0, 0], [1, 1]),
+            (*constants, [0, 0, 0, 0], [1, 1], 0, 0),
             (1, 1, 2, 52),
             torch.int32,
         )
@@ -339,7 +339,7 @@ def test_fuses_block0_tail_with_phase_major_input(adapted):
     rescale_kwargs = dict(residual.kwargs)
     with patch.object(pack, "build_packed_warp_payload", return_value={}) as build:
         result = (
-            _ExportedProgramGraphPassAdapter(pack.PackRifeWarpsAndConcatPass()).call(
+            ExportedProgramGraphPassAdapter(pack.PackRifeWarpsAndConcatPass()).call(
                 program
             )
             if adapted

@@ -107,6 +107,16 @@
     - arg_meta: null
       kernel_name: torch::executor::opt_native_layer_norm_out
 
+- op: sort.values
+  kernels:
+    - arg_meta: null
+      kernel_name: torch::executor::opt_sort_values
+
+- op: sort.values_stable
+  kernels:
+    - arg_meta: null
+      kernel_name: torch::executor::opt_sort_values_stable
+
 - op: sub.out
   kernels:
     - arg_meta: null

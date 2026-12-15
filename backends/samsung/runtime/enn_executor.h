@@ -10,6 +10,7 @@
 
 #include <executorch/backends/samsung/runtime/enn_api_implementation.h>
 #include <executorch/backends/samsung/runtime/enn_type.h>
+#include <executorch/runtime/core/freeable_buffer.h>
 
 #include <vector>
 
@@ -24,26 +25,45 @@ struct DataBuffer {
 
 class EnnExecutor {
  public:
-  Error initialize(const char* binary_buf_addr, size_t buf_size);
+  EnnExecutor() = default;
+  EnnExecutor(const EnnExecutor&) = delete;
+  EnnExecutor& operator=(const EnnExecutor&) = delete;
+  EnnExecutor(EnnExecutor&&) = delete;
+  EnnExecutor& operator=(EnnExecutor&&) = delete;
+
+  Error
+  initialize(const char* binary_buf_addr, size_t buf_size, int32_t chipset = 0);
+
+  Error initialize(
+      executorch::runtime::FreeableBuffer& processed,
+      int32_t chipset = 0);
 
   Error eval(
       const std::vector<DataBuffer>& inputs,
       const std::vector<DataBuffer>& outputs);
 
   int32_t getInputSize() const {
-    return num_of_inputs_;
+    return static_cast<int32_t>(num_of_inputs_);
   }
   int32_t getOutputSize() const {
-    return num_of_outputs_;
+    return static_cast<int32_t>(num_of_outputs_);
   }
 
   ~EnnExecutor();
 
  private:
+  Error initialize(
+      const char* binary_buf_addr,
+      size_t buf_size,
+      int32_t chipset,
+      executorch::runtime::FreeableBuffer* processed);
+
   EnnModelId model_id_ = 0ULL;
+  bool model_open_ = false;
+  bool initialized_ = false;
   EnnBufferPtr* alloc_buffer_ = nullptr;
-  int32_t num_of_inputs_ = 0;
-  int32_t num_of_outputs_ = 0;
+  uint32_t num_of_inputs_ = 0;
+  uint32_t num_of_outputs_ = 0;
 };
 
 } // namespace enn

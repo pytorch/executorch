@@ -1,11 +1,13 @@
 # Muse Glimmer Batching Serving
 
 The batching runner and multiplexed worker support MLX and CUDA autoregressive
-generation with text only or text plus one image across the submitted
-conversation. They are opt-in entry points; the
+generation with text only or with ordered images in the submitted
+conversation, and text-only generation on the native ggml engine. They are
+opt-in entry points; the
 legacy runners and export defaults remain unchanged. DFlash batching runs on MLX
-(text only) and CUDA, which also serves images when exported with `--mmproj`.
-CUDA specifics are in [CUDA](#cuda) below.
+(text only), native (text only, with a draft package) and CUDA, which also
+serves images when exported with `--mmproj`.
+CUDA specifics are in [CUDA](#cuda) below, native ones in [Native](#native).
 
 ## Export
 
@@ -53,7 +55,7 @@ to the exported maximum.
 Both draft formats use a per-query sliding window with the official PyTorch
 DFlash rule `abs(query - key) < window`, including within the draft block.
 
-### DFlash2 on Apple Silicon
+### DFlash2 on MLX and CUDA
 
 DFlash2 GGUF drafts use the same exporter and serving flags. For example:
 
@@ -67,8 +69,9 @@ python -m executorch.examples.models.muse_glimmer.export.export_dflash \
 ```
 
 Serve the resulting artifact with the batching worker and `--dflash`. DFlash2
-requires the MLX off-graph path; legacy runners and CUDA export are not yet
-supported. Its GGUF must explicitly set `dflash.attention.causal` to false.
+requires off-graph export on both backends. For CUDA, use `--backend cuda` and
+`--activation-dtype bfloat16` and pass the exported `aoti_cuda_blob.ptd` to the
+worker. The GGUF must explicitly set `dflash.attention.causal` to false.
 Existing DFlash artifacts keep their logits ABI.
 
 DFlash2 runs its full trained block (16 positions for this checkpoint), even
@@ -88,13 +91,17 @@ The shared PyTorch model computes convolution, top-k candidates, and conditional
 candidate scores. DFlash2's `draft_forward` has a fifth, length-N selector input;
 only its length is used to select the first N proposals. Its values are ignored.
 It returns token IDs `[owners, N, K]` and float scores `[owners, N, K, K]`.
-The host walks the candidates conditioned
-on the previously selected token. MLX keeps greedy draft proposals and the
-existing target acceptance and residual sampling rules, including for nonzero
-target temperature.
-
-CUDA DFlash2 is future work. Its backend transformations must preserve the
-shared model's convolutions and candidate selector before export is enabled.
+Each proposal is conditioned on the previously selected candidate. MLX walks
+these rows on the host. CUDA keeps both outputs on device and passes them to
+the exported `dflash2_sample_argmax` method. Only the selected token IDs return
+to the host to construct the target verification step. Both backends use greedy
+draft proposals and apply the request's sampling policy during verification.
+CUDA follows the pinned PyTorch CUDA reference's unsorted top-k order. Candidates
+above the unary cutoff appear in token-ID order, followed by candidates at the
+cutoff in token-ID order. A conditional-score tie selects the first maximum in
+that shortlist. Re-export earlier CUDA DFlash2 artifacts to use this ordering.
+If the selected DFlash2 score row contains a NaN or infinity, both backends
+fail the requests in that execution batch. Other sessions can continue.
 
 ## Build
 
@@ -149,10 +156,20 @@ template preserves developer messages and assistant commentary with tool calls.
 It does not fall back to a
 legacy worker or DFlash.
 
+`--hf-tokenizer` loads the Hugging Face tokenizer with transformers. Muse
+Glimmer's tokenizer config names `TokenizersBackend`, which needs transformers 5
+or newer; with transformers 4 the launcher refuses at startup.
+Install it with `pip install 'transformers>=5'` after the serving requirements.
+
 Send `"stream": true` for streaming responses. The MG parser removes model
 framing and emits `reasoning_content` and `content` incrementally. Optional ATEM
 tool parsing is enabled with `--tool-parser atem`. Reasoning preceding tool calls
 streams incrementally; complete calls are buffered and validated before delivery.
+Tool names normally use Muse's qualified spelling (`lookup.lookup` for `lookup`).
+`--preserve-tool-names` keeps the client's spelling in the prompt instead, including
+bare names such as `lookup` and qualified names such as `catalog.lookup`; ATEM
+parsing still maps an unambiguous `lookup.lookup` call back to `lookup` when only
+the bare name is declared.
 Malformed parameter bodies, duplicate parameters, undefined calls, and arguments
 that violate their JSON Schema produce `invalid_tool_output` errors, with no tool
 calls emitted. Parameters support union schemas and local JSON pointer references;
@@ -239,9 +256,16 @@ unless a complete addressed header resolves them. Streaming also removes known
 control tokens inside reasoning and omits separators for control-only bodies.
 
 Image requests use the OpenAI `image_url` content part with an inline base64 JPEG
-or PNG data URL. Remote URLs, file paths, `detail`, and more than one image across
-the entire history are rejected. Resubmit the image inline when it is part of the
-submitted history; server-side image references are not supported.
+or PNG data URL. The batching server accepts up to eight images across the full
+submitted history, not eight new images per turn. For example, keep the original
+image in the first user message and include the two tool-produced crops in the
+follow-up history. Each image is encoded independently at its own position;
+native prompt preparation frames each image's patch run with `<|image_start|>`
+and `<|image_end|>` across both HTTP and native runner entry points, matching
+the Hugging Face processor (only the patch positions receive vision embeddings).
+Resubmit all images inline; a session ID is not a reference to omitted images.
+Remote URLs, file paths, and `detail` are not supported. The legacy non-batching
+server remains single-image.
 
 ### Limits
 
@@ -250,14 +274,32 @@ submitted history; server-side image references are not supported.
   separately. Set all three according to available memory and desired concurrency.
 - `--max-inflight-requests` accepts positive signed-32-bit integers without a
   build-time concurrency ceiling. The worker advertises its capacity to the client.
+- The batching HTTP launcher accepts up to `--max-inflight-requests` plus
+  `--max-queued-requests` outstanding chat requests, including incomplete uploads.
+  The queue bound defaults to the in-flight limit. With defaults, four complete
+  requests can run and four more can wait. Further arrivals receive HTTP 429
+  (`capacity_exhausted`, `Retry-After: 1`) before the server reads their bodies.
+  Set `--max-queued-requests 0` for no extra waiting capacity.
+- Uploads do not reserve execution slots. Each chat body must fit
+  `--max-request-bytes` (413 otherwise) and finish uploading within
+  `--upload-timeout` seconds (default 60; 408 otherwise). Completed uploads
+  compete FIFO for execution. The upload deadline does not limit queue wait,
+  generation, or streaming. A slot stays occupied through response cleanup.
+- The queue is per server process, has no wait timeout, and applies only to
+  `POST /v1/chat/completions`. It does not add native slots. Session operations
+  bypass the queue but share native capacity; those operations, unsettled
+  cancellations, or exhausted named sessions can still cause a chat request to
+  receive 429 after admission.
 - `--max-context` must be greater than 1, fit a signed 32-bit integer, and be
   supported by the exported model.
 - `--max-vision-patches` defaults to 4096, versus the export CLI default of 16384.
   It accepts 4 through 2147483647; the worker clips to the artifact's capacity and
   complete four-patch groups. Higher caps can improve image detail at the cost of
   more vision compute and memory; lower caps can reduce image quality.
-- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB), measured on the
-  compressed image after base64 decoding, not on decoded pixels.
+- `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB). For an image
+  history, this budget applies to the sum of compressed JPEG/PNG file sizes after
+  base64 decoding. The worker also bounds total decoded pixels; all image and
+  text positions together must fit the model context.
 - `--max-request-bytes` is positive and at most 32 MiB (default 32 MiB), including
   JSONL framing and the newline. It must be at least
   `4 * ceil(max_image_bytes / 3) + 1024`; lower both limits together when needed.
@@ -307,8 +349,10 @@ only when clients trust each other.
 
 - Named sessions persist by default. `--evict-idle-sessions` allows the server to
   close the least recently used idle session when logical session slots are exhausted, clearing
-  its transcript cache as well. Active requests and queued users of a session are
-  protected. Resubmitting an evicted session with full history recreates it.
+  its transcript cache as well. A session is protected once a request holds or
+  waits for its session lock. While a follow-up is in the HTTP admission queue,
+  its idle session can still be evicted. The server recreates it from the full
+  history supplied by the client.
   This opt-in policy also allows anonymous requests to evict named idle sessions;
   the anonymous request releases its temporary slot when it finishes. If all
   slots are active, capacity errors still apply. Request/queue overload does not
@@ -369,6 +413,11 @@ captured into a CUDA graph), a dynamic `forward_others` for wider steps, and
 device samplers. Without `--use-offgraph-kv-cache` CUDA keeps its in-graph
 prefill and decode export.
 
+**Re-export existing CUDA batched-sequence models** (`--kv-layout sequence`)
+when updating the runtime: the compiled `seq_info` buffer now has five fields
+instead of four. Export a new `.pte` and its matching `.ptd` together. The CUDA
+cell layout is unaffected.
+
 ```sh
 python -m executorch.examples.models.muse_glimmer.export.export_solo \
   --backend cuda \
@@ -411,12 +460,20 @@ reduce the context or slot counts if they do not fit.
 The cell pool tracks at most 64 resident sessions. Unlike on MLX, prefix snapshots
 clone a session's cells by reference, sharing the prompt's KV rather than copying it.
 
-For DFlash, export the tapped target and packed draft with
+For CUDA batched-sequence exports, automatic KV column compaction is on by
+default after 500 ms of inactivity when occupancy is low. It preserves open
+sessions, including those with packed q4 KV.
+To disable automatic compaction, pass `--kv-column-compaction-delay-ms=-1` to
+the Python launcher, `--kv_column_compaction_delay_ms=-1` to the worker directly,
+or `std::nullopt` in the C++ configuration. A burst after compaction may
+regrow the cache, copying live KV history and recapturing CUDA graphs.
+
+For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
 and `--max-draft-owners`), then add `--dflash` to the serve command above. The
-draft ABI and `--dflash-n-draft` behave as on MLX. Drafts are greedy; the target
-accepts or resamples them on the device under each request's sampling. Decode
-drafts of up to four owners run in CUDA graphs.
+CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
+Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
+dynamic draft method so the output projection can select the requested prefix.
 
 ATEM tool intent must start a line outside Markdown code or immediately follow a
 tool recipient header. User-directed examples and quoted markers remain content.
@@ -473,3 +530,93 @@ ATEM opening tag are emitted as ordinary text.
 With `ignore_eos`, reasoning-token details are omitted
 because the generated IDs can contain hidden post-EOS text; total completion
 usage still includes all generated tokens.
+
+## Native
+
+The native worker serves a `.ptn` on the native backend's ggml engine, on the
+CPU or a GPU backend ggml was built with, under the same serving
+runtime, prefix cache, scheduler and launcher. Export the Hugging Face model
+from its GGUF with the off-graph cache and selected logits; the package
+carries the sliding windows and context length:
+
+```sh
+python -m executorch.backends.native.examples.hf_llm.export_hf_llm \
+  --model /path/to/models/mg-hf \
+  --gguf /path/to/models/mg/model.gguf \
+  --offgraph_cache --logits_to_keep selected \
+  --output /path/to/models/mg-native/model.ptn
+```
+
+`--model` names the Hugging Face `meta-models/Muse-Glimmer-30B` directory for
+its config and tokenizer, which needs a transformers release with Muse Glimmer.
+The native engine needs the `backends/native/third-party/llama.cpp` submodule,
+and libzip and nlohmann_json installed (`brew install libzip nlohmann-json` on
+macOS). Build with `make muse-glimmer-batching-native`, which builds ggml's CPU
+backend and, on Apple, Metal. Then serve, adding `--native-device gpu` for
+Metal:
+
+```sh
+python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
+  --backend native \
+  --worker-bin /path/to/executorch/cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_batching_worker \
+  --model-path /path/to/models/mg-native/model.ptn \
+  --tokenizer-path /path/to/models/mg-hf/tokenizer.json \
+  --hf-tokenizer /path/to/models/mg-hf \
+  --max-context 8192
+```
+
+Sessions are sequences of the engine's cell cache: a batch puts several in one
+forward, and prefix snapshots clone a session's cells rather than copy them.
+The target pool can hold `--max-context` cells for each resident session
+(`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots).
+By default (`--offgraph_initial_capacity=-1`), its storage grows as needed.
+A direct Native worker run can pass a positive `--offgraph_initial_capacity`
+to reserve that many rows at startup, up to the pool's capacity. Setting it
+to capacity avoids later copies but uses more memory up front. The worker
+refuses startup if this allocation fails; it does not retry with fewer rows.
+`--max-context` must fit the package's exported context length. The native worker serves text only and
+reads its weights from the `.ptn`: `--pos-embed-path` and `--data-path` are
+rejected. `--native-device` picks `cpu` (default) or
+`gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
+`fp32` on the CPU (`auto`, the default), or as `fp32` or `fp16`.
+`--native-cpu-threads` sets the Native context's CPU thread count (0 keeps
+the engine default). For testing, the worker's
+`--native_f32_attention_kv_for_testing` requires F32 inputs to off-graph
+attention. ggml supports this on CPU with an FP32 cache; it rejects a
+request on GPU or with an FP16 cache. It changes neither cache storage nor
+accumulation precision.
+
+When ggml is built to load its backends at runtime (`GGML_BACKEND_DL`), the
+worker loads them from its own directory, never the working directory.
+ExecuTorch's install puts the modules in `bin/`, and this project's
+`cmake --install` installs the worker there too. Install ExecuTorch into the
+same prefix first. A direct worker run can override the directory with
+`--backend_dir`. With `--backend=native --native_list_devices`, the worker
+prints one schema-1 JSON line and exits nonzero if no CPU device loaded.
+`devices` lists the ggml devices. Each reports its `gpu_index` (`-1` if not
+selectable as a GPU), its selector `id` (for example `cpu` or `cuda:0`), and
+its backend-reported `device_id` (empty if unavailable). Pass a selector
+`id`, not `device_id`, to the worker's `--native_device`.
+
+`--dflash` speculates with a DFlash or DFlash2 draft, which the native
+backend loads from its own package, exported for this `.ptn`:
+
+```sh
+python -m executorch.backends.native.examples.hf_llm.export_dflash \
+  --draft_gguf /path/to/models/mg-dflash/draft.gguf \
+  --target_ptn /path/to/models/mg-native/model.ptn \
+  --output /path/to/models/mg-native/draft.ptn
+```
+
+Serve it by adding `--dflash --dflash-draft /path/to/models/mg-native/draft.ptn`.
+The draft package sets the block size, candidates, taps and mask token, and
+`--dflash-n-draft` 0 (the default) drafts a block less one token. Drafts are
+greedy, and requests with a temperature speculate too: a draft token is kept
+while the `.ptn`'s own seeded draw at its position equals it. Requests
+produce the tokens the `.ptn` produces alone for their seed, except for rare
+flips where two tokens nearly tie.
+Drafting on the CPU can be slower than decoding alone, so the CPU device also
+needs `--dflash-on-cpu`. For diagnosis, `--dflash-stats` prints to the
+worker's stderr, for each generation that produces output, as it ends, its
+draft tokens proposed and accepted, its verify steps and the running totals. The worker exits at startup, naming the check, for a
+draft that is missing or does not pair with the `.ptn`.

@@ -283,15 +283,22 @@ or on the command line: `idf.py build -DET_ESP_METHOD_ALLOCATOR_POOL_SIZE=104857
 
 ## Loading Models
 
-By default the `.pte` is compiled into the firmware as a C array. For larger
-models, the example's `storage` SPIFFS partition reserves 2 MB at `0x300000`:
+By default the `.pte` is compiled into the firmware as a C array. To load it
+from the filesystem, use the example's `storage` SPIFFS partition:
 
 1. Build and flash the firmware with `-DFILESYSTEM_LOAD=ON`, including its
    partition table.
-2. Put the model at `model_dir/model.pte`, then create and flash the SPIFFS image:
+2. From `examples/espressif/project`, put the model at `model_dir/model.pte`,
+   then create and flash the SPIFFS image using the partition table from that
+   firmware build (`build` by default):
    ```bash
-   python "$IDF_PATH/components/spiffs/spiffsgen.py" 0x200000 model_dir spiffs.bin
-   esptool.py write_flash 0x300000 spiffs.bin
+   esp_parttool="$IDF_PATH/components/partition_table/parttool.py"
+   esp_partition_table="build/partition_table/partition-table.bin"
+   esp_storage_size=$(python "$esp_parttool" --partition-table-file "$esp_partition_table" \
+       get_partition_info --partition-name storage --info size)
+   python "$IDF_PATH/components/spiffs/spiffsgen.py" "$esp_storage_size" model_dir spiffs.bin
+   python "$esp_parttool" --partition-table-file "$esp_partition_table" \
+       write_partition --partition-name storage --input spiffs.bin
    ```
 
 ## Configuration Options
@@ -309,8 +316,10 @@ models, the example's `storage` SPIFFS partition reserves 2 MB at `0x300000`:
 
 ## Troubleshooting
 
-- **Model too large for flash**: load it from the filesystem
-  (`FILESYSTEM_LOAD=ON`), quantize it, or use a smaller model.
+- **Model too large for flash**: on 8 MiB test boards, select
+  [partitions_large_models.csv](project/partitions_large_models.csv) for a 5 MiB
+  app without OTA slots. Filesystem loading (`FILESYSTEM_LOAD=ON`) also requires
+  the model to fit the storage partition.
 - **Out of memory during inference**: enable PSRAM (`CONFIG_SPIRAM=y`), raise
   the pool sizes, or use a smaller model; `log_mem_status()` reports usage.
 - **Build errors with the ExecuTorch libraries**: cross-compile them with the

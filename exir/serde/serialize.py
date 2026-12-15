@@ -28,6 +28,7 @@ from executorch.exir.backend.backend_details import DelegateScratchSpec
 from executorch.exir.backend.compile_spec_schema import (
     CompileSpec as delegate_CompileSpec,
 )
+from executorch.exir.constant_inputs import EDGE_LIFTED_TENSOR_CONSTANT_META
 from executorch.exir.dialects._ops import _DialectNamespace, ops as exir_ops
 from executorch.exir.dialects.backend._ops import BackendOpOverload
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
@@ -253,7 +254,14 @@ class GraphModuleSerializer(export_serialize.GraphModuleSerializer):
 
     def serialize_graph(self, graph_module: torch.fx.GraphModule) -> schema.Graph:
         self.original_graph_module: torch.fx.GraphModule = graph_module  # pyre-ignore
-        return super().serialize_graph(graph_module)
+        graph = super().serialize_graph(graph_module)
+        graph.edge_lifted_tensor_constant_inputs = [
+            node.name
+            for node in graph_module.graph.nodes
+            if node.op == "placeholder"
+            and node.meta.get(EDGE_LIFTED_TENSOR_CONSTANT_META)
+        ] or None
+        return graph
 
     def serialize_call_delegate_inputs(
         self, args  # pyre-ignore
@@ -401,6 +409,17 @@ _KNOWN_FUNCTIONS_MAP = {
 
 
 class GraphModuleDeserializer(export_serialize.GraphModuleDeserializer):
+    def deserialize_graph(self, serialized_graph: schema.Graph) -> torch.fx.Graph:
+        graph = super().deserialize_graph(serialized_graph)
+        for name in serialized_graph.edge_lifted_tensor_constant_inputs or ():
+            node = self.serialized_name_to_node.get(name)
+            if node is None or node.op != "placeholder":
+                raise SerializeError(
+                    f"Invalid Edge-lifted tensor constant input: {name!r}"
+                )
+            node.meta[EDGE_LIFTED_TENSOR_CONSTANT_META] = True
+        return graph
+
     def deserialize_operator(self, serialized_target: str) -> str:
         def find_operator(module: _DialectNamespace, serialized_target: str) -> str:
             serialized_target_names = serialized_target.split(".")[5:]
@@ -781,10 +800,15 @@ def save(
     subclasses into plain dictionaries. Unsupported values raise SerializeError
     naming the node; earlier versions silently dropped custom metadata.
 
-    Placeholder, get_attr and independently annotated getitem metadata is not
-    preserved. Generated getitem nodes inherit independent copies of their
+    Apart from Edge-lifted constant provenance, placeholder metadata is not
+    preserved. Neither is metadata on get_attr and independently annotated
+    getitem nodes. Generated getitem nodes inherit independent copies of their
     producer's metadata. Call nodes in lowered modules' original_module are
     included.
+
+    Archives written with Edge-lifted constant provenance require an EXIR
+    reader that supports schema 5.7 or later. Older archives can still be
+    loaded, but provenance that was not saved cannot be recovered.
     """
     if not isinstance(ep_save, ep.ExportedProgram):
         raise TypeError(f"save() expects an ExportedProgram but got {type(ep)}")
