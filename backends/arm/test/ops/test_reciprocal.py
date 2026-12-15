@@ -226,7 +226,11 @@ class ReciprocalOfSum(torch.nn.Module):
 
 def test_reciprocal_16a8w_tosa_INT_input_code_below_qmin():
     """The add before the reciprocal can emit -32768, one code below the
-    reciprocal's qmin of -32767. The first output must stay close to -1."""
+    reciprocal's qmin of -32767.
+
+    The first output must stay close to -1.
+
+    """
     x = torch.tensor([-4.0, 4.0, 1.0, -1.0])
     calibration_inputs = (x, torch.tensor([3.0, -3.0, -0.99, 0.9]))
     test_inputs = (x, torch.tensor([-4.0, 4.0, -0.99, 0.9]))

@@ -195,11 +195,11 @@ def test_lower_int16_reciprocal_error_is_below_one_count_for_any_scale() -> None
     """Bound the error before the final rounding for every input code.
 
     For |q| = n / 2**shift the output before rounding is (K / q) * (1 + r(n))
-    plus the rounding of the int32 RESCALE (0.5 * 2**shift / 2**14), where
-    r(n) is the relative error of the interpolated TABLE. K / q is at most
-    32767 for every input code that does not saturate. If the sum stays
-    below one count, the rounded output is within one count of the expected
-    value for any input and output scale.
+    plus the rounding of the int32 RESCALE (0.5 * 2**shift / 2**14), where r(n)
+    is the relative error of the interpolated TABLE. K / q is at most 32767 for
+    every input code that does not saturate. If the sum stays below one count,
+    the rounded output is within one count of the expected value for any input
+    and output scale.
 
     """
     pass_cls = LowerInt16ReciprocalPass

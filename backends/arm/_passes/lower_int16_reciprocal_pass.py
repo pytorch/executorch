@@ -224,6 +224,8 @@ class LowerInt16ReciprocalPass(ArmPass):
                 "clz_sign_table_constant",
                 self.generate_clz_sign_table(0 if zero_needs_mask else 1),
             )
+            zero_mask_table_const: Node | None = None
+            qmax_out_const: Node | None = None
             if zero_needs_mask:
                 zero_mask_table_const = self._create_constant(
                     graph,
@@ -325,6 +327,8 @@ class LowerInt16ReciprocalPass(ArmPass):
                 output_i32 = self._op(graph, self._MUL, (output_i32, sign, 0), node)
                 if zero_needs_mask:
                     # 1 / 0 saturates to qmax; sign is 0 for zero above.
+                    assert zero_mask_table_const is not None
+                    assert qmax_out_const is not None
                     zero_mask_i8 = self._op(
                         graph,
                         self._TABLE,
