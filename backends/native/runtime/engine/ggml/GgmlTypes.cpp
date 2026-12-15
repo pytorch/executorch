@@ -16,8 +16,6 @@
 #include <string_view>
 #include <variant>
 
-#include <ggml-cpu.h>
-
 namespace ptn::ggml_detail {
 namespace {
 
@@ -51,9 +49,10 @@ constexpr ggml_type kValidatedGgufTypes[] = {
 };
 
 // The ggml type a "gguf:<type>" codec names, in lower case. GGUF stores
-// ggml's blocks as they are, so every type that ggml-cpu, the scheduler's
-// fallback, can multiply is a weight type; activation-only types such as q8_K
-// are not.
+// ggml's blocks as they are, so every quantized type ggml can dequantize is a
+// weight type, the same types ggml-cpu, the scheduler's fallback, can
+// multiply; activation-only types such as q8_K are not. Asking ggml-base, not
+// ggml-cpu, also works when the CPU backend is a loaded module.
 ggml_type gguf_type(const PackedQuant& packed) {
   const std::string_view codec = packed.codec;
   if (codec.starts_with(kGgufCodecPrefix)) {
@@ -62,7 +61,7 @@ ggml_type gguf_type(const PackedQuant& packed) {
       const auto type = static_cast<ggml_type>(i);
       const char* type_name = ggml_type_name(type);
       if (ggml_is_quantized(type) && ggml_blck_size(type) > 0 &&
-          ggml_get_type_traits_cpu(type)->vec_dot != nullptr &&
+          ggml_get_type_traits(type)->to_float != nullptr &&
           type_name != nullptr && is_lowercase_of(name, type_name)) {
         if (std::ranges::find(kValidatedGgufTypes, type) ==
             std::end(kValidatedGgufTypes)) {
@@ -343,6 +342,7 @@ std::vector<uint8_t> narrow_to_int32(ByteSpan bytes) {
   return out;
 }
 
+// cppcheck-suppress unusedFunction
 ggml_tensor* set_rows_checked(
     ggml_context* ctx,
     ggml_tensor* dst,

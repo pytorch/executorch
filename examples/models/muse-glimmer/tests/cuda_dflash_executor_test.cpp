@@ -19,6 +19,89 @@ namespace aten = executorch::aten;
 namespace df = executorch::extension::llm::cuda_dflash_detail;
 using executorch::extension::llm::batching::Token;
 
+TEST(CudaDFlash, IdleCompactionKeepsPollingTheLaterCache) {
+  using executorch::extension::llm::batching::IdleMaintenanceResult;
+  for (const bool target_fails_first : {false, true}) {
+    SCOPED_TRACE(target_fails_first);
+    df::IdleCompaction maintenance;
+    bool fail = true;
+    int failed_side_attempts = 0;
+    auto failing_side = [&] {
+      ++failed_side_attempts;
+      return !fail;
+    };
+    int tick = 0;
+    int later_side_actual_compactions = 0;
+    auto later_side = [&] {
+      if (tick >= 2 && later_side_actual_compactions == 0) {
+        ++later_side_actual_compactions;
+      }
+      return true;
+    };
+    auto idle = [&] {
+      return target_fails_first ? maintenance.poll(failing_side, later_side)
+                                : maintenance.poll(later_side, failing_side);
+    };
+    EXPECT_EQ(idle(), IdleMaintenanceResult::FailedKeepPolling);
+    EXPECT_EQ(failed_side_attempts, 1);
+    EXPECT_EQ(later_side_actual_compactions, 0);
+    ++tick;
+    EXPECT_EQ(idle(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(later_side_actual_compactions, 0);
+    ++tick;
+    EXPECT_EQ(idle(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(later_side_actual_compactions, 1);
+    EXPECT_EQ(idle(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(failed_side_attempts, 1);
+    EXPECT_EQ(later_side_actual_compactions, 1);
+
+    fail = false;
+    maintenance.resume();
+    EXPECT_EQ(idle(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(failed_side_attempts, 2);
+  }
+}
+
+TEST(CudaDFlash, IdleCompactionReportsOncePerFailedPoll) {
+  using executorch::extension::llm::batching::IdleMaintenanceResult;
+  for (bool same_poll : {false, true}) {
+    SCOPED_TRACE(same_poll);
+    df::IdleCompaction maintenance;
+    int failed_polls = 0;
+    int target_attempts = 0;
+    int draft_attempts = 0;
+    auto target = [&] {
+      ++target_attempts;
+      return false;
+    };
+    bool draft_fails = same_poll;
+    auto draft = [&] {
+      ++draft_attempts;
+      return !draft_fails;
+    };
+    auto poll = [&] {
+      const auto result = maintenance.poll(target, draft);
+      failed_polls += (result != IdleMaintenanceResult::Ok);
+      return result;
+    };
+    EXPECT_EQ(poll(), IdleMaintenanceResult::FailedKeepPolling);
+    draft_fails = true;
+    EXPECT_EQ(
+        poll(),
+        same_poll ? IdleMaintenanceResult::Ok
+                  : IdleMaintenanceResult::FailedKeepPolling);
+    EXPECT_EQ(poll(), IdleMaintenanceResult::Ok);
+    EXPECT_EQ(failed_polls, same_poll ? 1 : 2);
+    EXPECT_EQ(target_attempts, 1);
+    EXPECT_EQ(draft_attempts, same_poll ? 1 : 2);
+
+    maintenance.resume_target();
+    EXPECT_EQ(poll(), IdleMaintenanceResult::FailedKeepPolling);
+    EXPECT_EQ(target_attempts, 2);
+    EXPECT_EQ(draft_attempts, same_poll ? 1 : 2);
+  }
+}
+
 TEST(CudaDFlash, FirstRejectionReturnsOnlyCorrection) {
   const auto burst = df::make_burst({11, 12, 13}, 0, 21, 64);
   ASSERT_TRUE(burst);

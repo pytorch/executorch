@@ -61,6 +61,50 @@ def test_down_pass_propagates_view_with_materialized_shape() -> None:
     assert tuple(view.meta["val"].shape) == (batch, 1, 2, 3)
 
 
+def test_down_pass_stops_at_slice_with_symbolic_strides() -> None:
+    shape_env = ShapeEnv()
+    height = shape_env.create_symintnode(sympy.Symbol("height"), hint=4)
+    shape_env.constrain_symbol_range(height.node.expr, compiler_min=2, compiler_max=16)
+
+    with FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty((1, 2, height, 4))
+        permute = graph.call_function(PERMUTE, (x, [0, 2, 3, 1]))
+        permute.meta["val"] = torch.empty((1, height, 4, 2))
+        sliced = graph.call_function(SLICE, (permute, 1, 0, 2))
+        sliced.meta["val"] = torch.empty((1, 2, 4, 2))
+        graph.output(sliced)
+
+        assert not PropagateViewCopyPermuteDownPass()._propagate(permute)
+
+    graph.lint()
+    assert sliced.args[0] is permute
+
+
+def test_up_pass_stops_at_slice_with_symbolic_bound_node() -> None:
+    shape_env = ShapeEnv()
+    height = shape_env.create_symintnode(sympy.Symbol("height"), hint=4)
+    shape_env.constrain_symbol_range(height.node.expr, compiler_min=2, compiler_max=16)
+
+    with FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty((1, 2, height, 4))
+        size = graph.call_function(torch.ops.aten.sym_size.int, (x, 2))
+        size.meta["val"] = height
+        sliced = graph.call_function(SLICE, (x, 2, 0, size))
+        sliced.meta["val"] = torch.empty((1, 2, height, 4))
+        permute = graph.call_function(PERMUTE, (sliced, [0, 2, 3, 1]))
+        permute.meta["val"] = torch.empty((1, height, 4, 2))
+        graph.output(permute)
+
+        assert not PropagateViewCopyPermuteUpPass()._propagate(permute)
+
+    graph.lint()
+    assert permute.args[0] is sliced
+
+
 SOURCE_SHAPE = (1, 2, 3, 4)
 PERMUTED_SHAPE = (1, 3, 4, 2)
 PERMUTATION = [0, 2, 3, 1]

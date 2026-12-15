@@ -11,11 +11,11 @@ runner, if ggml scheduled any graph node on the CPU in a run that succeeded, or
 that asked for the GPU (--device=gpu) and executed a graph before failing.
 Tests that take a runner path can be given this script instead.
 
-GGML_GPU_ONLY_TOP_K_CPU_OPS names ops (comma-separated) that may run on the
-CPU in runs whose output reports a top-k above 1 or verifies draft samples;
-each such node is printed with GGML_GPU_ONLY_TOP_K_CPU_OPS_NOTE, and appended
-to GGML_GPU_ONLY_ALLOWED_LOG when set, since tests capture this script's
-output. Every other CPU node still fails."""
+GGML_GPU_ONLY_SAMPLE_CPU_OPS names ops (comma-separated) that may run on the
+CPU in runs that verify draft samples; each such node is printed with
+GGML_GPU_ONLY_SAMPLE_CPU_OPS_NOTE, and appended to GGML_GPU_ONLY_ALLOWED_LOG
+when set, since tests capture this script's output. Every other CPU node still
+fails."""
 
 import os
 import re
@@ -29,7 +29,6 @@ PLACEMENT_FAILURE = 3
 SCHED_SPLIT = re.compile(r"^## SPLIT #\d+: (\S+) ")
 SCHED_NODE = re.compile(r"^node #\s*\d+ \((.{10})\): (.{20}) \(.{5}\) \[(.{5}) ")
 SCHED_LINE = re.compile(r"^(## SPLIT #|node #)")
-TOP_K = re.compile(r"\btop-k (\d+),")
 DRAFT_SAMPLE = re.compile(r"^draft sample \d+: ", re.MULTILINE)
 
 
@@ -89,13 +88,12 @@ def main() -> int:
     ran_graph = any(SCHED_SPLIT.match(line) for line in log.splitlines())
     if result.returncode != 0 and not (on_gpu and ran_graph):
         return result.returncode
-    top_k = max((int(k) for k in TOP_K.findall(result.stdout)), default=1)
-    selects = top_k > 1 or DRAFT_SAMPLE.search(result.stdout) is not None
-    ops = os.environ.get("GGML_GPU_ONLY_TOP_K_CPU_OPS", "")
-    allowed_ops = frozenset(filter(None, ops.split(","))) if selects else frozenset()
+    verifies = DRAFT_SAMPLE.search(result.stdout) is not None
+    ops = os.environ.get("GGML_GPU_ONLY_SAMPLE_CPU_OPS", "")
+    allowed_ops = frozenset(filter(None, ops.split(","))) if verifies else frozenset()
     try:
         allowed = check_gpu_placement(
-            log, allowed_ops, os.environ.get("GGML_GPU_ONLY_TOP_K_CPU_OPS_NOTE", "")
+            log, allowed_ops, os.environ.get("GGML_GPU_ONLY_SAMPLE_CPU_OPS_NOTE", "")
         )
     except AssertionError as error:
         print(f"ggml_gpu_only: {error}", file=sys.stderr)

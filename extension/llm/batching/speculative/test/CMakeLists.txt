@@ -12,5 +12,5 @@ include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
 
 et_cxx_test(
   extension_llm_batching_speculative_test SOURCES speculative_executor_test.cpp
-  EXTRA_LIBS extension_llm_batching_speculative
+  EXTRA_LIBS extension_llm_batching_speculative extension_llm_sampler
 )

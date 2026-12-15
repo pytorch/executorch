@@ -2855,5 +2855,11 @@ for _name, _inputs, _extras, _aten_op in (
         "Scalar negative_slope=0.01",
         torch.ops.aten.leaky_relu.default,
     ),
+    (
+        "elu",
+        ("inp",),
+        "Scalar alpha=1, Scalar scale=1, Scalar input_scale=1",
+        torch.ops.aten.elu.default,
+    ),
 ):
     _define_dq_op_q(_name, _inputs, _extras, _aten_op)

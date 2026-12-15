@@ -4,6 +4,11 @@
 // This source code is licensed under the BSD-style license found in the
 // LICENSE file in the root directory of this source tree.
 
+// The batching API is ET_EXPERIMENTAL (deprecated-as-experimental); this
+// file implements it.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/backends/native/llm/batching/native_executor.h>
 
 #include <algorithm>
@@ -65,6 +70,10 @@ struct NativeExecutor::State {
   int max_step_tokens = 0;
   int max_session_tokens = 0;
   int32_t vocab_size = 0;
+  int offgraph_initial_capacity = 0;
+  // Decode logits, sampled in place. Grown, never shrunk: resizing a fresh
+  // vector each step cleared megabytes the engine then overwrote.
+  std::vector<float> decode_logits;
 
   std::shared_ptr<NativeTapRows> make_taps(size_t rows);
   bool forward(
@@ -88,7 +97,9 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     return Error::InvalidArgument;
   }
   if (!config.make_host || config.max_sessions <= 0 ||
-      config.max_session_tokens < 0) {
+      config.max_session_tokens < 0 ||
+      (config.offgraph_initial_capacity &&
+       *config.offgraph_initial_capacity <= 0)) {
     ET_LOG(Error, "NativeExecutor: invalid engine or session limits");
     return Error::InvalidArgument;
   }
@@ -177,17 +188,26 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
       return Error::NotSupported;
     }
 
-    // Every resident session may fill its context, so the pool holds them
-    // all; storage grows with the cells in use.
+    // The batched cache API is marked experimental (ET_EXPERIMENTAL); this
+    // executor is its intended user.
+    // @lint-ignore CLANGTIDY clang-diagnostic-deprecated-declarations
+    cache::CacheConfig cache_config{
+        .capacity = config.max_sessions * state->max_session_tokens,
+        .kv_dtype = static_cast<int>(kv_dtype),
+        .layer_storage = std::move(config.layer_storage),
+        .kv_quant_impl = config.kv_quant_impl};
+    if (const auto initial = config.offgraph_initial_capacity) {
+      state->offgraph_initial_capacity =
+          // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+          std::min(*initial, cache_config.capacity);
+      // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+      cache_config.initial_capacity = state->offgraph_initial_capacity;
+    }
     auto built = cache::CacheFactory::global().build(
         config.cache_backend_id,
         cache::kind::kBatched,
         *geometry,
-        cache::CacheConfig{
-            .capacity = config.max_sessions * state->max_session_tokens,
-            .kv_dtype = static_cast<int>(kv_dtype),
-            .layer_storage = std::move(config.layer_storage),
-            .kv_quant_impl = config.kv_quant_impl});
+        cache_config);
     if (!built.ok()) {
       ET_LOG(
           Error,
@@ -214,7 +234,9 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
         *state->control,
         config.max_sessions,
         state->max_session_tokens,
-        state->vocab_size);
+        state->vocab_size,
+        batching::util::SamplingDraws::kPositional,
+        batching::util::SamplingCuts::kTopKThenTopP);
 
     state->guard = std::make_unique<cache::InstallGuard>(state->cache);
     executorch::runtime::BackendOptions<1> options;
@@ -301,7 +323,15 @@ bool NativeExecutor::initialize() {
     state_->initialization_result = true;
     return true;
   } catch (const std::exception& error) {
-    ET_LOG(Error, "NativeExecutor: compilation failed: %s", error.what());
+    if (state_->offgraph_initial_capacity > 0) {
+      std::fprintf(
+          stderr,
+          "NativeExecutor: startup with %d initial off-graph K/V rows failed: %s\n",
+          state_->offgraph_initial_capacity,
+          error.what());
+    } else {
+      ET_LOG(Error, "NativeExecutor: compilation failed: %s", error.what());
+    }
     return false;
   }
 }
@@ -364,8 +394,25 @@ size_t NativeExecutor::max_step_rows() const {
   return preferred_batch_tokens();
 }
 
+bool NativeExecutor::samples_by_position() const {
+  return true;
+}
+
+std::optional<batching::Token> NativeExecutor::sample(
+    batching::SessionId sid,
+    float* logits,
+    batching::Position position) {
+  auto row =
+      executorch::extension::make_tensor_ptr({1, state_->vocab_size}, logits);
+  return state_->sessions->sample(sid, *row, 0, position);
+}
+
 bool NativeExecutor::taps_on_host() const {
   return state_->taps_on_host;
+}
+
+const float* NativeExecutor::decode_logits_data() const {
+  return state_->decode_logits.data();
 }
 
 EngineHost& NativeExecutor::engine_host() const {
@@ -558,7 +605,7 @@ bool NativeExecutor::run_impl(
     // A batch wider than the method runs as several forwards, in order, so a
     // slice attends the cells its predecessors wrote.
     const int total = static_cast<int>(step->tokens.size());
-    std::vector<float> logits;
+    std::vector<float>& logits = state_->decode_logits;
     for (int off = 0; off < total; off += state_->max_step_tokens) {
       const int n = std::min(state_->max_step_tokens, total - off);
       EngineExecutable& executable = *state_->executable;
@@ -572,16 +619,21 @@ bool NativeExecutor::run_impl(
       if (rows.inputs.empty()) {
         continue;
       }
-      logits.resize(static_cast<size_t>(k * state_->vocab_size));
-      executable.get_output(0, logits.data(), logits.size(), ScalarType::Float);
+      const auto elements = static_cast<size_t>(k * state_->vocab_size);
+      if (logits.size() < elements) {
+        logits.resize(elements);
+      }
+      executable.get_output(0, logits.data(), elements, ScalarType::Float);
       // Non-const: the sampler reduces each row in place.
       auto selected = executorch::extension::make_tensor_ptr(
           {static_cast<int32_t>(k), state_->vocab_size}, logits.data());
       for (size_t row = 0; row < rows.inputs.size(); ++row) {
         const size_t input = rows.inputs[row];
         const batching::SessionId session = batch.inputs[input].sid;
-        const auto token =
-            state_->sessions->sample(session, *selected, static_cast<int>(row));
+        const auto position = static_cast<batching::Position>(
+            step->positions[step->logit_indices[input]] + 1);
+        const auto token = state_->sessions->sample(
+            session, *selected, static_cast<int>(row), position);
         if (!token) {
           return false;
         }

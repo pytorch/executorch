@@ -3,7 +3,7 @@ name: Test Native GGML GPU
 on:
   # Push and ciflow tags as in cuda.yml, rocm.yml and metal.yml: pushes run
   # when the changed files match the paths below or the commit is sampled,
-  # and a ciflow/<backend> tag runs only that backend's job.
+  # and a ciflow/<backend> tag runs only that backend's jobs.
   push:
     branches:
       - main
@@ -20,6 +20,7 @@ on:
       - .ci/scripts/test-native.sh
       - .ci/scripts/test_native_muse_glimmer.py
       - .ci/scripts/ggml_gpu_only.py
+      - .ci/scripts/test_native_model_e2e.sh
       - examples/models/muse-glimmer/__init__.py
       - examples/models/muse-glimmer/loaders/__init__.py
       - examples/models/muse-glimmer/loaders/dflash_loader.py
@@ -29,6 +30,11 @@ on:
       - examples/models/muse-glimmer/model/model.py
       - examples/models/muse-glimmer/tests/__init__.py
       - examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py
+      - examples/models/muse-glimmer/CMakeLists.txt
+      - examples/models/muse-glimmer/CMakePresets.json
+      - examples/models/muse-glimmer/runtime/**
+      - examples/llm_server/cpp/multiplexed_worker.cpp
+      - examples/llm_server/cpp/multiplexed_worker.h
       - .ci/scripts/setup-conda.sh
       - .ci/docker/conda-env-ci.txt
       - install_requirements.py
@@ -37,9 +43,16 @@ on:
       - run_python_script.sh
       - torch_pin.py
       - requirements-dev.txt
+      - CMakeLists.txt
+      - CMakePresets.json
+      - tools/cmake/**
+      - extension/llm/serving/**
       - backends/native/**
       - '!backends/native/**.md'
   workflow_dispatch:
+  # Nightly, the CUDA, ROCm (both entries) and model jobs; not Metal.
+  schedule:
+    - cron: '0 10 * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}
@@ -65,25 +78,35 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run-native: ${{ steps.decide.outputs.run-native }}
+      rocm-runtimes: ${{ steps.decide.outputs.rocm-runtimes }}
+      run-model: ${{ steps.decide.outputs.run-model }}
     steps:
       - name: Select native GGML GPU runs
         id: decide
         env:
           CHANGED_FILES: ${{ needs.changed-files.outputs.changed-files }}
           FULL_RUN: ${{ needs.run-decision.outputs.is-full-run }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -efu
           RUN_NATIVE=false
+          RUN_MODEL=false
 
           if [[ "$CHANGED_FILES" == "*" || "$FULL_RUN" == "true" ]]; then
             RUN_NATIVE=true
+            RUN_MODEL=true
           fi
 
-          # The pull_request paths above.
+          # The pull_request paths above, but the model jobs' script. The
+          # model jobs, the only ones that load a published package, also run
+          # for every native path but Vulkan, tests and docs.
           for path in $CHANGED_FILES; do
             case "$path" in
               backends/native/*.md)
                 continue
+                ;;
+              .ci/scripts/test_native_model_e2e.sh)
+                RUN_MODEL=true
                 ;;
               .github/workflows/test-native-gpu.yml | \
               .github/workflows/_ci-run-decision.yml | \
@@ -100,6 +123,11 @@ jobs:
               examples/models/muse-glimmer/model/model.py | \
               examples/models/muse-glimmer/tests/__init__.py | \
               examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py | \
+              examples/models/muse-glimmer/CMakeLists.txt | \
+              examples/models/muse-glimmer/CMakePresets.json | \
+              examples/models/muse-glimmer/runtime/* | \
+              examples/llm_server/cpp/multiplexed_worker.cpp | \
+              examples/llm_server/cpp/multiplexed_worker.h | \
               .ci/scripts/setup-conda.sh | \
               .ci/docker/conda-env-ci.txt | \
               install_requirements.py | \
@@ -108,14 +136,53 @@ jobs:
               run_python_script.sh | \
               torch_pin.py | \
               requirements-dev.txt | \
+              CMakeLists.txt | \
+              CMakePresets.json | \
+              tools/cmake/* | \
+              extension/llm/serving/* | \
               backends/native/*)
                 RUN_NATIVE=true
-                break
+                case "$path" in
+                  *.md | \
+                  .ci/scripts/test-native.sh | \
+                  .ci/scripts/test_native_muse_glimmer.py | \
+                  examples/models/muse-glimmer/tests/* | \
+                  examples/models/muse-glimmer/runtime/test_native_startup.py | \
+                  backends/native/runtime/engine/vulkan/* | \
+                  backends/native/test/*)
+                    ;;
+                  *)
+                    RUN_MODEL=true
+                    ;;
+                esac
                 ;;
             esac
+            if [[ "$RUN_NATIVE" == "true" && "$RUN_MODEL" == "true" ]]; then
+              break
+            fi
           done
 
           echo "run-native=$RUN_NATIVE" >> "$GITHUB_OUTPUT"
+          echo "run-model=$RUN_MODEL" >> "$GITHUB_OUTPUT"
+
+          # The ROCm job's pip-10.0 entry runs nightly, on pushes and
+          # ciflow/rocm tags, and on pull requests that change the job;
+          # system-7.2 runs whenever the jobs run.
+          ROCM_RUNTIMES='["system-7.2", "pip-10.0"]'
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            ROCM_RUNTIMES='["system-7.2"]'
+            for path in $CHANGED_FILES; do
+              case "$path" in
+                .github/workflows/test-native-gpu.yml | \
+                .ci/scripts/test-native.sh)
+                  ROCM_RUNTIMES='["system-7.2", "pip-10.0"]'
+                  break
+                  ;;
+              esac
+            done
+          fi
+          echo "rocm-runtimes=$ROCM_RUNTIMES" >> "$GITHUB_OUTPUT"
+
 
   native-ggml-cuda:
     name: native-ggml-cuda
@@ -147,7 +214,10 @@ jobs:
         NATIVE_CUDA_ARCHITECTURES=86 bash .ci/scripts/test-native.sh ggml-cuda
 
   native-ggml-rocm:
-    name: native-ggml-rocm
+    # system-7.2 builds and runs on the image's ROCm. pip-10.0 builds and runs
+    # on AMD's ROCm 10 Python packages instead, the runtime users get from pip,
+    # with compressed device code; native-run-decision picks the entries.
+    name: native-ggml-rocm${{ matrix.rocm-runtime == 'pip-10.0' && ' (pip-10.0)' || '' }}
     needs: native-run-decision
     # A fork cannot be issued the OIDC token that reaches the ROCm runners.
     if: |
@@ -158,6 +228,10 @@ jobs:
         !startsWith(github.ref, 'refs/tags/ciflow/') ||
         startsWith(github.ref, 'refs/tags/ciflow/rocm/')
       )
+    strategy:
+      fail-fast: false
+      matrix:
+        rocm-runtime: ${{ fromJSON(needs.native-run-decision.outputs.rocm-runtimes) }}
     uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
     permissions:
       id-token: write
@@ -183,13 +257,70 @@ jobs:
         ./install_requirements.sh
         pip install cmake ninja flatbuffers ruamel.yaml tabulate \
           -r backends/native/requirements.txt
-        NATIVE_HIP_ARCHITECTURES=gfx950 bash .ci/scripts/test-native.sh ggml-rocm
+        rocm_runtime="${{ matrix.rocm-runtime }}"
+        # Build for, and install kernels for, the GPU the kernel driver reports
+        # (gfx_target_version 90500 is gfx950). The container can read only
+        # its own GPUs' nodes.
+        gpu_arch="$(for node in /sys/class/kfd/kfd/topology/nodes/*/properties; do
+            cat "${node}" 2>/dev/null || true
+          done | awk '$1 == "gfx_target_version" && $2 != 0 {
+            printf "gfx%d%x%x\n", int($2 / 10000), int($2 / 100) % 100, $2 % 100
+          }' | sort -u)"
+        if [[ -z "${gpu_arch}" || "${gpu_arch}" == *$'\n'* ]]; then
+          echo "Expected one GPU arch on the runner, found '${gpu_arch:-no readable GPU node}'" >&2
+          exit 1
+        fi
+        if [[ "${rocm_runtime}" == "pip-10.0" ]]; then
+          amd_index=https://stable.repo.amd.com/rocm/whl-next/  # @lint-ignore
+          # rocBLAS's and hipBLASLt's kernels for a GPU come in its device package.
+          pip install --index-url "${amd_index}" "rocm[libraries,devel]==10.0.0" \
+            "rocm-sdk-device-${gpu_arch}==10.0.0"
+          ROCM_PATH="$(rocm-sdk path --root)"
+          export ROCM_PATH
+          export CMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH}:${ROCM_PATH}"
+          core_lib="$(python -c 'import os, _rocm_sdk_core as m; print(os.path.dirname(m.__file__))')/lib"
+          libs_lib="$(python -c 'import os, _rocm_sdk_libraries as m; print(os.path.dirname(m.__file__))')/lib"
+          export LD_LIBRARY_PATH="${core_lib}:${libs_lib}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          # A device package keeps them in a directory per arch or in files
+          # named for it.
+          kernels="${libs_lib}/rocblas/library"
+          if ! compgen -G "${kernels}/${gpu_arch}/*" > /dev/null &&
+              ! compgen -G "${kernels}/*_${gpu_arch}.*" > /dev/null; then
+            echo "AMD's pip packages hold no rocBLAS kernels for ${gpu_arch}" >&2
+            exit 1
+          fi
+          export NATIVE_HIP_FLAGS=--offload-compress
+        fi
+        NATIVE_HIP_ARCHITECTURES="${gpu_arch}" bash .ci/scripts/test-native.sh ggml-rocm
+        if [[ "${rocm_runtime}" == "pip-10.0" ]]; then
+          # Under this job's LD_LIBRARY_PATH (RUNPATH is the wheel's concern),
+          # what the runner would load, with symlinks resolved, must come from
+          # AMD's pip packages, and its device code must be compressed.
+          runner=cmake-out/native-ggml-rocm/backends/native/examples/hf_llm/runtime/run_hf_llm_ggml
+          ldd_out="$(ldd "${runner}")"
+          for lib in libamdhip64.so.7 libhipblas.so.3 librocblas.so.5; do
+            real="$(readlink -f "$(awk -v lib="${lib}" '$1 == lib { print $3 }' <<< "${ldd_out}")")"
+            case "${real}" in
+              "$(readlink -f "${core_lib}")"/* | "$(readlink -f "${libs_lib}")"/*) ;;
+              *) echo "${lib} resolves to '${real}', not AMD's pip packages" >&2; exit 1 ;;
+            esac
+          done
+          if grep -F '=> /opt/rocm' <<< "${ldd_out}"; then
+            echo "the runner would load a library from the image's ROCm" >&2
+            exit 1
+          fi
+          if ! grep -qa CCOB "${runner}" || grep -qa __CLANG_OFFLOAD_BUNDLE__ "${runner}"; then
+            echo "the runner's device code is not all compressed" >&2
+            exit 1
+          fi
+        fi
 
   native-ggml-metal:
     name: native-ggml-metal
     needs: native-run-decision
     if: |
-      needs.native-run-decision.outputs.run-native == 'true' && (
+      needs.native-run-decision.outputs.run-native == 'true' &&
+      github.event_name != 'schedule' && (
         !startsWith(github.ref, 'refs/tags/ciflow/') ||
         startsWith(github.ref, 'refs/tags/ciflow/metal/')
       )
@@ -210,3 +341,81 @@ jobs:
           -r backends/native/requirements.txt
         ${CONDA_RUN} --no-capture-output bash -c \
           'CMAKE_PREFIX_PATH="${CONDA_PREFIX}" bash .ci/scripts/test-native.sh ggml-metal'
+
+  # The experimental upload of the example's base package from Hugging Face,
+  # run through the batching runner on each GPU backend; see
+  # test_native_model_e2e.sh.
+  native-model-cuda:
+    name: native-model-cuda
+    needs: native-run-decision
+    if: |
+      needs.native-run-decision.outputs.run-model == 'true' && (
+        !startsWith(github.ref, 'refs/tags/ciflow/') ||
+        startsWith(github.ref, 'refs/tags/ciflow/cuda/')
+      )
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      timeout: 90
+      runner: mt-l-x86iavx512-11-125-a100
+      gpu-arch-type: cuda
+      gpu-arch-version: "13.2"
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      script: |
+        set -eux
+        # As in cuda.yml: OSDC mounts HF_HOME read-only at /mnt/hf_cache, and
+        # the runner also points HF_HUB_CACHE at that mount.
+        export HF_HOME="${RUNNER_TEMP:-/tmp}/hf_cache"
+        mkdir -p "${HF_HOME}" 2>/dev/null || export HF_HOME=/tmp/hf_cache
+        mkdir -p "${HF_HOME}"
+        export HF_HUB_CACHE="${HF_HOME}/hub"
+        conda create -y -p /tmp/native-deps -c conda-forge libzip
+        export CMAKE_PREFIX_PATH="/tmp/native-deps"
+        ./install_requirements.sh
+        pip install cmake ninja flatbuffers ruamel.yaml tabulate \
+          -r backends/native/requirements.txt
+        # A100 is sm_80.
+        NATIVE_CUDA_ARCHITECTURES=80 bash .ci/scripts/test_native_model_e2e.sh cuda
+
+  native-model-rocm:
+    name: native-model-rocm
+    needs: native-run-decision
+    # A fork cannot be issued the OIDC token that reaches the ROCm runners.
+    if: |
+      needs.native-run-decision.outputs.run-model == 'true' && (
+        github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository
+      ) && (
+        !startsWith(github.ref, 'refs/tags/ciflow/') ||
+        startsWith(github.ref, 'refs/tags/ciflow/rocm/')
+      )
+    uses: pytorch/test-infra/.github/workflows/linux_job_v2.yml@main
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      timeout: 90
+      no-sudo: true
+      runner: linux.rocm.gpu.gfx950.1
+      gpu-arch-type: rocm
+      gpu-arch-version: "7.2"
+      use-custom-docker-registry: false
+      docker-image: pytorch/manylinux2_28-builder:rocm7.2
+      submodules: recursive
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      script: |
+        set -eux
+        export HF_HOME="${RUNNER_TEMP:-/tmp}/hf_cache"
+        mkdir -p "${HF_HOME}"
+        export HF_HUB_CACHE="${HF_HOME}/hub"
+        eval "$(conda shell.bash hook)"
+        conda create -y -n native-rocm-ci -c conda-forge python=3.11 libzip
+        conda activate native-rocm-ci
+        export CMAKE_PREFIX_PATH="${CONDA_PREFIX}"
+        ./install_requirements.sh
+        pip install cmake ninja flatbuffers ruamel.yaml tabulate \
+          -r backends/native/requirements.txt
+        bash .ci/scripts/test_native_model_e2e.sh rocm

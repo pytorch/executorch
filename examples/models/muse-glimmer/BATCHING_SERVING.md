@@ -156,6 +156,11 @@ template preserves developer messages and assistant commentary with tool calls.
 It does not fall back to a
 legacy worker or DFlash.
 
+`--hf-tokenizer` loads the Hugging Face tokenizer with transformers. Muse
+Glimmer's tokenizer config names `TokenizersBackend`, which needs transformers 5
+or newer; with transformers 4 the launcher refuses at startup.
+Install it with `pip install 'transformers>=5'` after the serving requirements.
+
 Send `"stream": true` for streaming responses. The MG parser removes model
 framing and emits `reasoning_content` and `content` incrementally. Optional ATEM
 tool parsing is enabled with `--tool-parser atem`. Reasoning preceding tool calls
@@ -408,6 +413,11 @@ captured into a CUDA graph), a dynamic `forward_others` for wider steps, and
 device samplers. Without `--use-offgraph-kv-cache` CUDA keeps its in-graph
 prefill and decode export.
 
+**Re-export existing CUDA batched-sequence models** (`--kv-layout sequence`)
+when updating the runtime: the compiled `seq_info` buffer now has five fields
+instead of four. Export a new `.pte` and its matching `.ptd` together. The CUDA
+cell layout is unaffected.
+
 ```sh
 python -m executorch.examples.models.muse_glimmer.export.export_solo \
   --backend cuda \
@@ -449,6 +459,14 @@ context mode. This Python launcher requires an explicit `--max-context`;
 reduce the context or slot counts if they do not fit.
 The cell pool tracks at most 64 resident sessions. Unlike on MLX, prefix snapshots
 clone a session's cells by reference, sharing the prompt's KV rather than copying it.
+
+For CUDA batched-sequence exports, automatic KV column compaction is on by
+default after 500 ms of inactivity when occupancy is low. It preserves open
+sessions, including those with packed q4 KV.
+To disable automatic compaction, pass `--kv-column-compaction-delay-ms=-1` to
+the Python launcher, `--kv_column_compaction_delay_ms=-1` to the worker directly,
+or `std::nullopt` in the C++ configuration. A burst after compaction may
+regrow the cache, copying live KV history and recapturing CUDA graphs.
 
 For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
@@ -549,10 +567,14 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
 
 Sessions are sequences of the engine's cell cache: a batch puts several in one
 forward, and prefix snapshots clone a session's cells rather than copy them.
-The pool holds `--max-context` cells for every resident session
-(`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots), and
-its storage grows with the cells in use. `--max-context` must fit the context
-length the package was exported with. The native worker serves text only and
+The target pool can hold `--max-context` cells for each resident session
+(`--max-sessions`, `--prefix-cache-entries` snapshots and capture slots).
+By default (`--offgraph_initial_capacity=-1`), its storage grows as needed.
+A direct Native worker run can pass a positive `--offgraph_initial_capacity`
+to reserve that many rows at startup, up to the pool's capacity. Setting it
+to capacity avoids later copies but uses more memory up front. The worker
+refuses startup if this allocation fails; it does not retry with fewer rows.
+`--max-context` must fit the package's exported context length. The native worker serves text only and
 reads its weights from the `.ptn`: `--pos-embed-path` and `--data-path` are
 rejected. `--native-device` picks `cpu` (default) or
 `gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
@@ -564,8 +586,20 @@ attention. ggml supports this on CPU with an FP32 cache; it rejects a
 request on GPU or with an FP16 cache. It changes neither cache storage nor
 accumulation precision.
 
-`--dflash` speculates greedily with a DFlash or DFlash2 draft, which the
-native backend loads from its own package, exported for this `.ptn`:
+When ggml is built to load its backends at runtime (`GGML_BACKEND_DL`), the
+worker loads them from its own directory, never the working directory.
+ExecuTorch's install puts the modules in `bin/`, and this project's
+`cmake --install` installs the worker there too. Install ExecuTorch into the
+same prefix first. A direct worker run can override the directory with
+`--backend_dir`. With `--backend=native --native_list_devices`, the worker
+prints one schema-1 JSON line and exits nonzero if no CPU device loaded.
+`devices` lists the ggml devices. Each reports its `gpu_index` (`-1` if not
+selectable as a GPU), its selector `id` (for example `cpu` or `cuda:0`), and
+its backend-reported `device_id` (empty if unavailable). Pass a selector
+`id`, not `device_id`, to the worker's `--native_device`.
+
+`--dflash` speculates with a DFlash or DFlash2 draft, which the native
+backend loads from its own package, exported for this `.ptn`:
 
 ```sh
 python -m executorch.backends.native.examples.hf_llm.export_dflash \
@@ -576,9 +610,13 @@ python -m executorch.backends.native.examples.hf_llm.export_dflash \
 
 Serve it by adding `--dflash --dflash-draft /path/to/models/mg-native/draft.ptn`.
 The draft package sets the block size, candidates, taps and mask token, and
-`--dflash-n-draft` 0 (the default) drafts a block less one token. Greedy
-requests produce the tokens the `.ptn` produces alone, except for rare flips
-where two tokens nearly tie; others decode plainly.
+`--dflash-n-draft` 0 (the default) drafts a block less one token. Drafts are
+greedy, and requests with a temperature speculate too: a draft token is kept
+while the `.ptn`'s own seeded draw at its position equals it. Requests
+produce the tokens the `.ptn` produces alone for their seed, except for rare
+flips where two tokens nearly tie.
 Drafting on the CPU can be slower than decoding alone, so the CPU device also
-needs `--dflash-on-cpu`. The worker exits at startup, naming the check, for a
+needs `--dflash-on-cpu`. For diagnosis, `--dflash-stats` prints to the
+worker's stderr, for each generation that produces output, as it ends, its
+draft tokens proposed and accepted, its verify steps and the running totals. The worker exits at startup, naming the check, for a
 draft that is missing or does not pair with the `.ptn`.

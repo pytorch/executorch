@@ -15,6 +15,8 @@ one.
 
 import dataclasses
 import importlib
+import importlib.metadata
+import importlib.util
 import shutil
 import subprocess
 import sys
@@ -436,6 +438,50 @@ def other(x):
 
 
 class TestProvenance(unittest.TestCase):
+    def test_helion_commit_is_the_imported_copys(self) -> None:
+        """pip's record names the commit only of the install it describes: an
+        unpacked copy of Helion imported ahead of it is refused."""
+        commit = "a" * 40
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for copy in ("unpacked", "site"):
+                (root / copy / "helion").mkdir(parents=True)
+                (root / copy / "helion" / "__init__.py").write_text("")
+            info = root / "site" / "helion-0.0.0.dist-info"
+            info.mkdir()
+            (info / "METADATA").write_text(
+                "Metadata-Version: 2.1\nName: helion\nVersion: 0.0.0\n"
+            )
+            (info / "RECORD").write_text(
+                "helion/__init__.py,,\nhelion-0.0.0.dist-info/METADATA,,\n"
+            )
+            (info / "direct_url.json").write_text(
+                '{"url": "https://github.com/pytorch/helion.git", '
+                f'"vcs_info": {{"vcs": "git", "commit_id": "{commit}"}}}}'
+            )
+            dist = importlib.metadata.PathDistribution(info)
+
+            def imported_from(copy):
+                spec = importlib.util.spec_from_file_location(
+                    "helion", root / copy / "helion" / "__init__.py"
+                )
+                return (
+                    mock.patch.object(
+                        gen.importlib.util, "find_spec", return_value=spec
+                    ),
+                    mock.patch.object(
+                        gen.importlib.metadata, "distribution", return_value=dist
+                    ),
+                )
+
+            spec, distribution = imported_from("site")
+            with spec, distribution:
+                self.assertEqual(gen.helion_commit(), commit)
+            spec, distribution = imported_from("unpacked")
+            with spec, distribution:
+                with self.assertRaisesRegex(RuntimeError, "not the pip install"):
+                    gen.helion_commit()
+
     @mock.patch.object(gen, "capture", fake_capture)
     def test_source_records_its_provenance(self) -> None:
         t = target("test-gen-provenance", cache_variant())

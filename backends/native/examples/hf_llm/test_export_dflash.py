@@ -55,6 +55,7 @@ from executorch.backends.native.serialization.schema import (
     QuantSpec,
     ScalarType,
     TensorMeta,
+    TensorValue,
 )
 from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
     load_dflash_gguf,
@@ -268,6 +269,7 @@ class ExportDFlashTest(unittest.TestCase):
         # every tap in each method that advances its off-graph cache, and
         # which returns selected logits, pairs with a draft.
         taps = draft_taps(self.config)
+        width = self.config.n_target_layers * self.config.dim
         with tempfile.TemporaryDirectory() as root:
             packages: dict[str, NativeProgramManager] = {}
 
@@ -281,16 +283,16 @@ class ExportDFlashTest(unittest.TestCase):
 
             path, _ = base("plain")
             with self.assertRaisesRegex(ValueError, "has no llm 0.1 annotations"):
-                base_pairing(path, taps)
+                base_pairing(path, taps, width)
             path, names = base("last", logits_to_keep="last")
             annotate_head_base(packages[path], path, names)
             with self.assertRaisesRegex(ValueError, "does not return selected"):
-                base_pairing(path, taps)
+                base_pairing(path, taps, width)
             path, names = base("weight_tap")
             names["forward"]["blk.0.inp"] = names["forward"]["token_embd.weight"]
             annotate_head_base(packages[path], path, names)
             with self.assertRaisesRegex(ValueError, "names the weight .* as blk.0.inp"):
-                base_pairing(path, taps)
+                base_pairing(path, taps, width)
             # A runner taps only tensors the graph computes, each once.
             path, names = base("input_tap")
             names["forward"]["blk.0.inp"] = "input_ids"
@@ -298,12 +300,44 @@ class ExportDFlashTest(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, "names the graph input input_ids as blk.0.inp"
             ):
-                base_pairing(path, taps)
+                base_pairing(path, taps, width)
             path, names = base("shared_tap")
             names["forward"]["blk.1.inp"] = names["forward"]["blk.0.inp"]
             annotate_head_base(packages[path], path, names)
             with self.assertRaisesRegex(ValueError, "as more than one tap"):
-                base_pairing(path, taps)
+                base_pairing(path, taps, width)
+            # A tap that is not hidden rows, and hidden rows of another width.
+            for name, rank4, message in (
+                ("rank4_tap", True, "not hidden rows"),
+                (
+                    "narrow_tap",
+                    False,
+                    f"taps {self.config.dim + 64} values a token; the draft "
+                    f"reads {width}",
+                ),
+            ):
+                path, names = base(name)
+                (method,) = packages[path].program.methods
+                values = {
+                    value.name: value for value in method.graph.tensor_values or []
+                }
+
+                def wanted(sizes, rank4=rank4):
+                    if rank4:
+                        return len(sizes) == 4
+                    return len(sizes) == 3 and sizes[2].max == 64
+
+                tap = next(
+                    output.name
+                    for node in method.graph.nodes
+                    if node.op_kind != OpKind.PLACEHOLDER
+                    for output in node.outputs or []
+                    if output.name in values and wanted(values[output.name].meta.sizes)
+                )
+                names["forward"]["blk.1.inp"] = tap
+                annotate_head_base(packages[path], path, names)
+                with self.assertRaisesRegex(ValueError, message):
+                    base_pairing(path, taps, width)
             path, names = base("two", methods=("forward", "prefill"))
             missing = {
                 "forward": names["forward"],
@@ -313,11 +347,11 @@ class ExportDFlashTest(unittest.TestCase):
             with self.assertRaisesRegex(
                 ValueError, f"prefill names no value {taps[1]}"
             ):
-                base_pairing(path, taps)
+                base_pairing(path, taps, width)
             path, names = base("both", methods=("forward", "prefill"))
             annotate_head_base(packages[path], path, names)
             self.assertEqual(
-                base_pairing(path, taps),
+                base_pairing(path, taps, width),
                 {
                     k: names["forward"][k]
                     for k in ("token_embd.weight", "output.weight")
@@ -336,7 +370,13 @@ class ExportDFlashTest(unittest.TestCase):
                         outputs=[Output("size", None, OutputValueKind.INT)],
                     ),
                     Node("hidden", OpKind.CALL_FUNCTION, outputs=[Output("hidden")]),
-                ]
+                ],
+                tensor_values=[
+                    TensorValue(
+                        "hidden",
+                        TensorMeta(ScalarType.FLOAT, [Dim(1, 1), Dim(1, 8), Dim(2, 2)]),
+                    )
+                ],
             ),
             constants=[
                 NamedTensorRef("embed", "embed_key", meta),
@@ -345,11 +385,62 @@ class ExportDFlashTest(unittest.TestCase):
         )
         names = {"token_embd.weight": "embed_key", "output.weight": "head_key"}
         self.assertEqual(
-            _method_pairing(names | {"t": "hidden"}, method, ["t"], "base"),
+            _method_pairing(names | {"t": "hidden"}, method, ["t"], 2, "base"),
             {"token_embd.weight": "embed_key", "output.weight": "head_key"},
         )
         with self.assertRaisesRegex(ValueError, "names size as t, which is no tensor"):
-            _method_pairing(names | {"t": "size"}, method, ["t"], "base")
+            _method_pairing(names | {"t": "size"}, method, ["t"], 2, "base")
+
+    def test_taps_are_hidden_rows_for_every_token_of_a_call(self) -> None:
+        # One tap of width 2 in a method whose calls take up to 8 tokens.
+        meta = TensorMeta(ScalarType.FLOAT, [Dim(4, 4), Dim(2, 2)])
+
+        def method(tap: list[Dim]) -> Method:
+            return Method(
+                "forward",
+                Graph(
+                    [Node("hidden", OpKind.CALL_FUNCTION, outputs=[Output("hidden")])],
+                    inputs=["input_ids"],
+                    tensor_values=[
+                        TensorValue(
+                            "input_ids",
+                            TensorMeta(ScalarType.LONG, [Dim(1, 1), Dim(1, 8)]),
+                        ),
+                        TensorValue("hidden", TensorMeta(ScalarType.FLOAT, tap)),
+                    ],
+                ),
+                constants=[
+                    NamedTensorRef("embed", "embed_key", meta),
+                    NamedTensorRef("head", "head_key", meta),
+                ],
+            )
+
+        names = {
+            "token_embd.weight": "embed_key",
+            "output.weight": "head_key",
+            "t": "hidden",
+        }
+        # Rows bounded as the calls are, or past them, pair.
+        for rows in (Dim(1, 8), Dim(1, 16)):
+            _method_pairing(names, method([Dim(1, 1), rows, Dim(2, 2)]), ["t"], 2, "b")
+        # A rank-4 tap as wide as a row is refused by its rank alone.
+        with self.assertRaisesRegex(ValueError, "not hidden rows"):
+            _method_pairing(
+                names,
+                method([Dim(1, 1), Dim(1, 1), Dim(1, 8), Dim(2, 2)]),
+                ["t"],
+                2,
+                "b",
+            )
+        # Rows bounded below a call's tokens: pooled to one, or a static three.
+        for rows in (Dim(1, 1), Dim(3, 3)):
+            with self.assertRaisesRegex(
+                ValueError,
+                f"holds at most {rows.max} rows a call; its calls take up to 8",
+            ):
+                _method_pairing(
+                    names, method([Dim(1, 1), rows, Dim(2, 2)]), ["t"], 2, "b"
+                )
 
     def test_refuses_a_base_tensor_it_cannot_import(self) -> None:
         # Only plain float and GGUF-packed tensors are imported: an AffineGroup
@@ -389,7 +480,15 @@ class ExportDFlashTest(unittest.TestCase):
                 r"the draft binds token_embd.weight as BYTE \[202048, 256\] "
                 r"gguf:q4_k; the base stores it as BYTE \[1024, 256\] gguf:q4_k",
             ):
-                check_imports(path, other, base_pairing(other, draft_taps(self.config)))
+                check_imports(
+                    path,
+                    other,
+                    base_pairing(
+                        other,
+                        draft_taps(self.config),
+                        self.config.n_target_layers * self.config.dim,
+                    ),
+                )
 
     def test_reads_only_a_well_formed_constants_member(self) -> None:
         # Bytes that no longer hold a zip local header, or a safetensors header

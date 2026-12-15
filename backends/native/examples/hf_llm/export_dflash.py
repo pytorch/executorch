@@ -59,6 +59,7 @@ from executorch.backends.native.examples.hf_llm.source_metadata import (
 )
 from executorch.backends.native.serialization.graph_serialize import deserialize_program
 from executorch.backends.native.serialization.schema import (
+    Dim as SizeBound,
     Method,
     OpKind,
     Output,
@@ -172,13 +173,41 @@ def _computed_outputs(method: Method) -> dict[str, list[Output]]:
     return outputs
 
 
+def _call_tokens(method: Method, metas: dict[str, TensorMeta]) -> int | None:
+    """The most tokens one call of `method` takes, from the bound of its
+    [1, tokens] first input, or None when it has none."""
+    inputs = method.graph.inputs or []
+    sizes = metas[inputs[0]].sizes if inputs and inputs[0] in metas else []
+    return sizes[-1].max if sizes else None
+
+
+def _hidden_rows_width(sizes: list[SizeBound], tokens: int | None, named: str) -> int:
+    """The width of a tap of `sizes`, once they are checked to be hidden rows
+    [1, rows, width] whose row bound holds a row for each of `tokens`; bounds
+    that rows of the calls' sizes can meet are checked at the call."""
+    if (
+        len(sizes) != 3
+        or (sizes[0].min, sizes[0].max) != (1, 1)
+        or sizes[2].min != sizes[2].max
+    ):
+        raise ValueError(f"{named}, which is not hidden rows [1, rows, width]")
+    if tokens is not None and sizes[1].max < tokens:
+        raise ValueError(
+            f"{named}, which holds at most {sizes[1].max} rows a call; its calls "
+            f"take up to {tokens} tokens"
+        )
+    return sizes[2].max
+
+
 def _method_pairing(
-    names: dict[str, str], method: Method, taps: list[str], where: str
+    names: dict[str, str], method: Method, taps: list[str], width: int, where: str
 ) -> dict[str, str]:
     """The data keys of the base's tensors in `method`, once `names`, the
     method's llm names, are checked to bind each to an immutable weight and
     each of `taps` to its own tensor that one node computes, as a runner taps
-    it."""
+    it: hidden rows [1, rows, width_i] whose widths add up to `width`, the
+    draft's context row, and whose row bound holds a row for each token of
+    the method's widest call."""
     constants = {ref.data_key: ref for ref in method.constants or []}
     keys = {}
     for name in _BASE_TENSORS:
@@ -189,7 +218,10 @@ def _method_pairing(
     weights = set(constants) | {ref.name for ref in constants.values()}
     inputs = set(method.graph.inputs or [])
     computed = _computed_outputs(method)
+    metas = {value.name: value.meta for value in method.graph.tensor_values or []}
+    tokens = _call_tokens(method, metas)
     tapped = Counter(names.get(tap) for tap in taps)
+    tapped_width = 0
     for tap in taps:
         value = names.get(tap)
         if value is None:
@@ -205,6 +237,14 @@ def _method_pairing(
             raise ValueError(f"{where} names {value} as {tap}, not one node's output")
         if outputs[0].kind != OutputValueKind.TENSOR:
             raise ValueError(f"{where} names {value} as {tap}, which is no tensor")
+        sizes = metas[value].sizes if value in metas else []
+        tapped_width += _hidden_rows_width(
+            sizes, tokens, f"{where} names {value} as {tap}"
+        )
+    if tapped_width != width:
+        raise ValueError(
+            f"{where} taps {tapped_width} values a token; the draft reads {width}"
+        )
     return keys
 
 
@@ -214,11 +254,11 @@ def _same_tensor(path: str, key: str, other_path: str, other_key: str) -> bool:
     return meta == other_meta and torch.equal(data.flatten(), other_data.flatten())
 
 
-def base_pairing(base_ptn: str, taps: list[str]) -> dict[str, str]:
+def base_pairing(base_ptn: str, taps: list[str], width: int) -> dict[str, str]:
     """The base's data keys of the tensors the draft imports, by their llm
     names, once the base is checked to return selected logits and its llm
-    annotations to name those tensors, alike, and `taps` in every method that
-    advances its off-graph cache."""
+    annotations to name those tensors, alike, and `taps`, together `width`
+    values a token, in every method that advances its off-graph cache."""
     llm = read_annotations(base_ptn).get("llm")
     if (
         not isinstance(llm, dict)
@@ -243,6 +283,7 @@ def base_pairing(base_ptn: str, taps: list[str]) -> dict[str, str]:
             llm["methods"].get(method.name) or {},
             method,
             taps,
+            width,
             f"{base_ptn} {method.name}",
         )
         for method in methods
@@ -706,7 +747,9 @@ def load_draft_method(
     """The draft of `draft_gguf` over the tensors it imports from `base_ptn`,
     and their data keys in the base (base_pairing)."""
     draft, config = load_dflash_gguf(draft_gguf, activation_dtype=torch.float32)
-    base_keys = base_pairing(base_ptn, draft_taps(config))
+    base_keys = base_pairing(
+        base_ptn, draft_taps(config), config.n_target_layers * config.dim
+    )
     head = load_base_head(base_ptn, base_keys, config)
     # A draft GGUF records no vocabulary; the draft's is its base's.
     vocab_size = head.embed.num_embeddings
