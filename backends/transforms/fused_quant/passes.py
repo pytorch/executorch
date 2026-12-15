@@ -259,7 +259,7 @@ def get_optimization_passes(
             # affine producer and its multiply adjacent, so FuseMulIntoLinear can
             # fold the constant into the weight scale. FoldScalarMul handles the
             # multiplies left over, leaving them as a scale ratio for absorption.
-            FoldScalarMul(),
+            FoldScalarMul(fold_with_fork=absorb_quant_with_fork),
             RemoveAliasCopyOpPass(),
             RemoveCloneOpsTransformImported(),
             RemoveNopAsStridedCopyOpPass(),

@@ -71,6 +71,31 @@ def test_tool_name_policy_reaches_template(arguments, monkeypatch, preserve):
     assert template.call_args.kwargs["preserve_tool_names"] is preserve
 
 
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], ("low", "medium", "high")),
+        (
+            ["--reasoning-efforts", "low,medium,high,xhigh"],
+            ("low", "medium", "high", "xhigh"),
+        ),
+        (["--reasoning-efforts", "low, high"], ("low", "high")),
+    ],
+)
+def test_reasoning_efforts_reach_template(arguments, monkeypatch, options, expected):
+    template = Mock(return_value=_StubTemplate())
+    monkeypatch.setattr(serve_batching, "ChatTemplate", template)
+    monkeypatch.setattr(serve_batching, "build_app", Mock())
+    serve_batching.build_app_from_args(serve_batching._parse_args(arguments + options))
+    assert template.call_args.kwargs["reasoning_efforts"] == expected
+
+
+@pytest.mark.parametrize("value", ["", "low,,high", "low, ,high", "low,low"])
+def test_invalid_reasoning_efforts_are_rejected(arguments, value):
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--reasoning-efforts", value])
+
+
 @pytest.mark.parametrize("captures", [0, 1, 8])
 def test_prefix_capture_override_reaches_worker(arguments, captures):
     args = serve_batching._parse_args(
