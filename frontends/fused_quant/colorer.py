@@ -25,6 +25,16 @@ def is_colored(node: Node) -> bool:
     return CLAIM_KEY in node.meta
 
 
+def claim(node: Node, backend: str) -> None:
+    """Claim ``node`` for ``backend``.
+
+    Rewrites often share meta between nodes (``new.meta = old.meta``), so the
+    claim goes into a fresh dict rather than ``node.meta`` itself: writing in
+    place would claim every node sharing that dict too.
+    """
+    node.meta = {**node.meta, CLAIM_KEY: backend}
+
+
 class ColorerBase(ExportedProgramPassBase):
     """Claims the nodes a backend will take, by writing :data:`CLAIM_KEY` meta.
 
@@ -83,7 +93,7 @@ class ColorerBase(ExportedProgramPassBase):
                 and not is_colored(node)
                 and self.can_lower(exported_program, node)
             ):
-                node.meta[CLAIM_KEY] = self.backend
+                claim(node, self.backend)
                 modified = True
         return ExportedProgramPassResult(exported_program, modified)
 

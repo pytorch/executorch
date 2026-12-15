@@ -10,6 +10,7 @@ from typing import Set
 
 import torch
 from executorch.backends.transforms.permute_pass_utils import get_arg
+from executorch.backends.transforms.utils import would_alias_graph_io
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from executorch.exir.passes import dead_code_elimination_pass
@@ -33,6 +34,10 @@ class RemoveCloneOpsTransform(ExportPass):
     A non-contiguous layout copy that produces a graph output is not deleted.
     If its input does not already have that layout, it is an error: deleting it
     would change the layout callers expect for that output.
+
+    With preserve_input_output_copies=True, keep an output clone or a matching
+    dequantize/quantize pair if folding it would make the output reuse a graph
+    input or another output node.
     """
 
     clone_ops: Set[torch._ops.OpOverload] = {
@@ -87,6 +92,9 @@ class RemoveCloneOpsTransform(ExportPass):
     def _remove(self, graph_module: torch.fx.GraphModule) -> bool:
         dequant_nodes = []
         modified = False
+        skip_replacement = (
+            would_alias_graph_io if self._preserve_input_output_copies else None
+        )
 
         for n in graph_module.graph.nodes:
             if n.target not in self.clone_ops:
@@ -95,21 +103,22 @@ class RemoveCloneOpsTransform(ExportPass):
             if self._is_non_identity_clone(n):
                 continue
 
-            # If preserve_input_output_copies is set, don't remove clones that directly
-            # copy from input to output.
-            if self._is_input_output_copy(n) and self._preserve_input_output_copies:
+            input_node = n.args[0]
+            if skip_replacement is not None and skip_replacement(n, input_node):
                 continue
 
             modified = True
             to_be_removed = n
             for user_n in list(n.users.keys()):
-                user_n.replace_input_with(n, n.args[0])
-            if n.args[0].target in _DEQUANT_OPS:
-                dequant_nodes += [n.args[0]]
+                user_n.replace_input_with(n, input_node)
+            if input_node.target in _DEQUANT_OPS:
+                dequant_nodes += [input_node]
             graph_module.graph.erase_node(to_be_removed)
 
         if self._eliminate_quant_dequant_pairs:
-            eliminate_dq_q(graph_module, dequant_nodes)
+            eliminate_dq_q(
+                graph_module, dequant_nodes, skip_replacement=skip_replacement
+            )
 
         return modified
 
@@ -166,16 +175,3 @@ class RemoveCloneOpsTransform(ExportPass):
 
     def _produces_output(self, node: torch.fx.Node) -> bool:
         return any(user.op == "output" for user in node.users)
-
-    def _is_input_output_copy(self, node: torch.fx.Node) -> bool:
-        """Return True if the node input is a graph input and output goes into an output node."""
-
-        input_node = node.args[0]
-        if input_node.op != "placeholder":
-            return False
-
-        for users in node.users:
-            if users.op == "output":
-                return True
-
-        return False

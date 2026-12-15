@@ -9,11 +9,18 @@
 #include <executorch/extension/llm/cache/cache.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/extension/llm/cache/cell_cache.h>
+#include <executorch/extension/llm/cache/kv_codec.h>
 #include <executorch/extension/llm/cache/sequence_cache.h>
 
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <executorch/runtime/core/error.h>
@@ -102,8 +109,285 @@ TEST_F(CacheTest, GeometryRejectsNegativeDFlashBlockSize) {
   EXPECT_FALSE(valid(geometry, config(8)));
 }
 
+TEST_F(CacheTest, PerLayerStorageDefaultsAndValidation) {
+  using executorch::extension::llm::cache::KVStorage;
+  CacheGeometry geometry{{flat_layer(), flat_layer()}};
+  geometry.layers[0].head_dim = geometry.layers[1].head_dim = 128;
+  CacheConfig cfg = config(64);
+  EXPECT_EQ(cfg.storage_for(0), KVStorage::FP32);
+  EXPECT_FALSE(cfg.uses_quantized_storage());
+  cfg.layer_storage = {KVStorage::FP32, KVStorage::Q4_1};
+  EXPECT_TRUE(valid(geometry, cfg));
+  EXPECT_TRUE(cfg.uses_quantized_storage());
+  EXPECT_EQ(cfg.storage_for(1), KVStorage::Q4_1);
+  cfg.layer_storage.pop_back();
+  EXPECT_FALSE(valid(geometry, cfg));
+  cfg.layer_storage.push_back(KVStorage::Q4_1);
+  cfg.layer_storage[1] = static_cast<KVStorage>(99);
+  EXPECT_FALSE(valid(geometry, cfg));
+  cfg.layer_storage[1] = KVStorage::Q4_GS32_ZPF16;
+  EXPECT_TRUE(valid(geometry, cfg));
+  EXPECT_TRUE(cfg.uses_quantized_storage());
+  cfg.layer_storage[1] = KVStorage::Q4_1;
+  cfg.kv_quant_impl = executorch::extension::llm::cache::KVQuantImpl::Emulated;
+  EXPECT_TRUE(valid(geometry, cfg));
+  cfg.kv_quant_impl =
+      static_cast<executorch::extension::llm::cache::KVQuantImpl>(7);
+  EXPECT_FALSE(valid(geometry, cfg));
+  cfg.kv_quant_impl = executorch::extension::llm::cache::KVQuantImpl::Auto;
+  geometry.layers[1].head_dim = 48;
+  EXPECT_FALSE(valid(geometry, cfg));
+}
+
+TEST_F(CacheTest, FullAttentionStorageSkipsWindowedLayers) {
+  using executorch::extension::llm::cache::full_attention_storage;
+  using executorch::extension::llm::cache::KVStorage;
+  const CacheGeometry geometry{{ring_layer(4), flat_layer(), ring_layer(2)}};
+  EXPECT_EQ(
+      full_attention_storage(geometry, KVStorage::Q4_1),
+      (std::vector<KVStorage>{
+          KVStorage::FP32, KVStorage::Q4_1, KVStorage::FP32}));
+}
+
+// Q4_1 rows hold ggml's block_q4_1 bytes: FP16 scale, FP16 minimum, then value
+// j in the low nibble of byte j and value j + 16 in its high nibble.
+TEST_F(CacheTest, Q4_1CodecPacksAndRoundsLikeBlockQ4_1) {
+  using executorch::extension::llm::cache::decode_row;
+  using executorch::extension::llm::cache::encode_row;
+  using executorch::extension::llm::cache::encoded_row_bytes;
+  using executorch::extension::llm::cache::KVStorage;
+  constexpr int kDim = 32;
+  ASSERT_EQ(encoded_row_bytes(KVStorage::Q4_1, 128), 80u);
+  EXPECT_FALSE(encoded_row_bytes(KVStorage::Q4_1, 48));
+  EXPECT_FALSE(encoded_row_bytes(KVStorage::FP32, 32));
+
+  // Range 0..15: scale 1 and minimum 0, so every value is its own code.
+  std::array<float, kDim> row{};
+  for (int j = 0; j < kDim; ++j) {
+    row[j] = static_cast<float>(j % 16);
+  }
+  row[5] = 2.5f; // A tie rounds half up.
+  std::array<uint8_t, 20> bytes{};
+  std::array<float, kDim> out{};
+  encode_row(KVStorage::Q4_1, row.data(), bytes.data(), kDim);
+  EXPECT_EQ(bytes[0], 0x00); // FP16 1.0 = 0x3c00, little-endian.
+  EXPECT_EQ(bytes[1], 0x3c);
+  EXPECT_EQ(bytes[2], 0x00); // FP16 0.0.
+  EXPECT_EQ(bytes[3], 0x00);
+  for (int j = 0; j < 16; ++j) {
+    const int lo = j == 5 ? 3 : j;
+    EXPECT_EQ(bytes[4 + j], lo | (j << 4)) << j;
+  }
+  decode_row(KVStorage::Q4_1, bytes.data(), out.data(), kDim);
+  for (int j = 0; j < kDim; ++j) {
+    EXPECT_EQ(out[j], j == 5 ? 3.0f : row[j]) << j;
+  }
+
+  // A constant row has scale 0: every code is 0 and the minimum comes back.
+  row.fill(-3.5f);
+  encode_row(KVStorage::Q4_1, row.data(), bytes.data(), kDim);
+  decode_row(KVStorage::Q4_1, bytes.data(), out.data(), kDim);
+  for (int j = 0; j < 16; ++j) {
+    EXPECT_EQ(bytes[4 + j], 0) << j;
+  }
+  for (const float x : out) {
+    EXPECT_EQ(x, -3.5f);
+  }
+}
+
+// Q4_GS32_ZPF16 rows: all head_dim / 2 code bytes first (value 2m in the low
+// nibble of byte m), then each group's FP16 scale and FP16 zero point. Ties
+// round to even.
+TEST_F(CacheTest, Q4Gs32Zpf16CodecPacksAndRoundsToEven) {
+  using executorch::extension::llm::cache::decode_row;
+  using executorch::extension::llm::cache::encode_row;
+  using executorch::extension::llm::cache::encoded_row_bytes;
+  using executorch::extension::llm::cache::KVStorage;
+  constexpr int kDim = 32;
+  ASSERT_EQ(encoded_row_bytes(KVStorage::Q4_GS32_ZPF16, 128), 80u);
+  EXPECT_FALSE(encoded_row_bytes(KVStorage::Q4_GS32_ZPF16, 48));
+
+  // Range 0..15: scale fp16(15 * fl32(1/15)) = 1 and zero point 0, so every
+  // value is its own code; 2.5 is a tie and rounds to 2.
+  std::array<float, kDim> row{};
+  for (int j = 0; j < kDim; ++j) {
+    row[j] = static_cast<float>(j % 16);
+  }
+  row[5] = 2.5f;
+  std::array<uint8_t, 20> bytes{};
+  std::array<float, kDim> out{};
+  encode_row(KVStorage::Q4_GS32_ZPF16, row.data(), bytes.data(), kDim);
+  const std::array<uint8_t, 20> expected = {
+      16, 50,  36,  118, 152, 186, 220,  254,  16,   50,
+      84, 118, 152, 186, 220, 254, 0x00, 0x3c, 0x00, 0x00};
+  EXPECT_EQ(bytes, expected);
+  decode_row(KVStorage::Q4_GS32_ZPF16, bytes.data(), out.data(), kDim);
+  for (int j = 0; j < kDim; ++j) {
+    EXPECT_EQ(out[j], j == 5 ? 2.0f : row[j]) << j;
+  }
+
+  // A constant group takes its span from |max|; every code is 0 and the zero
+  // point carries the value.
+  row.fill(-3.5f);
+  encode_row(KVStorage::Q4_GS32_ZPF16, row.data(), bytes.data(), kDim);
+  const std::array<uint8_t, 4> pair = {0x77, 0x33, 0x80, 0xcb};
+  for (int j = 0; j < 16; ++j) {
+    EXPECT_EQ(bytes[j], 0) << j;
+  }
+  for (int j = 0; j < 4; ++j) {
+    EXPECT_EQ(bytes[16 + j], pair[j]) << j;
+  }
+  decode_row(KVStorage::Q4_GS32_ZPF16, bytes.data(), out.data(), kDim);
+  for (const float x : out) {
+    EXPECT_EQ(x, -3.5f);
+  }
+}
+
+// Each storage type's row facts sit with the type itself.
+TEST_F(CacheTest, StorageTraitsDescribeEachType) {
+  using executorch::extension::llm::cache::fills_storage_groups;
+  using executorch::extension::llm::cache::kv_storage_traits;
+  using executorch::extension::llm::cache::KVStorage;
+  ASSERT_TRUE(kv_storage_traits(KVStorage::FP32));
+  EXPECT_STREQ(kv_storage_traits(KVStorage::FP32)->name, "fp32");
+  EXPECT_EQ(kv_storage_traits(KVStorage::FP32)->group_size, 1);
+  EXPECT_EQ(kv_storage_traits(KVStorage::FP32)->group_bytes, 0);
+  for (const KVStorage storage : {KVStorage::Q4_GS32_ZPF16, KVStorage::Q4_1}) {
+    ASSERT_TRUE(kv_storage_traits(storage));
+    EXPECT_EQ(kv_storage_traits(storage)->group_size, 32);
+    EXPECT_EQ(kv_storage_traits(storage)->group_bytes, 20);
+    EXPECT_TRUE(fills_storage_groups(storage, 64));
+    EXPECT_FALSE(fills_storage_groups(storage, 48));
+  }
+  EXPECT_STREQ(
+      kv_storage_traits(KVStorage::Q4_GS32_ZPF16)->name, "q4_gs32_zpf16");
+  EXPECT_STREQ(kv_storage_traits(KVStorage::Q4_1)->name, "q4_1");
+  EXPECT_TRUE(fills_storage_groups(KVStorage::FP32, 48));
+  EXPECT_FALSE(kv_storage_traits(static_cast<KVStorage>(99)));
+  EXPECT_FALSE(fills_storage_groups(static_cast<KVStorage>(99), 64));
+}
+
+// A group far from 0 with a tiny span would need a zero point beyond FP16's
+// range; it takes a larger scale instead and decodes to finite values.
+TEST_F(CacheTest, Q4Gs32Zpf16FarNarrowGroupStaysFinite) {
+  using executorch::extension::llm::cache::decode_row;
+  using executorch::extension::llm::cache::encode_row;
+  using executorch::extension::llm::cache::KVStorage;
+  constexpr int kDim = 32;
+  std::array<float, kDim> row{};
+  for (int j = 0; j < kDim; ++j) {
+    row[j] = 1.0f + 3e-6f * static_cast<float>(j);
+  }
+  std::array<uint8_t, 20> bytes{};
+  std::array<float, kDim> out{};
+  encode_row(KVStorage::Q4_GS32_ZPF16, row.data(), bytes.data(), kDim);
+  const uint16_t zp_bits = static_cast<uint16_t>(bytes[18] | (bytes[19] << 8));
+  EXPECT_NE(zp_bits & 0x7c00, 0x7c00) << "zero point is inf or NaN";
+  decode_row(KVStorage::Q4_GS32_ZPF16, bytes.data(), out.data(), kDim);
+  for (int j = 0; j < kDim; ++j) {
+    EXPECT_TRUE(std::isfinite(out[j])) << j;
+    // BF16 decoding rounds to 2^-8 near 1.
+    EXPECT_NEAR(out[j], row[j], 0x1p-8f) << j;
+  }
+}
+
+// Groups the reference must handle without undefined behavior: a Q4_1 range
+// so small its reciprocal overflows stores code 0 and decodes to its minimum,
+// and a NaN anywhere in a Q4_GS32_ZPF16 group makes the whole group NaN.
+TEST_F(CacheTest, CodecsHandleDegenerateGroups) {
+  using executorch::extension::llm::cache::decode_row;
+  using executorch::extension::llm::cache::encode_row;
+  using executorch::extension::llm::cache::KVStorage;
+  constexpr int kDim = 32;
+  std::array<uint8_t, 20> bytes{};
+  std::array<float, kDim> out{};
+
+  std::array<float, kDim> tiny{};
+  tiny[7] = 1e-38f;
+  ASSERT_TRUE(encode_row(KVStorage::Q4_1, tiny.data(), bytes.data(), kDim));
+  ASSERT_TRUE(decode_row(KVStorage::Q4_1, bytes.data(), out.data(), kDim));
+  for (const float x : out) {
+    EXPECT_EQ(x, 0.0f);
+  }
+
+  // Q4_1's extrema skip NaN, as ggml's do: the NaN codes to the minimum.
+  for (const int at : {0, 5, 31}) {
+    SCOPED_TRACE(at);
+    std::array<float, kDim> ones;
+    ones.fill(1.0f);
+    ones[at] = NAN;
+    ASSERT_TRUE(encode_row(KVStorage::Q4_1, ones.data(), bytes.data(), kDim));
+    ASSERT_TRUE(decode_row(KVStorage::Q4_1, bytes.data(), out.data(), kDim));
+    for (const float x : out) {
+      EXPECT_EQ(x, 1.0f);
+    }
+  }
+
+  // Q4_GS32_ZPF16 turns a group holding a NaN into NaNs.
+  for (const int at : {0, 5, 31}) {
+    SCOPED_TRACE(at);
+    std::array<float, kDim> row{};
+    for (int j = 0; j < kDim; ++j) {
+      row[j] = static_cast<float>(j);
+    }
+    row[at] = NAN;
+    ASSERT_TRUE(
+        encode_row(KVStorage::Q4_GS32_ZPF16, row.data(), bytes.data(), kDim));
+    ASSERT_TRUE(
+        decode_row(KVStorage::Q4_GS32_ZPF16, bytes.data(), out.data(), kDim));
+    for (const float x : out) {
+      EXPECT_TRUE(std::isnan(x));
+    }
+  }
+  EXPECT_FALSE(encode_row(KVStorage::FP32, tiny.data(), bytes.data(), kDim));
+  EXPECT_FALSE(decode_row(KVStorage::Q4_1, bytes.data(), out.data(), 48));
+}
+
 // ---- Flat policy -----------------------------------------------------------
 
+// A row of several groups encodes each group as it encodes alone: Q4_1 puts
+// the blocks back to back; Q4_GS32_ZPF16 puts every group's codes first, then
+// every group's scale and zero point.
+TEST_F(CacheTest, RowsOfSeveralGroupsEncodeEachGroupInPlace) {
+  using executorch::extension::llm::cache::decode_row;
+  using executorch::extension::llm::cache::encode_row;
+  using executorch::extension::llm::cache::encoded_row_bytes;
+  using executorch::extension::llm::cache::KVStorage;
+  constexpr int kGroups = 4;
+  constexpr int kDim = 32 * kGroups;
+  std::vector<float> row(kDim);
+  for (int j = 0; j < kDim; ++j) {
+    // Each group has its own range and offset.
+    const int g = j / 32;
+    row[j] = 0.37f * (g + 1) * static_cast<float>((j * 7) % 32) - 3.0f * g;
+  }
+  for (const auto storage : {KVStorage::Q4_1, KVStorage::Q4_GS32_ZPF16}) {
+    SCOPED_TRACE(static_cast<int>(storage));
+    std::vector<uint8_t> blocks, codes, pairs;
+    std::vector<float> want_values;
+    for (int g = 0; g < kGroups; ++g) {
+      std::vector<uint8_t> one(encoded_row_bytes(storage, 32).value());
+      ASSERT_TRUE(encode_row(storage, row.data() + 32 * g, one.data(), 32));
+      blocks.insert(blocks.end(), one.begin(), one.end());
+      codes.insert(codes.end(), one.begin(), one.begin() + 16);
+      pairs.insert(pairs.end(), one.begin() + 16, one.end());
+      std::vector<float> back(32);
+      ASSERT_TRUE(decode_row(storage, one.data(), back.data(), 32));
+      want_values.insert(want_values.end(), back.begin(), back.end());
+    }
+    std::vector<uint8_t> want = blocks;
+    if (storage == KVStorage::Q4_GS32_ZPF16) {
+      want = codes;
+      want.insert(want.end(), pairs.begin(), pairs.end());
+    }
+    std::vector<uint8_t> bytes(encoded_row_bytes(storage, kDim).value());
+    ASSERT_TRUE(encode_row(storage, row.data(), bytes.data(), kDim));
+    EXPECT_EQ(bytes, want);
+    std::vector<float> values(kDim);
+    ASSERT_TRUE(decode_row(storage, bytes.data(), values.data(), kDim));
+    EXPECT_EQ(values, want_values);
+  }
+}
 TEST_F(CacheTest, FlatPlanAppendsAndReadsAllHistory) {
   SequenceCache cache(CacheGeometry{{flat_layer()}}, config(8));
 
@@ -899,6 +1183,114 @@ TEST_F(CacheTest, DFlashCellRowsUseOwnerOrderAndPerQueryWindow) {
   EXPECT_EQ(row(*windowed, 7), "......11");
   EXPECT_EQ(cache.place_step(2, args.positions.data(), 8), windowed);
   EXPECT_EQ(cache.free_cells(), 24);
+}
+
+namespace {
+class QueryRowsCellCache : public CellCache {
+ public:
+  QueryRowsCellCache(const CacheGeometry& geometry, const CacheConfig& cfg)
+      : CellCache(geometry, cfg) {
+    mask_query_rows_only();
+  }
+};
+} // namespace
+
+TEST_F(CacheTest, DFlashQueryOnlyMaskIsTheFullMasksQueryRows) {
+  // Two steps, the second after each owner's block is rewound, so the pool
+  // has holes; on a flat and a windowed layer the query-only mask must be
+  // the full mask's query rows.
+  CacheGeometry geometry{{flat_layer(), ring_layer(2)}};
+  geometry.dflash_block_size = 2;
+  CellCache full(geometry, config(32));
+  QueryRowsCellCache compact(geometry, config(32));
+  const auto run = [](CellCache& cache) {
+    std::vector<CellStep> steps;
+    const int32_t a = *cache.seq_new(), b = *cache.seq_new();
+    const auto forward = [&](const StepArgs& args) {
+      EXPECT_TRUE(cache.declare_step(args.seq_ids));
+      for (int layer = 0; layer < 2; ++layer) {
+        const CellStep* step = cache.place_step(
+            layer,
+            args.positions.data(),
+            static_cast<int>(args.positions.size()));
+        EXPECT_NE(step, nullptr);
+        if (step != nullptr) {
+          steps.push_back(*step);
+        }
+      }
+      cache.end_step();
+    };
+    forward(flatten_step({{b, 0, 5}, {a, 0, 3}}));
+    EXPECT_TRUE(cache.rewind(b, 3));
+    EXPECT_TRUE(cache.rewind(a, 1));
+    forward(flatten_step({{a, 1, 3}, {b, 3, 4}}));
+    return steps;
+  };
+  const std::vector<CellStep> want = run(full);
+  const std::vector<CellStep> got = run(compact);
+  ASSERT_EQ(got.size(), want.size());
+  for (size_t s = 0; s < got.size(); ++s) {
+    EXPECT_FALSE(want[s].query_rows_only);
+    EXPECT_TRUE(got[s].query_rows_only);
+    EXPECT_EQ(got[s].query_rows, want[s].query_rows);
+    EXPECT_EQ(got[s].read_len, want[s].read_len);
+    std::vector<uint8_t> selected;
+    for (const int32_t row : want[s].query_rows) {
+      const auto* bits = want[s].mask_bits.data() + row * want[s].read_len;
+      selected.insert(selected.end(), bits, bits + want[s].read_len);
+    }
+    EXPECT_EQ(got[s].mask_bits, selected) << "step " << s;
+  }
+}
+
+// Without the opt-in, a DFlash step keeps a mask row for every token, each
+// the mask's definition over the cells the steps hold, holes included: an
+// engine that does not opt in sees the masks it saw before.
+TEST_F(CacheTest, DFlashDefaultMaskHasARowPerToken) {
+  CacheGeometry geometry{{flat_layer(), ring_layer(2)}};
+  geometry.dflash_block_size = 2;
+  CellCache cache(geometry, config(32));
+  const int32_t a = *cache.seq_new(), b = *cache.seq_new();
+  // The sequence and position each held cell stores.
+  std::map<int32_t, std::pair<int32_t, int32_t>> held;
+  const auto forward = [&](const StepArgs& args) {
+    const int n = static_cast<int>(args.positions.size());
+    ASSERT_TRUE(cache.declare_step(args.seq_ids));
+    for (const int window : {0, 2}) {
+      const CellStep* step =
+          cache.place_step(window == 0 ? 0 : 1, args.positions.data(), n);
+      ASSERT_NE(step, nullptr);
+      for (int i = 0; window == 0 && i < n; ++i) {
+        held[step->cells[i]] = {args.seq_ids[i], args.positions[i]};
+      }
+      EXPECT_FALSE(step->query_rows_only);
+      std::vector<uint8_t> expected(static_cast<size_t>(n) * step->read_len, 0);
+      for (int i = 0; i < n; ++i) {
+        for (const auto& [cell, key] : held) {
+          const auto& [seq, pos] = key;
+          const int32_t query = args.positions[i];
+          if (seq == args.seq_ids[i] &&
+              (window == 0 || (pos > query - window && pos - query < window))) {
+            expected[static_cast<size_t>(i) * step->read_len + cell] = 1;
+          }
+        }
+      }
+      EXPECT_EQ(step->mask_bits, expected) << "window " << window;
+    }
+    cache.end_step();
+  };
+  forward(flatten_step({{b, 0, 5}, {a, 0, 3}}));
+  EXPECT_TRUE(cache.rewind(b, 3));
+  EXPECT_TRUE(cache.rewind(a, 1));
+  for (auto it = held.begin(); it != held.end();) {
+    const auto& [seq, pos] = it->second;
+    if ((seq == b && pos >= 3) || (seq == a && pos >= 1)) {
+      it = held.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  forward(flatten_step({{a, 1, 3}, {b, 3, 4}}));
 }
 
 // This test exercises the experimental cell-cache API by design.

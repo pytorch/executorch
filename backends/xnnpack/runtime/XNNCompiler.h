@@ -20,7 +20,6 @@ namespace delegate {
 
 struct XNNCompilerOptions {
   bool use_weight_cache{false};
-  bool disable_packed_lhs{false};
 };
 
 class XNNCompiler {
