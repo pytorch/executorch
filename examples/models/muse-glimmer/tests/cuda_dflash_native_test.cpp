@@ -628,9 +628,10 @@ TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
 void check_packed_greedy_matches_target_only(const std::string& dir) {
   rt::runtime_init();
   constexpr int kMaxProposals = 16 - 1; // Exclude the anchor.
+  std::string fixture;
   auto generate = [&](std::optional<int> n_draft,
                       std::vector<Tokens>& generated) {
-    auto backend = create_dflash2_fixture(dir, n_draft);
+    auto backend = create_dflash2_fixture(fixture, n_draft);
     ASSERT_TRUE(backend.ok());
     auto& executor = *backend.get().executor;
     ASSERT_TRUE(executor.initialize());
@@ -675,13 +676,24 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
       EXPECT_GT(stats.draft_forwards, 0u);
     }
   };
-  std::vector<Tokens> expected;
-  ASSERT_NO_FATAL_FAILURE(generate(std::nullopt, expected));
-  for (const int proposals : {3, 7, kMaxProposals, 0}) {
-    SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << proposals);
-    std::vector<Tokens> actual;
-    ASSERT_NO_FATAL_FAILURE(generate(proposals, actual));
-    EXPECT_EQ(actual, expected);
+  // The 8da4w target fixtures are absent from older fixture directories.
+  for (const auto& variant :
+       {std::string(),
+        std::string("/8da4w/bf16"),
+        std::string("/8da4w/q4_gs32_zpf16")}) {
+    fixture = dir + variant;
+    if (!variant.empty() && !std::ifstream(fixture + "/model.pte")) {
+      continue;
+    }
+    SCOPED_TRACE(fixture);
+    std::vector<Tokens> expected;
+    ASSERT_NO_FATAL_FAILURE(generate(std::nullopt, expected));
+    for (const int proposals : {3, 7, kMaxProposals, 0}) {
+      SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << proposals);
+      std::vector<Tokens> actual;
+      ASSERT_NO_FATAL_FAILURE(generate(proposals, actual));
+      EXPECT_EQ(actual, expected);
+    }
   }
 }
 

@@ -11,13 +11,15 @@
 
 The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
 block, 32-token steps, and four owners. With `--dflash2`, export a quantized
-GGUF with the full vocabulary and a controlled model under `controlled/`
-for testing per-owner acceptance. Use `--dflash2 controlled` to export just
-the latter fixture. Pass `--kv-layout sequence` to generate artifacts
-with eight declared owners for runtime column-resize tests.
+GGUF with the full vocabulary, the same draft over a packed 8da4w target with
+BF16 and q4_gs32_zpf16 target caches under `8da4w/`, and a controlled model
+under `controlled/` for testing per-owner acceptance. Use `--dflash2
+controlled` to export just the latter fixture. Pass `--kv-layout sequence` to
+generate artifacts with eight declared owners for runtime column-resize tests.
 """
 
 import argparse
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -125,6 +127,72 @@ def export_dflash2(output_dir: Path, kv_layout: str) -> None:
     )
 
 
+def export_8da4w_dflash2(output_dir: Path) -> None:
+    """Export the GGUF draft over a random 8da4w target, one fixture per
+    target KV cache format, on the sequence layout q4_gs32_zpf16 needs."""
+    from executorch.examples.models.muse_glimmer.export.common import (
+        DFLASH_KV_CACHE_DTYPES,
+    )
+    from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+        load_torchao_model,
+    )
+    from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
+        load_dflash_gguf,
+        read_dflash_gguf_config,
+    )
+    from executorch.examples.models.muse_glimmer.tests.generate_dflash_gguf_fixture import (
+        write_dflash_gguf,
+    )
+    from executorch.examples.models.muse_glimmer.tests.torchao_8da4w_fixture import (
+        write_8da4w_checkpoint,
+    )
+
+    # A sequence's columns hold its whole context, at least a cache's initial
+    # 512 rows.
+    max_seq_len = 512
+    torch.manual_seed(73)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    draft_gguf = output_dir / "draft.gguf"
+    write_dflash_gguf(draft_gguf, context_length=max_seq_len + 16)
+    dc = read_dflash_gguf_config(str(draft_gguf))
+    config = replace(
+        TINY_CONFIG,
+        dim=dc.dim,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=1,
+        head_dim=128,
+        ffn_dim_multiplier=1.0,
+        vocab_size=dc.vocab_size,
+        global_attn_cfg="[16,0]",
+        max_seq_len=max_seq_len,
+    )
+    with tempfile.TemporaryDirectory() as checkpoint:
+        write_8da4w_checkpoint(checkpoint, config)
+        for kv_cache_dtype in DFLASH_KV_CACHE_DTYPES:
+            # Export packs and transforms both models in place.
+            draft, _ = load_dflash_gguf(
+                str(draft_gguf), backend="cuda", max_seq_len=max_seq_len + 16
+            )
+            target, _ = load_torchao_model(
+                checkpoint, max_seq_len=max_seq_len, defer_runtime_buffers=True
+            )
+            target.activation_dtype = torch.bfloat16
+            export_cuda_batching(
+                target,
+                config,
+                str(output_dir / kv_cache_dtype),
+                max_step_tokens=32,
+                max_cells=512,
+                forward_sizes=(1, 4),
+                dflash_draft=draft,
+                max_draft_owners=2,
+                kv_layout="sequence",
+                max_kv_seqs=2,
+                kv_cache_dtype=kv_cache_dtype,
+            )
+
+
 def export_controlled_dflash2(output_dir: Path, kv_layout: str) -> None:
     """Export distinct acceptance lengths for sessions anchored at tokens 7 and 8."""
     from executorch.examples.models.muse_glimmer.tests.dflash_controlled_fixture import (
@@ -204,6 +272,7 @@ def main() -> None:
     if args.dflash2:
         if args.dflash2 == "all":
             export_dflash2(args.output_dir, args.kv_layout)
+            export_8da4w_dflash2(args.output_dir / "8da4w")
         export_controlled_dflash2(args.output_dir / "controlled", args.kv_layout)
     else:
         export(args.output_dir, args.kv_layout)
