@@ -242,5 +242,7 @@ class OpenvinoBackend(BackendDetails):
         config = {"INFERENCE_PRECISION_HINT": precision} if precision else {}
         compiled = compile_model(ppp.build(), device, config)
         model_bytes = compiled.export_model()
-
+        # The compiled model is about as big as the blob, so it is freed before
+        # the copy below.
+        del compiled
         return PreprocessResult(processed_bytes=_HEADER + model_bytes.getvalue())

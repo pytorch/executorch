@@ -12,9 +12,9 @@ from executorch.backends.cuda.tests.nvfp4_test_utils import sweep
 from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as kernels
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _e4m3_to_f32,
+    nvfp4_bf16_decode,
+    nvfp4_bf16_gemm,
     nvfp4_embedding,
-    nvfp4_gemv,
-    nvfp4_w4a16,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -93,6 +93,9 @@ def test_e4m3_decode_is_exact(native):
 def test_kernels_decode_every_scale(row_pts):
     k = 512
     q, s = full_range_weight(k)
+    # Non-negative codes and activations: each row's terms share a sign, so a
+    # one-step scale error exceeds the bound even at m = 1.
+    q = q & 0x77
     n = q.shape[0]
     pts = (
         torch.rand(n, device="cuda") + 0.5
@@ -102,18 +105,21 @@ def test_kernels_decode_every_scale(row_pts):
     w = reference_weight(q, s, pts).to(torch.bfloat16).float()
     cases = [(m, split_k) for m in (1, 3, 37) for split_k in (1, 4)]
     for m, split_k in sweep(cases, [(1, 4), (37, 1)]):
-        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16).abs()
         expected = x.float() @ w.T
         actual = (
-            nvfp4_gemv(x, q, s, pts, split_k=split_k)
+            nvfp4_bf16_decode(x, q, s, pts, split_k=split_k)
             if m <= 4
-            else nvfp4_w4a16(x, q, s, pts, split_k=split_k)
+            else nvfp4_bf16_gemm(x, q, s, pts, split_k=split_k)
         )
         error = relative_error_per_row(actual, expected, x, w)
         assert bool((error < 1e-2).all()), (m, split_k)
 
 
-def test_embedding_decodes_every_scale_exactly():
+@pytest.mark.parametrize("software", [False, True])
+def test_embedding_decodes_every_scale_exactly(software, monkeypatch):
+    if software:
+        monkeypatch.setattr(kernels, "_has_native_e4m3", lambda: False)
     k = 128
     q, s = full_range_weight(k, seed=1)
     n = q.shape[0]

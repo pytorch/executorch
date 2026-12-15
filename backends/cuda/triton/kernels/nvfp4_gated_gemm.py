@@ -2,7 +2,10 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""NVFP4 gate/up GEMM with the BF16 SiLU/mul epilogue."""
+"""NVFP4 gate/up GEMM with the SiLU/mul epilogue, and that epilogue as an op
+for the other gated routes: ``silu(gate) * up`` in FP32 from the FP32
+projections, rounded once to the output dtype (no rounding of gate, up or
+the SiLU before the product)."""
 
 import torch
 import triton
@@ -13,6 +16,7 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _check_operands,
     _check_split,
     _check_static_scale,
+    _global_scale,
     _has_native_fp4_conversion,
     _max_rows,
     _prune_w4a4,
@@ -20,25 +24,25 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _w4a4,
     SPLIT_K_CANDIDATES,
 )
-from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
-    autotune_do_bench,
-    launch_nvfp4_kernel,
-    nvfp4_launch_bench,
-)
+from executorch.backends.cuda.triton.kernels.nvfp4_tuning import launch_nvfp4_kernel
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _compile_every_candidate_at_once,
     _QUEUING_ONLY,
+)
+from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import (
+    autotune_do_bench,
 )
 from torch.library import triton_op, wrap_triton
 from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _silu_mul(gate, up, DTYPE: tl.constexpr):
-    gate = gate.to(DTYPE).to(tl.float32)
-    up = up.to(DTYPE).to(tl.float32)
-    activated = (gate / (1.0 + libdevice.exp(-gate))).to(DTYPE).to(tl.float32)
-    return activated * up
+def _silu_mul(gate, up):
+    """``silu(gate) * up`` of FP32 projections, in FP32 with torch's CUDA
+    SiLU formula ``gate / (1 + exp(-gate))`` (IEEE division, libdevice
+    ``expf``), so storing the result rounds once: the same value as
+    ``(F.silu(gate) * up).to(dtype)`` on FP32 CUDA tensors."""
+    return tl.div_rn(gate, 1.0 + libdevice.exp(-gate)) * up
 
 
 @triton.autotune(
@@ -115,9 +119,9 @@ def _gate_up(
     else:
         g = tl.load(AG + m, m < M, 0)
         pts = tl.load(PTS + n, column < N // 2, 0)[None, :] if ROW_PTS else tl.load(PTS)
-        value = acc * g[:, None] * pts
+        value = _global_scale(acc, g[:, None], pts)
         gate, up = tl.split(tl.reshape(value, (BM, 2, BN // 2)).trans(0, 2, 1))
-        result = _silu_mul(gate, up, C.dtype.element_ty)
+        result = _silu_mul(gate, up)
         output_n = tile * (BN // 2) + tl.arange(0, BN // 2)
         tl.store(
             C + m[:, None] * (N // 2) + output_n[None, :],
@@ -148,31 +152,8 @@ def _reduce_gate_up(
     g = tl.load(G + row, mask, 0)
     gate_pts = tl.load(PTS + column, mask, 0) if ROW_PTS else tl.load(PTS)
     up_pts = tl.load(PTS + column + N // 2, mask, 0) if ROW_PTS else gate_pts
-    result = _silu_mul(gate * (g * gate_pts), up * (g * up_pts), Y.dtype.element_ty)
+    result = _silu_mul(_global_scale(gate, g, gate_pts), _global_scale(up, g, up_pts))
     tl.store(Y + index, result, mask)
-
-
-@triton.jit
-def _gate_up_epilogue(X, Y, M, N: tl.constexpr, BLOCK: tl.constexpr):
-    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    column, row = index % (N // 2), index // (N // 2)
-    mask = index < tl.cast(M, tl.int64) * (N // 2)
-    gate = tl.load(X + row * N + column, mask, 0)
-    up = tl.load(X + row * N + column + N // 2, mask, 0)
-    tl.store(Y + index, _silu_mul(gate, up, Y.dtype.element_ty), mask)
-
-
-@triton_op("triton::nvfp4_gate_up_epilogue", mutates_args={})
-def nvfp4_gate_up_epilogue(x: torch.Tensor) -> torch.Tensor:
-    m, n = x.shape
-    if n % 2 or not x.is_contiguous():
-        raise ValueError("NVFP4 gate/up epilogue requires a contiguous, even-N input")
-    out = torch.empty((m, n // 2), device=x.device, dtype=x.dtype)
-    if not _QUEUING_ONLY.get():
-        wrap_triton(_gate_up_epilogue)[(triton.cdiv(m * (n // 2), 1024),)](
-            x, out, m, n, 1024, num_warps=4
-        )
-    return out
 
 
 def _launch_w4a4_gate_up_impl(
@@ -215,12 +196,11 @@ _launch_w4a4_gate_up = autotune_launch_param(
     "split_k",
     SPLIT_K_CANDIDATES,
     candidate_prepass=_compile_every_candidate_at_once,
-    do_bench=nvfp4_launch_bench,
 )(_launch_w4a4_gate_up_impl)
 
 
-@triton_op("triton::nvfp4_w4a4_gate_up", mutates_args={})
-def nvfp4_w4a4_gate_up(
+@triton_op("triton::nvfp4_nvfp4_gate_up", mutates_args={})
+def nvfp4_nvfp4_gate_up(
     x: torch.Tensor,
     qdata: torch.Tensor,
     scale: torch.Tensor,
@@ -229,10 +209,15 @@ def nvfp4_w4a4_gate_up(
     split_k: int = -1,
     output_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
+    """Fused NVFP4-activation gate/up GEMM with the SiLU-gating epilogue.
+    Native FP4 only: elsewhere the dispatch runs the linear route followed by
+    SiLU-gating."""
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_static_scale(static_scale, x)
     if not _has_native_fp4_conversion():
-        raise RuntimeError("Native NVFP4 W4A4 requires an SM120 or newer CUDA target")
+        raise RuntimeError(
+            "The fused NVFP4 gate/up GEMM requires an SM120 or newer CUDA target"
+        )
     launch = _launch_w4a4_gate_up if split_k < 0 else _launch_w4a4_gate_up_impl
     kwargs = {} if split_k < 0 else {"split_k": split_k}
     if output_dtype is not None:
@@ -246,3 +231,31 @@ def nvfp4_w4a4_gate_up(
         _max_rows(x.shape[0]),
         **kwargs,
     )
+
+
+@triton.jit
+def _silu_mul_kernel(P, Y, total, N: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = index < total
+    row, column = index // (N // 2), index % (N // 2)
+    gate = tl.load(P + row * N + column, mask, 0).to(tl.float32)
+    up = tl.load(P + row * N + column + N // 2, mask, 0).to(tl.float32)
+    tl.store(Y + index, _silu_mul(gate, up), mask)
+
+
+@triton_op("triton::nvfp4_silu_mul", mutates_args={})
+def nvfp4_silu_mul(projected: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
+    """``[M, N]`` FP32 ``[gate | up]`` projections -> ``[M, N / 2]``
+    ``silu(gate) * up`` in ``output_dtype``, computed in FP32 and rounded once
+    (``_silu_mul``, the fused gate/up GEMM's epilogue)."""
+    if projected.dim() != 2 or projected.shape[1] % 2 or not projected.is_contiguous():
+        raise ValueError("NVFP4 SiLU-gating takes contiguous [M, N] with even N")
+    if projected.dtype != torch.float32:
+        raise ValueError("NVFP4 SiLU-gating takes the FP32 projections")
+    m, n = projected.shape
+    out = torch.empty((m, n // 2), device=projected.device, dtype=output_dtype)
+    total = m * (n // 2)
+    wrap_triton(_silu_mul_kernel)[(triton.cdiv(total, 1024),)](
+        projected, out, total, n, 1024
+    )
+    return out

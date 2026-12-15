@@ -21,10 +21,9 @@ IMAGE_END_ID = 200081
 PATCH_ID = 200092
 IMAGE_MARKER = "<img>"
 
-# Tokens the image span costs beyond the patches themselves. Zero: the canonical
-# format is a bare <|patch|> run, which is what the Muse Glimmer processor's
-# replace_image_token method emits and what meta_reference_implementation splices on.
-IMAGE_WRAPPER_TOKENS = 0
+# Tokens the image span costs beyond the patches themselves: <|image_start|>
+# and <|image_end|>, matching MuseGlimmerProcessor.replace_image_token.
+IMAGE_WRAPPER_TOKENS = 2
 
 HF_DIR_ENV = "MUSE_GLIMMER_HF_DIR"
 
@@ -95,7 +94,8 @@ def text_only_len(golden_case, case):
 
 
 def build_prompt_ids(encode, case):
-    """Prompt contract: BOS, with the image patch run replacing ``<img>``.
+    """Prompt contract: BOS, with <|image_start|>, the patch run, and
+    <|image_end|> replacing ``<img>``.
 
     ``encode`` takes text and returns ids without special-token insertion.
     """
@@ -110,7 +110,9 @@ def build_prompt_ids(encode, case):
         raise ValueError("image prompt must contain exactly one <img>")
     before, after = case.prompt.split(IMAGE_MARKER)
     ids.extend(encode(before))
+    ids.append(IMAGE_START_ID)
     ids.extend([PATCH_ID] * case.num_soft_tokens)
+    ids.append(IMAGE_END_ID)
     ids.extend(encode(after))
     return ids
 

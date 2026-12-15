@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -8,10 +9,16 @@ from collections.abc import Mapping
 
 import pytest
 import torch
-from executorch.backends.arm.ethosu import EthosUCompileSpec, EthosUPartitioner
-from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.backends.arm.arm_vela import VelaCompileResult
+from executorch.backends.arm.ethosu import (
+    backend as ethosu_backend,
+    EthosUCompileSpec,
+    EthosUPartitioner,
+)
+from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.fx.passes.operator_support import OperatorSupportBase
+from tosa_tools import tosa_serializer as ts
 
 _HISTORY, _CHANNELS = 4, 8
 
@@ -89,6 +96,39 @@ def _partition_state_tag(module: torch.nn.Module) -> str | None:
 
 def test_state_only_in_delegate_is_delegate_owned_u85_INT():
     assert _partition_state_tag(_StateOnlyInDelegate()) is not None
+
+
+def test_int8_state_lowers_as_persistent_variable_u85_INT(monkeypatch):
+    compile_spec = EthosUCompileSpec("ethos-u85-256").set_delegate_mutable_buffers()
+    frame = torch.zeros(1, 1, _CHANNELS, dtype=torch.int8)
+    exported = torch.export.export(_StateOnlyInDelegate(), (frame,), strict=True)
+    tosa_flatbuffers = []
+
+    def capture_tosa(tosa_flatbuffer, compile_flags, **kwargs):
+        tosa_flatbuffers.append(tosa_flatbuffer)
+        return VelaCompileResult(processed_bytes=b"stub", scratch_size=0)
+
+    monkeypatch.setattr(ethosu_backend, "vela_compile", capture_tosa)
+
+    to_edge_transform_and_lower(
+        exported,
+        partitioner=[EthosUPartitioner(compile_spec)],
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    )
+
+    assert len(tosa_flatbuffers) == 1
+    graph = ts.TosaSerializer()
+    assert graph.deserializeFlatbuffer(bytes(tosa_flatbuffers[0]))
+    block = graph.regions[0].basicBlocks[0]
+    variables = [
+        block.tensors[name] for name in block.tensors if block.tensors[name].is_variable
+    ]
+    assert len(variables) == 1
+    assert variables[0].dtype == ts.DType.INT8
+    assert variables[0].variable_name
+    assert variables[0].data == list(range(_HISTORY * _CHANNELS))
+    operators = {op.op for op in block.operators}
+    assert {ts.Op.VARIABLE_READ, ts.Op.VARIABLE_WRITE} <= operators
 
 
 @pytest.mark.parametrize(

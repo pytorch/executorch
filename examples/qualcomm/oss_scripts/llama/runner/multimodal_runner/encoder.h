@@ -21,15 +21,17 @@ namespace example {
 
 /**
  * @class EncoderRunner
- * @brief Class for running vision encoder to generate image hidden states.
+ * @brief Runs a modality encoder to generate hidden states.
  */
 class EncoderRunner {
  public:
   /**
    * @brief Constructor for EncoderRunner
-   * @param model_path Path to the encoder model PTE file
+   * @param module Encoder model
    */
-  explicit EncoderRunner(executorch::extension::Module* module);
+  explicit EncoderRunner(std::unique_ptr<executorch::extension::Module> module);
+
+  executorch::runtime::Result<executorch::runtime::MethodMeta> method_meta();
 
   /**
    * @brief Check if the encoder method is loaded
@@ -52,7 +54,7 @@ class EncoderRunner {
       executorch::extension::TensorPtr& input_tensor);
 
  private:
-  executorch::extension::Module* module_;
+  std::unique_ptr<executorch::extension::Module> module_;
   inline static const std::string kEncoderForwardName = "forward";
   std::vector<executorch::runtime::EValue> encoder_output_;
 };

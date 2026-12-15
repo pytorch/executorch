@@ -106,12 +106,14 @@ class DecomposeQuantNodesPass(ArmPass):
                         exir_ops.edge.aten.full.default,
                         args=((1,) * input_rank, scalar_scale),
                         kwargs={"dtype": fp_dtype},
+                        from_node=node,
                     )
                     zp_value = create_node(
                         graph_module.graph,
                         exir_ops.edge.aten.full.default,
                         args=((1,) * input_rank, zero_point),
                         kwargs={"dtype": fp_dtype if is_quant else torch.int32},
+                        from_node=node,
                     )
 
                 if is_quant:

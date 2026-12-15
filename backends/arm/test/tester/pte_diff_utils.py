@@ -275,30 +275,18 @@ def _tosa_delegate_payloads(program) -> list[bytes]:
     return payloads
 
 
-def _tosa_op_names() -> dict[int, str]:
-    from tosa.Op import Op  # type: ignore[import-untyped]
-
-    return {
-        value: name
-        for name, value in vars(Op).items()
-        if name.isupper() and isinstance(value, int)
-    }
-
-
 def _read_tosa_ops(data: bytes) -> list[str]:
-    from tosa.TosaGraph import TosaGraph  # type: ignore[import-untyped]
+    from tosa_tools import tosa_serializer as ts
 
-    op_names = _tosa_op_names()
-    graph = TosaGraph.GetRootAsTosaGraph(data, 0)
-    ops: list[str] = []
-    for region_idx in range(graph.RegionsLength()):
-        region = graph.Regions(region_idx)
-        for block_idx in range(region.BlocksLength()):
-            block = region.Blocks(block_idx)
-            for op_idx in range(block.OperatorsLength()):
-                op_code = block.Operators(op_idx).Op()
-                ops.append(op_names.get(op_code, str(op_code)))
-    return ops
+    graph = ts.TosaSerializer()
+    if not graph.deserializeFlatbuffer(bytes(data)):
+        raise ValueError("Invalid or unsupported TOSA FlatBuffer")
+    return [
+        operator.op.name
+        for region in graph.regions
+        for block in region.basicBlocks
+        for operator in block.operators
+    ]
 
 
 def _summarize_tosa_ops(
