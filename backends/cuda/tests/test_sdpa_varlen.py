@@ -1156,7 +1156,7 @@ def _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows, tiles=None):
     if window or ring or q_len < 2 or min(kv_end, available) > scratch_rows:
         return want
     if not tiles:
-        generic = sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d, True)[0]
+        generic = sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d)[0]
     with _pinned_tiles((generic, decode)):
         rows_of = slice(q_start, q_start + q_len)
         want[:, :, rows_of] = sdpa_varlen(q, *held, *step)[:, :, rows_of]
@@ -1173,10 +1173,9 @@ class SdpaVarlenTileRoutingTest(unittest.TestCase):
                 for d in (32, 64, 128):
                     self.assertEqual(generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, d), q4)
                 self.assertEqual(generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, 256), (d256,))
-                self.assertEqual(generic_tiles(KV_FORMAT_BF16, 128), (narrow,))
-                self.assertEqual(
-                    generic_tiles(KV_FORMAT_BF16, 128, True), (narrow, d256)
-                )
+                for d in (64, 128):
+                    self.assertEqual(generic_tiles(KV_FORMAT_BF16, d), (narrow, d256))
+                self.assertEqual(generic_tiles(KV_FORMAT_BF16, 256), (d256,))
 
     def test_decode_tiles(self):
         decode_tiles = sdpa_varlen_module._decode_tiles
@@ -1408,7 +1407,14 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         self._check([(0, 1000, 0, 1000)], rows=1024, cols=1)
 
     def test_window_and_ring(self):
-        for t in (None, _GENERIC_T):
+        # Also at each generic tile AOTI compile can pick for BF16 storage.
+        decode = sdpa_varlen_module._decode_tiles(KV_FORMAT_Q4_GS32_ZPF16, 128)[0]
+        cases = [(None, None), (_GENERIC_T, None)]
+        cases += [
+            (_GENERIC_T, (tile, decode))
+            for tile in sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, 128)
+        ]
+        for t, tiles in cases:
             self._check(
                 [(0, 8, 1, 300), (8, 1, 2, 297), (9, 1, 0, 40)],
                 rows=96,
@@ -1416,9 +1422,15 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                 t=t,
                 window=64,
                 ring=96,
+                tiles=tiles,
             )
             self._check(
-                [(0, 16, 0, 200), (16, 1, 1, 500)], rows=512, cols=2, t=t, window=100
+                [(0, 16, 0, 200), (16, 1, 1, 500)],
+                rows=512,
+                cols=2,
+                t=t,
+                window=100,
+                tiles=tiles,
             )
 
     def test_head_dims_and_groups(self):
@@ -1450,7 +1462,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
 
     def test_every_candidate_tile(self):
         # Each generic and decode tile AOTI compile can pick for q4_gs32_zpf16
-        # storage or its BF16 scratch, run on this GPU within 99 KB of shared
+        # or BF16 storage, run on this GPU within 99 KB of shared
         # memory per block: the BF16 path at the same tiles gives the same
         # output.
         segments = [(0, 1, 0, 300), (1, 1, 1, 90), (2, 5, 2, 260)]
@@ -1458,7 +1470,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             for d, t in itertools.product((64, 128, 256), (None, _GENERIC_T)):
                 generic = {
                     *sdpa_varlen_module._generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, d),
-                    *sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d, True),
+                    *sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d),
                 }
                 for tile, decode in itertools.product(
                     sorted(generic),
@@ -1517,7 +1529,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         self.assertEqual(
             [tuple(c.args[1]) for c in timing_storage.call_args_list], timing_shapes
         )
-        tiles = sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d, True)
+        tiles = sdpa_varlen_module._generic_tiles(KV_FORMAT_BF16, d)
         decode = sdpa_varlen_module._decode_tiles(KV_FORMAT_Q4_GS32_ZPF16, d)[0]
         with _pinned_tiles((tiles[scratch.choice], decode)):
             want = sdpa_varlen(q, *held, *step)

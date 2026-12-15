@@ -1152,7 +1152,7 @@ def _sm_count(device) -> int:
     )
 
 
-def _generic_tiles(kv_format, head_dim, scratch=False):
+def _generic_tiles(kv_format, head_dim):
     """The generic kernel's candidate tiles, (BLOCK_M, BLOCK_N, num_warps,
     programs resident per SM): one, or two that AOTI compile times on the
     device (the first runs everywhere else), from sweeps at H_q 32, H_kv 2,
@@ -1162,8 +1162,8 @@ def _generic_tiles(kv_format, head_dim, scratch=False):
     its tiles in software: 256-row query tiles spread each key tile's decode
     over more queries, 64 x 64 tiles keep more programs resident, and which is
     faster depends on the GPU; so does whether 64- or 32-key tiles are faster
-    for a q4_gs32_zpf16 step's BF16 ``scratch`` (prompt chunks of thousands of
-    tokens)."""
+    for BF16 storage and for a q4_gs32_zpf16 step's BF16 scratch (prompt chunks
+    of thousands of tokens)."""
     if head_dim > 128:
         return ((64, 32, 4, 2),)
     if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
@@ -1172,9 +1172,7 @@ def _generic_tiles(kv_format, head_dim, scratch=False):
         if torch.version.hip is not None:
             return ((64, 64, 4, 2),)
         return ((256, 32, 8, 1), (64, 64, 4, 2))
-    if scratch:
-        return ((64, 64, 4, 2), (64, 32, 4, 2))
-    return ((64, 64, 4, 2),)
+    return ((64, 64, 4, 2), (64, 32, 4, 2))
 
 
 def _decode_tiles(kv_format, head_dim):
@@ -1610,7 +1608,7 @@ def sdpa_varlen(  # noqa: C901
                 (2, key, value, kv_format),
             ]
         for mode, k, v, tile_format in passes:
-            tiles = _generic_tiles(tile_format, D, mode == 1)
+            tiles = _generic_tiles(tile_format, D)
             args = (query, k, v, out, seq_info, scale, available, *mask)
             args += (tile_format, mode, scratch_rows, tiles)
             if len(tiles) > 1:
