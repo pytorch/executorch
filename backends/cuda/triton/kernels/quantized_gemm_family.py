@@ -519,6 +519,8 @@ def launch_split_k_gemm(
     shape_args: Sequence,
     split_k_on_axis_1: bool = False,
     reduce_block_n: int = 64,
+    out_n: Optional[int] = None,
+    reduce: Optional[Callable[[torch.Tensor, torch.Tensor], None]] = None,
     **constexprs,
 ) -> torch.Tensor:
     """Runs a format's main kernel and returns the BF16 [m, n] output.
@@ -536,8 +538,14 @@ def launch_split_k_gemm(
     not the runtime M, so its strides (constexprs) stay static under a dynamic
     M; rows at or above M are never read. Without split-K the split stride is
     unused and the kernel writes ``out`` directly.
+
+    A kernel with a fused epilogue that maps the n columns of its partials to
+    fewer output columns passes ``out_n``, the output's width, and
+    ``reduce(partial, out)``, which replaces the BF16 reduce.
     """
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    out = torch.empty(
+        (m, n if out_n is None else out_n), dtype=torch.bfloat16, device=device
+    )
     if split_k > 1:
         partial = torch.empty((split_k, bucket, n), dtype=torch.float32, device=device)
         stride_os = partial.stride(0)
@@ -577,7 +585,10 @@ def launch_split_k_gemm(
     _precompile_untuned_configs(kernel, args, kwargs)
     wrap_triton(_tuned_kernel(kernel, args, kwargs))[grid](*args, **kwargs)
     if split_k > 1:
-        splitk_reduce(partial, out, block_m, reduce_block_n)
+        if reduce is None:
+            splitk_reduce(partial, out, block_m, reduce_block_n)
+        else:
+            reduce(partial, out)
     return out
 
 
@@ -593,25 +604,30 @@ def launch_dynamic_m_tiles(
     block_m: int,
     inputs: Sequence,
     shape_args: Sequence,
+    out_n: Optional[int] = None,
+    reduce: Optional[Callable[[torch.Tensor, torch.Tensor], None]] = None,
     **constexprs,
 ) -> torch.Tensor:
     """Runs one fixed tile per row range of a dynamic M up to ``bucket`` and
     returns the BF16 [m, n] output, with ``launch_split_k_gemm``'s calling
-    convention plus the ``MIN_M``/``MAX_M`` row range each tile guards.
+    convention (``out_n`` and ``reduce`` included) plus the ``MIN_M``/``MAX_M``
+    row range each tile guards.
 
     ``tiles`` are (rows, BLOCK_M, BLOCK_N, num_warps, stages), ascending, each
-    serving M in (previous rows, rows]; a range provably below M is not
+    serving M in (previous rows, rows]; the first tile reaching ``bucket`` is
+    cut at it and ends the table, and a range provably below M is not
     launched. Split-K is the smallest candidate whose narrowest launched grid
     covers the device's SMs: a split timed at one row count misses at others.
     """
     launched = []
     min_m = 0
     for tile in tiles:
-        if tile[0] > bucket:
+        rows = min(tile[0], bucket)
+        if not statically_known_true(m > rows):
+            launched.append((min_m, (rows, *tile[1:])))
+        if rows == bucket:
             break
-        if not statically_known_true(m > tile[0]):
-            launched.append((min_m, tile))
-        min_m = tile[0]
+        min_m = rows
     sms = torch.cuda.get_device_properties(device).multi_processor_count
     ctas = min(
         triton.cdiv(n, bn) * triton.cdiv(rows, bm)
@@ -619,7 +635,9 @@ def launch_dynamic_m_tiles(
     )
     legal = [c for c in SPLIT_K_CANDIDATES if c <= k_split_units]
     split_k = next((c for c in legal if ctas * c >= sms), legal[-1])
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+    out = torch.empty(
+        (m, n if out_n is None else out_n), dtype=torch.bfloat16, device=device
+    )
     if split_k > 1:
         partial = torch.empty((split_k, bucket, n), dtype=torch.float32, device=device)
         stride_os = partial.stride(0)
@@ -646,7 +664,10 @@ def launch_dynamic_m_tiles(
             **constexprs,
         )
     if split_k > 1:
-        splitk_reduce(partial, out, block_m)
+        if reduce is None:
+            splitk_reduce(partial, out, block_m)
+        else:
+            reduce(partial, out)
     return out
 
 

@@ -13,8 +13,18 @@ struct Params {
   input_pos: u32,
   g: u32,
   scale: f32,
+$if HAS_BIAS:
+    // Row stride (in floats) of the [S, L] additive attention mask.
+    mask_stride: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
-@group(0) @binding(3) var<uniform> params: Params;
+$if HAS_BIAS:
+  @group(0) @binding(3) var<storage, read> t_bias: array<f32>;
+  @group(0) @binding(4) var<uniform> params: Params;
+$else:
+  @group(0) @binding(3) var<uniform> params: Params;
 
 // WGSL forbids literal -inf; large finite negative is a WGSL-safe stand-in.
 const NEG_INF: f32 = -1.0e30;
@@ -53,6 +63,10 @@ fn store_qk(s: u32, c: u32, h: u32, raw: f32) {
   if (c > s + params.input_pos) {
     val = NEG_INF;
   }
+  $if HAS_BIAS:
+    // Additive [S, L] mask on top of the causal mask (e.g. a sliding window).
+    // max() maps -inf entries to the finite NEG_INF the softmax expects.
+    val = val + max(t_bias[s * params.mask_stride + c], NEG_INF);
   let idx = h * params.S * params.context_len + s * params.context_len + c;
   t_attn_weights[idx] = val;
 }
