@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -272,6 +273,10 @@ const Node* expert_matmul(const Method& method, const Node& index);
 // The expert gather whose expert_matmul is `matmul`, or nullptr.
 const Node* expert_gather(const Method& method, const Node& matmul);
 
+// The values of a small integer constant, or nullopt if it has none.
+using ConstantInts =
+    std::function<std::optional<std::vector<int64_t>>(ValueId)>;
+
 class GraphBuilder {
  public:
   GraphBuilder(
@@ -289,6 +294,7 @@ class GraphBuilder {
       bool gpu,
       bool exact_topk,
       bool exact_gelu,
+      ConstantInts constant_ints,
       bool f32_accumulation,
       bool flash_attention,
       bool f32_attention_kv,
@@ -459,6 +465,7 @@ class GraphBuilder {
   ggml_tensor* select_order(ggml_tensor* picked);
   void set_as_output_type(ValueId id, TensorRef result);
   void lower_where(const Node& node);
+  void lower_index_select(const Node& node);
   ggml_tensor* broadcast_f32(
       const TensorRef& ref,
       const std::vector<int64_t>& sizes);
@@ -535,6 +542,7 @@ class GraphBuilder {
   bool flash_attention_;
   // GgmlEngineOptions::f32_attention_kv_for_testing.
   bool f32_attention_kv_;
+  ConstantInts constant_ints_;
   const OffGraphCacheBinding* offgraph_cache_;
   std::vector<RuntimeValue> values_;
   std::map<std::pair<ValueId, int64_t>, ggml_tensor*> attention_masks_;
