@@ -291,7 +291,12 @@ class TestValidConstruction(unittest.TestCase):
                 for model_id, spec in MODEL_SPECS.items()
                 if spec.hf_repo_id is None
             },
-            {"stories110m", "llama3_2_1b_instruct", "llama3_2_3b_instruct"},
+            {
+                "stories110m",
+                "llama3_2_1b_instruct",
+                "llama3_2_3b_instruct",
+                "gemma4_e2b_it",
+            },
         )
 
     def test_valid_llm_config(self):

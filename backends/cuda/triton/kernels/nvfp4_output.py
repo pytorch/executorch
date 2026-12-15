@@ -20,8 +20,8 @@ def nvfp4_prefill_fp32_enabled():
     return value == "fp32"
 
 
-def nvfp4_prefill_output_dtype(x):
-    if nvfp4_prefill_fp32_enabled() and not statically_known_true(
+def nvfp4_prefill_output_dtype(x, fp32_prefill_output):
+    if fp32_prefill_output and not statically_known_true(
         x.shape[0] <= NVFP4_DECODE_MAX_ROWS
     ):
         return torch.float32

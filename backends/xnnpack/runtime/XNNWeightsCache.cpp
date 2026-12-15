@@ -17,6 +17,7 @@
 #include <cerrno>
 #endif
 #include <xnnpack.h>
+#include <algorithm>
 #include <exception>
 #include <memory>
 #include <new>
@@ -45,6 +46,8 @@ XNNWeightsCache::XNNWeightsCache() {
       (void* (*)(void*, size_t))XNNWeightsCache::offset_to_addr;
   weights_cache_.delete_cache =
       (enum xnn_status(*)(void*))XNNWeightsCache::delete_cache;
+  weights_cache_.alias_data =
+      (enum xnn_status(*)(void*, void*, void*))XNNWeightsCache::alias_data;
 }
 
 XNNWeightsCache::~XNNWeightsCache() {
@@ -469,7 +472,13 @@ Error XNNWeightsCache::delete_packed_data(
   // so the next process can load_packed_cache and skip re-packing. If
   // reserve_space after the last save corrupted the trailer, load will
   // fall through to fresh-write — same outcome as truncating here.
-  if (name_to_packed_data_metadata_.empty()) {
+  // Unnamed entries are never released, so their slots must keep their
+  // offsets for as long as this instance lives.
+  if (name_to_packed_data_metadata_.empty() &&
+      std::all_of(
+          packed_data_ptrs_.begin(), packed_data_ptrs_.end(), [](void* ptr) {
+            return ptr == nullptr;
+          })) {
     full_unload();
   }
   return Error::Ok;
@@ -694,6 +703,21 @@ void* XNNWeightsCache::offset_to_addr(XNNWeightsCache* context, size_t offset) {
 }
 
 enum xnn_status XNNWeightsCache::delete_cache(XNNWeightsCache* context) {
+  return xnn_status_success;
+}
+
+enum xnn_status XNNWeightsCache::alias_data(
+    XNNWeightsCache* context,
+    void* alias,
+    void* original) {
+  // XNNPACK packs a converted copy of a named constant (for example the fp32
+  // version of a bf16 weight it has no bf16 kernel for). Name the copy after
+  // the original so the packed result is shared and ref counted like any
+  // named entry. The suffix keeps it apart from a packing of the original.
+  auto entry = context->unpacked_data_to_name_.find(original);
+  if (entry != context->unpacked_data_to_name_.end()) {
+    context->unpacked_data_to_name_[alias] = entry->second + ".fp32";
+  }
   return xnn_status_success;
 }
 

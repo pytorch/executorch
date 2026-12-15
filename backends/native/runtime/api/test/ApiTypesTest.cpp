@@ -22,6 +22,8 @@
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 
+#include <executorch/backends/native/runtime/Program.h>
+#include <executorch/backends/native/runtime/deserialize/OwnedBytes.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/deserialize/test/PackageTestData.h>
 #include <executorch/backends/native/runtime/engine/Engine.h>
@@ -301,6 +303,29 @@ TEST(ModelTest, PropagatesEngineExceptions) {
   ThrowingHost host;
 
   EXPECT_THROW(model.create_session(host), std::runtime_error);
+}
+
+// An engine host that shares no constants accepts only the inherited
+// execution policy for a context sharing them.
+TEST(EngineHostTest, SharingContextsTakeOnlyTheInheritedPolicyByDefault) {
+  auto package = std::make_shared<const Package>(
+      Package::load(OwnedBytes::from_vector(make_empty_package())));
+  const ByteSpan bytes = package->program_bytes();
+  auto program = std::make_shared<const Program>(
+      Program::load(bytes.data(), bytes.size()));
+  EmptyHost host;
+  EXPECT_NE(
+      host.create_context_sharing_constants_with_policy(
+          program, package, {}, {}, {}),
+      nullptr);
+  for (const EngineExecutionPolicy& policy :
+       {EngineExecutionPolicy{.cpu_threads = 2},
+        EngineExecutionPolicy{.f32_attention_kv_for_testing = true}}) {
+    EXPECT_THROW(
+        host.create_context_sharing_constants_with_policy(
+            program, package, {}, {}, policy),
+        std::runtime_error);
+  }
 }
 
 TEST(EngineExecutableTest, RejectsResizeByDefault) {
