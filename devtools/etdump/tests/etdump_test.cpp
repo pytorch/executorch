@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -809,6 +810,41 @@ TEST_F(ProfilerETDumpTest, VerifyDelegateIntermediateLogging) {
         free(result.buf);
       }
     }
+  }
+}
+
+TEST_F(ProfilerETDumpTest, ShareDelegateNamesWithinEachTrace) {
+  auto& gen = *etdump_gen[0];
+  for (int run = 0; run < 2; ++run) {
+    gen.create_event_block("forward");
+    gen.log_profiling_delegate(
+        "dispatch", kUnsetDelegateDebugIntId, 1, 2, nullptr, 0);
+    gen.log_profiling_delegate(
+        "dispatch", kUnsetDelegateDebugIntId, 3, 4, nullptr, 0);
+    auto entry =
+        gen.start_profiling_delegate("dispatch", kUnsetDelegateDebugIntId);
+    gen.end_profiling_delegate(entry, nullptr, 0);
+    auto result = gen.get_etdump_data();
+    size_t size = 0;
+    auto dump = etdump_ETDump_as_root_with_identifier(
+        flatbuffers_read_size_prefix(result.buf, &size),
+        etdump_ETDump_file_identifier);
+    auto events = etdump_RunData_events(
+        etdump_RunData_vec_at(etdump_ETDump_run_data(dump), 0));
+    ASSERT_EQ(etdump_Event_vec_len(events), 3);
+    auto first = etdump_Event_profile_event(etdump_Event_vec_at(events, 0));
+    auto second = etdump_Event_profile_event(etdump_Event_vec_at(events, 1));
+    auto third = etdump_Event_profile_event(etdump_Event_vec_at(events, 2));
+    EXPECT_EQ(etdump_ProfileEvent_start_time(first), 1);
+    EXPECT_EQ(etdump_ProfileEvent_start_time(second), 3);
+    EXPECT_STREQ(etdump_ProfileEvent_delegate_debug_id_str(first), "dispatch");
+    EXPECT_EQ(
+        etdump_ProfileEvent_delegate_debug_id_str(first),
+        etdump_ProfileEvent_delegate_debug_id_str(second));
+    EXPECT_EQ(
+        etdump_ProfileEvent_delegate_debug_id_str(first),
+        etdump_ProfileEvent_delegate_debug_id_str(third));
+    free(result.buf);
   }
 }
 

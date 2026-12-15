@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -235,6 +236,7 @@ void ETDumpGen::reset() {
   state_ = State::Init;
   num_blocks_ = 0;
   data_sink_ = nullptr;
+  delegate_names_.clear();
   flatcc_builder_reset(builder_);
   flatbuffers_buffer_start(builder_, etdump_ETDump_file_identifier);
   etdump_ETDump_start_as_root_with_size(builder_);
@@ -263,6 +265,17 @@ void ETDumpGen::create_event_block(const char* name) {
 
 int64_t ETDumpGen::create_string_entry(const char* name) {
   return flatbuffers_string_create_str(builder_, name);
+}
+
+int64_t ETDumpGen::get_or_create_delegate_name(const char* name) {
+  if (is_static_etdump()) {
+    return create_string_entry(name);
+  }
+  auto [it, inserted] = delegate_names_.try_emplace(name, 0);
+  if (inserted) {
+    it->second = create_string_entry(name);
+  }
+  return it->second;
 }
 
 // ETDumpGen has the following possible states, ETDumpGen_Init,
@@ -328,7 +341,7 @@ EventTracerEntry ETDumpGen::start_profiling_delegate(
   prof_entry.chain_id = chain_id_;
   prof_entry.debug_handle = debug_handle_;
   prof_entry.event_id = delegate_debug_index == kUnsetDelegateDebugIntId
-      ? create_string_entry(name)
+      ? get_or_create_delegate_name(name)
       : delegate_debug_index;
   prof_entry.start_time = runtime::pal_current_ticks();
   return prof_entry;
@@ -378,7 +391,8 @@ void ETDumpGen::log_profiling_delegate(
       (name == nullptr) ^ (delegate_debug_index == kUnsetDelegateDebugIntId),
       "Only name or delegate_debug_index can be valid. Check DelegateMappingBuilder documentation for more details.");
   check_ready_to_add_events();
-  int64_t string_id = name != nullptr ? create_string_entry(name) : -1;
+  const int64_t string_id =
+      name != nullptr ? get_or_create_delegate_name(name) : -1;
   etdump_ProfileEvent_start(builder_);
   etdump_ProfileEvent_start_time_add(builder_, start_time);
   etdump_ProfileEvent_end_time_add(builder_, end_time);
