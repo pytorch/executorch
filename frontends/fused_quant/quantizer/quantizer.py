@@ -549,6 +549,7 @@ def get_core_aten_quantizers(
         OpQuantizer(aten.tanh.default, fused_quant.tanh.default, config),
         OpQuantizer(aten.hardtanh.default, fused_quant.hard_tanh.default, config),
         OpQuantizer(aten.gelu.default, fused_quant.gelu.default, config),
+        OpQuantizer(aten.elu.default, fused_quant.elu.default, config),
         OpQuantizer(aten.leaky_relu.default, fused_quant.leaky_relu.default, config),
         OpQuantizer(aten.rsqrt.default, fused_quant.rsqrt.default, config),
         OpQuantizer(aten.sqrt.default, fused_quant.sqrt.default, config),
