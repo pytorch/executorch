@@ -230,11 +230,14 @@ class CudaWorkflowTest(unittest.TestCase):
     def test_cuda_runtime_update_precedes_build_and_propagates_failure(self):
         script = WORKFLOW["jobs"]["test-cuda-builds"]["with"]["script"]
         stubs = """
+bash() { printf 'SUBMODULES %s\n' "$*"; }
 conda() { printf 'CONDA %s\n' "$*"; return "$CONDA_STATUS"; }
 source() { printf 'BUILD %s\n' "$*"; printf 'LIBRARY PATH %s\n' "$LD_LIBRARY_PATH"; }
 """
         for version, conda_status in (
-            (version, status) for version in ("13.2", "13.4") for status in (0, 1)
+            (version, status)
+            for version in _supported_cuda_versions()
+            for status in (0, 1)
         ):
             with self.subTest(version=version, conda_status=conda_status):
                 result = subprocess.run(
@@ -253,8 +256,9 @@ source() { printf 'BUILD %s\n' "$*"; printf 'LIBRARY PATH %s\n' "$LD_LIBRARY_PAT
                 )
                 self.assertEqual(result.returncode, conda_status, result.stderr)
                 expected = [
+                    "SUBMODULES .ci/scripts/update_submodules.sh",
                     "CONDA install -y -n base -c conda-forge "
-                    "libstdcxx-ng=16.2.0 libgcc-ng=16.2.0"
+                    "libstdcxx-ng=16.2.0 libgcc-ng=16.2.0",
                 ]
                 if conda_status == 0:
                     expected.extend(

@@ -165,4 +165,8 @@ if(EXECUTORCH_BUILD_CORTEX_M)
     PUBLIC_HEADER
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/cortex_m/ops/
   )
+
+  if(EXECUTORCH_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(tests/kernels)
+  endif()
 endif()

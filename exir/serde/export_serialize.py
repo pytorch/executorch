@@ -201,6 +201,7 @@ _SYM_INT_OPS = {
 
 
 _SYM_BOOL_OPS = {
+    operator.and_,
     operator.eq,
     operator.ne,
     operator.le,

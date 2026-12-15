@@ -279,53 +279,61 @@ def build_activation_lut(
     input_zp: int,
     output_scale: float,
     output_zp: int,
+    *,
+    activation_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    output_qmin: int = -128,
+    output_qmax: int = 127,
 ) -> torch.Tensor:
     """AoT-compute a 256-entry int8 lookup table for a quantized activation.
 
     `target` is the edge-dialect op being lowered (e.g.
-    `exir_ops.edge.aten.sigmoid.default`).
+    `exir_ops.edge.aten.sigmoid.default`). When `activation_fn` is supplied,
+    `target` can be None: the callback replaces it and evaluates the complete
+    region on a dequantized floating-point tensor before final quantization.
 
     The LUT is indexed by the input byte value biased by 128: for any int8
     input `q_in`, the kernel reads `lut[q_in + 128]` to get the int8 output.
     Because the LUT is computed in float and quantized once per entry, the
     runtime kernel is a single memory-lookup with no requantization math.
+    Output codes saturate to `[output_qmin, output_qmax]`.
     """
-    if target not in _ACTIVATION_FNS:
+    if activation_fn is None and target not in _ACTIVATION_FNS:
         raise ValueError(
             f"build_activation_lut: unsupported activation target {target!r} "
             f"(supported: {sorted(t.__name__ for t in _ACTIVATION_FNS)})"
         )
-    f = _ACTIVATION_FNS[target]
+    values = None
+    if activation_fn is not None:
+        domain = (torch.arange(-128, 128, dtype=torch.float64) - input_zp) * input_scale
+        values = activation_fn(domain)
     defined: dict[int, int] = {}
     undefined: list[int] = []
     for q in range(-128, 128):
         x = (q - input_zp) * input_scale
-        y = f(x)
+        y = values[q + 128].item() if values is not None else _ACTIVATION_FNS[target](x)
         scaled = y / output_scale + output_zp if math.isfinite(y) else y
         if math.isnan(scaled):
             # log of a negative, rsqrt of a negative. Filled in below.
             undefined.append(q + 128)
             continue
         if not math.isfinite(scaled):
-            # A pole. The rail is the closest int8 has to it.
-            q_out = 127 if scaled > 0 else -128
+            # A pole saturates to the declared output bound.
+            q_out = output_qmax if scaled > 0 else output_qmin
         else:
             q_out = _round_half_away_from_zero(scaled)
-        defined[q + 128] = max(-128, min(127, q_out))
+        defined[q + 128] = max(output_qmin, min(output_qmax, q_out))
 
     if not defined:
+        activation = "fused region" if activation_fn is not None else str(target)
         raise ValueError(
-            f"build_activation_lut: {target} is undefined across the whole "
+            f"build_activation_lut: {activation} is undefined across the whole "
             f"input range (scale {input_scale}, zero point {input_zp})"
         )
 
     lut = torch.empty(256, dtype=torch.int8)
     for index, value in defined.items():
         lut[index] = value
-    # Each of these functions is undefined on one side of a boundary, so an
-    # undefined entry continues the value at that boundary. That keeps the table
-    # monotone; emitting the output zero point instead would put a mid-range
-    # value below the pole's rail.
+    # Continue the nearest defined entry across undefined parts of a region.
     for index in undefined:
         lut[index] = defined[min(defined, key=lambda d: abs(d - index))]
     return lut
@@ -386,6 +394,55 @@ def cleanup_nodes(nodes_to_erase, graph):
         print(f"Warning: {len(failed_nodes)} nodes could not be erased")
 
     return failed_nodes
+
+
+def minimum_maximum_meta_kernel(
+    lhs: torch.Tensor, rhs: torch.Tensor
+) -> torch.Tensor | None:
+    """Match the output shape and layout of the Cortex-M min/max kernel.
+
+    Args:
+        lhs (torch.Tensor): Left broadcast operand.
+        rhs (torch.Tensor): Right broadcast operand.
+
+    Returns:
+        torch.Tensor | None: Output metadata if one CMSIS-NN call can
+            broadcast the inputs, or None for unsupported ranks or layouts.
+    """
+    # Cortex_M kernels support rank <= 4.
+    if max(lhs.ndim, rhs.ndim) > 4:
+        return None
+
+    shape = torch.broadcast_shapes(lhs.shape, rhs.shape)
+    layout_tensor = rhs if lhs.numel() == 1 else lhs
+    out = torch.empty_like(layout_tensor.expand(shape))
+    if out.numel() == 0:
+        return out
+
+    out_order = out.dim_order()
+
+    # Check that the kernel can handle the layout combination of (lhs, rhs, out).
+    for operand in (lhs, rhs):
+        num_implicit_singleton_dims = out.ndim - operand.ndim
+        # Calculate operand dim_order as if it matches output dim_order but skip implicit singleton dims.
+        # This is what the kernel needs. Let's call it physical dim_order.
+        # Operand shape (2, 3, 1) with output order (0, 3, 1, 2) maps to
+        # physical dim_order (2, 0, 1), giving physical shape (1, 2, 3).
+        physical_dim_order = [
+            axis - num_implicit_singleton_dims
+            for axis in out_order
+            if axis >= num_implicit_singleton_dims
+        ]
+        expected_stride = 1
+
+        # Verify operand is packed in physical_dim_order. Size-one axes can can have any stride, since
+        # their index is always zero.
+        for axis in reversed(physical_dim_order):
+            size = operand.size(axis)
+            if size > 1 and operand.stride(axis) != expected_stride:
+                return None
+            expected_stride *= size
+    return out
 
 
 def is_channels_last(tensor: torch.Tensor) -> bool:

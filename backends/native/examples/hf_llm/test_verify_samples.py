@@ -102,6 +102,9 @@ class VerifySamplesTest(unittest.TestCase):
                 f"--package={self.path}",
                 f"--tokenizer={self.tokenizer}",
                 f"--verify_samples={name}",
+                # Golden samples hold eager's tolerance, so attention reads its
+                # keys and values in F32 as eager does.
+                "--f32_attention_kv_for_testing",
             ],
             capture_output=True,
             text=True,

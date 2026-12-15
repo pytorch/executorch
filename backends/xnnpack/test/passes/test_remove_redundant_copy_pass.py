@@ -163,6 +163,34 @@ class TestChannelsLastTaggedReshapePass(unittest.TestCase):
             .run_method_and_compare_outputs(qtol=1)
         )
 
+    def test_quantized_output_round_trip_preserves_requantization(self):
+        class RoundTrip(torch.nn.Module):
+            def forward(self, x):
+                qd = torch.ops.quantized_decomposed
+                qparams = (0.125, 0, -128, 127, torch.int8)
+                coarse_qparams = (1.0, 0, -128, 127, torch.int8)
+                first = qd.quantize_per_tensor.default(x, *qparams)
+                y = qd.dequantize_per_tensor.default(first, *qparams)
+                coarse = qd.quantize_per_tensor.default(
+                    y.to(memory_format=torch.channels_last), *coarse_qparams
+                )
+                y = qd.dequantize_per_tensor.default(coarse, *coarse_qparams)
+                return first, qd.quantize_per_tensor.default(
+                    y.to(memory_format=torch.contiguous_format), *qparams
+                )
+
+        inputs = (torch.arange(24, dtype=torch.float32).reshape(1, 2, 3, 4) / 8,)
+        (
+            Tester(RoundTrip(), inputs)
+            .export()
+            .to_edge()
+            .run_passes(self.PassStage)
+            .check_count(
+                {"executorch_exir_dialects_edge__ops_aten__to_copy_default": 2}
+            )
+            .run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0)
+        )
+
     def test_complex_quantized_redundant_copy_removal(self):
         (
             Tester(
