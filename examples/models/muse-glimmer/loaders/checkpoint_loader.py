@@ -8,7 +8,8 @@
 
 Input projections remain unfused until loading so mixed-precision GGUF,
 prequantized safetensors, MLX-affine, and consolidated BF16 inputs share the
-same backend-packing path.
+same backend-packing path; only fused CUDA NVFP4 groups are packed during
+fusion.
 """
 
 from __future__ import annotations
@@ -324,6 +325,22 @@ _FUSION_GROUPS: dict[str, dict[str, list[str]]] = {
 }
 
 
+def _fuse_cuda_nvfp4(shards: list):
+    """Fuse NVFP4 shards as a ``CudaNVFP4Tensor`` (per-row global scales where
+    the shards differ); None when no shard is NVFP4."""
+    from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    nvfp4 = [isinstance(w, ExportableNVFP4Tensor) for w in shards]
+    if not any(nvfp4):
+        return None
+    if not all(nvfp4):
+        raise ValueError("CUDA NVFP4 fusion requires every shard to be NVFP4")
+    return CudaNVFP4Tensor.fuse_along_output(
+        [CudaNVFP4Tensor.from_exportable(w) for w in shards]
+    )
+
+
 def _fuse_state_dict(
     atomic_sd: dict, backend: str, n_layers: int
 ) -> tuple[dict, set[str]]:
@@ -331,8 +348,9 @@ def _fuse_state_dict(
 
     Returns a state dict keyed by the fused model's FQNs, plus the group templates
     that fused successfully. Fused entries use ``fuse_along_output``
-    (subclass-aware output-channel concat). A group stays atomic across every
-    layer if any layer contains incompatible quantization types.
+    (subclass-aware output-channel concat), except CUDA NVFP4 shards, which
+    are packed here (``_fuse_cuda_nvfp4``). A group stays atomic across
+    every layer if any layer contains incompatible quantization types.
     """
     from executorch.extension.llm.export.quant import fuse_along_output
 
@@ -351,8 +369,10 @@ def _fuse_state_dict(
                     group_sd[fused_fqn] = atomic_sd[fused_fqn]
                     group_consumed.add(fused_fqn)
                     continue
-                group_sd[fused_fqn] = fuse_along_output(
-                    [atomic_sd[f] for f in shard_fqns]
+                shards = [atomic_sd[f] for f in shard_fqns]
+                fused = _fuse_cuda_nvfp4(shards) if backend == "cuda" else None
+                group_sd[fused_fqn] = (
+                    fuse_along_output(shards) if fused is None else fused
                 )
                 group_consumed.update(shard_fqns)
         except ValueError as exc:
@@ -484,7 +504,8 @@ def _finalize(
     with torch.device("meta"):
         model = MuseGlimmerModel(config)
 
-    # Weights are already in portable form; assign directly (convert=identity).
+    # Weights are already in portable form, or CUDA NVFP4 tensors for fused
+    # groups; assign directly (convert=identity).
     assign_state_dict(model, fused_sd, convert=identity)
 
     if backend == "cuda":

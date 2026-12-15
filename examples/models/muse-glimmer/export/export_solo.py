@@ -107,6 +107,28 @@ _SUPPORTED_BACKENDS = ("cuda", "mlx")
 # Export + lower
 
 
+def _check_kv_cache_dtype(
+    kv_cache_dtype: str, backend: str, use_offgraph_kv_cache: bool, use_turboquant: bool
+) -> None:
+    if kv_cache_dtype not in KV_CACHE_DTYPES:
+        raise ValueError(
+            f"kv_cache_dtype must be one of {KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
+        )
+    if kv_cache_dtype == "nvfp4" and (
+        backend != "cuda" or use_offgraph_kv_cache or use_turboquant
+    ):
+        raise ValueError(
+            "The NVFP4 KV cache requires the CUDA in-graph cache path (no "
+            "off-graph KV cache, no TurboQuant)"
+        )
+    if kv_cache_dtype == "q4_gs32_zpf16" and not (
+        backend == "cuda" and use_offgraph_kv_cache
+    ):
+        raise ValueError(
+            f"the {kv_cache_dtype} KV cache requires the CUDA off-graph KV cache"
+        )
+
+
 def export_and_lower(
     model: MuseGlimmerModel,
     config: MuseGlimmerConfig,
@@ -127,17 +149,13 @@ def export_and_lower(
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
     kv_cache_dtype: str = "bf16",
+    nvfp4_attn_act: str | None = None,
 ) -> None:
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
-    if kv_cache_dtype not in KV_CACHE_DTYPES:
-        raise ValueError(
-            f"kv_cache_dtype must be one of {KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
-        )
-    if kv_cache_dtype != "bf16" and not (backend == "cuda" and use_offgraph_kv_cache):
-        raise ValueError(
-            f"the {kv_cache_dtype} KV cache requires the CUDA off-graph KV cache"
-        )
+    _check_kv_cache_dtype(
+        kv_cache_dtype, backend, use_offgraph_kv_cache, use_turboquant
+    )
     if backend == "mlx" and use_offgraph_kv_cache:
         if activation_dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(
@@ -152,6 +170,7 @@ def export_and_lower(
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
         )
+    apply_nvfp4_attn_act(model, backend, nvfp4_attn_act)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
             raise ValueError("CUDA batching does not support vision_fp32_mm")
@@ -181,6 +200,7 @@ def export_and_lower(
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
             vision_fp32_mm=vision_fp32_mm,
+            kv_cache_dtype=kv_cache_dtype,
         )
     elif backend == "mlx":
         _export_mlx(
@@ -271,8 +291,9 @@ MAX_KV_SEQS_METHOD = "get_offgraph_kv_max_seqs"
 # mirroring kMaxSeqs in runtime/cuda_dflash_executor.h.
 DRAFT_MAX_KV_SEQS_METHOD = "get_draft_offgraph_kv_max_seqs"
 KV_LAYOUTS = ("cell", "sequence")
-# Off-graph KV storage: BF16 everywhere, or q4_gs32_zpf16 on the full-attention layers.
-KV_CACHE_DTYPES = ("bf16", "q4_gs32_zpf16")
+# KV storage: BF16 everywhere, or q4_gs32_zpf16 (off-graph) or nvfp4 (in-graph) on
+# the full-attention layers.
+KV_CACHE_DTYPES = ("bf16", "q4_gs32_zpf16", "nvfp4")
 # Static methods by default: powers of two up to the widest GEMM bucket.
 DEFAULT_FORWARD_SIZES = (1, 2, 4, 8, 16, 32, 64)
 # The device samplers' widest call: one row per resident session, and the cell
@@ -478,6 +499,9 @@ def export_cuda_batching(  # noqa: C901
         q4_gs32_zpf16_kv_layer_dtypes,
         replace_8da4w_weights_for_cuda,
     )
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
+        install_nvfp4_gate_up_epilogues,
+    )
     from executorch.exir import (
         EdgeCompileConfig,
         ExecutorchBackendConfig,
@@ -501,6 +525,8 @@ def export_cuda_batching(  # noqa: C901
         raise ValueError(
             f"kv_cache_dtype must be one of {KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
         )
+    if kv_cache_dtype == "nvfp4":
+        raise ValueError("the NVFP4 KV cache requires the in-graph CUDA export")
     layer_kv_dtypes = None
     if kv_cache_dtype == "q4_gs32_zpf16":
         if dflash_draft is not None:
@@ -549,7 +575,15 @@ def export_cuda_batching(  # noqa: C901
 
     if common.has_torchao_8da4w_weights(model):
         # Draft export captures the target's embedding and head by reference.
+        # torchao's packed MLPs hold no NVFP4 weights.
         replace_8da4w_weights_for_cuda(model)
+        nvfp4_epilogues = 0
+    else:
+        nvfp4_epilogues = install_nvfp4_gate_up_epilogues(model)
+    if nvfp4_epilogues:
+        print(
+            f"[muse_glimmer cuda batching] NVFP4 gate/up epilogues: {nvfp4_epilogues}"
+        )
     if dflash_draft is not None:
         from executorch.examples.models.muse_glimmer.export.export_dflash import (
             prepare_cuda_packed_draft,
@@ -785,6 +819,7 @@ def _export_cuda(
     pos_embed_table: torch.Tensor | None = None,
     max_vision_patches: int = 16384,
     vision_fp32_mm: str = "none",
+    kv_cache_dtype: str = "bf16",
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -821,13 +856,19 @@ def _export_cuda(
         vision_cuda_source_transformations,
     )
 
-    # Always applied: bounds global-attention SDPA to the valid context via a
-    # runtime kv_len (O(context) decode). With use_turboquant=True it also swaps
-    # the global KV caches for TurboQuant TQ4.
+    # Swaps fused NVFP4 gate/up MLPs for the fused gated kernel and bounds
+    # global-attention SDPA to the valid context via a runtime kv_len
+    # (O(context) decode). With use_turboquant=True it also swaps the global KV
+    # caches for TurboQuant TQ4; with kv_cache_dtype="nvfp4" the full-attention
+    # layers get an NVFP4 KV cache instead.
 
     max_prefill = min(config.max_seq_len - 1, model._sliding_window * 2)
     model.set_max_prefill_chunk(max_prefill)
-    cuda_source_transformations(model, use_turboquant=use_turboquant)
+    cuda_source_transformations(
+        model,
+        use_turboquant=use_turboquant,
+        use_nvfp4_kv_cache=kv_cache_dtype == "nvfp4",
+    )
 
     has_vision = vision_model is not None
     programs: dict[str, "torch.export.ExportedProgram"] = {}
@@ -1168,7 +1209,8 @@ def _export_mlx(
 def _validate_kv_cache_dtype(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
-    if args.kv_cache_dtype == "bf16":
+    # nvfp4 is checked by _validate_nvfp4_args.
+    if args.kv_cache_dtype in ("bf16", "nvfp4"):
         return
     if args.backend != "cuda" or not args.use_offgraph_kv_cache:
         parser.error(
@@ -1178,6 +1220,95 @@ def _validate_kv_cache_dtype(
     if args.kv_layout != "sequence":
         parser.error(
             f"--kv-cache-dtype {args.kv_cache_dtype} requires --kv-layout sequence."
+        )
+
+
+def add_nvfp4_attn_act_argument(parser) -> None:
+    parser.add_argument(
+        "--nvfp4-attn-act",
+        choices=("bf16", "mxfp8"),
+        default=None,
+        help="CUDA: activation dtype of the NVFP4 attention projections (qko/qkv "
+        "or q/k/og, v, o). bf16 (default) runs them weight-only on the exact "
+        "NVFP4 weights; mxfp8 quantizes their activations to MXFP8 and "
+        "runs the block-scaled MXFP8 MMA on NVFP4 weight tiles requantized to "
+        "MXFP8 at every M (emulated on that grid without native MX). The FFN "
+        "always runs NVFP4 activations and the LM head BF16 activations. "
+        "Checkpoints without NVFP4 attention projections ignore the default; "
+        "an explicit value requires them. mxfp8 needs native MXFP8 tensor "
+        "cores (SM120) on the export GPU: on any other GPU, or without one, "
+        "the export fails before tracing instead of building the exact but "
+        "3-4x slower emulation.",
+    )
+
+
+def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
+    """Why the export GPU cannot take ``nvfp4_attn_act``, or None. MXFP8
+    attention activations need the native MXFP8 MMA (SM120); elsewhere the
+    dispatch's capability check picks the exact but 3-4x slower emulation."""
+    if nvfp4_attn_act != "mxfp8":
+        return None
+    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+        _has_native_fp4_conversion,
+    )
+
+    if _has_native_fp4_conversion():
+        return None
+    needs = (
+        f"--nvfp4-attn-act {nvfp4_attn_act} needs native MXFP8 tensor cores "
+        "(SM120, RTX 50-series)"
+    )
+    if not torch.cuda.is_available():
+        return (
+            f"{needs}; no CUDA GPU is visible. Export on an SM120 GPU or use "
+            "--nvfp4-attn-act bf16."
+        )
+    major, minor = torch.cuda.get_device_capability()
+    return (
+        f"{needs}; on this GPU (sm_{major}{minor}) it would run an exact but "
+        "3-4x slower emulation. Use --nvfp4-attn-act bf16."
+    )
+
+
+def apply_nvfp4_attn_act(model, backend: str, nvfp4_attn_act: str | None) -> None:
+    """Set the NVFP4 linears' activation dtypes (``mark_nvfp4_act_dtypes``):
+    the attention projections ``bf16`` unless ``nvfp4_attn_act`` says
+    otherwise; an explicit value requires NVFP4 attention projections and the
+    CUDA backend, and MXFP8 activations an SM120 export GPU."""
+    if backend != "cuda":
+        if nvfp4_attn_act is not None:
+            raise ValueError("nvfp4_attn_act requires the CUDA backend")
+        return
+    error = _nvfp4_attn_act_gpu_error(nvfp4_attn_act)
+    if error:
+        raise RuntimeError(error)
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_attn_act import (
+        DEFAULT_ATTN_ACT_DTYPE,
+        mark_nvfp4_act_dtypes,
+    )
+
+    mark_nvfp4_act_dtypes(
+        model,
+        nvfp4_attn_act or DEFAULT_ATTN_ACT_DTYPE,
+        required=nvfp4_attn_act is not None,
+    )
+
+
+def _validate_nvfp4_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    if args.backend == "cuda":
+        error = _nvfp4_attn_act_gpu_error(args.nvfp4_attn_act)
+        if error:
+            parser.error(error)
+    if args.nvfp4_attn_act is not None and args.backend != "cuda":
+        parser.error("--nvfp4-attn-act requires --backend cuda.")
+    if args.kv_cache_dtype == "nvfp4" and (
+        args.backend != "cuda" or args.turboquant or args.use_offgraph_kv_cache
+    ):
+        parser.error(
+            "--kv-cache-dtype nvfp4 requires the CUDA in-graph cache path without "
+            "--turboquant or --use-offgraph-kv-cache."
         )
 
 
@@ -1307,7 +1438,12 @@ def main() -> None:
         "stores the full-attention layers' K (after its norm) and V as unsigned "
         "4-bit codes with an fp16 scale and offset per 32 head_dim elements, 80 "
         "bytes per token-head at head_dim 128 against 256; the sliding-window "
-        "layers keep BF16.",
+        "layers keep BF16. CUDA in-graph cache: nvfp4 stores the full-attention "
+        "layers' K (after its norm) and V as E2M1 codes with E4M3 block scales "
+        "per 16 head_dim elements and a unit global scale (72 bytes per "
+        "token-head at head_dim 128), written by one fused norm/quantize kernel "
+        "and read by attention kernels that decode K/V exactly to FP16 in "
+        "registers; the sliding-window layers keep BF16.",
     )
     parser.add_argument(
         "--activation-dtype",
@@ -1350,8 +1486,9 @@ def main() -> None:
         "0-34. The default preserves the original all-BF16 encoder.",
     )
     common.add_torchao_helion_argument(parser, "--torchao")
+    add_nvfp4_attn_act_argument(parser)
     args = parser.parse_args()
-
+    _validate_nvfp4_args(parser, args)
     _validate_kv_cache_dtype(parser, args)
     _validate_offgraph_prefill(parser, args)
 
@@ -1464,6 +1601,7 @@ def main() -> None:
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
         kv_cache_dtype=args.kv_cache_dtype,
+        nvfp4_attn_act=args.nvfp4_attn_act,
     )
 
 

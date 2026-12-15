@@ -25,12 +25,15 @@ Linear layouts:
   * Q4_1 / Q8_0 ``ExportableGGUFTensor`` -> left packed for CUDA GGUF dequantization
     (2-D BF16 linears only, up to a 64 MiB dense temporary per weight).
   * genuine INT8 ``IntxUnpackedToInt8Tensor`` -> left unchanged (int8 dp4a path).
+  * ``ExportableNVFP4Tensor`` -> ``CudaNVFP4Tensor`` (an already packed
+    ``CudaNVFP4Tensor`` is assigned unchanged).
 
 Embedding layouts:
   * GGUF ``ExportableGGUFTensor`` (e.g. the tied token embedding) -> gatherable
     int8 ``IntxUnpackedToInt8Tensor``.
   * genuine int8 ``IntxUnpackedToInt8Tensor`` -> unchanged.
   * int4 (``Exportable``/``Int4Tensor``) -> raises (no int4 embedding op).
+  * NVFP4, as for linears (``nvfp4_embedding`` gathers the packed rows).
 
 No CUDA is required for packing. ``load_checkpoint`` lives in
 ``extension/llm/export/load.py``; the model-free conversion helpers in
@@ -51,13 +54,27 @@ from executorch.extension.llm.export.quant.convert import _is_quantized
 # Per-module weight conversion
 
 
+def _pack_nvfp4(module: nn.Module, w: torch.Tensor) -> bool:
+    """Assign an NVFP4 weight as ``CudaNVFP4Tensor``; False for other types."""
+    from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    if isinstance(w, ExportableNVFP4Tensor):
+        w = CudaNVFP4Tensor.from_exportable(w)
+    elif not isinstance(w, CudaNVFP4Tensor):
+        return False
+    module.weight = nn.Parameter(w, requires_grad=False)
+    return True
+
+
 def pack_linear_for_cuda(module: nn.Module, weights: dict[str, torch.Tensor]) -> None:
     """Convert an ``nn.Linear``'s quantized weight to its CUDA layout, in place.
 
     Routes by weight type: ``ExportableInt4Tensor`` (or Q4_K
     ``ExportableGGUFTensor``) -> coalesced INT4, Q5_K ``ExportableGGUFTensor`` ->
     packed INT5, Q6_K ``ExportableGGUFTensor`` -> packed INT6, Q4_1 / Q8_0 ->
-    packed GGUF passthrough, genuine ``IntxUnpackedToInt8Tensor`` -> int8 passthrough.
+    packed GGUF passthrough, genuine ``IntxUnpackedToInt8Tensor`` -> int8 passthrough,
+    NVFP4 -> ``CudaNVFP4Tensor``.
     """
     from executorch.backends.cuda.coalesced_int4_tensor import CudaCoalescedInt4Tensor
     from executorch.backends.cuda.dp4a_planar_int5_tensor import (
@@ -68,9 +85,12 @@ def pack_linear_for_cuda(module: nn.Module, weights: dict[str, torch.Tensor]) ->
     )
     from executorch.extension.llm.export.gguf import ExportableGGUFTensor
     from executorch.extension.llm.export.int4 import ExportableInt4Tensor
+
     from torchao.quantization import IntxUnpackedToInt8Tensor
 
     w = weights["weight"]
+    if _pack_nvfp4(module, w):
+        return
     if isinstance(w, ExportableInt4Tensor):
         # Canonical portable int4 (what load_checkpoint produces by default).
         # CudaCoalescedInt4Tensor reuses the nibble-packed qdata untouched and
@@ -121,20 +141,23 @@ def pack_linear_for_cuda(module: nn.Module, weights: dict[str, torch.Tensor]) ->
 def pack_embedding_for_cuda(
     module: nn.Module, weights: dict[str, torch.Tensor]
 ) -> None:
-    """Convert an ``nn.Embedding``'s quantized weight to gatherable int8, in place.
+    """Convert an ``nn.Embedding``'s quantized weight to a gatherable layout, in place.
 
     A GGUF ``ExportableGGUFTensor`` (Q4_K/Q6_K, e.g. the tied token embedding)
     is decoded to a gatherable int8 ``IntxUnpackedToInt8Tensor`` -- the packed
     int4/int6 matmul layouts can't gather, and the lossless int8 decode halves
     the footprint vs bf16. A genuine int8 ``IntxUnpackedToInt8Tensor`` (the
-    safetensors int8 embedding) is assigned unchanged. INT4 is unsupported (no
-    int4 embedding op).
+    safetensors int8 embedding) is assigned unchanged, and NVFP4 becomes a
+    ``CudaNVFP4Tensor``. INT4 is unsupported (no int4 embedding op).
     """
     from executorch.extension.llm.export.gguf import ExportableGGUFTensor
     from executorch.extension.llm.export.int4 import ExportableInt4Tensor
+
     from torchao.quantization.quantize_.workflows.int4.int4_tensor import Int4Tensor
 
     w = weights["weight"]
+    if _pack_nvfp4(module, w):
+        return
     if isinstance(w, ExportableGGUFTensor):
         w = w.to_intx_unpacked_to_int8_tensor(scale_dtype=torch.bfloat16)
     elif isinstance(w, (Int4Tensor, ExportableInt4Tensor)):
