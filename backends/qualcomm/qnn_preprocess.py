@@ -184,9 +184,11 @@ class QnnBackend(BackendDetails):
                 {DEFAULT_GRAPH_NAME: [compile_specs]},
             )[DEFAULT_GRAPH_NAME][0]
         qnn_manager = get_current_qnn_manager(compile_specs)
-        partition_index = _get_partition_index(edge_program)
-        init_result = qnn_manager.InitContext([DEFAULT_GRAPH_NAME], partition_index)
         try:
+            partition_index = _get_partition_index(edge_program)
+            init_result = qnn_manager.InitContext(
+                [DEFAULT_GRAPH_NAME], partition_index
+            )
             if init_result.value != 0:
                 raise RuntimeError(
                     f"Failed to initialize QNN context: {init_result.value}"

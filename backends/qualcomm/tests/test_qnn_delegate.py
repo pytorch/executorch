@@ -13748,6 +13748,10 @@ class TestQNNFcb(TestQNN):
                 return_value=manager,
             ),
             patch.object(QnnBackend, "_build_op_wrappers", return_value=[op_wrapper]),
+            patch(
+                "executorch.backends.qualcomm.qnn_preprocess._get_partition_index",
+                return_value=0,
+            ),
         ):
             return QnnBackend.preprocess(Mock(), self._scalar_specs())
 

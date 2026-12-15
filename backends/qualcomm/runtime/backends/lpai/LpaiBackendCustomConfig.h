@@ -41,7 +41,7 @@ class LpaiBackendCustomConfig {
       lpai_backend_config_;
   const SocInfo* soc_info_;
   const QnnExecuTorchLpaiBackendOptions* lpai_options_;
-  const std::string& custom_prepare_config_file_;
+  std::string custom_prepare_config_file_;
 
   std::vector<std::unique_ptr<QnnLpaiBackend_CustomConfigHwInfo_t>>
       lpai_hw_info_;
