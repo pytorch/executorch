@@ -1107,13 +1107,7 @@ void GraphBuilder::lower_compare(const Node& node, Comparison comparison) {
 
 // Sets `id` to `result` in the value's declared type. Bools stay 0/1 floats.
 void GraphBuilder::set_as_output_type(ValueId id, TensorRef result) {
-  const TensorMeta& meta = method_.graph.value(id).tensor_meta();
-  if (meta.dtype != ScalarType::Bool) {
-    const ggml_type type = compute_type(meta);
-    if (result.tensor->type != type) {
-      result.tensor = ggml_cast(instance_.context.get(), result.tensor, type);
-    }
-  }
+  result.tensor = in_output_type(id, result.tensor);
   set(id, std::move(result));
 }
 
@@ -1329,6 +1323,50 @@ void GraphBuilder::lower_full(
   ggml_tensor* result = ggml_fill(
       ctx, new_tensor(ctx, GGML_TYPE_F32, sizes), static_cast<float>(value));
   set_as_output_type(ids.front(), TensorRef{result, sizes});
+}
+
+// The functional form of copy_: src broadcast to self's shape, in self's
+// dtype. Bools are carried as 0/1 floats, so only a bool src fills one, and an
+// integer src must be exact in F32.
+void GraphBuilder::lower_functional_copy(const Node& node) {
+  const TensorRef self = tensor_arg(node, "self", 0);
+  const ValueId src_id = tensor_arg_id(node, "src", 1);
+  const TensorRef src = tensor(src_id);
+  const ValueId id = output_ids(node).at(0);
+  const ScalarType dtype = method_.graph.value(id).tensor_meta().dtype;
+  const ScalarType src_dtype = method_.graph.value(src_id).tensor_meta().dtype;
+  if (dtype == ScalarType::Bool && src_dtype != ScalarType::Bool) {
+    throw std::runtime_error("ggml: copy into a bool tensor needs a bool src");
+  }
+  if (broadcast_shape(src.sizes, self.sizes) != self.sizes) {
+    throw std::runtime_error("ggml: copy's src does not broadcast to self");
+  }
+  if (dtype == ScalarType::Long && !is_integer(src_dtype) &&
+      src_dtype != ScalarType::Bool) {
+    if (written_values_.contains(src_id)) {
+      throw std::runtime_error(
+          "ggml: cannot bound a floating copy source modified in place");
+    }
+    instance_.float_to_long_sources.insert(src_id);
+  } else if (is_integer(dtype)) {
+    require_exact_integers(src_id, "copy's src", /*defer_to_host=*/true);
+  }
+  set(id,
+      TensorRef{
+          materialize(in_output_type(id, broadcast_f32(src, self.sizes))),
+          self.sizes});
+}
+
+// `result` in value `id`'s declared type. Bools stay 0/1 floats.
+ggml_tensor* GraphBuilder::in_output_type(ValueId id, ggml_tensor* result) {
+  const TensorMeta& meta = method_.graph.value(id).tensor_meta();
+  if (meta.dtype == ScalarType::Bool) {
+    return result;
+  }
+  const ggml_type type = compute_type(meta);
+  return result->type == type
+      ? result
+      : ggml_cast(instance_.context.get(), result, type);
 }
 
 } // namespace ptn::ggml_detail
