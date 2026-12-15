@@ -286,7 +286,10 @@ async def _chat_response(app, request, req):
             )
             transferred = True
             return response
-        return JSONResponse(result.model_dump(exclude_none=True))
+        body = result.model_dump(exclude_none=True)
+        for choice in body["choices"]:
+            choice["message"].setdefault("content", None)
+        return JSONResponse(body)
     except ClientDisconnect:
         state = "cancelled"
         return Response(status_code=499)
