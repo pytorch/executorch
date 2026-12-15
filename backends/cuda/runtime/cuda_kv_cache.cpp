@@ -890,7 +890,9 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
 // pitch in its fifth field. Row = the position, or position % rows on a ring
 // layer. Attention reads only its own column, bounded by its own length.
 // The last column is scratch,
-// written by static-width padding and never read.
+// written by static-width padding and never read. A program exported before
+// seq_info carried the pitch declares four fields and addresses every column
+// at the declared width, so its cache allocates them all and never resizes.
 //
 // The neutral SequenceCache plans each sequence: admission against its
 // capacity, ring limits, and rewind floors. The pool owns the bytes; rows grow
@@ -912,6 +914,7 @@ constexpr char kSeqInfoFqn[] = "__et_offgraph_kv_seq_info";
 constexpr size_t kSeqColsBuffer = 0;
 constexpr size_t kSeqInfoBuffer = 1;
 constexpr int kSequenceInfoFields = 5;
+constexpr int kFixedWidthSequenceInfoFields = 4;
 
 // One owner column and the scratch column.
 constexpr int kInitialSequenceColumns = 2;
@@ -1149,6 +1152,23 @@ class CudaBatchedSequenceCache final : public cache::Cache,
 
   runtime::Result<bool> note_handle(CudaDelegateHandle* handle) override {
     std::lock_guard<std::mutex> guard(mutex_);
+    const auto info = handle->offgraph_kv_sizes.find(kSeqInfoFqn);
+    if (info_fields_ != kFixedWidthSequenceInfoFields &&
+        info != handle->offgraph_kv_sizes.end() &&
+        info->second ==
+            std::vector<int64_t>{
+                max_segments_, kFixedWidthSequenceInfoFields}) {
+      Error fixed = pool_.set_side_buffer_sizes(kSeqInfoBuffer, info->second);
+      if (fixed == Error::Ok) {
+        fixed =
+            resize_columns(max_seqs_ + 1, max_seqs_ + 1, cudaStreamPerThread);
+      }
+      if (fixed != Error::Ok) {
+        error_ = fixed;
+        return fixed;
+      }
+      info_fields_ = kFixedWidthSequenceInfoFields;
+    }
     auto serves = pool_.note_handle(handle);
     if (!serves.ok()) {
       error_ = serves.error();
@@ -1253,8 +1273,9 @@ class CudaBatchedSequenceCache final : public cache::Cache,
       }
     });
     // First allocation may fall back to the width needed by live owners and
-    // scratch.
-    int min_columns = 0;
+    // scratch, unless the program addresses every declared column.
+    int min_columns =
+        info_fields_ == kFixedWidthSequenceInfoFields ? columns_ : 0;
     for (const auto& [seq_id, sequence] : seqs_) {
       min_columns = std::max(min_columns, sequence.column + 2);
     }
@@ -1268,21 +1289,22 @@ class CudaBatchedSequenceCache final : public cache::Cache,
 
     ET_CHECK_OK_OR_RETURN_ERROR(reserve_staging(
         static_cast<size_t>(max_write_) * sizeof(int64_t) +
-        static_cast<size_t>(max_segments_) * kSequenceInfoFields *
-            sizeof(int32_t)));
+        static_cast<size_t>(max_segments_) * info_fields_ * sizeof(int32_t)));
     auto* cols = reinterpret_cast<int64_t*>(staging_);
     auto* info = reinterpret_cast<int32_t*>(cols + max_write_);
     std::fill(cols, cols + write_length, static_cast<int64_t>(columns_ - 1));
-    std::fill(info, info + max_segments_ * kSequenceInfoFields, 0);
-    for (int index = 0; index < max_segments_; ++index) {
-      info[index * kSequenceInfoFields + 4] = columns_;
+    std::fill(info, info + max_segments_ * info_fields_, 0);
+    if (info_fields_ == kSequenceInfoFields) {
+      for (int index = 0; index < max_segments_; ++index) {
+        info[index * kSequenceInfoFields + 4] = columns_;
+      }
     }
     int q_start = 0;
     for (size_t index = 0; index < runs.size(); ++index) {
       const Run& run = runs[index];
       const int column = seqs_.at(run.seq_id).column;
       std::fill(cols + run.start, cols + run.start + run.length, column);
-      int32_t* row = info + index * kSequenceInfoFields;
+      int32_t* row = info + index * info_fields_;
       const int end = next[run.seq_id] + run.length;
       next[run.seq_id] = end;
       // A draft queries only each owner's block, packed owner by owner.
@@ -1407,6 +1429,9 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   Error compact_columns(int spare_columns, std::chrono::milliseconds quiet_for)
       override {
     std::lock_guard<std::mutex> guard(mutex_);
+    if (info_fields_ == kFixedWidthSequenceInfoFields) {
+      return Error::NotSupported;
+    }
     ET_CHECK_OR_RETURN_ERROR(
         !poisoned_ && !inflight_width_ && pending_owners_.empty(),
         InvalidState,
@@ -1640,7 +1665,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
           std::tuple{
               kSeqInfoBuffer,
               cols_bytes,
-              static_cast<size_t>(max_segments_) * kSequenceInfoFields *
+              static_cast<size_t>(max_segments_) * info_fields_ *
                   sizeof(int32_t)}}) {
       const cudaError_t error = cudaMemcpyAsync(
           pool_.side_buffer(index),
@@ -1719,6 +1744,8 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   const int max_segments_;
   const std::optional<int> dflash_block_size_;
   int columns_;
+  // Fields per seq_info row the program was compiled with.
+  int info_fields_{kSequenceInfoFields};
   // set_max_growth_columns(): the widest physical width growth aims for.
   int max_growth_columns_{std::numeric_limits<int>::max()};
   int64_t inflight_width_{0};
@@ -2001,7 +2028,11 @@ std::optional<int32_t> admit_first_of_pair(
       second.allocated_bytes / second.physical_columns;
   int64_t width = spare;
   while (width >= required(first)) {
-    const int64_t bytes = second_column * width - first.allocated_bytes;
+    // A second cache already this wide, such as one at its declared width,
+    // does not grow.
+    const int64_t bytes = second.physical_columns >= width
+        ? 0
+        : second_column * width - first.allocated_bytes;
     std::optional<SharedPoolHold> hold;
     if (bytes > 0) {
       hold.emplace(bytes, device);
