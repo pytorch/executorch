@@ -4,7 +4,6 @@
 # LICENSE file in the root directory of this source tree.
 """Unit-scale metadata and native GEMV equivalence through serialized export."""
 
-import contextlib
 import tempfile
 from pathlib import Path
 
@@ -13,11 +12,10 @@ import torch
 import torch.nn.functional as F
 from executorch.backends.cuda.autotune.launch_params import clear_launch_param_cache
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
-    _has_native_fp4,
-    _MODE_STRIDE,
-)
 from executorch.backends.cuda.tests.nvfp4_test_utils import portable_weight as weight
+from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _has_native_fp4_conversion as _has_native_fp4,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +55,7 @@ def test_unit_scale_gemv_bitwise_same_tile(dtype, half2, row_pts, split):
             q,
             s,
             pts,
+            pts,
             output,
             m,
             n,
@@ -94,11 +93,8 @@ class UnitLinear(torch.nn.Module):
 
 
 @CUDA
-@pytest.mark.parametrize("mode", ["auto", "w4a16"])
-def test_unit_scale_linear_pte(mode, monkeypatch):
-    if mode == "auto" and not _has_native_fp4():
-        pytest.skip("native FP4 required")
-    import executorch.backends.cuda.cuda_backend as cuda_backend
+@pytest.mark.parametrize("act", ["nvfp4", "bf16"])
+def test_unit_scale_linear_pte(act, monkeypatch):
     import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
     from executorch.backends.cuda.cuda_backend import CudaBackend
     from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
@@ -107,15 +103,7 @@ def test_unit_scale_linear_pte(mode, monkeypatch):
     from executorch.runtime import Runtime
 
     observed = []
-    picks = []
     original = kernels.launch_nvfp4_kernel
-    original_context = cuda_backend.autotune_launch_params
-
-    @contextlib.contextmanager
-    def capture_tuning(*args, **kwargs):
-        with original_context(*args, **kwargs) as stats:
-            yield stats
-        picks.extend(stats.picks)
 
     def capture(kernel, *args, **kwargs):
         if kernel is kernels._gemv:
@@ -125,9 +113,8 @@ def test_unit_scale_linear_pte(mode, monkeypatch):
         return original(kernel, *args, **kwargs)
 
     monkeypatch.setattr(kernels, "launch_nvfp4_kernel", capture)
-    monkeypatch.setattr(cuda_backend, "autotune_launch_params", capture_tuning)
-    monkeypatch.setenv("ET_CUDA_NVFP4_ACT", mode)
     model = UnitLinear().eval()
+    model.weight = model.weight.with_act_dtype(act)
     x = torch.randn(1, 192, dtype=torch.bfloat16)
     exported = torch.export.export(model, (x,), strict=True)
     lowered = to_edge_transform_and_lower(
@@ -137,7 +124,8 @@ def test_unit_scale_linear_pte(mode, monkeypatch):
         ],
         compile_config=EdgeCompileConfig(_check_ir_validity=False),
     ).to_executorch()
-    assert observed and all(observed)
+    # NVFP4 decode may run the native NVFP4 GEMM or the dp4a GEMV instead.
+    assert all(observed) and (bool(observed) or act == "nvfp4")
     with tempfile.TemporaryDirectory() as folder:
         pte = Path(folder) / "unit.pte"
         with pte.open("wb") as output:
@@ -155,12 +143,7 @@ def test_unit_scale_linear_pte(mode, monkeypatch):
             .load_method("forward")
         )
         actual = method.execute([x])[0].cpu()
-    selected = "w4a16"
-    if mode == "auto":
-        mode_picks = [pick for pick in picks if pick.param == "mode_split"]
-        assert len(mode_picks) == 1
-        selected = "w4a4" if mode_picks[0].choice // _MODE_STRIDE else "w4a16"
-    if selected == "w4a4":
+    if act == "nvfp4":
         q, s, g = kernels.nvfp4_quantize_activation(x.cuda())
         quantized = (
             CudaNVFP4Tensor(

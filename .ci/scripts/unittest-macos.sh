@@ -32,10 +32,6 @@ ${CONDA_RUN} --no-capture-output \
 .ci/scripts/setup-macos.sh "$@"
 
 if [[ "$BUILD_TOOL" == "cmake" ]]; then
-    # Install llama3_2_vision dependencies.
-    PYTHON_EXECUTABLE=python \
-    ${CONDA_RUN} --no-capture-output \
-
     .ci/scripts/unittest-macos-cmake.sh
 elif [[ "$BUILD_TOOL" == "buck2" ]]; then
     .ci/scripts/unittest-buck2.sh

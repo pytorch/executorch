@@ -12,11 +12,13 @@
 DECLARE_string(kv_dtype);
 
 DEFINE_bool(
-    allow_activation_quant_for_weight_only,
-    true,
-    "Run matmuls of weight-only quantized weights, such as GGUF k-quants, "
-    "with ggml's quantized activations, as llama.cpp does; false dequantizes "
-    "those weights to F32 and runs them without, for debugging.");
+    dequantize_weight_only_for_testing,
+    false,
+    "Testing only. Default: matmuls of weight-only quantized weights, such as "
+    "GGUF k-quants, run with ggml's quantized activations, as llama.cpp does. "
+    "Set: those weights load dequantized to F32, about 4-12x their packed "
+    "size by type, and run without. Ops: linear and expert gathers over such "
+    "weights.");
 
 int main(int argc, char** argv) {
   gflags::SetUsageMessage(
@@ -25,8 +27,8 @@ int main(int argc, char** argv) {
   ptn::register_ggml_cache_builders();
   ptn::GgmlEngineOptions options = ptn::ggml_engine_options_from_flags();
   options.f32_gpu_kv_cache_for_testing = FLAGS_kv_dtype == "fp32";
-  options.allow_activation_quant_for_weight_only =
-      FLAGS_allow_activation_quant_for_weight_only;
+  options.dequantize_weight_only_for_testing =
+      FLAGS_dequantize_weight_only_for_testing;
   return ptn::run_llm(
       [options] { return ptn::GgmlEngineHost::create(options); },
       ptn::kGgmlCacheBackendId,

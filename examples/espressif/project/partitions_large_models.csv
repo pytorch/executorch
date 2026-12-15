@@ -1,0 +1,8 @@
+# ESP-IDF partition table for large-model tests on 8 MB flash.
+# A 5 MB app and 2 MB SPIFFS partition, without OTA slots.
+# The partition table remains at 0xC000 for the ESP32-P4 bootloader.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x10000,  0x6000,
+phy_init, data, phy,     ,         0x1000,
+factory,  app,  factory, 0x20000,  0x500000,
+storage,  data, spiffs,  ,         0x200000,
