@@ -23,7 +23,7 @@ layout(std430) buffer;
 ${layout_declare_tensor(B, "w", "concat_offset", DTYPE, "buffer")}
 
 $for i in range(NUM_INPUTS):
-  ${layout_declare_ubo(B, "ivec4", "in" + str(i+1) + "_sizes")}
+  ${layout_declare_ubo(B, "BufferMetadata" if INPUT_STORAGE == "buffer" else "TextureMetadata", "inp" + str(i))}
 
 ${layout_declare_spec_const(C, "int", "concat_dim", "0")}
 
@@ -40,7 +40,7 @@ void main() {
   // Sum up the sizes along the concat dimension for all input tensors
   int total_size = 0;
   $for i in range(NUM_INPUTS):
-    total_size += safe_idx(in${i+1}_sizes, concat_dim);
+    total_size += int(size_at(inp${i}, concat_dim));
 
   // Add to the current offset
   concat_offset[0] += T(total_size);

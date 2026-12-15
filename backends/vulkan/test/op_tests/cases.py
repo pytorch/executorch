@@ -1816,7 +1816,20 @@ def get_cat_inputs():
     ]
     test_suite.data_gen = "make_seq_tensor"
     test_suite.dtypes = ["at::kFloat"]
-    return test_suite
+    highdim = VkTestSuite(
+        [
+            ([(2, 3, 4, 2, 5), (1, 3, 4, 2, 5)] * 2, 0),
+            ([(2, 3, 4, 2, 5), (2, 3, 1, 2, 5)] * 2, 2),
+            ([(2, 3, 2, 4, 3, 5), (1, 3, 2, 4, 3, 5)] * 2, -6),
+            ([(2, 3, 2, 4, 3, 5), (2, 3, 2, 4, 2, 5)] * 2, -2),
+        ]
+    )
+    highdim.layouts = test_suite.layouts
+    highdim.storage_types = ["utils::kBuffer"]
+    highdim.data_gen = test_suite.data_gen
+    highdim.dtypes = test_suite.dtypes
+    highdim.test_name_suffix = "highdim"
+    return [test_suite, highdim]
 
 
 @register_test_suite("aten.split_with_sizes_copy.default")
@@ -2064,6 +2077,7 @@ def get_unary_ops_inputs():
     [
         "aten.relu.default",
         "aten.sigmoid.default",
+        "aten.silu.default",
         "aten.tanh.default",
         "aten.abs.default",
     ]

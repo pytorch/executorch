@@ -235,6 +235,32 @@ TEST(ValidationTest, ValidateMethodConstants_MatchingBinding_Succeeds) {
   EXPECT_NO_THROW(validate_method_constants(method, package));
 }
 
+TEST(ValidationTest, BufferMutationRequiresABufferBinding) {
+  Method method = make_op_method();
+  method.graph.values[0].role = ValueRole::Buffer;
+  method.data_bindings[0].role = ValueRole::Buffer;
+  method.output_specs = {{OutputKind::BufferMutation, 0}};
+  const Package package = make_package();
+  EXPECT_NO_THROW(validate_method_constants(method, package));
+  method.data_bindings.clear();
+  EXPECT_THROW(validate_method_constants(method, package), std::runtime_error);
+}
+
+TEST(ValidationTest, BufferMutationTargetsMustBeUnique) {
+  Method method = make_op_method();
+  method.graph.values[0].role = ValueRole::Buffer;
+  method.data_bindings[0].role = ValueRole::Buffer;
+  method.data_bindings[0].mutated = true;
+  method.graph.output_ids.push_back(1);
+  method.graph.nodes.back().inputs.push_back({"", TensorArg{1}});
+  method.graph.rebuild_def_use();
+  method.output_specs = {{OutputKind::BufferMutation, 0}, {}};
+  const Package package = make_package();
+  EXPECT_NO_THROW(validate_method_constants(method, package));
+  method.output_specs[1] = {OutputKind::BufferMutation, 0};
+  EXPECT_THROW(validate_method_constants(method, package), std::runtime_error);
+}
+
 TEST(ValidationTest, ValidateMethodConstants_MissingBinding_Throws) {
   const Package package = make_package();
   Method method = make_method();
