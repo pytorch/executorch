@@ -34,12 +34,12 @@ _DEFAULT_BACKENDS = [
 ]
 
 
-def _build_compile_specs() -> dict:
+def _build_compile_specs(use_fp16=True) -> dict:
     backend_compiler_info = [
         (
             QnnExecuTorchBackendType.kHtpBackend,
             generate_htp_compiler_spec,
-            {"use_fp16": True},
+            {"use_fp16": use_fp16},
         ),
         (QnnExecuTorchBackendType.kGpuBackend, generate_gpu_compiler_spec, {}),
         (QnnExecuTorchBackendType.kLpaiBackend, generate_lpai_compiler_spec, {}),
@@ -76,7 +76,12 @@ def pass_pipeline():
 @pytest.fixture(scope="session")
 def compile_specs():
     # If QNN version does not support the backend, it will skip. E.g. LPAI with older QNN version.
-    return lambda backend_type: _COMPILE_SPEC_MAP.get(backend_type)
+    @lru_cache()
+    def _build(backend_type, use_fp16=True):
+        specs = _COMPILE_SPEC_MAP if use_fp16 else _build_compile_specs(use_fp16=False)
+        return specs.get(backend_type)
+
+    return _build
 
 
 @pytest.fixture(scope="session")

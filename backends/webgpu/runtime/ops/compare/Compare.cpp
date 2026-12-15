@@ -132,7 +132,7 @@ void compare_impl(
     CompareParams p = {};
     p.num_elements = static_cast<uint32_t>(n);
     p.op = op;
-    wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+    g.write_params(params_buf, 0, &p, sizeof(p));
     const utils::WgCount wgc = utils::compute_2d_workgroup_count(
         g.device(), static_cast<uint32_t>((n + 3u) / 4u), wg_size, "compare");
     g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

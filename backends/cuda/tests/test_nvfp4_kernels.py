@@ -15,6 +15,8 @@ from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.tests.nvfp4_test_utils import (
     dynamic_rows,
     shards,
+    split_k_scale_accumulator,
+    split_k_scale_case,
     static_scale as act_scale,
     sweep,
     weight,
@@ -23,30 +25,23 @@ from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as kern
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _has_native_e4m3,
     _has_native_fp4_conversion,
+    nvfp4_bf16_decode,
+    nvfp4_bf16_gemm,
     nvfp4_embedding,
-    nvfp4_gemv,
+    nvfp4_nvfp4_gemm,
     nvfp4_quantize_activation,
-    nvfp4_w4a16,
-    nvfp4_w4a4,
+    SPLIT_K_CANDIDATES,
 )
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA required",
 )
-# The activation quantizer only feeds native W4A4 and rounds through FP8 E4M3.
-native_e4m3 = pytest.mark.skipif(
-    not _has_native_e4m3(), reason="native E4M3 (SM89+) required"
-)
 
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    for name in (
-        "ET_CUDA_NVFP4_ACT",
-        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
-        "ET_CUDA_NVFP4_PREFILL_IMPL",
-    ):
+    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_PREFILL_IMPL"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -58,65 +53,75 @@ def test_w4a16(m, n, k):
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
     actual = (
-        nvfp4_gemv(x, w.qdata, w.scale, w.per_tensor_scale, split_k=4)
+        nvfp4_bf16_decode(x, w.qdata, w.scale, w.per_tensor_scale, split_k=4)
         if m <= 4
-        else nvfp4_w4a16(x, w.qdata, w.scale, w.per_tensor_scale)
+        else nvfp4_bf16_gemm(x, w.qdata, w.scale, w.per_tensor_scale)
     )
     torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.015)
 
 
 def use_quantizer(monkeypatch, software):
-    # The fused quantizer needs native FP4 (SM120); the software one runs
-    # wherever E4M3 encodes natively (SM89+).
+    # Native E2M1 encoding needs SM120 and native E4M3 SM89; "e2m1" forces the
+    # software E2M1 rounding, "all" also the software E4M3 encode and decode.
     if software:
         monkeypatch.setattr(kernels, "_has_native_fp4_conversion", lambda: False)
-    elif not _has_native_fp4_conversion():
-        pytest.skip("the fused quantizer needs native FP4")
+    if software == "all":
+        monkeypatch.setattr(kernels, "_has_native_e4m3", lambda: False)
+    if not software and not _has_native_fp4_conversion():
+        pytest.skip("the native quantizer needs native FP4")
 
 
-@native_e4m3
-@pytest.mark.parametrize("software", [False, True])
+@pytest.mark.parametrize("software", [False, "e2m1", "all"])
 @pytest.mark.parametrize("static", [None, 0.001])
 def test_activation_reference(static, software, monkeypatch):
+    from executorch.backends.cuda.nvfp4_tensor import (
+        nvfp4_quantize_activation_reference,
+    )
+
     use_quantizer(monkeypatch, software)
     torch.manual_seed(123)
     x = torch.randn(7, 192, device="cuda", dtype=torch.bfloat16)
     x[0] = 0
+    x[1, ::3] = -0.0
     q, s, g = nvfp4_quantize_activation(x, act_scale(static))
-    # Independently choose global/block scales and nearest E2M1 codes.
-    x32 = x.float()
-    rg = (
-        torch.full((7,), static, device="cuda")
+    one = torch.ones(7, device="cuda")
+    gs = (
+        one / torch.full_like(one, static)
         if static
-        else x32.abs().amax(1) / (448 * 6)
+        else (one / x.float().abs().amax(1).clamp_min(1e-12)) * 2688.0
     )
-    rg = torch.where(rg > 0, rg, 1.0)
-    # The kernels' E4M3 conversion saturates to 448 (0x7E).
-    rs = (
-        (x32.reshape(7, -1, 16).abs().amax(2) / (6 * rg[:, None]))
-        .clamp(max=448)
-        .to(torch.float8_e4m3fn)
-    )
-    torch.testing.assert_close(g, rg, rtol=1e-6, atol=1e-9)
-    assert torch.equal(s, rs.view(torch.uint8))
+    assert torch.equal(g, one / gs)
     if static:
         assert (s == 0x7E).any()
-    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cuda")
-    normalized = x32.reshape(7, -1, 16) / torch.where(
-        rs.float()[:, :, None] > 0, rs.float()[:, :, None] * rg[:, None, None], 1.0
-    )
-    errs = (normalized.abs()[:, :, :, None] - lut).abs()
-    # Resolve ties to even code.
-    best = errs.amin(-1, keepdim=True)
-    even = torch.tensor([0, 2, 4, 6, 1, 3, 5, 7], device="cuda")
-    ref = even[(errs[..., even] == best).to(torch.int64).argmax(-1)]
-    ref = (ref | ((normalized < 0).long() << 3)).reshape(7, 192).to(torch.uint8)
-    unpack = torch.stack([q & 15, q >> 4], dim=-1).reshape(7, 192)
-    assert torch.equal(unpack, ref)
+    # The zero row has zero block scales and +0 codes.
+    assert (s[0] == 0).all() and (q[0] == 0).all()
+    for actual, expected in zip(
+        (q, s, g), nvfp4_quantize_activation_reference(x, act_scale(static))
+    ):
+        assert torch.equal(actual, expected)
 
 
-@native_e4m3
-@pytest.mark.parametrize("software", [False, True])
+@pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize("software", [False, "e2m1", "all"])
+def test_activation_block_scale_tie(software, training, monkeypatch):
+    # 3.125 * float32(1/6) * 768 is 400.00003 -> 416 (0x7D), the default
+    # (fake-quant reference) order; (3.125 * 768) * float32(1/6) is 400
+    # exactly, an E4M3 tie that rounds to even, 384 (0x7C), the training
+    # convention. 1 / float32(1/768) is exactly 768.
+    use_quantizer(monkeypatch, software)
+    monkeypatch.setattr(kernels, "nvfp4_training_scale_convention", lambda: training)
+    x = torch.full((1, 32), 0.5, device="cuda", dtype=torch.bfloat16)
+    x[0, 0] = 3.125
+    static = act_scale(1 / 768)
+    q, s, g = nvfp4_quantize_activation(x, static)
+    assert s[0, 0].item() == (0x7C if training else 0x7D)
+    # 3.125 * 768 / 384 = 6.25 saturates to 6 (code 7), 0.5 * 2 = 1 (code 2);
+    # 3.125 * 768 / 416 = 5.77 -> 6, 0.5 * 768 / 416 = 0.92 -> 1 (code 2).
+    assert (q[0, 0] & 15).item() == 7 and (q[0, 0] >> 4).item() == 2
+    assert g.item() == torch.tensor(1 / 768).item()
+
+
+@pytest.mark.parametrize("software", [False, "e2m1", "all"])
 def test_activation_rounding_boundaries(software, monkeypatch):
     use_quantizer(monkeypatch, software)
     # Every E2M1 midpoint, both signs; exact global/block scales make the
@@ -130,6 +135,7 @@ def test_activation_rounding_boundaries(software, monkeypatch):
     q, s, g = nvfp4_quantize_activation(x, act_scale(1.0))
     actual = torch.stack((q & 15, q >> 4), dim=-1).reshape(2, 16)
     expected = torch.tensor(
+        # A zero block has a zero scale: +0 codes for -0 too, as the reference.
         [[0, 2, 2, 4, 4, 6, 6, 7, 8, 10, 10, 12, 12, 14, 14, 15], [0] * 16],
         device="cuda",
         dtype=torch.uint8,
@@ -151,6 +157,7 @@ def test_fused_and_software_quantizers_match(monkeypatch):
         fused = nvfp4_quantize_activation(x, static)
         with monkeypatch.context() as patch:
             patch.setattr(kernels, "_has_native_fp4_conversion", lambda: False)
+            patch.setattr(kernels, "_has_native_e4m3", lambda: False)
             software = nvfp4_quantize_activation(x, static)
         for a, b in zip(fused, software):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
@@ -167,7 +174,7 @@ def test_native_w4a4(m, n, k):
     expected = ((aw.dequantize() * g[:, None]) @ w.dequantize(torch.float32).T).to(
         x.dtype
     )
-    actual = nvfp4_w4a4(x, w.qdata, w.scale, w.per_tensor_scale)
+    actual = nvfp4_nvfp4_gemm(x, w.qdata, w.scale, w.per_tensor_scale)
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.02)
 
 
@@ -188,7 +195,7 @@ def test_w4a4_row_scale_static_scale_and_output_dtype(static, split_k):
     assert w.per_tensor_scale.numel() == w.shape[0]
     x = torch.randn(17, 512, device="cuda", dtype=torch.bfloat16)
     static_scale = act_scale(static)
-    actual = nvfp4_w4a4(
+    actual = nvfp4_nvfp4_gemm(
         x,
         w.qdata,
         w.scale,
@@ -209,10 +216,10 @@ def test_w4a4_autotuned_split_k():
     x = torch.randn(17, 2176, device="cuda", dtype=torch.bfloat16)
     clear_launch_param_cache()
     with autotune_launch_params() as stats:
-        actual = nvfp4_w4a4(x, w.qdata, w.scale, w.per_tensor_scale)
+        actual = nvfp4_nvfp4_gemm(x, w.qdata, w.scale, w.per_tensor_scale)
     picks = [pick for pick in stats.picks if pick.param == "split_k"]
     assert len(picks) == 1 and len(picks[0].times_us) > 1
-    expected = nvfp4_w4a4(x, w.qdata, w.scale, w.per_tensor_scale, split_k=1)
+    expected = nvfp4_nvfp4_gemm(x, w.qdata, w.scale, w.per_tensor_scale, split_k=1)
     torch.testing.assert_close(actual, expected, rtol=0.025, atol=0.02)
 
 
@@ -227,13 +234,12 @@ def test_static_scales_share_one_tuning():
     tuned = set(kernels._fused_activation.cache)
     with autotune_launch_params() as stats:
         for value in (0.002, 0.003):
-            nvfp4_w4a4(x, w.qdata, w.scale, w.per_tensor_scale, act_scale(value))
+            nvfp4_nvfp4_gemm(x, w.qdata, w.scale, w.per_tensor_scale, act_scale(value))
     assert (stats.measured, stats.cache_hits) == (1, 1)
     # At most one new key: an earlier run in this process may have tuned it.
     assert len(set(kernels._fused_activation.cache) - tuned) <= 1
 
 
-@native_e4m3
 def test_static_scales_share_one_inductor_kernel():
     from torch._inductor.utils import run_and_get_code
 
@@ -245,8 +251,8 @@ def test_static_scales_share_one_inductor_kernel():
     compiled, code = run_and_get_code(
         torch.compile(quantize, fullgraph=True), x, *scales
     )
-    name = "_fused_activation" if _has_native_fp4_conversion() else "_row_scale"
-    assert len(re.findall(rf"\b{name}_\d+ = async_compile\.triton", code[0])) == 1
+    names = set(re.findall(r"\b_fused_activation_\d+\b", code[0]))
+    assert len(names) == 1, names
     for actual, expected in zip(compiled, quantize(x, *scales)):
         assert torch.equal(actual, expected)
 
@@ -264,7 +270,7 @@ def test_w4a4_unbounded_dynamic_m_tunes_only_split_1():
     x = dynamic_rows(mode, x, None)
     args = [mode.from_tensor(t) for t in (w.qdata, w.scale, w.per_tensor_scale)]
     with mode, autotune_launch_params() as stats:
-        nvfp4_w4a4(x, *args)
+        nvfp4_nvfp4_gemm(x, *args)
     (pick,) = [pick for pick in stats.picks if pick.param == "split_k"]
     assert pick.choice == 1 and set(pick.times_us) == {1}
 
@@ -280,7 +286,7 @@ def test_embedding_bias_dispatch(monkeypatch):
         torch.ops.aten.embedding.default(w, ids),
     ):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    monkeypatch.setenv("ET_CUDA_NVFP4_ACT", "w4a16")
+    w = w.with_act_dtype("bf16")
     x = torch.randn(2, 3, 192, device="cuda", dtype=torch.bfloat16)
     bias = torch.randn(97, device="cuda", dtype=torch.bfloat16)
     torch.testing.assert_close(
@@ -294,9 +300,8 @@ def test_embedding_bias_dispatch(monkeypatch):
 def test_fp32_prefill_output_policy(monkeypatch):
     import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
 
-    monkeypatch.setenv("ET_CUDA_NVFP4_ACT", "w4a16")
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32")
-    w = weight(97, 192)
+    w = weight(97, 192).with_act_dtype("bf16")
     for dtype in (torch.bfloat16, torch.float32):
         x = torch.randn(17, 192, device="cuda", dtype=dtype)
         out = torch.nn.functional.linear(x, w)
@@ -309,17 +314,38 @@ def test_fp32_prefill_output_policy(monkeypatch):
 
 
 @pytest.mark.parametrize("split_k", sweep([1, 2, 4, 8, 16, 32], [4, 32]))
-@pytest.mark.parametrize("mode", ["w4a4", "w4a16"])
+@pytest.mark.parametrize("mode", ["nvfp4", "bf16"])
 def test_gemm_split_k(mode, split_k):
-    if mode == "w4a4" and not _has_native_fp4_conversion():
-        pytest.skip("native FP4 required")
     k = 4224 if split_k == 32 else 2176
     w = weight(97, k)
     x = torch.randn(17, k, device="cuda", dtype=torch.bfloat16)
-    fn = nvfp4_w4a4 if mode == "w4a4" else nvfp4_w4a16
+    fn = nvfp4_nvfp4_gemm if mode == "nvfp4" else nvfp4_bf16_gemm
     expected = fn(x, w.qdata, w.scale, w.per_tensor_scale, split_k=1)
     actual = fn(x, w.qdata, w.scale, w.per_tensor_scale, split_k=split_k)
     torch.testing.assert_close(actual, expected, rtol=0.025, atol=0.02)
+
+
+@pytest.mark.parametrize("wide", [False, True])
+@pytest.mark.parametrize("k", [256, 4096])
+def test_w4a4_split_k_scale_order(k, wide):
+    # Unsplit and split-K launches must scale the accumulator alike, or the
+    # split count autotuning picks changes the output.
+    if not _has_native_fp4_conversion():
+        pytest.skip("native FP4 required")
+    x, w, static = split_k_scale_case(k, wide)
+    acc, g, pts = split_k_scale_accumulator(x, w, static)
+    expected = (acc * (g * pts)).to(torch.bfloat16)
+    assert torch.isfinite(expected).all()
+    if wide:
+        assert torch.isinf(acc * g * pts).all()
+    else:
+        assert not torch.equal((acc * g * pts).to(torch.bfloat16), expected)
+    for split in SPLIT_K_CANDIDATES:
+        if split <= triton.cdiv(k, 128):
+            actual = nvfp4_nvfp4_gemm(
+                x, w.qdata, w.scale, w.per_tensor_scale, static, split_k=split
+            )
+            assert torch.equal(actual, expected), split
 
 
 @pytest.mark.parametrize("m", sweep([1, 2, 4], [1, 4]))
@@ -329,7 +355,7 @@ def test_gemv_split_k(m, split_k):
     w = CudaNVFP4Tensor(w.qdata, w.scale, torch.tensor([0.37], device="cuda"))
     x = torch.randn(m, 2176, device="cuda", dtype=torch.bfloat16)
     expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
-    actual = nvfp4_gemv(x, w.qdata, w.scale, w.per_tensor_scale, split_k=split_k)
+    actual = nvfp4_bf16_decode(x, w.qdata, w.scale, w.per_tensor_scale, split_k=split_k)
     torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.015)
 
 
@@ -347,19 +373,46 @@ def pinned_weight(row_pts, unit_scale):
     return CudaNVFP4Tensor(w.qdata, w.scale, pts)
 
 
-# The autotuner picks the decode variant by timing; pin each one here.
-@pytest.mark.parametrize("unit_scale", [False, True])
-@pytest.mark.parametrize("row_pts", [False, True])
-@pytest.mark.parametrize("native,half2", [(False, False), (True, False), (True, True)])
-@pytest.mark.parametrize("split", [1, 2])
-def test_pinned_gemv_variants(native, half2, row_pts, unit_scale, split):
-    skip_unbuilt_variant(native)
-    if unit_scale and row_pts:
-        pytest.skip("unit_scale requires a scalar global scale")
-    w = pinned_weight(row_pts, unit_scale)
-    # K = 512 with BK = 256 gives both splits real work.
-    m, n, k = 3, w.shape[0], w.shape[1]
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+def one_hot(w, m):
+    """``m`` one-hot BF16 rows and the expected output: column j of row i is
+    ``w.dequantize()[j, col_i]`` exactly (one nonzero product per dot)."""
+    k = w.shape[1]
+    cols = torch.randperm(k, generator=torch.Generator().manual_seed(m))[:m]
+    x = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
+    x[torch.arange(m), cols.cuda()] = 1
+    return x, w.dequantize(torch.bfloat16)[:, cols.cuda()].T.contiguous()
+
+
+def lm_head_coefficient():
+    """``lm_head.weight[1, 65]`` of nvidia/Muse-Glimmer-30B-NVFP4: E2M1 6 x
+    E4M3 0x54 (12) x global scale 0.0014139811974018812. Decoded as value x
+    (block scale x global scale), as ``dequantize()`` and the vLLM/SGLang
+    decoders do, it is BF16 0.1015625; (value x block scale) x global scale
+    gives 0.10205078125. Returns the weight and a one-hot activation for it."""
+    q = torch.zeros(4, 256, device="cuda", dtype=torch.uint8)
+    q[1, 32] = 0x70
+    s = torch.full((4, 32), 0x54, device="cuda", dtype=torch.uint8)
+    w = CudaNVFP4Tensor(q, s, torch.tensor([0.0014139811974018812], device="cuda"))
+    x = torch.zeros(1, 512, device="cuda", dtype=torch.bfloat16)
+    x[0, 65] = 1
+    return w, x
+
+
+def test_lm_head_coefficient_decodes_like_dequantize():
+    w, x = lm_head_coefficient()
+    assert w.dequantize(torch.bfloat16)[1, 65].item() == 0.1015625
+    expected = torch.tensor([[0.0, 0.1015625, 0.0, 0.0]], device="cuda")
+    for split in (1, 2, 4):
+        for launch in (nvfp4_bf16_decode, nvfp4_bf16_gemm):
+            actual = launch(x, w.qdata, w.scale, w.per_tensor_scale, split_k=split)
+            assert torch.equal(actual.float(), expected), (launch, split)
+    ids = torch.tensor([1], device="cuda")
+    row = nvfp4_embedding(ids, w.qdata, w.scale, w.per_tensor_scale, torch.bfloat16)
+    assert row[0, 65].item() == 0.1015625
+
+
+def launch_pinned_gemv(x, w, native, half2, row_pts, unit_scale, split):
+    m, n, k = x.shape[0], w.shape[0], w.shape[1]
     y = torch.empty((m, n), device="cuda", dtype=x.dtype)
     partial = (
         torch.empty((split, m, n), device="cuda", dtype=torch.float32)
@@ -370,6 +423,7 @@ def test_pinned_gemv_variants(native, half2, row_pts, unit_scale, split):
         x,
         w.qdata,
         w.scale,
+        w.per_tensor_scale,
         w.per_tensor_scale,
         partial,
         m,
@@ -386,20 +440,33 @@ def test_pinned_gemv_variants(native, half2, row_pts, unit_scale, split):
     )
     if split > 1:
         kernels._reduce_partials[(triton.cdiv(m * n, 256),)](
-            partial, partial, partial, y, m, n, split, False, 256, ROW_PTS=False
+            partial, partial, partial, y, m, n, split, 0, 256, ROW_PTS=False
         )
-    expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
-    torch.testing.assert_close(y, expected, rtol=0.015, atol=0.015)
+    return y
 
 
-@pytest.mark.parametrize("split", [1, 2])
+# The autotuner picks the decode variant by timing; pin each one here.
+@pytest.mark.parametrize("unit_scale", [False, True])
 @pytest.mark.parametrize("row_pts", [False, True])
-@pytest.mark.parametrize("native", [False, True])
-def test_pinned_w4a16_variants(native, row_pts, split):
+@pytest.mark.parametrize("native,half2", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("split", [1, 2])
+def test_pinned_gemv_variants(native, half2, row_pts, unit_scale, split):
     skip_unbuilt_variant(native)
-    w = pinned_weight(row_pts, False)
-    m, n, k = 37, w.shape[0], w.shape[1]
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    if unit_scale and row_pts:
+        pytest.skip("unit_scale requires a scalar global scale")
+    w = pinned_weight(row_pts, unit_scale)
+    # K = 512 with BK = 256 gives both splits real work.
+    variant = (native, half2, row_pts, unit_scale, split)
+    x = torch.randn(3, w.shape[1], device="cuda", dtype=torch.bfloat16)
+    expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
+    actual = launch_pinned_gemv(x, w, *variant)
+    torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.015)
+    x, expected = one_hot(w, 3)
+    assert torch.equal(launch_pinned_gemv(x, w, *variant), expected)
+
+
+def launch_pinned_w4a16(x, w, native, row_pts, split):
+    m, n, k = x.shape[0], w.shape[0], w.shape[1]
     y = torch.empty((m, n), device="cuda", dtype=x.dtype)
     partial = (
         torch.empty((split, m, n), device="cuda", dtype=torch.float32)
@@ -410,6 +477,7 @@ def test_pinned_w4a16_variants(native, row_pts, split):
         x,
         w.qdata,
         w.scale,
+        w.per_tensor_scale,
         w.per_tensor_scale,
         partial,
         m,
@@ -426,10 +494,24 @@ def test_pinned_w4a16_variants(native, row_pts, split):
     )
     if split > 1:
         kernels._reduce_partials[(triton.cdiv(m * n, 256),)](
-            partial, w.per_tensor_scale, w.per_tensor_scale, y, m, n, split, False, 256
+            partial, w.per_tensor_scale, w.per_tensor_scale, y, m, n, split, 0, 256
         )
+    return y
+
+
+@pytest.mark.parametrize("split", [1, 2])
+@pytest.mark.parametrize("row_pts", [False, True])
+@pytest.mark.parametrize("native", [False, True])
+def test_pinned_w4a16_variants(native, row_pts, split):
+    skip_unbuilt_variant(native)
+    w = pinned_weight(row_pts, False)
+    variant = (native, row_pts, split)
+    x = torch.randn(37, w.shape[1], device="cuda", dtype=torch.bfloat16)
     expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
-    torch.testing.assert_close(y, expected, rtol=0.015, atol=0.015)
+    actual = launch_pinned_w4a16(x, w, *variant)
+    torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.015)
+    x, expected = one_hot(w, 37)
+    assert torch.equal(launch_pinned_w4a16(x, w, *variant), expected)
 
 
 @pytest.mark.parametrize("split_k", [1, 2])
@@ -440,7 +522,7 @@ def test_row_global_scale(m, split_k):
     assert w.per_tensor_scale.numel() == w.shape[0]
     x = torch.randn(m, 192, device="cuda", dtype=torch.bfloat16)
     expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
-    launch = nvfp4_gemv if m <= 4 else nvfp4_w4a16
+    launch = nvfp4_bf16_decode if m <= 4 else nvfp4_bf16_gemm
     actual = launch(x, w.qdata, w.scale, w.per_tensor_scale, split_k=split_k)
     torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.015)
 
@@ -454,7 +536,7 @@ def test_gemv_unit_scale(unit_scale, split_k):
     )
     x = torch.randn(2, 192, device="cuda", dtype=torch.bfloat16)
     expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
-    actual = nvfp4_gemv(
+    actual = nvfp4_bf16_decode(
         x,
         w.qdata,
         w.scale,
@@ -465,12 +547,12 @@ def test_gemv_unit_scale(unit_scale, split_k):
     torch.testing.assert_close(actual, expected, rtol=0.015, atol=0.015)
 
 
-@pytest.mark.parametrize("mode", ["w4a4", "w4a16"])
+@pytest.mark.parametrize("mode", ["nvfp4", "bf16"])
 def test_split_workspace_exceeds_int32(mode):
     """Exercise a real-model workspace whose element offsets exceed 2**31."""
     from torch._library.triton import set_wrap_triton_enabled
 
-    if mode == "w4a4" and not _has_native_fp4_conversion():
+    if mode == "nvfp4" and not _has_native_fp4_conversion():
         pytest.skip("native FP4 required")
     if torch.cuda.mem_get_info()[0] < 13 * 1024**3:
         pytest.skip("Large split workspace needs 13 GiB of free VRAM")
@@ -482,7 +564,7 @@ def test_split_workspace_exceeds_int32(mode):
     partial = torch.empty((split, m, n), device="cuda", dtype=torch.float32)
     y = torch.empty((m, n), device="cuda", dtype=x.dtype)
     with set_wrap_triton_enabled(False):
-        if mode == "w4a4":
+        if mode == "nvfp4":
             a, sa, g = kernels.nvfp4_quantize_activation(x)
             kernels._w4a4.fn[(triton.cdiv(m, 64) * triton.cdiv(n, 128), split)](
                 a,
@@ -510,6 +592,7 @@ def test_split_workspace_exceeds_int32(mode):
                 q,
                 s,
                 pts,
+                pts,
                 partial,
                 m,
                 n,
@@ -524,10 +607,69 @@ def test_split_workspace_exceeds_int32(mode):
                 num_stages=3,
             )
         kernels._reduce_partials[(triton.cdiv(m * n, 256),)](
-            partial, g, pts, y, m, n, split, mode == "w4a4", 256
+            partial, g, pts, y, m, n, split, 2 if mode == "nvfp4" else 0, 256
         )
         torch.cuda.synchronize()
         assert bool((y == 512).all())
+
+
+@pytest.mark.parametrize("software", [False, "e2m1", "all"])
+@pytest.mark.parametrize("static", [None, 0.001])
+def test_qdq_and_torch_reference_match_the_quantizer(static, software, monkeypatch):
+    from executorch.backends.cuda.nvfp4_tensor import (
+        CudaNVFP4Tensor,
+        nvfp4_quantize_activation_reference,
+    )
+
+    use_quantizer(monkeypatch, software)
+    torch.manual_seed(5)
+    x = torch.randn(6, 256, device="cuda", dtype=torch.bfloat16)
+    x[0] = 0
+    x[1, ::3] = -0.0
+    x[2, 5] = float("nan")
+    x[3, :16] = float("nan")
+    static = act_scale(static)
+    q, s, g = nvfp4_quantize_activation(x, static)
+    assert torch.equal(s[3, 0], torch.tensor(0, dtype=torch.uint8, device="cuda"))
+    reference = nvfp4_quantize_activation_reference(x, static)
+    for actual, expected in zip((q, s, g), reference):
+        assert torch.equal(actual, expected)
+    y, qdq_g = kernels.nvfp4_act_qdq(x, static)
+    assert y.dtype == torch.bfloat16 and torch.equal(qdq_g, g)
+    one = torch.ones(1, device="cuda")
+    values = CudaNVFP4Tensor(q, s, one, orig_dtype=torch.float32).dequantize()
+    assert torch.equal(y.float().view(torch.int32), values.view(torch.int32))
+
+
+@pytest.mark.parametrize("software", [False, "e2m1", "all"])
+def test_quantizer_infinities(software, monkeypatch):
+    """An Inf block's scale saturates (0x7E) and Inf rounds to code 7 / 15,
+    static or dynamic: the dynamic row amax counts an Inf as FLT_MAX, as the
+    reference's nan_to_num, so the row's finite blocks get zero scales and
+    +0 codes."""
+    from executorch.backends.cuda.nvfp4_tensor import (
+        nvfp4_quantize_activation_reference,
+    )
+
+    use_quantizer(monkeypatch, software)
+    x = torch.ones(2, 64, device="cuda", dtype=torch.bfloat16)
+    x[:, 3] = float("inf")
+    x[:, 20] = -float("inf")
+    for static in (act_scale(0.001), None):
+        q, s, g = nvfp4_quantize_activation(x, static)
+        reference = nvfp4_quantize_activation_reference(x, static)
+        for actual, expected in zip((q, s, g), reference):
+            assert torch.equal(actual, expected)
+        codes = torch.stack((q & 15, q >> 4), dim=-1).reshape(2, 64)
+        y, _ = kernels.nvfp4_act_qdq(x, static)
+        assert (s[:, :2] == 0x7E).all()
+        assert (codes[:, 3] == 7).all() and (codes[:, 20] == 15).all()
+        assert y.isfinite().all() and g.isfinite().all()
+        if static is None:
+            assert (s[:, 2:] == 0).all()
+            codes[:, 3] = 0
+            codes[:, 20] = 0
+            assert (codes == 0).all()
 
 
 def test_embedding_non_contiguous_ids():
@@ -586,11 +728,11 @@ def test_activation_dtypes(dtype):
     x = torch.randn(17, 192, device="cuda", dtype=dtype)
     args = (w.qdata, w.scale, w.per_tensor_scale)
     # The GEMV rounds weights to x.dtype; W4A16 computes FP32 inputs in BF16.
-    gemv = nvfp4_gemv(x[:2], *args)
+    gemv = nvfp4_bf16_decode(x[:2], *args)
     expected = x[:2].float() @ w.dequantize(dtype).float().T
     assert gemv.dtype == dtype
     torch.testing.assert_close(gemv.float(), expected, rtol=0.015, atol=0.015)
-    w4a16 = nvfp4_w4a16(x, *args)
+    w4a16 = nvfp4_bf16_gemm(x, *args)
     mma = torch.bfloat16 if dtype == torch.float32 else dtype
     expected = x.to(mma).float() @ w.dequantize(mma).float().T
     assert w4a16.dtype == dtype
@@ -600,7 +742,7 @@ def test_activation_dtypes(dtype):
 def test_w4a16_output_dtype():
     w = weight(97, 192)
     x = torch.randn(17, 192, device="cuda", dtype=torch.bfloat16)
-    out = nvfp4_w4a16(
+    out = nvfp4_bf16_gemm(
         x, w.qdata, w.scale, w.per_tensor_scale, output_dtype=torch.float32
     )
     assert out.dtype == torch.float32
@@ -613,7 +755,7 @@ def test_gemv_autotuned_split_k():
     x = torch.randn(2, 2176, device="cuda", dtype=torch.bfloat16)
     clear_launch_param_cache()
     with autotune_launch_params() as stats:
-        actual = nvfp4_gemv(x, w.qdata, w.scale, w.per_tensor_scale)
+        actual = nvfp4_bf16_decode(x, w.qdata, w.scale, w.per_tensor_scale)
     (pick,) = [pick for pick in stats.picks if pick.param == "split_k"]
     assert len(pick.times_us) > 1
     expected = (x.float() @ w.dequantize().float().T).to(x.dtype)
@@ -626,6 +768,121 @@ def test_w4a16_output_offsets_exceed_int32():
         pytest.skip("Needs 6 GiB of free VRAM")
     w = weight(n, k)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
-    out = nvfp4_w4a16(x, w.qdata, w.scale, w.per_tensor_scale, split_k=1)
-    tail = nvfp4_w4a16(x[-8:], w.qdata, w.scale, w.per_tensor_scale, split_k=1)
+    out = nvfp4_bf16_gemm(x, w.qdata, w.scale, w.per_tensor_scale, split_k=1)
+    tail = nvfp4_bf16_gemm(x[-8:], w.qdata, w.scale, w.per_tensor_scale, split_k=1)
     torch.testing.assert_close(out[-8:], tail, rtol=0.01, atol=0.01)
+
+
+@pytest.mark.parametrize("emulated", [False, True])
+@pytest.mark.parametrize("static", [None, 0.002])
+@pytest.mark.parametrize("m", [1, 3, 37])
+def test_nvfp4_activation_ops_consume_the_quantized_activations(
+    m, static, emulated, monkeypatch
+):
+    if emulated:
+        monkeypatch.setattr(kernels, "_has_native_fp4_conversion", lambda: False)
+    elif not _has_native_fp4_conversion():
+        pytest.skip("native FP4 required")
+    torch.manual_seed(m)
+    w = weight(97, 256)
+    x = torch.randn(m, 256, device="cuda", dtype=torch.bfloat16)
+    x[0, :16] = 0
+    static = act_scale(static)
+    y, g = kernels.nvfp4_act_qdq(x, static)
+    dense = w.dequantize(torch.bfloat16 if emulated else torch.float32)
+    expected = (y.double() @ dense.double().T) * g.double()[:, None]
+    actual = (
+        kernels.nvfp4_nvfp4_decode(x, w.qdata, w.scale, w.per_tensor_scale, static)
+        if m <= 4
+        else nvfp4_nvfp4_gemm(x, w.qdata, w.scale, w.per_tensor_scale, static)
+    )
+    assert actual.dtype == x.dtype
+    torch.testing.assert_close(actual.double(), expected, rtol=0.008, atol=1e-3)
+    raw = (x.double() @ dense.double().T).to(x.dtype)
+    assert not torch.equal(actual, raw)
+
+
+def test_embedding_kernel_invalid_ids_read_no_guard_rows():
+    # Interior rows of a table with nonzero guard rows, into a NaN-filled
+    # output: invalid ids write zero rows without reading past the view.
+    w = weight(99, 192)
+    ids = torch.tensor([3, -1, 97], device="cuda")
+    out = torch.full((3, 192), float("nan"), device="cuda")
+    kernels._embedding[(3, 1)](
+        ids, w.qdata[1:-1], w.scale[1:-1], w.per_tensor_scale, out, 97, 192, 256
+    )
+    torch.testing.assert_close(out[0], w.dequantize(torch.float32)[4], rtol=0, atol=0)
+    assert torch.equal(out[1:], torch.zeros_like(out[1:]))
+
+
+def test_embedding_captured_invalid_ids_return_zero_rows():
+    w = weight(97, 192)
+    ids = torch.tensor([3, 0, 0], device="cuda")
+    args = (w.qdata, w.scale, w.per_tensor_scale, torch.float32)
+    nvfp4_embedding(ids, *args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = nvfp4_embedding(ids, *args)
+    ids.copy_(torch.tensor([3, -1, 97]))
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.testing.assert_close(out[0], w.dequantize(torch.float32)[3], rtol=0, atol=0)
+    assert torch.equal(out[1:], torch.zeros_like(out[1:]))
+
+
+def test_embedding_int32_ids():
+    w = weight(97, 192)
+    ids = torch.tensor([[0, 96], [51, 3]], device="cuda", dtype=torch.int32)
+    torch.testing.assert_close(
+        nvfp4_embedding(ids, w.qdata, w.scale, w.per_tensor_scale, w.dtype),
+        w.dequantize()[ids.long()],
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.parametrize("m", [1, 2, 4])
+def test_w4a16_small_m(m):
+    w = weight(71, 192)
+    x = torch.randn(m, 192, device="cuda", dtype=torch.bfloat16)
+    expected = x.float() @ w.dequantize().float().T
+    actual = nvfp4_bf16_gemm(x, w.qdata, w.scale, w.per_tensor_scale)
+    torch.testing.assert_close(actual.float(), expected, rtol=0.015, atol=0.015)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_partial_k_block_dtypes(dtype):
+    # K = 592 leaves a partial block for every BK of 64 and above.
+    w = weight(71, 592)
+    x = torch.randn(17, 592, device="cuda", dtype=dtype)
+    args = (w.qdata, w.scale, w.per_tensor_scale)
+    gemv = nvfp4_bf16_decode(x[:3], *args)
+    expected = x[:3].double() @ w.dequantize(dtype).double().T
+    # FP32 GEMV math leaves only accumulation rounding.
+    tol = 1e-4 if dtype == torch.float32 else 0.015
+    torch.testing.assert_close(gemv.double(), expected, rtol=tol, atol=tol)
+    mma = torch.bfloat16 if dtype == torch.float32 else dtype
+    expected = x.to(mma).double() @ w.dequantize(mma).double().T
+    w4a16 = nvfp4_bf16_gemm(x, *args)
+    torch.testing.assert_close(w4a16.double(), expected, rtol=0.015, atol=0.015)
+
+
+def test_weight_offsets_exceed_int32():
+    # The last rows of a 2**31-byte packed weight decode as the same rows
+    # packed alone.
+    n, k = 2**26 + 32, 64
+    if torch.cuda.mem_get_info()[0] < 12 * 1024**3:
+        pytest.skip("Needs 12 GiB of free VRAM")
+    w = weight(n, k)
+    tail = (w.qdata[-32:], w.scale[-32:], w.per_tensor_scale)
+    x = torch.randn(16, k, device="cuda", dtype=torch.bfloat16)
+    args = (w.qdata, w.scale, w.per_tensor_scale)
+    gemv = nvfp4_bf16_decode(x[:1], *args, split_k=1)[:, -32:]
+    expected = nvfp4_bf16_decode(x[:1], *tail, split_k=1)
+    torch.testing.assert_close(gemv, expected, rtol=0.01, atol=0.01)
+    w4a16 = nvfp4_bf16_gemm(x, *args, split_k=1)[:, -32:]
+    expected = nvfp4_bf16_gemm(x, *tail, split_k=1)
+    torch.testing.assert_close(w4a16, expected, rtol=0.01, atol=0.01)
+    ids = torch.tensor([n - 1], device="cuda")
+    row = nvfp4_embedding(ids, *args, torch.float32)
+    assert torch.equal(row, nvfp4_embedding(ids - n + 32, *tail, torch.float32))
