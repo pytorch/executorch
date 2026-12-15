@@ -478,6 +478,13 @@ batching::Position NativeDFlashExecutor::max_session_tokens() const {
   return state_->limits.session_tokens;
 }
 
+batching::IdleMaintenanceResult NativeDFlashExecutor::on_idle() {
+  if (!state_->inner) {
+    return batching::IdleMaintenanceResult::Ok;
+  }
+  return state_->inner->on_idle();
+}
+
 std::optional<batching::SessionId> NativeDFlashExecutor::open_session() {
   if (!state_->inner) {
     return std::nullopt;

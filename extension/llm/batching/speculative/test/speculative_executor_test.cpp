@@ -433,6 +433,10 @@ class ToyTarget : public speculative::SpeculativeTarget {
   batching::Position max_tokens = 0;
   // A clone one position short of what was asked.
   bool short_clone = false;
+  // What the target-only executor's idle hook reports, and how often it ran.
+  batching::IdleMaintenanceResult idle_result =
+      batching::IdleMaintenanceResult::Ok;
+  int idle_calls = 0;
   // Refuses this session's non-empty commits.
   std::optional<batching::SessionId> fail_commit;
   std::optional<batching::SessionId> throw_commit;
@@ -499,6 +503,11 @@ class ToyTarget : public speculative::SpeculativeTarget {
   class Sessions : public batching::Executor {
    public:
     explicit Sessions(ToyTarget& target) : target_(target) {}
+
+    batching::IdleMaintenanceResult on_idle() override {
+      ++target_.idle_calls;
+      return target_.idle_result;
+    }
 
     std::optional<batching::SessionId> open_session() override {
       target_.sequences[next_];
@@ -865,6 +874,14 @@ Stream open(batching::Executor& executor, float temperature = 0.0f) {
   stream.sid = *executor.open_session();
   executor.set_sampling(stream.sid, {temperature}, 7);
   return stream;
+}
+
+TEST(SpeculativeExecutorTest, IdleMaintenanceReachesTheBase) {
+  Spec spec;
+  EXPECT_EQ(spec.executor->on_idle(), batching::IdleMaintenanceResult::Ok);
+  spec.target->idle_result = batching::IdleMaintenanceResult::Failed;
+  EXPECT_EQ(spec.executor->on_idle(), batching::IdleMaintenanceResult::Failed);
+  EXPECT_EQ(spec.target->idle_calls, 2);
 }
 
 TEST(SpeculativeExecutorTest, MixedGreedyAndTemperatureInOneBatch) {

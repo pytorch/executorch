@@ -115,6 +115,10 @@ class SpeculativeExecutor final : public Executor {
     return base_.accepts(input);
   }
 
+  IdleMaintenanceResult on_idle() override {
+    return base_.on_idle();
+  }
+
   std::optional<SessionId> open_session() override {
     const auto sid = base_.open_session();
     if (!sid) {
