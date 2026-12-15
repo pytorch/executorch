@@ -23,6 +23,8 @@ from executorch.backends.transforms.quantize_reorder_utils import (
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 
+_CAT_OVERLOADPKT = {exir_ops.edge.aten.cat, torch.ops.aten.cat}
+
 
 class AdvanceQuantizeOpAboveDefInBranchPass(ExportPass):
     """
@@ -62,47 +64,68 @@ class AdvanceQuantizeOpAboveDefInBranchPass(ExportPass):
         self.graph_module = None
 
     # Starting at node, iterate through its successors, bypassing any trivially
-    # quantizable op. If all the descendents are quantize ops, return them.
+    # quantizable op or cat. If all the descendents are quantize ops, return them.
     def get_descendent_quant_ops(self, node: torch.fx.Node) -> List[torch.fx.Node]:
         # The list of quant ops that are descendents of node, such that the only
         # nodes in the path from node --> quant are trivially quantizable ops.
         descendent_quant_ops = []
-        # The list of trivially quantizable ops in the path from node --> quant op.
+        # The list of trivially quantizable ops and cats in the path from
+        # node --> quant op.
         trivial_quantized_ops = []
+        cats = []
 
         users = list(node.users.keys())
+        visited = set()
         while users:
             user = users.pop(0)
+            if user in visited:
+                continue
+            visited.add(user)
             user_target = get_overload_packet(user.target)
             # Record a quant op successor
             if user_target in self.quantize_op_packets:
                 descendent_quant_ops.append(user)
-            # If the successor is a trivially quantizable op, consider its users
-            # instead.
-            elif user_target in trivially_quantizable_ops_overloadpkt:
+            # If the successor is a trivially quantizable op or a cat, consider
+            # its users instead.
+            elif (
+                user_target in trivially_quantizable_ops_overloadpkt
+                or user_target in _CAT_OVERLOADPKT
+            ):
                 trivial_quantized_ops.append(user)
+                if user_target in _CAT_OVERLOADPKT:
+                    cats.append(user)
                 users.extend(list(user.users.keys()))
-            # Otherwise all successors of node are not quant op, so break the loop.
+            # Otherwise all successors of node are not quant op, so bail.
             else:
-                descendent_quant_ops.clear()
-                break
+                return []
 
-        # If all the nodes in trivial_quantize_ops of the node were slice ops,
-        # ensure that the advance is still profitable.
-        if descendent_quant_ops and all(
+        # Advancing the quantize quantizes every input of a cat, so each one must
+        # come from node through the ops above.
+        region = {node, *trivial_quantized_ops}
+        if any(inp not in region for cat in cats for inp in cat.all_input_nodes):
+            return []
+
+        # Advancing the quantize must stay profitable when the region can shrink
+        # the data: the slices of a slice-only region, or the quantize inputs of
+        # a region with a cat, must total more than half the node size.
+        if cats:
+            consumed = [quant.args[0] for quant in descendent_quant_ops]
+        elif all(
             get_overload_packet(x.target) in slice_or_select_overloadpkt
             for x in trivial_quantized_ops
         ):
-            # Profitability metric: the sum of all the output slices must be
-            # more than half the input node size.
-            slice_sizes = [
+            consumed = trivial_quantized_ops
+        else:
+            consumed = None
+        if descendent_quant_ops and consumed is not None:
+            consumed_sizes = [
                 prod(list(y))
-                for x in trivial_quantized_ops
+                for x in consumed
                 if (y := get_shape(self.graph_module, x)) is not None
             ]
             node_shape = get_shape(self.graph_module, node)
             node_size = prod(list(node_shape)) if node_shape is not None else 0
-            if node_size >= 2 * sum(slice_sizes):
+            if node_size >= 2 * sum(consumed_sizes):
                 descendent_quant_ops.clear()
 
         return descendent_quant_ops

@@ -14,3 +14,13 @@ fbcode_target(
         "//executorch/extension/tensor:tensor",
     ],
 )
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "precompute",
+    srcs = ["precompute.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.vision",
+    visibility = ["//executorch/examples/models/muse-glimmer/..."],
+    deps = ["//caffe2:torch"],
+)

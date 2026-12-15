@@ -395,7 +395,7 @@ def _phase_major_parameters(program, phase):
         raise ValueError("Expected a private PixelShuffle output rescale.")
     producer = phase.args[0]
     if (
-        not _is_op(producer, TOSA.TRANSPOSE_CONV2D.default, 5)
+        not _is_op(producer, TOSA.TRANSPOSE_CONV2D.default, 7)
         or set(producer.users) != {phase}
         or producer.meta["val"].dtype != torch.int32
         or not _is_rescale(phase, torch.int8, per_channel=len(phase.args[1]) > 1)
@@ -525,7 +525,7 @@ class PackRifeWarpsAndConcatPass(ArmPass):
         ):
             raise ValueError("Expected a constant signed INT8 timestep.")
         users = list(concat.users)
-        if len(users) != 1 or not _is_op(users[0], TOSA.CONV2D.default, 6):
+        if len(users) != 1 or not _is_op(users[0], TOSA.CONV2D.default, 8):
             raise ValueError("Expected one convolution after the concat.")
         conv = users[0]
         _symmetric_weight(conv)
