@@ -261,6 +261,14 @@ class SdpaKvLenAutotuneTest(unittest.TestCase):
             [True] * len(_SDPA._kv_len_scenarios(args)),
         )
 
+    def test_kv_lengths_stop_at_the_autotune_maximum(self) -> None:
+        cap = _SDPA.AUTOTUNE_MAX_KV_LEN
+        self.assertEqual(_SDPA._kv_len_scenarios({"Lk": 4096}), [512, 1024, 4096])
+        for lk in (cap, 1 << 20):
+            self.assertEqual(
+                _SDPA._kv_len_scenarios({"Lk": lk}), [1024, cap // 8, cap], lk
+            )
+
     def test_compiled_pick_is_fastest_at_runtime_kv_lengths(self) -> None:
         pick = _compiled_decode_pick()
         for kv_len in _RUNTIME_KV_LENS:
@@ -330,10 +338,17 @@ def _time_every_cell_config(live: int) -> dict:
 
 class SdpaCellStepAutotuneTest(unittest.TestCase):
     """The standard SDPA config (tile and pack GQA) compiled for a masked
-    cell step is the fastest at live extents, not at the all-False mask
-    autotuning would otherwise time."""
+    cell step is the fastest over the live extents, not at the all-False mask
+    autotuning would otherwise time.
 
-    MAX_REGRET = 1.10
+    One config serves every extent, so the contract is the lowest summed time
+    over them: at a short extent a smaller tile can win on its own, because
+    the step then launches too few programs to fill the GPU, while losing at
+    a longer one.
+    """
+
+    # Timing noise between configs that are equally fast.
+    MAX_TOTAL_REGRET = 1.02
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -345,12 +360,16 @@ class SdpaCellStepAutotuneTest(unittest.TestCase):
             _CellStep(), _cell_inputs(_CELL_LIVE[0]), "_sdpa_fwd_kernel"
         )
         self.assertEqual(len(picks), 1, picks)
+        times = {live: _time_every_cell_config(live) for live in _CELL_LIVE}
+        configs = set.intersection(*(set(t) for t in times.values()))
+        self.assertIn(picks[0], configs, times)
+        total = {c: sum(times[live][c] for live in _CELL_LIVE) for c in configs}
+        regret = total[picks[0]] / min(total.values())
         for live in _CELL_LIVE:
-            times = _time_every_cell_config(live)
-            best = min(times.values())
-            regret = times[picks[0]] / best
-            print(f"live={live}: compiled pick {regret:.2f}x of the best")
-            self.assertLessEqual(regret, self.MAX_REGRET, (live, picks[0], times))
+            best = min(times[live].values())
+            print(f"live={live}: compiled pick {times[live][picks[0]] / best:.2f}x")
+        print(f"summed over live extents: compiled pick {regret:.3f}x of the best")
+        self.assertLessEqual(regret, self.MAX_TOTAL_REGRET, (picks[0], times))
 
 
 if __name__ == "__main__":

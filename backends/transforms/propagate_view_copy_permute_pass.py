@@ -261,6 +261,23 @@ class PropagateViewCopyPermutePass(ExportPass, ABC):
         frontier: torch.fx.Node,
         next_node: torch.fx.Node,
     ) -> bool:
+        if next_node.target == exir_ops.edge.aten.slice_copy.Tensor:
+            # Slicing can change symbolic extents and strides. Keep it as a
+            # barrier until slice remapping and metadata refresh support them.
+            input_val = next_node.args[0].meta.get("val")
+            if (
+                len(next_node.all_input_nodes) != 1
+                or any(isinstance(arg, torch.SymInt) for arg in next_node.args[2:])
+                or (
+                    isinstance(input_val, torch.Tensor)
+                    and any(
+                        isinstance(dim, torch.SymInt)
+                        for dim in (*input_val.shape, *input_val.stride())
+                    )
+                )
+            ):
+                return False
+
         if not self.is_swappable(next_node):
             return False
 
