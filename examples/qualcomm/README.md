@@ -52,7 +52,7 @@ cd $EXECUTORCH_ROOT/examples/qualcomm/scripts
 
 ## Simple Examples to Verify the Backend is Working
 ```bash
-python export_example.py --soc_model add -g
+python export_example.py --model_name add --soc SM8550 -g
 ```
 
 It will generate a simple add model targeting for "SM8550". You can manually push the `add.pte` file to the device following https://pytorch.org/executorch/stable/build-run-qualcomm-ai-engine-direct-backend.html and run it with
