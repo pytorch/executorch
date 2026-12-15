@@ -17,8 +17,18 @@ Cache layout (per layer, per K and V), head_dim D (power of two, >= 32):
     x[d] ~= e2m1(q[d]) * e4m3(s[d // 16])
 
 The NVFP4 global scale is fixed at 1.0 (as in SGLang/flashinfer and
-DeepSeek-V4.1): ``s = e4m3(min(amax(|block|) / 6, 448))`` and the codes
-saturate at +-6, so magnitudes above 6 * 448 = 2688 clip to 2688.  Storage is
+DeepSeek-V4.1). Per block of 16 BF16 values, in fp32 (``_nvfp4_block_scale``,
+the NVFP4 block scale of every activation and KV quantizer at ``gs = 1``):
+
+    s    = e4m3_rn(clamp(amax(|block|) * fl32(1 / 6), 0, 448))
+    code = e2m1_rn(x * fl32(1 / s))      (the reciprocal IEEE-rounded; 0 if s == 0)
+
+``amax * fl32(1 / 6)`` is ``amax / 6.0`` as PyTorch computes it on CUDA; the
+codes saturate at +-6, so magnitudes above 6 * 448 = 2688 clip to 2688, and a
+negative value that rounds to zero keeps its sign (code 8, -0.0) unless its
+block's scale is 0, whose codes are all +0. ``nvfp4_training_scale_convention``
+(``ET_CUDA_NVFP4_SCALE_CONVENTION=training``, diagnostic) switches the block
+scale to the training order, as for activations. Storage is
 4.5 bits / element (D=128: 72 bytes per token-head vs 256 for BF16, 28.1%).
 
 Kernels
@@ -30,9 +40,12 @@ Kernels
       - L_q == 1           : split-K flash decoding (+ reduce)
       - 2 <= L_q <= 16     : small-query split-K (statically known L_q)
       - otherwise          : chunked-prefill flash attention.
-    Every path decodes K and V exactly from E2M1 x E4M3 to FP16 in registers
-    (the products have <= 6 significant bits and fit FP16), converts the BF16
-    query to FP16, and runs Q.K^T and P.V on FP16 MMAs with FP32 accumulation.
+    Every path decodes K and V exactly from E2M1 x E4M3 to BF16 in registers
+    (the products have <= 6 significant bits and fit BF16), keeps the query in
+    BF16, rounds the softmax probabilities to BF16 and runs Q.K^T and P.V on
+    BF16 MMAs with FP32 accumulation: the rounding points of BF16 SDPA over
+    the dequantized cache (``triton::sdpa``, and ``triton::sdpa_varlen`` over
+    NVFP4 storage).
 """
 
 import math
@@ -43,20 +56,53 @@ import triton
 import triton.language as tl
 
 from executorch.backends.cuda.autotune.inputs import autotune_inputs
-from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import _e4m3_to_f32
+from executorch.backends.cuda.nvfp4_tensor import nvfp4_block_scale_reference
+from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _e4m3_to_f32,
+    _nvfp4_block_scale,
+    nvfp4_training_scale_convention,
+)
+from executorch.backends.cuda.triton.kernels.quant_kv import (
+    _bf16_rms_norm,
+    Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM,
+)
 from executorch.backends.cuda.triton.kernels.sdpa import (
     _decode_splitk_config,
     _kv_len_scenarios,
     _next_power_of_2_unclamped,
     _sdpa_small_query_reduce_kernel,
-    _SMALL_QUERY_MAX_LQ,
-    _small_query_tile_fits,
     _visible_mask_scenarios,
 )
 from torch._subclasses.fake_tensor import is_fake
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.library import triton_op, wrap_triton
-from triton.language.extra import libdevice
+
+# Widest query block the split-K kernel serves (verify blocks, packed
+# multi-sequence decode).
+_SMALL_QUERY_MAX_LQ = 16
+# One CTA holds all L_q * next_pow2(GQA groups) rows of a KV head in a
+# [rows, HEAD_DIM] FP32 accumulator: at most the largest tile measured faster
+# than the prefill kernel (Muse Glimmer packed decode: L_q 16, 16:1 GQA,
+# head_dim 128), and at most that many rows.
+_SMALL_QUERY_MAX_TILE = 256 * 128
+_SMALL_QUERY_MAX_ROWS = 256
+# Per-block shared memory of the smallest supported GPUs (SM86/89/120): the
+# BF16 query tile plus a 32-key K and V tile must fit, which drops 64x512.
+_SMALL_QUERY_MAX_SMEM = 99 * 1024
+# Without a mask the K/V loads are unconditional and get software-pipelined;
+# on an RTX 5090 a 128x256 tile then fits no config the accumulator prune
+# keeps, while 64x256 and 32x512 do.
+_SMALL_QUERY_MAX_UNMASKED_TILE = 64 * 256
+
+
+def _small_query_tile_fits(rows, head_dim, has_mask):
+    return (
+        rows <= _SMALL_QUERY_MAX_ROWS
+        and rows * head_dim <= _SMALL_QUERY_MAX_TILE
+        and (rows + 64) * head_dim * 2 <= _SMALL_QUERY_MAX_SMEM
+        and (has_mask or rows * head_dim <= _SMALL_QUERY_MAX_UNMASKED_TILE)
+    )
+
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -112,20 +158,7 @@ def _e2m1x2(lo, hi, ARCH: tl.constexpr):
 
 
 @triton.jit
-def _e4m3_encode_nonneg(x, ARCH: tl.constexpr):
-    """fp32 in [0, 448] -> E4M3 byte, round to nearest even (``cvt.rn.satfinite``)."""
-    if ARCH >= 89:
-        return x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
-    else:
-        u = x.to(tl.uint32, bitcast=True)
-        normal = ((u + 0x7FFFF + ((u >> 20) & 1)) >> 20).to(tl.int32) - (120 << 3)
-        sub = libdevice.rint(x * 512.0).to(tl.int32)
-        code = tl.where(x < 0.015625, sub, normal)
-        return tl.minimum(code, 0x7E).to(tl.uint8)
-
-
-@triton.jit
-def _load_kv_tile_f16(
+def _load_kv_tile_bf16(
     Q_ptr,
     S_ptr,
     base_q,
@@ -139,10 +172,11 @@ def _load_kv_tile_f16(
 ):
     """Load a [BLOCK_N, D] NVFP4 tile and decode it in registers.
 
-    Returns (lo, hi) as FP16 [BLOCK_N, D/2]: lo[:, m] = x[:, 2m] and
+    Returns (lo, hi) as BF16 [BLOCK_N, D/2]: lo[:, m] = x[:, 2m] and
     hi[:, m] = x[:, 2m+1].  e2m1 * e4m3 has <= 6 significant bits and a
-    nonzero magnitude range [2**-10, 2688], so the FP16 values are exact.  The
-    decode stays in packed f16x2 (one cvt + one mul per byte).
+    nonzero magnitude range [2**-10, 2688], so the values are exact in FP16
+    and in BF16.  The decode stays in packed f16x2 (one cvt + one mul per
+    byte); the exact FP16 products are then converted to BF16.
     """
     half = tl.arange(0, D // 2)
     grp = tl.arange(0, D // 16)
@@ -195,7 +229,7 @@ def _load_kv_tile_f16(
         )
     lo = (prod & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
     hi = (prod >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
-    return lo, hi
+    return lo.to(tl.bfloat16), hi.to(tl.bfloat16)
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +261,11 @@ def _check_write(k, v, input_pos, k_q, k_s, v_q, v_s, inv_freq, k_norm_eps):
     B, H, D = _check_cache(k_q, k_s, v_q, v_s)
     if k_norm_eps is not None and k_norm_eps < 0:
         raise ValueError("nvfp4_kv_write: k_norm_eps must be >= 0 (None: no K norm)")
+    if k_norm_eps is not None and D > Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM:
+        raise ValueError(
+            "nvfp4_kv_write: the fused K norm takes head_dim <= "
+            f"{Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM}"
+        )
     if k.dim() != 4 or v.shape != k.shape or k.shape[0] != B or k.shape[2:] != (H, D):
         raise ValueError(
             f"nvfp4_kv_write: k and v must be [{B}, T, {H}, {D}] like the cache"
@@ -265,18 +304,27 @@ def _check_sdpa(query, k_q, k_s, v_q, v_s, attn_mask, is_causal, kv_len, window)
 # ---------------------------------------------------------------------------
 @triton.jit
 def _quantize_row_store(
-    even, odd, Q_ptr, S_ptr, row, in_range, D: tl.constexpr, ARCH: tl.constexpr
+    even,
+    odd,
+    Q_ptr,
+    S_ptr,
+    row,
+    in_range,
+    D: tl.constexpr,
+    ARCH: tl.constexpr,
+    TRAINING: tl.constexpr,
 ):
     """Quantize one head row given as even/odd fp32 halves [D/2] and store it."""
     e2 = tl.reshape(even, (D // 16, 8))
     o2 = tl.reshape(odd, (D // 16, 8))
     bmax = tl.maximum(tl.max(tl.abs(e2), 1), tl.max(tl.abs(o2), 1))  # [D/16]
-    # IEEE division: bf16 values over E4M3 scales often land exactly on an E2M1
-    # rounding tie, which div.full.f32 (Triton's ``/``) does not resolve to even.
-    sf_bits = _e4m3_encode_nonneg(tl.minimum(tl.div_rn(bmax, 6.0), 448.0), ARCH)
-    sff = _e4m3_to_f32(sf_bits, ARCH >= 89)
-    den = tl.where(sff > 0, sff, 1.0)[:, None]
-    qb = _e2m1x2(tl.div_rn(e2, den), tl.div_rn(o2, den), ARCH)  # [D/16, 8]
+    sf_bits, sff = _nvfp4_block_scale(bmax, 1.0, ARCH >= 89, TRAINING)
+    # gs / s at the unit global scale, IEEE-rounded (Triton's ``/`` is
+    # div.full.f32); a block whose scale is 0 stores +0 codes.
+    rcp = tl.where(sff > 0, tl.div_rn(1.0, tl.where(sff > 0, sff, 1.0)), 0.0)
+    rcp = rcp[:, None]
+    nz = (sff > 0)[:, None]
+    qb = _e2m1x2(tl.where(nz, e2 * rcp, 0.0), tl.where(nz, o2 * rcp, 0.0), ARCH)
     qb = tl.reshape(qb, (D // 2,))
     tl.store(Q_ptr + row * (D // 2) + tl.arange(0, D // 2), qb, mask=in_range)
     tl.store(S_ptr + row * (D // 16) + tl.arange(0, D // 16), sf_bits, mask=in_range)
@@ -308,6 +356,7 @@ def _nvfp4_kv_write_kernel(
     NORM_K: tl.constexpr,
     D: tl.constexpr,
     ARCH: tl.constexpr,
+    TRAINING: tl.constexpr = False,
 ):
     t = tl.program_id(0)
     bh = tl.program_id(1)
@@ -325,14 +374,14 @@ def _nvfp4_kv_write_kernel(
     row = (b * H + h).to(tl.int64) * L + slot
     half = tl.arange(0, D // 2)
 
+    # K and V are quantized as the BF16 values the unfused graph would hold:
+    # K after its BF16 RMS norm (``_bf16_rms_norm``, Inductor's F.rms_norm) and
+    # its RoPE (rotated in fp32, rounded back to BF16, as rotate_interleaved).
     kbase = K_ptr + b * stride_kb + t * stride_kt + h * stride_kh
-    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.float32)
-    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.float32)
+    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.bfloat16).to(tl.float32)
+    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.bfloat16).to(tl.float32)
     if NORM_K:
-        ms = (tl.sum(ke * ke, 0) + tl.sum(ko * ko, 0)) / D
-        r = 1.0 / tl.sqrt(ms + eps)
-        ke = ke * r
-        ko = ko * r
+        ke, ko = _bf16_rms_norm(ke, ko, eps, D)
     if HAS_ROPE:
         inv = tl.load(INVF_ptr + half)
         ang = pos.to(tl.float32) * inv
@@ -340,14 +389,14 @@ def _nvfp4_kv_write_kernel(
         s = tl.sin(ang)
         r1 = ke * c - ko * s
         r2 = ke * s + ko * c
-        ke = r1
-        ko = r2
-    _quantize_row_store(ke, ko, KQ, KS, row, in_range, D, ARCH)
+        ke = r1.to(tl.bfloat16).to(tl.float32)
+        ko = r2.to(tl.bfloat16).to(tl.float32)
+    _quantize_row_store(ke, ko, KQ, KS, row, in_range, D, ARCH, TRAINING)
 
     vbase = V_ptr + b * stride_vb + t * stride_vt + h * stride_vh
-    ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.float32)
-    vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.float32)
-    _quantize_row_store(ve, vo, VQ, VS, row, in_range, D, ARCH)
+    ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.bfloat16).to(tl.float32)
+    vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.bfloat16).to(tl.float32)
+    _quantize_row_store(ve, vo, VQ, VS, row, in_range, D, ARCH, TRAINING)
 
 
 def _nvfp4_kv_write_impl(
@@ -396,6 +445,7 @@ def _nvfp4_kv_write_impl(
         NORM_K=k_norm_eps is not None,
         D=D,
         ARCH=cuda_arch(),
+        TRAINING=nvfp4_training_scale_convention(),
         num_warps=1,
     )
 
@@ -549,10 +599,10 @@ def _nvfp4_splitk_kernel(
     )
     q_even = tl.load(
         q_base + (2 * half[None, :]) * stride_qd, mask=row_valid[:, None], other=0.0
-    ).to(tl.float16)
+    ).to(tl.bfloat16)
     q_odd = tl.load(
         q_base + (2 * half[None, :] + 1) * stride_qd, mask=row_valid[:, None], other=0.0
-    ).to(tl.float16)
+    ).to(tl.bfloat16)
 
     m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -583,7 +633,7 @@ def _nvfp4_splitk_kernel(
             )
             visible = tl.max(tl.max(mask_block.to(tl.int32), axis=1), axis=0)
         if visible > 0:
-            k_lo, k_hi = _load_kv_tile_f16(
+            k_lo, k_hi = _load_kv_tile_bf16(
                 KQ, KS, base_q, base_s, slots, n_valid, BLOCK_N, D, ARCH
             )
             qk = tl.dot(q_even, tl.trans(k_lo))
@@ -606,10 +656,10 @@ def _nvfp4_splitk_kernel(
             p = tl.exp(qk - safe_m[:, None])
             alpha = tl.exp(m_i - safe_m)
             l_i = l_i * alpha + tl.sum(p, axis=1)
-            v_lo, v_hi = _load_kv_tile_f16(
+            v_lo, v_hi = _load_kv_tile_bf16(
                 VQ, VS, base_q, base_s, slots, n_valid, BLOCK_N, D, ARCH
             )
-            pv = p.to(tl.float16)
+            pv = p.to(tl.bfloat16)
             acc_lo = tl.dot(pv, v_lo, acc_lo * alpha[:, None])
             acc_hi = tl.dot(pv, v_hi, acc_hi * alpha[:, None])
             m_i = m_ij
@@ -818,10 +868,10 @@ def _nvfp4_prefill_kernel(
     q_base = Q_ptr + b * stride_qb + h_q * stride_qh + offs_m[:, None] * stride_qm
     q_even = tl.load(
         q_base + (2 * half[None, :]) * stride_qd, mask=row_valid[:, None], other=0.0
-    ).to(tl.float16)
+    ).to(tl.bfloat16)
     q_odd = tl.load(
         q_base + (2 * half[None, :] + 1) * stride_qd, mask=row_valid[:, None], other=0.0
-    ).to(tl.float16)
+    ).to(tl.bfloat16)
 
     m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -871,7 +921,7 @@ def _nvfp4_prefill_kernel(
             )
             active = tl.max(tl.max(mask_block.to(tl.int32), axis=1), axis=0)
         if active > 0:
-            k_lo, k_hi = _load_kv_tile_f16(
+            k_lo, k_hi = _load_kv_tile_bf16(
                 KQ, KS, base_q, base_s, slots, n_valid, BLOCK_N, D, ARCH, True
             )
             qk = tl.dot(q_even, tl.trans(k_lo))
@@ -892,10 +942,10 @@ def _nvfp4_prefill_kernel(
             p = tl.exp(qk - safe_m[:, None])
             alpha = tl.exp(m_i - safe_m)
             l_i = l_i * alpha + tl.sum(p, axis=1)
-            v_lo, v_hi = _load_kv_tile_f16(
+            v_lo, v_hi = _load_kv_tile_bf16(
                 VQ, VS, base_q, base_s, slots, n_valid, BLOCK_N, D, ARCH, True
             )
-            pv = p.to(tl.float16)
+            pv = p.to(tl.bfloat16)
             acc_lo = tl.dot(pv, v_lo, acc_lo * alpha[:, None])
             acc_hi = tl.dot(pv, v_hi, acc_hi * alpha[:, None])
             m_i = m_ij
@@ -1019,7 +1069,7 @@ def nvfp4_sdpa(
         kv_len_t = None
     mask_is_causal = bool(is_causal) and kv_len_t is not None
     # The split-K launcher bakes L_q as a constexpr: only a concrete L_q, and
-    # (beyond decode) within sdpa.py's small-query tile caps, takes it.
+    # (beyond decode) within the small-query tile caps, takes it.
     rows = L_q * _next_power_of_2_unclamped(H_q // k_q.shape[1])
     if statically_known_true(L_q == 1) or (
         isinstance(L_q, int)
@@ -1077,6 +1127,29 @@ def _nvfp4_sdpa_fake(
 # ---------------------------------------------------------------------------
 # reference helpers (tests)
 # ---------------------------------------------------------------------------
+def nvfp4_kv_quantize_reference(x: torch.Tensor):
+    """Pure-PyTorch NVFP4 KV quantization of rows ``x`` [..., D], taken as BF16
+    values, at the unit global scale: ``(codes [..., D/2], scales [..., D/16])``
+    as the cache stores them, the bytes ``_quantize_row_store`` writes."""
+    D = x.shape[-1]
+    xb = x.to(torch.bfloat16).float().unflatten(-1, (D // 16, 16))
+    sf = nvfp4_block_scale_reference(xb.abs().amax(-1), 1.0)
+    sff = sf.float()
+    nz = (sff > 0)[..., None]
+    rcp = torch.reciprocal(torch.where(sff > 0, sff, torch.ones_like(sff)))
+    # A block whose scale is 0 stores +0 codes.
+    v = torch.where(nz, xb * rcp[..., None], torch.zeros_like(xb))
+    a = v.abs()
+    edges = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=x.device)
+    idx = torch.bucketize(a, edges, right=False)
+    # Ties go to the even code (0.75 -> 1.0, 1.75 -> 2.0, 3.5 -> 4.0); past 5 the
+    # code saturates at 6.
+    ties = torch.tensor([0.75, 1.75, 3.5], device=x.device)
+    codes = (idx + torch.isin(a, ties).long()).to(torch.uint8)
+    codes = (codes | (torch.signbit(v).to(torch.uint8) << 3)).flatten(-2)
+    return codes[..., 0::2] | (codes[..., 1::2] << 4), sf.view(torch.uint8)
+
+
 def nvfp4_kv_dequantize_reference(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     """Pure-PyTorch decode of a cache tensor pair to fp32 [..., D]."""
     lut = torch.tensor(

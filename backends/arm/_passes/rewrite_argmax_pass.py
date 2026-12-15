@@ -54,7 +54,7 @@ class RewriteArgmaxPass(ArmPass):
                         graph,
                         exir_ops.backend.tosa.NEGATE.default,
                         (input_node, 0, 0),
-                        from_node=input_node,
+                        from_node=node,
                     )
                 replacement = create_node(
                     graph,

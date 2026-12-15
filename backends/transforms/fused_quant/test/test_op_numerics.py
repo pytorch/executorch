@@ -74,6 +74,19 @@ _POOL_2D = {"kernel_size": [2, 2], "stride": [2, 2], "padding": [0, 0]}
 
 _CASES: list[_Case] = [
     _Case("requantize", {"inp": _int8(1, 8)}, frozenset({"inp"}), float_out=False),
+    _Case(
+        "constant_pad_nd",
+        {"inp": _int8(2, 3, 4, 5)},
+        frozenset({"inp"}),
+        {"pad": [1, 2, 3, 4], "value": 1.25},
+    ),
+    _Case(
+        "constant_pad_nd",
+        {"inp": _float(2, 3, 4, 5)},
+        frozenset(),
+        {"pad": [0, 1, -1, 2]},
+        label="constant_pad_nd_float_input",
+    ),
     *(
         _Case(name, {"inp": _int8(1, 8)}, frozenset({"inp"}))
         for name in (
