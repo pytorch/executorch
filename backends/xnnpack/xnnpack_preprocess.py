@@ -18,7 +18,10 @@ from executorch.backends.xnnpack._passes.convert_to_linear import ConvertToLinea
 from executorch.backends.xnnpack._passes.fold_computed_params import (
     FoldComputedParamsPass,
 )
-from executorch.backends.xnnpack.operators.node_visitor import get_node_visitors
+from executorch.backends.xnnpack.operators.node_visitor import (
+    ConstantIds,
+    get_node_visitors,
+)
 
 from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (
     ConstantDataOffset,
@@ -85,6 +88,14 @@ def generate_node_to_external_map(
             for output_nodes in node.args:
                 for output_node in output_nodes:
                     if output_node in node_to_external_map:
+                        if (
+                            node_to_external_map[output_node].io_type
+                            == XNN_VALUE_FLAG_EXTERNAL_OUTPUT
+                        ):
+                            raise RuntimeError(
+                                f"Output node '{output_node}' appears in multiple XNNPACK output slots. "
+                                "Check whether a delegate pass folded a copy that kept the outputs distinct."
+                            )
                         raise RuntimeError(
                             f"Output node '{output_node}' is already in the inputs. "
                             "This is likely due to pass through arguments, which are not supported in XNNPACK Delegate."
@@ -243,6 +254,7 @@ class XnnpackBackend(BackendDetails):
         # been added to the graph in passes
 
         vals_to_ids = {}
+        constant_ids: ConstantIds = {}
         xnnpack_graph = XNNGraph(
             version="0",
             xnodes=[],
@@ -254,7 +266,9 @@ class XnnpackBackend(BackendDetails):
         )
 
         constant_data_bytes = bytearray()
-        node_visitors = get_node_visitors(ep, node_to_external_map, named_data_store)
+        node_visitors = get_node_visitors(
+            ep, node_to_external_map, named_data_store, constant_ids=constant_ids
+        )
 
         for node in graph_module.graph.nodes:
             if node.op == "call_function":

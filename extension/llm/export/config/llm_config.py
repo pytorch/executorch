@@ -689,6 +689,19 @@ class SamsungConfig:
 
 
 @dataclass
+class CudaConfig:
+    """Experimental CUDA AOTI export for unquantized FP32/BF16 models.
+
+    Unset tuning options retain the backend's platform-specific defaults.
+    """
+
+    enabled: bool = False
+    max_autotune: Optional[bool] = None
+    autotune_at_compile_time: Optional[bool] = None
+    cuda_graph_autotune_timing: Optional[bool] = None
+
+
+@dataclass
 class BackendConfig:
     """
     Configures which backends should be used and how the backends
@@ -706,6 +719,7 @@ class BackendConfig:
     vgf: VgfConfig = field(default_factory=VgfConfig)
     mlx: MLXConfig = field(default_factory=MLXConfig)
     samsung: SamsungConfig = field(default_factory=SamsungConfig)
+    cuda: CudaConfig = field(default_factory=CudaConfig)
 
 
 ################################################################################

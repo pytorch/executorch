@@ -7,13 +7,13 @@ from collections import Counter
 from typing import Tuple
 
 import torch
-from executorch.backends.arm._passes.arm_pass_manager import (
-    _ExportedProgramGraphPassAdapter,
-)
 from executorch.backends.arm._passes.fold_scalar_mul_into_conv_pass import (
     FoldScalarMulIntoConvPass,
 )
 from executorch.backends.arm.test.tester.test_pipeline import TosaPipelineFP
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+)
 from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 
@@ -27,7 +27,7 @@ def _run_pass(module: torch.nn.Module, inputs: Tuple[torch.Tensor, ...]):
     edge_exported_program = edge_program.exported_program()
     transformed = edge_program.transform(
         [
-            _ExportedProgramGraphPassAdapter(
+            ExportedProgramGraphPassAdapter(
                 FoldScalarMulIntoConvPass(edge_exported_program)
             )
         ]
@@ -116,7 +116,7 @@ def test_fold_aten_conv2d_channel_scale_mul_before_edge() -> None:
     inputs = (torch.randn(2, 3, 8, 8),)
     exported_program = torch.export.export(module, inputs, strict=True)
 
-    pass_result = _ExportedProgramGraphPassAdapter(
+    pass_result = ExportedProgramGraphPassAdapter(
         FoldScalarMulIntoConvPass(exported_program, tfa_pass=True)
     )(exported_program)
     assert pass_result is not None

@@ -164,7 +164,7 @@ void log_softmax_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         p.outer = o;
         p.r = rr;
         p.inner = n;
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         g.dispatch_at(dispatch_idx).workgroup_count_x =
             utils::compute_1d_workgroup_count(
                 g.device(),
