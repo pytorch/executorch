@@ -365,7 +365,7 @@ function(gen_custom_ops_aot_lib)
   # ATen headers require C++20.
   set_target_properties(${GEN_LIB_NAME} PROPERTIES CXX_STANDARD 20)
   target_compile_definitions(${GEN_LIB_NAME} PRIVATE USE_ATEN_LIB=1)
-  include_directories(${TORCH_INCLUDE_DIRS})
+  executorch_target_use_torch_headers(${GEN_LIB_NAME})
   # torch would record libtorch_cuda with a CUDA build of PyTorch, so a CPU-only
   # torch could not load this. torch_cpu_library does not.
   target_link_libraries(${GEN_LIB_NAME} PRIVATE torch_cpu_library)

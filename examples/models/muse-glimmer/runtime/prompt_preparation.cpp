@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <optional>
 #include <utility>
 
 // CommonCrypto where Apple provides it; the portable digest elsewhere.
@@ -37,18 +38,23 @@ bool valid_tokens(
   });
 }
 
-bool valid_image(
+constexpr size_t kMaxImagesPerPrompt = 8;
+
+bool consume_image_pixels(
     int32_t width,
     int32_t height,
     size_t bytes,
-    const MuseGlimmerPreparationSpec& spec) {
+    MuseGlimmerImageLimits& remaining) {
   const int64_t pixels = static_cast<int64_t>(width) * height;
-  return width > 0 && height > 0 &&
-      width <= spec.image_limits.max_image_dimension &&
-      height <= spec.image_limits.max_image_dimension &&
-      pixels <= spec.image_limits.max_image_pixels &&
-      static_cast<uint64_t>(pixels) <= std::numeric_limits<size_t>::max() / 3 &&
-      bytes == static_cast<size_t>(pixels) * 3;
+  if (width <= 0 || height <= 0 || width > remaining.max_image_dimension ||
+      height > remaining.max_image_dimension ||
+      pixels > remaining.max_image_pixels ||
+      static_cast<uint64_t>(pixels) > std::numeric_limits<size_t>::max() / 3 ||
+      bytes != static_cast<size_t>(pixels) * 3) {
+    return false;
+  }
+  remaining.max_image_pixels -= pixels;
+  return true;
 }
 
 #if !defined(MUSE_GLIMMER_COMMON_CRYPTO)
@@ -209,27 +215,39 @@ MuseGlimmerPreparedInput::MuseGlimmerPreparedInput(
     MuseGlimmerRGBImage image,
     MuseGlimmerImageGrid grid,
     MuseGlimmerImageSpan image_span)
+    : MuseGlimmerPreparedInput(std::move(spec), std::move(tokens), [&] {
+        std::vector<MuseGlimmerPlacedImage> images;
+        images.push_back({std::move(image), grid, image_span});
+        return images;
+      }()) {}
+
+MuseGlimmerPreparedInput::MuseGlimmerPreparedInput(
+    std::shared_ptr<const MuseGlimmerPreparationSpec> spec,
+    std::vector<batching::Token> tokens,
+    std::vector<MuseGlimmerPlacedImage> images)
     : backing_(std::make_shared<Backing>(
           std::move(spec),
           std::move(tokens),
-          std::move(image),
-          grid,
-          image_span)) {}
+          std::move(images))) {}
 
 MuseGlimmerPreparedInput::Backing::Backing(
     std::shared_ptr<const MuseGlimmerPreparationSpec> spec,
     std::vector<batching::Token> tokens,
-    MuseGlimmerRGBImage image,
-    MuseGlimmerImageGrid grid,
-    MuseGlimmerImageSpan image_span)
+    std::vector<MuseGlimmerPlacedImage> images)
     : spec_(std::move(spec)),
       tokens_(std::make_shared<const std::vector<batching::Token>>(
-          std::move(tokens))),
-      image_(std::move(image)),
-      grid_(grid),
-      image_span_(image_span),
-      valid_(spec_ && validate_structure()),
-      image_key_(valid_ ? image_key(*image_, grid_) : batching::ContentKey{}) {}
+          std::move(tokens))) {
+  if (!spec_ || images.empty() || images.size() > kMaxImagesPerPrompt)
+    return;
+  images_.reserve(images.size());
+  for (auto& item : images)
+    images_.push_back({item.grid, item.span, {}, std::move(item.image)});
+  valid_ = validate_structure();
+  if (valid_) {
+    for (auto& item : images_)
+      item.key = image_key(std::get<MuseGlimmerRGBImage>(item.data), item.grid);
+  }
+}
 
 const void* MuseGlimmerPreparedInput::kind_tag() {
   return &prepared_kind;
@@ -264,18 +282,18 @@ batching::PrefixIdentityPtr MuseGlimmerPreparedInput::prefix_identity() const {
     if (span.size)
       identity->spans.emplace_back(std::move(span));
   };
-  const size_t end = b.image_span_.offset + b.image_span_.size;
-  append(batching::TokenSpan{b.tokens_, 0, b.image_span_.offset}, 0);
-  append(
-      batching::OpaqueSpan{b.image_key_, 0, b.image_span_.size},
-      b.image_span_.offset);
+  size_t end = 0;
+  for (const auto& item : b.images_) {
+    append(batching::TokenSpan{b.tokens_, end, item.span.offset - end}, end);
+    append(batching::OpaqueSpan{item.key, 0, item.span.size}, item.span.offset);
+    end = item.span.offset + item.span.size;
+  }
   append(batching::TokenSpan{b.tokens_, end, b.tokens_->size() - end}, end);
   return identity;
 }
 
 bool MuseGlimmerPreparedInput::Backing::validate_structure() const {
   const auto& spec = *spec_;
-  const auto& image = *image_;
   const auto& tokens = *tokens_;
   if (!spec.has_vision || spec.hidden_dim <= 0 || spec.vocab_size <= 0 ||
       spec.max_context_length <= 1 ||
@@ -283,28 +301,35 @@ bool MuseGlimmerPreparedInput::Backing::validate_structure() const {
        spec.activation_dtype != aten::ScalarType::BFloat16) ||
       tokens.empty() ||
       tokens.size() >= static_cast<size_t>(spec.max_context_length) ||
-      image_span_.offset > tokens.size() || image_span_.size == 0 ||
-      image_span_.size > tokens.size() - image_span_.offset ||
-      grid_.soft_tokens != static_cast<int64_t>(image_span_.size) ||
-      grid_.soft_tokens > spec.max_soft_tokens ||
-      !valid_image(image.width, image.height, image.rgb.size(), spec)) {
-    return false;
-  }
-  auto grid =
-      muse_glimmer_image_grid(image.width, image.height, spec.max_soft_tokens);
-  if (!grid.ok() || grid->height != grid_.height ||
-      grid->width != grid_.width || grid->soft_tokens != grid_.soft_tokens ||
       !valid_tokens(tokens, spec)) {
     return false;
   }
-  for (size_t i = 0; i < tokens.size(); ++i) {
-    const bool in_image =
-        i >= image_span_.offset && i - image_span_.offset < image_span_.size;
-    if ((tokens[i] == spec.patch_id) != in_image) {
+  auto remaining = spec.image_limits;
+  size_t end = 0;
+  for (const auto& item : images_) {
+    const auto& span = item.span;
+    const auto& rgb = std::get<MuseGlimmerRGBImage>(item.data);
+    if (span.offset < end || span.offset > tokens.size() || !span.size ||
+        span.size > tokens.size() - span.offset ||
+        !consume_image_pixels(rgb.width, rgb.height, rgb.rgb.size(), remaining))
       return false;
-    }
+    const auto grid =
+        muse_glimmer_image_grid(rgb.width, rgb.height, spec.max_soft_tokens);
+    if (!grid.ok() || grid->height != item.grid.height ||
+        grid->width != item.grid.width ||
+        grid->soft_tokens != item.grid.soft_tokens ||
+        grid->soft_tokens != static_cast<int64_t>(span.size))
+      return false;
+    const auto start = tokens.begin() + span.offset;
+    const auto finish = start + span.size;
+    if (std::find(tokens.begin() + end, start, spec.patch_id) != start ||
+        !std::all_of(
+            start, finish, [&](auto id) { return id == spec.patch_id; }))
+      return false;
+    end = span.offset + span.size;
   }
-  return true;
+  return std::find(tokens.begin() + end, tokens.end(), spec.patch_id) ==
+      tokens.end();
 }
 
 serving::PromptPreparationResult prepare_muse_glimmer_prompt(
@@ -322,7 +347,8 @@ serving::PromptPreparationResult prepare_muse_glimmer_prompt(
   if (cancelled())
     return invalid("prompt preparation cancelled");
   serving::PromptInput prompt;
-  bool has_image = false;
+  size_t image_count = 0;
+  auto remaining = spec->image_limits;
   const char* failure = "invalid prompt segment";
   const auto append_text = [&](const std::string& text) {
     prompt.segments.emplace_back(text);
@@ -346,8 +372,9 @@ serving::PromptPreparationResult prepare_muse_glimmer_prompt(
     return !cancelled();
   };
   const auto append_image = [&](const nlohmann::json& encoded) {
-    if (has_image || !spec->has_vision) {
-      failure = "only one image is supported, and requires a vision artifact";
+    if (!spec->has_vision || image_count == kMaxImagesPerPrompt) {
+      failure =
+          "a vision artifact and at most 8 images per prompt are required";
       return false;
     }
     if (!encoded.is_object() || encoded.size() != 3 ||
@@ -362,7 +389,7 @@ serving::PromptPreparationResult prepare_muse_glimmer_prompt(
     }
     auto bytes = decode_muse_glimmer_base64_strict(
         encoded["data"].get_ref<const std::string&>(),
-        spec->image_limits.max_encoded_bytes);
+        remaining.max_encoded_bytes);
     if (!bytes.ok() || bytes->empty() || cancelled()) {
       failure = "invalid, oversized, or cancelled image data";
       return false;
@@ -374,8 +401,7 @@ serving::PromptPreparationResult prepare_muse_glimmer_prompt(
       return false;
     }
     auto decoded = decode_muse_glimmer_image(
-        runtime::Span<const uint8_t>(bytes->data(), bytes->size()),
-        spec->image_limits);
+        runtime::Span<const uint8_t>(bytes->data(), bytes->size()), remaining);
     if (!decoded.ok() || cancelled()) {
       failure = "invalid, oversized, or cancelled decoded image";
       return false;
@@ -394,7 +420,9 @@ serving::PromptPreparationResult prepare_muse_glimmer_prompt(
         chw[c * pixels + p] = decoded->rgb[p * 3 + c];
     prompt.segments.emplace_back(
         Image(std::move(chw), decoded->width, decoded->height, 3));
-    has_image = true;
+    ++image_count;
+    remaining.max_encoded_bytes -= bytes->size();
+    remaining.max_image_pixels -= static_cast<int64_t>(pixels);
     return !cancelled();
   };
 
@@ -460,9 +488,9 @@ serving::ModelPreparationResult prepare_muse_glimmer_input(
   size_t positions = 0;
   std::optional<batching::Token> first_token;
   std::vector<batching::Token> tokens;
-  MuseGlimmerRGBImage image;
-  MuseGlimmerImageGrid grid;
-  MuseGlimmerImageSpan span{0, 0};
+  auto remaining = spec->image_limits;
+  size_t image_count = 0;
+  std::vector<MuseGlimmerPlacedImage> images;
   for (const auto& segment : input.segments) {
     if (cancelled())
       return invalid("prompt preparation cancelled");
@@ -485,33 +513,38 @@ serving::ModelPreparationResult prepare_muse_glimmer_input(
       if (positions <= limit)
         tokens.insert(tokens.end(), ids->begin(), ids->end());
     } else if (const auto* source = segment.try_get_image()) {
-      if (span.size || !spec->has_vision || !source->is_uint8() ||
-          source->channels() != 3 ||
-          !valid_image(
+      if (!spec->has_vision || ++image_count > kMaxImagesPerPrompt ||
+          !source->is_uint8() || source->channels() != 3 ||
+          !consume_image_pixels(
               source->width(),
               source->height(),
               source->get_uint8_data().size(),
-              *spec))
-        return invalid("only one bounded uint8 RGB image is supported");
-      auto computed = muse_glimmer_image_grid(
+              remaining))
+        return invalid("invalid RGB image or prompt image limit exceeded");
+      auto grid = muse_glimmer_image_grid(
           source->width(), source->height(), spec->max_soft_tokens);
-      if (!computed.ok())
+      if (!grid.ok())
         return invalid("image grid exceeds vision patch limit");
-      image.width = source->width();
-      image.height = source->height();
-      const auto& chw = source->get_uint8_data();
-      image.rgb.resize(chw.size());
-      const size_t pixels = chw.size() / 3;
-      for (size_t p = 0; p < pixels; ++p)
-        for (size_t c = 0; c < 3; ++c)
-          image.rgb[p * 3 + c] = chw[c * pixels + p];
-      grid = *computed;
-      span = {positions, static_cast<size_t>(grid.soft_tokens)};
+      const MuseGlimmerImageSpan span{
+          positions + 1, static_cast<size_t>(grid->soft_tokens)};
       if (!first_token)
-        first_token = spec->patch_id;
-      positions += span.size;
-      if (positions <= limit)
+        first_token = spec->image_start_id;
+      positions += span.size + 2;
+      if (positions <= limit) {
+        const auto& chw = source->get_uint8_data();
+        MuseGlimmerRGBImage image{
+            std::vector<uint8_t>(chw.size()),
+            source->width(),
+            source->height()};
+        const size_t pixels = chw.size() / 3;
+        for (size_t p = 0; p < pixels; ++p)
+          for (size_t c = 0; c < 3; ++c)
+            image.rgb[p * 3 + c] = chw[c * pixels + p];
+        images.push_back({std::move(image), *grid, span});
+        tokens.push_back(spec->image_start_id);
         tokens.insert(tokens.end(), span.size, spec->patch_id);
+        tokens.push_back(spec->image_end_id);
+      }
     } else {
       return invalid("unsupported prompt modality");
     }
@@ -523,20 +556,20 @@ serving::ModelPreparationResult prepare_muse_glimmer_input(
   }
   if (add_bos) {
     tokens.insert(tokens.begin(), spec->bos_id);
-    if (span.size)
-      ++span.offset;
+    for (auto& item : images)
+      ++item.span.offset;
   }
   if (!valid_tokens(tokens, *spec) || cancelled()) {
     return invalid("prompt exceeds vocabulary or preparation cancelled");
   }
-  if (!span.size) {
+  if (images.empty()) {
     return batching::PreparedInputPtr(
         std::make_shared<serving::detail::TokenPreparedInput>(
             std::make_shared<const std::vector<batching::Token>>(
                 std::move(tokens))));
   }
   auto backing = std::make_shared<MuseGlimmerPreparedInput>(
-      spec, std::move(tokens), std::move(image), grid, span);
+      spec, std::move(tokens), std::move(images));
   if (!backing->compatible(*spec))
     return invalid("invalid image token layout");
   if (cancelled())

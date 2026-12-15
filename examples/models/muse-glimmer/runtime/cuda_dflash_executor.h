@@ -9,8 +9,10 @@
 
 #include <executorch/backends/cuda/batching/cuda_executor.h>
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
+#include <executorch/runtime/platform/compiler.h>
 
 #include <array>
+#include <functional>
 #include <unordered_map>
 
 namespace executorch::extension::llm {
@@ -152,6 +154,58 @@ class DeviceStaging {
   void* device_ = nullptr;
   std::size_t capacity_ = 0;
 };
+
+// A failed cache must not block another cache whose quiet interval has not
+// elapsed yet. Report a failure once and pause only the cache that failed.
+class IdleCompaction {
+ public:
+  template <typename Target, typename Draft>
+  batching::IdleMaintenanceResult poll(Target&& target, Draft&& draft) {
+    using batching::IdleMaintenanceResult;
+    const bool target_failed = attempt(target_suspended_, target);
+    const bool draft_failed = attempt(draft_suspended_, draft);
+    if (!target_failed && !draft_failed) {
+      return IdleMaintenanceResult::Ok;
+    }
+    // Even when both are paused, an admission rollback inside this executor
+    // can release an owner without Runner seeing it. Keep the cheap tick, not
+    // the failed attempts; a paused side does no cache work until resumed.
+    return IdleMaintenanceResult::FailedKeepPolling;
+  }
+
+  void resume_target() {
+    target_suspended_ = false;
+  }
+
+  void resume() {
+    resume_target();
+    draft_suspended_ = false;
+  }
+
+ private:
+  template <typename Attempt>
+  static bool attempt(bool& suspended, Attempt& compact) {
+    if (suspended) {
+      return false;
+    }
+#if ET_HAS_EXCEPTIONS
+    try {
+#endif
+      if (compact()) {
+        return false;
+      }
+#if ET_HAS_EXCEPTIONS
+    } catch (...) {
+    }
+#endif
+    suspended = true;
+    return true;
+  }
+
+  bool target_suspended_ = false;
+  bool draft_suspended_ = false;
+};
+
 } // namespace cuda_dflash_detail
 
 struct CudaDFlashStats {
@@ -195,6 +249,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   ~MuseGlimmerCudaDFlashExecutor() override;
   std::size_t preferred_batch_tokens() const override;
   bool initialize() override;
+  batching::IdleMaintenanceResult on_idle() override;
   std::optional<batching::SessionId> open_session() override;
   void close_session(batching::SessionId session) override;
   std::optional<batching::SessionId> clone(
@@ -244,6 +299,12 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       int hidden_width,
       int selector_top_k);
   bool rewind(State& state, int position);
+  // Admits a session's target owner through `admit` so that the draft can
+  // match the target's width (admit_first_of_pair).
+  std::optional<int32_t> admit_target(
+      const std::function<std::optional<int32_t>()>& admit);
+  // Before the draft admission: caps the draft at the target's width.
+  void limit_draft_growth();
   bool run_target(
       const RawStep& step,
       const std::vector<batching::SessionId>& token_owners,
@@ -279,6 +340,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   cache::InstallGuard draft_install_;
   std::unique_ptr<Target> target_;
   cache::BatchControl* const draft_ctl_;
+  ::executorch::backends::cuda::CudaKVCache* const draft_kv_;
   int block_, proposals_, max_owners_, fresh_context_, max_sessions_,
       max_context_, hidden_width_, selector_top_k_;
   batching::Token mask_;
@@ -293,6 +355,7 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   // static_drafts_[n]: the program has draft_forward_{n}.
   std::array<bool, cuda_dflash_detail::kOwnerLimit + 1> static_drafts_{};
   bool initialized_ = false;
+  cuda_dflash_detail::IdleCompaction idle_compaction_;
   // An execution or shared-cache error invalidates the executor.
   bool failed_ = false;
 };

@@ -13,6 +13,7 @@ from unittest import mock
 
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 from torch._inductor import config as inductor_config
 from torch._inductor.runtime import triton_heuristics
 
@@ -28,18 +29,31 @@ BATCHED_SEQUENCE_STEPS = (
 )
 
 
+ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON = (
+    "ROCm off-graph KV compile needs the Inductor autotune storage API in PyTorch 2.15"
+)
+
+
+def rocm_torch_before(hip: str | None, torch_version: str, minimum: str) -> bool:
+    return hip is not None and Version(torch_version) < Version(minimum)
+
+
 def batched_sequence_plan(seq_ids, position, width, max_segments, scratch):
     """The runtime's step buffers, sequence s in column s: each token's column
-    and one (q_start, q_len, col, kv_end) row per run of one sequence."""
+    and one (q_start, q_len, col, kv_end, physical_columns) row per run of one
+    sequence. The physical pitch is the scratch column plus one."""
     seq_cols = seq_ids + [scratch] * (width - len(seq_ids))
     segments, start, positions = [], 0, position.tolist()
+    pitch = scratch + 1
     while start < len(seq_ids):
         end = start
         while end < len(seq_ids) and seq_ids[end] == seq_ids[start]:
             end += 1
-        segments.append((start, end - start, seq_ids[start], positions[end - 1] + 1))
+        segments.append(
+            (start, end - start, seq_ids[start], positions[end - 1] + 1, pitch)
+        )
         start = end
-    info = segments + [(0, 0, 0, 0)] * (max_segments - len(segments))
+    info = segments + [(0, 0, 0, 0, pitch)] * (max_segments - len(segments))
     return (
         torch.tensor(seq_cols, dtype=torch.long, device="cuda"),
         torch.tensor(info, dtype=torch.int32, device="cuda"),
@@ -56,10 +70,11 @@ def fused_k_norm_is_exact() -> bool:
 
 def fused_k_norm_row_budget(n: int) -> float:
     """Rows of ``n`` the fused K norm may round differently from Inductor's
-    multi-row tiles: none on SM8x, 1e-3 of them on SM120 (measured up to about
-    1e-4 at D = 256), 1e-4 elsewhere."""
+    multi-row tiles: 2e-5 of them on SM8x (exact on SM80, but 2 of 2^20 rows
+    have differed where Inductor tunes another tile), 1e-3 on SM120 (measured
+    up to about 1e-4 at D = 256), 1e-4 elsewhere."""
     if fused_k_norm_is_exact():
-        return 0
+        return max(1, 2e-5 * n)
     return (1e-3 if torch.cuda.get_device_capability()[0] >= 12 else 1e-4) * n
 
 

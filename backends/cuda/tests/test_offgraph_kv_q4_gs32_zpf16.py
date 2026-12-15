@@ -45,6 +45,8 @@ from executorch.backends.cuda.tests.offgraph_kv_test_utils import (
     fused_k_norm_is_exact,
     fused_k_norm_row_budget,
     inductor_rms_norms,
+    ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON,
+    rocm_torch_before,
 )
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     KV_FORMAT_BF16,
@@ -598,6 +600,21 @@ class FusedKNormLoweringTest(unittest.TestCase):
                     self.assertLessEqual(int(rows.sum()), budget, (step, name))
 
 
+class OffGraphKVVersionGateTest(unittest.TestCase):
+    def test_rocm_gates_require_the_final_torch_release(self) -> None:
+        for minimum in ("2.15.0", "2.16.0"):
+            for hip, version, expected in (
+                ("7.2", "2.14.0+rocm7.2", True),
+                ("7.2", "2.15.0+rocm7.2", minimum == "2.16.0"),
+                (None, "2.15.0+cu132", False),
+                ("7.2", f"{minimum}.dev20261213+rocm7.2", True),
+                ("7.2", f"{minimum}rc1+rocm7.2", True),
+                ("7.2", f"{minimum}+rocm7.2", False),
+            ):
+                with self.subTest(hip=hip, version=version, minimum=minimum):
+                    self.assertEqual(rocm_torch_before(hip, version, minimum), expected)
+
+
 class Q4Gs32Zpf16CompileTest(unittest.TestCase):
     """AOTI compiles the q4_gs32_zpf16 store into the runtime-owned storage and the
     attention over it, for a static one-token method and a dynamic one: every
@@ -608,6 +625,10 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         _skip_if_no_cuda()
 
+    @unittest.skipIf(
+        rocm_torch_before(torch.version.hip, torch.__version__, "2.15.0"),
+        ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON,
+    )
     def test_store_and_attention_use_the_storage_in_place(self) -> None:
         manifest = json.dumps(_manifest(maximum_capacity=512, max_write=32))
         t = torch.export.Dim("t", min=2, max=32)
@@ -648,6 +669,9 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
         self.assertTrue(stores)
         for launch in stores:
             self.assertIn(f"{layer}_k, {layer}_v", launch)
+            # The physical column count, read in place from the runtime's
+            # step buffer.
+            self.assertIn(OFFGRAPH_KV_SEQ_INFO_FQN, launch)
         attention = re.findall(
             r"^\s*call__sdpa_varlen(?:_decode)?_kernel_\d+\((.*)\);$", code, re.M
         )
@@ -693,6 +717,11 @@ class Q4Gs32Zpf16CompileTest(unittest.TestCase):
             )
         return code
 
+    @unittest.skipIf(
+        rocm_torch_before(torch.version.hip, torch.__version__, "2.16.0"),
+        "ROCm projection needs the AOTI launcher fix in PyTorch 2.16 "
+        "(pytorch/pytorch#199627)",
+    )
     def test_fused_store_reads_the_projection_in_place(self) -> None:
         launches = {}
         for fused in (True, False):
