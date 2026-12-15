@@ -28,6 +28,15 @@ weights never run unquantized activations; FP16 activations raise for
 ``mxfp8`` weights. Real CPU tensors take a dense fallback that applies
 the torch reference quantizers first.
 
+``mxfp8_prefill`` weights pick one of two existing paths per linear: an M
+statically <= ``MXFP8_PREFILL_BF16_MAX_ROWS`` (64: a static M, or a dynamic M
+with that upper bound, i.e. decode and small-M steps) takes exactly the
+``bf16`` routes, any other M (a dynamic M with a larger or no bound, as in
+prefill methods, or a static M above 64) exactly ``nvfp4_mxfp8``.
+A method's M class decides, not the rows a call holds: a dynamic-M method
+that also serves decode rows runs all of them on MXFP8. Eager calls route by
+their concrete M.
+
 The environment fixes the rest of the policy when the model is traced
 (``nvfp4_policy``):
 
@@ -63,6 +72,7 @@ The environment fixes the rest of the policy when the model is traced
   keep M 5..16 off them. ``0`` keeps the decode and prefill ops.
 """
 
+import math
 from typing import NamedTuple
 
 import torch
@@ -161,6 +171,7 @@ def _gated_linear(func, types, args, kwargs):
     policy = NVFP4Policy(*fields)
     if weight.shape[0] % 2 or x.shape[-1] != weight.shape[1]:
         raise ValueError("NVFP4 gated linear requires even N and matching K")
+    weight = _mxfp8_prefill_route(x, weight)
     if weight.act_dtype == "mxfp8" and x.dtype == torch.float16:
         raise TypeError("NVFP4 weights with MXFP8 activations take BF16 or FP32 inputs")
     flat = x.reshape(-1, x.shape[-1]).contiguous()
@@ -383,6 +394,20 @@ def _mxfp8_linear(flat, w, output_dtype):
     )
 
 
+MXFP8_PREFILL_BF16_MAX_ROWS = 64
+
+
+def _mxfp8_prefill_route(x, w):
+    """``w`` itself, or for an ``mxfp8_prefill`` weight the same weight as
+    ``bf16`` (M of ``x`` statically <= ``MXFP8_PREFILL_BF16_MAX_ROWS``) or as
+    ``mxfp8`` (any other M)."""
+    if w.act_dtype != "mxfp8_prefill":
+        return w
+    rows = math.prod(x.shape[:-1])
+    small = statically_known_true(rows <= MXFP8_PREFILL_BF16_MAX_ROWS)
+    return w.routed_as("bf16" if small else "mxfp8")
+
+
 def _nvfp4_linear(flat, w, policy, fp32_output=False):
     """``flat @ w.T`` with ``w``'s activation dtype on CUDA or fake tensors.
     ``fp32_output`` returns the FP32 result unrounded (gated linears round
@@ -418,6 +443,7 @@ def _linear(func, types, args, kwargs):
         raise TypeError(
             f"NVFP4 linear activations must be BF16, FP16 or FP32, got {x.dtype}"
         )
+    w = _mxfp8_prefill_route(x, w)
     if w.act_dtype == "mxfp8" and x.dtype == torch.float16:
         raise TypeError("NVFP4 weights with MXFP8 activations take BF16 or FP32 inputs")
     flat = x.reshape(-1, x.shape[-1]).contiguous()

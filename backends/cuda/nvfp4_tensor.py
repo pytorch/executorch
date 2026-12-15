@@ -17,6 +17,9 @@ computes with; the weights are always the exact NVFP4 values:
   tensor cores for every M (``nvfp4_mxfp8``), an exact emulation of
   that grid elsewhere. Requires K % 32 == 0 and BF16/FP32 activations; the
   static ``act_per_tensor_scale`` is not used.
+- ``mxfp8_prefill``: per linear, ``bf16`` when M is statically small (decode
+  and small-M steps) and ``mxfp8`` otherwise (prefill); see
+  ``nvfp4_dispatch``. Requires K % 32 == 0.
 - ``bf16``: weight-only; activations keep the model's 16-bit dtype.
 """
 
@@ -24,7 +27,7 @@ import torch
 from torch._subclasses.fake_tensor import is_fake
 from torchao.utils import TorchAOBaseTensor
 
-ACT_DTYPES = ("nvfp4", "mxfp8", "bf16")
+ACT_DTYPES = ("nvfp4", "mxfp8", "mxfp8_prefill", "bf16")
 
 
 def _act_scale_tensor(act, qdata):
@@ -268,7 +271,7 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             raise ValueError("NVFP4 output dtype must be floating point")
         if act_dtype not in ACT_DTYPES:
             raise ValueError(f"CUDA NVFP4 act_dtype must be one of {ACT_DTYPES}")
-        if act_dtype == "mxfp8" and half_k % 16:
+        if act_dtype in ("mxfp8", "mxfp8_prefill") and half_k % 16:
             raise ValueError(f"CUDA NVFP4 act_dtype {act_dtype} requires K % 32 == 0")
         if per_tensor_scale.numel() not in (1, n):
             raise ValueError(
@@ -431,6 +434,28 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             act_per_tensor_scale=self.act_per_tensor_scale,
             global_scale=self.global_scale,
         )
+
+    def routed_as(self, act_dtype):
+        """This weight computing with ``act_dtype``, for the dispatch to route
+        an ``mxfp8_prefill`` linear: the same field tensors, without the
+        constructor's normalizing views, so a traced graph gains no op."""
+        if act_dtype not in ("bf16", "mxfp8"):
+            raise ValueError("CUDA NVFP4 weights route only as bf16 or mxfp8")
+        obj = torch.Tensor._make_wrapper_subclass(
+            type(self),
+            self.shape,
+            dtype=self.dtype,
+            device=self.device,
+            requires_grad=False,
+        )
+        obj.qdata, obj.scale = self.qdata, self.scale
+        obj.per_tensor_scale = self.per_tensor_scale
+        obj.block_size, obj.orig_dtype = self.block_size, self.orig_dtype
+        obj.unit_scale = self.unit_scale
+        obj.act_per_tensor_scale = self.act_per_tensor_scale
+        obj.act_dtype = act_dtype
+        obj.global_scale = self.global_scale
+        return obj
 
     def to(self, *args, **kwargs):
         kwargs = self._get_to_kwargs(*args, **kwargs)
