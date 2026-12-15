@@ -188,6 +188,9 @@ struct ET_EXPERIMENTAL ServingInfo {
   // Logical serving slots, including slots reserved during reset/reopen.
   // This is not a count of physically live executor sessions.
   std::size_t active_sessions = 0;
+  // The runtime will never become ready: its configuration is invalid or its
+  // executor failed to initialize.
+  bool failed = false;
 };
 
 } // namespace serving

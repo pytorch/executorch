@@ -46,9 +46,26 @@ fbcode_target(_kind = runtime.python_library,
         # These deps have pre-existing issues in OSS Buck:
         # portable_lib: shim//build_defs/cpp_python_extension.bzl missing
         # models: examples/models/BUCK uses raw python_library (no dep patching)
+        # LFM3/static-LLM deps reach extension/pybindings via llama_lib and wrappers
         "//executorch/extension/pybindings:portable_lib",  # @manual
         "//executorch/examples/models:models",
+        "//executorch/examples/models/llama:transformer_modules",
+        "//executorch/examples/models/lfm3:lfm3",
+        "//executorch/examples/qualcomm/oss_scripts/llama:llama_lib",
+        "//executorch/examples/qualcomm/oss_scripts/llama:static_llama",
+        "//executorch/examples/qualcomm/oss_scripts/llama:static_llm_quant_recipe",
+        "//executorch/examples/qualcomm/oss_scripts/llama:wrappers",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+        "fbsource//third-party/pypi/transformers:transformers",
     ]),
+)
+
+None if runtime.is_oss else fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_static_llm_conv_state",
+    srcs = ["fb/test_qnn_delegate_host.py"],
+    supports_static_listing = False,
+    deps = [":test_qnn_delegate"],
 )
 
 fbcode_target(_kind = runtime.python_library,
@@ -57,7 +74,8 @@ fbcode_target(_kind = runtime.python_library,
         "tester.py",
     ],
     deps = [
-        ":test_qnn_delegate"
+        ":test_qnn_delegate",
+        "//executorch/backends/test/harness:tester",
     ]
 )
 
@@ -101,12 +119,14 @@ fbcode_target(_kind = runtime.python_test,
     ],
     deps = [
         ":models",
+        ":tester",
         "fbsource//third-party/pypi/expecttest:expecttest",  # @manual
         "//caffe2:torch",
         "//executorch/exir:lib",
         "//executorch/exir:debug_handle_utils",
         "//executorch/backends/qualcomm/_passes:passes",
         "//executorch/backends/qualcomm/partition:partition",
+        "//executorch/backends/qualcomm/recipes:qnn_recipe_provider",
         "//executorch/backends/qualcomm/serialization:serialization",
         "//executorch/backends/qualcomm/utils:utils",
         "//executorch/backends/qualcomm/builders:builders",

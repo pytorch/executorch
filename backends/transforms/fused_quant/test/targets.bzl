@@ -231,6 +231,8 @@ def define_common_targets():
             ":test_helpers",
             "//executorch/exir/dialects/fused_quant:ops",
             "//executorch/backends/transforms/fused_quant:fold_scalar_mul",
+            "//executorch/backends/transforms/fused_quant:quant_absorption",
+            "//executorch/backends/transforms:utils",
             "//caffe2:torch",
             "//executorch/backends/test:program_builder",
             "//executorch/exir:lib",

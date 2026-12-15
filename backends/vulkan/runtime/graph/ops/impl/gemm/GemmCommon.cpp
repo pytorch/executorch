@@ -19,7 +19,9 @@ ValueRef prepack_fp_linear_weight(
     const ValueRef weight_data,
     bool is_transposed,
     int64_t B,
-    bool force_buffer) {
+    bool force_buffer,
+    int32_t tile_n4) {
+  VK_CHECK_COND(tile_n4 == 0 || force_buffer);
   std::vector<int64_t> weight_sizes = graph.sizes_of(weight_data);
 
   int64_t N, K;
@@ -68,7 +70,8 @@ ValueRef prepack_fp_linear_weight(
       K,
       B,
       weight_storage,
-      PushConstantDataInfo(&pack_params, sizeof(PackParams)));
+      PushConstantDataInfo(&pack_params, sizeof(PackParams)),
+      tile_n4);
 }
 
 ValueRef prepack_fp_blocked_weight(
@@ -79,14 +82,17 @@ ValueRef prepack_fp_blocked_weight(
     const int64_t K,
     const int64_t B,
     const utils::StorageType storage,
-    const PushConstantDataInfo& params) {
+    const PushConstantDataInfo& params,
+    const int32_t tile_n4) {
   const int64_t K4 = utils::div_up(K, int64_t(4));
   const int64_t N4 = utils::div_up(N, int64_t(4));
+  const int64_t N4_padded =
+      tile_n4 > 0 ? utils::align_up(N4, int64_t(tile_n4)) : N4;
 
   // Since the tensor size is in scalars and kWidthPacked packs 4 scalars per
   // texel, a width of N4 * 4 * 4 scalars gives N4 * 4 texels.
   ValueRef packed_weight = graph.add_tensor(
-      {B * K4, N4 * 4 * 4},
+      {B * K4, N4_padded * 4 * 4},
       graph.dtype_of(weight_data),
       storage,
       utils::kWidthPacked);
@@ -111,7 +117,7 @@ ValueRef prepack_fp_blocked_weight(
       weight_data,
       packed_weight,
       {},
-      {},
+      tile_n4 > 0 ? vkapi::SpecVarList{tile_n4} : vkapi::SpecVarList{},
       {params}));
 
   return packed_weight;

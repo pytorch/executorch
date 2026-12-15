@@ -89,25 +89,48 @@ bool ThreadPool::_unsafe_reset_threadpool(uint32_t new_thread_count) {
     return true;
   }
 
-  std::lock_guard<std::mutex> lock{mutex_};
-  std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
-
-  if (threadpool_.use_count() > 1) {
+  auto new_threadpool = create_pthreadpool(new_thread_count);
+  if (!new_threadpool) {
+    const size_t thread_count = get_thread_count();
+    if (thread_count == 0) {
+      ET_LOG(
+          Error,
+          "Cannot create a threadpool of %u threads, and there is none to keep.",
+          new_thread_count);
+    } else {
+      ET_LOG(
+          Error,
+          "Cannot create a threadpool of %u threads; keeping the one of %zu threads.",
+          new_thread_count,
+          thread_count);
+    }
+    return false;
+  }
+  std::shared_ptr<pthreadpool> old_threadpool;
+  ET_UNUSED size_t old_thread_count = 0;
+  {
+    std::lock_guard<std::mutex> lock{mutex_};
+    std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
+    old_threadpool = std::move(threadpool_);
+    old_thread_count = thread_count_;
+    threadpool_ = std::move(new_threadpool);
+    thread_count_ = pthreadpool_get_threads_count(threadpool_.get());
+  }
+  // Logs after the locks are released, so that a log callback that queries
+  // this threadpool does not deadlock the reset.
+  if (old_threadpool.use_count() > 1) {
     ET_LOG(
         Info,
         "Methods loaded before this reset keep the old threadpool of %zu threads until they are destroyed.",
-        thread_count_);
+        old_thread_count);
   }
-  threadpool_ = create_pthreadpool(new_thread_count);
-  thread_count_ =
-      threadpool_ ? pthreadpool_get_threads_count(threadpool_.get()) : 0;
   return true;
 }
 
 void ThreadPool::_unsafe_destroy_threadpool() {
+  ET_LOG(Info, "Destroying threadpool.");
   std::lock_guard<std::mutex> lock{mutex_};
   std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
-  ET_LOG(Info, "Destroying threadpool.");
   threadpool_.reset();
   thread_count_ = 0;
 }
