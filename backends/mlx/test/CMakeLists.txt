@@ -84,6 +84,26 @@ if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
   )
 endif()
 
+et_cxx_test(
+  mlx_index_ops_test
+  SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_index_ops_test.cpp
+  EXTRA_LIBS
+  mlxdelegate
+  mlx_schema
+  mlx
+)
+target_include_directories(
+  mlx_index_ops_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+)
+if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
+  target_compile_options(
+    mlx_index_ops_test PRIVATE -fsanitize=address,undefined
+                               -fno-omit-frame-pointer
+  )
+  target_link_options(mlx_index_ops_test PRIVATE ${_mlx_sanitizer_link_options})
+endif()
+
 if(APPLE)
   et_cxx_test(
     mlx_metallib_path_test SOURCES
