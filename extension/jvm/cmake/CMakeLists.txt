@@ -29,9 +29,12 @@ find_package(JNI REQUIRED)
 
 # Build fbjni from source for the host. The Android build downloads the prefab
 # AAR from Maven; there is no published host binary, and fbjni supports host
-# builds natively (it is how fbjni's own tests run).
-# Skip fbjni's test suite: it downloads googletest at configure time.
-set(FBJNI_SKIP_TESTS ON CACHE BOOL "We only need libfbjni itself" FORCE)
+# builds natively (it is how fbjni's own tests run). Skip fbjni's test suite: it
+# downloads googletest at configure time.
+set(FBJNI_SKIP_TESTS
+    ON
+    CACHE BOOL "We only need libfbjni itself" FORCE
+)
 include(FetchContent)
 FetchContent_Declare(
   fbjni
@@ -77,9 +80,8 @@ endif()
 if(TARGET pthreadpool)
   target_include_directories(
     executorch_jni
-    PUBLIC
-      ${EXECUTORCH_ROOT}/backends/xnnpack/third-party/cpuinfo/include
-      ${EXECUTORCH_ROOT}/backends/xnnpack/third-party/pthreadpool/include
+    PUBLIC ${EXECUTORCH_ROOT}/backends/xnnpack/third-party/cpuinfo/include
+           ${EXECUTORCH_ROOT}/backends/xnnpack/third-party/pthreadpool/include
   )
 endif()
 
@@ -88,8 +90,8 @@ target_include_directories(
 )
 
 target_compile_options(
-  executorch_jni PUBLIC $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-deprecated-declarations
-                        -fPIC>
+  executorch_jni
+  PUBLIC $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-deprecated-declarations -fPIC>
 )
 
 # Let dependent dylibs (fbjni) resolve from the same directory at load time.
