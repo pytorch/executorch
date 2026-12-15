@@ -345,6 +345,19 @@ cache stays BF16.
 `serve_batching` takes the same choices as `--kv-storage` and
 `--kv-quant-impl` and passes them to its worker.
 
+### 4-bit KV cache (native)
+
+The native batching worker takes `--kv_storage=q4_1`: the full-attention
+layers store ggml's Q4_1 blocks, and the windowed layers and the DFlash draft's
+cache keep the native KV dtype. Decode-sized calls read the blocks as they are;
+larger calls, such as prefill chunks, convert them first (to F16 on a GPU, F32
+on the CPU). `--kv_storage=fp32` selects unquantized storage;
+`--native_kv_dtype` controls its floating-point dtype: `auto` is FP16 on a GPU
+and FP32 on the CPU, and an explicit `fp32` on a GPU stores FP32 that flash
+attention reads as FP16 (twice the memory, the same output). Native refuses
+`q4_gs32_zpf16`, and offers Q4_1 packed only: it refuses
+`--kv_quant_impl=emulated` when a layer stores Q4_1.
+
 ### Set up the batching runtime
 
 After the general [environment setup](#supported-backends), use the Make target
