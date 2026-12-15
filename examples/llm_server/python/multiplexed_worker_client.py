@@ -19,6 +19,7 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from signal import Signals
 from typing import Callable, Optional, Sequence
 
 from .worker_client import (
@@ -34,6 +35,13 @@ _MAX_REQUEST_BYTES = 1024 * 1024
 _MAX_MESSAGE_BYTES = 1024 * 1024
 _INT32_MAX = 2**31 - 1
 _INT64_MIN = -(2**63)
+# Give the process watcher a turn to observe termination after stdout closes,
+# without delaying cleanup of a worker that stays alive.
+_STARTUP_EXIT_WAIT_SECONDS = 0.1
+
+
+class _WorkerOutputClosed(WorkerError):
+    pass
 
 
 def _validate_wire_values(value):
@@ -64,13 +72,34 @@ def _validate_limits(**limits):
             raise WorkerError(f"invalid {name}: {value!r}")
 
 
+async def _startup_exit_error(proc):
+    try:
+        code = await asyncio.wait_for(proc.wait(), timeout=_STARTUP_EXIT_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        # A pending wait can outlast process exit if a pipe is still open.
+        code = proc.returncode
+    if code is None:
+        return WorkerError(
+            "worker closed its output during startup "
+            "(no exit status observed within grace period)"
+        )
+    if code < 0:
+        try:
+            status = f"killed by {Signals(-code).name}"
+        except ValueError:
+            status = f"killed by signal {-code}"
+    else:
+        status = f"exit code {code}"
+    return WorkerError(f"worker exited during startup ({status})")
+
+
 async def _read_message(stdout, max_message_bytes):
     try:
         line = await stdout.readline()
     except (ValueError, asyncio.LimitOverrunError) as error:
         raise WorkerError("worker response is oversized or incomplete") from error
     if not line:
-        raise WorkerError("worker exited mid-request")
+        raise _WorkerOutputClosed("worker exited mid-request")
     if len(line) > max_message_bytes or not line.endswith(b"\n"):
         raise WorkerError("worker response is oversized or incomplete")
     try:
@@ -878,7 +907,10 @@ async def spawn_multiplexed_worker(
         limit=max_message_bytes,
     )
     try:
-        msg = await _read_message(proc.stdout, max_message_bytes)
+        try:
+            msg = await _read_message(proc.stdout, max_message_bytes)
+        except _WorkerOutputClosed as error:
+            raise await _startup_exit_error(proc) from error
         if msg.get("ready") is not True:
             raise WorkerError(f"worker did not report ready: {msg}")
         if msg.get("multiplexed") is not True:

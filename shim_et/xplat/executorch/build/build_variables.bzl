@@ -214,6 +214,7 @@ PORTABLE_KERNELS_SRCS = [
     "kernels/portable/cpu/op_slice_copy.cpp",
     "kernels/portable/cpu/op_slice_scatter.cpp",
     "kernels/portable/cpu/op_softmax.cpp",
+    "kernels/portable/cpu/op_sort.cpp",
     "kernels/portable/cpu/op_split_copy.cpp",
     "kernels/portable/cpu/op_split_with_sizes_copy.cpp",
     "kernels/portable/cpu/op_sqrt.cpp",
@@ -285,6 +286,7 @@ OPTIMIZED_KERNELS_SRCS = [
     "kernels/optimized/cpu/op_mm.cpp",
     "kernels/optimized/cpu/op_mul.cpp",
     "kernels/optimized/cpu/op_native_layer_norm.cpp",
+    "kernels/optimized/cpu/op_sort.cpp",
     "kernels/optimized/cpu/op_sub.cpp",
     "kernels/optimized/cpu/op_sum.cpp",
     "kernels/optimized/cpu/op_to_copy.cpp",
@@ -330,6 +332,7 @@ OPTIMIZED_NATIVE_CPU_OPS_SRCS = [
     "kernels/optimized/cpu/op_mm.cpp",
     "kernels/optimized/cpu/op_mul.cpp",
     "kernels/optimized/cpu/op_native_layer_norm.cpp",
+    "kernels/optimized/cpu/op_sort.cpp",
     "kernels/optimized/cpu/op_sub.cpp",
     "kernels/optimized/cpu/op_to_copy.cpp",
     "kernels/optimized/cpu/op_where.cpp",
@@ -470,6 +473,7 @@ EXTENSION_LLM_CUSTOM_OPS_BUCK_SRCS = [
 ]
 
 CUSTOM_OPS_SRCS = ["extension/llm/custom_ops/" + x for x in EXTENSION_LLM_CUSTOM_OPS_BUCK_SRCS] + [
+    "extension/llm/custom_ops/row_exact_sdpa.cpp",
     "extension/llm/custom_ops/spinquant/fast_hadamard_transform.cpp",
 ]
 

@@ -77,6 +77,20 @@ def test_abs_u55_INT(test_data: torch.Tensor):
 
 
 @common.parametrize("test_data", Abs.test_parameters)
+@common.XfailIfNoCorstone300
+def test_abs_u55_INT_a16w8(test_data: input_t1):
+    pipeline = EthosU55PipelineINT[input_t1](
+        Abs(),
+        test_data(),
+        aten_op,
+        exir_op,
+        per_channel_quantization=False,
+        a16w8_quantization=True,
+    )
+    pipeline.run()
+
+
+@common.parametrize("test_data", Abs.test_parameters)
 @common.XfailIfNoCorstone320
 def test_abs_u85_INT(test_data: torch.Tensor):
     pipeline = EthosU85PipelineINT[input_t1](
@@ -84,6 +98,20 @@ def test_abs_u85_INT(test_data: torch.Tensor):
         test_data(),
         aten_op,
         exir_op,
+    )
+    pipeline.run()
+
+
+@common.parametrize("test_data", Abs.test_parameters)
+@common.XfailIfNoCorstone320
+def test_abs_u85_INT_a16w8(test_data: input_t1):
+    pipeline = EthosU85PipelineINT[input_t1](
+        Abs(),
+        test_data(),
+        aten_op,
+        exir_op,
+        per_channel_quantization=False,
+        a16w8_quantization=True,
     )
     pipeline.run()
 

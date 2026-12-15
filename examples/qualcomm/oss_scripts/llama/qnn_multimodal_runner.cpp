@@ -14,9 +14,8 @@
  *
  */
 
-#include <executorch/backends/qualcomm/runtime/QnnExecuTorch.h>
 #include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/chat_template.h>
-#include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/encoder.h>
+#include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/model_version.h>
 #include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/multimodal_runner.h>
 #include <executorch/examples/qualcomm/oss_scripts/llama/runner/multimodal_runner/utils.h>
 #include <executorch/extension/llm/runner/audio.h>
@@ -27,17 +26,17 @@
 #include <gflags/gflags.h>
 
 #include <fstream>
+#include <optional>
 #include <vector>
 
+using example::Modality;
+using example::ModelVersion;
+using example::QNNMultimodalRunner;
 using executorch::aten::ScalarType;
+using executorch::extension::Module;
 using executorch::extension::llm::Audio;
 using executorch::extension::llm::Image;
-using ::executorch::extension::llm::make_audio_input;
-using ::executorch::extension::llm::make_image_input;
-using ::executorch::extension::llm::make_text_input;
 using executorch::extension::llm::MultimodalInput;
-using executorch::runtime::MethodMeta;
-using executorch::runtime::Result;
 
 // Model paths
 DEFINE_string(
@@ -47,7 +46,15 @@ DEFINE_string(
 DEFINE_string(
     encoder_path,
     "encoder.pte",
-    "Path to vision encoder model serialized in flatbuffer format.");
+    "Path to the encoder model for a single-encoder decoder.");
+DEFINE_string(
+    vision_encoder_path,
+    "",
+    "Path to the LFM3 Omni vision encoder .pte.");
+DEFINE_string(
+    audio_encoder_path,
+    "",
+    "Path to the LFM3 Omni audio encoder .pte.");
 DEFINE_string(
     decoder_path,
     "decoder.pte",
@@ -121,6 +128,25 @@ DEFINE_int32(
     0,
     "[Lookahead Decoding] Maximum number of speculations or candidate n-grams.");
 
+// Speech output (LFM3-Omni)
+DEFINE_string(depth_path, "", "Depth decoder .pte; enables speech output.");
+DEFINE_string(embed_frame_path, "", "Speech frame embedding .pte.");
+DEFINE_string(codec_path, "", "Speech codec decoder .pte.");
+DEFINE_string(speech_output_path, "speech.wav", "Generated 24 kHz speech.");
+DEFINE_string(
+    generation_mode,
+    "auto",
+    "auto: the model picks text or speech; audio: open the answer with speech.");
+DEFINE_double(
+    audio_temperature,
+    0.4,
+    "Speech code temperature; omitted uses exported policy.");
+DEFINE_double(
+    audio_repetition_penalty,
+    1.2,
+    "Speech code penalty; omitted uses exported policy.");
+DEFINE_int32(speech_seed, 0, "Seed for speech code sampling.");
+
 // Execution parameters
 DEFINE_int32(num_iters, 1, "Total number of iterations to run.");
 
@@ -137,23 +163,35 @@ std::vector<std::string> CollectPrompts(int argc, char** argv) {
   return prompts;
 }
 
+std::unique_ptr<Module> load_module(const std::string& path) {
+  ET_LOG(Info, "Load module: %s", path.c_str());
+  return std::make_unique<Module>(
+      path, Module::LoadMode::MmapUseMlockIgnoreErrors);
+}
+
 void start_multimodal_runner(
-    std::unique_ptr<executorch::extension::Module> encoder,
-    std::unique_ptr<executorch::extension::Module> tok_embedding,
-    std::unique_ptr<executorch::extension::Module> text_decoder,
-    std::vector<std::string>& prompts) {
+    QNNMultimodalRunner::EncoderModules encoders,
+    ModelVersion model_version,
+    std::vector<std::string> prompts) {
   ET_LOG(Info, "Starting multimodal runner");
 
-  bool use_tokenized_prompt =
-      gflags::GetCommandLineFlagInfoOrDie("tokenized_prompt").is_default ? false
-                                                                         : true;
+  const bool lfm3 = example::is_lfm3(model_version);
+  ET_CHECK_MSG(
+      !lfm3 || (FLAGS_num_iters == 1 && prompts.size() == 1),
+      "LFM3 multimodal generation currently supports one prompt and one iteration; "
+      "use separate runner invocations for independent conversations");
+  ET_CHECK_MSG(
+      FLAGS_depth_path.empty()
+          ? (FLAGS_embed_frame_path.empty() && FLAGS_codec_path.empty())
+          : (!FLAGS_embed_frame_path.empty() && !FLAGS_codec_path.empty() &&
+             !FLAGS_speech_output_path.empty() && FLAGS_eval_mode != 2),
+      "Speech needs depth, embed_frame, codec and output paths, and no lookahead");
 
-  // Create multimodal runner
-  example::QNNMultimodalRunner runner(
-      std::move(encoder),
-      std::move(tok_embedding),
-      std::move(text_decoder),
-      FLAGS_decoder_model_version.c_str(),
+  QNNMultimodalRunner runner(
+      std::move(encoders),
+      load_module(FLAGS_tok_embedding_path),
+      load_module(FLAGS_decoder_path),
+      model_version,
       FLAGS_tokenizer_path.c_str(),
       FLAGS_dump_logits_path.c_str(),
       FLAGS_performance_output_path.c_str(),
@@ -164,7 +202,25 @@ void start_multimodal_runner(
       FLAGS_window,
       FLAGS_gcap);
 
-  auto model_version = runner.get_model_version().get();
+  if (!FLAGS_depth_path.empty()) {
+    std::optional<float> audio_temperature;
+    std::optional<float> audio_penalty;
+    if (!gflags::GetCommandLineFlagInfoOrDie("audio_temperature").is_default) {
+      audio_temperature = static_cast<float>(FLAGS_audio_temperature);
+    }
+    if (!gflags::GetCommandLineFlagInfoOrDie("audio_repetition_penalty")
+             .is_default) {
+      audio_penalty = static_cast<float>(FLAGS_audio_repetition_penalty);
+    }
+    runner.set_speech(
+        load_module(FLAGS_depth_path),
+        load_module(FLAGS_embed_frame_path),
+        load_module(FLAGS_codec_path),
+        FLAGS_speech_output_path,
+        audio_temperature,
+        audio_penalty,
+        static_cast<uint32_t>(FLAGS_speech_seed));
+  }
 
   // Prepare output buffer (similar to qnn_llama_runner.cpp)
   std::vector<char> buf;
@@ -185,68 +241,78 @@ void start_multimodal_runner(
   config.num_bos = 0;
   config.num_eos = 0;
 
-  // 1. [Multimodal] Get raw files from input_list.txt
   std::vector<std::string> audio_raw_files;
   std::vector<std::string> image_raw_files;
-  if (modality_of(model_version) == example::Modality::kAudio) {
+  if (example::accepts_audio(model_version)) {
     ET_CHECK_MSG(
-        !FLAGS_audio_path.empty(), "For ALM, please specify audio path.");
-    audio_raw_files = example::load_raw_files(FLAGS_audio_path.c_str());
+        lfm3 || !FLAGS_audio_path.empty(),
+        "For ALM, please specify audio path.");
+    if (!FLAGS_audio_path.empty()) {
+      audio_raw_files = example::load_raw_files(FLAGS_audio_path);
+    }
   }
-  if (modality_of(model_version) == example::Modality::kVision) {
+  if (example::accepts_vision(model_version)) {
     ET_CHECK_MSG(
-        !FLAGS_image_path.empty(), "For VLM, please specify image path.");
-    image_raw_files = example::load_raw_files(FLAGS_image_path.c_str());
+        lfm3 || !FLAGS_image_path.empty(),
+        "For VLM, please specify image path.");
+    if (!FLAGS_image_path.empty()) {
+      image_raw_files = example::load_raw_files(FLAGS_image_path);
+    }
+  }
+  auto messages = example::prepare_messages(
+      std::move(prompts), image_raw_files, audio_raw_files);
+
+  struct EncoderInputSpec {
+    std::vector<int32_t> sizes;
+    ScalarType dtype;
+  };
+  auto input_spec = [&](Modality modality) {
+    auto method_meta = runner.get_encoder_method_meta(modality);
+    ET_CHECK_MSG(method_meta.ok(), "Failed to read encoder method metadata");
+    auto tensor_meta = method_meta->input_tensor_meta(0);
+    ET_CHECK_MSG(tensor_meta.ok(), "Failed to read encoder input metadata");
+    return EncoderInputSpec{
+        std::vector<int32_t>(
+            tensor_meta->sizes().begin(), tensor_meta->sizes().end()),
+        tensor_meta->scalar_type()};
+  };
+  std::optional<EncoderInputSpec> audio_spec;
+  std::optional<EncoderInputSpec> image_spec;
+  if (!audio_raw_files.empty()) {
+    audio_spec = input_spec(Modality::kAudio);
+  }
+  if (!image_raw_files.empty()) {
+    image_spec = input_spec(Modality::kVision);
   }
 
-  // 2. Prepare messages for multi-turn simulation
-  std::vector<Message> messages =
-      prepare_messages(prompts, image_raw_files, audio_raw_files);
-
-  // 3. Get expected input size/dtype for encoder
-  Result<MethodMeta> method_meta = runner.get_encoder_method_meta();
-  auto input_meta_result = method_meta->input_tensor_meta(0);
-  std::vector<int32_t> expected_size(
-      input_meta_result->sizes().begin(), input_meta_result->sizes().end());
-  ScalarType expected_dtype = input_meta_result->scalar_type();
-
-  // TODO: add use_tokenized_prompt for enable running static Llama models
-  // inside LlamaDemo Android
-  //  4. generate tokens & store inference output
   for (int i = 0; i < FLAGS_num_iters; i++) {
-    for (size_t j = 0; j < messages.size(); ++j) {
-      const auto& prompt = messages[j].text;
-      const std::vector<std::string> files_path = messages[j].files_path;
-
-      // 4.1 prepare modality input
+    for (const auto& message : messages) {
       std::vector<MultimodalInput> inputs;
-      // 4.1.1 prepare audio input
-      if (modality_of(model_version) == example::Modality::kAudio) {
-        for (const std::string& file_path : files_path) {
+      for (const auto& file : message.files) {
+        if (file.modality == Modality::kAudio) {
           Audio audio;
-          example::load_audio(file_path, audio, expected_size, expected_dtype);
-          inputs.emplace_back(make_audio_input(audio));
-        }
-      }
-      // 4.1.2 prepare image input
-      if (modality_of(model_version) == example::Modality::kVision) {
-        for (const std::string& file_path : files_path) {
+          example::load_audio(
+              file.path, audio, audio_spec->sizes, audio_spec->dtype);
+          inputs.emplace_back(std::move(audio));
+        } else {
           Image image;
-          example::load_image(file_path, image, expected_size, expected_dtype);
-          inputs.emplace_back(make_image_input(image));
+          example::load_image(
+              file.path, image, image_spec->sizes, image_spec->dtype);
+          inputs.emplace_back(std::move(image));
         }
       }
 
-      // 4.2 apply chat template for text input
-      std::string formatted_prompt =
-          apply_chat_template(prompt, FLAGS_system_prompt, model_version);
-      inputs.emplace_back(make_text_input(formatted_prompt));
+      std::string formatted_prompt = example::apply_chat_template(
+          message.text, FLAGS_system_prompt, model_version);
+      if (FLAGS_generation_mode == "audio") {
+        formatted_prompt.append("<|audio_start|>");
+      }
+      inputs = example::dispatch_inputs(std::move(inputs), formatted_prompt);
 
-      // 4.3 dispatch inputs into correct order
-      inputs = dispatch_inputs(inputs, formatted_prompt);
-
-      // 4.4 generate text
-      runner.generate(inputs, config, callback);
+      ET_CHECK_MSG(
+          runner.generate(inputs, config, callback) ==
+              executorch::runtime::Error::Ok,
+          "Multimodal generation failed");
     }
   }
   fout.write(buf.data(), buf.size());
@@ -256,6 +322,31 @@ void start_multimodal_runner(
 int main(int argc, char** argv) {
   std::vector<std::string> prompts = CollectPrompts(argc, argv);
   gflags::ParseCommandLineFlags(&argc, &argv, true);
+  const auto model_version =
+      example::parse_model_version(FLAGS_decoder_model_version);
+  if (!model_version) {
+    ET_LOG(
+        Error,
+        "Unsupported decoder model version: %s",
+        FLAGS_decoder_model_version.c_str());
+    return 1;
+  }
+  if (FLAGS_generation_mode != "auto" && FLAGS_generation_mode != "audio") {
+    ET_LOG(Error, "generation_mode must be auto or audio");
+    return 1;
+  }
+  if (FLAGS_generation_mode == "audio" &&
+      (FLAGS_depth_path.empty() ||
+       (*model_version != ModelVersion::kLfm3Omni &&
+        *model_version != ModelVersion::kLfm3Speech))) {
+    ET_LOG(
+        Error,
+        "Audio generation requires an LFM3 speech decoder and depth model");
+    return 1;
+  }
+  if (prompts.empty()) {
+    prompts.push_back(FLAGS_prompt);
+  }
   if (!gflags::GetCommandLineFlagInfoOrDie("prompt").is_default &&
       !gflags::GetCommandLineFlagInfoOrDie("tokenized_prompt").is_default) {
     ET_CHECK_MSG(false, "Only provide prompt or tokenized_input but not both.");
@@ -266,33 +357,34 @@ int main(int argc, char** argv) {
         false, "Only TokenGenerator(kv) mode is supported to dump all logits.");
   }
 
-  // Load encoder
-  ET_LOG(Info, "Load Encoder: %s", FLAGS_encoder_path.c_str());
-  std::unique_ptr<executorch::extension::Module> encoder =
-      std::make_unique<executorch::extension::Module>(
-          FLAGS_encoder_path.c_str(),
-          executorch::extension::Module::LoadMode::MmapUseMlockIgnoreErrors);
-
-  // Load token embedding
-  ET_LOG(Info, "Load Token Embedding: %s", FLAGS_tok_embedding_path.c_str());
-  std::unique_ptr<executorch::extension::Module> tok_embedding =
-      std::make_unique<executorch::extension::Module>(
-          FLAGS_tok_embedding_path.c_str(),
-          executorch::extension::Module::LoadMode::MmapUseMlockIgnoreErrors);
-
-  // Load text decoder
-  ET_LOG(Info, "Load Text Decoder: %s", FLAGS_decoder_path.c_str());
-  std::unique_ptr<executorch::extension::Module> text_decoder =
-      std::make_unique<executorch::extension::Module>(
-          FLAGS_decoder_path.c_str(),
-          executorch::extension::Module::LoadMode::MmapUseMlockIgnoreErrors);
-
-  // Start runner
+  QNNMultimodalRunner::EncoderModules encoders;
+  if (*model_version == ModelVersion::kLfm3Omni) {
+    if (FLAGS_vision_encoder_path.empty() || FLAGS_audio_encoder_path.empty() ||
+        !gflags::GetCommandLineFlagInfoOrDie("encoder_path").is_default) {
+      ET_LOG(
+          Error,
+          "lfm3_omni requires --vision_encoder_path and --audio_encoder_path, not --encoder_path");
+      return 1;
+    }
+    encoders.vision = load_module(FLAGS_vision_encoder_path);
+    encoders.audio = load_module(FLAGS_audio_encoder_path);
+  } else {
+    if (!FLAGS_vision_encoder_path.empty() ||
+        !FLAGS_audio_encoder_path.empty()) {
+      ET_LOG(
+          Error,
+          "--vision_encoder_path and --audio_encoder_path are only supported for lfm3_omni");
+      return 1;
+    }
+    auto encoder = load_module(FLAGS_encoder_path);
+    if (example::accepts_audio(*model_version)) {
+      encoders.audio = std::move(encoder);
+    } else {
+      encoders.vision = std::move(encoder);
+    }
+  }
   start_multimodal_runner(
-      std::move(encoder),
-      std::move(tok_embedding),
-      std::move(text_decoder),
-      prompts);
+      std::move(encoders), *model_version, std::move(prompts));
 
   return 0;
 }

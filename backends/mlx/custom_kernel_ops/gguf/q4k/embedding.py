@@ -44,7 +44,7 @@ from torch.fx.node import Node
 _Q4K_EMBED_SOURCE = """
     const uint j = thread_position_in_grid.x;       // 0..K-1
     const uint r = thread_position_in_grid.y;       // gathered row
-    const int  row = (int) indices[r];
+    const long row = (long) indices[r];
     if (row < 0 || row >= V) {
         out[r * (uint)K + j] = (OutT)0;
         return;

@@ -217,6 +217,99 @@ class PybindingsTest(unittest.TestCase):
         ):
             module.run_method("forward")
 
+    def method_kernels_library(self):
+        """The path of the test kernels library, whose aten::add.out
+        subtracts."""
+        if self.kernel_mode != "portable":
+            self.skipTest("The test kernels are built for the portable runtime")
+        path = os.environ.get("METHOD_KERNELS_LIBRARY")
+        if path is None:
+            self.skipTest("METHOD_KERNELS_LIBRARY names no test kernels library")
+        return path
+
+    def test_load_method_with_kernels(self):
+        from executorch.devtools.bundled_program.config import (
+            MethodTestCase,
+            MethodTestSuite,
+        )
+        from executorch.devtools.bundled_program.core import BundledProgram
+        from executorch.devtools.bundled_program.serialize import (
+            serialize_from_bundled_program_to_flatbuffer,
+        )
+
+        kernels = self.runtime.KernelLibrary(
+            self.method_kernels_library(), "et_pybindings_test_kernels"
+        )
+        exported_program, _ = create_program(ModuleAdd())
+        inputs = (torch.full((2, 2), 5.0), torch.full((2, 2), 3.0))
+        difference = inputs[0] - inputs[1]
+
+        module = self.load_fn(exported_program.buffer)
+        module.load_method("forward", kernels)
+        self.assertTrue(torch.equal(module.forward(inputs)[0], difference))
+        with self.assertRaisesRegex(RuntimeError, "is already loaded"):
+            module.load_method("forward", kernels)
+
+        program = self.load_prog_fn(exported_program.buffer)
+        method = program.load_method("forward", kernels)
+        self.assertTrue(torch.equal(method(inputs)[0], difference))
+        # The kernels are only the method's: another one uses the registered.
+        self.assertTrue(
+            torch.equal(
+                program.load_method("forward")(inputs)[0], inputs[0] + inputs[1]
+            )
+        )
+
+        bundled_module = self.runtime._load_bundled_program_from_buffer(
+            serialize_from_bundled_program_to_flatbuffer(
+                BundledProgram(
+                    exported_program,
+                    [
+                        MethodTestSuite(
+                            method_name="forward",
+                            test_cases=[
+                                MethodTestCase(
+                                    inputs=inputs, expected_outputs=(difference,)
+                                )
+                            ],
+                        )
+                    ],
+                )
+            )
+        )
+        bundled_module.load_method("forward", kernels)
+        bundled_module.verify_result_with_bundled_expected_output("forward", 0)
+
+    def test_load_method_with_kernel_array(self):
+        library = ctypes.CDLL(self.method_kernels_library())
+        library.et_pybindings_test_kernels.restype = ctypes.c_void_p
+        library.et_pybindings_test_kernels.argtypes = [ctypes.POINTER(ctypes.c_size_t)]
+        num_kernels = ctypes.c_size_t()
+        kernels = library.et_pybindings_test_kernels(ctypes.byref(num_kernels))
+        exported_program, _ = create_program(ModuleAdd())
+        inputs = (torch.full((2, 2), 5.0), torch.full((2, 2), 3.0))
+
+        method = self.load_prog_fn(exported_program.buffer).load_method(
+            "forward", kernels, num_kernels.value
+        )
+        self.assertTrue(torch.equal(method(inputs)[0], inputs[0] - inputs[1]))
+
+    def test_kernel_library_without_symbol(self):
+        with self.assertRaises(AttributeError):
+            self.runtime.KernelLibrary(self.method_kernels_library(), "no_kernels")
+
+    def test_load_method_without_kernels(self):
+        exported_program, inputs = create_program(ModuleAdd())
+        module = self.load_fn(exported_program.buffer)
+        program = self.load_prog_fn(exported_program.buffer)
+        for load_method in (module.load_method, program.load_method):
+            with self.assertRaisesRegex(
+                ValueError, "kernels is 0, but num_kernels is not"
+            ):
+                load_method("forward", 0, 1)
+        module.load_method("forward")
+        self.assertTrue(torch.equal(module.forward(inputs)[0], inputs[0] + inputs[1]))
+
     def test_numpy_buffer_inputs(self):
         exported_program, inputs = create_program(ModuleAdd())
         executorch_module = self.load_fn(exported_program.buffer)
@@ -3674,6 +3767,55 @@ print("ran after its program was dropped")
             f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
         )
         self.assertIn("ran after its program was dropped", completed.stdout)
+
+    def test_writing_etdump_twice_writes_the_same_trace(self):
+        # A broken second write corrupts memory, so it runs in a subprocess.
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+        script = """
+import os
+import sys
+
+import torch
+from executorch.extension.pybindings import portable_lib as runtime
+
+with open(sys.argv[1], "rb") as source:
+    program = runtime._load_program_from_buffer(source.read(), enable_etdump=True)
+program.load_method("forward")([torch.ones(2, 2), torch.ones(2, 2)])
+program.write_etdump_result_to_file(sys.argv[2])
+if not os.path.exists(sys.argv[2]):
+    print("no trace")
+    sys.exit()
+program.write_etdump_result_to_file(sys.argv[3])
+with open(sys.argv[2], "rb") as first, open(sys.argv[3], "rb") as second:
+    print("same trace" if first.read() == second.read() else "different traces")
+"""
+        exported_program, _ = create_program(ModuleAdd())
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "add.pte")
+            with open(path, "wb") as file:
+                file.write(exported_program.buffer)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    script,
+                    path,
+                    os.path.join(directory, "first.etdp"),
+                    os.path.join(directory, "second.etdp"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}",
+        )
+        if "no trace" in completed.stdout:
+            self.skipTest("this build does not record ETDump events")
+        self.assertIn("same trace", completed.stdout)
 
     def test_program_data_separation(self) -> None:
         eager_module = ModuleLinear()

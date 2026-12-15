@@ -12,9 +12,10 @@ from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
 
 class GemmaPacked(torch.nn.Module):
     """An embedding and a linear packed by the Gemma 4 CUDA packers from one
-    unit-scale ``ExportableNVFP4Tensor`` with a static activation scale."""
+    unit-scale ``ExportableNVFP4Tensor`` with a static activation scale; the
+    linear's activation dtype is ``act_dtype``."""
 
-    def __init__(self, n=70, k=192, act_scale=0.02):
+    def __init__(self, n=70, k=192, act_scale=0.02, act_dtype="nvfp4"):
         super().__init__()
         self.embedding = torch.nn.Embedding(n, k, device="meta")
         self.linear = torch.nn.Linear(k, n, bias=False, device="meta")
@@ -32,6 +33,9 @@ class GemmaPacked(torch.nn.Module):
         )
         pack_embedding_for_cuda(self.embedding, {"weight": w})
         pack_linear_for_cuda(self.linear, {"weight": w})
+        self.linear.weight = torch.nn.Parameter(
+            self.linear.weight.with_act_dtype(act_dtype), requires_grad=False
+        )
 
     def forward(self, ids, x):
         return self.embedding(ids), self.linear(x)

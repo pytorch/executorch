@@ -4,7 +4,12 @@
 # LICENSE file in the root directory of this source tree.
 from typing import Set, Type
 
+import torch
+
 from executorch.backends.arm._passes import ArmOpTargetedPass
+from executorch.backends.arm._passes.accumulate_index_put_pass import (
+    can_decompose_accumulated_index_put,
+)
 from executorch.backends.arm._passes.rewrite_index_put_pass import RewriteIndexPutPass
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass
@@ -28,52 +33,70 @@ class NormalizeIndexPutNoneIndicesPass(ArmOpTargetedPass):
 
     Where the permutations of destination and data are decided by how the indexes move.
 
-    Note that None tensors are handled differently in pytorch depending on how many indices tensors there are,
-    causing the data tensor to require different shapes, which will require different data permutation.
-    Many: all explicit dims are broadcast to a single dim and put in front of data tensor
-        destination shape (5,3,4,3) with indices (None, [1,0], None, [0,2]) -> data shape (2, 5, 4)
-        Note that this is the behaviour we want! No permutation of data is neccessary.
-    One: The explicit dim is kept in place
-        destination shape (5,3,4,3) with indices (None, [1,0], None, None) -> data shape (5, 2, 4, 3)
-        dim 1 needs to be moved to the front: dim_order = (1,0,2,3).
-        This is the same dim order as for the destination tensor.
+    Contiguous explicit dims are replaced in place by the broadcast index
+    shape, so those data dimensions must move to the front. With separated
+    explicit dims, the broadcast index dimensions are already at the front.
+    This applies to both accumulated and overwrite updates.
 
     """
 
     _passes_required_after: Set[Type[ExportPass]] = {RewriteIndexPutPass}
-    target_ops = (exir_ops.edge.aten.index_put.default,)
-
-    def __init__(self):
-        super().__init__()
-        self.permute_op = exir_ops.edge.aten.permute_copy.default
-        self.reshape_op = exir_ops.edge.aten.view_copy.default
+    target_ops = (
+        exir_ops.edge.aten.index_put.default,
+        exir_ops.edge.aten.index_put_.default,
+        torch.ops.aten.index_put.default,
+        torch.ops.aten.index_put_.default,
+    )
+    check_allowed_to_transform = True
 
     def _get_data_dim_order(
         self,
         explicit_dims: list[int],
         destination_dim_order: list[int],
+        index_rank: int,
     ) -> list[int]:
         """Return dim_order of data tensor."""
 
         normalized_non_index_dims = destination_dim_order[len(explicit_dims) :]
-        data_dim_order = list(range(len(normalized_non_index_dims)))
-
         if not explicit_dims:
             raise RuntimeError("Expected at least one non-None index tensor.")
-        elif len(explicit_dims) > 1:
-            # For multiple explicit index tensors, data is already in the order we want.
-            return data_dim_order
-        else:
-            # For single explicit index tensor, use same dim_order as destination
-            return destination_dim_order
+        rank = len(normalized_non_index_dims) + index_rank
+        first = explicit_dims[0]
+        if explicit_dims == list(range(first, first + len(explicit_dims))):
+            return [
+                *range(first, first + index_rank),
+                *range(first),
+                *range(first + index_rank, rank),
+            ]
+        return list(range(rank))
 
     def call_operator(self, op, args, kwargs, meta, updated: bool | None = False):
-        if op not in self.target_ops:
+        if op not in self.target_ops or not self.allowed_to_transform(meta):
             return super().call_operator(op, args, kwargs, meta)
 
+        if op in (torch.ops.aten.index_put.default, torch.ops.aten.index_put_.default):
+            permute_op = torch.ops.aten.permute_copy.default
+            reshape_op = torch.ops.aten.view_copy.default
+            copy_op = torch.ops.aten.copy_.default
+        else:
+            permute_op = exir_ops.edge.aten.permute_copy.default
+            reshape_op = exir_ops.edge.aten.view_copy.default
+            copy_op = exir_ops.edge.aten.copy_.default
+
         destination, indices_tensor_list, data = args[:3]
+        original_destination = destination
         indices_tensor_list = list(indices_tensor_list)
         if not any(indices_tensor is None for indices_tensor in indices_tensor_list):
+            return super().call_operator(op, args, kwargs, meta)
+
+        explicit_indices = [index for index in indices_tensor_list if index is not None]
+        accumulate = len(args) > 3 and args[3]
+        if accumulate and (
+            any(index.data.dtype == torch.bool for index in explicit_indices)
+            or not can_decompose_accumulated_index_put(
+                destination.data, [index.data.shape for index in explicit_indices]
+            )
+        ):
             return super().call_operator(op, args, kwargs, meta)
 
         destination_shape = destination.data.shape
@@ -97,7 +120,7 @@ class NormalizeIndexPutNoneIndicesPass(ArmOpTargetedPass):
         )
         if needs_destination_permute:
             destination = super().call_operator(
-                self.permute_op,
+                permute_op,
                 (destination, destination_dim_order),
                 {},
                 meta,
@@ -108,6 +131,11 @@ class NormalizeIndexPutNoneIndicesPass(ArmOpTargetedPass):
         data_dim_order = self._get_data_dim_order(
             explicit_dims=explicit_dims,
             destination_dim_order=destination_dim_order,
+            index_rank=len(
+                torch.broadcast_shapes(
+                    *(index.data.shape for index in explicit_indices)
+                )
+            ),
         )
         needs_data_permute = data_dim_order != list(range(len(data_dim_order)))
 
@@ -118,10 +146,10 @@ class NormalizeIndexPutNoneIndicesPass(ArmOpTargetedPass):
                 # We add dims to data when we move none dims, front pad data with unit dims to match.
                 padded_shape = [1] * (aligned_rank - len(data_shape)) + data_shape
                 data = super().call_operator(
-                    self.reshape_op, (data, padded_shape), {}, meta, updated=True
+                    reshape_op, (data, padded_shape), {}, meta, updated=True
                 )
             data = super().call_operator(
-                self.permute_op, (data, data_dim_order), {}, meta, updated=True
+                permute_op, (data, data_dim_order), {}, meta, updated=True
             )
 
         # Call index_put op.
@@ -139,6 +167,14 @@ class NormalizeIndexPutNoneIndicesPass(ArmOpTargetedPass):
         for new_dim, original_dim in enumerate(destination_dim_order):
             inv_dim_order[original_dim] = new_dim
 
-        return super().call_operator(
-            self.permute_op, (out, inv_dim_order), {}, meta, updated=True
+        out = super().call_operator(
+            permute_op, (out, inv_dim_order), {}, meta, updated=True
         )
+        if op in (
+            torch.ops.aten.index_put_.default,
+            exir_ops.edge.aten.index_put_.default,
+        ):
+            out = super().call_operator(
+                copy_op, (original_destination, out), {}, meta, updated=True
+            )
+        return out
