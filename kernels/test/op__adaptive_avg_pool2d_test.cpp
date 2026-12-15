@@ -292,3 +292,27 @@ TEST_F(OpAdaptiveAvgPool2DOutTest, OutputSizeMustFitInSizesType) {
   }
 }
 #endif // USE_ATEN_LIB
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpAdaptiveAvgPool2DOutTest, WindowStaysInsideALargeOutput) {
+  torch::executor::testing::TensorFactory<ScalarType::Float> tf;
+
+  // Float can't represent 2^24 + 1, so working the window out in float
+  // gave the last output row the window [3, 4) over a three-row input.
+  const int64_t out_h = (int64_t{1} << 24) + 1;
+  executorch::aten::Tensor self = tf.make({1, 1, 3, 1}, {1, 2, 3});
+  executorch::aten::Tensor out =
+      tf.zeros({1, 1, static_cast<int>(out_h), 1});
+  const std::vector<int64_t> output_size_vec = {out_h, 1};
+
+  op_adaptive_avg_pool2d_out(
+      self,
+      executorch::aten::ArrayRef<int64_t>(
+          output_size_vec.data(), output_size_vec.size()),
+      out);
+  const float* out_data = out.const_data_ptr<float>();
+  EXPECT_EQ(out_data[0], 1);
+  EXPECT_EQ(out_data[out_h / 2], 2);
+  EXPECT_EQ(out_data[out_h - 1], 3);
+}
+#endif // USE_ATEN_LIB
