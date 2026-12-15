@@ -6,15 +6,17 @@
 
 """Export the toy decoder the CudaExecutor GPU test runs.
 
-Writes two artifacts, each ``model.pte`` and ``aoti_cuda_blob.ptd`` -- a
-two-layer decoder (one full-history layer, one sliding-window layer) exported
-as the static ``forward_{N}`` methods and the dynamic ``forward_others``
-CudaExecutor drives, lowered in the cell layout:
+Writes artifacts with ``model.pte`` and ``aoti_cuda_blob.ptd`` -- a two-layer
+decoder (one full-history layer, one sliding-window layer) exported as the
+static ``forward_{N}`` methods and the dynamic ``forward_others`` CudaExecutor
+drives. All use the cell layout except ``sequence``:
 
 - ``dense/``: forward_{1,2,4,8}, and forward_others over [8, 32] tokens;
 - ``sparse/``: forward_{1,4}, and forward_others over [4, 32] tokens selecting
   at least five rows, as a model whose kernels switch at a small width must,
   publishing that bound. Steps of 2..3 tokens pad across the gap to 4.
+- ``sequence/``: forward_{1,4} and forward_others in the batched-sequence
+  layout, for testing a runtime limit smaller than the exported context.
 - ``device_sampling/``: dense's methods with their logits kept on the device,
   plus the ``sample`` and ``sample_argmax`` device samplers
   (extension/llm/batching/sampler.py).
@@ -97,13 +99,25 @@ class ToyDecoder(nn.Module):
         return self.head(x[:, logits_to_keep, :])[0].float()
 
 
-def _manifest(max_step: int, max_cells: int) -> str:
+def _manifest(max_step: int, max_cells: int, max_seqs: int | None) -> str:
+    from executorch.backends.cuda.passes.lower_offgraph_kv import (
+        batched_sequence_max_segments,
+    )
+
+    layout = (
+        {
+            "layout": "batched-sequence",
+            "maximum_capacity": MAX_CONTEXT,
+            "max_seqs": max_seqs,
+            "max_segments": batched_sequence_max_segments(max_seqs),
+        }
+        if max_seqs is not None
+        else {"layout": "cell", "maximum_capacity": max_cells, "max_cells": max_cells}
+    )
     return json.dumps(
         {
             "version": 1,
-            "layout": "cell",
-            "maximum_capacity": max_cells,
-            "max_cells": max_cells,
+            **layout,
             "max_write": max_step,
             "layers": [
                 {"layer_id": i, "policy": "ring" if w else "flat", "window": w}
@@ -158,6 +172,7 @@ def _greedy(model: ToyDecoder, prompt, new_tokens: int = NEW_TOKENS) -> list:
 ARTIFACTS = {
     "dense": {"static": (1, 2, 4, 8), "min_rows": 1},
     "sparse": {"static": (1, 4), "min_rows": 5},
+    "sequence": {"static": (1, 4), "min_rows": 1, "max_seqs": 4},
     "device_sampling": {"static": (1, 2, 4, 8), "min_rows": 1, "device_sampling": True},
     # Each prompt plus its continuation fits MAX_CONTEXT; together they hold
     # far more than the widest static step.
@@ -184,6 +199,7 @@ def export(
     max_cells: int = MAX_CELLS,
     prompts=PROMPTS,
     new_tokens: int = NEW_TOKENS,
+    max_seqs: int | None = None,
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -268,7 +284,8 @@ def export(
                 CudaBackend.generate_method_name_compile_spec(name),
                 CompileSpec("low_memory_mode", b"ON"),
                 CompileSpec(
-                    OFFGRAPH_KV_COMPILE_SPEC, _manifest(max_step, max_cells).encode()
+                    OFFGRAPH_KV_COMPILE_SPEC,
+                    _manifest(max_step, max_cells, max_seqs).encode(),
                 ),
                 CompileSpec(OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC, b"1:0"),
             ]
@@ -282,8 +299,11 @@ def export(
         **write_cache_geometry(
             [N_KV_HEADS] * len(WINDOWS), [HEAD_DIM] * len(WINDOWS), list(WINDOWS)
         ),
-        "get_offgraph_kv_max_cells": max_cells,
     }
+    if max_seqs is None:
+        constant_methods["get_offgraph_kv_max_cells"] = max_cells
+    else:
+        constant_methods["get_offgraph_kv_max_seqs"] = max_seqs
     if min_rows > 1:
         constant_methods["get_min_prefill_chunk"] = min_rows
     # With device sampling the forwards' logits stay on the device, planned in
@@ -339,6 +359,7 @@ def main() -> None:
             artifact.get("max_cells", MAX_CELLS),
             artifact.get("prompts", PROMPTS),
             artifact.get("new_tokens", NEW_TOKENS),
+            max_seqs=artifact.get("max_seqs"),
         )
 
 

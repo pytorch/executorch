@@ -247,8 +247,13 @@ The model adapter qualifies each declared flat tool name as `name.name` in the
 prompt and maps that exact alias back to the original name in responses. Dotted
 names stay unchanged; colliding aliases are rejected. This mapping is local to
 the Muse model adapter and only accepts declared tools. OpenRouter
-`reasoning: {"effort": "low"}` and `reasoning_effort` map to the template's
-`reasoning_strength`; supported values are `low`, `medium`, and `high`.
+`reasoning: {"effort": "low"}`, top-level `reasoning_effort`, and the
+`reasoning_effort` or `reasoning_strength` chat template kwargs must agree and
+are passed to the template as both `reasoning_effort` and `reasoning_strength`;
+null values are ignored.
+Both launchers accept `low`, `medium`, and `high` by default. For a template
+that supports other levels, list every accepted level with
+`--reasoning-efforts`, for example `--reasoning-efforts low,medium,high,xhigh`.
 
 Streaming intentionally differs from the legacy buffered fallback for incomplete
 `<|` headers, which are suppressed at EOF; bare `to=` suffixes remain literal text
@@ -413,6 +418,11 @@ captured into a CUDA graph), a dynamic `forward_others` for wider steps, and
 device samplers. Without `--use-offgraph-kv-cache` CUDA keeps its in-graph
 prefill and decode export.
 
+**Re-export existing CUDA batched-sequence models** (`--kv-layout sequence`)
+when updating the runtime: the compiled `seq_info` buffer now has five fields
+instead of four. Export a new `.pte` and its matching `.ptd` together. The CUDA
+cell layout is unaffected.
+
 ```sh
 python -m executorch.examples.models.muse_glimmer.export.export_solo \
   --backend cuda \
@@ -455,6 +465,14 @@ reduce the context or slot counts if they do not fit.
 The cell pool tracks at most 64 resident sessions. Unlike on MLX, prefix snapshots
 clone a session's cells by reference, sharing the prompt's KV rather than copying it.
 
+For CUDA batched-sequence exports, automatic KV column compaction is on by
+default after 500 ms of inactivity when occupancy is low. It preserves open
+sessions, including those with packed q4 KV.
+To disable automatic compaction, pass `--kv-column-compaction-delay-ms=-1` to
+the Python launcher, `--kv_column_compaction_delay_ms=-1` to the worker directly,
+or `std::nullopt` in the C++ configuration. A burst after compaction may
+regrow the cache, copying live KV history and recapturing CUDA graphs.
+
 For DFlash or DFlash2, export the tapped target and packed draft with
 `export_dflash --backend cuda --use-offgraph-kv-cache` (add `--draft-max-cells`
 and `--max-draft-owners`), then add `--dflash` to the serve command above. The
@@ -482,8 +500,8 @@ malformed completed calls still return
 `invalid_tool_output`. Streaming may already have delivered reasoning before that
 error. Tool calls are emitted only after the whole call set passes validation.
 
-Empty reasoning options, null `exclude`/`enabled`, and `enabled=true` are no-ops. `effort` accepts low,
-medium, or high, and `exclude` controls response visibility. Disabling reasoning
+Empty reasoning options, null `exclude`/`enabled`, and `enabled=true` are no-ops. `effort` accepts the
+configured levels described above, and `exclude` controls response visibility. Disabling reasoning
 generation or unsupported reasoning keys returns an explicit parameter error.
 `include_reasoning` is a visibility alias available with both `--api-dialect`
 settings; contradictory visibility controls fail before generation. Reasoning

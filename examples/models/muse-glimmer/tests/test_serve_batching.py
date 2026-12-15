@@ -73,6 +73,31 @@ def test_tool_name_policy_reaches_template(arguments, monkeypatch, preserve):
     assert template.call_args.kwargs["preserve_tool_names"] is preserve
 
 
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], ("low", "medium", "high")),
+        (
+            ["--reasoning-efforts", "low,medium,high,xhigh"],
+            ("low", "medium", "high", "xhigh"),
+        ),
+        (["--reasoning-efforts", "low, high"], ("low", "high")),
+    ],
+)
+def test_reasoning_efforts_reach_template(arguments, monkeypatch, options, expected):
+    template = Mock(return_value=_StubTemplate())
+    monkeypatch.setattr(serve_batching, "ChatTemplate", template)
+    monkeypatch.setattr(serve_batching, "build_app", Mock())
+    serve_batching.build_app_from_args(serve_batching._parse_args(arguments + options))
+    assert template.call_args.kwargs["reasoning_efforts"] == expected
+
+
+@pytest.mark.parametrize("value", ["", "low,,high", "low, ,high", "low,low"])
+def test_invalid_reasoning_efforts_are_rejected(arguments, value):
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--reasoning-efforts", value])
+
+
 @pytest.mark.parametrize("captures", [0, 1, 8])
 def test_prefix_capture_override_reaches_worker(arguments, captures):
     args = serve_batching._parse_args(
@@ -229,6 +254,44 @@ def test_cuda_worker_takes_the_weights_file(arguments, tmp_path):
     assert flags["--backend"] == "cuda"
     assert flags["--data_path"] == str(data)
     assert "--pos_embed_path" not in flags
+
+
+@pytest.mark.parametrize("delay", [None, -1, 0, 125])
+def test_cuda_launcher_forwards_explicit_kv_column_compaction_delay(
+    arguments, tmp_path, delay
+):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    cuda_args = arguments + ["--backend", "cuda", "--data-path", str(data)]
+    if delay is not None:
+        cuda_args += ["--kv-column-compaction-delay-ms", str(delay)]
+    args = serve_batching._parse_args(cuda_args)
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags.get("--kv_column_compaction_delay_ms") == (
+        None if delay is None else str(delay)
+    )
+
+
+@pytest.mark.parametrize("delay", [-2, 1 << 63])
+def test_cuda_launcher_rejects_invalid_kv_column_compaction_delay(
+    arguments, tmp_path, delay, capsys
+):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(
+            arguments
+            + ["--backend", "cuda", "--data-path", str(data)]
+            + ["--kv-column-compaction-delay-ms", str(delay)]
+        )
+    assert error.value.code == 2
+    assert "must be -1 or a nonnegative int64" in capsys.readouterr().err
+
+
+def test_kv_column_compaction_delay_requires_cuda(arguments, capsys):
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--kv-column-compaction-delay-ms=-1"])
+    assert "requires --backend cuda" in capsys.readouterr().err
 
 
 def test_cuda_launcher_forwards_dflash(arguments, tmp_path):

@@ -451,6 +451,7 @@ def test_build_app_uses_muse_glimmer_options(monkeypatch, preserve):
 
     assert captured["template_kwargs"] == {
         "preserve_tool_names": preserve,
+        "reasoning_efforts": ("low", "medium", "high"),
         "assistant_header": "<|start|>assistant",
         "strip_rendered_bos": True,
         "append_generation_prompt_after_tool_response": True,
@@ -1300,6 +1301,7 @@ def test_openrouter_reasoning_effort_reaches_template(control):
             )
         )
     )
+    assert template.seen["reasoning_effort"] == "low"
     assert template.seen["reasoning_strength"] == "low"
 
 

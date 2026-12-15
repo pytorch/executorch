@@ -10,6 +10,7 @@
 
 #include <ATen/cpu/vec/vec.h>
 #include <ATen/cpu/vec/vec_n.h>
+#include <executorch/extension/llm/custom_ops/row_exact_sdpa.h>
 #include <executorch/kernels/optimized/blas/CPUBlas.h>
 #include <executorch/kernels/optimized/vec/functional.h>
 #include <executorch/runtime/core/exec_aten/util/dim_order_util.h>
@@ -1005,11 +1006,18 @@ void cpu_flash_attention(
     mStrideM = strides[0];
   }
 
-  int64_t qSplitSize = q_split_size > qSize ? qSize : q_split_size;
+  // Under a RowExactSdpaScope, short causal calls run one query row per block.
+  // Each row then reduces over exactly its own causal prefix, taking the same
+  // path as a single-token decode at that position under the same scope, so
+  // the results match decoding the rows one call at a time bit for bit.
+  const bool per_row_causal = is_causal && !has_attn_mask &&
+      qSize <= ::executorch::extension::llm::kMaxRowExactSdpaQueryRows &&
+      ::executorch::extension::llm::RowExactSdpaScope::active();
+  const int64_t qSplitSize = per_row_causal ? 1 : std::min(q_split_size, qSize);
   int64_t kvSplitSize = kv_split_size > kvSize ? kvSize : kv_split_size;
   int64_t qSlice = (qSize - 1) / qSplitSize + 1;
   const auto can_use_kleidiai_bfloat16_prefill = [&](int64_t q_block_size) {
-    return seq_dim == SeqDim::TWO && qSize > 1 &&
+    return seq_dim == SeqDim::TWO && qSplitSize > 1 &&
         std::is_same<scalar_t, ::executorch::aten::BFloat16>::value &&
         ::executorch::cpublas::gemm_uses_kleidiai_bfloat16(
                ::executorch::cpublas::TransposeType::NoTranspose, q_block_size);
@@ -1025,22 +1033,34 @@ void cpu_flash_attention(
   // Following will be revisited in the future
   // const auto accumulate_dtype = dtype; // toOpMathType(dtype);
 
-  // allocate per thread temp buf (accumulate type)
-  int64_t size_per_thread =
-      /* qk     */ qSplitSize * kvSplitSize +
-      /* qk_max */ qSplitSize +
-      /* qk_sum */ qSplitSize +
-      /* dst    */ qSplitSize * headSize;
-
-  // Since all intermediate compute is accum_t, we need to
-  // allocate a buffer accordingly.
-  int64_t size_bytes = size_per_thread * num_thread * sizeof(accum_t);
+  // BLAS can change accumulation order with the destination alignment. Keep
+  // each short causal row's scratch aligned regardless of KV length or worker.
+  constexpr size_t kScratchAlignment = 64;
+  constexpr int64_t kScratchAlignmentElems =
+      kScratchAlignment / sizeof(accum_t);
+  const bool align_thread_scratch = per_row_causal &&
+      std::is_same<scalar_t, float>::value &&
+      ::executorch::cpublas::gemm_uses_blas();
+  const auto round_scratch_size = [&](int64_t elems) {
+    return align_thread_scratch ? (elems + kScratchAlignmentElems - 1) /
+            kScratchAlignmentElems * kScratchAlignmentElems
+                                : elems;
+  };
+  const int64_t dst_offset = round_scratch_size(qSplitSize * (kvSplitSize + 2));
+  const int64_t size_per_thread =
+      round_scratch_size(dst_offset + qSplitSize * headSize);
+  const size_t size_bytes = size_per_thread * num_thread * sizeof(accum_t);
   std::unique_ptr<char[]> allocated_buf;
   void* buf;
-  Result<void*> scratch = ctx.allocate_temp(size_bytes, 64);
+  Result<void*> scratch = ctx.allocate_temp(size_bytes, kScratchAlignment);
   if (!scratch.ok()) {
-    allocated_buf = std::make_unique<char[]>(size_bytes);
+    size_t allocated_bytes =
+        size_bytes + (align_thread_scratch ? kScratchAlignment - 1 : 0);
+    allocated_buf = std::make_unique<char[]>(allocated_bytes);
     buf = allocated_buf.get();
+    if (align_thread_scratch) {
+      buf = std::align(kScratchAlignment, size_bytes, buf, allocated_bytes);
+    }
   } else {
     buf = scratch.get();
   }
@@ -1185,7 +1205,7 @@ void cpu_flash_attention(
     accum_t* qk_data = buf_ptr;
     accum_t* qk_max_data = qk_data + qSplitSize * kvSplitSize;
     accum_t* qk_sum_data = qk_max_data + qSplitSize;
-    accum_t* dst_data = qk_sum_data + qSplitSize;
+    accum_t* dst_data = buf_ptr + dst_offset;
     scalar_t* qk_reduced_data = is_reduced_type
         ? buf_reduced_data + ompIdx * qSplitSize * kvSplitSize
         : nullptr;
