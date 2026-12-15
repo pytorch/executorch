@@ -32,6 +32,7 @@ from executorch.backends.mlx.helion.interfaces import (
     Q4_GS32_ZPF16,
 )
 from executorch.examples.models.muse_glimmer.helion_kernels import (
+    m4_max_offgraph_bf16,
     m4_max_offgraph_q4,
     m5_max_offgraph_bf16,
     m5_max_offgraph_q4,
@@ -52,6 +53,7 @@ TARGETS = tuple(
     for m, d, chip in (
         (m5_max_offgraph_bf16, torch.bfloat16, "Apple M5 Max"),
         (m5_max_offgraph_q4, torch.bfloat16, "Apple M5 Max"),
+        (m4_max_offgraph_bf16, torch.bfloat16, "Apple M4 Max"),
         (m4_max_offgraph_q4, torch.bfloat16, "Apple M4 Max"),
     )
 )

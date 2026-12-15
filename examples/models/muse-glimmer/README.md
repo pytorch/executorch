@@ -306,13 +306,15 @@ and the DFlash verify (8 or 16 rows) over a full layer kept compressed in 4
 bits (see [4-bit KV cache](#4-bit-kv-cache-mlx)), and
 `m5_max_offgraph_q4_kernels.cpp` is generated from it; `m4_max_offgraph_q4.py`
 pins the decode from 2K live keys and the DFlash verify for the M4 Max
-(`m4_max_offgraph_q4_kernels.cpp`), which the runtime binds only on an Apple
+(`m4_max_offgraph_q4_kernels.cpp`), and `m4_max_offgraph_bf16.py` its BF16
+cache's decode from 2K live keys (`m4_max_offgraph_bf16_kernels.cpp`), which
+the runtime binds only on an Apple M4 Max; the M4 sources are generated on an
 M4 Max. A chain runs only on its exact dtype
 and storage; build the sources in:
 
 ```bash
 cmake --preset mlx-release \
-  -DET_MLX_CACHE_KERNEL_SOURCES="examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m4_max_offgraph_q4_kernels.cpp"
+  -DET_MLX_CACHE_KERNEL_SOURCES="examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_q4_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m4_max_offgraph_q4_kernels.cpp;examples/models/muse-glimmer/helion_kernels/m4_max_offgraph_bf16_kernels.cpp"
 cmake --build --preset mlx-release-install
 ```
 
