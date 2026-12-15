@@ -395,12 +395,6 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
     if (max_session_tokens == 0) {
       max_session_tokens = static_cast<int>(max_context_length);
     }
-    ET_CHECK_OR_RETURN_ERROR(
-        max_session_tokens <= max_context_length,
-        InvalidArgument,
-        "CudaExecutor: %d session tokens exceed the sequence capacity %" PRId64,
-        max_session_tokens,
-        max_context_length);
   } else {
     ET_ASSIGN_OR_RETURN(
         cells,
@@ -533,13 +527,11 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       max_session_tokens,
       max_cells);
 
-  // The pool is the program's: its size and widest step fix the shapes the
-  // program declared for the step buffers.
-  // A sequence's columns hold the program's context; every sequence has its
-  // own.
+  // Cell layout uses the program's shared pool size. Sequence layout can
+  // bound its backing rows per session without changing the declared shape.
   llm_cache::CacheConfig cfg{};
   cfg.capacity =
-      static_cast<int>(sequence_layout ? max_context_length : max_cells);
+      sequence_layout ? max_session_tokens : static_cast<int>(max_cells);
   cfg.kv_dtype = kv_dtype;
   // A program whose layers store K/V differently names each layer's storage;
   // its compiled kernels take no other.
@@ -576,14 +568,20 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
           storage_name(cfg.storage_for(layer)));
     }
   }
-  auto built = llm_cache::CacheFactory::global().build(
-      backend_id,
-      sequence_layout ? llm_cache::kind::kBatchedSequence
-                      : llm_cache::kind::kBatchedCell,
-      geometry,
-      cfg);
-  ET_CHECK_OK_OR_RETURN_ERROR(built.error());
-  std::shared_ptr<llm_cache::Cache> cache = built.get();
+  std::shared_ptr<llm_cache::Cache> cache;
+  if (sequence_layout) {
+    cache = make_cuda_batched_sequence_kv_cache_for_program(
+        geometry, cfg, static_cast<int>(max_context_length));
+    ET_CHECK_OR_RETURN_ERROR(
+        cache != nullptr,
+        Internal,
+        "CudaExecutor: could not build sequence cache");
+  } else {
+    auto built = llm_cache::CacheFactory::global().build(
+        backend_id, llm_cache::kind::kBatchedCell, geometry, cfg);
+    ET_CHECK_OK_OR_RETURN_ERROR(built.error());
+    cache = std::move(built.get());
+  }
   auto* const ctl = cache->as<llm_cache::BatchControl>();
   ET_CHECK_OR_RETURN_ERROR(
       ctl != nullptr && cache->as<CudaKVCache>() != nullptr,
