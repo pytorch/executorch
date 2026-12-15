@@ -2657,6 +2657,86 @@ TEST_F(CudaBatchedSequenceCacheTest, EachSequenceWritesItsOwnColumn) {
   kv->forget_handle(&handle);
 }
 
+TEST_F(CudaBatchedSequenceCacheTest, RuntimeCapKeepsCompiledGeometry) {
+  constexpr int kCap = 5; // Below both the compiled step width and ring size.
+  auto cfg = sequence_config();
+  cfg.capacity = kCap;
+  auto cache_ptr = cu::make_cuda_batched_sequence_kv_cache_for_program(
+      flat_and_ring(kWindow), cfg, kCapacity);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const int32_t a = *control->seq_new();
+  const int32_t b = *control->seq_new();
+  // A compiled step can be wider than one sequence's cap.
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a, a, b, b}, kMaxWrite), Error::Ok);
+  const auto initial_metrics = kv->metrics();
+  EXPECT_EQ(initial_metrics.physical_columns, 3);
+  EXPECT_EQ(initial_metrics.flat_capacity, cfg.initial_capacity);
+  EXPECT_EQ(initial_metrics.growth_count, 0);
+  EXPECT_EQ(
+      initial_metrics.allocated_bytes,
+      4 * cfg.initial_capacity * initial_metrics.physical_columns * kHeads *
+          kDim * sizeof(uint16_t));
+  EXPECT_EQ(fake.bound["f_k"].sizes[1], kCapacity * kColumns);
+  EXPECT_EQ(fake.bound["r_k"].sizes[1], kRingRows * kColumns);
+  EXPECT_EQ(
+      read_cols(fake.bound["seq_cols"].data, kMaxWrite),
+      std::vector<int64_t>({a, a, a, a, b, b, 2, 2}));
+
+  // Doubling would allocate eight rows for each layer, but both stop at five.
+  ASSERT_EQ(step(*cache_ptr, handle, {a}), Error::Ok);
+  EXPECT_EQ(control->pos(a), kCap);
+  EXPECT_FALSE(control->declare_step({a}));
+  EXPECT_TRUE(control->declare_step({b}));
+  const auto metrics = kv->metrics();
+  EXPECT_EQ(metrics.flat_capacity, kCap);
+  EXPECT_EQ(metrics.growth_count, 1);
+  EXPECT_EQ(
+      metrics.allocated_bytes,
+      4 * kCap * metrics.physical_columns * kHeads * kDim * sizeof(uint16_t));
+  EXPECT_EQ(fake.bound["f_k"].sizes[1], kCapacity * kColumns);
+  EXPECT_EQ(fake.bound["r_k"].sizes[1], kRingRows * kColumns);
+  kv->forget_handle(&handle);
+}
+
+TEST_F(CudaBatchedSequenceCacheTest, RuntimeCapIncludesTemporaryDraftBlock) {
+  constexpr int kCap = 5;
+  auto cfg = sequence_config();
+  cfg.capacity = kCap;
+  auto geometry = flat_and_ring(kWindow);
+  geometry.dflash_block_size = 2;
+  auto cache_ptr = cu::make_cuda_batched_sequence_kv_cache_for_program(
+      geometry, cfg, kCapacity);
+  ASSERT_NE(cache_ptr, nullptr);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const auto owner = control->seq_new();
+  ASSERT_TRUE(owner.has_value());
+  const int32_t a = *owner;
+
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a, a}, kMaxWrite), Error::Ok);
+  EXPECT_EQ(control->pos(a), 2); // The temporary block is rewound.
+  ASSERT_EQ(step(*cache_ptr, handle, {a, a, a}, kMaxWrite), Error::Ok);
+  EXPECT_EQ(control->pos(a), 3);
+  const auto metrics = kv->metrics();
+  EXPECT_EQ(metrics.physical_columns, 2);
+  EXPECT_EQ(metrics.flat_capacity, kCap);
+  EXPECT_EQ(metrics.growth_count, 1);
+  EXPECT_EQ(
+      metrics.allocated_bytes,
+      4 * kCap * metrics.physical_columns * kHeads * kDim * sizeof(uint16_t));
+  EXPECT_FALSE(control->declare_step({a, a, a})); // 4 context + 2 block.
+  EXPECT_TRUE(control->declare_step({a, a})); // 3 context + 2 block.
+  kv->forget_handle(&handle);
+}
+
 TEST_F(CudaBatchedSequenceCacheTest, AdmissionIsPerSequenceAndBounded) {
   auto cache_ptr = make(/*initial=*/kCapacity);
   auto* control = cache_ptr->as<cache::BatchControl>();
@@ -3456,7 +3536,8 @@ class CudaColumnStorageTest
       int capacity,
       int initial,
       int max_write,
-      int max_seqs) {
+      int max_seqs,
+      std::optional<int> runtime_cap = std::nullopt) {
     for (size_t layer = 0; layer < 2; ++layer) {
       const auto& shape = packed(layer) ? packed_shape : floating_shape;
       heads_[layer] = shape[0];
@@ -3466,7 +3547,7 @@ class CudaColumnStorageTest
     ring_rows_ = std::min(capacity, 2 + max_write - 1);
     max_write_ = max_write;
     max_seqs_ = max_seqs;
-    auto cfg = config(capacity, initial, max_write);
+    auto cfg = config(runtime_cap.value_or(capacity), initial, max_write);
     cfg.max_seqs = max_seqs;
     cfg.layer_storage = {GetParam().flat, GetParam().ring};
     cache::CacheGeometry geometry;
@@ -3474,7 +3555,9 @@ class CudaColumnStorageTest
         {{cache::LayerPolicy::Kind::Flat, 0}, heads_[0], dims_[0]},
         {{cache::LayerPolicy::Kind::Ring, 2}, heads_[1], dims_[1]},
     };
-    return cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
+    return runtime_cap ? cu::make_cuda_batched_sequence_kv_cache_for_program(
+                             geometry, cfg, capacity)
+                       : cu::make_cuda_batched_sequence_kv_cache(geometry, cfg);
   }
 
   std::shared_ptr<cache::Cache> make_small() {
@@ -3733,6 +3816,73 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 } // namespace
+
+TEST_P(CudaColumnStorageTest, RuntimeCapSurvivesColumnGrowthAndCompaction) {
+  constexpr int kCap = 47;
+  constexpr int kInitial = 4;
+  auto ptr = make_storage(
+      {kHeads, kStorageDim},
+      {kHeads, kStorageDim},
+      kCapacity,
+      kInitial,
+      kMaxWrite,
+      kMaxSeqs,
+      kCap);
+  ASSERT_NE(ptr, nullptr);
+  auto* control = ptr->as<cache::BatchControl>();
+  auto* kv = ptr->as<cu::CudaKVCache>();
+  auto fake = storage_container();
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const auto first = control->seq_new();
+  ASSERT_TRUE(first);
+  auto expect_bytes = [&](int columns, int rows) {
+    const auto metrics = kv->metrics();
+    EXPECT_EQ(metrics.physical_columns, columns);
+    EXPECT_EQ(metrics.declared_columns, kDeclaredColumns);
+    EXPECT_EQ(metrics.flat_capacity, rows);
+    const size_t bytes_per_column =
+        2 * (rows * slot(0) + std::min(rows, ring_rows_) * slot(2));
+    EXPECT_EQ(metrics.allocated_bytes, columns * bytes_per_column);
+  };
+  ASSERT_EQ(
+      step(*ptr, handle, std::vector<int32_t>(kInitial, *first)), Error::Ok);
+  expect_bytes(2, kInitial);
+  ASSERT_EQ(
+      step(*ptr, handle, std::vector<int32_t>(kMaxWrite - kInitial, *first)),
+      Error::Ok);
+  ASSERT_EQ(
+      step(*ptr, handle, std::vector<int32_t>(kCap - kMaxWrite, *first)),
+      Error::Ok);
+  expect_bytes(2, kCap);
+  ASSERT_EQ(control->pos(*first), kCap);
+  EXPECT_FALSE(control->declare_step({*first}));
+  seed_owner(fake, 2, 0, kCap);
+
+  const auto second = control->seq_new();
+  ASSERT_TRUE(second);
+  expect_bytes(3, kCap);
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  expect_owner(fake, 3, 0, 0, kCap);
+  ASSERT_EQ(
+      step(*ptr, handle, std::vector<int32_t>(kMaxWrite, *second)), Error::Ok);
+  ASSERT_EQ(
+      step(*ptr, handle, std::vector<int32_t>(kCap - kMaxWrite, *second)),
+      Error::Ok);
+  seed_owner(fake, 3, 1, kCap);
+  ASSERT_TRUE(control->seq_rm(*first));
+  expect_bytes(3, kCap);
+
+  // Explicitly request no spare owner columns; idle maintenance need not
+  // compact a half-full cache. The surviving owner moves from column 1 to 0.
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  expect_bytes(2, kCap);
+  EXPECT_EQ(control->pos(*second), kCap);
+  EXPECT_FALSE(control->declare_step({*second}));
+  ASSERT_EQ(kv->rebind_for_execute(&handle), Error::Ok);
+  expect_owner(fake, 2, 0, 1, kCap);
+  kv->forget_handle(&handle);
+}
 
 TEST_P(CudaColumnStorageTest, AdmissionWithoutGrowthKeepsSparseColumns) {
   // Owners 2 and 3 survive in columns 2 and 3 of five. An admission that needs
@@ -6416,6 +6566,28 @@ TEST_F(CudaRuntimeColumnCacheTest, IdleCompactionAppliesToTheDraftCache) {
   EXPECT_EQ(control->pos(ids.back()), 3);
   EXPECT_EQ(control->pos(*fresh), 1);
   kv->forget_handle(&handle);
+}
+
+TEST_F(CudaBatchedSequenceCacheTest, BuilderRejectsTooSmallDeclaration) {
+  const auto geometry = flat_and_ring(kWindow);
+  const auto cfg = sequence_config();
+  EXPECT_EQ(
+      cu::make_cuda_batched_sequence_kv_cache_for_program(
+          geometry, cfg, cfg.capacity - 1),
+      nullptr);
+
+  auto limited = cfg;
+  limited.capacity = kMaxWrite - 1;
+  EXPECT_EQ(
+      cu::make_cuda_batched_sequence_kv_cache_for_program(
+          geometry, limited, limited.capacity),
+      nullptr);
+  EXPECT_EQ(
+      cu::make_cuda_batched_sequence_kv_cache(geometry, limited), nullptr);
+  EXPECT_NE(
+      cu::make_cuda_batched_sequence_kv_cache_for_program(
+          geometry, limited, kMaxWrite),
+      nullptr);
 }
 
 TEST_F(CudaBatchedSequenceCacheTest, BuilderValidatesAndIsRegistered) {

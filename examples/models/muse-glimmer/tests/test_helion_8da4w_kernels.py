@@ -136,6 +136,39 @@ class M5Max8da4wTargetTest(unittest.TestCase):
             )
             self.assertEqual(os.listdir(d), [])
 
+    def test_export_loads_comma_separated_nax_and_non_nax_jsons(self):
+        """Passing two comma-separated JSONs (NAX + non-NAX) loads both sets;
+        two JSONs of the same NAX kind are rejected."""
+        import json
+
+        from executorch.backends.mlx.custom_kernel_ops import (
+            packed_int4_linear_helion as h,
+        )
+        from executorch.examples.models.muse_glimmer.export import common
+
+        self.addCleanup(h._KERNELS.clear)
+        parser = argparse.ArgumentParser()
+        with tempfile.TemporaryDirectory() as d:
+            p_nax = os.path.join(d, "m5.json")
+            p_no = os.path.join(d, "m4.json")
+            with open(p_nax, "w") as f:
+                json.dump({"64,512,256": {"nax": True, "exact": []}}, f)
+            with open(p_no, "w") as f:
+                json.dump({"64,512,256": {"nax": False, "exact": []}}, f)
+            args = argparse.Namespace(
+                torchao_helion_kernels=f"{p_nax},{p_no}", backend="mlx", output_dir=d
+            )
+            common.load_torchao_helion_kernels(parser, args, d)
+            self.assertEqual(set(h._KERNELS["64,512,256"]), {True, False})
+
+            dup = argparse.Namespace(
+                torchao_helion_kernels=f"{p_nax},{p_nax}", backend="mlx", output_dir=d
+            )
+            with mock.patch.object(parser, "error", side_effect=SystemExit) as err:
+                with self.assertRaises(SystemExit):
+                    common.load_torchao_helion_kernels(parser, dup, d)
+            self.assertIn("duplicate NAX", err.call_args[0][0])
+
     @unittest.skipUnless(CAPTURE, "needs Helion and an MPS device")
     def test_pipelines_match_formula(self):
         """Every pipeline of o, qkv's at 2, 8 and 16 rows and down's at 2 and 16."""

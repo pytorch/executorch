@@ -2252,10 +2252,12 @@ class CudaBackend(AotiBackend, BackendDetails):
         ``move_program_to_device`` created are freed, so the caller's GPU
         tensors are kept.
 
-        Resizing the underlying storage to 0 returns those bytes to PyTorch's
-        caching allocator, so the next ``preprocess`` call (e.g. for the
-        next method in a multi-method export) can reuse them when its own
-        ``move_to_device_pass`` runs.
+        The freed blocks are then returned to the device. While
+        ``cuda_graph_timing`` is active the compile runs on its stream, so
+        storages reallocated there (e.g. the constants Inductor restores after
+        its autotune offload) are cached for that stream, where the next
+        method's ``move_program_to_device`` on the caller's stream cannot reuse
+        them.
         """
         if not torch.cuda.is_available():
             return
@@ -2272,3 +2274,4 @@ class CudaBackend(AotiBackend, BackendDetails):
                 # Some storages may be shared / non-resizable; skip
                 # them rather than failing the export.
                 pass
+        torch.cuda.empty_cache()
