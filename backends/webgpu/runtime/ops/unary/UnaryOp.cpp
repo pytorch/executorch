@@ -113,7 +113,7 @@ void add_unary_op(
         p.min = min;
         p.max = max;
         p.aux = aux;
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), static_cast<uint32_t>(numel), wg_size, "unary(resize)");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

@@ -9,6 +9,7 @@ permutation constraints for view and permute operations when targeting the
 Ethos-U55 subset of TOSA.
 
 """
+
 import typing
 
 import torch
@@ -22,6 +23,12 @@ from executorch.backends.arm._passes.decompose_unsupported_bilinear_resize_pass 
     is_exact_tosa_boundary_bilinear_downscale,
 )
 from executorch.backends.arm._passes.insert_table_ops import TableOps
+from executorch.backends.arm._passes.narrow_integer_elementwise_pass import (
+    is_narrow_quantized_comparison,
+)
+from executorch.backends.arm._passes.prepare_integer_clamp_pass import (
+    integer_clamp_bounds,
+)
 from executorch.backends.arm.constants import MAX_U55_INDEX_TENSOR_ELEMENTS
 from executorch.backends.arm.tosa.specification import TosaSpecification
 from executorch.exir import ExportedProgram
@@ -219,17 +226,23 @@ class EthosU55NotSupported(OperatorSupportBase):
     ]
 
     def __init__(
-        self, reporter: WhyNoPartitionReporter, tosa_spec: TosaSpecification
+        self,
+        reporter: WhyNoPartitionReporter,
+        tosa_spec: TosaSpecification,
+        exported_program: ExportedProgram | None = None,
     ) -> None:
         """Initialize the check with a reporter.
 
         Args:
             reporter (WhyNoPartitionReporter): Reporter for rejection reasons.
             tosa_spec (TosaSpecification): Active TOSA specification.
+            exported_program (ExportedProgram | None): Program holding
+                constant bounds.
 
         """
         self.reporter = reporter
         self.tosa_spec = tosa_spec
+        self.exported_program = exported_program
 
     def is_node_supported(
         self, submodules: typing.Mapping[str, torch.nn.Module], node: fx.Node
@@ -244,6 +257,61 @@ class EthosU55NotSupported(OperatorSupportBase):
             bool: False if ``node.target`` is in ``unsupported_ops``; else True.
 
         """
+        comparisons = (
+            exir_ops.edge.aten.abs.default,
+            exir_ops.edge.aten.maximum.default,
+            exir_ops.edge.aten.minimum.default,
+            exir_ops.edge.aten.clamp.Tensor,
+        )
+        if (
+            node.target in comparisons
+            or node.target == exir_ops.edge.aten.clamp.default
+        ):
+            if is_narrow_quantized_comparison(node):
+                return True
+            if node.target in (
+                exir_ops.edge.aten.clamp.default,
+                exir_ops.edge.aten.clamp.Tensor,
+            ):
+                bounds = integer_clamp_bounds(self.exported_program, node)
+                source = typing.cast(fx.Node, node.args[0])
+                if (
+                    get_first_fake_tensor(source).dtype == torch.int32
+                    and get_first_fake_tensor(node).dtype == torch.int32
+                    and get_first_fake_tensor(node).shape
+                    == get_first_fake_tensor(source).shape
+                    and (
+                        node.meta.get("custom", {}).get("arm_int16_clamp_bounds", False)
+                        or (
+                            bounds is not None
+                            and all(
+                                v is not None
+                                and bool(
+                                    torch.all(
+                                        (torch.as_tensor(v) >= -32768)
+                                        & (torch.as_tensor(v) <= 32767)
+                                    )
+                                )
+                                for v in bounds
+                            )
+                        )
+                    )
+                ):
+                    # Saturating to INT16 first preserves this clamp for every
+                    # INT32 input, including values absent from calibration.
+                    return True
+                if (
+                    node.target == exir_ops.edge.aten.clamp.default
+                    and get_first_fake_tensor(node).dtype != torch.int32
+                ):
+                    return True
+            self.reporter.report_reject(
+                node,
+                "U55 comparison requires narrow QDQ or two constant "
+                "INT16 clamp bounds.",
+            )
+            return False
+
         if node.target in self.unsupported_ops:
             if is_exact_tosa_boundary_bilinear_downscale(node, self.tosa_spec):
                 return True

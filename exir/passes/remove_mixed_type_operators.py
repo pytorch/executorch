@@ -12,7 +12,93 @@ import torch
 from executorch.exir.pass_base import ExportPass, map_args, NodeMetadata, ProxyValue
 from torch import SymBool, SymFloat, SymInt
 from torch._prims_common import elementwise_dtypes, ELEMENTWISE_TYPE_PROMOTION_KIND
+from torch.fx.passes.infra.pass_base import PassResult
 from torch.utils._pytree import PyTree
+
+
+class PromoteMixedLayerNormPass(ExportPass):
+    """Fake dispatch can give mixed CPU LayerNorm's statistics the activation
+    dtype. Correct it before other Edge passes use those dtypes to select casts.
+    """
+
+    @staticmethod
+    def _needs_promotion(
+        input: torch.fx.Node | ProxyValue,
+        normalized_shape: PyTree,
+        weight: torch.fx.Node | ProxyValue | None,
+        bias: torch.fx.Node | ProxyValue | None,
+        eps: float,
+    ) -> bool:
+        def tensor(value: torch.fx.Node | ProxyValue) -> torch.Tensor:
+            node = value.node if isinstance(value, ProxyValue) else value
+            return node.meta["val"]
+
+        x = tensor(input)
+        return (
+            x.device.type == "cpu"
+            and x.dtype in (torch.float16, torch.bfloat16)
+            and {tensor(p).dtype for p in (weight, bias) if p is not None}
+            == {torch.float32}
+        )
+
+    def call(self, graph_module: torch.fx.GraphModule) -> PassResult:
+        # Do not replay a graph for a uniform-dtype LayerNorm.
+        self._activation_dtypes: Dict[torch.fx.Node, torch.dtype] = {}
+        for module in graph_module.modules():
+            if isinstance(module, torch.fx.GraphModule):
+                for node in module.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.native_layer_norm.default
+                ):
+                    if self._needs_promotion(*node.args, **node.kwargs):
+                        return super().call(graph_module)
+        return PassResult(graph_module, False)
+
+    # pyre-ignore
+    def call_operator(self, op, args, kwargs, meta: NodeMetadata):
+        if op == torch.ops.aten.native_layer_norm.default and self._needs_promotion(
+            *args, **kwargs
+        ):
+            return self._promote(meta, *args, **kwargs)
+        return super().call_operator(op, args, kwargs, meta)
+
+    def _cast(
+        self, value: ProxyValue, dtype: torch.dtype, meta: NodeMetadata
+    ) -> ProxyValue:
+        return super().call_operator(
+            torch.ops.aten._to_copy.default, (value,), {"dtype": dtype}, meta
+        )
+
+    def _promote(
+        self,
+        meta: NodeMetadata,
+        input: ProxyValue,
+        normalized_shape: PyTree,
+        weight: ProxyValue | None,
+        bias: ProxyValue | None,
+        eps: float,
+    ) -> ProxyValue:
+        x = self._cast(input, torch.float32, meta)
+        norm = super().call_operator(
+            torch.ops.aten.native_layer_norm.default,
+            (x, normalized_shape, weight, bias, eps),
+            {},
+            meta,
+        )
+        self._activation_dtypes[norm.node] = input.to_tensor().dtype
+        return norm
+
+    def call_getitem(
+        self, value: ProxyValue, key: int, meta: NodeMetadata
+    ) -> ProxyValue:
+        result = super().call_getitem(value, key, meta)
+        # CPU mixed mode returns a low-precision activation and FP32 statistics.
+        if (
+            key == 0
+            and isinstance(value, ProxyValue)
+            and value.node in self._activation_dtypes
+        ):
+            return self._cast(result, self._activation_dtypes[value.node], meta)
+        return result
 
 
 class RemoveMixedTypeOperators(ExportPass):

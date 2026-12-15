@@ -4,22 +4,16 @@
 # LICENSE file in the root directory of this source tree.
 """Keep a prefill compiled at M=4096 valid down to a single input token."""
 
-import contextlib
 import tempfile
 from pathlib import Path
 
-import executorch.backends.cuda.cuda_backend as cuda_backend
-
+import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
 import pytest
 import torch
 from executorch.backends.cuda.autotune.launch_params import clear_launch_param_cache
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
-    _has_native_fp4,
-    _MODE_STRIDE,
-)
 from executorch.backends.cuda.tests.nvfp4_test_utils import PackedLinear
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     nvfp4_quantize_activation,
@@ -37,22 +31,10 @@ def cold_pick_cache(monkeypatch):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA required",
 )
-@pytest.mark.parametrize("mode", ["auto", "w4a4"])
-def test_prefill_4096_keeps_compiled_mode_for_dynamic_m(mode, monkeypatch):
-    if not _has_native_fp4():
-        pytest.skip("native FP4 required")
-    monkeypatch.setenv("ET_CUDA_NVFP4_ACT", mode)
-    original_context = cuda_backend.autotune_launch_params
-    observed = []
-
-    @contextlib.contextmanager
-    def capture_tuning(*args, **kwargs):
-        with original_context(*args, **kwargs) as stats:
-            yield stats
-        observed.extend(stats.picks)
-
-    monkeypatch.setattr(cuda_backend, "autotune_launch_params", capture_tuning)
+@pytest.mark.parametrize("act", ["nvfp4", "bf16"])
+def test_prefill_4096_keeps_activation_dtype_for_dynamic_m(act):
     module = PackedLinear().eval()
+    module.weight = module.weight.with_act_dtype(act)
     x = torch.randn(4096, 192, dtype=torch.bfloat16)
     ep = torch.export.export(
         module,
@@ -67,12 +49,6 @@ def test_prefill_4096_keeps_compiled_mode_for_dynamic_m(mode, monkeypatch):
         ],
         compile_config=EdgeCompileConfig(_check_ir_validity=False),
     ).to_executorch()
-    if mode == "auto":
-        picks = [pick for pick in observed if pick.param == "mode_split"]
-        assert len(picks) == 1
-        selected_fp4 = bool(picks[0].choice // _MODE_STRIDE)
-    else:
-        selected_fp4 = True
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "fixed-prefill.pte"
         with path.open("wb") as stream:
@@ -94,7 +70,7 @@ def test_prefill_4096_keeps_compiled_mode_for_dynamic_m(mode, monkeypatch):
         weights = module.weight.dequantize().double()
         for m in (1, 5, 37, 64, 4096):
             value = torch.randn(m, 192, dtype=x.dtype)
-            if selected_fp4:
+            if act == "nvfp4":
                 q, s, pts = nvfp4_quantize_activation(value.cuda())
                 quantized = (
                     CudaNVFP4Tensor(

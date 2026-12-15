@@ -85,7 +85,7 @@ if(EXECUTORCH_BUILD_PYBIND)
   )
   set_target_properties(_training_lib PROPERTIES CXX_STANDARD 20)
 
-  target_include_directories(_training_lib PRIVATE ${TORCH_INCLUDE_DIRS})
+  executorch_target_use_torch_headers(_training_lib)
   target_compile_options(
     _training_lib
     PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/EHsc

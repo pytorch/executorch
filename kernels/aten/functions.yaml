@@ -393,6 +393,8 @@
 
 - op: sort.values
 
+- op: sort.values_stable
+
 - op: split_copy.Tensor_out
 
 - op: split_with_sizes_copy.out
