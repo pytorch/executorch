@@ -658,7 +658,12 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 and (
                     inp in processed_nodes
                     or (
-                        not self.is_node_permutable(inp)
+                        (
+                            not self.is_node_permutable(inp)
+                            or not self._upstream_reaches_permutes(
+                                inp, current_start_permute
+                            )
+                        )
                         and self._interleave_triple(inp) is None
                     )
                 )
@@ -680,6 +685,54 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 return False
 
         return True
+
+    def _upstream_reaches_permutes(
+        self, node: torch.fx.Node, start_permute: list[int]
+    ) -> bool:
+        """Check for an upstream layout barrier before reusing an end permute.
+
+        A matched repeat_interleave is one rank-preserving unit, even though
+        its merging view is not permutable on its own.
+        """
+        seen: set[torch.fx.Node] = set()
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if current.target in PERMUTE_COPY_TARGETS:
+                if self.get_permutation(current) != start_permute:
+                    return False
+                continue
+            val = current.meta.get("val")
+            if isinstance(val, torch.Tensor) and val.numel() == 1:
+                continue
+            if self._is_constant(current):
+                continue
+            if (head := self._interleave_head_for_tail(current)) is not None:
+                stack.extend(head.all_input_nodes)
+                continue
+            if not self.is_node_permutable(current):
+                return False
+            stack.extend(current.all_input_nodes)
+        return True
+
+    def _interleave_head_for_tail(self, tail: torch.fx.Node) -> torch.fx.Node | None:
+        if tail.target not in self._VIEW_OPS or len(tail.all_input_nodes) != 1:
+            return None
+        expand = tail.all_input_nodes[0]
+        if (
+            expand.target != exir_ops.edge.aten.expand_copy.default
+            or len(expand.all_input_nodes) != 1
+        ):
+            return None
+        head = expand.all_input_nodes[0]
+        triple = self._interleave_triple(head) if head.args else None
+        if triple is None:
+            return None
+        _, _, _, view = triple
+        return head if view is tail else None
 
     def _find_existing_end_permute(
         self, producer: torch.fx.Node, end_permute: list[int]

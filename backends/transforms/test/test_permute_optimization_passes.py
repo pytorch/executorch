@@ -2391,6 +2391,46 @@ class RemovePermutesAroundRepeatInterleaveTest(unittest.TestCase):
             gm_before, result.graph_module, [x_data], "RepeatInterleaveElementwise"
         )
 
+    def test_absorbs_repeat_interleave_before_reusing_end_permute(self) -> None:
+        builder = GraphBuilder()
+        x_data = torch.randn(1, 3, 4, 2)
+        y_data = torch.randn(1, 3, 8, 2)
+        x = builder.placeholder("x", x_data)
+        y = builder.placeholder("y", y_data)
+        # Discover the add from y before visiting the interleave branch from x.
+        y_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(y, [0, 3, 1, 2])
+        )
+        x_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(x, [0, 3, 1, 2])
+        )
+        repeated = self._interleave(builder, x_nchw, [1, 2, 3, 4], dim=3, scale=2)
+        relu = builder.call_operator(
+            op=exir_ops.edge.aten.relu.default, args=(repeated,)
+        )
+        relu_nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(relu, [0, 2, 3, 1])
+        )
+        added = builder.call_operator(
+            op=exir_ops.edge.aten.add.Tensor, args=(relu, y_nchw)
+        )
+        added_nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(added, [0, 2, 3, 1])
+        )
+        builder.output([relu_nhwc, added_nhwc])
+        original = builder.get_graph_module()
+        gm_before = copy.deepcopy(original)
+
+        result = cast(PassResult, RemovePermutesAroundElementwiseOps()(original))
+
+        self.assertTrue(result.modified)
+        self.assertEqual(
+            count_node(result.graph_module, exir_ops.edge.aten.permute_copy.default), 0
+        )
+        validate_numerics(
+            gm_before, result.graph_module, (x_data, y_data), "InterleaveBeforeReuse"
+        )
+
     def test_resnet_stretch_region(self) -> None:
         """wavernn's resnet_stretch: the region enters through an unsqueeze at a
         position the permutation moves, and leaves through squeeze_copy.dims."""
@@ -3132,6 +3172,45 @@ class LayoutPermuteVisibilityTest(unittest.TestCase):
             args=(added, [0, 2, 3, 1]),
         )
         builder.output([x_nhwc, added_nhwc])
+        original = builder.get_graph_module()
+        gm_before = copy.deepcopy(original)
+
+        result = cast(PassResult, RemovePermutesAroundElementwiseOps()(original))
+        self.assertTrue(result.modified)
+        gm = result.graph_module
+        self.assertEqual(count_node(gm, exir_ops.edge.aten.permute_copy.default), 1)
+        validate_numerics(
+            gm_before,
+            gm,
+            (torch.randn(1, 2, 3, 4), torch.randn(1, 3, 4, 2)),
+            "RemovePermutesAroundElementwiseOps",
+        )
+
+    def test_reuses_end_permute_of_permutable_producer_fed_by_nchw_only_op(
+        self,
+    ) -> None:
+        # relu is permutable, but absorbing it would reach cumsum, which is not;
+        # the region reads relu through its existing NHWC permute instead.
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, 2, 3, 4))
+        y = builder.placeholder("y", torch.randn(1, 3, 4, 2))
+        summed = builder.call_operator(
+            op=exir_ops.edge.aten.cumsum.default, args=(x, 1)
+        )
+        relu = builder.call_operator(op=exir_ops.edge.aten.relu.default, args=(summed,))
+        relu_nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(relu, [0, 2, 3, 1])
+        )
+        y_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(y, [0, 3, 1, 2])
+        )
+        added = builder.call_operator(
+            op=exir_ops.edge.aten.add.Tensor, args=(relu, y_nchw)
+        )
+        added_nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(added, [0, 2, 3, 1])
+        )
+        builder.output([relu_nhwc, added_nhwc])
         original = builder.get_graph_module()
         gm_before = copy.deepcopy(original)
 
