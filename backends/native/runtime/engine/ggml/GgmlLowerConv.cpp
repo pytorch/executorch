@@ -19,8 +19,65 @@
 
 namespace ptn::ggml_detail {
 
+void GraphBuilder::lower_patch_conv3d(const Node& node) {
+  if (batch_norms_.conv_bias.contains(output_ids(node).at(0))) {
+    throw std::runtime_error(
+        "ggml: patch Conv3d does not support absorbed batch norm bias");
+  }
+  const TensorRef input = tensor_arg(node, "input", 0);
+  const TensorRef weight = tensor_arg(node, "weight", 1);
+  const bool direct = op_key(node.target) == "aten.conv3d.default";
+  const auto spatial_arg =
+      [&](std::string_view name, size_t at, int64_t fallback) {
+        const NamedArgument* arg = find_arg(node, name, at);
+        std::vector<int64_t> values =
+            arg == nullptr || arg->arg.kind() == ArgKind::None
+            ? std::vector<int64_t>(3, fallback)
+            : int_list(arg->arg);
+        if (values.size() == 1) {
+          values.resize(3, values.front());
+        }
+        return values;
+      };
+  const auto padding = spatial_arg("padding", 4, 0);
+  const auto dilation = spatial_arg("dilation", 5, 1);
+  const int64_t groups = int_arg(node, "groups", direct ? 6 : 8, 1, true);
+  bool patch = input.sizes.size() == 5 && weight.sizes.size() == 5 &&
+      padding == std::vector<int64_t>(3, 0) &&
+      dilation == std::vector<int64_t>(3, 1) && groups == 1 &&
+      !optional_tensor(node, "bias", 2) &&
+      (direct || !bool_arg(node, "transposed", 6, false));
+  if (patch) {
+    patch = input.sizes[0] > 0 && input.sizes[1] > 0 && weight.sizes[0] > 0 &&
+        input.sizes[1] == weight.sizes[1];
+    for (size_t d = 0; d < 3; ++d) {
+      patch = patch && weight.sizes[d + 2] > 0 &&
+          input.sizes[d + 2] == weight.sizes[d + 2];
+    }
+  }
+  if (!patch) {
+    throw std::runtime_error(
+        "ggml: Conv3d supports only kernel-sized patches, padding 0, "
+        "dilation 1, groups 1, no bias, non-transposed");
+  }
+  require_f32(node, input.tensor);
+  require_f32(node, weight.tensor);
+  const std::vector<int64_t> taps(weight.sizes.begin() + 1, weight.sizes.end());
+  const int64_t width = static_cast<int64_t>(checked_numel(taps));
+  ggml_context* ctx = instance_.context.get();
+  ggml_tensor* result = mul_mat(
+      ggml_reshape_2d(ctx, contiguous(weight.tensor), width, weight.sizes[0]),
+      ggml_reshape_2d(ctx, contiguous(input.tensor), width, input.sizes[0]));
+  const std::vector<int64_t> sizes{input.sizes[0], weight.sizes[0], 1, 1, 1};
+  set_single_output(node, TensorRef{reshape(ctx, result, sizes), sizes});
+}
+
 void GraphBuilder::lower_convolution(const Node& node) {
   const TensorRef input = tensor_arg(node, "input", 0);
+  if (input.sizes.size() == 5 || op_key(node.target) == "aten.conv3d.default") {
+    lower_patch_conv3d(node);
+    return;
+  }
   const TensorRef weight = tensor_arg(node, "weight", 1);
   const size_t rank = input.sizes.size();
   if (bool_arg(node, "transposed", 6, false) || (rank != 3 && rank != 4) ||

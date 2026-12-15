@@ -299,6 +299,30 @@ std::vector<int64_t> fold_leading_ones(const std::vector<int64_t>& sizes) {
   return {sizes.begin() + static_cast<std::ptrdiff_t>(lead), sizes.end()};
 }
 
+bool needs_flat_storage(const std::vector<int64_t>& sizes) {
+  return fold_leading_ones(sizes).size() > GGML_MAX_DIMS;
+}
+
+std::vector<int64_t> storage_shape(const std::vector<int64_t>& sizes) {
+  if (!needs_flat_storage(sizes)) {
+    return fold_leading_ones(sizes);
+  }
+  if (sizes.size() > kMaxFlatStorageRank) {
+    throw std::runtime_error(
+        "ggml: flattened storage supports logical rank at most " +
+        std::to_string(kMaxFlatStorageRank));
+  }
+  const size_t numel = checked_numel(sizes);
+  if (numel == 0) {
+    throw std::runtime_error(
+        "ggml: tensors without elements are not supported");
+  }
+  if (numel > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+    throw std::runtime_error("ggml: flattened tensor shape exceeds int64");
+  }
+  return {static_cast<int64_t>(numel)};
+}
+
 std::array<int64_t, GGML_MAX_DIMS> reversed_extents(
     const std::vector<int64_t>& full_sizes) {
   const std::vector<int64_t> sizes = fold_leading_ones(full_sizes);
@@ -318,12 +342,10 @@ ggml_tensor* new_tensor(
     ggml_context* ctx,
     ggml_type type,
     const std::vector<int64_t>& sizes) {
-  const auto ne = reversed_extents(sizes);
+  const auto physical = storage_shape(sizes);
+  const auto ne = reversed_extents(physical);
   return ggml_new_tensor(
-      ctx,
-      type,
-      std::max(1, static_cast<int>(fold_leading_ones(sizes).size())),
-      ne.data());
+      ctx, type, std::max(1, static_cast<int>(physical.size())), ne.data());
 }
 
 // cppcheck-suppress unusedFunction
