@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -30,6 +31,13 @@ struct ResizeTapSpan {
   std::vector<float> weights;
 };
 
+enum class ResizeFilter { Linear, Cubic };
+
+float aa_linear(float x) {
+  x = std::abs(x);
+  return x < 1.0f ? 1.0 - x : 0.0;
+}
+
 float aa_cubic(float x) {
   constexpr float a = -0.5f;
   x = std::abs(x);
@@ -47,9 +55,13 @@ float aa_cubic(float x) {
 }
 
 // ATen's CPU AA filter uses F32 weights, clipped spans and half-pixel centers.
-std::vector<ResizeTapSpan> resize_taps(int64_t input, int64_t output) {
+std::vector<ResizeTapSpan> resize_taps(
+    int64_t input,
+    int64_t output,
+    ResizeFilter filter) {
   const float scale = static_cast<float>(input) / output;
-  const float support = scale >= 1.0f ? 2.0f * scale : 2.0f;
+  const float radius = filter == ResizeFilter::Linear ? 1.0f : 2.0f;
+  const float support = scale >= 1.0f ? radius * scale : radius;
   const int64_t max_taps = static_cast<int64_t>(std::ceil(support)) * 2 + 1;
   const float invscale = scale >= 1.0f ? 1.0 / scale : 1.0;
   std::vector<ResizeTapSpan> spans;
@@ -60,7 +72,9 @@ std::vector<ResizeTapSpan> resize_taps(int64_t input, int64_t output) {
     const int64_t count = std::clamp<int64_t>(
         std::min<int64_t>(center + support + 0.5, input) - first, 0, max_taps);
     if (first < 0 || count <= 0 || first > input - count) {
-      throw std::runtime_error("ggml: bicubic AA tap span is out of range");
+      throw std::runtime_error(filter == ResizeFilter::Linear
+              ? "ggml: bilinear AA tap span is out of range"
+              : "ggml: bicubic AA tap span is out of range");
     }
     if (count > kResizeMaxTapSpan) {
       throw std::runtime_error("ggml: resize tap span exceeds resource limit");
@@ -68,7 +82,9 @@ std::vector<ResizeTapSpan> resize_taps(int64_t input, int64_t output) {
     ResizeTapSpan span{first, std::vector<float>(count)};
     float total = 0.0f;
     for (int64_t j = 0; j < count; ++j) {
-      span.weights[j] = aa_cubic((j + first - center + 0.5) * invscale);
+      const float x = (j + first - center + 0.5) * invscale;
+      span.weights[j] =
+          filter == ResizeFilter::Linear ? aa_linear(x) : aa_cubic(x);
       total += span.weights[j];
     }
     if (total != 0.0f) {
@@ -104,12 +120,13 @@ ggml_tensor* resize_axis(
     ggml_context* ctx,
     std::vector<Upload>& uploads,
     ggml_tensor* input,
-    int64_t output) {
+    int64_t output,
+    ResizeFilter filter) {
   const int64_t extent = input->ne[0];
   if (extent == output) {
     return input;
   }
-  const auto spans = resize_taps(extent, output);
+  const auto spans = resize_taps(extent, output, filter);
   std::map<int64_t, std::vector<int64_t>> groups;
   for (int64_t i = 0; i < output; ++i) {
     groups[spans[i].weights.size()].push_back(i);
@@ -180,12 +197,17 @@ ggml_tensor* resize_axis(
 
 } // namespace
 
-void GraphBuilder::lower_bicubic2d_aa(const Node& node) {
+void GraphBuilder::lower_resize2d_aa(const Node& node) {
+  const bool bilinear =
+      op_key(node.target) == "aten._upsample_bilinear2d_aa.default";
+  const ResizeFilter filter =
+      bilinear ? ResizeFilter::Linear : ResizeFilter::Cubic;
+  const std::string mode = bilinear ? "bilinear" : "bicubic";
   if (gpu_) {
     const std::string_view registry =
         ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu_));
     if (registry != "CUDA" && registry != "ROCm") {
-      throw std::runtime_error("ggml: bicubic AA requires CPU, CUDA or HIP");
+      throw std::runtime_error("ggml: " + mode + " AA requires CPU, CUDA or HIP");
     }
   }
   const ValueId input_id = tensor_arg_id(node, "self", 0);
@@ -199,7 +221,7 @@ void GraphBuilder::lower_bicubic2d_aa(const Node& node) {
           ScalarType::Float ||
       bool_arg(node, "align_corners", 2, false)) {
     throw std::runtime_error(
-        "ggml: bicubic AA supports only unquantized F32 NCHW rank-4 "
+        "ggml: " + mode + " AA supports only unquantized F32 NCHW rank-4 "
         "tensors with align_corners=False");
   }
   for (const auto& [name, at] :
@@ -207,7 +229,7 @@ void GraphBuilder::lower_bicubic2d_aa(const Node& node) {
     const NamedArgument* scale = find_arg(node, name, at);
     if (scale != nullptr && scale->arg.kind() != ArgKind::None) {
       throw std::runtime_error(
-          "ggml: bicubic AA requires output_size without explicit scales");
+          "ggml: " + mode + " AA requires output_size without explicit scales");
     }
   }
   const auto output = int_list(require_arg(node, "output_size", 1).arg);
@@ -220,7 +242,7 @@ void GraphBuilder::lower_bicubic2d_aa(const Node& node) {
           [](int64_t size) { return size <= 0 || size > kMaxExtent; }) ||
       input.sizes[2] > kMaxExtent || input.sizes[3] > kMaxExtent) {
     throw std::runtime_error(
-        "ggml: bicubic AA needs positive dimensions and spatial extents "
+        "ggml: " + mode + " AA needs positive dimensions and spatial extents "
         "within the I32 tap range");
   }
   const std::vector<int64_t> sizes{
@@ -228,10 +250,10 @@ void GraphBuilder::lower_bicubic2d_aa(const Node& node) {
   checked_nbytes(sizes, ScalarType::Float);
   ggml_context* ctx = instance_.context.get();
   ggml_tensor* result =
-      resize_axis(ctx, instance_.uploads, contiguous(input.tensor), output[1]);
+      resize_axis(ctx, instance_.uploads, contiguous(input.tensor), output[1], filter);
   if (input.sizes[2] != output[0]) {
     result = ggml_cont(ctx, ggml_permute(ctx, result, 1, 0, 2, 3));
-    result = resize_axis(ctx, instance_.uploads, result, output[0]);
+    result = resize_axis(ctx, instance_.uploads, result, output[0], filter);
     result = ggml_cont(ctx, ggml_permute(ctx, result, 1, 0, 2, 3));
   }
   if (result == input.tensor) {

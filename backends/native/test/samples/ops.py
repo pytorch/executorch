@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 from executorch.backends.native.test.samples import (
     argmax,
+    bilinear_aa,
     attention,
     conv3d,
     core_ops,
@@ -44,6 +45,9 @@ def ops() -> dict[str, Op]:
     return {
         "conv3d": Op(conv3d.cases, dtypes=("f32",)),
         "high_rank_shape": Op(conv3d.shape_cases, dtypes=("f32",)),
+        "bilinear_aa": Op(
+            bilinear_aa.cases, dtypes=("f32",)
+        ),
         "bicubic_aa": Op(resize.resize_cases, dtypes=("f32",)),
         "elu": Op(elu.cases),
         "embedding": Op(embedding.cases),

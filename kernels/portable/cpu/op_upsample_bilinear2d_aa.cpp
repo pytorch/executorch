@@ -9,6 +9,7 @@
 #include <c10/util/irange.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #include <executorch/kernels/portable/cpu/util/upsample_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
@@ -41,8 +42,14 @@ struct AAKernelParams {
 };
 
 template <typename T>
-AAKernelParams<T>
-compute_aa_kernel_params(int64_t output_idx, T scale, int64_t input_size) {
+AAKernelParams<T> compute_aa_kernel_params(
+    int64_t output_idx,
+    T scale,
+    int64_t input_size,
+    int64_t output_size) {
+  if (input_size == output_size) {
+    return {output_idx, output_idx + 1, output_idx, 0, 0, 1};
+  }
   // PyTorch's center calculation for anti-aliasing
   // Always uses scale * (i + 0.5) for anti-aliasing, regardless of
   // align_corners
@@ -126,6 +133,13 @@ void upsample_bilinear2d_aa_kernel_impl(
   const auto in_data = in.const_data_ptr<CTYPE>();
   auto out_data = out.mutable_data_ptr<CTYPE>();
 
+  if (in.size(2) == out.size(2) && in.size(3) == out.size(3)) {
+    if (in.nbytes() != 0) {
+      std::memmove(out_data, in_data, in.nbytes());
+    }
+    return;
+  }
+
   const bool is_nchw =
       is_contiguous_dim_order(in.dim_order().data(), in.dim_order().size());
 
@@ -134,11 +148,11 @@ void upsample_bilinear2d_aa_kernel_impl(
     for (int64_t n = 0; n < out.size(0); ++n) {
       for (int64_t oh = 0; oh < out.size(2); ++oh) {
         const auto h_params =
-            compute_aa_kernel_params<float>(oh, scale_h, in.size(2));
+            compute_aa_kernel_params<float>(oh, scale_h, in.size(2), out.size(2));
 
         for (int64_t ow = 0; ow < out.size(3); ++ow) {
           const auto w_params =
-              compute_aa_kernel_params<float>(ow, scale_w, in.size(3));
+              compute_aa_kernel_params<float>(ow, scale_w, in.size(3), out.size(3));
 
           for (int64_t c = 0; c < out.size(1); ++c) {
             const auto in_plane =
@@ -174,11 +188,11 @@ void upsample_bilinear2d_aa_kernel_impl(
 
       for (int64_t oh = 0; oh < out.size(2); ++oh) {
         const auto h_params =
-            compute_aa_kernel_params<float>(oh, scale_h, in.size(2));
+            compute_aa_kernel_params<float>(oh, scale_h, in.size(2), out.size(2));
 
         for (int64_t ow = 0; ow < out.size(3); ++ow) {
           const auto w_params =
-              compute_aa_kernel_params<float>(ow, scale_w, in.size(3));
+              compute_aa_kernel_params<float>(ow, scale_w, in.size(3), out.size(3));
 
           for (int64_t c = 0; c < out.size(1); ++c) {
             CTYPE value = 0;
