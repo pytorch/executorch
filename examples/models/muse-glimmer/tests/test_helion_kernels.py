@@ -6,7 +6,8 @@
 
 """Muse Glimmer's pinned Helion targets and the kernels built from them.
 
-The M5 Max BF16 and compressed 4-bit targets register, and each
+The M5 Max BF16 and compressed 4-bit targets and the M4 Max compressed 4-bit
+target register, and each
 checked-in source records the current digest of every input it was generated
 from (needing neither Helion nor a GPU). With the Helion commit a source records
 and an MPS device, it is what the generator writes. Where MLX can compile
@@ -31,6 +32,8 @@ from executorch.backends.mlx.helion.interfaces import (
     Q4_GS32_ZPF16,
 )
 from executorch.examples.models.muse_glimmer.helion_kernels import (
+    m4_max_offgraph_bf16,
+    m4_max_offgraph_q4,
     m5_max_offgraph_bf16,
     m5_max_offgraph_q4,
 )
@@ -50,6 +53,8 @@ TARGETS = tuple(
     for m, d, chip in (
         (m5_max_offgraph_bf16, torch.bfloat16, "Apple M5 Max"),
         (m5_max_offgraph_q4, torch.bfloat16, "Apple M5 Max"),
+        (m4_max_offgraph_bf16, torch.bfloat16, "Apple M4 Max"),
+        (m4_max_offgraph_q4, torch.bfloat16, "Apple M4 Max"),
     )
 )
 #: A 4-bit chain's absolute tolerance against the codec reference, over the
@@ -475,8 +480,10 @@ class TestTargets(unittest.TestCase):
         rng = torch.Generator().manual_seed(0)
         installed = gen.helion_commit()
         checked = 0
-        for module, source, dtype, _ in TARGETS:
+        for module, source, dtype, chip in TARGETS:
             if gen.Provenance.of(source.read_text()).helion != installed:
+                continue
+            if chip != this_gpu():
                 continue
             target = helion_target(module.TARGET.name)
             mx_dtype = getattr(mx, str(dtype).removeprefix("torch."))
