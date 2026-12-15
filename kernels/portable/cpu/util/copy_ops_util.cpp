@@ -461,6 +461,11 @@ bool check_split_with_sizes_copy_args(
       split_sizes.size(),
       out.size());
 
+  // Callers write every output as out[0]'s dtype.
+  for (const auto i : c10::irange(out.size())) {
+    ET_LOG_AND_RETURN_IF_FALSE(tensors_have_same_dtype(out[0], out[i]));
+  }
+
   const int64_t dim_size = in.size(dim);
   int64_t sum = 0;
   for (const auto i : c10::irange(split_sizes.size())) {
