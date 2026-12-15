@@ -8,7 +8,18 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Dict,
+    List,
+    Optional,
+    overload,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 import torch
 
@@ -87,6 +98,36 @@ class ExecuTorchResult:
     def __repr__(self) -> str: ...
 
 @experimental("This API is experimental and subject to change without notice.")
+class KernelLibrary:
+    """Kernels for ``ExecuTorchProgram.load_method``, from the shared library
+    at ``path``, which exports them, built against this ExecuTorch runtime, as
+    ``symbol``. The library stays loaded while this object, or a method or
+    module it is passed to, exists::
+
+        // C++
+        extern "C" const executorch::runtime::Kernel* my_kernels(size_t* n) {
+          static const executorch::runtime::Kernel kernels[] = {
+              executorch::runtime::Kernel("aten::add.out", my_add_out),
+          };
+          *n = std::size(kernels);
+          return kernels;
+        }
+
+        # Python
+        kernels = KernelLibrary("libmy_kernels.so", "my_kernels")
+        method = program.load_method("forward", kernels)
+
+    Raises ``OSError`` if the library can't be loaded, and ``AttributeError``
+    if it exports no ``symbol``.
+
+    .. warning::
+
+        This API is experimental and subject to change without notice.
+    """
+
+    def __init__(self, path: str, symbol: str) -> None: ...
+
+@experimental("This API is experimental and subject to change without notice.")
 class ExecuTorchModule:
     """ExecuTorchModule is a Python wrapper around a C++ ExecuTorch program.
 
@@ -120,6 +161,18 @@ class ExecuTorchModule:
     ) -> None: ...
     def method_meta(self, method_name: str) -> MethodMeta: ...
     def method_names(self) -> List[str]: ...
+    @overload
+    def load_method(self, method_name: str, kernels: KernelLibrary) -> None:
+        """Loads ``method_name`` now instead of when it first runs, with
+        ``kernels`` as in ``ExecuTorchProgram.load_method``. The module keeps
+        a ``KernelLibrary`` loaded. Raises if kernels are given for a method
+        that is already loaded."""
+        ...
+
+    @overload
+    def load_method(
+        self, method_name: str, kernels: int = 0, num_kernels: int = 0
+    ) -> None: ...
 
 @experimental("This API is experimental and subject to change without notice.")
 class ExecuTorchProgram:
@@ -132,7 +185,20 @@ class ExecuTorchProgram:
 
     def num_methods(self) -> int: ...
     def get_method_name(self, method_index: int) -> str: ...
-    def load_method(self, method_name: str) -> ExecuTorchMethod: ...
+    @overload
+    def load_method(self, method_name: str, kernels: KernelLibrary) -> ExecuTorchMethod:
+        """Loads ``method_name``. Each of its ops uses a kernel from
+        ``kernels`` that implements it, if there is one, before the registered
+        ones. ``kernels`` is a ``KernelLibrary``, which the method keeps
+        loaded, or the address of an array of ``num_kernels``
+        ``executorch::runtime::Kernel`` built against this ExecuTorch runtime,
+        which must outlive the method."""
+        ...
+
+    @overload
+    def load_method(
+        self, method_name: str, kernels: int = 0, num_kernels: int = 0
+    ) -> ExecuTorchMethod: ...
     def method_meta(self, method_name: str) -> MethodMeta: ...
     def has_etdump(self) -> bool: ...
     def write_etdump_result_to_file(
@@ -191,6 +257,15 @@ class BundledModule:
         This API is experimental and subject to change without notice.
     """
 
+    @overload
+    def load_method(self, method_name: str, kernels: KernelLibrary) -> None:
+        """As ``ExecuTorchModule.load_method``."""
+        ...
+
+    @overload
+    def load_method(
+        self, method_name: str, kernels: int = 0, num_kernels: int = 0
+    ) -> None: ...
     # pyre-ignore[3]: "Any" in return type annotations.
     def verify_result_with_bundled_expected_output(
         self,
@@ -515,3 +590,9 @@ class _CallerStreamScope:
     can_check_device: ClassVar[bool]
     def __enter__(self) -> None: ...
     def __exit__(self, *args: Any) -> None: ...
+
+def _empty_cache() -> None:
+    """Gives memory the CUDA allocator's pools hold unused back to the GPU. Only
+    with CUDA; use executorch.runtime.cuda.empty_cache.
+    """
+    ...

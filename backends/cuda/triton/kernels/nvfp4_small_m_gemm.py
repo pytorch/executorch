@@ -2,26 +2,29 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""NVFP4 linears for small M (2..16, static or bounded): one op per M bucket.
+"""NVFP4 linears for small M (2..16, static or bounded): one op per M bucket
+and activation dtype.
 
 Packed decode steps (several sessions, or a speculative verify block) run the
 same weights for a handful of rows. Reading the weights once per row, as the
-M=1 GEMV does, or tiling M like prefill, both waste bandwidth here. Each bucket
-op (``triton::nvfp4_small_m_gemm_m{M}``) times three kernels and split-K at AOTI
-compile time and keeps the fastest:
+M=1 GEMV does, or tiling M like prefill, both waste bandwidth here. Two
+families of bucket ops, one per activation dtype, time their candidates and
+split-K at AOTI compile time and keep the fastest; every candidate of a family
+computes with the same activations:
 
-- ``rows``: CUDA-core GEMV that decodes each weight tile once and applies it to
-  all M rows (activations stay BF16/FP16).
-- ``w4a4``: native FP4 tensor-core GEMM (``dot_scaled``) on a 16-row tile; the
-  activation is quantized to NVFP4 per row (K16 E4M3 + a row global scale, or
-  the static activation scale when the weight has one).
-- ``w4a16``: BF16 tensor-core GEMM on a 16-row tile with the weights dequantized
-  in registers.
+- ``triton::nvfp4_bf16_small_m_m{M}`` (BF16/FP16 activations): ``rows``, a
+  CUDA-core GEMV that decodes each weight tile once and applies it to all M
+  rows, and ``w4a16``, a BF16 tensor-core GEMM on a 16-row tile with the
+  weights dequantized in registers.
+- ``triton::nvfp4_nvfp4_small_m_m{M}`` (NVFP4 activations, quantized per row
+  with K16 E4M3 scales and a row global scale, or the weight's static scale):
+  with native FP4 the FP4 tensor-core GEMM (``dot_scaled``) on a 16-row tile;
+  elsewhere the activations are quantize-dequantized once (exact in BF16/FP16)
+  and run the ``rows`` and ``w4a16`` candidates with the row global scale in
+  their FP32 epilogue.
 
-Weights are the same packed NVFP4 tensor for all three. With ``weight_only``
-(``ET_CUDA_NVFP4_ACT=w4a16`` or ``w4a8``; a forced ``w4a4`` never reaches these
-ops) the ``w4a4`` candidates are rejected. Near-ties go to the
-higher-precision candidate.
+Outside AOTI timing (eager, or when timing runs out of device memory) each op
+runs its first candidate without split-K, which is legal for every input.
 """
 
 import torch
@@ -37,7 +40,10 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _check_split,
     _check_static_scale,
     _decode_pair,
+    _decode_scale,
     _has_native_fp4_conversion,
+    _partial_offsets,
+    _qdq_activation,
     _quantize_activation,
     _reduce_partials,
     _SMALL_M_CONFIGS,
@@ -46,9 +52,7 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     SPLIT_K_CANDIDATES,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_tuning import (
-    autotune_do_bench,
     launch_nvfp4_kernel,
-    nvfp4_launch_bench,
     prune_nvfp4_stages,
 )
 from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
@@ -56,13 +60,15 @@ from executorch.backends.cuda.triton.kernels.quantized_gemm_family import (
     _QUEUING_ONLY,
     QuantizedGemmFamily,
 )
+from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import (
+    autotune_do_bench,
+)
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.library import wrap_triton
 
 SMALL_M_BUCKETS = (2, 4, 8, 16)
 _MODE_STRIDE = 64
-# By activation precision: autotune near-ties pick the smallest candidate.
-_MODE_IDS = {"rows": 0, "w4a16": 1, "w4a4": 2}
+_MODE_IDS = {"rows": 0, "w4a16": 1}
 # Register budget of the rows kernel's [MB, BN, BK/2] product.
 _ROWS_MAX_ELEMENTS = 32768
 
@@ -91,7 +97,7 @@ def _prune_rows(configs, named_args, **kwargs):
         ]
         for st in (1, 2)
     ],
-    key=["M", "N", "K", "SPLIT", "MB", "NATIVE", "ROW_PTS", "UNIT_SCALE"],
+    key=["M", "N", "K", "SPLIT", "MB", "NATIVE", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE"],
     prune_configs_by={"early_config_prune": _prune_rows},
     do_bench=autotune_do_bench,
 )
@@ -101,6 +107,7 @@ def _gemv_rows(
     Q,
     S,
     PTS,
+    AG,
     Y,
     M,
     N: tl.constexpr,
@@ -112,10 +119,12 @@ def _gemv_rows(
     NATIVE: tl.constexpr,
     ROW_PTS: tl.constexpr = False,
     UNIT_SCALE: tl.constexpr = False,
+    ACT_SCALE: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
 ):
     n = (tl.program_id(0) * BN + tl.arange(0, BN)).to(tl.int64)
     split = tl.program_id(1)
-    rows = tl.arange(0, MB)
+    rows = tl.arange(0, MB).to(tl.int64)
     chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT) * BK
     pair = split * (chunk // 2) + tl.arange(0, BK // 2)
     acc = tl.zeros((MB, BN), tl.float32)
@@ -131,12 +140,12 @@ def _gemv_rows(
         mask = (n[:, None] < N) & kmask[None, :]
         q = tl.load(Q + n[:, None] * (K // 2) + kk[None, :], mask, 0)
         b = tl.load(S + n[:, None] * (K // 16) + kk[None, :] // 8, mask, 0)
-        lo, hi = _decode_pair(q, b, NATIVE)
+        lo, hi = _decode_pair(q, b, pts, NATIVE, DIV_PTS)
         if UNIT_SCALE:
             w0, w1 = lo, hi
         else:
-            w0 = (lo * pts).to(X.dtype.element_ty).to(tl.float32)
-            w1 = (hi * pts).to(X.dtype.element_ty).to(tl.float32)
+            w0 = lo.to(X.dtype.element_ty).to(tl.float32)
+            w1 = hi.to(X.dtype.element_ty).to(tl.float32)
         xmask = (rows[:, None] < M) & kmask[None, :]
         x0 = tl.load(X + rows[:, None] * K + kk[None, :] * 2, xmask, 0).to(tl.float32)
         x1 = tl.load(X + rows[:, None] * K + kk[None, :] * 2 + 1, xmask, 0).to(
@@ -145,11 +154,10 @@ def _gemv_rows(
         acc += tl.sum(
             w0[None, :, :] * x0[:, None, :] + w1[None, :, :] * x1[:, None, :], 2
         )
-    tl.store(
-        Y + split * M * N + rows[:, None] * N + n[None, :],
-        acc,
-        (rows[:, None] < M) & (n[None, :] < N),
-    )
+    if ACT_SCALE and SPLIT == 1:
+        acc = acc * tl.load(AG + rows, rows < M, 0)[:, None]
+    offsets, _ = _partial_offsets(split, rows[:, None] * N + n[None, :], M, N)
+    tl.store(Y + offsets, acc, (rows[:, None] < M) & (n[None, :] < N))
 
 
 _W4A16_SMALL = triton.autotune(
@@ -167,7 +175,7 @@ _W4A16_SMALL = triton.autotune(
         ]
         for st in (2, 3)
     ],
-    key=["M", "N", "K", "SPLIT_K", "NATIVE", "ROW_PTS"],
+    key=["M", "N", "K", "SPLIT_K", "NATIVE", "ROW_PTS", "ACT_SCALE"],
     prune_configs_by={"early_config_prune": prune_nvfp4_stages},
     do_bench=autotune_do_bench,
 )(_w4a16.fn)
@@ -190,7 +198,8 @@ def _workspace(x, m, n, split, dtype):
     return out, partial
 
 
-def _reduce(partial, g, pts, out, m, n, split, fp4_act):
+def _reduce(partial, g, pts, out, m, n, split, scale_mode):
+    """``scale_mode`` as ``_reduce_partials``' ``SCALE``."""
     if split > 1 and not _QUEUING_ONLY.get():
         wrap_triton(_reduce_partials)[(triton.cdiv(m * n, 256),)](
             partial,
@@ -200,56 +209,95 @@ def _reduce(partial, g, pts, out, m, n, split, fp4_act):
             m,
             n,
             split,
-            fp4_act,
+            scale_mode,
             256,
-            # Only the FP4-activation reduce applies the global scale.
-            ROW_PTS=fp4_act and pts.numel() != 1,
+            # Only the native NVFP4 reduce applies the weight global scale.
+            ROW_PTS=scale_mode == 2 and pts.numel() != 1,
         )
 
 
-def launch_rows(bucket, x, qdata, scale, pts, unit_scale, split):
+def launch_rows(
+    bucket,
+    x,
+    qdata,
+    scale,
+    pts,
+    unit_scale,
+    split,
+    act_scale_rows=None,
+    global_scale=None,
+    output_dtype=None,
+):
+    """``act_scale_rows``: FP32 per-row scales of quantize-dequantized
+    activations, applied once in the FP32 epilogue or reducer;
+    ``global_scale``: decode weights as ``e2m1 * (s / gs)``
+    (``_launch_gemv_impl``); the output is ``output_dtype`` or ``x.dtype``."""
     m, k = x.shape
     n = qdata.shape[0]
-    _check_split(k, split, m=m, n=n)
-    out, partial = _workspace(x, m, n, split, x.dtype)
+    # The workspace must fit the bucket, the traced M's bound, not the
+    # concrete M that timing runs.
+    _check_split(k, split, m=bucket, n=n)
+    out, partial = _workspace(x, m, n, split, output_dtype or x.dtype)
+    act_scale = act_scale_rows is not None
+    g = act_scale_rows if act_scale else pts
+    w, div_pts = _decode_scale(pts, global_scale)
     launch_nvfp4_kernel(
         _gemv_rows,
         lambda meta: (triton.cdiv(n, meta["BN"]), split),
-        (x, qdata, scale, pts, partial, m, n, k, split, bucket),
-        5,
+        (x, qdata, scale, w, g, partial, m, n, k, split, bucket),
+        6,
         NATIVE=_has_native_fp4_conversion(),
-        ROW_PTS=pts.numel() != 1,
+        ROW_PTS=w.numel() != 1,
         UNIT_SCALE=unit_scale,
+        ACT_SCALE=act_scale,
+        DIV_PTS=div_pts,
     )
-    _reduce(partial, pts, pts, out, m, n, split, False)
+    _reduce(partial, g, pts, out, m, n, split, int(act_scale))
     return out
 
 
-def launch_w4a16(x, qdata, scale, pts, split):
+def launch_w4a16(
+    bucket,
+    x,
+    qdata,
+    scale,
+    pts,
+    split,
+    act_scale_rows=None,
+    global_scale=None,
+    output_dtype=None,
+):
+    """``act_scale_rows``, ``global_scale`` and ``output_dtype`` as in
+    ``launch_rows``."""
     m, k = x.shape
     n = qdata.shape[0]
-    _check_split(k, split, m=m, n=n)
-    out, partial = _workspace(x, m, n, split, x.dtype)
+    _check_split(k, split, m=bucket, n=n)
+    out, partial = _workspace(x, m, n, split, output_dtype or x.dtype)
+    act_scale = act_scale_rows is not None
+    g = act_scale_rows if act_scale else pts
+    w, div_pts = _decode_scale(pts, global_scale)
     launch_nvfp4_kernel(
         _W4A16_SMALL,
         lambda meta: (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split),
-        (x, qdata, scale, pts, partial, m, n, k, split),
-        5,
+        (x, qdata, scale, w, g, partial, m, n, k, split),
+        6,
         NATIVE=_has_native_fp4_conversion(),
-        ROW_PTS=pts.numel() != 1,
+        ROW_PTS=w.numel() != 1,
+        ACT_SCALE=act_scale,
+        DIV_PTS=div_pts,
     )
-    _reduce(partial, pts, pts, out, m, n, split, False)
+    _reduce(partial, g, pts, out, m, n, split, int(act_scale))
     return out
 
 
-def launch_w4a4(x, qdata, scale, pts, act_scale, split):
+def launch_w4a4(bucket, x, qdata, scale, pts, act_scale, split, output_dtype=None):
     if not _has_native_fp4_conversion():
         raise InvalidLaunchParam("NVFP4 W4A4 needs native FP4 (SM120+)")
     m, k = x.shape
     n = qdata.shape[0]
-    _check_split(k, split, m=m, n=n)
+    _check_split(k, split, m=bucket, n=n)
     a, sa, g = _quantize_activation(x, act_scale)
-    out, partial = _workspace(x, m, n, split, x.dtype)
+    out, partial = _workspace(x, m, n, split, output_dtype or x.dtype)
     launch_nvfp4_kernel(
         _W4A4_SMALL,
         lambda meta: (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split),
@@ -257,7 +305,7 @@ def launch_w4a4(x, qdata, scale, pts, act_scale, split):
         7,
         ROW_PTS=pts.numel() != 1,
     )
-    _reduce(partial, g, pts, out, m, n, split, True)
+    _reduce(partial, g, pts, out, m, n, split, 2)
     return out
 
 
@@ -272,62 +320,89 @@ _CANDIDATES = tuple(
 
 
 def _launch_impl(
-    bucket, x, qdata, scale, pts, act_scale, unit_scale, weight_only, *, mode_split
+    bucket, x, qdata, scale, pts, unit_scale, act_scale_rows, *decode, mode_split
 ):
+    """``decode``: the optional ``(global_scale, output_dtype)`` of
+    ``launch_rows``."""
     mode, split = divmod(mode_split, _MODE_STRIDE)
+    extra = (act_scale_rows, *decode)
     if mode == _MODE_IDS["rows"]:
-        return launch_rows(bucket, x, qdata, scale, pts, unit_scale, split)
-    if mode == _MODE_IDS["w4a16"]:
-        return launch_w4a16(x, qdata, scale, pts, split)
-    if weight_only:
-        raise InvalidLaunchParam("weight-only NVFP4 keeps BF16/FP16 activations")
-    return launch_w4a4(x, qdata, scale, pts, act_scale, split)
+        return launch_rows(bucket, x, qdata, scale, pts, unit_scale, split, *extra)
+    return launch_w4a16(bucket, x, qdata, scale, pts, split, *extra)
 
 
 _launch = autotune_launch_param(
     "mode_split",
     _CANDIDATES,
     candidate_prepass=_compile_every_candidate_at_once,
-    do_bench=nvfp4_launch_bench,
 )(_launch_impl)
 
 
-def _prototype(
+def _launch_native_impl(
+    bucket, x, qdata, scale, pts, act_scale, output_dtype=None, *, split
+):
+    return launch_w4a4(bucket, x, qdata, scale, pts, act_scale, split, output_dtype)
+
+
+_launch_native = autotune_launch_param(
+    "split",
+    SMALL_M_SPLITS,
+    candidate_prepass=_compile_every_candidate_at_once,
+)(_launch_native_impl)
+
+
+def _bf16_prototype(
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    per_tensor_scale: torch.Tensor,
+    unit_scale: bool,
+    global_scale: torch.Tensor | None,
+    output_dtype: torch.dtype | None,
+) -> torch.Tensor: ...
+
+
+def _nvfp4_prototype(
     x: torch.Tensor,
     qdata: torch.Tensor,
     scale: torch.Tensor,
     per_tensor_scale: torch.Tensor,
     act_scale: torch.Tensor | None,
     unit_scale: bool,
-    weight_only: bool,
+    global_scale: torch.Tensor | None,
+    output_dtype: torch.dtype | None,
 ) -> torch.Tensor: ...
 
 
-def _family_launch(bucket, x, qdata, scale, pts, act_scale, unit_scale, weight_only):
+# ``global_scale`` (gs): weights decode as ``e2m1 * (s / gs)``
+# (``CudaNVFP4Tensor.global_scale``); ``output_dtype``: None keeps x.dtype.
+def _bf16_launch(bucket, x, qdata, scale, pts, unit_scale, gs, output_dtype):
     # Checked once here: timing runs the candidates on random stand-ins.
     x = x.contiguous()
     _check_operands(x, qdata, scale, pts)
-    if not weight_only:
-        _check_static_scale(act_scale, x)
-    return _launch(
-        bucket,
-        x,
-        qdata,
-        scale,
-        pts,
-        act_scale,
-        unit_scale,
-        weight_only,
-    )
+    return _launch(bucket, x, qdata, scale, pts, unit_scale, None, gs, output_dtype)
 
 
-def _fake(bucket, x, qdata, scale, pts, act_scale, unit_scale, weight_only):
-    return x.new_empty((x.shape[0], qdata.shape[0]))
-
-
-def _unsupported_reason(
-    bucket, x, qdata, scale, pts, act_scale, unit_scale, weight_only
+def _nvfp4_launch(
+    bucket, x, qdata, scale, pts, act_scale, unit_scale, gs, output_dtype
 ):
+    x = x.contiguous()
+    _check_operands(x, qdata, scale, pts)
+    _check_static_scale(act_scale, x)
+    if _has_native_fp4_conversion():
+        # e2m1 * e4m3 products stay exact; per_tensor_scale in the epilogue.
+        return _launch_native(bucket, x, qdata, scale, pts, act_scale, output_dtype)
+    # One quantize-dequantize outside the timed candidates; all of them
+    # consume the same NVFP4 activations.
+    y, g = _qdq_activation(x, act_scale)
+    return _launch(bucket, y, qdata, scale, pts, unit_scale, g, gs, output_dtype)
+
+
+def _fake(bucket, x, qdata, *args):
+    return x.new_empty((x.shape[0], qdata.shape[0]), dtype=args[-1] or x.dtype)
+
+
+def _unsupported_reason(bucket, x, qdata, *args):
     if x.dim() != 2 or qdata.dim() != 2:
         return "expects a 2-D activation and packed weight"
     if x.dtype not in (torch.bfloat16, torch.float16):
@@ -339,11 +414,19 @@ def _unsupported_reason(
     return None
 
 
-NVFP4_SMALL_M_GEMM = QuantizedGemmFamily(
-    "nvfp4_small_m_gemm",
+NVFP4_BF16_SMALL_M = QuantizedGemmFamily(
+    "nvfp4_bf16_small_m",
     SMALL_M_BUCKETS,
-    _prototype,
-    _family_launch,
+    _bf16_prototype,
+    _bf16_launch,
+    _fake,
+    _unsupported_reason,
+)
+NVFP4_NVFP4_SMALL_M = QuantizedGemmFamily(
+    "nvfp4_nvfp4_small_m",
+    SMALL_M_BUCKETS,
+    _nvfp4_prototype,
+    _nvfp4_launch,
     _fake,
     _unsupported_reason,
 )

@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load("@fbsource//xplat/executorch/kernels/test:util.bzl", "codegen_function_header_wrapper", "op_test")
 
@@ -281,6 +286,11 @@ def define_common_targets():
     _common_op_test("op_ge_test", ["aten", "portable"])
     _common_op_test("op_gelu_test", ["aten", "portable", "optimized"])
     _common_op_test("op_glu_test", ["aten", "portable"])
+    _common_op_test(
+        "op_grid_sampler_2d_test",
+        ["portable", "optimized"],
+        deps = ["//executorch/extension/threadpool:threadpool"],
+    )
     _common_op_test("op_gt_test", ["aten", "portable"])
     _common_op_test("op_hardtanh_test", ["aten", "portable"])
     _common_op_test("op_index_put_test", ["aten", "portable"])
@@ -319,7 +329,11 @@ def define_common_targets():
     _common_op_test("op_native_batch_norm_test", ["aten", "portable"])
     _common_op_test("op_native_dropout_test", ["aten", "portable"])
     _common_op_test("op_native_group_norm_test", ["aten", "portable"])
-    _common_op_test("op_native_layer_norm_test", ["aten", "portable", "optimized"])
+    _common_op_test(
+        "op_native_layer_norm_test",
+        ["aten", "portable", "optimized"],
+        deps = ["//executorch/extension/threadpool:threadpool"],
+    )
     _common_op_test("op_ne_test", ["aten", "portable"])
     _common_op_test("op_neg_test", ["aten", "portable"])
     _common_op_test("op_nonzero_test", ["aten", "portable"])
@@ -359,6 +373,7 @@ def define_common_targets():
     _common_op_test("op_slice_scatter_test", ["aten", "portable"])
     _common_op_test("op_slice_copy_test", ["aten", "portable"])
     _common_op_test("op_softmax_test", ["aten", "portable"])
+    _common_op_test("op_sort_test", ["aten", "portable", "optimized"])
     _common_op_test("op_split_copy_test", ["aten", "portable"])
     _common_op_test("op_split_with_sizes_copy_test", ["aten", "portable"])
     _common_op_test("op_sqrt_test", ["aten", "portable"])
