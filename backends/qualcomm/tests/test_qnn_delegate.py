@@ -5788,6 +5788,13 @@ class TestQNNQuantizedOperator(TestQNN):
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_max_dim_int(self):
+        module = MaxDimInt()  # noqa: F405
+        sample_input = (torch.randint(0, 1000, (4, 50)),)
+        # Support int input cases with bypass_check=True
+        module = self.get_qdq_module(module, sample_input, bypass_check=True)
+        self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_max_pool2d(self):
         modules = [
             MaxPool2d(3, 1, 0, True),  # noqa: F405
@@ -5900,6 +5907,13 @@ class TestQNNQuantizedOperator(TestQNN):
         module = MinDim()  # noqa: F405
         sample_input = (torch.randn(4, 10),)
         module = self.get_qdq_module(module, sample_input)
+        self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_min_dim_int(self):
+        module = MinDimInt()  # noqa: F405
+        sample_input = (torch.randint(0, 1000, (4, 50)),)
+        # Support int input cases with bypass_check=True
+        module = self.get_qdq_module(module, sample_input, bypass_check=True)
         self.lower_module_and_test_output(module, sample_input)
 
     def test_qnn_backend_narrow(self):

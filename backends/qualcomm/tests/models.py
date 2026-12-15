@@ -2172,6 +2172,14 @@ class MaxDim(torch.nn.Module):
         return max_logits, max_indices
 
 
+class MaxDimInt(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, positions):
+        return positions - torch.max(positions, dim=1, keepdim=True).values
+
+
 class Maximum(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -2187,6 +2195,14 @@ class MinDim(torch.nn.Module):
     def forward(self, logits):
         min_logits, min_indices = torch.min(logits, dim=1)
         return min_logits, min_indices
+
+
+class MinDimInt(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, positions):
+        return positions - torch.min(positions, dim=1, keepdim=True).values
 
 
 class Minimum(torch.nn.Module):
