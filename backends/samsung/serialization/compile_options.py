@@ -17,12 +17,13 @@ from typing import Dict, Optional
 from executorch.exir._serialize._dataclass import _DataclassEncoder, _json_to_dataclass
 from executorch.exir._serialize._flatbuffer import _flatc_compile, _flatc_decompile
 from executorch.exir._warnings import experimental
-from executorch.exir.backend.backend_details import CompileSpec
+from executorch.exir.backend.compile_spec_schema import CompileSpec
 
 
 @unique
 class SamsungChipset(IntEnum):
     UNDEFINED_CHIP_V = 0
+    E9945 = 9945
     E9955 = 9955
     E9965 = 9965
 
@@ -87,13 +88,20 @@ def gen_samsung_backend_compile_spec(
     weight_sharing_flag: Optional[WeightSharingFlag] = None,
 ):
     """
-    A function to generate an ExecuTorch binary for Samsung Backend.
+    Generate serialized compile options for the Samsung backend.
 
     Attributes:
-        chipset (str): chipset name in SamsungChipset. For example, E9955 or E9965 (case-insensitive).
+        chipset (str): SamsungChipset name (case-insensitive). E9955 and E9965
+            correspond to Exynos 2500 and Exynos 2600. E9945 (Exynos 2400) is
+            accepted for experimental, best-effort use; it is not qualified or
+            supported by LiteCore SDK, and LiteCore support is not planned.
+        perf_mode (Optional[PerformanceMode]): Defaults to DEFAULT.
+        weight_sharing_flag (Optional[WeightSharingFlag]): Defaults to
+            WEIGHT_SHARING_NONE.
 
     Returns:
-        CompileSpec: key is COMPILE_OPTION_SCHEMA_NAME, value is serialization binary of fb schema
+        CompileSpec: key is ENN_COMPILE_OPTION_TITLE, value is the FlatBuffers
+            serialization of EnnExecuTorchOptions.
     """
 
     perf_mode = PerformanceMode.DEFAULT if perf_mode is None else perf_mode

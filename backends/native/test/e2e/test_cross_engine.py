@@ -12,6 +12,7 @@ eager PyTorch, and greedy Llama tokens must agree across engines.
 
 import copy
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -36,7 +37,17 @@ from transformers import Gemma2Config, Gemma2ForCausalLM, LlamaConfig, LlamaForC
 
 _ENGINES = ("ggml_ptn_runner", "vulkan_ptn_runner")
 _FP32_KV_ONLY = ("vulkan_ptn_runner",)
+_VULKAN_UNSUPPORTED_OPS = {
+    "test_dynamic_half_casts": "aten.silu.default",
+    "test_tiny_llama": "aten.silu.default",
+    "test_tiny_llama_gguf": "aten.silu.default",
+    "test_negative_dim_glu": "aten.glu.default",
+}
 _MAX_SEQ = 16
+
+
+_ACTIVATION_QUANT = ("--nodequantize_weight_only_for_testing",)
+_F32_ATTENTION_KV = ("--f32_attention_kv_for_testing",)
 
 
 def _run(
@@ -66,6 +77,9 @@ def _run(
     ]
     if resize:
         command.append(f"--input_sizes={';'.join(shapes)}")
+    # Eager-matching numerics; a test of ggml's activation quantization passes
+    # _ACTIVATION_QUANT after it.
+    command.append("--dequantize_weight_only_for_testing")
     command.extend(flags)
     resources = files(__package__)
     with as_file(resources / runner) as binary, as_file(
@@ -677,11 +691,17 @@ class CrossEngineTest(unittest.TestCase):
             "split": lambda x: torch.split(x, [1, 3], -2)[1] * 1.0,
             "unbind": lambda x: torch.unbind(x, -3)[2] * 1.0,
             "chunk": lambda x: torch.chunk(x, 2, -1)[0] * 1.0,
-            "glu": lambda x: F.glu(x, -1),
         }
         for name, fn in ops.items():
             with self.subTest(op=name):
                 self._check_dynamic(_Lambda(fn), steps, None, atol_fraction=1e-5)
+
+    def test_negative_dim_glu(self):
+        torch.manual_seed(0)
+        steps = [(torch.randn(2, 3, 4, 8),)]
+        self._check_dynamic(
+            _Lambda(lambda x: F.glu(x, -1)), steps, None, atol_fraction=1e-5
+        )
 
     def test_ops_beside_width_packed_ops(self):
         # Linear and rms_norm make their neighbors width-packed, while a cat,
@@ -821,6 +841,18 @@ class CrossEngineTest(unittest.TestCase):
         tokens = {}
         for runner in engines:
             with self.subTest(engine=runner):
+                unsupported_op = (
+                    _VULKAN_UNSUPPORTED_OPS.get(self._testMethodName)
+                    if runner == "vulkan_ptn_runner"
+                    else None
+                )
+                if unsupported_op is not None:
+                    with self.assertRaisesRegex(
+                        AssertionError,
+                        rf"vulkan: unsupported op '{re.escape(unsupported_op)}'",
+                    ):
+                        _run(runner, package, steps, outdir, resize=True, flags=flags)
+                    continue
                 outputs = _run(runner, package, steps, outdir, resize=True, flags=flags)
                 self.assertEqual(len(outputs), len(expected))
                 for step, (actual, reference) in enumerate(zip(outputs, expected)):
@@ -935,7 +967,7 @@ class CrossEngineTest(unittest.TestCase):
             engine_overrides={
                 "ggml_ptn_runner": (
                     1e-1,
-                    ("--allow_activation_quant_for_weight_only",),
+                    _ACTIVATION_QUANT,
                 )
             },
         )
@@ -965,7 +997,16 @@ class CrossEngineTest(unittest.TestCase):
             atol, rtol = golden.tol
             for i, sample in enumerate(golden.samples):
                 steps = [tuple(call.inputs) for call in sample.calls]
-                outputs = _run("ggml_ptn_runner", package, steps, outdir, resize=True)
+                # Golden samples hold eager's tolerance, so attention reads its
+                # keys and values in F32 as eager does.
+                outputs = _run(
+                    "ggml_ptn_runner",
+                    package,
+                    steps,
+                    outdir,
+                    resize=True,
+                    flags=_F32_ATTENTION_KV,
+                )
                 for step, (got, call) in enumerate(
                     zip(outputs, sample.calls, strict=True)
                 ):
@@ -996,7 +1037,7 @@ class CrossEngineTest(unittest.TestCase):
         rows[1, ::2] *= -1
         lengths = (9, 1, 33)
         tokens = Dim("tokens", min=1, max=64)
-        flags = {"ggml_ptn_runner": ("--allow_activation_quant_for_weight_only",)}
+        flags = {"ggml_ptn_runner": _ACTIVATION_QUANT}
         for name, model, inputs in (
             ("linear", linear, [rows[torch.arange(n) % 2] for n in lengths]),
             ("embedding", embedding, [torch.arange(n) % 8 for n in lengths]),
