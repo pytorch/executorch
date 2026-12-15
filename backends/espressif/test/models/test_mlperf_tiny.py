@@ -4,12 +4,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import os
 from dataclasses import dataclass
 
 import pytest
 import torch
-from executorch.backends.espressif.scratch import get_scratch_queries
 from executorch.backends.espressif.test.models.utils import check_model_coverage
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.examples.models.mlperf_tiny.deep_autoencoder import DeepAutoEncoderModel
@@ -126,9 +124,6 @@ def model_case(request):
         inputs = wrapper.get_example_inputs()
         calibration = [wrapper.get_example_inputs() for _ in range(4)]
     tester = EspTester(model, inputs, calibration)
-    assert (
-        get_scratch_queries(tester.target, tester.kernel_mode) is not None
-    ), "Build with EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON"
     return name, case, tester
 
 
@@ -145,10 +140,6 @@ def test_dialect_mlperf_tiny(model_case):
     check_model_coverage(tester, name, case.ops_after_transforms)
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ESPRESSIF_BUILD_DIR"),
-    reason="Set ESPRESSIF_BUILD_DIR to the ESP32 build directory",
-)
 @pytest.mark.parametrize(
     "select_ops", [True, False], ids=["selected", "default_library"]
 )

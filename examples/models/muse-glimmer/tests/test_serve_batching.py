@@ -8,6 +8,7 @@
 
 import asyncio
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -42,6 +43,57 @@ def arguments(tmp_path):
         "--max-context",
         "4096",
     ]
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], 4),
+        (["--max-inflight-requests", "6"], 6),
+        (["--max-queued-requests", "0"], 0),
+    ],
+)
+def test_http_queue_bound_is_not_a_worker_flag(arguments, options, expected):
+    args = serve_batching._parse_args(arguments + options)
+    assert args.max_queued_requests == expected
+    assert not any("queued" in flag for flag in serve_batching._worker_command(args))
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_tool_name_policy_reaches_template(arguments, monkeypatch, preserve):
+    template = Mock(return_value=_StubTemplate())
+    monkeypatch.setattr(serve_batching, "ChatTemplate", template)
+    monkeypatch.setattr(serve_batching, "build_app", Mock())
+    args = serve_batching._parse_args(
+        arguments + (["--preserve-tool-names"] if preserve else [])
+    )
+    serve_batching.build_app_from_args(args)
+    assert template.call_args.kwargs["preserve_tool_names"] is preserve
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ([], ("low", "medium", "high")),
+        (
+            ["--reasoning-efforts", "low,medium,high,xhigh"],
+            ("low", "medium", "high", "xhigh"),
+        ),
+        (["--reasoning-efforts", "low, high"], ("low", "high")),
+    ],
+)
+def test_reasoning_efforts_reach_template(arguments, monkeypatch, options, expected):
+    template = Mock(return_value=_StubTemplate())
+    monkeypatch.setattr(serve_batching, "ChatTemplate", template)
+    monkeypatch.setattr(serve_batching, "build_app", Mock())
+    serve_batching.build_app_from_args(serve_batching._parse_args(arguments + options))
+    assert template.call_args.kwargs["reasoning_efforts"] == expected
+
+
+@pytest.mark.parametrize("value", ["", "low,,high", "low, ,high", "low,low"])
+def test_invalid_reasoning_efforts_are_rejected(arguments, value):
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--reasoning-efforts", value])
 
 
 @pytest.mark.parametrize("captures", [0, 1, 8])
@@ -85,6 +137,32 @@ def test_prompt_end_capture_is_opt_in_and_reaches_worker(arguments, capsys):
             ]
         )
     assert "cannot be combined" in capsys.readouterr().err
+
+
+def test_startup_template_files_reach_muse_template(arguments, tmp_path, monkeypatch):
+    jinja = tmp_path / "prompt.jinja"
+    jinja.write_text("Example: {{ messages[-1].content }}")
+    profile = tmp_path / "profile.json"
+    profile.write_text('{"model_identity":"Museum guide"}')
+    template = Mock(return_value=_StubTemplate())
+    monkeypatch.setattr(serve_batching, "ChatTemplate", template)
+    monkeypatch.setattr(serve_batching, "build_app", Mock())
+    args = serve_batching._parse_args(
+        arguments
+        + [
+            "--chat-template-file",
+            str(jinja),
+            "--system-profile",
+            str(profile),
+            "--preserve-tool-names",
+        ]
+    )
+    serve_batching.build_app_from_args(args)
+    assert template.call_args.kwargs["chat_template"] == jinja.read_text()
+    assert template.call_args.kwargs["system_profile"] == {
+        "model_identity": "Museum guide"
+    }
+    assert template.call_args.kwargs["preserve_tool_names"] is True
 
 
 def test_worker_forwards_mg_options(arguments):
@@ -143,6 +221,11 @@ def test_draft_count_forwarded(arguments, n_draft):
         ("--dflash-n-draft", "-1"),
         ("--dflash-n-draft", str((1 << 31) - 1)),
         ("--dflash-n-draft", "2"),
+        ("--max-queued-requests", "-1"),
+        ("--upload-timeout", "0"),
+        ("--upload-timeout", "nan"),
+        ("--upload-timeout", "inf"),
+        ("--max-queued-requests", str(1 << 31)),
         ("--max-vision-patches", "3"),
         ("--max-vision-patches", str(1 << 31)),
         ("--prefix-checkpoint-interval", "8"),
@@ -169,6 +252,44 @@ def test_cuda_worker_takes_the_weights_file(arguments, tmp_path):
     assert flags["--backend"] == "cuda"
     assert flags["--data_path"] == str(data)
     assert "--pos_embed_path" not in flags
+
+
+@pytest.mark.parametrize("delay", [None, -1, 0, 125])
+def test_cuda_launcher_forwards_explicit_kv_column_compaction_delay(
+    arguments, tmp_path, delay
+):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    cuda_args = arguments + ["--backend", "cuda", "--data-path", str(data)]
+    if delay is not None:
+        cuda_args += ["--kv-column-compaction-delay-ms", str(delay)]
+    args = serve_batching._parse_args(cuda_args)
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags.get("--kv_column_compaction_delay_ms") == (
+        None if delay is None else str(delay)
+    )
+
+
+@pytest.mark.parametrize("delay", [-2, 1 << 63])
+def test_cuda_launcher_rejects_invalid_kv_column_compaction_delay(
+    arguments, tmp_path, delay, capsys
+):
+    data = tmp_path / "aoti_cuda_blob.ptd"
+    data.touch()
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(
+            arguments
+            + ["--backend", "cuda", "--data-path", str(data)]
+            + ["--kv-column-compaction-delay-ms", str(delay)]
+        )
+    assert error.value.code == 2
+    assert "must be -1 or a nonnegative int64" in capsys.readouterr().err
+
+
+def test_kv_column_compaction_delay_requires_cuda(arguments, capsys):
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--kv-column-compaction-delay-ms=-1"])
+    assert "requires --backend cuda" in capsys.readouterr().err
 
 
 def test_cuda_launcher_forwards_dflash(arguments, tmp_path):
@@ -205,6 +326,70 @@ def test_cuda_worker_takes_the_vision_table(arguments, tmp_path):
     )
     flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
     assert flags["--pos_embed_path"] == str(table)
+
+
+def test_kv_storage_reaches_the_worker_only_when_set(arguments):
+    default = serve_batching._worker_command(serve_batching._parse_args(arguments))
+    assert not any(flag.startswith("--kv_") for flag in default)
+    args = serve_batching._parse_args(
+        arguments + ["--kv-storage", "q4_gs32_zpf16", "--kv-quant-impl", "auto"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert flags["--kv_storage"] == "q4_gs32_zpf16"
+    assert flags["--kv_quant_impl"] == "auto"
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (
+            ["--kv-storage", "q4_gs32_zpf16"],
+            "native takes --kv-storage fp32 (unquantized",
+        ),
+        (
+            ["--kv-storage", "q4_1", "--kv-quant-impl", "emulated"],
+            "offers --kv-storage q4_1 packed only",
+        ),
+    ],
+)
+def test_native_launcher_rejects_unpacked_or_other_kv_storage(
+    arguments, capsys, extra, message
+):
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(arguments + ["--backend", "native"] + extra)
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_native_kv_storage_reaches_the_worker(arguments):
+    args = serve_batching._parse_args(
+        arguments
+        + ["--backend", "native", "--kv-storage", "q4_1", "--kv-quant-impl", "auto"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert (flags["--kv_storage"], flags["--kv_quant_impl"]) == ("q4_1", "auto")
+    # Unquantized layers may store FP32 on either device.
+    for device in ("cpu", "gpu"):
+        args = serve_batching._parse_args(
+            arguments
+            + ["--backend", "native", "--kv-storage", "q4_1"]
+            + ["--native-device", device, "--native-kv-dtype", "fp32"]
+        )
+        flags = dict(
+            arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:]
+        )
+        assert flags["--native_kv_dtype"] == "fp32"
+
+
+def test_native_launcher_ignores_emulated_without_quantized_kv(arguments):
+    for storage in ([], ["--kv-storage", "fp32"]):
+        args = serve_batching._parse_args(
+            arguments + ["--backend", "native", "--kv-quant-impl", "emulated", *storage]
+        )
+        flags = dict(
+            arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:]
+        )
+        assert flags["--kv_quant_impl"] == "emulated"
 
 
 def test_native_worker_takes_its_engine_options(arguments):
@@ -268,7 +453,16 @@ def test_other_backends_reject_native_options(arguments, capsys, extra, message)
 @pytest.mark.parametrize(
     ("extra", "message"),
     [
-        (["--dflash"], "does not support --dflash"),
+        (["--dflash"], "--dflash requires --dflash-draft"),
+        (["--dflash-draft", "FILE"], "require --dflash"),
+        (["--dflash-on-cpu"], "require --dflash"),
+        (["--dflash-max-verify-rows", "8"], "require --dflash"),
+        (["--dflash-stats"], "require --dflash"),
+        (
+            ["--dflash", "--dflash-draft", "FILE", "--dflash-max-verify-rows", "-1"],
+            "--dflash-max-verify-rows must be nonnegative",
+        ),
+        (["--dflash", "--dflash-draft", "absent.ptn"], "--dflash-draft must name"),
         (["--pos-embed-path", "FILE"], "omit --pos-embed-path"),
         (["--data-path", "FILE"], "omit --data-path"),
     ],
@@ -283,6 +477,100 @@ def test_native_launcher_rejects_dflash_vision_and_data(
         serve_batching._parse_args(arguments + ["--backend", "native"] + extra)
     assert error.value.code == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("extra", "cpu"),
+    [
+        (["--dflash-n-draft", "0"], None),
+        (["--dflash-on-cpu"], "true"),
+        (["--native-device", "gpu", "--dflash-n-draft", "3"], None),
+        (["--dflash-max-verify-rows", "24"], None),
+        (["--dflash-max-verify-rows", "0"], None),
+    ],
+)
+def test_native_launcher_forwards_its_dflash_draft(arguments, tmp_path, extra, cpu):
+    draft = tmp_path / "draft.ptn"
+    draft.touch()
+    args = serve_batching._parse_args(
+        arguments
+        + ["--backend", "native", "--dflash", "--dflash-draft", str(draft)]
+        + extra
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    n_draft = (
+        extra[extra.index("--dflash-n-draft") + 1]
+        if "--dflash-n-draft" in extra
+        else "0"
+    )
+    assert (flags["--backend"], flags["--dflash"]) == ("native", "true")
+    assert flags["--dflash_draft"] == str(draft)
+    assert flags["--dflash_n_draft"] == n_draft
+    assert flags.get("--dflash_on_cpu") == cpu
+    rows = "--dflash-max-verify-rows"
+    assert flags.get("--dflash_max_verify_rows") == (
+        extra[extra.index(rows) + 1] if rows in extra else None
+    )
+
+
+def test_native_launcher_forwards_dflash_stats_only_if_asked(arguments, tmp_path):
+    draft = tmp_path / "draft.ptn"
+    draft.touch()
+    for extra, stats in (([], None), (["--dflash-stats"], "true")):
+        args = serve_batching._parse_args(
+            arguments
+            + ["--backend", "native", "--dflash", "--dflash-draft", str(draft)]
+            + extra
+        )
+        command = serve_batching._worker_command(args)[1:]
+        flags = dict(arg.split("=", 1) for arg in command)
+        assert flags.get("--dflash_stats") == stats
+
+
+def test_help_lists_the_native_dflash_flags(capsys):
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(["--help"])
+    assert error.value.code == 0
+    usage = capsys.readouterr().out
+    assert "--dflash-draft PATH" in usage and "--dflash-on-cpu" in usage
+    assert "--dflash-max-verify-rows ROWS" in usage
+    assert "--dflash-stats" in usage
+
+
+def test_launcher_keeps_dflash_draft_flags_out_by_default(arguments):
+    flags = serve_batching._worker_command(serve_batching._parse_args(arguments))
+    assert not any(
+        flag.startswith(
+            ("--dflash_draft", "--dflash_on_cpu", "--dflash_max_verify_rows")
+        )
+        for flag in flags
+    )
+
+
+@pytest.mark.parametrize("backend", ["mlx", "cuda"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--dflash-draft", "FILE"],
+        ["--dflash-on-cpu"],
+        ["--dflash-max-verify-rows", "8"],
+        ["--dflash-stats"],
+    ],
+)
+def test_other_backends_refuse_a_dflash_draft(
+    arguments, capsys, tmp_path, backend, extra
+):
+    path = tmp_path / "file.bin"
+    path.touch()
+    extra = [str(path) if value == "FILE" else value for value in extra]
+    with pytest.raises(SystemExit) as error:
+        serve_batching._parse_args(
+            arguments
+            + ["--backend", backend, "--data-path", str(path), "--dflash"]
+            + extra
+        )
+    assert error.value.code == 2
+    assert "need --backend native" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("shortfall", [0, 1])
@@ -346,17 +634,20 @@ def test_chat_factory_closes_worker(
     )
     monkeypatch.setattr(serve_batching, "SessionRuntime", Runtime)
     monkeypatch.setattr(serve_batching, "spawn_multiplexed_worker", spawn)
-    monkeypatch.setattr(
-        serve_batching,
-        "build_app",
-        lambda _, model_id, *, serving_factory, **kwargs: serving_factory,
-    )
     args = serve_batching._parse_args(arguments)
-    factory = serve_batching.build_app_from_args(args)
+    app = serve_batching.build_app_from_args(args)
+    gate = next(m for m in app.user_middleware if m.cls is serve_batching.ChatAdmission)
+    assert gate.kwargs == {
+        "active": args.max_inflight_requests,
+        "queued": args.max_queued_requests,
+        "max_bytes": args.max_request_bytes,
+        "upload_timeout": args.upload_timeout,
+    }
     assert "command" not in captured
 
     async def scenario():
-        async with factory() as chat:
+        async with app.router.lifespan_context(app):
+            chat = app.state.serving
             assert isinstance(chat, serve.MuseGlimmerServingChat)
             assert chat.api_dialect == ("openrouter" if bounded else "openai")
             assert chat._streaming_preflight_timeout == (0.25 if bounded else None)

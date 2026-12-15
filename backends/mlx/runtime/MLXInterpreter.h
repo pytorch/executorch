@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace executorch {
@@ -184,6 +186,13 @@ inline void exec_tile(const TileNode& n, ExecutionState& st, StreamOrDevice s) {
   st.set_tensor(n.out, tile(x, reps, s));
 }
 
+// Bounds match int64 indices, the torch default, so MLX does not cast them.
+// Other dtypes keep int32 bounds, since -size or size - 1 may not fit them.
+inline array clamp_indices(const array& indices, int size, StreamOrDevice s) {
+  const Dtype t = indices.dtype() == int64 ? int64 : int32;
+  return clip(indices, array(-size, t), array(size - 1, t), s);
+}
+
 inline void exec_take_along_axis(
     const TakeAlongAxisNode& n,
     ExecutionState& st,
@@ -198,7 +207,7 @@ inline void exec_take_along_axis(
     throw std::runtime_error("TakeAlongAxis: cannot take from an empty axis");
   }
   // Clamped like ScatterNode: mlx::take_along_axis would read out of range.
-  const auto clamped = clip(indices, array(-size), array(size - 1), s);
+  const auto clamped = clamp_indices(indices, size, s);
   st.set_tensor(n.out, take_along_axis(x, clamped, axis, s));
 }
 
@@ -219,8 +228,12 @@ inline void exec_take(const TakeNode& n, ExecutionState& st, StreamOrDevice s) {
       break;
     }
     case 2: { // Tid (tensor of indices)
+      const int size = x.shape(axis);
       const auto& indices = st.const_tensor_ref(n.index.tid);
-      st.set_tensor(n.out, take(x, indices, axis, s));
+      // Clamped like ScatterNode: mlx::take would read out of range. On an
+      // empty axis, mlx::take itself rejects a non-empty index.
+      const auto clamped = clamp_indices(indices, size, s);
+      st.set_tensor(n.out, take(x, clamped, axis, s));
       break;
     }
     default:
@@ -391,15 +404,22 @@ inline const CacheAttentionKernel* match_cache_kernel(
       view.k.shape(0) != 1 || view.v.shape() != view.k.shape()) {
     return nullptr;
   }
+  // Compressed storage holds codes, two to a byte. A chain over them
+  // decodes K/V to q's dtype (cache_attention_compressed's reference) where
+  // the cache's own attention decodes them to the cache's, so it serves only
+  // a cache of q's dtype.
+  const bool compressed = view.storage != 0;
+  const int64_t head_dim = view.k.shape(3) * (compressed ? 2 : 1);
   for (const auto* k : kernels) {
     if (k->heads == q.shape(1) && q.shape(2) >= k->rows_lo &&
         q.shape(2) <= k->rows_hi && k->head_dim == q.shape(3) &&
         q.dtype() == resolve_dtype(k->q_dtype) && k->scale == scale &&
-        k->groups == view.k.shape(1) && k->head_dim == view.k.shape(3) &&
+        k->groups == view.k.shape(1) && k->head_dim == head_dim &&
         k->window == view.window && view.k.shape(2) >= k->slots_lo &&
         view.k.shape(2) <= k->slots_hi && view.start >= k->start_lo &&
-        view.start <= k->start_hi &&
-        view.k.dtype() == resolve_dtype(k->kv_dtype) &&
+        view.start <= k->start_hi && k->kv_storage == view.storage &&
+        (compressed ? view.rows_dtype == q.dtype()
+                    : view.k.dtype() == resolve_dtype(k->kv_dtype)) &&
         view.v.dtype() == view.k.dtype()) {
       return k;
     }
@@ -478,15 +498,29 @@ inline array run_cache_kernel(
     }
     std::vector<array> inputs;
     for (const auto& in : l.inputs) {
+      const auto stored = [&](const array& a) {
+        return reshape(
+            in.view_dtype < 0
+                ? a
+                : ::mlx::core::view(a, resolve_dtype(in.view_dtype), s),
+            as(in.shape),
+            s);
+      };
       switch (in.source) {
         case CacheKernelSource::Q:
           inputs.push_back(reshape(q, as(in.shape), s));
           break;
         case CacheKernelSource::K:
-          inputs.push_back(reshape(view.k, as(in.shape), s));
+          inputs.push_back(stored(view.k));
           break;
         case CacheKernelSource::V:
-          inputs.push_back(reshape(view.v, as(in.shape), s));
+          inputs.push_back(stored(view.v));
+          break;
+        case CacheKernelSource::KParams:
+          inputs.push_back(stored(view.k_params.value()));
+          break;
+        case CacheKernelSource::VParams:
+          inputs.push_back(stored(view.v_params.value()));
           break;
         case CacheKernelSource::Positions:
           inputs.push_back(reshape(
@@ -568,8 +602,8 @@ inline void exec_update_and_attend(
     // over it), and the cache publishes the write, or nothing if the chain
     // throws. A cache that cannot stage the call attends as without chains.
     if (!st.cache_kernels.empty() && st.staging) {
-      auto chain_attention =
-          [&](const StagedView& view) -> std::optional<array> {
+      auto chain_attention = [&](const StagedView& view,
+                                 const array& q) -> std::optional<array> {
         const CacheAttentionKernel* chain =
             match_cache_kernel(st.cache_kernels, view, q, scale);
         if (isOpLoggingEnabled()) {
@@ -1095,15 +1129,27 @@ exec_gather(const GatherNode& n, ExecutionState& st, StreamOrDevice s) {
           "GatherNode: axis " + std::to_string(axis) +
           " out of range for input with ndim " + std::to_string(rank));
     }
+    // The clamp below only keeps the start of a slice inside x, so a slice on
+    // an indexed axis must have size 1, which the handler always emits.
+    if (n.slice_sizes[static_cast<size_t>(axis)] != 1) {
+      throw std::runtime_error(
+          "GatherNode: slice size must be 1 on indexed axis " +
+          std::to_string(axis));
+    }
   }
 
   Shape slice_sizes(n.slice_sizes.begin(), n.slice_sizes.end());
   check_allocation_bounded(slice_sizes, x.dtype(), "gather");
 
+  // Clamped like ScatterNode: mlx::gather checks each slice size against its
+  // axis, but not the index values, so a bad index would read outside x. On an
+  // empty indexed axis, mlx::gather itself rejects a non-empty read.
   std::vector<array> indices;
   indices.reserve(n.indices.size());
-  for (auto tid : n.indices) {
-    indices.push_back(st.const_tensor_ref(tid));
+  for (size_t i = 0; i < n.indices.size(); ++i) {
+    const int size = x.shape(n.axes[i]);
+    indices.push_back(
+        clamp_indices(st.const_tensor_ref(n.indices[i]), size, s));
   }
 
   st.set_tensor(n.out, gather(x, indices, n.axes, slice_sizes, s));
@@ -1114,9 +1160,14 @@ inline void exec_scatter_add(
     ExecutionState& st,
     StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  const auto& indices = st.const_tensor_ref(n.indices);
+  const int axis =
+      normalize_axis(n.axis, static_cast<int>(x.ndim()), "ScatterAdd");
+  const int size = x.shape(axis);
+  // Clamped like ScatterNode: mlx::scatter_add_axis would write out of range.
+  // It writes nothing into an empty x, so an empty axis needs no check.
+  const auto indices = clamp_indices(st.const_tensor_ref(n.indices), size, s);
   const auto& updates = st.const_tensor_ref(n.updates);
-  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, n.axis, s));
+  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, axis, s));
 }
 
 inline void
@@ -1167,7 +1218,7 @@ exec_scatter(const ScatterNode& n, ExecutionState& st, StreamOrDevice s) {
       st.set_tensor(n.out, x);
       return;
     }
-    indices[i] = clip(indices[i], array(-size), array(size - 1), s);
+    indices[i] = clamp_indices(indices[i], size, s);
   }
 
   if (n.reduce == "none") {
@@ -2543,6 +2594,16 @@ class Interpreter {
         // Resolve against the executing GPU once. This is a host scalar.
         static const int32_t has_nax = ::mlx::core::metal::is_nax_available();
         st.set_value(std::get<DeviceHasNaxNode>(instr.node).out, has_nax);
+        break;
+      }
+      case OpCode::HELION_LINEAR_KERNELS_ENABLED: {
+        // Read once per process; only "0" turns the kernels off.
+        static const int32_t enabled = [] {
+          const char* v = std::getenv("ET_MLX_ENABLE_HELION_LINEAR_KERNELS");
+          return v == nullptr || std::strcmp(v, "0") != 0 ? 1 : 0;
+        }();
+        st.set_value(
+            std::get<HelionLinearKernelsEnabledNode>(instr.node).out, enabled);
         break;
       }
       case OpCode::ITEM_INT:

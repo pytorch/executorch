@@ -13,10 +13,13 @@ import argparse
 import base64
 import logging
 import os
-import re
 import uuid
 from pathlib import Path
 
+from executorch.examples.llm_server.python.chat_template import (
+    add_template_config_arguments,
+    template_config_kwargs,
+)
 from executorch.examples.llm_server.python.errors import APIError, ContextLengthExceeded
 from executorch.examples.llm_server.python.hud.metrics import Turn
 from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
@@ -30,6 +33,7 @@ from executorch.examples.llm_server.python.worker_client import spawn_worker
 from executorch.examples.models.muse_glimmer.serving.chat_template import (
     MuseGlimmerChatTemplate as ChatTemplate,
     order_repeated_tool_results,
+    REASONING_EFFORTS,
     resolve_tool_result_names,
 )
 from executorch.examples.models.muse_glimmer.serving.framing import (
@@ -37,7 +41,9 @@ from executorch.examples.models.muse_glimmer.serving.framing import (
     body_spans,
     clean_body,
     CONTROLS,
+    HEADER_RE,
     recipient_bodies,
+    wire_tool_name,
 )
 from executorch.examples.models.muse_glimmer.serving.tool_parsers import (
     AtemToolCallDetector,
@@ -177,6 +183,18 @@ def _normalize_image_request(
             continue
         text_parts = []
         for part in message.content:
+            if (
+                part.get("type") in ("video", "video_url", "input_video")
+                or "video" in part
+                or "video_url" in part
+                or "input_video" in part
+            ):
+                raise APIError(
+                    400,
+                    "Video input is not supported.",
+                    "invalid_request_error",
+                    "invalid_value",
+                )
             if part.get("type") == "image_url" or "image_url" in part:
                 if len(images) >= max_images:
                     if max_images == 1:
@@ -222,6 +240,24 @@ class MuseGlimmerServingChat(ServingChat):
         super().__init__(*args, **kwargs)
         self._max_image_bytes = max_image_bytes
         self._max_images = max_images
+        self._format_tool_name = (
+            self._template.format_tool_name
+            if isinstance(self._template, ChatTemplate)
+            else wire_tool_name
+        )
+        self._reasoning_efforts = (
+            self._template.reasoning_efforts
+            if isinstance(self._template, ChatTemplate)
+            else REASONING_EFFORTS
+        )
+
+    def _preamble_for_parser(self, preamble: str | None) -> str:
+        # When an external template already opened a Harmony channel (such as
+        # ` to=self<|message|>`), prime buffered and streaming parsers with that
+        # exact header so reasoning is not misclassified as visible content.
+        if preamble and HEADER_RE.fullmatch(preamble):
+            return preamble
+        return ""
 
     def _visible_content(self, text: str) -> str:
         # The recipient-aware extractor already removed framing. Parsing the
@@ -238,48 +274,10 @@ class MuseGlimmerServingChat(ServingChat):
 
     @staticmethod
     def _with_images(prompt: PromptInput, images: dict[str, dict]) -> PromptInput:
-        if not images:
-            return prompt
-        segments = (
-            [{"text": prompt.text}]
-            if prompt.text is not None
-            else prompt.segments or []
-        )
-        # Search only for this request's exact markers in rendered text, never in
-        # base64 data. A marker-like literal can end right where a real one starts.
-        pattern = re.compile("|".join(re.escape(marker) for marker in images))
-        output = []
-        seen = set()
-        for segment in segments:
-            text = segment.get("text")
-            if not isinstance(text, str):
-                output.append(segment)  # Replayed assistant token IDs.
-                continue
-            start = 0
-            for match in pattern.finditer(text):
-                marker = match.group()
-                if marker in seen:
-                    raise _invalid_image("Chat template duplicated an image marker.")
-                seen.add(marker)
-                if start < match.start():
-                    output.append({"text": text[start : match.start()]})
-                output.append(images[marker])
-                start = match.end()
-            if start == 0:
-                output.append(segment)
-            elif start < len(text):
-                output.append({"text": text[start:]})
-        if len(seen) != len(images):
-            raise _invalid_image("Chat template omitted an image marker.")
-        return PromptInput(segments=output)
-
-    def _count_prompt_tokens(self, prompt: PromptInput) -> int | None:
-        if prompt.text is not None:
-            return super()._count_prompt_tokens(prompt)
-        if any("image" in segment for segment in prompt.segments or []):
-            # Only native preparation knows the image-expanded decoder positions.
-            return None
-        return super()._count_prompt_tokens(prompt)
+        try:
+            return prompt.bind_images(images)
+        except ValueError as exc:
+            raise _invalid_image(str(exc)) from exc
 
     def _parse_tools(
         self, req, text, finish_reason, raw_text, context, request_stopped
@@ -287,12 +285,18 @@ class MuseGlimmerServingChat(ServingChat):
         if self._tool_detector_cls is not None and issubclass(
             self._tool_detector_cls, AtemToolCallDetector
         ):
-            parsed = self._tool_detector_cls().detect_and_parse(
+            detector = self._tool_detector_cls()
+            parsed = detector.detect_and_parse(
                 raw_text,
                 context.schemas,
                 finish_reason=finish_reason,
                 truncated=request_stopped,
             )
+            if any(
+                emitted != self._format_tool_name(resolved)
+                for emitted, resolved in getattr(detector, "emitted_names", ())
+            ):
+                context.skip_replay = True
             parsed.normal_text = self._split_reasoning(parsed.normal_text)[1]
             return parsed
         return super()._parse_tools(
@@ -326,33 +330,43 @@ class MuseGlimmerServingChat(ServingChat):
             )
 
     def _normalize_reasoning(self, req):
-        if req.reasoning is None and req.reasoning_effort is None:
-            return req
         reasoning = req.reasoning or {}
         self._validate_reasoning_options(reasoning)
-        effort = reasoning.get("effort")
-        if effort is None:
-            effort = req.reasoning_effort
-        if effort is not None and effort not in ("low", "medium", "high"):
-            raise APIError(
-                400,
-                "Muse reasoning effort must be low, medium or high",
-                "invalid_request_error",
-                "invalid_value",
+        # A null alias must not override the template's default.
+        kwargs = {
+            key: value
+            for key, value in (req.chat_template_kwargs or {}).items()
+            if value is not None
+            or key not in ("reasoning_effort", "reasoning_strength")
+        }
+        controls = [
+            value
+            for value in (
+                reasoning.get("effort"),
+                req.reasoning_effort,
+                kwargs.get("reasoning_effort"),
+                kwargs.get("reasoning_strength"),
             )
-        kwargs = dict(req.chat_template_kwargs or {})
-        if effort is not None:
-            if (
-                req.reasoning_effort not in (None, effort)
-                or kwargs.get("reasoning_strength", effort) != effort
-            ):
+            if value is not None
+        ]
+        if controls:
+            effort = controls[0]
+            if any(value != effort for value in controls[1:]):
                 raise APIError(
                     400,
                     "Conflicting reasoning effort controls",
                     "invalid_request_error",
                     "invalid_value",
                 )
-            kwargs["reasoning_strength"] = effort
+            if effort not in self._reasoning_efforts:
+                raise APIError(
+                    400,
+                    "Muse reasoning effort must be one of "
+                    + ", ".join(self._reasoning_efforts),
+                    "invalid_request_error",
+                    "invalid_value",
+                )
+            kwargs["reasoning_effort"] = kwargs["reasoning_strength"] = effort
         return req.model_copy(
             update={
                 "reasoning": None,
@@ -384,7 +398,7 @@ class MuseGlimmerServingChat(ServingChat):
         )
         messages = resolve_tool_result_names(req.messages)
         # Keep non-tool indices fixed and reorder before build_prompt_input's sentinel render.
-        order_repeated_tool_results(messages)
+        order_repeated_tool_results(messages, format_name=self._format_tool_name)
         req = req.model_copy(update={"messages": messages})
         template_tools = None if req.tool_choice == "none" else req.tools
         template_kwargs = dict(req.chat_template_kwargs or {})
@@ -412,8 +426,8 @@ class MuseGlimmerServingChat(ServingChat):
 
         gen_stops = self._generation_stops(req)
         options = self._options(req, gen_stops)
-        preamble = self._template.generation_preamble(
-            template_kwargs, tools=template_tools
+        preamble = self._resolve_preamble(
+            prompt, req.messages, template_kwargs, template_tools
         )
         return await self._create_response(
             history_req,
@@ -477,13 +491,42 @@ def _tool_detector(name: str):
     raise ValueError(f"unknown tool parser: {name}")
 
 
+def _reasoning_efforts(value: str) -> tuple[str, ...]:
+    efforts = tuple(level.strip() for level in value.split(","))
+    if "" in efforts or len(set(efforts)) != len(efforts):
+        raise argparse.ArgumentTypeError(
+            f"{value!r}: expected distinct comma-separated levels"
+        )
+    return efforts
+
+
+def _add_template_arguments(parser):
+    parser.add_argument(
+        "--preserve-tool-names",
+        action="store_true",
+        help="Use API tool names verbatim instead of qualifying bare names as name.name.",
+    )
+    parser.add_argument(
+        "--reasoning-efforts",
+        type=_reasoning_efforts,
+        default=REASONING_EFFORTS,
+        metavar="LEVELS",
+        help="Comma-separated reasoning effort levels the chat template supports "
+        "(default: low,medium,high).",
+    )
+
+
 def build_app_from_args(args):
     template = ChatTemplate(
         args.hf_tokenizer,
         assistant_header=_ASSISTANT_HEADER,
+        preserve_tool_names=args.preserve_tool_names,
+        reasoning_efforts=args.reasoning_efforts,
         strip_rendered_bos=True,
         append_generation_prompt_after_tool_response=True,
+        **template_config_kwargs(args),
     )
+    template.generation_preamble()
     worker = _spawn(args)
     runtime = SessionRuntime(worker)
     from .stream_parser import MuseGlimmerToolReasoningParser
@@ -568,6 +611,8 @@ def main() -> None:
         default=True,
         help="Warm append-only resume for named sessions when available.",
     )
+    _add_template_arguments(p)
+    add_template_config_arguments(p)
     p.add_argument(
         "--tool-parser",
         choices=("atem", "none"),

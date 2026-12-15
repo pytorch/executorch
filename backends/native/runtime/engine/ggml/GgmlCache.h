@@ -74,6 +74,17 @@ class GgmlKvPool {
 
   bool stores_f32() const;
 
+  // Throws std::invalid_argument when attention with these engine options
+  // could convert more of a packed layer to floats in one op than ggml's
+  // conversion indexes (converts_packed_kv, kMaxQuantizedConversionElements).
+  // It converts every KV head of the rows the layer holds: its ring or,
+  // growing, every row up to the capacity, which a cell cache shares among
+  // its sequences.
+  void check_packed_conversions(
+      bool gpu,
+      bool flash_attention,
+      bool f32_attention_kv) const;
+
   // The current storage; null before the first reserve. Graphs built over a
   // storage stay valid while their executable holds it.
   const std::shared_ptr<const Storage>& storage() const {
@@ -123,9 +134,10 @@ class GgmlSequenceCache final
 // The off-graph KV cache of many sequences for the ggml engine: the neutral
 // CellCache over a GgmlKvPool whose rows are its cells, every layer growing
 // toward the pool's capacity. A step's cells and masks come from place_step; a
-// windowed layer keeps every cell and its mask narrows to the window. Like
-// CellCache, it is not thread-safe: executables bound to one cache must be
-// serialized.
+// windowed layer keeps every cell and its mask narrows to the window. With a
+// DFlash geometry, a step's queries are only its query_rows, and attention
+// within a sequence is non-causal. Like CellCache, it is not thread-safe:
+// executables bound to one cache must be serialized.
 class GgmlCellCache final
     : public executorch::extension::llm::cache::CellCache {
  public:
@@ -143,11 +155,18 @@ class GgmlCellCache final
     return pool_;
   }
 
+  // Whether a step queries only its query_rows (a DFlash geometry) rather
+  // than every token it writes.
+  bool block_queries() const {
+    return block_queries_;
+  }
+
  protected:
   void* face(executorch::extension::llm::cache::FaceId id) override;
 
  private:
   GgmlKvPool pool_;
+  bool block_queries_;
 };
 
 // The off-graph cache an executable binds: its storage and its layout, one of

@@ -29,9 +29,18 @@ namespace backends {
 namespace mlx {
 
 // Where an input of a CacheKernelLaunch comes from: the call's q, the layer's
-// staged K or V as stored, the call's positions (int64, [start, start +
-// rows)), or output `index` of the chain's earlier launch `launch`.
-enum class CacheKernelSource : int8_t { Q, K, V, Positions, Output };
+// staged K or V as stored (compressed storage: their codes), the parameters
+// of compressed K or V, the call's positions (int64, [start, start + rows)),
+// or output `index` of the chain's earlier launch `launch`.
+enum class CacheKernelSource : int8_t {
+  Q,
+  K,
+  V,
+  Positions,
+  Output,
+  KParams,
+  VParams
+};
 
 // A launch's shape or grid at a call's rows (q's) and its staged storage's
 // slots: a chain serves a range of each with one kernel per launch.
@@ -54,6 +63,9 @@ struct CacheKernelInput {
   CacheKernelShape shape;
   int32_t launch = 0;
   int32_t index = 0;
+  // An ET ScalarType the launch reads the bytes of compressed K/V as (their
+  // codes as int32 words), or -1 for their own dtype.
+  int8_t view_dtype = -1;
 };
 
 // One mx.fast.metal_kernel launch of a chain.
@@ -76,8 +88,11 @@ struct CacheKernelLaunch {
 // head_dim] of dtype q_dtype at `scale` with rows in [rows_lo, rows_hi], the
 // layer's window is `window` (0: full attention), its staged storage is [1,
 // groups, slots, head_dim] of dtype kv_dtype with slots in [slots_lo,
-// slots_hi], and the call starts in [start_lo, start_hi]. The result is
-// output result_index of launch result_launch, viewed as q.
+// slots_hi], and the call starts in [start_lo, start_hi]. A chain for
+// compressed storage (kv_storage, an ExecuTorch KVStorage other than FP32)
+// reads its codes and parameters instead, whatever kv_dtype, and serves only
+// a cache whose rows decode to q_dtype. The result is output result_index of
+// launch result_launch, viewed as q.
 struct CacheAttentionKernel {
   int32_t heads;
   int32_t rows_lo;
@@ -95,6 +110,7 @@ struct CacheAttentionKernel {
   std::vector<CacheKernelLaunch> launches;
   int32_t result_launch;
   int32_t result_index;
+  int8_t kv_storage = 0;
 };
 
 // The chains of one Helion target, pinned for the GPU whose Metal device name
