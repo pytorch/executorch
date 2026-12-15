@@ -25,6 +25,7 @@ from executorch.backends.qualcomm.utils.qnn_sdk_setup import setup_qnn_sdk
 from executorch.examples.qualcomm.oss_scripts.llama import LLMModelConfig
 from executorch.examples.qualcomm.oss_scripts.llama.decoder_constants import (
     AUDIO_ENCODER,
+    LFM3_DECODER_MODELS,
     VISION_ENCODER,
 )
 from executorch.examples.qualcomm.oss_scripts.llama.model.static_llama import ModelArgs
@@ -140,15 +141,22 @@ def get_model_specific_kwargs(control_args: argparse.Namespace, config: LLMModel
 
     """
     kwargs = {}
+    if control_args.decoder_model in LFM3_DECODER_MODELS:
+        return {
+            "embedding_input": bool(config.modality_encoders),
+            "audio_token_id": config.audio_token_id,
+            "image_token_id": config.image_token_id,
+            "output_hidden": config.output_hidden,
+        }
     # For multimodal models, we need the special token ID that represents modality placeholders
     # in the input sequence. This token is used to mark positions where modality embeddings
     # should be inserted during inference.
-    if hasattr(config, AUDIO_ENCODER):
+    if config.modality_encoders:
         hf_config = AutoConfig.from_pretrained(config.repo_id)
-        kwargs["audio_token_id"] = hf_config.audio_token_index
-    if hasattr(config, VISION_ENCODER):
-        hf_config = AutoConfig.from_pretrained(config.repo_id)
-        kwargs["image_token_id"] = hf_config.image_token_id
+        if AUDIO_ENCODER in config.modality_encoders:
+            kwargs["audio_token_id"] = hf_config.audio_token_index
+        if VISION_ENCODER in config.modality_encoders:
+            kwargs["image_token_id"] = hf_config.image_token_id
     return kwargs
 
 

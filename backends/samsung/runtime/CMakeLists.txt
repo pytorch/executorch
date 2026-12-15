@@ -26,3 +26,7 @@ if(${ANDROID})
     add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/extension/test)
   endif()
 endif()
+
+if(BUILD_TESTING)
+  add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/test)
+endif()

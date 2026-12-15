@@ -8,7 +8,12 @@ struct Params {
   _pad0: u32,
   _pad1: u32,
 }
-@group(0) @binding(3) var<uniform> params: Params;
+$if HAS_GATE:
+  // Output gate: out[h, d] = attn[h, d] * sigmoid(gate[h]).
+  @group(0) @binding(3) var<storage, read> t_gate: array<f32>;
+  @group(0) @binding(4) var<uniform> params: Params;
+$else:
+  @group(0) @binding(3) var<uniform> params: Params;
 
 const WG_SIZE: u32 = 64u;
 const MAX_SPLITS: u32 = 128u;
@@ -44,7 +49,10 @@ fn main(
   for (var i: u32 = 0u; i < ns; i = i + 1u) {
     L = L + sh_w[i] * t_part_ml[(head_base + i) * 2u + 1u];
   }
-  let inv = select(0.0, 1.0 / L, L > 0.0);
+  $if HAS_GATE:
+    let inv = select(0.0, 1.0 / L, L > 0.0) * (1.0 / (1.0 + exp(-t_gate[h])));
+  $else:
+    let inv = select(0.0, 1.0 / L, L > 0.0);
 
   for (var nd: u32 = 0u; nd < MAX_D_PER_LANE; nd = nd + 1u) {
     let d = t + nd * WG_SIZE;

@@ -17,6 +17,7 @@ def define_common_targets():
         name = "quantizer",
         srcs = [
             "quantizer/__init__.py",
+            "quantizer/qspecs.py",
             "quantizer/quantizer.py",
         ],
         visibility = _VISIBILITY,
