@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from executorch.backends.native.test.samples import (
     argmax,
     attention,
+    conv3d,
     core_ops,
     elu,
     embedding,
@@ -35,10 +36,15 @@ from executorch.backends.native.test.samples.record import DTYPES
 class Op:
     cases: Callable[[], list[Case]]
     dtypes: tuple[str, ...] = tuple(DTYPES)
+    include_by_default: bool = True
 
 
 def ops() -> dict[str, Op]:
     return {
+        "conv3d": Op(conv3d.cases, dtypes=("f32",)),
+        "high_rank_shape": Op(
+            conv3d.shape_cases, dtypes=("f32",)
+        ),
         "elu": Op(elu.cases),
         "embedding": Op(embedding.cases),
         "linear": Op(linear.cases),
