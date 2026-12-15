@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""NVFP4 KV cache kernels (fused write, exact FP16 attention) vs PyTorch references."""
+"""NVFP4 KV cache kernels (fused write, BF16 attention over exact decode) vs PyTorch references."""
 
 import itertools
 import math
@@ -50,18 +50,9 @@ SCALE = (43.7840518911 / math.sqrt(D)) / math.sqrt(D)
 
 
 def ref_quant(x):
-    """Reference NVFP4 quantization of fp32 rows [..., D] (unit global scale)."""
-    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=x.device)
-    xb = x.reshape(*x.shape[:-1], D // 16, 16)
-    sf = (xb.abs().amax(-1) / 6).clamp(max=448).to(torch.float8_e4m3fn).float()
-    den = torch.where(sf > 0, sf, torch.ones_like(sf))
-    v = xb / den[..., None]
-    a = v.abs().clamp(max=6)
-    edges = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], device=x.device)
-    idx = torch.bucketize(a, edges, right=False)
-    # Ties go to the even code (0.75 -> 1.0, 1.75 -> 2.0, 3.5 -> 4.0).
-    idx = idx + torch.isin(a, torch.tensor([0.75, 1.75, 3.5], device=x.device)).long()
-    return (lut[idx] * torch.sign(v) * den[..., None]).reshape(x.shape)
+    """Reference NVFP4 quantization of rows [..., D] (unit global scale),
+    dequantized to fp32."""
+    return deq(*K.nvfp4_kv_quantize_reference(x))
 
 
 def rope_ref(x, pos, theta=500000.0):
@@ -134,10 +125,10 @@ class TestNVFP4KVCache(unittest.TestCase):
         ).to(torch.bfloat16)
         pos = torch.arange(5000, 5000 + T, device="cuda")
         kc, vc = new_cache(L), new_cache(L)
-        kf = k.float()
-        kr, inv = rope_ref(
-            kf * torch.rsqrt(kf.pow(2).mean(-1, keepdim=True) + 1e-5), pos
-        )
+        # The K the unfused graph holds: BF16 norm, RoPE in fp32 back to BF16.
+        kn = torch.nn.functional.rms_norm(k, (D,), None, 1e-5).float()
+        kr, inv = rope_ref(kn, pos)
+        kr = kr.bfloat16().float()
         torch.ops.triton.nvfp4_kv_write(k, v, pos, *kc, *vc, inv, True, 1e-5)
         slots = pos % L
         kd = deq(*kc)[:, :, slots].transpose(1, 2)
@@ -239,6 +230,51 @@ class TestNVFP4KVCache(unittest.TestCase):
             tag = f"prefill kernel kv={n_total} Lq={lq}"
             self.assertLess(rel(out, ref), 1e-2, tag)
             self.assertLess(row_err(out, ref), 2e-2, tag)
+
+    def test_bf16_attention_rounding(self):
+        """Every path rounds where BF16 SDPA over the dequantized cache does:
+        BF16 query and K/V, softmax probabilities rounded to BF16, FP32
+        accumulation. Over one key tile (no split or tile ordering involved)
+        the outputs equal a PyTorch emulation of exactly those roundings bit
+        for bit, apart from a few in 10**4 where the kernel's exp differs in
+        the last FP32 bit; an FP16 emulation differs in 14-19%."""
+        n_total = 32
+        kc, vc = new_cache(n_total), new_cache(n_total)
+        k = unit_rows(
+            torch.randn(1, n_total, HKV, D, device="cuda", dtype=torch.bfloat16)
+        )
+        v = (torch.randn(1, n_total, HKV, D, device="cuda") * 2).to(torch.bfloat16)
+        pos = torch.arange(n_total, device="cuda")
+        torch.ops.triton.nvfp4_kv_write(k, v, pos, *kc, *vc, None, False, None)
+        group = HQ // HKV
+        kd = deq(*kc).repeat_interleave(group, 1).to(torch.bfloat16).float()
+        vd = deq(*vc).repeat_interleave(group, 1).to(torch.bfloat16).float()
+        # Decode and split-K query blocks through the op, the prefill kernel
+        # directly.
+        for lq, kv, prefill in (
+            (1, 32, False),
+            (1, 17, False),
+            (8, 32, False),
+            (20, 20, True),
+        ):
+            q = unit_rows(
+                torch.randn(1, HQ, lq, D, device="cuda", dtype=torch.bfloat16)
+            )
+            kv_len = torch.tensor([kv], device="cuda", dtype=torch.int32)
+            if prefill:
+                out = torch.empty_like(q)
+                K._launch_nvfp4_prefill(q, *kc, *vc, out, None, kv_len, SCALE, True)
+            else:
+                out = torch.ops.triton.nvfp4_sdpa(
+                    q, *kc, *vc, None, True, SCALE, kv_len
+                )
+            s = (q.float() @ kd[:, :, :kv].transpose(-1, -2)) * SCALE
+            rows = torch.arange(lq, device="cuda")[:, None] + (kv - lq)
+            s = s.masked_fill(torch.arange(kv, device="cuda") > rows, float("-inf"))
+            p = torch.exp(s - s.amax(-1, keepdim=True))
+            ref = (p.bfloat16().float() @ vd[:, :, :kv]) / p.sum(-1, keepdim=True)
+            mismatch = (out != ref.bfloat16()).float().mean().item()
+            self.assertLess(mismatch, 1e-3, f"kv={kv} Lq={lq} prefill={prefill}")
 
     def test_global_prefill(self):
         self._global(131072, 512, 512)

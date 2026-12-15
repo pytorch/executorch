@@ -225,7 +225,7 @@ void add_conv1d_pw_node(
         p.numel = static_cast<uint32_t>(
             static_cast<uint64_t>(d[0]) * out_channels * d[2]);
         p.has_bias = has_bias ? 1u : 0u;
-        wgpuQueueWriteBuffer(g.queue(), p_buf, 0, &p, sizeof(p));
+        g.write_params(p_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), p.numel, wg_size, "conv1d_pw(resize)");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
@@ -380,7 +380,7 @@ void add_conv1d_node(
             g.device(), p.numel, wg_size, "conv1d(resize)");
         g.set_cur_dims(
             out_id, {dims[0], out_channels, static_cast<int64_t>(p.out_len)});
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;
         g.dispatch_at(dispatch_idx).workgroup_count_y = wgc.y;
       });
@@ -588,7 +588,7 @@ void convolution_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         p.has_bias = has_bias ? 1u : 0u;
         p.output_min = output_min;
         p.output_max = output_max;
-        wgpuQueueWriteBuffer(g.queue(), p_buf, 0, &p, sizeof(p));
+        g.write_params(p_buf, 0, &p, sizeof(p));
         const utils::WgCount wgc = utils::compute_2d_workgroup_count(
             g.device(), p.numel, wg_size, "conv1d_dw(resize)");
         g.dispatch_at(dispatch_idx).workgroup_count_x = wgc.x;

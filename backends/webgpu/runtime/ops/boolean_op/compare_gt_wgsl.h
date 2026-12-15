@@ -13,16 +13,19 @@
 namespace executorch::backends::webgpu {
 
 // @generated from boolean_op.wgsl - DO NOT EDIT.
-// wgsl-sha256: b4a35be8a34774a47be457130125336b5accf8d24615514f3fe1559159644491
+// wgsl-sha256: 40728ff20a849aebab0b106ea4a56e370b1121b4ca617c5003a321ae91eddd45
 inline constexpr const char* kCompareGtWGSL = R"(
 @group(0) @binding(0) var<storage, read> input: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<u32>;
 
+// int_scalar / float_compare are read by the *_int variants only: an Int
+// scalar compares in int32, a Double one in fp32 (PyTorch promotes an integer
+// tensor against a float scalar to the default float dtype).
 struct Params {
   num_elements: u32,
   scalar: f32,
-  _pad1: u32,
-  _pad2: u32,
+  int_scalar: i32,
+  float_compare: u32,
 }
 @group(0) @binding(2) var<uniform> params: Params;
 
@@ -34,9 +37,12 @@ fn elem_bool(i: u32) -> bool {
 }
 
 // One thread per output u32 word packs 4 bool bytes -> no inter-thread race.
+// The grid folds into 2D past the 65535 per-dimension limit.
 @compute @workgroup_size(wg_size, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let word_idx = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>) {
+    let word_idx = gid.x + gid.y * (num_workgroups.x * wg_size);
     let n_words = (params.num_elements + 3u) / 4u;
     if (word_idx >= n_words) {
         return;

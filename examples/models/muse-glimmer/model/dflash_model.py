@@ -496,14 +496,18 @@ class DFlashDraftModel(nn.Module):
 class DFlashPackedExportModel(nn.Module):
     """Packed export with shared weights named exactly as in target forwards."""
 
-    def __init__(self, target: nn.Module, draft: nn.Module):
+    def __init__(self, target: nn.Module, draft: nn.Module, top_candidates=torch.topk):
         super().__init__()
         self.embed_tokens = target.embed_tokens
         self.lm_head = target.lm_head
         self.draft = draft
         self.activation_dtype = target.activation_dtype
+        self.top_candidates = top_candidates
 
-    def forward(self, draft_tokens, target_hidden, positions, kv_order):
+    def forward(
+        self, draft_tokens, target_hidden, positions, kv_order, proposal_rows=None
+    ):
+        """Return packed logits or DFlash2 candidates for the requested prefix."""
         return _packed_draft_forward(
             self.embed_tokens,
             self.lm_head,
@@ -513,6 +517,8 @@ class DFlashPackedExportModel(nn.Module):
             target_hidden,
             positions,
             kv_order,
+            proposal_rows,
+            self.top_candidates,
         )
 
 
@@ -525,14 +531,41 @@ def _packed_draft_forward(
     target_hidden,
     positions,
     kv_order,
+    proposal_rows=None,
+    top_candidates=torch.topk,
 ):
     # Owners and blocks are separate axes, as in the MLX packed draft ABI.
     torch._check(draft_tokens.shape[1] == draft.config.block_size)
     torch._check(target_hidden.shape[0] == 1)
-    noise_embedding = embed_tokens(draft_tokens.reshape(1, -1)).to(activation_dtype)
+    tokens = (
+        draft_tokens
+        if draft.candidate_selector is not None
+        else draft_tokens.reshape(1, -1)
+    )
+    noise_embedding = embed_tokens(tokens).to(activation_dtype)
     if draft.config.input_embedding_scale != 1.0:
         noise_embedding = noise_embedding * draft.config.input_embedding_scale
-    return lm_head(draft(noise_embedding, target_hidden, positions, kv_order)).float()
+    h = draft(noise_embedding, target_hidden, positions, kv_order)
+    return _draft_output(lm_head, draft, h, draft_tokens, proposal_rows, top_candidates)
+
+
+def _draft_output(
+    lm_head, draft, h, draft_tokens, proposal_rows, top_candidates=torch.topk
+):
+    if draft.candidate_selector is None:
+        return lm_head(h).float()
+    torch._check(draft_tokens.shape[1] == draft.config.block_size)
+    h = h.reshape(draft_tokens.shape[0], draft_tokens.shape[1], -1)
+    # Only the selector's length matters; proposals are always a prefix.
+    h = h[:, 1:] if proposal_rows is None else h[:, 1 : 1 + proposal_rows.shape[0]]
+    logits = lm_head(h).float() * draft.config.output_multiplier
+    softcap = draft.config.final_logit_softcapping
+    if softcap is not None:
+        logits = torch.tanh(logits / softcap) * softcap
+    unary, candidate_ids = top_candidates(logits, draft.config.selector_top_k)
+    return candidate_ids, draft.candidate_selector(
+        candidate_ids, unary, h, draft_tokens[:, 0]
+    )
 
 
 class MuseGlimmerWithDFlash(nn.Module):
@@ -601,20 +634,7 @@ class MuseGlimmerWithDFlash(nn.Module):
             input_pos,
             *(() if valid_ctx_len is None else (valid_ctx_len,)),
         )
-        if draft.candidate_selector is None:
-            return self.target.lm_head(h).float()
-        torch._check(draft_tokens.shape[1] == draft.config.block_size)
-        h = h.reshape(draft_tokens.shape[0], draft_tokens.shape[1], -1)
-        # Only the selector's length matters; proposals are always a prefix.
-        h = h[:, 1:] if proposal_rows is None else h[:, 1 : 1 + proposal_rows.shape[0]]
-        logits = self.target.lm_head(h).float() * draft.config.output_multiplier
-        softcap = draft.config.final_logit_softcapping
-        if softcap is not None:
-            logits = torch.tanh(logits / softcap) * softcap
-        unary, candidate_ids = torch.topk(logits, draft.config.selector_top_k, dim=-1)
-        return candidate_ids, draft.candidate_selector(
-            candidate_ids, unary, h, draft_tokens[:, 0]
-        )
+        return _draft_output(self.target.lm_head, draft, h, draft_tokens, proposal_rows)
 
     def draft_forward_packed(
         self,
@@ -622,7 +642,8 @@ class MuseGlimmerWithDFlash(nn.Module):
         target_hidden: torch.Tensor,
         positions: torch.Tensor,
         kv_order: torch.Tensor,
-    ) -> torch.Tensor:
+        proposal_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Cell-cache ABI; fourth input is explicitly not valid_ctx_len."""
         return _packed_draft_forward(
             self.target.embed_tokens,
@@ -633,6 +654,7 @@ class MuseGlimmerWithDFlash(nn.Module):
             target_hidden,
             positions,
             kv_order,
+            proposal_rows,
         )
 
     def draft_prefill(
