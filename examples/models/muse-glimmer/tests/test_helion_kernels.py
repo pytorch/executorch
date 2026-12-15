@@ -478,8 +478,10 @@ class TestTargets(unittest.TestCase):
         rng = torch.Generator().manual_seed(0)
         installed = gen.helion_commit()
         checked = 0
-        for module, source, dtype, _ in TARGETS:
+        for module, source, dtype, chip in TARGETS:
             if gen.Provenance.of(source.read_text()).helion != installed:
+                continue
+            if chip != this_gpu():
                 continue
             target = helion_target(module.TARGET.name)
             mx_dtype = getattr(mx, str(dtype).removeprefix("torch."))
