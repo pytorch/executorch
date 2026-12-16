@@ -244,6 +244,26 @@ TEST_F(QnnExecuTorchBackendTest, IsolatesAllocatorsWithIdenticalSignatures) {
   EXPECT_TRUE(release(&storage[1]));
 }
 
+TEST_F(QnnExecuTorchBackendTest, IsolatesIslandHintsWithIdenticalSignatures) {
+  std::array<int, 2> storage{};
+  runtime::MemoryAllocator allocator(0, nullptr);
+  DelegateKey normal_key{42, &allocator};
+  DelegateKey island_key{
+      42, &allocator, QnnRuntimeSpecs{/*lpai_enable_island=*/true}};
+  ASSERT_EQ(publish(normal_key, &storage[0]), &storage[0]);
+  EXPECT_EQ(acquire(normal_key), &storage[0]);
+
+  ASSERT_EQ(acquire(island_key), std::nullopt);
+  ASSERT_EQ(publish(island_key, &storage[1]), &storage[1]);
+  EXPECT_EQ(acquire(island_key), &storage[1]);
+  EXPECT_FALSE(release(&storage[0]));
+  EXPECT_TRUE(release(&storage[0]));
+  EXPECT_FALSE(contains(&storage[0]));
+  EXPECT_TRUE(contains(&storage[1]));
+  EXPECT_FALSE(release(&storage[1]));
+  EXPECT_TRUE(release(&storage[1]));
+}
+
 TEST_F(QnnExecuTorchBackendTest, ConcurrentPublicationKeepsOneManager) {
   constexpr size_t count = 16;
   std::array<int, count> storage{};

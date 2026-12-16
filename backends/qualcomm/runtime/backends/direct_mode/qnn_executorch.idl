@@ -12,6 +12,9 @@
 
 const string IDL_VERSION = "0.0.0";
 
+// Bits of the load_flags argument of load_with_options.
+const long LOAD_FLAG_LPAI_ENABLE_ISLAND = 1;
+
 // qaic couldn't understand sequence<sequence<octet>>. It needs typedef for nested structure.
 typedef sequence<octet> tensor;
 
@@ -20,6 +23,8 @@ interface qnn_executorch : remote_handle64 {
 
    //TODO: Support loading multiple methods since qnn_executorch_imp.cpp only use pte_path as key
    long load(in string pte_path, in long method_index);
+   // load_flags is a bitmask of LOAD_FLAG_* values.
+   long load_with_options(in string pte_path, in long method_index, in long load_flags);
    long execute_all(in string pte_path, in string input_list_path, in string output_folder_path, rout long num_inferences_performed, rout double total_execute_interval, rout double total_read_file_interval, rout double total_save_file_interval);
    long unload(in string pte_path);
 

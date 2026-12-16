@@ -24,7 +24,8 @@ using namespace qnn_delegate;
 
 class LpaiContextCustomConfig {
  public:
-  explicit LpaiContextCustomConfig() {}
+  explicit LpaiContextCustomConfig(bool enable_island)
+      : enable_island_(enable_island) {}
 
   std::vector<QnnContext_CustomConfig_t> CreateContextCustomConfig();
 
@@ -37,6 +38,7 @@ class LpaiContextCustomConfig {
   }
   std::vector<std::unique_ptr<QnnLpaiContext_CustomConfig_t>>
       lpai_context_config_;
+  bool enable_island_;
 };
 
 } // namespace qnn

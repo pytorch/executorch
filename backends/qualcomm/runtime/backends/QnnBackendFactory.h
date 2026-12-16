@@ -17,6 +17,7 @@
 #include <executorch/backends/qualcomm/runtime/backends/QnnImplementation.h>
 #include <executorch/backends/qualcomm/runtime/backends/QnnLogger.h>
 #include <executorch/backends/qualcomm/runtime/backends/QnnMemManager.h>
+#include <executorch/backends/qualcomm/runtime/backends/QnnRuntimeSpecs.h>
 #include <executorch/backends/qualcomm/runtime/backends/gpu/GpuContext.h>
 #include <executorch/backends/qualcomm/runtime/backends/gpu/GpuGraph.h>
 #include <executorch/backends/qualcomm/runtime/backends/htp/HtpBackendCache.h>
@@ -69,7 +70,8 @@ class QnnBackendFactory {
       const QnnExecuTorchContextBinary& qnn_context_blob,
       const QnnExecuTorchOptions* options,
       QnnDlcManager* qnn_dlc_manager,
-      Qnn_ContextHandle_t spill_fill_handle = nullptr);
+      Qnn_ContextHandle_t spill_fill_handle = nullptr,
+      const QnnRuntimeSpecs& runtime_specs = {});
 };
 } // namespace qnn
 } // namespace backends

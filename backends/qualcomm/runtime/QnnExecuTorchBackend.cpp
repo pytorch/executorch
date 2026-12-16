@@ -68,13 +68,26 @@ Result<DelegateHandle*> QnnExecuTorchBackend::init(
       QNN_EXECUTORCH_LOG_WARN("unknown argument: %s", compile_spec.key);
   }
 
+  QnnRuntimeSpecs runtime_specs;
+  auto enable_island =
+      context.get_runtime_spec<bool>(QNN_RUNTIME_LPAI_ENABLE_ISLAND);
+  if (enable_island.ok()) {
+    runtime_specs.lpai_enable_island = enable_island.get();
+  } else {
+    ET_CHECK_OR_RETURN_ERROR(
+        enable_island.error() == Error::NotFound,
+        InvalidArgument,
+        "%s must be a bool",
+        QNN_RUNTIME_LPAI_ENABLE_ISLAND);
+  }
+
   MemoryAllocator* runtime_allocator = context.get_runtime_allocator();
   // TODO: this is a temporary solution for multi-graph support, will be
   //       removed once framework starts to accept runtime configuration
   // ---
   // check if current context binary has already been initialized
   // return cached one for reducing memory footprint
-  const DelegateKey key{signature, runtime_allocator};
+  const DelegateKey key{signature, runtime_allocator, runtime_specs};
   if (auto cached_handle = get_cached_delegate(key)) {
     QNN_EXECUTORCH_LOG_INFO(
         "Use cached delegate handle for current method: %s",
@@ -106,7 +119,8 @@ Result<DelegateHandle*> QnnExecuTorchBackend::init(
   }
 
   // The runtime allocator owns the storage, so only invoke the destructor.
-  new (qnn_manager) QnnManager(qnn_executorch_options, qnn_context_blob);
+  new (qnn_manager)
+      QnnManager(qnn_executorch_options, qnn_context_blob, runtime_specs);
   auto destroy_manager = [](QnnManager* manager) { manager->~QnnManager(); };
   std::shared_ptr<QnnManager> manager_guard(qnn_manager, destroy_manager);
 

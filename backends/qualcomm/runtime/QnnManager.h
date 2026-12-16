@@ -29,7 +29,8 @@ class QnnManager {
   // Construct QnnManager
   explicit QnnManager(
       const QnnExecuTorchOptions* options,
-      const QnnExecuTorchContextBinary& qnn_executorch_context_binary);
+      const QnnExecuTorchContextBinary& qnn_executorch_context_binary,
+      const QnnRuntimeSpecs& runtime_specs = {});
 
   ~QnnManager();
   // Initialize the shared backend bundle such as QnnBackend and QnnDevice
@@ -135,6 +136,7 @@ class QnnManager {
   std::shared_ptr<QnnBackendBundle>
       backend_bundle_ptr_; // New member to hold shared resources
   const QnnExecuTorchOptions* options_;
+  QnnRuntimeSpecs runtime_specs_;
   std::unordered_map<std::string, std::vector<std::shared_ptr<TensorWrapper>>>
       input_tensors_;
   std::unordered_map<std::string, std::vector<std::shared_ptr<TensorWrapper>>>

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <executorch/backends/qualcomm/runtime/QnnBackendOptions.h>
+#include <executorch/backends/qualcomm/runtime/backends/QnnRuntimeSpecs.h>
 #include <executorch/runtime/backend/interface.h>
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/evalue.h>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -59,9 +61,18 @@ class QnnExecuTorchBackend final
 
   // A context binary signature plus the runtime allocator that the methods of
   // one Module share. Other Modules can be destroyed independently, so they
-  // must never receive this Module's QnnManager.
-  using DelegateKey =
-      std::pair<std::int64_t, const executorch::runtime::MemoryAllocator*>;
+  // must never receive this Module's QnnManager. Loads with different runtime
+  // specs need distinct QNN contexts, so the specs are part of the key.
+  struct DelegateKey {
+    std::int64_t signature;
+    const executorch::runtime::MemoryAllocator* allocator;
+    QnnRuntimeSpecs runtime_specs{};
+
+    bool operator<(const DelegateKey& other) const {
+      return std::tie(signature, allocator, runtime_specs) <
+          std::tie(other.signature, other.allocator, other.runtime_specs);
+    }
+  };
 
   struct SpillFillGroup {
     std::mutex mutex;

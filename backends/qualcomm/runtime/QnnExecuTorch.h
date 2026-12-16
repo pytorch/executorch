@@ -26,6 +26,8 @@
 #define QNN_RUNTIME_LPAI_AFFINITY "qnn_runtime_lpai_affinity"
 #define QNN_RUNTIME_LPAI_CORE_SELECTION "qnn_runtime_lpai_core_selection"
 #define QNN_RUNTIME_LPAI_PRIORITY "qnn_runtime_lpai_priority"
+// Load-time only: read from LoadBackendOptionsMap per session, not set_option.
+#define QNN_RUNTIME_LPAI_ENABLE_ISLAND "qnn_runtime_lpai_enable_island"
 #define QNN_RUNTIME_HEAP_PROFILING_PATH "qnn_runtime_heap_profiling_path"
 
 #if defined(_MSC_VER)
