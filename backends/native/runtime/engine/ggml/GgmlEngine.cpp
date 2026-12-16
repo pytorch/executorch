@@ -7,6 +7,7 @@
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -37,6 +38,7 @@
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlCache.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlExecutor.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlGraphBuilder.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 
 namespace ptn {
@@ -502,6 +504,200 @@ static_assert(
         GgmlDeviceType::Accelerator &&
     !device_type(GGML_BACKEND_DEVICE_TYPE_META).has_value());
 
+bool updates_cache(const Node& node) {
+  return node.is_call() &&
+      ggml_detail::op_key(node.target) == "kvcache.update_and_attend.default";
+}
+
+bool advances_cache(const Method& method) {
+  return std::ranges::any_of(method.graph.schedule, [&](NodeId id) {
+    return updates_cache(method.graph.node(id));
+  });
+}
+
+using CacheLayerInputs = std::array<const TensorMeta*, 3>;
+
+std::vector<CacheLayerInputs> cache_layer_inputs(
+    const Method& method,
+    const GgmlKvCache& cache) {
+  const auto& layers = cache.pool().geometry().layers;
+  const bool block_queries = cache.cells && cache.cells->block_queries();
+  std::vector<CacheLayerInputs> inputs(layers.size());
+  std::optional<std::array<int64_t, 4>> step_extent;
+  ValueId position = kInvalid;
+  const auto fail = [&method](const std::string& reason) {
+    return std::invalid_argument(
+        "ggml: method '" + method.name + "' KV cache: " + reason);
+  };
+  for (const NodeId node_id : method.graph.schedule) {
+    const Node& node = method.graph.node(node_id);
+    if (!updates_cache(node)) {
+      continue;
+    }
+    const auto arg = [&](std::string_view name,
+                         size_t index) -> const Argument& {
+      const auto named = std::find_if(
+          node.inputs.begin(), node.inputs.end(), [&](const auto& input) {
+            return input.name == name;
+          });
+      if (named != node.inputs.end()) {
+        return named->arg;
+      }
+      if (index < node.inputs.size()) {
+        return node.inputs[index].arg;
+      }
+      throw fail("missing " + std::string(name));
+    };
+    const auto& layer_arg = arg("layer_id", 4);
+    if (layer_arg.kind() != ArgKind::Int || valid(layer_arg.as_int().id)) {
+      throw fail("layer_id must be constant");
+    }
+    const int64_t id = layer_arg.as_int().value;
+    if (id < 0 || static_cast<size_t>(id) >= layers.size()) {
+      throw fail("layer_id " + std::to_string(id) + " is outside the pool");
+    }
+    auto& layer = inputs.at(static_cast<size_t>(id));
+    if (layer[0] != nullptr) {
+      throw fail("duplicate layer_id " + std::to_string(id));
+    }
+    const auto tensor = [&](std::string_view name, size_t index) {
+      const auto& a = arg(name, index);
+      if (a.kind() != ArgKind::Tensor) {
+        throw fail(std::string(name) + " must be a tensor");
+      }
+      return a.as_tensor().id;
+    };
+    const ValueId current_position = tensor("position", 3);
+    if (valid(position) && position != current_position) {
+      throw fail("layers must share one position tensor");
+    }
+    position = current_position;
+    for (size_t i = 0; i < layer.size(); ++i) {
+      constexpr std::array<std::string_view, 3> names{"q", "k", "v"};
+      const auto& value = method.graph.value(tensor(names[i], i));
+      if (!value.is_tensor() || value.tensor_meta().ndim() != 4) {
+        throw fail("Q/K/V must have shape [1, H, T, D]");
+      }
+      layer[i] = &value.tensor_meta();
+    }
+    const auto& [q, k, v] = layer;
+    const auto& geometry = layers.at(static_cast<size_t>(id));
+    const auto lower_extent = [](const TensorMeta& m, size_t axis) {
+      return m.lower_bounds.size() <= axis ? m.sizes[axis]
+                                           : m.lower_bounds[axis];
+    };
+    const auto lower_tokens = [&](const TensorMeta& m) {
+      return lower_extent(m, 2);
+    };
+    const auto fail_layer = [&](std::string reason) {
+      return fail(std::move(reason) + " at layer " + std::to_string(id));
+    };
+    if (q->sizes[0] != 1 || k->sizes[0] != 1) {
+      throw fail_layer("Q and K batch dimensions must be 1");
+    }
+    if (k->sizes != v->sizes || lower_tokens(*k) != lower_tokens(*v)) {
+      throw fail_layer("K and V shapes must match");
+    }
+    if (k->sizes[1] != geometry.n_kv_heads) {
+      throw fail_layer("K/V head count disagrees with the cache pool");
+    }
+    if (k->sizes[3] != geometry.head_dim) {
+      throw fail_layer("K/V head dimension disagrees with the cache pool");
+    }
+    if (q->sizes[3] != k->sizes[3]) {
+      throw fail_layer("Q and K head dimensions must match");
+    }
+    if (q->sizes[1] <= 0 || q->sizes[1] % k->sizes[1] != 0) {
+      throw fail_layer("Q head count must be a positive multiple of K/V heads");
+    }
+    if (block_queries) {
+      if (q->sizes[2] > k->sizes[2]) {
+        throw fail_layer("block query rows must not exceed K/V write rows");
+      }
+    } else if (
+        q->sizes[2] != k->sizes[2] || lower_tokens(*q) != lower_tokens(*k)) {
+      throw fail_layer("query and K/V write row bounds must match");
+    }
+    const std::array extent{
+        lower_tokens(*q), q->sizes[2], lower_tokens(*k), k->sizes[2]};
+    if (step_extent && *step_extent != extent) {
+      throw fail("layers must advance the same rows");
+    }
+    step_extent = extent;
+    const auto& positions = method.graph.value(position);
+    if (!positions.is_tensor()) {
+      throw fail("position must be a tensor");
+    }
+    const auto& meta = positions.tensor_meta();
+    if ((meta.ndim() != 1 && meta.ndim() != 2) ||
+        (meta.ndim() == 2 &&
+         (meta.sizes[1] != 1 || lower_extent(meta, 1) != 1)) ||
+        meta.sizes[0] != k->sizes[2] ||
+        lower_extent(meta, 0) != lower_tokens(*k)) {
+      throw fail("position must be [T] or [T, 1] with one index per K/V row");
+    }
+  }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (!inputs[i][0]) {
+      throw fail("missing layer_id " + std::to_string(i));
+    }
+  }
+  return inputs;
+}
+
+// The v0.1 image contract names `text_decoder` and its optional `forward`
+// counterpart. Other methods may use only part of the pool and are not
+// required to cover every layer here.
+void validate_decoder_cache(const Program& program, const GgmlKvCache& cache) {
+  const auto names = program.method_names();
+  const auto has = [&names](std::string_view name) {
+    return std::ranges::find(names, name) != names.end();
+  };
+  if (has("token_embedding") &&
+      advances_cache(program.get_method("token_embedding"))) {
+    throw std::invalid_argument("ggml: token_embedding must not advance KV");
+  }
+  if (!has("text_decoder")) {
+    return;
+  }
+  const auto& decoder = program.get_method("text_decoder");
+  const Method* forward =
+      has("forward") ? &program.get_method("forward") : nullptr;
+  if (!advances_cache(decoder) && !(forward && advances_cache(*forward))) {
+    return;
+  }
+  if (!cache) {
+    throw std::invalid_argument("ggml: decoder methods need a shared KV cache");
+  }
+  const auto body = cache_layer_inputs(decoder, cache);
+  if (!forward) {
+    return;
+  }
+  const auto reference = cache_layer_inputs(*forward, cache);
+  for (size_t i = 0; i < reference.size(); ++i) {
+    if ((reference[i][0]->sizes[2] == reference[i][1]->sizes[2]) !=
+        (body[i][0]->sizes[2] == body[i][1]->sizes[2])) {
+      throw std::invalid_argument(
+          "ggml: text_decoder KV cache: query/write rows differ from forward "
+          "at layer " +
+          std::to_string(i));
+    }
+    for (size_t j = 0; j < reference[i].size(); ++j) {
+      const auto& a = *reference[i][j];
+      const auto& b = *body[i][j];
+      if (a.dtype != b.dtype || a.quant != b.quant ||
+          a.sizes[1] != b.sizes[1] || a.sizes[3] != b.sizes[3] ||
+          (!(a.is_contiguous() && b.is_contiguous()) &&
+           a.dim_order_hint != b.dim_order_hint)) {
+        throw std::invalid_argument(
+            "ggml: text_decoder KV cache: Q/K/V layout differs from forward "
+            "at layer " +
+            std::to_string(i));
+      }
+    }
+  }
+}
+
 } // namespace
 
 // cppcheck-suppress unusedFunction ; called by GgmlExecutor.cpp
@@ -884,6 +1080,7 @@ GgmlEngineContext::GgmlEngineContext(
           kv_cache)) {
   impl_->state.host = host;
   impl_->package = std::move(package);
+  validate_decoder_cache(this->program(), kv_cache);
   // A method that only reads a key another method writes still binds the
   // shared storage.
   for (const std::string& name : this->program().method_names()) {

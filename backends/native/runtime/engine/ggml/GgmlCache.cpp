@@ -297,6 +297,22 @@ void copy_host_rows(
 
 } // namespace
 
+GgmlKvPool::~GgmlKvPool() {
+  ET_DCHECK_MSG(bindings_.empty(), "a KV pool must outlive its bindings");
+}
+
+GgmlKvPool::Binding::~Binding() {
+  if (pool_ != nullptr) {
+    std::erase(pool_->bindings_, this);
+  }
+}
+
+void GgmlKvPool::Binding::observe_pool(GgmlKvPool& pool) {
+  ET_DCHECK_MSG(pool_ == nullptr, "a KV binding observes one pool");
+  pool.bindings_.push_back(this);
+  pool_ = &pool;
+}
+
 void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
   ggml_backend_buffer_type_t buffer_type =
       ggml_backend_get_default_buffer_type(backend);
@@ -365,6 +381,9 @@ void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
       copy_device_rows(*storage_, *next);
     } else {
       copy_host_rows(*storage_, *next);
+    }
+    for (Binding* binding : bindings_) {
+      binding->invalidate_kv_storage();
     }
   }
 
