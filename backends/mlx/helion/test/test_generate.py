@@ -631,6 +631,18 @@ class TestEmit(unittest.TestCase):
         # Header parts shared by launches are emitted once.
         self.assertEqual(src.count('R"helion(#include <metal_stdlib>)helion"'), 1)
 
+    def test_registers_the_chips_it_also_runs_on(self) -> None:
+        t = target("test-gen-emit-also", cache_variant())
+        t = dataclasses.replace(t, also_runs_on=("test-chip-pro", "test-chip-base"))
+        chains = [gen.chain(t, v, "sig") for v in t.variants_for(CACHE_ATTENTION)]
+        src = gen.emit(t, chains, "test.module")
+        self.assertIn(
+            "// pinned for test-chip, and run on test-chip-pro and test-chip-base too.",
+            src,
+        )
+        self.assertIn('    },\n    {"test-chip-pro", "test-chip-base"}});', src)
+        self.assertNotIn("run on", self.source())
+
     @unittest.skipUnless(shutil.which("c++"), "needs a C++ compiler")
     def test_compiles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -17,6 +17,7 @@ import torch.fx
 from executorch.backends.arm.common.debug import get_node_debug_info
 from executorch.backends.arm.common.type import ensure_type
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
+from executorch.backends.transforms.utils import create_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
@@ -143,6 +144,36 @@ def expand_around_channel(param: Sequence[int] | int, spatial_rank: int) -> list
     if len(param_list) == 1 and spatial_rank > 1:
         param_list = param_list * spatial_rank
     return param_list
+
+
+def create_constant_placeholder_from_node(
+    exp_program: ExportedProgram,
+    graph: torch.fx.Graph,
+    name: str,
+    kind: InputKind,
+    data: torch.Tensor,
+    persistent_buffer: bool | None = None,
+    *,
+    from_node: torch.fx.Node,
+) -> torch.fx.Node:
+    """Create a constant with provenance from the node that produced it."""
+    placeholder = create_constant_placeholder(
+        exp_program, graph, name, kind, data, persistent_buffer
+    )
+    excluded_keys = {
+        "val",
+        "tensor_meta",
+        "spec",
+        "input_qparams",
+        "output_qparams",
+        "quantization_annotation",
+        "is_input",
+        TosaSpecialDtype.meta_key(),
+    }
+    for key, value in from_node.meta.items():
+        if key not in excluded_keys:
+            placeholder.meta.setdefault(key, value)
+    return placeholder
 
 
 def create_node(
