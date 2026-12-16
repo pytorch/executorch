@@ -6,6 +6,7 @@
 
 import io
 import math
+import os
 import subprocess
 import sys
 
@@ -42,11 +43,12 @@ def test_from_exportable_matches_portable_dequantize(use_per_tensor_scale):
 
 def test_importing_the_backend_leaves_cuda_uninitialized():
     """A process that imports the CUDA backend can still fork CUDA workers.
-    Without a GPU, any device query made at import fails instead."""
-    from executorch.export.utils import is_fbcode
-
-    if is_fbcode():
+    With no visible GPU, any device query made at import fails instead."""
+    if not hasattr(torch.version, "git_version"):
         pytest.skip("a Buck test's child interpreter cannot import executorch")
+    if torch.version.hip is not None:
+        pytest.skip("the CUDA backend's NVFP4 kernels are NVIDIA-only")
+    pytest.importorskip("triton")
     script = (
         "import torch\n"
         "if not torch.cuda.is_available():\n"
@@ -58,7 +60,10 @@ def test_importing_the_backend_leaves_cuda_uninitialized():
         "assert not torch.cuda.is_initialized()\n"
     )
     result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
     )
     assert result.returncode == 0, result.stderr[-4000:]
 
