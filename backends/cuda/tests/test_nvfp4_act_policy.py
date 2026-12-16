@@ -8,13 +8,18 @@ class, row count and environment, and the same-precision tuning stays."""
 
 import operator
 
-import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
-
 import pytest
 import torch
 import torch.nn.functional as F
+from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
+from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
+    nvfp4_gated_linear,
+    nvfp4_policy,
+)
 from executorch.backends.cuda.tests.nvfp4_test_utils import shards
 from executorch.backends.cuda.triton.kernels import (
+    nvfp4_gated_gemm,
     nvfp4_output,
     nvfp4_quantized_gemm as kernels,
 )
@@ -44,13 +49,19 @@ def default_policy(monkeypatch):
 
 
 class Linears(torch.nn.Module):
-    """A linear per activation dtype, applied to every input (BF16 and FP32,
-    several row counts)."""
+    """A linear and a gated projection per activation dtype, applied to every
+    input (BF16 and FP32, several row counts)."""
 
     def __init__(self):
         super().__init__()
-        nvfp4, _, bf16 = shards(256)
-        weights = {"nvfp4": nvfp4, "bf16": bf16.with_act_dtype("bf16")}
+        nvfp4, up, bf16 = shards(256)
+        gate_up = CudaNVFP4Tensor.fuse_along_output([nvfp4, up])
+        weights = {
+            "nvfp4": nvfp4,
+            "bf16": bf16.with_act_dtype("bf16"),
+            "gated_nvfp4": gate_up,
+            "gated_bf16": gate_up.with_act_dtype("bf16"),
+        }
         self.weights = torch.nn.ParameterDict(
             {
                 name: torch.nn.Parameter(w, requires_grad=False)
@@ -59,7 +70,14 @@ class Linears(torch.nn.Module):
         )
 
     def forward(self, xs):
-        return [F.linear(x, w) for x in xs for w in self.weights.values()]
+        outs = []
+        for x in xs:
+            for name, w in self.weights.items():
+                if name.startswith("gated"):
+                    outs.append(nvfp4_gated_linear(x, w, *nvfp4_policy()))
+                else:
+                    outs.append(F.linear(x, w))
+        return outs
 
 
 def source(node):
@@ -107,6 +125,9 @@ def check_provenance(exported, acts):
                     if op == "nvfp4_dequant":
                         frontier.append(user)
                         continue
+                    if op == "nvfp4_silu_mul":
+                        # SiLU-gating of a gated linear's FP32 output.
+                        continue
                     assert op.startswith(f"nvfp4_{act}_"), where
                     consumers += 1
                 elif target in DENSE:
@@ -118,7 +139,9 @@ def check_provenance(exported, acts):
 
 
 def export(native, dynamic, monkeypatch):
-    monkeypatch.setattr(kernels, "_has_native_fp4_conversion", lambda: native)
+    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
+    for module in (kernels, nvfp4_gated_gemm):
+        monkeypatch.setattr(module, "_has_native_fp4_conversion", lambda: native)
     model = Linears().eval()
     acts = {f"weights.{n}": w.act_dtype for n, w in model.weights.items()}
     rows = DYNAMIC_ROWS if dynamic else STATIC_ROWS
