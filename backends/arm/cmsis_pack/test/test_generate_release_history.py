@@ -41,6 +41,12 @@ _RELEASES = [
     _release("v1.3.0", "2026-05-01T10:00:00Z", ["executorch-1.3.0.whl"]),
     # Pack without pdsc -> excluded (broken upload).
     _release("v1.3.1", "2026-06-01T10:00:00Z", ["PyTorch.ExecuTorch.1.3.1.pack"]),
+    # Pack with an unrelated PDSC -> excluded.
+    _release(
+        "v1.3.2",
+        "2026-06-02T10:00:00Z",
+        ["Other.Pack.pdsc", "PyTorch.ExecuTorch.1.3.2.pack"],
+    ),
     # Draft with both assets -> excluded.
     _release(
         "v1.5.0",

@@ -218,6 +218,6 @@ python3 backends/arm/cmsis_pack/test/validate_pack.py path/to/PyTorch.ExecuTorch
 
 ## Dependencies
 
-- ARM::CMSIS
-- ARM::CMSIS-NN (for CMSIS-NN optimized operators)
-- ARM::CMSIS-Ethos-U (for Ethos-U backend)
+- ARM::CMSIS 6.x and ARM::CMSIS-NN 8.x (minimum 8.1.0) are required.
+- Select `ARM::CMSIS:NN Lib` when using operators that call CMSIS-NN.
+- ARM::CMSIS-Ethos-U is required when using the Ethos-U backend.

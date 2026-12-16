@@ -99,7 +99,7 @@ def fetch_releases(repo: str, token: str | None, timeout: float) -> list[dict]:
 
 
 def pack_releases(releases: list[dict], exclude_version: str | None) -> list[dict]:
-    """Filter to published releases carrying a .pdsc and a pack asset.
+    """Filter to published releases carrying both ExecuTorch pack assets.
 
     Returns one dict per pack release older than ``exclude_version`` (all of
     them when it is None): version, date, tag, url; newest version first.
@@ -111,7 +111,7 @@ def pack_releases(releases: list[dict], exclude_version: str | None) -> list[dic
         if release.get("draft"):
             continue
         assets = release.get("assets") or []
-        has_pdsc = any(a["name"].endswith(".pdsc") for a in assets)
+        has_pdsc = any(a["name"] == "PyTorch.ExecuTorch.pdsc" for a in assets)
         pack_assets = [a for a in assets if _PACK_ASSET_RE.match(a["name"])]
         if not has_pdsc or not pack_assets:
             continue

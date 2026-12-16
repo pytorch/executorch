@@ -30,10 +30,9 @@ walks through choosing a target board or device and adding software components f
 In addition to the toolkit you need:
 
 - **CMSIS-Toolbox 2.14.1 or later** — provides `cpackget`, `csolution` and `cbuild`.
-- **`ARM::CMSIS` 6.x** — the pack's only declared hard dependency.
+- **`ARM::CMSIS` 6.x** and **`ARM::CMSIS-NN` 8.x (minimum 8.1.0)** are required.
 - **A device family pack (DFP) for your target** — `ARM::Cortex_DFP` covers the generic
   Cortex-M devices.
-- **`ARM::CMSIS-NN`** — only when selecting CMSIS-NN accelerated operators.
 - **`ARM::CMSIS-Ethos-U`** — only when selecting the Ethos-U delegate.
 
 Components are gated on the processor core rather than on a specific device, and accept
@@ -252,11 +251,11 @@ abbreviated depthwise/transpose convolution names. The experimental explicit-lay
 counterparts.
 
 All of them except `quantize_per_tensor` and `dequantize_per_tensor` call into CMSIS-NN, so
-they additionally require the `ARM::CMSIS-NN` pack and its `ARM::CMSIS:NN Lib` component:
+select the `ARM::CMSIS:NN Lib` component when using those operators:
 
 ```yaml
   packs:
-    - pack: ARM::CMSIS-NN
+    - pack: ARM::CMSIS-NN@^8.1.0
 
   components:
     - component: ARM::CMSIS:NN Lib
@@ -264,19 +263,8 @@ they additionally require the `ARM::CMSIS-NN` pack and its `ARM::CMSIS:NN Lib` c
     - component: Machine Learning:ExecuTorch Operators:Cortex-M quantized_linear
 ```
 
-:::{note}
-`ARM::CMSIS-NN` 8.0.0 does not compile in its default configuration for cores with Helium
-floating point (Cortex-M55, Cortex-M85): its element-wise float sources fail with
-`implicit declaration of function 'arm_nn_clamp_mve_f32'`. Until a fixed release is
-available, add to the `*.csolution.yml` or `*.cproject.yml` of any project that selects
-CMSIS-NN accelerated operators on such a core:
-
-```yaml
-  define:
-    - ARM_NN_ENABLE_F32: 1
-    - ARM_NN_ENABLE_F16: 1
-```
-:::
+With CMSIS-NN 8.1.0, the Cortex-M55 and Cortex-M85 test projects build
+without setting `ARM_NN_ENABLE_F32` or `ARM_NN_ENABLE_F16`.
 
 Selecting one without `ARM::CMSIS:NN Lib` fails component resolution during
 `csolution convert`, not at link time.

@@ -103,26 +103,12 @@ behaviour (`isinf`, `isnan`, `gelu`).
 
 ## Dependencies
 
-- ARM::CMSIS (core headers)
-- ARM::CMSIS-NN (for the `Cortex-M <op>` CMSIS-NN accelerated operators)
-- ARM::CMSIS-Ethos-U (for Ethos-U backend)
+- ARM::CMSIS 6.x and ARM::CMSIS-NN 8.x (minimum 8.1.0) are required.
+- Select `ARM::CMSIS:NN Lib` when using operators that call CMSIS-NN.
+- ARM::CMSIS-Ethos-U is required when using the Ethos-U backend.
 
-### CMSIS-NN 8.0.0 on Cortex-M55 and Cortex-M85
-
-The `ARM::CMSIS-NN` 8.0.0 pack does not compile in its default
-configuration for cores with Helium floating-point support (MVE-F), such
-as Cortex-M55 and Cortex-M85. Four of its element-wise sources fail with
-`implicit declaration of function 'arm_nn_clamp_mve_f32'` (or `..._f16`).
-
-Until a fixed CMSIS-NN release is available, enable CMSIS-NN's float
-support in any project that selects the Cortex-M operators on such a core:
-
-```yaml
-# in the *.csolution.yml or *.cproject.yml
-define:
-  - ARM_NN_ENABLE_F32: 1
-  - ARM_NN_ENABLE_F16: 1
-```
+With CMSIS-NN 8.1.0, the Cortex-M55 and Cortex-M85 test projects build
+without setting `ARM_NN_ENABLE_F32` or `ARM_NN_ENABLE_F16`.
 
 ## Resources
 
