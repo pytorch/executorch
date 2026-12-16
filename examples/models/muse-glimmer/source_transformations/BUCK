@@ -21,6 +21,7 @@ fbcode_target(
     srcs = [
         "cuda.py",
         "nvfp4.py",
+        "nvfp4_kv.py",
     ],
     _is_external_target = True,
     base_module = "executorch.examples.models.muse_glimmer.source_transformations",
