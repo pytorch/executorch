@@ -368,9 +368,7 @@ def sorted_rows(logits, params, top_k_then_top_p):
     logits = logits.float()
     coin = params[:, 3:4]
     probabilities = _probabilities(logits, params)
-    full = torch.sum(_cumsum(probabilities) <= coin, -1).clamp(
-        max=logits.shape[-1] - 1
-    )
+    full = torch.sum(_cumsum(probabilities) <= coin, -1).clamp(max=logits.shape[-1] - 1)
     top_p, top_k = params[:, 1], params[:, 2]
     use_top_k = (top_k > 0) & (top_k < logits.shape[-1])
     use_top_p = (top_p > 0) & (top_p < 1)
@@ -436,13 +434,16 @@ class SortFreeTest(unittest.TestCase):
             together = sample_rows(logits, params, top_k_then_top_p=top_k_then_top_p)
             alone = [
                 sample_rows(
-                    logits[i : i + 1], params[i : i + 1], top_k_then_top_p=top_k_then_top_p
+                    logits[i : i + 1],
+                    params[i : i + 1],
+                    top_k_then_top_p=top_k_then_top_p,
                 ).item()
                 for i in range(len(rows))
             ]
             self.assertEqual(together.tolist(), alone)
             self.assertEqual(
-                together.tolist(), sorted_rows(logits, params, top_k_then_top_p).tolist()
+                together.tolist(),
+                sorted_rows(logits, params, top_k_then_top_p).tolist(),
             )
 
 
