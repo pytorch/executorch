@@ -13,6 +13,7 @@ from executorch.extension.llm.batching.sampler import (
     BatchSampler,
     NUM_PARAMS,
     sample_rows,
+    sampling_probabilities,
 )
 
 
@@ -54,6 +55,27 @@ def host_sample(logits, temperature, top_p, top_k, coin):
         if r < cdf:
             return index
     return int(order[last])
+
+
+def top_k_then_top_p_reference(logits, temperature, top_p, top_k):
+    """Top-k, then the smallest prefix of the renormalized top-k distribution
+    whose mass reaches top_p. Returns the kept token ids, most probable first,
+    and the float64 ``[V]`` distribution over them."""
+    vocab = logits.numel()
+    logits = logits.double()
+    order = torch.sort(logits, descending=True, stable=True).indices
+    if 0 < top_k < vocab:
+        order = order[:top_k]
+    weights = torch.exp((logits[order] - logits.max()) / temperature)
+    if 0 < top_p < 1:
+        kept, mass = 0, 0.0
+        while kept < len(order) and mass < top_p * float(weights.sum()):
+            mass += float(weights[kept])
+            kept += 1
+        order, weights = order[:kept], weights[:kept]
+    distribution = torch.zeros(vocab, dtype=torch.float64)
+    distribution[order] = weights / weights.sum()
+    return order.tolist(), distribution
 
 
 def params_of(rows):
@@ -166,6 +188,175 @@ class ArgmaxTest(unittest.TestCase):
         logits = argmax_edge_cases(5000)
         for rows in (logits, logits[5:6]):
             self.assertTrue(torch.equal(compiled(rows), torch.argmax(rows, dim=-1)))
+
+
+class TopKThenTopPTest(unittest.TestCase):
+    """``top_k_then_top_p``: top-p over the renormalized top-k distribution."""
+
+    # Sampling settings typical of a model card, and temperatures around it.
+    TEMPERATURE, TOP_P, TOP_K = 1.0, 0.95, 64
+    TEMPERATURES = (0.7, 1.0, 1.3)
+
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+        self.logits = torch.randn(4, 256) * 3
+
+    def uniform_params(self, temperature, top_p, top_k, coin=0.5):
+        rows = self.logits.shape[0]
+        return params_of([[temperature, top_p, top_k, coin]] * rows)
+
+    def test_model_card_distribution_is_top_k_then_nucleus(self) -> None:
+        for temperature in self.TEMPERATURES:
+            params = self.uniform_params(temperature, self.TOP_P, self.TOP_K)
+            got = sampling_probabilities(self.logits, params, top_k_then_top_p=True)
+            for row, logits in enumerate(self.logits):
+                kept, want = top_k_then_top_p_reference(
+                    logits, temperature, self.TOP_P, self.TOP_K
+                )
+                self.assertLess(len(kept), self.TOP_K, temperature)
+                support = torch.nonzero(got[row]).flatten().tolist()
+                self.assertEqual(support, sorted(kept), temperature)
+                torch.testing.assert_close(got[row].double(), want, atol=1e-6, rtol=0)
+            # The default policy ignores top-p when top-k is set.
+            default = sampling_probabilities(self.logits, params)
+            self.assertEqual((default > 0).sum(dim=-1).tolist(), [self.TOP_K] * 4)
+
+    def test_model_card_draws_follow_the_distribution(self) -> None:
+        # Kept tokens are drawn most probable first: coin c picks the first
+        # whose cumulative probability exceeds c.
+        for temperature in self.TEMPERATURES:
+            for coin in (0.0, 0.1, 0.37, 0.5, 0.83, 0.97, 0.9999):
+                params = self.uniform_params(temperature, self.TOP_P, self.TOP_K, coin)
+                got = sample_rows(self.logits, params, top_k_then_top_p=True)
+                want = []
+                for logits in self.logits:
+                    kept, distribution = top_k_then_top_p_reference(
+                        logits, temperature, self.TOP_P, self.TOP_K
+                    )
+                    passed = int((torch.cumsum(distribution[kept], 0) <= coin).sum())
+                    want.append(kept[min(passed, len(kept) - 1)])
+                self.assertEqual(got.tolist(), want, (temperature, coin))
+
+    def test_temperature_applies_before_the_cuts(self) -> None:
+        # At temperature 1 the nucleus of [.5, .3, .15, .05] for p = 0.75 is
+        # tokens 0 and 1. Temperature 2 flattens the distribution first, so
+        # token 2 joins: cutting at temperature 1 would keep only two tokens.
+        logits = torch.log(torch.tensor([[0.5, 0.3, 0.15, 0.05, 0.001]]))
+        kept, want = top_k_then_top_p_reference(logits[0], 2.0, 0.75, 4)
+        self.assertEqual(kept, [0, 1, 2])
+        self.assertEqual(top_k_then_top_p_reference(logits[0], 1.0, 0.75, 4)[0], [0, 1])
+        got = sampling_probabilities(
+            logits, params_of([[2.0, 0.75, 4, 0.0]]), top_k_then_top_p=True
+        )
+        torch.testing.assert_close(got[0].double(), want, atol=1e-6, rtol=0)
+        tokens = [
+            sample_rows(
+                logits, params_of([[2.0, 0.75, 4, coin]]), top_k_then_top_p=True
+            ).item()
+            for coin in (0.1, 0.6, 0.95)
+        ]
+        self.assertEqual(tokens, [0, 1, 2])
+
+    def test_nucleus_boundary_is_exclusive(self) -> None:
+        # 128 equal logits: top-64 leaves 1/64 each, so the first 32 tokens
+        # reach top_p = 0.5 exactly and the 33rd is dropped. An inclusive
+        # cutoff would keep 33; top-p over the untruncated distribution, 64.
+        logits = torch.zeros(1, 128)
+
+        def params(coin):
+            return params_of([[self.TEMPERATURE, 0.5, self.TOP_K, coin]])
+
+        want = torch.zeros(1, 128)
+        want[0, :32] = 1.0 / 32
+        got = sampling_probabilities(logits, params(0.0), top_k_then_top_p=True)
+        self.assertTrue(torch.equal(got, want))
+        tokens = [
+            sample_rows(logits, params(coin), top_k_then_top_p=True).item()
+            for coin in (0.0, 0.5, 0.999999)
+        ]
+        self.assertEqual(tokens, [0, 16, 31])
+
+    def test_top_k_at_least_vocab_is_top_p_only(self) -> None:
+        for temperature in self.TEMPERATURES:
+            top_p_only = sampling_probabilities(
+                self.logits,
+                self.uniform_params(temperature, self.TOP_P, 0),
+                top_k_then_top_p=True,
+            )
+            for row, logits in enumerate(self.logits):
+                kept, _ = top_k_then_top_p_reference(logits, temperature, self.TOP_P, 0)
+                support = torch.nonzero(top_p_only[row]).flatten().tolist()
+                self.assertEqual(support, sorted(kept))
+            for top_k in (256, 1000):
+                got = sampling_probabilities(
+                    self.logits,
+                    self.uniform_params(temperature, self.TOP_P, top_k),
+                    top_k_then_top_p=True,
+                )
+                self.assertTrue(torch.equal(got, top_p_only), (temperature, top_k))
+
+    def test_top_k_one_is_argmax(self) -> None:
+        argmax = torch.argmax(self.logits, dim=-1)
+        for temperature in self.TEMPERATURES:
+            for coin in (0.0, 0.5, 0.9999):
+                params = self.uniform_params(temperature, self.TOP_P, 1, coin)
+                self.assertTrue(
+                    torch.equal(
+                        sample_rows(self.logits, params, top_k_then_top_p=True),
+                        argmax,
+                    )
+                )
+            self.assertTrue(
+                torch.equal(
+                    sampling_probabilities(
+                        self.logits,
+                        self.uniform_params(temperature, self.TOP_P, 1),
+                        top_k_then_top_p=True,
+                    ),
+                    torch.nn.functional.one_hot(argmax, 256).float(),
+                )
+            )
+
+    def test_single_cut_rows_sample_as_by_default(self) -> None:
+        policies = [[0.9, 1.0, 0], [0.9, 1.0, 3], [0.6, 0.8, 0], [1.3, 0.95, 0]]
+        for coin in (0.05, 0.5, 0.95):
+            params = params_of([policy + [coin] for policy in policies])
+            self.assertEqual(
+                sample_rows(self.logits, params, top_k_then_top_p=True).tolist(),
+                sample_rows(self.logits, params).tolist(),
+            )
+
+    def test_greedy_is_unchanged(self) -> None:
+        logits = torch.cat([self.logits, self.logits.bfloat16().float()])
+        params = params_of([[0.0, self.TOP_P, self.TOP_K, 0.5]] * logits.shape[0])
+        argmax = torch.argmax(logits, dim=-1)
+        self.assertTrue(torch.equal(sample_rows(logits, params), argmax))
+        self.assertTrue(
+            torch.equal(sample_rows(logits, params, top_k_then_top_p=True), argmax)
+        )
+        self.assertTrue(
+            torch.equal(
+                sampling_probabilities(logits, params, top_k_then_top_p=True),
+                torch.nn.functional.one_hot(argmax, 256).float(),
+            )
+        )
+
+    def test_exports_with_dynamic_rows(self) -> None:
+        rows = torch.export.Dim("rows", min=1, max=64)
+        params = self.uniform_params(self.TEMPERATURE, self.TOP_P, self.TOP_K, 0.4)
+        sampler = torch.export.export(
+            BatchSampler(top_k_then_top_p=True),
+            (self.logits, params),
+            dynamic_shapes=({0: rows}, {0: rows}),
+            strict=True,
+        )
+        for count in (1, 4):
+            self.assertEqual(
+                sampler.module()(self.logits[:count], params[:count]).tolist(),
+                sample_rows(
+                    self.logits[:count], params[:count], top_k_then_top_p=True
+                ).tolist(),
+            )
 
 
 class ExportTest(unittest.TestCase):
