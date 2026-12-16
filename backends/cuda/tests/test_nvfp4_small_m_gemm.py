@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 """NVFP4 linears for small M (2..16): per-activation-dtype bucket families."""
 
+import functools
 from unittest import mock
 
 import pytest
@@ -14,7 +15,12 @@ from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.quantize_op_dispatch._gemm_family_dispatch import (
     select_bucket,
 )
-from executorch.backends.cuda.tests.nvfp4_test_utils import sweep
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    folded_activations,
+    overflow_case,
+    single_product_case,
+    sweep,
+)
 from executorch.backends.cuda.triton.kernels import nvfp4_small_m_gemm as small_m
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import nvfp4_act_qdq
 
@@ -77,6 +83,13 @@ def nvfp4_reference(x, q, s, pts, act_scale=None):
     return (y.double() @ w.T) * g.double()[:, None]
 
 
+def emulated_reference(x, q, s, pts, act_scale=None):
+    """A fake-quantized reference, as the emulated NVFP4 buckets compute: the
+    folded BF16 activations times ``dequantize()``'s BF16 weights, in FP64."""
+    w = CudaNVFP4Tensor(q, s, pts).dequantize(torch.bfloat16).double()
+    return folded_activations(x, act_scale).double() @ w.T
+
+
 def relative_error(actual, expected):
     return float((actual.float() - expected).abs().max() / expected.abs().max())
 
@@ -126,7 +139,9 @@ def test_rows_and_w4a16_match_reference(m, pts_kind, dtype):
         for name, y in (("rows", rows), ("w4a16", w4a16)):
             assert y.shape == (m, n) and y.dtype == x.dtype
             assert relative_error(y, expected) < 1e-2, (name, split)
-        # With quantize-dequantized activations and their row scales.
+        # The launchers' optional row scale on quantize-dequantized
+        # activations, applied once in the FP32 epilogue or reducer (the
+        # NVFP4 bucket ops fold it into the activations instead).
         a, g = nvfp4_act_qdq(x)
         nvfp4 = nvfp4_reference(x, q, s, pts)
         rows = small_m.launch_rows(bucket, a, q, s, pts, unit, split, g)
@@ -230,9 +245,12 @@ def test_bucket_op_matches_reference(m, act, emulated, monkeypatch):
     assert bucket == next(b for b in small_m.SMALL_M_BUCKETS if m <= b)
     # Outside autotuning the op runs its first candidate without split-K.
     y = FAMILIES[act].op(bucket)(*op_args(act, x, q, s, pts))
-    expected = (
-        nvfp4_reference(x, q, s, pts) if act == "nvfp4" else reference(x, q, s, pts)
-    )
+    if act == "bf16":
+        expected = reference(x, q, s, pts)
+    elif emulated:
+        expected = emulated_reference(x, q, s, pts)
+    else:
+        expected = nvfp4_reference(x, q, s, pts)
     assert relative_error(y, expected) < 1e-2
 
 
@@ -286,10 +304,37 @@ def test_bucket_op_autotunes_same_precision_candidates(act, emulated, monkeypatc
         (pick,) = [p for p in stats.picks if p.param == "mode_split"]
         modes = {c // small_m._MODE_STRIDE for c in pick.times_us}
         assert modes == set(small_m._MODE_IDS.values())
-    expected = (
-        nvfp4_reference(x, q, s, pts) if act == "nvfp4" else reference(x, q, s, pts)
-    )
+    if act == "bf16":
+        expected = reference(x, q, s, pts)
+    elif native:
+        expected = nvfp4_reference(x, q, s, pts)
+    else:
+        expected = emulated_reference(x, q, s, pts)
     assert relative_error(y, expected) < 1e-2
+
+
+@pytest.mark.parametrize("case", [single_product_case, overflow_case])
+@pytest.mark.parametrize("split", [1, 2])
+@pytest.mark.parametrize("candidate,m", [("w4a16", 3), ("rows", 3), ("w4a16", 16)])
+def test_emulated_bucket_folds_the_row_scale_into_the_activations(
+    candidate, m, split, case, monkeypatch
+):
+    # Bit for bit F.linear on independently materialized BF16 operands (the
+    # folded reference activations, dequantize()'s BF16 weights) on each
+    # candidate: a single nonzero product (0.16015625, not 0.1611328125) and
+    # finite operands whose deferred row scale would overflow FP32 (2**120).
+    monkeypatch.setattr(small_m, "_has_native_fp4_conversion", lambda: False)
+    mode_split = small_m._MODE_IDS[candidate] * small_m._MODE_STRIDE + split
+    launch = functools.partial(small_m._launch_impl, mode_split=mode_split)
+    monkeypatch.setattr(small_m, "_launch", launch)
+    w, x, value = case(m)
+    bucket = next(b for b in small_m.SMALL_M_BUCKETS if m <= b)
+    args = op_args("nvfp4", x, w.qdata, w.scale, w.per_tensor_scale)
+    args = (*args[:-2], w.global_scale, None)
+    y = FAMILIES["nvfp4"].op(bucket)(*args)
+    expected = F.linear(folded_activations(x), w.dequantize(torch.bfloat16))
+    assert torch.equal(y, expected)
+    assert (y[:, 0] == value).all()
 
 
 @pytest.mark.parametrize("act", ["bf16", "nvfp4"])
