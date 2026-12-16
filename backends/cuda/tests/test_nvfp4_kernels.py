@@ -43,6 +43,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def default_policy(monkeypatch):
+    monkeypatch.delenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", raising=False)
+
+
 @pytest.mark.parametrize(
     "m,n,k", [(1, 71, 192), (2, 97, 80), (4, 65, 256), (16, 71, 192), (37, 97, 80)]
 )
@@ -271,6 +276,64 @@ def test_w4a4_unbounded_dynamic_m_tunes_only_split_1():
         nvfp4_nvfp4_gemm(x, *args)
     (pick,) = [pick for pick in stats.picks if pick.param == "split_k"]
     assert pick.choice == 1 and set(pick.times_us) == {1}
+
+
+def test_embedding_bias_dispatch(monkeypatch):
+    import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
+
+    w = weight(97, 192)
+    ids = torch.tensor([[1, 3, 2, 1], [96, 0, 51, 72]], device="cuda")
+    expected = w.dequantize()[ids]
+    for actual in (
+        torch.nn.functional.embedding(ids, w),
+        torch.ops.aten.embedding.default(w, ids),
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    w = w.with_act_dtype("bf16")
+    x = torch.randn(2, 3, 192, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(97, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(
+        torch.nn.functional.linear(x, w, bias),
+        torch.nn.functional.linear(x, w.dequantize(), bias),
+        rtol=0.03,
+        atol=0.02,
+    )
+
+
+def test_fp32_prefill_output_policy(monkeypatch):
+    import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
+
+    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32")
+    w = weight(97, 192).with_act_dtype("bf16")
+    for dtype in (torch.bfloat16, torch.float32):
+        x = torch.randn(17, 192, device="cuda", dtype=dtype)
+        out = torch.nn.functional.linear(x, w)
+        assert out.dtype == torch.float32
+        mma = x.bfloat16().float() @ w.dequantize().float().T
+        torch.testing.assert_close(out, mma, rtol=0.01, atol=0.01)
+    # Decode (M statically <= 4) keeps the activation dtype.
+    x = torch.randn(2, 192, device="cuda", dtype=torch.bfloat16)
+    assert torch.nn.functional.linear(x, w).dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("output", ["input", "fp32"])
+@pytest.mark.parametrize("rows", [1, 3, 5, 64, 200])
+def test_fp32_input_of_bf16_weight_keeps_fp32_result_bits(rows, output, monkeypatch):
+    # [1, 2**-8] and the weights (1, 1) are exact in BF16, so the BF16
+    # operands lose nothing; only a BF16 store would round 1 + 2**-8 to 1.
+    import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
+
+    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", output)
+    q = torch.zeros(16, 96, device="cuda", dtype=torch.uint8)
+    q[0, 0] = 0x22
+    s = torch.full((16, 12), 0x38, device="cuda", dtype=torch.uint8)
+    w = CudaNVFP4Tensor(q, s, torch.ones(1, device="cuda"), act_dtype="bf16")
+    x = torch.zeros(rows, 192, device="cuda")
+    x[:, 0], x[:, 1] = 1, 2**-8
+    out = torch.nn.functional.linear(x, w)
+    assert out.dtype == torch.float32
+    assert out[:, 0].tolist() == [1.00390625] * rows
+    assert out[:, 1:].abs().max().item() == 0
 
 
 @pytest.mark.parametrize("split_k", sweep([1, 2, 4, 8, 16, 32], [4, 32]))
@@ -694,17 +757,6 @@ def test_quantizer_infinities(software, monkeypatch):
             codes[:, 3] = 0
             codes[:, 20] = 0
             assert (codes == 0).all()
-
-
-def test_embedding():
-    w = weight(97, 192)
-    ids = torch.tensor([[1, 3, 2, 1], [96, 0, 51, 72]], device="cuda")
-    torch.testing.assert_close(
-        nvfp4_embedding(ids, w.qdata, w.scale, w.per_tensor_scale, w.dtype),
-        w.dequantize()[ids],
-        rtol=0,
-        atol=0,
-    )
 
 
 def test_embedding_non_contiguous_ids():

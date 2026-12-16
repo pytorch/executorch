@@ -5,6 +5,7 @@
 import os
 
 import torch
+import torch.nn.functional as F
 from executorch.backends.cuda.nvfp4_tensor import (
     CudaNVFP4Tensor,
     nvfp4_quantize_activation_reference,
@@ -169,3 +170,52 @@ def overflow_case(rows, device="cuda"):
     gs = torch.tensor([2688 * 2.0**-112], device=device)
     w = CudaNVFP4Tensor(q, s, torch.ones_like(gs) / gs, global_scale=gs)
     return w, x, 2.0**120
+
+
+class PackedLinear(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(42)
+        q = torch.randint(0, 256, (96, 96), dtype=torch.uint8)
+        s = torch.full((96, 12), 0.0625).to(torch.float8_e4m3fn).view(torch.uint8)
+        self.register_buffer("weight", CudaNVFP4Tensor(q, s, torch.tensor(0.25)))
+        self.register_buffer("bias", torch.randn(96, dtype=torch.bfloat16))
+
+    def forward(self, x):
+        return F.linear(x, self.weight, self.bias)
+
+
+def nvfp4_activation_oracle(x, w, static=None, decode=False):
+    """``x @ w.T`` in FP64, before the output rounding, as an NVFP4-activation
+    op computes it on this GPU. With native FP4, and on the dp4a decode GEMV,
+    the quantizer's E2M1 x E4M3 activations times the row global scale; every
+    other emulated route (tile, small-M buckets, dequant + matmul, the
+    dequantizing GEMV) consumes a fake-quantized reference's BF16 activations,
+    the row global scale folded in, times ``dequantize()``'s BF16 weights.
+    ``decode``: the linear runs ``nvfp4_nvfp4_decode`` (on 4-byte aligned
+    weights)."""
+    import importlib.util
+
+    from executorch.backends.cuda.nvfp4_tensor import (
+        nvfp4_folded_activation_reference,
+        nvfp4_quantize_activation_reference,
+    )
+    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+        _has_native_fp4_conversion,
+    )
+
+    dp4a = (
+        decode
+        and torch.version.hip is None
+        and importlib.util.find_spec(
+            "executorch.backends.cuda.triton.kernels.nvfp4_dp4a_gemv"
+        )
+        is not None
+    )
+    if _has_native_fp4_conversion() or dp4a:
+        q, s, g = nvfp4_quantize_activation_reference(x, static)
+        one = torch.ones(1, dtype=torch.float32, device=x.device)
+        codes = CudaNVFP4Tensor(q, s, one, orig_dtype=torch.float64).dequantize()
+        return (codes * g.double().reshape(-1, 1)) @ w.dequantize(torch.float64).T
+    a = nvfp4_folded_activation_reference(x, static).double()
+    return a @ w.dequantize(torch.bfloat16).double().T
