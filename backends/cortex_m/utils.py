@@ -6,7 +6,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
-from typing import Any, Callable, TypeGuard
+from typing import Any, Callable, Sequence, TypeGuard
 
 import torch
 
@@ -351,6 +351,46 @@ def quantize_multiplier_aot(scale: float) -> tuple[int, int]:
         torch.iinfo(torch.int32).min, min(torch.iinfo(torch.int32).max, q_fixed)
     )
     return multiplier, shift
+
+
+def pack_int4(values: torch.Tensor) -> torch.Tensor:
+    """Pack signed int4 values, low nibble first, into a flat int8 tensor."""
+    if values.dtype not in (
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    ):
+        raise ValueError("pack_int4: values must have an integer dtype")
+    values = values.flatten().to(torch.int32)
+    if values.numel() and (values.min() < -8 or values.max() > 7):
+        raise ValueError("pack_int4: values must be in the signed int4 range [-8, 7]")
+    nibbles = values & 0xF
+    if nibbles.numel() % 2:
+        nibbles = torch.cat((nibbles, nibbles.new_zeros(1)))
+    return (nibbles[0::2] | (nibbles[1::2] << 4)).to(torch.uint8).view(torch.int8)
+
+
+def unpack_int4(packed: torch.Tensor, shape: Sequence[int]) -> torch.Tensor:
+    """Unpack low-nibble-first signed int4 values to the requested shape."""
+    if not shape or any(dim <= 0 for dim in shape):
+        raise ValueError("unpack_int4: shape must contain positive dimensions")
+    num_values = math.prod(shape)
+    expected_size = (num_values + 1) // 2
+    if packed.dim() != 1 or packed.numel() != expected_size:
+        raise ValueError(
+            f"unpack_int4: expected {expected_size} packed bytes for shape "
+            f"{tuple(shape)}, got {packed.numel()} bytes"
+        )
+    if packed.dtype not in (torch.int8, torch.uint8):
+        raise ValueError("unpack_int4: packed weights must have int8 or uint8 dtype")
+    bytes_ = packed.contiguous().view(torch.uint8).to(torch.int16)
+    if num_values % 2 and int(bytes_[-1]) & 0xF0:
+        raise ValueError("unpack_int4: unused high nibble must be zero")
+    nibbles = torch.stack((bytes_ & 0xF, (bytes_ >> 4) & 0xF), dim=-1).flatten()
+    values = torch.where(nibbles >= 8, nibbles - 16, nibbles)[:num_values]
+    return values.reshape(shape).to(torch.int8)
 
 
 def cleanup_erased_nodes(graph_module: torch.fx.GraphModule):

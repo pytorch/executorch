@@ -24,6 +24,7 @@ from executorch.backends.cortex_m.target_config import CortexMTargetConfig
 from executorch.backends.cortex_m.utils import (
     is_foldable_alpha,
     minimum_maximum_meta_kernel,
+    pack_int4,
     quantize_multiplier_aot,
     quantize_val,
     SHIFT_INT8,
@@ -360,6 +361,45 @@ def _get_linear_replacement(
     bias_tensor = (
         get_param_tensor(exported_program, bias_node) if bias_node is not None else None
     )
+
+    if (
+        not weight_qparams.per_channel
+        and weight_qparams.dtype == torch.int8
+        and weight_qparams.qmin >= -8
+        and weight_qparams.qmax <= 7
+        and node.meta["input_qparams"][0].dtype == torch.int8
+        and node.meta["output_qparams"][0].dtype == torch.int8
+        and weights_tensor is not None
+        and weights_tensor.dtype == torch.int8
+        and weights_tensor.numel() > 0
+        and weights_tensor.min().item() >= -8
+        and weights_tensor.max().item() <= 7
+    ):
+        packed_weights = pack_int4(weights_tensor)
+        weight_shape = list(weights_tensor.shape)
+        with node.graph.inserting_after(weights):
+            packed_weights_arg = create_constant_placeholder(
+                exported_program,
+                node.graph,
+                node.name + "_weight_s4",
+                InputKind.PARAMETER,
+                packed_weights,
+            )
+        return DialectNodeSpec(
+            exir_ops.edge.cortex_m.quantized_linear_s4.default,
+            (
+                linear_args[0],
+                packed_weights_arg,
+                bias_node,
+                weight_shape,
+                -input_zp,
+                output_zp,
+                quantized_multipliers[0],
+                quantized_shifts[0],
+                output_max,
+                output_min,
+            ),
+        )
 
     if target_config.backend == cmsis_nn.Backend.MVE:
         kernel_sum_tensor = _compute_kernel_sum(
