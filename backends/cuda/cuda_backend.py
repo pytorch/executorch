@@ -38,6 +38,7 @@ from executorch.backends.cuda.cuda_weight_collector import (
 )
 from executorch.backends.cuda.passes import helion_cute
 from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
+from executorch.backends.cuda.passes.lower_nvfp4_kv import LowerNVFP4KVWritePass
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
     CheckOffGraphKVStepWidthPass,
     LowerOffGraphKVPass,
@@ -1850,6 +1851,7 @@ class CudaBackend(AotiBackend, BackendDetails):
             ReplaceInt64FloorDivWithFloatPass(),
             ReplaceFusedSdpaWithSdpaPass(),
             ReplaceMaskedCopyWithWherePass(),
+            LowerNVFP4KVWritePass(),
         ]
         layout = next(
             (
