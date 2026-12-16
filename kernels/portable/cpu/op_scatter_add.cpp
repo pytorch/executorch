@@ -7,6 +7,7 @@
  */
 
 #include <c10/util/irange.h>
+#include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
 #include <executorch/kernels/portable/cpu/util/index_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <cstring>
@@ -65,9 +66,6 @@ Tensor& scatter_add_out(
       InvalidArgument,
       out);
 
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(self, src, out), InvalidArgument, out);
-
   if (dim < 0) {
     dim += nonzero_dim(self);
   }
@@ -83,7 +81,11 @@ Tensor& scatter_add_out(
     const CTYPE* src_data = src.const_data_ptr<CTYPE>();
     CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-    memcpy(out_data, self_data, self.nbytes());
+    if (self.strides() == out.strides()) {
+      memcpy(out_data, self_data, self.nbytes());
+    } else {
+      _to_dim_order_copy_impl<CTYPE, CTYPE>(self, out);
+    }
 
     scatter_add_helper<CTYPE>(
         src_data, index_data, out_data, src, index, out, dim);

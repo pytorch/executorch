@@ -32,6 +32,19 @@ bool check_roll_args(
   return true;
 }
 
+size_t unshift_flat_ix(size_t ix, const Tensor& in, IntArrayRef dim_shifts) {
+  size_t ix_coord[kTensorDimensionLimit];
+  indexToCoordinate(in, ix, ix_coord);
+
+  size_t shifted_coord[kTensorDimensionLimit];
+  for (const auto d : c10::irange(in.dim())) {
+    shifted_coord[d] =
+        (ix_coord[d] + in.size(d) - dim_shifts[d] % in.size(d)) % in.size(d);
+  }
+
+  return coordinateToIndex(in, shifted_coord);
+}
+
 } // namespace
 
 Tensor& roll_out(
@@ -47,9 +60,6 @@ Tensor& roll_out(
 
   ET_KERNEL_CHECK(
       ctx, check_roll_args(in, shifts, dims, out), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(in, out), InvalidArgument, out);
 
   if (in.numel() == 0) {
     return out;
@@ -73,23 +83,20 @@ Tensor& roll_out(
     const CTYPE* in_data = in.const_data_ptr<CTYPE>();
     CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-    const bool out_is_default = executorch::runtime::is_contiguous_dim_order(
-        out.dim_order().data(), out.dim_order().size());
+    const bool out_is_default =
+        executorch::runtime::tensor_data_is_in_default_dim_order(out);
+    size_t out_strides[kTensorDimensionLimit];
+    executorch::runtime::memoizeTrailingDims(out, out_strides);
 
     for (const auto ix : c10::irange(out.numel())) {
-      // @lint-ignore CLANGTIDY facebook-hte-CArray
-      size_t coord[kTensorDimensionLimit];
-      indexToCoordinate(in, ix, coord);
-
-      // @lint-ignore CLANGTIDY facebook-hte-CArray
-      size_t shifted_coord[kTensorDimensionLimit];
-      for (const auto d : c10::irange(in.dim())) {
-        shifted_coord[d] =
-            (coord[d] + in.size(d) - dim_shifts[d] % in.size(d)) % in.size(d);
+      size_t out_ix = ix;
+      if (!out_is_default) {
+        size_t out_coord[kTensorDimensionLimit];
+        indexToCoordinate(out, ix, out_coord);
+        out_ix = executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
+            out, out_coord, out_strides);
       }
-
-      out_data[out_is_default ? ix : coordinateToIndex(out, coord)] =
-          in_data[coordinateToIndex(in, shifted_coord)];
+      out_data[out_ix] = in_data[unshift_flat_ix(ix, in, dim_shifts)];
     }
   });
 

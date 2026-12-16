@@ -21,6 +21,22 @@ bool check_flip_args(const Tensor& in, IntArrayRef dims, const Tensor& out) {
   return check_dim_list_is_valid(in, dims);
 }
 
+size_t unflip_flat_ix(size_t ix, const Tensor& in, ArrayRef<bool> flip_dim) {
+  size_t ix_coord[kTensorDimensionLimit];
+  indexToCoordinate(in, ix, ix_coord);
+
+  size_t unflip_coord[kTensorDimensionLimit];
+  for (const auto d : c10::irange(in.dim())) {
+    if (flip_dim[d]) {
+      unflip_coord[d] = in.size(d) - ix_coord[d] - 1;
+    } else {
+      unflip_coord[d] = ix_coord[d];
+    }
+  }
+
+  return coordinateToIndex(in, unflip_coord);
+}
+
 } // namespace
 
 Tensor& flip_out(
@@ -32,9 +48,6 @@ Tensor& flip_out(
 
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, in.sizes()) == Error::Ok, InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(in, out), InvalidArgument, out);
 
   ET_KERNEL_CHECK(ctx, check_flip_args(in, dims, out), InvalidArgument, out);
 
@@ -56,22 +69,20 @@ Tensor& flip_out(
     const CTYPE* in_data = in.const_data_ptr<CTYPE>();
     CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-    const bool out_is_default = executorch::runtime::is_contiguous_dim_order(
-        out.dim_order().data(), out.dim_order().size());
+    const bool out_is_default =
+        executorch::runtime::tensor_data_is_in_default_dim_order(out);
+    size_t out_strides[kTensorDimensionLimit];
+    executorch::runtime::memoizeTrailingDims(out, out_strides);
 
     for (const auto ix : c10::irange(in.numel())) {
-      // @lint-ignore CLANGTIDY facebook-hte-CArray
-      size_t coord[kTensorDimensionLimit];
-      indexToCoordinate(in, ix, coord);
-
-      // @lint-ignore CLANGTIDY facebook-hte-CArray
-      size_t src_coord[kTensorDimensionLimit];
-      for (const auto d : c10::irange(in.dim())) {
-        src_coord[d] = flip_dim[d] ? in.size(d) - coord[d] - 1 : coord[d];
+      size_t out_ix = ix;
+      if (!out_is_default) {
+        size_t out_coord[kTensorDimensionLimit];
+        indexToCoordinate(out, ix, out_coord);
+        out_ix = executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
+            out, out_coord, out_strides);
       }
-
-      out_data[out_is_default ? ix : coordinateToIndex(out, coord)] =
-          in_data[coordinateToIndex(in, src_coord)];
+      out_data[out_ix] = in_data[unflip_flat_ix(ix, in, flip_dim)];
     }
   });
 

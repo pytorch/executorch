@@ -694,47 +694,63 @@ TEST_F(OpScatterSrcOutTest, InvalidOneDimInputAndZeroDimIndex) {
 
 GENERATE_SCALAR_OVERFLOW_TESTS(OpScatterValueOutTest)
 
-TEST_F(OpScatterSrcOutTest, ChannelsLastMatchesContiguous) {
+TEST_F(OpScatterSrcOutTest, ChannelsLastAndMixedDimOrders) {
   TensorFactory<ScalarType::Long> tf_index;
   TensorFactory<ScalarType::Float> tf_data;
-
-  Tensor contiguous_in =
-      tf_data.make({1, 3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
-  // A non-uniform, multi-channel index, so channels-last reorders its storage.
-  // Each row is a permutation, so every element is written once.
-  Tensor contiguous_index =
-      tf_index.make({1, 3, 2, 2}, {1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0});
-  Tensor contiguous_src = tf_data.make(
-      {1, 3, 2, 2},
-      {101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112});
+  // The index covers 2 of the 3 columns, so the rest comes from self.
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor index = tf_index.make(
+      {2, 2, 2, 2}, {2, 0, 1, 2, 0, 1, 2, 1, 1, 0, 0, 2, 1, 2, 2, 0});
+  Tensor src = tf_data.make(
+      {2, 2, 2, 2},
+      {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65});
   Tensor expected = tf_data.make(
-      {1, 3, 2, 2},
-      {102, 101, 103, 104, 105, 106, 108, 107, 110, 109, 112, 111});
+      {2, 2, 2, 3}, {51, 1,  50, 3,  52, 53, 54, 55, 8,  9,  57, 56,
+                     59, 58, 14, 60, 16, 61, 18, 62, 63, 65, 22, 64});
 
-  Tensor self = tf_data.channels_last_like(contiguous_in);
-  Tensor index = tf_index.channels_last_like(contiguous_index);
-  Tensor src = tf_data.channels_last_like(contiguous_src);
-  Tensor out = tf_data.zeros_channels_last({1, 3, 2, 2});
-  op_scatter_src_out(self, 3, index, src, out);
-
-  EXPECT_TENSOR_CLOSE(out, tf_data.channels_last_like(expected));
+  for (const bool in_cl : {false, true}) {
+    for (const bool out_cl : {false, true}) {
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_src_out(
+          in_cl ? tf_data.channels_last_like(self) : self,
+          3,
+          in_cl ? tf_index.channels_last_like(index) : index,
+          in_cl ? tf_data.channels_last_like(src) : src,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected) : expected);
+    }
+  }
 }
 
-TEST_F(OpScatterValueOutTest, ChannelsLastMatchesContiguous) {
+TEST_F(OpScatterValueOutTest, ChannelsLastAndMixedDimOrders) {
   TensorFactory<ScalarType::Long> tf_index;
   TensorFactory<ScalarType::Float> tf_data;
+  // The index covers 2 of the 3 columns, so the rest comes from self.
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor index = tf_index.make(
+      {2, 2, 2, 2}, {2, 0, 1, 2, 0, 1, 2, 1, 1, 0, 0, 2, 1, 2, 2, 0});
+  Tensor expected = tf_data.make(
+      {2, 2, 2, 3}, {-1, 1,  -1, 3,  -1, -1, -1, -1, 8,  9,  -1, -1,
+                     -1, -1, 14, -1, 16, -1, 18, -1, -1, -1, 22, -1});
 
-  Tensor contiguous_in =
-      tf_data.make({1, 3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
-  // A non-uniform, multi-channel index, so channels-last reorders its storage.
-  Tensor contiguous_index = tf_index.make({1, 3, 2, 1}, {1, 0, 0, 0, 1, 1});
-  Tensor expected =
-      tf_data.make({1, 3, 2, 2}, {1, 99, 99, 4, 99, 6, 99, 8, 9, 99, 11, 99});
-
-  Tensor self = tf_data.channels_last_like(contiguous_in);
-  Tensor index = tf_index.channels_last_like(contiguous_index);
-  Tensor out = tf_data.zeros_channels_last({1, 3, 2, 2});
-  op_scatter_value_out(self, 3, index, 99.0, out);
-
-  EXPECT_TENSOR_CLOSE(out, tf_data.channels_last_like(expected));
+  for (const bool in_cl : {false, true}) {
+    for (const bool out_cl : {false, true}) {
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_value_out(
+          in_cl ? tf_data.channels_last_like(self) : self,
+          3,
+          in_cl ? tf_index.channels_last_like(index) : index,
+          -1,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected) : expected);
+    }
+  }
 }

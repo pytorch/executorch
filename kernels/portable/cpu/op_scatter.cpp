@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
+#include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
 #include <executorch/kernels/portable/cpu/util/index_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
@@ -36,7 +37,11 @@ void scatter_src_helper(
   const CTYPE* src_data = src.const_data_ptr<CTYPE>();
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-  memcpy(out_data, in_data, in.nbytes());
+  if (in.strides() == out.strides()) {
+    memcpy(out_data, in_data, in.nbytes());
+  } else {
+    _to_dim_order_copy_impl<CTYPE, CTYPE>(in, out);
+  }
 
   if (dim < 0) {
     dim += nonzero_dim(in);
@@ -76,7 +81,11 @@ void scatter_value_helper(
   const int64_t* index_data = index.const_data_ptr<int64_t>();
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-  memcpy(out_data, in_data, in.nbytes());
+  if (in.strides() == out.strides()) {
+    memcpy(out_data, in_data, in.nbytes());
+  } else {
+    _to_dim_order_copy_impl<CTYPE, CTYPE>(in, out);
+  }
 
   if (dim < 0) {
     dim += nonzero_dim(in);

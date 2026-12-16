@@ -77,34 +77,28 @@ TEST_F(OpRollOutTest, BoolTensor) {
   EXPECT_TENSOR_EQ(out, out_expected);
 }
 
-class OpRollOutDimOrderTest : public OperatorTest {
- protected:
-  Tensor& op_roll_out(
-      const Tensor& input,
-      ArrayRef<int64_t> shifts,
-      ArrayRef<int64_t> dims,
-      Tensor& out) {
-    return torch::executor::aten::roll_outf(context_, input, shifts, dims, out);
-  }
-};
-
-TEST_F(OpRollOutDimOrderTest, ChannelsLastMatchesContiguous) {
+TEST_F(OpRollOutTest, ChannelsLastAndMixedDimOrders) {
   TensorFactory<ScalarType::Float> tf;
-
-  Tensor contiguous_input =
-      tf.make({1, 3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+  Tensor input =
+      tf.make({2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                             12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
   Tensor expected =
-      tf.make({1, 3, 2, 2}, {9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8});
-  const std::vector<int64_t> shifts = {1};
-  const std::vector<int64_t> dims = {1};
+      tf.make({2, 2, 2, 3}, {7,  8,  6,  10, 11, 9,  1,  2,  0,  4,  5,  3,
+                             19, 20, 18, 22, 23, 21, 13, 14, 12, 16, 17, 15});
+  const std::vector<int64_t> shifts = {1, 2};
+  const std::vector<int64_t> dims = {1, 3};
 
-  Tensor input = tf.channels_last_like(contiguous_input);
-  Tensor out = tf.zeros_channels_last({1, 3, 2, 2});
-  op_roll_out(
-      input,
-      ArrayRef<int64_t>(shifts.data(), shifts.size()),
-      ArrayRef<int64_t>(dims.data(), dims.size()),
-      out);
-
-  EXPECT_TENSOR_CLOSE(out, tf.channels_last_like(expected));
+  for (const bool in_cl : {false, true}) {
+    for (const bool out_cl : {false, true}) {
+      Tensor out = out_cl ? tf.zeros_channels_last({2, 2, 2, 3})
+                          : tf.zeros({2, 2, 2, 3});
+      op_roll_out(
+          in_cl ? tf.channels_last_like(input) : input,
+          ArrayRef<int64_t>(shifts.data(), shifts.size()),
+          ArrayRef<int64_t>(dims.data(), dims.size()),
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf.channels_last_like(expected) : expected);
+    }
+  }
 }

@@ -390,23 +390,33 @@ TEST_F(OpGatherOutTest, SecondIndexOutOfBoundsDies) {
   Tensor out = tf_data.zeros({2});
   ET_EXPECT_KERNEL_FAILURE(
       context_, op_gather_out(self, 0, index, sparse_grad, out));
+}
 
-TEST_F(OpGatherOutTest, ChannelsLastMatchesContiguous) {
+TEST_F(OpGatherOutTest, ChannelsLastAndMixedDimOrders) {
   TensorFactory<ScalarType::Long> tf_index;
   TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor index = tf_index.make(
+      {2, 2, 2, 3},
+      {2, 0, 1, 1, 1, 0, 0, 2, 2, 2, 1, 0, 1, 0, 0, 0, 1, 2, 2, 2, 1, 0, 0, 1});
+  Tensor expected = tf_data.make(
+      {2, 2, 2, 3}, {2,  0,  1,  4,  4,  3,  6,  8,  8,  11, 10, 9,
+                     13, 12, 12, 15, 16, 17, 20, 20, 19, 21, 21, 22});
 
-  Tensor contiguous_self =
-      tf_data.make({1, 3, 2, 2}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
-  // A non-uniform, multi-channel index, so channels-last reorders its storage.
-  Tensor contiguous_index =
-      tf_index.make({1, 3, 2, 2}, {1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 0});
-  Tensor expected =
-      tf_data.make({1, 3, 2, 2}, {2, 1, 3, 4, 5, 5, 8, 8, 10, 10, 11, 11});
-
-  Tensor self = tf_data.channels_last_like(contiguous_self);
-  Tensor index = tf_index.channels_last_like(contiguous_index);
-  Tensor out = tf_data.zeros_channels_last({1, 3, 2, 2});
-  op_gather_out(self, 3, index, false, out);
-
-  EXPECT_TENSOR_CLOSE(out, tf_data.channels_last_like(expected));
+  for (const bool in_cl : {false, true}) {
+    for (const bool out_cl : {false, true}) {
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_gather_out(
+          in_cl ? tf_data.channels_last_like(self) : self,
+          3,
+          in_cl ? tf_index.channels_last_like(index) : index,
+          false,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected) : expected);
+    }
+  }
 }

@@ -47,9 +47,6 @@ Tensor& permute_copy_out(
   ET_KERNEL_CHECK(
       ctx, check_permute_copy_args(in, dims, out), InvalidArgument, out);
 
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(in, out), InvalidArgument, out);
-
   Tensor::SizesType expected_out_size[kTensorDimensionLimit];
   size_t expected_out_dim = 0;
   get_permute_copy_out_target_size(
@@ -71,18 +68,21 @@ Tensor& permute_copy_out(
     const CTYPE* const in_data = in.const_data_ptr<CTYPE>();
     CTYPE* const out_data = out.mutable_data_ptr<CTYPE>();
 
-    const bool out_is_default = executorch::runtime::is_contiguous_dim_order(
-        out.dim_order().data(), out.dim_order().size());
+    const bool out_is_default =
+        executorch::runtime::tensor_data_is_in_default_dim_order(out);
+    size_t out_strides[kTensorDimensionLimit];
+    executorch::runtime::memoizeTrailingDims(out, out_strides);
 
     for (const auto i : c10::irange(out.numel())) {
       size_t out_ix = i;
       if (!out_is_default) {
-        // @lint-ignore CLANGTIDY facebook-hte-CArray
-        size_t out_coord[kTensorDimensionLimit];
-        indexToCoordinate(out, i, out_coord);
-        out_ix = coordinateToIndex(out, out_coord);
+        // in_coord[dims[j]] is the coordinate of element i of out in dim j.
+        out_ix = 0;
+        for (const auto j : c10::irange(out.dim())) {
+          const size_t d = dims[j] >= 0 ? dims[j] : dims[j] + in.dim();
+          out_ix += in_coord[d] * out_strides[j];
+        }
       }
-
       out_data[out_ix] =
           in_data[executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
               in, in_coord, trailing_dims_memo)];

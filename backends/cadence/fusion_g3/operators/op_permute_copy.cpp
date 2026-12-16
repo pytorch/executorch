@@ -112,7 +112,9 @@ Tensor& permute_copy_out(
        (out.scalar_type() == ScalarType::UInt16) ||
        (out.scalar_type() == ScalarType::Byte) ||
        (out.scalar_type() == ScalarType::Float)) &&
-      (in.dim() <= 5)) {
+      (in.dim() <= 5) &&
+      executorch::runtime::tensor_data_is_in_default_dim_order(in) &&
+      executorch::runtime::tensor_data_is_in_default_dim_order(out)) {
     XT_KERNEL_CHECK(
         ctx,
         out,
@@ -140,15 +142,20 @@ Tensor& permute_copy_out(
       const CTYPE* const in_data = in.const_data_ptr<CTYPE>();
       CTYPE* const out_data = out.mutable_data_ptr<CTYPE>();
 
-      const bool out_is_default = executorch::runtime::is_contiguous_dim_order(
-          out.dim_order().data(), out.dim_order().size());
+      const bool out_is_default =
+          executorch::runtime::tensor_data_is_in_default_dim_order(out);
+      size_t out_strides[executorch::runtime::kTensorDimensionLimit];
+      executorch::runtime::memoizeTrailingDims(out, out_strides);
 
       for (size_t i = 0; i < out.numel(); ++i) {
         size_t out_ix = i;
         if (!out_is_default) {
-          size_t out_coord[executorch::runtime::kTensorDimensionLimit];
-          executorch::runtime::indexToCoordinate(out, i, out_coord);
-          out_ix = executorch::runtime::coordinateToIndex(out, out_coord);
+          // in_coord[dims[j]] is the coordinate of element i of out in dim j.
+          out_ix = 0;
+          for (int j = 0; j < out.dim(); ++j) {
+            const size_t d = dims[j] >= 0 ? dims[j] : dims[j] + in.dim();
+            out_ix += in_coord[d] * out_strides[j];
+          }
         }
 
         out_data[out_ix] =

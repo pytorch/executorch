@@ -79,6 +79,10 @@ Tensor& permute_copy_out(
   if (in.dim() > kNnlibMaxDim)
     optimized = false;
 
+  if (!executorch::runtime::tensor_data_is_in_default_dim_order(in) ||
+      !executorch::runtime::tensor_data_is_in_default_dim_order(out))
+    optimized = false;
+
   if (optimized) {
     WORD32 num_inp_dims = in.dim();
     WORD32 num_out_dims = num_inp_dims;
@@ -140,8 +144,10 @@ Tensor& permute_copy_out(
   char* const out_data = static_cast<char*>(out.mutable_data_ptr());
   const size_t element_size = out.element_size();
 
-  const bool out_is_default = executorch::runtime::is_contiguous_dim_order(
-      out.dim_order().data(), out.dim_order().size());
+  const bool out_is_default =
+      executorch::runtime::tensor_data_is_in_default_dim_order(out);
+  size_t out_strides[kTensorDimensionLimit];
+  executorch::runtime::memoizeTrailingDims(out, out_strides);
 
   for (size_t i = 0; i < out.numel(); ++i) {
     const size_t in_index =
@@ -150,9 +156,12 @@ Tensor& permute_copy_out(
 
     size_t out_index = i;
     if (!out_is_default) {
-      size_t out_coord[kTensorDimensionLimit];
-      executorch::runtime::indexToCoordinate(out, i, out_coord);
-      out_index = executorch::runtime::coordinateToIndex(out, out_coord);
+      // in_coord[dims[j]] is the coordinate of element i of out in dim j.
+      out_index = 0;
+      for (int j = 0; j < out.dim(); ++j) {
+        const size_t d = dims[j] >= 0 ? dims[j] : dims[j] + in.dim();
+        out_index += in_coord[d] * out_strides[j];
+      }
     }
 
     std::memcpy(
