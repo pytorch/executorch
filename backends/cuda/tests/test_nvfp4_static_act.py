@@ -54,7 +54,11 @@ STATIC = 2.0**-10
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_SMALL_M"):
+    for name in (
+        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
+        "ET_CUDA_NVFP4_PREFILL_IMPL",
+        "ET_CUDA_NVFP4_SMALL_M",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -197,8 +201,8 @@ def test_linear_routes_use_the_static_scale(route, native, monkeypatch, request)
     if route == "decode" and not native:
         # The dp4a GEMV on aligned weights, the dequantizing GEMV otherwise.
         assert dp4a == ([] if unaligned else [True])
-    # The emulated tile and buckets and the dequantizing GEMV fold the row
-    # global scale into the activations.
+    # The dequant route, the emulated tile and buckets and the dequantizing
+    # GEMV fold the row global scale into the activations.
     fold = unaligned or folds(route, "nvfp4", native)
     assert within(out, *reference(x, w, STATIC, folded=fold)).all()
     dynamic = route_linear(route, x, weight(96, K, unaligned=unaligned), monkeypatch)
@@ -230,7 +234,7 @@ def test_gated_routes_use_the_static_scale(route, native, monkeypatch):
     if route == "fused":
         if not native:
             pytest.skip("the fused NVFP4 gate/up kernels need native FP4")
-        rows, env = 37, {}
+        rows, env = 37, {"ET_CUDA_NVFP4_PREFILL_IMPL": "kernel"}
     else:
         rows, env = ROUTES[route]
     for name, value in env.items():
@@ -387,13 +391,19 @@ def check_static_mlp_output(x, actual):
     assert min(errors.values()) > 0.05, errors
 
 
-# Without native FP4: decode (the dp4a GEMV), small-M buckets and the prefill
-# tile, with the NVFP4 ops each traces.
+# Without native FP4: decode (the dp4a GEMV), small-M buckets, the prefill
+# tile and dequant + matmul (the default above 128 rows), with the NVFP4 ops
+# each traces.
 PTE_CASES = [
     (1, {}, {"triton.nvfp4_nvfp4_decode.default"}),
     (8, {}, {"triton.nvfp4_nvfp4_small_m_m8.default"}),
     (37, {}, {"triton.nvfp4_nvfp4_small_m_m64.default"}),
-    (37, {"ET_CUDA_NVFP4_SMALL_M": "0"}, {"triton.nvfp4_nvfp4_gemm.default"}),
+    (
+        37,
+        {"ET_CUDA_NVFP4_SMALL_M": "0", "ET_CUDA_NVFP4_PREFILL_IMPL": "kernel"},
+        {"triton.nvfp4_nvfp4_gemm.default"},
+    ),
+    (200, {}, {"triton.nvfp4_act_qdq.default", "triton.nvfp4_dequant.default"}),
 ]
 
 

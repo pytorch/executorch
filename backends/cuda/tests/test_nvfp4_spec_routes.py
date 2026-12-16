@@ -6,7 +6,7 @@
 weights, and single-rounding SiLU-gating on every gated route.
 
 Decode: each route must produce ``bf16(e2m1 * fp32(e4m3 / gs))`` bit for bit
-(the embedding gather, the GEMV, the W4A16 tile, the
+(the dequant kernel, the embedding gather, the GEMV, the W4A16 tile, the
 small-M ``w4a16`` (byte-permute and FP32-decode) and ``rows`` kernels). One-hot activation rows read each
 decoded weight back exactly: one nonzero product per output, accumulated in
 FP32 (signed zeros aside, which a +0 accumulator turns into +0). Routes that
@@ -86,7 +86,8 @@ def same_values(actual, expected):
 
 
 @pytest.mark.parametrize("row_gs", [False, True])
-def test_embedding_decodes_in_the_spec_order(row_gs):
+def test_dequant_and_embedding_decode_in_the_spec_order(row_gs):
+    from executorch.backends.cuda.triton.kernels.nvfp4_dequant import nvfp4_dequant
     from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
         nvfp4_embedding,
     )
@@ -95,6 +96,10 @@ def test_embedding_decodes_in_the_spec_order(row_gs):
     expected = spec_decode(w)
     if not row_gs:
         assert not torch.equal(bits(legacy_decode(w)), bits(expected))
+    dense = nvfp4_dequant(
+        w.qdata, w.scale, w.per_tensor_scale, torch.bfloat16, w.global_scale
+    )
+    assert torch.equal(bits(dense), bits(expected))
     assert torch.equal(bits(w.dequantize()), bits(expected))
     ids = torch.randperm(96, device="cuda")[:40]
     rows = nvfp4_embedding(
@@ -175,11 +180,14 @@ def test_small_m_decode_in_the_spec_order(row_gs, bucket, monkeypatch):
                 )
 
 
-@pytest.mark.parametrize("m", [1, 4, 8, 128])
+@pytest.mark.parametrize(
+    "m,impl", [(1, "auto"), (4, "auto"), (8, "auto"), (128, "kernel"), (256, "dequant")]
+)
 @pytest.mark.parametrize("act", ["bf16"])
-def test_linear_routes_decode_in_the_spec_order(act, m):
+def test_linear_routes_decode_in_the_spec_order(act, m, impl, monkeypatch):
     """F.linear on the subclass: one-hot activations read the decoded weights
-    back on the decode, small-M and tile routes."""
+    back on the decode, small-M, tile and dequant routes."""
+    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", impl)
     kk = 256
     w = gs_weight(64, kk, seed=3).with_act_dtype(act)
     expected = spec_decode(w).T
@@ -244,22 +252,24 @@ def gated_weight(n, k, act="nvfp4", static=None, seed=6):
 
 
 ROUTES = [
-    # (M, ET_CUDA_NVFP4_SMALL_M)
-    (1, "1"),
-    (3, "0"),
-    (8, "1"),
-    (40, "1"),
-    (100, "1"),
+    # (M, ET_CUDA_NVFP4_PREFILL_IMPL, ET_CUDA_NVFP4_SMALL_M)
+    (1, "auto", "1"),
+    (3, "auto", "0"),
+    (8, "auto", "1"),
+    (40, "auto", "1"),
+    (100, "kernel", "1"),
+    (256, "dequant", "1"),
 ]
 
 
-@pytest.mark.parametrize("m,small", ROUTES)
+@pytest.mark.parametrize("m,impl,small", ROUTES)
 @pytest.mark.parametrize(
     "act,static", [("nvfp4", None), ("nvfp4", 0.004), ("bf16", None)]
 )
-def test_gated_routes_round_once(act, static, m, small, monkeypatch):
+def test_gated_routes_round_once(act, static, m, impl, small, monkeypatch):
     from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch as d
 
+    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", impl)
     monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", small)
     n, k = 192, 512
     w = gated_weight(n, k, act, static)
