@@ -144,6 +144,8 @@ class _CortexMLoweringPass(ExportedProgramPassBase):
             if "target_config" in signature.parameters:
                 kwargs["target_config"] = self.target_config
 
+            if pass_cls is RemovePermutesAroundElementwiseOps:
+                kwargs["extra_permutable_ops"] = {exir_ops.edge.aten.hardswish.default}
             transform_pass = _preserving_quantized_dtype(pass_cls)(**kwargs)
             if isinstance(transform_pass, FuseQuantizedElementwiseToLUTPass):
                 # Constant creation must update the pass manager's shallow copy.
