@@ -190,6 +190,9 @@ enum class ET_EXPERIMENTAL KVStorage : int {
   // ggml's block_q4_1: 4-bit codes with an FP16 scale and an FP16 minimum per
   // 32 values along head_dim.
   Q4_1 = 2,
+  // NVFP4 at a unit global scale: E2M1 codes with an E4M3 scale per 16
+  // values along head_dim.
+  NVFP4 = 3,
 };
 
 // What a storage type puts in a cache row, whatever the backend.
@@ -212,6 +215,8 @@ ET_EXPERIMENTAL constexpr std::optional<KVStorageTraits> kv_storage_traits(
       return KVStorageTraits{"q4_gs32_zpf16", 32, 20};
     case KVStorage::Q4_1:
       return KVStorageTraits{"q4_1", 32, 20};
+    case KVStorage::NVFP4:
+      return KVStorageTraits{"nvfp4", 16, 9};
   }
   return std::nullopt;
 }
