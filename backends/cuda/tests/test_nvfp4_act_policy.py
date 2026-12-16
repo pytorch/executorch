@@ -6,7 +6,6 @@
 NVFP4 weight computes with the weight's activation dtype, for every GPU
 class, row count and environment, and the same-precision tuning stays."""
 
-import itertools
 import operator
 
 import pytest
@@ -18,18 +17,15 @@ from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
     nvfp4_gated_linear,
     nvfp4_policy,
 )
-from executorch.backends.cuda.tests.nvfp4_test_utils import shards, sweep
+from executorch.backends.cuda.tests.nvfp4_test_utils import shards
 from executorch.backends.cuda.triton.kernels import (
-    nvfp4_dp4a_gemv,
     nvfp4_gated_gemm,
     nvfp4_output,
     nvfp4_quantized_gemm as kernels,
-    nvfp4_small_m_gemm,
 )
 
 aten = torch.ops.aten
-# aten.mm.dtype: the dequant route's FP32-output matmul (torch.mm out_dtype).
-DENSE = (aten.mm.default, aten.mm.dtype, aten.addmm.default, aten.bmm.default)
+DENSE = (aten.mm.default, aten.addmm.default, aten.bmm.default)
 QDQ = {"nvfp4": torch.ops.triton.nvfp4_act_qdq.default}
 # Ops that move an activation without changing its values.
 LAYOUT = (
@@ -42,26 +38,8 @@ LAYOUT = (
 )
 STATIC_ROWS = (1, 3, 8, 37, 200)
 DYNAMIC_ROWS = (64, 4096)
-POLICY_VARIABLES = (
-    "ET_CUDA_NVFP4_PREFILL_IMPL",
-    "ET_CUDA_NVFP4_PREFILL_OUTPUT",
-    "ET_CUDA_NVFP4_SMALL_M",
-)
-POLICIES = sweep(
-    [
-        dict(zip(POLICY_VARIABLES, values))
-        for values in itertools.product(
-            ("auto", "kernel", "dequant"), ("input", "fp32"), ("1", "0")
-        )
-    ],
-    [
-        {},
-        {"ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"},
-        {"ET_CUDA_NVFP4_PREFILL_IMPL": "kernel"},
-        {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"},
-        {"ET_CUDA_NVFP4_SMALL_M": "0"},
-    ],
-)
+POLICY_VARIABLES = ("ET_CUDA_NVFP4_PREFILL_OUTPUT",)
+POLICIES = [{}, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}]
 
 
 @pytest.fixture(autouse=True)
@@ -110,9 +88,7 @@ def source(node):
 
 def check_activation(matmul, weight_nodes, act, where):
     operands = matmul.args[1:] if matmul.target is aten.addmm.default else matmul.args
-    (activation,) = [
-        a for a in operands if isinstance(a, torch.fx.Node) and a not in weight_nodes
-    ]
+    (activation,) = [a for a in operands if a not in weight_nodes]
     origin = source(activation)
     if act == "bf16":
         assert origin.target not in QDQ.values(), where
@@ -164,7 +140,7 @@ def check_provenance(exported, acts):
 
 def export(native, dynamic, monkeypatch):
     monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
-    for module in (kernels, nvfp4_small_m_gemm, nvfp4_gated_gemm):
+    for module in (kernels, nvfp4_gated_gemm):
         monkeypatch.setattr(module, "_has_native_fp4_conversion", lambda: native)
     model = Linears().eval()
     acts = {f"weights.{n}": w.act_dtype for n, w in model.weights.items()}
@@ -203,25 +179,8 @@ def test_provenance_check_detects_unquantized_activations(monkeypatch):
         )
 
     monkeypatch.setattr(kernels, "nvfp4_nvfp4_gemm", bf16_gemm)
-    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", "kernel")
-    monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", "0")
     exported, acts = export(False, False, monkeypatch)
     with pytest.raises(AssertionError, match="nvfp4_bf16_gemm"):
-        check_provenance(exported, acts)
-
-
-def test_provenance_check_detects_a_dequant_route_without_quantizer(monkeypatch):
-    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", "dequant")
-    monkeypatch.setattr(
-        kernels,
-        "nvfp4_act_qdq",
-        lambda x, scale, fold_global_scale=False: (
-            x,
-            x.new_ones(x.shape[0], dtype=torch.float32),
-        ),
-    )
-    exported, acts = export(False, False, monkeypatch)
-    with pytest.raises(AssertionError, match="mm"):
         check_provenance(exported, acts)
 
 
@@ -237,13 +196,4 @@ def test_same_precision_tuning_is_kept():
     assert {c.kwargs["HALF2"] for c in gemv} == {False, True}
     assert len(kernels._w4a16.configs) == 36
     assert len(kernels._w4a4.configs) == 54
-    assert len(nvfp4_dp4a_gemv._dp4a_gemv.configs) == 24
     assert nvfp4_output.NVFP4_DECODE_MAX_ROWS == 4
-    assert nvfp4_output.NVFP4_FUSED_PREFILL_MAX_ROWS == 64
-    small_m = nvfp4_small_m_gemm
-    assert small_m.SMALL_M_BUCKETS == (2, 4, 8, 16)
-    assert small_m.SMALL_M_SPLITS == (1, 2, 4, 8, 16)
-    assert len(small_m._CANDIDATES) == 2 * len(small_m.SMALL_M_SPLITS)
-    assert len(small_m._W4A16_SMALL.configs) == 12
-    assert len(small_m._gemv_rows.configs) == 12
-    assert len(small_m._W4A4_SMALL.configs) == 23

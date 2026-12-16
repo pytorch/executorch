@@ -4,7 +4,6 @@
 # LICENSE file in the root directory of this source tree.
 """Output-channel fusion with distinct original NVFP4 global scales."""
 
-import io
 import tempfile
 from pathlib import Path
 
@@ -43,12 +42,7 @@ from executorch.backends.cuda.tests.nvfp4_test_utils import (
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    for name in (
-        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
-        "ET_CUDA_NVFP4_PREFILL_IMPL",
-        "ET_CUDA_NVFP4_SMALL_M",
-    ):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", raising=False)
 
 
 def test_cpu_fallback_matches_dequantized_weight(monkeypatch):
@@ -125,81 +119,40 @@ def record_calls(monkeypatch, module, names, calls):
         monkeypatch.setattr(module, name, recorder(name))
 
 
-QDQ_DEQUANT = ["nvfp4_act_qdq", "nvfp4_dequant"]
-
-
 @pytest.mark.parametrize(
-    "act,native,rows,fp32,impl,expected",
+    "act,rows,fp32,expected",
     [
-        ("bf16", False, 37, False, "auto", ["nvfp4_bf16_gemm"]),
-        ("bf16", False, 1, False, "auto", ["nvfp4_bf16_decode"]),
-        ("bf16", False, 37, True, "auto", ["nvfp4_bf16_gemm"]),
-        # Without native FP4, auto dequantizes only above the M <= 64 bucket;
-        # NVFP4 weights quantize-dequantize the activations first.
-        ("nvfp4", False, 37, False, "auto", ["nvfp4_nvfp4_gemm"]),
-        ("nvfp4", False, 65, False, "auto", QDQ_DEQUANT),
-        ("bf16", False, 65, False, "auto", ["nvfp4_dequant"]),
-        ("nvfp4", False, 65, False, "kernel", ["nvfp4_nvfp4_gemm"]),
-        ("bf16", False, 37, False, "dequant", ["nvfp4_dequant"]),
-        ("nvfp4", True, 65, False, "dequant", QDQ_DEQUANT),
-        ("nvfp4", False, 1, False, "dequant", ["nvfp4_nvfp4_decode"]),
-        # The FP32 prefill policy keeps the fused kernels.
-        ("nvfp4", False, 65, True, "auto", ["nvfp4_nvfp4_gemm"]),
-        ("nvfp4", True, 65, False, "auto", ["nvfp4_nvfp4_gemm"]),
-        ("nvfp4", True, 37, True, "auto", ["nvfp4_nvfp4_gemm"]),
-        ("nvfp4", True, 1, True, "auto", ["nvfp4_nvfp4_decode"]),
-        # A dynamic M is never statically small: prefill. Bounded by 64 it
-        # keeps the fused kernels without native FP4.
-        ("nvfp4", True, ("dynamic", 64), True, "auto", ["nvfp4_nvfp4_gemm"]),
-        ("bf16", False, ("dynamic", 64), False, "auto", ["nvfp4_bf16_gemm"]),
-        ("nvfp4", False, ("dynamic", 4096), False, "auto", QDQ_DEQUANT),
+        ("bf16", 37, False, "nvfp4_bf16_gemm"),
+        ("bf16", 37, True, "nvfp4_bf16_gemm"),
+        ("bf16", 1, False, "nvfp4_bf16_decode"),
+        ("nvfp4", 37, False, "nvfp4_nvfp4_gemm"),
+        ("nvfp4", 37, True, "nvfp4_nvfp4_gemm"),
+        ("nvfp4", 1, True, "nvfp4_nvfp4_decode"),
+        # A dynamic M (bounded by 64) is never statically small: prefill.
+        ("nvfp4", None, True, "nvfp4_nvfp4_gemm"),
+        ("bf16", None, False, "nvfp4_bf16_gemm"),
     ],
 )
-def test_linear_routing(act, native, rows, fp32, impl, expected, monkeypatch):
-    # Export traces with fake tensors; record which ops each policy emits.
-    from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
-    from executorch.backends.cuda.triton.kernels import (
-        nvfp4_dequant,
-        nvfp4_quantized_gemm,
-    )
+def test_linear_routing(act, rows, fp32, expected, monkeypatch):
+    # Export traces with fake tensors; record which op each policy emits.
+    from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm
 
     calls = []
     record_calls(monkeypatch, nvfp4_quantized_gemm, LINEAR_OPS, calls)
-
-    def dequant(qdata, scale, per_tensor_scale, output_dtype, global_scale=None):
-        calls.append(("nvfp4_dequant", None))
-        shape = (qdata.shape[0], qdata.shape[1] * 2)
-        return qdata.new_empty(shape, dtype=output_dtype)
-
-    def act_qdq(x, static_scale=None, fold_global_scale=False):
-        calls.append(("nvfp4_act_qdq", None))
-        return x.new_empty(x.shape), x.new_empty(x.shape[:1], dtype=torch.float32)
-
-    monkeypatch.setattr(nvfp4_dequant, "nvfp4_dequant", dequant)
-    monkeypatch.setattr(nvfp4_quantized_gemm, "nvfp4_act_qdq", act_qdq)
-    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32" if fp32 else "input")
-    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", impl)
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
     w = shards(192)[0].with_act_dtype(act)
     fake = FakeTensorMode(shape_env=ShapeEnv())
-    static = isinstance(rows, int)
-    x = torch.randn(rows if static else 17, 192, dtype=torch.bfloat16)
-    x = (
-        fake.from_tensor(x, static_shapes=True)
-        if static
-        else dynamic_rows(fake, x, rows[1])
-    )
+    x = torch.randn(rows or 17, 192, dtype=torch.bfloat16)
+    x = fake.from_tensor(x) if rows else dynamic_rows(fake, x, 64)
     weight = fake.from_tensor(w)
     with fake:
         out = F.linear(x, weight)
     # Prefill (M not statically <= 4) takes the FP32 output policy; decode
     # keeps the activation dtype.
-    output_dtype = torch.float32 if fp32 and (not static or rows > 4) else None
-    assert [name for name, _ in calls] == expected
-    if expected[-1] != "nvfp4_dequant":
-        assert calls[-1][1] == output_dtype
+    output_dtype = torch.float32 if fp32 and (rows is None or rows > 4) else None
+    assert calls == [(expected, output_dtype)]
     assert out.shape == (x.shape[0], w.shape[0])
     assert out.dtype == (output_dtype or torch.bfloat16)
 
@@ -233,7 +186,6 @@ def test_fp32_activations_never_run_unquantized(act, rows, fp32, monkeypatch):
 
     for name in LINEAR_OPS:
         monkeypatch.setattr(nvfp4_quantized_gemm, name, recorder(name))
-    monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", "0")
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32" if fp32 else "input")
     fake = FakeTensorMode()
     x = fake.from_tensor(torch.randn(rows, 192))
@@ -280,17 +232,12 @@ def test_fp32_input_of_bf16_weight_is_stored_as_fp32(rows, fp32, monkeypatch):
     "dtype,output,error,match",
     [
         (torch.bfloat16, "fp16", ValueError, "ET_CUDA_NVFP4_PREFILL_OUTPUT"),
-        # An invalid PREFILL_IMPL raises even where it would not be read.
-        (torch.bfloat16, "bad_impl", ValueError, "ET_CUDA_NVFP4_PREFILL_IMPL"),
         (torch.int32, "input", TypeError, "BF16, FP16 or FP32"),
     ],
 )
 def test_linear_policy_errors(dtype, output, error, match, monkeypatch):
     import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
 
-    if output == "bad_impl":
-        monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", "dequnat")
-        output = "input"
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", output)
     fake = FakeTensorMode()
     x = fake.from_tensor(torch.ones(37, 192, dtype=dtype))
@@ -299,133 +246,10 @@ def test_linear_policy_errors(dtype, output, error, match, monkeypatch):
         F.linear(x, weight)
 
 
-# expected: (activation dtype family, bucket, static activation scale passed),
-# or None.
-@pytest.mark.parametrize(
-    "act,native,rows,env,expected",
-    [
-        ("nvfp4", True, 8, {}, ("nvfp4", 8, True)),
-        ("nvfp4", False, 2, {}, ("nvfp4", 2, True)),
-        ("bf16", True, 8, {}, ("bf16", 8, False)),
-        ("bf16", True, 16, {}, ("bf16", 16, False)),
-        ("bf16", False, 4, {}, ("bf16", 4, False)),
-        ("nvfp4", True, 1, {}, None),
-        ("nvfp4", True, 17, {}, None),
-        ("nvfp4", True, 8, {"ET_CUDA_NVFP4_SMALL_M": "0"}, None),
-        # The FP32 prefill policy and an explicit dequant keep M 5..16 off the
-        # buckets; decode-size M keeps them.
-        ("nvfp4", True, 8, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}, None),
-        ("nvfp4", True, 8, {"ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"}, None),
-        (
-            "nvfp4",
-            False,
-            4,
-            {"ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"},
-            ("nvfp4", 4, True),
-        ),
-        # With native FP4, decode-size M keeps the decode ops.
-        ("nvfp4", True, 4, {}, None),
-        ("nvfp4", True, 2, {}, None),
-        ("bf16", True, 4, {}, None),
-        ("bf16", True, 2, {}, None),
-        # A dynamic M bounded by a bucket takes it; a wider bound does not.
-        ("nvfp4", True, ("dynamic", 16), {}, ("nvfp4", 16, True)),
-        ("nvfp4", True, ("dynamic", 64), {}, None),
-    ],
-)
-def test_small_m_routing(act, native, rows, env, expected, monkeypatch):
-    from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
-    from executorch.backends.cuda.triton.kernels import nvfp4_small_m_gemm
-
-    calls = []
-
-    def family_op(name):
-        def op(bucket):
-            def run(x, qdata, scale, pts, *args):
-                # nvfp4: (act_scale, unit_scale, global_scale, output_dtype).
-                calls.append((name, bucket, args[0] is not None and len(args) == 4))
-                return x.new_empty((x.shape[0], qdata.shape[0]))
-
-            return run
-
-        return op
-
-    for name, family in (
-        ("nvfp4", nvfp4_small_m_gemm.NVFP4_NVFP4_SMALL_M),
-        ("bf16", nvfp4_small_m_gemm.NVFP4_BF16_SMALL_M),
-    ):
-        monkeypatch.setattr(family, "op", family_op(name))
-    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-    fake = FakeTensorMode(shape_env=ShapeEnv())
-    static = isinstance(rows, int)
-    x = torch.randn(rows if static else 3, 192, dtype=torch.bfloat16)
-    x = (
-        fake.from_tensor(x, static_shapes=True)
-        if static
-        else dynamic_rows(fake, x, rows[1])
-    )
-    w = shards(192)[0]
-    w = CudaNVFP4Tensor(
-        w.qdata,
-        w.scale,
-        w.per_tensor_scale,
-        act_dtype=act,
-        act_per_tensor_scale=torch.tensor(0.5),
-    )
-    weight = fake.from_tensor(w, static_shapes=True)
-    with fake:
-        F.linear(x, weight)
-    assert calls == ([expected] if expected else [])
-
-
-def test_saved_small_m_program_keeps_the_static_activation_scale(monkeypatch):
-    # Traced without native FP4, the NVFP4 bucket op still takes the weight's
-    # static activation scale, so a native FP4 GPU lowering the saved program
-    # quantizes with it.
-    from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
-
-    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: False)
-    w = shards(192)[0]
-    w = CudaNVFP4Tensor(
-        w.qdata, w.scale, w.per_tensor_scale, act_per_tensor_scale=torch.tensor(0.5)
-    )
-    linear = torch.nn.Linear(192, w.shape[0], bias=False)
-    linear.weight = torch.nn.Parameter(w, requires_grad=False)
-    exported = torch.export.export(
-        linear.eval(), (torch.randn(8, 192, dtype=torch.bfloat16),)
-    )
-    buffer = io.BytesIO()
-    torch.export.save(exported, buffer)
-    buffer.seek(0)
-    loaded = torch.export.load(buffer)
-    (op,) = [
-        node
-        for node in loaded.graph.nodes
-        if node.target is torch.ops.triton.nvfp4_nvfp4_small_m_m8.default
-    ]
-    scale = op.args[4]
-    assert scale.target is torch.ops.export.access_subclass_inner_tensor.default
-    assert scale.args[1] == "act_per_tensor_scale"
-    assert float(loaded.state_dict["weight"].act_per_tensor_scale) == 0.5
-
-
-def test_small_m_rejects_a_bad_switch(monkeypatch):
-    monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", "true")
-    x = torch.randn(2, 192, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="ET_CUDA_NVFP4_SMALL_M"):
-        F.linear(x, shards(192)[0])
-
-
 def test_policy_reads_the_environment(monkeypatch):
-    assert nvfp4_policy() == NVFP4Policy(False, "auto", True)
+    assert nvfp4_policy() == NVFP4Policy(fp32_prefill_output=False)
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32")
-    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", "dequant")
-    monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", "0")
-    assert nvfp4_policy() == NVFP4Policy(True, "dequant", False)
+    assert nvfp4_policy() == NVFP4Policy(fp32_prefill_output=True)
 
 
 def test_transpose_keeps_activation_quantization():
