@@ -1362,8 +1362,11 @@ def main() -> None:
     src.add_argument(
         "--torchao",
         metavar="DIR",
-        help="8da4w directory as written by _quantize_ptq.py (model.pt and "
-        "params.json). Requires BF16 activations and --use-offgraph-kv-cache.",
+        help="8da4w or NVFP4 directory as written by _quantize_ptq.py (model.pt "
+        "and params.json). Requires BF16 activations. 8da4w requires "
+        "--use-offgraph-kv-cache; NVFP4 requires --backend cuda, takes the "
+        "in-graph or the off-graph KV cache and exports the text decoder only "
+        "(no --mmproj).",
     )
     src.add_argument(
         "--gguf",
@@ -1511,6 +1514,7 @@ def main() -> None:
         parser,
         args,
         torchao_flag="--torchao" if args.torchao else None,
+        nvfp4=bool(args.torchao) and common.is_nvfp4_torchao_checkpoint(args.torchao),
     )
     common.load_torchao_helion_kernels(parser, args, args.torchao)
     if args.backend == "cuda" and not torch.cuda.is_available():
@@ -1563,6 +1567,7 @@ def main() -> None:
             args.torchao,
             max_seq_len=max_seq_len,
             activation_dtype=activation_dtype,
+            backend=args.backend,
             **loader_kwargs,
         )
     elif args.prequantized:
