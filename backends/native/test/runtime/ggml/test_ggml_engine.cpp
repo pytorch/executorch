@@ -5260,6 +5260,146 @@ TEST(GgmlEngineTest, OffGraphPackedQ4_1ServesEveryAttentionMode) {
   }
 }
 
+// ggml's CPU conversion of quantized blocks indexes elements in 32 bits, so a
+// graph refuses an op that converts more; a copy that keeps the blocks moves
+// bytes and has no such limit. Nothing here allocates the tensors.
+TEST(GgmlEngineTest, QuantizedConversionsStopAtTheirIndexRange) {
+  constexpr int64_t kRange = ggml_detail::kMaxQuantizedConversionElements;
+  const std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+      ggml_init({
+          .mem_size = 16 * ggml_tensor_overhead() + 4 * ggml_graph_overhead(),
+          .mem_buffer = nullptr,
+          .no_alloc = true,
+      }),
+      &ggml_free);
+  ASSERT_NE(ctx, nullptr);
+  const auto graph = [&](int64_t rows, int64_t heads, auto op) {
+    ggml_tensor* blocks =
+        ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_1, 32, rows, heads);
+    ggml_cgraph* out = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(out, op(blocks));
+    return out;
+  };
+  const auto to = [&](ggml_type type) {
+    return [&, type](ggml_tensor* t) { return ggml_cast(ctx.get(), t, type); };
+  };
+  const auto keep = [&](ggml_tensor* t) { return ggml_cont(ctx.get(), t); };
+  ggml_cgraph* const fits = graph(kRange / 32, 1, to(GGML_TYPE_F32));
+  ggml_cgraph* const over = graph(kRange / 32 + 1, 1, to(GGML_TYPE_F32));
+  ggml_cgraph* const over_f16 = graph(kRange / 64 + 1, 2, to(GGML_TYPE_F16));
+  ggml_cgraph* const kept = graph(kRange / 32 + 1, 1, keep);
+  using ggml_detail::check_quantized_conversions;
+  EXPECT_NO_THROW(check_quantized_conversions(fits));
+  EXPECT_THROW(check_quantized_conversions(over), std::runtime_error);
+  EXPECT_THROW(check_quantized_conversions(over_f16), std::runtime_error);
+  EXPECT_NO_THROW(check_quantized_conversions(kept));
+}
+
+// One packed Q4_1 layer of 32 KV heads x 256 dims, a ring of `window` rows or
+// none, which one conversion takes at most kPackedRows rows of.
+constexpr int kPackedHeads = 32;
+constexpr int kPackedDim = 256;
+constexpr int kPackedRows = static_cast<int>(
+    ggml_detail::kMaxQuantizedConversionElements / (kPackedHeads * kPackedDim));
+
+kv::CacheGeometry packed_geometry(int window) {
+  return kv::CacheGeometry{{kv::LayerGeometry{
+      .policy = window > 0
+          ? kv::LayerPolicy{kv::LayerPolicy::Kind::Ring, window}
+          : kv::LayerPolicy{},
+      .n_kv_heads = kPackedHeads,
+      .head_dim = kPackedDim}}};
+}
+
+kv::CacheConfig packed_config(
+    int capacity,
+    kv::KVQuantImpl impl = kv::KVQuantImpl::Auto) {
+  return kv::CacheConfig{
+      .capacity = capacity,
+      .kv_dtype = static_cast<int>(ScalarType::Float),
+      .initial_capacity = 16,
+      .layer_storage = {kv::KVStorage::Q4_1},
+      .kv_quant_impl = impl};
+}
+
+// Attention converts every KV head of the rows a packed layer holds: a ring's
+// rows or, growing, every row up to the capacity, which a cell cache shares
+// among its sequences and stores every layer growing in. A CPU context, which
+// converts from its tiled kernel's rows, refuses a layer past one conversion.
+// The caches allocate no storage before a context reserves it.
+TEST(GgmlEngineTest, PackedQ4_1CachesStopAtOneConversion) {
+  const auto on_cpu = [](const GgmlKvPool& pool) {
+    pool.check_packed_conversions(
+        /*gpu=*/false, /*flash_attention=*/true, /*f32_attention_kv=*/false);
+  };
+  GgmlSequenceCache sequence(packed_geometry(0), packed_config(kPackedRows));
+  GgmlCellCache cells(packed_geometry(0), packed_config(kPackedRows));
+  EXPECT_NO_THROW(on_cpu(sequence.pool()));
+  EXPECT_NO_THROW(on_cpu(cells.pool()));
+  GgmlSequenceCache long_sequence(
+      packed_geometry(0), packed_config(kPackedRows + 1));
+  GgmlCellCache more_cells(packed_geometry(0), packed_config(kPackedRows + 1));
+  EXPECT_THROW(on_cpu(long_sequence.pool()), std::invalid_argument);
+  EXPECT_THROW(on_cpu(more_cells.pool()), std::invalid_argument);
+  GgmlSequenceCache ring(packed_geometry(1024), packed_config(kPackedRows + 1));
+  GgmlCellCache ring_cells(
+      packed_geometry(1024), packed_config(kPackedRows + 1));
+  EXPECT_NO_THROW(on_cpu(ring.pool()));
+  EXPECT_THROW(on_cpu(ring_cells.pool()), std::invalid_argument);
+  // Emulated layers store floats and convert no blocks.
+  GgmlSequenceCache emulated(
+      packed_geometry(0),
+      packed_config(kPackedRows + 1, kv::KVQuantImpl::Emulated));
+  EXPECT_NO_THROW(on_cpu(emulated.pool()));
+}
+
+// Only where attention converts packed K/V: GPU flash attention reads the
+// blocks, so a GPU context with it on serves any capacity; one with it off,
+// or with F32 attention K/V for testing, converts like the CPU.
+TEST(GgmlEngineTest, PackedQ4_1CachesStopWhereAttentionConverts) {
+  GgmlCellCache cells(packed_geometry(0), packed_config(kPackedRows + 1));
+  const GgmlKvPool& pool = cells.pool();
+  EXPECT_NO_THROW(pool.check_packed_conversions(true, true, false));
+  EXPECT_THROW(
+      pool.check_packed_conversions(true, false, false), std::invalid_argument);
+  EXPECT_THROW(
+      pool.check_packed_conversions(true, true, true), std::invalid_argument);
+  EXPECT_THROW(
+      pool.check_packed_conversions(false, true, false), std::invalid_argument);
+}
+
+// A CPU context refuses such a cache when it binds it.
+TEST(GgmlEngineTest, CpuContextRefusesAPackedLayerPastOneConversion) {
+  constexpr int kDim = 256;
+  constexpr int kRows = static_cast<int>(
+      ggml_detail::kMaxQuantizedConversionElements / (kOffGraphKvHeads * kDim));
+  const auto compile = [&](int capacity) {
+    InstalledCache cache = install_cache(
+        capacity,
+        16,
+        ScalarType::Float,
+        kDim,
+        {0},
+        1,
+        kv::kind::kSingle,
+        {kv::KVStorage::Q4_1});
+    auto host = GgmlEngineHost::create(GgmlEngineOptions{});
+    make_context(
+        *host, make_layered_attention_program(1, 1, kDim), cache.options)
+        ->compile("forward");
+  };
+  EXPECT_NO_THROW(compile(kRows));
+  try {
+    compile(kRows + 1);
+    ADD_FAILURE() << "bound a packed layer past one conversion";
+  } catch (const std::exception& error) {
+    EXPECT_NE(
+        std::string(error.what()).find("convert to floats in one op"),
+        std::string::npos)
+        << error.what();
+  }
+}
+
 // The ggml engine stores no Q4_GS32_ZPF16 layer, packed or emulated: the cache
 // refuses it at creation rather than storing floats.
 TEST(GgmlEngineTest, OffGraphCacheRefusesQ4Gs32Zpf16Storage) {
@@ -8755,6 +8895,89 @@ TEST(GgmlEngineTest, KvCachesOfRefusedAttentionShapesKeepF32) {
 #ifdef PTN_GGML_TEST_DEVICE_GPU
 TEST(GgmlEngineGpuTest, KvGrowthPreservesBytesAndDecode) {
   kv_growth_preserves_bytes_and_decode({.device = GgmlDevice::Gpu});
+}
+
+// The two GPU KV modes a server offers: F16 on every layer, and Q4_1 blocks on
+// the full-attention layers (full_attention_storage) with the windowed ones in
+// F16. Flash attention reads the Q4_1 blocks as stored: a decode step converts
+// no more K/V than over F16 storage, while attention without flash attention
+// converts the blocks to F32 first.
+TEST(GgmlEngineGpuTest, FullAttentionQ4_1StorageReachesFlashAttentionPacked) {
+  constexpr int64_t kDim = 64;
+  const std::vector<int> windows = {0, 4};
+  kv::CacheGeometry geometry;
+  for (const int window : windows) {
+    geometry.layers.push_back(kv::LayerGeometry{
+        .policy = window > 0
+            ? kv::LayerPolicy{kv::LayerPolicy::Kind::Ring, window}
+            : kv::LayerPolicy{},
+        .n_kv_heads = static_cast<int>(kOffGraphKvHeads),
+        .head_dim = static_cast<int>(kDim)});
+  }
+  const std::vector<kv::KVStorage> q4_1 =
+      kv::full_attention_storage(geometry, kv::KVStorage::Q4_1);
+  ASSERT_EQ(q4_1, (std::vector{kv::KVStorage::Q4_1, kv::KVStorage::FP32}));
+  // The decode step's graph op counts and ggml's log, and the cache's K and V
+  // types per layer. ggml's GPU flash attention takes its vector kernel, the
+  // one the build compiles per K/V type pair, at multiples of 256 rows.
+  const auto decode = [&](const std::vector<kv::KVStorage>& storage,
+                          GgmlFlashAttention flash,
+                          std::vector<ggml_type>& types) {
+    InstalledCache cache = install_cache(
+        256,
+        256,
+        ScalarType::Half,
+        kDim,
+        windows,
+        1,
+        kv::kind::kSingle,
+        storage);
+    GgmlEngineOptions options{.device = GgmlDevice::Gpu};
+    options.print_graph_ops = true;
+    options.flash_attention = flash;
+    auto host = GgmlEngineHost::create(options);
+    auto context = make_context(
+        *host, make_layered_attention_program(1, 2, kDim), cache.options);
+    auto executable = context->compile("forward");
+    const std::vector<float> q(kOffGraphHeads * kDim, 0.25f);
+    const std::vector<float> rows(kOffGraphKvHeads * kDim, 0.5f);
+    const int64_t position = 0;
+    executable->set_input(0, q.data(), q.size(), ScalarType::Float);
+    executable->set_input(1, rows.data(), rows.size(), ScalarType::Float);
+    executable->set_input(2, rows.data(), rows.size(), ScalarType::Float);
+    executable->set_input(3, &position, 1, ScalarType::Long);
+    ::testing::internal::CaptureStderr();
+    executable->execute();
+    const std::string ops = ::testing::internal::GetCapturedStderr();
+    types.clear();
+    for (const auto& layer : static_cast<GgmlSequenceCache&>(*cache.cache)
+                                 .pool()
+                                 .storage()
+                                 ->layers) {
+      types.push_back(layer.k->type);
+      types.push_back(layer.v->type);
+    }
+    return ops;
+  };
+  const auto count = [](const std::string& ops, const std::string& op) {
+    const size_t at = ops.find(" " + op + "=");
+    return at == std::string::npos ? 0
+                                   : std::stoi(ops.substr(at + op.size() + 2));
+  };
+  std::vector<ggml_type> types;
+  const std::string f16 = decode({}, GgmlFlashAttention::On, types);
+  EXPECT_EQ(types, std::vector<ggml_type>(4, GGML_TYPE_F16));
+  const std::string packed = decode(q4_1, GgmlFlashAttention::On, types);
+  EXPECT_EQ(
+      types,
+      (std::vector{
+          GGML_TYPE_Q4_1, GGML_TYPE_Q4_1, GGML_TYPE_F16, GGML_TYPE_F16}));
+  EXPECT_EQ(count(packed, "FLASH_ATTN_EXT"), 2) << packed;
+  EXPECT_EQ(count(packed, "CPY"), count(f16, "CPY")) << packed << f16;
+  EXPECT_EQ(packed.find("no FlashAttention vector kernel"), std::string::npos)
+      << packed;
+  const std::string unflashed = decode(q4_1, GgmlFlashAttention::Off, types);
+  EXPECT_GE(count(unflashed, "CPY"), count(packed, "CPY") + 2) << unflashed;
 }
 
 TEST(GgmlEngineGpuTest, ArgmaxReturnsFirstMaximumOrNaNInWideRows) {
