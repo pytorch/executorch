@@ -14,11 +14,15 @@ from executorch.backends.cuda.autotune.launch_params import (
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.tests.nvfp4_test_utils import (
     dynamic_rows,
+    folded_activations,
+    overflow_case,
     shards,
+    single_product_case,
     split_k_scale_accumulator,
     split_k_scale_case,
     static_scale as act_scale,
     sweep,
+    unaligned,
     weight,
 )
 from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as kernels
@@ -317,6 +321,26 @@ def test_fp32_prefill_output_policy(monkeypatch):
     assert torch.nn.functional.linear(x, w).dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("output", ["input", "fp32"])
+@pytest.mark.parametrize("rows", [1, 3, 5, 64, 200])
+def test_fp32_input_of_bf16_weight_keeps_fp32_result_bits(rows, output, monkeypatch):
+    # [1, 2**-8] and the weights (1, 1) are exact in BF16, so the BF16
+    # operands lose nothing; only a BF16 store would round 1 + 2**-8 to 1.
+    import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
+
+    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", output)
+    q = torch.zeros(16, 96, device="cuda", dtype=torch.uint8)
+    q[0, 0] = 0x22
+    s = torch.full((16, 12), 0x38, device="cuda", dtype=torch.uint8)
+    w = CudaNVFP4Tensor(q, s, torch.ones(1, device="cuda"), act_dtype="bf16")
+    x = torch.zeros(rows, 192, device="cuda")
+    x[:, 0], x[:, 1] = 1, 2**-8
+    out = torch.nn.functional.linear(x, w)
+    assert out.dtype == torch.float32
+    assert out[:, 0].tolist() == [1.00390625] * rows
+    assert out[:, 1:].abs().max().item() == 0
+
+
 @pytest.mark.parametrize("split_k", sweep([1, 2, 4, 8, 16, 32], [4, 32]))
 @pytest.mark.parametrize("mode", ["nvfp4", "bf16"])
 def test_gemm_split_k(mode, split_k):
@@ -413,6 +437,75 @@ def test_lm_head_coefficient_decodes_like_dequantize():
     ids = torch.tensor([1], device="cuda")
     row = nvfp4_embedding(ids, w.qdata, w.scale, w.per_tensor_scale, torch.bfloat16)
     assert row[0, 65].item() == 0.1015625
+
+
+def divisor_case():
+    """Two one-hot weight rows, each with its own global scale gs, whose block
+    factor rounds differently as ``e4m3 / gs`` and as ``e4m3 * (1 / gs)``:
+    E2M1 1 at block scale byte 0x05 with gs bits 0x45E2ECDA (BF16 0x35B4
+    divided, 0x35B5 multiplied), and at byte 0x54 with gs bits 0x4501B04C.
+    ``per_tensor_scale`` is ``1 / gs``, the multiplier the ops use without
+    ``global_scale``. Returns the weight and one-hot activations selecting
+    each row's nonzero column."""
+    gs = torch.tensor([0x45E2ECDA, 0x4501B04C], dtype=torch.int32)
+    gs = gs.view(torch.float32).cuda()
+    q = torch.zeros(2, 256, device="cuda", dtype=torch.uint8)
+    s = torch.full((2, 32), 0x38, device="cuda", dtype=torch.uint8)
+    q[0, 32], s[0, 4] = 0x02, 0x05  # column 64
+    q[1, 104], s[1, 13] = 0x20, 0x54  # column 209
+    w = CudaNVFP4Tensor(q, s, torch.ones_like(gs) / gs, global_scale=gs)
+    x = torch.zeros(2, 512, device="cuda", dtype=torch.bfloat16)
+    x[0, 64] = x[1, 209] = 1
+    return w, x
+
+
+def test_global_scale_divisor_decodes_like_dequantize():
+    w, x = divisor_case()
+    divided = w.dequantize(torch.bfloat16)
+    one = CudaNVFP4Tensor(w.qdata, w.scale, w.per_tensor_scale)
+    multiplied = one.dequantize(torch.bfloat16)
+    assert divided[0, 64].view(torch.int16).item() == 0x35B4
+    assert multiplied[0, 64].view(torch.int16).item() == 0x35B5
+    assert divided[1, 209] != multiplied[1, 209]
+    expected = x.float() @ divided.float().T
+    gs = w.global_scale
+    for split in (1, 2, 4):
+        for launch in (nvfp4_bf16_decode, nvfp4_bf16_gemm):
+            actual = launch(
+                x, w.qdata, w.scale, w.per_tensor_scale, split_k=split, global_scale=gs
+            )
+            assert torch.equal(actual.float(), expected), (launch, split)
+    ids = torch.tensor([0, 1], device="cuda")
+    rows = nvfp4_embedding(
+        ids, w.qdata, w.scale, w.per_tensor_scale, torch.bfloat16, global_scale=gs
+    )
+    assert torch.equal(rows.view(torch.int16), divided.view(torch.int16))
+
+
+@pytest.mark.parametrize("case", [single_product_case, overflow_case])
+@pytest.mark.parametrize("split", [1, 2])
+@pytest.mark.parametrize("decode", [False, True])
+def test_emulated_nvfp4_folds_the_row_scale_into_the_activations(
+    decode, split, case, monkeypatch
+):
+    # Bit for bit F.linear on independently materialized BF16 operands: the
+    # folded reference activations and dequantize()'s BF16 weights.
+    monkeypatch.setattr(kernels, "_has_native_fp4_conversion", lambda: False)
+    w, x, value = case(1 if decode else 5)
+    op = kernels.nvfp4_nvfp4_decode if decode else nvfp4_nvfp4_gemm
+    actual = op(
+        x,
+        unaligned(w.qdata) if decode else w.qdata,
+        w.scale,
+        w.per_tensor_scale,
+        split_k=split,
+        global_scale=w.global_scale,
+    )
+    expected = torch.nn.functional.linear(
+        folded_activations(x), w.dequantize(torch.bfloat16)
+    )
+    assert torch.equal(actual, expected)
+    assert (actual[:, 0] == value).all()
 
 
 def launch_pinned_gemv(x, w, native, half2, row_pts, unit_scale, split):
@@ -792,11 +885,21 @@ def test_nvfp4_activation_ops_consume_the_quantized_activations(
     x = torch.randn(m, 256, device="cuda", dtype=torch.bfloat16)
     x[0, :16] = 0
     static = act_scale(static)
-    y, g = kernels.nvfp4_act_qdq(x, static)
     dense = w.dequantize(torch.bfloat16 if emulated else torch.float32)
-    expected = (y.double() @ dense.double().T) * g.double()[:, None]
+    if emulated:
+        # The fake-quantized reference: folded BF16 activations and weights.
+        expected = folded_activations(x, static).double() @ dense.double().T
+    else:
+        y, g = kernels.nvfp4_act_qdq(x, static)
+        expected = (y.double() @ dense.double().T) * g.double()[:, None]
     actual = (
-        kernels.nvfp4_nvfp4_decode(x, w.qdata, w.scale, w.per_tensor_scale, static)
+        kernels.nvfp4_nvfp4_decode(
+            x,
+            unaligned(w.qdata) if emulated else w.qdata,
+            w.scale,
+            w.per_tensor_scale,
+            static,
+        )
         if m <= 4
         else nvfp4_nvfp4_gemm(x, w.qdata, w.scale, w.per_tensor_scale, static)
     )

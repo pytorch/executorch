@@ -321,8 +321,12 @@ def _random_rows(rows: int, cols: int, head_dim: int):
     packed = []
     for _ in range(2):
         p = torch.randint(
-            0, 256, (rows, cols, N_KV_HEADS, nvfp4_kv_packed_dim(head_dim))
-        ).to(device="cuda", dtype=torch.uint8)
+            0,
+            256,
+            (rows, cols, N_KV_HEADS, nvfp4_kv_packed_dim(head_dim)),
+            device="cuda",
+            dtype=torch.uint8,
+        )
         p[..., head_dim // 2 :] = 0x30 + p[..., head_dim // 2 :] % 8
         packed.append(p)
     held = [
@@ -378,7 +382,7 @@ class NVFP4BatchedSequenceStepTest(unittest.TestCase):
             # Each sequence's column read as an in-graph cache.
             grid = (r.view(rows, cols, N_KV_HEADS, -1) for r in (k_rows, v_rows))
             k_grid, v_grid = grid
-            for q_start, q_len, col, kv_end in segments:
+            for q_start, q_len, col, kv_end, _ in segments:
                 seq_q = q[:, :, q_start : q_start + q_len]
                 column = [g[:, col].unsqueeze(0) for g in (k_grid, v_grid)]
                 kv_len = torch.tensor([kv_end], device="cuda")

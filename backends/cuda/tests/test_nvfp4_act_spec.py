@@ -21,6 +21,7 @@ import torch
 from executorch.backends.cuda.nvfp4_tensor import (
     CudaNVFP4Tensor,
     nvfp4_block_scale_reference,
+    nvfp4_folded_activation_reference,
     nvfp4_quantize_activation_reference,
 )
 
@@ -128,6 +129,21 @@ def test_torch_reference_matches_qat_port(static, training):
     _check(x, gs, q, s, g, training)
 
 
+@pytest.mark.parametrize("training", [False, True])
+@pytest.mark.parametrize("static", [None, 1.0, 0.0123, 7.5e-4])
+def test_folded_reference_matches_qat_port(static, training):
+    # The reference's dequantized activations q * (bs / gs), rounded once to
+    # BF16, bit for bit (signed zeros included).
+    x = cases("cpu")
+    scale = None if static is None else torch.tensor([[static]])
+    gs = dynamic_gs(x) if static is None else static_gs(x, static)
+    _, _, deq = qat_nvfp4(x, gs, training)
+    folded = nvfp4_folded_activation_reference(x, scale, training)
+    assert folded.dtype == torch.bfloat16
+    expected = deq.to(torch.bfloat16).view(torch.int16)
+    assert torch.equal(folded.view(torch.int16), expected)
+
+
 def test_block_scale_order_and_floor():
     # 3.125 * float32(1/6) * 768 = 400.00003 -> 416 (0x7D) by default;
     # (3.125 * 768) * float32(1/6) = 400 exactly, an E4M3 tie -> 384 (0x7C),
@@ -167,6 +183,41 @@ def test_midpoint_block_scale_rounds_to_even():
     assert s[0, 0].item() == 0x72
     assert (q[0, 0] & 15).item() == 7 and (q[0, 0] >> 4).item() == 6
     _check(x, static_gs(x, act.item()), q, s, g)
+
+
+def wide_rows(dtype, device="cpu"):
+    """Rows of block maximum 6 (block scale 448 at the dynamic gs 448, 1 at
+    the static gs 1) whose second element sits just below the E2M1 midpoint
+    3.5 in ``dtype`` but rounds to 3.5 in BF16, followed by random rows off
+    the BF16 grid."""
+    below = {torch.float32: 3.499, torch.float16: 3.498046875}[dtype]
+    x = torch.zeros(2, 32, dtype=dtype)
+    x[:, 0] = 6.0
+    x[:, 1] = below
+    x[1] = -x[1]
+    torch.manual_seed(7)
+    x = torch.cat([x, (torch.randn(4, 32) * 3).to(dtype)])
+    assert x[0, 1] != 3.5 and x[0, 1].bfloat16() == 3.5
+    return x.to(device)
+
+
+@pytest.mark.parametrize("static", [None, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_torch_reference_quantizes_wide_inputs_as_bf16(dtype, static):
+    # A fake-quant reference rounds FP16/FP32 activations to BF16 first: 3.499
+    # becomes 3.5, the midpoint of 3 and 4, which rounds to even (code 6).
+    x = wide_rows(dtype)
+    scale = None if static is None else torch.tensor([[static]])
+    q, s, g = nvfp4_quantize_activation_reference(x, scale)
+    assert s[:2, 0].tolist() == [0x7E if static is None else 0x38] * 2
+    assert (q[0, 0] >> 4).item() == 6 and (q[1, 0] >> 4).item() == 6 | 8
+    for actual, expected in zip(
+        (q, s, g), nvfp4_quantize_activation_reference(x.bfloat16(), scale)
+    ):
+        assert torch.equal(actual, expected)
+    xb = x.bfloat16()
+    gs = dynamic_gs(xb) if static is None else static_gs(xb, static)
+    _check(xb, gs, q, s, g)
 
 
 cuda = pytest.mark.skipif(
@@ -211,6 +262,8 @@ def test_kernel_matches_qat_port(static, software, training, monkeypatch):
     folded, _ = k.nvfp4_act_qdq(x, scale, True)
     expected = deq.to(torch.bfloat16)
     assert torch.equal(folded.view(torch.int16), expected.view(torch.int16))
+    torch_folded = nvfp4_folded_activation_reference(x, scale, training)
+    assert torch.equal(folded.view(torch.int16), torch_folded.view(torch.int16))
 
 
 @cuda
@@ -228,3 +281,36 @@ def test_kernel_midpoint_block_scale_rounds_to_even(software, monkeypatch):
     q, s, _ = k.nvfp4_quantize_activation(x, act)
     assert s[0, 0].item() == 0x72
     assert (q[0, 0] & 15).item() == 7 and (q[0, 0] >> 4).item() == 6
+
+
+@cuda
+@pytest.mark.parametrize("software", [False, "e2m1", "all"])
+@pytest.mark.parametrize("static", [None, 1.0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_kernel_quantizes_wide_inputs_as_bf16(dtype, static, software, monkeypatch):
+    from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as k
+
+    if software:
+        monkeypatch.setattr(k, "_has_native_fp4_conversion", lambda: False)
+    if software == "all":
+        monkeypatch.setattr(k, "_has_native_e4m3", lambda: False)
+    if not software and not k._has_native_fp4_conversion():
+        pytest.skip("the native quantizer needs native FP4")
+    x = wide_rows(dtype, "cuda")
+    scale = None if static is None else torch.tensor([[static]], device="cuda")
+    q, s, g = k.nvfp4_quantize_activation(x, scale)
+    assert (q[0, 0] >> 4).item() == 6 and (q[1, 0] >> 4).item() == 6 | 8
+    for actual, expected in zip(
+        (q, s, g), k.nvfp4_quantize_activation(x.bfloat16(), scale)
+    ):
+        assert torch.equal(actual, expected)
+    # nvfp4_act_qdq keeps its output dtype (FP16 for FP16, BF16 for FP32)
+    # and returns the values of the BF16 cast's quantization. Folded values
+    # are rounded once to the output dtype, so an FP16 output keeps more
+    # precision and rounds to the BF16 cast's output.
+    out_dtype = torch.float16 if dtype == torch.float16 else torch.bfloat16
+    for fold in (False, True):
+        y, g2 = k.nvfp4_act_qdq(x, scale, fold)
+        yb, gb = k.nvfp4_act_qdq(x.bfloat16(), scale, fold)
+        assert y.dtype == out_dtype and torch.equal(g2, gb)
+        assert torch.equal((y.bfloat16() if fold else y).float(), yb.float())

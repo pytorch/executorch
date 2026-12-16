@@ -332,6 +332,8 @@ def test_cuda_source_transformations_swap_every_nvfp4_mlp():
             shards[name] = nvfp4(p.shape, 0.25)
     model = _finalize(dict(shards), "cuda", config, torch.bfloat16)
     assert config.fuse_gate_up
+    nvfp4 = [p for p in model.parameters() if isinstance(p, CudaNVFP4Tensor)]
+    assert nvfp4 and {p.act_dtype for p in nvfp4} == {"nvfp4"}
     cuda_source_transformations(model)
     for i, layer in enumerate(model.layers):
         assert isinstance(layer.mlp, CudaNVFP4MLP)
