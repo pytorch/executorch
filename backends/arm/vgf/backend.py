@@ -35,6 +35,10 @@ from executorch.backends.arm._passes.arm_pass_manager import (
     register_pass_insertions_before,
 )
 from executorch.backends.arm.common.source_handles import annotate_partition
+from executorch.backends.arm.common.debug import (
+    preprocess_arm_multimethod,
+    TosaDebugArtifact,
+)
 from executorch.backends.arm.tosa.backend import (
     arm_get_first_delegation_tag,
     TOSABackend,
@@ -366,6 +370,15 @@ class VgfBackend(BackendDetails):
         ]
         return ",".join(pairs).encode()
 
+    @classmethod
+    def preprocess_multimethod(
+        cls,
+        edge_programs: dict[str, list[ExportedProgram]],
+        compile_specs: dict[str, list[list[CompileSpec]]],
+    ) -> dict[str, list[PreprocessResult]]:
+        """Pass each method's identity to the TOSA debug writer."""
+        return preprocess_arm_multimethod(cls._preprocess, edge_programs, compile_specs)
+
     @staticmethod
     def preprocess(
         edge_program: ExportedProgram,
@@ -382,6 +395,15 @@ class VgfBackend(BackendDetails):
             PreprocessResult: Result containing the compiled VGF binary.
 
         """
+        return VgfBackend._preprocess(edge_program, compile_specs, None)
+
+    @staticmethod
+    def _preprocess(
+        edge_program: ExportedProgram,
+        compile_specs: List[CompileSpec],
+        debug_artifact: TosaDebugArtifact | None,
+    ) -> PreprocessResult:
+        """Lower one partition with optional TOSA debug naming information."""
         logger.debug(f"{VgfBackend.__name__} preprocess")
 
         insertions_snapshot = _snapshot_registered_pass_insertions()
@@ -428,6 +450,8 @@ class VgfBackend(BackendDetails):
             # compile spec list, containing only elements relevant for the
             # TOSABackend.
             tosa_compile_spec = TOSABackend.filter_tosa_compile_specs(compile_spec)
+            if debug_artifact is not None:
+                tosa_compile_spec._debug_artifact = debug_artifact
             # Backends doesn't allow inheritance, as stated in comments in exir/backend/backend_api.py
             # ('All backend implementation are final...'), so use composition instead.
             # preprocess returns the serialized TOSA flatbuffer in .processed_bytes,
