@@ -55,12 +55,7 @@ NATIVE_FP4 = pytest.mark.skipif(not _has_native_fp4(), reason="native FP4 requir
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    for name in (
-        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
-        "ET_CUDA_NVFP4_PREFILL_IMPL",
-        "ET_CUDA_NVFP4_SMALL_M",
-    ):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", raising=False)
 
 
 def gated(x, weight):
@@ -207,55 +202,8 @@ def test_gated_linear_policy_is_an_op_argument(monkeypatch):
     x = fake.from_tensor(torch.randn(37, 192, dtype=torch.bfloat16))
     weight = fake.from_tensor(gate_up_weight("cpu"))
     with fake:
-        nvfp4_gated_linear(x, weight, True, "auto", True)
+        nvfp4_gated_linear(x, weight, True)
     assert calls == [("nvfp4_nvfp4_gate_up", torch.float32)]
-
-
-@pytest.mark.parametrize(
-    "rows,native,expected",
-    [
-        (37, True, ["nvfp4_nvfp4_gate_up"]),
-        (8, True, ["nvfp4_nvfp4_gate_up"]),
-        (1, True, ["nvfp4_nvfp4_decode"]),
-        (37, False, ["nvfp4_nvfp4_gemm"]),
-        (8, False, ["nvfp4_nvfp4_gemm"]),
-    ],
-)
-def test_gated_linear_dequant_prefill(rows, native, expected, monkeypatch):
-    """An explicit dequant prefill never dequantizes a gated projection: it
-    needs FP32 projections, which the dequant route does not return. With
-    native FP4 the fused gate/up kernel serves it as under ``auto``; without,
-    the linear route's FP32-output kernels do, so SiLU-gating still rounds
-    once."""
-    from executorch.backends.cuda.triton.kernels import nvfp4_dequant
-
-    calls = []
-
-    def dequant(qdata, scale, per_tensor_scale, output_dtype, global_scale=None):
-        calls.append(("nvfp4_dequant", None))
-        shape = (qdata.shape[0], qdata.shape[1] * 2)
-        return qdata.new_empty(shape, dtype=output_dtype)
-
-    def act_qdq(x, static_scale=None, fold_global_scale=False):
-        calls.append(("nvfp4_act_qdq", None))
-        return x.new_empty(x.shape), x.new_empty(x.shape[:1], dtype=torch.float32)
-
-    monkeypatch.setattr(nvfp4_dequant, "nvfp4_dequant", dequant)
-    monkeypatch.setattr(nvfp4_quantized_gemm, "nvfp4_act_qdq", act_qdq)
-    for module, name in (
-        (nvfp4_gated_gemm, "nvfp4_nvfp4_gate_up"),
-        (nvfp4_quantized_gemm, "nvfp4_nvfp4_decode"),
-        (nvfp4_quantized_gemm, "nvfp4_nvfp4_gemm"),
-    ):
-        monkeypatch.setattr(module, name, recorder(name, calls))
-    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
-    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", "dequant")
-    fake = FakeTensorMode()
-    x = fake.from_tensor(torch.randn(rows, 192, dtype=torch.bfloat16))
-    weight = fake.from_tensor(gate_up_weight("cpu"))
-    with fake:
-        gated(x, weight)
-    assert [name for name, _ in calls] == expected
 
 
 @pytest.mark.parametrize("native", [True, False])
@@ -416,6 +364,68 @@ def test_fused_gate_up_autotunes_split_k(act_scale):
     )
 
 
+def global_scale_gate_up(device, per_row):
+    """[gate; up] with ``global_scale`` gs and ``per_tensor_scale`` 1 / gs, as
+    a PTQ checkpoint packs them: one gs for both, or one each (per row)."""
+    scales = (4.0, 2.7 if per_row else 4.0)
+    parts = [
+        CudaNVFP4Tensor(
+            w.qdata, w.scale, torch.tensor([1 / gs], device=device), global_scale=gs
+        )
+        for w, gs in zip(shards(192, device=device), scales)
+    ]
+    return CudaNVFP4Tensor.fuse_along_output(parts)
+
+
+@pytest.mark.parametrize("per_row", [False, True])
+def test_global_scale_keeps_the_fused_route(per_row, monkeypatch):
+    # Native FP4 scales the exact e2m1 * e4m3 accumulator by per_tensor_scale
+    # on every NVFP4-activation route, so global_scale does not change it.
+    seen = []
+
+    def fused(x, qdata, scale, per_tensor_scale, *args, output_dtype=None, **_):
+        seen.append(per_tensor_scale)
+        return x.new_empty((x.shape[0], qdata.shape[0] // 2))
+
+    monkeypatch.setattr(nvfp4_gated_gemm, "nvfp4_nvfp4_gate_up", fused)
+    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: True)
+    fake = FakeTensorMode()
+    x = fake.from_tensor(torch.randn(37, 192, dtype=torch.bfloat16))
+    weight = fake.from_tensor(global_scale_gate_up("cpu", per_row))
+    with fake:
+        gated(x, weight)
+    assert len(seen) == 1 and seen[0] is weight.per_tensor_scale
+
+
+@CUDA
+@NATIVE_FP4
+@pytest.mark.parametrize("per_row", [False, True])
+def test_fused_gate_up_with_global_scale(per_row, monkeypatch):
+    weight = global_scale_gate_up("cuda", per_row)
+    x = torch.randn(37, 192, device="cuda", dtype=torch.bfloat16)
+    calls = []
+    monkeypatch.setattr(
+        nvfp4_gated_gemm,
+        "nvfp4_nvfp4_gate_up",
+        recorder("nvfp4_nvfp4_gate_up", calls, nvfp4_nvfp4_gate_up),
+    )
+    actual = gated(x, weight)
+    assert [name for name, _ in calls] == ["nvfp4_nvfp4_gate_up"]
+    args = (x, weight.qdata, weight.scale, weight.per_tensor_scale)
+    projected = nvfp4_nvfp4_gemm(
+        *args, output_dtype=torch.float32, global_scale=weight.global_scale
+    )
+    assert torch.equal(projected, nvfp4_nvfp4_gemm(*args, output_dtype=torch.float32))
+    gate, up = projected.chunk(2, dim=1)
+    expected = (F.silu(gate) * up).to(actual.dtype)
+    diff = (ordered_bits(actual) - ordered_bits(expected)).abs()
+    assert int((diff > 1).sum()) == 0
+    assert int((diff == 1).sum()) <= max(1, actual.numel() // 1000)
+    torch.testing.assert_close(
+        actual.float(), w4a4_gated_reference(x, weight), rtol=0.03, atol=0.04
+    )
+
+
 class GatedLinear(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -449,33 +459,18 @@ def test_gated_linear_export_traces_the_fused_op(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "variable,traced,loaded,native,expected",
+    "variable,traced,loaded,expected",
     [
         (
             "ET_CUDA_NVFP4_PREFILL_OUTPUT",
             "fp32",
             "input",
-            True,
             ("nvfp4_nvfp4_gate_up", torch.float32),
-        ),
-        (
-            "ET_CUDA_NVFP4_PREFILL_IMPL",
-            "kernel",
-            "dequant",
-            True,
-            ("nvfp4_nvfp4_gate_up", None),
-        ),
-        (
-            "ET_CUDA_NVFP4_SMALL_M",
-            "0",
-            "1",
-            False,
-            ("nvfp4_nvfp4_gemm", torch.float32),
         ),
     ],
 )
 def test_saved_gated_program_keeps_its_traced_policy(
-    variable, traced, loaded, native, expected, monkeypatch
+    variable, traced, loaded, expected, monkeypatch
 ):
     # The policy is an op argument, so a saved program decomposes the same
     # under any environment.
@@ -485,10 +480,10 @@ def test_saved_gated_program_keeps_its_traced_policy(
         (nvfp4_quantized_gemm, "nvfp4_nvfp4_gemm"),
     ):
         monkeypatch.setattr(module, name, recorder(name, calls))
-    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
+    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: True)
     monkeypatch.setenv(variable, traced)
     exported = torch.export.export(
-        GatedLinear().eval(), (torch.randn(8, 192, dtype=torch.bfloat16),)
+        GatedLinear().eval(), (torch.randn(17, 192, dtype=torch.bfloat16),)
     )
     buffer = io.BytesIO()
     torch.export.save(exported, buffer)
@@ -547,74 +542,6 @@ def test_gated_linear_parameter_pte(monkeypatch):
             w.qdata.cuda(), w.scale.cuda(), w.per_tensor_scale.cuda()
         )
         for rows in (1, 5, 17, 64):
-            value = torch.randn(rows, 192, dtype=x.dtype)
-            reference = (
-                w4a4_gated_reference
-                if nvfp4_quantized_gemm._has_native_fp4_conversion()
-                else emulated_gated_reference
-            )
-            expected = reference(value.cuda(), weight).to(x.dtype)
-            actual = method.execute([value])[0].cpu()
-            torch.testing.assert_close(actual, expected.cpu(), rtol=0.03, atol=0.04)
-
-
-@CUDA
-def test_gated_linear_dequant_prefill_pte(monkeypatch):
-    """Without native FP4 (the dispatch's view, so any GPU runs it), auto gated
-    prefill of a fused weight with per-row global scales asks the linear for
-    FP32 projections, which dequant + matmul does not serve (AOTI's
-    Triton-only GEMM backend cannot lower an FP32-output matmul): every M up to
-    the bound (256) takes the NVFP4-activation GEMM's FP32 output and is
-    SiLU-gated once; the lowered program matches the reference."""
-    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: False)
-    routes = []
-    dequant_linear = nvfp4_dispatch._dequant_linear
-
-    def spy(flat, w, *args):
-        routes.append(tuple(w.shape))
-        return dequant_linear(flat, w, *args)
-
-    monkeypatch.setattr(nvfp4_dispatch, "_dequant_linear", spy)
-    module = GatedLinear().eval()
-    x = torch.randn(100, 192, dtype=torch.bfloat16)
-    exported = torch.export.export(
-        module,
-        (x,),
-        dynamic_shapes=({0: torch.export.Dim("tokens", min=5, max=256)},),
-        strict=True,
-    )
-    lowered = to_edge_transform_and_lower(
-        exported,
-        partitioner=[
-            CudaPartitioner([CudaBackend.generate_method_name_compile_spec("forward")])
-        ],
-        compile_config=EdgeCompileConfig(_check_ir_validity=False),
-    ).to_executorch()
-    assert routes == []
-    from executorch.export.utils import is_fbcode
-
-    with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / "gated_dequant.pte"
-        with path.open("wb") as output:
-            lowered.write_to_file(output)
-        lowered.write_tensor_data_to_file(folder)
-        data = next(Path(folder).glob("*.ptd"))
-        if is_fbcode():
-            # The in-process runtime in fbcode has no CUDA backend.
-            return
-        from executorch.runtime import Runtime
-
-        method = (
-            Runtime.get()
-            .load_program(str(path), data_path=str(data))
-            .load_method("forward")
-        )
-        w = module.weight
-        weight = CudaNVFP4Tensor(
-            w.qdata.cuda(), w.scale.cuda(), w.per_tensor_scale.cuda()
-        )
-        assert weight.per_tensor_scale.numel() > 1
-        for rows in (5, 64, 65, 256):
             value = torch.randn(rows, 192, dtype=x.dtype)
             reference = (
                 w4a4_gated_reference
