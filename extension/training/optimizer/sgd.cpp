@@ -9,6 +9,7 @@
 #include <executorch/extension/training/optimizer/sgd.h>
 
 #include <executorch/runtime/core/error.h>
+#include <executorch/runtime/core/exec_aten/util/tensor_util.h>
 
 using executorch::aten::Tensor;
 using executorch::aten::TensorImpl;
@@ -98,6 +99,18 @@ Error SGD::step(const std::map<std::string_view, executorch::aten::Tensor>&
       if (named_gradient != named_gradients.end()) {
         auto d_p = named_gradient->second;
         auto p = param_iter->second;
+        // The *_out_hack functions read and write float.
+        ET_CHECK_OR_RETURN_ERROR(
+            p.scalar_type() == executorch::aten::ScalarType::Float,
+            InvalidArgument,
+            "SGD only supports Float parameters, got dtype %s",
+            executorch::runtime::toString(p.scalar_type()));
+        if (!executorch::ET_RUNTIME_NAMESPACE::
+                tensors_have_same_shape_and_dtype(p, d_p) ||
+            !executorch::ET_RUNTIME_NAMESPACE::tensors_have_same_dim_order(
+                p, d_p)) {
+          return Error::InvalidArgument;
+        }
         if (weight_decay != 0) {
           // uses weight_decay specified and adds it to the gradient
           add_out_hack(d_p, p, weight_decay, d_p);
