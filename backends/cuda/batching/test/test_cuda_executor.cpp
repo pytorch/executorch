@@ -532,6 +532,18 @@ TEST_P(CudaExecutorCellTest, RefusesLimitsThePoolCannotHold) {
       Error::InvalidArgument);
 }
 
+TEST(CudaExecutorHelionAttentionTest, PrefillRunsTheHelionMethodWhereItsKernelsRun) {
+  const std::string_view helion = cb::kHelionAttentionDynamicMethod;
+  const std::string_view plain = cb::kDynamicMethod;
+  EXPECT_EQ(cb::dynamic_method(true, nullptr, true), helion);
+  EXPECT_EQ(cb::dynamic_method(true, "1", true), helion);
+  EXPECT_EQ(cb::dynamic_method(true, "0", true), plain);
+  // A device its kernels are not built for keeps forward_others.
+  EXPECT_EQ(cb::dynamic_method(true, nullptr, false), plain);
+  EXPECT_EQ(cb::dynamic_method(true, "1", false), plain);
+  EXPECT_EQ(cb::dynamic_method(false, nullptr, true), plain);
+}
+
 TEST(CudaExecutorConfigTest, InvalidConfigIsRejectedBeforeLoading) {
   cb::CudaExecutorConfig config;
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::InvalidArgument);

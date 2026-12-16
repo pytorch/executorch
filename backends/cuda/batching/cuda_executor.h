@@ -48,6 +48,21 @@ namespace llm_cache = ::executorch::extension::llm::cache;
 // kStaticMethodPrefix + N, for their exact token count N.
 inline constexpr char kStaticMethodPrefix[] = "forward_";
 inline constexpr char kDynamicMethod[] = "forward_others";
+// Optional: forward_others with its prefill attention on Helion's BF16-KV
+// attention plan (export_solo --helion-attention). A program that has
+// it runs it in place of kDynamicMethod unless kHelionAttentionEnv is "0", so
+// one export serves both attentions; the methods share their weights.
+inline constexpr char kHelionAttentionDynamicMethod[] = "forward_others_helion";
+inline constexpr char kHelionAttentionEnv[] = "ET_CUDA_ENABLE_HELION_ATTENTION";
+
+// The dynamic method a program runs: kHelionAttentionDynamicMethod when it
+// exports one, `helion_device` (the device has a compute capability its
+// attention kernels are built for: SM120) and `helion_setting` (the value of
+// kHelionAttentionEnv, or null) is not "0"; else kDynamicMethod.
+std::string_view dynamic_method(
+    bool exports_helion_method,
+    const char* helion_setting,
+    bool helion_device);
 // The cell layout's pool size, which fixes the shape of its step buffers.
 inline constexpr char kMaxCellsMethod[] = "get_offgraph_kv_max_cells";
 // Published instead of the cell count by a program whose KV cache keeps a

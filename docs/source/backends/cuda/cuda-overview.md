@@ -264,6 +264,15 @@ is an SM120 part (compute capability 12.0) and the target is not Windows; elsewh
 run time on the export GPU (the plan
 module's `PLAN_CAPABILITIES`); without them every call keeps `sdpa_varlen`, with a warning naming what is missing.
 
+Muse Glimmer's batching export (`examples/models/muse-glimmer/export/export_solo.py --helion-attention`)
+sets the mode per method: it exports `forward_others_helion`, the dynamic prefill method with the swap on
+(`ON`, strict), beside `forward_others` with it off, over the same weights. It refuses the flag
+outside the sequence KV layout (`--kv-layout sequence`), whose `sdpa_varlen` calls the swap serves. The
+CUDA batching executor (`backends/cuda/batching/cuda_executor.h`) runs `forward_others_helion` when the
+program has it, the current CUDA device is an SM120 part and the environment variable
+`ET_CUDA_ENABLE_HELION_ATTENTION` is not `0`, so one export serves both attentions and the choice is
+made when the worker starts.
+
 With the mode on, the swap's finish pass (`FinishHelionPrefillAttentionPass`, after the lowering)
 reports, per layer, what the emitter chose, and one summary line; it logs a warning for each call
 kept on `sdpa_varlen` for a reason other than the plan's design, with its failing check (a
