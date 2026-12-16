@@ -65,6 +65,7 @@ from executorch.examples.models.muse_glimmer.model.model import (
 )
 from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
     enable_offgraph_kv_cache,
+    nvfp4_kv_layer_dtypes,
     q4_gs32_zpf16_kv_layer_dtypes,
 )
 from executorch.examples.models.muse_glimmer.tests.test_pipeline import (
@@ -247,6 +248,44 @@ class BatchingStepForwardTest(unittest.TestCase):
         manifest = json.loads(enable_offgraph_kv_cache(build_random_tiny_model(), 8))
         self.assertFalse(any("kv_dtype" in layer for layer in manifest["layers"]))
 
+    def test_nvfp4_kv_cache_takes_the_global_layers(self) -> None:
+        model = build_random_tiny_model()
+        kv_dtypes = nvfp4_kv_layer_dtypes(model)
+        self.assertEqual({"bf16", "nvfp4"}, set(kv_dtypes))
+        manifest = json.loads(enable_offgraph_kv_cache(model, 8, kv_dtypes))
+        self.assertEqual(
+            [dtype == "nvfp4" for dtype in kv_dtypes],
+            [layer["policy"] == "flat" for layer in manifest["layers"]],
+        )
+
+    def test_nvfp4_kv_cache_rejects_the_cell_layout_and_dflash(self) -> None:
+        # The cell layout, also as export_and_lower's default.
+        with self.assertRaisesRegex(
+            NotImplementedError, "only for kv_layout='sequence'"
+        ):
+            export_and_lower(
+                build_random_tiny_model(),
+                TINY_CONFIG,
+                ".",
+                use_offgraph_kv_cache=True,
+                kv_cache_dtype="nvfp4",
+            )
+        for kv_layout, dflash_draft, error, message in (
+            ("cell", None, NotImplementedError, "only for kv_layout='sequence'"),
+            ("sequence", nn.Module(), ValueError, "does not support DFlash"),
+        ):
+            with self.assertRaisesRegex(error, message):
+                export_cuda_batching(
+                    build_random_tiny_model(),
+                    TINY_CONFIG,
+                    ".",
+                    max_step_tokens=16,
+                    max_cells=128,
+                    dflash_draft=dflash_draft,
+                    kv_layout=kv_layout,
+                    kv_cache_dtype="nvfp4",
+                )
+
     def test_q4_gs32_zpf16_kv_cache_rejects_rope_global_layers(self) -> None:
         model = build_random_tiny_model()
         attn = next(
@@ -316,6 +355,32 @@ class BatchingStepForwardTest(unittest.TestCase):
             ):
                 export_solo.main()
             self.assertIn(message, stderr.getvalue())
+
+    def test_cli_rejects_nvfp4_in_the_offgraph_cell_layout(self) -> None:
+        # Before loading the checkpoint; the cell layout is the default.
+        from executorch.examples.models.muse_glimmer.export import export_solo
+
+        base = [
+            "export_solo",
+            "--gguf",
+            "unused.gguf",
+            "--kv-cache-dtype",
+            "nvfp4",
+            "--use-offgraph-kv-cache",
+        ]
+        for extra in ([], ["--kv-layout", "cell"]):
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", base + extra),
+                contextlib.redirect_stderr(stderr),
+                self.assertRaises(SystemExit),
+            ):
+                export_solo.main()
+            self.assertIn(
+                "NVFP4 off-graph KV is implemented only for --kv-layout sequence",
+                stderr.getvalue(),
+            )
+            self.assertIn("pass --kv-layout sequence", stderr.getvalue())
 
 
 # A one-sequence step's chunks: a prompt, a decode, then chunks that cross the
@@ -745,6 +810,55 @@ class Q4Gs32Zpf16ExportTest(unittest.TestCase):
     def setUp(self) -> None:
         if not torch.cuda.is_available():
             self.skipTest("CUDA required")
+
+    def test_nvfp4_sequence_export_publishes_its_layer_formats(self) -> None:
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+        from executorch.extension.llm.export.model_metadata import (
+            OFFGRAPH_KV_FORMATS,
+            OFFGRAPH_KV_FORMATS_METHOD,
+        )
+        from executorch.runtime import Runtime, Verification
+
+        with (
+            tempfile.TemporaryDirectory() as ckpt_dir,
+            tempfile.TemporaryDirectory() as out_dir,
+        ):
+            save_checkpoint(ckpt_dir)
+            model, config = load_prequantized_model(
+                ckpt_dir, max_seq_len=TINY_CONFIG.max_seq_len
+            )
+            kv_dtypes = nvfp4_kv_layer_dtypes(model)
+            program = export_cuda_batching(
+                model,
+                config,
+                out_dir,
+                max_step_tokens=16,
+                max_cells=128,
+                forward_sizes=(1, 4),
+                device_sampling=False,
+                kv_layout="sequence",
+                max_kv_seqs=1,
+                kv_cache_dtype="nvfp4",
+            )
+            for name in ("forward_1", "forward_4", "forward_others"):
+                (lowered,) = get_lowered_submodules(
+                    program.exported_program(name).graph_module
+                )
+                specs = {spec.key: spec.value for spec in lowered[1].compile_specs}
+                manifest = json.loads(specs[OFFGRAPH_KV_COMPILE_SPEC])
+                self.assertEqual(manifest["layout"], "batched-sequence", name)
+                self.assertEqual(
+                    kv_dtypes,
+                    [layer["kv_dtype"] for layer in manifest["layers"]],
+                    name,
+                )
+            loaded = Runtime.get().load_program(
+                os.path.join(out_dir, "model.pte"), verification=Verification.Minimal
+            )
+            formats = loaded.load_method(OFFGRAPH_KV_FORMATS_METHOD).execute([])[0]
+            self.assertEqual(
+                formats.tolist(), [OFFGRAPH_KV_FORMATS[d] for d in kv_dtypes]
+            )
 
     def test_single_sequence_export_publishes_its_layer_formats(self) -> None:
         from executorch.exir.lowered_backend_module import get_lowered_submodules

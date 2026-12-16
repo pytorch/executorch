@@ -37,14 +37,15 @@ Rows are the segment's newest positions: row ``r`` sits at
 contents. Head dimension ``D`` must be a power of two in ``[16, 256]``.
 
 The storage may also hold q4_gs32_zpf16 rows (``kv_format``, see ``quant_kv.py``):
-``uint8 [rows, columns, H_kv, D/2 + D/8]`` packed rows, ``D`` at least 32.
-Their tiles decode to the BF16 values the rows hold and take the BF16 path's
-math, so the output is bit-identical to BF16 storage of those values at the
-same tiles. Decoding a key tile once per query tile leaves a prompt bound by
-the decode, so a step over a full-history q4_gs32_zpf16 layer first decodes its
-longest multi-row segment's keys once into a BF16 scratch, if they fit in its
-``_SCRATCH_BYTES``, and runs that segment as BF16; the other segments, and a
-longest one past the scratch, decode in their tiles.
+``uint8 [rows, columns, H_kv, D/2 + D/8]`` packed rows, or NVFP4 rows
+(``nvfp4_kv.py``): ``uint8 [rows, columns, H_kv, D/2 + D/16]``, ``D`` at least
+32 for both. Their tiles decode to the BF16 values the rows hold and take the
+BF16 path's math, so the output is bit-identical to BF16 storage of those
+values at the same tiles. Decoding a key tile once per query tile leaves a
+prompt bound by the decode, so a step over a full-history quantized layer
+first decodes its longest multi-row segment's keys once into a BF16 scratch,
+if they fit in its ``_SCRATCH_BYTES``, and runs that segment as BF16; the
+other segments, and a longest one past the scratch, decode in their tiles.
 """
 
 import torch
@@ -59,7 +60,6 @@ from executorch.backends.cuda.triton.kernels.quant_kv import (
     _BF16,
     _load_kv_tile,
     KV_FORMAT_BF16,
-    KV_FORMAT_Q4_GS32_ZPF16,
     kv_format_spec,
 )
 from executorch.backends.cuda.triton.kernels.sdpa import (
@@ -1159,16 +1159,16 @@ def _generic_tiles(kv_format, head_dim, scratch=False):
     D 128. Above D = 128 every format takes 32 keys: BF16's 64-key tile needs
     more than 99 KB of shared memory there, all some GPUs have per block, and
     q4_gs32_zpf16's output is BF16's at the same tiles. q4_gs32_zpf16 decodes
-    its tiles in software: 256-row query tiles spread each key tile's decode
-    over more queries, 64 x 64 tiles keep more programs resident, and which is
-    faster depends on the GPU; so does whether 64- or 32-key tiles are faster
-    for a q4_gs32_zpf16 step's BF16 ``scratch`` (prompt chunks of thousands of
-    tokens)."""
+    its tiles in software, as NVFP4 does, which takes the same tiles: 256-row
+    query tiles spread each key tile's decode over more queries, 64 x 64 tiles
+    keep more programs resident, and which is faster depends on the GPU; so
+    does whether 64- or 32-key tiles are faster for a q4_gs32_zpf16 step's
+    BF16 ``scratch`` (prompt chunks of thousands of tokens)."""
     if head_dim > 128:
         return ((64, 32, 4, 2),)
-    if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
+    if kv_format != KV_FORMAT_BF16:
         # The 256 x 32 tile can produce incorrect output on gfx950. Use
-        # the existing 64 x 64 tile for packed Q4 generic attention on ROCm.
+        # the existing 64 x 64 tile for packed generic attention on ROCm.
         if torch.version.hip is not None:
             return ((64, 64, 4, 2),)
         return ((256, 32, 8, 1), (64, 64, 4, 2))
@@ -1180,12 +1180,13 @@ def _generic_tiles(kv_format, head_dim, scratch=False):
 def _decode_tiles(kv_format, head_dim):
     """The decode kernel's candidate (BLOCK_N, num_warps, num_stages) tiles:
     one, or two that AOTI compile times on the device for a step of decode
-    rows only (the first runs everywhere else). q4_gs32_zpf16's software decode
-    keeps many registers live, so a third stage keeps its loads in flight;
+    rows only (the first runs everywhere else). q4_gs32_zpf16's (and NVFP4's)
+    software decode keeps many registers live, so a third stage keeps its loads
+    in flight;
     whether 32- or 64-key tiles are faster depends on the GPU, but above
     D = 128 the BF16 path at 64 keys and three stages, whose output q4_gs32_zpf16's
     equals, needs more than 99 KB of shared memory."""
-    if kv_format == KV_FORMAT_Q4_GS32_ZPF16:
+    if kv_format != KV_FORMAT_BF16:
         return ((32, 4, 3),) if head_dim > 128 else ((32, 4, 3), (64, 4, 3))
     return ((64, 4, 2),)
 
@@ -1495,8 +1496,6 @@ def sdpa_varlen(  # noqa: C901
     if key.shape != value.shape:
         raise ValueError("key and value must have the same shape")
     fmt = kv_format_spec(kv_format)
-    if kv_format not in (KV_FORMAT_BF16, KV_FORMAT_Q4_GS32_ZPF16):
-        raise ValueError(f"sdpa_varlen does not read {fmt.name} storage")
     _, Hq, T, D = query.shape
     rows, _, Hkv, Dkv = key.shape
     row_width = fmt.row_width(D)
@@ -1568,11 +1567,11 @@ def sdpa_varlen(  # noqa: C901
         query = query.as_strided(query.shape, query.stride(), query.storage_offset())
         # Uncovered rows stay zero.
         out = torch.zeros_like(query)
-        # A full-history q4_gs32_zpf16 layer runs its scratch segment (see the module
-        # docstring) as BF16 over the scratch, then the other segments.
+        # A full-history quantized layer runs its scratch segment (see the
+        # module docstring) as BF16 over the scratch, then the other segments.
         passes = [(0, key, value, kv_format)]
         scratch_rows = 0
-        if kv_format == KV_FORMAT_Q4_GS32_ZPF16 and not window and not ring:
+        if kv_format != KV_FORMAT_BF16 and not window and not ring:
             scratch_rows = min(available, _SCRATCH_BYTES // (4 * Hkv * D))
         if scratch_rows > 0:
             k_scratch, v_scratch = (
