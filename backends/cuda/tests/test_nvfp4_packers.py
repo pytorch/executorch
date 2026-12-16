@@ -6,10 +6,12 @@
 import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
 import pytest
 import torch
+import torch.nn.functional as F
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.tests.nvfp4_gemma_test_utils import GemmaPacked
 from executorch.backends.cuda.tests.nvfp4_test_utils import portable_weight
 from executorch.examples.models.gemma4_31b.cuda_packers import (
+    convert_quantized_tensors_for_cuda,
     pack_embedding_for_cuda,
     pack_linear_for_cuda,
 )
@@ -93,3 +95,64 @@ def test_packed_linear_decode_receives_unit_scale(act):
     node = nodes[f"triton.nvfp4_{act}_decode.default"]
     names = [argument.name for argument in node.target._schema.arguments]
     assert {**dict(zip(names, node.args)), **node.kwargs}["unit_scale"] is True
+
+
+def one_hot_portable():
+    """Row 0 is E2M1 1.0 at column 0 and zeros elsewhere, with unit scales."""
+    q = torch.zeros(16, 96, dtype=torch.uint8)
+    q[0, 0] = 0x02
+    s = torch.full((16, 12), 0x38, dtype=torch.uint8)
+    return ExportableNVFP4Tensor(
+        q.view(torch.uint32), s, torch.tensor(1.0), 16, torch.bfloat16
+    )
+
+
+@pytest.mark.parametrize("rows", [1, 5])
+def test_packing_keeps_the_weight_only_linear(rows):
+    # NVFP4 activations would round 0.30078125 (block amax 6) to 0.5.
+    portable = one_hot_portable()
+    x = torch.zeros(rows, 192, dtype=torch.bfloat16)
+    x[:, 0], x[:, 1] = 0.30078125, 6
+    integers = torch.randint(-3, 4, (rows, 192)).to(torch.bfloat16)
+    random = ExportableNVFP4Tensor(
+        torch.randint(0, 256, (16, 96), dtype=torch.uint8).view(torch.uint32),
+        portable.scale,
+        portable.per_tensor_scale,
+        16,
+        torch.bfloat16,
+    )
+    for w, inputs in ((portable, x), (random, integers)):
+        before = F.linear(inputs, w)
+        module = torch.nn.Linear(192, 16, bias=False, device="meta")
+        pack_linear_for_cuda(module, {"weight": w})
+        assert module.weight.act_dtype == "bf16"
+        assert torch.equal(module(inputs), before)
+    assert F.linear(x, portable)[:, 0].tolist() == [0.30078125] * rows
+    module = torch.nn.Linear(192, 16, bias=False, device="meta")
+    pack_linear_for_cuda(module, {"weight": portable}, nvfp4_act_dtype="nvfp4")
+    assert module.weight.act_dtype == "nvfp4"
+    assert module(x)[:, 0].tolist() == [0.5] * rows
+
+
+@pytest.mark.parametrize("act", [None, "nvfp4"])
+@pytest.mark.parametrize("rows", [1, 37])
+def test_packed_linear_routes_with_the_selected_activation_dtype(act, rows):
+    model = torch.nn.Sequential(torch.nn.Linear(192, 16, bias=False, device="meta"))
+    model[0].weight = torch.nn.Parameter(one_hot_portable(), requires_grad=False)
+    if act is None:
+        convert_quantized_tensors_for_cuda(model)
+    else:
+        convert_quantized_tensors_for_cuda(model, nvfp4_act_dtype=act)
+    x = torch.randn(rows, 192, dtype=torch.bfloat16)
+    ep = torch.export.export(model, (x,), strict=True)
+    ops = [str(n.target) for n in ep.graph.nodes if "nvfp4_" in str(n.target)]
+    assert len(ops) == 1 and ops[0].startswith(f"triton.nvfp4_{act or 'bf16'}_")
+
+
+@pytest.mark.parametrize("act", ["nvfp4", "bf16"])
+def test_prepacked_nvfp4_keeps_its_activation_dtype(act):
+    packed = CudaNVFP4Tensor.from_exportable(one_hot_portable()).with_act_dtype(act)
+    module = torch.nn.Linear(192, 16, bias=False, device="meta")
+    other = "bf16" if act == "nvfp4" else "nvfp4"
+    pack_linear_for_cuda(module, {"weight": packed}, nvfp4_act_dtype=other)
+    assert module.weight.act_dtype == act
