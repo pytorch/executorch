@@ -179,6 +179,9 @@ class ModelArgs:
     sliding_window: Optional[int] = (
         None  # sliding window size for sliding window attention
     )
+    # Use a ring-buffer KV cache for sliding-window layers (bounds cache memory
+    # to the window; requires max_seq_len <= sliding_window).
+    use_ring_kv_cache: bool = False
     # YOCO KV sharing: number of layers that share KV cache
     # with earlier donor layers instead of computing their own K/V projections.
     # When > 0, the last num_kv_shared_layers share KV from earlier layers.
