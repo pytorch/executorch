@@ -175,10 +175,8 @@ def render(
     now = time.monotonic()
     uptime = max(0, now - metrics.started)
     totals = metrics.totals
-    # Busy time only (phase ms reported by the worker), matching the
-    # per-turn/per-session rates and the worker's own *_tok_s. Dividing by
-    # uptime instead would dilute the rates with idle time, so they would
-    # decay toward zero whenever the server was not generating.
+    # Busy time only (worker-reported phase ms), not uptime: idle time
+    # would dilute the rates toward zero.
     decode = (
         totals.timed_decode_tokens * 1000 / totals.decode_ms if totals.decode_ms else None
     )
