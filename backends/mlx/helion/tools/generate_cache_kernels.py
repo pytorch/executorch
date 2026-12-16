@@ -692,7 +692,8 @@ def inputs(target: HelionTarget) -> Dict[str, str]:
     it, decides ``target``'s source: each kernel its variants launch, the
     variants, and the capture, registry and generator code."""
     variants = cache_variants(target)
-    out = {"target": _digest(repr((target.name, target.chip, variants)))}
+    chip = (target.chip, *target.also_runs_on) if target.also_runs_on else target.chip
+    out = {"target": _digest(repr((target.name, chip, variants)))}
     for ref in {launch.kernel for v in variants for launch in v.launches}:
         out[f"kernel {ref.function}"] = _digest(kernel_code(ref.module, ref.function))
     for name, module in CODE.items():
@@ -876,6 +877,7 @@ def emit(
         f"constexpr std::string_view {name} = {_raw(value)};"
         for value, name in texts.items()
     ]
+    also = target.also_runs_on
     return "\n".join(
         [
             "// @"
@@ -883,7 +885,8 @@ def emit(
             f"// {module}; regenerate rather than edit.",
             "//",
             f"// Target {target.name}: {len(chains)} off-graph cache attention chains,",
-            f"// pinned for {target.chip}.",
+            f"// pinned for {target.chip}"
+            + (f", and run on {' and '.join(also)} too." if also else "."),
             *(["//", *provenance.lines()] if provenance else []),
             "",
             '#include "MLXCacheKernels.h"',
@@ -906,7 +909,7 @@ def emit(
             f"    {json.dumps(target.chip)},",
             "    {",
             *body,
-            "    }});",
+            "    }" + (f",\n    {_strings(also)}" if also else "") + "});",
             "",
             "} // namespace",
             "",
