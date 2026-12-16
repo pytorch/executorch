@@ -12,20 +12,22 @@ import unittest
 import torch
 
 from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
-    _mix32,
     dflash2_gumbel_scores,
     DFlash2Sampler,
     DFlashOwnerGumbelVerifier,
     DFlashOwnerVerifier,
     DFlashTargetSampler,
     DFlashTokenSampler,
-    gumbel_noise,
-    gumbel_scores,
     sample_rows_gumbel,
     sample_tokens,
     verify_owners,
     verify_owners_greedy,
     verify_owners_gumbel,
+)
+from executorch.extension.llm.batching.sampler import (
+    _mix32,
+    gumbel_noise,
+    gumbel_scores,
 )
 
 
