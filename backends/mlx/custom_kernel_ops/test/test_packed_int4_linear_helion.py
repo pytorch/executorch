@@ -114,10 +114,12 @@ class OperatorLinear(Linear):
         return packed_8da4w_linear(x, self.codes, self.scale, self.offset)
 
 
-def lowered_graph(module, k=K):
-    x = torch.randn(1, 5, k).bfloat16()
+def lowered_graph(module, k=K, rows=None):
+    """Lower ``module`` for a dynamic row count, or a static one if ``rows``."""
+    x = torch.randn(1, rows or 5, k).bfloat16()
     seq = torch.export.Dim("seq", min=1, max=64)
-    ep = torch.export.export(module, (x,), dynamic_shapes=({1: seq},), strict=False)
+    dynamic_shapes = None if rows else ({1: seq},)
+    ep = torch.export.export(module, (x,), dynamic_shapes=dynamic_shapes, strict=False)
     lowered = to_edge_transform_and_lower(
         ep,
         partitioner=[MLXPartitioner()],
@@ -149,6 +151,46 @@ def kernels_reached(graph, chain):
             elif node.get("op_name") == "IfNode":
                 todo += [node["then_chain_idx"], node["else_chain_idx"]]
     return names
+
+
+INT_OPS = {
+    "AddIntNode": lambda a, b: a + b,
+    "SubtractIntNode": lambda a, b: a - b,
+    "MultiplyIntNode": lambda a, b: a * b,
+    "FloorDivideIntNode": lambda a, b: a // b,
+    "ModIntNode": lambda a, b: a % b,
+}
+
+
+def branch_taken(graph, chain, rows):
+    """The first chain past the integer checks from ``chain`` for an input of
+    ``rows`` rows, and the number of integer ops the checks ran on the way."""
+    chains = [c["instructions"] for c in graph["instruction_chains"]]
+    env = {}
+
+    def value(v):
+        return v["literal"] if "literal" in v else env[v["vid"]]
+
+    def run(ops):
+        for n in ops:
+            env[n["out"]["vid"]] = INT_OPS[n["op_name"]](value(n["a"]), value(n["b"]))
+
+    for n in chains[graph.get("main_chain_idx", 0)]:
+        if n.get("op_name") == "SymSizeNode":
+            env[n["out"]["vid"]] = rows
+        elif n.get("op_name") in INT_OPS:
+            run([n])
+    ran = 0
+    while True:
+        *ops, last = chains[chain] or [{}]
+        if last.get("op_name") != "IfNode" or any(
+            n.get("op_name") not in INT_OPS for n in ops
+        ):
+            return chain, ran
+        run(ops)
+        ran += len(ops)
+        taken = value(last["cond"])
+        chain = last["then_chain_idx"] if taken else last["else_chain_idx"]
 
 
 def gates(graph, node_name):
@@ -213,6 +255,75 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
         self.assertEqual(
             counts.get("IfNode"), 1 + 2 + 1 + 1 + 1 + 1 + operator["IfNode"]
         )
+
+    def load_both(self, nax, no_nax):
+        """Load a NAX and a non-NAX kernel set for the test shape."""
+        files = []
+        for exact, kind in ((nax, True), (no_nax, False)):
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+                json.dump({f"{N},{K},{GROUP}": {"exact": exact, "nax": kind}}, f)
+            files.append(f.name)
+        h.load_kernels(",".join(files))
+        self.addCleanup(h._KERNELS.clear)
+
+    def test_each_row_count_takes_its_kernel_or_the_operator(self):
+        # Rows 0-64 on both device sides of one program: a tuned row count
+        # reaches its own kernel, any other row count the operator's lowering,
+        # and 0 rows the operator's lowering or the reshape (both reshape).
+        # The NAX side has a 1-row kernel; the other side's fewest is 2.
+        self.load_both(EXACT, [PIPELINE2, _kernel("other4", 4)])
+        _, graph = lowered_graph(Linear())
+        chains = [c["instructions"] for c in graph["instruction_chains"]]
+        operator = switch_gate(graph)["else_chain_idx"]
+        gate = device_gate(graph)
+        sides = {
+            gate["then_chain_idx"]: {1: {"exact1"}, 16: {"exact16"}},
+            gate["else_chain_idx"]: {2: PIPELINE_NAMES, 4: {"other4"}},
+        }
+        every_kernel = KERNEL_NAMES | PIPELINE_NAMES | {"other4"}
+        for start, tuned in sides.items():
+            for rows in range(65):
+                leaf, _ = branch_taken(graph, start, rows)
+                names = kernels_reached(graph, leaf)
+                if rows in tuned:
+                    self.assertEqual(names & every_kernel, tuned[rows], rows)
+                elif rows == 0:
+                    reshape = [n.get("op_name") for n in chains[leaf]] == [
+                        "ReshapeNode"
+                    ]
+                    self.assertTrue(leaf == operator or reshape)
+                else:
+                    self.assertEqual(leaf, operator, rows)
+
+    def test_decode_takes_one_check_without_a_1_row_kernel(self):
+        # One row reaches the operator's lowering after one integer op where no
+        # kernel is tuned for 1 row, instead of a check per tuned row count; a
+        # side with a 1-row kernel reaches it at its first check, as before.
+        self.load_both(EXACT, [PIPELINE2, _kernel("other4", 4)])
+        _, graph = lowered_graph(Linear())
+        gate = device_gate(graph)
+        leaf, ran = branch_taken(graph, gate["else_chain_idx"], 1)
+        self.assertEqual(leaf, switch_gate(graph)["else_chain_idx"])
+        self.assertEqual(ran, 1)
+        leaf, ran = branch_taken(graph, gate["then_chain_idx"], 1)
+        self.assertEqual(kernels_reached(graph, leaf) & KERNEL_NAMES, {"exact1"})
+        self.assertEqual(ran, 3)
+
+    def test_static_rows_fold_the_checks(self):
+        # A static row count picks its kernel at export: no integer checks run.
+        self.load_both(EXACT, [PIPELINE2, _kernel("other4", 4)])
+        _, graph = lowered_graph(Linear(), rows=4)
+        leaf, ran = branch_taken(graph, device_gate(graph)["else_chain_idx"], 4)
+        self.assertEqual(ran, 0)
+        self.assertIn("other4", kernels_reached(graph, leaf))
+
+    def test_empty_kernel_set_takes_the_operator(self):
+        self.load({f"{N},{K},{GROUP}": {"exact": [], "nax": True}})
+        _, graph = lowered_graph(Linear())
+        start = device_gate(graph)["then_chain_idx"]
+        operator = switch_gate(graph)["else_chain_idx"]
+        for rows in range(1, 5):
+            self.assertEqual(branch_taken(graph, start, rows)[0], operator, rows)
 
     def test_kernels_and_operator_read_one_copy_of_the_codes(self):
         _, operator_graph = lowered_graph(OperatorLinear())

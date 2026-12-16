@@ -280,15 +280,18 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
             key=lambda s: (_FIRST.get(s["rows"], len(_FIRST)), s["rows"]),
         )
 
+        def to_operator():
+            P.emit(
+                IfNode(
+                    cond=lit(1),
+                    then_chain_idx=operator_chain,
+                    else_chain_idx=operator_chain,
+                )
+            )
+
         def from_exact(j):
             if j == len(exact):
-                return P.emit(
-                    IfNode(
-                        cond=lit(1),
-                        then_chain_idx=operator_chain,
-                        else_chain_idx=operator_chain,
-                    )
-                )
+                return to_operator()
             r = exact[j]["rows"]
             # For rows >= 1, rows // r and r // rows are both nonzero only at r.
             hit = emit_product(
@@ -301,7 +304,20 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
                 lambda: from_exact(j + 1),
             )
 
+        # Without a kernel for 1 row, decode would fail every exact check
+        # before reaching the operator. rows // fewest is zero for 0 rows and
+        # every row count below the table, so this one check sends those to the
+        # operator's lowering, which handles 0 rows itself.
+        fewest = min((s["rows"] for s in exact), default=1)
         with P.new_chain() as chain:
+            if fewest > 1:
+                emit_if_else(
+                    P,
+                    emit_floordiv(P, rows, lit(fewest)),
+                    lambda: from_exact(0),
+                    to_operator,
+                )
+                return chain
             emit_if_else(
                 P,
                 rows,
