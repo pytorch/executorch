@@ -372,12 +372,21 @@ def _check_activation(x, static_scale):
         raise ValueError("NVFP4 activation K must be divisible by 16")
     if not x.is_contiguous():
         raise ValueError("NVFP4 activation must be contiguous")
-    if not x.dtype.is_floating_point:
-        raise ValueError(f"NVFP4 activation must be floating point, got {x.dtype}")
+    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        why = ""
+        if x.dtype.is_floating_point and x.dtype.itemsize == 1:
+            why = ": NVFP4 values reach 6 x 448 = 2688, which FP8 cannot represent"
+        raise ValueError(
+            f"NVFP4 activation must be BF16, FP16 or FP32, got {x.dtype}{why}"
+        )
     _check_static_scale(static_scale, x)
 
 
 def _launch_activation(x, static_scale, q, s, fold_global_scale=False):
+    # FP16 and FP32 activations quantize as their BF16 casts, as the
+    # fake-quant reference does; BF16 launches are unchanged.
+    if x.dtype != torch.bfloat16:
+        x = x.to(torch.bfloat16)
     m, k = x.shape
     g = torch.empty((m,), device=x.device, dtype=torch.float32)
     has_static = static_scale is not None
@@ -418,7 +427,8 @@ def _quantize_activation(x, static_scale):
 def _qdq_activation(x, static_scale, fold_global_scale=False):
     """The same NVFP4 activations as ``_quantize_activation``, dequantized
     without the row global scale: ``(y [M, K], g [M])`` with ``y`` in x's
-    dtype (BF16 for FP32 inputs), every value ``e2m1 * block scale`` exactly.
+    dtype (BF16 for FP32 inputs), every value ``e2m1 * block scale`` exactly
+    (FP16 and FP32 inputs quantize as their BF16 casts).
     With ``fold_global_scale``, ``y`` is the reference's dequantized
     activation ``e2m1 * fl(block scale / gs)`` rounded once to that dtype
     (``g`` is still returned, for information). Unchecked, like

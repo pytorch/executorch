@@ -92,6 +92,18 @@ def test_activation_rejects_invalid_static_scale(static):
         kernels.nvfp4_nvfp4_gemm(x, q, s, torch.ones(1), static)
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.float64, torch.int32]
+)
+def test_activation_quantizers_accept_only_bf16_fp16_fp32(dtype):
+    x = torch.zeros((2, 64), dtype=dtype)
+    match = "BF16, FP16 or FP32" + (".*2688" if dtype.itemsize == 1 else "")
+    with pytest.raises(ValueError, match=match):
+        kernels.nvfp4_act_qdq(x)
+    with pytest.raises(ValueError, match=match):
+        kernels.nvfp4_quantize_activation(x)
+
+
 def test_static_scale_values_are_not_read_without_data():
     # Fake and meta tensors carry no values, so even a zero scale passes.
     from torch._subclasses.fake_tensor import FakeTensorMode
