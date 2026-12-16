@@ -597,7 +597,7 @@ inline void apply_tritensor_elementwise_fn(
       std::make_pair(&c, c_dtypes));
 }
 
-inline ScalarType get_compute_type(ScalarType& common_type) {
+constexpr ScalarType get_compute_type(ScalarType& common_type) {
   ScalarType compute_type = common_type;
   if (common_type == ScalarType::Half || common_type == ScalarType::BFloat16) {
     compute_type = ScalarType::Float;
@@ -612,6 +612,152 @@ using internal::apply_bitensor_elementwise_fn;
 using internal::apply_tritensor_elementwise_fn;
 using internal::apply_unitensor_elementwise_fn;
 using internal::get_compute_type;
+
+/// get_compute_type by value, for compute_dtypes.
+constexpr ScalarType compute_type_of(ScalarType common_type) {
+  return internal::get_compute_type(common_type);
+}
+
+namespace internal {
+// The dtypes recorded for Arg's tensor in the calls that compute in compute,
+// the dtype of a compute dispatch from Source.
+template <typename Arg, ScalarType compute, typename Source>
+constexpr ::executorch::runtime::DtypeMask kArgDtypesIn =
+    Arg::dtypes_in(::executorch::runtime::DtypeTag<compute, Source>{});
+} // namespace internal
+
+/// A tensor of apply_selected_elementwise_fn: the argument of Arg, a handle
+/// from DtypeSelection::arg_dtypes, which has one of the dtypes of supported.
+template <SupportedTensorDtypes supported, typename Arg>
+struct DtypeSelectedTensor {
+  const Tensor& tensor;
+};
+
+/// The tensor of handle arg_dtypes, for apply_selected_elementwise_fn.
+/// supported is the dtypes the tensor may have, as in main's (tensor,
+/// SupportedTensorDtypes) argument pairs.
+template <SupportedTensorDtypes supported, typename Arg>
+DtypeSelectedTensor<supported, Arg> tensor_from_dtypes(const Arg& arg_dtypes) {
+  return {arg_dtypes.arg()};
+}
+
+/**
+ * apply_bitensor_elementwise_fn and friends for a dispatch on a kernel's
+ * compute_dtypes: computes in compute_dtype, that dispatch's tag, and
+ * instantiates each tensor's converters only for the dtypes recorded for it in
+ * the calls that compute in compute_dtype. out comes first. name is used in
+ * diagnostics.
+ */
+template <
+    typename Op,
+    ScalarType compute,
+    typename Source,
+    SupportedTensorDtypes out_supported,
+    typename OutArg,
+    SupportedTensorDtypes... supported,
+    typename... Args>
+inline void apply_selected_elementwise_fn(
+    const Op& compute_fun,
+    KernelRuntimeContext& ctx,
+    const char* name,
+    ::executorch::runtime::DtypeTag<compute, Source> /*compute_dtype*/,
+    DtypeSelectedTensor<out_supported, OutArg> selected_out,
+    DtypeSelectedTensor<supported, Args>... inputs) {
+  using ::executorch::runtime::dtype_bit;
+  using ::executorch::runtime::DtypeMask;
+  static_assert(OutArg::kWritable, "the first tensor is the one written: out");
+  constexpr DtypeMask out_selected =
+      internal::kArgDtypesIn<OutArg, compute, Source>;
+  using CTYPE_COMPUTE = typename ScalarTypeToCppType<compute>::type;
+  const Tensor& out = selected_out.tensor;
+  if (!internal::validate_elementwise_fn_inputs<CTYPE_COMPUTE>(
+          ctx,
+          out,
+          out_supported,
+          std::make_pair(&inputs.tensor, supported)...)) {
+    return;
+  }
+
+  constexpr auto compute_scalar_type =
+      CppTypeToScalarType<CTYPE_COMPUTE>::value;
+  constexpr ScalarType out_specialized_scalar_type =
+      internal::specialized_output_scalar_type<CTYPE_COMPUTE>(out_supported);
+  if constexpr (
+      (out_selected & dtype_bit(out_specialized_scalar_type)) != 0 &&
+      (((internal::kArgDtypesIn<Args, compute, Source> &
+         dtype_bit(compute_scalar_type)) != 0) &&
+       ...)) {
+    if (((inputs.tensor.scalar_type() == compute_scalar_type) && ...) &&
+        out.scalar_type() == out_specialized_scalar_type) {
+      internal::dtype_specialized_elementwise_fn_impl<
+          CTYPE_COMPUTE,
+          typename ScalarTypeToCppType<out_specialized_scalar_type>::type,
+          /*support_noncontiguous_tensors*/ false>(
+          compute_fun, ctx, out, std::make_pair(&inputs.tensor, supported)...);
+      return;
+    }
+  }
+
+  // apply_elementwise_fn_generic_impl's loop, copied so that the codegen of
+  // unmigrated kernels does not change.
+  static constexpr auto kNumInputs = sizeof...(inputs);
+  struct InputInfo {
+    internal::load_to_compute_fn<CTYPE_COMPUTE> load_to_compute;
+    const char* data_ptr;
+    ssize_t element_size;
+  };
+  std::array<InputInfo, kNumInputs> inputs_info = {(InputInfo{
+      internal::get_selected_load_fn<
+          CTYPE_COMPUTE,
+          supported,
+          internal::kArgDtypesIn<Args, compute, Source>>(
+          ctx, inputs.tensor, name),
+      reinterpret_cast<const char*>(inputs.tensor.const_data_ptr()),
+      inputs.tensor.element_size(),
+  })...};
+
+  const auto store_compute_to_out = internal::
+      get_selected_store_fn<CTYPE_COMPUTE, out_supported, out_selected>(
+          ctx, out, name);
+  // A converter is null if dtype selective build pruned its dtype.
+  constexpr bool kPruned =
+      (internal::supported_dtypes<CTYPE_COMPUTE>(out_supported) &
+       ~out_selected) != 0 ||
+      (((internal::supported_dtypes<CTYPE_COMPUTE>(supported) &
+         ~internal::kArgDtypesIn<Args, compute, Source>) != 0) ||
+       ...);
+  if constexpr (kPruned) {
+    if (ctx.failure_state() != Error::Ok) {
+      return;
+    }
+  }
+  char* const data_out = reinterpret_cast<char*>(out.mutable_data_ptr());
+  const auto out_element_size = out.element_size();
+
+  ::executorch::extension::parallel_for(
+      0,
+      out.numel(),
+      ::executorch::extension::internal::GRAIN_SIZE,
+      [&](const auto begin, const auto end) {
+        const auto range =
+            BroadcastIndexesRange<kNumInputs>(out, inputs.tensor...);
+        auto begin_it = range.begin();
+        begin_it += begin;
+        for (; (*begin_it)[0] < end; ++begin_it) {
+          const auto& indexes = *begin_it;
+          std::array<CTYPE_COMPUTE, kNumInputs> loaded_inputs{};
+          for (const auto idx : c10::irange(kNumInputs)) {
+            const auto& input_info = inputs_info[idx];
+            loaded_inputs[idx] = input_info.load_to_compute(
+                &input_info
+                     .data_ptr[indexes[idx + 1] * input_info.element_size]);
+          }
+          auto result = std::apply(compute_fun, loaded_inputs);
+          store_compute_to_out(
+              result, &data_out[indexes[0] * out_element_size]);
+        }
+      });
+}
 
 } // namespace utils
 } // namespace native
