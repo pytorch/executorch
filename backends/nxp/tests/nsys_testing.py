@@ -46,7 +46,7 @@ from executorch.backends.nxp.tests.executorch_pipeline import (
 from executorch.backends.nxp.tests.executors import graph_contains_any_of_ops
 from executorch.backends.nxp.tests.graph_verifier import GraphVerifier
 from executorch.backends.nxp.tests.outputs_dir_importer import outputs_dir
-from executorch.backends.nxp.tests.target_selection import DEFAULT_NEUTRON_TARGET
+from executorch.backends.nxp.tests.target_selection import TARGET_TO_MARKER
 from executorch.backends.nxp.tests.utils import (
     process_input_sample,
     process_output_sample,
@@ -71,6 +71,8 @@ NSYS_CONFIG_PATH = test_config.NSYS_CONFIG_PATH
 NSYS_FIRMWARE_PATH = test_config.NSYS_FIRMWARE_PATH
 NEUTRON_TEST_PATH = test_config.NEUTRON_TEST_PATH
 PROJECT_DIR = test_config.PROJECT_DIR
+# The NSYS config is passed only if the target has one.
+NSYS_CONFIG_ARG = f"--nsys_config {NSYS_CONFIG_PATH}" if NSYS_CONFIG_PATH else ""
 
 
 class ReferenceRunner(Enum):
@@ -181,7 +183,7 @@ def _run_delegated_executorch_program(
     )
 
     delegated_cmd = f"{NEUTRON_TEST_PATH} --model {delegated_model_path} {dataset_cli} {dataset_or_inputs} \
-        --output {npu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} --nsys_config {NSYS_CONFIG_PATH}"
+        --output {npu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} {NSYS_CONFIG_ARG}"
     execute_cmd(delegated_cmd)
 
     return exported_program, testing_dataset_dir, input_quant_spec
@@ -226,7 +228,7 @@ def _run_non_delegated_executorch_program(
     )
 
     non_delegated_cmd = f"{NEUTRON_TEST_PATH} --model {non_delegated_model_path} {dataset_cli} {dataset_or_inputs} \
-        --output {cpu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} --nsys_config {NSYS_CONFIG_PATH}"
+        --output {cpu_results_dir} --firmware {NSYS_FIRMWARE_PATH} --nsys {NSYS_PATH} {NSYS_CONFIG_ARG}"
     execute_cmd(non_delegated_cmd)
 
     return non_delegated_program.exported_program()
@@ -369,16 +371,14 @@ def assert_cortex_m():
 
 def assert_NSYS():
     assert os.path.exists(NSYS_PATH)
-    assert os.path.exists(NSYS_CONFIG_PATH)
+    assert not NSYS_CONFIG_PATH or os.path.exists(NSYS_CONFIG_PATH)
     assert os.path.exists(NSYS_FIRMWARE_PATH)
 
 
 def _assert_nsys_supports_target(target: str):
-    # The NSYS config and firmware are only set up for the default target. Without this check, a test for another
-    #  target would lower for that target, but simulate it with the default target's firmware.
-    if target != DEFAULT_NEUTRON_TARGET:
+    if target not in TARGET_TO_MARKER:
         raise NotImplementedError(
-            f"NSYS simulation is currently supported only for `{DEFAULT_NEUTRON_TARGET}`, not for `{target}`."
+            f"NSYS simulation is currently supported only for `{list(TARGET_TO_MARKER.keys())}`, not for `{target}`."
         )
 
 
