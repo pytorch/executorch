@@ -3091,6 +3091,10 @@ class GgmlExecutable final : public EngineExecutable {
           "' calls kvcache.update_and_attend but its context has no KV "
           "cache; create the context with the llm_cache_registry_key option");
     }
+    kv_cache_.pool().check_packed_conversions(
+        options_.device == GgmlDevice::Gpu,
+        options_.flash_attention != GgmlFlashAttention::Off,
+        options_.f32_attention_kv_for_testing);
     bind_offgraph(1);
   }
 
@@ -3873,6 +3877,7 @@ std::vector<GgmlGpuNumber> ggml_gpu_numbers() {
   return number_ggml_gpus(ggml_registry_devices());
 }
 
+// cppcheck-suppress unusedFunction
 std::vector<std::string> ggml_device_ids(
     const std::vector<GgmlRegistryDevice>& devices) {
   std::vector<std::string> ids(devices.size());
