@@ -1236,25 +1236,19 @@ def _validate_kv_cache_dtype(
 def add_nvfp4_attn_act_argument(parser) -> None:
     parser.add_argument(
         "--nvfp4-attn-act",
-        choices=("bf16", "mxfp8", "mxfp8_prefill"),
+        choices=("bf16", "mxfp8"),
         default=None,
         help="CUDA: activation dtype of the NVFP4 attention projections (qko/qkv "
         "or q/k/og, v, o). bf16 (default) runs them weight-only on the exact "
         "NVFP4 weights; mxfp8 quantizes their activations to MXFP8 and "
         "runs the block-scaled MXFP8 MMA on NVFP4 weight tiles requantized to "
-        "MXFP8 at every M; "
-        "mxfp8_prefill runs bf16 in methods whose M is bounded by 64 at "
-        "export (decode, forward_N with N <= 64, DFlash verify) and mxfp8 in "
-        "all others (prefill, forward_N with N > 64, forward_others unless "
-        "--max-step-tokens <= 64; a mixed prefill + decode step through "
-        "forward_others then runs MXFP8 for every row). The FFN always runs "
-        "NVFP4 activations and the "
-        "LM head BF16 activations. "
+        "MXFP8 at every M (emulated on that grid without native MX). The FFN "
+        "always runs NVFP4 activations and the LM head BF16 activations. "
         "Checkpoints without NVFP4 attention projections ignore the default; "
-        "an explicit value requires them. mxfp8 and mxfp8_prefill need native "
-        "MXFP8 tensor cores (SM120) on the export GPU: on any other GPU, or "
-        "without one, the export fails before tracing instead of building the "
-        "exact but 3-4x slower emulation.",
+        "an explicit value requires them. mxfp8 needs native MXFP8 tensor "
+        "cores (SM120) on the export GPU: on any other GPU, or without one, "
+        "the export fails before tracing instead of building the exact but "
+        "3-4x slower emulation.",
     )
 
 
@@ -1262,7 +1256,7 @@ def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
     """Why the export GPU cannot take ``nvfp4_attn_act``, or None. MXFP8
     attention activations need the native MXFP8 MMA (SM120); elsewhere the
     dispatch's capability check picks the exact but 3-4x slower emulation."""
-    if nvfp4_attn_act not in ("mxfp8", "mxfp8_prefill"):
+    if nvfp4_attn_act != "mxfp8":
         return None
     from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
         _has_native_fp4_conversion,
