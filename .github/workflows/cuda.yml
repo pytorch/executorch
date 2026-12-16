@@ -544,6 +544,7 @@ jobs:
           backends/cuda/tests/test_triton_sdpa.py
           backends/cuda/tests/test_triton_sdpa_splitk.py
           backends/cuda/tests/test_triton_sdpa_nan.py
+          backends/cuda/tests/test_sdpa_key_ranges.py
           backends/cuda/tests/test_tq4_sdpa.py
           backends/cuda/tests/test_int4_matmul.py
           backends/cuda/tests/test_int5_large_quantized_gemm.py
