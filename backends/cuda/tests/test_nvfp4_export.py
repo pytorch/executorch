@@ -57,11 +57,7 @@ def clear_autotuner_caches():
 def cold_pick_cache(monkeypatch):
     clear_launch_param_cache()
     clear_autotuner_caches()
-    for name in (
-        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
-        "ET_CUDA_NVFP4_PREFILL_IMPL",
-        "ET_CUDA_NVFP4_SMALL_M",
-    ):
+    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_SMALL_M"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -166,69 +162,6 @@ def test_packed_linear_pte(act, m, dynamic, fp32, monkeypatch):
                     result, reference(value), rtol=0.03, atol=0.03
                 )
     torch.testing.assert_close(actual.cpu(), reference(x), rtol=0.03, atol=0.03)
-
-
-@pytest.mark.parametrize("act", ["bf16", "nvfp4"])
-def test_dequant_prefill_pte(act, monkeypatch):
-    """Dynamic M past the M <= 64 bucket: dequant + matmul prefill (the
-    non-native dispatch, on any GPU), which auto and dequant both trace; NVFP4
-    weights quantize-dequantize the activations first. The program is lowered
-    and run once."""
-    from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
-
-    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: False)
-    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "input")
-    module = PackedLinear().eval()
-    module.weight = module.weight.with_act_dtype(act)
-    x = torch.randn(100, 192, dtype=torch.bfloat16)
-    for impl in ("auto", "dequant"):
-        monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", impl)
-        ep = torch.export.export(
-            module,
-            (x,),
-            dynamic_shapes=({0: torch.export.Dim("tokens", min=1, max=256)},),
-            strict=True,
-        )
-        targets = {str(node.target) for node in ep.graph.nodes}
-        assert "triton.nvfp4_dequant.default" in targets, impl
-        assert ("triton.nvfp4_act_qdq.default" in targets) == (act == "nvfp4")
-    lowered = to_edge_transform_and_lower(
-        ep,
-        partitioner=[
-            CudaPartitioner([CudaBackend.generate_method_name_compile_spec("forward")])
-        ],
-        compile_config=EdgeCompileConfig(_check_ir_validity=False),
-    ).to_executorch()
-    from executorch.export.utils import is_fbcode
-
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "nvfp4.pte"
-        with path.open("wb") as f:
-            lowered.write_to_file(f)
-        lowered.write_tensor_data_to_file(tmp)
-        data = next(Path(tmp).glob("*.ptd"))
-        if is_fbcode():
-            # The in-process runtime in fbcode has no CUDA backend.
-            return
-        from executorch.runtime import Runtime
-
-        method = (
-            Runtime.get()
-            .load_program(str(path), data_path=str(data))
-            .load_method("forward")
-        )
-        for rows in [1, 5, 64, 65, 100, 256]:
-            value = torch.randn(rows, 192, dtype=x.dtype)
-            if act == "bf16":
-                expected = F.linear(value, module.weight.dequantize(), module.bias)
-            else:
-                # The dequant route folds the row global scale into the
-                # BF16 activations.
-                a = nvfp4_folded_activation_reference(value).float()
-                w = module.weight.dequantize(torch.bfloat16).float()
-                expected = (a @ w.T).bfloat16() + module.bias
-            actual = method.execute([value])[0].cpu()
-            torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.03)
 
 
 @pytest.mark.parametrize("act", ["bf16", "nvfp4"])

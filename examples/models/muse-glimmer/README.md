@@ -500,9 +500,7 @@ Each NVFP4 weight computes with one exact activation dtype on every GPU. The
 FFN projections quantize their activations to NVFP4: natively on SM120;
 elsewhere as a fake-quantized reference computes them (quantize-dequantize
 onto the NVFP4 grid with the global scale folded in and rounded to BF16, then
-the BF16-activation kernels), except that single-row decode keeps the native
-arithmetic on the dp4a GEMV (exact NVFP4 block products, global scales after
-the dot, within about an ulp of the reference). The LM head
+the BF16-activation kernels). The LM head
 always computes with BF16 activations (weight-only on the exact NVFP4 weights),
 and so do the attention projections by default.
 `export_solo --nvfp4-attn-act {bf16,mxfp8,mxfp8_prefill}` selects theirs:
@@ -513,9 +511,9 @@ without native MX). Linears with 2..64 rows (static, or
 dynamic bounded by 64) take the small-M bucket kernels, except on SM120
 NVFP4-activation linears above 16 rows, which keep the native NVFP4 GEMM, and
 NVFP4-activation gate/up projections with BF16 inputs above 4 rows, which keep
-the fused native gate/up kernel; `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32` and
-`ET_CUDA_NVFP4_PREFILL_IMPL=dequant` also keep linears above 4 rows off them
-(`ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off).
+the fused native gate/up kernel; `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32` also
+keeps linears above 4 rows off them (`ET_CUDA_NVFP4_SMALL_M=0` turns the
+buckets off).
 A weight's `act_per_tensor_scale`
 (the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
 NVFP4 activations) makes that scale static; without one, activations are
@@ -542,23 +540,3 @@ and the KV a prefill writes for the prompt carries the MXFP8 activation and
 weight-conversion error that later decode steps attend to. The FFN keeps NVFP4
 activations and the LM head BF16 activations. Like `mxfp8`, `mxfp8_prefill`
 needs an SM120 export GPU and fails before tracing on any other.
-
-Without native FP4 (below SM120, and on ROCm), each NVFP4 prefill linear whose
-M is not statically at most 128 (a dynamic M: not bounded by 64) compiles to
-whole-weight dequant + matmul by default. That is decided per linear from its M bound at export: the decoder
-linears of a dynamic-M prefill method dequantize, while its LM head over at
-most 64 selected rows stays fused. The fused gate/up projection is the
-exception: its single-rounding SiLU-gating needs FP32 projections, which the
-dequant route does not produce (AOTI's Triton-only GEMM backend cannot lower
-an FP32-output matmul), so it keeps the fused NVFP4 kernels on every GPU (on
-H100 about 1.3x slower at 512 rows and 1.9x at 2048 than dequant + matmul
-would be). For the other linears dequant + matmul is faster for long prompts
-(and, on A100, short ones; about 13% slower per layer for prompts up to 64
-tokens on H100, measured with gate/up dequantized too). Setting
-`ET_CUDA_NVFP4_PREFILL_IMPL=kernel` at export keeps
-the fused NVFP4 kernels for every method; `dequant` forces dequant + matmul,
-except under `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32`, which always keeps the fused
-kernels. Both compute with each weight's activation dtype (NVFP4 for the FFN,
-BF16 for the attention projections by default): the dequant route dequantizes
-NVFP4 activations as a fake-quantized reference does, `e2m1 * fl(block_scale /
-gs)` rounded once, and the matmul's output rounding is the only other one.

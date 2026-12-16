@@ -294,8 +294,6 @@ fbcode_target(
         "triton/kernels/int6_quantized_gemm.py",
         "triton/kernels/int8_act_quant.py",
         "triton/kernels/int8_quantized_gemm.py",
-        "triton/kernels/nvfp4_dequant.py",
-        "triton/kernels/nvfp4_dp4a_gemv.py",
         "triton/kernels/nvfp4_gated_gemm.py",
         "triton/kernels/nvfp4_kv.py",
         "triton/kernels/nvfp4_mxfp8.py",

@@ -211,7 +211,10 @@ def nvfp4_nvfp4_gate_up(
 ) -> torch.Tensor:
     """Fused NVFP4-activation gate/up GEMM with the SiLU-gating epilogue.
     Native FP4 only: elsewhere the dispatch runs the linear route followed by
-    SiLU-gating."""
+    SiLU-gating. It takes no ``global_scale``: like ``nvfp4_nvfp4_gemm`` and
+    ``nvfp4_nvfp4_decode`` on native FP4, it keeps ``e2m1 * e4m3`` exact and
+    applies ``per_tensor_scale`` in the FP32 epilogue, and a weight's
+    ``global_scale`` only changes the routes that decode weights to 16 bits."""
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_static_scale(static_scale, x)
     if not _has_native_fp4_conversion():

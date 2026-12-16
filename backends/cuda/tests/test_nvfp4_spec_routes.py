@@ -6,12 +6,12 @@
 weights, and single-rounding SiLU-gating on every gated route.
 
 Decode: each route must produce ``bf16(e2m1 * fp32(e4m3 / gs))`` bit for bit
-(the dequant kernel, the embedding gather, the GEMV, the W4A16 tile, the
+(the embedding gather, the GEMV, the W4A16 tile, the
 small-M ``w4a16`` (byte-permute and FP32-decode) and ``rows`` kernels). One-hot activation rows read each
 decoded weight back exactly: one nonzero product per output, accumulated in
 FP32 (signed zeros aside, which a +0 accumulator turns into +0). Routes that
 keep ``e2m1 * e4m3`` exact and scale the FP32 accumulator by
-``per_tensor_scale`` (native NVFP4 x NVFP4, the dp4a GEMV, the fused gate/up
+``per_tensor_scale`` (native NVFP4 x NVFP4, the fused gate/up
 GEMM) materialize no weights and are not covered here.
 
 Gating: every gated route returns ``bf16(silu(gate) * up)`` computed in FP32
@@ -86,8 +86,7 @@ def same_values(actual, expected):
 
 
 @pytest.mark.parametrize("row_gs", [False, True])
-def test_dequant_and_embedding_decode_in_the_spec_order(row_gs):
-    from executorch.backends.cuda.triton.kernels.nvfp4_dequant import nvfp4_dequant
+def test_embedding_decodes_in_the_spec_order(row_gs):
     from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
         nvfp4_embedding,
     )
@@ -96,10 +95,6 @@ def test_dequant_and_embedding_decode_in_the_spec_order(row_gs):
     expected = spec_decode(w)
     if not row_gs:
         assert not torch.equal(bits(legacy_decode(w)), bits(expected))
-    dense = nvfp4_dequant(
-        w.qdata, w.scale, w.per_tensor_scale, torch.bfloat16, w.global_scale
-    )
-    assert torch.equal(bits(dense), bits(expected))
     assert torch.equal(bits(w.dequantize()), bits(expected))
     ids = torch.randperm(96, device="cuda")[:40]
     rows = nvfp4_embedding(
@@ -180,14 +175,11 @@ def test_small_m_decode_in_the_spec_order(row_gs, bucket, monkeypatch):
                 )
 
 
-@pytest.mark.parametrize(
-    "m,impl", [(1, "auto"), (4, "auto"), (8, "auto"), (128, "kernel"), (256, "dequant")]
-)
+@pytest.mark.parametrize("m", [1, 4, 8, 128])
 @pytest.mark.parametrize("act", ["bf16"])
-def test_linear_routes_decode_in_the_spec_order(act, m, impl, monkeypatch):
+def test_linear_routes_decode_in_the_spec_order(act, m):
     """F.linear on the subclass: one-hot activations read the decoded weights
-    back on the decode, small-M, tile and dequant routes."""
-    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", impl)
+    back on the decode, small-M and tile routes."""
     kk = 256
     w = gs_weight(64, kk, seed=3).with_act_dtype(act)
     expected = spec_decode(w).T
@@ -223,7 +215,6 @@ def test_nvfp4_activation_routes_pass_the_global_scale(monkeypatch):
     x = torch.randn(32, 256, device="cuda", dtype=torch.bfloat16)
     weight = (w.qdata, w.scale, w.per_tensor_scale)
     k.nvfp4_nvfp4_gemm(x, *weight, global_scale=w.global_scale)
-    # Misaligned storage forces the QDQ GEMV instead of dp4a.
     q = torch.empty(64 * 128 + 1, dtype=torch.uint8, device="cuda")[1:].view(64, 128)
     q.copy_(w.qdata)
     k.nvfp4_nvfp4_decode(
@@ -252,24 +243,22 @@ def gated_weight(n, k, act="nvfp4", static=None, seed=6):
 
 
 ROUTES = [
-    # (M, ET_CUDA_NVFP4_PREFILL_IMPL, ET_CUDA_NVFP4_SMALL_M)
-    (1, "auto", "1"),
-    (3, "auto", "0"),
-    (8, "auto", "1"),
-    (40, "auto", "1"),
-    (100, "kernel", "1"),
-    (256, "dequant", "1"),
+    # (M, ET_CUDA_NVFP4_SMALL_M)
+    (1, "1"),
+    (3, "0"),
+    (8, "1"),
+    (40, "1"),
+    (100, "1"),
 ]
 
 
-@pytest.mark.parametrize("m,impl,small", ROUTES)
+@pytest.mark.parametrize("m,small", ROUTES)
 @pytest.mark.parametrize(
     "act,static", [("nvfp4", None), ("nvfp4", 0.004), ("bf16", None)]
 )
-def test_gated_routes_round_once(act, static, m, impl, small, monkeypatch):
+def test_gated_routes_round_once(act, static, m, small, monkeypatch):
     from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch as d
 
-    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", impl)
     monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", small)
     n, k = 192, 512
     w = gated_weight(n, k, act, static)
