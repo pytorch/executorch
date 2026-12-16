@@ -60,7 +60,6 @@ from executorch.backends.cuda.triton.kernels.quant_kv import (
     _BF16,
     _load_kv_tile,
     KV_FORMAT_BF16,
-    KV_FORMAT_Q4_GS32_ZPF16,
     kv_format_spec,
 )
 from executorch.backends.cuda.triton.kernels.sdpa import (
@@ -1160,17 +1159,17 @@ def _generic_tiles(kv_format, head_dim, scratch=False):
     D 128. Above D = 128 every format takes 32 keys: BF16's 64-key tile needs
     more than 99 KB of shared memory there, all some GPUs have per block, and
     q4_gs32_zpf16's output is BF16's at the same tiles. q4_gs32_zpf16 decodes
-    its tiles in software, as NVFP4 does, which takes the same tiles: 256-row query tiles spread each key tile's decode
-    over more queries, 64 x 64 tiles keep more programs resident, and which is
-    faster depends on the GPU; so does whether 64- or 32-key tiles are faster
-    for a q4_gs32_zpf16 step's BF16 ``scratch`` (prompt chunks of thousands of
-    tokens)."""
+    its tiles in software, as NVFP4 does, which takes the same tiles: 256-row
+    query tiles spread each key tile's decode over more queries, 64 x 64 tiles
+    keep more programs resident, and which is faster depends on the GPU; so
+    does whether 64- or 32-key tiles are faster for a q4_gs32_zpf16 step's
+    BF16 ``scratch`` (prompt chunks of thousands of tokens)."""
     if head_dim > 128:
         return ((64, 32, 4, 2),)
     if kv_format != KV_FORMAT_BF16:
         # The 256 x 32 tile can produce incorrect output on gfx950. Use
-        # the existing 64 x 64 tile for packed Q4 generic attention on ROCm.
-        if kv_format == KV_FORMAT_Q4_GS32_ZPF16 and torch.version.hip is not None:
+        # the existing 64 x 64 tile for packed generic attention on ROCm.
+        if torch.version.hip is not None:
             return ((64, 64, 4, 2),)
         return ((256, 32, 8, 1), (64, 64, 4, 2))
     if scratch:

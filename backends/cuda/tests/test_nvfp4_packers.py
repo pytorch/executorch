@@ -64,8 +64,7 @@ def test_portable_nvfp4_is_packed(pack):
     assert torch.equal(module.weight.dequantize(), w.dequantize())
 
 
-def test_packed_modules_export_nvfp4_ops(monkeypatch):
-    monkeypatch.delenv("ET_CUDA_NVFP4_PREFILL_IMPL", raising=False)
+def test_packed_modules_export_nvfp4_ops():
     model = GemmaPacked()
     for packed in (model.embedding.weight, model.linear.weight):
         assert packed.unit_scale
