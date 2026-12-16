@@ -39,6 +39,14 @@ every positive temperature.
 coin]`` so a step uploads one small tensor. Ties between equal probabilities
 break toward the lower token id (stable sort), which the host's
 ``std::partial_sort`` does not specify.
+
+In ``sample_rows`` only rows that need the descending order of the whole
+vocabulary sort it: rows with top-p and no top-k, or a top-k above
+``FAST_TOP_K``, and the sort runs only on steps that have such a row. A row
+with a top-k up to ``FAST_TOP_K`` takes its candidates from per-tile top-k
+passes, ranks them among themselves and maps the drawn rank back to a token id
+with the same tie-breaking, so it draws what the sorted path would; a row
+without a cut samples in token order and needs no order at all.
 """
 
 from __future__ import annotations
@@ -54,6 +62,15 @@ PARAM_TOP_P = 1
 PARAM_TOP_K = 2
 PARAM_COIN = 3
 NUM_PARAMS = 4
+
+FAST_TOP_K = 64
+# Top-k candidates come from per-tile top-k passes: tiles of this many
+# probabilities first, then groups of up to TOP_K_TILE candidates (the widest
+# row the CUDA backend's Triton top-k kernel takes).
+FIRST_TOP_K_TILE = 512
+TOP_K_TILE = 4096
+# Scans over the vocabulary run per tile of this many tokens, then over tiles.
+SCAN_TILE = 512
 
 
 def argmax_last_dim(values: torch.Tensor) -> torch.Tensor:
@@ -89,20 +106,24 @@ def _argmax_tile(vocab: int) -> int:
     return 1 << math.isqrt(max(vocab - 1, 0)).bit_length()
 
 
+def _probabilities(logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
+    temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
+    safe_temperature = torch.where(
+        temperature > 0.0, temperature, torch.ones_like(temperature)
+    )
+    return torch.softmax(logits / safe_temperature, dim=-1)
+
+
 def _filter(
     logits: torch.Tensor, params: torch.Tensor, top_k_then_top_p: bool
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns the softmax, its descending order (probabilities and token
     ids), the kept prefix of that order, and which rows truncate."""
     vocab_size = logits.shape[-1]
-    temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
     top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
     top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
 
-    safe_temperature = torch.where(
-        temperature > 0.0, temperature, torch.ones_like(temperature)
-    )
-    probabilities = torch.softmax(logits / safe_temperature, dim=-1)
+    probabilities = _probabilities(logits, params)
     sorted_probabilities, sorted_indices = torch.sort(
         probabilities, dim=-1, descending=True, stable=True
     )
@@ -140,6 +161,176 @@ def _filter(
     )
 
 
+def _use_cuts(
+    params: torch.Tensor, vocab_size: int, top_k_then_top_p: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``[R, 1]`` masks of the rows that cut with top-k and with top-p."""
+    top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
+    top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
+    use_top_k = (top_k > 0.0) & (top_k < vocab_size)
+    use_top_p = (top_p > 0.0) & (top_p < 1.0)
+    if not top_k_then_top_p:
+        use_top_p = use_top_p & ~use_top_k
+    return use_top_k, use_top_p
+
+
+def _tiles(values: torch.Tensor, tile: int, fill: float) -> torch.Tensor:
+    """``[R, N]`` as ``[R, ceil(N / tile), tile]``, padded with ``fill``."""
+    width = values.shape[-1]
+    tiles = -(-width // tile)
+    padded = F.pad(values, (0, tiles * tile - width), value=fill)
+    return padded.unflatten(-1, (tiles, tile))
+
+
+def _top_probabilities(probabilities: torch.Tensor, count: int) -> torch.Tensor:
+    """The ``count`` largest values of each row, in no particular order."""
+    candidates = probabilities
+    tile = max(FIRST_TOP_K_TILE, count)
+    while candidates.shape[-1] > tile:
+        candidates = (
+            _tiles(candidates, tile, -1.0)
+            .topk(count, dim=-1, sorted=False)
+            .values.flatten(-2)
+        )
+        tile = TOP_K_TILE
+    return candidates.topk(count, dim=-1, sorted=False).values
+
+
+def _cumsum(values: torch.Tensor) -> torch.Tensor:
+    """``torch.cumsum(values, -1)`` over ``[R, V]`` as a scan within tiles plus
+    a scan over the tile sums: a single scan over the vocabulary runs on one
+    thread block per row."""
+    vocab_size = values.shape[-1]
+    if vocab_size <= SCAN_TILE:
+        return torch.cumsum(values, dim=-1)
+    tiles = _tiles(values, SCAN_TILE, 0)
+    within = torch.cumsum(tiles, dim=-1)
+    totals = within[..., -1]
+    before = torch.cumsum(totals, dim=-1) - totals
+    return (within + before.unsqueeze(-1)).flatten(-2)[:, :vocab_size]
+
+
+def _fast_cut(
+    candidates: torch.Tensor, params: torch.Tensor, top_k_then_top_p: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Orders ``[R, C]`` candidate probabilities and cuts them.
+
+    Returns the candidates in descending order and the kept prefix, computed
+    as the sorted path computes the head of the sorted vocabulary.
+    """
+    count = candidates.shape[-1]
+    slots = torch.arange(count, device=candidates.device)
+    before, after = candidates.unsqueeze(-1), candidates.unsqueeze(-2)
+    precedes = (before > after) | (
+        (before == after) & (slots.unsqueeze(-1) < slots.unsqueeze(0))
+    )
+    position = precedes.sum(dim=-2)
+    # Places each candidate at its position without an indirect store.
+    ordered = torch.where(
+        position.unsqueeze(-2) == slots.unsqueeze(-1), candidates.unsqueeze(-2), 0.0
+    ).sum(dim=-1)
+    top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
+    kept = slots < top_k
+    if top_k_then_top_p:
+        top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
+        top_k_values = torch.where(kept, ordered, torch.zeros_like(ordered))
+        cumulative = torch.cumsum(top_k_values, dim=-1)
+        in_nucleus = (cumulative - top_k_values) < top_p * cumulative[:, -1:]
+        kept = kept & ((top_p <= 0.0) | (top_p >= 1.0) | in_nucleus)
+    return ordered, kept
+
+
+def _nth_equal(
+    probabilities: torch.Tensor, value: torch.Tensor, occurrence: torch.Tensor
+) -> torch.Tensor:
+    """The id of the ``occurrence``-th (from 0) token of each row equal to
+    ``value``, ``[R]``."""
+    equal = probabilities == value
+    count = equal.to(torch.int32)
+    before = _cumsum(count) - count
+    ids = torch.arange(probabilities.shape[-1], device=probabilities.device)
+    match = equal & (before == occurrence)
+    return torch.where(match, ids, torch.zeros_like(ids)).sum(dim=-1)
+
+
+def _fast_draw(
+    probabilities: torch.Tensor,
+    candidates: torch.Tensor,
+    params: torch.Tensor,
+    top_k_then_top_p: bool,
+) -> torch.Tensor:
+    """Draws a top-k row (k up to ``FAST_TOP_K``) as the sorted path would,
+    from its ``_top_probabilities`` candidates."""
+    count = candidates.shape[-1]
+    ordered, kept = _fast_cut(candidates, params, top_k_then_top_p)
+    ranks = torch.arange(count, device=probabilities.device)
+    coin = params[:, PARAM_COIN : PARAM_COIN + 1]
+    kept_cumulative = torch.cumsum(
+        torch.where(kept, ordered, torch.zeros_like(ordered)), dim=-1
+    )
+    # First kept position whose cumulative mass passes coin * mass, else the
+    # last kept one (rounding).
+    passes = kept & (coin * kept_cumulative[:, -1:] < kept_cumulative)
+    first = torch.where(passes, ranks, torch.full_like(ranks, count)).amin(
+        dim=-1, keepdim=True
+    )
+    last = torch.where(kept, ranks, torch.zeros_like(ranks)).amax(dim=-1, keepdim=True)
+    chosen = torch.where(first < count, first, last)
+    value = torch.where(ranks == chosen, ordered, 0.0).sum(dim=-1, keepdim=True)
+    # Equal probabilities break toward the lower token id.
+    occurrence = ((ordered == value) & (ranks < chosen)).sum(dim=-1, keepdim=True)
+    return _nth_equal(probabilities, value, occurrence)
+
+
+def _sorted_draw(
+    logits: torch.Tensor, params: torch.Tensor, top_k_then_top_p: bool
+) -> torch.Tensor:
+    """Draws every row from the sorted vocabulary."""
+    vocab_size = logits.shape[-1]
+    _, sorted_probabilities, sorted_indices, kept, _ = _filter(
+        logits, params, top_k_then_top_p
+    )
+    ranks = torch.arange(vocab_size, device=logits.device).unsqueeze(0)
+    coin = params[:, PARAM_COIN : PARAM_COIN + 1]
+    kept_probabilities = torch.where(
+        kept, sorted_probabilities, torch.zeros_like(sorted_probabilities)
+    )
+    kept_cumulative = torch.cumsum(kept_probabilities, dim=-1)
+    kept_mass = kept_cumulative[:, -1:]
+    passes = kept & (coin * kept_mass < kept_cumulative)
+    # No arithmetic with Python scalars: inside `torch.cond` the CUDA backend
+    # fails to trace the tensor constants Edge lifts them to.
+    last_kept = torch.where(kept, ranks, torch.zeros_like(ranks)).amax(
+        dim=-1, keepdim=True
+    )
+    first_pass = torch.where(passes, ranks, torch.full_like(ranks, vocab_size)).amin(
+        dim=-1, keepdim=True
+    )
+    sorted_choice = torch.where(first_pass < vocab_size, first_pass, last_kept)
+    # A masked sum, not `gather`: tracing a gather inside `torch.cond` for the
+    # CUDA backend fails.
+    return torch.where(ranks == sorted_choice, sorted_indices, 0).sum(dim=-1)
+
+
+def _routes(
+    params: torch.Tensor, vocab_size: int, top_k_then_top_p: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``[R, 1]`` masks: rows drawn from the top-k candidates, rows that need
+    the sorted vocabulary, and rows that cut at all."""
+    use_top_k, use_top_p = _use_cuts(params, vocab_size, top_k_then_top_p)
+    top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
+    fast = use_top_k & (top_k <= FAST_TOP_K)
+    truncates = use_top_k | use_top_p
+    return fast, truncates & ~fast, truncates
+
+
+def _full_draw(probabilities: torch.Tensor, coin: torch.Tensor) -> torch.Tensor:
+    """Draws from the whole distribution in token order, as the host does."""
+    vocab_size = probabilities.shape[-1]
+    crossed = (_cumsum(probabilities) <= coin).to(torch.int64).sum(dim=-1)
+    return torch.minimum(crossed, torch.full_like(crossed, vocab_size - 1))
+
+
 def sample_rows(
     logits: torch.Tensor, params: torch.Tensor, *, top_k_then_top_p: bool = False
 ) -> torch.Tensor:
@@ -147,37 +338,32 @@ def sample_rows(
     vocab_size = logits.shape[-1]
     logits = logits.float()
     stochastic = params[:, PARAM_TEMPERATURE] > 0.0
-    coin = params[:, PARAM_COIN : PARAM_COIN + 1]
     greedy = argmax_last_dim(logits).squeeze(-1)
-    probabilities, sorted_probabilities, sorted_indices, kept, truncates = _filter(
-        logits, params, top_k_then_top_p
-    )
-    ranks = torch.arange(vocab_size, device=logits.device).unsqueeze(0)
+    probabilities = _probabilities(logits, params)
+    fast, slow, truncates = _routes(params, vocab_size, top_k_then_top_p)
 
-    kept_probabilities = torch.where(
-        kept, sorted_probabilities, torch.zeros_like(sorted_probabilities)
-    )
-    kept_cumulative = torch.cumsum(kept_probabilities, dim=-1)
-    kept_mass = kept_cumulative[:, -1:]
-    # First kept position whose cumulative mass passes coin * mass, else the
-    # last kept one (rounding).
-    passes = kept & (coin * kept_mass < kept_cumulative)
-    last_kept = torch.sum(kept, dim=-1, keepdim=True) - 1
-    first_pass = torch.where(passes, ranks, torch.full_like(ranks, vocab_size)).amin(
-        dim=-1, keepdim=True
-    )
-    # The valid distribution always keeps a token. Explicit bounds also
-    # protect Inductor's masked reduction lanes from an unused gather index.
-    sorted_choice = torch.where(first_pass < vocab_size, first_pass, last_kept).clamp(
-        min=0, max=vocab_size - 1
-    )
-    truncated = sorted_indices.gather(-1, sorted_choice).squeeze(-1)
+    # Only the sorted path sits inside `torch.cond`: Inductor miscompiles the
+    # candidate path in a `cond` branch, and the CUDA backend swaps its Triton
+    # top-k in only in the method's own graph. Inside the branch, no
+    # arithmetic with Python scalars: the CUDA backend fails to trace the
+    # tensor constants Edge lifts them to.
+    def sorted_rows(logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
+        return _sorted_draw(logits, params, top_k_then_top_p)
 
-    # The full distribution samples in token order, as the host does.
-    full_cumulative = torch.cumsum(probabilities, dim=-1)
-    full = torch.sum(full_cumulative <= coin, dim=-1).clamp(max=vocab_size - 1)
+    def no_rows(logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
+        return torch.zeros_like(logits[:, 0], dtype=torch.int64)
 
-    sampled = torch.where(truncates, truncated, full)
+    sorted_tokens = torch.cond(
+        (slow & stochastic.unsqueeze(-1)).any(), sorted_rows, no_rows, (logits, params)
+    )
+    candidates = _top_probabilities(probabilities, min(FAST_TOP_K, vocab_size))
+    fast_tokens = _fast_draw(probabilities, candidates, params, top_k_then_top_p)
+    full_tokens = _full_draw(probabilities, params[:, PARAM_COIN : PARAM_COIN + 1])
+    sampled = torch.where(
+        fast.squeeze(-1),
+        fast_tokens,
+        torch.where(truncates.squeeze(-1), sorted_tokens, full_tokens),
+    )
     return torch.where(stochastic, sampled, greedy)
 
 
@@ -190,7 +376,12 @@ def sampling_probabilities(
 ) -> torch.Tensor:
     """The ``[R, V]`` distribution ``sample_rows`` draws each row from: the
     kept tokens renormalized, or one-hot argmax at temperature 0. A caller
-    that already has the ``[R]`` argmax tokens passes them as ``greedy``."""
+    that already has the ``[R]`` argmax tokens passes them as ``greedy``.
+
+    It cuts every row from the sorted vocabulary: lowered for CUDA, the
+    verifiers and ``dflash_sample_tokens`` hit an illegal address during
+    autotuning when the distribution comes out of ``torch.cond``.
+    """
     logits = logits.float()
     if greedy is None:
         greedy = argmax_last_dim(logits).squeeze(-1)

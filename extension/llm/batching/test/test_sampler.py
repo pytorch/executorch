@@ -9,8 +9,12 @@ import unittest
 import torch
 from executorch.extension.llm.batching.sampler import (
     _argmax_tile,
+    _cumsum,
+    _probabilities,
+    _sorted_draw,
     BatchArgmax,
     BatchSampler,
+    FAST_TOP_K,
     NUM_PARAMS,
     sample_rows,
     sampling_probabilities,
@@ -356,6 +360,89 @@ class TopKThenTopPTest(unittest.TestCase):
                 sample_rows(
                     self.logits[:count], params[:count], top_k_then_top_p=True
                 ).tolist(),
+            )
+
+
+def sorted_rows(logits, params, top_k_then_top_p):
+    """``sample_rows`` with every truncated row drawn from the sorted vocabulary."""
+    logits = logits.float()
+    coin = params[:, 3:4]
+    probabilities = _probabilities(logits, params)
+    full = torch.sum(_cumsum(probabilities) <= coin, -1).clamp(
+        max=logits.shape[-1] - 1
+    )
+    top_p, top_k = params[:, 1], params[:, 2]
+    use_top_k = (top_k > 0) & (top_k < logits.shape[-1])
+    use_top_p = (top_p > 0) & (top_p < 1)
+    if not top_k_then_top_p:
+        use_top_p = use_top_p & ~use_top_k
+    sampled = torch.where(
+        use_top_k | use_top_p, _sorted_draw(logits, params, top_k_then_top_p), full
+    )
+    return torch.where(params[:, 0] > 0, sampled, torch.argmax(logits, -1))
+
+
+class SortFreeTest(unittest.TestCase):
+    """Top-k rows up to ``FAST_TOP_K`` and uncut rows skip the sort and draw
+    what the sorted path draws, ties included."""
+
+    POLICIES = [
+        (temperature, top_p, top_k)
+        for temperature in (0.7, 1.0, 1.3)
+        for top_p in (1.0, 0.95, 0.5)
+        for top_k in (1, 5, 50, FAST_TOP_K)
+    ]
+    COINS = (0.0, 0.03, 0.31, 0.5, 0.77, 0.999)
+
+    def cases(self):
+        torch.manual_seed(0)
+        random = torch.randn(3, 4096 + 300) * 3
+        # Few distinct values: ties inside and across the top-k candidates.
+        levels = torch.randint(0, 6, (3, 4096 + 300)).float()
+        # 128 equal logits: top-64, then top-p 0.5 lands on a tie exactly.
+        flat = torch.full((1, 4096 + 300), float("-inf"))
+        flat[:, 100:228] = 0.0
+        return torch.cat([random, levels, flat])
+
+    def params(self, rows, policy, coin):
+        return params_of([[*policy, coin]] * rows)
+
+    def test_draws_match_the_sorted_path(self) -> None:
+        logits = self.cases()
+        for top_k_then_top_p in (False, True):
+            for policy in self.POLICIES:
+                for coin in self.COINS:
+                    params = self.params(logits.shape[0], policy, coin)
+                    with self.subTest(policy=policy, coin=coin, both=top_k_then_top_p):
+                        self.assertEqual(
+                            sample_rows(
+                                logits, params, top_k_then_top_p=top_k_then_top_p
+                            ).tolist(),
+                            sorted_rows(logits, params, top_k_then_top_p).tolist(),
+                        )
+
+    def test_rows_on_every_route_share_a_call(self) -> None:
+        # Greedy, top-k candidates, sorted (top-p only and a top-k above
+        # FAST_TOP_K) and uncut rows in one call draw as they do alone.
+        logits = self.cases()[:4]
+        rows = [
+            [0.0, 0.9, 40, 0.4],
+            [1.0, 0.9, 40, 0.4],
+            [0.8, 0.9, 0, 0.6],
+            [1.2, 1.0, FAST_TOP_K + 36, 0.3],
+        ]
+        for top_k_then_top_p in (False, True):
+            params = params_of(rows)
+            together = sample_rows(logits, params, top_k_then_top_p=top_k_then_top_p)
+            alone = [
+                sample_rows(
+                    logits[i : i + 1], params[i : i + 1], top_k_then_top_p=top_k_then_top_p
+                ).item()
+                for i in range(len(rows))
+            ]
+            self.assertEqual(together.tolist(), alone)
+            self.assertEqual(
+                together.tolist(), sorted_rows(logits, params, top_k_then_top_p).tolist()
             )
 
 
