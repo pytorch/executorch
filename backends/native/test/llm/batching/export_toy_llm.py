@@ -9,8 +9,13 @@ for test_native_executor.cpp:
 
     python backends/native/test/llm/batching/export_toy_llm.py toy.ptn
     ET_NATIVE_BATCHING_PTN=toy.ptn native_batching_test
+
+With --multimodal it also exports token_embedding and text_decoder, the
+methods a prompt with media rows runs. --max_seq_length sets the most tokens
+one call takes (default 16).
 """
 
+import argparse
 import sys
 import tempfile
 from unittest import mock
@@ -20,7 +25,11 @@ from transformers import LlamaConfig
 
 
 def main() -> None:
-    output = sys.argv[1]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("output")
+    parser.add_argument("--multimodal", action="store_true")
+    parser.add_argument("--max_seq_length", type=int, default=16)
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as model:
         LlamaConfig(
             vocab_size=128,
@@ -41,10 +50,12 @@ def main() -> None:
             "--logits_to_keep",
             "selected",
             "--max_seq_length",
-            "16",
+            str(args.max_seq_length),
             "--output",
-            output,
+            args.output,
         ]
+        if args.multimodal:
+            argv += ["--embeddings_methods", "on"]
         with mock.patch.object(sys, "argv", argv):
             export_hf_llm.main()
 
