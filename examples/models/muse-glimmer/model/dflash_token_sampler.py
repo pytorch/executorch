@@ -17,8 +17,16 @@ in ``runtime/engine/dflash2_sampling.h``.
 from __future__ import annotations
 
 import torch
-from executorch.extension.llm.batching.sampler import argmax_last_dim
+from executorch.extension.llm.batching.sampler import (
+    argmax_last_dim,
+    sampling_probabilities as batch_sampling_probabilities,
+)
 from torch import nn
+
+# The cut policy of the batching target's ``sample`` method. The DFlash draft
+# verifier shares it, so it checks proposals against the tokens the target can
+# sample.
+TOP_K_THEN_TOP_P = True
 
 
 def sampling_probabilities(
@@ -26,8 +34,6 @@ def sampling_probabilities(
     temperature: torch.Tensor,
     top_k: torch.Tensor,
     top_p: torch.Tensor,
-    *,
-    batching_policy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Returns ``[R, V]`` filtered probabilities and ``[R]`` argmax tokens."""
     vocab_size = logits.shape[-1]
@@ -55,14 +61,8 @@ def sampling_probabilities(
         torch.cumsum(sorted_probabilities, dim=-1) - sorted_probabilities
     )
     top_p_enabled = (top_p > 0.0) & (top_p < 1.0)
-    if batching_policy:
-        # Match BatchSampler's top-k precedence and inclusive nucleus cutoff.
-        top_p_enabled = top_p_enabled & ~((top_k > 0) & (top_k < vocab_size))
-        nucleus = mass_before_token <= top_p
-    else:
-        nucleus = mass_before_token < top_p
     sorted_probabilities = torch.where(
-        ~top_p_enabled | nucleus,
+        ~top_p_enabled | (mass_before_token < top_p),
         sorted_probabilities,
         torch.zeros_like(sorted_probabilities),
     )
@@ -214,6 +214,8 @@ def verify_owners(
     ``target_logits`` is ``[O, W, V]`` and ``candidates`` ``[O, W]``: the anchor
     then ``W - 1`` proposals. ``params`` is float32 ``[O, W + 3]``: temperature,
     top_k, top_p, ``W - 1`` acceptance uniforms, then one correction uniform.
+    Target rows use the batching target's distribution (``TOP_K_THEN_TOP_P``),
+    so verification keeps exactly the tokens the batching target can sample.
     Greedy proposals have q = 1, so a proposal is accepted with its target
     probability and a rejection resamples the target without that token.
     Returns int64 ``[O, 2]``: accepted proposals and the correction or bonus.
@@ -221,18 +223,25 @@ def verify_owners(
     owners, width, vocab_size = target_logits.shape
     rows = owners * width
 
-    def per_row(column: int) -> torch.Tensor:
-        return params[:, column : column + 1].expand(owners, width).reshape(rows, 1)
-
-    probabilities, greedy = sampling_probabilities(
-        target_logits.reshape(rows, vocab_size),
-        per_row(0),
-        per_row(1),
-        per_row(2),
-        batching_policy=True,
+    # BatchSampler's [temperature, top_p, top_k, coin] row; the coin is unused.
+    policy = torch.cat(
+        [
+            params[:, 0:1],
+            params[:, 2:3],
+            params[:, 1:2],
+            torch.zeros_like(params[:, :1]),
+        ],
+        dim=1,
     )
-    probabilities = probabilities.view(owners, width, vocab_size)
-    greedy = greedy.view(owners, width)
+    flat_logits = target_logits.reshape(rows, vocab_size)
+    flat_greedy = argmax_last_dim(flat_logits.float()).squeeze(-1)
+    probabilities = batch_sampling_probabilities(
+        flat_logits,
+        policy.unsqueeze(1).expand(owners, width, 4).reshape(rows, 4),
+        top_k_then_top_p=TOP_K_THEN_TOP_P,
+        greedy=flat_greedy,
+    ).view(owners, width, vocab_size)
+    greedy = flat_greedy.view(owners, width)
     proposals = candidates[:, 1:]
     stochastic = params[:, 0] > 0.0
     proposal_probability = (

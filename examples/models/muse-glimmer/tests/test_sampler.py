@@ -5,17 +5,32 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 import torch
+from executorch.examples.models.muse_glimmer.export.export_solo import (
+    SAMPLE_METHOD,
+    sampler_programs,
+)
+from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
+    DFlashOwnerVerifier,
+    verify_owners,
+)
 from executorch.examples.models.muse_glimmer.source_transformations.sampler import (
     sample,
     sample_token,
 )
-from executorch.extension.llm.batching.sampler import _argmax_tile, argmax_last_dim
+from executorch.extension.llm.batching.sampler import (
+    _argmax_tile,
+    argmax_last_dim,
+    sample_rows,
+    sampling_probabilities,
+)
 from torch._inductor.utils import fresh_cache, run_and_get_code
+from torch.export.passes import move_to_device_pass
 
 
 def _reference_sample(logits: torch.Tensor, temperature: torch.Tensor) -> torch.Tensor:
@@ -293,3 +308,200 @@ class ExportedSamplerCudaTest(unittest.TestCase):
         self.assertEqual(got.shape, (1, 1))
         self.assertEqual(got.dtype, torch.int64)
         self.assertTrue(0 <= got.item() < 202048)
+
+
+def _nucleus_boundary_case(rows: int, vocab: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """128 equal finite logits at top-k 64 and top-p 0.5, with coins across
+    [0, 1). Top-64 leaves 1/64 each and the first 32 reach top_p exactly, so
+    top-p after top-k draws tokens 0..31 and top-k alone draws 0..63. These
+    steps are exact in float32."""
+    logits = torch.full((rows, vocab), float("-inf"))
+    logits[:, :128] = 0.0
+    coins = torch.linspace(0.0, 0.999, rows).unsqueeze(1)
+    policy = torch.tensor([[1.0, 0.5, 64]])
+    return logits, torch.cat([policy.expand(rows, 3), coins], dim=1)
+
+
+class SamplerProgramsTest(unittest.TestCase):
+    def test_sample_applies_top_p_after_top_k(self) -> None:
+        logits, params = _nucleus_boundary_case(rows=8, vocab=256)
+        sample = sampler_programs(vocab_size=256, max_rows=8)[SAMPLE_METHOD]
+        got = sample.module()(logits, params)
+        self.assertEqual(
+            got.tolist(), sample_rows(logits, params, top_k_then_top_p=True).tolist()
+        )
+        self.assertEqual(got.min().item(), 0)
+        self.assertEqual(got.max().item(), 31)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class ExportedBatchSamplingCudaTest(unittest.TestCase):
+    """The batching target's ``sample`` method and the DFlash draft verifier,
+    compiled with AOTInductor under the CUDA backend's compile options, draw
+    what they draw eagerly on the host at a model card's sampling settings.
+
+    Device and host round differently, so a draw whose coin lies within
+    ``MARGIN`` of a step of the host's CDF is skipped and counted."""
+
+    VOCAB = 202048
+    ROWS = 8
+    OWNERS, WIDTH = 4, 8
+    TEMPERATURE, TOP_P, TOP_K = 1.0, 0.95, 64
+    MARGIN = 1e-5
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.workdir = tempfile.TemporaryDirectory()
+        program = sampler_programs(cls.VOCAB, cls.ROWS)[SAMPLE_METHOD]
+        cls.sampler, _ = _aoti_compile(
+            move_to_device_pass(program, "cuda:0").module(),
+            (
+                torch.zeros(cls.ROWS, cls.VOCAB, device="cuda"),
+                torch.zeros(cls.ROWS, 4, device="cuda"),
+            ),
+            os.path.join(cls.workdir.name, "batch_sampler.pt2"),
+        )
+        cls.verifier, _ = _aoti_compile(
+            DFlashOwnerVerifier(),
+            (
+                torch.zeros(cls.OWNERS, cls.WIDTH, cls.VOCAB, device="cuda"),
+                torch.zeros(cls.OWNERS, cls.WIDTH, dtype=torch.long, device="cuda"),
+                torch.zeros(cls.OWNERS, cls.WIDTH + 3, device="cuda"),
+            ),
+            os.path.join(cls.workdir.name, "owner_verifier.pt2"),
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.workdir.cleanup()
+
+    @staticmethod
+    def cdf_margin(distribution: torch.Tensor, coin: float, sort: bool) -> float:
+        """Distance from ``coin`` to the nearest step of the CDF over the
+        supported tokens, most probable first or in token order."""
+        support = distribution[distribution > 0].double()
+        if sort:
+            support = torch.sort(support, descending=True).values
+        return float((torch.cumsum(support, 0) - coin).abs().min())
+
+    def report(self, name: str, compared: int, skipped: int) -> None:
+        print(
+            f"{name}: compared {compared}, skipped {skipped} within {self.MARGIN}",
+            file=sys.stderr,
+        )
+        self.assertGreaterEqual(compared, 9 * skipped)
+
+    def test_model_card_rows_match_the_host(self) -> None:
+        generator = torch.Generator().manual_seed(0)
+        logits = torch.randn(self.ROWS, self.VOCAB, generator=generator) * 3
+        policies = torch.tensor(
+            [
+                [0.7, self.TOP_P, self.TOP_K],
+                [self.TEMPERATURE, self.TOP_P, self.TOP_K],
+                [1.3, self.TOP_P, self.TOP_K],
+                [0.7, 0.9, 0],
+                [1.3, 0.9, 0],
+                [0.8, 1.0, 40],
+                [0.0, self.TOP_P, self.TOP_K],
+                [self.TEMPERATURE, self.TOP_P, 1],
+            ]
+        )
+        distributions = sampling_probabilities(
+            logits,
+            torch.cat([policies, torch.zeros(self.ROWS, 1)], dim=1),
+            top_k_then_top_p=True,
+        )
+        compared = skipped = 0
+        for _ in range(16):
+            params = torch.cat(
+                [policies, torch.rand(self.ROWS, 1, generator=generator)], dim=1
+            )
+            got = self.sampler(logits.cuda(), params.cuda()).cpu()
+            want = sample_rows(logits, params, top_k_then_top_p=True)
+            for row in range(self.ROWS):
+                coin = float(params[row, 3])
+                if params[row, 0] > 0 and (
+                    self.cdf_margin(distributions[row], coin, sort=True) < self.MARGIN
+                ):
+                    skipped += 1
+                    continue
+                compared += 1
+                self.assertEqual(int(got[row]), int(want[row]), (row, coin))
+            self.assertEqual(int(got[6]), int(logits[6].argmax()))
+            self.assertEqual(int(got[7]), int(logits[7].argmax()))
+        self.report("sample", compared, skipped)
+
+    def test_nucleus_boundary_matches_the_host(self) -> None:
+        logits, params = _nucleus_boundary_case(self.ROWS, self.VOCAB)
+        got = self.sampler(logits.cuda(), params.cuda()).cpu()
+        self.assertEqual(
+            got.tolist(), sample_rows(logits, params, top_k_then_top_p=True).tolist()
+        )
+        self.assertEqual(got.min().item(), 0)
+        self.assertEqual(got.max().item(), 31)
+
+    def verification_margin(self, logits, candidates, params, count) -> float:
+        """The smallest distance from one owner's uniforms to the host
+        thresholds they were compared against."""
+        policy = torch.tensor([[params[0], params[2], params[1], 0.0]])
+        distributions = sampling_probabilities(
+            logits, policy.expand(self.WIDTH, 4), top_k_then_top_p=True
+        )
+        margins = []
+        for index in range(min(count + 1, self.WIDTH - 1)):
+            proposal = int(candidates[index + 1])
+            margins.append(
+                abs(float(params[3 + index] - distributions[index, proposal]))
+            )
+        row = distributions[count].clone()
+        if count < self.WIDTH - 1:
+            row[int(candidates[count + 1])] = 0.0
+            row /= row.sum()
+        margins.append(self.cdf_margin(row, float(params[-1]), sort=False))
+        return min(margins)
+
+    def test_owner_verification_matches_the_host(self) -> None:
+        generator = torch.Generator().manual_seed(1)
+        compared = skipped = 0
+        for temperature in (0.7, self.TEMPERATURE, 1.3):
+            for _ in range(4):
+                logits = (
+                    torch.randn(
+                        self.OWNERS, self.WIDTH, self.VOCAB, generator=generator
+                    )
+                    * 3
+                )
+                candidates = torch.randint(
+                    0, self.VOCAB, (self.OWNERS, self.WIDTH), generator=generator
+                )
+                # Owner o's draft agrees with the target's argmax for o proposals.
+                greedy = logits.argmax(-1)
+                for owner in range(self.OWNERS):
+                    candidates[owner, 1 : owner + 1] = greedy[owner, :owner]
+                policy = torch.tensor([[temperature, self.TOP_K, self.TOP_P]])
+                params = torch.cat(
+                    [
+                        policy.expand(self.OWNERS, 3),
+                        torch.rand(self.OWNERS, self.WIDTH, generator=generator),
+                    ],
+                    dim=1,
+                )
+                got = self.verifier(logits.cuda(), candidates.cuda(), params.cuda())
+                want = verify_owners(logits, candidates, params)
+                for owner in range(self.OWNERS):
+                    margin = self.verification_margin(
+                        logits[owner],
+                        candidates[owner],
+                        params[owner],
+                        int(want[owner, 0]),
+                    )
+                    if margin < self.MARGIN:
+                        skipped += 1
+                        continue
+                    compared += 1
+                    self.assertEqual(
+                        got[owner].cpu().tolist(),
+                        want[owner].tolist(),
+                        (temperature, owner),
+                    )
+        self.report("verify", compared, skipped)

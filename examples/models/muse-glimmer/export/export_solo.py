@@ -21,7 +21,8 @@ and decode methods:
   linears traced through the smallest QuantizedGemmFamily bucket holding N.
 - ``forward_others``: T in [max N, ``--max-step-tokens``], dynamic.
 - ``sample`` / ``sample_argmax`` (extension/llm/batching/sampler.py), so logits
-  stay on the device; ``--logits`` returns them to the host instead.
+  stay on the device; ``sample`` applies top-k, then top-p over the top-k
+  distribution. ``--logits`` returns the logits to the host instead.
 
 Every sequence of a batch shares one pool of ``--max-cells`` per-token cells.
 The sizes stop at 64, the widest quantized GEMM bucket: above it the quantized
@@ -390,6 +391,9 @@ def cell_manifest(sequence_manifest: str, max_cells: int) -> str:
 
 def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
     """The device samplers, over up to ``max_rows`` float32 logits rows."""
+    from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
+        TOP_K_THEN_TOP_P,
+    )
     from executorch.extension.llm.batching.sampler import (
         BatchArgmax,
         BatchSampler,
@@ -403,7 +407,7 @@ def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
     params = torch.zeros(tune_rows, NUM_PARAMS)
     return {
         SAMPLE_METHOD: export(
-            BatchSampler(),
+            BatchSampler(top_k_then_top_p=TOP_K_THEN_TOP_P),
             (logits, params),
             dynamic_shapes=({0: rows}, {0: rows}),
             strict=True,

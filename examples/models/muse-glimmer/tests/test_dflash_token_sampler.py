@@ -16,8 +16,12 @@ from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
     DFlashOwnerVerifier,
     DFlashTokenSampler,
     sample_tokens,
+    sampling_probabilities,
     verify_owners,
     verify_owners_greedy,
+)
+from executorch.extension.llm.batching.sampler import (
+    sampling_probabilities as batch_sampling_probabilities,
 )
 
 
@@ -27,8 +31,6 @@ def _reference_row(
     top_k: int,
     top_p: float,
     uniform: float,
-    *,
-    batching_policy: bool = False,
 ) -> tuple[int, list[float]]:
     vocab_size = len(logits)
     if temperature <= 0.0:
@@ -36,22 +38,17 @@ def _reference_row(
         return token, [float(index == token) for index in range(vocab_size)]
 
     ranked = sorted(range(vocab_size), key=lambda index: (-logits[index], index))
-    use_top_k = 0 < top_k < vocab_size
-    if use_top_k:
+    if 0 < top_k < vocab_size:
         ranked = ranked[:top_k]
     maximum = max(logits[index] for index in ranked)
     weights = [0.0] * vocab_size
     for index in ranked:
         weights[index] = math.exp((logits[index] - maximum) / temperature)
     total = sum(weights)
-    if 0.0 < top_p < 1.0 and not (batching_policy and use_top_k):
+    if 0.0 < top_p < 1.0:
         nucleus, nucleus_sum = [], 0.0
         for index in ranked:
-            if (
-                nucleus_sum > top_p * total
-                if batching_policy
-                else nucleus_sum >= top_p * total
-            ):
+            if nucleus_sum >= top_p * total:
                 break
             nucleus.append(index)
             nucleus_sum += weights[index]
@@ -171,7 +168,6 @@ class DFlashOwnerVerifierTest(unittest.TestCase):
                     int(row[1]),
                     float(row[2]),
                     0.5,
-                    batching_policy=True,
                 )[1]
                 for values in logits[owner]
             ]
@@ -231,30 +227,73 @@ class DFlashOwnerVerifierTest(unittest.TestCase):
             (1.0, 5, 1.0),
             (0.7, 0, 0.9),
             (1.2, 7, 0.8),
+            (0.7, 64, 0.95),
+            (1.0, 64, 0.95),
+            (1.3, 64, 0.95),
         ):
             for seed in range(6):
                 with self.subTest(t=temperature, k=top_k, p=top_p, seed=seed):
+                    vocab = 256 if top_k > 32 else 32
                     logits, candidates, params = self._case(
-                        4, 16, 32, temperature, top_k, top_p, seed
+                        4, 16, vocab, temperature, top_k, top_p, seed
                     )
                     torch.testing.assert_close(
                         verify_owners(logits, candidates, params),
                         self._reference(logits, candidates, params),
                     )
 
-    def test_top_k_overrides_top_p_like_the_target_sampler(self) -> None:
+    def test_top_p_applies_after_top_k(self) -> None:
+        # Top-4 leaves four tokens at 1/4; top_p = 0.1 keeps only token 0.
         logits = torch.full((1, 3, 6), -100.0)
         logits[:, :, :4] = 0.0
         candidates = torch.tensor([[0, 0, 0]])
         params = torch.tensor([[1.0, 4.0, 0.1, 0.5, 0.5, 0.4]])
-        self.assertEqual(verify_owners(logits, candidates, params).tolist(), [[0, 2]])
+        self.assertEqual(verify_owners(logits, candidates, params).tolist(), [[2, 0]])
 
-    def test_top_p_includes_the_equal_cumulative_mass_boundary(self) -> None:
+    def test_target_distribution_is_the_batch_samplers(self) -> None:
+        # The solo sampling rules (`runtime/engine/sampling.h`, mirrored by
+        # `sampling_probabilities`) keep the same distribution as
+        # BatchSampler(top_k_then_top_p=True), which `verify_owners` uses.
+        generator = torch.Generator().manual_seed(0)
+        random = torch.randn(8, 256, generator=generator) * 3
+        cases = [
+            (random, 0.7, 64, 0.95),
+            (random, 1.0, 64, 0.95),
+            (random, 1.3, 64, 0.95),
+            (random, 0.7, 0, 0.9),
+            (random, 1.2, 7, 0.8),
+            (random, 0.8, 0, 1.0),
+            (random, 1.0, 256, 0.95),
+            (random, 1.3, 1000, 0.95),
+            (random, 0.7, 1, 0.95),
+            (random, 0.0, 64, 0.95),
+            # 128 equal logits: the first 32 of the top 64 reach top_p exactly.
+            (torch.zeros(1, 128), 1.0, 64, 0.5),
+        ]
+        for logits, temperature, top_k, top_p in cases:
+            with self.subTest(t=temperature, k=top_k, p=top_p, vocab=logits.shape[1]):
+                rows = logits.shape[0]
+                target, _ = sampling_probabilities(
+                    logits,
+                    torch.full((rows, 1), temperature),
+                    torch.full((rows, 1), top_k),
+                    torch.full((rows, 1), top_p),
+                )
+                batch = batch_sampling_probabilities(
+                    logits,
+                    torch.tensor([[temperature, top_p, top_k, 0.0]]).expand(rows, 4),
+                    top_k_then_top_p=True,
+                )
+                self.assertTrue(torch.equal(target > 0, batch > 0))
+                torch.testing.assert_close(target, batch, atol=1e-6, rtol=0)
+
+    def test_top_p_drops_the_token_after_an_exact_boundary(self) -> None:
+        # Tokens 0 and 1 reach top_p = 0.5 exactly, so token 2 has no mass.
         logits = torch.full((1, 3, 6), -100.0)
         logits[:, :, :4] = 0.0
         candidates = torch.tensor([[0, 2, 2]])
         params = torch.tensor([[1.0, 0.0, 0.5, 0.2, 0.2, 0.75]])
-        self.assertEqual(verify_owners(logits, candidates, params).tolist(), [[2, 2]])
+        self.assertEqual(verify_owners(logits, candidates, params).tolist(), [[0, 1]])
 
     def test_bonus_zero_coin_selects_a_supported_token(self) -> None:
         logits = torch.full((1, 3, 6), -100.0)
