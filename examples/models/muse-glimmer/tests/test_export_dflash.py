@@ -135,6 +135,24 @@ class DFlashExportOptionsTest(TestCase):
                 self.assertFalse(configs[method].skip_h2d_for_method_inputs)
                 self.assertTrue(configs[method].skip_d2h_for_method_outputs)
 
+    def test_cuda_packed_drafts_read_device_inputs(self) -> None:
+        from executorch.examples.models.muse_glimmer.export.export_solo import (
+            device_residency,
+        )
+
+        drafts = ("draft_forward", "draft_forward_1")
+        configs = device_residency(
+            ("forward_1", *drafts), True, ("dflash_verify",), device_inputs=drafts
+        )
+        for method in drafts:
+            with self.subTest(method=method):
+                self.assertTrue(configs[method].skip_h2d_for_method_inputs)
+                self.assertTrue(configs[method].skip_d2h_for_method_outputs)
+        self.assertFalse(configs["forward_1"].skip_h2d_for_method_inputs)
+        self.assertTrue(configs["dflash_verify"].skip_h2d_for_method_inputs)
+        host = device_residency(drafts, False, device_inputs=drafts)
+        self.assertFalse(host["draft_forward"].skip_h2d_for_method_inputs)
+
     def test_cuda_sampler_methods_accept_any_proposal_count(self) -> None:
         scalars = (torch.tensor([0.0]), torch.tensor([0]), torch.tensor([1.0]))
         for max_proposals in (3, 15):

@@ -11,11 +11,12 @@
 
 The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
 block, 32-token steps, and four owners. With `--dflash2`, export a quantized
-GGUF with the full vocabulary, the same draft over a packed 8da4w target with
-BF16 and q4_gs32_zpf16 target caches under `8da4w/`, and a controlled model
-under `controlled/` for testing per-owner acceptance. Use `--dflash2
-controlled` to export just the latter fixture. Pass `--kv-layout sequence` to
-generate artifacts with eight declared owners for runtime column-resize tests.
+GGUF with the full vocabulary, the same model on the sequence KV layout under
+`sequence/`, the same draft over a packed 8da4w target with BF16 and
+q4_gs32_zpf16 target caches under `8da4w/`, and a controlled model under
+`controlled/` for testing per-owner acceptance. Use `--dflash2 controlled` to
+export just the latter fixture. Pass `--kv-layout sequence` to generate
+artifacts with eight declared owners for runtime column-resize tests.
 """
 
 import argparse
@@ -81,7 +82,7 @@ def export(output_dir: Path, kv_layout: str) -> None:
     print(f"Wrote {output_dir}/model.pte and aoti_cuda_blob.ptd")
 
 
-def export_dflash2(output_dir: Path, kv_layout: str) -> None:
+def export_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
     """Export the quantized GGUF fixture through the CUDA batching exporter."""
     from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
         load_dflash_gguf,
@@ -272,6 +273,7 @@ def main() -> None:
     if args.dflash2:
         if args.dflash2 == "all":
             export_dflash2(args.output_dir, args.kv_layout)
+            export_dflash2(args.output_dir / "sequence", kv_layout="sequence")
             export_8da4w_dflash2(args.output_dir / "8da4w")
         export_controlled_dflash2(args.output_dir / "controlled", args.kv_layout)
     else:

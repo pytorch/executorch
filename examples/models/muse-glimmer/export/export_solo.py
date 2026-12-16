@@ -422,16 +422,23 @@ def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
     }
 
 
-def device_residency(forward_methods, device_sampling: bool, samplers=()):
+def device_residency(
+    forward_methods, device_sampling: bool, samplers=(), device_inputs=()
+):
     """Per-method ``PropagateDeviceConfig`` for ``to_executorch``.
 
     With device sampling the forwards keep their logits in device memory, and
-    the samplers consume them there without a host round trip.
+    the samplers consume them there without a host round trip. Forwards named
+    in ``device_inputs``, such as the DFlash drafts that read the target's
+    hidden states, also take their inputs from device memory.
     """
     from executorch.exir.passes.propagate_device_config import PropagateDeviceConfig
 
     device = {
-        name: PropagateDeviceConfig(skip_d2h_for_method_outputs=device_sampling)
+        name: PropagateDeviceConfig(
+            skip_d2h_for_method_outputs=device_sampling,
+            skip_h2d_for_method_inputs=device_sampling and name in device_inputs,
+        )
         for name in forward_methods
     }
     if device_sampling:
@@ -798,7 +805,10 @@ def export_cuda_batching(  # noqa: C901
             do_quant_fusion_and_const_prop=True,
             memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False),
             propagate_device_config=device_residency(
-                cache_methods, device_sampling, tuple(speculative_methods)
+                cache_methods,
+                device_sampling,
+                tuple(speculative_methods),
+                device_inputs=draft_methods,
             ),
             emit_mutable_buffer_names=True,
         ),

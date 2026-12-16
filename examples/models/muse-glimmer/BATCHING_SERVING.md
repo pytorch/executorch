@@ -480,6 +480,22 @@ CUDA verifier accepts 2 to D - 1 proposals for a trained block of size D.
 Original DFlash can run static decode drafts in CUDA graphs. DFlash2 uses the
 dynamic draft method so the output projection can select the requested prefix.
 
+The CUDA DFlash adapter keeps the target's tapped hidden rows on the device, one
+BF16 row of `n_target_layers × hidden` values per token (65 KiB for the 30B
+DFlash2 target). Each session holds the rows its draft has not consumed: at
+most one fresh context, which equals the exported `--max-step-tokens`, except
+near the context limit. That is about 260 MiB per session for the 30B target
+with 4,096-token steps; the storage grows by doubling, so a session can reserve
+up to twice that before its first speculation, and once speculation consumes a
+prompt's rows the session shrinks back to one block and a row. Prefix snapshots
+and capture slots are clones that never speculate, so each keeps up to one
+fresh context of rows until it is evicted. Two staging buffers per worker come
+on top: one target slice's rows with the pending rows of every session in it,
+at most `--max-step-tokens` rows plus one fresh context per session, and one
+packed draft context of at most `--max-step-tokens` rows plus one block per
+`--max-draft-owners`. They grow on demand by doubling and keep their capacity,
+so budget up to twice those rows.
+
 ATEM tool intent must start a line outside Markdown code or immediately follow a
 tool recipient header. User-directed examples and quoted markers remain content.
 Once a recipient is established, a subsequent header changes the recipient only
