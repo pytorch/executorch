@@ -144,6 +144,7 @@ def gqa_chain(window, rows, start, kernel, partial, chunks, combine) -> Variant:
 TARGET = HelionTarget(
     "apple-m4-max-offgraph-bf16",
     chip="Apple M4 Max",
+    also_runs_on=("Apple M4 Pro", "Apple M4"),
     ops=(
         HelionOp(
             torch.ops.mlx_helion.cache_attention.default,
