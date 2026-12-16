@@ -6,50 +6,43 @@
 
 Every linear computes with its weight's ``act_dtype`` exactly
 (``CudaNVFP4Tensor``): ``nvfp4`` quantizes the activations to NVFP4,
-``bf16`` keeps them in the model's 16-bit dtype. The op is chosen per linear
-at trace time from M's static value or upper bound, never by timing one
+``mxfp8`` to MXFP8, ``bf16`` keeps them in the model's 16-bit dtype.
+The op is chosen per linear at trace time from M's static value or upper bound, never by timing one
 activation dtype against another; split-K and tile configurations stay tuned
 at AOTI compile time, and each op picks native or emulated kernels by GPU
 capability (see the kernels' docstrings):
 
-* decode (M statically <= 4): ``triton::nvfp4_nvfp4_decode`` /
-  ``triton::nvfp4_bf16_decode``;
-* prefill: ``triton::nvfp4_nvfp4_gemm`` / ``triton::nvfp4_bf16_gemm``.
+* decode (M statically <= 4): ``triton::nvfp4_<act>_decode``;
+* prefill: ``triton::nvfp4_<act>_gemm``.
 
-NVFP4 ops always receive the weight's static activation scale. On CUDA, FP32
-activations are quantized onto the NVFP4 grid (``nvfp4``) or rounded to BF16
-(``bf16``), so ``nvfp4`` weights never run unquantized activations; real CPU
-tensors take a dense fallback that applies the torch reference quantizer
-first for ``nvfp4``.
+``<act>`` is the weight's activation dtype, ``nvfp4`` or ``bf16``.
+``mxfp8`` weights take ``triton::nvfp4_mxfp8`` for every M
+instead (no decode route), so prefill and decode compute
+the same products. NVFP4 ops always receive the weight's static activation
+scale. On CUDA, FP32 activations are rounded to BF16 (``bf16``; ``nvfp4``
+before quantizing onto the NVFP4 grid) or quantized onto the MXFP8 grid
+directly, so ``nvfp4`` and ``mxfp8``
+weights never run unquantized activations; FP16 activations raise for
+``mxfp8`` weights. Real CPU tensors take a dense fallback that applies
+the torch reference quantizers first.
+
+``mxfp8_prefill`` weights pick one of two existing paths per linear: an M
+statically <= ``MXFP8_PREFILL_BF16_MAX_ROWS`` (64: a static M, or a dynamic M
+with that upper bound, i.e. decode and small-M steps) takes exactly the
+``bf16`` routes, any other M (a dynamic M with a larger or no bound, as in
+prefill methods, or a static M above 64) exactly ``nvfp4_mxfp8``.
+A method's M class decides, not the rows a call holds: a dynamic-M method
+that also serves decode rows runs all of them on MXFP8. Eager calls route by
+their concrete M.
 
 The environment fixes the rest of the policy when the model is traced
 (``nvfp4_policy``):
 
 * ``ET_CUDA_NVFP4_PREFILL_OUTPUT``: ``input`` (default) keeps the activation
   dtype; ``fp32`` returns FP32 from prefill linears (M not statically <= 4).
-* ``ET_CUDA_NVFP4_PREFILL_IMPL``: for M not statically <= 64, ``auto``
-  (default) uses the fused kernels with native FP4 (SM120+) and whole-weight
-  dequant + matmul otherwise (including ROCm); ``kernel`` / ``dequant`` force
-  one for any M not statically <= 4. The FP32 prefill output policy,
-  FP32-output requests (the gated projections, whose SiLU-gating rounds once)
-  and FP16 activations of ``nvfp4`` weights always take the fused kernels.
-  Both implementations compute with the weight's activation dtype
-  (``nvfp4``: the dequant route dequantizes the activations with the global
-  scale folded into each block's factor, as a fake-quantized reference does,
-  and the matmul rounds once), so this is a choice between same-precision
-  implementations. It is made per linear at export, from that linear's M
-  bound (so one method can mix both: a dynamic method's LM head over at most
-  64 selected rows stays fused), and ``auto`` assumes a dynamic-M method is
-  exported with its largest M as the example, as the Muse Glimmer and Gemma 4
-  prefill methods are: the fused kernels are tuned at the example M, so short
-  prompts run a large-M tile (dequant + matmul is faster there on A100 and
-  about 13% slower per layer on H100, against 1.5-2x faster for long
-  prompts). The DFlash packed draft is traced with 2 context rows, so its
-  dynamic linears dequantize without that measurement. The variable applies
-  to every method traced in the process; set ``kernel`` to keep the fused
-  kernels for all of them.
 """
 
+import math
 from typing import NamedTuple
 
 import torch
@@ -57,6 +50,7 @@ import torch.nn.functional as F
 
 from executorch.backends.cuda.nvfp4_tensor import (
     CudaNVFP4Tensor,
+    mxfp8_qdq_reference,
     nvfp4_folded_activation_reference,
 )
 from executorch.backends.cuda.quantize_op_dispatch._gemm_family_dispatch import (
@@ -65,9 +59,7 @@ from executorch.backends.cuda.quantize_op_dispatch._gemm_family_dispatch import 
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_output import (
     NVFP4_DECODE_MAX_ROWS,
-    NVFP4_FUSED_PREFILL_MAX_ROWS,
     nvfp4_prefill_fp32_enabled,
-    nvfp4_prefill_impl,
     nvfp4_prefill_output_dtype,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
@@ -80,16 +72,15 @@ class NVFP4Policy(NamedTuple):
     """The environment's NVFP4 policy, resolved once per traced linear."""
 
     fp32_prefill_output: bool
-    prefill_impl: str
 
 
 def nvfp4_policy():
-    return NVFP4Policy(nvfp4_prefill_fp32_enabled(), nvfp4_prefill_impl())
+    return NVFP4Policy(nvfp4_prefill_fp32_enabled())
 
 
 @torch.library.custom_op("triton::nvfp4_gated_linear", mutates_args={})
 def nvfp4_gated_linear(
-    x: torch.Tensor, weight: torch.Tensor, fp32_prefill_output: bool, prefill_impl: str
+    x: torch.Tensor, weight: torch.Tensor, fp32_prefill_output: bool
 ) -> torch.Tensor:
     """Gated projection ``silu(x @ gate.T) * (x @ up.T)`` of a CudaNVFP4Tensor.
 
@@ -100,11 +91,8 @@ def nvfp4_gated_linear(
     saved program decomposes the same under any environment. ``nvfp4``
     weights with native FP4, M not statically <= ``NVFP4_DECODE_MAX_ROWS``
     and BF16 (or FP32 under the FP32 prefill policy) activations run the fused
-    NVFP4 gate/up kernels under every ``prefill_impl`` (dequant + matmul
-    never serves FP32 projections); everything else runs the linear dispatch
-    with the weight's activation dtype and FP32 output, followed by
-    ``triton::nvfp4_silu_mul``. Every route computes ``silu(gate) * up`` in
-    FP32 from the FP32 projections and rounds once to the output dtype.
+    NVFP4 gate/up kernels; everything else runs the linear dispatch with the
+    weight's activation dtype, followed by SiLU-gating.
 
     The weight stays an op argument until subclass decomposition: accessing a
     parametrized NVFP4 weight's fields in a model forward makes Dynamo capture
@@ -138,6 +126,9 @@ def _gated_linear(func, types, args, kwargs):
     policy = NVFP4Policy(*fields)
     if weight.shape[0] % 2 or x.shape[-1] != weight.shape[1]:
         raise ValueError("NVFP4 gated linear requires even N and matching K")
+    weight = _mxfp8_prefill_route(x, weight)
+    if weight.act_dtype == "mxfp8" and x.dtype == torch.float16:
+        raise TypeError("NVFP4 weights with MXFP8 activations take BF16 or FP32 inputs")
     flat = x.reshape(-1, x.shape[-1]).contiguous()
     output_dtype = nvfp4_prefill_output_dtype(flat, policy.fp32_prefill_output)
     shape = (*x.shape[:-1], weight.shape[0] // 2)
@@ -179,82 +170,30 @@ def _weight_rows(w, rows):
     )
 
 
-def _dequant_prefill(flat, w, output_dtype, impl):
-    """Whether an NVFP4 linear takes whole-weight dequant + matmul.
-
-    FP16 activations of ``nvfp4`` weights never do (a policy choice: the
-    route is measured and tested with BF16 activations). Nor do FP32-output
-    requests, i.e. the gated projections: AOTI's Triton-only GEMM backend
-    cannot lower an FP32-output matmul, so they keep the fused kernels on
-    every GPU (on H100 the emulated fused gate/up is about 1.3x / 1.9x slower
-    at 512 / 2048 rows than dequant + an FP32-output matmul +
-    ``nvfp4_silu_mul`` measured eagerly).
-
-    auto (default): only without native FP4 (SM120+) and for M not statically
-    <= ``NVFP4_FUSED_PREFILL_MAX_ROWS``, where the dense matmul beats
-    in-register dequant for dynamic M (measured; static M above it was not);
-    smaller M keep the fused kernels, which read the packed weight once.
-    Decided per linear at export, from its M's upper bound.
-    """
-    rows = flat.shape[0]
-    fp16_nvfp4 = w.act_dtype == "nvfp4" and flat.dtype == torch.float16
-    if (
-        output_dtype is not None
-        or fp16_nvfp4
-        or statically_known_true(rows <= NVFP4_DECODE_MAX_ROWS)
-    ):
-        return False
-    if impl == "auto":
-        return not _has_native_fp4() and not statically_known_true(
-            rows <= NVFP4_FUSED_PREFILL_MAX_ROWS
-        )
-    return impl == "dequant"
-
-
-def _dequant_linear(flat, w, output_dtype=None):
-    """Whole-weight dequant + matmul, chunked along N for huge weights. NVFP4
-    activations are dequantized as a fake-quantized reference does, ``e2m1 *
-    fl(block scale / gs)`` rounded once to the activation dtype
-    (``nvfp4_act_qdq`` with ``fold_global_scale``), so the matmul's single
-    output rounding is the only other one. FP16 activations of ``nvfp4``
-    weights and FP32 output requests never come here (``_dequant_prefill``)."""
-    from executorch.backends.cuda.triton.kernels.nvfp4_dequant import nvfp4_dequant
-    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
-        nvfp4_act_qdq,
-    )
-
-    act = flat
-    if w.act_dtype == "nvfp4":
-        act, _ = nvfp4_act_qdq(flat, w.act_per_tensor_scale, fold_global_scale=True)
-
-    def rows(i, j):
-        part = _weight_rows(w, slice(i, j))
-        dense = nvfp4_dequant(
-            part.qdata,
-            part.scale,
-            part.per_tensor_scale,
-            output_dtype=act.dtype,
-            global_scale=part.global_scale,
-        )
-        return F.linear(act, dense)
-
-    out = chunked_dequant_linear(act, w.shape[0], rows)
-    return out.to(output_dtype or flat.dtype)
-
-
 def _reference_linear(flat, w, dtype):
     """Dense fallback for real CPU tensors with the CUDA routes' operands:
     NVFP4 activations as a fake-quantized reference computes them, the row
     global scale folded in before the 16-bit rounding
-    (``nvfp4_folded_activation_reference``), or for ``bf16`` the 16-bit
-    activations (FP32 rounded to BF16), times ``dequantize()``'s weights in
-    that 16-bit dtype, accumulated in FP32 and rounded once."""
+    (``nvfp4_folded_activation_reference``), MXFP8 activations from the torch
+    reference quantizer, or for ``bf16`` the 16-bit activations (FP32 rounded
+    to BF16), times ``dequantize()``'s weights in that 16-bit dtype,
+    accumulated in FP32 and rounded once."""
     act16 = torch.bfloat16 if flat.dtype == torch.float32 else flat.dtype
     if w.act_dtype == "bf16":
         act = flat.to(act16).float()
     elif w.act_dtype == "nvfp4":
         act = nvfp4_folded_activation_reference(flat, w.act_per_tensor_scale)
         act = act.float()
+    elif w.act_dtype == "mxfp8":
+        from executorch.backends.cuda.nvfp4_tensor import (
+            nvfp4_to_mxfp8_weight_reference,
+        )
+
+        weight = nvfp4_to_mxfp8_weight_reference(w.qdata, w.scale, w.global_scale)
+        out = F.linear(mxfp8_qdq_reference(flat), weight)
+        if w.global_scale is None:
+            out = out * w.per_tensor_scale.reshape(1, -1)
+        return out.to(dtype)
     out = chunked_dequant_linear(
         act,
         w.shape[0],
@@ -263,6 +202,37 @@ def _reference_linear(flat, w, dtype):
         ),
     )
     return out.to(dtype)
+
+
+def _mxfp8_linear(flat, w, output_dtype):
+    """``flat @ w.T`` of an ``mxfp8`` weight: one op for every M, the
+    CPU reference of the same grid on real CPU tensors."""
+    if not can_launch_triton(flat):
+        return _reference_linear(flat, w, output_dtype)
+    from executorch.backends.cuda.triton.kernels.nvfp4_mxfp8 import nvfp4_mxfp8
+
+    return nvfp4_mxfp8(
+        flat,
+        w.qdata,
+        w.scale,
+        w.per_tensor_scale,
+        w.global_scale,
+        output_dtype=output_dtype,
+    )
+
+
+MXFP8_PREFILL_BF16_MAX_ROWS = 64
+
+
+def _mxfp8_prefill_route(x, w):
+    """``w`` itself, or for an ``mxfp8_prefill`` weight the same weight as
+    ``bf16`` (M of ``x`` statically <= ``MXFP8_PREFILL_BF16_MAX_ROWS``) or as
+    ``mxfp8`` (any other M)."""
+    if w.act_dtype != "mxfp8_prefill":
+        return w
+    rows = math.prod(x.shape[:-1])
+    small = statically_known_true(rows <= MXFP8_PREFILL_BF16_MAX_ROWS)
+    return w.routed_as("bf16" if small else "mxfp8")
 
 
 def _nvfp4_linear(flat, w, policy, fp32_output=False):
@@ -281,6 +251,8 @@ def _nvfp4_linear(flat, w, policy, fp32_output=False):
     gs = w.global_scale
     output_dtype = nvfp4_prefill_output_dtype(flat, policy.fp32_prefill_output)
     result_dtype = torch.float32 if fp32_output else output_dtype
+    if w.act_dtype == "mxfp8":
+        return _mxfp8_linear(flat, w, result_dtype or flat.dtype)
     act = flat if nvfp4 or flat.dtype != torch.float32 else flat.to(torch.bfloat16)
     if act is not flat and result_dtype is None:
         # The result dtype follows the FP32 input, not the BF16 operands: the
@@ -296,8 +268,6 @@ def _nvfp4_linear(flat, w, policy, fp32_output=False):
             out = nvfp4_nvfp4_decode(act, *weight, w.act_per_tensor_scale, **decode)
         else:
             out = nvfp4_bf16_decode(act, *weight, **decode)
-    elif _dequant_prefill(flat, w, result_dtype, policy.prefill_impl):
-        out = _dequant_linear(act, w, result_dtype)
     elif nvfp4:
         out = nvfp4_nvfp4_gemm(
             act,
@@ -323,6 +293,9 @@ def _linear(func, types, args, kwargs):
         raise TypeError(
             f"NVFP4 linear activations must be BF16, FP16 or FP32, got {x.dtype}"
         )
+    w = _mxfp8_prefill_route(x, w)
+    if w.act_dtype == "mxfp8" and x.dtype == torch.float16:
+        raise TypeError("NVFP4 weights with MXFP8 activations take BF16 or FP32 inputs")
     flat = x.reshape(-1, x.shape[-1]).contiguous()
     if can_launch_triton(flat):
         out = _nvfp4_linear(flat, w, policy)
