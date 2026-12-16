@@ -19,8 +19,10 @@ conditional scores in predecessor order, as in
 from __future__ import annotations
 
 import torch
-from executorch.examples.models.muse_glimmer.source_transformations.sampler import (
+from executorch.extension.llm.batching.sampler import (
     argmax_last_dim,
+    gumbel_noise,
+    gumbel_scores,
 )
 from torch import nn
 
@@ -276,73 +278,6 @@ def verify_owners_greedy(
     accepted = greedy[:, :-1] == candidates[:, 1:]
     count = torch.cumprod(accepted.to(torch.int64), dim=1).sum(dim=1)
     return torch.stack([count, greedy.gather(1, count.unsqueeze(1)).squeeze(1)], 1)
-
-
-_MASK32 = 0xFFFFFFFF
-
-
-def _mul32(value: torch.Tensor, factor: int) -> torch.Tensor:
-    """``value * factor`` modulo 2**32, with no int64 intermediate overflow."""
-    low = (value & 0xFFFF) * factor
-    high = ((value >> 16) * factor) & 0xFFFF
-    return (low + (high << 16)) & _MASK32
-
-
-def _mix32(value: torch.Tensor) -> torch.Tensor:
-    """MurmurHash3's 32-bit finalizer."""
-    value = value ^ (value >> 16)
-    value = _mul32(value, 0x85EBCA6B)
-    value = value ^ (value >> 13)
-    value = _mul32(value, 0xC2B2AE35)
-    return value ^ (value >> 16)
-
-
-def gumbel_noise(
-    seed: torch.Tensor, position: torch.Tensor, token: torch.Tensor
-) -> torch.Tensor:
-    """Standard Gumbel noise keyed by a session seed, absolute position and token.
-
-    The int64 arguments broadcast together; ``seed`` carries the session's
-    64-bit seed bit for bit. Two lanes each mix the position with a different
-    combination of the seed halves, so seeds sharing a half get neither equal
-    nor XOR-shifted rows. A row is a bijection of the token.
-    """
-    key = _mix32(seed & _MASK32)
-    low = _mix32(key ^ (position & _MASK32))
-    high = _mix32(
-        (
-            _mix32(_mix32(((seed >> 32) & _MASK32) ^ 0x9E3779B9) ^ (position & _MASK32))
-            + key
-        )
-        & _MASK32
-    )
-    bits = _mix32((_mix32(low ^ token) + high) & _MASK32)
-    # u = (bits + 0.5) / 2**32 lies strictly inside (0, 1). Upper-half draws
-    # take log1p of the exact complement, so -log(u) stays accurate near 1.
-    scale = 2.0**-32
-    lower = -torch.log((bits.float() + 0.5) * scale)
-    upper = -torch.log1p((((1 << 32) - bits).float() - 0.5) * -scale)
-    return -torch.log(torch.where(bits < (1 << 31), lower, upper))
-
-
-def gumbel_scores(
-    scores: torch.Tensor, temperature: torch.Tensor, noise: torch.Tensor
-) -> torch.Tensor:
-    """Scores whose last-axis argmax samples softmax(scores / T).
-
-    As in the solo sampler (``source_transformations/sampler.py``), one graph
-    serves every temperature: a zero temperature returns the scores unchanged,
-    so the argmax is greedy, and positive temperatures below 1e-6 count as
-    1e-6. Centering before dividing keeps the noise visible at tiny
-    temperatures and finite at huge ones.
-    """
-    scores = scores.float()
-    sampled = temperature > 0.0
-    safe = torch.where(
-        sampled, temperature.clamp(min=1e-6), torch.ones_like(temperature)
-    )
-    centered = scores - scores.amax(dim=-1, keepdim=True)
-    return torch.where(sampled, centered / safe + noise, scores)
 
 
 def sample_rows_gumbel(
