@@ -435,9 +435,11 @@ class RuntimeColumnPitchTest(unittest.TestCase):
     def test_q4_ring_pitch_and_sparse_survivor(self):
         self._run(window=2, kv_dtype=Q4)
 
+    @unittest.skipIf(torch.version.hip is not None, "NVFP4 KV is NVIDIA-only")
     def test_nvfp4_flat_pitch_and_sparse_survivor(self):
         self._run(window=0, kv_dtype=NVFP4)
 
+    @unittest.skipIf(torch.version.hip is not None, "NVFP4 KV is NVIDIA-only")
     def test_nvfp4_ring_pitch_and_sparse_survivor(self):
         self._run(window=2, kv_dtype=NVFP4)
 
@@ -723,6 +725,7 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
                 ):
                     self._check_lowered_program(smaller_physical_pitch, layer_dtypes)
 
+    @unittest.skipIf(torch.version.hip is not None, "NVFP4 KV is NVIDIA-only")
     def test_lowered_nvfp4_runtime_pitch_matches_the_neutral_op(self) -> None:
         # The same for packed NVFP4 storage.
         for layer_dtypes in ((NVFP4, "bf16"), (NVFP4, NVFP4)):
