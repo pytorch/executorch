@@ -8,6 +8,8 @@ split-K cannot change the output, and a linear consumes exactly the
 activations its quantizer produces. Defaults are a few shapes;
 EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1 sweeps scales, dtypes, rows and splits."""
 
+import functools
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -22,6 +24,7 @@ from executorch.backends.cuda.tests.nvfp4_test_utils import shards, sweep
 from executorch.backends.cuda.triton.kernels import (
     nvfp4_gated_gemm,
     nvfp4_quantized_gemm as kernels,
+    nvfp4_small_m_gemm,
 )
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -34,9 +37,16 @@ ACTS = ("nvfp4", "bf16")
 PTS_KINDS = ("scalar", "row", "unit")
 # Rows and environment that take each route.
 ROUTES = {
-    "decode": (3, {}),
-    "tile": (37, {"ET_CUDA_NVFP4_PREFILL_IMPL": "kernel"}),
-    "dequant": (37, {"ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"}),
+    "decode": (3, {"ET_CUDA_NVFP4_SMALL_M": "0"}),
+    "bucket": (8, {}),
+    "tile": (
+        37,
+        {"ET_CUDA_NVFP4_SMALL_M": "0", "ET_CUDA_NVFP4_PREFILL_IMPL": "kernel"},
+    ),
+    "dequant": (
+        37,
+        {"ET_CUDA_NVFP4_SMALL_M": "0", "ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"},
+    ),
 }
 
 
@@ -45,6 +55,7 @@ def default_policy(monkeypatch):
     for name in (
         "ET_CUDA_NVFP4_PREFILL_OUTPUT",
         "ET_CUDA_NVFP4_PREFILL_IMPL",
+        "ET_CUDA_NVFP4_SMALL_M",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -56,7 +67,7 @@ def native(request, monkeypatch):
             pytest.skip("native FP4 required")
         return True
     monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: False)
-    for module in (kernels, nvfp4_gated_gemm):
+    for module in (kernels, nvfp4_small_m_gemm, nvfp4_gated_gemm):
         monkeypatch.setattr(module, "_has_native_fp4_conversion", lambda: False)
     return False
 
@@ -78,6 +89,9 @@ def route_ops(route, act, rows):
     if route == "dequant":
         qdq = {"triton::nvfp4_act_qdq"} if act == "nvfp4" else set()
         return {"triton::nvfp4_dequant", *qdq}
+    if route == "bucket":
+        bucket = min(b for b in nvfp4_small_m_gemm.SMALL_M_BUCKETS if b >= rows)
+        return {f"triton::nvfp4_{act}_small_m_m{bucket}"}
     return {f"triton::nvfp4_{act}_{'decode' if route == 'decode' else 'gemm'}"}
 
 
@@ -155,8 +169,11 @@ def folds(route, act, native):
     """Whether the route consumes a fake-quantized reference's activations,
     the row global scale folded in before the dot (``nvfp4_act_qdq(...,
     fold_global_scale=True)``), instead of scaling the FP32 result: the
-    dequant route and the emulated tile (the dp4a GEMV keeps the codes)."""
-    return act == "nvfp4" and (route == "dequant" or (route == "tile" and not native))
+    dequant route and the emulated tile and buckets (the dp4a GEMV keeps the
+    codes)."""
+    return act == "nvfp4" and (
+        route == "dequant" or (route in ("tile", "bucket") and not native)
+    )
 
 
 def consumed(x, w):
@@ -270,6 +287,8 @@ OPS = {
 def split_candidates(route, act, native, k):
     """Every split ``route``'s kernel accepts at K: the GEMV any, the dp4a
     GEMV up to K / 256, the tiles up to K / 128."""
+    if route == "bucket":
+        return nvfp4_small_m_gemm.SMALL_M_SPLITS
     if route == "decode" and not (act == "nvfp4" and native):
         limit = triton.cdiv(k, 256) if act == "nvfp4" else k
     else:
@@ -277,7 +296,20 @@ def split_candidates(route, act, native, k):
     return tuple(s for s in kernels.SPLIT_K_CANDIDATES if s <= limit)
 
 
-def run_split(route, x, w, split):
+def run_split(route, x, w, split, monkeypatch):
+    if route == "bucket":
+        small_m = nvfp4_small_m_gemm
+        monkeypatch.setattr(
+            small_m,
+            "_launch",
+            functools.partial(small_m._launch_impl, mode_split=split),
+        )
+        monkeypatch.setattr(
+            small_m,
+            "_launch_native",
+            functools.partial(small_m._launch_native_impl, split=split),
+        )
+        return linear("bucket", x, w, monkeypatch)
     kwargs = {"split_k": split}
     if w.act_dtype == "nvfp4":
         kwargs["static_scale"] = w.act_per_tensor_scale
@@ -290,16 +322,43 @@ def run_split(route, x, w, split):
     return OPS[route][w.act_dtype](x, w.qdata, w.scale, w.per_tensor_scale, **kwargs)
 
 
+def bucket_candidates(act, native, rows):
+    """Every small-M candidate legal here: native NVFP4 splits, or the
+    ``mode_split`` values of the BF16-activation kernels."""
+    small_m = nvfp4_small_m_gemm
+    if act == "nvfp4" and native:
+        return small_m.SMALL_M_SPLITS
+    rows_legal = not native and rows <= small_m._ROWS_MAX_BUCKET
+    return tuple(
+        mode * small_m._MODE_STRIDE + split
+        for name, mode in small_m._MODE_IDS.items()
+        if name == "w4a16" or rows_legal
+        for split in small_m.SMALL_M_SPLITS
+    )
+
+
 @pytest.mark.parametrize("pts", ["scalar", "row"])
 @pytest.mark.parametrize("act", ACTS)
-@pytest.mark.parametrize("route,rows", [("decode", 3), ("tile", 37)])
+@pytest.mark.parametrize(
+    "route,rows",
+    [("decode", 3), ("tile", 37)]
+    + [("bucket", rows) for rows in sweep([2, 3, 8, 16, 64], [3, 8])],
+)
 def test_split_k_cannot_change_the_output(route, rows, act, pts, native, monkeypatch):
+    if route == "bucket" and act == "nvfp4" and native and rows > 16:
+        pytest.skip("native FP4 runs NVFP4 activations above 16 rows on the GEMM")
     k = 4096
     static = 1.0 if folds(route, act, native) else 1.125
     x, w, expected = exact_case(act, rows, k, pts, static)
-    candidates = split_candidates(route, act, native, k)
+    if route == "bucket":
+        candidates = bucket_candidates(act, native, rows)
+    else:
+        candidates = split_candidates(route, act, native, k)
+    if route == "bucket":
+        # The bucket ops take 16-bit activations and keep their dtype.
+        expected = expected.to(torch.bfloat16)
     for candidate in sweep(candidates, (*candidates[:2], candidates[-1])):
-        out = run_split(route, x, w, candidate)
+        out = run_split(route, x, w, candidate, monkeypatch)
         assert torch.equal(out, expected), candidate
 
 

@@ -243,6 +243,80 @@ TEST_F(CacheTest, Q4Gs32Zpf16CodecPacksAndRoundsToEven) {
   }
 }
 
+// NVFP4 rows: all head_dim / 2 code bytes first (value 2m in the low nibble of
+// byte m), then one E4M3 scale per group of 16. Ties round to even, codes
+// saturate at 6, a negative value keeps its sign, and a group whose scale
+// rounds to 0 stores +0 codes.
+TEST_F(CacheTest, NVFP4CodecPacksAndRoundsToEven) {
+  using executorch::extension::llm::cache::decode_row;
+  using executorch::extension::llm::cache::encode_row;
+  using executorch::extension::llm::cache::encoded_row_bytes;
+  using executorch::extension::llm::cache::KVStorage;
+  constexpr int kDim = 48;
+  ASSERT_EQ(encoded_row_bytes(KVStorage::NVFP4, 128), 72u);
+  EXPECT_FALSE(encoded_row_bytes(KVStorage::NVFP4, 40));
+
+  // Group 0: amax 6 gives scale 1, so the values are their own E2M1 inputs.
+  // Group 1: every value tiny and negative, so the scale is 0 and the codes +0.
+  // Group 2: past 6 * 448 the scale saturates at 448 and the codes at 6.
+  std::array<float, kDim> row = {
+      0.0f,
+      0.25f,
+      0.5f,
+      0.75f,
+      1.0f,
+      1.25f,
+      1.5f,
+      1.75f,
+      2.0f,
+      2.5f,
+      3.0f,
+      3.5f,
+      4.0f,
+      5.0f,
+      6.0f,
+      -0.1f};
+  for (int j = 16; j < 32; ++j) {
+    row[j] = -1e-9f;
+  }
+  for (int j = 32; j < kDim; ++j) {
+    row[j] = j % 2 == 0 ? 3000.0f : -3000.0f;
+  }
+  std::array<uint8_t, 27> bytes{};
+  ASSERT_TRUE(encode_row(KVStorage::NVFP4, row.data(), bytes.data(), kDim));
+  const std::array<uint8_t, 27> expected = {
+      0x00, 0x21, 0x22, 0x43, 0x44, 0x65, 0x66, 0x87, 0,
+      0,    0,    0,    0,    0,    0,    0,    0xF7, 0xF7,
+      0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0xF7, 0x38, 0x00, 0x7E};
+  EXPECT_EQ(bytes, expected);
+  std::array<float, kDim> out{};
+  ASSERT_TRUE(decode_row(KVStorage::NVFP4, bytes.data(), out.data(), kDim));
+  const std::array<float, 16> group0 = {
+      0.0f,
+      0.0f,
+      0.5f,
+      1.0f,
+      1.0f,
+      1.0f,
+      1.5f,
+      2.0f,
+      2.0f,
+      2.0f,
+      3.0f,
+      4.0f,
+      4.0f,
+      4.0f,
+      6.0f,
+      -0.0f};
+  for (int j = 0; j < 16; ++j) {
+    EXPECT_EQ(out[j], group0[j]) << j;
+    EXPECT_EQ(std::signbit(out[j]), std::signbit(group0[j])) << j;
+    EXPECT_EQ(out[16 + j], 0.0f) << j;
+    EXPECT_FALSE(std::signbit(out[16 + j])) << j;
+    EXPECT_EQ(out[32 + j], j % 2 == 0 ? 2688.0f : -2688.0f) << j;
+  }
+}
+
 // Each storage type's row facts sit with the type itself.
 TEST_F(CacheTest, StorageTraitsDescribeEachType) {
   using executorch::extension::llm::cache::fills_storage_groups;
@@ -262,6 +336,12 @@ TEST_F(CacheTest, StorageTraitsDescribeEachType) {
   EXPECT_STREQ(
       kv_storage_traits(KVStorage::Q4_GS32_ZPF16)->name, "q4_gs32_zpf16");
   EXPECT_STREQ(kv_storage_traits(KVStorage::Q4_1)->name, "q4_1");
+  ASSERT_TRUE(kv_storage_traits(KVStorage::NVFP4));
+  EXPECT_STREQ(kv_storage_traits(KVStorage::NVFP4)->name, "nvfp4");
+  EXPECT_EQ(kv_storage_traits(KVStorage::NVFP4)->group_size, 16);
+  EXPECT_EQ(kv_storage_traits(KVStorage::NVFP4)->group_bytes, 9);
+  EXPECT_TRUE(fills_storage_groups(KVStorage::NVFP4, 48));
+  EXPECT_FALSE(fills_storage_groups(KVStorage::NVFP4, 40));
   EXPECT_TRUE(fills_storage_groups(KVStorage::FP32, 48));
   EXPECT_FALSE(kv_storage_traits(static_cast<KVStorage>(99)));
   EXPECT_FALSE(fills_storage_groups(static_cast<KVStorage>(99), 64));

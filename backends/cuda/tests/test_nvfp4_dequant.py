@@ -24,7 +24,11 @@ CUDA = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_PREFILL_IMPL"):
+    for name in (
+        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
+        "ET_CUDA_NVFP4_PREFILL_IMPL",
+        "ET_CUDA_NVFP4_SMALL_M",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -125,15 +129,15 @@ def test_dequant_rejects_malformed_operands():
 @pytest.mark.parametrize(
     "impl,native,rows,fp32,expected",
     [
-        # auto: only without native FP4, and past the M <= 64 bucket.
-        ("auto", False, 65, False, True),
-        ("auto", False, 64, False, False),
-        ("auto", True, 65, False, False),
-        ("kernel", False, 65, False, False),
+        # auto: only without native FP4, and past a static M of 128.
+        ("auto", False, 129, False, True),
+        ("auto", False, 128, False, False),
+        ("auto", True, 129, False, False),
+        ("kernel", False, 129, False, False),
         ("dequant", True, 5, False, True),
         # Decode and the FP32 prefill policy keep the fused kernels.
         ("dequant", True, 4, False, False),
-        ("dequant", False, 65, True, False),
+        ("dequant", False, 129, True, False),
     ],
 )
 def test_dequant_prefill_selection(impl, native, rows, fp32, expected):

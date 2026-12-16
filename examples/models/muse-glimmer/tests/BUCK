@@ -207,6 +207,18 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = python_unittest,
+    name = "nvfp4_attn_act_marking_test",
+    srcs = ["test_nvfp4_attn_act_marking.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+    ],
+)
+
+fbcode_target(
     _kind = python_pytest,
     name = "nvfp4_loader_test",
     srcs = ["test_nvfp4_loader.py"],
