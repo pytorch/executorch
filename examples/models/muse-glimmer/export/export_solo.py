@@ -478,6 +478,9 @@ def export_cuda_batching(  # noqa: C901
         q4_gs32_zpf16_kv_layer_dtypes,
         replace_8da4w_weights_for_cuda,
     )
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
+        install_nvfp4_gate_up_epilogues,
+    )
     from executorch.exir import (
         EdgeCompileConfig,
         ExecutorchBackendConfig,
@@ -549,7 +552,15 @@ def export_cuda_batching(  # noqa: C901
 
     if common.has_torchao_8da4w_weights(model):
         # Draft export captures the target's embedding and head by reference.
+        # torchao's packed MLPs hold no NVFP4 weights.
         replace_8da4w_weights_for_cuda(model)
+        nvfp4_epilogues = 0
+    else:
+        nvfp4_epilogues = install_nvfp4_gate_up_epilogues(model)
+    if nvfp4_epilogues:
+        print(
+            f"[muse_glimmer cuda batching] NVFP4 gate/up epilogues: {nvfp4_epilogues}"
+        )
     if dflash_draft is not None:
         from executorch.examples.models.muse_glimmer.export.export_dflash import (
             prepare_cuda_packed_draft,
@@ -821,9 +832,10 @@ def _export_cuda(
         vision_cuda_source_transformations,
     )
 
-    # Always applied: bounds global-attention SDPA to the valid context via a
-    # runtime kv_len (O(context) decode). With use_turboquant=True it also swaps
-    # the global KV caches for TurboQuant TQ4.
+    # Always applied: swaps fused NVFP4 gate/up MLPs for the fused gated kernel
+    # and bounds global-attention SDPA to the valid context via a runtime
+    # kv_len (O(context) decode). With use_turboquant=True it also swaps the
+    # global KV caches for TurboQuant TQ4.
 
     max_prefill = min(config.max_seq_len - 1, model._sliding_window * 2)
     model.set_max_prefill_chunk(max_prefill)
