@@ -96,11 +96,6 @@ bool custom_sdpa_shapes_compatible(
       query[2] % key[2] == 0;
 }
 
-// Query rows from which ggml's CPU flash attention runs its tiled kernel
-// (GGML_FA_TILE_Q), which takes only floating K/V. Below it the kernel reads
-// packed blocks faster than converting them.
-constexpr int64_t kCpuTiledAttentionRows = 64;
-
 ggml_tensor* GraphBuilder::attend(
     ggml_tensor* q,
     ggml_tensor* k,
@@ -770,8 +765,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   // CPU below its tiled kernel's rows. Otherwise, and for attention that
   // cannot take blocks, they are converted to F32 first.
   if (ggml_is_quantized(k_cache->type) &&
-      !(flash_attention_ && !f32_attention_kv_ &&
-        (gpu_ || queries < kCpuTiledAttentionRows))) {
+      converts_packed_kv(gpu_, flash_attention_, f32_attention_kv_, queries)) {
     k = ggml_cast(ctx, k, GGML_TYPE_F32);
     v = ggml_cast(ctx, v, GGML_TYPE_F32);
   }
