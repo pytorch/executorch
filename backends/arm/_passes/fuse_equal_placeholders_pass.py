@@ -11,16 +11,14 @@ import torch
 
 from executorch.backends.arm._passes import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     get_constant_placeholder_kind,
     get_param_tensor,
     is_mutable_buffer,
     is_param_node,
 )
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
-from executorch.backends.transforms.utils import (
-    create_constant_placeholder,
-    delete_constant_placeholder,
-)
+from executorch.backends.transforms.utils import delete_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.pass_base import ExportPass, PassResult
 
@@ -108,13 +106,14 @@ class FuseEqualPlaceholdersPass(ArmPass):
             common_kind = get_constant_placeholder_kind(self.exported_program, rep_node)
             common_persistent = True
             with graph_module.graph.inserting_before(rep_node):
-                common_node = create_constant_placeholder(
+                common_node = create_constant_placeholder_from_node(
                     self.exported_program,
                     graph_module.graph,
                     common_name,
                     common_kind,
                     rep_tensor,
                     common_persistent,
+                    from_node=rep_node,
                 )
 
                 # TBD: Find a principled way to merge node.meta across all fused node

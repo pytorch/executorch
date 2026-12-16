@@ -12,16 +12,19 @@
 #if defined(EXECUTORCH_BUILD_NATIVE)
 #include <executorch/backends/native/llm/batching/native_executor.h>
 #include <executorch/backends/native/llm/dflash/NativeDFlashExecutor.h>
+#include <executorch/backends/native/runtime/OffGraphCache.h>
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlBackendReportJson.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <algorithm>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <vector>
 #endif
 #if defined(EXECUTORCH_BUILD_CUDA)
 #include <executorch/backends/cuda/batching/cuda_executor.h>
@@ -156,6 +159,13 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
         config.native_kv_dtype == "fp16")) {
     return refuse_dflash("--native_kv_dtype must be auto, fp32 or fp16");
   }
+  // The cache API is experimental.
+  // NOLINTNEXTLINE(facebook-hte-Deprecated,clang-diagnostic-deprecated-declarations)
+  if (config.kv_storage == cache::KVStorage::Q4_GS32_ZPF16) {
+    return refuse_dflash(
+        "--kv_storage must be fp32 (unquantized: F16 on a GPU and FP32 on the "
+        "CPU by default, per --native_kv_dtype) or q4_1 on native");
+  }
   ptn::GgmlEngineOptions options;
   try {
     ptn::set_ggml_device(options, config.native_device);
@@ -174,13 +184,48 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
   }
   // A package without the method the executor serves, such as a draft, is
   // refused by name in every build.
+  // Quantized storage covers the full-attention layers; windowed layers keep
+  // kv_dtype. The cache API is experimental.
+  // NOLINTBEGIN(facebook-hte-Deprecated,clang-diagnostic-deprecated-declarations)
+  std::vector<cache::KVStorage> layer_storage;
   try {
     const ptn::Package package = ptn::Package::load(config.model_path);
     const ptn::ByteSpan bytes = package.program_bytes();
-    ptn::Program::load(bytes.data(), bytes.size()).get_method("forward");
+    const ptn::Program program = ptn::Program::load(bytes.data(), bytes.size());
+    const ptn::Method& method = program.get_method("forward");
+    if (config.kv_storage.value_or(cache::KVStorage::FP32) !=
+        cache::KVStorage::FP32) {
+      const auto geometry = ptn::offgraph_cache_geometry(method, package);
+      if (!geometry) {
+        return refuse_dflash(
+            std::string("--kv_storage=") +
+            cache::kv_storage_traits(*config.kv_storage)->name + ": " +
+            config.model_path + " attends no off-graph KV cache to store it");
+      }
+      layer_storage =
+          cache::full_attention_storage(*geometry, *config.kv_storage);
+    }
   } catch (const std::exception& error) {
     return refuse_dflash(config.model_path + ": " + error.what());
   }
+  if (config.kv_quant_impl == cache::KVQuantImpl::Emulated &&
+      std::ranges::find(layer_storage, cache::KVStorage::Q4_1) !=
+          layer_storage.end()) {
+    return refuse_dflash(
+        "--kv_quant_impl=emulated: the native worker offers Q4_1 KV packed "
+        "only");
+  }
+  if (!layer_storage.empty()) {
+    const auto quantized = std::count(
+        layer_storage.begin(), layer_storage.end(), *config.kv_storage);
+    std::fprintf(
+        stderr,
+        "Muse Glimmer native: %s KV on %zd of %zu layers (full attention)\n",
+        cache::kv_storage_traits(*config.kv_storage)->name,
+        static_cast<ssize_t>(quantized),
+        layer_storage.size());
+  }
+  // NOLINTEND(facebook-hte-Deprecated,clang-diagnostic-deprecated-declarations)
   ptn::register_ggml_cache_builders();
   std::optional<ptn::ScalarType> kv_dtype;
   if (config.native_kv_dtype != "auto") {
@@ -208,6 +253,8 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
           {.cpu_threads = config.native_cpu_threads,
            .f32_attention_kv_for_testing =
                config.native_f32_attention_kv_for_testing},
+      .layer_storage = std::move(layer_storage),
+      .kv_quant_impl = config.kv_quant_impl,
       .offgraph_initial_capacity = config.offgraph_initial_capacity};
   std::unique_ptr<batching::Executor> executor;
   int32_t vocab = 0;
@@ -304,6 +351,8 @@ runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     executor_config.max_session_tokens = config.max_session_tokens;
     executor_config.kv_storage = config.kv_storage;
     executor_config.kv_quant_impl = config.kv_quant_impl;
+    executor_config.kv_column_compaction_delay =
+        config.kv_column_compaction_delay;
     ET_ASSIGN_OR_RETURN(executor, cb::CudaExecutor::create(executor_config));
     const auto vocab = executor->vocab_size();
     const auto session_tokens = executor->max_session_tokens();

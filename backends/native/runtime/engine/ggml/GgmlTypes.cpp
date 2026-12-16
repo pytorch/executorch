@@ -359,4 +359,23 @@ ggml_tensor* set_rows_checked(
   return ggml_set_rows(ctx, dst, values, index);
 }
 
+void check_quantized_conversions(ggml_cgraph* graph) {
+  for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+    const ggml_tensor* node = ggml_graph_node(graph, i);
+    const ggml_tensor* source = node->src[0];
+    const bool copy = node->op == GGML_OP_CPY || node->op == GGML_OP_DUP ||
+        node->op == GGML_OP_CONT;
+    if (copy && source != nullptr && ggml_is_quantized(source->type) &&
+        node->type != source->type &&
+        ggml_nelements(source) > kMaxQuantizedConversionElements) {
+      throw std::runtime_error(
+          "ggml: converting " + std::to_string(ggml_nelements(source)) + " " +
+          ggml_type_name(source->type) + " elements to " +
+          ggml_type_name(node->type) +
+          " in one op, more than ggml's conversion indexes (" +
+          std::to_string(kMaxQuantizedConversionElements) + ")");
+    }
+  }
+}
+
 } // namespace ptn::ggml_detail

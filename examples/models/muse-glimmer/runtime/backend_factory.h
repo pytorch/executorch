@@ -11,6 +11,7 @@
 #include <executorch/extension/llm/batching/executor.h>
 #include <executorch/extension/llm/cache/cache.h>
 
+#include <chrono>
 #include <optional>
 #include <string>
 
@@ -38,6 +39,9 @@ struct MuseGlimmerBackendConfig {
   int dflash_max_verify_rows = 0;
   // native, diagnostic only: SpeculativeConfig::log_stats.
   bool dflash_stats = false;
+  // native: kv_storage below takes FP32 (unquantized, stored in
+  // native_kv_dtype) or Q4_1, packed on the full-attention layers, with which
+  // kv_quant_impl emulated is refused.
   std::string native_device = "cpu"; // native: ggml "cpu" or "gpu"
   std::string native_kv_dtype = "fp32"; // native: "fp32" or "fp16"
   // CUDA and MLX: the KV storage of the full-attention layers, unset for the
@@ -46,6 +50,8 @@ struct MuseGlimmerBackendConfig {
   // values rounded and stored as BF16 (emulated).
   std::optional<cache::KVStorage> kv_storage;
   cache::KVQuantImpl kv_quant_impl = cache::KVQuantImpl::Auto;
+  std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
+      cache::kDefaultColumnCompactionDelay};
   int native_cpu_threads = 0; // native: ggml CPU threads; 0 is ggml's default
   // ggml diagnostic: dequantize weight-only kernels' weights to F32.
   bool native_dequantize_weight_only_for_testing = false;

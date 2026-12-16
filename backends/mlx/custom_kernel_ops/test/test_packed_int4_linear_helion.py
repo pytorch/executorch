@@ -343,6 +343,66 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
         self.load(KERNELS)
         self.assertEqual(node_counts(Linear(n=128)), node_counts(OperatorLinear(n=128)))
 
+    def test_both_nax_and_non_nax_kernels_in_one_program(self):
+        # Loading both a NAX set ("nax": true) and a non-NAX set ("nax": false)
+        # emits one program whose DeviceHasNaxNode dispatches NAX kernels on the
+        # then branch and non-NAX kernels on the else branch, with each side's
+        # load-time coefficient transpose guarded to its own device side and
+        # ET_MLX_ENABLE_HELION_LINEAR_KERNELS=0 still falling back to stock.
+        _, operator_graph = lowered_graph(OperatorLinear())
+        op_kernels = kernels_reached(
+            operator_graph, operator_graph.get("main_chain_idx", 0)
+        )
+        non_nax = {f"{N},{K},{GROUP}": {"exact": [PIPELINE2], "nax": False}}
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False
+        ) as f_nax, tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False
+        ) as f_no_nax:
+            json.dump(KERNELS, f_nax)
+            json.dump(non_nax, f_no_nax)
+        h.load_kernels(f"{f_nax.name},{f_no_nax.name}")
+        self.addCleanup(h._KERNELS.clear)
+
+        _, graph = lowered_graph(Linear())
+        sw = switch_gate(graph)
+        self.assertEqual(kernels_reached(graph, sw["else_chain_idx"]), op_kernels)
+
+        dev = device_gate(graph)
+        then_kernels = kernels_reached(graph, dev["then_chain_idx"])
+        else_kernels = kernels_reached(graph, dev["else_chain_idx"])
+        self.assertEqual(then_kernels & KERNEL_NAMES, KERNEL_NAMES)
+        self.assertFalse(then_kernels & PIPELINE_NAMES)
+        self.assertEqual(else_kernels & PIPELINE_NAMES, PIPELINE_NAMES)
+        self.assertFalse(else_kernels & KERNEL_NAMES)
+
+        # Load-time transposes stay isolated to each device branch.
+        chains = graph["instruction_chains"]
+        init = graph["init_chain_idx"]
+
+        def transposes(chain):
+            return sum(
+                n.get("op_name") == "TransposeNode"
+                for n in chains[chain]["instructions"]
+            )
+
+        (init_switch,) = (
+            n for c, n in gates(graph, "HelionLinearKernelsEnabledNode") if c == init
+        )
+        (init_no_nax,) = (
+            n
+            for c, n in gates(graph, "DeviceHasNaxNode")
+            if c == init_switch["then_chain_idx"]
+        )
+        self.assertEqual(transposes(init_switch["else_chain_idx"]), 0)
+        self.assertEqual(transposes(init_no_nax["then_chain_idx"]), 0)
+        self.assertEqual(transposes(init_no_nax["else_chain_idx"]), 2)
+
+    def test_duplicate_nax_kind_is_rejected(self):
+        self.addCleanup(h._KERNELS.clear)
+        with self.assertRaisesRegex(ValueError, "duplicate NAX"):
+            h.use_kernels(KERNELS, KERNELS)
+
 
 if __name__ == "__main__":
     import argparse

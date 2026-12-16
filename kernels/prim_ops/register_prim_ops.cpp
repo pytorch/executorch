@@ -523,6 +523,44 @@ void unary_d2i_kernel(KernelRuntimeContext& context, Span<EValue*> stack) {
 }
 #endif
 
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_POW_SCALAR)
+bool checked_mul_int64(int64_t a, int64_t b, int64_t* out) {
+  constexpr auto min = std::numeric_limits<int64_t>::min();
+  constexpr auto max = std::numeric_limits<int64_t>::max();
+  // Check before multiplying: some embedded toolchains lower checked
+  // multiplication to a compiler runtime helper that is not available.
+  if (b > 0) {
+    if (a > max / b || a < min / b) {
+      return false;
+    }
+  } else if (b < 0) {
+    if ((a > 0 && b < min / a) || (a < 0 && a < max / b)) {
+      return false;
+    }
+  }
+  *out = a * b;
+  return true;
+}
+
+bool pow_int64(int64_t base, int64_t exp, int64_t* out) {
+  int64_t result = 1;
+  int64_t cur = base;
+  uint64_t e = static_cast<uint64_t>(exp);
+  while (e > 0) {
+    if ((e & 1) && !checked_mul_int64(result, cur, &result)) {
+      return false;
+    }
+    e >>= 1;
+    if (e > 0 && !checked_mul_int64(cur, cur, &cur)) {
+      return false;
+    }
+  }
+  *out = result;
+  return true;
+}
+#endif
+
 static Kernel prim_ops[] = {
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_ATEN_SYM_SIZE_INT)
@@ -629,6 +667,49 @@ static Kernel prim_ops[] = {
 #if ET_PRIM_HAS_MUL_SCALAR
     // executorch_prim::mul.Scalar(Scalar, Scalar) -> Scalar
     Kernel("executorch_prim::mul.Scalar", arith_kernel<ArithOp::Mul>),
+#endif
+#if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
+    defined(INCLUDE_EXECUTORCH_PRIM_POW_SCALAR)
+    // executorch_prim::pow.Scalar(Scalar, Scalar) -> Scalar
+    Kernel(
+        "executorch_prim::pow.Scalar",
+        [](KernelRuntimeContext& context, Span<EValue*> stack) {
+          if (ET_PRIM_UNLIKELY(stack.size() != 3)) {
+            fail_stack_size(context, 3, stack.size());
+            return;
+          }
+          const EValue& a = *stack[0];
+          const EValue& b = *stack[1];
+          EValue& out = *stack[2];
+
+          if (a.isInt() && b.isInt() && b.toInt() >= 0) {
+            int64_t result = 0;
+            if (ET_PRIM_UNLIKELY(!pow_int64(a.toInt(), b.toInt(), &result))) {
+              fail_invalid_argument(
+                  context, "pow.Scalar result exceeds int64_t range");
+              return;
+            }
+            set_int(out, result);
+            return;
+          }
+          double base = 0.0;
+          double exp = 0.0;
+          if (try_as_double(a, base) && try_as_double(b, exp)) {
+            if (ET_PRIM_UNLIKELY(base == 0.0 && exp < 0.0)) {
+              fail_invalid_argument(
+                  context, "Zero cannot be raised to a negative power");
+              return;
+            }
+            const double result = std::pow(base, exp);
+            if (ET_PRIM_UNLIKELY(!std::isfinite(result))) {
+              fail_invalid_argument(context, "pow.Scalar result is not finite");
+              return;
+            }
+            set_double(out, result);
+            return;
+          }
+          fail_invalid_binary_type(context, a, b);
+        }),
 #endif
 #if !defined(EXECUTORCH_ENABLE_PRIM_OPS_SELECTIVE_BUILD) || \
     defined(INCLUDE_EXECUTORCH_PRIM_FLOORDIV_SCALAR)
