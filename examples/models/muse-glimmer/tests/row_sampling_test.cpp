@@ -17,6 +17,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <random>
 #include <vector>
 
 namespace {
@@ -24,6 +25,7 @@ namespace {
 using executorch::extension::llm::batching::Position;
 using executorch::extension::llm::batching::SamplingParams;
 using executorch::extension::llm::batching::Token;
+using executorch::extension::llm::row_sampling::draw_rng;
 using executorch::extension::llm::row_sampling::sample_logits_row;
 
 constexpr uint64_t kSeed = 42;
@@ -119,6 +121,43 @@ TEST(RowSamplingTest, ReusedWorkspaceDrawsAsAFreshOne) {
             row.data(), row.size(), params, kSeed, position, false, workspace),
         sample(row, params, position))
         << position;
+  }
+}
+
+TEST(RowSamplingTest, TopKRowsDrawAsTheDenseDistribution) {
+  // Random rows, and rows of a few distinct values (ties across the cut).
+  std::mt19937 generator(0);
+  std::normal_distribution<float> normal(0.0f, 3.0f);
+  std::uniform_int_distribution<int> level(0, 5);
+  constexpr int64_t kVocab = 5000;
+  std::vector<std::vector<float>> rows(4, std::vector<float>(kVocab));
+  for (size_t r = 0; r < rows.size(); ++r) {
+    for (auto& value : rows[r]) {
+      value = r < 2 ? normal(generator) : static_cast<float>(level(generator));
+    }
+  }
+  muse_glimmer::SamplingWorkspace workspace;
+  muse_glimmer::SamplingWorkspace dense_workspace;
+  for (const float temperature : {0.7f, 1.0f, 1.3f}) {
+    for (const float top_p : {1.0f, 0.95f, 0.5f}) {
+      for (const int32_t top_k : {1, 5, 50, 1000}) {
+        const SamplingParams params{temperature, top_p, top_k};
+        for (const auto& row : rows) {
+          for (Position position = 0; position < 20; ++position) {
+            muse_glimmer::fill_sampling_probabilities(
+                row.data(), kVocab, temperature, top_k, top_p, dense_workspace);
+            auto rng = draw_rng(kSeed, position, 0);
+            const auto want = muse_glimmer::categorical_sample(
+                rng, dense_workspace.probabilities.data(), kVocab);
+            EXPECT_EQ(
+                sample_logits_row(
+                    row.data(), kVocab, params, kSeed, position, false, workspace),
+                Token(want))
+                << temperature << " " << top_p << " " << top_k << " " << position;
+          }
+        }
+      }
+    }
   }
 }
 
