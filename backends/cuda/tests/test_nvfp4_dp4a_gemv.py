@@ -2,7 +2,7 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Exact NVFP4-activation dp4a decode GEMV for GPUs without native FP4."""
+"""NVFP4-activation dp4a decode GEMV for GPUs without native FP4."""
 
 from unittest import mock
 
@@ -13,7 +13,12 @@ import triton
 import triton.language as tl
 from executorch.backends.cuda.autotune.launch_params import InvalidLaunchParam
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-from executorch.backends.cuda.tests.nvfp4_test_utils import sweep
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    folded_activations,
+    overflow_case,
+    single_product_case,
+    sweep,
+)
 from executorch.backends.cuda.triton.kernels import (
     nvfp4_dp4a_gemv as dp4a,
     nvfp4_quantized_gemm as kernels,
@@ -280,3 +285,86 @@ def test_linear_dispatch_without_native_fp4_runs_dp4a(monkeypatch):
     assert calls.call_count == 1
     expected = nvfp4_reference(x.reshape(1, k), q, s, w.per_tensor_scale)
     assert relative_error(y.reshape(1, n), expected) < 8e-3
+
+
+def reference_bf16(x, w):
+    """A fake-quantized reference in FP64: the folded BF16 activations times
+    ``dequantize()``'s BF16 weights, and its BF16 output."""
+    exact = folded_activations(x).double() @ w.dequantize(torch.bfloat16).double().T
+    return exact, exact.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("m,k", [(1, 6656), (4, 6656), (1, 19968)])
+def test_dp4a_error_envelope_against_the_folded_reference(m, k):
+    # Native-FP4 arithmetic, not the reference's BF16 rounding: about half of
+    # the outputs differ by an ulp. Bound the relative L2 error at 0.5%
+    # (0.29-0.31% measured) and each output at 2**-7 of the row's |a| . |w|.
+    gs = torch.tensor([0x45E2ECDA], dtype=torch.int32, device="cuda")
+    gs = gs.view(torch.float32)
+    g = torch.Generator(device="cuda").manual_seed(k + m)
+    n = 96
+    q = torch.randint(
+        0, 256, (n, k // 2), device="cuda", dtype=torch.uint8, generator=g
+    )
+    s = torch.randint(
+        0x28, 0x58, (n, k // 16), device="cuda", dtype=torch.uint8, generator=g
+    )
+    w = CudaNVFP4Tensor(q, s, torch.ones_like(gs) / gs, global_scale=gs)
+    x = torch.randn(m, k, device="cuda", generator=g)
+    x = (x * torch.arange(1, m + 1, device="cuda")[:, None]).to(torch.bfloat16)
+    y = dp4a.launch_dp4a_gemv(x, q, s, w.per_tensor_scale, None, m, split_k=1)
+    exact, rounded = reference_bf16(x, w)
+    error = y.double() - exact
+    assert float(error.norm() / exact.norm()) < 5e-3
+    size = (
+        folded_activations(x).double().abs()
+        @ w.dequantize(torch.bfloat16).double().abs().T
+    )
+    assert bool((error.abs() <= 2.0**-7 * size).all())
+    identical = float((y == rounded).double().mean())
+    assert identical > 0.3, identical
+
+
+def test_dp4a_documented_differences_from_the_folded_reference():
+    # A single nonzero product: 0.1611328125 here, 0.16015625 in the
+    # reference (one BF16 ulp); the weight witness E2M1 1 x 0x05 at gs bits
+    # 0x45E2ECDA: bits 0x35B5 here, 0x35B4 in the reference.
+    w, x, value = single_product_case(1)
+    y = dp4a.launch_dp4a_gemv(
+        x, w.qdata, w.scale, w.per_tensor_scale, None, 1, split_k=1
+    )
+    assert y[0, 0].item() == 0.1611328125
+    assert reference_bf16(x, w)[1][0, 0].item() == value == 0.16015625
+    gs = torch.tensor([0x45E2ECDA], dtype=torch.int32, device="cuda")
+    gs = gs.view(torch.float32)
+    q = torch.zeros(4, 128, device="cuda", dtype=torch.uint8)
+    q[0, 0] = 0x02
+    s = torch.full((4, 16), 0x05, device="cuda", dtype=torch.uint8)
+    w = CudaNVFP4Tensor(q, s, torch.ones_like(gs) / gs, global_scale=gs)
+    x = torch.zeros(1, 256, device="cuda", dtype=torch.bfloat16)
+    x[0, 0] = 1
+    y = dp4a.launch_dp4a_gemv(x, q, s, w.per_tensor_scale, None, 1, split_k=1)
+    assert y[0, 0].view(torch.int16).item() == 0x35B5
+    assert reference_bf16(x, w)[1][0, 0].view(torch.int16).item() == 0x35B4
+
+
+@pytest.mark.parametrize("split_k", [1, 2])
+def test_dp4a_finite_operands_cannot_overflow(split_k):
+    # All-ones activations against weights decoding to 2**112: 2**120 at
+    # K = 256 (the reference's value) and 2**121 at K = 512, finite at every
+    # split, because the global scales apply after the scale-free dot.
+    for k in (256, 512):
+        if split_k > triton.cdiv(k, 256):
+            continue
+        w, x, _ = overflow_case(1)
+        q = w.qdata[:, :1].expand(4, k // 2).contiguous()
+        s = w.scale[:, :1].expand(4, k // 16).contiguous()
+        x = torch.ones(1, k, device="cuda", dtype=torch.bfloat16)
+        y = dp4a.launch_dp4a_gemv(x, q, s, w.per_tensor_scale, None, 1, split_k=split_k)
+        assert torch.equal(y, torch.full_like(y, k * 2.0**112))
+    w, x, value = overflow_case(1)
+    with mock.patch.object(kernels, "_has_native_fp4_conversion", return_value=False):
+        y = kernels.nvfp4_nvfp4_decode(
+            x, w.qdata, w.scale, w.per_tensor_scale, global_scale=w.global_scale
+        )
+    assert torch.equal(y, torch.full_like(y, value))

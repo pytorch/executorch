@@ -84,7 +84,7 @@ def quantized(n, k, device="cpu", seed=0, row_gs=False, outliers=True):
     return CudaNVFP4Tensor(
         q.to(device),
         s.to(device),
-        (torch.ones_like(gs) / gs).to(device),
+        (1 / gs).to(device),
         act_dtype="mxfp8",
         global_scale=gs.to(device),
     )

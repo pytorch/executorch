@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import contextlib
+import importlib.util
 import io
 import sys
 import types
@@ -18,6 +19,8 @@ from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_attn_act import (
     mark_nvfp4_act_dtypes,
 )
+
+HAS_TRITON = importlib.util.find_spec("triton") is not None
 
 
 def make_weight(n, k, act_scale=None):
@@ -147,6 +150,9 @@ class TestMarkNVFP4ActDtypes(unittest.TestCase):
         with self.assertRaises(ValueError):
             mark_nvfp4_act_dtypes(m, "fp4", required=False)
 
+    @unittest.skipUnless(
+        HAS_TRITON, "the MXFP8 export GPU check imports the Triton NVFP4 kernels"
+    )
     @mock.patch.object(torch.cuda, "get_device_capability", return_value=(12, 0))
     @mock.patch.object(torch.cuda, "is_available", return_value=True)
     def test_export_default_is_bf16_on_cuda_and_explicit_values_are_checked(self, *_):
@@ -189,6 +195,9 @@ def export_gpu(capability):
     )
 
 
+@unittest.skipUnless(
+    HAS_TRITON, "the MXFP8 export GPU check imports the Triton NVFP4 kernels"
+)
 class TestMXFP8NeedsSM120(unittest.TestCase):
     MXFP8_ACTS = ("mxfp8",)
     BELOW_SM120 = (((8, 0), "sm_80"), ((8, 6), "sm_86"), ((9, 0), "sm_90"))
