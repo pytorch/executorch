@@ -264,6 +264,18 @@ class ExportDFlashTest(unittest.TestCase):
             [tuple(c.outputs[0].shape) for c in calls], [(1, 15, k), (2, 15, k)]
         )
 
+    def test_pairs_with_a_base_at_an_older_minor_of_its_llm_version(self) -> None:
+        taps = draft_taps(self.config)
+        width = self.config.n_target_layers * self.config.dim
+        with mock.patch.object(export_dflash, "LLM_VERSION", "0.2"):
+            self.assertEqual(base_pairing(self.base, taps, width), self.base_keys)
+        for supported in ("0.0", "1.1"):
+            with self.subTest(supported=supported), mock.patch.object(
+                export_dflash, "LLM_VERSION", supported
+            ):
+                with self.assertRaisesRegex(ValueError, "has no llm"):
+                    base_pairing(self.base, taps, width)
+
     def test_refuses_a_base_it_cannot_pair_with(self) -> None:
         # Only a base whose llm annotations name both tensors, alike, and
         # every tap in each method that advances its off-graph cache, and
