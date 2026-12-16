@@ -22,6 +22,13 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "categorical_sample_test",
+    srcs = ["categorical_sample_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:engine_sampling"],
+)
+
+fbcode_target(
     _kind = cpp_unittest,
     name = "cuda_dflash_executor_test",
     srcs = ["cuda_dflash_executor_test.cpp"],
@@ -90,6 +97,7 @@ fbcode_target(
     deps = [
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:dflash_token_sampler",
+        "//executorch/extension/llm/batching:sampler",
     ],
 )
 
@@ -110,7 +118,10 @@ fbcode_target(
         # @oss-disable[end= ]: "//caffe2:libtorch_cuda",
         "//caffe2:torch",
         "//executorch/backends/cuda:cuda_backend",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:dflash_token_sampler",
         "//executorch/examples/models/muse-glimmer/source_transformations:sampler",
+        "//executorch/extension/llm/batching:sampler",
     ],
 )
 

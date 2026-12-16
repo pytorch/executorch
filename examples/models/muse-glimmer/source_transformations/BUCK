@@ -12,6 +12,7 @@ fbcode_target(
     visibility = ["PUBLIC"],
     deps = [
         "//caffe2:torch",
+        "//executorch/extension/llm/batching:sampler",
     ],
 )
 
