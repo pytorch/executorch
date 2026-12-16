@@ -409,11 +409,12 @@ def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
     rows = Dim("sample_rows", min=1, max=max_rows)
     logits = torch.zeros(max_rows, vocab_size)
     params = torch.zeros(max_rows, NUM_PARAMS)
+    keys = torch.zeros(max_rows, 2, dtype=torch.long)
     return {
         SAMPLE_METHOD: export(
             BatchSampler(),
-            (logits, params),
-            dynamic_shapes=({0: rows}, {0: rows}),
+            (logits, params, keys),
+            dynamic_shapes=({0: rows}, {0: rows}, {0: rows}),
             strict=True,
         ),
         ARGMAX_METHOD: export(
