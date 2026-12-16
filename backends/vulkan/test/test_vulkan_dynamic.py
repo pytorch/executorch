@@ -174,10 +174,20 @@ class TestVulkanDynamic(unittest.TestCase):
     def test_partition_transformer(self):
         for sdpa in (False, True):
             with self.subTest(sdpa=sdpa):
-                self._lower(
+                edge = self._lower(
                     TransformerBlock(sdpa),
                     (torch.randn(1, 16, 64), torch.tensor([16])),
                     ({1: Dim("s", min=2, max=1000)}, {}),
+                )
+                self.assertFalse(
+                    any(
+                        isinstance(value.value, VkTensor)
+                        and value.value.constant_id < 0
+                        and value.value.datatype == VkDataType.BOOL
+                        and value.value.storage_type == VkStorageType.BUFFER
+                        for graph in _vulkan_graphs(edge)
+                        for value in graph.values
+                    )
                 )
 
     def _run_dynamic_transformer(self, sdpa):
@@ -208,10 +218,6 @@ class TestVulkanDynamic(unittest.TestCase):
     def test_dynamic_transformer(self):
         self._run_dynamic_transformer(False)
 
-    @unittest.skipIf(
-        USING_SWIFTSHADER,
-        "SDPA requires 8-bit storage buffers even with texture preference",
-    )
     def test_dynamic_sdpa_transformer(self):
         self._run_dynamic_transformer(True)
 
