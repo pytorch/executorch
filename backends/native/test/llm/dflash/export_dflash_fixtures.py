@@ -6,8 +6,8 @@
 
 """Export a tiny random Llama base, DFlash and DFlash2 drafts for it, and the
 counting targets and drafts, one target whose embeddings the counting draft
-cannot import and one whose tap is not hidden rows, for the Native
-speculative decoding tests:
+cannot import and one whose tap is not hidden rows, and a model that attends
+no off-graph KV cache, for the Native speculative decoding and worker tests:
 
     python backends/native/test/llm/dflash/export_dflash_fixtures.py DIR
     ET_NATIVE_DFLASH_FIXTURES=DIR native_dflash_test
@@ -135,6 +135,14 @@ def export_rank4_tap_counting_target(root: Path) -> None:
     )
 
 
+def export_plain_forward(path: str) -> None:
+    """A forward that attends no off-graph KV cache."""
+    torch.manual_seed(6)
+    with torch.no_grad():
+        program = torch.export.export(nn.Linear(8, 8).eval(), (torch.zeros(1, 8),))
+    to_native(program).save(path)
+
+
 def main() -> None:
     root = Path(sys.argv[1])
     root.mkdir(parents=True, exist_ok=True)
@@ -165,6 +173,7 @@ def main() -> None:
     export_unlendable_counting_target(root)
     export_rank4_tap_counting_target(root)
     export_pooled_tap_target(str(root / "counting_target_pooled_tap.ptn"))
+    export_plain_forward(str(root / "plain_forward.ptn"))
 
 
 if __name__ == "__main__":
