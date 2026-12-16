@@ -193,13 +193,15 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
     it ``e2m1 * (e4m3 * per_tensor_scale)``. Kernels that keep ``e2m1 * e4m3``
     exact and scale the FP32 accumulator use ``per_tensor_scale`` either way.
 
-    ``unit_scale`` asserts two facts kernels may rely on: ``per_tensor_scale``
-    is 1 and ``global_scale`` is None or 1, so the global-scale multiply can
-    be skipped, and every scale byte is
-    below 0x7F, a non-negative finite E4M3 value, so each E2M1 x E4M3 product
-    is finite with at most 6 significant bits and exact in BF16 without
-    rounding. ``from_exportable`` sets it from the values; the constructor
-    trusts the passed flag.
+    Kernels assume every scale byte is a finite E4M3 value: ``from_exportable``
+    rejects the NaN bytes 0x7F/0xFF; the constructor trusts the bytes it is
+    given.
+
+    ``unit_scale`` asserts that ``per_tensor_scale`` is 1 and ``global_scale``
+    is None or 1, so kernels may skip the global-scale multiply: with finite
+    scales each E2M1 x E4M3 product has at most 6 significant bits and is
+    exact in BF16 without rounding, whatever its sign. ``from_exportable`` sets
+    it from the values; the constructor trusts the passed flag.
     """
 
     tensor_data_names = ["qdata", "scale", "per_tensor_scale"]
@@ -280,17 +282,15 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
         head) stores two scale copies."""
         # Infer once on materialized weights. Fake reconstruction receives the
         # serialized metadata through __new__, without reading tensor values.
+        real = w.scale.device.type != "meta" and not is_fake(w.scale)
         global_scale = getattr(w, "global_scale", None)
         unit_scale = (
-            w.scale.device.type != "meta"
-            and not is_fake(w.scale)
+            real
             and not is_fake(w.per_tensor_scale)
-            and w.scale.numel() > 0
             and bool(torch.all(w.per_tensor_scale == 1).item())
-            and bool(torch.all(w.scale < 127).item())
             and (global_scale is None or float(global_scale) == 1.0)
         )
-        return cls(
+        packed = cls(
             w.qdata.contiguous().view(torch.uint8),
             w.scale.clone(),
             w.per_tensor_scale.clone(),
@@ -300,6 +300,15 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             act_per_tensor_scale=w.act_per_tensor_scale,
             global_scale=global_scale,
         )
+        # After the constructor's dtype checks: the scale is uint8 here.
+        nan = torch.nonzero((packed.scale & 0x7F) == 0x7F) if real else []
+        if len(nan):
+            row, block = nan[0].tolist()
+            raise ValueError(
+                "NVFP4 E4M3 scales must be finite (no 0x7F/0xFF bytes): scale "
+                f"{tuple(packed.scale.shape)} has one at row {row}, block {block}"
+            )
+        return packed
 
     @classmethod
     def fuse_along_output(cls, weights):

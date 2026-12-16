@@ -306,6 +306,33 @@ def _e4m3_encode_nonneg(x, NATIVE_E4M3: tl.constexpr):
 
 
 @triton.jit
+def _fp4_pair_f16(q):
+    """Byte of two E2M1 codes -> (low, high) FP32 values times 2**-14, exact."""
+    u = q.to(tl.uint32)
+    lo = (((u & 8) << 12) | ((u & 7) << 9)).to(tl.uint16)
+    hi = (((u & 0x80) << 8) | ((u & 0x70) << 5)).to(tl.uint16)
+    return (
+        lo.to(tl.float16, bitcast=True).to(tl.float32),
+        hi.to(tl.float16, bitcast=True).to(tl.float32),
+    )
+
+
+@triton.jit
+def _e4m3_f16(b):
+    """Finite E4M3 byte -> FP32 value times 2**-8, exact (FP16 holds every
+    finite E4M3 value). Callers pass finite scales (``from_exportable``
+    rejects NaN bytes at packing), so no NaN select runs in the hot loops; a
+    NaN byte decodes to a finite +-480 here."""
+    u = b.to(tl.uint32)
+    bits = (((u & 0x80) << 8) | ((u & 0x7F) << 7)).to(tl.uint16)
+    return bits.to(tl.float16, bitcast=True).to(tl.float32)
+
+
+# 2**14 (E2M1 FP16 placement) * 2**8 (E4M3 FP16 placement).
+_SOFT_FP4_RESCALE = tl.constexpr(4194304.0)
+
+
+@triton.jit
 def _block_factor(s, pts, DIV_PTS: tl.constexpr):
     """A block's FP32 decode factor from its E4M3 scale value ``s``: ``s *
     pts`` (``pts`` the decode multiplier ``per_tensor_scale``), or with
@@ -323,6 +350,38 @@ def _block_factor(s, pts, DIV_PTS: tl.constexpr):
         return tl.fma(tl.fma(-q, pts, s), r, q)
     else:
         return s * pts
+
+
+@triton.jit
+def _decode_pair(q, s, pts, NATIVE: tl.constexpr, DIV_PTS: tl.constexpr = False):
+    """Byte of two E2M1 codes, its E4M3 scale byte and the global scale ->
+    FP32 (low, high) x (scale x pts), or with ``DIV_PTS`` x (scale / gs) for
+    ``pts`` = gs (``_block_factor``): native conversion on SM120, FP16 bit
+    placement elsewhere. The two scales combine in FP32 before the E2M1
+    value, as ``CudaNVFP4Tensor.dequantize()`` and the vLLM/SGLang decoders
+    do; at ``pts = 1`` the products are exact."""
+    if NATIVE:
+        packed = tl.inline_asm_elementwise(
+            "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }",
+            constraints="=r,r",
+            args=[q.to(tl.uint32)],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        lo = (packed & 65535).to(tl.uint16).to(tl.float16, bitcast=True)
+        hi = (packed >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+        sf = _block_factor(
+            s.to(tl.float8e4nv, bitcast=True).to(tl.float32), pts, DIV_PTS
+        )
+        return lo.to(tl.float32) * sf, hi.to(tl.float32) * sf
+    else:
+        lo, hi = _fp4_pair_f16(q)
+        # The exact power-of-two rescale first: one rounding in each product
+        # (2**14 * fl(s / gs) == fl(2**14 * s / gs) for the accepted gs, which
+        # keeps the Markstein quotient exact: see _block_factor).
+        sf = _block_factor(_e4m3_f16(s) * _SOFT_FP4_RESCALE, pts, DIV_PTS)
+        return lo * sf, hi * sf
 
 
 def _decode_scale(pts, global_scale):
@@ -975,7 +1034,6 @@ def _gemv_original(
     ROW_PTS: tl.constexpr = False,
     UNIT_SCALE: tl.constexpr = False,
     ACT_SCALE: tl.constexpr = False,
-    NATIVE_E4M3: tl.constexpr = False,
     DIV_PTS: tl.constexpr = False,
 ):
     n = (tl.program_id(0) * BN + tl.arange(0, BN)).to(tl.int64)
@@ -994,36 +1052,14 @@ def _gemv_original(
         kk = pair + off * (BK // 2)
         mask = (n[:, None] < N) & (kk[None, :] < K // 2)
         q = tl.load(Q + n[:, None] * (K // 2) + kk[None, :], mask, 0)
-        if NATIVE:
-            packed = tl.inline_asm_elementwise(
-                "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }",
-                constraints="=r,r",
-                args=[q.to(tl.uint32)],
-                dtype=tl.uint32,
-                is_pure=True,
-                pack=1,
-            )
-            lo = (
-                (packed & 65535)
-                .to(tl.uint16)
-                .to(tl.float16, bitcast=True)
-                .to(tl.float32)
-            )
-            hi = (
-                (packed >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
-            )
+        sb = tl.load(S + n[:, None] * (K // 16) + kk[None, :] // 8, mask, 0)
+        lo, hi = _decode_pair(q, sb, pts, NATIVE, DIV_PTS)
+        # Unit-scale E2M1*E4M3 products have <=6 significant bits: exact in BF16.
+        if UNIT_SCALE and X.dtype.element_ty == tl.bfloat16:
+            w0, w1 = lo, hi
         else:
-            lo = _fp4(q & 15)
-            hi = _fp4(q >> 4)
-        sf = _e4m3_to_f32(
-            tl.load(S + n[:, None] * (K // 16) + kk[None, :] // 8, mask, 0), NATIVE_E4M3
-        )
-        if UNIT_SCALE and NATIVE and X.dtype.element_ty == tl.bfloat16:
-            w0, w1 = lo * sf, hi * sf
-        else:
-            sf = _block_factor(sf, pts, DIV_PTS)
-            w0 = (lo * sf).to(X.dtype.element_ty).to(tl.float32)
-            w1 = (hi * sf).to(X.dtype.element_ty).to(tl.float32)
+            w0 = lo.to(X.dtype.element_ty).to(tl.float32)
+            w1 = hi.to(X.dtype.element_ty).to(tl.float32)
         x0 = tl.load(X + m * K + kk * 2, kk < K // 2, 0).to(tl.float32)
         x1 = tl.load(X + m * K + kk * 2 + 1, kk < K // 2, 0).to(tl.float32)
         acc += w0 * x0[None, :] + w1 * x1[None, :]
@@ -1050,17 +1086,7 @@ def _gemv_original(
         for half in (False, True)
         for st in (1, 2, 3)
     ],
-    key=[
-        "M",
-        "N",
-        "K",
-        "SPLIT",
-        "NATIVE",
-        "ROW_PTS",
-        "UNIT_SCALE",
-        "ACT_SCALE",
-        "NATIVE_E4M3",
-    ],
+    key=["M", "N", "K", "SPLIT", "NATIVE", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE"],
     prune_configs_by={"early_config_prune": prune_nvfp4_stages},
     do_bench=autotune_do_bench,
 )
@@ -1083,7 +1109,6 @@ def _gemv(
     ROW_PTS: tl.constexpr = False,
     UNIT_SCALE: tl.constexpr = False,
     ACT_SCALE: tl.constexpr = False,
-    NATIVE_E4M3: tl.constexpr = False,
     DIV_PTS: tl.constexpr = False,
 ):
     if NATIVE and HALF2:
@@ -1123,7 +1148,6 @@ def _gemv(
             ROW_PTS,
             UNIT_SCALE,
             ACT_SCALE,
-            NATIVE_E4M3,
             DIV_PTS,
         )
 
@@ -1179,7 +1203,6 @@ def _launch_gemv_impl(
         ),
         6,
         NATIVE=_has_native_fp4_conversion(),
-        NATIVE_E4M3=_has_native_e4m3(),
         ROW_PTS=pts.numel() != 1,
         UNIT_SCALE=unit_scale,
         ACT_SCALE=act_scale,
@@ -1223,9 +1246,11 @@ def nvfp4_bf16_decode(
     """NVFP4 GEMV for small M; the output is ``output_dtype`` or ``x.dtype``.
     With ``global_scale`` (gs) the weights decode as ``e2m1 * (s / gs)``.
 
+    Scale bytes must be finite E4M3 (no 0x7F/0xFF), as
+    ``CudaNVFP4Tensor.from_exportable`` checks; it is not checked here.
     ``unit_scale=True`` skips the global scale and requires the
-    ``CudaNVFP4Tensor.unit_scale`` contract (global scale 1, scale bytes below
-    0x7F); it is not checked here. M is grid axis 1, so at most 65535.
+    ``CudaNVFP4Tensor.unit_scale`` contract (global scale 1). M is grid axis 1,
+    so at most 65535.
     """
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_options(qdata, global_scale, output_dtype, split_k)
@@ -1237,139 +1262,6 @@ def nvfp4_bf16_decode(
     if split_k < 0:
         return _launch_gemv(*args, **kwargs)
     return _launch_gemv_impl(*args, split_k=split_k, **kwargs)
-
-
-@triton.jit
-def _w4a16_original(
-    X,
-    Q,
-    S,
-    PTS,
-    AG,
-    Y,
-    M,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    SPLIT_K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    GROUP_M: tl.constexpr,
-    ROW_PTS: tl.constexpr = False,
-    ACT_SCALE: tl.constexpr = False,
-    NATIVE_E4M3: tl.constexpr = False,
-    DIV_PTS: tl.constexpr = False,
-):
-    pid = tl.program_id(0)
-    split = tl.program_id(1)
-    nm = tl.cdiv(M, BM)
-    nn = tl.cdiv(N, BN)
-    first = (pid // (GROUP_M * nn)) * GROUP_M
-    gm = tl.minimum(nm - first, GROUP_M)
-    m = ((first + pid % gm) * BM + tl.arange(0, BM)).to(tl.int64)
-    n = (((pid % (GROUP_M * nn)) // gm) * BN + tl.arange(0, BN)).to(tl.int64)
-    k = tl.arange(0, BK)
-    acc = tl.zeros((BM, BN), tl.float32)
-    if ROW_PTS:
-        pts = tl.load(PTS + n, n < N, 0)[None, :]
-    else:
-        pts = tl.load(PTS)
-    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT_K)
-    for off in range(chunk):
-        block = split * chunk + off
-        kk = k + block * BK
-        a = tl.load(
-            X + m[:, None] * K + kk[None, :], (m[:, None] < M) & (kk[None, :] < K), 0
-        )
-        mask = (kk[:, None] < K) & (n[None, :] < N)
-        q = tl.load(Q + n[None, :] * (K // 2) + kk[:, None] // 2, mask, 0)
-        code = (q >> ((kk[:, None] & 1) * 4)) & 15
-        s = _e4m3_to_f32(
-            tl.load(S + n[None, :] * (K // 16) + kk[:, None] // 16, mask, 0),
-            NATIVE_E4M3,
-        )
-        b = (_fp4(code) * _block_factor(s, pts, DIV_PTS)).to(X.dtype.element_ty)
-        acc = tl.dot(a, b, acc)
-    if ACT_SCALE and SPLIT_K == 1:
-        acc = acc * tl.load(AG + m, m < M, 0)[:, None]
-    tl.store(
-        Y + split.to(tl.int64) * M * N + m[:, None] * N + n[None, :],
-        acc,
-        (m[:, None] < M) & (n[None, :] < N),
-    )
-
-
-@triton.jit
-def _w4a16_paired(
-    X,
-    Q,
-    S,
-    PTS,
-    AG,
-    Y,
-    M,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    SPLIT: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    GROUP_M: tl.constexpr,
-    ROW_PTS: tl.constexpr = False,
-    ACT_SCALE: tl.constexpr = False,
-    DIV_PTS: tl.constexpr = False,
-):
-    pid = tl.program_id(0)
-    split = tl.program_id(1)
-    nm, nn = tl.cdiv(M, BM), tl.cdiv(N, BN)
-    first = (pid // (GROUP_M * nn)) * GROUP_M
-    gm = tl.minimum(nm - first, GROUP_M)
-    m = ((first + pid % gm) * BM + tl.arange(0, BM)).to(tl.int64)
-    n = (((pid % (GROUP_M * nn)) // gm) * BN + tl.arange(0, BN)).to(tl.int64)
-    ki = tl.arange(0, BK)
-    pi = tl.arange(0, BK // 2)
-    acc = tl.zeros((BM, BN), tl.float32)
-    if ROW_PTS:
-        pts = tl.load(PTS + n, n < N, 0)[:, None]
-    else:
-        pts = tl.load(PTS)
-    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT)
-    for off in range(chunk):
-        block = split * chunk + off
-        kk = ki + block * BK
-        pair = pi + block * (BK // 2)
-        a = tl.load(
-            X + m[:, None] * K + kk[None, :], (m[:, None] < M) & (kk[None, :] < K), 0
-        )
-        mask = (n[:, None] < N) & (pair[None, :] < K // 2)
-        q = tl.load(Q + n[:, None] * (K // 2) + pair[None, :], mask, 0)
-        packed = tl.inline_asm_elementwise(
-            "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }",
-            constraints="=r,r",
-            args=[q.to(tl.uint32)],
-            dtype=tl.uint32,
-            is_pure=True,
-            pack=1,
-        )
-        lo = (packed & 65535).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
-        hi = (packed >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
-        sf = (
-            tl.load(S + n[:, None] * (K // 16) + pair[None, :] // 8, mask, 0)
-            .to(tl.float8e4nv, bitcast=True)
-            .to(tl.float32)
-        )
-        sf = _block_factor(sf, pts, DIV_PTS)
-        w0 = (lo * sf).to(X.dtype.element_ty)
-        w1 = (hi * sf).to(X.dtype.element_ty)
-        b = tl.trans(tl.join(w0, w1).reshape((BN, BK)))
-        acc = tl.dot(a, b, acc)
-    if ACT_SCALE and SPLIT == 1:
-        acc = acc * tl.load(AG + m, m < M, 0)[:, None]
-    tl.store(
-        Y + split.to(tl.int64) * M * N + m[:, None] * N + n[None, :],
-        acc,
-        (m[:, None] < M) & (n[None, :] < N),
-    )
 
 
 @triton.autotune(
@@ -1393,7 +1285,7 @@ def _w4a16_paired(
         ]
         for st in (1, 2, 3)
     ],
-    key=["M", "N", "K", "SPLIT_K", "NATIVE", "ROW_PTS", "ACT_SCALE", "NATIVE_E4M3"],
+    key=["M", "N", "K", "SPLIT_K", "NATIVE", "ROW_PTS", "ACT_SCALE"],
     prune_configs_by={"early_config_prune": prune_nvfp4_stages},
     do_bench=autotune_do_bench,
 )
@@ -1416,51 +1308,45 @@ def _w4a16(
     NATIVE: tl.constexpr = False,
     ROW_PTS: tl.constexpr = False,
     ACT_SCALE: tl.constexpr = False,
-    NATIVE_E4M3: tl.constexpr = False,
     DIV_PTS: tl.constexpr = False,
 ):
-    if NATIVE:
-        # Only native FP4 (SM120) reaches the paired kernel: native E4M3 too.
-        _w4a16_paired(
-            X,
-            Q,
-            S,
-            PTS,
-            AG,
-            Y,
-            M,
-            N,
-            K,
-            SPLIT_K,
-            BM,
-            BN,
-            BK,
-            GROUP_M,
-            ROW_PTS,
-            ACT_SCALE,
-            DIV_PTS,
-        )
+    pid = tl.program_id(0)
+    split = tl.program_id(1)
+    nm, nn = tl.cdiv(M, BM), tl.cdiv(N, BN)
+    first = (pid // (GROUP_M * nn)) * GROUP_M
+    gm = tl.minimum(nm - first, GROUP_M)
+    m = ((first + pid % gm) * BM + tl.arange(0, BM)).to(tl.int64)
+    n = (((pid % (GROUP_M * nn)) // gm) * BN + tl.arange(0, BN)).to(tl.int64)
+    ki = tl.arange(0, BK)
+    pi = tl.arange(0, BK // 2)
+    acc = tl.zeros((BM, BN), tl.float32)
+    if ROW_PTS:
+        pts = tl.load(PTS + n, n < N, 0)[:, None]
     else:
-        _w4a16_original(
-            X,
-            Q,
-            S,
-            PTS,
-            AG,
-            Y,
-            M,
-            N,
-            K,
-            SPLIT_K,
-            BM,
-            BN,
-            BK,
-            GROUP_M,
-            ROW_PTS,
-            ACT_SCALE,
-            NATIVE_E4M3,
-            DIV_PTS,
+        pts = tl.load(PTS)
+    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT_K)
+    for off in range(chunk):
+        block = split * chunk + off
+        kk = ki + block * BK
+        pair = pi + block * (BK // 2)
+        a = tl.load(
+            X + m[:, None] * K + kk[None, :], (m[:, None] < M) & (kk[None, :] < K), 0
         )
+        mask = (n[:, None] < N) & (pair[None, :] < K // 2)
+        q = tl.load(Q + n[:, None] * (K // 2) + pair[None, :], mask, 0)
+        sb = tl.load(S + n[:, None] * (K // 16) + pair[None, :] // 8, mask, 0)
+        lo, hi = _decode_pair(q, sb, pts, NATIVE, DIV_PTS)
+        w0 = lo.to(X.dtype.element_ty)
+        w1 = hi.to(X.dtype.element_ty)
+        b = tl.trans(tl.join(w0, w1).reshape((BN, BK)))
+        acc = tl.dot(a, b, acc)
+    if ACT_SCALE and SPLIT_K == 1:
+        acc = acc * tl.load(AG + m, m < M, 0)[:, None]
+    tl.store(
+        Y + split.to(tl.int64) * M * N + m[:, None] * N + n[None, :],
+        acc,
+        (m[:, None] < M) & (n[None, :] < N),
+    )
 
 
 def _launch_w4a16_impl(
@@ -1511,7 +1397,6 @@ def _launch_w4a16_impl(
         ),
         6,
         NATIVE=_has_native_fp4_conversion(),
-        NATIVE_E4M3=_has_native_e4m3(),
         ROW_PTS=pts.numel() != 1,
         ACT_SCALE=act_scale,
         DIV_PTS=div_pts,
@@ -1551,7 +1436,10 @@ def nvfp4_bf16_gemm(
     global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """NVFP4 weight-only GEMM; FP32 activations are rounded to BF16 (the GEMV
-    keeps FP32 math), and the output is ``output_dtype`` or ``x.dtype``."""
+    keeps FP32 math), and the output is ``output_dtype`` or ``x.dtype``. With
+    ``global_scale`` (gs) the weights decode as ``e2m1 * (s / gs)``. Scale
+    bytes must be finite E4M3 (no 0x7F/0xFF), as
+    ``CudaNVFP4Tensor.from_exportable`` checks; it is not checked here."""
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_options(qdata, global_scale, output_dtype, split_k)
     launch = _launch_w4a16 if split_k < 0 else _launch_w4a16_impl
