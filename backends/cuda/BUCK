@@ -122,6 +122,7 @@ fbcode_target(
     name = "cuda_passes",
     srcs = [
         "passes/__init__.py",
+        "passes/inline_cond_scalar_constants.py",
         "passes/move_cond_predicate_to_cpu.py",
         "passes/lower_nvfp4_kv.py",
         "passes/lower_offgraph_kv.py",
