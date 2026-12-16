@@ -47,6 +47,9 @@ from executorch.backends.cuda.triton.kernels.nvfp4_output import (
     nvfp4_prefill_fp32_enabled,
     nvfp4_prefill_output_dtype,
 )
+from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _has_native_fp4_conversion as _has_native_fp4,
+)
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 
@@ -58,6 +61,83 @@ class NVFP4Policy(NamedTuple):
 
 def nvfp4_policy():
     return NVFP4Policy(nvfp4_prefill_fp32_enabled())
+
+
+@torch.library.custom_op("triton::nvfp4_gated_linear", mutates_args={})
+def nvfp4_gated_linear(
+    x: torch.Tensor, weight: torch.Tensor, fp32_prefill_output: bool
+) -> torch.Tensor:
+    """Gated projection ``silu(x @ gate.T) * (x @ up.T)`` of a CudaNVFP4Tensor.
+
+    ``weight`` rows are ``[gate; up]`` as produced by
+    ``CudaNVFP4Tensor.fuse_along_output([gate, up])`` (per-row global scales
+    in the same order), so N must be even. The arguments after ``weight`` are
+    the trace-time ``NVFP4Policy`` (callers pass ``*nvfp4_policy()``), so a
+    saved program decomposes the same under any environment. ``nvfp4``
+    weights with native FP4, M not statically <= ``NVFP4_DECODE_MAX_ROWS``
+    and BF16 (or FP32 under the FP32 prefill policy) activations run the fused
+    NVFP4 gate/up kernels; everything else runs the linear dispatch with the
+    weight's activation dtype, followed by SiLU-gating.
+
+    The weight stays an op argument until subclass decomposition: accessing a
+    parametrized NVFP4 weight's fields in a model forward makes Dynamo capture
+    anonymous constants, which cannot share GPU storage with the decode
+    method's named parameters.
+    """
+    raise TypeError("NVFP4 gated linear requires a CudaNVFP4Tensor weight")
+
+
+@nvfp4_gated_linear.register_fake
+def _fake_gated_linear(x, weight, *policy):
+    raise TypeError("NVFP4 gated linear requires a CudaNVFP4Tensor weight")
+
+
+def _fused_gate_up(flat, weight, output_dtype):
+    """Whether the fused native NVFP4 gate/up kernels serve this projection."""
+    return (
+        weight.act_dtype == "nvfp4"
+        and _has_native_fp4()
+        and not statically_known_true(flat.shape[0] <= NVFP4_DECODE_MAX_ROWS)
+        and (
+            flat.dtype == torch.bfloat16
+            or (flat.dtype == torch.float32 and output_dtype == torch.float32)
+        )
+    )
+
+
+@CudaNVFP4Tensor.implements([torch.ops.triton.nvfp4_gated_linear.default])
+def _gated_linear(func, types, args, kwargs):
+    x, weight, *fields = args
+    policy = NVFP4Policy(*fields)
+    if weight.shape[0] % 2 or x.shape[-1] != weight.shape[1]:
+        raise ValueError("NVFP4 gated linear requires even N and matching K")
+    flat = x.reshape(-1, x.shape[-1]).contiguous()
+    output_dtype = nvfp4_prefill_output_dtype(flat, policy.fp32_prefill_output)
+    shape = (*x.shape[:-1], weight.shape[0] // 2)
+    if not can_launch_triton(flat):
+        projected = _reference_linear(flat, weight, torch.float32)
+        half = projected.shape[-1] // 2
+        gate, up = projected[:, :half], projected[:, half:]
+        out = gate / (1 + torch.exp(-gate)) * up
+        return out.to(output_dtype or x.dtype).reshape(shape)
+    elif _fused_gate_up(flat, weight, output_dtype):
+        from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import (
+            nvfp4_nvfp4_gate_up,
+        )
+
+        out = nvfp4_nvfp4_gate_up(
+            flat,
+            weight.qdata,
+            weight.scale,
+            weight.per_tensor_scale,
+            weight.act_per_tensor_scale,
+            output_dtype=output_dtype,
+        )
+        return out.reshape(shape)
+    from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import nvfp4_silu_mul
+
+    projected = _nvfp4_linear(flat, weight, policy, fp32_output=True)
+    return nvfp4_silu_mul(projected, output_dtype or x.dtype).reshape(shape)
 
 
 def _weight_rows(w, rows):
@@ -95,8 +175,10 @@ def _reference_linear(flat, w, dtype):
     return out.to(dtype)
 
 
-def _nvfp4_linear(flat, w, policy):
-    """``flat @ w.T`` with ``w``'s activation dtype on CUDA or fake tensors."""
+def _nvfp4_linear(flat, w, policy, fp32_output=False):
+    """``flat @ w.T`` with ``w``'s activation dtype on CUDA or fake tensors.
+    ``fp32_output`` returns the FP32 result unrounded (gated linears round
+    once, after SiLU-gating); routes are chosen as without it."""
     from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
         nvfp4_bf16_decode,
         nvfp4_bf16_gemm,
@@ -108,16 +190,17 @@ def _nvfp4_linear(flat, w, policy):
     weight = (w.qdata, w.scale, w.per_tensor_scale)
     gs = w.global_scale
     output_dtype = nvfp4_prefill_output_dtype(flat, policy.fp32_prefill_output)
+    result_dtype = torch.float32 if fp32_output else output_dtype
     act = flat if nvfp4 or flat.dtype != torch.float32 else flat.to(torch.bfloat16)
-    if act is not flat and output_dtype is None:
+    if act is not flat and result_dtype is None:
         # The result dtype follows the FP32 input, not the BF16 operands: the
         # kernels store FP32, since widening a BF16 store cannot restore it.
-        output_dtype = torch.float32
+        result_dtype = torch.float32
     if statically_known_true(flat.shape[0] <= NVFP4_DECODE_MAX_ROWS):
         decode = {
             "unit_scale": w.unit_scale,
             "global_scale": gs,
-            "output_dtype": output_dtype,
+            "output_dtype": result_dtype,
         }
         if nvfp4:
             out = nvfp4_nvfp4_decode(act, *weight, w.act_per_tensor_scale, **decode)
@@ -128,12 +211,12 @@ def _nvfp4_linear(flat, w, policy):
             act,
             *weight,
             w.act_per_tensor_scale,
-            output_dtype=output_dtype,
+            output_dtype=result_dtype,
             global_scale=gs,
         )
     else:
-        out = nvfp4_bf16_gemm(act, *weight, output_dtype=output_dtype, global_scale=gs)
-    return out.to(output_dtype or flat.dtype)
+        out = nvfp4_bf16_gemm(act, *weight, output_dtype=result_dtype, global_scale=gs)
+    return out.to(result_dtype or flat.dtype)
 
 
 @CudaNVFP4Tensor.implements([torch.ops.aten.linear.default])
