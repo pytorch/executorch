@@ -1067,6 +1067,20 @@ class ServingChat:
             if entered:
                 await lease.__aexit__(None, None, None)
 
+    def _reject_unsupported_images(self, prompt_input: PromptInput) -> None:
+        # False means unsupported; an older worker may omit the capability.
+        if (
+            getattr(self._runtime, "supports_image", None) is False
+            and prompt_input.segments is not None
+            and any("image" in segment for segment in prompt_input.segments)
+        ):
+            raise APIError(
+                400,
+                "The worker does not support image inputs.",
+                "invalid_request_error",
+                "unsupported_parameter",
+            )
+
     async def _create(
         self,
         req: ChatCompletionRequest,
@@ -1097,6 +1111,7 @@ class ServingChat:
             tools=template_tools,
             template_kwargs=template_kwargs,
         )
+        self._reject_unsupported_images(prompt_input)
         # Pre-flight context check against the tokens the worker will actually
         # assemble: for segments that is sum(len(ids)) + tokenized text, not the
         # rendered string, so a near-limit prompt agrees with the worker rather

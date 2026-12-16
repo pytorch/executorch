@@ -192,11 +192,22 @@ if [[ "${component}" == ggml* ]]; then
   if [[ "${component}" == "ggml-cpu" ]]; then
     device=cpu
     python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"
-    # native_batching_test skips without a package, so export one and fail if any
-    # case still skips.
+    # native_batching_test skips without its packages, so export them and fail if
+    # any case still skips.
     toy_package="${PWD}/${build_dir}/native_batching_toy.ptn"
     python backends/native/test/llm/batching/export_toy_llm.py "${toy_package}"
+    multimodal_toy="${PWD}/${build_dir}/native_batching_toy_multimodal.ptn"
+    python backends/native/test/llm/batching/export_toy_llm.py \
+      "${multimodal_toy}" --multimodal
+    bound_toys=()
+    for tokens in 129 130 256; do
+      bound_toys+=("${PWD}/${build_dir}/native_batching_toy_multimodal_${tokens}.ptn")
+      python backends/native/test/llm/batching/export_toy_llm.py \
+        "${bound_toys[-1]}" --multimodal --max_seq_length "${tokens}"
+    done
     ET_NATIVE_BATCHING_PTN="${toy_package}" \
+      ET_NATIVE_BATCHING_MULTIMODAL_PTN="${multimodal_toy}" \
+      ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS="$(IFS=:; echo "${bound_toys[*]}")" \
       "${build_dir}/backends/native/test/native_batching_test" \
       | tee "${build_dir}/native_batching_test.log"
     if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
@@ -206,6 +217,31 @@ if [[ "${component}" == ggml* ]]; then
     NATIVE_WHISPER_RUNNER="${PWD}/${build_dir}/backends/native/examples/audio/run_whisper_ggml_cpu" \
       python -m pytest \
       backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
+    # The image encoder tests skip without the Transformers Native pins, which
+    # this job installs, so fail if any case skips but those that need the
+    # Buck-built PTN runner or export binary.
+    python -m pytest -v -rs \
+      extension/llm/export/image_encoder/test/test_image_encoder.py \
+      backends/native/test/test_gguf_mmproj.py \
+      backends/native/test/test_export_image_encoder.py |
+      tee "${build_dir}/image_encoder.log"
+    image_encoder_skips=(
+      ExportImageEncoderTest::test_packaged_cli_help_starts
+      ExportImageEncoderTest::test_cli_ptn_runs_like_hf
+      ExportImageEncoderTest::test_packed_mmproj_ptn_matches_dequantized_hf_control
+      ExportImageEncoderTest::test_packed_mmproj_default_matches_analytic_projected_rows
+      ExportImageEncoderTest::test_packed_mmproj_default_tracks_the_dequantized_hf_control
+      ExportImageEncoderTest::test_float_mmproj_ptn_runs_on_cpu_with_shape_changes
+    )
+    skipped="$(grep -oE '::[A-Za-z0-9_]+::[A-Za-z0-9_]+ SKIPPED' \
+      "${build_dir}/image_encoder.log" | sed -E 's/^:://; s/ SKIPPED$//' |
+      sort -u || true)"
+    unexpected="$(grep -vxF -f <(printf '%s\n' "${image_encoder_skips[@]}") \
+      <<<"${skipped}" || true)"
+    if [[ -n "${unexpected}" ]]; then
+      echo "the image encoder tests skipped: ${unexpected//$'\n'/ }" >&2
+      exit 1
+    fi
   fi
   if [[ "${component}" == "ggml-dl" ]]; then
     device=cpu
@@ -213,7 +249,19 @@ if [[ "${component}" == ggml* ]]; then
     module_dir="${PWD}/${build_dir}/backends/native/runtime/engine/ggml/ggml/backends"
     toy_package="${PWD}/${build_dir}/native_batching_toy.ptn"
     python backends/native/test/llm/batching/export_toy_llm.py "${toy_package}"
-    ET_NATIVE_BATCHING_PTN="${toy_package}" "${module_dir}/native_batching_test" 2>&1 \
+    multimodal_toy="${PWD}/${build_dir}/native_batching_toy_multimodal.ptn"
+    python backends/native/test/llm/batching/export_toy_llm.py \
+      "${multimodal_toy}" --multimodal
+    bound_toys=()
+    for tokens in 129 130 256; do
+      bound_toys+=("${PWD}/${build_dir}/native_batching_toy_multimodal_${tokens}.ptn")
+      python backends/native/test/llm/batching/export_toy_llm.py \
+        "${bound_toys[-1]}" --multimodal --max_seq_length "${tokens}"
+    done
+    ET_NATIVE_BATCHING_PTN="${toy_package}" \
+      ET_NATIVE_BATCHING_MULTIMODAL_PTN="${multimodal_toy}" \
+      ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS="$(IFS=:; echo "${bound_toys[*]}")" \
+      "${module_dir}/native_batching_test" 2>&1 \
       | tee "${build_dir}/native_batching_test.log"
     if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
       echo "native_batching_test skipped a case" >&2
@@ -296,6 +344,9 @@ if [[ "${component}" == ggml* ]]; then
       export ET_NATIVE_DFLASH_FIXTURES="${PWD}/${build_dir}/dflash_fixtures"
       python backends/native/test/llm/dflash/export_dflash_fixtures.py \
         "${ET_NATIVE_DFLASH_FIXTURES}"
+      export ET_NATIVE_VISION_FIXTURE="${PWD}/${build_dir}/vision_fixture.ptn"
+      python backends/native/test/export_muse_glimmer_vision_fixture.py \
+        "${ET_NATIVE_VISION_FIXTURE}"
       worker="${mg_dir}/muse_glimmer_batching_worker"
       # The cases that need a worker built without logging skip.
       startup_skips=(
