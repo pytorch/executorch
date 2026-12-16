@@ -4049,6 +4049,127 @@ InstalledCache install_cell_cache(
       kv::kind::kBatchedCell);
 }
 
+struct DecoderCacheLayer {
+  int64_t id;
+  int64_t dim;
+  int64_t query_heads = kOffGraphHeads;
+  int64_t extra_tokens = 0;
+};
+
+void add_decoder_cache_method(
+    TestProgram& program,
+    const std::string& name,
+    const std::vector<DecoderCacheLayer>& layers,
+    int64_t tokens,
+    int64_t queries,
+    const char* op = "torch.ops.kvcache.update_and_attend.default",
+    int64_t position_columns = 1) {
+  program.input("position", fbs::ScalarType::LONG, {tokens, position_columns});
+  std::string output = "position";
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const auto [layer, dim, heads, extra] = layers[i];
+    const auto suffix = std::to_string(i);
+    const auto q = "q" + suffix;
+    const auto k = "k" + suffix;
+    const auto v = "v" + suffix;
+    program.input(q, fbs::ScalarType::FLOAT, {1, heads, queries + extra, dim});
+    program.input(
+        k, fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens + extra, dim});
+    program.input(
+        v, fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens + extra, dim});
+    output = "attention" + suffix;
+    program.call(
+        output,
+        op,
+        {{"q", q},
+         {"k", k},
+         {"v", v},
+         {"position", std::string("position")},
+         {"layer_id", layer},
+         {"scale", 1.0 / std::sqrt(static_cast<double>(dim))}},
+        fbs::ScalarType::FLOAT,
+        {1, heads, queries + extra, dim});
+  }
+  program.end_method(name, output);
+}
+
+TEST(GgmlEngineTest, ExplicitDecoderCacheValidatesBothMethodsAtStartup) {
+  const DecoderCacheLayer first{0, kOffGraphDim};
+  const DecoderCacheLayer second{1, kOffGraphDim, 2 * kOffGraphHeads};
+  auto host = GgmlEngineHost::create();
+  InstalledCache cache = install_cell_cache(32, 4, ScalarType::Half, {0, 8});
+  const auto create = [&](const std::vector<DecoderCacheLayer>& layers,
+                          int64_t queries = 3) {
+    TestProgram program;
+    add_decoder_cache_method(program, "forward", {first, second}, 1, 1);
+    add_decoder_cache_method(program, "text_decoder", layers, 3, queries);
+    return make_context(*host, program.finish_program(), cache.options);
+  };
+  auto valid = create({first, second});
+  EXPECT_NO_THROW(valid->compile("text_decoder"));
+  EXPECT_NO_THROW(valid->compile("forward"));
+
+  const auto rejects = [&](const std::vector<DecoderCacheLayer>& layers,
+                           std::string_view reason,
+                           int64_t queries = 3) {
+    try {
+      static_cast<void>(create(layers, queries));
+      ADD_FAILURE() << "accepted incompatible decoder cache geometry";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(
+          std::string_view(error.what()).find(reason), std::string_view::npos)
+          << error.what();
+    }
+  };
+  rejects({first}, "missing layer_id 1");
+  rejects({first, first}, "duplicate layer_id 0");
+  rejects({first, {2, kOffGraphDim}}, "layer_id 2 is outside the pool");
+  rejects(
+      {first, {1, 2 * kOffGraphDim}},
+      "K/V head dimension disagrees with the cache pool at layer 1");
+  rejects(
+      {{1, kOffGraphDim}, {0, kOffGraphDim, 2 * kOffGraphHeads}},
+      "Q/K/V layout differs from forward at layer 0");
+  rejects({first, second}, "query and K/V write row bounds must match", 2);
+  rejects(
+      {first, {1, kOffGraphDim, 2 * kOffGraphHeads, 1}},
+      "layers must advance the same rows");
+}
+
+TEST(GgmlEngineTest, ExplicitDecoderCacheValidatesNamedMethodsInIsolation) {
+  constexpr char kUnprefixed[] = "kvcache.update_and_attend.default";
+  const DecoderCacheLayer first{0, kOffGraphDim};
+  auto host = GgmlEngineHost::create();
+  auto cache = install_cell_cache(32, 4, ScalarType::Half, {0, 8});
+  const auto rejects = [&](const char* method,
+                           const char* op,
+                           const EngineContextOptions& options,
+                           std::string_view reason,
+                           int64_t columns = 1) {
+    TestProgram program;
+    add_decoder_cache_method(program, method, {first}, 3, 3, op, columns);
+    try {
+      static_cast<void>(make_context(*host, program.finish_program(), options));
+      ADD_FAILURE() << "accepted invalid explicit method: " << method;
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(
+          std::string_view(error.what()).find(reason), std::string_view::npos)
+          << error.what();
+    }
+  };
+  rejects("token_embedding", kUnprefixed, {}, "must not advance KV");
+  rejects("text_decoder", kUnprefixed, {}, "need a shared KV cache");
+  rejects("text_decoder", kUnprefixed, cache.options, "missing layer_id 1");
+
+  auto single = install_cell_cache(32, 4);
+  rejects(
+      "text_decoder", kUnprefixed, single.options, "one index per K/V row", 2);
+  TestProgram program;
+  add_decoder_cache_method(program, "text_decoder", {first}, 3, 3, kUnprefixed);
+  auto context = make_context(*host, program.finish_program(), single.options);
+  EXPECT_NO_THROW(context->compile("text_decoder"));
+}
+
 // Two sequences prefill separately, then decode together in one forward,
 // across graph caching modes and both storage types. Storage starts at one
 // row, so it regrows as the cells fill.
