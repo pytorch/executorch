@@ -84,6 +84,30 @@ class TestPrelu(unittest.TestCase):
         inputs = (torch.randn(1, 5, 3, 2),)
         self._test_prelu(module, inputs)
 
+    def test_fp32_prelu_unsupported_rank(self):
+        """
+        XNNPACK PReLU is lowered in NHWC, so it needs a 4D input. Other ranks are
+        decomposed.
+        """
+        modules = {
+            "2d": (torch.nn.Linear(4, 5), (2, 4)),
+            "3d": (torch.nn.Conv1d(4, 5, 1), (2, 4, 3)),
+            "5d": (torch.nn.Identity(), (2, 5, 3, 2, 2)),
+        }
+        for name, (module, shape) in modules.items():
+            with self.subTest(name):
+                inputs = (torch.randn(shape),)
+                (
+                    Tester(torch.nn.Sequential(module, self.PReLU()), inputs)
+                    .export()
+                    .check_count({"torch.ops.aten.prelu.default": 1})
+                    .to_edge_transform_and_lower()
+                    .check(["executorch_exir_dialects_edge__ops_aten_where_self"])
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs()
+                )
+
     def test_fp32_prelu_file_load(self):
         """
         Make sure that PreLU doesn't free its weight buffer after load. It's a weird

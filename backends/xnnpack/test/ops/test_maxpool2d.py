@@ -188,6 +188,22 @@ class TestMaxPool2d(unittest.TestCase):
             .run_method_and_compare_outputs()
         )
 
+    def test_fp32_maxpool2d_unsupported_unbatched(self):
+        """
+        XNNPACK MaxPool2d requires a 4D input.
+        """
+        inputs = (torch.randn(3, 24, 24),)
+        (
+            Tester(self.MaxPool2d(), inputs)
+            .export()
+            .check_count({"torch.ops.aten.max_pool2d.default": 1})
+            .to_edge_transform_and_lower()
+            .check_not(["torch.ops.higher_order.executorch_call_delegate"])
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
+
     def test_fp32_maxpool2d_default_stride(self):
         """
         stride defaults to kernel_size when omitted, and is absent from node.args.

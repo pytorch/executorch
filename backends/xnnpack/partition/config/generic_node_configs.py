@@ -287,6 +287,10 @@ class AvgPoolingConfig(GenericNodePartitionerConfig):
         if not self.check_common_constraints(node, ep):
             return False
 
+        if node.all_input_nodes[0].meta["val"].dim() != 4:
+            why(node, reason="only 4D inputs are supported")
+            return False
+
         args = node.args
 
         ceil_mode = False  # default is False
@@ -534,6 +538,10 @@ class MaxPool2dConfig(GenericNodePartitionerConfig):
         XNNPACK's maxpool2d does not support ceil mode and requires stride <= kernel_size
         """
         if not self.check_common_constraints(node, ep):
+            return False
+
+        if node.all_input_nodes[0].meta["val"].dim() != 4:
+            why(node, reason="only 4D inputs are supported")
             return False
 
         kernel_size, stride, _, _ = normalize_pool2d_args(node, has_dilation=True)

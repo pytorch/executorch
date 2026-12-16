@@ -200,6 +200,10 @@ class PreluConfig(XNNPartitionerConfig):
         if not self.check_common_constraints(node, ep):
             return False
 
+        if node.all_input_nodes[0].meta["val"].dim() != 4:
+            why(node, reason="only 4D inputs are supported")
+            return False
+
         weight = node.all_input_nodes[1]
         is_param = is_param_node(ep, weight)
         if not is_param:

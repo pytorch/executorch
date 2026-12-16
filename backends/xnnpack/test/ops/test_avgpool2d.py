@@ -65,6 +65,22 @@ class TestAvgPool2d(unittest.TestCase):
             .check_not(["torch.ops.higher_order.executorch_call_delegate"])
         )
 
+    def test_fp32_avgpool2d_unbatched_unsupported(self):
+        """
+        The XNNPACK backend requires a 4D input.
+        """
+        inputs = (torch.randn(1, 10, 10),)
+        (
+            Tester(self.AvgPool2d(), inputs)
+            .export()
+            .check_count({"torch.ops.aten.avg_pool2d.default": 1})
+            .to_edge_transform_and_lower()
+            .check_not(["torch.ops.higher_order.executorch_call_delegate"])
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
+
     def test_fp32_avgpool2d_count_include_pad_unsupported(self):
         """
         The XNNPACK backend does not support count_include_pad=True with
