@@ -1131,6 +1131,7 @@ def define_common_targets(is_fbcode = False):
 
     python_unittest_remote_gpu(
         name = "test_nvfp4_soft_decode",
+        env = {"EXECUTORCH_CUDA_EXHAUSTIVE_TESTS": "1"},
         srcs = [
             "test_nvfp4_soft_decode.py",
         ],
