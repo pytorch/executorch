@@ -19,6 +19,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -60,6 +61,17 @@ struct NativeExecutor::State {
   std::unique_ptr<EngineContext> context;
   std::unique_ptr<EngineExecutable> executable;
   std::optional<bool> initialization_result;
+  std::unique_ptr<EngineExecutable> prepared_executable;
+  std::optional<NativePreparedPrefill> prepared_prefill;
+  bool prepare_decoder_embeddings = false;
+  // The width of the rows text_decoder reads.
+  int64_t embedding_width = 0;
+  std::unique_ptr<EngineExecutable> decoder_embeddings;
+  size_t decoder_embedding_width = 0;
+  // The prepared method's slots are found by name; the raw method's too once
+  // the package declares the methods, and by position otherwise.
+  NativeInputSlots raw_input_slots;
+  NativeInputSlots prepared_input_slots;
   std::vector<std::string> tap_names;
   std::vector<int64_t> tap_widths;
   size_t tap_row_elements = 0;
@@ -76,8 +88,11 @@ struct NativeExecutor::State {
   std::vector<float> decode_logits;
 
   std::shared_ptr<NativeTapRows> make_taps(size_t rows);
+  bool prepare_text_decoder(const Annotations& annotations);
+  bool prepare_token_embedding(int64_t width);
   bool forward(
       EngineExecutable& exec,
+      const NativeInputSlots& input_slots,
       const batching::util::PackedStep& step,
       int off,
       int n,
@@ -108,6 +123,21 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     state->method = config.method;
     state->tap_names = std::move(config.tap_names);
     state->taps_on_host = config.taps_on_host;
+    state->prepared_prefill = std::move(config.prepared_prefill);
+    if (state->prepared_prefill &&
+        (!state->prepared_prefill->accepts ||
+         !state->prepared_prefill->bind_slice)) {
+      ET_LOG(
+          Error,
+          "NativeExecutor: a prepared prefill needs accepts and bind_slice");
+      return Error::InvalidArgument;
+    }
+    state->prepare_decoder_embeddings = config.prepare_decoder_embeddings;
+    if (state->prepare_decoder_embeddings && !state->prepared_prefill) {
+      ET_LOG(
+          Error, "NativeExecutor: decoder embeddings need a prepared prefill");
+      return Error::InvalidArgument;
+    }
     state->package =
         std::make_shared<const Package>(Package::load(config.model_path));
     const ByteSpan bytes = state->package->program_bytes();
@@ -275,9 +305,10 @@ bool NativeExecutor::initialize() {
     MethodRewrite rewrite;
     const Method& method = state_->program->get_method(state_->method);
     std::optional<Annotations> annotations;
-    if (!state_->tap_names.empty()) {
+    if (!state_->tap_names.empty() || state_->prepared_prefill) {
       annotations.emplace(*state_->package, "llm", kLlmAnnotationsVersion);
     }
+    // Taps and prepared prefills, its only callers, load the annotations.
     const auto activation = [&](const std::string& name) {
       const auto value = annotations->resolve(method, name);
       if (!value.data_key.empty()) {
@@ -297,6 +328,14 @@ bool NativeExecutor::initialize() {
     }
     if (state_->executable->num_inputs() != 3 ||
         state_->executable->num_outputs() != 1 + rewrite.taps.size()) {
+      ET_LOG(
+          Error,
+          "NativeExecutor: %s takes %zu inputs and returns %zu outputs, not 3 "
+          "and %zu",
+          state_->method.c_str(),
+          state_->executable->num_inputs(),
+          state_->executable->num_outputs(),
+          1 + rewrite.taps.size());
       return false;
     }
     for (size_t i = 0; i < rewrite.taps.size(); ++i) {
@@ -304,10 +343,18 @@ bool NativeExecutor::initialize() {
       if (shape.empty() || shape.back() <= 0 ||
           static_cast<size_t>(shape.back()) >
               std::numeric_limits<int64_t>::max() - state_->tap_row_elements) {
+        ET_LOG(
+            Error,
+            "NativeExecutor: tap %s has no usable row width",
+            state_->tap_names[i].c_str());
         return false;
       }
       state_->tap_widths.push_back(shape.back());
       state_->tap_row_elements += static_cast<size_t>(shape.back());
+      // The device rows buffer is Float; the host path converts on read.
+      if (state_->executable->output_dtype(i + 1) != ScalarType::Float) {
+        state_->taps_on_host = true;
+      }
     }
     if (!state_->tap_widths.empty() && !state_->taps_on_host) {
       try {
@@ -319,6 +366,17 @@ bool NativeExecutor::initialize() {
       } catch (const std::runtime_error&) {
         state_->taps_on_host = true;
       }
+    }
+    if (state_->prepared_prefill &&
+        !state_->prepare_text_decoder(*annotations)) {
+      return false;
+    }
+    if (state_->prepare_decoder_embeddings &&
+        !state_->prepare_token_embedding(state_->embedding_width)) {
+      return false;
+    }
+    if (state_->prepared_prefill && state_->prepared_prefill->initialize) {
+      state_->prepared_prefill->initialize(*state_->host);
     }
     state_->initialization_result = true;
     return true;
@@ -334,6 +392,44 @@ bool NativeExecutor::initialize() {
     }
     return false;
   }
+}
+
+bool NativeExecutor::read_decoder_embeddings(
+    executorch::runtime::Span<const batching::Token> tokens,
+    executorch::runtime::Span<float> destination) {
+  auto* executable = state_->decoder_embeddings.get();
+  const size_t width = state_->decoder_embedding_width;
+  const size_t rows = tokens.size();
+  if (!state_->initialization_result.value_or(false) || !executable ||
+      rows == 0 || rows > preferred_batch_tokens() ||
+      // destination.size() == rows * width, without the overflow.
+      destination.size() / rows != width || destination.size() % rows != 0) {
+    return false;
+  }
+  std::vector<int64_t> ids;
+  ids.reserve(rows);
+  for (auto token : tokens) {
+    if (token >= static_cast<uint64_t>(state_->vocab_size)) {
+      return false;
+    }
+    ids.push_back(static_cast<int64_t>(token));
+  }
+  try {
+    executable->resize_input(0, {1, static_cast<int64_t>(rows)});
+    executable->set_input(0, ids.data(), rows, ScalarType::Long);
+    executable->execute();
+    if (executable->output_sizes(0) !=
+        std::vector<int64_t>{
+            1, static_cast<int64_t>(rows), static_cast<int64_t>(width)}) {
+      return false;
+    }
+    executable->get_output(
+        0, destination.data(), destination.size(), ScalarType::Float);
+  } catch (const std::exception& e) {
+    ET_LOG(Error, "NativeExecutor: token_embedding failed: %s", e.what());
+    return false;
+  }
+  return true;
 }
 
 size_t NativeExecutor::preferred_batch_tokens() const {
@@ -361,6 +457,11 @@ void NativeExecutor::set_sampling(
   state_->sessions->set_sampling(session, params, seed);
 }
 
+bool NativeExecutor::accepts(const batching::PreparedInput& input) const {
+  return state_->initialization_result.value_or(false) &&
+      state_->prepared_executable && state_->prepared_prefill->accepts(input);
+}
+
 batching::Executor& NativeExecutor::executor() {
   return *this;
 }
@@ -369,9 +470,15 @@ bool NativeExecutor::check(
     const batching::BatchInput& batch,
     spec::TargetPlan& plan) const {
   try {
+    for (const auto& input : batch.inputs) {
+      const auto* prepared =
+          std::get_if<batching::PreparedInputPtr>(&input.payload);
+      if (prepared && (!*prepared || !accepts(**prepared))) {
+        return false;
+      }
+    }
     batching::util::SessionPlan checked;
-    const auto checked_step = state_->sessions->check(batch, checked);
-    if (!checked_step.ok() || checked_step->prepared) {
+    if (!state_->sessions->check(batch, checked).ok()) {
       return false;
     }
     plan = {std::move(checked.rewinds), std::move(checked.expected_positions)};
@@ -415,6 +522,10 @@ const float* NativeExecutor::decode_logits_data() const {
   return state_->decode_logits.data();
 }
 
+const EngineContext& NativeExecutor::engine_context() const {
+  return *state_->context;
+}
+
 EngineHost& NativeExecutor::engine_host() const {
   return *state_->host;
 }
@@ -454,6 +565,194 @@ SharedConstantCandidates NativeExecutor::export_constants(
   return candidates;
 }
 
+namespace {
+
+bool is_floating(ScalarType type) {
+  return type == ScalarType::Float || type == ScalarType::Half ||
+      type == ScalarType::BFloat16;
+}
+
+// The metadata of `method`'s input named `name`, or nullptr.
+const TensorMeta* input_meta(const Method& method, std::string_view name) {
+  for (const ValueId id : method.graph.input_ids) {
+    const Value& value = method.graph.value(id);
+    if (value.name == name && value.is_tensor()) {
+      return &value.tensor_meta();
+    }
+  }
+  return nullptr;
+}
+
+// The most rows one call of `method` takes: the T of its [1, T, H]
+// inputs_embeds bound, or 0 without one.
+int64_t embedding_rows_bound(const Method& method) {
+  const TensorMeta* meta = input_meta(method, "inputs_embeds");
+  return meta != nullptr && meta->sizes.size() == 3 ? meta->sizes[1] : 0;
+}
+
+// The metadata of `method`'s one user output, or nullptr.
+const TensorMeta* user_output_meta(const Method& method) {
+  const TensorMeta* found = nullptr;
+  for (size_t i = 0; i < method.output_specs.size(); ++i) {
+    if (method.output_specs[i].kind != OutputKind::UserOutput) {
+      continue;
+    }
+    if (found != nullptr) {
+      return nullptr;
+    }
+    found = &method.graph.value(method.graph.output_ids[i]).tensor_meta();
+  }
+  return found;
+}
+
+bool refuse(const std::string& why) {
+  ET_LOG(Error, "NativeExecutor: %s", why.c_str());
+  return false;
+}
+
+} // namespace
+
+// The methods a package with media support adds beside `forward`, declared in
+// its llm annotations (ET's multimodal method names): token ids to the rows the
+// decoder reads, and those rows, a prompt's text and media rows spliced in
+// order, to logits over the same off-graph cache.
+// Compiles text_decoder, with forward's taps, for prepared prefills, after
+// checking the package declares token_embedding and text_decoder and that
+// the rows token_embedding returns are the rows text_decoder reads.
+bool NativeExecutor::State::prepare_text_decoder(
+    const Annotations& annotations) {
+  const std::vector<std::string> names = program->method_names();
+  for (const char* name :
+       {method.c_str(), llm::kTokenEmbeddingMethod, llm::kTextModelMethod}) {
+    if (!annotations.has_method(name) ||
+        std::ranges::find(names, name) == names.end()) {
+      return refuse(
+          std::string("the package declares no ") + name +
+          " method; export it with --embeddings_methods on");
+    }
+  }
+  const Method& embedding = program->get_method(llm::kTokenEmbeddingMethod);
+  const Method& decoder = program->get_method(llm::kTextModelMethod);
+  const TensorMeta* ids = input_meta(embedding, "input_ids");
+  const TensorMeta* produced = user_output_meta(embedding);
+  const TensorMeta* rows = input_meta(decoder, "inputs_embeds");
+  if (embedding.graph.input_ids.size() != 1 || ids == nullptr ||
+      ids->dtype != ScalarType::Long || ids->sizes.size() != 2 ||
+      ids->sizes[0] != 1) {
+    return refuse("token_embedding must take input_ids, int64 [1, T]");
+  }
+  if (rows == nullptr || rows->sizes.size() != 3 || rows->sizes[0] != 1 ||
+      rows->sizes[2] <= 0 || !is_floating(rows->dtype)) {
+    return refuse("text_decoder must take inputs_embeds, floating [1, T, H]");
+  }
+  if (produced == nullptr || produced->sizes.size() != 3 ||
+      produced->sizes[0] != 1 || produced->sizes[2] != rows->sizes[2] ||
+      produced->dtype != rows->dtype) {
+    return refuse(
+        "token_embedding's rows are not the [1, T, " +
+        std::to_string(rows->sizes[2]) +
+        "] rows of text_decoder's inputs_embeds dtype");
+  }
+  MethodRewrite rewrite;
+  for (const auto& name : tap_names) {
+    AnnotatedValue value;
+    try {
+      value = annotations.resolve(decoder, name);
+    } catch (const std::exception& error) {
+      return refuse("tap " + name + " on text_decoder: " + error.what());
+    }
+    if (!value.data_key.empty() ||
+        std::ranges::find(decoder.graph.input_ids, value.value_id) !=
+            decoder.graph.input_ids.end()) {
+      return refuse(
+          "tap " + name + " names text_decoder's " +
+          (value.data_key.empty() ? "input" : "constant") +
+          ", not a value it computes");
+    }
+    rewrite.taps.push_back(decoder.graph.value(value.value_id).name);
+  }
+  auto prepared = context->prepare(llm::kTextModelMethod, rewrite);
+  const auto slots = native_input_slots(prepared.signature);
+  if (!slots || !slots->embeddings) {
+    return refuse("text_decoder must take inputs_embeds");
+  }
+  if (prepared_prefill->validate &&
+      !prepared_prefill->validate(*prepared.executable, *slots->embeddings)) {
+    return refuse(
+        "the prepared prefill cannot bind text_decoder's inputs_embeds");
+  }
+  if (prepared.executable->num_outputs() != 1 + rewrite.taps.size()) {
+    return refuse("text_decoder returns more than its logits and taps");
+  }
+  if (embedding_rows_bound(decoder) < max_step_tokens) {
+    return refuse(
+        "text_decoder takes fewer rows a call than forward's " +
+        std::to_string(max_step_tokens));
+  }
+  // forward binds its inputs by name too, once a package declares the methods.
+  const Method& raw = program->get_method(method);
+  std::vector<std::string> forward_inputs(raw.graph.input_ids.size());
+  std::transform(
+      raw.graph.input_ids.begin(),
+      raw.graph.input_ids.end(),
+      forward_inputs.begin(),
+      [&](ValueId id) { return raw.graph.value(id).name; });
+  const auto forward_slots =
+      native_input_slots({std::move(forward_inputs), {}});
+  if (!forward_slots || !forward_slots->tokens) {
+    return refuse(
+        method + " must take input_ids, cache_position and logits_to_keep");
+  }
+  const auto logits = prepared.executable->output_sizes(0);
+  if (logits.empty() || logits.back() != vocab_size ||
+      prepared.executable->output_dtype(0) != executable->output_dtype(0)) {
+    return refuse(
+        "text_decoder's logits are not forward's " +
+        std::to_string(vocab_size) + " columns");
+  }
+  for (size_t i = 0; i < tap_names.size(); ++i) {
+    if (prepared.executable->output_sizes(i + 1) !=
+            executable->output_sizes(i + 1) ||
+        prepared.executable->output_dtype(i + 1) !=
+            executable->output_dtype(i + 1)) {
+      return refuse(
+          "text_decoder returns tap " + tap_names[i] +
+          " in another shape or dtype than forward");
+    }
+  }
+  prepared_executable = std::move(prepared.executable);
+  prepared_input_slots = *slots;
+  raw_input_slots = *forward_slots;
+  embedding_width = rows->sizes[2];
+  return true;
+}
+
+// Compiles token_embedding for read_decoder_embeddings: token ids [1, T] to
+// floating rows [1, T, width], for any step's rows.
+bool NativeExecutor::State::prepare_token_embedding(int64_t width) {
+  auto compiled = context->compile(llm::kTokenEmbeddingMethod);
+  if (compiled->num_inputs() != 1 || compiled->num_outputs() != 1) {
+    return refuse("token_embedding must take input_ids and return its rows");
+  }
+  const auto ids = compiled->input_sizes(0);
+  if (compiled->input_dtype(0) != ScalarType::Long || ids.size() != 2 ||
+      ids[0] != 1 || ids[1] < max_step_tokens) {
+    return refuse(
+        "token_embedding must take input_ids, int64 [1, T] with T up to " +
+        std::to_string(max_step_tokens));
+  }
+  const auto produced = compiled->output_sizes(0);
+  if (produced.size() != 3 || produced[0] != 1 || produced[1] != ids[1] ||
+      produced[2] != width || !is_floating(compiled->output_dtype(0))) {
+    return refuse(
+        "token_embedding must return floating [1, T, " + std::to_string(width) +
+        "] rows, text_decoder's inputs_embeds width");
+  }
+  decoder_embedding_width = static_cast<size_t>(width);
+  decoder_embeddings = std::move(compiled);
+  return true;
+}
+
 std::shared_ptr<NativeTapRows> NativeExecutor::State::make_taps(size_t rows) {
   if (tap_widths.empty() || rows == 0) {
     return {};
@@ -462,6 +761,12 @@ std::shared_ptr<NativeTapRows> NativeExecutor::State::make_taps(size_t rows) {
   taps->rows_ = rows;
   taps->row_elements_ = tap_row_elements;
   if (!taps_on_host && rows > tap_capacity) {
+    // Executables keep the rows buffer they last wrote until bound again.
+    for (auto* exec : {executable.get(), prepared_executable.get()}) {
+      for (size_t i = 0; exec != nullptr && i < tap_widths.size(); ++i) {
+        exec->write_output_rows(i + 1, nullptr, 0, 0);
+      }
+    }
     tap_buffer = host->create_rows_buffer(
         ScalarType::Float, static_cast<int64_t>(rows), tap_row_elements);
     tap_capacity = rows;
@@ -474,6 +779,41 @@ std::shared_ptr<NativeTapRows> NativeExecutor::State::make_taps(size_t rows) {
     taps->host_rows_.resize(rows * tap_row_elements);
   }
   return taps;
+}
+
+std::optional<NativeInputSlots> native_input_slots(
+    const PreparedSignature& signature) {
+  NativeInputSlots out{.tokens = std::nullopt};
+  std::optional<size_t> positions;
+  std::optional<size_t> selector;
+  for (size_t i = 0; i < signature.inputs.size(); ++i) {
+    const std::string& name = signature.inputs[i];
+    std::optional<size_t>* slot = name == "input_ids" ? &out.tokens
+        : name == "inputs_embeds"                     ? &out.embeddings
+        : name == "cache_position"                    ? &positions
+        : name == "logits_to_keep"                    ? &selector
+                                                      : nullptr;
+    if (slot == nullptr || slot->has_value()) {
+      ET_LOG(
+          Error,
+          "NativeExecutor: decoder input '%s' is %s",
+          name.c_str(),
+          slot == nullptr ? "unknown" : "repeated");
+      return std::nullopt;
+    }
+    *slot = i;
+  }
+  if (!positions || !selector ||
+      out.tokens.has_value() == out.embeddings.has_value()) {
+    ET_LOG(
+        Error,
+        "NativeExecutor: a decoder takes input_ids or inputs_embeds, "
+        "cache_position and logits_to_keep");
+    return std::nullopt;
+  }
+  out.positions = *positions;
+  out.selector = *selector;
+  return out;
 }
 
 int64_t tap_output_rows(const std::vector<int64_t>& sizes, int64_t width) {
@@ -494,17 +834,24 @@ int64_t tap_output_rows(const std::vector<int64_t>& sizes, int64_t width) {
 
 bool NativeExecutor::State::forward(
     EngineExecutable& exec,
+    const NativeInputSlots& input_slots,
     const batching::util::PackedStep& step,
     int off,
     int n,
     const std::vector<int64_t>& selector,
     NativeTapRows* taps) {
-  exec.resize_input(0, {1, n});
-  exec.set_input(0, step.tokens.data() + off, n, ScalarType::Long);
-  exec.resize_input(1, {n});
-  exec.set_input(1, step.positions.data() + off, n, ScalarType::Long);
-  exec.resize_input(2, {static_cast<int64_t>(selector.size())});
-  exec.set_input(2, selector.data(), selector.size(), ScalarType::Long);
+  if (input_slots.tokens) {
+    exec.resize_input(*input_slots.tokens, {1, n});
+    exec.set_input(
+        *input_slots.tokens, step.tokens.data() + off, n, ScalarType::Long);
+  }
+  exec.resize_input(input_slots.positions, {n});
+  exec.set_input(
+      input_slots.positions, step.positions.data() + off, n, ScalarType::Long);
+  exec.resize_input(
+      input_slots.selector, {static_cast<int64_t>(selector.size())});
+  exec.set_input(
+      input_slots.selector, selector.data(), selector.size(), ScalarType::Long);
   int64_t column = 0;
   for (size_t i = 0; i < tap_widths.size(); ++i) {
     // A target-only call must not write to a buffer from a previous lease.
@@ -571,27 +918,42 @@ bool NativeExecutor::run_impl(
   out.outputs.clear();
   out.outputs.resize(batch.inputs.size());
   try {
+    for (const auto& input : batch.inputs) {
+      const auto* prepared =
+          std::get_if<batching::PreparedInputPtr>(&input.payload);
+      if (prepared && (!*prepared || !accepts(**prepared))) {
+        ET_LOG(
+            Error,
+            "NativeExecutor: %s",
+            !*prepared ? "a prepared input is null"
+                       : "no prepared prefill accepts a prepared input");
+        return false;
+      }
+    }
     batching::util::SessionPlan plan;
     const auto step = state_->sessions->check(batch, plan);
     if (!step.ok()) {
       return false;
     }
-    if (step->prepared) {
-      ET_LOG(Error, "NativeExecutor: prepared inputs are unsupported");
-      return false;
-    }
     std::shared_ptr<NativeTapRows> taps =
         lease ? state_->make_taps(step->tokens.size()) : nullptr;
-    if (!state_->sessions->apply(plan)) {
-      return false;
-    }
     std::vector<spec::TapRow> map;
+    std::vector<bool> prepared_rows;
     if (taps) {
       map.reserve(step->tokens.size());
+    }
+    if (step->prepared) {
+      prepared_rows.reserve(step->tokens.size());
     }
     size_t packed_row = 0;
     for (size_t i = 0; i < batch.inputs.size(); ++i) {
       const auto& input = batch.inputs[i];
+      if (step->prepared) {
+        prepared_rows.insert(
+            prepared_rows.end(),
+            input.size,
+            std::holds_alternative<batching::PreparedInputPtr>(input.payload));
+      }
       if (taps) {
         for (size_t end = packed_row + input.size; packed_row < end;
              ++packed_row) {
@@ -602,18 +964,63 @@ bool NativeExecutor::run_impl(
         }
       }
     }
+    ET_DCHECK_MSG(
+        !step->prepared || prepared_rows.size() == step->tokens.size(),
+        "prepared row flags %zu for %zu packed rows",
+        prepared_rows.size(),
+        step->tokens.size());
     // A batch wider than the method runs as several forwards, in order, so a
     // slice attends the cells its predecessors wrote.
     const int total = static_cast<int>(step->tokens.size());
-    std::vector<float>& logits = state_->decode_logits;
-    for (int off = 0; off < total; off += state_->max_step_tokens) {
+    // A slice ends where the payload kind changes, so raw rows keep the
+    // activations the method computes. SessionTable::check packs input.size
+    // rows for each input, so prepared_rows holds a flag for every packed row
+    // (checked above).
+    const auto slice_at = [&](int off) {
       const int n = std::min(state_->max_step_tokens, total - off);
-      EngineExecutable& executable = *state_->executable;
+      if (!step->prepared) {
+        return n;
+      }
+      // @lint-ignore CLANGTIDY facebook-hte-LocalUncheckedArrayBounds
+      const auto begin = prepared_rows.begin() + off;
+      return static_cast<int>(std::find(begin, begin + n, !*begin) - begin);
+    };
+    // Prepared slices get their rows before anything commits, so a refused one
+    // fails the step with every session as it was.
+    if (step->prepared && state_->prepared_prefill->prepare_slice) {
+      for (int off = 0, n = 0; off < total; off += n) {
+        n = slice_at(off);
+        // @lint-ignore CLANGTIDY facebook-hte-LocalUncheckedArrayBounds
+        if (prepared_rows[off] &&
+            !state_->prepared_prefill->prepare_slice(batch, off, n)) {
+          return false;
+        }
+      }
+    }
+    std::vector<float>& logits = state_->decode_logits;
+    for (int off = 0, n = 0; off < total; off += n) {
+      n = slice_at(off);
+      // @lint-ignore CLANGTIDY facebook-hte-LocalUncheckedArrayBounds
+      const bool prepared_slice = step->prepared && prepared_rows[off];
+      EngineExecutable& executable =
+          prepared_slice ? *state_->prepared_executable : *state_->executable;
+      const NativeInputSlots& slots = prepared_slice
+          ? state_->prepared_input_slots
+          : state_->raw_input_slots;
+      if (prepared_slice &&
+          !state_->prepared_prefill->bind_slice(
+              executable, *slots.embeddings, batch, off, n)) {
+        return false;
+      }
+      // Rewinds commit only once the first slice is bound.
+      if (off == 0 && !state_->sessions->apply(plan)) {
+        return false;
+      }
       const batching::util::SliceRows rows =
           batching::util::select_rows(*step, off, n);
       const auto k = static_cast<int64_t>(rows.selector.size());
       if (!state_->forward(
-              executable, *step, off, n, rows.selector, taps.get())) {
+              executable, slots, *step, off, n, rows.selector, taps.get())) {
         return false;
       }
       if (rows.inputs.empty()) {
@@ -740,6 +1147,7 @@ bool NativeExecutor::verify_impl(
     try {
       if (state_->forward(
               *state_->executable,
+              state_->raw_input_slots,
               step->packed,
               0,
               static_cast<int>(width),

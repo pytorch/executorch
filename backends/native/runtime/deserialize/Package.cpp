@@ -360,6 +360,22 @@ std::optional<std::vector<std::string>> Package::metadata_strings(
   return found->get<std::vector<std::string>>();
 }
 
+std::optional<bool> Package::metadata_bool(const std::string& name) const {
+  if (metadata_.empty()) {
+    return std::nullopt;
+  }
+  const Json doc = parse_metadata(metadata_);
+  const auto found = doc.find(name);
+  if (found == doc.end()) {
+    return std::nullopt;
+  }
+  if (!found->is_boolean()) {
+    throw std::runtime_error(
+        "package: metadata '" + name + "' is not a boolean");
+  }
+  return found->get<bool>();
+}
+
 const Package::BoundImport* Package::bound_import(
     const std::string& key) const {
   const auto found = bound_imports_.find(key);

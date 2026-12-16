@@ -72,11 +72,21 @@ fbcode_target(
     external_deps = [("cuda", None, "cuda-lazy")],
 )
 
-# Text-only serving on the native ggml engine, one variant per ggml backend
-# set: the preparation without CUDA, the backend factory with the native
-# executor, and the batching runner and worker.
+# Serving on the native ggml engine, text and one image with a paired vision
+# PTN, one variant per ggml backend set: the preparation without CUDA, the
+# backend factory with the native executor and vision bridge, and the
+# batching runner and worker.
 _NATIVE_VARIANTS = [
-    {"suffix": "", "engine": "cpu", "compat": CPU_COMPAT},
+    {
+        "suffix": "",
+        "engine": "cpu",
+        "compat": CPU_COMPAT,
+        "visibility": [
+            "//executorch/examples/models/muse-glimmer/tests:native_vision_inputs_test",
+            "//executorch/examples/models/muse-glimmer/tests:native_vision_bridge_test",
+            "//executorch/examples/models/muse-glimmer/tests:native_vision_encoder_test",
+        ],
+    },
     {
         "suffix": "_cuda",
         "engine": "cuda",
@@ -128,11 +138,17 @@ fbcode_target(
         name = "muse_glimmer_batching_runtime_native" + v["suffix"],
         srcs = [
             "backend_factory.cpp",
+            "engine/native_vision_bridge.cpp",
+            "engine/native_vision_encoder.cpp",
+            "engine/native_vision_inputs.cpp",
             "runners/batching_bootstrap.cpp",
         ],
         header_namespace = "executorch/examples/models/muse-glimmer/runtime",
         exported_headers = [
             "backend_factory.h",
+            "engine/native_vision_bridge.h",
+            "engine/native_vision_encoder.h",
+            "engine/native_vision_inputs.h",
             "runners/batching_bootstrap.h",
         ],
         labels = ggml_ci_labels(v["engine"]),
@@ -140,9 +156,11 @@ fbcode_target(
         deps = [
             "//executorch/backends/native/llm/batching:native_executor",
             "//executorch/backends/native/llm/dflash:native_dflash_executor",
+            "//executorch/backends/native/runtime:annotations",
             "//executorch/backends/native/runtime:offgraph_cache",
             "//executorch/backends/native/runtime/engine:ggml_backend_report_json_" + v["engine"],
             "//executorch/backends/native/runtime/engine:ggml_engine_" + v["engine"],
+            "//executorch/examples/models/muse-glimmer/vision:preprocess",
             "//executorch/extension/llm/runner:runner_lib",
             "//executorch/runtime/platform:platform",
             "//pytorch/tokenizers:hf_tokenizer",
@@ -203,6 +221,7 @@ fbcode_target(
         "ET_NATIVE_BATCHING_WORKER_ET_LOG": "1",
         "ET_NATIVE_BATCHING_WORKER_LOG_OFF": "$(location :muse_glimmer_batching_worker_native_log_off)",
         "ET_NATIVE_DFLASH_FIXTURES": "$(location //executorch/backends/native/test/llm/dflash:dflash_fixtures)",
+        "ET_NATIVE_VISION_FIXTURE": "$(location //executorch/backends/native/test:muse_glimmer_vision_fixture)",
     },
     **CPU_COMPAT
 )
@@ -218,6 +237,7 @@ fbcode_target(
         "ET_NATIVE_BATCHING_WORKER": "$(location :muse_glimmer_batching_worker_native_hip)",
         "ET_NATIVE_BATCHING_WORKER_ET_LOG": "1",
         "ET_NATIVE_DFLASH_FIXTURES": "$(location //executorch/backends/native/test/llm/dflash:dflash_fixtures)",
+        "ET_NATIVE_VISION_FIXTURE": "$(location //executorch/backends/native/test:muse_glimmer_vision_fixture)",
     },
     labels = ggml_ci_labels("hip"),
     remote_execution = re_test_utils.remote_execution(platform = "amd-gpu", subplatform = "MI300"),

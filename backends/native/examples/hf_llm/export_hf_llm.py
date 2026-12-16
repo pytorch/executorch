@@ -30,15 +30,19 @@ resolves, such as each decoder layer's input, as transformers defines them.
 import argparse
 import contextlib
 import functools
+import inspect
 import logging
+import re
 import sys
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import torch
 import torch.nn as nn
 from executorch.backends.native.custom_ops import gated_delta_rule_op
 from executorch.backends.native.examples.hf_llm.annotations import (
+    _decoder_layers,
+    annotation_problems,
     checked_annotations,
     llm_annotations,
 )
@@ -52,6 +56,7 @@ from executorch.backends.native.examples.hf_llm.hf_utils import (
     report_lowering,
 )
 from executorch.backends.native.examples.hf_llm.source_metadata import (
+    config_json_digest,
     gguf_source_metadata,
     resolve_hf_source,
 )
@@ -94,6 +99,7 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
+    PretrainedConfig,
     PreTrainedModel,
 )
 from transformers.cache_utils import (
@@ -118,6 +124,8 @@ from transformers.masking_utils import (
 logger: logging.Logger = logging.getLogger(__name__)
 
 _OFFGRAPH_ATTENTION = "offgraph"
+# A decoder layer's module path, e.g. "model.layers.3" or "model.layers.3.self_attn".
+_LAYER_PATH = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
 @contextlib.contextmanager
@@ -865,6 +873,26 @@ class OffGraphLastTokenLM(nn.Module):
             logits_to_keep=logits_to_keep if self.selected else 1,
         ).logits
 
+    def token_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """The rows the decoder reads for `input_ids`: the model's whole
+        embedding path, any scale or norm of its embedding module included."""
+        return self.model.get_input_embeddings()(input_ids)
+
+    def text_decoder(
+        self,
+        inputs_embeds: torch.Tensor,
+        cache_position: torch.Tensor,
+        logits_to_keep: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.model(
+            inputs_embeds=inputs_embeds,
+            cache_position=cache_position,
+            position_ids=cache_position.unsqueeze(0),
+            use_cache=False,
+            past_key_values=None,
+            logits_to_keep=logits_to_keep if self.selected else 1,
+        ).logits
+
     def reset_cache(self) -> None:
         self._reference.reset()
 
@@ -980,11 +1008,115 @@ def export_prefill(
         )
 
 
+@contextlib.contextmanager
+def _as_forward(wrapper: nn.Module, method: str) -> Iterator[nn.Module]:
+    """`wrapper` with `method` as its forward, so an export of it keeps the
+    module names `forward`'s export has."""
+    wrapper.forward = getattr(wrapper, method)
+    try:
+        yield wrapper
+    finally:
+        del wrapper.forward
+
+
+def takes_inputs_embeds(model: nn.Module) -> bool:
+    """Whether `model`'s text decoder takes rows in place of token ids, so
+    ``token_embedding`` and ``text_decoder`` can be exported from it."""
+    return "inputs_embeds" in inspect.signature(model.forward).parameters
+
+
+def is_multimodal(config: PretrainedConfig) -> bool:
+    """Whether `config`, the checkpoint's own, has a vision tower. Read it from
+    the config the loader starts from: a model built from a multimodal config's
+    text config has lost its vision section."""
+    return isinstance(getattr(config, "vision_config", None), PretrainedConfig)
+
+
+def export_embeddings_methods(
+    wrapper: OffGraphLastTokenLM, max_seq_length: int, strict: bool = True
+) -> dict[str, ExportedProgram]:
+    """``token_embedding``, token ids to the rows the decoder reads, and
+    ``text_decoder``, those rows to logits over the off-graph cache
+    ``forward`` advances, with ``forward``'s dynamic token count."""
+    seq = Dim("seq", min=1, max=max_seq_length - 1)
+    ids = torch.zeros((1, 6), dtype=torch.long)
+    with torch.no_grad():
+        rows = wrapper.token_embedding(ids)
+        with _as_forward(wrapper, "token_embedding") as module:
+            embedding = export(
+                module, (ids,), dynamic_shapes={"input_ids": {1: seq}}, strict=strict
+            )
+        with _as_forward(wrapper, "text_decoder") as module:
+            decoder = export(
+                module,
+                (torch.zeros_like(rows), torch.arange(6), torch.tensor([0, 5])),
+                dynamic_shapes={
+                    "inputs_embeds": {1: seq},
+                    "cache_position": {0: seq},
+                    "logits_to_keep": {0: Dim("rows", min=1, max=max_seq_length - 1)},
+                },
+                strict=strict,
+            )
+    return {"token_embedding": embedding, "text_decoder": decoder}
+
+
+def check_cache_layer_ids(programs: dict[str, ExportedProgram], layers: int) -> None:
+    """Each decoder method writes the off-graph cache of layers 0..layers-1
+    once each, every call's layer_id the index of the decoder layer whose
+    module made it, so methods sharing one cache find each layer's rows; equal
+    shapes would hide two swapped layers. token_embedding writes none."""
+    for name, program in programs.items():
+        seen = []
+        for node in program.graph.nodes:
+            if node.op != "call_function" or "update_and_attend" not in str(
+                node.target
+            ):
+                continue
+            stack = [path for path, _ in node.meta.get("nn_module_stack", {}).values()]
+            found = [m for path in stack if (m := _LAYER_PATH.search(path))]
+            layer = node.args[4] if len(node.args) > 4 else node.kwargs.get("layer_id")
+            if (
+                not isinstance(layer, int)
+                or isinstance(layer, bool)
+                or not found
+                or int(found[-1].group(1)) != layer
+            ):
+                raise ValueError(
+                    f"{name}: off-graph cache call {node.name} has layer_id "
+                    f"{layer}, but runs in {stack[-1] if stack else 'no module'}"
+                )
+            seen.append(layer)
+        want = [] if name == "token_embedding" else list(range(layers))
+        if sorted(seen) != want:
+            raise ValueError(
+                f"{name} writes off-graph cache layers {sorted(seen)}, not "
+                f"{want or 'none'}"
+            )
+
+
+def _embeddings_sample(wrapper: OffGraphLastTokenLM, ids: list[int]) -> Sample:
+    """`ids` from an empty cache through ``token_embedding`` and then
+    ``text_decoder``, the path a prompt with media rows takes."""
+    wrapper.reset_cache()
+    input_ids = torch.tensor([ids], dtype=torch.long)
+    positions = torch.arange(len(ids), dtype=torch.long)
+    rows = wrapper.token_embedding(input_ids)
+    keep = wrapper.call_inputs(input_ids, positions)[2:]
+    logits = wrapper.text_decoder(rows, positions, *keep)
+    return Sample(
+        [
+            Call("token_embedding", [input_ids], [rows]),
+            Call("text_decoder", [rows, positions, *keep], [logits]),
+        ]
+    )
+
+
 def golden_samples(
     wrapper: LastTokenLM | OffGraphLastTokenLM,
     prompts: list[list[int]],
     decode_steps: int,
     prefill_tokens: int = 0,
+    embeddings_methods: bool = False,
 ) -> SampleSet:
     """Per tokenized prompt, from an empty cache: the prompt in one call, or,
     for a linear-attention wrapper, in `prefill_calls` on their methods; then
@@ -1017,6 +1149,8 @@ def golden_samples(
                 logits = wrapper(*inputs)
                 calls.append(Call("forward", inputs, [logits]))
             samples.append(Sample(calls))
+            if embeddings_methods:
+                samples.append(_embeddings_sample(wrapper, ids))
     wrapper.reset_cache()
     tol = _QUANTIZED_TOL if quantized else _FLOAT_TOL
     return SampleSet(samples, source="eager/cpu", tol=tol)
@@ -1090,14 +1224,28 @@ def _parse_args() -> argparse.Namespace:
         "puts several sequences in one forward.",
     )
     parser.add_argument(
+        "--embeddings_methods",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="Also export token_embedding and text_decoder, the methods a "
+        "runtime splicing media rows into a prompt runs. auto: when the model's "
+        "config is multimodal and its text decoder takes inputs_embeds; on: for "
+        "any model whose text decoder takes inputs_embeds, refusing one that "
+        "does not. Needs --offgraph_cache and --logits_to_keep selected. With "
+        "these methods the llm names are checked against transformers even "
+        "without --samples, and a name the check does not confirm fails the "
+        "export.",
+    )
+    parser.add_argument(
         "--samples",
         type=int,
         default=0,
         help=f"Append eager logits for the first N of {len(_PROMPTS)} built-in "
         f"prompts, each a prefill and {_DECODE_STEPS} decode calls, as forward's "
         "'golden' sample set, and check the llm names against transformers on "
-        "them, leaving out, with an error, any the check does not confirm; "
-        "needs --output and a tokenizer in --model.",
+        "them, leaving out, with an error, any the check does not confirm (with "
+        "the embeddings methods such a name fails the export instead); needs "
+        "--output and a tokenizer in --model.",
     )
     args = parser.parse_args()
     if not 0 <= args.samples <= len(_PROMPTS) or (args.samples and not args.output):
@@ -1141,6 +1289,118 @@ def _parse_args() -> argparse.Namespace:
             "--offgraph_cache does not export"
         )
     return args
+
+
+def _wants_embeddings_methods(
+    args: argparse.Namespace,
+    model: nn.Module,
+    source_config: Callable[[], PretrainedConfig],
+) -> bool:
+    """Whether to export token_embedding and text_decoder: requested, or, for
+    auto, a model whose checkpoint config is multimodal. `source_config` reads
+    that config, only once the methods could be exported."""
+    if args.embeddings_methods == "off":
+        return False
+    exportable = args.offgraph_cache and args.logits_to_keep == "selected"
+    if args.embeddings_methods == "on":
+        if not takes_inputs_embeds(model):
+            raise ValueError(
+                "--embeddings_methods on: the model's text decoder takes no "
+                "inputs_embeds"
+            )
+        if not exportable:
+            raise ValueError(
+                "--embeddings_methods on needs --offgraph_cache and "
+                "--logits_to_keep selected"
+            )
+        return True
+    if not takes_inputs_embeds(model):
+        if is_multimodal(model.config):
+            logger.warning(
+                "not exporting token_embedding and text_decoder: %s's text "
+                "decoder takes no inputs_embeds",
+                model.config.model_type,
+            )
+        return False
+    if not exportable:
+        if is_multimodal(model.config):
+            logger.warning(
+                "not exporting token_embedding and text_decoder: they need "
+                "--offgraph_cache and --logits_to_keep selected"
+            )
+        return False
+    return is_multimodal(source_config())
+
+
+def _builtin_prompt(model: nn.Module) -> list[int]:
+    """Token ids for checking llm names when no sample prompts are given."""
+    vocab = model.config.get_text_config().vocab_size
+    return [(7 * k + 1) % vocab for k in range(6)]
+
+
+def _strict_annotations(
+    wrapper: nn.Module,
+    model: nn.Module,
+    package: NativeProgramManager,
+    samples: SampleSet,
+    quantized_activations: bool,
+) -> dict[str, dict[str, object]]:
+    """The llm names of a package with the embeddings methods, every one of
+    them confirmed against transformers. Runtimes pair drafts and media rows by
+    these names, so a name that is missing or wrong fails the export."""
+    annotations = llm_annotations(wrapper, model, package)
+    problems = annotation_problems(
+        wrapper,
+        model,
+        package,
+        annotations,
+        samples.samples,
+        quantized_activations=quantized_activations,
+    )
+    if problems:
+        raise ValueError(
+            "llm names failed the check against transformers: "
+            + "; ".join(
+                f"{method}: {name} ({why})"
+                for method, found in problems.items()
+                for name, why in found.items()
+            )
+        )
+    methods = annotations["llm"]["methods"]
+    layers = len(_decoder_layers(model))
+    taps = [f"blk.{n}.inp" for n in range(1, layers)]
+    required = {
+        "forward": ["token_embd.weight", "output.weight", "result_output", "blk.0.inp"]
+        + taps,
+        "text_decoder": ["output.weight", "result_output"] + taps,
+        "token_embedding": ["token_embd.weight"],
+    }
+    for method, names in required.items():
+        missing = [name for name in names if name not in methods.get(method, {})]
+        if missing:
+            raise ValueError(f"{method} has no {', '.join(missing)}")
+    # A draft reads a tap from either decoder method, so both give it alike.
+    metas = {
+        method.name: {
+            value.name: value.meta for value in method.graph.tensor_values or []
+        }
+        for method in package.program.methods
+    }
+
+    def shape(method: str, name: str) -> tuple[object, list[tuple[int, int]]]:
+        meta = metas[method][methods[method][name]]
+        return meta.dtype, [(dim.min, dim.max) for dim in meta.sizes]
+
+    for name in taps:
+        if shape("forward", name) != shape("text_decoder", name):
+            raise ValueError(
+                f"{name}: forward gives {shape('forward', name)}, text_decoder "
+                f"{shape('text_decoder', name)}"
+            )
+    # Every method the package provides is declared, its names or none.
+    for method in package.program.methods:
+        methods.setdefault(method.name, {})
+    return annotations
 
 
 def _annotations(
@@ -1194,6 +1454,15 @@ def main(  # noqa: C901
         empty_weights=bool(args.gguf),
         offgraph_cache=args.offgraph_cache,
         revision=revision,
+    )
+    # Before the GGUF loads: a refused request fails in seconds.
+    embeddings_methods = _wants_embeddings_methods(
+        args,
+        model,
+        lambda: AutoConfig.from_pretrained(args.model, revision=revision),
+    )
+    provenance |= config_json_digest(
+        args.model, provenance.get("general.source.revision")
     )
     if args.gguf:
         load_gguf(
@@ -1249,6 +1518,12 @@ def main(  # noqa: C901
                 strict=not args.non_strict,
             )
         programs = {"forward": ep}
+        if embeddings_methods:
+            print("exporting token_embedding and text_decoder")
+            programs |= export_embeddings_methods(
+                wrapper, args.max_seq_length, not args.non_strict
+            )
+            check_cache_layer_ids(programs, len(_decoder_layers(model)))
         prefill_tokens = args.prefill_tokens if wrapper.tokens_per_call else 0
         if prefill_tokens:
             print(f"exporting prefill for 2 to {prefill_tokens} tokens per call")
@@ -1260,7 +1535,7 @@ def main(  # noqa: C901
         metadata = (wrapper.metadata() if args.offgraph_cache else {}) | provenance
         if args.output:
             package = to_native(
-                programs if prefill_tokens else ep, metadata=metadata or None
+                programs if len(programs) > 1 else ep, metadata=metadata or None
             )
         else:
             package = None
@@ -1268,13 +1543,36 @@ def main(  # noqa: C901
             report_lowering(program, name)
 
         samples = (
-            golden_samples(wrapper, prompts, _DECODE_STEPS, prefill_tokens)
+            golden_samples(
+                wrapper,
+                prompts,
+                _DECODE_STEPS,
+                prefill_tokens,
+                embeddings_methods=embeddings_methods,
+            )
             if prompts
             else None
         )
+        # Every method's llm names are checked against transformers, so an
+        # embeddings export without --samples checks them on a built-in prompt
+        # it does not save.
+        checked = samples
+        if embeddings_methods and checked is None:
+            checked = golden_samples(
+                wrapper,
+                [_builtin_prompt(model)],
+                1,
+                embeddings_methods=True,
+            )
         if package is not None:
-            annotations = _annotations(
-                wrapper, model, package, samples, args.quantize == "8da4w"
+            annotations = (
+                _strict_annotations(
+                    wrapper, model, package, checked, args.quantize == "8da4w"
+                )
+                if embeddings_methods
+                else _annotations(
+                    wrapper, model, package, samples, args.quantize == "8da4w"
+                )
             )
             package.save(args.output, annotations=annotations)
             print(f"saved {args.output}")
