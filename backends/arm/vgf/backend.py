@@ -375,13 +375,12 @@ class VgfBackend(BackendDetails):
         compile_specs: dict[str, list[list[CompileSpec]]],
     ) -> dict[str, list[PreprocessResult]]:
         """Pass each method's identity to the TOSA debug writer."""
-        return preprocess_arm_multimethod(cls.preprocess, edge_programs, compile_specs)
+        return preprocess_arm_multimethod(cls._preprocess, edge_programs, compile_specs)
 
     @staticmethod
     def preprocess(
         edge_program: ExportedProgram,
         compile_specs: List[CompileSpec],
-        debug_artifact: TosaDebugArtifact | None = None,
     ) -> PreprocessResult:
         """Lower the exported program and compile it for a VGF target.
 
@@ -389,12 +388,20 @@ class VgfBackend(BackendDetails):
             edge_program (ExportedProgram): Program to lower to VGF.
             compile_specs (List[CompileSpec]): Serialized VGF compile specs
                 supplied by the frontend.
-            debug_artifact: Naming information for a batched TOSA dump.
 
         Returns:
             PreprocessResult: Result containing the compiled VGF binary.
 
         """
+        return VgfBackend._preprocess(edge_program, compile_specs, None)
+
+    @staticmethod
+    def _preprocess(
+        edge_program: ExportedProgram,
+        compile_specs: List[CompileSpec],
+        debug_artifact: TosaDebugArtifact | None,
+    ) -> PreprocessResult:
+        """Lower one partition with optional TOSA debug naming information."""
         logger.debug(f"{VgfBackend.__name__} preprocess")
 
         insertions_snapshot = _snapshot_registered_pass_insertions()
