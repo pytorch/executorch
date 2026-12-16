@@ -141,6 +141,15 @@ from executorch.exir._program_utils import (  # noqa: E402
     _get_updated_range_constraints,
 )
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        set_fake_constant,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+
+    def set_fake_constant(x: Any, constant: torch.Tensor) -> None:
+        x.constant = constant
+
 
 def _transform(
     self,
@@ -291,9 +300,9 @@ def _lift_constant_get_attr_node(
             const_placeholder_node.meta["val"] = fake_mode.from_tensor(
                 constant_tensor, static_shapes=True
             )
+            set_fake_constant(const_placeholder_node.meta["val"], constant_tensor)
         else:
             const_placeholder_node.meta["val"] = constant_tensor
-        const_placeholder_node.meta["val"].constant = constant_tensor
         node.replace_all_uses_with(const_placeholder_node)
         ep.graph.erase_node(node)
 
