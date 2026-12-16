@@ -65,6 +65,7 @@ KV_FORMATS = {
 
 _BF16 = tl.constexpr(KV_FORMAT_BF16)
 _Q4_GS32_ZPF16 = tl.constexpr(KV_FORMAT_Q4_GS32_ZPF16)
+_NVFP4 = tl.constexpr(KV_FORMAT_NVFP4)
 
 
 def kv_format_spec(kv_format: int) -> KVFormat:
@@ -217,6 +218,51 @@ def _load_q4_gs32_zpf16_tile(
 
 
 @triton.jit
+def _e2m1_bf16_bits(c):
+    """E2M1 codes (uint32, 0..15) to the BF16 bit patterns of their values."""
+    e = (c >> 1) & 3
+    m = c & 1
+    mag = tl.where(e == 0, m * 0x3F00, ((e + 126) << 7) | (m << 6))
+    return mag | ((c & 8) << 12)
+
+
+@triton.jit
+def _load_nvfp4_tile(
+    Row_ptr,
+    offs_n,
+    n_valid,
+    stride_n,
+    BLOCK_N: tl.constexpr,
+    D: tl.constexpr,
+):
+    """A [BLOCK_N, D] tile of NVFP4 rows (``nvfp4_kv.py``: D/2 code bytes,
+    element 2m in the low nibble of byte m, then D/16 E4M3 scales) decoded to
+    BF16 in natural dim order: row n at ``Row_ptr + n * stride_n``; rows
+    outside ``n_valid`` are 0. Every E2M1 x E4M3 product is exact in BF16."""
+    rows = Row_ptr + offs_n[:, None] * stride_n
+    q = tl.load(rows + tl.arange(0, D // 2)[None, :], mask=n_valid[:, None], other=0)
+    s = tl.load(
+        rows + D // 2 + tl.arange(0, D // 16)[None, :],
+        mask=n_valid[:, None],
+        other=0,
+    ).to(tl.uint32)
+    # Non-negative E4M3 bytes below 0x7F (the store clamps at 448) to fp32.
+    normal = (((s & 0x7F) << 20) + (120 << 23)).to(tl.float32, bitcast=True)
+    scale = tl.where(((s >> 3) & 15) == 0, (s & 7).to(tl.float32) * 2.0**-9, normal)
+    # [BLOCK_N, D/16] -> [BLOCK_N, D/2]: each scale spans 8 code bytes.
+    scale = tl.broadcast_to(scale[:, :, None], (BLOCK_N, D // 16, 8))
+    scale = scale.reshape((BLOCK_N, D // 2))
+    # The identity reduction keeps the MMA operand layout of a BF16 tile, as
+    # in _load_q4_gs32_zpf16_tile.
+    qi = tl.reduce(q[:, :, None], 2, _first).to(tl.uint32)
+    lo = (_e2m1_bf16_bits(qi & 15) << 16).to(tl.float32, bitcast=True)
+    hi = (_e2m1_bf16_bits(qi >> 4) << 16).to(tl.float32, bitcast=True)
+    lo = (lo * scale).to(tl.bfloat16)
+    hi = (hi * scale).to(tl.bfloat16)
+    return tl.join(lo, hi).reshape((BLOCK_N, D))
+
+
+@triton.jit
 def _load_kv_tile(
     Row_ptr,
     offs_n,
@@ -230,6 +276,8 @@ def _load_kv_tile(
     ``KV_FORMAT``; rows outside ``n_valid`` are 0."""
     if KV_FORMAT == _Q4_GS32_ZPF16:
         tile = _load_q4_gs32_zpf16_tile(Row_ptr, offs_n, n_valid, stride_n, BLOCK_N, D)
+    elif KV_FORMAT == _NVFP4:
+        tile = _load_nvfp4_tile(Row_ptr, offs_n, n_valid, stride_n, BLOCK_N, D)
     else:
         tl.static_assert(KV_FORMAT == _BF16, "unknown KV format")
         tile = tl.load(
