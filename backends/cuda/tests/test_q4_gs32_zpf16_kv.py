@@ -261,7 +261,8 @@ class ReferenceTest(unittest.TestCase):
     def test_format_table(self) -> None:
         # The ids are the cache layer's KVStorage values, which the runtime reads.
         self.assertEqual(
-            {i: f.name for i, f in KV_FORMATS.items()}, {0: "bf16", 1: "q4_gs32_zpf16"}
+            {i: f.name for i, f in KV_FORMATS.items()},
+            {0: "bf16", 1: "q4_gs32_zpf16", 3: "nvfp4"},
         )
         fmt = KV_FORMATS[KV_FORMAT_Q4_GS32_ZPF16]
         self.assertEqual((fmt.storage_dtype, fmt.row_width(128)), (torch.uint8, 80))
