@@ -276,10 +276,6 @@ def test_gated_linear_cpu_fallback():
 
 
 @CUDA
-@pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
-    reason="native E4M3 (SM89+) required",
-)
 @pytest.mark.parametrize("m", [1, 37])
 def test_gated_linear_weight_only(m):
     weight = gate_up_weight("cuda").with_act_dtype("bf16")
@@ -290,10 +286,6 @@ def test_gated_linear_weight_only(m):
 
 
 @CUDA
-@pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
-    reason="native E4M3 (SM89+) required",
-)
 @pytest.mark.parametrize("m", [1, 37])
 def test_gated_linear_emulated_nvfp4_activations(m, monkeypatch):
     monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: False)
@@ -502,10 +494,6 @@ def test_saved_gated_program_keeps_its_traced_policy(
 
 
 @CUDA
-@pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
-    reason="native E4M3 (SM89+) required",
-)
 def test_gated_linear_parameter_pte(monkeypatch):
     calls = []
     monkeypatch.setattr(
@@ -653,19 +641,6 @@ def ordered_bits(t):
     return torch.where(b < 0, -(b & 0x7FFF), b)
 
 
-# CUDA with native E4M3 (SM89+), as the other CUDA tests in this file need.
-E4M3_CUDA = pytest.param(
-    "cuda",
-    marks=[
-        CUDA,
-        pytest.mark.skipif(
-            torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
-            reason="native E4M3 (SM89+) required",
-        ),
-    ],
-)
-
-
 def unit_gate_up(device, act):
     """A gate/up weight whose gate and up projections of an input with 1 at
     columns 0 and 16 are both exactly 1 + 2**-8 in FP32: E2M1 1.0 under block
@@ -679,7 +654,7 @@ def unit_gate_up(device, act):
     return CudaNVFP4Tensor(q, s, torch.ones(1), act_dtype=act).to(device)
 
 
-@pytest.mark.parametrize("device", ["cpu", E4M3_CUDA])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
 @pytest.mark.parametrize("act", ["nvfp4", "bf16"])
 @pytest.mark.parametrize("m", [1, 5, 37])
 def test_gated_linear_rounds_once(device, act, m):
@@ -696,7 +671,7 @@ def test_gated_linear_rounds_once(device, act, m):
     assert (F.silu(one) * one).bfloat16().item() == 0.73046875
 
 
-@pytest.mark.parametrize("device", ["cpu", E4M3_CUDA])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
 @pytest.mark.parametrize("act", ["nvfp4", "bf16"])
 def test_gated_linear_differs_from_release_order(device, act):
     """The gated op rounds ``silu(gate) * up`` of FP32 projections once. A
