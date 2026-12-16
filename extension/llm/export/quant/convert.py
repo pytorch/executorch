@@ -166,16 +166,25 @@ def _fuse_subclass(
     """Rebuild a TorchAO subclass from its data fields concatenated per axis.
 
     Relies on the ``(*tensor_data_names, *tensor_attribute_names)`` constructor
-    convention shared by these subclasses; attributes must match across inputs.
+    convention shared by these subclasses, with any
+    ``optional_tensor_attribute_names`` passed by keyword; attributes, optional
+    ones included, must match across inputs.
     """
     first = tensors[0]
     attrs = [getattr(first, name) for name in first.tensor_attribute_names]
+    optional = {
+        name: getattr(first, name, None)
+        for name in getattr(first, "optional_tensor_attribute_names", ())
+    }
     for t in tensors[1:]:
-        for name, ref in zip(first.tensor_attribute_names, attrs):
-            if getattr(t, name) != ref:
+        for name, ref in (
+            *zip(first.tensor_attribute_names, attrs),
+            *optional.items(),
+        ):
+            if getattr(t, name, None) != ref:
                 raise ValueError(
                     "fuse_along_output: cannot fuse tensors with different "
-                    f"'{name}' ({getattr(t, name)!r} != {ref!r})"
+                    f"'{name}' ({getattr(t, name, None)!r} != {ref!r})"
                 )
     fused_data = []
     for name in first.tensor_data_names:
@@ -193,7 +202,7 @@ def _fuse_subclass(
             fused_data.append(ref)
         else:
             fused_data.append(torch.cat([getattr(t, name) for t in tensors], dim=axis))
-    return type(first)(*fused_data, *attrs)
+    return type(first)(*fused_data, *attrs, **optional)
 
 
 def _to_exportable_int4(w: torch.Tensor, *, repack_intx: bool) -> torch.Tensor:
