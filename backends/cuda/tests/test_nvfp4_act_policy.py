@@ -189,7 +189,10 @@ def test_same_precision_tuning_is_kept():
     # one activation dtype against another is gone.
     assert kernels.SPLIT_K_CANDIDATES == (1, 2, 4, 8, 16, 32)
     gemv = kernels._gemv.configs
-    assert len(gemv) == 48
+    assert len(gemv) == 60
+    assert {(16, 1024, 8), (32, 256, 4)} <= {
+        (c.kwargs["BN"], c.kwargs["BK"], c.num_warps) for c in gemv
+    }
     assert {c.kwargs["HALF2"] for c in gemv} == {False, True}
     assert len(kernels._w4a16.configs) == 36
     assert len(kernels._w4a4.configs) == 54
