@@ -13,14 +13,18 @@
 #include <executorch/extension/flat_tensor/serialize/scalar_type_generated.h>
 
 #include <executorch/extension/tensor/tensor_ptr.h>
+#include <executorch/extension/testing_util/temp_file.h>
 #include <executorch/runtime/core/result.h>
 #include <executorch/runtime/platform/runtime.h>
 
 #include <gtest/gtest.h>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 
 using namespace ::testing;
+using executorch::extension::testing::TempFile;
 using executorch::runtime::Error;
 
 class FlatTensorSerializeTest : public ::testing::Test {
@@ -132,4 +136,53 @@ TEST_F(FlatTensorSerializeTest, ValidFlatTensorSerialized) {
   uint8_t* data = (uint8_t*)(byte_buffer + segment_offset);
   EXPECT_EQ(*(float*)(data + 0), linear_bias);
   EXPECT_EQ(*(float*)(data + 16), linear_weight);
+}
+
+TEST_F(FlatTensorSerializeTest, SavesSameBytesToPathAndStream) {
+  // Windows text mode writes 0x0a as 0x0d 0x0a.
+  int32_t value = 0x0a0a0a0a;
+  auto tensor = executorch::extension::make_tensor_ptr({1}, &value);
+
+  std::ostringstream expected;
+  ASSERT_EQ(
+      executorch::extension::flat_tensor::save_ptd(
+          expected, {{"weight", *tensor}}, /*tensor_alignment=*/16),
+      Error::Ok);
+
+  TempFile file("");
+  ASSERT_EQ(
+      executorch::extension::flat_tensor::save_ptd(
+          file.path(), {{"weight", *tensor}}, /*tensor_alignment=*/16),
+      Error::Ok);
+  std::ifstream in(file.path(), std::ios::binary);
+  std::string actual(std::istreambuf_iterator<char>(in), {});
+  EXPECT_EQ(actual, expected.str());
+}
+
+TEST_F(FlatTensorSerializeTest, UnwritableDestinationFails) {
+  float value = 1.0f;
+  auto tensor = executorch::extension::make_tensor_ptr({1}, &value);
+
+  TempFile file("");
+  EXPECT_EQ(
+      executorch::extension::flat_tensor::save_ptd(
+          file.path() + "-missing-dir/out.ptd",
+          {{"weight", *tensor}},
+          /*tensor_alignment=*/16),
+      Error::AccessFailed);
+
+  std::ostringstream bad_stream;
+  bad_stream.setstate(std::ios::badbit);
+  EXPECT_EQ(
+      executorch::extension::flat_tensor::save_ptd(
+          bad_stream, {{"weight", *tensor}}, /*tensor_alignment=*/16),
+      Error::AccessFailed);
+
+#ifdef __linux__
+  // The data fits in the stream buffer, so only closing the file fails.
+  EXPECT_EQ(
+      executorch::extension::flat_tensor::save_ptd(
+          "/dev/full", {{"weight", *tensor}}, /*tensor_alignment=*/16),
+      Error::AccessFailed);
+#endif
 }
