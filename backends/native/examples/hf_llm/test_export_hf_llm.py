@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import argparse
 import collections
 import copy
 import hashlib
@@ -52,6 +53,8 @@ from executorch.backends.native.examples.hf_llm.export_hf_llm import (
     _quantize_8da4w,
     _QUANTIZED_TOL,
     _sample_prompts,
+    check_cache_layer_ids,
+    export_embeddings_methods,
     export_prefill,
     golden_samples,
     LastTokenLM,
@@ -96,6 +99,7 @@ from transformers import (
     LlamaConfig,
     MistralConfig,
     OlmoHybridConfig,
+    PretrainedConfig,
     PreTrainedModel,
     Qwen2Config,
     Qwen3_5MoeTextConfig,
@@ -2776,3 +2780,209 @@ class AnnotationsTest(unittest.TestCase):
         )
         self.assertEqual(sum("names checked" in line for line in logs.output), 2)
         self.assertFalse(any("left out after" in line for line in logs.output))
+
+
+def _tiny_llama_dir(directory: str) -> str:
+    LlamaConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=128,
+    ).save_pretrained(directory)
+    return directory
+
+
+class EmbeddingsMethodsTest(unittest.TestCase):
+    """token_embedding and text_decoder, the methods a prompt with media rows
+    runs, beside forward in one package."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._dir = tempfile.TemporaryDirectory()
+        model = _tiny_llama_dir(os.path.join(cls._dir.name, "model"))
+        cls.paths = {}
+        for mode in ("off", "auto", "on"):
+            path = os.path.join(cls._dir.name, f"{mode}.ptn")
+            argv = [
+                "export_hf_llm",
+                "--model",
+                model,
+                "--random_weights",
+                "--offgraph_cache",
+                "--logits_to_keep",
+                "selected",
+                "--max_seq_length",
+                "16",
+                "--output",
+                path,
+                "--embeddings_methods",
+                mode,
+            ]
+            with mock.patch.object(sys, "argv", argv):
+                export_hf_llm.main()
+            cls.paths[mode] = path
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._dir.cleanup()
+
+    def test_auto_leaves_a_text_only_model_byte_identical(self) -> None:
+        with (
+            open(self.paths["off"], "rb") as off,
+            open(self.paths["auto"], "rb") as auto,
+        ):
+            self.assertEqual(off.read(), auto.read())
+
+    def test_methods_share_forwards_weights_and_declare_their_names(self) -> None:
+        def stored(path: str) -> set[str]:
+            with zipfile.ZipFile(path) as archive:
+                data = archive.read("program.safetensors")
+            size = int.from_bytes(data[:8], "little")
+            return set(json.loads(data[8 : 8 + size])) - {"__metadata__"}
+
+        # Every weight is stored once, under forward's key.
+        self.assertEqual(stored(self.paths["on"]), stored(self.paths["off"]))
+        _, constants = read_ptn(self.paths["on"])
+        self.assertTrue(any(key.startswith("text_decoder/") for key in constants))
+        names = read_annotations(self.paths["on"])["llm"]["methods"]
+        self.assertEqual(names.keys(), {"forward", "token_embedding", "text_decoder"})
+        self.assertEqual(names["token_embedding"].keys(), {"token_embd.weight"})
+        # text_decoder reads rows: its layer 0 input is its own input.
+        self.assertIn("blk.1.inp", names["text_decoder"])
+        self.assertNotIn("blk.0.inp", names["text_decoder"])
+        self.assertNotIn("token_embd.weight", names["text_decoder"])
+        self.assertEqual(
+            names["forward"].keys() - names["text_decoder"].keys(),
+            {"blk.0.inp", "decoder.in", "token_embd.weight"},
+        )
+
+    def test_without_samples_nothing_is_saved_but_the_package(self) -> None:
+        with zipfile.ZipFile(self.paths["on"]) as archive:
+            self.assertFalse(any(n.startswith("samples/") for n in archive.namelist()))
+
+    def test_auto_exports_the_methods_for_a_multimodal_model(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = os.path.join(directory, "mm.ptn")
+            argv = [
+                "export_hf_llm",
+                "--model",
+                _tiny_llama_dir(os.path.join(directory, "model")),
+                "--random_weights",
+                "--offgraph_cache",
+                "--logits_to_keep",
+                "selected",
+                "--max_seq_length",
+                "16",
+                "--output",
+                output,
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(export_hf_llm, "is_multimodal", return_value=True),
+            ):
+                export_hf_llm.main()
+            with open(output, "rb") as auto, open(self.paths["on"], "rb") as on:
+                self.assertEqual(auto.read(), on.read())
+
+    def test_auto_reads_multimodality_from_the_checkpoint_config(self) -> None:
+        # Built without checkpoint weights, a multimodal config gives a text
+        # decoder whose own config has no vision section.
+        class TextDecoder(nn.Module):
+            config = PretrainedConfig()
+
+            def forward(self, input_ids=None, inputs_embeds=None):
+                return input_ids
+
+        args = argparse.Namespace(
+            embeddings_methods="auto", offgraph_cache=True, logits_to_keep="selected"
+        )
+        multimodal = PretrainedConfig()
+        multimodal.vision_config = PretrainedConfig()
+        self.assertTrue(
+            export_hf_llm._wants_embeddings_methods(
+                args, TextDecoder(), lambda: multimodal
+            )
+        )
+        self.assertFalse(
+            export_hf_llm._wants_embeddings_methods(
+                args, TextDecoder(), PretrainedConfig
+            )
+        )
+        # Not exportable: the checkpoint config is not read.
+        args.offgraph_cache = False
+        unread = mock.Mock(side_effect=AssertionError("config read"))
+        self.assertFalse(
+            export_hf_llm._wants_embeddings_methods(args, TextDecoder(), unread)
+        )
+
+    def test_on_refuses_a_decoder_without_inputs_embeds(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            argv = [
+                "export_hf_llm",
+                "--model",
+                _tiny_llama_dir(directory),
+                "--random_weights",
+                "--offgraph_cache",
+                "--logits_to_keep",
+                "selected",
+                "--embeddings_methods",
+                "on",
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(
+                    export_hf_llm, "takes_inputs_embeds", return_value=False
+                ),
+                self.assertRaisesRegex(ValueError, "inputs_embeds"),
+            ):
+                export_hf_llm.main()
+
+    def test_on_refuses_a_model_without_an_offgraph_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            argv = [
+                "export_hf_llm",
+                "--model",
+                _tiny_llama_dir(directory),
+                "--random_weights",
+                "--embeddings_methods",
+                "on",
+            ]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                self.assertRaisesRegex(ValueError, "--offgraph_cache"),
+            ):
+                export_hf_llm.main()
+
+    def test_layer_ids_must_name_their_decoder_layer(self) -> None:
+        register_offgraph_attention("offgraph")
+        torch.manual_seed(0)
+        with tempfile.TemporaryDirectory() as directory:
+            model = AutoModelForCausalLM.from_config(
+                LlamaConfig.from_pretrained(_tiny_llama_dir(directory)),
+                attn_implementation="offgraph",
+                dtype=torch.float32,
+            ).eval()
+        wrapper = OffGraphLastTokenLM(model, 32, selected=True).eval()
+        programs = export_embeddings_methods(wrapper, 16)
+        check_cache_layer_ids(programs, 2)
+        # A method writing another's layer set, or token_embedding writing
+        # any, is refused.
+        with self.assertRaisesRegex(ValueError, "layers"):
+            check_cache_layer_ids(programs, 3)
+        with self.assertRaisesRegex(ValueError, "not none"):
+            check_cache_layer_ids({"token_embedding": programs["text_decoder"]}, 2)
+        calls = [
+            node
+            for node in programs["text_decoder"].graph.nodes
+            if "update_and_attend" in str(node.target)
+        ]
+        self.assertEqual(len(calls), 2)
+        # Same shapes, swapped layers: only the module paths tell.
+        for node, layer in zip(calls, (1, 0)):
+            node.args = (*node.args[:4], layer, *node.args[5:])
+        with self.assertRaisesRegex(ValueError, "layer_id 1"):
+            check_cache_layer_ids(programs, 2)
