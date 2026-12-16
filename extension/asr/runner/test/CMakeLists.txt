@@ -1,6 +1,3 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates.
-# All rights reserved.
-#
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -32,10 +29,19 @@ add_custom_target(
   generated_transducer_test_files DEPENDS ${_transducer_pte} ${_tokenizer}
 )
 
+set(_test_srcs test_transducer_runner.cpp)
+# The tokenizers library needs the same link workarounds as test_runner in
+# extension/llm/runner/test.
+if(APPLE)
+  list(APPEND _test_srcs
+       ${EXECUTORCH_ROOT}/extension/llm/runner/test/lsan_stub.cpp
+  )
+endif()
+
 et_cxx_test(
   test_transducer_runner
   SOURCES
-  test_transducer_runner.cpp
+  ${_test_srcs}
   EXTRA_LIBS
   extension_asr_runner
   portable_kernels
@@ -47,3 +53,7 @@ set_property(
   PROPERTY ENVIRONMENT "ET_TRANSDUCER_PATH=${_transducer_pte}"
            "ET_TRANSDUCER_TOKENIZER_PATH=${_tokenizer}"
 )
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  target_link_options(test_transducer_runner PUBLIC --rtlib=compiler-rt)
+endif()

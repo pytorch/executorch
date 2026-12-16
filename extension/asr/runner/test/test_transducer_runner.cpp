@@ -1,14 +1,13 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
- * All rights reserved.
- *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
 
 #include <executorch/extension/asr/runner/transducer_runner.h>
 
+#include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -36,9 +35,13 @@ Tokens transcribe(TransducerConfig config) {
   EXPECT_TRUE(result.ok());
   Tokens tokens;
   if (result.ok()) {
-    for (const auto& token : *result) {
-      tokens.emplace_back(token.id, token.start_offset);
-    }
+    std::transform(
+        result->begin(),
+        result->end(),
+        std::back_inserter(tokens),
+        [](const auto& token) {
+          return std::make_pair(token.id, token.start_offset);
+        });
   }
   return tokens;
 }
