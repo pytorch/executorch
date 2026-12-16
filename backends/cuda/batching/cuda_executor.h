@@ -45,7 +45,10 @@ namespace llm_batching = ::executorch::extension::llm::batching;
 namespace llm_cache = ::executorch::extension::llm::cache;
 
 // The methods and metadata the program must export. Static methods are named
-// kStaticMethodPrefix + N, for their exact token count N.
+// kStaticMethodPrefix + N, for their exact token count N. Every forward method
+// returns its logits in the same dtype on the same device and, if any returns
+// taps as its second output, each returns them as [1, T, H] with the same H,
+// in the same float dtype on the same device; later outputs are not read.
 inline constexpr char kStaticMethodPrefix[] = "forward_";
 inline constexpr char kDynamicMethod[] = "forward_others";
 // Optional: forward_others with its prefill attention on Helion's BF16-KV
@@ -104,7 +107,8 @@ inline constexpr char kArgmaxMethod[] = "sample_argmax";
 // Exported with its inputs on the device, it takes them there: the executor
 // assembles each step's rows in device memory from kTextEmbeddingsMethod and
 // the embedder's device rows. Exported with host inputs, it takes the
-// embedder's host rows.
+// embedder's host rows. Its logits and taps follow the token forwards' rule
+// above.
 inline constexpr char kEmbeddingsMethod[] = "forward_from_embeddings";
 // Required by a device-input kEmbeddingsMethod: (host Long[1, T] tokens) ->
 // [1, T, hidden] rows in the decoder's dtype, on the device kEmbeddingsMethod
@@ -198,7 +202,7 @@ struct RawTargetStep {
   // allowed. Callback selected_indices maps rows back into this vector.
   std::vector<std::int64_t> logit_indices;
   // Host [1, tokens, hidden] decoder inputs. When set, the step runs through
-  // kEmbeddingsMethod and `tokens` is not read.
+  // kEmbeddingsMethod; `tokens` must still hold in-vocabulary tokens.
   ::executorch::extension::TensorPtr embeddings;
   // The device counterpart of `embeddings`, for a program whose
   // kEmbeddingsMethod takes device inputs: the step runs through it from
@@ -209,7 +213,9 @@ struct RawTargetStep {
 };
 
 // Turns a batch holding prepared inputs into its decoder inputs, for a model
-// whose prompts carry more than tokens. Runs on the engine thread.
+// whose prompts carry more than tokens. Runs on the engine thread. Its inputs
+// hold non-empty slices of their payloads; checking a prepared payload's kind
+// is its own job.
 struct InputEmbedder {
   // Loads what materialize or plan needs; called from initialize().
   std::function<::executorch::runtime::Error()> initialize;
@@ -311,6 +317,22 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool embeds_on_device() const {
     return embeddings_method_ && embeddings_method_->device_inputs;
   }
+  // Engine-thread only, outside execute_raw. Fills `step`'s decoder inputs for
+  // `inputs`, the step's rows in order, as execute() does, for a model adapter
+  // that runs prepared inputs through execute_raw: the installed embedder's
+  // plan (tokens and spans) for a device-input kEmbeddingsMethod, its host
+  // rows otherwise. The embedder runs with the device initialize() ran on
+  // current. On entry `step.tokens` holds one token per row of `inputs`, each
+  // in the vocabulary: host rows keep them, and execute_raw checks them.
+  // Returns InvalidState before initialize(), without an embedder or inside
+  // execute_raw; InvalidArgument for an input with an empty slice, no payload
+  // or a slice past its payload, for no rows, or when the rows of `inputs` and
+  // `step.tokens` differ; the error of making that device current; Internal
+  // when the embedder's rows or plan do not fit the step; and the embedder's
+  // own error when it fails. On failure `step` is unchanged.
+  ::executorch::runtime::Error embed_inputs(
+      const std::vector<llm_batching::Input>& inputs,
+      RawTargetStep& step);
 
   // Engine-thread-only raw access for model adapters. Output storage is
   // borrowed until the callback returns: copy/consume every needed output
@@ -403,6 +425,10 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool execute_embeddings(
       const RawTargetStep& step,
       const std::function<bool(const RawTargetOutput&)>& consume);
+  // Whether `spans` ascend within `rows` rows over dense rows of
+  // kEmbeddingsMethod's width and dtype on the executor's device.
+  bool spans_fit(const std::vector<EmbeddingSpan>& spans, std::size_t rows)
+      const;
   // Writes rows [offset, offset + count) of `step` to the first rows of the
   // device embeddings buffer and zeroes the rest of `width`, on `stream`.
   ::executorch::runtime::Error assemble_rows(
@@ -443,9 +469,10 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // Device staging for the sampler's params, grown to the widest row count.
   void* device_params_ = nullptr;
   std::size_t device_params_rows_ = 0;
-  // A device-input kEmbeddingsMethod's inputs, in one allocation made in
-  // initialize() on the device the methods loaded on: [max_tokens, hidden]
-  // rows, then room for max_tokens positions and as many selector rows.
+  // The device the methods loaded on in initialize(), which runs the embedder.
+  // A device-input kEmbeddingsMethod's inputs are one allocation there:
+  // [max_tokens, hidden] rows, then room for max_tokens positions and as many
+  // selector rows.
   int embeddings_device_ = -1;
   void* device_rows_ = nullptr;
   std::int64_t* device_indices_ = nullptr;

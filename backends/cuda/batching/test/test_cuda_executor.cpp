@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1142,11 +1143,15 @@ ToyPrompt make_prompt(const std::vector<Segment>& segments) {
 }
 
 // Each row's logits, in row order, from one raw step of every row of `prompt`
-// at positions [0, rows) of a new sequence.
+// at positions [0, rows) of a new sequence; and, with `taps`, the step's taps.
+// The step runs through `spans`, else `prompt`'s host rows, else, with
+// `tokens_only`, the token forwards.
 std::vector<float> run_rows(
     cb::CudaExecutor& exec,
     const ToyPrompt& prompt,
-    std::optional<std::vector<cb::EmbeddingSpan>> spans) {
+    std::optional<std::vector<cb::EmbeddingSpan>> spans,
+    std::vector<std::uint16_t>* taps = nullptr,
+    bool tokens_only = false) {
   const auto seq = exec.cache_control().seq_new();
   EXPECT_TRUE(seq.has_value());
   const std::size_t total = prompt.tokens.size();
@@ -1159,7 +1164,7 @@ std::vector<float> run_rows(
   }
   if (spans) {
     step.embedding_spans = std::move(spans);
-  } else {
+  } else if (!tokens_only) {
     std::vector<std::uint8_t> bytes(prompt.rows.size() * sizeof(std::uint16_t));
     std::memcpy(bytes.data(), prompt.rows.data(), bytes.size());
     step.embeddings = ::executorch::extension::make_tensor_ptr(
@@ -1185,6 +1190,24 @@ std::vector<float> run_rows(
       const auto row = step.logit_indices[out.selected_indices[r]];
       std::copy_n(
           host.begin() + r * kVocab, kVocab, logits.begin() + row * kVocab);
+    }
+    if (taps) {
+      if (out.taps == nullptr || out.taps->size(2) != kDim ||
+          out.taps->scalar_type() != ::executorch::aten::ScalarType::BFloat16) {
+        ADD_FAILURE() << "the step's taps are not [1, rows, " << kDim
+                      << "] bf16";
+        return false;
+      }
+      const auto offset = static_cast<std::size_t>(out.offset) * kDim;
+      const auto length = static_cast<std::size_t>(out.length) * kDim;
+      taps->resize(offset + length);
+      EXPECT_EQ(
+          cudaMemcpy(
+              taps->data() + offset,
+              out.taps->const_data_ptr(),
+              length * sizeof(std::uint16_t),
+              cudaMemcpyDefault),
+          cudaSuccess);
     }
     return true;
   });
@@ -1222,6 +1245,37 @@ bool close(const std::vector<float>& a, const std::vector<float>& b) {
     largest = std::max(largest, std::abs(b[i]));
   }
   return largest > 0.0f && error <= 1e-3f * largest;
+}
+
+// Every element ran, and each pair agrees to four bf16 ulps of the larger,
+// or near zero to one bf16 ulp of the largest element: bf16 taps from
+// separately compiled programs.
+bool bf16_close(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size() || a.empty()) {
+    return false;
+  }
+  float largest = 0.0f;
+  for (const float value : b) {
+    largest = std::max(largest, std::abs(value));
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (!std::isfinite(a[i]) || !std::isfinite(b[i]) ||
+        std::abs(a[i] - b[i]) >
+            4.0f * 0x1p-7f * std::max(std::abs(a[i]), std::abs(b[i])) +
+                0x1p-8f * largest) {
+      return false;
+    }
+  }
+  return largest > 0.0f;
+}
+
+std::vector<float> from_bf16(const std::vector<std::uint16_t>& bits) {
+  std::vector<float> values(bits.size());
+  for (std::size_t i = 0; i < bits.size(); ++i) {
+    values[i] = ::executorch::aten::BFloat16(
+        bits[i], ::executorch::aten::BFloat16::from_bits());
+  }
+  return values;
 }
 
 // A prepared prompt for the executor's own steps.
@@ -1746,4 +1800,258 @@ TEST_F(
   }
   EXPECT_EQ(generations[1], generations[0]);
   EXPECT_EQ(generations[2], generations[0]);
+}
+
+TEST_F(CudaExecutorEmbeddingsTest, DeviceProgramTapsMatchTheHostProgram) {
+  auto host = executor("taps_host");
+  auto device = executor("taps_device");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(device, nullptr);
+  EXPECT_TRUE(device->embeds_on_device());
+  bool text_only = false;
+  for (const auto& layout : layouts()) {
+    const auto prompt = make_prompt(layout);
+    SCOPED_TRACE(prompt.tokens.size());
+    std::vector<std::uint16_t> device_taps;
+    std::vector<std::uint16_t> host_taps;
+    const auto device_logits =
+        run_rows(*device, prompt, prompt.spans, &device_taps);
+    EXPECT_TRUE(close(
+        device_logits, run_rows(*host, prompt, std::nullopt, &host_taps)));
+    EXPECT_EQ(device_taps.size(), prompt.tokens.size() * kDim);
+    EXPECT_TRUE(bf16_close(from_bf16(device_taps), from_bf16(host_taps)));
+    if (prompt.spans.empty()) {
+      // A text step reads its taps from the token forwards, and they match
+      // forward_from_embeddings'.
+      text_only = true;
+      std::vector<std::uint16_t> token_taps;
+      EXPECT_TRUE(close(
+          run_rows(
+              *device,
+              prompt,
+              std::nullopt,
+              &token_taps,
+              /*tokens_only=*/true),
+          device_logits));
+      EXPECT_TRUE(bf16_close(from_bf16(token_taps), from_bf16(device_taps)));
+    }
+  }
+  EXPECT_TRUE(text_only);
+}
+
+TEST_F(CudaExecutorEmbeddingsTest, EveryForwardMustReturnWhatTheOthersReturn) {
+  const auto data = dir_ + "/taps_device/aoti_cuda_blob.ptd";
+  const auto create = [&](const char* name) {
+    return cb::CudaExecutor::create(
+               std::make_unique<Module>(
+                   dir_ + "/taps_refused/" + name + ".pte",
+                   std::vector<std::string>{data},
+                   Module::LoadMode::File),
+               /*max_sessions=*/1,
+               kMaxContext,
+               kBFloat16,
+               /*initial_capacity=*/16)
+        .error();
+  };
+  // The rewrite itself keeps the program valid.
+  EXPECT_EQ(create("unchanged"), Error::Ok);
+  for (const char* name :
+       {"embeddings_untapped",
+        "embeddings_narrow_taps",
+        "embeddings_float_taps",
+        "embeddings_taps_elsewhere",
+        "embeddings_logits_elsewhere",
+        "embeddings_half_logits",
+        "forward_narrow_taps",
+        "long_taps",
+        "rank2_taps"}) {
+    EXPECT_EQ(create(name), Error::InvalidProgram) << name;
+  }
+}
+
+TEST_F(CudaExecutorEmbeddingsTest, EmbedsARawCallersStepAsExecuteDoes) {
+  // Two prompts: rows 4..9 of the first, crossing the end of one image and the
+  // start of another, then all of the second.
+  const auto first = std::make_shared<const ToyPrompt>(
+      make_prompt({{{3, 1}}, {{}, 4}, {{9, 2, 6}}, {{}, 3}}));
+  const auto second =
+      std::make_shared<const ToyPrompt>(make_prompt({{{5}}, {{}, 2}}));
+  const std::vector<batching::Input> inputs{
+      {1, true, 4, 6, std::make_shared<const ToyPrepared>(first), 0},
+      {2, true, 0, 3, std::make_shared<const ToyPrepared>(second), 0}};
+  constexpr std::size_t kRows = 9;
+  std::vector<std::int64_t> tokens(
+      first->tokens.begin() + 4, first->tokens.begin() + 10);
+  tokens.insert(tokens.end(), second->tokens.begin(), second->tokens.end());
+  const auto placeholders = [] {
+    cb::RawTargetStep step;
+    step.tokens.assign(kRows, 0);
+    return step;
+  };
+  const auto untouched = [&](const cb::RawTargetStep& step) {
+    return step.tokens == placeholders().tokens && !step.embedding_spans &&
+        step.embeddings == nullptr;
+  };
+
+  auto created = cb::CudaExecutor::create(
+      module("taps_device"), 1, kMaxContext, kBFloat16, 16);
+  ASSERT_EQ(created.error(), Error::Ok);
+  auto& unready = *created.get();
+  ASSERT_EQ(unready.set_input_embedder(toy_embedder()), Error::Ok);
+  auto step = placeholders();
+  // Embedding needs the methods loaded, and an embedder.
+  EXPECT_EQ(unready.embed_inputs(inputs, step), Error::InvalidState);
+  EXPECT_TRUE(untouched(step));
+  auto unembedded = executor("taps_device");
+  ASSERT_NE(unembedded, nullptr);
+  EXPECT_EQ(unembedded->embed_inputs(inputs, step), Error::InvalidState);
+  EXPECT_TRUE(untouched(step));
+
+  // A device-input program takes the embedder's plan.
+  auto device = executor("taps_device", toy_embedder());
+  ASSERT_NE(device, nullptr);
+  auto planned = placeholders();
+  ASSERT_EQ(device->embed_inputs(inputs, planned), Error::Ok);
+  EXPECT_EQ(planned.tokens, tokens);
+  EXPECT_EQ(planned.embeddings, nullptr);
+  ASSERT_TRUE(planned.embedding_spans);
+  const auto& spans = *planned.embedding_spans;
+  ASSERT_EQ(spans.size(), 3u);
+  // The last two rows of the first image, the first row of the second, and
+  // the second prompt's image.
+  struct Expected {
+    std::size_t row;
+    std::size_t count;
+    const cb::EmbeddingSpan& image;
+    std::size_t image_row;
+  };
+  const std::array<Expected, 3> expected{
+      {{0, 2, first->spans[0], 2},
+       {5, 1, first->spans[1], 0},
+       {7, 2, second->spans[0], 0}}};
+  for (std::size_t i = 0; i < spans.size(); ++i) {
+    EXPECT_EQ(spans[i].row, expected[i].row);
+    EXPECT_EQ(spans[i].count, expected[i].count);
+    EXPECT_EQ(spans[i].source, expected[i].image.source);
+    EXPECT_EQ(
+        spans[i].source_row,
+        expected[i].image.source_row + expected[i].image_row);
+  }
+
+  // A host-input program takes the embedder's host rows, and both run the
+  // same step.
+  auto host = executor("taps_host", toy_embedder());
+  ASSERT_NE(host, nullptr);
+  auto materialized = placeholders();
+  ASSERT_EQ(host->embed_inputs(inputs, materialized), Error::Ok);
+  EXPECT_EQ(materialized.tokens, placeholders().tokens);
+  EXPECT_FALSE(materialized.embedding_spans);
+  ASSERT_NE(materialized.embeddings, nullptr);
+  ASSERT_EQ(materialized.embeddings->numel(), kRows * kDim);
+  ToyPrompt combined;
+  combined.tokens = tokens;
+  const auto* rows = static_cast<const std::uint16_t*>(
+      materialized.embeddings->const_data_ptr());
+  combined.rows.assign(rows, rows + kRows * kDim);
+  EXPECT_TRUE(close(
+      run_rows(*device, combined, std::move(planned.embedding_spans)),
+      run_rows(*host, combined, std::nullopt)));
+
+  // Refused, leaving the step as it was: an empty request, a step whose rows
+  // the inputs do not cover, or an input slice past its prompt, empty or
+  // without a payload, on either program; an embedder that fails or whose
+  // plan or rows do not fit; and a call from inside execute_raw.
+  const std::vector<std::vector<batching::Input>> malformed{
+      {{1, true, 8, 6, inputs[0].payload, 0}, inputs[1]},
+      {inputs[0], {1, true, 10, 0, inputs[0].payload, 0}, inputs[1]},
+      {{1, true, 0, 6, batching::PreparedInputPtr{}, 0}, inputs[1]}};
+  for (auto* exec : {device.get(), host.get()}) {
+    cb::RawTargetStep empty;
+    EXPECT_EQ(exec->embed_inputs({}, empty), Error::InvalidArgument);
+    EXPECT_TRUE(
+        empty.tokens.empty() && !empty.embedding_spans &&
+        empty.embeddings == nullptr);
+    step = placeholders();
+    step.tokens.pop_back();
+    const auto before = step.tokens;
+    EXPECT_EQ(exec->embed_inputs(inputs, step), Error::InvalidArgument);
+    EXPECT_EQ(step.tokens, before);
+    EXPECT_FALSE(step.embedding_spans);
+    EXPECT_EQ(step.embeddings, nullptr);
+    for (const auto& bad : malformed) {
+      step = placeholders();
+      EXPECT_EQ(exec->embed_inputs(bad, step), Error::InvalidArgument);
+      EXPECT_TRUE(untouched(step));
+    }
+  }
+  auto failing = toy_embedder();
+  failing.plan = [](const std::vector<batching::Input>&)
+      -> ::executorch::runtime::Result<cb::EmbeddingPlan> {
+    return Error::NotSupported;
+  };
+  failing.materialize = [](const std::vector<batching::Input>&)
+      -> ::executorch::runtime::Result<::executorch::extension::TensorPtr> {
+    return Error::NotSupported;
+  };
+  for (const char* artifact : {"taps_device", "taps_host"}) {
+    auto failing_exec = executor(artifact, failing);
+    ASSERT_NE(failing_exec, nullptr) << artifact;
+    step = placeholders();
+    EXPECT_EQ(failing_exec->embed_inputs(inputs, step), Error::NotSupported)
+        << artifact;
+    EXPECT_TRUE(untouched(step)) << artifact;
+  }
+  auto short_plan = toy_embedder();
+  short_plan.plan =
+      [plan = short_plan.plan](const std::vector<batching::Input>& inputs)
+      -> ::executorch::runtime::Result<cb::EmbeddingPlan> {
+    auto planned = plan(inputs);
+    planned->tokens.pop_back();
+    return planned;
+  };
+  auto short_device = executor("taps_device", short_plan);
+  ASSERT_NE(short_device, nullptr);
+  step = placeholders();
+  EXPECT_EQ(short_device->embed_inputs(inputs, step), Error::Internal);
+  EXPECT_TRUE(untouched(step));
+  auto descending = toy_embedder();
+  descending.plan =
+      [plan = descending.plan](const std::vector<batching::Input>& inputs)
+      -> ::executorch::runtime::Result<cb::EmbeddingPlan> {
+    auto planned = plan(inputs);
+    std::reverse(planned->spans.begin(), planned->spans.end());
+    return planned;
+  };
+  auto descending_device = executor("taps_device", descending);
+  ASSERT_NE(descending_device, nullptr);
+  step = placeholders();
+  EXPECT_EQ(descending_device->embed_inputs(inputs, step), Error::Internal);
+  EXPECT_TRUE(untouched(step));
+  auto float_rows = toy_embedder();
+  float_rows.materialize = [](const std::vector<batching::Input>&)
+      -> ::executorch::runtime::Result<::executorch::extension::TensorPtr> {
+    return ::executorch::extension::make_tensor_ptr(
+        {1, static_cast<::executorch::aten::SizesType>(kRows), kDim},
+        std::vector<float>(kRows * kDim));
+  };
+  auto float_host = executor("taps_host", float_rows);
+  ASSERT_NE(float_host, nullptr);
+  step = placeholders();
+  EXPECT_EQ(float_host->embed_inputs(inputs, step), Error::Internal);
+  EXPECT_TRUE(untouched(step));
+  const auto text = make_prompt({{{3, 1}}});
+  cb::RawTargetStep text_step;
+  text_step.tokens = text.tokens;
+  text_step.positions = {0, 1};
+  text_step.seq_ids.assign(2, device->cache_control().seq_new().value_or(0));
+  text_step.logit_indices = {1};
+  bool inside = false;
+  EXPECT_TRUE(device->execute_raw(text_step, [&](const cb::RawTargetOutput&) {
+    step = placeholders();
+    EXPECT_EQ(device->embed_inputs(inputs, step), Error::InvalidState);
+    EXPECT_TRUE(untouched(step));
+    inside = true;
+    return true;
+  }));
+  EXPECT_TRUE(inside);
 }

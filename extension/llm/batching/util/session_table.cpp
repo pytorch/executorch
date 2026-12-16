@@ -405,6 +405,16 @@ SliceRows select_rows(const PackedStep& step, int offset, int length) {
   return rows;
 }
 
+bool holds_slice(const Input& input) {
+  const auto* tokens = std::get_if<TokenInputPtr>(&input.payload);
+  const auto* prepared = std::get_if<PreparedInputPtr>(&input.payload);
+  const std::size_t available = tokens && *tokens ? (*tokens)->size()
+      : prepared && *prepared                     ? (*prepared)->size()
+                                                  : 0;
+  return input.size > 0 && input.offset <= available &&
+      input.size <= available - input.offset;
+}
+
 SessionTable::SessionTable(
     cache::BatchControl& control,
     int max_sessions,
@@ -593,11 +603,7 @@ Result<PackedStep> SessionTable::check(
     const auto* prepared = std::get_if<PreparedInputPtr>(&input.payload);
     const auto* prepared_input =
         prepared && *prepared ? prepared->get() : nullptr;
-    const std::size_t available = token_input ? token_input->size()
-        : prepared_input                      ? prepared_input->size()
-                                              : 0;
-    if (input.size == 0 || (!token_input && !prepared_input) ||
-        input.offset > available || input.size > available - input.offset) {
+    if (!holds_slice(input)) {
       ET_LOG(
           Error,
           "pack: session %" PRId64 " gave a slice its tokens do not hold",

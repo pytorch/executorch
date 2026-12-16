@@ -155,6 +155,37 @@ Result<std::int64_t> logits_width(const MethodMeta& meta, const char* method) {
   return sizes[sizes.size() - 1];
 }
 
+// Whether `meta` returns the outputs execute_raw reads as `reference` does:
+// the logits in the same dtype on the same device, and the taps, when either
+// returns them, with the same dtype, device, rank and first and last
+// dimensions.
+bool same_outputs(const MethodMeta& meta, const MethodMeta& reference) {
+  const auto logits = meta.output_tensor_meta(0);
+  const auto reference_logits = reference.output_tensor_meta(0);
+  if (!logits.ok() || !reference_logits.ok() ||
+      logits->scalar_type() != reference_logits->scalar_type() ||
+      logits->device().type() != reference_logits->device().type() ||
+      logits->device().index() != reference_logits->device().index() ||
+      (meta.num_outputs() > 1) != (reference.num_outputs() > 1)) {
+    return false;
+  }
+  if (meta.num_outputs() == 1) {
+    return true;
+  }
+  const auto taps = meta.output_tensor_meta(1);
+  const auto reference_taps = reference.output_tensor_meta(1);
+  if (!taps.ok() || !reference_taps.ok()) {
+    return false;
+  }
+  const auto rank = taps->sizes().size();
+  return rank > 0 && reference_taps->sizes().size() == rank &&
+      taps->sizes()[0] == reference_taps->sizes()[0] &&
+      taps->scalar_type() == reference_taps->scalar_type() &&
+      taps->device().type() == reference_taps->device().type() &&
+      taps->device().index() == reference_taps->device().index() &&
+      taps->sizes()[rank - 1] == reference_taps->sizes()[rank - 1];
+}
+
 // The one backend `method` delegates to.
 Result<std::string> backend_of(const MethodMeta& meta, const char* method) {
   std::string backend_id;
@@ -274,6 +305,18 @@ bool is_dense(const ::executorch::aten::Tensor& tensor) {
     stride *= tensor.size(d);
   }
   return true;
+}
+
+// Whether `rows` are dense host [1, count, hidden] decoder inputs in `dtype`.
+bool host_rows_fit(
+    const ::executorch::aten::Tensor& rows,
+    std::int64_t count,
+    std::int64_t hidden,
+    ::executorch::aten::ScalarType dtype) {
+  return rows.dim() == 3 && rows.size(0) == 1 && rows.size(1) == count &&
+      rows.size(2) == hidden && rows.scalar_type() == dtype &&
+      rows.device().is_cpu() && is_dense(rows) &&
+      rows.const_data_ptr() != nullptr;
 }
 
 } // namespace
@@ -521,6 +564,7 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   std::vector<ForwardMethod> methods;
   std::string backend_id;
   std::int64_t method_vocab = 0;
+  std::optional<MethodMeta> method_outputs;
   std::set<int> static_widths;
   for (const std::string& name : names) {
     const std::optional<int> declared = static_method_width(name);
@@ -542,7 +586,23 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
         method_vocab == 0 || vocab == method_vocab,
         InvalidProgram,
         "CudaExecutor: the forward methods disagree on the vocabulary");
+    ET_CHECK_OR_RETURN_ERROR(
+        !method_outputs || same_outputs(meta, *method_outputs),
+        InvalidProgram,
+        "CudaExecutor: the forward methods disagree on their outputs");
+    if (!method_outputs && meta.num_outputs() > 1) {
+      const auto taps = meta.output_tensor_meta(1);
+      ET_CHECK_OK_OR_RETURN_ERROR(taps.error());
+      const auto sizes = taps->sizes();
+      ET_CHECK_OR_RETURN_ERROR(
+          sizes.size() == 3 && sizes[0] == 1 && sizes[2] > 0 &&
+              is_supported_logits_type(taps->scalar_type()),
+          InvalidProgram,
+          "CudaExecutor: %s taps must have shape [1, T, H] and a float dtype",
+          name.c_str());
+    }
     method_vocab = vocab;
+    method_outputs = meta;
     backend_id = backend;
     if (declared) {
       static_widths.insert(width);
@@ -762,6 +822,11 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
           kTextEmbeddingsMethod,
           kEmbeddingsMethod);
     }
+    ET_CHECK_OR_RETURN_ERROR(
+        same_outputs(meta, *method_outputs),
+        InvalidProgram,
+        "CudaExecutor: %s must return the outputs the token forwards return",
+        kEmbeddingsMethod);
     // Exported, like forward_others, from min_selected_rows tokens; narrower
     // steps pad up to it.
     embeddings_method = EmbeddingsMethod{
@@ -846,12 +911,16 @@ bool CudaExecutor::initialize() {
     }
   }
   if (embeddings_method_ &&
-      module_->load_method(
-          kEmbeddingsMethod,
-          /*planned_memory=*/nullptr,
-          /*event_tracer=*/nullptr,
-          &options_map) != Error::Ok) {
-    ET_LOG(Error, "CudaExecutor: could not load %s", kEmbeddingsMethod);
+      (module_->load_method(
+           kEmbeddingsMethod,
+           /*planned_memory=*/nullptr,
+           /*event_tracer=*/nullptr,
+           &options_map) != Error::Ok ||
+       cudaGetDevice(&embeddings_device_) != cudaSuccess)) {
+    ET_LOG(
+        Error,
+        "CudaExecutor: could not load %s or read the current device",
+        kEmbeddingsMethod);
     return false;
   }
   if (embeds_on_device() && device_rows_ == nullptr) {
@@ -862,8 +931,7 @@ bool CudaExecutor::initialize() {
              ::executorch::runtime::elementSize(method.dtype) +
          255) /
         256 * 256;
-    if (cudaGetDevice(&embeddings_device_) != cudaSuccess ||
-        module_->load_method(kTextEmbeddingsMethod) != Error::Ok ||
+    if (module_->load_method(kTextEmbeddingsMethod) != Error::Ok ||
         cudaMalloc(
             &device_rows_,
             rows_bytes +
@@ -934,6 +1002,65 @@ Error CudaExecutor::set_input_embedder(InputEmbedder embedder) {
       "CudaExecutor: an embedder needs accepts and %s, before initialize()",
       embeds_on_device() ? "plan" : "materialize");
   embedder_ = std::move(embedder);
+  return Error::Ok;
+}
+
+Error CudaExecutor::embed_inputs(
+    const std::vector<llm_batching::Input>& inputs,
+    RawTargetStep& step) {
+  ET_CHECK_OR_RETURN_ERROR(
+      initialized_ && embeddings_method_ && embedder_ && !raw_executing_,
+      InvalidState,
+      "CudaExecutor: embedding needs an initialized %s and an input embedder, "
+      "outside execute_raw",
+      kEmbeddingsMethod);
+  std::size_t rows = 0;
+  for (const auto& input : inputs) {
+    ET_CHECK_OR_RETURN_ERROR(
+        llm_batching::util::holds_slice(input),
+        InvalidArgument,
+        "CudaExecutor: an input's slice [%zu, +%zu) is empty or not in its "
+        "payload",
+        input.offset,
+        input.size);
+    rows += input.size;
+  }
+  ET_CHECK_OR_RETURN_ERROR(
+      rows > 0 && rows == step.tokens.size(),
+      InvalidArgument,
+      "CudaExecutor: %zu input rows for a %zu-row step",
+      rows,
+      step.tokens.size());
+  const auto guard =
+      ::executorch::extension::cuda::CUDAGuard::create(embeddings_device_);
+  ET_CHECK_OK_OR_RETURN_ERROR(guard.error());
+  if (!embeds_on_device()) {
+    ET_ASSIGN_OR_RETURN(embeddings, embedder_->materialize(inputs));
+    const auto& method = *embeddings_method_;
+    ET_CHECK_OR_RETURN_ERROR(
+        embeddings &&
+            host_rows_fit(
+                *embeddings,
+                static_cast<std::int64_t>(rows),
+                method.hidden,
+                method.dtype),
+        Internal,
+        "CudaExecutor: the embedder must return host [1, %zu, %" PRId64
+        "] rows in %s's dtype",
+        rows,
+        method.hidden,
+        kEmbeddingsMethod);
+    step.embeddings = std::move(embeddings);
+    return Error::Ok;
+  }
+  ET_ASSIGN_OR_RETURN(plan, embedder_->plan(inputs));
+  ET_CHECK_OR_RETURN_ERROR(
+      plan.tokens.size() == rows && spans_fit(plan.spans, rows),
+      Internal,
+      "CudaExecutor: the embedder's plan does not fit a %zu-row step",
+      rows);
+  step.tokens = std::move(plan.tokens);
+  step.embedding_spans = std::move(plan.spans);
   return Error::Ok;
 }
 
@@ -1141,32 +1268,11 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
   }
 
   RawTargetStep raw;
-  if (step->prepared) {
-    if (!embedder_) {
-      ET_LOG(Error, "CudaExecutor: a prepared input needs an input embedder");
-      return false;
-    }
-    if (embeds_on_device()) {
-      const auto guard =
-          ::executorch::extension::cuda::CUDAGuard::create(embeddings_device_);
-      auto plan = guard.ok() ? embedder_->plan(batch.inputs)
-                             : Result<EmbeddingPlan>(guard.error());
-      if (!plan.ok() || plan->tokens.size() != step->tokens.size()) {
-        ET_LOG(Error, "CudaExecutor: could not plan the batch's inputs");
-        return false;
-      }
-      step->tokens = std::move(plan->tokens);
-      raw.embedding_spans = std::move(plan->spans);
-    } else {
-      auto embeddings = embedder_->materialize(batch.inputs);
-      if (!embeddings.ok()) {
-        ET_LOG(Error, "CudaExecutor: could not materialize the batch's inputs");
-        return false;
-      }
-      raw.embeddings = std::move(*embeddings);
-    }
-  }
   raw.tokens = std::move(step->tokens);
+  if (step->prepared && embed_inputs(batch.inputs, raw) != Error::Ok) {
+    ET_LOG(Error, "CudaExecutor: could not embed the batch's inputs");
+    return false;
+  }
   raw.positions = std::move(step->positions);
   raw.seq_ids = std::move(step->seq_ids);
   raw.logit_indices.assign(
@@ -1428,6 +1534,34 @@ std::vector<ForwardMethodCalls> CudaExecutor::method_calls() const {
   return calls;
 }
 
+bool CudaExecutor::spans_fit(
+    const std::vector<EmbeddingSpan>& spans,
+    std::size_t rows) const {
+  const auto& method = *embeddings_method_;
+  std::size_t row = 0;
+  for (const auto& span : spans) {
+    const auto* source = span.source.get();
+    if (span.row < row || span.row >= rows || span.count == 0 ||
+        span.count > rows - span.row || source == nullptr ||
+        source->const_data_ptr() == nullptr ||
+        source->device_type() != ::executorch::aten::DeviceType::CUDA ||
+        source->device_index() != embeddings_device_ ||
+        source->scalar_type() != method.dtype || source->dim() < 2 ||
+        source->size(source->dim() - 1) != method.hidden ||
+        !is_dense(*source)) {
+      return false;
+    }
+    const auto source_rows =
+        static_cast<std::size_t>(source->numel() / method.hidden);
+    if (span.source_row > source_rows ||
+        span.count > source_rows - span.source_row) {
+      return false;
+    }
+    row = span.row + span.count;
+  }
+  return true;
+}
+
 bool CudaExecutor::execute_embeddings(
     const RawTargetStep& step,
     const std::function<bool(const RawTargetOutput&)>& consume) {
@@ -1452,27 +1586,7 @@ bool CudaExecutor::execute_embeddings(
   const std::uint8_t* data = nullptr;
   std::optional<::executorch::extension::cuda::CUDAGuard> guard;
   if (spans) {
-    bool valid = true;
-    std::size_t row = 0;
-    for (const auto& span : *spans) {
-      const auto* source = span.source.get();
-      valid = valid && span.row >= row &&
-          span.row < static_cast<std::size_t>(total) && span.count > 0 &&
-          span.count <= static_cast<std::size_t>(total) - span.row &&
-          source != nullptr && source->const_data_ptr() != nullptr &&
-          source->device_type() == DeviceType::CUDA &&
-          source->device_index() == embeddings_device_ &&
-          source->scalar_type() == method.dtype && source->dim() >= 2 &&
-          source->size(source->dim() - 1) == method.hidden &&
-          is_dense(*source) &&
-          span.source_row <=
-              static_cast<std::size_t>(source->numel() / method.hidden) &&
-          span.count <=
-              static_cast<std::size_t>(source->numel() / method.hidden) -
-                  span.source_row;
-      row = span.row + span.count;
-    }
-    if (!valid) {
+    if (!spans_fit(*spans, static_cast<std::size_t>(total))) {
       ET_LOG(
           Error,
           "CudaExecutor: embedding spans must ascend within %d rows over dense "
@@ -1493,11 +1607,7 @@ bool CudaExecutor::execute_embeddings(
     guard.emplace(std::move(created.get()));
   } else {
     const auto& embeddings = *step.embeddings;
-    if (embeddings.dim() != 3 || embeddings.size(0) != 1 ||
-        embeddings.size(1) != total || embeddings.size(2) != method.hidden ||
-        embeddings.scalar_type() != method.dtype ||
-        !embeddings.device().is_cpu() || !is_dense(embeddings) ||
-        embeddings.const_data_ptr() == nullptr) {
+    if (!host_rows_fit(embeddings, total, method.hidden, method.dtype)) {
       ET_LOG(
           Error,
           "CudaExecutor: embeddings must be host [1, %d, %" PRId64 "] tensors",

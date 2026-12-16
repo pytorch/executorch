@@ -90,6 +90,9 @@ struct ET_EXPERIMENTAL SliceRows {
 ET_EXPERIMENTAL SliceRows
 select_rows(const PackedStep& step, int offset, int length);
 
+// Whether `input` selects a non-empty slice of the payload it holds.
+ET_EXPERIMENTAL bool holds_slice(const Input& input);
+
 // One row's policy for a sampler that runs on the device, laid out as the
 // float32 [temperature, top_p, top_k, coin] row
 // extension/llm/batching/sampler.py reads.
