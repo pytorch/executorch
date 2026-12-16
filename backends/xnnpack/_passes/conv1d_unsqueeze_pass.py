@@ -28,7 +28,14 @@ class Conv1dUnsqueezePass(XNNPACKPass):
     1) unsqueeze the convolution's input from 3d to 4d
     2) perform a conv2d (with a modified version of the original conv1d args)
     3) squeeze the output back down to 3d.
+
+    An unbatched pool2d gets a batch dim the same way.
     """
+
+    pool2d_ops = {
+        exir_ops.edge.aten.avg_pool2d.default,
+        exir_ops.edge.aten.max_pool2d.default,
+    }
 
     def create_node(
         self,
@@ -76,6 +83,41 @@ class Conv1dUnsqueezePass(XNNPACKPass):
         # We add this last so the replace all uses above does not replace the quqntized
         # node's first use
         q.args = (anchor,) + q_params
+
+    def unsqueeze_input_and_squeeze_output(
+        self, graph: torch.fx.Graph, node: torch.fx.Node, dim: int
+    ):
+        """
+        Rewrite node (3d -> 3d) as unsqueeze -> node (4d -> 4d) -> squeeze, where
+        dim is the added dimension.
+        """
+        with graph.inserting_before(node):
+            input_node = node.args[0]
+            unsqueeze_before = self.create_node(
+                graph, exir_ops.edge.aten.unsqueeze_copy.default
+            )
+            unsqueeze_before.args = (input_node, dim)
+            node.replace_input_with(input_node, unsqueeze_before)
+
+        # If Quantized we must insert unsqueeze --> q --> dq --> node
+        if is_dequant(input_node):
+            q_params = input_node.args[1:]
+            self.insert_q_dq_pair(graph, unsqueeze_before, q_params)
+
+        with graph.inserting_after(node):
+            squeeze_after = self.create_node(
+                graph,
+                exir_ops.edge.aten.squeeze_copy.dim,
+            )
+            squeeze_after.args = (node, dim)
+            original_users = [user for user in node.users if user != squeeze_after]
+            for user in original_users:
+                user.replace_input_with(node, squeeze_after)
+
+        # If quantized, insert q --> dq --> squeeze
+        if all(is_quant(original_user) for original_user in original_users):
+            q_params = original_users[0].args[1:]
+            self.insert_q_dq_pair(graph, node, q_params)
 
     def unsqueeze_kernel_weights(self, kernel_node):
         """
@@ -169,42 +211,10 @@ class Conv1dUnsqueezePass(XNNPACKPass):
                     )
 
                     # c. Add unsqueeze to input (3d -> 4d) and squeeze to output (4d -> 3d)
-                    # unsqueeze -> conv2d -> squeeze
-                    with graph.inserting_before(node):
-                        input_node = node.args[0]
-                        unsqueeze_before = self.create_node(
-                            graph, exir_ops.edge.aten.unsqueeze_copy.default
-                        )
-                        unsqueeze_before.args = (
-                            input_node,  # Input is node's original input
-                            -1,  # Last Dimension
-                        )
-                        node.replace_input_with(input_node, unsqueeze_before)
-
-                    # If Quantized we must insert unsqueeze --> q --> dq --> node
-                    if is_dequant(input_node):
-                        q_params = input_node.args[1:]
-                        self.insert_q_dq_pair(graph, unsqueeze_before, q_params)
-
-                    with graph.inserting_after(node):
-                        squeeze_after = self.create_node(
-                            graph,
-                            exir_ops.edge.aten.squeeze_copy.dim,
-                        )
-                        squeeze_after.args = (
-                            node,  # Input is the conv node
-                            -1,  # Last dimension
-                        )
-                        original_users = [
-                            user for user in node.users if user != squeeze_after
-                        ]
-                        for user in original_users:
-                            user.replace_input_with(node, squeeze_after)
-
-                        # If quantized, insert q --> dq --> squeeze
-                    if all(is_quant(original_user) for original_user in original_users):
-                        q_params = original_users[0].args[1:]
-                        self.insert_q_dq_pair(graph, node, q_params)
+                    self.unsqueeze_input_and_squeeze_output(graph, node, -1)
+                # The input may be a squeeze added above, which has no shape yet.
+                elif node.target in self.pool2d_ops and len(get_shape(node)) == 3:
+                    self.unsqueeze_input_and_squeeze_output(graph, node, 0)
 
         graph_module.recompile()
         # Since we are overriding "call", we need to call the parent's "call"

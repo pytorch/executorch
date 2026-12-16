@@ -80,7 +80,6 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
         exir_ops.edge.aten.amax.default,
         exir_ops.edge.aten.max.dim,
         exir_ops.edge.aten.avg_pool2d.default,
-        exir_ops.edge.aten.prelu.default,
     }
 
     # Set of ops that require memory format to be NCHW
@@ -303,6 +302,11 @@ class ChannelsLastTaggedReshapePass(XNNPACKPass):
             if not (
                 node.target in self.broadcast_binary_ops
                 and self.is_single_element(input_node)
+            )
+            # The PReLU visitor fits the weight to the layout of the activation.
+            and not (
+                node.target == exir_ops.edge.aten.prelu.default
+                and input_node == node.args[1]
             )
         ]
 

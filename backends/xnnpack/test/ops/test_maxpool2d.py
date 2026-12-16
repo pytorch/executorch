@@ -188,17 +188,40 @@ class TestMaxPool2d(unittest.TestCase):
             .run_method_and_compare_outputs()
         )
 
-    def test_fp32_maxpool2d_unsupported_unbatched(self):
-        """
-        XNNPACK MaxPool2d requires a 4D input.
-        """
-        inputs = (torch.randn(3, 24, 24),)
+    def test_fp32_maxpool2d_unbatched(self):
+        height = torch.export.Dim("height", min=8, max=32)
+        width = torch.export.Dim("width", min=8, max=32)
+        for dynamic_shapes, num_delegates in (
+            (None, 1),
+            (({1: height},), 1),
+            # An XNNPACK reshape has at most one dynamic dimension.
+            (({1: height, 2: width},), 0),
+        ):
+            with self.subTest(dynamic_shapes=dynamic_shapes):
+                inputs = (torch.randn(3, 24, 24),)
+                tester = (
+                    Tester(self.MaxPool2d(), inputs, dynamic_shapes=dynamic_shapes)
+                    .export()
+                    .check_count({"torch.ops.aten.max_pool2d.default": 1})
+                    .to_edge_transform_and_lower()
+                )
+                if num_delegates:
+                    tester.check_xnnpack_node_count({"XNNMaxPooling2d": 1})
+                else:
+                    tester.check_not(
+                        ["torch.ops.higher_order.executorch_call_delegate"]
+                    )
+                tester.to_executorch().serialize().run_method_and_compare_outputs(
+                    num_runs=3
+                )
+
+    def test_fp32_maxpool2d_unbatched_ceil_mode(self):
+        inputs = (torch.randn(3, 23, 23),)
         (
-            Tester(self.MaxPool2d(), inputs)
+            Tester(self.MaxPool2dCeilMode(3, 2, 1), inputs)
             .export()
-            .check_count({"torch.ops.aten.max_pool2d.default": 1})
             .to_edge_transform_and_lower()
-            .check_not(["torch.ops.higher_order.executorch_call_delegate"])
+            .check_xnnpack_node_count({"XNNMaxPooling2d": 1})
             .to_executorch()
             .serialize()
             .run_method_and_compare_outputs()
@@ -252,8 +275,13 @@ class TestMaxPool2d(unittest.TestCase):
                 return self.max(z)
 
         # Parameter order is kernel_size, stride, padding.
-        for maxpool_params in [(4,), (4, 2), (4, 2, 2)]:
-            inputs = (torch.randn(1, 2, 8, 8),)
+        for maxpool_params, shape in [
+            ((4,), (1, 2, 8, 8)),
+            ((4, 2), (1, 2, 8, 8)),
+            ((4, 2, 2), (1, 2, 8, 8)),
+            ((4, 2, 2), (2, 8, 8)),
+        ]:
+            inputs = (torch.randn(shape),)
             (
                 Tester(MaxPool(maxpool_params), inputs)
                 .quantize()

@@ -274,6 +274,17 @@ class AbsConfig(GenericNodePartitionerConfig):
         return [ConfigPrecisionType.FP32]
 
 
+def _can_unsqueeze_unbatched_pool2d(node: torch.fx.Node) -> bool:
+    """
+    An unbatched pool2d is lowered between two reshapes, see Conv1dUnsqueezePass.
+    """
+    for val in (get_input_node(node, 0).meta["val"], node.meta["val"]):
+        if val.dim() == 3 and sum(bool(free_symbols(d)) for d in val.shape) > 1:
+            why(node, reason="XNNPACK reshape only supports one dynamic dimension")
+            return False
+    return True
+
+
 class AvgPoolingConfig(GenericNodePartitionerConfig):
     target_name = "avg_pool2d.default"
     supports_bf16 = False
@@ -287,8 +298,7 @@ class AvgPoolingConfig(GenericNodePartitionerConfig):
         if not self.check_common_constraints(node, ep):
             return False
 
-        if node.all_input_nodes[0].meta["val"].dim() != 4:
-            why(node, reason="only 4D inputs are supported")
+        if not _can_unsqueeze_unbatched_pool2d(node):
             return False
 
         args = node.args
@@ -540,8 +550,7 @@ class MaxPool2dConfig(GenericNodePartitionerConfig):
         if not self.check_common_constraints(node, ep):
             return False
 
-        if node.all_input_nodes[0].meta["val"].dim() != 4:
-            why(node, reason="only 4D inputs are supported")
+        if not _can_unsqueeze_unbatched_pool2d(node):
             return False
 
         kernel_size, stride, _, _ = normalize_pool2d_args(node, has_dilation=True)
@@ -1060,8 +1069,7 @@ class UnsqueezeCopyConfig(GenericNodePartitionerConfig):
         if not self.check_common_constraints(node, ep):
             return False
 
-        # The XNNPACK UnsqueezeVisitor only supports unsqueeze on the trailing
-        # dimension. Mirrors the runtime check in op_squeeze.py.
+        # Only an unsqueeze on the trailing dimension is partitioned.
         dim = node.args[1]
         input_rank = len(node.args[0].meta["val"].shape)
         if dim != -1 and dim != input_rank:

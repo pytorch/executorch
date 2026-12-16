@@ -84,29 +84,81 @@ class TestPrelu(unittest.TestCase):
         inputs = (torch.randn(1, 5, 3, 2),)
         self._test_prelu(module, inputs)
 
-    def test_fp32_prelu_unsupported_rank(self):
+    def test_fp32_prelu_every_rank(self):
         """
-        XNNPACK PReLU is lowered in NHWC, so it needs a 4D input. Other ranks are
-        decomposed.
+        The weight applies to dim 1 whatever the rank, and a contiguous input
+        needs no transpose.
         """
-        modules = {
-            "2d": (torch.nn.Linear(4, 5), (2, 4)),
-            "3d": (torch.nn.Conv1d(4, 5, 1), (2, 4, 3)),
-            "5d": (torch.nn.Identity(), (2, 5, 3, 2, 2)),
-        }
-        for name, (module, shape) in modules.items():
-            with self.subTest(name):
-                inputs = (torch.randn(shape),)
-                (
-                    Tester(torch.nn.Sequential(module, self.PReLU()), inputs)
-                    .export()
-                    .check_count({"torch.ops.aten.prelu.default": 1})
-                    .to_edge_transform_and_lower()
-                    .check(["executorch_exir_dialects_edge__ops_aten_where_self"])
-                    .to_executorch()
-                    .serialize()
-                    .run_method_and_compare_outputs()
+        for rank in range(1, 7):
+            num_parameters = (1, 5) if rank > 1 else (1,)
+            for n in num_parameters:
+                with self.subTest(rank=rank, num_parameters=n):
+                    module = torch.nn.PReLU(n)
+                    with torch.no_grad():
+                        module.weight.copy_(torch.linspace(0.1, 0.9, n))
+                    inputs = (torch.randn((2, 5, 3, 2, 4, 2)[:rank]),)
+                    (
+                        Tester(module, inputs)
+                        .export()
+                        .to_edge_transform_and_lower()
+                        .check_count(
+                            {"torch.ops.higher_order.executorch_call_delegate": 1}
+                        )
+                        .check_xnnpack_node_count(
+                            {"XNNPReLU": 1, "XNNStaticTranspose": 0}
+                        )
+                        .to_executorch()
+                        .serialize()
+                        .run_method_and_compare_outputs()
+                    )
+
+    def test_fp32_prelu_scalar_unsupported(self):
+        (
+            Tester(torch.nn.PReLU(), (torch.tensor(-3.0),))
+            .export()
+            .to_edge_transform_and_lower()
+            .check(["executorch_exir_dialects_edge__ops_aten_where_self"])
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
+
+    def test_fp32_prelu_shared_by_layouts_and_ranks(self):
+        """
+        The same weight serves an NHWC, a 4D NCHW and a 3D activation.
+        """
+
+        class SharedPReLU(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = torch.nn.Conv2d(3, 5, 3)
+                self.conv2 = torch.nn.Conv2d(5, 2, 1)
+                self.prelu = torch.nn.PReLU(5)
+                with torch.no_grad():
+                    self.prelu.weight.copy_(torch.linspace(0.1, 0.9, 5))
+
+            def forward(self, x, y, z):
+                return (
+                    self.conv2(self.prelu(self.conv1(x))),
+                    self.prelu(y),
+                    self.prelu(z),
                 )
+
+        inputs = (
+            torch.randn(1, 3, 8, 8),
+            torch.randn(2, 5, 4, 3),
+            torch.randn(2, 5, 7),
+        )
+        (
+            Tester(SharedPReLU(), inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .check_xnnpack_node_count({"XNNPReLU": 3, "XNNStaticTranspose": 2})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
 
     def test_fp32_prelu_file_load(self):
         """
