@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 
 import torch
 from executorch.backends.cuda.triton.kernels import triton_mutation_cache
+from executorch.backends.cuda.triton.kernels.nvfp4_kv import nvfp4_kv_store
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     kv_format_id,
     kv_format_spec,
@@ -56,10 +57,10 @@ OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 # Layouts whose step packs tokens of several sequences on one axis.
 PACKED_LAYOUTS = ("cell", "batched-sequence")
 
-# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 packed rows (quant_kv.py),
-# which only the batched-sequence layout writes and reads. Each layer names its
-# own (the manifest's kv_dtype is the default). The pass only declares the
-# storage; the exporter publishes
+# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 (quant_kv.py) or NVFP4
+# (nvfp4_kv.py) packed rows, which only the batched-sequence layout writes and
+# reads. Each layer names its own (the manifest's kv_dtype is the default). The
+# pass only declares the storage; the exporter publishes
 # write_offgraph_kv_formats(offgraph_kv_layer_dtypes(manifest))
 # (extension/llm/export/model_metadata.py) so the runtime allocates the same
 # rows.
@@ -165,6 +166,11 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
         if layer_dtype not in KV_DTYPES:
             raise ValueError(
                 f"invalid off-graph KV dtype {layer_dtype!r} for layer {layer_id}"
+            )
+        if layer_dtype == "nvfp4" and layout != "batched-sequence":
+            raise NotImplementedError(
+                f"off-graph nvfp4 storage (layer {layer_id}) is implemented only "
+                f"for the batched-sequence layout, not {layout!r}"
             )
         if layer_dtype != "bf16" and layout != "batched-sequence":
             raise ValueError(
@@ -351,6 +357,7 @@ def batched_sequence_step(
     symmetric_window: bool = False,
     kv_dtype: str = "bf16",
     k_norm_eps: float | None = None,
+    inv_freq: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's column, then attend.
 
@@ -369,13 +376,17 @@ def batched_sequence_step(
     DFlash. Ordinary attention uses each query's own past-window bound.
     ``kv_dtype`` (``KV_DTYPES``) is what the storage holds: a q4_gs32_zpf16 storage row
     is a token-head's packed bytes, which ``q4_gs32_zpf16_kv_store`` writes, applying
-    K's gainless RMS norm itself when given ``k_norm_eps``.
+    K's gainless RMS norm itself when given ``k_norm_eps``; an NVFP4 one those
+    ``nvfp4_kv_store`` writes, applying K's norm and RoPE itself when given
+    ``k_norm_eps`` / ``inv_freq``.
     Five-field ``seq_info`` supplies the physical pitch for writes and attention
     in every storage format; ``columns`` remains the declared maximum.
     """
     position = position.reshape(-1)
     seq_cols = seq_cols[: k.shape[2]]
     if kv_dtype == "q4_gs32_zpf16":
+        if inv_freq is not None:
+            raise ValueError("the q4_gs32_zpf16 store does not apply RoPE")
         q4_gs32_zpf16_kv_store(
             k,
             v,
@@ -385,6 +396,19 @@ def batched_sequence_step(
             seq_cols,
             rows,
             seq_info[0, 4:],
+            k_norm_eps,
+        )
+    elif kv_dtype == "nvfp4":
+        nvfp4_kv_store(
+            k,
+            v,
+            position,
+            k_storage,
+            v_storage,
+            rows,
+            seq_info[0, 4:],
+            seq_cols,
+            inv_freq,
             k_norm_eps,
         )
     else:
@@ -426,7 +450,7 @@ def _batched_sequence_step_fn(
     kv_dtype: str = "bf16",
     prologue=None,
 ):
-    def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info):
+    def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info, *inv_freq):
         k, v, k_norm_eps = _store_operands(prologue, k, v)
         return batched_sequence_step(
             q,
@@ -448,6 +472,7 @@ def _batched_sequence_step_fn(
             symmetric_window,
             kv_dtype,
             k_norm_eps,
+            *inv_freq,
         )
 
     return fn
@@ -581,12 +606,13 @@ def _cell_position_source(node):
 
 
 class _StorePrologue(NamedTuple):
-    """K before its RMS norm, and V, both [B, T, H_kv, D] graph values.
+    """K before its RMS norm (and, for NVFP4, its RoPE), and V, both
+    [B, T, H_kv, D] graph values.
 
-    The q4_gs32_zpf16 store reads them in place of the neutral op's BHSD K/V and
-    normalizes K itself, reproducing the BF16 norm the graph would compute, so
-    the step runs no separate kernels for them and its storage holds the bytes
-    it would hold without the fusion.
+    The quantized store reads them in place of the neutral op's BHSD K/V and
+    normalizes (and rotates) K itself, reproducing the BF16 K the graph would
+    compute, so the step runs no separate kernels for them and its storage
+    holds the bytes it would hold without the fusion.
     """
 
     k: torch.fx.Node
@@ -596,6 +622,8 @@ class _StorePrologue(NamedTuple):
     # columns [start, end) are the operand: the step views them itself.
     k_cols: tuple[int, int, int] | None = None
     v_cols: tuple[int, int, int] | None = None
+    # The [D/2] fp32 RoPE frequencies when K is rotated at the step's positions.
+    inv_freq: torch.fx.Node | None = None
 
 
 _SLICES = (exir_ops.edge.aten.slice.Tensor, exir_ops.edge.aten.slice_copy.Tensor)
@@ -607,6 +635,22 @@ def _call(node, *targets) -> bool:
         and node.op == "call_function"
         and node.target in targets
     )
+
+
+def _cast_source(node, dtype):
+    """``x`` when ``node`` only casts ``x`` to ``dtype``."""
+    if _call(node, exir_ops.edge.aten._to_copy.default):
+        cast = node.kwargs == {"dtype": dtype}
+    elif _call(node, exir_ops.edge.dim_order_ops._to_dim_order_copy.default):
+        order = node.kwargs.get("dim_order")
+        cast = (
+            node.kwargs.keys() <= {"dtype", "dim_order"}
+            and node.kwargs.get("dtype") == dtype
+            and (order is None or list(order) == sorted(order))
+        )
+    else:
+        return None
+    return node.args[0] if cast else None
 
 
 def _head_transpose_source(node):
@@ -666,17 +710,104 @@ def _projection_columns(node):
     return x, (start, start + shape[2] * shape[3], shape[2])
 
 
-def _store_prologue(node) -> _StorePrologue | None:
-    """What the q4_gs32_zpf16 store can take over from the graph around ``node``.
+def _angle_table(node, trig):
+    """``(position, inv_freq)`` when ``node`` is
+    ``trig(outer(position.float(), inv_freq))`` unsqueezed to [1, 1, T, D/2]."""
+    table = node
+    for _ in range(2):
+        if not _call(table, exir_ops.edge.aten.unsqueeze_copy.default):
+            return None
+        table = table.args[0]
+    if not _call(table, trig):
+        return None
+    if tuple(node.meta["val"].shape) != (1, 1, *table.meta["val"].shape):
+        return None
+    freqs = table.args[0]
+    if not _call(freqs, exir_ops.edge.aten.outer.default):
+        return None
+    position = _cast_source(freqs.args[0], torch.float32)
+    return None if position is None else (position, freqs.args[1])
 
-    Matches K as an attention layer without rotary embedding computes it: an
-    optional gainless RMS norm over [B, T, H, D] and the head transpose; and
-    V's head transpose. Anything else, a rotated K included, keeps the neutral
-    op's K/V. K's norm stays in the graph past the head dim the store's fused
-    norm takes (``Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM``).
+
+def _rotation_terms(stack):
+    """``(x1, x2, cos, sin)`` when ``stack`` interleaves
+    ``x1 * cos - x2 * sin`` and ``x1 * sin + x2 * cos``."""
+    if not _call(stack, exir_ops.edge.aten.stack.default):
+        return None
+    if stack.args[1:] not in ((-1,), (4,)) or len(stack.args[0]) != 2:
+        return None
+    even, odd = stack.args[0]
+    if not (
+        _call(even, exir_ops.edge.aten.sub.Tensor)
+        and _call(odd, exir_ops.edge.aten.add.Tensor)
+        and not even.kwargs
+        and not odd.kwargs
+    ):
+        return None
+    terms = []
+    for mul in (*even.args, *odd.args):
+        if not _call(mul, exir_ops.edge.aten.mul.Tensor):
+            return None
+        a, b = mul.args
+        terms.append((a, b) if _call(a, *_SLICES) else (b, a))
+    (x1, cos), (x2, sin) = terms[:2]
+    if {terms[2], terms[3]} != {(x1, sin), (x2, cos)}:
+        return None
+    return x1, x2, cos, sin
+
+
+def _interleaved_rope(node, head_dim: int):
+    """``(x, position, inv_freq)`` when ``node`` is ``rotate_interleaved``
+    (examples/models/muse-glimmer/model/model.py) of BHSD ``x`` in fp32 by
+    the angles ``position * inv_freq``, cast back to ``x``'s dtype."""
+    flat = _cast_source(node, node.meta["val"].dtype)
+    if not _call(flat, exir_ops.edge.aten.view_copy.default):
+        return None
+    terms = _rotation_terms(flat.args[0])
+    if terms is None:
+        return None
+    x1, x2, cos, sin = terms
+    if not all(_call(x, *_SLICES) and len(x.args) == 5 for x in (x1, x2)):
+        return None
+    xc, dim, start, end, step = x1.args
+    if x2.args[0] is not xc or list(x2.args[1:]) != [dim, 1, end, 2]:
+        return None
+    if dim not in (-1, 3) or end < head_dim or (start, step) != (0, 2):
+        return None
+    x = _cast_source(xc, torch.float32)
+    tables = (
+        _angle_table(cos, exir_ops.edge.aten.cos.default),
+        _angle_table(sin, exir_ops.edge.aten.sin.default),
+    )
+    if x is None or None in tables or tables[0] != tables[1]:
+        return None
+    if x.meta["val"].dtype != node.meta["val"].dtype:
+        return None
+    position, inv_freq = tables[0]
+    inv = inv_freq.meta["val"]
+    if inv.dtype != torch.float32 or tuple(inv.shape) != (head_dim // 2,):
+        return None
+    return x, position, inv_freq
+
+
+def _store_prologue(node, rope: bool = False) -> _StorePrologue | None:
+    """What a quantized store can take over from the graph around ``node``.
+
+    Matches K as an attention layer computes it: an optional gainless RMS norm
+    over [B, T, H, D] and the head transpose, then, with ``rope`` (the NVFP4
+    store), an optional interleaved RoPE at the step's own positions; and V's
+    head transpose. Anything else, a rotated K without ``rope`` included, keeps
+    the neutral op's K/V. K's norm stays in the graph past the head dim the
+    store's fused norm takes (``Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM``).
     """
-    k, v = node.args[1:3]
+    k, v, position = node.args[1:4]
     head_dim = k.meta["val"].shape[-1]
+    inv_freq = None
+    rotated = _interleaved_rope(k, head_dim) if rope else None
+    if rotated is not None:
+        k, rope_position, inv_freq = rotated
+        if _source_input(rope_position) is not _source_input(position):
+            return None
     k, v = _head_transpose_source(k), _head_transpose_source(v)
     if k is None or v is None:
         return None
@@ -690,7 +821,29 @@ def _store_prologue(node) -> _StorePrologue | None:
         k, eps = norm
     k, k_cols = _projection_columns(k)
     v, v_cols = _projection_columns(v)
-    return _StorePrologue(k, v, eps, k_cols, v_cols)
+    return _StorePrologue(k, v, eps, k_cols, v_cols, inv_freq)
+
+
+def _quantized_store_prologue(node, layer) -> _StorePrologue | None:
+    """What the store of ``layer``'s storage takes over: K's norm and the head
+    transposes for q4_gs32_zpf16, also K's RoPE for NVFP4; nothing for BF16."""
+    if layer["kv_dtype"] == "bf16":
+        return None
+    if layer["kv_dtype"] == "nvfp4":
+        return _store_prologue(node, rope=True)
+    return _store_prologue(node)
+
+
+def _qkv(node, prologue):
+    """The step's q, k, v graph values: K/V a fused store reads, or the op's."""
+    q, k, v = node.args[0:3]
+    return (q, k, v) if prologue is None else (q, prologue.k, prologue.v)
+
+
+def _rope_args(prologue):
+    if prologue is None or prologue.inv_freq is None:
+        return ()
+    return (prologue.inv_freq,)
 
 
 def _store_operands(prologue, k, v):
@@ -966,14 +1119,16 @@ class LowerOffGraphKVPass:
             torch.int32,
             device,
         )
-        # A q4_gs32_zpf16 store takes over K's norm and the head transposes.
-        prologue = (
-            _store_prologue(node) if layer["kv_dtype"] == "q4_gs32_zpf16" else None
+        prologue = _quantized_store_prologue(node, layer)
+        call_args = (
+            *_qkv(node, prologue),
+            node.args[3],
+            k_storage,
+            v_storage,
+            seq_cols,
+            seq_info,
+            *_rope_args(prologue),
         )
-        q, k, v = node.args[0:3]
-        if prologue is not None:
-            k, v = prologue.k, prologue.v
-        call_args = (q, k, v, node.args[3], k_storage, v_storage, seq_cols, seq_info)
         example_args = tuple(n.meta["val"] for n in call_args)
         ring = layer["policy"] == "ring"
         fn = _batched_sequence_step_fn(

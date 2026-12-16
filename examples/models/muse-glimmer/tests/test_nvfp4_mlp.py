@@ -123,6 +123,113 @@ def test_gate_up_export_preserves_parameter_fqns(monkeypatch):
     )
 
 
+def test_marked_projections_export_with_their_activation_dtypes():
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        apply_nvfp4_attn_act,
+    )
+
+    def linear():
+        q = torch.randint(0, 256, (64, 96), dtype=torch.uint8)
+        s = torch.full((64, 12), 0.0625).to(torch.float8_e4m3fn).view(torch.uint8)
+        weight = CudaNVFP4Tensor(q, s, torch.tensor([0.25]))
+        lin = torch.nn.Linear(192, 64, bias=False)
+        lin.weight = torch.nn.Parameter(weight, requires_grad=False)
+        return lin
+
+    layer = torch.nn.Module()
+    layer.self_attn, layer.mlp = torch.nn.Module(), torch.nn.Module()
+    layer.self_attn.o_proj, layer.mlp.down_proj = linear(), linear()
+    model = SimpleNamespace(layers=[layer], lm_head=linear())
+    # The CUDA default: BF16 attention projections and LM head, NVFP4 FFN.
+    apply_nvfp4_attn_act(model, "cuda", None)
+    for projection, act in (
+        (layer.self_attn.o_proj, "bf16"),
+        (model.lm_head, "bf16"),
+        (layer.mlp.down_proj, "nvfp4"),
+    ):
+        for rows in (1, 8, 200):
+            x = torch.randn(rows, 192, dtype=torch.bfloat16)
+            exported = torch.export.export(projection.eval(), (x,))
+            targets = [
+                str(node.target)
+                for node in exported.run_decompositions().graph.nodes
+                if node.op == "call_function"
+            ]
+            ops = [t for t in targets if t.startswith("triton.")]
+            quantized = [t for t in ops if "nvfp4_nvfp4_" in t or "act_qdq" in t]
+            assert not any("mxfp8" in t or "dequantize_nvfp4" in t for t in targets)
+            if act == "bf16":
+                assert ops and not quantized
+            else:
+                assert quantized and not any("nvfp4_bf16_" in t for t in ops)
+
+
+def test_portable_nvfp4_checkpoint_takes_the_cuda_act_policy():
+    """A state dict of portable NVFP4 weights under the decoder's unfused
+    names (as a post-training quantizer writes it), with static activation
+    scales on the FFN only, through the CUDA loader tail and the export's
+    activation policy: the fused FFN keeps its static scales and the global
+    scale; attention and LM head run BF16 activations."""
+    from dataclasses import replace
+
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        apply_nvfp4_attn_act,
+    )
+    from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+        _finalize,
+    )
+    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
+    from executorch.examples.models.muse_glimmer.tests.test_pipeline import GGUF_CONFIG
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    config = replace(GGUF_CONFIG, n_layers=2, fuse_qkv=False, fuse_gate_up=False)
+    generator = torch.Generator().manual_seed(0)
+    fc1, fc2 = 2.0**-7, 2.0**-6
+
+    def nvfp4(shape, gs, act=None):
+        n, k = shape
+        q = torch.randint(0, 2**31, (n, k // 8), dtype=torch.int64, generator=generator)
+        s = torch.randint(
+            0x30, 0x40, (n, k // 16), dtype=torch.uint8, generator=generator
+        )
+        pts = torch.reciprocal(torch.tensor(gs))
+        return ExportableNVFP4Tensor(
+            q.to(torch.uint32), s, pts, 16, torch.bfloat16, act, global_scale=gs
+        )
+
+    sd = {}
+    for name, p in MuseGlimmerModel(config).named_parameters():
+        if p.dim() != 2:
+            sd[name] = p.detach().bfloat16()
+        elif ".self_attn." in name:
+            sd[name] = nvfp4(p.shape, 2688.0)
+        elif ".mlp.down_proj." in name:
+            sd[name] = nvfp4(p.shape, 1344.0, fc2)
+        elif ".mlp." in name:
+            sd[name] = nvfp4(p.shape, 672.0, fc1)
+        else:
+            sd[name] = nvfp4(p.shape, 336.0)
+    model = _finalize(sd, "cuda", config, torch.bfloat16)
+    apply_nvfp4_attn_act(model, "cuda", None)
+    assert config.fuse_qko and config.fuse_gate_up
+    for layer in model.layers:
+        attn, mlp = layer.self_attn, layer.mlp
+        for linear in (attn.qko_proj, attn.v_proj, attn.o_proj):
+            assert isinstance(linear.weight, CudaNVFP4Tensor)
+            assert linear.weight.act_dtype == "bf16"
+            assert linear.weight.global_scale.tolist() == [[2688.0]]
+        for linear, gs, act in (
+            (mlp.gate_up_proj, 672.0, fc1),
+            (mlp.down_proj, 1344.0, fc2),
+        ):
+            assert linear.weight.act_dtype == "nvfp4"
+            assert linear.weight.act_per_tensor_scale.tolist() == [[act]]
+            assert linear.weight.global_scale.tolist() == [[gs]]
+    assert model.lm_head.weight.act_dtype == "bf16"
+    assert model.lm_head.weight.global_scale.tolist() == [[336.0]]
+    assert model.embed_tokens.weight.global_scale.tolist() == [[336.0]]
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA required",

@@ -496,13 +496,47 @@ Checkpoints whose linear and embedding weights are portable NVFP4 tensors
 CUDA NVFP4 kernels by the CUDA loader at export time. Q/K/O-gate and gate/up
 projections are fused (one global scale per row where the shards differ).
 
-Every NVFP4 linear quantizes its activations to NVFP4: natively on SM120,
-through an exact emulation (quantize-dequantize onto the NVFP4 grid, then the
-BF16-activation kernels with the global scale in FP32) elsewhere, so every GPU
-computes with the same activation values. A weight's `act_per_tensor_scale`
+Each NVFP4 weight computes with one exact activation dtype on every GPU. The
+FFN projections quantize their activations to NVFP4: natively on SM120;
+elsewhere as a fake-quantized reference computes them (quantize-dequantize
+onto the NVFP4 grid with the global scale folded in and rounded to BF16, then
+the BF16-activation kernels). The LM head
+always computes with BF16 activations (weight-only on the exact NVFP4 weights),
+and so do the attention projections by default.
+`export_solo --nvfp4-attn-act {bf16,mxfp8,mxfp8_prefill}` selects theirs:
+`mxfp8` runs them on MXFP8 activations (E4M3 with one power-of-two
+scale per 32 elements) and the block-scaled MXFP8 MMA, with the NVFP4 weight
+tiles requantized to MXFP8 in registers, at every M (emulated on that grid
+without native MX). Linears with 2..64 rows (static, or
+dynamic bounded by 64) take the small-M bucket kernels, except on SM120
+NVFP4-activation linears above 16 rows, which keep the native NVFP4 GEMM, and
+NVFP4-activation gate/up projections with BF16 inputs above 4 rows, which keep
+the fused native gate/up kernel; `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32` also
+keeps linears above 4 rows off them (`ET_CUDA_NVFP4_SMALL_M=0` turns the
+buckets off).
+A weight's `act_per_tensor_scale`
 (the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
 NVFP4 activations) makes that scale static; without one, activations are
-scaled per row. A fused attention group whose shards carry different
+scaled per row. Static scales must be on every linear with NVFP4 activations
+or on none. A fused attention group whose shards carry different
 activation scales stays unfused in every layer; gate and up must fuse (the
 single-rounding SiLU-gating needs one weight), so differing gate/up scales
 fail the CUDA export.
+`--nvfp4-attn-act mxfp8` needs native MXFP8 tensor cores (SM120, RTX 50-series)
+on the export GPU: on any other GPU, or with no CUDA GPU visible, `export_solo`
+fails before tracing instead of building the exact but 3-4x slower emulation;
+use `bf16` there. The op itself keeps the emulation, which the tests check on
+other GPUs.
+
+`--nvfp4-attn-act mxfp8_prefill` picks one of those two paths per attention
+projection and method, from the method's M bound at export: an M statically at
+most 64 (a static M, or a dynamic M bounded by 64: decode, the batched
+`forward_{N}` steps, DFlash verify steps) runs exactly the `bf16` path, and any
+other M (the dynamic prefill methods, `forward_others` with its default
+`--max-step-tokens`, a static M above 64) exactly the `mxfp8` path.
+The bound decides, not the rows a call carries: a mixed prefill + decode step
+through `forward_others` runs all its rows, decode rows included, on MXFP8,
+and the KV a prefill writes for the prompt carries the MXFP8 activation and
+weight-conversion error that later decode steps attend to. The FFN keeps NVFP4
+activations and the LM head BF16 activations. Like `mxfp8`, `mxfp8_prefill`
+needs an SM120 export GPU and fails before tracing on any other.
