@@ -13,8 +13,16 @@ import torch
 import torch.nn.functional as F
 import triton
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
+from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
+    nvfp4_gated_linear,
+    nvfp4_policy,
+)
 from executorch.backends.cuda.tests.nvfp4_test_utils import shards, sweep
-from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as kernels
+from executorch.backends.cuda.triton.kernels import (
+    nvfp4_gated_gemm,
+    nvfp4_quantized_gemm as kernels,
+)
 from torch.utils._python_dispatch import TorchDispatchMode
 
 pytestmark = pytest.mark.skipif(
@@ -41,7 +49,9 @@ def native(request, monkeypatch):
         if not kernels._has_native_fp4_conversion():
             pytest.skip("native FP4 required")
         return True
-    monkeypatch.setattr(kernels, "_has_native_fp4_conversion", lambda: False)
+    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: False)
+    for module in (kernels, nvfp4_gated_gemm):
+        monkeypatch.setattr(module, "_has_native_fp4_conversion", lambda: False)
     return False
 
 
@@ -330,3 +340,48 @@ def test_linears_consume_exactly_the_quantized_activations(
     if act != "bf16":
         raw = (x.double() @ weight.T).to(dtype)
         assert not within(raw, ref, err, 0.5).all()
+
+
+@pytest.mark.parametrize("rows", sweep([1, 3, 8, 37, 64], [3, 37]))
+@pytest.mark.parametrize("act", ACTS)
+def test_gated_linear_consumes_exactly_the_quantized_activations(
+    rows, act, native, monkeypatch
+):
+    # Every route but the fused native NVFP4 gate/up is the linear route's
+    # FP32 output, SiLU-gated in FP32 and rounded once. The fused kernel does
+    # the same from exact products of the quantizer's activations: within
+    # the first-order bound of the FP32 accumulation and the one rounding,
+    # which unquantized activations miss.
+    k = 512
+    w = CudaNVFP4Tensor.fuse_along_output(shards(k, device="cuda")[:2])
+    w = w.with_act_dtype(act)
+    x = outlier_activations(rows, k, torch.bfloat16)
+    out = nvfp4_gated_linear(x, w, *nvfp4_policy())
+    half = w.shape[0] // 2
+    if not (native and act == "nvfp4"):
+        from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
+            _nvfp4_linear,
+        )
+
+        projected = _nvfp4_linear(x, w, nvfp4_policy(), fp32_output=True)
+        expected = F.silu(projected[:, :half]) * projected[:, half:]
+        assert torch.equal(out, expected.to(out.dtype))
+        return
+    y, g = consumed(x, w)
+    weight = exact_weight(w)
+    lin = (y @ weight.T) * g
+    err = (k + 2) * 2.0**-24 * (y.abs() @ weight.abs().T) * g
+    gate, up = lin[:, :half], lin[:, half:]
+    silu = F.silu(gate)
+    sigmoid = torch.sigmoid(gate)
+    slope = (sigmoid * (1 + gate * (1 - sigmoid))).abs()
+    ref = silu * up
+    bound = (
+        up.abs() * slope * err[:, :half]
+        + silu.abs() * err[:, half:]
+        + 2.0**-20 * ref.abs()
+    )
+    assert within(out, ref, bound, 0.5).all()
+    raw = (x.double() @ weight.T).to(torch.bfloat16)
+    unquantized = F.silu(raw[:, :half]) * raw[:, half:]
+    assert not within(unquantized, ref, bound, 0.5).all()
