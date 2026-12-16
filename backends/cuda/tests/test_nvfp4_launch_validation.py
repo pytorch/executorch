@@ -449,6 +449,8 @@ def _constexpr_offset_probe(
         (1, 128, 1, 124),
         (4096, 39936, 15, 4096 * 39936 - 4),
         (3, 715827886, 2, 2**31 + 6),
+        # The small-M rows kernel's last split at M 16, N 9e6.
+        (16, 9_000_000, 15, 16 * 9_000_000 - 4),
     ],
 )
 def test_partial_offsets_and_masks_are_int64(m, n, split, base, constant):
@@ -458,3 +460,60 @@ def test_partial_offsets_and_masks_are_int64(m, n, split, base, constant):
     index = torch.arange(base, base + 8, device="cuda", dtype=torch.int64)
     torch.testing.assert_close(out[:8], split * m * n + index, rtol=0, atol=0)
     torch.testing.assert_close(out[8:], (index < m * n).to(torch.int64), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_small_m_nvfp4_family_quantizes_its_activations_once(native, monkeypatch):
+    # Native FP4 runs the NVFP4 GEMM candidates on x; elsewhere one folded
+    # quantize-dequantize feeds every BF16-activation candidate, with no row
+    # scale after the dot. Runs anywhere.
+    from executorch.backends.cuda.triton.kernels import nvfp4_small_m_gemm as small_m
+
+    x = torch.zeros(8, 256, dtype=torch.bfloat16)
+    q = torch.zeros(64, 128, dtype=torch.uint8)
+    s = torch.zeros(64, 16, dtype=torch.uint8)
+    pts, act = torch.ones(1), torch.full((1, 1), 0.5)
+    y, g = torch.zeros_like(x), torch.ones(8)
+    calls = []
+    monkeypatch.setattr(small_m, "_has_native_fp4_conversion", lambda: native)
+    monkeypatch.setattr(
+        small_m, "_qdq_activation", lambda *a, **kw: calls.append((a, kw)) or (y, g)
+    )
+    monkeypatch.setattr(small_m, "_launch", lambda *a: calls.append(a))
+    monkeypatch.setattr(small_m, "_launch_native", lambda *a: calls.append(a))
+    small_m._nvfp4_launch(8, x, q, s, pts, act, False, None, None)
+    if native:
+        assert calls == [(8, x, q, s, pts, act, None)]
+    else:
+        assert calls == [
+            ((x, act), {"fold_global_scale": True}),
+            (8, y, q, s, pts, False, None, None, None),
+        ]
+
+
+@pytest.mark.parametrize(
+    "launcher,bucket,m,n",
+    [("rows", 4, 1, 8192), ("w4a16", 16, 3, 4096), ("w4a4", 16, 3, 4096)],
+)
+def test_small_m_split_workspace_fits_the_bucket(launcher, bucket, m, n, monkeypatch):
+    # Timing runs a concrete M below the bucket, but the traced call can run
+    # the bucket's rows: a split whose workspace fits only the concrete M is
+    # rejected.
+    from executorch.backends.cuda.triton.kernels import nvfp4_small_m_gemm as small_m
+
+    x = torch.empty(m, 4096, dtype=torch.bfloat16)
+    q = torch.empty(n, 2048, dtype=torch.uint8)
+    s = torch.empty(n, 256, dtype=torch.uint8)
+    pts = torch.ones(1)
+    monkeypatch.setattr(kernels, "_split_workspace_limit", lambda: 2**20)
+    monkeypatch.setattr(
+        small_m, "_has_native_fp4_conversion", lambda: launcher == "w4a4"
+    )
+    kernels._check_split(4096, 16, m=m, n=n)
+    launch = {
+        "rows": lambda: small_m.launch_rows(bucket, x, q, s, pts, False, 16),
+        "w4a16": lambda: small_m.launch_w4a16(bucket, x, q, s, pts, 16),
+        "w4a4": lambda: small_m.launch_w4a4(bucket, x, q, s, pts, None, 16),
+    }[launcher]
+    with pytest.raises(InvalidLaunchParam, match="workspace"):
+        launch()
