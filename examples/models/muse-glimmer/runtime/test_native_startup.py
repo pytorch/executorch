@@ -13,6 +13,9 @@ from pathlib import Path
 
 # The ggml device the worker tests run on; the GPU targets set gpu.
 _DEVICE = os.environ.get("ET_NATIVE_BATCHING_DEVICE", "cpu")
+# Buck's workers log through ET_LOG; the CMake release build compiles it out,
+# and with it the engine's own lines, such as which layers store packed K/V.
+_WORKER_ET_LOG = "ET_NATIVE_BATCHING_WORKER_ET_LOG" in os.environ
 _VOCAB = 202048
 _SPECIALS = {
     200000: "<|begin_of_text|>",
@@ -285,6 +288,15 @@ class NativeDFlashWorkerTest(unittest.TestCase):
             log.close()
         return [generated[i + 1] for i in range(len(prompts))], stderr
 
+    def assert_packs_both_layers(self, stderr):
+        self.assertIn(
+            "Muse Glimmer native: q4_1 KV on 2 of 2 layers (full attention)", stderr
+        )
+        if _WORKER_ET_LOG:
+            self.assertIn(
+                "ggml cache: 2 of 2 layers store packed quantized K/V", stderr
+            )
+
     def refuse(self, command, message):
         result = subprocess.run(
             command, input="", capture_output=True, text=True, timeout=300
@@ -348,6 +360,65 @@ class NativeDFlashWorkerTest(unittest.TestCase):
                     max_new_tokens=2,
                 )
                 self.assertIn(f"dflash drafts {drafts} tokens a step", stderr)
+
+    def test_q4_1_storage_packs_the_full_attention_layers(self):
+        # Both fixture layers attend without a window, so both store Q4_1, and
+        # this fixture's tokens differ between Q4_1 and unquantized K/V.
+        prompts = [list(range(1000, 1005)), list(range(3000, 3040))]
+        unquantized, stderr = self.generate(self.command("--kv_storage=fp32"), prompts)
+        self.assertNotIn(" KV on ", stderr)
+        self.assertNotIn("store packed", stderr)
+        for command in (
+            self.command("--kv_storage=q4_1"),
+            self.dflash("draft2", "--dflash_on_cpu", "--kv_storage=q4_1"),
+        ):
+            with self.subTest(dflash="--dflash" in command):
+                got, stderr = self.generate(command, prompts)
+                self.assertEqual([len(ids) for ids in got], [20, 20])
+                self.assert_packs_both_layers(stderr)
+                self.assertNotEqual(got, unquantized)
+                # Growing from 16 rows moves the packed rows as they are.
+                grown, _ = self.generate(
+                    [*command, "--offgraph_initial_capacity=16"], prompts
+                )
+                self.assertEqual(grown, got)
+
+    def test_refuses_kv_storage_it_does_not_store(self):
+        self.refuse(
+            self.command("--kv_storage=q4_gs32_zpf16"),
+            "--kv_storage must be fp32 (unquantized: F16 on a GPU",
+        )
+        self.refuse(
+            self.command("--kv_storage=q4_1", "--kv_quant_impl=emulated"),
+            "--kv_quant_impl=emulated: the native worker offers Q4_1 KV packed",
+        )
+
+    def test_ignores_emulated_without_q4_1_and_takes_fp32_with_q4_1(self):
+        prompt = [list(range(1000, 1005))]
+        # Emulated storage concerns quantized layers only; without them it is
+        # ignored.
+        plain, _ = self.generate(self.command(), prompt)
+        for flags in (
+            ("--kv_quant_impl=emulated",),
+            ("--kv_storage=fp32", "--kv_quant_impl=emulated"),
+        ):
+            with self.subTest(flags=flags):
+                got, _ = self.generate(self.command(*flags), prompt)
+                self.assertEqual(got, plain)
+        got, stderr = self.generate(
+            self.command("--kv_storage=q4_1", "--native_kv_dtype=fp32"), prompt
+        )
+        self.assertEqual([len(ids) for ids in got], [20])
+        self.assert_packs_both_layers(stderr)
+
+    def test_refuses_quantized_kv_for_a_model_without_an_offgraph_cache(self):
+        self.refuse(
+            [
+                *self.command("--kv_storage=q4_1"),
+                f"--pte={self.fixtures / 'plain_forward.ptn'}",
+            ],
+            "plain_forward.ptn attends no off-graph KV cache to store it",
+        )
 
     def test_refuses_more_proposals_than_a_block_makes(self):
         self.refuse(
@@ -503,6 +574,10 @@ class NativeDFlashWorkerTest(unittest.TestCase):
                 "--native_cpu_threads must be nonnegative",
             ),
             (self.command("--data_path=unused"), "omit --data_path"),
+            (
+                self.command("--kv_storage=q4_gs32_zpf16"),
+                "--kv_storage must be fp32 (unquantized: F16 on a GPU",
+            ),
             (
                 [*self.command(), f"--pte={self.fixtures / 'counting_target.ptn'}"],
                 "cannot hold its special tokens",

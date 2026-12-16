@@ -812,6 +812,27 @@ class QAT:
             # should complete without error
             __class__._get_converted_module(module, prepared, inputs)
 
+        with subtests.test(msg="16a2w_pcq"):
+            # activation: FusedMovingAvgObsFakeQuantize (uint16 range, per-tensor)
+            # weight: FakeQuantize (int2 range [-2,1], per-channel)
+            quantizer = __class__._make_qat_quantizer(QuantDtype.use_16a2w)
+            exported = torch.export.export(module, inputs, strict=True).module()
+            prepared = prepare_qat_pt2e(exported, quantizer)
+            fq_modules = [
+                m for m in prepared.modules() if isinstance(m, FakeQuantizeBase)
+            ]
+            act_fqs = [m for m in fq_modules if m.quant_max == 65535]
+            weight_fqs = [
+                m
+                for m in fq_modules
+                if (m.quant_min, m.quant_max) == (-2, 1)
+                and m.qscheme == torch.per_channel_symmetric
+            ]
+            assert len(act_fqs) > 0, "no uint16-range activation FQ found for 16a2w"
+            assert len(weight_fqs) > 0, "no per-channel int2 weight FQ found for 16a2w"
+            # should complete without error
+            __class__._get_converted_module(module, prepared, inputs)
+
         with subtests.test(msg="16a4w_block"):
             # activation: FusedMovingAvgObsFakeQuantize (uint16 range)
             # weight: PerBlockParamFakeQuantize (int4 range)
