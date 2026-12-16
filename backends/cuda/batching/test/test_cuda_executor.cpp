@@ -413,16 +413,15 @@ TEST_P(
     CudaExecutorDeviceSamplingTest,
     DeviceSamplerDrawsWhatTheHostSamplerDraws) {
   // dense/ has the same forwards and samples on the host. With one seed per
-  // session, both must draw every token alike, under every policy and mixed
-  // greedy/stochastic rows.
+  // session, both must draw every token alike under top-k and top-p, with
+  // mixed greedy/stochastic rows.
   const std::string host_dir = dir_.substr(0, dir_.rfind('/')) + "/dense";
   const std::vector<Step> schedule = {{{3, 20}}, {{0, 1}, {1, 3}, {2, 7}}};
-  std::vector<batching::SamplingParams> policies(3);
-  policies[0].temperature = 1.0f;
-  policies[1].temperature = 1.3f;
-  policies[1].top_k = 3;
-  policies[2].temperature = 0.8f;
-  policies[2].top_p = 0.9f;
+  std::vector<batching::SamplingParams> policies(2);
+  policies[0].temperature = 1.3f;
+  policies[0].top_k = 3;
+  policies[1].temperature = 0.8f;
+  policies[1].top_p = 0.9f;
   for (const auto& policy : policies) {
     auto device = executor();
     auto host = executor_for(module_at(host_dir));
@@ -444,6 +443,30 @@ TEST_P(
     }
     EXPECT_TRUE(diverged);
   }
+}
+
+TEST_P(CudaExecutorDeviceSamplingTest, KeyedSamplesDoNotDependOnBatching) {
+  // Without top-k or top-p, each token is the Gumbel-max sample under noise
+  // keyed by the session's seed and the token's position, so a different
+  // schedule draws the same generations.
+  batching::SamplingParams policy;
+  policy.temperature = 1.0f;
+  auto together = executor();
+  auto apart = executor();
+  ASSERT_NE(together, nullptr);
+  ASSERT_NE(apart, nullptr);
+  ASSERT_TRUE(together->initialize());
+  ASSERT_TRUE(apart->initialize());
+  const auto batched =
+      run_schedule(*together, {{{3, 20}}, {{0, 1}, {1, 3}, {2, 7}}}, policy);
+  const auto alone =
+      run_schedule(*apart, {{{0, 1}}, {{1, 3}}, {{2, 7}}, {{3, 20}}}, policy);
+  EXPECT_EQ(batched, alone);
+  bool diverged = false;
+  for (size_t i = 0; i < cases_.size(); ++i) {
+    diverged |= batched[i] != cases_[i].expected;
+  }
+  EXPECT_TRUE(diverged);
 }
 
 TEST_P(CudaExecutorTest, PrefixCacheResumesFromACapturedPrompt) {

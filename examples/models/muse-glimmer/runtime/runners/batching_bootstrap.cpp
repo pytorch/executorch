@@ -72,22 +72,25 @@ DEFINE_string(
     native_kv_dtype,
     "auto",
     "Native backend KV cache: auto (fp16 on a GPU, fp32 on the CPU), fp32 or "
-    "fp16");
+    "fp16. An explicit fp32 on a GPU stores F32, which flash attention reads "
+    "as F16: twice the memory, the same output");
 DEFINE_string(
     kv_storage,
     "",
-    "CUDA and MLX: the off-graph KV storage of the full-attention layers, "
-    "fp32 (unquantized), q4_gs32_zpf16, q4_1 or nvfp4 (CUDA only; the "
-    "windowed layers stay unquantized); empty takes the program's on CUDA "
-    "and fp32 on MLX. A "
-    "CUDA program fixes its storage when it is exported, so other storage is "
-    "refused");
+    "CUDA, MLX and native: the off-graph KV storage of the full-attention "
+    "layers, fp32 (unquantized), q4_gs32_zpf16, q4_1 or nvfp4 (CUDA only; "
+    "the windowed layers stay unquantized); empty takes the program's on CUDA "
+    "and unquantized on MLX and native. A CUDA program fixes its storage when "
+    "it is exported, so other storage is refused. Native takes fp32 "
+    "(unquantized) or q4_1; its unquantized layers and the DFlash draft store "
+    "--native_kv_dtype");
 DEFINE_string(
     kv_quant_impl,
     "auto",
-    "CUDA and MLX: how quantized KV layers are stored, auto (compressed) or "
-    "emulated (rounded, stored as floats); the CUDA cache stores them packed "
-    "and refuses emulated for them");
+    "CUDA, MLX and native: how quantized KV layers are stored, auto "
+    "(compressed) or emulated (rounded, stored as floats); the CUDA cache "
+    "stores them packed and refuses emulated for them, and the native worker "
+    "offers Q4_1 packed only, refusing emulated when a layer stores Q4_1");
 DEFINE_int32(
     native_cpu_threads,
     0,
@@ -234,9 +237,11 @@ create_muse_glimmer_batching_runtime(
     throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
   }
   if ((kv_storage || FLAGS_kv_quant_impl != "auto") &&
-      FLAGS_backend != "cuda" && FLAGS_backend != "mlx") {
+      FLAGS_backend != "cuda" && FLAGS_backend != "mlx" &&
+      FLAGS_backend != "native") {
     throw std::invalid_argument(
-        "--kv_storage and --kv_quant_impl require --backend=cuda or mlx");
+        "--kv_storage and --kv_quant_impl require --backend=cuda, mlx or "
+        "native");
   }
   if (FLAGS_pte.empty() || FLAGS_tokenizer.empty() || FLAGS_max_sessions <= 0 ||
       FLAGS_max_inflight_requests <= 0 || FLAGS_max_decode_sequences <= 0 ||

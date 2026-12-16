@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -15,6 +16,7 @@ import pytest
 pytest.importorskip("pydantic", reason="requires llm_server serving dependencies")
 pytest.importorskip("jsonschema", reason="requires llm_server serving dependencies")
 pytest.importorskip("regex", reason="requires llm_server serving dependencies")
+pytest.importorskip("fastapi", reason="requires llm_server serving dependencies")
 
 from executorch.examples.models.muse_glimmer.serving import (  # noqa: E402
     serve,
@@ -340,13 +342,56 @@ def test_kv_storage_reaches_the_worker_only_when_set(arguments):
 
 
 @pytest.mark.parametrize(
-    "extra", [["--kv-storage", "q4_gs32_zpf16"], ["--kv-quant-impl", "emulated"]]
+    "extra, message",
+    [
+        (
+            ["--kv-storage", "q4_gs32_zpf16"],
+            "native takes --kv-storage fp32 (unquantized",
+        ),
+        (
+            ["--kv-storage", "q4_1", "--kv-quant-impl", "emulated"],
+            "offers --kv-storage q4_1 packed only",
+        ),
+    ],
 )
-def test_native_launcher_rejects_kv_storage(arguments, capsys, extra):
+def test_native_launcher_rejects_unpacked_or_other_kv_storage(
+    arguments, capsys, extra, message
+):
     with pytest.raises(SystemExit) as error:
         serve_batching._parse_args(arguments + ["--backend", "native"] + extra)
     assert error.value.code == 2
-    assert "need --backend mlx or cuda" in capsys.readouterr().err
+    assert message in capsys.readouterr().err
+
+
+def test_native_kv_storage_reaches_the_worker(arguments):
+    args = serve_batching._parse_args(
+        arguments
+        + ["--backend", "native", "--kv-storage", "q4_1", "--kv-quant-impl", "auto"]
+    )
+    flags = dict(arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:])
+    assert (flags["--kv_storage"], flags["--kv_quant_impl"]) == ("q4_1", "auto")
+    # Unquantized layers may store FP32 on either device.
+    for device in ("cpu", "gpu"):
+        args = serve_batching._parse_args(
+            arguments
+            + ["--backend", "native", "--kv-storage", "q4_1"]
+            + ["--native-device", device, "--native-kv-dtype", "fp32"]
+        )
+        flags = dict(
+            arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:]
+        )
+        assert flags["--native_kv_dtype"] == "fp32"
+
+
+def test_native_launcher_ignores_emulated_without_quantized_kv(arguments):
+    for storage in ([], ["--kv-storage", "fp32"]):
+        args = serve_batching._parse_args(
+            arguments + ["--backend", "native", "--kv-quant-impl", "emulated", *storage]
+        )
+        flags = dict(
+            arg.split("=", 1) for arg in serve_batching._worker_command(args)[1:]
+        )
+        assert flags["--kv_quant_impl"] == "emulated"
 
 
 def test_native_worker_takes_its_engine_options(arguments):

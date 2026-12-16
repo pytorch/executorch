@@ -70,6 +70,7 @@ from .initialize_scratch_buffers_pass import InitializeScratchBuffersPass
 from .matmul_to_bmm_pass import MatmulToBmmPass
 from .quantized_clamp_activation_pass import QuantizedClampActivationPass
 from .replace_quant_nodes_pass import ReplaceQuantNodesPass
+from .strip_clone_of_parameter_operands_pass import StripCloneOfParameterOperandsPass
 
 PassClass = Type[ExportPass | ExportedProgramPassBase]
 
@@ -143,6 +144,8 @@ class _CortexMLoweringPass(ExportedProgramPassBase):
             if "target_config" in signature.parameters:
                 kwargs["target_config"] = self.target_config
 
+            if pass_cls is RemovePermutesAroundElementwiseOps:
+                kwargs["extra_permutable_ops"] = {exir_ops.edge.aten.hardswish.default}
             transform_pass = _preserving_quantized_dtype(pass_cls)(**kwargs)
             if isinstance(transform_pass, FuseQuantizedElementwiseToLUTPass):
                 # Constant creation must update the pass manager's shallow copy.
@@ -206,6 +209,7 @@ class CortexMPassManager(ExportedProgramPassManager):
     pass_list = legacy_pass_list
 
     pass_list_transform_for_annotation: list[Type[ExportPass]] = [
+        StripCloneOfParameterOperandsPass,
         DecomposeSDPAPass,
         ScalarsToAttributePass,
         ReplaceScalarWithTensorArgPass,

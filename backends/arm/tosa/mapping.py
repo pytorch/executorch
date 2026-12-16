@@ -16,6 +16,19 @@ from typing import Any, Sequence
 import torch
 import tosa_serializer as ts
 from executorch.backends.arm.tosa.specification import TosaSpecification
+from executorch.backends.arm.tosa.tosa_mx_tensor import (
+    MXFPValueType,
+    TosaMxTensor,
+    TosaMxType,
+)
+
+MX_DTYPES = {
+    TosaMxType(MXFPValueType.FP4E2M1FN): ts.ScaledDType.BS32_FP8UE8M0_FP4E2M1,
+    TosaMxType(MXFPValueType.FP6E2M3FN): ts.ScaledDType.BS32_FP8UE8M0_FP6E2M3,
+    TosaMxType(MXFPValueType.FP6E3M2FN): ts.ScaledDType.BS32_FP8UE8M0_FP6E3M2,
+    TosaMxType(MXFPValueType.FP8E4M3FN): ts.ScaledDType.BS32_FP8UE8M0_FP8E4M3,
+    TosaMxType(MXFPValueType.FP8E5M2): ts.ScaledDType.BS32_FP8UE8M0_FP8E5M2,
+}
 
 TOSA_CONTROL_FLOW_REGION_NAME_META = "tosa_control_flow_region_name"
 TOSA_CONTROL_FLOW_SOURCE_NODE_META = "tosa_control_flow_source_node"
@@ -79,19 +92,21 @@ class TosaSpecialDtype(Enum):
                 raise ValueError(f"Unrecognized TosaSpecialDtype {self}.")
 
 
-def map_dtype(data_type: torch.dtype) -> Any:
-    """Map a ``torch.dtype`` to a ``ts.DType``.
+def map_dtype(data_type: torch.dtype | TosaMxType) -> Any:
+    """Map a scalar or composite type to its serializer dtype.
 
     Args:
-        data_type (torch.dtype): PyTorch dtype to convert.
+        data_type (torch.dtype | TosaMxType): Type to convert.
 
     Returns:
-        ts.DType: Matching serializer dtype.
+        ts.DType | ts.ScaledDType: Matching serializer dtype.
 
     Raises:
         ValueError: If the dtype is unsupported or unknown.
 
     """
+    if isinstance(data_type, TosaMxType):
+        return MX_DTYPES[data_type]
     if data_type in UNSUPPORTED_DTYPES:
         raise ValueError(f"Unsupported type: {data_type}")
 
@@ -126,17 +141,17 @@ def map_dtype(data_type: torch.dtype) -> Any:
 # TODO: other types, can be
 # SymInt, FakeTensor, a List[Union[FakeTensor, SymInt]], or None
 def extract_tensor_meta(meta):
-    """Extract dtype, shape, and dimension order from FX metadata.
+    """Extract serializer dtype and logical shape from FX metadata.
 
     Args:
-        meta (dict): FX node ``meta`` containing a ``val`` FakeTensor (or tuple).
+        meta (dict): FX metadata containing a fake or composite tensor.
 
     Returns:
-        tuple[ts.DType, tuple[int, ...], tuple[int, ...]]: Tuple containing
-        tensor dtype and shape.
+        tuple[ts.DType | ts.ScaledDType, tuple[int, ...]]: Serializer dtype
+        and logical tensor shape.
 
     Raises:
-        ValueError: If ``meta['val']`` is not a ``FakeTensor``.
+        ValueError: If the value is neither a fake nor a composite tensor.
 
     """
     special_dtype = meta.get(TosaSpecialDtype.meta_key())
@@ -155,6 +170,9 @@ def extract_tensor_meta(meta):
             raise ValueError("Expected node.meta['val'] list to be non-empty")
         # Use first concrete representation for multi-output ops.
         val = val[0]
+
+    if isinstance(val, TosaMxTensor):
+        return map_dtype(val.mx_type), tuple(val.shape)
 
     if not isinstance(val, torch._subclasses.fake_tensor.FakeTensor):
         raise ValueError(
@@ -177,7 +195,7 @@ class TosaArg:
     Attributes:
         name (str): Node name when argument is a ``torch.fx.Node``; empty
             otherwise.
-        dtype (ts.DType | None): Inferred dtype when available.
+        dtype (ts.DType | ts.ScaledDType | None): Inferred serializer dtype.
         shape (tuple[int, ...] | None): Inferred shape when available.
         special (list | None): Captured list when the argument is a sequence.
         number (float | int | None): Captured numeric value when provided.
@@ -199,7 +217,9 @@ class TosaArg:
             output_dtype, self.shape = extract_tensor_meta(
                 argument.meta
             )  # Handle special case of types not representable in torch (i.e. i48_t)
-            if special_type := argument.meta.get(TosaSpecialDtype.meta_key(), None):
+            if isinstance(output_dtype, ts.DType) and (
+                special_type := argument.meta.get(TosaSpecialDtype.meta_key(), None)
+            ):
                 output_dtype = special_type.get_tosa_dtype()
 
             self.dtype = output_dtype
@@ -233,7 +253,12 @@ class TosaArg:
         self.number: float | int = argument
 
     def __validate(self, tosa_spec: TosaSpecification) -> bool:
-        match getattr(self, "dtype", None):
+        dtype = getattr(self, "dtype", None)
+        for mx_type, mx_dtype in MX_DTYPES.items():
+            if dtype == mx_dtype:
+                mx_type.validate_spec(tosa_spec)
+                return True
+        match dtype:
             case ts.DType.FP32:
                 if not tosa_spec.support_float():
                     return False
@@ -325,7 +350,12 @@ class TosaArg:
             if self.name is not None:
                 attrs.append(f"name={self.name!r}")
             if self.dtype is not None:
-                attrs.append(f"dtype={ts.DTypeNames[self.dtype]}")
+                names = (
+                    ts.ScaledDTypeNames
+                    if isinstance(self.dtype, ts.ScaledDType)
+                    else ts.DTypeNames
+                )
+                attrs.append(f"dtype={names[self.dtype]}")
             if self.shape is not None:
                 attrs.append(f"shape={self.shape!r}")
         if hasattr(self, "special") and self.special is not None:
