@@ -22,6 +22,7 @@ from executorch.backends.cuda.tests.nvfp4_test_utils import (
     split_k_scale_case,
     static_scale as act_scale,
     sweep,
+    unaligned,
     weight,
 )
 from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as kernels
@@ -490,7 +491,7 @@ def test_emulated_nvfp4_folds_the_row_scale_into_the_activations(
     op = kernels.nvfp4_nvfp4_decode if decode else nvfp4_nvfp4_gemm
     actual = op(
         x,
-        w.qdata,
+        unaligned(w.qdata) if decode else w.qdata,
         w.scale,
         w.per_tensor_scale,
         split_k=split,
@@ -888,7 +889,13 @@ def test_nvfp4_activation_ops_consume_the_quantized_activations(
         y, g = kernels.nvfp4_act_qdq(x, static)
         expected = (y.double() @ dense.double().T) * g.double()[:, None]
     actual = (
-        kernels.nvfp4_nvfp4_decode(x, w.qdata, w.scale, w.per_tensor_scale, static)
+        kernels.nvfp4_nvfp4_decode(
+            x,
+            unaligned(w.qdata) if emulated else w.qdata,
+            w.scale,
+            w.per_tensor_scale,
+            static,
+        )
         if m <= 4
         else nvfp4_nvfp4_gemm(x, w.qdata, w.scale, w.per_tensor_scale, static)
     )

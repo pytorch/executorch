@@ -146,16 +146,17 @@ def exact_weight(w):
 
 def exact_weights(route, act, native):
     """Whether the route multiplies NVFP4 activation codes with the exact
-    weights (native NVFP4 MMA) rather than with ``dequantize()``'s 16-bit
-    weights."""
-    return act == "nvfp4" and native
+    weights (native NVFP4 MMA or the dp4a GEMV) rather than with
+    ``dequantize()``'s 16-bit weights."""
+    return act == "nvfp4" and (native or route == "decode")
 
 
 def folds(route, act, native):
     """Whether the route consumes a fake-quantized reference's activations,
     the row global scale folded in before the dot (``nvfp4_act_qdq(...,
-    fold_global_scale=True)``), instead of scaling the FP32 result."""
-    return act == "nvfp4" and not native
+    fold_global_scale=True)``), instead of scaling the FP32 result: the
+    emulated tile and buckets (the dp4a GEMV keeps the codes)."""
+    return act == "nvfp4" and not native and route in ("tile", "bucket")
 
 
 def consumed(x, w):
@@ -267,12 +268,12 @@ OPS = {
 
 
 def split_candidates(route, act, native, k):
-    """Every split ``route``'s kernel accepts at K: the GEMV any, the tiles
-    up to K / 128."""
+    """Every split ``route``'s kernel accepts at K: the GEMV any, the dp4a
+    GEMV up to K / 256, the tiles up to K / 128."""
     if route == "bucket":
         return nvfp4_small_m_gemm.SMALL_M_SPLITS
     if route == "decode" and not (act == "nvfp4" and native):
-        limit = k
+        limit = triton.cdiv(k, 256) if act == "nvfp4" else k
     else:
         limit = triton.cdiv(k, 128)
     return tuple(s for s in kernels.SPLIT_K_CANDIDATES if s <= limit)

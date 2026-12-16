@@ -11,7 +11,7 @@ small-M ``w4a16`` (byte-permute and FP32-decode) and ``rows`` kernels). One-hot 
 decoded weight back exactly: one nonzero product per output, accumulated in
 FP32 (signed zeros aside, which a +0 accumulator turns into +0). Routes that
 keep ``e2m1 * e4m3`` exact and scale the FP32 accumulator by
-``per_tensor_scale`` (native NVFP4 x NVFP4, the fused gate/up
+``per_tensor_scale`` (native NVFP4 x NVFP4, the dp4a GEMV, the fused gate/up
 GEMM) materialize no weights and are not covered here.
 
 Gating: every gated route returns ``bf16(silu(gate) * up)`` computed in FP32
@@ -215,6 +215,7 @@ def test_nvfp4_activation_routes_pass_the_global_scale(monkeypatch):
     x = torch.randn(32, 256, device="cuda", dtype=torch.bfloat16)
     weight = (w.qdata, w.scale, w.per_tensor_scale)
     k.nvfp4_nvfp4_gemm(x, *weight, global_scale=w.global_scale)
+    # Misaligned storage forces the QDQ GEMV instead of dp4a.
     q = torch.empty(64 * 128 + 1, dtype=torch.uint8, device="cuda")[1:].view(64, 128)
     q.copy_(w.qdata)
     k.nvfp4_nvfp4_decode(
