@@ -184,8 +184,8 @@ def _pack_nvfp4(weight, global_scale):
 
     Block scale ``e4m3(clamp(block_amax / 6 * gs, 0, 448))``, value
     ``e2m1(x * (gs / scale))``, both rounded to nearest even; a block whose
-    scale is 0 holds zeros. A value that rounds to zero keeps its sign, so
-    ``-0.0`` decodes to ``-0.0``.
+    scale is 0 holds signed zeros. A value that rounds to zero keeps its
+    sign, so ``-0.0`` decodes to ``-0.0``.
     """
     n, k = weight.shape
     if k % 16:
@@ -205,8 +205,8 @@ def _pack_nvfp4(weight, global_scale):
         q = (a > 0.25).byte()
         for threshold in (0.75, 1.25, 1.75, 2.5, 3.5, 5.0):
             q += a >= threshold if threshold in (0.75, 1.75, 3.5) else a > threshold
-        q |= x.signbit().byte() << 3
         q *= nonzero
+        q |= x.signbit().byte() << 3
         codes[rows] = pack_uint4(q.flatten(1))
         scales[rows] = scale_e4m3.view(torch.uint8).flatten(1)
     return codes, scales

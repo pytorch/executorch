@@ -76,7 +76,7 @@ def _reference_nvfp4(x):
             ),
         ),
     )  # noqa: B950
-    q = torch.where(nonzero, torch.copysign(q, val), 0.0)
+    q = torch.copysign(torch.where(nonzero, q, 0.0), val)
     out = (q * (scale.float() / gs)).reshape_as(x).to(torch.bfloat16)
     return out, q.reshape_as(x), scale.squeeze(-1)
 
@@ -321,9 +321,30 @@ class QuantizePtqNVFP4Test(unittest.TestCase):
         magnitudes = [0, 2, 2, 4, 4, 6, 6, 7]
         want = magnitudes + [m | 8 for m in magnitudes]
         self.assertEqual(unpack_uint4(codes[1:2]).flatten().tolist(), want)
-        # A block whose scale underflows to 0 holds +0 codes, whatever the signs.
+        # A block whose scale underflows to 0 holds zeros with the input signs.
         self.assertEqual(scales[2].tolist(), [0])
-        self.assertEqual(codes[2].tolist(), [0] * 8)
+        self.assertEqual(codes[2].tolist(), [0x88] * 8)
+
+    def test_zero_scale_blocks_keep_signed_zeros(self):
+        weight = torch.zeros(3, 16, dtype=torch.bfloat16)
+        weight[0, 0] = 1.0
+        weight[1] = -0.0
+        weight[2, 1::2] = -0.0
+        amax = weight.float().abs().max()
+        gs = _nvfp4_global_scale(amax)
+        codes, scales = _pack_nvfp4(weight, gs)
+        self.assertEqual(scales[1:].flatten().tolist(), [0, 0])
+        w = ExportableNVFP4Tensor(
+            codes.view(torch.uint32),
+            scales,
+            amax / 2688.0,
+            block_size=16,
+            orig_dtype=torch.bfloat16,
+            global_scale=gs.item(),
+        )
+        self.assertTrue(torch.equal(_bits(w.dequantize()), _bits(weight)))
+        cuda = CudaNVFP4Tensor.from_exportable(w)
+        self.assertTrue(torch.equal(_bits(cuda.dequantize()), _bits(weight)))
 
     def test_fused_groups_share_one_global_scale(self):
         _, state, _, _ = self._convert(snap=False)
