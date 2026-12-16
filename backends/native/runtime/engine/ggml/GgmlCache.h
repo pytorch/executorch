@@ -74,6 +74,17 @@ class GgmlKvPool {
 
   bool stores_f32() const;
 
+  // Throws std::invalid_argument when attention with these engine options
+  // could convert more of a packed layer to floats in one op than ggml's
+  // conversion indexes (converts_packed_kv, kMaxQuantizedConversionElements).
+  // It converts every KV head of the rows the layer holds: its ring or,
+  // growing, every row up to the capacity, which a cell cache shares among
+  // its sequences.
+  void check_packed_conversions(
+      bool gpu,
+      bool flash_attention,
+      bool f32_attention_kv) const;
+
   // The current storage; null before the first reserve. Graphs built over a
   // storage stay valid while their executable holds it.
   const std::shared_ptr<const Storage>& storage() const {
