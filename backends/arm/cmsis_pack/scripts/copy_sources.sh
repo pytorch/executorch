@@ -179,9 +179,13 @@ TORCH_DIR="${PACK_SRC}/src/runtime/core/portable_type/c10/torch"
 [[ -d "$TORCH_DIR" ]] && cp -r "$TORCH_DIR" "${PACK_SRC}/include/"
 
 # The runtime includes LLVM-derived headers, which retain the LLVM exception.
+LLVM_LICENSE="${EXECUTORCH_ROOT}/examples/espressif/idf_component_template/THIRD_PARTY_LICENSES/llvm-LICENSE.TXT"
+if [[ ! -f "$LLVM_LICENSE" ]]; then
+    echo "ERROR: LLVM license not found at $LLVM_LICENSE" >&2
+    exit 1
+fi
 mkdir -p "${PACK_SRC}/licenses"
-cp "${EXECUTORCH_ROOT}/examples/espressif/idf_component_template/THIRD_PARTY_LICENSES/llvm-LICENSE.TXT" \
-   "${PACK_SRC}/licenses/LLVM.txt"
+cp "$LLVM_LICENSE" "${PACK_SRC}/licenses/LLVM.txt"
 
 echo "  Copying backend sources..."
 mkdir -p "${PACK_SRC}/src/backends/arm"

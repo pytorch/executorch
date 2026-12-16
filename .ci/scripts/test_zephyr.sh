@@ -218,7 +218,7 @@ setup_zephyr_workspace() {
   run_command_block_from_readme "${ZEPHYR_README_PATH}" "<!-- RUN west_init -->"
 
   if [[ -n "${CMSIS_PACK}" ]]; then
-    west config manifest.project-filter -- -.*,+zephyr,+cmsis,+cmsis_6
+    west config manifest.project-filter -- -.*,+zephyr,+cmsis,+cmsis_6,+cmsis-nn,+cmsis-dsp
     west update
   else
     cp "${EXECUTORCH_PROJ_ROOT}/zephyr/executorch.yaml" zephyr/submanifests/

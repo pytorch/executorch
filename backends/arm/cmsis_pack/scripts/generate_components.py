@@ -24,6 +24,10 @@ from typing import Optional
 
 import yaml
 
+from generate_release_history import (  # type: ignore[import-not-found]
+    is_prerelease,
+    pack_version,
+)
 from op_guards import (  # type: ignore[import-not-found]
     category_to_id,
     component_csub,
@@ -391,7 +395,9 @@ def main():
         "--template", "-t", help="Path to PDSC template file to populate"
     )
     parser.add_argument("--pdsc-output", help="Output path for populated PDSC file")
-    parser.add_argument("--version", default="0.6.0", help="Pack version")
+    parser.add_argument(
+        "--version", type=pack_version, default="0.6.0", help="Pack version"
+    )
     parser.add_argument("--date", help="Release date (YYYY-MM-DD)")
     parser.add_argument(
         "--release-history",
@@ -473,7 +479,7 @@ def main():
         # (-rc/-dev/-nightly) exist for local validation only and are never
         # published, so stamping a release location would be wrong.
         release_attrs = ""
-        if "-" not in args.version:
+        if not is_prerelease(args.version):
             release_attrs = (
                 f' tag="v{args.version}"'
                 f' url="https://github.com/pytorch/executorch/releases/'

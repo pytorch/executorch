@@ -47,14 +47,33 @@ from xml.sax.saxutils import escape, quoteattr  # nosec B406
 
 _PACK_ASSET_RE = re.compile(r"^PyTorch\.ExecuTorch\.(.+)\.pack$")
 
-# CMSIS pack versions are semver: MAJOR.MINOR.PATCH with an optional
-# -prerelease suffix. A prerelease sorts before its release (1.4.0-rc1 <
-# 1.4.0); prerelease identifiers compare numerically when both are numeric.
-_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")
+# Based on the Version Type section of the CMSIS-Pack specification.
+# An omitted patch defaults to zero. A letter may follow the patch
+# directly for prereleases. Build metadata does not affect precedence.
+_IDENTIFIERS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+_VERSION_RE = re.compile(
+    r"([0-9]+)\.([0-9]+)"
+    rf"(?:\.([0-9]+)(?:(?:-|(?=[A-Za-z]))(?P<prerelease>{_IDENTIFIERS}))?)?"
+    rf"(?:\+{_IDENTIFIERS})?"
+)
+
+
+def pack_version(value: str) -> str:
+    if not _VERSION_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError(
+            f"invalid pack version {value!r}, "
+            "expected MAJOR.MINOR[.PATCH[-prerelease]][+metadata]"
+        )
+    return value
+
+
+def is_prerelease(version: str) -> bool:
+    match = _VERSION_RE.fullmatch(version)
+    return match is not None and match["prerelease"] is not None
 
 
 def _version_sort_key(version: str) -> tuple:
-    m = _VERSION_RE.match(version)
+    m = _VERSION_RE.fullmatch(version)
     if not m:
         # Unparseable versions sort last; they still appear in the history.
         return (-1, 0, 0, ())
@@ -73,11 +92,12 @@ def _version_sort_key(version: str) -> tuple:
             )
             for part in prerelease.split(".")
         )
-    return (int(major), int(minor), int(patch), pre_key)
+    return (int(major), int(minor), int(patch or 0), pre_key)
 
 
 def fetch_releases(repo: str, token: str | None, timeout: float) -> list[dict]:
     """Return the repository's releases from the GitHub API (paginated)."""
+    print(f"GitHub token available: {bool(token)}", file=sys.stderr)
     releases: list[dict] = []
     page = 1
     while True:
@@ -172,6 +192,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--exclude-version",
+        type=pack_version,
         help="the version being built: the history keeps only older versions "
         "(the entry for this version is emitted first by the template)",
     )

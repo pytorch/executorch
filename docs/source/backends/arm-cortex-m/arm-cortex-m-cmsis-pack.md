@@ -47,7 +47,8 @@ cpackget add PyTorch::ExecuTorch
 
 ## Add the Pack to a Project
 
-Declare the pack in the `*.csolution.yml`, alongside CMSIS and a DFP for the device:
+Declare ExecuTorch, CMSIS and CMSIS-NN in the `*.csolution.yml` along with a DFP
+for the device.
 
 ```yaml
 solution:
@@ -57,6 +58,7 @@ solution:
 
   packs:
     - pack: ARM::CMSIS@^6.0.0
+    - pack: ARM::CMSIS-NN@^8.1.0
     - pack: ARM::Cortex_DFP@>=1.1.0
     - pack: PyTorch::ExecuTorch
 

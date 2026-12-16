@@ -168,7 +168,6 @@ jobs:
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       timeout: 30
       download-artifact: cmsis-pack-artifact
-      secrets-env: GITHUB_TOKEN
       script: |
         set -euo pipefail
         unset LD_LIBRARY_PATH GITHUB_TOKEN SECRET_GITHUB_TOKEN

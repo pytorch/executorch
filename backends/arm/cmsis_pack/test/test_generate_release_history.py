@@ -11,6 +11,7 @@ XML carries version/date/tag/url as the PDSC expects.
 
 """
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -101,6 +102,36 @@ def test_exclude_version_drops_newer_releases():
     assert [e["version"] for e in dev] == ["1.4.0", "1.4.0-rc2"]
     rc = grh.pack_releases(_RELEASES, exclude_version="1.4.0-rc3")
     assert [e["version"] for e in rc] == ["1.4.0-rc2"]
+
+
+def test_pack_version():
+    for version in (
+        "1.8",
+        "1.8.0",
+        "1.8.0-dev",
+        "1.8.0-nightly-20261216",
+        "1.8.0rc1",
+        "1.8.0-alpha.1+build.102",
+        "1.8.0+build-102",
+    ):
+        assert grh.pack_version(version) == version
+    for version in ("1", "1.8.0.dev1", "1.8.0-", "1.8.0-a..b", "1.8.0+"):
+        try:
+            grh.pack_version(version)
+        except argparse.ArgumentTypeError as error:
+            assert version in str(error)
+        else:
+            raise AssertionError(f"Accepted invalid pack version {version}")
+
+
+def test_cmsis_pack_version_precedence():
+    key = grh._version_sort_key
+    assert key("1.8") == key("1.08.0") == key("1.8.0+build.102")
+    assert key("1.8.0rc1") == key("1.8.0-rc1+build.102") < key("1.8")
+    assert grh.is_prerelease("1.8.0rc1")
+    assert not grh.is_prerelease("1.8.0+build-102")
+    entries = grh.pack_releases(_RELEASES, exclude_version="1.4")
+    assert [entry["version"] for entry in entries] == ["1.4.0-rc2"]
 
 
 def test_prerelease_sorts_before_its_release():
