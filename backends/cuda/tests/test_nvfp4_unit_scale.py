@@ -12,7 +12,10 @@ import torch
 import torch.nn.functional as F
 from executorch.backends.cuda.autotune.launch_params import clear_launch_param_cache
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-from executorch.backends.cuda.tests.nvfp4_test_utils import portable_weight as weight
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    nvfp4_activation_oracle,
+    portable_weight as weight,
+)
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     _has_native_fp4_conversion as _has_native_fp4,
 )
@@ -143,14 +146,11 @@ def test_unit_scale_linear_pte(act, monkeypatch):
         )
         actual = method.execute([x])[0].cpu()
     if act == "nvfp4":
-        q, s, g = kernels.nvfp4_quantize_activation(x.cuda())
-        quantized = (
-            CudaNVFP4Tensor(
-                q.cpu(), s.cpu(), torch.ones(1), orig_dtype=torch.float64
-            ).dequantize()
-            * g.cpu().double()[:, None]
+        decode = any(
+            "nvfp4_nvfp4_decode" in str(n.target) for n in exported.graph.nodes
         )
-        expected = (quantized @ model.weight.dequantize(torch.float64).T).to(x.dtype)
+        oracle = nvfp4_activation_oracle(x, model.weight, decode=decode)
+        expected = oracle.to(x.dtype)
     else:
         expected = F.linear(x, model.weight.dequantize())
     torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.03)
