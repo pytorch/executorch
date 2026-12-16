@@ -11,11 +11,10 @@ from pathlib import Path
 
 import torch
 from executorch.examples.models.muse_glimmer.source_transformations.sampler import (
-    _argmax_tile,
-    argmax_last_dim,
     sample,
     sample_token,
 )
+from executorch.extension.llm.batching.sampler import _argmax_tile, argmax_last_dim
 from torch._inductor.utils import fresh_cache, run_and_get_code
 
 

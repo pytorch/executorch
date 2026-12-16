@@ -1341,13 +1341,13 @@ bool MuseGlimmerCudaDFlashExecutor::run_target(
         auto tokens = coupled
             ? sample_gumbel(output.logits, temperatures, keys)
             : target_->sample_rows(
-                  output.logits, output.selected_indices.size(), params);
+                  output.logits, output.selected_indices.size(), params, keys);
         if (!tokens) {
           return false;
         }
         if (coupled && filtered) {
           auto others = target_->sample_rows(
-              output.logits, output.selected_indices.size(), params);
+              output.logits, output.selected_indices.size(), params, keys);
           if (!others) {
             return false;
           }
