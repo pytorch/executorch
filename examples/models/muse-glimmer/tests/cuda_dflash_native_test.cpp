@@ -139,10 +139,23 @@ struct CudaDFlashTestPeer {
   static int draft_position(DFlash& executor, b::SessionId sid) {
     return executor.draft_ctl_->pos(executor.sessions_.at(sid).draft_id);
   }
-  static const std::vector<std::uint8_t>& hidden(
-      DFlash& executor,
-      b::SessionId sid) {
-    return executor.sessions_.at(sid).hidden;
+  static std::size_t hidden_capacity(DFlash& executor, b::SessionId sid) {
+    return executor.sessions_.at(sid).hidden.capacity();
+  }
+  static std::vector<std::uint8_t> hidden(DFlash& executor, b::SessionId sid) {
+    const auto& rows = executor.sessions_.at(sid).hidden;
+    std::vector<std::uint8_t> bytes(rows.rows() * rows.row_bytes());
+    if (!bytes.empty()) {
+      EXPECT_EQ(
+          cudaMemcpy(
+              bytes.data(), rows.data(), bytes.size(), cudaMemcpyDeviceToHost),
+          cudaSuccess);
+    }
+    return bytes;
+  }
+  // Programs exported before the draft read its inputs from device memory.
+  static bool host_draft_inputs(DFlash& executor) {
+    return !executor.draft_device_inputs_[1];
   }
   static std::optional<b::Token> pending(DFlash& executor, b::SessionId sid) {
     return executor.sessions_.at(sid).pending;
@@ -155,7 +168,7 @@ struct CudaDFlashTestPeer {
     const int draft = executor.draft_ctl_->pos(state.draft_id);
     ASSERT_GE(draft, 0);
     ASSERT_LE(draft, expected);
-    EXPECT_EQ(state.hidden.size(), (expected - draft) * executor.row_bytes_);
+    EXPECT_EQ(state.hidden.rows(), expected - draft);
   }
   static bool rewind(DFlash& executor, b::SessionId sid, int position) {
     return executor.rewind(executor.sessions_.at(sid), position);
@@ -218,7 +231,7 @@ using Peer = llm::CudaDFlashTestPeer;
 
 namespace {
 // Independent greedy fixture: prediction at absolute position p is 20+p.
-// Hidden row p has finite BF16 values with bits 0x3f00 + 8*(p%16) + column%8.
+// Hidden row p has finite BF16 values with bits 0x3c00 + 8*(p%128) + column%8.
 // Real tiny CUDA target/draft methods still run and commit their actual caches;
 // deterministic replacement outputs isolate adapter acceptance/lifetime logic
 // from the tiny model's known numerical parity caveat.
@@ -229,7 +242,8 @@ std::vector<std::uint8_t> hidden_rows(int start, int rows) {
   std::vector<std::uint8_t> bytes(rows * 256);
   for (int row = 0; row < rows; ++row) {
     for (int column = 0; column < 128; ++column) {
-      const std::uint16_t bits = 0x3f00 + 8 * ((start + row) % 16) + column % 8;
+      const std::uint16_t bits =
+          0x3c00 + 8 * ((start + row) % 128) + column % 8;
       std::memcpy(bytes.data() + row * 256 + column * 2, &bits, 2);
     }
   }
@@ -320,7 +334,16 @@ class FixtureModule final : public Module {
       return actual;
     }
     const auto& positions = inputs[target_output_ ? 1 : 2].toTensor();
-    const auto* p = positions.const_data_ptr<std::int64_t>();
+    // Newer programs read the draft inputs from device memory.
+    std::vector<std::int64_t> host_positions(positions.numel());
+    if (cudaMemcpy(
+            host_positions.data(),
+            positions.const_data_ptr(),
+            positions.nbytes(),
+            cudaMemcpyDefault) != cudaSuccess) {
+      return rt::Error::Internal;
+    }
+    const auto* p = host_positions.data();
     const auto& tokens = inputs[0].toTensor();
     const int width = tokens.size(1);
     const auto& selector = inputs[target_output_ ? 2 : 0].toTensor();
@@ -328,6 +351,55 @@ class FixtureModule final : public Module {
     const int rows = target_output_ ? selector.numel() : tokens.numel();
     std::vector<float> logits(rows * 256, -100.0f);
     const int context = target_output_ ? 0 : inputs[1].toTensor().size(1);
+    if (!target_output_) {
+      // kv_order lists each owner's context rows, which must be the target's
+      // rows at their positions and end where the owner's block starts, then
+      // that block. Static padding rows follow the last block and are zero.
+      const auto& hidden = inputs[1].toTensor();
+      const auto& order = inputs[3].toTensor();
+      std::vector<std::uint8_t> read(hidden.nbytes());
+      std::vector<std::int64_t> kv(order.numel());
+      if (cudaMemcpy(
+              read.data(),
+              hidden.const_data_ptr(),
+              hidden.nbytes(),
+              cudaMemcpyDefault) != cudaSuccess ||
+          cudaMemcpy(
+              kv.data(),
+              order.const_data_ptr(),
+              order.nbytes(),
+              cudaMemcpyDefault) != cudaSuccess) {
+        return rt::Error::Internal;
+      }
+      int next = 0, owned = 0, queries = 0;
+      for (const auto index : kv) {
+        if (index >= context) {
+          if (owned && p[index] != p[next - 1] + 1) {
+            ADD_FAILURE() << name << ": context ends at " << p[next - 1]
+                          << " but its block starts at " << p[index];
+            return rt::Error::Internal;
+          }
+          owned = 0;
+          ++queries;
+          continue;
+        }
+        const bool padding = queries == rows;
+        const auto expected =
+            padding ? std::vector<std::uint8_t>(256) : hidden_rows(p[index], 1);
+        if (index != next++ ||
+            (!padding && owned++ && p[index] != p[index - 1] + 1) ||
+            !std::equal(
+                expected.begin(), expected.end(), read.data() + index * 256)) {
+          ADD_FAILURE() << name << " read a wrong hidden row " << index;
+          return rt::Error::Internal;
+        }
+      }
+      if (next != context) {
+        ADD_FAILURE() << name << " has " << context << " hidden rows, " << next
+                      << " in kv_order";
+        return rt::Error::Internal;
+      }
+    }
     for (int row = 0; row < rows; ++row) {
       const int position = target_output_
           ? p[selector.const_data_ptr<std::int64_t>()[row]]
@@ -669,16 +741,22 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
       batch = std::move(next);
     }
     if (n_draft.has_value()) {
-      const auto& stats = static_cast<DFlash&>(executor).stats();
+      auto& dflash = static_cast<DFlash&>(executor);
+      const auto& stats = dflash.stats();
       const int effective_proposals = *n_draft == 0 ? kMaxProposals : *n_draft;
       EXPECT_GT(stats.cycles, 0u);
       EXPECT_EQ(stats.proposed, stats.cycles * effective_proposals);
       EXPECT_GT(stats.draft_forwards, 0u);
+      // Hidden rows stay on the device unless the program reads host input.
+      EXPECT_GT(stats.hidden_rows_d2d, 0u);
+      EXPECT_EQ(stats.hidden_rows_h2d, 0u);
+      EXPECT_EQ(stats.hidden_rows_d2h == 0, !Peer::host_draft_inputs(dflash));
     }
   };
-  // The 8da4w target fixtures are absent from older fixture directories.
+  // These fixtures are absent from older fixture directories.
   for (const auto& variant :
        {std::string(),
+        std::string("/sequence"),
         std::string("/8da4w/bf16"),
         std::string("/8da4w/q4_gs32_zpf16")}) {
     fixture = dir + variant;
@@ -1615,11 +1693,21 @@ TEST_F(CudaDFlashNative, EveryRejectionPositionAndFullBonus) {
     EXPECT_EQ(after.accepted - before.accepted, rejected);
     EXPECT_EQ(after.bonuses - before.bonuses, rejected == 15);
     EXPECT_EQ(after.rejected - before.rejected, rejected != 15);
-    EXPECT_EQ(after.hidden_rows_d2d - before.hidden_rows_d2d, 16);
-    EXPECT_EQ(after.hidden_rows_d2h - before.hidden_rows_d2h, rejected + 1);
+    // Verification snapshots its 16 rows and keeps the accepted prefix on the
+    // device. The static draft packs the pending rows with padding, or reads
+    // a full block in place; an older program copies them to the host.
+    const bool host = Peer::host_draft_inputs(*executor_);
+    const int packed = !host && rejected < 15 ? rejected + 1 : 0;
+    EXPECT_EQ(
+        after.hidden_rows_d2d - before.hidden_rows_d2d,
+        16 + rejected + 1 + packed);
+    EXPECT_EQ(
+        after.hidden_rows_d2h - before.hidden_rows_d2h,
+        host ? rejected + 1 : 0);
     EXPECT_EQ(
         after.hidden_bytes_d2h - before.hidden_bytes_d2h,
-        (rejected + 1) * 256u);
+        host ? (rejected + 1) * 256u : 0u);
+    EXPECT_EQ(after.hidden_rows_h2d, before.hidden_rows_h2d);
     executor_->close_session(sid);
   }
 }
@@ -1666,8 +1754,9 @@ TEST_F(CudaDFlashNative, FourUnequalOwnersSplitCallbacksAndMixedFallback) {
   EXPECT_EQ(after.target_preamble_calls, before.target_preamble_calls);
   EXPECT_EQ(after.target_verify_calls - before.target_verify_calls, 1);
   EXPECT_EQ(after.target_verify_forwards - before.target_verify_forwards, 2);
-  EXPECT_EQ(after.hidden_rows_d2d - before.hidden_rows_d2d, 64);
-  EXPECT_EQ(after.hidden_rows_d2h - before.hidden_rows_d2h, 28);
+  const int packed = Peer::host_draft_inputs(*executor_) ? 0 : 28;
+  EXPECT_EQ(after.hidden_rows_d2d - before.hidden_rows_d2d, 64 + 28 + packed);
+  EXPECT_EQ(after.hidden_rows_d2h - before.hidden_rows_d2h, 28 - packed);
   // A decode owner sharing a batch with new prompt rows retains the preamble.
   const int position0 = starts[0] + 1;
   const int position1 = starts[1] + 3;
@@ -1710,8 +1799,12 @@ TEST_F(CudaDFlashNative, PartialVerificationWidthExcludesStaticPadding) {
     Peer::check(*executor_, sid, start + rejected + 1);
     const auto after = executor_->stats();
     EXPECT_EQ(after.target_verify_forwards - before.target_verify_forwards, 1);
-    EXPECT_EQ(after.hidden_rows_d2d - before.hidden_rows_d2d, 6);
-    EXPECT_EQ(after.hidden_rows_d2h - before.hidden_rows_d2h, rejected + 1);
+    const int packed = Peer::host_draft_inputs(*executor_) ? 0 : rejected + 1;
+    EXPECT_EQ(
+        after.hidden_rows_d2d - before.hidden_rows_d2d,
+        6 + rejected + 1 + packed);
+    EXPECT_EQ(
+        after.hidden_rows_d2h - before.hidden_rows_d2h, rejected + 1 - packed);
     executor_->close_session(sid);
   }
 }
@@ -1765,12 +1858,22 @@ TEST_F(CudaDFlashNative, FinalWholeBlockFitsExactlyAndPreservesAllPrefillRows) {
   const auto start = executor_->stats();
   ASSERT_TRUE(executor_->execute({{input(sid, 0, Tokens(78, 1), false)}}, out));
   Peer::check(*executor_, sid, 78);
-  EXPECT_EQ(executor_->stats().hidden_rows_d2h, 78);
-  // 78 prefill rows exceed the fresh context, so the prefill itself drains
-  // them through the dynamic draft.
+  // The 32-row target slices of 32, 32 and 14 rows draft only what exceeds
+  // the 32-row fresh context, oldest first: nothing, then 32 rows twice. The
+  // last 14 rows wait on the device.
   const auto prefilled = executor_->stats();
-  EXPECT_GT(prefilled.draft_forwards - start.draft_forwards, 0);
+  EXPECT_EQ(prefilled.draft_forwards - start.draft_forwards, 2);
   EXPECT_EQ(prefilled.static_draft_forwards, start.static_draft_forwards);
+  EXPECT_EQ(Peer::draft_position(*executor_, sid), 64);
+  EXPECT_EQ(Peer::hidden(*executor_, sid), hidden_rows(64, 14));
+  EXPECT_EQ(
+      prefilled.hidden_rows_d2h - start.hidden_rows_d2h,
+      Peer::host_draft_inputs(*executor_) ? 64 : 0);
+  // Staged slices with their waiting rows, then the waiting rows kept.
+  EXPECT_EQ(
+      prefilled.hidden_rows_d2d - start.hidden_rows_d2d,
+      32 + 64 + 46 + 32 + 32 + 14);
+  EXPECT_EQ(prefilled.hidden_rows_h2d, start.hidden_rows_h2d);
   fixture_->rejected.fill(0);
   ASSERT_TRUE(executor_->execute({{input(sid, 78, {1})}}, out));
   EXPECT_EQ(out.outputs[0]->tokens, predictions(78, 2));
@@ -1786,7 +1889,93 @@ TEST_F(CudaDFlashNative, FinalWholeBlockFitsExactlyAndPreservesAllPrefillRows) {
   EXPECT_EQ(
       executor_->stats().target_preamble_calls, before.target_preamble_calls);
   Peer::check(*executor_, sid, 96);
+  // The prompt's 32-row storage shrank once; a full block then fits it.
+  EXPECT_EQ(Peer::hidden_capacity(*executor_, sid), 17u);
   EXPECT_EQ(Peer::hidden(*executor_, sid), hidden_rows(80, 16));
+}
+
+TEST_F(CudaDFlashNative, PromptWithinFreshContextWaitsThroughCloneAndRewind) {
+  create();
+  ASSERT_TRUE(executor_);
+  const auto sid = open();
+  // 30 prompt rows fit the 32-row fresh context: none is drafted yet, so a
+  // clone or rewind inside them keeps the draft cache untouched.
+  seed(sid, 30);
+  EXPECT_GE(Peer::hidden_capacity(*executor_, sid), 30u);
+  EXPECT_EQ(Peer::draft_position(*executor_, sid), 0);
+  EXPECT_EQ(executor_->stats().draft_forwards, 0);
+  const auto copy = executor_->clone(sid, 20);
+  ASSERT_TRUE(copy);
+  Peer::check(*executor_, *copy, 20);
+  EXPECT_EQ(Peer::draft_position(*executor_, *copy), 0);
+  EXPECT_EQ(Peer::hidden(*executor_, *copy), hidden_rows(0, 20));
+  ASSERT_TRUE(Peer::rewind(*executor_, sid, 25));
+  EXPECT_EQ(Peer::draft_position(*executor_, sid), 0);
+  EXPECT_EQ(Peer::hidden(*executor_, sid), hidden_rows(0, 25));
+  // Longer than a block, the waiting rows feed one dynamic draft per owner.
+  fixture_->rejected.fill(0);
+  executor_->set_sampling(*copy, {}, 0);
+  b::BatchOutput out;
+  ASSERT_TRUE(executor_->execute({{input(sid, 25, {1})}}, out));
+  ASSERT_TRUE(out.outputs[0]);
+  EXPECT_EQ(out.outputs[0]->tokens, predictions(25, 2));
+  Peer::check(*executor_, sid, 27);
+  // Consumed rows give their storage back to a block and a row.
+  EXPECT_EQ(Peer::hidden_capacity(*executor_, sid), 17u);
+  ASSERT_TRUE(executor_->execute({{input(*copy, 20, {1})}}, out));
+  ASSERT_TRUE(out.outputs[0]);
+  EXPECT_EQ(out.outputs[0]->tokens, predictions(20, 2));
+  Peer::check(*executor_, *copy, 22);
+  EXPECT_EQ(Peer::hidden_capacity(*executor_, *copy), 17u);
+  EXPECT_EQ(executor_->stats().draft_forwards, 2);
+  EXPECT_EQ(executor_->stats().static_draft_forwards, 0);
+}
+
+TEST_F(CudaDFlashNative, MixedBatchDraftsOnlyInOnePackedForward) {
+  create();
+  ASSERT_TRUE(executor_);
+  const auto decoding = open();
+  seed(decoding, 3);
+  fixture_->rejected.fill(15);
+  b::BatchOutput out;
+  ASSERT_TRUE(executor_->execute({{input(decoding, 3, {1})}}, out));
+  // A full bonus leaves a whole block of rows waiting.
+  Peer::check(*executor_, decoding, 20);
+  EXPECT_EQ(Peer::hidden(*executor_, decoding), hidden_rows(4, 16));
+  // A prompt in the batch sends the decode owner through the target callback
+  // as well. Its 17 rows and the 12 prompt rows fit one fresh context, so the
+  // callback drafts neither and speculate packs both into one dynamic draft.
+  const auto prompt = open();
+  fixture_->rejected.fill(0);
+  const auto before = executor_->stats();
+  ASSERT_TRUE(executor_->execute(
+      {{input(decoding, 20, {prediction(19)}),
+        input(prompt, 0, Tokens(12, 1))}},
+      out));
+  ASSERT_TRUE(out.outputs[0] && out.outputs[1]);
+  EXPECT_EQ(out.outputs[0]->tokens, predictions(20, 2));
+  EXPECT_EQ(out.outputs[1]->tokens, predictions(11, 2));
+  Peer::check(*executor_, decoding, 22);
+  Peer::check(*executor_, prompt, 13);
+  EXPECT_EQ(Peer::draft_position(*executor_, decoding), 21);
+  EXPECT_EQ(Peer::draft_position(*executor_, prompt), 12);
+  EXPECT_EQ(Peer::hidden(*executor_, decoding), hidden_rows(21, 1));
+  EXPECT_EQ(Peer::hidden_capacity(*executor_, decoding), 17u);
+  EXPECT_EQ(Peer::hidden(*executor_, prompt), hidden_rows(12, 1));
+  const auto after = executor_->stats();
+  EXPECT_EQ(after.target_preamble_calls - before.target_preamble_calls, 1);
+  EXPECT_EQ(after.target_verify_calls - before.target_verify_calls, 1);
+  EXPECT_EQ(after.draft_forwards - before.draft_forwards, 1);
+  EXPECT_EQ(after.static_draft_forwards, before.static_draft_forwards);
+  EXPECT_EQ(after.cycles - before.cycles, 2);
+  // Staged and kept rows, the packed context, the verification snapshot and
+  // the two kept anchors; an older program gathers the context to the host.
+  const int packed = Peer::host_draft_inputs(*executor_) ? 0 : 29;
+  EXPECT_EQ(
+      after.hidden_rows_d2d - before.hidden_rows_d2d,
+      29 + 29 + packed + 32 + 2);
+  EXPECT_EQ(after.hidden_rows_d2h - before.hidden_rows_d2h, 29 - packed);
+  EXPECT_EQ(after.hidden_rows_h2d, before.hidden_rows_h2d);
 }
 
 TEST_F(CudaDFlashNative, CloneBudgetRewindCapacityAndFailureAreClosed) {

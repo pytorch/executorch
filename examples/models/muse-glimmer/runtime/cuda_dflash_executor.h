@@ -11,6 +11,7 @@
 #include <executorch/examples/models/muse-glimmer/runtime/backend_factory.h>
 #include <executorch/runtime/platform/compiler.h>
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <unordered_map>
@@ -70,14 +71,49 @@ float positional_uniform(
     std::uint64_t seed,
     batching::Position position,
     int purpose);
-bool trim_hidden(
-    std::vector<std::uint8_t>& hidden,
-    std::size_t row_bytes,
-    int draft_frontier,
-    int position);
+// The rows of [draft_frontier, frontier) that a rewind to position keeps.
+std::optional<std::size_t>
+kept_hidden_rows(std::size_t rows, int draft_frontier, int position);
+
+// Growable device rows. Copies are ordered on the caller's stream.
+class DeviceRows {
+ public:
+  explicit DeviceRows(std::size_t row_bytes) : row_bytes_(row_bytes) {}
+  ~DeviceRows();
+  DeviceRows(DeviceRows&& other) noexcept;
+  DeviceRows(const DeviceRows&) = delete;
+  DeviceRows& operator=(const DeviceRows&) = delete;
+  DeviceRows& operator=(DeviceRows&&) = delete;
+  // Growing keeps the first rows().
+  bool reserve(std::size_t rows, void* stream);
+  // Reallocates an empty buffer with more than rows of capacity to exactly
+  // rows. No queued work may still read the old rows.
+  bool shrink(std::size_t rows, void* stream);
+  // From host or device memory.
+  bool append(const void* source, std::size_t rows, void* stream);
+  void truncate(std::size_t rows) {
+    rows_ = std::min(rows_, rows);
+  }
+  std::uint8_t* data() const {
+    return static_cast<std::uint8_t*>(device_);
+  }
+  std::size_t rows() const {
+    return rows_;
+  }
+  std::size_t capacity() const {
+    return capacity_;
+  }
+  std::size_t row_bytes() const {
+    return row_bytes_;
+  }
+
+ private:
+  void* device_ = nullptr;
+  std::size_t row_bytes_, capacity_ = 0, rows_ = 0;
+};
 
 // Reusable owned storage for borrowed target taps. Capture precedes every
-// sampler/next slice; host destinations stay alive until fence().
+// sampler/next slice; reuse waits for fence().
 class HiddenSnapshot {
  public:
   ~HiddenSnapshot();
@@ -88,10 +124,7 @@ class HiddenSnapshot {
   HiddenSnapshot& operator=(HiddenSnapshot&&) = delete;
   bool begin(std::size_t rows, std::size_t row_bytes);
   bool capture(const aten::Tensor& taps, std::size_t offset, std::size_t rows);
-  bool copy_rows(
-      std::vector<std::uint8_t>& destination,
-      std::size_t offset,
-      std::size_t rows);
+  bool copy_rows(DeviceRows& destination, std::size_t offset, std::size_t rows);
   bool fence();
   bool on_device() const {
     return device_source_.value_or(false);
@@ -112,17 +145,21 @@ cache::CacheConfig draft_cache_config(
     std::optional<int> max_seqs,
     int max_session_tokens);
 
+// hidden points at the owner's `rows` contiguous BF16 rows from the draft
+// frontier, which must stay valid through the draft forward.
 struct DraftContext {
   std::int32_t id;
   int position;
   batching::Token anchor;
-  const std::vector<std::uint8_t>* hidden;
+  const std::uint8_t* hidden;
+  int rows;
   int count;
 };
 struct DraftPlan {
   std::vector<std::int64_t> tokens, positions, kv_order;
   std::vector<std::int32_t> ids;
-  std::vector<std::uint8_t> hidden;
+  std::vector<std::pair<const std::uint8_t*, int>> hidden;
+  int context = 0, padding = 0;
   std::vector<int> counts, ends;
 };
 std::optional<DraftPlan> pack_draft(
@@ -130,16 +167,18 @@ std::optional<DraftPlan> pack_draft(
     int block,
     batching::Token mask,
     int context_limit,
-    int max_context,
-    std::size_t row_bytes);
+    int max_context);
 // Widens a plan whose context fits one block per owner to the static
 // draft_forward_{N} shape: unused context rows go last, after every block, so
 // the cache writes them to its scratch cell and no query attends them.
-bool pad_to_static(
-    DraftPlan& plan,
-    int owners,
-    int block,
-    std::size_t row_bytes);
+bool pad_to_static(DraftPlan& plan, int owners, int block);
+// Writes the plan's context and padding rows to host or device memory.
+bool gather_hidden(
+    const DraftPlan& plan,
+    std::size_t row_bytes,
+    std::uint8_t* destination,
+    bool device,
+    void* stream);
 
 // Reusable device memory for small host-built inputs.
 class DeviceStaging {
@@ -226,9 +265,12 @@ struct CudaDFlashStats {
   std::uint64_t target_verify_calls = 0;
   std::uint64_t target_preamble_forwards = 0;
   std::uint64_t target_verify_forwards = 0;
-  // Actual CUDA transfers, excluding static padding and CPU-resident taps.
+  // Target hidden rows this adapter copies, excluding static padding and
+  // copies between host buffers. An older program's own H2D copy of its host
+  // draft input, which follows each D2H gather, is not counted.
   std::uint64_t hidden_rows_d2h = 0, hidden_bytes_d2h = 0;
   std::uint64_t hidden_rows_d2d = 0, hidden_bytes_d2d = 0;
+  std::uint64_t hidden_rows_h2d = 0, hidden_bytes_h2d = 0;
   std::uint64_t cycles = 0; // per-owner verification cycles
   std::uint64_t proposed = 0;
   std::uint64_t accepted = 0;
@@ -278,16 +320,19 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   using Target = ::executorch::backends::cuda::batching::CudaExecutor;
   using RawStep = ::executorch::backends::cuda::batching::RawTargetStep;
   struct State {
-    State(std::int32_t target, std::int32_t draft)
-        : target_id(target), draft_id(draft) {}
+    State(std::int32_t target, std::int32_t draft, std::size_t row_bytes)
+        : target_id(target), draft_id(draft), hidden(row_bytes) {}
     std::int32_t target_id;
     std::int32_t draft_id;
     int frontier = 0;
     // Last emitted correction/bonus, not yet consumed by the target cache.
     std::optional<batching::Token> pending;
-    // Host-owned committed BF16 rows [draft frontier, target frontier).
-    // Verification appends only the consumed anchor and accepted proposals.
-    std::vector<std::uint8_t> hidden;
+    // Committed BF16 rows [draft frontier, target frontier), at most one
+    // fresh context except near the context limit: rows beyond it are drafted
+    // as they arrive. Speculate shrinks the consumed storage back to a block
+    // and a row. Verification appends only the consumed anchor and accepted
+    // proposals.
+    cuda_dflash_detail::DeviceRows hidden;
     std::optional<batching::SamplingParams> sampling;
     std::optional<std::uint64_t> seed;
     bool poisoned = false;
@@ -324,13 +369,19 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
       std::vector<std::int64_t>& results);
   std::vector<float> verify_params(const State& state, batching::Position first)
       const;
+  // Drafts the owner's committed rows, staged contiguously at rows, beyond one
+  // fresh context, and keeps the rest as its pending hidden rows.
+  bool drain(batching::SessionId owner, const std::uint8_t* rows, int count);
   bool drain(batching::SessionId owner);
+  void count_rows(bool from_device, bool to_device, std::size_t rows);
   enum class DraftStatus { Ok, NonFiniteScore, Failed };
+  // hidden[i] holds the context rows of owners[i] in device memory.
   DraftStatus draft(
       const std::vector<batching::SessionId>& owners,
       const std::vector<batching::Token>& anchors,
       int context_limit,
-      std::vector<std::vector<batching::Token>>* proposals);
+      std::vector<std::vector<batching::Token>>* proposals,
+      const std::vector<std::pair<const std::uint8_t*, int>>& hidden);
   DraftStatus speculate(
       const batching::BatchInput& batch,
       batching::BatchOutput& out,
@@ -358,6 +409,16 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   CudaDFlashStats stats_;
   cuda_dflash_detail::HiddenSnapshot verification_hidden_;
   cuda_dflash_detail::DeviceStaging verify_inputs_;
+  // Each prefill slice's staged rows, with its owners' pending rows, which a
+  // draft may read in place.
+  cuda_dflash_detail::DeviceRows draft_hidden_;
+  // Several owners' context and static padding packed for one draft, apart
+  // from draft_hidden_ so that a gather never overwrites rows it reads.
+  cuda_dflash_detail::DeviceRows draft_context_;
+  cuda_dflash_detail::DeviceStaging draft_inputs_;
+  // Which draft inputs the program reads from device memory. Older programs
+  // copy every draft input from the host.
+  std::array<bool, 5> draft_device_inputs_{};
   // static_drafts_[n]: the program has draft_forward_{n}.
   std::array<bool, cuda_dflash_detail::kOwnerLimit + 1> static_drafts_{};
   bool initialized_ = false;
