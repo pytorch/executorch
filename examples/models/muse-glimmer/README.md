@@ -501,3 +501,21 @@ export.
 For direct HTTP requests, the opt-out is
 `"chat_template_kwargs": { "return_reasoning": false }`. The flag must be a JSON
 boolean; strings, numbers, and `null` return a 400 error.
+
+## NVFP4 on CUDA
+
+Checkpoints whose linear and embedding weights are portable NVFP4 tensors
+(`ExportableNVFP4Tensor`, under the decoder's unfused names) are packed for the
+CUDA NVFP4 kernels by the CUDA loader at export time. Q/K/O-gate and gate/up
+projections are fused (one global scale per row where the shards differ).
+
+Every NVFP4 linear quantizes its activations to NVFP4: natively on SM120,
+through an exact emulation (quantize-dequantize onto the NVFP4 grid, then the
+BF16-activation kernels with the global scale in FP32) elsewhere, so every GPU
+computes with the same activation values. A weight's `act_per_tensor_scale`
+(the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
+NVFP4 activations) makes that scale static; without one, activations are
+scaled per row. A fused attention group whose shards carry different
+activation scales stays unfused in every layer; gate and up must fuse (the
+single-rounding SiLU-gating needs one weight), so differing gate/up scales
+fail the CUDA export.
