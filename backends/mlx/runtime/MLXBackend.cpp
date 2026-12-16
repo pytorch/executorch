@@ -442,7 +442,8 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
         // so one that fails to compile fails that execution
         // (MLXCacheStaging). Chains bind by Metal device name, which does not
         // tell a chip's GPU core-count bins apart: each bin runs the chains
-        // pinned for the name, correctly, though tuned on one of them.
+        // pinned for the name, correctly, though tuned on one of them. A set
+        // also binds on the chips it names in also_runs_on.
         const char* enable = std::getenv("ET_MLX_ENABLE_HELION_CACHE_KERNELS");
         const bool enabled = enable != nullptr && std::strcmp(enable, "1") == 0;
         if (!enabled && !cache_kernel_sets().empty()) {

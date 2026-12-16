@@ -6,8 +6,6 @@ This backend runs int8-quantized PyTorch models on Espressif microcontrollers.
 It runs on the **ESP32-S3**, **ESP32-P4** and **ESP32-S31**, and on the
 original ESP32. It delegates quantized subgraphs to
 [ESP-NN](https://github.com/espressif/esp-nn), Espressif's kernel library.
-ESP-NN has SIMD kernels for the ESP32-S3, PIE SIMD kernels shared by the
-ESP32-P4 and ESP32-S31, and portable C kernels for the other chips.
 
 A lowered model is a normal `.pte` program. `EspNNBackend` runs the int8
 partitions with ESP-NN, and ExecuTorch's portable and quantized kernels run
@@ -482,10 +480,9 @@ rebuilding the runtime is only needed to reduce its registry capacity.
 The operator-library runner does not link the separate
 `executorch_selected_kernels` or `quantized_ops_lib` registration libraries.
 
-ESP-NN defaults to `CONFIG_NN_OPTIMIZED=y` and selects its implementation from
-ESP-IDF's `IDF_TARGET`. For `esp32s3`, this enables the S3 assembly kernels;
-for `esp32p4` and `esp32s31`, the PIE kernels.
-`CONFIG_NN_ANSI_C=y` selects reference C kernels for verification and debugging.
+ESP-NN selects its implementation using ESP-IDF's `IDF_TARGET` and its
+kernel configuration. `CONFIG_NN_OPTIMIZED=y` (the default) selects optimized
+kernels; `CONFIG_NN_ANSI_C=y` selects reference C kernels.
 
 For a BundleIO program (`.bpte`), add `-DET_BUNDLE_IO=ON` and the tolerances
 `-DET_ATOL=... -DET_RTOL=...`. The runner then checks the outputs against the
@@ -499,13 +496,6 @@ Other options, in menuconfig under *ExecuTorch ESP-NN backend*:
 | `ESPNN_DELEGATE_DUAL_CORE` | n | Splits large convolutions across both cores |
 | `ESPNN_DELEGATE_SCRATCH_IN_ARENA` | n | Plans each operator's ESP-NN scratch in the activation arena instead of a separate buffer sized for the largest operator. Saves internal RAM when the arena fits there; for a large model it moves the scratch to PSRAM with the arena |
 | `ESPNN_DELEGATE_PROFILE` | n | Times every operator and prints a per-operator time table after a delegate's first run. The timer reads cost about 1 µs per operator on the ESP32-S3, so leave it off in production |
-
-### The original ESP32
-
-The delegate also runs on the ESP32. ESP-NN has no SIMD kernels for it and
-uses portable C, about 13 million int8 multiply-accumulates per second at
-240 MHz, roughly an order of magnitude slower than the S3. Most ESP32 modules
-have no PSRAM, so activations must fit in about 280 KB of internal RAM.
 
 ## Testing
 
