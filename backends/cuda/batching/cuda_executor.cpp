@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cinttypes>
+#include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <set>
@@ -51,6 +53,31 @@ using llm_batching::Token;
 namespace metadata = ::executorch::extension::llm;
 
 namespace {
+
+// The compute capabilities forward_others_helion's attention kernels are built
+// for: the export's plan devices (SM120).
+constexpr std::pair<int, int> kHelionAttentionCapabilities[] = {{12, 0}};
+
+// Whether the current CUDA device has a compute capability of
+// kHelionAttentionCapabilities.
+bool helion_attention_device() {
+  int device = 0;
+  int major = 0;
+  int minor = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(
+          &major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(
+          &minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+    return false;
+  }
+  return std::any_of(
+      std::begin(kHelionAttentionCapabilities),
+      std::end(kHelionAttentionCapabilities),
+      [&](const std::pair<int, int>& capability) {
+        return capability.first == major && capability.second == minor;
+      });
+}
 
 const char* storage_name(llm_cache::KVStorage storage) {
   const auto traits = llm_cache::kv_storage_traits(storage);
@@ -269,6 +296,17 @@ bool is_dense(const ::executorch::aten::Tensor& tensor) {
 
 } // namespace
 
+std::string_view dynamic_method(
+    bool exports_helion_method,
+    const char* helion_setting,
+    bool helion_device) {
+  const bool off =
+      helion_setting != nullptr && std::string_view(helion_setting) == "0";
+  return exports_helion_method && helion_device && !off
+      ? kHelionAttentionDynamicMethod
+      : kDynamicMethod;
+}
+
 CudaExecutor::CudaExecutor(
     std::unique_ptr<Module> module,
     std::shared_ptr<llm_cache::Cache> cache,
@@ -421,13 +459,30 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
 
   // Every forward_{N} and forward_others the program exports, narrowest first.
   ET_ASSIGN_OR_RETURN(names, module->method_names());
+  // The dynamic method: forward_others_helion where the program has it and the
+  // device runs it, unless the environment turns Helion's attention off.
+  const char* helion_setting = std::getenv(kHelionAttentionEnv);
+  const bool exports_helion = names.count(kHelionAttentionDynamicMethod) > 0;
+  const bool helion_device = exports_helion && helion_attention_device();
+  const std::string_view prefill_method =
+      dynamic_method(exports_helion, helion_setting, helion_device);
+  if (exports_helion) {
+    ET_LOG(
+        Info,
+        "CudaExecutor: prefill runs %s (%s=%s, %s)",
+        std::string(prefill_method).c_str(),
+        kHelionAttentionEnv,
+        helion_setting == nullptr ? "unset" : helion_setting,
+        helion_device ? "a device its attention kernels are built for"
+                      : "not a device its attention kernels are built for");
+  }
   std::vector<ForwardMethod> methods;
   std::string backend_id;
   std::int64_t method_vocab = 0;
   std::set<int> static_widths;
   for (const std::string& name : names) {
     const std::optional<int> declared = static_method_width(name);
-    const bool dynamic = name == kDynamicMethod;
+    const bool dynamic = name == prefill_method;
     if (!declared && !dynamic) {
       continue;
     }
