@@ -9,7 +9,6 @@
 #include <c10/util/irange.h>
 #include <cinttypes>
 #include <cstdint>
-#include <cstring>
 
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
 #include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
@@ -32,16 +31,11 @@ void scatter_src_helper(
     const Tensor& index,
     const Tensor& src,
     Tensor& out) {
-  const CTYPE* in_data = in.const_data_ptr<CTYPE>();
   const int64_t* index_data = index.const_data_ptr<int64_t>();
   const CTYPE* src_data = src.const_data_ptr<CTYPE>();
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-  if (in.strides() == out.strides()) {
-    memcpy(out_data, in_data, in.nbytes());
-  } else {
-    _to_dim_order_copy_impl<CTYPE, CTYPE>(in, out);
-  }
+  copy_across_dim_orders(in, out);
 
   if (dim < 0) {
     dim += nonzero_dim(in);
@@ -77,15 +71,10 @@ void scatter_value_helper(
     const Tensor& index,
     CTYPE_VAL val,
     Tensor& out) {
-  const CTYPE* in_data = in.const_data_ptr<CTYPE>();
   const int64_t* index_data = index.const_data_ptr<int64_t>();
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-  if (in.strides() == out.strides()) {
-    memcpy(out_data, in_data, in.nbytes());
-  } else {
-    _to_dim_order_copy_impl<CTYPE, CTYPE>(in, out);
-  }
+  copy_across_dim_orders(in, out);
 
   if (dim < 0) {
     dim += nonzero_dim(in);

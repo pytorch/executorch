@@ -63,12 +63,6 @@ Tensor& permute_copy_out(
    * the checks only in operator level(As there are no checks in kernel).
    */
 #ifdef OP_ARG_CHECK
-  ET_KERNEL_CHECK(
-      ctx,
-      executorch::runtime::tensors_have_same_dim_order(in, out),
-      InvalidArgument,
-      out);
-
   Tensor::SizesType expected_out_size[kTensorDimensionLimit];
   size_t expected_out_dim = 0;
   torch::executor::get_permute_copy_out_target_size(
@@ -145,7 +139,9 @@ Tensor& permute_copy_out(
       const bool out_is_default =
           executorch::runtime::tensor_data_is_in_default_dim_order(out);
       size_t out_strides[executorch::runtime::kTensorDimensionLimit];
-      executorch::runtime::memoizeTrailingDims(out, out_strides);
+      if (!out_is_default) {
+        executorch::runtime::memoizeTrailingDims(out, out_strides);
+      }
 
       for (size_t i = 0; i < out.numel(); ++i) {
         size_t out_ix = i;

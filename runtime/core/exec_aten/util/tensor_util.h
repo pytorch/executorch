@@ -977,11 +977,23 @@ inline size_t getTrailingDims(
   return dims;
 }
 
+#ifndef USE_ATEN_LIB
 namespace internal {
-ET_NODISCARD inline Error get_strides(
+/**
+ * Writes the strides, in elements, of a tensor that has none: those of its dim
+ * order, or the row-major ones when its dim order is invalid, as these were
+ * computed before strides were read.
+ */
+void get_strides_without_tensor_strides(
     const executorch::aten::Tensor& tensor,
-    executorch::aten::StridesType* strides);
+    size_t strides[kTensorDimensionLimit]);
+
+/// coordinateToIndex for a tensor that has no strides.
+size_t coordinate_to_index_without_tensor_strides(
+    const executorch::aten::Tensor& tensor,
+    const size_t* coordinate);
 } // namespace internal
+#endif
 
 /**
  * Given a N-dimensional tensor coordinate, return the offset of that element
@@ -996,13 +1008,14 @@ ET_NODISCARD inline Error get_strides(
 inline size_t coordinateToIndex(
     const executorch::aten::Tensor& tensor,
     const size_t* const coordinate) {
-  const executorch::aten::StridesType* strides = tensor.strides().data();
-  executorch::aten::StridesType derived_strides[kTensorDimensionLimit];
-  if (tensor.strides().empty() && tensor.dim() > 0) {
-    ET_CHECK(internal::get_strides(tensor, derived_strides) == Error::Ok);
-    strides = derived_strides;
-  }
+  const auto strides = tensor.strides();
   size_t index = 0;
+#ifndef USE_ATEN_LIB
+  if (strides.empty() && tensor.dim() > 0) {
+    return internal::coordinate_to_index_without_tensor_strides(
+        tensor, coordinate);
+  }
+#endif
   for (const auto d : c10::irange(tensor.dim())) {
     index += coordinate[d] * static_cast<size_t>(strides[d]);
   }
@@ -1018,8 +1031,13 @@ inline size_t coordinateToIndex(
 inline void memoizeTrailingDims(
     const executorch::aten::Tensor& tensor,
     size_t trailing_dims_memo[kTensorDimensionLimit]) {
-  executorch::aten::StridesType strides[kTensorDimensionLimit];
-  ET_CHECK(internal::get_strides(tensor, strides) == Error::Ok);
+  const auto strides = tensor.strides();
+#ifndef USE_ATEN_LIB
+  if (strides.empty() && tensor.dim() > 0) {
+    internal::get_strides_without_tensor_strides(tensor, trailing_dims_memo);
+    return;
+  }
+#endif
   for (const auto d : c10::irange(tensor.dim())) {
     trailing_dims_memo[d] = static_cast<size_t>(strides[d]);
   }
@@ -1028,7 +1046,7 @@ inline void memoizeTrailingDims(
 /**
  * Like coordinateToIndex, but faster for repeated calls with the same
  * tensor. trailing_dims_memo must be produced by a call to
- * memoizeTrailingDims.
+ * memoizeTrailingDims, so it holds the strides of the tensor.
  */
 inline size_t coordinateToIndexWithTrailingDimsMemo(
     const executorch::aten::Tensor& tensor,

@@ -16,7 +16,6 @@ using executorch::runtime::IntArrayRef;
 using executorch::runtime::KernelRuntimeContext;
 using executorch::runtime::kTensorDimensionLimit;
 using executorch::runtime::resize_tensor;
-using executorch::runtime::tensors_have_same_dim_order;
 using torch::executor::check_permute_copy_args;
 using torch::executor::Error;
 using torch::executor::get_permute_copy_out_target_size;
@@ -53,9 +52,6 @@ Tensor& permute_copy_out(
 
   ET_KERNEL_CHECK(
       ctx, check_permute_copy_args(in, dims, out), InvalidArgument, out);
-
-  ET_KERNEL_CHECK(
-      ctx, tensors_have_same_dim_order(in, out), InvalidArgument, out);
 
   Tensor::SizesType expected_out_size[kTensorDimensionLimit];
   size_t expected_out_dim = 0;
@@ -147,7 +143,9 @@ Tensor& permute_copy_out(
   const bool out_is_default =
       executorch::runtime::tensor_data_is_in_default_dim_order(out);
   size_t out_strides[kTensorDimensionLimit];
-  executorch::runtime::memoizeTrailingDims(out, out_strides);
+  if (!out_is_default) {
+    executorch::runtime::memoizeTrailingDims(out, out_strides);
+  }
 
   for (size_t i = 0; i < out.numel(); ++i) {
     const size_t in_index =

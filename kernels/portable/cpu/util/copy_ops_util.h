@@ -79,6 +79,13 @@ void as_strided_copy(
 }
 
 /**
+ * Copies the elements of `from` into `to`, which has the same sizes and dtype.
+ * Each tensor is read or written through its own strides, or through its dim
+ * order when it has none, so the two may be laid out differently.
+ */
+void copy_across_dim_orders(const Tensor& from, Tensor& to);
+
+/**
  * Copies and casts a tensor while preserving input dim_order.
  */
 template <typename SELF_CTYPE, typename OUT_CTYPE>
