@@ -99,10 +99,68 @@ TEST(MaximumTest, ResizesBoundedOutputToBroadcastShape) {
   EXPECT_TENSOR_EQ(out, tf.make({2, 2}, {-1, 3, 127, 127}));
 }
 
-// The CMSIS-NN dimensions currently omit the leading axis of a rank-five
-// tensor.
 // cppcheck-suppress syntaxError
-TEST(MinimumTest, DISABLED_RankFiveProcessesBothBatches) {
+TEST(MinimumTest, BroadcastHeightChannelsLast) {
+  TensorFactory<ScalarType::Char> tf;
+  auto lhs = tf.full_channels_last({1, 2, 2, 2}, 15);
+  auto rhs = tf.make_with_dimorder({1, 2, 1, 2}, {1, 11, 2, 12}, {0, 2, 3, 1});
+  auto out = tf.zeros_channels_last({1, 2, 2, 2});
+  KernelRuntimeContext ctx;
+  cortex_m::native::minimum_out(ctx, lhs, rhs, out);
+
+  ASSERT_EQ(ctx.failure_state(), Error::Ok);
+  EXPECT_TENSOR_EQ(
+      out,
+      tf.make_with_dimorder(
+          {1, 2, 2, 2}, {1, 11, 2, 12, 1, 11, 2, 12}, {0, 2, 3, 1}));
+}
+
+// cppcheck-suppress syntaxError
+TEST(MinimumTest, BroadcastContiguousChannelBiasIntoChannelsLast) {
+  TensorFactory<ScalarType::Char> tf;
+  auto lhs = tf.full_channels_last({1, 2, 2, 2}, 10);
+  auto rhs = tf.make({1, 2, 1, 1}, {3, 5});
+  auto out = tf.zeros_channels_last({1, 2, 2, 2});
+  KernelRuntimeContext ctx;
+  cortex_m::native::minimum_out(ctx, lhs, rhs, out);
+
+  ASSERT_EQ(ctx.failure_state(), Error::Ok);
+  EXPECT_TENSOR_EQ(
+      out,
+      tf.make_with_dimorder(
+          {1, 2, 2, 2}, {3, 5, 3, 5, 3, 5, 3, 5}, {0, 2, 3, 1}));
+}
+
+// cppcheck-suppress syntaxError
+TEST(MaximumTest, BroadcastLowerRankWidthChannelsLast) {
+  TensorFactory<ScalarType::Char> tf;
+  auto lhs = tf.zeros_channels_last({1, 2, 2, 3});
+  auto rhs = tf.make({3}, {3, 5, 7});
+  auto out = tf.zeros_channels_last({1, 2, 2, 3});
+  KernelRuntimeContext ctx;
+  cortex_m::native::maximum_out(ctx, lhs, rhs, out);
+
+  ASSERT_EQ(ctx.failure_state(), Error::Ok);
+  EXPECT_TENSOR_EQ(
+      out,
+      tf.make_with_dimorder(
+          {1, 2, 2, 3}, {3, 3, 5, 5, 7, 7, 3, 3, 5, 5, 7, 7}, {0, 2, 3, 1}));
+}
+
+// cppcheck-suppress syntaxError
+TEST(MaximumTest, RejectsIncompatibleStorageOrder) {
+  TensorFactory<ScalarType::Char> tf;
+  auto lhs = tf.zeros_channels_last({1, 2, 2, 3});
+  auto rhs = tf.zeros({2, 2, 3});
+  auto out = tf.zeros_channels_last({1, 2, 2, 3});
+  KernelRuntimeContext ctx;
+  cortex_m::native::maximum_out(ctx, lhs, rhs, out);
+
+  EXPECT_EQ(ctx.failure_state(), Error::InvalidArgument);
+}
+
+// cppcheck-suppress syntaxError
+TEST(MinimumTest, RejectsRankFive) {
   TensorFactory<ScalarType::Char> tf;
   auto lhs = tf.make({2, 1, 1, 1, 2}, {5, -8, -3, 7});
   auto rhs = tf.make({2, 1, 1, 1, 2}, {2, 6, 4, 1});
@@ -110,12 +168,11 @@ TEST(MinimumTest, DISABLED_RankFiveProcessesBothBatches) {
   KernelRuntimeContext ctx;
   cortex_m::native::minimum_out(ctx, lhs, rhs, out);
 
-  ASSERT_EQ(ctx.failure_state(), Error::Ok);
-  EXPECT_TENSOR_EQ(out, tf.make({2, 1, 1, 1, 2}, {2, -8, -3, 1}));
+  EXPECT_EQ(ctx.failure_state(), Error::InvalidArgument);
 }
 
 // cppcheck-suppress syntaxError
-TEST(MaximumTest, DISABLED_RankFiveProcessesBothBatches) {
+TEST(MaximumTest, RejectsRankFive) {
   TensorFactory<ScalarType::Char> tf;
   auto lhs = tf.make({2, 1, 1, 1, 2}, {5, -8, -3, 7});
   auto rhs = tf.make({2, 1, 1, 1, 2}, {2, 6, 4, 1});
@@ -123,8 +180,7 @@ TEST(MaximumTest, DISABLED_RankFiveProcessesBothBatches) {
   KernelRuntimeContext ctx;
   cortex_m::native::maximum_out(ctx, lhs, rhs, out);
 
-  ASSERT_EQ(ctx.failure_state(), Error::Ok);
-  EXPECT_TENSOR_EQ(out, tf.make({2, 1, 1, 1, 2}, {5, 6, 4, 7}));
+  EXPECT_EQ(ctx.failure_state(), Error::InvalidArgument);
 }
 
 } // namespace

@@ -26,9 +26,11 @@ et_cxx_test(
   op_dequantize_per_tensor_test.cpp
   op_elementwise_test.cpp
   op_layout_test.cpp
+  op_quantized_add_test.cpp
   op_quantize_per_tensor_test.cpp
   op_quantized_batch_matmul_test.cpp
   op_quantized_conv2d_test.cpp
+  op_quantized_linear_test.cpp
   op_quantized_pool2d_test.cpp
   op_softmax_test.cpp
   ${native_header}

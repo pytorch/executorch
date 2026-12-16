@@ -87,34 +87,44 @@ class PromptStructure(unittest.TestCase):
                     self.assertNotIn(tok, ids)
 
     def test_image_span_shape(self):
-        """Canonical contract: one bare patch run replacing ``<img>``."""
+        """Canonical contract: <|image_start|>, patch run, <|image_end|> replacing ``<img>``."""
         for case in (c for c in pc.CASES if c.num_soft_tokens):
             with self.subTest(case=case.name):
                 ids = self.ids(case)
                 n = case.num_soft_tokens
+                self.assertEqual(ids.count(pc.IMAGE_START_ID), 1)
                 self.assertEqual(ids.count(pc.PATCH_ID), n)
-                for wrapper in (pc.IMAGE_START_ID, pc.IMAGE_END_ID):
-                    self.assertNotIn(wrapper, ids)
+                self.assertEqual(ids.count(pc.IMAGE_END_ID), 1)
+                start = ids.index(pc.IMAGE_START_ID)
+                self.assertEqual(
+                    ids[start : start + n + 2],
+                    [pc.IMAGE_START_ID] + [pc.PATCH_ID] * n + [pc.IMAGE_END_ID],
+                )
 
     def test_image_span_replaces_marker_in_place(self):
         case = next(c for c in pc.CASES if c.num_soft_tokens)
         ids = self.ids(case)
         before, after = case.prompt.split(pc.IMAGE_MARKER)
-        patch_start = 1 + len(pc.stub_encode(before))
+        span_start = 1 + len(pc.stub_encode(before))
+        patch_start = span_start + 1
         patch_end = patch_start + case.num_soft_tokens
         self.assertEqual(
             ids,
             [pc.BOS_ID]
             + pc.stub_encode(before)
+            + [pc.IMAGE_START_ID]
             + [pc.PATCH_ID] * case.num_soft_tokens
+            + [pc.IMAGE_END_ID]
             + pc.stub_encode(after),
         )
+        self.assertEqual(ids[span_start], pc.IMAGE_START_ID)
         self.assertEqual(
             ids[patch_start:patch_end], [pc.PATCH_ID] * case.num_soft_tokens
         )
+        self.assertEqual(ids[patch_end], pc.IMAGE_END_ID)
 
-    def test_image_costs_exactly_its_patches(self):
-        """No wrapper: an image costs its patch run and nothing else."""
+    def test_image_costs_its_patches_and_wrapper(self):
+        """An image costs its patch run plus <|image_start|> and <|image_end|>."""
         for with_image in (c for c in pc.CASES if c.num_soft_tokens):
             with self.subTest(case=with_image.name):
                 text_only = pc.Case(
@@ -178,6 +188,41 @@ class RealTokenizerGolden(unittest.TestCase):
         for piece, want in expected.items():
             with self.subTest(piece=piece):
                 self.assertEqual(self.encode(piece), [want])
+
+    def test_image_span_matches_hf_processor(self):
+        """Verify image framing matches transformers' MuseGlimmerProcessor."""
+        try:
+            import torch
+            from transformers import AutoTokenizer
+            from transformers.models.muse_glimmer.image_processing_muse_glimmer import (
+                MuseGlimmerImageProcessor,
+            )
+            from transformers.models.muse_glimmer.processing_muse_glimmer import (
+                MuseGlimmerProcessor,
+            )
+            from transformers.models.muse_glimmer.video_processing_muse_glimmer import (
+                MuseGlimmerVideoProcessor,
+            )
+        except ImportError as exc:
+            self.skipTest(f"transformers MuseGlimmerProcessor unavailable: {exc}")
+
+        tokenizer = AutoTokenizer.from_pretrained(self.dir)
+        processor = MuseGlimmerProcessor(
+            image_processor=MuseGlimmerImageProcessor(),
+            video_processor=MuseGlimmerVideoProcessor(),
+            tokenizer=tokenizer,
+        )
+        case = next(c for c in pc.CASES if c.num_soft_tokens == 4)
+        merge = processor.image_processor.merge_size
+        # 4 merged soft tokens correspond to a (2*merge) x (2*merge) patch grid.
+        span = processor.replace_image_token(
+            {"image_grid_thw": [torch.tensor([1, 2 * merge, 2 * merge])]}, 0
+        )
+        hf_ids = [pc.BOS_ID] + self.encode(case.prompt.replace(pc.IMAGE_MARKER, span))
+        self.assertEqual(
+            pc.special_runs(hf_ids),
+            pc.special_runs(pc.build_prompt_ids(self.encode, case)),
+        )
 
     def test_end_token_is_not_in_the_vocabulary(self):
         """<|end|> looks plausible and is not real; it BPEs into ordinary text."""

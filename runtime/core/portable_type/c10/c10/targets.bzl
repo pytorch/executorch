@@ -113,7 +113,6 @@ def define_common_targets():
                 "util/TypeSafeSignMath.h",
                 "util/bit_cast.h",
                 "util/complex.h",
-                "util/complex_math.h",
                 "util/floating_point_utils.h",
                 "util/irange.h",
                 "util/llvmMathExtras.h",
