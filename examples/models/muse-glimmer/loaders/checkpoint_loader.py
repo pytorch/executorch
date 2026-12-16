@@ -514,7 +514,8 @@ def _finalize(
         )
 
         print("Converting quantized tensors for CUDA...")
-        convert_quantized_tensors_for_cuda(model)
+        # NVFP4 activations, as the fused groups' from_exportable gives them.
+        convert_quantized_tensors_for_cuda(model, nvfp4_act_dtype="nvfp4")
 
     # The off-graph MLX export replaces attention before materialization, so
     # the original meta KV buffers must not allocate their full context here.
