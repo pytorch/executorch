@@ -101,6 +101,18 @@ def test_activation_rejects_invalid_static_scale(static):
         kernels.nvfp4_nvfp4_gemm(x, q, s, torch.ones(1), static)
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.float64, torch.int32]
+)
+def test_activation_quantizers_accept_only_bf16_fp16_fp32(dtype):
+    x = torch.zeros((2, 64), dtype=dtype)
+    match = "BF16, FP16 or FP32" + (".*2688" if dtype.itemsize == 1 else "")
+    with pytest.raises(ValueError, match=match):
+        kernels.nvfp4_act_qdq(x)
+    with pytest.raises(ValueError, match=match):
+        kernels.nvfp4_quantize_activation(x)
+
+
 def test_static_scale_values_are_not_read_without_data():
     # Fake and meta tensors carry no values, so even a zero scale passes.
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -278,7 +290,7 @@ def test_gemv_rejects_more_rows_than_grid_axis_1():
 
 
 @pytest.mark.parametrize("decode", [False, True])
-def test_nvfp4_ops_emulate_with_qdq_activations_without_native_fp4(decode):
+def test_nvfp4_ops_emulate_with_folded_qdq_activations_without_native_fp4(decode):
     # Decode takes quantize-dequantize + GEMV where dp4a cannot run (ROCm).
     x = torch.empty((2, 64), dtype=torch.float32)
     q = torch.empty((3, 32), dtype=torch.uint8)
@@ -295,9 +307,12 @@ def test_nvfp4_ops_emulate_with_qdq_activations_without_native_fp4(decode):
         kernels, launcher, return_value=torch.empty(2, 3)
     ) as launch:
         op(x, q, s, pts, act, split_k=1)
-    assert qdq.call_args.args[0] is x and qdq.call_args.args[1] is act
+    assert qdq.call_args.args == (x, act)
+    assert qdq.call_args.kwargs == {"fold_global_scale": True}
+    # The row scale is folded into y: no launch argument carries it.
     args, kwargs = launch.call_args
-    assert args[0] is y and args[-1] is g
+    assert args[0] is y and len(args) == (6 if decode else 5)
+    assert all(a is not g for a in (*args, *kwargs.values()))
     assert kwargs["output_dtype"] == torch.float32
 
 
@@ -476,8 +491,9 @@ def test_partial_offsets_and_masks_are_int64(m, n, split, base, constant):
 
 @pytest.mark.parametrize("native", [False, True])
 def test_small_m_nvfp4_family_quantizes_its_activations_once(native, monkeypatch):
-    # Native FP4 runs the NVFP4 GEMM candidates on x; elsewhere one
-    # quantize-dequantize feeds every BF16-activation candidate. Runs anywhere.
+    # Native FP4 runs the NVFP4 GEMM candidates on x; elsewhere one folded
+    # quantize-dequantize feeds every BF16-activation candidate, with no row
+    # scale after the dot. Runs anywhere.
     from executorch.backends.cuda.triton.kernels import nvfp4_small_m_gemm as small_m
 
     x = torch.zeros(8, 256, dtype=torch.bfloat16)
@@ -488,7 +504,7 @@ def test_small_m_nvfp4_family_quantizes_its_activations_once(native, monkeypatch
     calls = []
     monkeypatch.setattr(small_m, "_has_native_fp4_conversion", lambda: native)
     monkeypatch.setattr(
-        small_m, "_qdq_activation", lambda *a: calls.append(a) or (y, g)
+        small_m, "_qdq_activation", lambda *a, **kw: calls.append((a, kw)) or (y, g)
     )
     monkeypatch.setattr(small_m, "_launch", lambda *a: calls.append(a))
     monkeypatch.setattr(small_m, "_launch_native", lambda *a: calls.append(a))
@@ -496,7 +512,10 @@ def test_small_m_nvfp4_family_quantizes_its_activations_once(native, monkeypatch
     if native:
         assert calls == [(8, x, q, s, pts, act, None)]
     else:
-        assert calls == [(x, act), (8, y, q, s, pts, False, g, None, None)]
+        assert calls == [
+            ((x, act), {"fold_global_scale": True}),
+            (8, y, q, s, pts, False, None, None, None),
+        ]
 
 
 @pytest.mark.parametrize(
