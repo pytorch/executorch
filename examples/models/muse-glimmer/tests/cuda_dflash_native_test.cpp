@@ -267,9 +267,9 @@ Tokens predictions(int start, int count) {
   return result;
 }
 
-// An independent copy of gumbel_noise's hash (dflash_token_sampler.py). The
-// noise increases with the hash bits, so on uniform logits the Gumbel-max
-// token is the one with the largest bits.
+// An independent copy of gumbel_noise's hash
+// (extension/llm/batching/sampler.py). The noise increases with the hash bits,
+// so on uniform logits the Gumbel-max token is the one with the largest bits.
 std::uint32_t mix32(std::uint32_t value) {
   value ^= value >> 16;
   value *= 0x85ebca6bU;
