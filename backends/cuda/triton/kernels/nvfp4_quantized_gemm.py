@@ -140,6 +140,28 @@ def _check_operands(x, qdata, scale, per_tensor_scale):
         raise ValueError("NVFP4 activation and weight must be on one device")
 
 
+def _check_options(qdata, global_scale, output_dtype, split_k=-1):
+    """The ops' optional arguments: ``split_k`` -1 autotunes, an explicit
+    ``output_dtype`` is floating point, and ``global_scale`` holds 1 or N
+    float32 values, contiguous on the weight's device."""
+    if split_k < -1:
+        raise InvalidLaunchParam(f"Illegal NVFP4 split-K={split_k}")
+    if output_dtype is not None and not output_dtype.is_floating_point:
+        raise ValueError(
+            f"NVFP4 output dtype must be floating point, got {output_dtype}"
+        )
+    if global_scale is not None and (
+        global_scale.dtype != torch.float32
+        or global_scale.numel() not in (1, qdata.shape[0])
+        or not global_scale.is_contiguous()
+        or global_scale.device != qdata.device
+    ):
+        raise ValueError(
+            "NVFP4 global_scale must be contiguous float32 with 1 or N values on "
+            "the weight's device"
+        )
+
+
 @triton.jit
 def _fp4(code):
     mag = code & 7
@@ -281,6 +303,35 @@ def _e4m3_encode_nonneg(x, NATIVE_E4M3: tl.constexpr):
         sub = libdevice.rint(x * 512.0).to(tl.int32)
         code = tl.minimum(tl.where(x < 0.015625, sub, normal), 0x7E)
         return tl.where(x == x, code, 0x7F).to(tl.uint8)
+
+
+@triton.jit
+def _block_factor(s, pts, DIV_PTS: tl.constexpr):
+    """A block's FP32 decode factor from its E4M3 scale value ``s``: ``s *
+    pts`` (``pts`` the decode multiplier ``per_tensor_scale``), or with
+    ``DIV_PTS`` ``s / pts`` as an IEEE division (``pts`` then holds the
+    quantizer's global scale ``gs``, ``CudaNVFP4Tensor.global_scale``)."""
+    if DIV_PTS:
+        # s / gs from the correctly rounded reciprocal and one FMA correction
+        # (Markstein): equal to the IEEE quotient for every E4M3 value and
+        # every float32 gs in [2**-119, 2**126) (checked exhaustively), at a
+        # fraction of the cost of a division per block in the ALU-bound
+        # decode loops. The tensors accept gs in [2**-104, 2**125], which also
+        # covers the soft decode's 2**14-prescaled scales ([2**-105, 2**126)).
+        r = tl.div_rn(1.0, pts)
+        q = s * r
+        return tl.fma(tl.fma(-q, pts, s), r, q)
+    else:
+        return s * pts
+
+
+def _decode_scale(pts, global_scale):
+    """The PTS operand and DIV_PTS flag of weight-decoding kernels: the
+    weight's ``global_scale`` (gs) with division when it has one, else its
+    ``per_tensor_scale`` with multiplication (``_block_factor``)."""
+    if global_scale is None:
+        return pts, False
+    return global_scale, True
 
 
 @torch._dynamo.assume_constant_result
@@ -682,16 +733,21 @@ def _reduce_partials(
     M,
     N: tl.constexpr,
     SPLIT_K: tl.constexpr,
-    FP4_ACT: tl.constexpr,
+    SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
     ROW_PTS: tl.constexpr = False,
 ):
+    """Sums split-K partials, then scales once: ``SCALE`` 0 keeps the sum, 1
+    multiplies by the row activation scale ``G`` (weights already carry
+    ``PTS``), 2 applies ``_global_scale`` with ``G`` and ``PTS``."""
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     splits = tl.arange(0, SPLIT_K)
     offsets, plane = _partial_offsets(splits[:, None], index[None, :], M, N)
     partial = tl.load(P + offsets, index[None, :] < plane, 0)
     value = tl.sum(partial, 0)
-    if FP4_ACT:
+    if SCALE == 1:
+        value = value * tl.load(G + index // N, index < plane, 0)
+    if SCALE == 2:
         if ROW_PTS:
             pts = tl.load(PTS + index % N, index < plane, 0)
         else:
@@ -733,7 +789,7 @@ def _launch_w4a4_impl(
             m,
             n,
             split_k,
-            True,
+            2,
             256,
             ROW_PTS=pts.numel() != 1,
         )
@@ -758,11 +814,731 @@ def nvfp4_nvfp4_gemm(
     output_dtype: torch.dtype | None = None,
     global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """NVFP4 activations x NVFP4 weights; the output is ``output_dtype`` or
+    ``x.dtype``. Native FP4 tensor cores on SM120+ (``e2m1 * e4m3`` products
+    exact, ``per_tensor_scale`` in the FP32 epilogue); elsewhere the same
+    quantizer's dequantized activations with the row global scale folded in,
+    ``e2m1 * fl(block scale / gs)`` rounded once to 16 bits as a
+    fake-quantized reference computes them (``nvfp4_act_qdq(...,
+    fold_global_scale=True)``), run the BF16-activation tile with
+    ``dequantize()``'s weights (``global_scale``: decoded as ``e2m1 * (s /
+    gs)``) and no further row scaling. ``global_scale`` is validated on both
+    routes but only changes the emulated weight decode."""
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_static_scale(static_scale, x)
+    _check_options(qdata, global_scale, output_dtype, split_k)
+    kwargs = {} if split_k < 0 else {"split_k": split_k}
+    max_rows = _max_rows(x.shape[0])
     if not _has_native_fp4_conversion():
-        raise RuntimeError("Native NVFP4 W4A4 requires an SM120 or newer CUDA target")
+        y, _ = _qdq_activation(x, static_scale, fold_global_scale=True)
+        launch = _launch_w4a16 if split_k < 0 else _launch_w4a16_impl
+        return launch(
+            y,
+            qdata,
+            scale,
+            per_tensor_scale,
+            max_rows,
+            output_dtype=output_dtype or x.dtype,
+            global_scale=global_scale,
+            **kwargs,
+        )
     launch = _launch_w4a4 if split_k < 0 else _launch_w4a4_impl
+    if output_dtype is not None:
+        kwargs["output_dtype"] = output_dtype
+    return launch(x, qdata, scale, per_tensor_scale, static_scale, max_rows, **kwargs)
+
+
+@triton.jit
+def _scaled_pair(q, sf, HALF2: tl.constexpr):
+    packed = tl.inline_asm_elementwise(
+        "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }",
+        constraints="=r,r",
+        args=[q.to(tl.uint32)],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    )
+    if HALF2:
+        # E2M1*E4M3 needs <=6 significant bits. The nonzero magnitude
+        # range [2**-10, 2688] is normal FP16, so packed multiply is exact.
+        sf_bits = sf.to(tl.float16).to(tl.uint16, bitcast=True).to(tl.uint32)
+        sf_pair = sf_bits | (sf_bits << 16)
+        packed = tl.inline_asm_elementwise(
+            "mul.rn.f16x2 $0, $1, $2;",
+            constraints="=r,r,r",
+            args=[packed, sf_pair],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+    lo = (packed & 65535).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    hi = (packed >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    if not HALF2:
+        lo = lo * sf
+        hi = hi * sf
+    return lo, hi
+
+
+@triton.jit
+def _gemv_half2(
+    X,
+    Q,
+    S,
+    PTS,
+    AG,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    ROW_PTS: tl.constexpr = False,
+    UNIT_SCALE: tl.constexpr = False,
+    ACT_SCALE: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
+):
+    n = (tl.program_id(0) * BN + tl.arange(0, BN)).to(tl.int64)
+    m = tl.program_id(1).to(tl.int64)
+    split = tl.program_id(2)
+    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT) * BK
+    pair = split * (chunk // 2) + tl.arange(0, BK // 2)
+    acc = tl.zeros((BN, BK // 2), tl.float32)
+    if UNIT_SCALE:
+        pts = 1.0
+    elif ROW_PTS:
+        pts = tl.load(PTS + n, n < N, 0)[:, None]
+    else:
+        pts = tl.load(PTS)
+    for off in range(tl.cdiv(chunk, BK)):
+        kk = pair + off * (BK // 2)
+        mask = (n[:, None] < N) & (kk[None, :] < K // 2)
+        q = tl.load(Q + n[:, None] * (K // 2) + kk[None, :], mask, 0)
+        # One scale load per K16 group, broadcast to its eight byte pairs.
+        group = split * (chunk // 16) + off * (BK // 16) + tl.arange(0, BK // 16)
+        sf = tl.load(
+            S + n[:, None] * (K // 16) + group[None, :],
+            (n[:, None] < N) & (group[None, :] < K // 16),
+            0,
+        ).to(tl.float8e4nv, bitcast=True)
+        # The packed half2 multiply by the block scale is the reference
+        # product only at global scale 1; otherwise the two scales combine
+        # in FP32 before the E2M1 value.
+        if UNIT_SCALE:
+            sf = sf.to(tl.float16)
+        else:
+            sf = _block_factor(sf.to(tl.float32), pts, DIV_PTS)
+        sf = tl.broadcast_to(sf[:, :, None], (BN, BK // 16, 8)).reshape((BN, BK // 2))
+        lo, hi = _scaled_pair(q, sf, UNIT_SCALE)
+        if UNIT_SCALE and X.dtype.element_ty == tl.bfloat16:
+            w0, w1 = lo, hi
+        elif X.dtype.element_ty == tl.bfloat16:
+            packed_bf16 = tl.inline_asm_elementwise(
+                "cvt.rn.bf16x2.f32 $0, $2, $1;",
+                constraints="=r,f,f",
+                args=[lo, hi],
+                dtype=tl.uint32,
+                is_pure=True,
+                pack=1,
+            )
+            w0 = (packed_bf16 << 16).to(tl.float32, bitcast=True)
+            w1 = (packed_bf16 & 0xFFFF0000).to(tl.float32, bitcast=True)
+        else:
+            w0 = lo.to(X.dtype.element_ty).to(tl.float32)
+            w1 = hi.to(X.dtype.element_ty).to(tl.float32)
+        x0 = tl.load(X + m * K + kk * 2, kk < K // 2, 0).to(tl.float32)
+        x1 = tl.load(X + m * K + kk * 2 + 1, kk < K // 2, 0).to(tl.float32)
+        acc = tl.fma(w0, x0[None, :], acc)
+        acc = tl.fma(w1, x1[None, :], acc)
+    val = tl.sum(acc, 1)
+    if ACT_SCALE and SPLIT == 1:
+        val = val * tl.load(AG + m)
+    offsets, _ = _partial_offsets(split, m.to(tl.int64) * N + n, M, N)
+    tl.store(Y + offsets, val, n < N)
+
+
+@triton.jit
+def _gemv_original(
+    X,
+    Q,
+    S,
+    PTS,
+    AG,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    NATIVE: tl.constexpr,
+    ROW_PTS: tl.constexpr = False,
+    UNIT_SCALE: tl.constexpr = False,
+    ACT_SCALE: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
+):
+    n = (tl.program_id(0) * BN + tl.arange(0, BN)).to(tl.int64)
+    m = tl.program_id(1).to(tl.int64)
+    split = tl.program_id(2)
+    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT) * BK
+    pair = split * (chunk // 2) + tl.arange(0, BK // 2)
+    acc = tl.zeros((BN, BK // 2), tl.float32)
+    if UNIT_SCALE:
+        pts = 1.0
+    elif ROW_PTS:
+        pts = tl.load(PTS + n, n < N, 0)[:, None]
+    else:
+        pts = tl.load(PTS)
+    for off in range(tl.cdiv(chunk, BK)):
+        kk = pair + off * (BK // 2)
+        mask = (n[:, None] < N) & (kk[None, :] < K // 2)
+        q = tl.load(Q + n[:, None] * (K // 2) + kk[None, :], mask, 0)
+        if NATIVE:
+            packed = tl.inline_asm_elementwise(
+                "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }",
+                constraints="=r,r",
+                args=[q.to(tl.uint32)],
+                dtype=tl.uint32,
+                is_pure=True,
+                pack=1,
+            )
+            lo = (
+                (packed & 65535)
+                .to(tl.uint16)
+                .to(tl.float16, bitcast=True)
+                .to(tl.float32)
+            )
+            hi = (
+                (packed >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+            )
+        else:
+            lo = _fp4(q & 15)
+            hi = _fp4(q >> 4)
+        sf = (
+            tl.load(S + n[:, None] * (K // 16) + kk[None, :] // 8, mask, 0)
+            .to(tl.float8e4nv, bitcast=True)
+            .to(tl.float32)
+        )
+        if UNIT_SCALE and NATIVE and X.dtype.element_ty == tl.bfloat16:
+            w0, w1 = lo * sf, hi * sf
+        else:
+            sf = _block_factor(sf, pts, DIV_PTS)
+            w0 = (lo * sf).to(X.dtype.element_ty).to(tl.float32)
+            w1 = (hi * sf).to(X.dtype.element_ty).to(tl.float32)
+        x0 = tl.load(X + m * K + kk * 2, kk < K // 2, 0).to(tl.float32)
+        x1 = tl.load(X + m * K + kk * 2 + 1, kk < K // 2, 0).to(tl.float32)
+        acc += w0 * x0[None, :] + w1 * x1[None, :]
+    val = tl.sum(acc, 1)
+    if ACT_SCALE and SPLIT == 1:
+        val = val * tl.load(AG + m)
+    offsets, _ = _partial_offsets(split, m.to(tl.int64) * N + n, M, N)
+    tl.store(Y + offsets, val, n < N)
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BN": bn, "BK": bk, "HALF2": half}, num_warps=w, num_stages=st)
+        for bn, bk, w in [
+            (4, 256, 8),
+            (4, 512, 4),
+            (8, 256, 4),
+            (8, 512, 4),
+            (8, 1024, 8),
+            (16, 256, 4),
+            (16, 512, 4),
+            (16, 512, 8),
+        ]
+        for half in (False, True)
+        for st in (1, 2, 3)
+    ],
+    key=["M", "N", "K", "SPLIT", "NATIVE", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE"],
+    prune_configs_by={"early_config_prune": prune_nvfp4_stages},
+    do_bench=autotune_do_bench,
+)
+@triton.jit
+def _gemv(
+    X,
+    Q,
+    S,
+    PTS,
+    AG,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    NATIVE: tl.constexpr,
+    HALF2: tl.constexpr = False,
+    ROW_PTS: tl.constexpr = False,
+    UNIT_SCALE: tl.constexpr = False,
+    ACT_SCALE: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
+):
+    if NATIVE and HALF2:
+        _gemv_half2(
+            X,
+            Q,
+            S,
+            PTS,
+            AG,
+            Y,
+            M,
+            N,
+            K,
+            SPLIT,
+            BN,
+            BK,
+            ROW_PTS,
+            UNIT_SCALE,
+            ACT_SCALE,
+            DIV_PTS,
+        )
+    else:
+        _gemv_original(
+            X,
+            Q,
+            S,
+            PTS,
+            AG,
+            Y,
+            M,
+            N,
+            K,
+            SPLIT,
+            BN,
+            BK,
+            NATIVE,
+            ROW_PTS,
+            UNIT_SCALE,
+            ACT_SCALE,
+            DIV_PTS,
+        )
+
+
+def _launch_gemv_impl(
+    x,
+    qdata,
+    scale,
+    pts,
+    max_rows,
+    unit_scale=False,
+    act_scale_rows=None,
+    *,
+    split_k,
+    output_dtype=None,
+    global_scale=None,
+):
+    """``act_scale_rows``: FP32 per-row scales applied once in the FP32
+    epilogue (the global scales of quantize-dequantized activations).
+    ``global_scale``: the weight's ``gs``; decode with ``s / gs`` instead of
+    ``s * pts`` (``CudaNVFP4Tensor.global_scale``)."""
+    pts, div_pts = _decode_scale(pts, global_scale)
+    m, k = x.shape
+    n = qdata.shape[0]
+    if split_k not in SPLIT_K_CANDIDATES:
+        raise InvalidLaunchParam(f"Illegal NVFP4 GEMV split-K={split_k}")
+    _check_split_workspace(split_k, max_rows, n)
+    act_scale = act_scale_rows is not None
+    out = torch.empty((m, n), device=x.device, dtype=output_dtype or x.dtype)
+    partial = (
+        torch.empty((split_k, m, n), device=x.device, dtype=torch.float32)
+        if split_k > 1
+        else out
+    )
+
+    def grid(meta):
+        return (triton.cdiv(n, meta["BN"]), m, split_k)
+
+    launch_nvfp4_kernel(
+        _gemv,
+        grid,
+        (
+            x,
+            qdata,
+            scale,
+            pts,
+            act_scale_rows if act_scale else pts,
+            partial,
+            m,
+            n,
+            k,
+            split_k,
+        ),
+        6,
+        NATIVE=_has_native_fp4_conversion(),
+        ROW_PTS=pts.numel() != 1,
+        UNIT_SCALE=unit_scale,
+        ACT_SCALE=act_scale,
+        DIV_PTS=div_pts,
+    )
+    if split_k > 1 and not _QUEUING_ONLY.get():
+        wrap_triton(_reduce_partials)[(triton.cdiv(m * n, 256),)](
+            partial,
+            act_scale_rows if act_scale else pts,
+            pts,
+            out,
+            m,
+            n,
+            split_k,
+            int(act_scale),
+            256,
+            # SCALE 0/1 never reads PTS: the decoded weights carry it.
+            ROW_PTS=False,
+        )
+    return out
+
+
+_launch_gemv = autotune_launch_param(
+    "split_k",
+    SPLIT_K_CANDIDATES,
+    candidate_prepass=_compile_every_candidate_at_once,
+)(_launch_gemv_impl)
+
+
+@triton_op("triton::nvfp4_bf16_decode", mutates_args={})
+def nvfp4_bf16_decode(
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    per_tensor_scale: torch.Tensor,
+    split_k: int = -1,
+    unit_scale: bool = False,
+    global_scale: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """NVFP4 GEMV for small M; the output is ``output_dtype`` or ``x.dtype``.
+    With ``global_scale`` (gs) the weights decode as ``e2m1 * (s / gs)``.
+
+    ``unit_scale=True`` skips the global scale and requires the
+    ``CudaNVFP4Tensor.unit_scale`` contract (global scale 1, scale bytes below
+    0x7F); it is not checked here. M is grid axis 1, so at most 65535.
+    """
+    _check_operands(x, qdata, scale, per_tensor_scale)
+    _check_options(qdata, global_scale, output_dtype, split_k)
+    max_rows = _max_rows(x.shape[0])
+    if max_rows is None or max_rows > 65535:
+        raise ValueError("NVFP4 GEMV supports at most 65535 rows")
+    args = (x, qdata, scale, per_tensor_scale, max_rows, unit_scale)
+    kwargs = {"global_scale": global_scale, "output_dtype": output_dtype}
+    if split_k < 0:
+        return _launch_gemv(*args, **kwargs)
+    return _launch_gemv_impl(*args, split_k=split_k, **kwargs)
+
+
+@triton.jit
+def _w4a16_original(
+    X,
+    Q,
+    S,
+    PTS,
+    AG,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    ROW_PTS: tl.constexpr = False,
+    ACT_SCALE: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
+):
+    pid = tl.program_id(0)
+    split = tl.program_id(1)
+    nm = tl.cdiv(M, BM)
+    nn = tl.cdiv(N, BN)
+    first = (pid // (GROUP_M * nn)) * GROUP_M
+    gm = tl.minimum(nm - first, GROUP_M)
+    m = ((first + pid % gm) * BM + tl.arange(0, BM)).to(tl.int64)
+    n = (((pid % (GROUP_M * nn)) // gm) * BN + tl.arange(0, BN)).to(tl.int64)
+    k = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    if ROW_PTS:
+        pts = tl.load(PTS + n, n < N, 0)[None, :]
+    else:
+        pts = tl.load(PTS)
+    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT_K)
+    for off in range(chunk):
+        block = split * chunk + off
+        kk = k + block * BK
+        a = tl.load(
+            X + m[:, None] * K + kk[None, :], (m[:, None] < M) & (kk[None, :] < K), 0
+        )
+        mask = (kk[:, None] < K) & (n[None, :] < N)
+        q = tl.load(Q + n[None, :] * (K // 2) + kk[:, None] // 2, mask, 0)
+        code = (q >> ((kk[:, None] & 1) * 4)) & 15
+        s = (
+            tl.load(S + n[None, :] * (K // 16) + kk[:, None] // 16, mask, 0)
+            .to(tl.float8e4nv, bitcast=True)
+            .to(tl.float32)
+        )
+        b = (_fp4(code) * _block_factor(s, pts, DIV_PTS)).to(X.dtype.element_ty)
+        acc = tl.dot(a, b, acc)
+    if ACT_SCALE and SPLIT_K == 1:
+        acc = acc * tl.load(AG + m, m < M, 0)[:, None]
+    tl.store(
+        Y + split.to(tl.int64) * M * N + m[:, None] * N + n[None, :],
+        acc,
+        (m[:, None] < M) & (n[None, :] < N),
+    )
+
+
+@triton.jit
+def _w4a16_paired(
+    X,
+    Q,
+    S,
+    PTS,
+    AG,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    ROW_PTS: tl.constexpr = False,
+    ACT_SCALE: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
+):
+    pid = tl.program_id(0)
+    split = tl.program_id(1)
+    nm, nn = tl.cdiv(M, BM), tl.cdiv(N, BN)
+    first = (pid // (GROUP_M * nn)) * GROUP_M
+    gm = tl.minimum(nm - first, GROUP_M)
+    m = ((first + pid % gm) * BM + tl.arange(0, BM)).to(tl.int64)
+    n = (((pid % (GROUP_M * nn)) // gm) * BN + tl.arange(0, BN)).to(tl.int64)
+    ki = tl.arange(0, BK)
+    pi = tl.arange(0, BK // 2)
+    acc = tl.zeros((BM, BN), tl.float32)
+    if ROW_PTS:
+        pts = tl.load(PTS + n, n < N, 0)[:, None]
+    else:
+        pts = tl.load(PTS)
+    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT)
+    for off in range(chunk):
+        block = split * chunk + off
+        kk = ki + block * BK
+        pair = pi + block * (BK // 2)
+        a = tl.load(
+            X + m[:, None] * K + kk[None, :], (m[:, None] < M) & (kk[None, :] < K), 0
+        )
+        mask = (n[:, None] < N) & (pair[None, :] < K // 2)
+        q = tl.load(Q + n[:, None] * (K // 2) + pair[None, :], mask, 0)
+        packed = tl.inline_asm_elementwise(
+            "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }",
+            constraints="=r,r",
+            args=[q.to(tl.uint32)],
+            dtype=tl.uint32,
+            is_pure=True,
+            pack=1,
+        )
+        lo = (packed & 65535).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        hi = (packed >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        sf = (
+            tl.load(S + n[:, None] * (K // 16) + pair[None, :] // 8, mask, 0)
+            .to(tl.float8e4nv, bitcast=True)
+            .to(tl.float32)
+        )
+        sf = _block_factor(sf, pts, DIV_PTS)
+        w0 = (lo * sf).to(X.dtype.element_ty)
+        w1 = (hi * sf).to(X.dtype.element_ty)
+        b = tl.trans(tl.join(w0, w1).reshape((BN, BK)))
+        acc = tl.dot(a, b, acc)
+    if ACT_SCALE and SPLIT == 1:
+        acc = acc * tl.load(AG + m, m < M, 0)[:, None]
+    tl.store(
+        Y + split.to(tl.int64) * M * N + m[:, None] * N + n[None, :],
+        acc,
+        (m[:, None] < M) & (n[None, :] < N),
+    )
+
+
+@triton.autotune(
+    configs=[
+        triton.Config(
+            {"BM": bm, "BN": bn, "BK": bk, "GROUP_M": gm}, num_warps=w, num_stages=st
+        )
+        for bm, bn, bk, gm, w in [
+            (16, 64, 64, 1, 4),
+            (32, 64, 64, 1, 4),
+            (64, 64, 64, 1, 4),
+            (64, 128, 64, 1, 8),
+            (32, 64, 128, 1, 4),
+            (64, 64, 128, 1, 4),
+            (64, 128, 64, 8, 8),
+            (128, 64, 64, 1, 4),
+            (128, 64, 64, 8, 4),
+            (128, 64, 64, 8, 8),
+            (128, 64, 128, 8, 8),
+            (128, 64, 128, 1, 8),
+        ]
+        for st in (1, 2, 3)
+    ],
+    key=["M", "N", "K", "SPLIT_K", "NATIVE", "ROW_PTS", "ACT_SCALE"],
+    prune_configs_by={"early_config_prune": prune_nvfp4_stages},
+    do_bench=autotune_do_bench,
+)
+@triton.jit
+def _w4a16(
+    X,
+    Q,
+    S,
+    PTS,
+    AG,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    NATIVE: tl.constexpr = False,
+    ROW_PTS: tl.constexpr = False,
+    ACT_SCALE: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
+):
+    if NATIVE:
+        _w4a16_paired(
+            X,
+            Q,
+            S,
+            PTS,
+            AG,
+            Y,
+            M,
+            N,
+            K,
+            SPLIT_K,
+            BM,
+            BN,
+            BK,
+            GROUP_M,
+            ROW_PTS,
+            ACT_SCALE,
+            DIV_PTS,
+        )
+    else:
+        _w4a16_original(
+            X,
+            Q,
+            S,
+            PTS,
+            AG,
+            Y,
+            M,
+            N,
+            K,
+            SPLIT_K,
+            BM,
+            BN,
+            BK,
+            GROUP_M,
+            ROW_PTS,
+            ACT_SCALE,
+            DIV_PTS,
+        )
+
+
+def _launch_w4a16_impl(
+    x,
+    qdata,
+    scale,
+    pts,
+    max_rows,
+    act_scale_rows=None,
+    *,
+    split_k,
+    output_dtype=None,
+    global_scale=None,
+):
+    """``act_scale_rows`` and ``global_scale`` as in ``_launch_gemv_impl``."""
+    pts, div_pts = _decode_scale(pts, global_scale)
+    m, k = x.shape
+    n = qdata.shape[0]
+    _check_split(k, split_k, m=max_rows, n=n)
+    act_scale = act_scale_rows is not None
+    output_dtype = output_dtype or x.dtype
+    if x.dtype == torch.float32:
+        x = x.to(torch.bfloat16)
+    out = torch.empty((m, n), device=x.device, dtype=output_dtype)
+    partial = (
+        torch.empty((split_k, m, n), device=x.device, dtype=torch.float32)
+        if split_k > 1
+        else out
+    )
+
+    def grid(meta):
+        return (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split_k)
+
+    launch_nvfp4_kernel(
+        _w4a16,
+        grid,
+        (
+            x,
+            qdata,
+            scale,
+            pts,
+            act_scale_rows if act_scale else pts,
+            partial,
+            m,
+            n,
+            k,
+            split_k,
+        ),
+        6,
+        NATIVE=_has_native_fp4_conversion(),
+        ROW_PTS=pts.numel() != 1,
+        ACT_SCALE=act_scale,
+        DIV_PTS=div_pts,
+    )
+    if split_k > 1 and not _QUEUING_ONLY.get():
+        wrap_triton(_reduce_partials)[(triton.cdiv(m * n, 256),)](
+            partial,
+            act_scale_rows if act_scale else pts,
+            pts,
+            out,
+            m,
+            n,
+            split_k,
+            int(act_scale),
+            256,
+            # SCALE 0/1 never reads PTS: the decoded weights carry it.
+            ROW_PTS=False,
+        )
+    return out
+
+
+_launch_w4a16 = autotune_launch_param(
+    "split_k",
+    SPLIT_K_CANDIDATES,
+    candidate_prepass=_compile_every_candidate_at_once,
+)(_launch_w4a16_impl)
+
+
+@triton_op("triton::nvfp4_bf16_gemm", mutates_args={})
+def nvfp4_bf16_gemm(
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    per_tensor_scale: torch.Tensor,
+    split_k: int = -1,
+    output_dtype: torch.dtype | None = None,
+    global_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """NVFP4 weight-only GEMM; FP32 activations are rounded to BF16 (the GEMV
+    keeps FP32 math), and the output is ``output_dtype`` or ``x.dtype``."""
+    _check_operands(x, qdata, scale, per_tensor_scale)
+    _check_options(qdata, global_scale, output_dtype, split_k)
+    launch = _launch_w4a16 if split_k < 0 else _launch_w4a16_impl
     kwargs = {} if split_k < 0 else {"split_k": split_k}
     if output_dtype is not None:
         kwargs["output_dtype"] = output_dtype
@@ -771,7 +1547,134 @@ def nvfp4_nvfp4_gemm(
         qdata,
         scale,
         per_tensor_scale,
-        static_scale,
         _max_rows(x.shape[0]),
+        global_scale=global_scale,
         **kwargs,
     )
+
+
+@triton_op("triton::nvfp4_nvfp4_decode", mutates_args={})
+def nvfp4_nvfp4_decode(
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    per_tensor_scale: torch.Tensor,
+    static_scale: torch.Tensor | None = None,
+    unit_scale: bool = False,
+    split_k: int = -1,
+    global_scale: torch.Tensor | None = None,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """NVFP4 activations x NVFP4 weights for decode-size M (at most 65535
+    rows); the output is ``output_dtype`` or ``x.dtype``. ``global_scale``
+    only changes the route that decodes weights to 16 bits (the QDQ GEMV:
+    ``e2m1 * (s / gs)``); the native route keeps ``e2m1 * e4m3`` exact and
+    applies ``per_tensor_scale`` in the FP32 epilogue. Native FP4 runs the
+    NVFP4 GEMM's small-M tiles; elsewhere the quantizer's dequantized
+    activations with the row global scale folded in, as in
+    ``nvfp4_nvfp4_gemm``, run the GEMV."""
+    _check_operands(x, qdata, scale, per_tensor_scale)
+    _check_static_scale(static_scale, x)
+    _check_options(qdata, global_scale, output_dtype, split_k)
+    max_rows = _max_rows(x.shape[0])
+    if max_rows is None or max_rows > 65535:
+        raise ValueError("NVFP4 decode supports at most 65535 rows")
+    kwargs = {} if split_k < 0 else {"split_k": split_k}
+    kwargs["output_dtype"] = output_dtype or x.dtype
+    if _has_native_fp4_conversion():
+        launch = _launch_w4a4 if split_k < 0 else _launch_w4a4_impl
+        return launch(
+            x, qdata, scale, per_tensor_scale, static_scale, max_rows, **kwargs
+        )
+    y, _ = _qdq_activation(x, static_scale, fold_global_scale=True)
+    launch = _launch_gemv if split_k < 0 else _launch_gemv_impl
+    return launch(
+        y,
+        qdata,
+        scale,
+        per_tensor_scale,
+        max_rows,
+        unit_scale,
+        global_scale=global_scale,
+        **kwargs,
+    )
+
+
+@triton.jit
+def _embedding(
+    I,
+    Q,
+    S,
+    PTS,
+    Y,
+    V,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    ROW_PTS: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
+):
+    t = tl.program_id(0).to(tl.int64)
+    k = tl.program_id(1) * BK + tl.arange(0, BK)
+    n = tl.load(I + t).to(tl.int64)
+    # Out-of-range ids are rejected on the host in eager mode; never read
+    # outside the table for them.
+    valid = (n >= 0) & (n < V)
+    n = tl.where(valid, n, 0)
+    mask = (k < K) & valid
+    q = tl.load(Q + n * (K // 2) + k // 2, mask, 0)
+    c = (q >> ((k & 1) * 4)) & 15
+    s = (
+        tl.load(S + n * (K // 16) + k // 16, mask, 0)
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+    )
+    pts = tl.load(PTS + n) if ROW_PTS else tl.load(PTS)
+    val = _fp4(c) * _block_factor(s, pts, DIV_PTS)
+    tl.store(Y + t * K + k, val, k < K)
+
+
+@triton_op("triton::nvfp4_embedding", mutates_args={})
+def nvfp4_embedding(
+    indices: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    per_tensor_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    global_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Gathers rows decoded as ``e2m1 * (s * per_tensor_scale)``, or ``e2m1 *
+    (s / global_scale)`` with ``global_scale``, rounded once to
+    ``output_dtype``. Eager calls outside CUDA-graph capture reject
+    out-of-range ids; compiled graphs and captured calls do not validate them
+    and return zero rows."""
+    _check_weight(qdata, scale, per_tensor_scale)
+    _check_options(qdata, global_scale, output_dtype)
+    if indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("NVFP4 embedding ids must be int32 or int64")
+    if indices.device != qdata.device:
+        raise ValueError("NVFP4 embedding ids and weight must be on one device")
+    v, k = qdata.shape[0], qdata.shape[1] * 2
+    if (
+        not is_fake(indices)
+        and indices.device.type != "meta"
+        and indices.numel()
+        and not (indices.is_cuda and torch.cuda.is_current_stream_capturing())
+        and bool(((indices < 0) | (indices >= v)).any())
+    ):
+        raise IndexError(f"NVFP4 embedding index out of range for {v} rows")
+    indices = indices.contiguous()
+    pts, div_pts = _decode_scale(per_tensor_scale, global_scale)
+    out = torch.empty((*indices.shape, k), device=qdata.device, dtype=output_dtype)
+    wrap_triton(_embedding)[(indices.numel(), triton.cdiv(k, 256))](
+        indices,
+        qdata,
+        scale,
+        pts,
+        out,
+        v,
+        k,
+        256,
+        ROW_PTS=pts.numel() != 1,
+        DIV_PTS=div_pts,
+    )
+    return out
