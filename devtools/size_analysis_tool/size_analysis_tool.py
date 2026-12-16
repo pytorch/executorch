@@ -12,6 +12,10 @@ import torch
 from executorch.devtools import parse_etrecord
 
 from executorch.exir import ExportedProgram
+from executorch.exir._serialize._named_data_store import (
+    NamedDataStore,
+    NamedDataStoreOutput,
+)
 from executorch.exir.backend.backend_api import LoweredBackendModule
 
 
@@ -31,6 +35,17 @@ def _get_tensor_data(node: torch.fx.Node, tensor: torch.Tensor) -> Dict[str, Any
     }
 
 
+def _get_named_data_size(named_data: Optional[NamedDataStoreOutput]) -> int:
+    """
+    Size of the data that backends store by key in the PTE file, outside of their
+    blob. Data stored in a separate file is not counted.
+    """
+    if named_data is None:
+        return 0
+    buffer_indices = {entry.buffer_index for entry in named_data.pte_data.values()}
+    return sum(len(named_data.buffers[i]) for i in buffer_indices)
+
+
 def _get_delegate_blob_data(
     node: torch.fx.Node,
     lowered_backend_module: LoweredBackendModule,
@@ -42,6 +57,9 @@ def _get_delegate_blob_data(
         "name": node.name,
         "backend_id": lowered_backend_module.backend_id,
         "num_bytes": len(lowered_backend_module.processed_bytes),
+        "named_data_num_bytes": _get_named_data_size(
+            lowered_backend_module.named_data_store_output
+        ),
     }
     if (
         delegate_deserializers is not None
@@ -64,6 +82,7 @@ def _get_nested_model_data(  # noqa: C901
     tensor_data: Optional[List[Dict[str, Any]]] = None,
     delegate_blob_data: Optional[List[Dict[str, Any]]] = None,
     exported_program: Optional["ExportedProgram"] = None,
+    named_data_store: Optional[NamedDataStore] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     if tensor_data is None:
         tensor_data = []
@@ -91,12 +110,23 @@ def _get_nested_model_data(  # noqa: C901
                 tensor_data.append(_get_tensor_data(node, node_attr))
             elif isinstance(node_attr, torch.fx.GraphModule):
                 _get_nested_model_data(
-                    node_attr, delegate_deserializers, tensor_data, delegate_blob_data
+                    node_attr,
+                    delegate_deserializers,
+                    tensor_data,
+                    delegate_blob_data,
+                    named_data_store=named_data_store,
                 )
             elif isinstance(node_attr, LoweredBackendModule):
                 delegate_blob_data.append(
                     _get_delegate_blob_data(node, node_attr, delegate_deserializers)
                 )
+                if (
+                    named_data_store is not None
+                    and node_attr.named_data_store_output is not None
+                ):
+                    named_data_store.merge_named_data_store(
+                        node_attr.named_data_store_output
+                    )
 
     return (tensor_data, delegate_blob_data)
 
@@ -118,8 +148,14 @@ def generate_model_size_information(
       size to overall model size
     """
 
+    # Delegates can share named data, which the PTE file stores once. Merging it as
+    # the serializer does counts it once too.
+    named_data_store = NamedDataStore()
     tensor_and_delegate_blob_data = _get_nested_model_data(
-        model.graph_module, delegate_deserializers, exported_program=model
+        model.graph_module,
+        delegate_deserializers,
+        exported_program=model,
+        named_data_store=named_data_store,
     )
 
     for data_list in tensor_and_delegate_blob_data:
@@ -131,16 +167,23 @@ def generate_model_size_information(
     total_delegate_blob_data_size = sum(
         data["num_bytes"] for data in delegate_blob_data
     )
+    total_delegate_named_data_size = _get_named_data_size(
+        named_data_store.get_named_data_store_output()
+    )
     overview = {
         "total_tensor_data_size": total_tensor_data_size,
         "total_delegate_blob_data_size": total_delegate_blob_data_size,
+        "total_delegate_named_data_size": total_delegate_named_data_size,
     }
     if flatbuffer is not None:
         model_size = len(flatbuffer)
         overview.update(
             {
                 "serialization_metadata_size": (
-                    model_size - total_tensor_data_size - total_delegate_blob_data_size
+                    model_size
+                    - total_tensor_data_size
+                    - total_delegate_blob_data_size
+                    - total_delegate_named_data_size
                 ),
                 "model_size": model_size,
             }

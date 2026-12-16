@@ -9,6 +9,7 @@ import unittest
 import torch
 from executorch.backends.xnnpack.partition.xnnpack_partitioner import (
     XnnpackFloatingPointPartitioner,
+    XnnpackPartitioner,
 )
 from executorch.backends.xnnpack.utils.configs import (
     get_transform_passes,
@@ -19,7 +20,7 @@ from executorch.backends.xnnpack.utils.configs import (
 from executorch.devtools.size_analysis_tool.size_analysis_tool import (
     generate_model_size_information,
 )
-from executorch.exir import to_edge
+from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.backend_api import to_backend, validation_disabled
 from executorch.exir.passes.spec_prop_pass import SpecPropPass
 from torch.export import export
@@ -105,3 +106,32 @@ class SizeAnalysisToolTest(unittest.TestCase):
 
         # Two delegate blobs: sigmoid and conv2d/conv_transpose2d
         self.assertEqual(len(size_information["delegate_blob_data"]), 2)
+
+    def test_delegate_weights_are_not_serialization_metadata(self):
+        class SharedLinear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(100, 100)
+
+            def forward(self, x):
+                # XNNPACK does not take cumsum, so each linear gets its own delegate.
+                return self.linear(torch.cumsum(self.linear(x), dim=1))
+
+        program = to_edge_transform_and_lower(
+            export(SharedLinear().eval(), (torch.randn(1, 100),), strict=True),
+            partitioner=[XnnpackPartitioner()],
+        ).to_executorch()
+        size_information = generate_model_size_information(
+            model=program.exported_program(), flatbuffer=program.buffer
+        )
+
+        linear_size = 4 * (100 * 100 + 100)
+        self.assertEqual(
+            [d["named_data_num_bytes"] for d in size_information["delegate_blob_data"]],
+            [linear_size, linear_size],
+        )
+        overview = size_information["overview"]
+        # Both delegates read the same weights, which the program stores once.
+        self.assertEqual(overview["total_delegate_named_data_size"], linear_size)
+        self.assertGreater(overview["serialization_metadata_size"], 0)
+        self.assertLess(overview["serialization_metadata_size"], linear_size // 4)
