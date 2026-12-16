@@ -24,6 +24,7 @@ from executorch.backends.qualcomm.debugger.qnn_intermediate_debugger import (
 )
 from executorch.backends.qualcomm.export_utils import (
     Device,
+    get_lpai_target_env,
     make_quantizer,
     QcomChipset,
     QnnConfig,
@@ -394,6 +395,86 @@ class RuntimePriority:
             inputs=inputs,
             callback=callback,
         )
+
+
+class LpaiMemType:
+    # lpai_mem_type is a runtime-only flag for qnn_executor_direct_runner
+    # and has no corresponding AOT compiler spec.
+    _MEM_TYPE_DDR = 1
+    _MEM_TYPE_LLC = 2
+    _MEM_TYPE_TCM = 3
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+
+        def example_inputs(self):
+            return (torch.randn(1, 2, 3, 4),)
+
+        def forward(self, x):
+            return torch.nn.ReLU()(x)
+
+    @staticmethod
+    def _compile_specs(qnn_config, compile_specs):
+        return compile_specs(
+            tuple(
+                {
+                    "soc_model": getattr(QcomChipset, qnn_config.soc_model),
+                    "target_env": get_lpai_target_env(qnn_config),
+                }.items()
+            )
+        )
+
+    @staticmethod
+    @unpack_fixtures
+    def test(subtests, qnn_config, compile_specs, expected):
+        cs = __class__._compile_specs(qnn_config, compile_specs)
+        captured = {}
+
+        def output_callback(log):
+            captured["stdout"] = log
+
+        def callback(adb: Device):
+            extra_cmds = adb.extra_cmds
+            # The runner treats 0 as unset and skips the override IDL call.
+            for name, mem_type in [
+                ("ddr", __class__._MEM_TYPE_DDR),
+                ("tcm", __class__._MEM_TYPE_TCM),
+                ("llc_rejected", __class__._MEM_TYPE_LLC),
+                ("invalid_positive", 4),
+                ("invalid_negative", -1),
+            ]:
+                with subtests.test(msg=name, mem_type=mem_type):
+                    captured.clear()
+                    adb.extra_cmds = f"{extra_cmds} --lpai_mem_type {mem_type}"
+                    if mem_type in (
+                        __class__._MEM_TYPE_DDR,
+                        __class__._MEM_TYPE_TCM,
+                    ):
+                        adb.execute()
+                    else:
+                        with pytest.raises(RuntimeError):
+                            adb.execute(output_callback=output_callback)
+                        assert "qnn_executorch_load failed" in captured.get(
+                            "stdout", ""
+                        )
+
+        with expected:
+            model = __class__.Model()
+            inputs = model.example_inputs()
+            with calibrate(model, [inputs], get_quantizer(qnn_config)) as model:
+                # start lowering
+                executorch_prog_mgr = to_edge_transform_and_lower_to_qnn(
+                    module=model,
+                    inputs=inputs,
+                    compiler_specs=cs,
+                ).to_executorch()
+                # remote testing
+                invoke_remote(
+                    qnn_config=qnn_config,
+                    executorch_prog=executorch_prog_mgr,
+                    callback=callback,
+                )
 
 
 class MultiGraph:
