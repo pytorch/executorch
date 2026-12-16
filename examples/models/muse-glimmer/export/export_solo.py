@@ -149,6 +149,7 @@ def export_and_lower(
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
     kv_cache_dtype: str = "bf16",
+    nvfp4_attn_act: str | None = None,
 ) -> None:
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
@@ -169,6 +170,7 @@ def export_and_lower(
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
         )
+    apply_nvfp4_attn_act(model, backend, nvfp4_attn_act)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
             raise ValueError("CUDA batching does not support vision_fp32_mm")
@@ -1221,9 +1223,86 @@ def _validate_kv_cache_dtype(
         )
 
 
+def add_nvfp4_attn_act_argument(parser) -> None:
+    parser.add_argument(
+        "--nvfp4-attn-act",
+        choices=("bf16", "mxfp8"),
+        default=None,
+        help="CUDA: activation dtype of the NVFP4 attention projections (qko/qkv "
+        "or q/k/og, v, o). bf16 (default) runs them weight-only on the exact "
+        "NVFP4 weights; mxfp8 quantizes their activations to MXFP8 and "
+        "runs the block-scaled MXFP8 MMA on NVFP4 weight tiles requantized to "
+        "MXFP8 at every M (emulated on that grid without native MX). The FFN "
+        "always runs NVFP4 activations and the LM head BF16 activations. "
+        "Checkpoints without NVFP4 attention projections ignore the default; "
+        "an explicit value requires them. mxfp8 needs native MXFP8 tensor "
+        "cores (SM120) on the export GPU: on any other GPU, or without one, "
+        "the export fails before tracing instead of building the exact but "
+        "3-4x slower emulation.",
+    )
+
+
+def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
+    """Why the export GPU cannot take ``nvfp4_attn_act``, or None. MXFP8
+    attention activations need the native MXFP8 MMA (SM120); elsewhere the
+    dispatch's capability check picks the exact but 3-4x slower emulation."""
+    if nvfp4_attn_act != "mxfp8":
+        return None
+    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+        _has_native_fp4_conversion,
+    )
+
+    if _has_native_fp4_conversion():
+        return None
+    needs = (
+        f"--nvfp4-attn-act {nvfp4_attn_act} needs native MXFP8 tensor cores "
+        "(SM120, RTX 50-series)"
+    )
+    if not torch.cuda.is_available():
+        return (
+            f"{needs}; no CUDA GPU is visible. Export on an SM120 GPU or use "
+            "--nvfp4-attn-act bf16."
+        )
+    major, minor = torch.cuda.get_device_capability()
+    return (
+        f"{needs}; on this GPU (sm_{major}{minor}) it would run an exact but "
+        "3-4x slower emulation. Use --nvfp4-attn-act bf16."
+    )
+
+
+def apply_nvfp4_attn_act(model, backend: str, nvfp4_attn_act: str | None) -> None:
+    """Set the NVFP4 linears' activation dtypes (``mark_nvfp4_act_dtypes``):
+    the attention projections ``bf16`` unless ``nvfp4_attn_act`` says
+    otherwise; an explicit value requires NVFP4 attention projections and the
+    CUDA backend, and MXFP8 activations an SM120 export GPU."""
+    if backend != "cuda":
+        if nvfp4_attn_act is not None:
+            raise ValueError("nvfp4_attn_act requires the CUDA backend")
+        return
+    error = _nvfp4_attn_act_gpu_error(nvfp4_attn_act)
+    if error:
+        raise RuntimeError(error)
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_attn_act import (
+        DEFAULT_ATTN_ACT_DTYPE,
+        mark_nvfp4_act_dtypes,
+    )
+
+    mark_nvfp4_act_dtypes(
+        model,
+        nvfp4_attn_act or DEFAULT_ATTN_ACT_DTYPE,
+        required=nvfp4_attn_act is not None,
+    )
+
+
 def _validate_nvfp4_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
+    if args.backend == "cuda":
+        error = _nvfp4_attn_act_gpu_error(args.nvfp4_attn_act)
+        if error:
+            parser.error(error)
+    if args.nvfp4_attn_act is not None and args.backend != "cuda":
+        parser.error("--nvfp4-attn-act requires --backend cuda.")
     if args.kv_cache_dtype == "nvfp4" and (
         args.backend != "cuda" or args.turboquant or args.use_offgraph_kv_cache
     ):
@@ -1407,6 +1486,7 @@ def main() -> None:
         "0-34. The default preserves the original all-BF16 encoder.",
     )
     common.add_torchao_helion_argument(parser, "--torchao")
+    add_nvfp4_attn_act_argument(parser)
     args = parser.parse_args()
     _validate_nvfp4_args(parser, args)
     _validate_kv_cache_dtype(parser, args)
@@ -1521,6 +1601,7 @@ def main() -> None:
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
         kv_cache_dtype=args.kv_cache_dtype,
+        nvfp4_attn_act=args.nvfp4_attn_act,
     )
 
 
