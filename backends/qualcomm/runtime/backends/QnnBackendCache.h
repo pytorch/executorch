@@ -18,6 +18,8 @@ namespace executorch {
 namespace backends {
 namespace qnn {
 class QnnBackendCache {
+  friend class QnnBackendCacheTest;
+
  public:
   enum CacheState {
     INVALID = 0,

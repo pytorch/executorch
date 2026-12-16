@@ -406,18 +406,30 @@ class LoadMethodGraphOnly:
                     ), f"{graph_name} was not loaded alone"
             else:
                 assert "Loading only graph" not in msg, "unexpected selective load"
-            assert (
+
+            has_preload = "--preload_method_index" in run.extra_cmds
+            expected_load_count = (
+                2 if has_preload and run.cached_method is None else 1
+            )
+            assert expected_load_count == msg.count(
                 f"Loaded {run.num_graphs_loaded} graph(s) from the context binary"
-                in msg
-            ), f"expected {run.num_graphs_loaded} graph(s) to be loaded"
+            ), (
+                f"expected {expected_load_count} occurrence(s) of loading "
+                f"{run.num_graphs_loaded} graph(s)"
+            )
             if run.num_groups is not None:
                 assert run.num_groups == msg.count(
                     "Starting a new spill-fill group"
                 ), f"expected {run.num_groups} spill-fill group(s)"
-            assert (run.cached_method is not None) == (
-                f"Use cached delegate handle for current method: {run.cached_method}"
-                in msg
-            ), "unexpected delegate cache state"
+            if run.cached_method is None:
+                assert (
+                    "Use cached delegate handle" not in msg
+                ), "unexpected delegate cache hit"
+            else:
+                assert (
+                    f"Use cached delegate handle for current method: {run.cached_method}"
+                    in msg
+                ), "unexpected delegate cache state"
 
         return verify
 
