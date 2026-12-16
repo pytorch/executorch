@@ -373,8 +373,8 @@ read_host_indices(array a, const char* op, StreamOrDevice s) {
 }
 
 // The built-in chains for a GPU named `chip`: those of the sets pinned for
-// it. Binds them, and the cache's staging face `staging` they need: none
-// without the face.
+// it or that also run on it. Binds them, and the cache's staging face
+// `staging` they need: none without the face.
 inline void bind_cache_kernels(
     ExecutionState& st,
     MLXCacheStaging* staging,
@@ -386,7 +386,9 @@ inline void bind_cache_kernels(
     return;
   }
   for (const auto& set : sets) {
-    if (set.chip == chip) {
+    if (set.chip == chip ||
+        std::find(set.also_runs_on.begin(), set.also_runs_on.end(), chip) !=
+            set.also_runs_on.end()) {
       for (const auto& k : set.chains) {
         st.cache_kernels.push_back(&k);
       }

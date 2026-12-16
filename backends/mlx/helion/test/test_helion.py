@@ -77,6 +77,15 @@ def target(name: str, op, variants) -> HelionTarget:
 
 
 class TestRegistry(unittest.TestCase):
+    def test_refuses_a_chip_named_twice(self) -> None:
+        ops = (HelionOp(DOUBLE, ()),)
+        for also in (("test-chip",), ("test-chip-pro", "test-chip-pro")):
+            with self.subTest(also_runs_on=also):
+                with self.assertRaisesRegex(ValueError, "a chip named twice"):
+                    register_helion_target(
+                        HelionTarget("test-also-twice", "test-chip", ops, also)
+                    )
+
     def test_variants_by_op(self) -> None:
         t = target("test-round-trip", DOUBLE, [triple_variant(4), triple_variant(8)])
         self.assertEqual(len(t.variants_for(DOUBLE)), 2)
