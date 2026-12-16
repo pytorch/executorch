@@ -326,6 +326,7 @@ class CUDAExportContextTest(unittest.TestCase):
             ) as loader,
             patch.object(export_solo, "_export_cuda") as solo,
             patch.object(export_solo, "export_cuda_batching") as batching,
+            patch.object(export_solo, "apply_nvfp4_attn_act"),
         ):
             export_solo.main()
         self.assertEqual(loader.call_args.kwargs["max_seq_len"], 32)

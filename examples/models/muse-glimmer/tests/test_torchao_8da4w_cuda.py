@@ -896,6 +896,7 @@ class Cuda8da4wValidationTest(unittest.TestCase):
                 return_value=(vision, table, None),
             ) as load_vision,
             patch.object(common, "has_torchao_8da4w_weights", return_value=True),
+            patch.object(export_solo, "apply_nvfp4_attn_act"),
             patch.object(export_solo, "export_cuda_batching") as export,
         ):
             main()
