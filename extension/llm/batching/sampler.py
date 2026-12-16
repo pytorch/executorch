@@ -32,7 +32,10 @@ break toward the lower token id (stable sort), which the host's
 
 from __future__ import annotations
 
+import math
+
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 PARAM_TEMPERATURE = 0
@@ -40,6 +43,39 @@ PARAM_TOP_P = 1
 PARAM_TOP_K = 2
 PARAM_COIN = 3
 NUM_PARAMS = 4
+
+
+def argmax_last_dim(values: torch.Tensor) -> torch.Tensor:
+    """``values.argmax(dim=-1, keepdim=True)`` as two reductions.
+
+    Ties and NaN resolve as in ``torch.argmax``: the first index of the maximum
+    wins within each tile, and the first such tile wins across tiles.
+    """
+    vocab = values.shape[-1]
+    tile = _argmax_tile(vocab)
+    tiles = -(-vocab // tile)
+    padded = F.pad(values, (0, tiles * tile - vocab), value=float("-inf"))
+    # Not reshape(-1, vocab).view(-1, tiles, tile): Inductor's pointless-view-pair
+    # check guards a dynamic leading size to `tiles` when their example sizes match.
+    tile_max, tile_arg = padded.unflatten(-1, (tiles, tile)).max(dim=-1)
+    best_tile = tile_max.argmax(dim=-1, keepdim=True)
+    # A masked sum, not `gather`: Inductor guards an indirect load with a
+    # device-side assert, whose first launch stalls the method's first call.
+    tile_ids = torch.arange(tiles, device=values.device)
+    offset = torch.where(tile_ids == best_tile, tile_arg, 0).sum(dim=-1, keepdim=True)
+    return best_tile * tile + offset
+
+
+def _argmax_tile(vocab: int) -> int:
+    """The power of two at or above sqrt(vocab).
+
+    A single [R, V] argmax runs on one thread block per row, so a decode step
+    that samples one row reads the whole vocabulary on one SM. About sqrt(V)
+    tiles of about sqrt(V) entries give the first reduction enough thread blocks
+    and leave the second one short, for any vocabulary; the split depends on V
+    alone, and Inductor picks each reduction's launch configuration for the GPU.
+    """
+    return 1 << math.isqrt(max(vocab - 1, 0)).bit_length()
 
 
 def sample_rows(logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
@@ -50,7 +86,7 @@ def sample_rows(logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
     top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
     top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
     coin = params[:, PARAM_COIN : PARAM_COIN + 1]
-    greedy = torch.argmax(logits, dim=-1)
+    greedy = argmax_last_dim(logits).squeeze(-1)
 
     stochastic = temperature > 0.0
     safe_temperature = torch.where(
@@ -115,4 +151,4 @@ class BatchArgmax(nn.Module):
     """
 
     def forward(self, logits: torch.Tensor) -> torch.Tensor:
-        return torch.argmax(logits.float(), dim=-1)
+        return argmax_last_dim(logits.float()).squeeze(-1)
