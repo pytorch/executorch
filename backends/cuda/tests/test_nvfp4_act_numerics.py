@@ -165,6 +165,17 @@ def exact_weights(route, act, native):
     return act == "nvfp4" and route != "dequant" and (native or route == "decode")
 
 
+def folds(route, act, native):
+    """Whether the route consumes a fake-quantized reference's activations,
+    the row global scale folded in before the dot (``nvfp4_act_qdq(...,
+    fold_global_scale=True)``), instead of scaling the FP32 result: the
+    dequant route and the emulated tile and buckets (the dp4a GEMV keeps the
+    codes)."""
+    return act == "nvfp4" and (
+        route == "dequant" or (route in ("tile", "bucket") and not native)
+    )
+
+
 def consumed(x, w):
     """The activations a linear of ``w`` consumes, without their FP32 row
     scale, and that scale."""
@@ -220,14 +231,15 @@ def test_one_hot_weights_decode_like_dequantize(
     assert torch.equal(out, expected.to(torch.bfloat16))
 
 
-def exact_case(act, rows, k, pts):
+def exact_case(act, rows, k, pts, static=1.125):
     """Non-negative inputs whose products and partial sums are exact in FP32
     (power-of-two weight global scales, block scales 1 and 1.125, sums below
     2**24 quanta), so every split-K order sums to the same FP32 value. NVFP4
-    activations lie on the grid of the static scale 1.125, and the sums carry
-    enough bits that multiplying a partial sum by 1.125 rounds: an FP32
-    output pins scaling once, after the reduction. Returns ``(x, w,
-    expected)`` with ``expected`` in FP32."""
+    activations lie on the grid of the static scale (1.125), and the sums
+    carry enough bits that multiplying a partial sum by 1.125 rounds: an FP32
+    output pins scaling once, after the reduction. Routes that fold the scale
+    into the activations take ``static`` 1, or their sums would carry its
+    bits. Returns ``(x, w, expected)`` with ``expected`` in FP32."""
     gen = torch.Generator("cuda").manual_seed(rows)
 
     def pick(values, shape):
@@ -242,14 +254,14 @@ def exact_case(act, rows, k, pts):
     per_tensor = (
         pick([0.25, 0.125, 0.0625], (n,)) if pts == "row" else pick([0.125], (1,))
     )
-    static = 1.125 if act == "nvfp4" else None
+    static = static if act == "nvfp4" else None
     w = CudaNVFP4Tensor(q, s, per_tensor, act_dtype=act, act_per_tensor_scale=static)
     if act == "nvfp4":
         codes = pick([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0], (rows, k)).view(rows, -1, 16)
         codes[:, :, 0] = 6.0
         block = pick([1.0, 1.125], (rows, k // 16, 1))
         y = (codes * block).reshape(rows, k)
-        x = (y * 1.125).to(torch.bfloat16)
+        x = (y * static).to(torch.bfloat16)
     else:
         y = pick(list(range(9)), (rows, k)).float()
         x = y.to(torch.bfloat16)
@@ -257,7 +269,7 @@ def exact_case(act, rows, k, pts):
         assert torch.equal(consumed(x, w)[0], y.double())
     exact = y.double() @ exact_weight(w).T
     assert torch.equal(exact.float().double(), exact)
-    return x, w, exact.float() * (1.125 if act == "nvfp4" else 1.0)
+    return x, w, exact.float() * (static if act == "nvfp4" else 1.0)
 
 
 OPS = {
@@ -329,7 +341,8 @@ def test_split_k_cannot_change_the_output(route, rows, act, pts, native, monkeyp
     if route == "bucket" and native and rows <= 4:
         pytest.skip("native FP4 keeps decode-size M on the decode ops")
     k = 4096
-    x, w, expected = exact_case(act, rows, k, pts)
+    static = 1.0 if folds(route, act, native) else 1.125
+    x, w, expected = exact_case(act, rows, k, pts, static)
     if route == "bucket":
         candidates = bucket_candidates(act, native)
     else:
@@ -369,8 +382,9 @@ def test_linears_consume_exactly_the_quantized_activations(
 ):
     # The output is the exact product of the quantizer's activations and the
     # route's weights, up to FP32 accumulation and one output rounding (the
-    # dequant route consumes the reference's dequantized NVFP4 activations,
-    # global scale folded in); unquantized activations miss the bound.
+    # dequant route and the emulated tile consume the reference's
+    # dequantized NVFP4 activations, global scale folded in); unquantized
+    # activations miss the bound.
     # Some builds refuse to set these flags in some states, so they are
     # restored best effort rather than through monkeypatch's strict undo.
     matmul = torch.backends.cuda.matmul
@@ -396,9 +410,7 @@ def test_linears_consume_exactly_the_quantized_activations(
     w = nvfp4_weight(k, pts, act, static)
     out = linear(route, x, w, monkeypatch)
     y, g = consumed(x, w)
-    if route == "dequant" and act == "nvfp4":
-        # The dequant route consumes the reference's dequantized activations,
-        # e2m1 * fl(block scale / gs) rounded to the activation dtype.
+    if folds(route, act, native):
         y, g = kernels.nvfp4_act_qdq(x, w.act_per_tensor_scale, True)[0].double(), 1.0
     weight = (
         exact_weight(w)

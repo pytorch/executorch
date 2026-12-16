@@ -11,10 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn.functional as F
-from executorch.backends.cuda.nvfp4_tensor import (
-    CudaNVFP4Tensor,
-    nvfp4_quantize_activation_reference,
-)
+from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
     nvfp4_policy,
     NVFP4Policy,
@@ -24,7 +21,6 @@ from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     nvfp4_bf16_gemm,
     nvfp4_embedding,
     nvfp4_nvfp4_gemm,
-    nvfp4_quantize_activation,
 )
 from torch._subclasses.fake_tensor import FakeTensorMode
 
@@ -34,7 +30,15 @@ CUDA = pytest.mark.skipif(
 )
 
 
-from executorch.backends.cuda.tests.nvfp4_test_utils import dynamic_rows, shards, sweep
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    dynamic_rows,
+    folded_activations,
+    nvfp4_activation_oracle,
+    overflow_case,
+    shards,
+    single_product_case,
+    sweep,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -89,11 +93,23 @@ def test_cpu_fallback_quantizes_nvfp4_activations():
         w.qdata, w.scale, w.per_tensor_scale, act_per_tensor_scale=0.002
     )
     x = torch.randn(5, 192, dtype=torch.bfloat16)
-    q, s, g = nvfp4_quantize_activation_reference(x, w.act_per_tensor_scale)
-    act = CudaNVFP4Tensor(q, s, torch.ones(1), orig_dtype=torch.float32).dequantize()
-    expected = (act @ w.dequantize().float().T * g[:, None]).to(x.dtype)
+    # A fake-quantized reference's activations (row scale folded in).
+    act = folded_activations(x, w.act_per_tensor_scale).float()
+    expected = (act @ w.dequantize().float().T).to(x.dtype)
     assert torch.equal(F.linear(x, w), expected)
     assert not torch.equal(F.linear(x, w), F.linear(x, w.dequantize()))
+
+
+@pytest.mark.parametrize("case", [single_product_case, overflow_case])
+def test_cpu_fallback_folds_the_row_scale_into_the_activations(case):
+    # F.linear on independently materialized BF16 operands: a single nonzero
+    # product (0.16015625, not 0.1611328125) and finite operands whose
+    # deferred row scale would overflow FP32 (2**120).
+    w, x, value = case(3, device="cpu")
+    out = F.linear(x, w)
+    operands = folded_activations(x).float(), w.dequantize(torch.bfloat16).float()
+    assert torch.equal(out, F.linear(*operands).to(torch.bfloat16))
+    assert (out[:, 0] == value).all()
 
 
 def record_calls(monkeypatch, module, names, calls):
@@ -228,6 +244,36 @@ def test_fp32_activations_never_run_unquantized(act, rows, fp32, monkeypatch):
     dtype = torch.float32 if act == "nvfp4" else torch.bfloat16
     assert calls == [(f"nvfp4_{act}_{kind}", dtype)]
     assert out.dtype == torch.float32
+
+
+class _Linear(torch.nn.Module):
+    def __init__(self, weight):
+        super().__init__()
+        self.register_buffer("weight", weight)
+
+    def forward(self, x):
+        return F.linear(x, self.weight)
+
+
+@pytest.mark.parametrize("fp32", [False, True])
+@pytest.mark.parametrize("rows", [1, 3, 5, 37, 200])
+def test_fp32_input_of_bf16_weight_is_stored_as_fp32(rows, fp32, monkeypatch):
+    # The operands of a weight-only weight are BF16, but an FP32 input's result
+    # must leave the op as FP32: widening a BF16 store loses its low bits.
+    # [1, 2**-8] and the weights (1, 1) are exact in BF16; 1 + 2**-8 is not.
+    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32" if fp32 else "input")
+    q = torch.zeros(16, 96, dtype=torch.uint8)
+    q[0, 0] = 0x22
+    s = torch.full((16, 12), 0x38, dtype=torch.uint8)
+    model = _Linear(CudaNVFP4Tensor(q, s, torch.ones(1), act_dtype="bf16"))
+    x = torch.zeros(rows, 192)
+    x[:, 0], x[:, 1] = 1, 2**-8
+    assert model(x)[:, 0].tolist() == [1.00390625] * rows
+    ep = torch.export.export(model, (x,), strict=True)
+    (op,) = [n for n in ep.graph.nodes if str(n.target).startswith("triton.nvfp4_")]
+    assert str(op.target).startswith("triton.nvfp4_bf16_")
+    assert op.args[0].meta["val"].dtype == torch.bfloat16
+    assert op.meta["val"].dtype == torch.float32
 
 
 @pytest.mark.parametrize(
@@ -503,16 +549,10 @@ def test_row_scale_gemv(m, split):
 def test_row_scale_gemm(mode, split):
     k = 4224 if split == 32 else 2176
     w = CudaNVFP4Tensor.fuse_along_output(shards(k, "cuda"))
-    x = torch.randn(17, k, device="cuda", dtype=torch.bfloat16)
+    generator = torch.Generator("cuda").manual_seed(split)
+    x = torch.randn(17, k, device="cuda", dtype=torch.bfloat16, generator=generator)
     if mode == "nvfp4":
-        q, s, g = nvfp4_quantize_activation(x)
-        a = (
-            CudaNVFP4Tensor(
-                q, s, torch.ones(1, device="cuda"), orig_dtype=torch.float32
-            ).dequantize()
-            * g[:, None]
-        )
-        expected = (a @ w.dequantize(torch.float32).T).to(x.dtype)
+        expected = nvfp4_activation_oracle(x, w).to(x.dtype)
         actual = nvfp4_nvfp4_gemm(
             x, w.qdata, w.scale, w.per_tensor_scale, split_k=split
         )
@@ -550,6 +590,7 @@ def test_fused_row_scale_pte(mode, m, dynamic):
     from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
     from executorch.runtime import Runtime
 
+    torch.manual_seed(m)
     module = FusedLinear().eval()
     if mode == "bf16":
         module.weight = module.weight.with_act_dtype("bf16")
@@ -583,16 +624,8 @@ def test_fused_row_scale_pte(mode, m, dynamic):
             value = torch.randn(rows, 192, dtype=x.dtype)
             actual = method.execute([value])[0].cpu()
             if mode == "nvfp4":
-                q, s, g = nvfp4_quantize_activation(value.cuda())
-                a = (
-                    CudaNVFP4Tensor(
-                        q, s, torch.ones(1, device="cuda"), orig_dtype=torch.float32
-                    ).dequantize()
-                    * g[:, None]
-                )
-                expected = (a.cpu() @ module.weight.dequantize(torch.float32).T).to(
-                    x.dtype
-                ) + module.bias
+                oracle = nvfp4_activation_oracle(value, module.weight)
+                expected = oracle.to(x.dtype) + module.bias
             else:
                 expected = F.linear(value, module.weight.dequantize(), module.bias)
             torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.03)
