@@ -6,7 +6,10 @@ import os
 
 import torch
 import torch.nn.functional as F
-from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+from executorch.backends.cuda.nvfp4_tensor import (
+    CudaNVFP4Tensor,
+    nvfp4_quantize_activation_reference,
+)
 from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
 
 EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
@@ -123,6 +126,52 @@ def dynamic_rows(mode, tensor, upper):
     return mode.from_tensor(tensor, symbolic_context=context)
 
 
+def folded_activations(x, static=None):
+    """A fake-quantized reference's BF16 activations, ``e2m1 * fl(block scale
+    / gs)`` rounded once, from the torch reference quantizer's codes and block
+    scales."""
+    q, s, _ = nvfp4_quantize_activation_reference(x, static)
+    if static is None:
+        amax = x.float().abs().amax(1, keepdim=True).clamp(1e-12)
+        gs = (torch.ones_like(amax) / amax) * 2688.0
+    else:
+        gs = torch.ones_like(x[:, :1], dtype=torch.float32) / static.reshape(1, 1)
+    one = torch.ones(1, device=x.device)
+    unit = torch.full_like(s, 0x38)
+    e2m1 = CudaNVFP4Tensor(q, unit, one, orig_dtype=torch.float32).dequantize()
+    block = s.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
+    return (e2m1 * (block / gs)).to(torch.bfloat16)
+
+
+def single_product_case(rows, device="cuda"):
+    """One nonzero product: activation 0.03125 in a K16 block of maximum 0.625
+    and a row of maximum 1 (dynamic gs 2688, block scale 288, E2M1 0.5),
+    against weight 3. The fake-quantized activation is BF16(0.5 * fl(288 /
+    2688)) = 0.053466796875 and the product rounds to BF16 0.16015625;
+    scaling 0.5 * 288 * 3 by the row's 1 / 2688 after the dot gives
+    0.1611328125 instead."""
+    x = torch.zeros(rows, 256, device=device, dtype=torch.bfloat16)
+    x[:, 0], x[:, 16], x[:, 17] = 1.0, 0.625, 0.03125
+    q = torch.zeros(4, 128, device=device, dtype=torch.uint8)
+    q[0, 8] = 0x50  # E2M1 3 at column 17
+    s = torch.full((4, 16), 0x38, device=device, dtype=torch.uint8)
+    return CudaNVFP4Tensor(q, s, torch.ones(1, device=device)), x, 0.16015625
+
+
+def overflow_case(rows, device="cuda"):
+    """All-ones activations (dynamic gs 2688, block scale 448, E2M1 6: the
+    fake-quantized value is 1) against weights decoding to 2**112 (E2M1 6,
+    block scale 448, global scale 2688 * 2**-112): the dot is 256 * 2**112 =
+    2**120. Accumulating the unscaled activations (2688) first would reach
+    2688 * 2**120, past FP32's range."""
+    x = torch.ones(rows, 256, device=device, dtype=torch.bfloat16)
+    q = torch.full((4, 128), 0x77, device=device, dtype=torch.uint8)
+    s = torch.full((4, 16), 0x7E, device=device, dtype=torch.uint8)
+    gs = torch.tensor([2688 * 2.0**-112], device=device)
+    w = CudaNVFP4Tensor(q, s, torch.ones_like(gs) / gs, global_scale=gs)
+    return w, x, 2.0**120
+
+
 class PackedLinear(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -134,3 +183,50 @@ class PackedLinear(torch.nn.Module):
 
     def forward(self, x):
         return F.linear(x, self.weight, self.bias)
+
+
+def unaligned(q):
+    """``q`` copied to storage offset 1: without native FP4, decode then takes
+    the quantize-dequantize GEMV instead of the dp4a GEMV, which reads
+    4-byte aligned weights and scales its exact block products after the
+    dot."""
+    view = torch.empty(q.numel() + 1, dtype=q.dtype, device=q.device)[1:]
+    view = view.view(q.shape)
+    view.copy_(q)
+    return view
+
+
+def nvfp4_activation_oracle(x, w, static=None, decode=False):
+    """``x @ w.T`` in FP64, before the output rounding, as an NVFP4-activation
+    op computes it on this GPU. With native FP4, and on the dp4a decode GEMV,
+    the quantizer's E2M1 x E4M3 activations times the row global scale; every
+    other emulated route (tile, small-M buckets, dequant + matmul, the
+    dequantizing GEMV) consumes a fake-quantized reference's BF16 activations,
+    the row global scale folded in, times ``dequantize()``'s BF16 weights.
+    ``decode``: the linear runs ``nvfp4_nvfp4_decode`` (on 4-byte aligned
+    weights)."""
+    import importlib.util
+
+    from executorch.backends.cuda.nvfp4_tensor import (
+        nvfp4_folded_activation_reference,
+        nvfp4_quantize_activation_reference,
+    )
+    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+        _has_native_fp4_conversion,
+    )
+
+    dp4a = (
+        decode
+        and torch.version.hip is None
+        and importlib.util.find_spec(
+            "executorch.backends.cuda.triton.kernels.nvfp4_dp4a_gemv"
+        )
+        is not None
+    )
+    if _has_native_fp4_conversion() or dp4a:
+        q, s, g = nvfp4_quantize_activation_reference(x, static)
+        one = torch.ones(1, dtype=torch.float32, device=x.device)
+        codes = CudaNVFP4Tensor(q, s, one, orig_dtype=torch.float64).dequantize()
+        return (codes * g.double().reshape(-1, 1)) @ w.dequantize(torch.float64).T
+    a = nvfp4_folded_activation_reference(x, static).double()
+    return a @ w.dequantize(torch.bfloat16).double().T
