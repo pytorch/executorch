@@ -7,10 +7,10 @@
 // Captured with Helion 6b842c2cd013672e56447bab25d709acee13ba68 and torch 2.15.0 on Apple M5 Max,
 // from these inputs (generate_cache_kernels.inputs):
 //   capture d16be90def3a4d12
-//   generator e437dab2c32f3979
+//   generator b04c02c970558fe2
 //   kernel gqa_attention_combine b4d586c9915572b6
 //   kernel q4kv_partial 1103992ee20f2fa0
-//   registry 959066d625693c9a
+//   registry 6a3e84c8eb002739
 //   target 9640a684c18e0eb8
 
 #include "MLXCacheKernels.h"

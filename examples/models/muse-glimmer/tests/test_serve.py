@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +21,7 @@ import pytest
 pytest.importorskip("pydantic", reason="requires llm_server serving dependencies")
 pytest.importorskip("jsonschema", reason="requires llm_server serving dependencies")
 pytest.importorskip("regex", reason="requires llm_server serving dependencies")
+pytest.importorskip("fastapi", reason="requires llm_server serving dependencies")
 
 from executorch.examples.llm_server.python import chat_template  # noqa: E402
 from executorch.examples.llm_server.python.errors import APIError  # noqa: E402
@@ -449,6 +451,7 @@ def test_build_app_uses_muse_glimmer_options(monkeypatch, preserve):
 
     assert captured["template_kwargs"] == {
         "preserve_tool_names": preserve,
+        "reasoning_efforts": ("low", "medium", "high"),
         "assistant_header": "<|start|>assistant",
         "strip_rendered_bos": True,
         "append_generation_prompt_after_tool_response": True,
@@ -1298,6 +1301,7 @@ def test_openrouter_reasoning_effort_reaches_template(control):
             )
         )
     )
+    assert template.seen["reasoning_effort"] == "low"
     assert template.seen["reasoning_strength"] == "low"
 
 

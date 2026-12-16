@@ -771,8 +771,9 @@ ggml_tensor* GraphBuilder::first_argmax(ggml_tensor* rows) {
 // The order of each row of `picked` [k, rows], picked in column order, by
 // value and then by column: I32 [k, rows]. Each value's rank counts the values
 // ahead of it, greater or equal on its left; -0 equals 0 and infinities equal
-// themselves. GPUs flush subnormal differences, so values closer than 2^-126
-// tie there.
+// themselves. CUDA builds with fast math, which flushes subnormal differences,
+// so values closer than 2^-126 may come out in any order there. Its F32
+// [k, k, rows] intermediates are 4 * k * k bytes a row each.
 ggml_tensor* GraphBuilder::select_order(ggml_tensor* picked) {
   ggml_context* ctx = instance_.context.get();
   const int64_t k = picked->ne[0];
@@ -869,8 +870,9 @@ void GraphBuilder::lower_topk(const Node& node) {
   // exact_topk_for_testing takes the exact order instead.
   // The values are a view, not a reshape: ggml-cuda reads past the graph's
   // last node looking for the routing graph's reshape and sum after it.
+  // Columns are sorted in F32, which holds them exactly up to 2^24.
   const bool select = largest && !exact_topk_ && width >= kSelectTopkWidth &&
-      k <= kSelectTopkMaxK;
+      width <= kExactF32Integer && k <= kSelectTopkMaxK;
   if (ggml_tensor* probs = largest && !exact_topk_ && !select
           ? softmax_rows(tensor_arg_id(node, "self", 0))
           : nullptr) {
@@ -897,11 +899,14 @@ void GraphBuilder::lower_topk(const Node& node) {
   if (select) {
     // A wide row selects its largest k with ggml_top_k, as the reference
     // runtime's samplers and selectors do, then sorts only those k: an
-    // argsort of the whole row is slower, and ggml-hip runs it on the CPU.
-    // The k come out by value, ties by column: ggml_top_k keeps the lowest
-    // columns of a tied k-th value (on CUDA and HIP, 0 ranks above -0 there),
-    // and select_order breaks the ties within. A row holding NaN keeps an
-    // unspecified k in an unspecified order.
+    // argsort of the whole row is slower, and ggml-hip runs it on the CPU
+    // once the row no longer fits in shared memory. The k come out by value,
+    // ties by column, select_order breaking the ties within. Which columns of
+    // a tied k-th value are kept is ggml_top_k's: the lowest in the vendored
+    // radix kernel of CUDA and HIP (0 ranks above -0 there), others in the
+    // CPU's partial sort. A ggml-cuda built with CCCL 3.4.3 or newer sends one
+    // or two rows to CUB's DeviceTopK, whose tied columns are unspecified. A
+    // row holding NaN keeps an unspecified k in an unspecified order.
     ggml_tensor* unordered = ggml_top_k(ctx, rows, static_cast<int>(k));
     ggml_tensor* columns = ggml_reshape_2d(
         ctx,

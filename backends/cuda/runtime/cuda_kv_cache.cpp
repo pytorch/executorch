@@ -23,6 +23,7 @@
 #include <executorch/backends/aoti/slim/c10/core/ScalarType.h>
 #include <executorch/backends/aoti/slim/core/slim_tensor.h>
 #include <executorch/backends/aoti/slim/factory/from_blob.h>
+#include <executorch/backends/aoti/utils.h>
 #include <executorch/backends/cuda/runtime/cuda_kv_pool.h>
 #include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/cuda/device_guard.h>
@@ -272,7 +273,7 @@ class CudaSequenceKVCache final : public cache::SequenceCache,
     ET_CHECK_OR_RETURN_ERROR(
         step.has_value(), InvalidArgument, "offgraph_kv: uncommittable step");
     cache::SequenceCache::commit(*step);
-    return pool_.mark_step_done();
+    return pool_.mark_step_done(pool_.stream());
   }
 
   OffGraphKVMetrics metrics() const override {
@@ -523,7 +524,7 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
     ET_CHECK_OR_RETURN_ERROR(
         !poisoned_ && (!dflash_block_size_ || pending_width_ == 0),
         InvalidState,
-        "offgraph_kv: uncommitted or failed draft co-batch; clear required");
+        "offgraph_kv: uncommitted step or failed cache operation; clear required");
     if (!validated_) {
       const Error valid = pool_.validate();
       if (valid != Error::Ok) {
@@ -613,13 +614,13 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
         write_length > 0, InvalidArgument, "write length must be positive");
     ET_CHECK_OK_OR_RETURN_ERROR(error_);
     if (!dflash_block_size_) {
-      return pool_.mark_step_done();
+      return pool_.mark_step_done(pool_.stream());
     }
     if (poisoned_ || pending_width_ == 0 || write_length != pending_width_) {
       poisoned_ = true;
       return Error::InvalidState;
     }
-    const Error marked = pool_.mark_step_done();
+    const Error marked = pool_.mark_step_done(pool_.stream());
     const Error fenced = marked == Error::Ok ? pool_.synchronize() : marked;
     if (fenced != Error::Ok) {
       poisoned_ = true;
@@ -885,25 +886,35 @@ class CudaCellCache final : public cache::CellCache, public CudaKVCache {
 // Batched-sequence layout: every sequence keeps a private history in its own
 // column of each layer's storage, as MLX's batched-sequence cache keeps one
 // buffer per sequence. A layer's storage is [rows, columns, H, D] (declared
-// [1, rows * columns, H, D]): row = the position, or position % rows on a ring
-// layer, so each sequence is contiguous by position and attention reads only
-// its own column, bounded by its own length. The last column is scratch,
+// [1, rows * declared_columns, H, D]): seq_info supplies the physical row
+// pitch in its fifth field. Row = the position, or position % rows on a ring
+// layer. Attention reads only its own column, bounded by its own length.
+// The last column is scratch,
 // written by static-width padding and never read.
 //
 // The neutral SequenceCache plans each sequence: admission against its
 // capacity, ring limits, and rewind floors. The pool owns the bytes; rows grow
 // together for every column. Before each forward, prepare_step writes each
-// token's column (seq_cols) and one (q_start, q_len, column, length) row per
+// token's column (seq_cols) and one
+// (q_start, q_len, column, length, physical_columns) row per
 // run of one sequence's query rows (seq_info) into buffers the program reads
 // at fixed addresses, so a captured CUDA graph serves any mix of sequences.
+// Owner columns grow on admission and reserve a final scratch column.
 //
 // A DFlash draft step declares, per owner, its new context then its block;
 // only the block is queried, it sees all of that owner's history, and it is
-// dropped again after the forward, as on the cell layout.
+// dropped again after the forward, as on the cell layout. Draft owner columns
+// grow on admission like any other. Admission is refused while a block is
+// claimed, by a prepared forward or one aborted until clear(), so a resize
+// never moves storage under a forward and only ever copies committed context.
 constexpr char kSeqColsFqn[] = "__et_offgraph_kv_seq_cols";
 constexpr char kSeqInfoFqn[] = "__et_offgraph_kv_seq_info";
 constexpr size_t kSeqColsBuffer = 0;
 constexpr size_t kSeqInfoBuffer = 1;
+constexpr int kSequenceInfoFields = 5;
+
+// One owner column and the scratch column.
+constexpr int kInitialSequenceColumns = 2;
 
 class CudaBatchedSequenceCache final : public cache::Cache,
                                        public cache::BatchControl,
@@ -912,23 +923,27 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   CudaBatchedSequenceCache(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg,
-      const std::vector<RowStorage>& rows)
+      const std::vector<RowStorage>& rows,
+      int declared_capacity)
       : geometry_(geometry),
         cfg_(cfg),
         max_seqs_(*cfg.max_seqs),
-        columns_(*cfg.max_seqs + 1),
         max_write_(*cfg.max_write),
         max_segments_(batched_sequence_max_segments(*cfg.max_seqs)),
         dflash_block_size_(geometry.dflash_block_size),
+        columns_(kInitialSequenceColumns),
         pool_(
-            pool_layers(geometry, cfg, rows),
+            pool_layers(geometry, cfg, rows, declared_capacity),
             {{kSeqColsFqn, slimc10::ScalarType::Long, {*cfg.max_write}},
              {kSeqInfoFqn,
               slimc10::ScalarType::Int,
-              {batched_sequence_max_segments(*cfg.max_seqs), 4}}},
-            static_cast<int64_t>(cfg.initial_capacity) * (*cfg.max_seqs + 1)) {
+              {batched_sequence_max_segments(*cfg.max_seqs),
+               kSequenceInfoFields}}},
+            static_cast<int64_t>(cfg.initial_capacity) * (*cfg.max_seqs + 1),
+            *cfg.max_seqs + 1,
+            kInitialSequenceColumns) {
     for (const cache::LayerGeometry& layer : geometry.layers) {
-      layer_rows_.push_back(rows_of(layer, cfg));
+      layer_rows_.push_back(rows_of(layer, cfg.capacity, max_write_));
     }
   }
 
@@ -956,7 +971,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   // nor invalidates captured graphs.
   void clear() override {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (dflash_block_size_ && pool_.allocated()) {
+    if (pool_.allocated()) {
       // A failed forward can be abandoned by a different host thread. Fence
       // the originating stream before reusing its sequence columns.
       if (pool_.synchronize(/*all_streams=*/true) != Error::Ok) {
@@ -968,19 +983,24 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     }
     seqs_.clear();
     step_seq_ids_.clear();
+    pending_target_steps_.clear();
     pending_owners_.clear();
     poisoned_ = false;
+    inflight_width_ = 0;
+    last_activity_ = std::chrono::steady_clock::now();
   }
 
   bool declare_step(const std::vector<int32_t>& seq_ids) override {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (seq_ids.empty() || seq_ids.size() > static_cast<size_t>(max_write_)) {
+    if (poisoned_ || inflight_width_ || seq_ids.empty() ||
+        seq_ids.size() > static_cast<size_t>(max_write_)) {
       return false;
     }
     std::map<int32_t, int> counts;
     int runs = 0;
     for (size_t i = 0; i < seq_ids.size(); ++i) {
-      if (seqs_.count(seq_ids[i]) == 0) {
+      const auto owner = seqs_.find(seq_ids[i]);
+      if (owner == seqs_.end() || owner->second.invalid) {
         return false;
       }
       ++counts[seq_ids[i]];
@@ -1011,13 +1031,29 @@ class CudaBatchedSequenceCache final : public cache::Cache,
 
   std::optional<int32_t> seq_new() override {
     std::lock_guard<std::mutex> guard(mutex_);
-    const auto column = free_column();
-    if (!column) {
+    const auto id = free_sequence_id();
+    // A pending draft block, even of an aborted forward, is still claimed.
+    if (!id || poisoned_ || inflight_width_ || !pending_owners_.empty()) {
       return std::nullopt;
     }
-    seqs_.emplace(
-        *column, Sequence{*column, cache::SequenceCache(geometry_, cfg_)});
-    return *column;
+    // ensure_columns() gives the new owner a free physical column.
+    seqs_.emplace(*id, Sequence{-1, cache::SequenceCache(geometry_, cfg_)});
+    bool admitted = false;
+    aoti::ScopeGuard rollback([&]() noexcept {
+      if (!admitted) {
+        seqs_.erase(*id);
+      }
+    });
+    const Error resized = ensure_columns(cudaStreamPerThread);
+    if (resized != Error::Ok) {
+      if (resized == Error::InvalidState) {
+        poisoned_ = true;
+      }
+      return std::nullopt;
+    }
+    admitted = true;
+    last_activity_ = std::chrono::steady_clock::now();
+    return *id;
   }
 
   // Copies the retained prefix into a free column: a sequence's history is
@@ -1026,8 +1062,10 @@ class CudaBatchedSequenceCache final : public cache::Cache,
       override {
     std::lock_guard<std::mutex> guard(mutex_);
     const auto source = seqs_.find(src);
-    const auto column = free_column();
-    if (source == seqs_.end() || !column || !pool_.allocated()) {
+    const auto id = free_sequence_id();
+    if (source == seqs_.end() || source->second.invalid || !id ||
+        !pool_.allocated() || poisoned_ || inflight_width_ ||
+        !pending_owners_.empty()) {
       return std::nullopt;
     }
     // The copies below run on this thread's stream, which may not be the
@@ -1040,24 +1078,65 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     const int length = source->second.plan.length();
     const int keep = std::min(upto.value_or(length), length);
     cache::SequenceCache plan(source->second.plan);
-    if (keep <= 0 || !plan.rewind(keep) ||
-        copy_column(source->second.column, *column, keep) != Error::Ok ||
-        pool_.mark_step_done() != Error::Ok) {
+    if (keep <= 0 || !plan.rewind(keep)) {
       return std::nullopt;
     }
-    seqs_.emplace(*column, Sequence{*column, std::move(plan)});
-    return *column;
+    seqs_.emplace(*id, Sequence{-1, std::move(plan)});
+    bool admitted = false;
+    aoti::ScopeGuard rollback([&]() noexcept {
+      if (!admitted) {
+        seqs_.erase(*id);
+      }
+    });
+    const Error resized = ensure_columns(cudaStreamPerThread);
+    if (resized != Error::Ok) {
+      if (resized == Error::InvalidState) {
+        poisoned_ = true;
+      }
+      return std::nullopt;
+    }
+    const cudaStream_t stream = cudaStreamPerThread;
+    if (copy_column(
+            source->second.column, seqs_.at(*id).column, keep, stream) !=
+            Error::Ok ||
+        pool_.mark_step_done(stream) != Error::Ok) {
+      // A failed copy must finish before its column can be reused.
+      if (pool_.synchronize(/*all_streams=*/true) != Error::Ok) {
+        poisoned_ = true;
+      }
+      return std::nullopt;
+    }
+    admitted = true;
+    last_activity_ = std::chrono::steady_clock::now();
+    return *id;
   }
 
   bool seq_rm(int32_t seq_id) override {
     std::lock_guard<std::mutex> guard(mutex_);
-    return seqs_.erase(seq_id) > 0;
+    if (inflight_width_) {
+      return false;
+    }
+    if (std::find(step_seq_ids_.begin(), step_seq_ids_.end(), seq_id) !=
+        step_seq_ids_.end()) {
+      step_seq_ids_.clear();
+    }
+    // Logical removal does not free storage; verbs run between forwards.
+    const bool removed = seqs_.erase(seq_id) > 0;
+    if (removed) {
+      last_activity_ = std::chrono::steady_clock::now();
+    }
+    return removed;
   }
 
   bool rewind(int32_t seq_id, int position) override {
     std::lock_guard<std::mutex> guard(mutex_);
     const auto it = seqs_.find(seq_id);
-    return it != seqs_.end() && it->second.plan.rewind(position);
+    const bool rewound = !poisoned_ && !inflight_width_ && it != seqs_.end() &&
+        !it->second.invalid && it->second.plan.rewind(position);
+    if (rewound) {
+      last_activity_ = std::chrono::steady_clock::now();
+    }
+    return rewound;
   }
 
   int pos(int32_t seq_id) const override {
@@ -1101,7 +1180,11 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     ET_CHECK_OR_RETURN_ERROR(
         !poisoned_ && (!dflash_block_size_ || pending_owners_.empty()),
         InvalidState,
-        "offgraph_kv: uncommitted or failed draft co-batch; clear required");
+        "offgraph_kv: uncommitted step or failed cache operation; clear required");
+    ET_CHECK_OR_RETURN_ERROR(
+        !inflight_width_,
+        InvalidState,
+        "offgraph_kv: a forward is still prepared");
     if (!validated_) {
       const Error valid = pool_.validate();
       if (valid != Error::Ok) {
@@ -1145,27 +1228,61 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     for (const Run& run : runs) {
       ends[run.seq_id] += run.length;
     }
+    std::vector<std::pair<int32_t, cache::SeqStepPlan>> plans;
+    plans.reserve(ends.size());
     for (const auto& [seq_id, end] : ends) {
+      const auto& owner = seqs_.at(seq_id);
+      const auto step =
+          owner.plan.plan(0, owner.plan.length(), end - owner.plan.length());
+      ET_CHECK_OR_RETURN_ERROR(
+          step.has_value(), InvalidArgument, "offgraph_kv: uncommittable step");
+      plans.emplace_back(seq_id, *step);
       required = std::max<int64_t>(required, end);
     }
-    ET_CHECK_OK_OR_RETURN_ERROR(pool_.prepare(
+    if (dflash_block_size_) {
+      pending_owners_.reserve(plans.size());
+    }
+    ET_CHECK_OR_RETURN_ERROR(
+        static_cast<int>(seqs_.size()) < columns_,
+        InvalidState,
+        "offgraph_kv: admission must provide every owner a column");
+    bool prepared = false;
+    aoti::ScopeGuard fence_failed_prepare([&]() noexcept {
+      if (!prepared && pool_.synchronize(/*all_streams=*/true) != Error::Ok) {
+        poisoned_ = true;
+      }
+    });
+    // First allocation may fall back to the width needed by live owners and
+    // scratch.
+    int min_columns = 0;
+    for (const auto& [seq_id, sequence] : seqs_) {
+      min_columns = std::max(min_columns, sequence.column + 2);
+    }
+    const Error pooled = pool_.prepare(
         std::min<int64_t>(required, cfg_.capacity) * columns_,
         live * columns_,
-        stream));
+        stream,
+        min_columns);
+    columns_ = pool_.columns();
+    ET_CHECK_OK_OR_RETURN_ERROR(pooled);
 
     ET_CHECK_OK_OR_RETURN_ERROR(reserve_staging(
         static_cast<size_t>(max_write_) * sizeof(int64_t) +
-        static_cast<size_t>(max_segments_) * 4 * sizeof(int32_t)));
+        static_cast<size_t>(max_segments_) * kSequenceInfoFields *
+            sizeof(int32_t)));
     auto* cols = reinterpret_cast<int64_t*>(staging_);
     auto* info = reinterpret_cast<int32_t*>(cols + max_write_);
-    std::fill(cols, cols + write_length, static_cast<int64_t>(max_seqs_));
-    std::fill(info, info + max_segments_ * 4, 0);
+    std::fill(cols, cols + write_length, static_cast<int64_t>(columns_ - 1));
+    std::fill(info, info + max_segments_ * kSequenceInfoFields, 0);
+    for (int index = 0; index < max_segments_; ++index) {
+      info[index * kSequenceInfoFields + 4] = columns_;
+    }
     int q_start = 0;
     for (size_t index = 0; index < runs.size(); ++index) {
       const Run& run = runs[index];
       const int column = seqs_.at(run.seq_id).column;
       std::fill(cols + run.start, cols + run.start + run.length, column);
-      int32_t* row = info + index * 4;
+      int32_t* row = info + index * kSequenceInfoFields;
       const int end = next[run.seq_id] + run.length;
       next[run.seq_id] = end;
       // A draft queries only each owner's block, packed owner by owner.
@@ -1181,19 +1298,20 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     ET_CHECK_OK_OR_RETURN_ERROR(enqueued);
     ET_CHECK_OK_OR_RETURN_ERROR(fenced);
 
-    // The rows are claimed now, as the cell layout claims its cells; the
-    // forward only fills them.
-    for (const Run& run : runs) {
-      cache::SequenceCache& plan = seqs_.at(run.seq_id).plan;
-      const auto step = plan.plan(0, plan.length(), run.length);
-      ET_CHECK_OR_RETURN_ERROR(
-          step.has_value(), InvalidArgument, "offgraph_kv: uncommittable step");
-      plan.commit(*step);
-      if (dflash_block_size_) {
-        pending_owners_.push_back(run.seq_id);
+    if (dflash_block_size_) {
+      // Draft blocks remain claimed until commit drops them or clear resets
+      // the abandoned draft. Targets publish no frontier until commit.
+      for (const auto& [owner, plan] : plans) {
+        seqs_.at(owner).plan.commit(plan);
+        pending_owners_.push_back(owner);
       }
+    } else {
+      pending_target_steps_ = std::move(plans);
     }
     step_seq_ids_.clear();
+    inflight_width_ = write_length;
+    prepared = true;
+    last_activity_ = std::chrono::steady_clock::now();
     return Error::Ok;
   }
 
@@ -1201,12 +1319,25 @@ class CudaBatchedSequenceCache final : public cache::Cache,
     std::lock_guard<std::mutex> guard(mutex_);
     ET_CHECK_OR_RETURN_ERROR(
         write_length > 0, InvalidArgument, "write length must be positive");
+    ET_CHECK_OR_RETURN_ERROR(
+        inflight_width_,
+        InvalidState,
+        "offgraph_kv: no prepared forward to commit");
+    ET_CHECK_OR_RETURN_ERROR(
+        write_length == inflight_width_,
+        InvalidArgument,
+        "offgraph_kv: commit width must match the prepared forward");
     ET_CHECK_OK_OR_RETURN_ERROR(error_);
     ET_CHECK_OR_RETURN_ERROR(
         !poisoned_,
         InvalidState,
-        "offgraph_kv: uncommitted or failed draft co-batch; clear required");
-    ET_CHECK_OK_OR_RETURN_ERROR(pool_.mark_step_done());
+        "offgraph_kv: uncommitted step or failed cache operation; clear required");
+    ET_CHECK_OK_OR_RETURN_ERROR(pool_.mark_step_done(pool_.stream()));
+    for (const auto& [owner, plan] : pending_target_steps_) {
+      seqs_.at(owner).plan.commit(plan);
+    }
+    pending_target_steps_.clear();
+    inflight_width_ = 0;
     // A draft's block is scratch: the next draft rewrites it.
     for (const int32_t owner : pending_owners_) {
       const auto it = seqs_.find(owner);
@@ -1218,6 +1349,27 @@ class CudaBatchedSequenceCache final : public cache::Cache,
       }
     }
     pending_owners_.clear();
+    last_activity_ = std::chrono::steady_clock::now();
+    return Error::Ok;
+  }
+
+  Error abort_step() override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (!inflight_width_) {
+      return Error::Ok;
+    }
+    // Even the committed prefix is unsafe: a partial forward can overwrite
+    // retained rows of a wrapped ring. Keep other owners usable.
+    for (const auto& step : pending_target_steps_) {
+      seqs_.at(step.first).invalid = true;
+    }
+    pending_target_steps_.clear();
+    const Error error = pool_.synchronize(/*all_streams=*/true);
+    if (error != Error::Ok) {
+      poisoned_ = true;
+      return error;
+    }
+    inflight_width_ = 0;
     return Error::Ok;
   }
 
@@ -1233,7 +1385,80 @@ class CudaBatchedSequenceCache final : public cache::Cache,
         std::min<int64_t>(pool_.rows() / columns_, cfg_.capacity);
     metrics.growth_count = pool_.growth_count();
     metrics.allocated_bytes = pool_.allocated_bytes();
+    metrics.reserved_bytes = pool_.reserved_bytes();
+    metrics.peak_reserved_bytes = pool_.peak_reserved_bytes();
+    metrics.physical_columns = columns_;
+    metrics.declared_columns = max_seqs_ + 1;
+    metrics.live_sequences = seqs_.size();
+    metrics.column_resize_count = pool_.column_resize_count();
     return metrics;
+  }
+
+  CudaGraphMetrics graph_metrics(std::string_view method) const override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    return pool_.graph_metrics(method);
+  }
+
+  void set_max_growth_columns(int max_columns) override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    max_growth_columns_ = max_columns;
+  }
+
+  Error compact_columns(int spare_columns, std::chrono::milliseconds quiet_for)
+      override {
+    std::lock_guard<std::mutex> guard(mutex_);
+    ET_CHECK_OR_RETURN_ERROR(
+        !poisoned_ && !inflight_width_ && pending_owners_.empty(),
+        InvalidState,
+        "offgraph_kv: compact only between committed forwards");
+    ET_CHECK_OR_RETURN_ERROR(
+        spare_columns >= 0 && spare_columns <= max_seqs_,
+        InvalidArgument,
+        "offgraph_kv: invalid spare columns");
+    ET_CHECK_OR_RETURN_ERROR(
+        quiet_for.count() >= 0,
+        InvalidArgument,
+        "offgraph_kv: negative quiet interval");
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - last_activity_) < quiet_for) {
+      return Error::Ok;
+    }
+    const int live = static_cast<int>(seqs_.size());
+    const int target = static_cast<int>(std::min<int64_t>(
+        columns_,
+        std::min<int64_t>(
+            max_seqs_, std::max<int64_t>(1, live + int64_t{spare_columns})) +
+            1));
+    const auto device = CUDAGuard::create(pool_.device());
+    ET_CHECK_OK_OR_RETURN_ERROR(device.error());
+    const int old_columns = columns_;
+    // Compaction keeps the requested spare columns or fails; it never falls
+    // back to a narrower width.
+    const Error resized = resize_columns(target, target, cudaStreamPerThread);
+    last_activity_ = std::chrono::steady_clock::now();
+    if (resized != Error::Ok) {
+      if (resized == Error::InvalidState) {
+        poisoned_ = true;
+        return resized;
+      }
+      // A failed resize has freed and fenced any replacement storage it built.
+      pool_.trim_storage();
+      return resized;
+    }
+    if (columns_ < old_columns && pool_.allocated()) {
+      // The new mappings are committed. Fence old-buffer frees before giving
+      // unused storage back; never roll back into the retired addresses.
+      const Error fenced = pool_.synchronize(/*all_streams=*/false);
+      if (fenced != Error::Ok) {
+        poisoned_ = true;
+        return fenced;
+      }
+      // The storage pool holds only this cache's K/V, so everything unused
+      // goes back, including whatever earlier growth and failed attempts freed
+      // and no synchronization has returned yet.
+      pool_.trim_storage();
+    }
+    return Error::Ok;
   }
 
  protected:
@@ -1245,54 +1470,134 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   struct Sequence {
     int column;
     cache::SequenceCache plan;
+    bool invalid = false;
   };
 
   // A ring never needs more rows than a sequence can hold; it then never wraps.
-  static int64_t rows_of(
-      const cache::LayerGeometry& layer,
-      const cache::CacheConfig& cfg) {
+  static int64_t
+  rows_of(const cache::LayerGeometry& layer, int capacity, int max_write) {
     if (!is_ring(layer)) {
-      return cfg.capacity;
+      return capacity;
     }
     return std::min<int64_t>(
-        cfg.capacity,
-        static_cast<int64_t>(layer.policy.window) + *cfg.max_write - 1);
+        capacity, static_cast<int64_t>(layer.policy.window) + max_write - 1);
   }
 
   static std::vector<CudaKVPool::Layer> pool_layers(
       const cache::CacheGeometry& geometry,
       const cache::CacheConfig& cfg,
-      const std::vector<RowStorage>& rows) {
+      const std::vector<RowStorage>& rows,
+      int declared_capacity) {
+    const int64_t columns = *cfg.max_seqs + 1;
     std::vector<CudaKVPool::Layer> layers;
     for (size_t index = 0; index < geometry.layers.size(); ++index) {
       const cache::LayerGeometry& layer = geometry.layers[index];
       layers.push_back(CudaKVPool::Layer{
           layer.n_kv_heads,
           rows[index].width,
-          rows_of(layer, cfg) * (*cfg.max_seqs + 1),
-          // A ring cannot wrap before it holds all its rows, so until then it
-          // grows with the flat layers.
+          rows_of(layer, declared_capacity, *cfg.max_write) * columns,
+          // A ring cannot wrap before it holds all its rows, so until then
+          // it grows with the flat layers.
           /*growable=*/true,
-          rows[index].dtype});
+          rows[index].dtype,
+          rows_of(layer, cfg.capacity, *cfg.max_write)});
     }
     return layers;
   }
 
-  std::optional<int> free_column() const {
-    for (int column = 0; column < max_seqs_; ++column) {
-      if (seqs_.count(column) == 0) {
-        return column;
+  std::optional<int> free_sequence_id() const {
+    for (int id = 0; id < max_seqs_; ++id) {
+      if (seqs_.count(id) == 0) {
+        return id;
       }
     }
     return std::nullopt;
+  }
+
+  Error ensure_columns(cudaStream_t stream) {
+    const int live = static_cast<int>(seqs_.size());
+    int target = live + 1 <= columns_
+        ? columns_
+        : static_cast<int>(std::min<int64_t>(
+              max_seqs_ + 1LL,
+              std::max<int64_t>(live + 1LL, 2LL * (columns_ - 1) + 1)));
+    if (live + 1 > columns_) {
+      target = std::max(live + 1, std::min(target, max_growth_columns_));
+    }
+    // Under memory pressure, take the widest width that fits, down to the
+    // required one. A resize holds the old and new storage at once, so under
+    // steady pressure the width reached here is usually final. Spare columns
+    // avoid a failed attempt, a full KV copy and graph recapture on later
+    // admissions. Failed resizing leaves storage, mapping and bindings intact.
+    // Without growth nothing is copied, so every owner keeps its column.
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        resize_columns(target, target == columns_ ? target : live + 1, stream));
+    return Error::Ok;
+  }
+
+  // Resizes to `target` columns, or under memory pressure to the widest width
+  // down to min_target that fits. Owners are mapped below min_target - 1.
+  Error resize_columns(int target, int min_target, cudaStream_t stream) {
+    std::map<int32_t, int> next;
+    std::unordered_set<int> used;
+    for (const auto& [id, sequence] : seqs_) {
+      if (sequence.column < 0) {
+        continue;
+      }
+      // Every valid state maps owners below the current scratch column, in
+      // the grow, shrink and same-width paths alike.
+      ET_CHECK_OR_RETURN_ERROR(
+          sequence.column < columns_ - 1,
+          InvalidState,
+          "offgraph_kv: invalid physical owner mapping");
+      if (sequence.column < min_target - 1) {
+        ET_CHECK_OR_RETURN_ERROR(
+            used.insert(sequence.column).second,
+            InvalidState,
+            "offgraph_kv: invalid physical owner mapping");
+        next.emplace(id, sequence.column);
+      }
+    }
+    for (const auto& [id, sequence] : seqs_) {
+      if (next.count(id) != 0) {
+        continue;
+      }
+      int column = 0;
+      while (used.count(column) != 0) {
+        ++column;
+      }
+      ET_CHECK_OR_RETURN_ERROR(
+          column < min_target - 1,
+          InvalidState,
+          "offgraph_kv: missing physical column");
+      next.emplace(id, column);
+      used.insert(column);
+    }
+    if (target != columns_) {
+      std::vector<std::pair<int, int>> retained;
+      int live_rows = 0;
+      for (const auto& [id, sequence] : seqs_) {
+        if (sequence.column >= 0) {
+          retained.emplace_back(sequence.column, next.at(id));
+        }
+        live_rows = std::max(live_rows, sequence.plan.length());
+      }
+      ET_CHECK_OK_OR_RETURN_ERROR(pool_.resize_columns(
+          target, retained, live_rows, stream, min_target));
+      columns_ = pool_.columns();
+    }
+    for (auto& [id, sequence] : seqs_) {
+      sequence.column = next.at(id);
+    }
+    return Error::Ok;
   }
 
   // Copies rows [0, keep) of every flat layer, and a ring layer's whole ring,
   // from one column to another, ordered behind the previous step: the copies
   // run on this thread's stream, which may not be the stream that step wrote
   // on.
-  Error copy_column(int from, int to, int keep) {
-    ET_CHECK_OK_OR_RETURN_ERROR(pool_.follow_previous_step(pool_.stream()));
+  Error copy_column(int from, int to, int keep, cudaStream_t stream) {
+    ET_CHECK_OK_OR_RETURN_ERROR(pool_.follow_previous_step(stream));
     for (size_t index = 0; index < geometry_.layers.size(); ++index) {
       const cache::LayerGeometry& layer = geometry_.layers[index];
       const size_t slot = pool_.layer_row_bytes(index);
@@ -1311,12 +1616,12 @@ class CudaBatchedSequenceCache final : public cache::Cache,
             slot,
             static_cast<size_t>(rows),
             cudaMemcpyDeviceToDevice,
-            pool_.stream());
+            stream);
         if (error != cudaSuccess) {
           // Earlier layers may already have queued copies into the free
           // column. Fence them before a failed clone lets that column be
           // reused.
-          (void)pool_.synchronize();
+          (void)cudaStreamSynchronize(stream);
           ET_LOG(
               Error,
               "offgraph_kv: cannot copy a sequence's history: %s",
@@ -1335,7 +1640,8 @@ class CudaBatchedSequenceCache final : public cache::Cache,
           std::tuple{
               kSeqInfoBuffer,
               cols_bytes,
-              static_cast<size_t>(max_segments_) * 4 * sizeof(int32_t)}}) {
+              static_cast<size_t>(max_segments_) * kSequenceInfoFields *
+                  sizeof(int32_t)}}) {
       const cudaError_t error = cudaMemcpyAsync(
           pool_.side_buffer(index),
           staging_ + offset,
@@ -1409,26 +1715,54 @@ class CudaBatchedSequenceCache final : public cache::Cache,
   const cache::CacheGeometry geometry_;
   const cache::CacheConfig cfg_;
   const int max_seqs_;
-  const int columns_;
   const int max_write_;
   const int max_segments_;
   const std::optional<int> dflash_block_size_;
+  int columns_;
+  // set_max_growth_columns(): the widest physical width growth aims for.
+  int max_growth_columns_{std::numeric_limits<int>::max()};
+  int64_t inflight_width_{0};
+  std::chrono::steady_clock::time_point last_activity_ =
+      std::chrono::steady_clock::now();
   std::vector<int64_t> layer_rows_;
   CudaKVPool pool_;
   std::map<int32_t, Sequence> seqs_;
   std::vector<int32_t> step_seq_ids_;
+  std::vector<std::pair<int32_t, cache::SeqStepPlan>> pending_target_steps_;
   std::vector<int32_t> pending_owners_;
   uint8_t* staging_{nullptr};
   size_t staging_bytes_{0};
   cudaEvent_t staged_{nullptr};
   bool validated_{false};
-  // Set when a clear() fence fails; prepare/commit refuse until a later
-  // clear() fences cleanly.
+  // A failed device fence requires a successful clear().
   bool poisoned_{false};
   Error error_{Error::Ok};
 };
 
 } // namespace
+
+bool compact_idle_columns(
+    CudaKVCache& kv,
+    std::chrono::milliseconds quiet_for) {
+  const auto metrics = kv.metrics();
+  // Time controls when this runs, never which owners can be removed.
+  if (metrics.physical_columns <= 2 ||
+      4 * metrics.live_sequences + 1 >= metrics.physical_columns) {
+    return true;
+  }
+  const Error error =
+      kv.compact_columns(static_cast<int>(metrics.live_sequences), quiet_for);
+  if (error == Error::NotSupported) {
+    return true;
+  }
+  if (error != Error::Ok) {
+    ET_LOG(
+        Error,
+        "offgraph_kv: idle KV compaction failed (%d)",
+        static_cast<int>(error));
+  }
+  return error == Error::Ok;
+}
 
 std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
@@ -1499,6 +1833,14 @@ std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
 std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg) {
+  return make_cuda_batched_sequence_kv_cache_for_program(
+      geometry, cfg, cfg.capacity);
+}
+
+std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache_for_program(
+    const cache::CacheGeometry& geometry,
+    const cache::CacheConfig& cfg,
+    int declared_capacity) {
   const auto rows = storage_rows(geometry, cfg);
   if (!rows) {
     return nullptr;
@@ -1508,19 +1850,19 @@ std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     ET_LOG(Error, "offgraph_kv: invalid cache geometry or config");
     return nullptr;
   }
-  // The storage is one column per sequence and the step buffers are declared
-  // [max_write] and [segments, 4]; all are fixed by the program.
-  if (!cfg.max_seqs || !cfg.max_write || *cfg.max_write > cfg.capacity ||
+  // The step width is for the whole batch, not for one sequence; even a
+  // single sequence can run a wider compiled method with padding.
+  if (!cfg.max_seqs || !cfg.max_write || *cfg.max_write > declared_capacity ||
+      cfg.capacity > declared_capacity ||
       (geometry.dflash_block_size &&
        (*geometry.dflash_block_size <= 0 ||
-        *geometry.dflash_block_size > *cfg.max_write))) {
-    ET_LOG(
-        Error,
-        "offgraph_kv: the batched-sequence layout requires max_seqs and "
-        "max_write");
+        *geometry.dflash_block_size > *cfg.max_write ||
+        *geometry.dflash_block_size > cfg.capacity))) {
+    ET_LOG(Error, "offgraph_kv: invalid batched-sequence layout");
     return nullptr;
   }
-  return std::make_shared<CudaBatchedSequenceCache>(geometry, cfg, *rows);
+  return std::make_shared<CudaBatchedSequenceCache>(
+      geometry, cfg, *rows, declared_capacity);
 }
 
 runtime::Error attach_offgraph_kv_cache(
@@ -1555,6 +1897,133 @@ runtime::Error attach_offgraph_kv_cache(
       kOffGraphKVStepWidthSpec);
   handle.kv_step_width = *step_width;
   return runtime::Error::Ok;
+}
+
+namespace {
+
+// Device memory held from the shared allocator pool, in chunks, so it can use
+// whatever that pool keeps idle as well as memory the driver still has.
+class SharedPoolHold {
+ public:
+  SharedPoolHold(int64_t bytes, int device) : device_(device) {
+    constexpr int64_t kChunk = int64_t{64} << 20;
+    using ::executorch::extension::cuda::CudaAllocator;
+    // Nothing after the first allocation may throw.
+    chunks_.reserve(static_cast<size_t>((bytes + kChunk - 1) / kChunk));
+    for (int64_t left = bytes; left > 0; left -= kChunk) {
+      auto chunk = CudaAllocator::allocate_async(
+          static_cast<size_t>(std::min(left, kChunk)),
+          index(),
+          cudaStreamPerThread);
+      if (!chunk.ok()) {
+        release();
+        ET_LOG(
+            Info,
+            "offgraph_kv: cannot hold %lld bytes for a paired admission; "
+            "a narrower width or a refusal handles it",
+            static_cast<long long>(bytes));
+        return;
+      }
+      chunks_.push_back(chunk.get());
+    }
+    held_ = cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess;
+    if (!held_) {
+      release();
+    }
+  }
+  SharedPoolHold(const SharedPoolHold&) = delete;
+  SharedPoolHold& operator=(const SharedPoolHold&) = delete;
+  ~SharedPoolHold() {
+    release();
+  }
+
+  bool held() const {
+    return held_;
+  }
+
+  // Frees the chunks and waits, so allocations on other streams can reuse
+  // them.
+  void release() {
+    for (void* chunk : chunks_) {
+      ::executorch::extension::cuda::CudaAllocator::deallocate_async(
+          chunk, index(), cudaStreamPerThread);
+    }
+    if (!chunks_.empty()) {
+      (void)cudaStreamSynchronize(cudaStreamPerThread);
+    }
+    chunks_.clear();
+    held_ = false;
+  }
+
+ private:
+  ::executorch::runtime::etensor::DeviceIndex index() const {
+    return static_cast<::executorch::runtime::etensor::DeviceIndex>(device_);
+  }
+
+  int device_;
+  std::vector<void*> chunks_;
+  bool held_{false};
+};
+
+} // namespace
+
+std::optional<int32_t> admit_first_of_pair(
+    const OffGraphKVMetrics& first,
+    const OffGraphKVMetrics& second,
+    const std::function<void(int)>& set_growth_limit,
+    const std::function<std::optional<int32_t>()>& admit) {
+  constexpr int kRequiredWidthOnly = 0;
+  if (first.allocated_bytes <= 0 || second.allocated_bytes <= 0 ||
+      first.physical_columns <= 0 || second.physical_columns <= 0) {
+    set_growth_limit(kRequiredWidthOnly);
+    return admit();
+  }
+  // Admitting one more owner than a cache holds needs it plus scratch.
+  const auto required = [](const OffGraphKVMetrics& metrics) {
+    return metrics.live_sequences + 2;
+  };
+  // An admission that fits needs no limit; one past the declared owners
+  // fails without growing.
+  if (required(first) <= first.physical_columns ||
+      required(first) > first.declared_columns) {
+    set_growth_limit(std::numeric_limits<int>::max());
+    return admit();
+  }
+  int device = 0;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return std::nullopt;
+  }
+  const int64_t spare = std::min(
+      first.declared_columns,
+      std::max(required(first), 2 * (first.physical_columns - 1) + 1));
+  const int64_t second_column =
+      second.allocated_bytes / second.physical_columns;
+  int64_t width = spare;
+  while (width >= required(first)) {
+    const int64_t bytes = second_column * width - first.allocated_bytes;
+    std::optional<SharedPoolHold> hold;
+    if (bytes > 0) {
+      hold.emplace(bytes, device);
+      if (!hold->held()) {
+        --width;
+        continue;
+      }
+    }
+    set_growth_limit(static_cast<int>(width));
+    std::optional<int32_t> admitted = admit();
+    hold.reset();
+    // Without held memory the admission already tried every narrower width.
+    if (admitted || bytes <= 0 || width == required(first)) {
+      return admitted;
+    }
+    // A smaller hold leaves the target more room: halve the distance to the
+    // required width.
+    width = required(first) + (width - required(first)) / 2;
+  }
+  // Not even the second cache's required width can be held: the pair does
+  // not fit.
+  return std::nullopt;
 }
 
 namespace {

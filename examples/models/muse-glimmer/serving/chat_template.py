@@ -20,6 +20,8 @@ from executorch.examples.llm_server.python.errors import APIError
 from .framing import body_spans, CONTROLS, recipient_bodies, wire_tool_name
 from .tool_parsers.atem import parameter_value_spans
 
+REASONING_EFFORTS = ("low", "medium", "high")
+
 
 def resolve_tool_result_names(messages):
     names = {}
@@ -120,7 +122,14 @@ def require_tokenizer_class(hf_tokenizer_path) -> None:
 class MuseGlimmerChatTemplate(ChatTemplate):
     format_tool_name = staticmethod(wire_tool_name)
 
-    def __init__(self, *args, preserve_tool_names: bool = False, **kwargs):
+    def __init__(
+        self,
+        *args,
+        preserve_tool_names: bool = False,
+        reasoning_efforts: tuple[str, ...] = REASONING_EFFORTS,
+        **kwargs,
+    ):
+        self.reasoning_efforts = reasoning_efforts
         if preserve_tool_names:
             self.format_tool_name = _preserved_tool_name
         hf_tokenizer_path = args[0] if args else kwargs.get("hf_tokenizer_path")
