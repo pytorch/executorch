@@ -853,6 +853,7 @@ def define_common_targets():
             "@EXECUTORCH_CLIENTS",
         ],
         deps = [
+            ":canonicalize_view_copy_permute_pass",
             ":channels_last_layout",
             ":permute_pass_utils",
             "//caffe2:torch",
