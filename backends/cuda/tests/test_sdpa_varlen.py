@@ -24,6 +24,7 @@ from executorch.backends.cuda.tests.triton_test_utils import (
 )
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     KV_FORMAT_BF16,
+    KV_FORMAT_NVFP4,
     KV_FORMAT_Q4_GS32_ZPF16,
     q4_gs32_zpf16_kv_dequantize_reference,
     q4_gs32_zpf16_kv_quantize_reference,
@@ -1164,15 +1165,16 @@ def _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows, tiles=None):
 
 
 class SdpaVarlenTileRoutingTest(unittest.TestCase):
-    def test_q4_generic_tiles(self):
+    def test_packed_generic_tiles(self):
         generic_tiles = sdpa_varlen_module._generic_tiles
         wide, narrow = (256, 32, 8, 1), (64, 64, 4, 2)
         d256 = (64, 32, 4, 2)
-        for hip, q4 in ((None, (wide, narrow)), ("7.2", (narrow,))):
+        for hip, packed in ((None, (wide, narrow)), ("7.2", (narrow,))):
             with self.subTest(hip=hip), mock.patch.object(torch.version, "hip", hip):
-                for d in (32, 64, 128):
-                    self.assertEqual(generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, d), q4)
-                self.assertEqual(generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, 256), (d256,))
+                for kv_format in (KV_FORMAT_Q4_GS32_ZPF16, KV_FORMAT_NVFP4):
+                    for d in (32, 64, 128):
+                        self.assertEqual(generic_tiles(kv_format, d), packed)
+                    self.assertEqual(generic_tiles(kv_format, 256), (d256,))
                 self.assertEqual(generic_tiles(KV_FORMAT_BF16, 128), (narrow,))
                 self.assertEqual(
                     generic_tiles(KV_FORMAT_BF16, 128, True), (narrow, d256)

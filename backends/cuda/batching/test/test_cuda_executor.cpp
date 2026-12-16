@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -282,6 +283,10 @@ class CudaExecutorTest : public ::testing::TestWithParam<const char*> {
   std::vector<Case> cases_;
 };
 
+// The budgets of a shared pool of cells, which only the toy programs in the
+// cell layout have.
+class CudaExecutorCellTest : public CudaExecutorTest {};
+
 } // namespace
 
 TEST_P(CudaExecutorTest, ConcurrentGenerationsMatchEagerGreedy) {
@@ -490,7 +495,7 @@ TEST_P(CudaExecutorTest, PrefixCacheResumesFromACapturedPrompt) {
   EXPECT_EQ(runner.metrics().steps_failed, 0u);
 }
 
-TEST_P(CudaExecutorTest, RefusesLimitsThePoolCannotHold) {
+TEST_P(CudaExecutorCellTest, RefusesLimitsThePoolCannotHold) {
   // 8 sessions of the full 64-token context need 512 cells; the program has
   // 256.
   EXPECT_EQ(
@@ -649,7 +654,7 @@ INSTANTIATE_TEST_SUITE_P(
     CudaExecutorSequenceTest,
     ::testing::Values("sequence"));
 
-TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
+TEST_P(CudaExecutorCellTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
   const std::vector<std::pair<int, int>> limits = {
       {1, kMaxContext}, {4, 63}, {8, 31}};
   for (const auto& [sessions, expected_budget] : limits) {
@@ -672,7 +677,7 @@ TEST_P(CudaExecutorTest, ConfigAutoBudgetRespectsContextAndPaddingCell) {
   }
 }
 
-TEST_P(CudaExecutorTest, ConfiguredBudgetsMatchEagerGreedy) {
+TEST_P(CudaExecutorCellTest, ConfiguredBudgetsMatchEagerGreedy) {
   ASSERT_EQ(cases_.size(), 4u);
   for (const int token_budget : {0, 32}) {
     SCOPED_TRACE(token_budget);
@@ -703,7 +708,7 @@ TEST_P(CudaExecutorTest, ConfiguredBudgetsMatchEagerGreedy) {
   }
 }
 
-TEST_P(CudaExecutorTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
+TEST_P(CudaExecutorCellTest, ConfigRefusesOvercommitAndLegacyZeroBudget) {
   cb::CudaExecutorConfig config;
   config.model_path = dir_ + "/model.pte";
   config.data_files = {dir_ + "/aoti_cuda_blob.ptd"};
@@ -733,17 +738,25 @@ TEST_P(CudaExecutorTest, KVStorageMustMatchTheProgram) {
   config.max_sessions = 4;
   config.initial_capacity = 16;
   config.options.cuda_graph_for_static_methods = false;
-  // The toy stores floating K/V on its full-history and its windowed layer.
+  // The toy stores floating K/V on its windowed layer, and on its
+  // full-history one unless that stores NVFP4.
+  const bool nvfp4 = std::string(GetParam()) == "nvfp4";
+  const KVStorage held = nvfp4 ? KVStorage::NVFP4 : KVStorage::FP32;
+  const std::string held_name = nvfp4 ? "nvfp4" : "fp32";
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
-  config.kv_storage = KVStorage::FP32;
+  config.kv_storage = held;
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
-  const std::pair<KVStorage, const char*> refused[] = {
-      {KVStorage::Q4_GS32_ZPF16,
-       "asks layer 0 for q4_gs32_zpf16 storage, but the program stores fp32"},
-      {KVStorage::Q4_1,
-       "asks layer 0 for q4_1 storage, but the program stores fp32"},
-  };
-  for (const auto& [storage, message] : refused) {
+  for (const auto& [storage, name] :
+       std::initializer_list<std::pair<KVStorage, const char*>>{
+           {KVStorage::FP32, "fp32"},
+           {KVStorage::Q4_GS32_ZPF16, "q4_gs32_zpf16"},
+           {KVStorage::Q4_1, "q4_1"},
+           {KVStorage::NVFP4, "nvfp4"}}) {
+    if (storage == held) {
+      continue;
+    }
+    const std::string message = std::string("asks layer 0 for ") + name +
+        " storage, but the program stores " + held_name;
     SCOPED_TRACE(message);
     config.kv_storage = storage;
     ::testing::internal::CaptureStderr();
@@ -754,15 +767,25 @@ TEST_P(CudaExecutorTest, KVStorageMustMatchTheProgram) {
     EXPECT_NE(log.find(message), std::string::npos) << log;
 #endif
   }
-  // FP32 layers ignore kv_quant_impl.
+  // FP32 layers ignore kv_quant_impl; the CUDA cache stores quantized layers
+  // packed and refuses to emulate them.
   config.kv_storage.reset();
   config.kv_quant_impl = KVQuantImpl::Emulated;
+  if (nvfp4) {
+    EXPECT_NE(cb::CudaExecutor::create(config).error(), Error::Ok);
+    return;
+  }
   EXPECT_EQ(cb::CudaExecutor::create(config).error(), Error::Ok);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorTest,
+    ::testing::Values("dense", "sparse", "device_sampling", "nvfp4"));
+
+INSTANTIATE_TEST_SUITE_P(
+    Toy,
+    CudaExecutorCellTest,
     ::testing::Values("dense", "sparse", "device_sampling"));
 
 INSTANTIATE_TEST_SUITE_P(

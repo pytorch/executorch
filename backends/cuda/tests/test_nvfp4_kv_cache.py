@@ -576,5 +576,16 @@ class TestLowerNVFP4KVWrite(unittest.TestCase):
                 self.assertEqual(len(mutated), 4)
 
 
+class TestLowerNVFP4KVWriteWithoutTheOp(unittest.TestCase):
+    def test_program_without_the_op_passes_through(self):
+        """Under lazy imports nothing may have registered the op when the pass
+        runs on a program that does not use it."""
+        from executorch.backends.cuda.passes.lower_nvfp4_kv import LowerNVFP4KVWritePass
+
+        ep = torch.export.export(torch.nn.Linear(4, 4), (torch.randn(2, 4),))
+        with mock.patch.object(torch.ops, "triton", object()):
+            self.assertIs(LowerNVFP4KVWritePass()(ep), ep)
+
+
 if __name__ == "__main__":
     unittest.main()
