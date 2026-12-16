@@ -27,8 +27,8 @@ from executorch.backends.nxp.tests.use_qat import *  # noqa F403
 from executorch.examples.nxp.models.mobilenet_v3 import MobileNetV3
 
 BOUNDS_MSE = {
-    "PTQ": {"channels-last": 1.1e-02, "channels-first": 1.1e-02},
-    "QAT": {"channels-last": 6e-03, "channels-first": 4e-02},
+    "PTQ": {"channels-last": 1.6e-02, "channels-first": 1.7e-02},
+    "QAT": {"channels-last": 2.1e-02, "channels-first": 4e-02},
 }
 
 

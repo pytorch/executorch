@@ -193,6 +193,10 @@ class StaticDivModel(torch.nn.Module):
 
 class TestConvertDivToMul:
 
+    @pytest.mark.xfail(
+        reason="Quantization of general shape constant input for mul.Tensor not supported",
+        strict=True,
+    )
     @pytest.mark.parametrize(
         "input_shape",
         [

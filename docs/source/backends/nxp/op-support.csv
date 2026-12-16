@@ -29,7 +29,7 @@ aten.maximum.default,int8,static int8,
 aten.mean.dim,int8,static int8,"4D tensor only"
 aten.minimum.default,int8,static int8,
 aten.mm.default,int8,static int8,"2D tensor only"
-aten.mul.Tensor,int8,static int8,
+aten.mul.Tensor,int8,static int8,"One input is quantized symmetrically with zero point 0"
 aten.neg.default,int8,static int8,
 aten.pad.default,int8,static int8,"Only reflect mode supported for torch.nn.functional.pad. Constant mode converted by aten.constant_pad_nd.default"
 aten.permute_copy.default,int8,static int8,"Only specific transpositions supported, see backends/nxp/backend/ir/converter/node_converters/ops_converters/permute_copy_converter.py"
