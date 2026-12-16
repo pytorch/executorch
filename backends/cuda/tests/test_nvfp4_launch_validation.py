@@ -23,7 +23,13 @@ def test_activation_rejects_partial_k16_group(k):
 
 
 @pytest.mark.parametrize(
-    "op", [kernels.nvfp4_nvfp4_gemm, kernels.nvfp4_bf16_gemm, kernels.nvfp4_bf16_decode]
+    "op",
+    [
+        kernels.nvfp4_nvfp4_gemm,
+        kernels.nvfp4_nvfp4_decode,
+        kernels.nvfp4_bf16_gemm,
+        kernels.nvfp4_bf16_decode,
+    ],
 )
 @pytest.mark.parametrize(
     "invalid",
@@ -255,6 +261,26 @@ def test_dynamic_m_bound_reaches_the_autotuned_launch(op, launch, upper):
     assert launched.call_args.args[4] == upper
 
 
+@pytest.mark.parametrize("upper", [None, 64])
+def test_dynamic_m_bound_reaches_the_dp4a_launch(upper):
+    from executorch.backends.cuda.triton.kernels import nvfp4_dp4a_gemv
+
+    mode, x, weight = symbolic_operands(upper)
+    with mode, mock.patch.object(
+        kernels, "_has_native_fp4_conversion", return_value=False
+    ), mock.patch.object(torch.version, "hip", None), mock.patch.object(
+        nvfp4_dp4a_gemv,
+        "launch_dp4a",
+        side_effect=lambda x, q, *args, **kwargs: x.new_empty((x.shape[0], q.shape[0])),
+    ) as launched:
+        if upper is None:
+            with pytest.raises(ValueError, match="65535 rows"):
+                kernels.nvfp4_nvfp4_decode(x, *weight)
+            return
+        kernels.nvfp4_nvfp4_decode(x, *weight)
+    assert launched.call_args.args[5] == upper
+
+
 def test_gemv_rejects_more_rows_than_grid_axis_1():
     x = torch.empty((65536, 64), dtype=torch.bfloat16)
     q = torch.empty((3, 32), dtype=torch.uint8)
@@ -265,6 +291,7 @@ def test_gemv_rejects_more_rows_than_grid_axis_1():
 
 @pytest.mark.parametrize("decode", [False, True])
 def test_nvfp4_ops_emulate_with_folded_qdq_activations_without_native_fp4(decode):
+    # Decode takes quantize-dequantize + GEMV where dp4a cannot run (ROCm).
     x = torch.empty((2, 64), dtype=torch.float32)
     q = torch.empty((3, 32), dtype=torch.uint8)
     s = torch.empty((3, 4), dtype=torch.uint8)
@@ -274,7 +301,7 @@ def test_nvfp4_ops_emulate_with_folded_qdq_activations_without_native_fp4(decode
     op = kernels.nvfp4_nvfp4_decode if decode else kernels.nvfp4_nvfp4_gemm
     with mock.patch.object(
         kernels, "_has_native_fp4_conversion", return_value=False
-    ), mock.patch.object(
+    ), mock.patch.object(torch.version, "hip", "6.2"), mock.patch.object(
         kernels, "_qdq_activation", return_value=(y, g)
     ) as qdq, mock.patch.object(
         kernels, launcher, return_value=torch.empty(2, 3)

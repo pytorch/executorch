@@ -19,6 +19,7 @@ from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
 )
 from executorch.backends.cuda.tests.nvfp4_test_utils import shards
 from executorch.backends.cuda.triton.kernels import (
+    nvfp4_dp4a_gemv,
     nvfp4_gated_gemm,
     nvfp4_output,
     nvfp4_quantized_gemm as kernels,
@@ -202,6 +203,7 @@ def test_same_precision_tuning_is_kept():
     assert {c.kwargs["HALF2"] for c in gemv} == {False, True}
     assert len(kernels._w4a16.configs) == 36
     assert len(kernels._w4a4.configs) == 54
+    assert len(nvfp4_dp4a_gemv._dp4a_gemv.configs) == 24
     assert nvfp4_output.NVFP4_DECODE_MAX_ROWS == 4
     small_m = nvfp4_small_m_gemm
     assert small_m.SMALL_M_BUCKETS == (2, 4, 8, 16, 32, 64)

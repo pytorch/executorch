@@ -185,6 +185,17 @@ class PackedLinear(torch.nn.Module):
         return F.linear(x, self.weight, self.bias)
 
 
+def unaligned(q):
+    """``q`` copied to storage offset 1: without native FP4, decode then takes
+    the quantize-dequantize GEMV instead of the dp4a GEMV, which reads
+    4-byte aligned weights and scales its exact block products after the
+    dot."""
+    view = torch.empty(q.numel() + 1, dtype=q.dtype, device=q.device)[1:]
+    view = view.view(q.shape)
+    view.copy_(q)
+    return view
+
+
 def nvfp4_activation_oracle(x, w, static=None, decode=False):
     """``x @ w.T`` in FP64, before the output rounding, as an NVFP4-activation
     op computes it on this GPU. With native FP4, and on the dp4a decode GEMV,

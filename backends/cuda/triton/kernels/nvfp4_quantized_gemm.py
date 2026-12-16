@@ -1474,11 +1474,15 @@ def nvfp4_nvfp4_decode(
     """NVFP4 activations x NVFP4 weights for decode-size M (at most 65535
     rows); the output is ``output_dtype`` or ``x.dtype``. ``global_scale``
     only changes the route that decodes weights to 16 bits (the QDQ GEMV:
-    ``e2m1 * (s / gs)``); the native route keeps ``e2m1 * e4m3`` exact and
-    applies ``per_tensor_scale`` in the FP32 epilogue. Native FP4 runs the
-    NVFP4 GEMM's small-M tiles; elsewhere the quantizer's dequantized
+    ``e2m1 * (s / gs)``); the native and dp4a routes keep ``e2m1 * e4m3``
+    exact and apply ``per_tensor_scale`` in the FP32 epilogue (the dp4a GEMV
+    approximates a fake-quantized reference, see ``nvfp4_dp4a_gemv``). Native FP4
+    runs the NVFP4 GEMM's small-M tiles; other NVIDIA GPUs the dp4a GEMV on
+    the activation and weight codes when ``qdata`` is 4-byte aligned;
+    otherwise (ROCm, or an unaligned weight view) the quantizer's dequantized
     activations with the row global scale folded in, as in
-    ``nvfp4_nvfp4_gemm``, run the GEMV."""
+    ``nvfp4_nvfp4_gemm``, run the GEMV. The choice is made by capability,
+    never by timing."""
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_static_scale(static_scale, x)
     _check_options(qdata, global_scale, output_dtype, split_k)
@@ -1489,6 +1493,16 @@ def nvfp4_nvfp4_decode(
     kwargs["output_dtype"] = output_dtype or x.dtype
     if _has_native_fp4_conversion():
         launch = _launch_w4a4 if split_k < 0 else _launch_w4a4_impl
+        return launch(
+            x, qdata, scale, per_tensor_scale, static_scale, max_rows, **kwargs
+        )
+    if torch.version.hip is None and qdata.storage_offset() % 4 == 0:
+        from executorch.backends.cuda.triton.kernels.nvfp4_dp4a_gemv import (
+            launch_dp4a,
+            launch_dp4a_gemv,
+        )
+
+        launch = launch_dp4a if split_k < 0 else launch_dp4a_gemv
         return launch(
             x, qdata, scale, per_tensor_scale, static_scale, max_rows, **kwargs
         )

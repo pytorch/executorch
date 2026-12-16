@@ -35,6 +35,7 @@ from executorch.backends.cuda.tests.test_nvfp4_act_numerics import (
     within,
 )
 from executorch.backends.cuda.triton.kernels import (
+    nvfp4_dp4a_gemv,
     nvfp4_gated_gemm,
     nvfp4_quantized_gemm as kernels,
     nvfp4_small_m_gemm,
@@ -180,13 +181,24 @@ def test_linear_routes_use_the_static_scale(route, native, monkeypatch, request)
                 pass
 
         request.addfinalizer(restore)
+    dp4a = []
+    launch_dp4a = nvfp4_dp4a_gemv.launch_dp4a
+
+    def dp4a_spy(x, qdata, scale, pts, act_scale, *args, **kwargs):
+        dp4a.append(act_scale is not None)
+        return launch_dp4a(x, qdata, scale, pts, act_scale, *args, **kwargs)
+
+    monkeypatch.setattr(nvfp4_dp4a_gemv, "launch_dp4a", dp4a_spy)
     seen = quantizer_spy(monkeypatch)
     x = activations(ROUTES[route][0])
     w = weight(96, K, STATIC, unaligned=unaligned)
     out = route_linear(route, x, w, monkeypatch)
     assert STATIC in seen and None not in seen
-    # The emulated tile, buckets and dequantizing GEMV fold the row global
-    # scale into the activations.
+    if route == "decode" and not native:
+        # The dp4a GEMV on aligned weights, the dequantizing GEMV otherwise.
+        assert dp4a == ([] if unaligned else [True])
+    # The emulated tile and buckets and the dequantizing GEMV fold the row
+    # global scale into the activations.
     fold = unaligned or folds(route, "nvfp4", native)
     assert within(out, *reference(x, w, STATIC, folded=fold)).all()
     dynamic = route_linear(route, x, weight(96, K, unaligned=unaligned), monkeypatch)
@@ -375,8 +387,8 @@ def check_static_mlp_output(x, actual):
     assert min(errors.values()) > 0.05, errors
 
 
-# Without native FP4: decode, small-M buckets and the prefill tile, with the
-# NVFP4 ops each traces.
+# Without native FP4: decode (the dp4a GEMV), small-M buckets and the prefill
+# tile, with the NVFP4 ops each traces.
 PTE_CASES = [
     (1, {}, {"triton.nvfp4_nvfp4_decode.default"}),
     (8, {}, {"triton.nvfp4_nvfp4_small_m_m8.default"}),
