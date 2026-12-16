@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from executorch.backends.arm._passes import DecomposeUnsupportedBilinearResizePass
 from executorch.backends.arm._passes.arm_pass_utils import get_first_fake_tensor
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.partitioner import TOSAPartitioner
 from executorch.backends.arm.tosa.specification import TosaSpecification
@@ -247,3 +248,18 @@ def test_exact_boundary_bilinear_downscale_numeric_edge_cases(case_name: str):
     )
     decomposed = _decomposed_boundary_bilinear(x)
     torch.testing.assert_close(decomposed, direct, atol=1e-6, rtol=1e-6)
+
+
+def test_decompose_bilinear_resize_pipeline() -> None:
+    resize = "executorch_exir_dialects_edge__ops_aten_upsample_bilinear2d_vec"
+    PassPipeline(
+        ExactBoundaryBilinearDownscale(),
+        (torch.randn(1, 1, 16, 16),),
+        ops_before_pass={resize: 1},
+        ops_not_after_pass=[resize],
+        pass_list=[
+            DecomposeUnsupportedBilinearResizePass(  # type: ignore[list-item]
+                TosaSpecification.create_from_string("TOSA-1.0+FP")
+            )
+        ],
+    ).run()

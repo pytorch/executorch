@@ -35,6 +35,23 @@ endif()
 if(NOT DEFINED GGML_CUDA_NCCL)
   set(GGML_CUDA_NCCL OFF)
 endif()
+# The CUDA and HIP flash-attention K/V pairs to compile, the same pairs the Buck
+# build compiles: ggml's default lacks q4_1-q4_1, which flash attention needs to
+# read Q4_1 KV storage. A build directory configured with ggml's default takes
+# this list; any other list given stays.
+set(_native_ggml_fa_quants
+    "q4_0-q4_0;q4_1-q4_1;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3"
+)
+if(NOT DEFINED GGML_CUDA_FA_QUANTS
+   OR GGML_CUDA_FA_QUANTS STREQUAL
+      "q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3"
+)
+  set(GGML_CUDA_FA_QUANTS
+      "${_native_ggml_fa_quants}"
+      CACHE STRING "ggml: FlashAttention K-V type combinations to compile"
+            FORCE
+  )
+endif()
 # ggml builds backend modules only as shared libraries; they and ggml's own
 # libraries are shared, and the modules are collected in one directory, also
 # under multi-config generators, which the tests run in; other binaries take its
