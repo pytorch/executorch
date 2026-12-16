@@ -35,7 +35,7 @@ ops_after_transforms = {
     _ESP.quantized_linear_int8.default: 1,
     _ATEN.cat.default: 16,
     _ATEN.slice_copy.Tensor: 26,
-    _ATEN.permute_copy.default: 43,
+    _ATEN.permute_copy.default: 47,
     _ATEN.view_copy.default: 45,
     _QD.quantize_per_tensor.default: 8,
     _QD.dequantize_per_tensor.default: 9,
