@@ -8,6 +8,7 @@
 import torch
 from executorch.backends.arm._passes import ArmPassManager, DecomposeMaxPool1dPass
 from executorch.backends.arm.test import common
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 
 
 class _MaxPool1d(torch.nn.Module):
@@ -77,3 +78,18 @@ def test_max_pool1d_decomposed_in_tfa_pipeline() -> None:
     }
     assert torch.ops.aten.max_pool1d.default not in targets
     assert torch.ops.aten.max_pool2d.default in targets
+
+
+def test_decompose_max_pool1d_pipeline() -> None:
+    pool = "torch.ops.aten.max_pool1d.default"
+    pipeline = PassPipeline(
+        _MaxPool1d(2, 2),
+        (torch.randn(1, 1, 4),),
+        ops_before_pass={pool: 1},
+        ops_not_after_pass=[pool],
+        pass_list=[DecomposeMaxPool1dPass],
+    )
+    # This pass runs on ATen before Edge conversion.
+    pipeline.pop_stage("to_edge")
+    pipeline.pop_stage("run_method_and_compare_outputs")
+    pipeline.run()

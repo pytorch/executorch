@@ -14,8 +14,10 @@ fusion.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import warnings
 
 import torch
 
@@ -724,6 +726,17 @@ def _mlx_native_context(mlx_dir: str) -> int:
     return value
 
 
+def _warn_context_override(
+    max_seq_len: int, declared, source: str, stacklevel: int
+) -> None:
+    if declared is not None and declared != max_seq_len:
+        warnings.warn(
+            f"using max_seq_len={max_seq_len} instead of the context {declared} "
+            f"that {source} declares",
+            stacklevel=stacklevel + 1,
+        )
+
+
 # Public entry points: max_seq_len=None requires checkpoint-native context.
 
 
@@ -740,6 +753,12 @@ def load_gguf_model(
     _validate_backend(backend)
     from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
 
+    if config is None and max_seq_len is not None:
+        try:
+            declared = _gguf_native_context(gguf_path)
+        except ValueError:
+            declared = None
+        _warn_context_override(max_seq_len, declared, gguf_path, stacklevel=2)
     if config is None:
         config = MuseGlimmerConfig(
             max_seq_len=(
@@ -763,11 +782,15 @@ def load_gguf_model(
 def _prequantized_config(directory, max_seq_len):
     from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
 
+    params = os.path.join(directory, "params.json")
     config = MuseGlimmerConfig.from_json(
-        os.path.join(directory, "params.json"),
-        require_native_context=max_seq_len is None,
+        params, require_native_context=max_seq_len is None
     )
     if max_seq_len is not None:
+        with open(params) as f:
+            declared = json.load(f).get("max_seq_len")
+        # Points at the caller of the public loader.
+        _warn_context_override(max_seq_len, declared, params, stacklevel=3)
         config.max_seq_len = max_seq_len
     return config
 
@@ -809,11 +832,17 @@ def load_torchao_model(
     max_seq_len: int | None = None,
     activation_dtype: torch.dtype = torch.bfloat16,
     *,
+    backend: str | None = None,
     defer_runtime_buffers: bool = False,
 ) -> tuple:
-    """Load model.pt and params.json produced by the Muse Glimmer 8da4w PTQ converter."""
+    """Load model.pt and params.json produced by the Muse Glimmer PTQ converter.
+
+    8da4w checkpoints load as written. NVFP4 checkpoints require
+    ``backend="cuda"`` and take the quantized-checkpoint tail: the CUDA
+    projection groups are fused and every weight is packed for the backend.
+    """
     if activation_dtype != torch.bfloat16:
-        raise ValueError("The 8da4w checkpoint requires BF16 activations")
+        raise ValueError("PTQ checkpoints require BF16 activations")
     from executorch.examples.models.muse_glimmer.model.model import (
         materialize_runtime_buffers,
         MuseGlimmerModel,
@@ -821,21 +850,47 @@ def load_torchao_model(
     from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
         Int4WeightInt8ActTensor,
     )
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
 
     config = _prequantized_config(checkpoint_dir, max_seq_len)
     pt_path = os.path.join(checkpoint_dir, "model.pt")
-    # Already fused in the decoder's native layout; never re-quantize these weights.
-    with torch.serialization.safe_globals([Int4WeightInt8ActTensor]):
+    # Already in the decoder's native layout; never re-quantize these weights.
+    with torch.serialization.safe_globals(
+        [Int4WeightInt8ActTensor, ExportableNVFP4Tensor]
+    ):
         state = torch.load(pt_path, map_location="cpu", weights_only=True, mmap=True)
     if not isinstance(state, dict):
-        raise ValueError("Expected an 8da4w tensor-subclass state dict in model.pt")
+        raise ValueError("Expected a tensor-subclass state dict in model.pt")
     with torch.device("meta"):
         model = MuseGlimmerModel(config)
-    for name, module in model.named_modules():
-        if isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
-            key = f"{name}.weight"
-            if not isinstance(state.get(key), Int4WeightInt8ActTensor):
-                raise ValueError(f"Expected an 8da4w tensor-subclass weight for {key}")
+    keys = [
+        f"{name}.weight"
+        for name, module in model.named_modules()
+        if isinstance(module, (torch.nn.Linear, torch.nn.Embedding))
+    ]
+    weight_type = type(state.get(keys[0]))
+    for key in keys:
+        if type(state.get(key)) is not weight_type or weight_type not in (
+            Int4WeightInt8ActTensor,
+            ExportableNVFP4Tensor,
+        ):
+            raise ValueError(
+                f"Expected an 8da4w or NVFP4 tensor-subclass weight for {key}, "
+                "the same for every linear and embedding"
+            )
+    if weight_type is ExportableNVFP4Tensor:
+        if backend != "cuda":
+            raise ValueError("NVFP4 PTQ checkpoints require the CUDA backend")
+        return (
+            _finalize(
+                state,
+                backend,
+                config,
+                activation_dtype,
+                defer_runtime_buffers=defer_runtime_buffers,
+            ),
+            config,
+        )
     model.load_state_dict(state, strict=True, assign=True)
     if not defer_runtime_buffers:
         materialize_runtime_buffers(model, dtype=activation_dtype)
