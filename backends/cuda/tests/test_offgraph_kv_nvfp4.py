@@ -4,27 +4,88 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""NVFP4 storage of the off-graph KV cache."""
+"""NVFP4 storage of the off-graph KV cache, in the batched-sequence layout.
+
+The same lowered steps as the BF16 cache, over packed NVFP4 rows. Each step is
+checked three ways: against the neutral op fed the K/V the cache actually holds
+(dequantized), within two BF16 ulps of the in-graph NVFP4 attention over each
+sequence's column (sdpa_varlen reads it with other kernels and BF16 math), and
+against the BF16 off-graph cache within NVFP4's quantization error.
+"""
 
 import json
+import re
 import unittest
 from unittest import mock
 
 import torch
+from executorch.backends.cuda.cuda_backend import CudaBackend
+from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
     batched_sequence_max_segments,
+    batched_sequence_step,
+    LowerOffGraphKVPass,
+    OFFGRAPH_KV_COMPILE_SPEC,
+    OFFGRAPH_KV_FQN_PREFIX,
+    offgraph_kv_layer_dtypes,
+    OFFGRAPH_KV_SEQ_COLS_FQN,
+    OFFGRAPH_KV_SEQ_INFO_FQN,
+    OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
     parse_offgraph_kv_manifest,
+    ring_physical_capacity,
 )
-from executorch.backends.cuda.tests.nvfp4_test_utils import sweep
+from executorch.backends.cuda.tests.nvfp4_test_utils import EXHAUSTIVE, sweep
+from executorch.backends.cuda.tests.offgraph_kv_test_utils import (
+    batched_sequence_plan,
+    BATCHED_SEQUENCE_STEPS,
+)
+from executorch.backends.cuda.triton.kernels import nvfp4_kv
 from executorch.backends.cuda.triton.kernels.nvfp4_kv import (
+    nvfp4_kv_dequantize_reference,
     nvfp4_kv_packed_dim,
     nvfp4_kv_store,
 )
+from executorch.backends.cuda.triton.kernels.quant_kv import (
+    KV_FORMAT_BF16,
+    KV_FORMAT_NVFP4,
+)
+from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
+from executorch.exir.backend.compile_spec_schema import CompileSpec
+from executorch.extension.llm.cache.reference_cache import (
+    BatchedSequenceReferenceCache,
+    CacheConfig,
+    LayerPolicy,
+)
+from executorch.extension.llm.cache.update_and_attend import REGISTRY
+from torch._higher_order_ops.triton_kernel_wrap import triton_kernel_wrapper_functional
+from torch._inductor.utils import run_and_get_cpp_code
 
 N_KV_HEADS = 2
 N_Q_HEADS = 4
+SCALE = 0.125
 HEAD_DIMS = sweep((64, 128), (64,))
 MAX_SEQS = 3
+_TUNED_CONFIGS = {}
+
+
+def setUpModule():
+    # Numerics, not tuning: two configs per NVFP4 attention kernel, as in
+    # test_nvfp4_kv_cache.py; all of them with EXECUTORCH_CUDA_EXHAUSTIVE_TESTS=1.
+    if EXHAUSTIVE:
+        return
+    for kernel, keep in (
+        (nvfp4_kv._nvfp4_splitk_kernel, (0, 1)),
+        (nvfp4_kv._nvfp4_prefill_kernel, (0, 3)),
+    ):
+        _TUNED_CONFIGS[kernel] = kernel.configs
+        kernel.configs = [kernel.configs[i] for i in keep]
+        kernel.cache.clear()
+
+
+def tearDownModule():
+    for kernel, configs in _TUNED_CONFIGS.items():
+        kernel.configs = configs
+        kernel.cache.clear()
 
 
 def _inputs(start: int, length: int, head_dim: int):
@@ -60,9 +121,77 @@ def _unpack(storage: torch.Tensor, head_dim: int):
     return codes.transpose(1, 2), scales.transpose(1, 2)
 
 
+def _held(k, v):
+    """The K/V an NVFP4 cache holds for ``k``/``v``, dequantized (BHSD fp32)."""
+    head_dim = k.shape[-1]
+    k_rows, v_rows = _packed(k.shape[2], head_dim)
+    slots = torch.arange(k.shape[2], device="cuda")
+    nvfp4_kv_store(k, v, slots, k_rows, v_rows)
+    return tuple(
+        nvfp4_kv_dequantize_reference(*_unpack(rows, head_dim))
+        for rows in (k_rows, v_rows)
+    )
+
+
+def _max_abs_diff(actual, expected) -> float:
+    return (actual.float().cpu() - expected).abs().max().item()
+
+
+def _rel(actual, expected) -> float:
+    return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+
+
+# NVFP4's error against the BF16 cache on these Gaussian K/V: about 0.13, up to
+# 0.25 for a decode step over a few keys.
+_BF16_REL_TOL = 0.3
+
+
 def _skip_if_no_cuda() -> None:
     if not torch.cuda.is_available() or torch.version.hip is not None:
         raise unittest.SkipTest("NVIDIA CUDA required")
+
+
+class _Oracle:
+    """The neutral op over a reference cache, fed the dequantized K/V."""
+
+    def __init__(self, cache) -> None:
+        self._key = f"cuda-offgraph-nvfp4-{id(self)}"
+        self.cache = cache
+        REGISTRY.install(self._key, cache)
+
+    @classmethod
+    def batched(cls, capacity: int, head_dim: int, windows):
+        return cls(
+            BatchedSequenceReferenceCache(
+                CacheConfig(
+                    n_layers=len(windows),
+                    n_kv_heads=N_KV_HEADS,
+                    head_dim=head_dim,
+                    capacity=capacity,
+                    dtype=torch.float32,
+                    layers=tuple(
+                        LayerPolicy.ring(w) if w else LayerPolicy.flat()
+                        for w in windows
+                    ),
+                )
+            )
+        )
+
+    def step(self, q, k, v, position, layer_id=0, quantized=True):
+        k_held, v_held = _held(k, v) if quantized else (k.float(), v.float())
+        with REGISTRY.active(self._key):
+            return torch.ops.kvcache.update_and_attend(
+                q.float().cpu(),
+                k_held.cpu(),
+                v_held.cpu(),
+                position.reshape(-1, 1).cpu(),
+                layer_id,
+                SCALE,
+                torch.float32,
+            )
+
+    def close(self) -> None:
+        REGISTRY.uninstall(self._key)
 
 
 def _manifest(layout: str, **overrides) -> dict:
@@ -87,14 +216,19 @@ def _manifest(layout: str, **overrides) -> dict:
 
 
 class NVFP4ManifestTest(unittest.TestCase):
-    def test_no_layout_stores_nvfp4_yet(self) -> None:
-        for layout in ("sequence", "cell", "batched-sequence"):
+    def test_only_the_batched_sequence_layout_stores_nvfp4(self) -> None:
+        for layout in ("sequence", "cell"):
             manifest = _manifest(layout, kv_dtype="bf16")
             manifest["layers"][0]["kv_dtype"] = "nvfp4"
             with self.subTest(layout), self.assertRaisesRegex(
-                NotImplementedError, f"layer 0.*'{layout}' layout"
+                NotImplementedError,
+                f"layer 0.*only for the batched-sequence layout, not '{layout}'",
             ):
                 parse_offgraph_kv_manifest(json.dumps(manifest).encode())
+        parsed = parse_offgraph_kv_manifest(
+            json.dumps(_manifest("batched-sequence")).encode()
+        )
+        self.assertEqual(offgraph_kv_layer_dtypes(parsed), ["nvfp4", "nvfp4"])
 
 
 class NVFP4StoreTest(unittest.TestCase):
@@ -165,6 +299,496 @@ class NVFP4StoreTest(unittest.TestCase):
                 nvfp4_kv_store(
                     k, v, torch.arange(4, device="cuda"), k_storage, v_storage
                 )
+
+
+def _batch(groups, head_dim):
+    parts = [_inputs(start, length, head_dim) for _, start, length in groups]
+    seq_ids = [seq for seq, _, length in groups for _ in range(length)]
+    q, k, v = (torch.cat([p[i] for p in parts], dim=2) for i in range(3))
+    return seq_ids, q, k, v, torch.cat([p[3] for p in parts])
+
+
+def _seq_info(segments, columns: int) -> torch.Tensor:
+    """``sdpa_varlen``'s five-field ``seq_info``: each (q_start, q_len, col,
+    kv_end) segment with the storage's physical column count."""
+    rows = [(*segment, columns) for segment in segments]
+    return torch.tensor(rows, device="cuda", dtype=torch.int32)
+
+
+def _random_rows(rows: int, cols: int, head_dim: int):
+    """Two random packed storages [rows, cols, H_kv, D/2 + D/16] with E4M3
+    scales in [0.5, 1), and the BF16 values they hold."""
+    packed = []
+    for _ in range(2):
+        p = torch.randint(
+            0,
+            256,
+            (rows, cols, N_KV_HEADS, nvfp4_kv_packed_dim(head_dim)),
+            device="cuda",
+            dtype=torch.uint8,
+        )
+        p[..., head_dim // 2 :] = 0x30 + p[..., head_dim // 2 :] % 8
+        packed.append(p)
+    held = [
+        nvfp4_kv_dequantize_reference(
+            p[..., : head_dim // 2], p[..., head_dim // 2 :]
+        ).to(torch.bfloat16)
+        for p in packed
+    ]
+    return packed, held
+
+
+class NVFP4BatchedSequenceStepTest(unittest.TestCase):
+    """batched_sequence_step over NVFP4 columns: sdpa_varlen decodes them."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_cuda()
+
+    def _run(self, steps, capacity, head_dim, window=0, max_write=16):
+        oracle = _Oracle.batched(4 * capacity, head_dim, (window,))
+        self.addCleanup(oracle.close)
+        cols = MAX_SEQS + 1
+        rows = (
+            min(capacity, ring_physical_capacity(window, max_write))
+            if window
+            else capacity
+        )
+        k_rows, v_rows = _packed(rows * cols, head_dim)
+        k_bf16, v_bf16 = _bf16(rows * cols, head_dim)
+        max_segments = batched_sequence_max_segments(MAX_SEQS)
+        for groups in steps:
+            seq_ids, q, k, v, position = _batch(groups, head_dim)
+            oracle.cache.declare_step(seq_ids)
+            expected = oracle.step(q, k, v, position)
+            # A static method one wider than the step: one padding row.
+            width = len(seq_ids) + 1
+            seq_cols, seq_info = batched_sequence_plan(
+                seq_ids, position, max_write, max_segments, cols - 1
+            )
+            segments = [row for row in seq_info.tolist() if row[1] > 0]
+            padded = [
+                torch.cat([t, torch.randn_like(t[:, :, :1])], 2) for t in (q, k, v)
+            ]
+            pos = torch.cat([position, position.new_zeros(1)])
+            step = (seq_cols, seq_info, SCALE, rows, cols, window, window > 0, True)
+            out = batched_sequence_step(
+                *padded, pos, k_rows, v_rows, *step, kv_dtype="nvfp4"
+            )
+            self.assertLess(_max_abs_diff(out[:, :, : width - 1], expected), 1e-2)
+            self.assertTrue((out[:, :, width - 1 :] == 0).all())
+            bf16 = batched_sequence_step(*padded, pos, k_bf16, v_bf16, *step)
+            self.assertLess(_rel(out, bf16), _BF16_REL_TOL)
+            # Each sequence's column read as an in-graph cache.
+            grid = (r.view(rows, cols, N_KV_HEADS, -1) for r in (k_rows, v_rows))
+            k_grid, v_grid = grid
+            for q_start, q_len, col, kv_end, _ in segments:
+                seq_q = q[:, :, q_start : q_start + q_len]
+                column = [g[:, col].unsqueeze(0) for g in (k_grid, v_grid)]
+                kv_len = torch.tensor([kv_end], device="cuda")
+                caches = [t.contiguous() for c in column for t in _unpack(c, head_dim)]
+                if window:
+                    in_graph = torch.ops.triton.nvfp4_sdpa(
+                        seq_q, *caches, None, False, SCALE, kv_len, window
+                    )
+                else:
+                    in_graph = torch.ops.triton.nvfp4_sdpa(
+                        seq_q, *caches, None, True, SCALE, kv_len
+                    )
+                actual = out[:, :, q_start : q_start + q_len]
+                # Other kernels, with BF16 probabilities where nvfp4_sdpa keeps
+                # FP16 ones: within two BF16 ulps of outputs below 4.
+                self.assertLess((actual - in_graph).abs().max().item(), 2**-5)
+        return k_rows, v_rows, rows, cols
+
+    def test_sequences_see_only_their_own_history(self) -> None:
+        torch.manual_seed(20)
+        for head_dim in HEAD_DIMS:
+            self._run(BATCHED_SEQUENCE_STEPS, 32, head_dim)
+
+    def test_windowed_ring_wraps(self) -> None:
+        torch.manual_seed(21)
+        steps = sweep(
+            BATCHED_SEQUENCE_STEPS + (((0, 9, 8),), ((0, 17, 8),), ((0, 25, 2),)),
+            (((0, 0, 8),), ((0, 8, 8),), ((0, 16, 8),), ((0, 24, 2),)),
+        )
+        for head_dim in HEAD_DIMS:
+            self._run(steps, 32, head_dim, window=4)
+
+    def test_long_prefill_and_split_k_decode(self) -> None:
+        torch.manual_seed(22)
+        steps = (((0, 0, 300), (1, 0, 6)),) + tuple(
+            ((0, 300 + i, 1), (1, 6 + i, 1)) for i in range(sweep(4, 2))
+        )
+        for head_dim in HEAD_DIMS:
+            # The windowed layer's 323-row ring takes two splits.
+            for window in (0, 4):
+                self._run(steps, 512, head_dim, window=window, max_write=320)
+
+    def test_padding_writes_only_the_scratch_column(self) -> None:
+        torch.manual_seed(23)
+        *storages, rows, cols = self._run(BATCHED_SEQUENCE_STEPS[:1], 16, 64)
+        for storage in storages:
+            grid = storage.view(rows, cols, N_KV_HEADS, -1)
+            self.assertFalse(grid[:, 2].any())
+            self.assertTrue(grid[0, cols - 1].any())
+            self.assertFalse(grid[1:, cols - 1].any())
+
+
+class NVFP4SdpaVarlenTest(unittest.TestCase):
+    """sdpa_varlen over packed rows matches BF16 storage of the values those
+    rows hold, and rejects storage it cannot read."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_cuda()
+
+    def test_head_dims_and_masks_match_held_values(self) -> None:
+        torch.manual_seed(25)
+        # (segments, causal, window, context_window): a causal step on the
+        # generic kernel, a non-causal one on the decode kernel, and a DFlash
+        # context window.
+        cases = (
+            ([(0, 1, 0, 70), (1, 5, 2, 40)], True, 0, False),
+            ([(0, 4, 1, 90)], False, 0, False),
+            ([(0, 4, 0, 60), (4, 4, 1, 80)], False, 16, True),
+        )
+        for head_dim in sweep((32, 64, 128, 256), (32, 256)):
+            packed, held = _random_rows(96, 3, head_dim)
+            for segments, causal, window, context_window in cases:
+                t = max(s + n for s, n, _, _ in segments)
+                q = torch.randn(
+                    1, N_Q_HEADS, t, head_dim, device="cuda", dtype=torch.bfloat16
+                )
+                info = _seq_info(segments + [(0, 0, 0, 0)], 3)
+                step = (info, SCALE, causal, window, 0)
+                got, want = (
+                    torch.ops.triton.sdpa_varlen(
+                        q, *kv, *step, context_window=context_window, kv_format=fmt
+                    )
+                    for kv, fmt in ((packed, KV_FORMAT_NVFP4), (held, KV_FORMAT_BF16))
+                )
+                self.assertLess(_rel(got, want), 1e-2, (head_dim, segments))
+
+    def test_decode_and_generic_paths_match_held_values(self) -> None:
+        # Muse Glimmer's attention geometry: the per-token path at the step's
+        # width, and the generic one with the query padded past 64 rows.
+        torch.manual_seed(24)
+        head_dim = 128
+        packed, held = _random_rows(1024, 5, head_dim)
+        cases = (
+            ([(0, 1, 1, 700), (1, 1, 3, 90), (2, 5, 0, 260)], True, 0, 0, False),
+            ([(0, 4, 2, 1000), (4, 1, 0, 60)], True, 64, 96, False),
+            ([(0, 16, 0, 700), (16, 16, 2, 300)], False, 128, 144, True),
+            # Every program sweeps several key tiles: an unsplit full-history
+            # prefill, and a decode-kernel step over 1000 keys.
+            ([(0, 1000, 0, 1000)], True, 0, 0, False),
+            ([(0, 32, 2, 1000)], True, 0, 0, False),
+        )
+        for segments, causal, window, ring, context_window in cases:
+            t = max(s + n for s, n, _, _ in segments)
+            q = torch.randn(
+                1, 32, max(t, 80), head_dim, device="cuda", dtype=torch.bfloat16
+            )
+            info = _seq_info(segments + [(0, 0, 0, 0)] * 4, 5)
+            step = (info, SCALE, causal, window, ring)
+            for width in sorted({t, max(t, 80)}):
+                got, want = (
+                    torch.ops.triton.sdpa_varlen(
+                        q[:, :, :width],
+                        *kv,
+                        *step,
+                        context_window=context_window,
+                        kv_format=fmt,
+                    )
+                    for kv, fmt in ((packed, KV_FORMAT_NVFP4), (held, KV_FORMAT_BF16))
+                )
+                for s, n, _, _ in segments:
+                    rows = slice(s, s + n)
+                    self.assertLess(
+                        _rel(got[:, :, rows], want[:, :, rows]), 1e-2, (segments, width)
+                    )
+
+    def test_rejects_storage_it_cannot_read(self) -> None:
+        info = _seq_info([(0, 1, 0, 1)], 2)
+
+        def rows(width, dtype=torch.uint8):
+            return torch.zeros(8, 2, N_KV_HEADS, width, device="cuda", dtype=dtype)
+
+        def query(head_dim):
+            return torch.zeros(
+                1, N_Q_HEADS, 1, head_dim, device="cuda", dtype=torch.bfloat16
+            )
+
+        cases = (
+            (64, rows(64), rows(64), "must hold 36 elements per head"),
+            (64, rows(36), rows(36, torch.int8), "torch.uint8 for nvfp4 storage"),
+            (16, rows(9), rows(9), r"power of two in \[32, 256\]"),
+            (64, rows(72)[..., :36], rows(72)[..., :36], "contiguous past the column"),
+        )
+        for head_dim, key, value, message in cases:
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                torch.ops.triton.sdpa_varlen(
+                    query(head_dim),
+                    key,
+                    value,
+                    info,
+                    SCALE,
+                    kv_format=KV_FORMAT_NVFP4,
+                )
+
+
+class _FlatAndRing(torch.nn.Module):
+    def forward(self, q, k, v, position):
+        flat = torch.ops.kvcache.update_and_attend(
+            q, k, v, position, 0, SCALE, torch.bfloat16
+        )
+        ring = torch.ops.kvcache.update_and_attend(
+            q, k, v, position, 1, SCALE, torch.bfloat16
+        )
+        return flat + ring
+
+
+class LowerOffGraphKVNVFP4PassTest(unittest.TestCase):
+    CAPACITY = 64
+    MAX_WRITE = 8
+    WINDOW = 4
+    HEAD_DIM = 64
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_cuda()
+
+    @classmethod
+    def manifest(cls, **overrides) -> dict:
+        manifest = {
+            "version": 1,
+            "layout": "batched-sequence",
+            "kv_dtype": "nvfp4",
+            "maximum_capacity": cls.CAPACITY,
+            "max_write": cls.MAX_WRITE,
+            "max_seqs": MAX_SEQS,
+            "max_segments": batched_sequence_max_segments(MAX_SEQS),
+            "layers": [
+                {"layer_id": 0, "policy": "flat"},
+                {"layer_id": 1, "policy": "ring", "window": cls.WINDOW},
+            ],
+        }
+        manifest.update(overrides)
+        return manifest
+
+    def _lowered(self, manifest, head_dim=HEAD_DIM):
+        q, k, v, position = _inputs(0, self.MAX_WRITE, head_dim)
+        t = torch.export.Dim("t", min=1, max=self.MAX_WRITE)
+        program = torch.export.export(
+            _FlatAndRing(),
+            (q, k, v, position.reshape(-1, 1)),
+            dynamic_shapes=({2: t}, {2: t}, {2: t}, {0: t}),
+            strict=False,
+        )
+        edge = to_edge(
+            program, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).exported_program()
+        parsed = parse_offgraph_kv_manifest(json.dumps(manifest).encode())
+        lowered = LowerOffGraphKVPass(parsed)(edge)
+        runtime = {}
+        for name, value in list(lowered.constants.items()):
+            if name.startswith(OFFGRAPH_KV_FQN_PREFIX):
+                runtime[name] = torch.zeros(
+                    value.shape, device="cuda", dtype=value.dtype
+                )
+        return lowered, runtime
+
+    def _run_steps(self, lowered, runtime, quantized_layers=(0, 1)) -> None:
+        """The lowered program over BATCHED_SEQUENCE_STEPS against the neutral
+        op, fed what each layer's cache holds."""
+        max_segments = batched_sequence_max_segments(MAX_SEQS)
+        lowered.constants.update(runtime)
+        module = lowered.module()
+        oracle = _Oracle.batched(4 * self.CAPACITY, self.HEAD_DIM, (0, self.WINDOW))
+        self.addCleanup(oracle.close)
+        for groups in BATCHED_SEQUENCE_STEPS:
+            seq_ids, q, k, v, position = _batch(groups, self.HEAD_DIM)
+            oracle.cache.declare_step(seq_ids)
+            expected = sum(
+                oracle.step(q, k, v, position, layer, layer in quantized_layers)
+                for layer in (0, 1)
+            )
+            seq_cols, seq_info = batched_sequence_plan(
+                seq_ids, position, self.MAX_WRITE, max_segments, MAX_SEQS
+            )
+            runtime[OFFGRAPH_KV_SEQ_COLS_FQN].copy_(seq_cols)
+            runtime[OFFGRAPH_KV_SEQ_INFO_FQN].copy_(seq_info)
+            out = module(q, k, v, position.reshape(-1, 1))
+            self.assertLess(_max_abs_diff(out, expected), 3e-2)
+
+    def test_manifest_kv_dtype_is_validated(self) -> None:
+        self.assertEqual(
+            parse_offgraph_kv_manifest(
+                json.dumps(self.manifest(kv_dtype="bf16")).encode()
+            )["kv_dtype"],
+            "bf16",
+        )
+        unset = self.manifest()
+        del unset["kv_dtype"]
+        self.assertEqual(
+            parse_offgraph_kv_manifest(json.dumps(unset).encode())["kv_dtype"], "bf16"
+        )
+        with self.assertRaises(ValueError):
+            parse_offgraph_kv_manifest(
+                json.dumps(self.manifest(kv_dtype="fp8")).encode()
+            )
+        with self.assertRaisesRegex(ValueError, "power-of-two head_dim"):
+            self._lowered(self.manifest(), head_dim=16)
+
+    def test_layers_store_their_own_format(self) -> None:
+        # An NVFP4 flat layer beside a BF16 ring, as Muse Glimmer stores them.
+        cols = MAX_SEQS + 1
+        ring = min(self.CAPACITY, ring_physical_capacity(self.WINDOW, self.MAX_WRITE))
+        manifest = self.manifest()
+        manifest["layers"][1]["kv_dtype"] = "bf16"
+        parsed = parse_offgraph_kv_manifest(json.dumps(manifest).encode())
+        self.assertEqual(offgraph_kv_layer_dtypes(parsed), ["nvfp4", "bf16"])
+        lowered, runtime = self._lowered(manifest)
+        storage = {
+            name: (tuple(value.shape), value.dtype)
+            for name, value in lowered.constants.items()
+            if "layer_" in name
+        }
+        width = nvfp4_kv_packed_dim(self.HEAD_DIM)
+        prefix = OFFGRAPH_KV_FQN_PREFIX
+        self.assertEqual(
+            storage,
+            {
+                f"{prefix}layer_0_{kv}": (
+                    (1, self.CAPACITY * cols, N_KV_HEADS, width),
+                    torch.uint8,
+                )
+                for kv in "kv"
+            }
+            | {
+                f"{prefix}layer_1_{kv}": (
+                    (1, ring * cols, N_KV_HEADS, self.HEAD_DIM),
+                    torch.bfloat16,
+                )
+                for kv in "kv"
+            },
+        )
+        for name in storage:
+            self.assertEqual(lowered.constants[name].untyped_storage().nbytes(), 0)
+        targets = [
+            n.target
+            for n in lowered.graph_module.graph.nodes
+            if n.op == "call_function"
+        ]
+        self.assertEqual(targets.count(triton_kernel_wrapper_functional), 1)
+        self.assertEqual(targets.count(torch.ops.triton.sdpa_varlen.default), 2)
+        # Unlifting the program, which eliminates dead code, keeps the store.
+        unlifted = [n.target for n in lowered.module().graph.nodes]
+        self.assertEqual(unlifted.count(triton_kernel_wrapper_functional), 1)
+        torch.manual_seed(15)
+        self._run_steps(lowered, runtime, quantized_layers=(0,))
+
+    def test_lowered_batched_sequence_program_matches_the_neutral_op(self) -> None:
+        torch.manual_seed(24)
+        lowered, runtime = self._lowered(self.manifest())
+        cols = MAX_SEQS + 1
+        ring = min(self.CAPACITY, ring_physical_capacity(self.WINDOW, self.MAX_WRITE))
+        width = nvfp4_kv_packed_dim(self.HEAD_DIM)
+        for layer, rows in ((0, self.CAPACITY), (1, ring)):
+            storage = lowered.constants[f"{OFFGRAPH_KV_FQN_PREFIX}layer_{layer}_k"]
+            self.assertEqual(tuple(storage.shape), (1, rows * cols, N_KV_HEADS, width))
+            self.assertEqual(storage.dtype, torch.uint8)
+        self._run_steps(lowered, runtime)
+
+
+class _Attention(torch.nn.Module):
+    def forward(self, q, k, v, position):
+        return torch.ops.kvcache.update_and_attend(
+            q, k, v, position.reshape(-1, 1), 0, SCALE, torch.bfloat16
+        )
+
+
+class OffGraphKVNVFP4CompileTest(unittest.TestCase):
+    """AOTI compiles the NVFP4 store into the runtime-owned storage, for a
+    static one-token method and a dynamic one from two tokens, as the batching
+    executor runs them."""
+
+    MAX_CONTEXT = 512
+    MAX_WRITE = 32
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _skip_if_no_cuda()
+
+    def _assert_lowers(self) -> None:
+        import torch._inductor.config as inductor_config
+
+        manifest = json.dumps(
+            {
+                "version": 1,
+                "layout": "batched-sequence",
+                "kv_dtype": "nvfp4",
+                "maximum_capacity": self.MAX_CONTEXT,
+                "max_write": self.MAX_WRITE,
+                "max_seqs": MAX_SEQS,
+                "max_segments": batched_sequence_max_segments(MAX_SEQS),
+                "layers": [{"layer_id": 0, "policy": "flat"}],
+            }
+        ).encode()
+        t = torch.export.Dim("t", min=2, max=self.MAX_WRITE)
+        programs = {
+            "decode": torch.export.export(
+                _Attention(), _inputs(0, 1, 128), strict=True
+            ),
+            "prefill": torch.export.export(
+                _Attention(),
+                _inputs(0, 8, 128),
+                dynamic_shapes=({2: t}, {2: t}, {2: t}, {0: t}),
+                strict=True,
+            ),
+        }
+
+        def specs(name):
+            return [
+                CudaBackend.generate_method_name_compile_spec(name),
+                CompileSpec(OFFGRAPH_KV_COMPILE_SPEC, manifest),
+                CompileSpec(OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC, b"3:0"),
+                CompileSpec("low_memory_mode", b"ON"),
+            ]
+
+        with inductor_config.patch({"aot_inductor.precompile_headers": False}):
+            lowered, code = run_and_get_cpp_code(
+                to_edge_transform_and_lower,
+                programs,
+                partitioner={name: [CudaPartitioner(specs(name))] for name in programs},
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+            )
+        for name in programs:
+            graph = lowered.exported_program(name).graph
+            self.assertTrue(
+                any("executorch_call_delegate" in str(n.target) for n in graph.nodes),
+                name,
+            )
+        # The store writes the runtime-bound storage in place: no uint8 buffer
+        # stands in for it and nothing copies it.
+        launches = re.findall(
+            r"^\s*call__nvfp4_kv_store_kernel_\d+\((.*)\);$", code, re.M
+        )
+        self.assertTrue(launches)
+        for launch in launches:
+            self.assertRegex(
+                launch, r"__et_offgraph_kv_layer_(\d+)_k, __et_offgraph_kv_layer_\1_v"
+            )
+        self.assertNotRegex(
+            code, r"aoti_torch_empty_strided\([^;]*cached_torch_dtype_uint8"
+        )
+        self.assertNotRegex(
+            code, r"aoti_torch_(copy_|clone)\w*\(__et_offgraph_kv_layer"
+        )
+
+    def test_batched_sequence_layout_lowers(self) -> None:
+        self._assert_lowers()
 
 
 if __name__ == "__main__":

@@ -831,6 +831,12 @@ def q4_gs32_zpf16_kv_layer_dtypes(model: nn.Module) -> list[str]:
     ]
 
 
+def nvfp4_kv_layer_dtypes(model: nn.Module) -> list[str]:
+    """Each layer's off-graph KV storage for an NVFP4 KV cache: NVFP4 on the
+    full-attention layers, BF16 on the sliding-window ones."""
+    return ["bf16" if layer.self_attn.is_sliding else "nvfp4" for layer in model.layers]
+
+
 def enable_offgraph_kv_cache(
     model: nn.Module, max_write: int, kv_dtypes: list[str] | None = None
 ) -> str:
