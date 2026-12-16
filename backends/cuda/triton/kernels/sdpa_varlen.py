@@ -1495,6 +1495,8 @@ def sdpa_varlen(  # noqa: C901
     if key.shape != value.shape:
         raise ValueError("key and value must have the same shape")
     fmt = kv_format_spec(kv_format)
+    if kv_format not in (KV_FORMAT_BF16, KV_FORMAT_Q4_GS32_ZPF16):
+        raise ValueError(f"sdpa_varlen does not read {fmt.name} storage")
     _, Hq, T, D = query.shape
     rows, _, Hkv, Dkv = key.shape
     row_width = fmt.row_width(D)

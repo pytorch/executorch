@@ -31,11 +31,22 @@ block's scale is 0, whose codes are all +0. ``nvfp4_training_scale_convention``
 scale to the training order, as for activations. Storage is
 4.5 bits / element (D=128: 72 bytes per token-head vs 256 for BF16, 28.1%).
 
+The off-graph KV cache (``backends/cuda/passes/lower_offgraph_kv.py``) keeps
+each layer's K or V in one runtime-owned uint8 buffer of packed rows instead,
+sequence-major like its BF16 storage:
+
+    [B, S, H_kv, D/2 + D/16]   per token and head: the D/2 code bytes, then
+                               the D/16 scale bytes
+
+``nvfp4_kv_store`` writes it.
+
 Kernels
   * ``triton::nvfp4_kv_write``  -- fused (optional) K RMS-norm + (optional)
     interleaved RoPE + NVFP4 quantization, written straight into the cache slot
     (``pos`` or ``pos % ring`` for sliding-window ring buffers).  Mutates the
     four cache tensors in place; replaces the BF16 ``index_copy_``.
+  * ``nvfp4_kv_store``          -- NVFP4 quantization of K/V written straight
+    into given rows of packed storage (the off-graph cache's write).
   * ``triton::nvfp4_sdpa``      -- attention over the NVFP4 cache:
       - L_q == 1           : split-K flash decoding (+ reduce)
       - 2 <= L_q <= 16     : small-query split-K (statically known L_q)
@@ -232,6 +243,11 @@ def _load_kv_tile_bf16(
     return lo.to(tl.bfloat16), hi.to(tl.bfloat16)
 
 
+def nvfp4_kv_packed_dim(head_dim: int) -> int:
+    """Bytes per token-head of packed NVFP4 storage."""
+    return head_dim // 2 + head_dim // 16
+
+
 # ---------------------------------------------------------------------------
 # operand checks (op and fake)
 # ---------------------------------------------------------------------------
@@ -308,13 +324,13 @@ def _quantize_row_store(
     odd,
     Q_ptr,
     S_ptr,
-    row,
     in_range,
     D: tl.constexpr,
     ARCH: tl.constexpr,
     TRAINING: tl.constexpr,
 ):
-    """Quantize one head row given as even/odd fp32 halves [D/2] and store it."""
+    """Quantize one head row given as even/odd fp32 halves [D/2] and store its
+    codes at ``Q_ptr`` and its scales at ``S_ptr``."""
     e2 = tl.reshape(even, (D // 16, 8))
     o2 = tl.reshape(odd, (D // 16, 8))
     bmax = tl.maximum(tl.max(tl.abs(e2), 1), tl.max(tl.abs(o2), 1))  # [D/16]
@@ -326,8 +342,8 @@ def _quantize_row_store(
     nz = (sff > 0)[:, None]
     qb = _e2m1x2(tl.where(nz, e2 * rcp, 0.0), tl.where(nz, o2 * rcp, 0.0), ARCH)
     qb = tl.reshape(qb, (D // 2,))
-    tl.store(Q_ptr + row * (D // 2) + tl.arange(0, D // 2), qb, mask=in_range)
-    tl.store(S_ptr + row * (D // 16) + tl.arange(0, D // 16), sf_bits, mask=in_range)
+    tl.store(Q_ptr + tl.arange(0, D // 2), qb, mask=in_range)
+    tl.store(S_ptr + tl.arange(0, D // 16), sf_bits, mask=in_range)
 
 
 @triton.jit
@@ -391,12 +407,16 @@ def _nvfp4_kv_write_kernel(
         r2 = ke * s + ko * c
         ke = r1.to(tl.bfloat16).to(tl.float32)
         ko = r2.to(tl.bfloat16).to(tl.float32)
-    _quantize_row_store(ke, ko, KQ, KS, row, in_range, D, ARCH, TRAINING)
+    _quantize_row_store(
+        ke, ko, KQ + row * (D // 2), KS + row * (D // 16), in_range, D, ARCH, TRAINING
+    )
 
     vbase = V_ptr + b * stride_vb + t * stride_vt + h * stride_vh
     ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.bfloat16).to(tl.float32)
     vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.bfloat16).to(tl.float32)
-    _quantize_row_store(ve, vo, VQ, VS, row, in_range, D, ARCH, TRAINING)
+    _quantize_row_store(
+        ve, vo, VQ + row * (D // 2), VS + row * (D // 16), in_range, D, ARCH, TRAINING
+    )
 
 
 def _nvfp4_kv_write_impl(
@@ -502,6 +522,104 @@ def _nvfp4_kv_write_fake(
     k_norm_eps=None,
 ) -> None:
     _check_write(k, v, input_pos, k_q, k_s, v_q, v_s, inv_freq, k_norm_eps)
+
+
+# ---------------------------------------------------------------------------
+# store into packed storage (off-graph cache)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _nvfp4_kv_store_kernel(
+    K_ptr,
+    V_ptr,
+    SLOT_ptr,
+    KC,
+    VC,
+    stride_kb,
+    stride_kh,
+    stride_kt,
+    stride_kd,
+    stride_vb,
+    stride_vh,
+    stride_vt,
+    stride_vd,
+    H,
+    S,
+    D: tl.constexpr,
+    ARCH: tl.constexpr,
+    TRAINING: tl.constexpr = False,
+):
+    t = tl.program_id(0)
+    bh = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    slot = tl.load(SLOT_ptr + t)
+    live = (slot >= 0) & (slot < S)
+    row = ((b * S + slot).to(tl.int64) * H + h) * (D // 2 + D // 16)
+    half = tl.arange(0, D // 2)
+    kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
+    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.bfloat16).to(tl.float32)
+    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.bfloat16).to(tl.float32)
+    _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, live, D, ARCH, TRAINING)
+    vbase = V_ptr + b * stride_vb + h * stride_vh + t * stride_vt
+    ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.bfloat16).to(tl.float32)
+    vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.bfloat16).to(tl.float32)
+    _quantize_row_store(ve, vo, VC + row, VC + row + D // 2, live, D, ARCH, TRAINING)
+
+
+def nvfp4_kv_store(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    slots: torch.Tensor,
+    k_storage: torch.Tensor,
+    v_storage: torch.Tensor,
+) -> None:
+    """Quantize ``k``/``v`` [B, H_kv, T, D] (any strides) to NVFP4 and write
+    token t into row ``slots[t]`` of packed storage [B, S, H_kv, D/2 + D/16].
+
+    The quantization is ``triton::nvfp4_kv_write``'s without K norm and RoPE,
+    so a cache written from the same K/V holds the same bytes. Tokens at
+    slots outside [0, S) are not written. A plain launch, not an op: the off-graph
+    lowering traces it into the program, which owns the storage mutation.
+    """
+    B, H, T, D = k.shape
+    if (
+        v.shape != k.shape
+        or k_storage.dtype != torch.uint8
+        or v_storage.dtype != k_storage.dtype
+        or k_storage.shape != (B, k_storage.shape[1], H, nvfp4_kv_packed_dim(D))
+        or v_storage.shape != k_storage.shape
+        or not (k_storage.is_contiguous() and v_storage.is_contiguous())
+        or slots.shape != (T,)
+        or not slots.is_contiguous()
+        or D < 32
+        or D & (D - 1)
+    ):
+        raise ValueError(
+            "nvfp4_kv_store: k and v [B, H_kv, T, D] (D a power of two >= 32), "
+            "contiguous uint8 storage [B, S, H_kv, D/2 + D/16] and contiguous "
+            "slots [T]"
+        )
+    wrap_triton(_nvfp4_kv_store_kernel)[(T, B * H)](
+        k,
+        v,
+        slots,
+        k_storage,
+        v_storage,
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        k.stride(3),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        v.stride(3),
+        H,
+        k_storage.shape[1],
+        D=D,
+        ARCH=cuda_arch(),
+        TRAINING=nvfp4_training_scale_convention(),
+        num_warps=1,
+    )
 
 
 # ---------------------------------------------------------------------------

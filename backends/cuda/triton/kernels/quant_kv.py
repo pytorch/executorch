@@ -8,7 +8,8 @@
 
 A format is an id in ``KV_FORMATS``, numbered as the cache layer's
 ``KVStorage`` (extension/llm/cache/cache.h). BF16 (0, its unquantized ``FP32``
-storage) stores each token-head as its ``D`` values. q4_gs32_zpf16 (1) stores
+storage) stores each token-head as its ``D`` values; NVFP4 (3) the packed rows
+of ``nvfp4_kv.py`` (``D/2 + D/16`` bytes). q4_gs32_zpf16 (1) stores
 unsigned 4-bit codes with an fp16 scale and an fp16 zero point (``offset``, in
 units of the scale) per 32 consecutive head_dim elements, ``D`` a power of
 two >= 32, in a packed row of ``D/2 + D/8`` bytes (80 at ``D = 128``):
@@ -51,12 +52,15 @@ class KVFormat(NamedTuple):
 
 KV_FORMAT_BF16 = 0
 KV_FORMAT_Q4_GS32_ZPF16 = 1
+KV_FORMAT_NVFP4 = 3
 
 KV_FORMATS = {
     KV_FORMAT_BF16: KVFormat("bf16", torch.bfloat16, 16, lambda d: d),
     KV_FORMAT_Q4_GS32_ZPF16: KVFormat(
         "q4_gs32_zpf16", torch.uint8, 32, lambda d: d // 2 + d // 8
     ),
+    # Packed rows of nvfp4_kv.py: D/2 code bytes, then D/16 E4M3 scales.
+    KV_FORMAT_NVFP4: KVFormat("nvfp4", torch.uint8, 32, lambda d: d // 2 + d // 16),
 }
 
 _BF16 = tl.constexpr(KV_FORMAT_BF16)

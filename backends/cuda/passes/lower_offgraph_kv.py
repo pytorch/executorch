@@ -57,9 +57,9 @@ OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 PACKED_LAYOUTS = ("cell", "batched-sequence")
 
 # What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 packed rows (quant_kv.py),
-# which only the batched-sequence layout writes and reads. Each layer names its
-# own (the manifest's kv_dtype is the default). The pass only declares the
-# storage; the exporter publishes
+# which only the batched-sequence layout writes and reads. No layout writes NVFP4
+# rows (nvfp4_kv.py) yet. Each layer names its own (the manifest's kv_dtype is
+# the default). The pass only declares the storage; the exporter publishes
 # write_offgraph_kv_formats(offgraph_kv_layer_dtypes(manifest))
 # (extension/llm/export/model_metadata.py) so the runtime allocates the same
 # rows.
@@ -165,6 +165,11 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
         if layer_dtype not in KV_DTYPES:
             raise ValueError(
                 f"invalid off-graph KV dtype {layer_dtype!r} for layer {layer_id}"
+            )
+        if layer_dtype == "nvfp4":
+            raise NotImplementedError(
+                f"off-graph nvfp4 storage (layer {layer_id}) is not implemented "
+                f"for the {layout!r} layout"
             )
         if layer_dtype != "bf16" and layout != "batched-sequence":
             raise ValueError(
