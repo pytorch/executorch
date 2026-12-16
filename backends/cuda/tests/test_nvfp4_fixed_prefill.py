@@ -27,10 +27,8 @@ def cold_pick_cache(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.version.hip is not None
-    or torch.cuda.get_device_capability() < (8, 9),
-    reason="NVIDIA CUDA with native E4M3 (SM89+) required",
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="NVIDIA CUDA required",
 )
 @pytest.mark.parametrize("act", ["nvfp4", "bf16"])
 def test_prefill_4096_keeps_activation_dtype_for_dynamic_m(act):
