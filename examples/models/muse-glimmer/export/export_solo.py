@@ -114,13 +114,8 @@ def _check_kv_cache_dtype(
         raise ValueError(
             f"kv_cache_dtype must be one of {KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
         )
-    if kv_cache_dtype == "nvfp4" and (
-        backend != "cuda" or use_offgraph_kv_cache or use_turboquant
-    ):
-        raise ValueError(
-            "The NVFP4 KV cache requires the CUDA in-graph cache path (no "
-            "off-graph KV cache, no TurboQuant)"
-        )
+    if kv_cache_dtype == "nvfp4" and (backend != "cuda" or use_turboquant):
+        raise ValueError("The NVFP4 KV cache requires CUDA without TurboQuant")
     if kv_cache_dtype == "q4_gs32_zpf16" and not (
         backend == "cuda" and use_offgraph_kv_cache
     ):
@@ -291,8 +286,8 @@ MAX_KV_SEQS_METHOD = "get_offgraph_kv_max_seqs"
 # mirroring kMaxSeqs in runtime/cuda_dflash_executor.h.
 DRAFT_MAX_KV_SEQS_METHOD = "get_draft_offgraph_kv_max_seqs"
 KV_LAYOUTS = ("cell", "sequence")
-# KV storage: BF16 everywhere, or q4_gs32_zpf16 (off-graph) or nvfp4 (in-graph) on
-# the full-attention layers.
+# KV storage: BF16 everywhere, or q4_gs32_zpf16 (off-graph) or nvfp4 (in-graph or
+# off-graph) on the full-attention layers.
 KV_CACHE_DTYPES = ("bf16", "q4_gs32_zpf16", "nvfp4")
 # Static methods by default: powers of two up to the widest GEMM bucket.
 DEFAULT_FORWARD_SIZES = (1, 2, 4, 8, 16, 32, 64)
@@ -475,6 +470,8 @@ def export_cuda_batching(  # noqa: C901
     ``max_kv_seqs`` private histories of up to ``config.max_seq_len`` each.
     ``kv_cache_dtype="q4_gs32_zpf16"`` stores the full-attention layers' K/V as
     q4_gs32_zpf16 rows (the sliding-window layers keep BF16), in the sequence
+    layout only. ``kv_cache_dtype="nvfp4"`` stores them as NVFP4 rows
+    (``nvfp4_kv.py``; the sliding-window layers keep BF16), in the sequence
     layout only.
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
@@ -495,6 +492,7 @@ def export_cuda_batching(  # noqa: C901
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
+        nvfp4_kv_layer_dtypes,
         offgraph_kv_cache_geometry,
         q4_gs32_zpf16_kv_layer_dtypes,
         replace_8da4w_weights_for_cuda,
@@ -525,8 +523,6 @@ def export_cuda_batching(  # noqa: C901
         raise ValueError(
             f"kv_cache_dtype must be one of {KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
         )
-    if kv_cache_dtype == "nvfp4":
-        raise ValueError("the NVFP4 KV cache requires the in-graph CUDA export")
     layer_kv_dtypes = None
     if kv_cache_dtype == "q4_gs32_zpf16":
         if dflash_draft is not None:
@@ -539,6 +535,20 @@ def export_cuda_batching(  # noqa: C901
                 "layout keeps the full history of the BF16 sliding-window layers too"
             )
         layer_kv_dtypes = q4_gs32_zpf16_kv_layer_dtypes(model)
+    if kv_cache_dtype == "nvfp4":
+        if not sequence_layout:
+            raise NotImplementedError(
+                "NVFP4 off-graph KV is implemented only for kv_layout='sequence' "
+                f"(batched-sequence), not {kv_layout!r}"
+            )
+        if dflash_draft is not None:
+            raise ValueError("the NVFP4 off-graph KV cache does not support DFlash")
+        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
+            check_nvfp4_kv_cache_supported,
+        )
+
+        check_nvfp4_kv_cache_supported(model)
+        layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
@@ -1309,12 +1319,16 @@ def _validate_nvfp4_args(
             parser.error(error)
     if args.nvfp4_attn_act is not None and args.backend != "cuda":
         parser.error("--nvfp4-attn-act requires --backend cuda.")
-    if args.kv_cache_dtype == "nvfp4" and (
-        args.backend != "cuda" or args.turboquant or args.use_offgraph_kv_cache
+    if args.kv_cache_dtype == "nvfp4" and (args.backend != "cuda" or args.turboquant):
+        parser.error("--kv-cache-dtype nvfp4 requires CUDA without --turboquant.")
+    if (
+        args.kv_cache_dtype == "nvfp4"
+        and args.use_offgraph_kv_cache
+        and args.kv_layout == "cell"
     ):
         parser.error(
-            "--kv-cache-dtype nvfp4 requires the CUDA in-graph cache path without "
-            "--turboquant or --use-offgraph-kv-cache."
+            "NVFP4 off-graph KV is implemented only for --kv-layout sequence "
+            "(batched-sequence); pass --kv-layout sequence (the default is cell)."
         )
 
 
@@ -1444,12 +1458,13 @@ def main() -> None:
         "stores the full-attention layers' K (after its norm) and V as unsigned "
         "4-bit codes with an fp16 scale and offset per 32 head_dim elements, 80 "
         "bytes per token-head at head_dim 128 against 256; the sliding-window "
-        "layers keep BF16. CUDA in-graph cache: nvfp4 stores the full-attention "
-        "layers' K (after its norm) and V as E2M1 codes with E4M3 block scales "
-        "per 16 head_dim elements and a unit global scale (72 bytes per "
-        "token-head at head_dim 128), written by one fused norm/quantize kernel "
-        "and read by attention kernels that decode K/V exactly to FP16 in "
-        "registers; the sliding-window layers keep BF16.",
+        "layers keep BF16. CUDA (in-graph, or --use-offgraph-kv-cache "
+        "--kv-layout sequence): nvfp4 stores the full-attention layers' K (after "
+        "its norm) and V as E2M1 codes with E4M3 block scales per 16 head_dim "
+        "elements and a unit global scale (72 bytes per token-head at head_dim "
+        "128), read by attention kernels that decode K/V exactly in registers; "
+        "the in-graph cache is written by one fused norm/quantize kernel, and "
+        "the sliding-window layers keep BF16.",
     )
     parser.add_argument(
         "--activation-dtype",
