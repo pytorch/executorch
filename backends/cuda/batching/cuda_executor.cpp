@@ -55,8 +55,8 @@ namespace metadata = ::executorch::extension::llm;
 namespace {
 
 // The compute capabilities forward_others_helion's attention kernels are built
-// for: the export's plan devices (SM120).
-constexpr std::pair<int, int> kHelionAttentionCapabilities[] = {{12, 0}};
+// for: the export's plan devices (SM120, and SM89: the RTX 4090).
+constexpr std::pair<int, int> kHelionAttentionCapabilities[] = {{12, 0}, {8, 9}};
 
 // Whether the current CUDA device has a compute capability of
 // kHelionAttentionCapabilities.

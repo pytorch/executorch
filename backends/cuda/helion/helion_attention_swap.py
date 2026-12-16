@@ -212,12 +212,48 @@ ROUTES: dict[str, Route] = {
 }
 
 
+# The routes on an SM89 export GPU (RTX 4090), against what the program runs in
+# the plan's place there: sdpa_varlen at the tile its compile times (the 32-key
+# tile wherever it has two candidates, a q4_gs32_zpf16 layer's BF16 scratch
+# among them) or at its one 64-key tile. From CUDA-graph replays on an RTX 4090,
+# one sequence: a global layer's q4_gs32_zpf16 storage at histories of 4k, 32k
+# and 128k (kv_scratch then the plan, against sdpa_varlen's own scratch), a
+# sliding layer's 2048-key BF16 ring at 8k and 32k, T on a grid of 8 to 32 rows
+# from 192 to 1280 and at 1536 and 2048. Both kernels step with T (sdpa_varlen
+# with each 64-row query tile, the plan at other T), so the plan's lead is a
+# staircase: a sliding layer's steps win from 257 rows (1.00-1.49x against the
+# 32-key tile, 1.01-1.44x against the 64-key one; 0.83-1.00x at 192-256), a
+# global layer's from 513 (1.00-1.52x; the plan loses at 192-256, 352-384 and
+# 512 rows, by up to 28%, and wins at 264-320 and 416-480, which the one
+# threshold gives up). A prompt's first step, whose history is the step itself,
+# is cheaper on both (15-900 us a layer up to 4096 rows), and there the plan
+# also loses some lengths past these thresholds (a sliding layer's 352-704 rows
+# by up to 28%, a global layer's 896-1536 by up to 20%): at most 0.3 ms of a
+# step that takes 50-600 ms, while a longer prompt's last step of the same
+# length, over its history, is 1.0-1.5x faster on the plan. The plan's NVFP4
+# mode does not run there (_PACKED_DEVICES).
+ROUTES_SM89: dict[str, Route] = {
+    "sliding": Route(min_query=257, short_segment_rows=0),
+    "global": Route(min_query=513, short_segment_rows=17),
+}
+
+
+def active_routes() -> dict[str, Route]:
+    """The routes for the export GPU: ``ROUTES``, with ``ROUTES_SM89`` over them
+    on an SM89 part."""
+    if plan_capability() == (8, 9):
+        return {**ROUTES, **ROUTES_SM89}
+    return ROUTES
+
+
 def route(window: int, nvfp4: bool = False) -> Route:
     """The route of a sliding layer (``window`` > 0), a global layer, or a
-    global layer's NVFP4 storage on the plan's NVFP4 mode (``nvfp4``)."""
+    global layer's NVFP4 storage on the plan's NVFP4 mode (``nvfp4``), on the
+    export GPU (``active_routes``)."""
+    routes = active_routes()
     if window > 0:
-        return ROUTES["sliding"]
-    return ROUTES["global_nvfp4" if nvfp4 else "global"]
+        return routes["sliding"]
+    return routes["global_nvfp4" if nvfp4 else "global"]
 
 
 # The runtime-length kernel's configs by range of the query length T, per layer
@@ -356,14 +392,20 @@ def strict_mode(compile_specs: Any) -> bool:
 
 # The export GPUs the plan runs on, by compute capability: SM120 (12.0: the RTX
 # 5080 and 5090), where its configs (T_RANGE_CONFIGS) and routes (ROUTES) were
-# picked and tested. The plan module names the GPUs it serves
+# picked and tested, and SM89 (8.9: the RTX 4090), which runs the same configs
+# (a hill-climb of every knob there found none more than 1% faster) on its own
+# routes (ROUTES_SM89). The plan module names the GPUs it serves
 # (PLAN_CAPABILITIES; SM120 where it names none): the swap runs on a GPU both
 # name (missing_helion_plan).
-_PLAN_DEVICES: tuple[tuple[int, int], ...] = ((12, 0),)
-# The export GPUs on which a global layer's packed storage takes the plan (its
-# q4_gs32_zpf16 or NVFP4 storage over the BF16 scratch, or the plan's NVFP4
-# mode): SM120, where those paths were validated. On another GPU of
-# _PLAN_DEVICES such a call keeps sdpa_varlen, by design.
+_PLAN_DEVICES: tuple[tuple[int, int], ...] = ((12, 0), (8, 9))
+# The export GPUs on which a global layer's packed storage takes the plan over
+# the BF16 scratch (triton::kv_scratch decodes its q4_gs32_zpf16 or NVFP4 rows,
+# and the plan reads BF16): SM120 and SM89, where those paths were validated.
+_SCRATCH_DEVICES: tuple[tuple[int, int], ...] = ((12, 0), (8, 9))
+# The export GPUs on which a global layer's NVFP4 storage takes the plan's NVFP4
+# mode, which decodes it in the kernel: SM120 (its cvt.rn.f16x2.e2m1x2 is an
+# sm_100 instruction). On another GPU of _PLAN_DEVICES such a call keeps
+# sdpa_varlen, by design.
 _PACKED_DEVICES: tuple[tuple[int, int], ...] = ((12, 0),)
 
 
@@ -1286,7 +1328,7 @@ class HelionPrefillAttention:
             elif capability is None:
                 unserved = (
                     "the export GPU is not one the plan runs on (_PLAN_DEVICES: an "
-                    "SM120 part)"
+                    "SM120 or SM89 part)"
                 )
             self._environment = (capability, unserved)
         return self._environment
@@ -1346,10 +1388,14 @@ class HelionPrefillAttention:
             kind += "_nvfp4_fused"
         elif _scratch(arguments) is not None:
             kind += "_nvfp4" if arguments["kv_format"] == KV_FORMAT_NVFP4 else "_q4"
-        if kind != "sliding" and kind != "global" and capability not in _PACKED_DEVICES:
+        if (nvfp4 and capability not in _PACKED_DEVICES) or (
+            kind not in ("sliding", "global")
+            and not nvfp4
+            and capability not in _SCRATCH_DEVICES
+        ):
             return Ineligible(
                 f"a global layer's packed storage on compute capability "
-                f"{capability[0]}.{capability[1]} (the plan's packed paths run on "
+                f"{capability[0]}.{capability[1]} (the plan's NVFP4 mode runs on "
                 "SM120)",
                 by_design=True,
             )
