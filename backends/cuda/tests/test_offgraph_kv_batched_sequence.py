@@ -57,6 +57,7 @@ from executorch.extension.llm.cache.reference_cache import (
 )
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch._export.verifier import _verify_exported_program_signature
 
 N_KV_HEADS = 2
 N_Q_HEADS = 4
@@ -298,6 +299,19 @@ class _FlatAndRing(torch.nn.Module):
             q, k, v, position, 1, SCALE, torch.bfloat16
         )
         return flat + ring
+
+
+class _FlatThenRing(torch.nn.Module):
+    """Both layers' attention outputs are the program's outputs."""
+
+    def forward(self, q, k, v, position):
+        flat = torch.ops.kvcache.update_and_attend(
+            q, k, v, position, 0, SCALE, torch.bfloat16
+        )
+        ring = torch.ops.kvcache.update_and_attend(
+            q, k, v, position, 1, SCALE, torch.bfloat16
+        )
+        return flat, ring
 
 
 class _DraftRing(torch.nn.Module):
@@ -568,11 +582,11 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
         manifest.update(overrides)
         return json.dumps(manifest).encode()
 
-    def _lowered(self, manifest: bytes | None = None):
+    def _lowered(self, manifest: bytes | None = None, module=None):
         q, k, v, position = _inputs(0, self.MAX_WRITE)
         t = torch.export.Dim("t", min=1, max=self.MAX_WRITE)
         program = torch.export.export(
-            _FlatAndRing(),
+            module if module is not None else _FlatAndRing(),
             (q, k, v, position.reshape(-1, 1)),
             dynamic_shapes=({2: t}, {2: t}, {2: t}, {0: t}),
             strict=False,
@@ -649,6 +663,16 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
             n for n in graph.nodes if n.target == torch.ops.triton.sdpa_varlen.default
         ]
         self.assertEqual(len(calls), 2)
+
+    def test_attention_outputs_keep_the_signature_valid(self) -> None:
+        # the lowering names its sdpa_varlen calls, the program's outputs, in
+        # the output specs
+        lowered = self._lowered(module=_FlatThenRing())
+        outputs = lowered.graph_module.graph.output_node().args[0]
+        self.assertEqual(
+            [n.target for n in outputs], [torch.ops.triton.sdpa_varlen.default] * 2
+        )
+        _verify_exported_program_signature(lowered)
 
     def _check_lowered_program(
         self, smaller_physical_pitch: bool, layer_dtypes=("bf16", "bf16")

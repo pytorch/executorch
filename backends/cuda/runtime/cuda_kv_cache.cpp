@@ -1300,6 +1300,7 @@ class CudaBatchedSequenceCache final : public cache::Cache,
         min_columns);
     columns_ = pool_.columns();
     ET_CHECK_OK_OR_RETURN_ERROR(pooled);
+    ET_CHECK_OK_OR_RETURN_ERROR(check_one_sequence_columns(max_seqs_, columns_));
 
     ET_CHECK_OK_OR_RETURN_ERROR(reserve_staging(
         static_cast<size_t>(max_write_) * sizeof(int64_t) +
@@ -1781,6 +1782,18 @@ class CudaBatchedSequenceCache final : public cache::Cache,
 };
 
 } // namespace
+
+runtime::Error check_one_sequence_columns(int max_seqs, int64_t columns) {
+  ET_CHECK_OR_RETURN_ERROR(
+      max_seqs != 1 || columns == kInitialSequenceColumns,
+      InvalidState,
+      "offgraph_kv: a program of one sequence runs at its declared %d columns, "
+      "not %lld: its prefill attention may address K and V at the declared "
+      "pitch",
+      kInitialSequenceColumns,
+      static_cast<long long>(columns));
+  return Error::Ok;
+}
 
 bool compact_idle_columns(
     CudaKVCache& kv,
