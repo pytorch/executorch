@@ -1,5 +1,6 @@
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:python_pytest.bzl", "python_pytest")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
 load("@fbcode_macros//build_defs:python_unittest_remote_gpu.bzl", "python_unittest_remote_gpu")
 load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
@@ -202,6 +203,48 @@ fbcode_target(
         "fbsource//third-party/pypi/gguf:gguf",
         "fbsource//third-party/pypi/numpy:numpy",
         "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_pytest,
+    name = "nvfp4_loader_test",
+    srcs = ["test_nvfp4_loader.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/extension/llm/export:nvfp4",
+        "fbsource//third-party/pypi/pytest:pytest",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "nvfp4_mlp_test",
+    srcs = ["test_nvfp4_mlp.py"],
+    keep_gpu_sections = True,
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    test_rule = python_pytest,
+    deps = [
+        ":dflash_fixtures",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:cuda_partitioner",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/backends/cuda:quantize_op_dispatch",
+        "//executorch/backends/cuda:triton_kernels",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+        "//executorch/exir:lib",
+        "//executorch/export:export_utils",
+        "//executorch/extension/llm/export:nvfp4",
+        "//executorch/runtime:runtime",
+        "fbsource//third-party/pypi/pytest:pytest",
     ],
 )
 
