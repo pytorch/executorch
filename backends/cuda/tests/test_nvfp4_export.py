@@ -5,6 +5,7 @@
 """Exercise packed tensors through export, CUDA AOTI and a serialized PTE."""
 
 import contextlib
+import sys
 import tempfile
 from pathlib import Path
 
@@ -15,10 +16,17 @@ import torch.nn.functional as F
 from executorch.backends.cuda.autotune.launch_params import clear_launch_param_cache
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
-from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+from executorch.backends.cuda.nvfp4_tensor import (
+    CudaNVFP4Tensor,
+    nvfp4_folded_activation_reference,
+)
 from executorch.backends.cuda.tests.nvfp4_gemma_test_utils import GemmaPacked
-from executorch.backends.cuda.tests.nvfp4_test_utils import PackedLinear
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    nvfp4_activation_oracle,
+    PackedLinear,
+)
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _has_native_fp4_conversion,
     nvfp4_quantize_activation,
 )
 from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
@@ -31,9 +39,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def clear_autotuner_caches():
+    """Forget the configs the CUDA Triton kernels' ``triton.autotune`` picked
+    earlier in this process: the tile kernels key their cache on the shape and
+    dtypes, so a case that launches a kernel an earlier case already tuned
+    (e.g. the BF16-activation tile that emulated NVFP4 routes reuse) would
+    time no candidates."""
+    from triton.runtime.autotuner import Autotuner
+
+    prefix = "executorch.backends.cuda.triton.kernels."
+    for name, module in list(sys.modules.items()):
+        if name.startswith(prefix):
+            for value in list(vars(module).values()):
+                if isinstance(value, Autotuner):
+                    value.cache.clear()
+
+
 @pytest.fixture(autouse=True)
 def cold_pick_cache():
     clear_launch_param_cache()
+    clear_autotuner_caches()
 
 
 @pytest.mark.parametrize(
@@ -97,21 +122,15 @@ def test_packed_linear_pte(act, m, dynamic, fp32, monkeypatch):
     )
     assert any(pick.param == "split_k" for pick in observed_picks)
 
+    decode = any("nvfp4_nvfp4_decode" in str(n.target) for n in ep.graph.nodes)
+
     def reference(value):
         dtype = torch.float32 if fp32 else value.dtype
         if act == "bf16":
             weight = module.weight.dequantize(dtype)
             return F.linear(value.to(dtype), weight, module.bias.to(dtype))
-        q, s, pts = nvfp4_quantize_activation(value.cuda())
-        quantized = (
-            CudaNVFP4Tensor(
-                q.cpu(), s.cpu(), torch.ones(1), orig_dtype=torch.float64
-            ).dequantize()
-            * pts.cpu().double()[:, None]
-        )
-        return (quantized @ module.weight.dequantize().double().T).to(
-            dtype
-        ) + module.bias.to(dtype)
+        oracle = nvfp4_activation_oracle(value, module.weight, decode=decode)
+        return oracle.to(dtype) + module.bias.to(dtype)
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "nvfp4.pte"
@@ -157,6 +176,12 @@ def test_gemma_packed_modules_pte(act, monkeypatch):
     weight = module.linear.weight
     if act == "bf16":
         expected = F.linear(x, weight.dequantize())
+    elif not _has_native_fp4_conversion():
+        # The emulated routes these 37 rows take consume a fake-quantized
+        # reference's activations: the row global scale folded into BF16.
+        a = nvfp4_folded_activation_reference(x, weight.act_per_tensor_scale)
+        w = weight.dequantize(torch.bfloat16).float()
+        expected = (a.float() @ w.T).bfloat16()
     else:
         q, s, g = nvfp4_quantize_activation(
             x.cuda(), weight.act_per_tensor_scale.cuda()

@@ -12,13 +12,15 @@ import torch
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-from executorch.backends.cuda.tests.nvfp4_test_utils import sweep
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    nvfp4_activation_oracle,
+    sweep,
+)
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
     nvfp4_bf16_decode,
     nvfp4_bf16_gemm,
     nvfp4_nvfp4_decode,
     nvfp4_nvfp4_gemm,
-    nvfp4_quantize_activation,
 )
 from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
 
@@ -109,16 +111,13 @@ def test_split_k_pte(mode, row_scales, split):
             (1,) if mode in ("bf16_decode", "nvfp4_decode") else (1, 5, 17, 37, 64)
         ):
             value = torch.randn(rows, 4224, dtype=x.dtype)
-            activation = value.double()
             if mode.startswith("nvfp4"):
                 # Both NVFP4-activation ops quantize the activations first.
-                q, s, scale = nvfp4_quantize_activation(value.cuda())
-                activation = (
-                    CudaNVFP4Tensor(
-                        q.cpu(), s.cpu(), torch.ones(1), orig_dtype=torch.float64
-                    ).dequantize()
-                    * scale.cpu().double()[:, None]
-                )
-            expected = (activation @ weight.T).bfloat16()
+                packed = CudaNVFP4Tensor(module.q, module.s, module.pts)
+                decode = mode == "nvfp4_decode"
+                oracle = nvfp4_activation_oracle(value, packed, decode=decode)
+            else:
+                oracle = value.double() @ weight.T
+            expected = oracle.bfloat16()
             actual = method.execute([value])[0].cpu()
             torch.testing.assert_close(actual, expected, rtol=0.03, atol=0.04)
