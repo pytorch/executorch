@@ -2,7 +2,8 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Export-time NVFP4 prefill output policy; decode keeps its input dtype."""
+"""Export-time NVFP4 prefill policy (output dtype, kernel or dequant + matmul);
+decode keeps its input dtype."""
 
 import os
 
@@ -10,6 +11,13 @@ import torch
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 NVFP4_DECODE_MAX_ROWS = 4
+# Under ET_CUDA_NVFP4_PREFILL_IMPL=auto (see nvfp4_dispatch._dequant_prefill),
+# without native FP4 and with input-dtype output, a static prefill M <= the
+# first, or a dynamic M bounded by the second (both inclusive), keeps the fused
+# kernels; any other M takes whole-weight dequant + matmul. Both compute with
+# the weight's activation dtype.
+NVFP4_FUSED_PREFILL_MAX_ROWS = 128
+NVFP4_FUSED_PREFILL_MAX_DYNAMIC_ROWS = 64
 
 
 @torch._dynamo.assume_constant_result
@@ -18,6 +26,14 @@ def nvfp4_prefill_fp32_enabled():
     if value not in ("input", "fp32"):
         raise ValueError("ET_CUDA_NVFP4_PREFILL_OUTPUT must be input or fp32")
     return value == "fp32"
+
+
+@torch._dynamo.assume_constant_result
+def nvfp4_prefill_impl():
+    impl = os.environ.get("ET_CUDA_NVFP4_PREFILL_IMPL", "auto")
+    if impl not in ("auto", "kernel", "dequant"):
+        raise ValueError("ET_CUDA_NVFP4_PREFILL_IMPL must be auto, kernel or dequant")
+    return impl
 
 
 @torch._dynamo.assume_constant_result

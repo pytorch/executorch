@@ -39,13 +39,24 @@ PTS_KINDS = ("scalar", "row", "unit")
 ROUTES = {
     "decode": (3, {"ET_CUDA_NVFP4_SMALL_M": "0"}),
     "bucket": (8, {}),
-    "tile": (37, {"ET_CUDA_NVFP4_SMALL_M": "0"}),
+    "tile": (
+        37,
+        {"ET_CUDA_NVFP4_SMALL_M": "0", "ET_CUDA_NVFP4_PREFILL_IMPL": "kernel"},
+    ),
+    "dequant": (
+        37,
+        {"ET_CUDA_NVFP4_SMALL_M": "0", "ET_CUDA_NVFP4_PREFILL_IMPL": "dequant"},
+    ),
 }
 
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_SMALL_M"):
+    for name in (
+        "ET_CUDA_NVFP4_PREFILL_OUTPUT",
+        "ET_CUDA_NVFP4_PREFILL_IMPL",
+        "ET_CUDA_NVFP4_SMALL_M",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -75,6 +86,9 @@ class TritonOps(TorchDispatchMode):
 
 
 def route_ops(route, act, rows):
+    if route == "dequant":
+        qdq = {"triton::nvfp4_act_qdq"} if act == "nvfp4" else set()
+        return {"triton::nvfp4_dequant", *qdq}
     if route == "bucket":
         bucket = min(b for b in nvfp4_small_m_gemm.SMALL_M_BUCKETS if b >= rows)
         return {f"triton::nvfp4_{act}_small_m_m{bucket}"}
@@ -148,15 +162,18 @@ def exact_weights(route, act, native):
     """Whether the route multiplies NVFP4 activation codes with the exact
     weights (native NVFP4 MMA or the dp4a GEMV) rather than with
     ``dequantize()``'s 16-bit weights."""
-    return act == "nvfp4" and (native or route == "decode")
+    return act == "nvfp4" and route != "dequant" and (native or route == "decode")
 
 
 def folds(route, act, native):
     """Whether the route consumes a fake-quantized reference's activations,
     the row global scale folded in before the dot (``nvfp4_act_qdq(...,
     fold_global_scale=True)``), instead of scaling the FP32 result: the
-    emulated tile and buckets (the dp4a GEMV keeps the codes)."""
-    return act == "nvfp4" and not native and route in ("tile", "bucket")
+    dequant route and the emulated tile and buckets (the dp4a GEMV keeps the
+    codes)."""
+    return act == "nvfp4" and (
+        route == "dequant" or (route in ("tile", "bucket") and not native)
+    )
 
 
 def consumed(x, w):
@@ -368,11 +385,33 @@ def outlier_activations(rows, k, dtype):
 @pytest.mark.parametrize("act", ACTS)
 @pytest.mark.parametrize("route", ROUTES)
 def test_linears_consume_exactly_the_quantized_activations(
-    route, act, dtype, static, pts, native, monkeypatch
+    route, act, dtype, static, pts, native, monkeypatch, request
 ):
-    # The output is the exact product of the quantizer's activations (folded,
-    # without native FP4) and the route's weights, up to FP32 accumulation and
-    # one output rounding; unquantized activations miss the bound.
+    # The output is the exact product of the quantizer's activations and the
+    # route's weights, up to FP32 accumulation and one output rounding (the
+    # dequant route and the emulated tile consume the reference's
+    # dequantized NVFP4 activations, global scale folded in); unquantized
+    # activations miss the bound.
+    # Some builds refuse to set these flags in some states, so they are
+    # restored best effort rather than through monkeypatch's strict undo.
+    matmul = torch.backends.cuda.matmul
+    for flag in (
+        "allow_bf16_reduced_precision_reduction",
+        "allow_fp16_reduced_precision_reduction",
+    ):
+        try:
+            old = getattr(matmul, flag)
+            setattr(matmul, flag, False)
+        except AttributeError:
+            continue
+
+        def restore(flag=flag, old=old):
+            try:
+                setattr(matmul, flag, old)
+            except AttributeError:
+                pass
+
+        request.addfinalizer(restore)
     rows, k = ROUTES[route][0], 512
     x = outlier_activations(rows, k, dtype)
     w = nvfp4_weight(k, pts, act, static)
@@ -387,11 +426,12 @@ def test_linears_consume_exactly_the_quantized_activations(
     )
     ref = (y @ weight.T) * g
     err = (k + 2) * 2.0**-24 * (y.abs() @ weight.abs().T) * g
+    ulps = 0.5
     assert out.dtype == dtype
-    assert within(out, ref, err, 0.5).all()
+    assert within(out, ref, err, ulps).all()
     if act != "bf16":
         raw = (x.double() @ weight.T).to(dtype)
-        assert not within(raw, ref, err, 0.5).all()
+        assert not within(raw, ref, err, ulps).all()
 
 
 @pytest.mark.parametrize("rows", sweep([1, 3, 8, 37, 64], [3, 37]))
@@ -404,6 +444,7 @@ def test_gated_linear_consumes_exactly_the_quantized_activations(
     # the same from exact products of the quantizer's activations: within
     # the first-order bound of the FP32 accumulation and the one rounding,
     # which unquantized activations miss.
+    monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_IMPL", "kernel")
     k = 512
     w = CudaNVFP4Tensor.fuse_along_output(shards(k, device="cuda")[:2])
     w = w.with_act_dtype(act)
