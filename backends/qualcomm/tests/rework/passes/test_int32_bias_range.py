@@ -24,6 +24,7 @@ CASES = [
     (QuantDtype.use_8a8w, True, "layer_norm"),
     (QuantDtype.use_8a4w, False, "layer_norm"),
     (QuantDtype.use_16a2w, False, "layer_norm"),
+    (QuantDtype.use_16a2w, True, "layer_norm"),
     (QuantDtype.use_16a4w, False, "layer_norm"),
     (QuantDtype.use_16a4w, True, "layer_norm"),
     (QuantDtype.use_16a8w, False, "layer_norm"),
