@@ -23,6 +23,9 @@ def test_activation_rejects_partial_k16_group(k):
 
 
 @pytest.mark.parametrize(
+    "op", [kernels.nvfp4_nvfp4_gemm, kernels.nvfp4_bf16_gemm, kernels.nvfp4_bf16_decode]
+)
+@pytest.mark.parametrize(
     "invalid",
     [
         "k_mismatch",
@@ -38,7 +41,7 @@ def test_activation_rejects_partial_k16_group(k):
         "scale_device",
     ],
 )
-def test_w4a4_rejects_malformed_operands(invalid):
+def test_rejects_malformed_operands(invalid, op):
     x = torch.empty((2, 64), dtype=torch.bfloat16)
     q = torch.empty((3, 32), dtype=torch.uint8)
     s = torch.empty((3, 4), dtype=torch.uint8)
@@ -67,7 +70,7 @@ def test_w4a4_rejects_malformed_operands(invalid):
     else:
         pts = torch.ones(1).expand(3)
     with pytest.raises(ValueError, match="NVFP4"):
-        kernels.nvfp4_nvfp4_gemm(x, q, s, pts)
+        op(x, q, s, pts)
 
 
 @pytest.mark.parametrize(
@@ -125,13 +128,165 @@ def test_static_scale_values_are_not_read_during_graph_capture():
         kernels._check_static_scale(static, x)
 
 
-def test_w4a4_requires_native_fp4():
+@pytest.mark.parametrize("invalid", ["float_ids", "device"])
+def test_embedding_rejects_malformed_ids(invalid):
+    q = torch.empty((5, 32), dtype=torch.uint8)
+    s = torch.empty((5, 4), dtype=torch.uint8)
+    ids = (
+        torch.tensor([1.0])
+        if invalid == "float_ids"
+        else torch.tensor([1], device="meta")
+    )
+    with pytest.raises(ValueError, match="NVFP4 embedding ids"):
+        kernels.nvfp4_embedding(ids, q, s, torch.ones(1), torch.bfloat16)
+
+
+def test_embedding_skips_id_check_under_fake_tensors():
+    # Compiled graphs trace with fake ids, whose values are unknown.
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    mode = FakeTensorMode()
+    ids = mode.from_tensor(torch.tensor([[0, 99]]))
+    q, s, pts = (
+        mode.from_tensor(t)
+        for t in (
+            torch.zeros((5, 32), dtype=torch.uint8),
+            torch.zeros((5, 4), dtype=torch.uint8),
+            torch.ones(1),
+        )
+    )
+    with mode:
+        out = kernels.nvfp4_embedding(ids, q, s, pts, torch.bfloat16)
+    assert out.shape == (1, 2, 64) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(
+    "op",
+    [
+        "nvfp4_nvfp4_gemm",
+        "nvfp4_bf16_gemm",
+        "nvfp4_bf16_decode",
+        "nvfp4_nvfp4_decode",
+        "nvfp4_embedding",
+    ],
+)
+@pytest.mark.parametrize(
+    "invalid",
+    ["gs_len", "gs_dtype", "gs_device", "gs_strided", "output_dtype", "split_k"],
+)
+def test_rejects_malformed_options(invalid, op, native):
     x = torch.empty((2, 64), dtype=torch.bfloat16)
     q = torch.empty((3, 32), dtype=torch.uint8)
     s = torch.empty((3, 4), dtype=torch.uint8)
-    with mock.patch.object(kernels, "_has_native_fp4_conversion", return_value=False):
-        with pytest.raises(RuntimeError, match="SM120"):
-            kernels.nvfp4_nvfp4_gemm(x, q, s, torch.ones(1))
+    pts = torch.ones(1)
+    options = {"global_scale": torch.ones(1), "output_dtype": torch.bfloat16}
+    if invalid == "gs_len":
+        options["global_scale"] = torch.ones(2)
+    elif invalid == "gs_dtype":
+        options["global_scale"] = torch.ones(1, dtype=torch.float64)
+    elif invalid == "gs_device":
+        options["global_scale"] = torch.ones(1, device="meta")
+    elif invalid == "gs_strided":
+        options["global_scale"] = torch.ones(6)[::2]
+    elif invalid == "output_dtype":
+        options["output_dtype"] = torch.int32
+    elif op == "nvfp4_embedding":
+        pytest.skip("the embedding takes no split-K")
+    else:
+        options["split_k"] = -2
+    match = {"output_dtype": "output dtype", "split_k": "split-K"}
+    with mock.patch.object(
+        kernels, "_has_native_fp4_conversion", return_value=native
+    ), pytest.raises(ValueError, match=match.get(invalid, "global_scale")):
+        if op == "nvfp4_embedding":
+            kernels.nvfp4_embedding(torch.tensor([1]), q, s, pts, **options)
+        elif op in ("nvfp4_nvfp4_gemm", "nvfp4_nvfp4_decode"):
+            getattr(kernels, op)(x, q, s, pts, None, **options)
+        else:
+            getattr(kernels, op)(x, q, s, pts, **options)
+
+
+def test_embedding_of_meta_tensors_reads_no_ids():
+    ids = torch.tensor([[0, 99]], device="meta")
+    q = torch.empty((5, 32), dtype=torch.uint8, device="meta")
+    s = torch.empty((5, 4), dtype=torch.uint8, device="meta")
+    pts = torch.ones(1, device="meta")
+    out = kernels.nvfp4_embedding(ids, q, s, pts, torch.bfloat16)
+    assert out.device.type == "meta"
+    assert out.shape == (1, 2, 64) and out.dtype == torch.bfloat16
+
+
+def symbolic_operands(upper):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    mode = FakeTensorMode(shape_env=ShapeEnv())
+    x = dynamic_rows(mode, torch.empty(17, 64, dtype=torch.bfloat16), upper)
+    weight = [
+        mode.from_tensor(t)
+        for t in (
+            torch.empty((3, 32), dtype=torch.uint8),
+            torch.empty((3, 4), dtype=torch.uint8),
+            torch.ones(1),
+        )
+    ]
+    return mode, x, weight
+
+
+@pytest.mark.parametrize(
+    "op,launch", [("gemv", "_launch_gemv"), ("w4a16", "_launch_w4a16")]
+)
+@pytest.mark.parametrize("upper", [None, 64])
+def test_dynamic_m_bound_reaches_the_autotuned_launch(op, launch, upper):
+    mode, x, weight = symbolic_operands(upper)
+    call = kernels.nvfp4_bf16_decode if op == "gemv" else kernels.nvfp4_bf16_gemm
+    with mode, mock.patch.object(
+        kernels,
+        launch,
+        side_effect=lambda x, q, *args, **kwargs: x.new_empty((x.shape[0], q.shape[0])),
+    ) as launched:
+        if op == "gemv" and upper is None:
+            # Grid axis 1 holds M, so the GEMV needs a bounded M.
+            with pytest.raises(ValueError, match="65535 rows"):
+                call(x, *weight)
+            return
+        call(x, *weight)
+    assert launched.call_args.args[4] == upper
+
+
+def test_gemv_rejects_more_rows_than_grid_axis_1():
+    x = torch.empty((65536, 64), dtype=torch.bfloat16)
+    q = torch.empty((3, 32), dtype=torch.uint8)
+    s = torch.empty((3, 4), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="65535 rows"):
+        kernels.nvfp4_bf16_decode(x, q, s, torch.ones(1))
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_nvfp4_ops_emulate_with_folded_qdq_activations_without_native_fp4(decode):
+    x = torch.empty((2, 64), dtype=torch.float32)
+    q = torch.empty((3, 32), dtype=torch.uint8)
+    s = torch.empty((3, 4), dtype=torch.uint8)
+    pts, act = torch.ones(1), torch.full((1, 1), 0.5)
+    y, g = torch.empty((2, 64), dtype=torch.bfloat16), torch.ones(2)
+    launcher = "_launch_gemv_impl" if decode else "_launch_w4a16_impl"
+    op = kernels.nvfp4_nvfp4_decode if decode else kernels.nvfp4_nvfp4_gemm
+    with mock.patch.object(
+        kernels, "_has_native_fp4_conversion", return_value=False
+    ), mock.patch.object(
+        kernels, "_qdq_activation", return_value=(y, g)
+    ) as qdq, mock.patch.object(
+        kernels, launcher, return_value=torch.empty(2, 3)
+    ) as launch:
+        op(x, q, s, pts, act, split_k=1)
+    assert qdq.call_args.args == (x, act)
+    assert qdq.call_args.kwargs == {"fold_global_scale": True}
+    # The row scale is folded into y: no launch argument carries it.
+    args, kwargs = launch.call_args
+    assert args[0] is y and len(args) == (6 if decode else 5)
+    assert all(a is not g for a in (*args, *kwargs.values()))
+    assert kwargs["output_dtype"] == torch.float32
 
 
 def test_split_workspace_boundary():
@@ -225,6 +380,42 @@ def test_prune_w4a4_keeps_small_m_configs_only_for_small_m():
 def test_gemm_still_rejects_illegal_short_k_split():
     with pytest.raises(InvalidLaunchParam, match="Illegal NVFP4 split-K"):
         kernels._check_split(80, 4)
+
+
+def test_gemv_workspace_rejected_before_output_allocation():
+    x = torch.empty((2, 80), dtype=torch.bfloat16)
+    q = torch.empty((3, 40), dtype=torch.uint8)
+    s = torch.empty((3, 5), dtype=torch.uint8)
+    pts = torch.ones(1)
+    with (
+        mock.patch.object(kernels, "_split_workspace_limit", return_value=1),
+        mock.patch.object(torch, "empty", side_effect=AssertionError("allocated")),
+        pytest.raises(InvalidLaunchParam, match="768 workspace bytes"),
+    ):
+        kernels._launch_gemv_impl(x, q, s, pts, 2, split_k=32)
+
+
+@pytest.mark.parametrize("k", [16, 80, 192])
+@pytest.mark.parametrize("split", [4, 32])
+def test_gemv_keeps_legal_short_k_splits(k, split):
+    x = torch.empty((2, k), dtype=torch.bfloat16)
+    q = torch.empty((3, k // 2), dtype=torch.uint8)
+    s = torch.empty((3, k // 16), dtype=torch.uint8)
+    pts = torch.ones(1)
+    token = kernels._QUEUING_ONLY.set(True)
+    try:
+        with (
+            mock.patch.object(kernels, "_split_workspace_limit", return_value=2**20),
+            mock.patch.object(
+                kernels, "_has_native_fp4_conversion", return_value=False
+            ),
+            mock.patch.object(kernels, "launch_nvfp4_kernel") as launch,
+        ):
+            out = kernels._launch_gemv_impl(x, q, s, pts, 2, split_k=split)
+        assert out.shape == (2, 3)
+        assert launch.call_args.args[2][-1] == split
+    finally:
+        kernels._QUEUING_ONLY.reset(token)
 
 
 @triton.jit
