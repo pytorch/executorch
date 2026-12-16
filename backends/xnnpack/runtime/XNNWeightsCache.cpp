@@ -111,6 +111,24 @@ static int open_locked(const std::string& path, int flags, int* out_errno) {
   return fd;
 }
 
+// Extends the file to cover [offset, offset + size) and returns 0 or the
+// errno. On Linux and Android this also allocates the range's disk blocks:
+// XNNPACK writes packed weights through a shared mapping of the file, and a
+// write fault on a page with no block left to back it (a full disk) raises
+// SIGBUS instead of returning an error.
+static int grow_file(int fd, size_t offset, size_t size) {
+#if defined(__linux__)
+  int err = 0;
+  do {
+    err = posix_fallocate(
+        fd, static_cast<off_t>(offset), static_cast<off_t>(size));
+  } while (err == EINTR);
+  return err;
+#else
+  return ftruncate(fd, static_cast<off_t>(offset + size)) == 0 ? 0 : errno;
+#endif
+}
+
 // Drop in-memory state that referenced a now-truncated cache file.
 // Heap-backed entries (live in packed_pointer_to_container_) stay; their
 // packed_data_ptrs_ slots remain valid so existing offsets don't shift.
@@ -557,11 +575,12 @@ void* XNNWeightsCache::reserve_space(XNNWeightsCache* context, size_t n) {
         (context->packed_file_used_ + page_size - 1) & ~(page_size - 1);
     size_t map_size = (n + page_size - 1) & ~(page_size - 1);
 
-    if (ftruncate(context->packed_file_fd_, file_offset + map_size) != 0) {
-      const int err = errno;
+    if (const int err =
+            grow_file(context->packed_file_fd_, file_offset, map_size);
+        err != 0) {
       ET_LOG(
           Error,
-          "reserve_space ftruncate to %zu failed (errno=%d)",
+          "reserve_space growing the file to %zu bytes failed (errno=%d)",
           file_offset + map_size,
           err);
       context->record_cache_failure(PackedCacheFailure::GrowFailed, err);

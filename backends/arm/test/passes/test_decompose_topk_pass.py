@@ -10,6 +10,7 @@ from executorch.backends.arm._passes import (
     DecomposeTopKPass,
 )
 from executorch.backends.arm._passes.decompose_topk_pass import TOPK_OPS
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
@@ -147,3 +148,28 @@ def test_decompose_topk_generated_nodes_preserve_provenance(k: int) -> None:
     assert gather.meta["val"].dtype == torch.float32
     assert tuple(gather.args[2].meta["val"].shape) == (2, k)
     assert gather.args[2].meta["val"].dtype == torch.int32
+
+
+def test_decompose_topk_pipeline() -> None:
+    class Model(torch.nn.Module):
+        def forward(self, x):
+            values, indices = torch.topk(x, 1)
+            return values, indices.int()
+
+    topk = "executorch_exir_dialects_edge__ops_aten_topk_default"
+    spec = TosaSpecification.create_from_string("TOSA-1.0+FP")
+    pipeline = PassPipeline(
+        Model(),
+        (torch.tensor([[1.0, 2.0]]),),
+        ops_before_pass={topk: 1},
+        ops_not_after_pass=[topk],
+        pass_list=[
+            ConvertInt64OutputOpsToInt32Pass(  # type: ignore[list-item]
+                convert_cast_ops=False, tosa_spec=spec
+            ),
+            DecomposeTopKPass(spec),  # type: ignore[list-item]
+        ],
+    )
+    # The TOSA dialect has no CPU kernel for argmax.
+    pipeline.pop_stage("run_method_and_compare_outputs")
+    pipeline.run()

@@ -18,6 +18,7 @@ from executorch.backends.arm.test.tester.arm_tester import (
     _get_tosa_operator_distribution,
     ArmTester,
 )
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.partitioner import TOSAPartitioner
 from executorch.backends.test.harness.stages import StageType
 from executorch.exir import to_edge, to_edge_transform_and_lower
@@ -370,3 +371,15 @@ def test_sdpa_safe_softmax_guard_remove_removes_guard_before_tosa_lowering():
     assert counts["EXP"] == 1
     assert counts["REDUCE_SUM"] == 1
     assert counts["RECIPROCAL"] == 1
+
+
+def test_remove_safe_softmax_guard_pipeline() -> None:
+    inputs = (torch.randn(1, 1, 2, 2),) * 3
+    where = "executorch_exir_dialects_edge__ops_aten_where_self"
+    PassPipeline(
+        SDPA(),
+        inputs,
+        ops_before_pass={where: 1},
+        ops_not_after_pass=[where],
+        pass_list=[RemoveSafeSoftmaxGuardPass],
+    ).run()
