@@ -95,13 +95,10 @@ class MaxDimConfig(XNNPartitionerConfig):
         output_0 = node_val[0]
 
         input_node = node.all_input_nodes[0]
-        if len(input_node.meta.get("val").shape) != 4:
-            why(node, f"Unsupported input rank {input_node.meta.get('val').shape}")
+        if input_node.meta["val"].dim() == 0:
+            why(node, "A scalar input has no dim to reduce")
             return False
-        # max.dim is lowered to a 2D max pool over H or W.
-        keepdim = len(node.args) > 2 and node.args[2]
-        if node.args[1] not in (2, 3) or not keepdim:
-            why(node, "Only dim 2 and dim 3 with keepdim=True are supported")
+        if not self._check_tensor_ranks(node):
             return False
         # Don't check indicies dtype
         if output_0.dtype not in supported_dtypes:
