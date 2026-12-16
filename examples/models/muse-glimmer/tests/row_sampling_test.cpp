@@ -151,9 +151,16 @@ TEST(RowSamplingTest, TopKRowsDrawAsTheDenseDistribution) {
                 rng, dense_workspace.probabilities.data(), kVocab);
             EXPECT_EQ(
                 sample_logits_row(
-                    row.data(), kVocab, params, kSeed, position, false, workspace),
+                    row.data(),
+                    kVocab,
+                    params,
+                    kSeed,
+                    position,
+                    false,
+                    workspace),
                 Token(want))
-                << temperature << " " << top_p << " " << top_k << " " << position;
+                << temperature << " " << top_p << " " << top_k << " "
+                << position;
           }
         }
       }
