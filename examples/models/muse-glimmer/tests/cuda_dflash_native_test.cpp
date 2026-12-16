@@ -965,6 +965,35 @@ std::vector<FixtureImage> fixture_images() {
   };
 }
 
+std::vector<float> from_bf16(const std::vector<std::uint16_t>& bits) {
+  std::vector<float> values(bits.size());
+  for (std::size_t i = 0; i < bits.size(); ++i) {
+    values[i] = aten::BFloat16(bits[i], aten::BFloat16::from_bits());
+  }
+  return values;
+}
+
+// The RMS of `actual - expected` relative to that of `expected`; infinite if
+// either holds a non-finite value or `expected` is all zeros.
+double relative_rms(
+    const std::vector<float>& actual,
+    const std::vector<float>& expected) {
+  if (actual.size() != expected.size()) {
+    return INFINITY;
+  }
+  double error = 0.0;
+  double norm = 0.0;
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    if (!std::isfinite(actual[i]) || !std::isfinite(expected[i])) {
+      return INFINITY;
+    }
+    const double delta = actual[i] - expected[i];
+    error += delta * delta;
+    norm += static_cast<double>(expected[i]) * expected[i];
+  }
+  return norm > 0.0 ? std::sqrt(error / norm) : INFINITY;
+}
+
 // The vision encoder of the program in `dir` against the eager encoder's
 // outputs, which the fixture export wrote to `references`.
 void check_8da4w_encoder(
@@ -998,19 +1027,8 @@ void check_8da4w_encoder(
     ASSERT_TRUE(reference.read(
         reinterpret_cast<char*>(expected.data()),
         expected.size() * sizeof(float)));
-    double error = 0.0;
-    double norm = 0.0;
-    for (size_t i = 0; i < expected.size(); ++i) {
-      const float value =
-          aten::BFloat16(actual->embeddings[i], aten::BFloat16::from_bits());
-      ASSERT_TRUE(std::isfinite(value));
-      const double delta = value - expected[i];
-      error += delta * delta;
-      norm += static_cast<double>(expected[i]) * expected[i];
-    }
-    ASSERT_GT(norm, 0.0);
     // Allow BF16 differences from compiler scheduling and accumulation order.
-    EXPECT_LT(std::sqrt(error / norm), 0.05);
+    EXPECT_LT(relative_rms(from_bf16(actual->embeddings), expected), 0.05);
   }
 }
 
@@ -1079,6 +1097,17 @@ void run_8da4w_image_fixture(
   ASSERT_FALSE(tokens.empty());
   const auto before_decode = use_dflash ? static_cast<DFlash&>(executor).stats()
                                         : llm::CudaDFlashStats{};
+  if (use_dflash) {
+    EXPECT_EQ(
+        before_decode.embedded_rows_device,
+        device_embeddings ? prompt->size() : 0);
+    EXPECT_EQ(
+        before_decode.embedded_rows_host,
+        device_embeddings ? 0 : prompt->size());
+    // The image step's taps reach the drafter on the device.
+    EXPECT_GT(before_decode.hidden_rows_d2d, 0u);
+    EXPECT_EQ(before_decode.hidden_rows_h2d, 0u);
+  }
 
   // Feed back the final, uncommitted prediction at the exact cached frontier.
   b::BatchOutput decoded;
@@ -1263,46 +1292,33 @@ TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
     GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
   }
   rt::runtime_init();
-  const auto artifact = std::string(dir) + "/dflash2";
-  // DFlash exports keep host embeddings, also when served without the draft.
-  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, false, false));
-  ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, true, false));
+  // The DFlash export assembles image prompts on the device, also when served
+  // without the draft; an export with host embeddings still runs.
+  for (const auto& [artifact, device] :
+       {std::pair{"/dflash2", true}, std::pair{"/dflash2_host", false}}) {
+    SCOPED_TRACE(artifact);
+    const auto path = std::string(dir) + artifact;
+    ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(path, false, device));
+    ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(path, true, device));
+  }
 }
 
-struct VisionSolo {
+struct VisionTarget {
   std::unique_ptr<cb::CudaExecutor> executor;
   std::shared_ptr<const llm::MuseGlimmerPreparationSpec> spec;
-  std::shared_ptr<llm::MuseGlimmerModelEmbeddings> embeddings;
   std::shared_ptr<const llm::MuseGlimmerPreparedInput> prompt;
 };
 
-// The production preparation over a Solo vision export, and a prompt with an
-// image at its start, one in its middle and one at its end that crosses the
-// boundary between two steps.
-void open_vision_solo(const std::string& dir, VisionSolo& solo) {
-  cb::CudaExecutorConfig config;
-  config.model_path = dir + "/model.pte";
-  config.data_files = {dir + "/aoti_cuda_blob.ptd"};
-  config.max_session_tokens = 48;
-  auto executor = cb::CudaExecutor::create(config);
-  ASSERT_TRUE(executor.ok());
-  solo.executor = std::move(*executor);
-  llm::MuseGlimmerBackendConfig backend;
-  backend.backend = "cuda";
-  backend.model_path = config.model_path;
-  backend.pos_embed_path = dir + "/pos_embed.bin";
-  backend.max_vision_patches = 64;
-  auto spec =
-      llm::make_cuda_preparation(*solo.executor, backend, 48, &solo.embeddings);
-  ASSERT_TRUE(spec.ok());
-  solo.spec = *spec;
-  ASSERT_TRUE(solo.executor->initialize());
-
+// A prompt with an image at its start, one in its middle and one at its end
+// that crosses the boundary between two 16-token steps.
+void three_image_prompt(
+    const std::shared_ptr<const llm::MuseGlimmerPreparationSpec>& spec,
+    std::shared_ptr<const llm::MuseGlimmerPreparedInput>& prompt) {
   Tokens tokens;
   std::vector<llm::MuseGlimmerPlacedImage> images;
   const auto image = [&](int width, int height, std::uint8_t pixel) {
     const auto grid =
-        llm::muse_glimmer_image_grid(width, height, solo.spec->max_soft_tokens);
+        llm::muse_glimmer_image_grid(width, height, spec->max_soft_tokens);
     ASSERT_TRUE(grid.ok());
     const auto rows = static_cast<std::size_t>(grid->soft_tokens);
     images.push_back(
@@ -1312,19 +1328,40 @@ void open_vision_solo(const std::string& dir, VisionSolo& solo) {
           height},
          *grid,
          {tokens.size(), rows}});
-    tokens.insert(tokens.end(), rows, solo.spec->patch_id);
+    tokens.insert(tokens.end(), rows, spec->patch_id);
   };
-  const auto& s = *solo.spec;
   image(56, 28, 40);
-  tokens.insert(tokens.end(), {11, 12, s.image_start_id});
+  tokens.insert(tokens.end(), {11, 12, spec->image_start_id});
   image(56, 56, 200);
-  tokens.insert(tokens.end(), {s.image_end_id, 13, 14, 15, 16, 17});
+  tokens.insert(tokens.end(), {spec->image_end_id, 13, 14, 15, 16, 17});
   image(28, 56, 90);
   ASSERT_EQ(tokens.size(), 17u);
-  ASSERT_EQ(solo.executor->preferred_batch_tokens(), 16u);
-  solo.prompt = std::make_shared<const llm::MuseGlimmerPreparedInput>(
-      solo.spec, std::move(tokens), std::move(images));
-  ASSERT_TRUE(solo.executor->accepts(*solo.prompt));
+  prompt = std::make_shared<const llm::MuseGlimmerPreparedInput>(
+      spec, std::move(tokens), std::move(images));
+}
+
+// The production preparation over a vision export's target, and the
+// three-image prompt.
+void open_vision_target(const std::string& dir, VisionTarget& target) {
+  cb::CudaExecutorConfig config;
+  config.model_path = dir + "/model.pte";
+  config.data_files = {dir + "/aoti_cuda_blob.ptd"};
+  config.max_session_tokens = 48;
+  auto executor = cb::CudaExecutor::create(config);
+  ASSERT_TRUE(executor.ok());
+  target.executor = std::move(*executor);
+  llm::MuseGlimmerBackendConfig backend;
+  backend.backend = "cuda";
+  backend.model_path = config.model_path;
+  backend.pos_embed_path = dir + "/pos_embed.bin";
+  backend.max_vision_patches = 64;
+  auto spec = llm::make_cuda_preparation(*target.executor, backend, 48);
+  ASSERT_TRUE(spec.ok());
+  target.spec = *spec;
+  ASSERT_TRUE(target.executor->initialize());
+  ASSERT_EQ(target.executor->preferred_batch_tokens(), 16u);
+  ASSERT_NO_FATAL_FAILURE(three_image_prompt(target.spec, target.prompt));
+  ASSERT_TRUE(target.executor->accepts(*target.prompt));
 }
 
 // Every row of both ran, and they agree to 1e-3 of the largest logit: two
@@ -1347,17 +1384,22 @@ bool logits_agree(const std::vector<float>& a, const std::vector<float>& b) {
 
 // Every prompt row's logits from raw steps of the widest step the embedder
 // takes, with the rows embedded the way the program takes them, then those of
-// `tail`'s tokens fed after the prompt in one text step.
-std::vector<float> prompt_logits(VisionSolo& solo, const Tokens& tail = {}) {
-  const auto total = solo.prompt->size();
-  const auto vocab = static_cast<std::size_t>(solo.spec->vocab_size);
+// `tail`'s tokens fed after the prompt in one text step; and, with `taps`,
+// every prompt row's taps.
+std::vector<float> prompt_logits(
+    VisionTarget& target,
+    const Tokens& tail = {},
+    std::vector<std::uint16_t>* taps = nullptr) {
+  const auto total = target.prompt->size();
+  const auto vocab = static_cast<std::size_t>(target.spec->vocab_size);
   std::vector<float> logits((total + tail.size()) * vocab, NAN);
-  const auto seq = solo.executor->cache_control().seq_new();
+  const auto seq = target.executor->cache_control().seq_new();
   EXPECT_TRUE(seq);
-  const auto width = solo.executor->preferred_batch_tokens();
+  const auto width = target.executor->preferred_batch_tokens();
   for (std::size_t offset = 0; offset < total; offset += width) {
     const auto size = std::min(width, total - offset);
-    const std::vector<b::Input> inputs{{0, true, offset, size, solo.prompt, 0}};
+    const std::vector<b::Input> inputs{
+        {0, true, offset, size, target.prompt, 0}};
     cb::RawTargetStep step;
     step.tokens.assign(size, 0);
     step.seq_ids.assign(size, seq.value_or(0));
@@ -1365,40 +1407,50 @@ std::vector<float> prompt_logits(VisionSolo& solo, const Tokens& tail = {}) {
       step.positions.push_back(static_cast<std::int64_t>(offset + i));
       step.logit_indices.push_back(static_cast<std::int64_t>(i));
     }
-    if (solo.executor->embeds_on_device()) {
-      auto rows = solo.embeddings->plan(inputs);
-      EXPECT_TRUE(rows.ok());
-      if (!rows.ok()) {
-        return {};
-      }
-      step.tokens = rows->tokens;
-      std::vector<cb::EmbeddingSpan> spans;
-      for (const auto& image : rows->images) {
-        EXPECT_EQ(image.embeddings->device_type(), aten::DeviceType::CUDA);
-        spans.push_back(
-            {image.row, image.count, image.embeddings, image.source_row});
-      }
-      step.embedding_spans = std::move(spans);
-    } else {
-      auto embeddings =
-          solo.embeddings->materialize(solo.executor->module(), inputs);
-      EXPECT_TRUE(embeddings.ok());
-      if (!embeddings.ok()) {
-        return {};
-      }
-      step.embeddings = *embeddings;
+    const auto embedded = target.executor->embed_inputs(inputs, step);
+    EXPECT_EQ(embedded, rt::Error::Ok);
+    if (embedded != rt::Error::Ok) {
+      return {};
+    }
+    EXPECT_EQ(
+        static_cast<bool>(step.embedding_spans),
+        target.executor->embeds_on_device());
+    for (const auto& span :
+         step.embedding_spans.value_or(std::vector<cb::EmbeddingSpan>{})) {
+      EXPECT_EQ(span.source->device_type(), aten::DeviceType::CUDA);
     }
     EXPECT_TRUE(
-        solo.executor->execute_raw(step, [&](const cb::RawTargetOutput& out) {
-          EXPECT_TRUE(out.logits.device().is_cpu());
+        target.executor->execute_raw(step, [&](const cb::RawTargetOutput& out) {
           EXPECT_EQ(out.logits.scalar_type(), aten::ScalarType::Float);
+          std::vector<float> rows(out.selected_indices.size() * vocab);
+          EXPECT_EQ(
+              cudaMemcpy(
+                  rows.data(),
+                  out.logits.const_data_ptr(),
+                  rows.size() * sizeof(float),
+                  cudaMemcpyDefault),
+              cudaSuccess);
           for (std::size_t r = 0; r < out.selected_indices.size(); ++r) {
             const auto row =
                 offset + step.logit_indices[out.selected_indices[r]];
-            std::memcpy(
-                logits.data() + row * vocab,
-                out.logits.const_data_ptr<float>() + r * vocab,
-                vocab * sizeof(float));
+            std::copy_n(
+                rows.begin() + r * vocab, vocab, logits.begin() + row * vocab);
+          }
+          if (taps) {
+            if (!out.taps ||
+                out.taps->scalar_type() != aten::ScalarType::BFloat16) {
+              ADD_FAILURE() << "the step's taps are not bf16";
+              return false;
+            }
+            const auto tap_width = static_cast<std::size_t>(out.taps->size(2));
+            taps->resize((offset + out.offset + out.length) * tap_width);
+            EXPECT_EQ(
+                cudaMemcpy(
+                    taps->data() + (offset + out.offset) * tap_width,
+                    out.taps->const_data_ptr(),
+                    out.length * tap_width * sizeof(std::uint16_t),
+                    cudaMemcpyDefault),
+                cudaSuccess);
           }
           return true;
         }));
@@ -1412,7 +1464,7 @@ std::vector<float> prompt_logits(VisionSolo& solo, const Tokens& tail = {}) {
       step.logit_indices.push_back(static_cast<std::int64_t>(i));
     }
     EXPECT_TRUE(
-        solo.executor->execute_raw(step, [&](const cb::RawTargetOutput& out) {
+        target.executor->execute_raw(step, [&](const cb::RawTargetOutput& out) {
           EXPECT_EQ(out.logits.scalar_type(), aten::ScalarType::Float);
           for (std::size_t r = 0; r < out.selected_indices.size(); ++r) {
             const auto row =
@@ -1428,24 +1480,25 @@ std::vector<float> prompt_logits(VisionSolo& solo, const Tokens& tail = {}) {
           return true;
         }));
   }
-  solo.executor->cache_control().seq_rm(seq.value_or(0));
+  target.executor->cache_control().seq_rm(seq.value_or(0));
   return logits;
 }
 
 // Prefill in the runner's step-sized slices, then greedy decode.
-Tokens generate(VisionSolo& solo, int new_tokens) {
-  auto& executor = *solo.executor;
+Tokens generate(VisionTarget& target, int new_tokens) {
+  auto& executor = *target.executor;
   const auto sid = executor.open_session();
   EXPECT_TRUE(sid);
   executor.set_sampling(*sid, {}, 0);
-  const auto total = solo.prompt->size();
+  const auto total = target.prompt->size();
   const auto step = executor.preferred_batch_tokens();
   Tokens tokens;
   for (std::size_t offset = 0; offset < total; offset += step) {
     const auto size = std::min(step, total - offset);
     b::BatchOutput out;
     EXPECT_TRUE(executor.execute(
-        {{{*sid, offset + size == total, offset, size, solo.prompt, 0}}}, out));
+        {{{*sid, offset + size == total, offset, size, target.prompt, 0}}},
+        out));
     if (offset + size == total && out.outputs[0]) {
       tokens.push_back(out.outputs[0]->tokens.at(0));
     }
@@ -1472,11 +1525,12 @@ TEST(Cuda8da4wVision, SoloDeviceEmbeddingsMatchHostEmbeddings) {
     GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
   }
   rt::runtime_init();
-  VisionSolo device;
-  VisionSolo host;
-  ASSERT_NO_FATAL_FAILURE(open_vision_solo(std::string(dir) + "/solo", device));
+  VisionTarget device;
+  VisionTarget host;
   ASSERT_NO_FATAL_FAILURE(
-      open_vision_solo(std::string(dir) + "/solo_host", host));
+      open_vision_target(std::string(dir) + "/solo", device));
+  ASSERT_NO_FATAL_FAILURE(
+      open_vision_target(std::string(dir) + "/solo_host", host));
   ASSERT_TRUE(device.executor->embeds_on_device());
   ASSERT_FALSE(host.executor->embeds_on_device());
 
@@ -1542,6 +1596,137 @@ TEST(Cuda8da4wVision, PatchCapDefaultsToTheProgramLimit) {
   for (const int cap : {3, -1}) {
     EXPECT_EQ(soft_tokens(cap).error(), rt::Error::InvalidArgument)
         << "cap=" << cap;
+  }
+}
+
+// The DFlash export's target computes the same logits and drafter taps, to
+// rounding, for every row of an image prompt whether its rows are assembled on
+// the device or, as exported with host embeddings, on the host, and the same
+// logits for the host export's greedy continuation fed back to both.
+TEST(Cuda8da4wVision, DFlashTargetDeviceEmbeddingsMatchHostEmbeddings) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  VisionTarget device;
+  VisionTarget host;
+  ASSERT_NO_FATAL_FAILURE(
+      open_vision_target(std::string(dir) + "/dflash2", device));
+  ASSERT_NO_FATAL_FAILURE(
+      open_vision_target(std::string(dir) + "/dflash2_host", host));
+  ASSERT_TRUE(device.executor->embeds_on_device());
+  ASSERT_FALSE(host.executor->embeds_on_device());
+  const auto generated = generate(host, 8);
+  ASSERT_EQ(generated.size(), 8u);
+  const Tokens tail(generated.begin(), generated.end() - 1);
+  std::vector<std::uint16_t> device_taps;
+  std::vector<std::uint16_t> host_taps;
+  const auto device_logits = prompt_logits(device, tail, &device_taps);
+  const auto host_logits = prompt_logits(host, tail, &host_taps);
+  EXPECT_TRUE(logits_agree(device_logits, host_logits));
+  EXPECT_FALSE(device_taps.empty());
+  EXPECT_EQ(device_taps.size() % device.prompt->size(), 0u);
+  ASSERT_EQ(device_taps.size(), host_taps.size());
+  // BF16 taps from two separately compiled exports differ by rounding.
+  EXPECT_LT(relative_rms(from_bf16(device_taps), from_bf16(host_taps)), 0.01);
+}
+
+// DFlash serving of the three-image prompt from the device-embedding export
+// and from the host-embedding export. The prompt prefills in step-sized slices
+// and drafts. Replaying it from its start in one step wider than the executor
+// takes would rewind both caches; it is refused before either moves, and
+// decoding continues as if it had not been sent. Replaying the last slice, the
+// one the third image ends in, rewinds both caches, from the same prompt and
+// from a fresh copy of it. Each replay generates the same tokens and the same
+// next decode.
+TEST(Cuda8da4wVision, DFlashDeviceEmbeddingsServeAsHostEmbeddings) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  constexpr std::size_t kNewTokens = 8;
+  for (const auto& [artifact, device] :
+       {std::pair{"/dflash2", true}, std::pair{"/dflash2_host", false}}) {
+    SCOPED_TRACE(artifact);
+    const auto path = std::string(dir) + artifact;
+    llm::MuseGlimmerBackendConfig config;
+    config.backend = "cuda";
+    config.model_path = path + "/model.pte";
+    config.data_path = path + "/aoti_cuda_blob.ptd";
+    config.pos_embed_path = path + "/pos_embed.bin";
+    config.max_sessions = 1;
+    config.max_session_tokens = 48;
+    config.max_vision_patches = 64;
+    config.use_dflash = true;
+    config.dflash_n_draft = 3;
+    auto backend = llm::create_muse_glimmer_backend(config);
+    ASSERT_TRUE(backend.ok()) << "error=" << static_cast<int>(backend.error());
+    auto& executor = static_cast<DFlash&>(*backend->executor);
+    ASSERT_TRUE(executor.initialize());
+    std::shared_ptr<const llm::MuseGlimmerPreparedInput> prompt;
+    ASSERT_NO_FATAL_FAILURE(three_image_prompt(backend->preparation, prompt));
+    ASSERT_TRUE(executor.accepts(*prompt));
+    const auto total = prompt->size();
+    const auto width = executor.preferred_batch_tokens();
+    ASSERT_EQ(width, 16u);
+    ASSERT_GT(total, width);
+    const auto sid = executor.open_session();
+    ASSERT_TRUE(sid);
+    executor.set_sampling(*sid, {}, 0);
+
+    const auto serve = [&](const b::PreparedInputPtr& source,
+                           std::size_t from) {
+      Tokens tokens;
+      for (std::size_t offset = from; offset < total; offset += width) {
+        const auto size = std::min(width, total - offset);
+        b::BatchOutput out;
+        EXPECT_TRUE(executor.execute(
+            {{{*sid, offset + size == total, offset, size, source, 0}}}, out));
+        if (offset + size == total && out.outputs[0]) {
+          tokens = out.outputs[0]->tokens;
+        }
+      }
+      while (!tokens.empty() && tokens.size() < kNewTokens) {
+        b::BatchOutput out;
+        EXPECT_TRUE(executor.execute(
+            {{input(*sid, total + tokens.size() - 1, {tokens.back()})}}, out));
+        if (!out.outputs[0]) {
+          break;
+        }
+        const auto& next = out.outputs[0]->tokens;
+        tokens.insert(tokens.end(), next.begin(), next.end());
+      }
+      return tokens;
+    };
+    const auto decode = [&](const Tokens& tokens) {
+      b::BatchOutput out;
+      EXPECT_TRUE(executor.execute(
+          {{input(*sid, total + tokens.size() - 1, {tokens.back()})}}, out));
+      return out.outputs[0] ? out.outputs[0]->tokens : Tokens{};
+    };
+
+    const auto first = serve(prompt, 0);
+    ASSERT_GE(first.size(), kNewTokens);
+    EXPECT_GT(executor.stats().draft_forwards, 0u);
+    b::BatchOutput refused;
+    EXPECT_FALSE(
+        executor.execute({{{*sid, true, 0, total, prompt, 0}}}, refused));
+    const auto next = decode(first);
+    EXPECT_FALSE(next.empty());
+    EXPECT_EQ(serve(prompt, width), first);
+    EXPECT_EQ(decode(first), next);
+    std::shared_ptr<const llm::MuseGlimmerPreparedInput> fresh;
+    ASSERT_NO_FATAL_FAILURE(three_image_prompt(backend->preparation, fresh));
+    EXPECT_EQ(serve(fresh, width), first);
+    EXPECT_EQ(decode(first), next);
+    const auto stats = executor.stats();
+    const auto rows = total + 2 * (total - width);
+    EXPECT_EQ(stats.embedded_rows_device, device ? rows : 0);
+    EXPECT_EQ(stats.embedded_rows_host, device ? 0 : rows);
+    EXPECT_EQ(stats.failed_batches, 0u);
+    executor.close_session(*sid);
   }
 }
 

@@ -334,13 +334,16 @@ def export_dflash(
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
     nvfp4_attn_act: str | None = None,
+    device_embeddings: bool = True,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
     draft. TorchAO targets require BF16 activations and an off-graph KV cache;
     NVFP4 ones also the CUDA backend and the sequence ``kv_layout``.
-    Supplying ``mmproj`` adds the ordinary target vision encoder.
+    Supplying ``mmproj`` adds the ordinary target vision encoder. A CUDA
+    off-graph export assembles image prompts on the device unless
+    ``device_embeddings`` is False.
     ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache, BF16,
     q4_gs32_zpf16 or NVFP4 on its full-attention layers whatever its weights
     (see ``export_cuda_batching``); the draft keeps a BF16 cache. NVFP4
@@ -477,6 +480,7 @@ def export_dflash(
             kv_cache_dtype=kv_cache_dtype,
             helion_attention=helion_attention,
             helion_q4_gemm=helion_q4_gemm,
+            device_embeddings=device_embeddings,
         )
         return
 
@@ -1424,8 +1428,10 @@ def main() -> None:
     parser.add_argument("--draft-max-cells", type=int, default=None)
     parser.add_argument("--max-draft-owners", type=int, default=4)
     from executorch.examples.models.muse_glimmer.export.export_solo import (
+        add_host_embeddings_argument,
         add_kv_layout_arguments,
         add_nvfp4_attn_act_argument,
+        check_host_embeddings,
         validate_nvfp4_attn_act_args,
     )
 
@@ -1454,6 +1460,7 @@ def main() -> None:
         "prefill GEMMs on Helion's kernels, as export_solo.py --helion-q4-gemm "
         "does; implies --helion-attention",
     )
+    add_host_embeddings_argument(parser)
     common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
     logging.basicConfig()
@@ -1490,6 +1497,7 @@ def main() -> None:
         parser.error("MLX checkpoint directories are only supported by --backend mlx.")
     if args.backend == "cuda" and activation_dtype != torch.bfloat16:
         parser.error("The CUDA DFlash path currently requires bfloat16 activations.")
+    check_host_embeddings(parser, args)
 
     export_dflash(
         target_gguf=args.target_gguf,
@@ -1515,6 +1523,7 @@ def main() -> None:
         helion_attention=args.helion_attention or args.helion_q4_gemm,
         helion_q4_gemm=args.helion_q4_gemm,
         nvfp4_attn_act=args.nvfp4_attn_act,
+        device_embeddings=not args.host_embeddings,
     )
 
 
