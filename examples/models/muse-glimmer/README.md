@@ -501,3 +501,36 @@ export.
 For direct HTTP requests, the opt-out is
 `"chat_template_kwargs": { "return_reasoning": false }`. The flag must be a JSON
 boolean; strings, numbers, and `null` return a 400 error.
+
+## NVFP4 on CUDA
+
+Checkpoints whose linear and embedding weights are portable NVFP4 tensors
+(`ExportableNVFP4Tensor`, under the decoder's unfused names) are packed for the
+CUDA NVFP4 kernels by the CUDA loader at export time. Q/K/O-gate and gate/up
+projections are fused (one global scale per row where the shards differ).
+
+Each NVFP4 weight computes with one exact activation dtype on every GPU. The
+FFN projections quantize their activations to NVFP4: natively on SM120;
+elsewhere as a fake-quantized reference computes them (quantize-dequantize
+onto the NVFP4 grid with the global scale folded in and rounded to BF16, then
+the BF16-activation kernels). The LM head
+always computes with BF16 activations (weight-only on the exact NVFP4 weights),
+and so do the attention projections by default.
+`export_solo --nvfp4-attn-act {bf16,mxfp8}` selects theirs:
+`mxfp8` runs them on MXFP8 activations (E4M3 with one power-of-two
+scale per 32 elements) and the block-scaled MXFP8 MMA, with the NVFP4 weight
+tiles requantized to MXFP8 in registers, at every M (emulated on that grid
+without native MX).
+A weight's `act_per_tensor_scale`
+(the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
+NVFP4 activations) makes that scale static; without one, activations are
+scaled per row. Static scales must be on every linear with NVFP4 activations
+or on none. A fused attention group whose shards carry different
+activation scales stays unfused in every layer; gate and up must fuse (the
+single-rounding SiLU-gating needs one weight), so differing gate/up scales
+fail the CUDA export.
+`--nvfp4-attn-act mxfp8` needs native MXFP8 tensor cores (SM120, RTX 50-series)
+on the export GPU: on any other GPU, or with no CUDA GPU visible, `export_solo`
+fails before tracing instead of building the exact but 3-4x slower emulation;
+use `bf16` there. The op itself keeps the emulation, which the tests check on
+other GPUs.
