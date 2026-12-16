@@ -19,9 +19,10 @@ computes with the same activations:
 - ``triton::nvfp4_nvfp4_small_m_m{M}`` (NVFP4 activations, quantized per row
   with K16 E4M3 scales and a row global scale, or the weight's static scale):
   with native FP4 the FP4 tensor-core GEMM (``dot_scaled``) on a 16-row tile;
-  elsewhere the activations are quantize-dequantized once (exact in BF16/FP16)
-  and run the ``rows`` and ``w4a16`` candidates with the row global scale in
-  their FP32 epilogue.
+  elsewhere the activations are quantize-dequantized once with the row global
+  scale folded in, ``e2m1 * fl(block scale / gs)`` rounded to the activation
+  dtype as a fake-quantized reference computes them, and run the ``rows`` and
+  ``w4a16`` candidates.
 
 Outside AOTI timing (eager, or when timing runs out of device memory) each op
 runs its first candidate without split-K, which is legal for every input.
@@ -392,10 +393,11 @@ def _nvfp4_launch(
     if _has_native_fp4_conversion():
         # e2m1 * e4m3 products stay exact; per_tensor_scale in the epilogue.
         return _launch_native(bucket, x, qdata, scale, pts, act_scale, output_dtype)
-    # One quantize-dequantize outside the timed candidates; all of them
-    # consume the same NVFP4 activations.
-    y, g = _qdq_activation(x, act_scale)
-    return _launch(bucket, y, qdata, scale, pts, unit_scale, g, gs, output_dtype)
+    # One quantize-dequantize outside the timed candidates, the row global
+    # scale folded in as a fake-quantized reference does; all of them
+    # consume the same activations, with no row scale after the dot.
+    y, _ = _qdq_activation(x, act_scale, fold_global_scale=True)
+    return _launch(bucket, y, qdata, scale, pts, unit_scale, None, gs, output_dtype)
 
 
 def _fake(bucket, x, qdata, *args):
