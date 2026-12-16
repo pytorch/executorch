@@ -34,20 +34,55 @@ def has_torchao_8da4w_weights(model: nn.Module) -> bool:
     )
 
 
+def is_nvfp4_torchao_checkpoint(checkpoint_dir: str) -> bool:
+    """Whether ``checkpoint_dir`` holds an NVFP4 ``model.pt`` written by
+    ``_quantize_ptq.py --scheme nvfp4`` (read memory-mapped, so the weights'
+    data is not loaded)."""
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+        Int4WeightInt8ActTensor,
+    )
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    path = os.path.join(checkpoint_dir, "model.pt")
+    if not os.path.isfile(path):
+        return False
+    with torch.serialization.safe_globals(
+        [Int4WeightInt8ActTensor, ExportableNVFP4Tensor]
+    ):
+        state = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    return isinstance(state, dict) and any(
+        isinstance(value, ExportableNVFP4Tensor) for value in state.values()
+    )
+
+
 def validate_torchao_export(
     backend: str,
     activation_dtype: torch.dtype,
     *,
     use_offgraph_kv_cache: bool,
+    nvfp4: bool = False,
+    vision: bool = False,
+    dflash: bool = False,
 ) -> None:
-    """Check the supported serving configuration for packed 8da4w export."""
-    if not use_offgraph_kv_cache:
+    """Check the supported serving configuration for a PTQ checkpoint: packed
+    8da4w needs the off-graph KV cache; NVFP4 (``nvfp4``) also exports with the
+    in-graph cache, but only the CUDA text decoder (no ``vision`` encoder, not
+    as a ``dflash`` target)."""
+    scheme = "NVFP4" if nvfp4 else "8da4w"
+    if not use_offgraph_kv_cache and not nvfp4:
         raise ValueError("TorchAO 8da4w export requires --use-offgraph-kv-cache")
     if activation_dtype != torch.bfloat16:
-        raise ValueError("TorchAO 8da4w export requires bfloat16 activations")
+        raise ValueError(f"TorchAO {scheme} export requires bfloat16 activations")
+    if nvfp4 and backend != "cuda":
+        raise NotImplementedError("TorchAO NVFP4 export requires --backend cuda")
+    if nvfp4 and (vision or dflash):
+        raise NotImplementedError(
+            "NVFP4 PTQ checkpoints export the CUDA text decoder only "
+            "(no --mmproj vision encoder or DFlash draft)"
+        )
     if backend not in ("cuda", "mlx"):
         raise NotImplementedError(
-            f"TorchAO 8da4w PTE export for {backend} is not implemented"
+            f"TorchAO {scheme} PTE export for {backend} is not implemented"
         )
 
 
@@ -172,7 +207,9 @@ def load_torchao_helion_kernels(parser, args, torchao_dir) -> None:
         parser.error(f"--torchao-helion-kernels={value}: {e}")
 
 
-def activation_dtype_for_cli(parser, args, *, torchao_flag=None):
+def activation_dtype_for_cli(
+    parser, args, *, torchao_flag=None, nvfp4=False, dflash=False
+):
     default = "bfloat16" if torchao_flag or args.backend != "mlx" else "float16"
     dtype = ACTIVATION_DTYPES[args.activation_dtype or default]
     if torchao_flag:
@@ -181,6 +218,9 @@ def activation_dtype_for_cli(parser, args, *, torchao_flag=None):
                 args.backend,
                 dtype,
                 use_offgraph_kv_cache=args.use_offgraph_kv_cache,
+                nvfp4=nvfp4,
+                vision=args.mmproj is not None,
+                dflash=dflash,
             )
         except (ValueError, NotImplementedError) as error:
             parser.error(f"{torchao_flag}: {error}")

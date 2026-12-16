@@ -1,0 +1,662 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import torch
+from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+from executorch.examples.models.muse_glimmer._quantize_ptq import (
+    _nvfp4_global_scale,
+    _pack_nvfp4,
+    quantize_checkpoint,
+)
+from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+    load_torchao_model,
+)
+from executorch.examples.models.muse_glimmer.model.model import (
+    materialize_runtime_buffers,
+    MuseGlimmerConfig,
+    MuseGlimmerModel,
+)
+from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+    Int4WeightInt8ActTensor,
+)
+from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+from safetensors.torch import save_file
+from torchao.prototype.mx_formats.kernels import f4_unpacked_to_f32, unpack_uint4
+
+D, F, HEADS, KV_HEADS, HEAD_DIM, VOCAB, LAYERS = 64, 128, 2, 1, 32, 48, 4
+Q, KV = HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM
+PREFIX = "model.language_model."
+FUSED = {"self_attn": ("q", "k", "v", "og"), "mlp": ("gate", "up")}
+HF_NAMES = {"og": "self_attn.gate_proj", "gate": "mlp.gate_proj", "up": "mlp.up_proj"}
+
+
+def _reference_nvfp4(x):
+    """Per-tensor NVFP4 fake quantization with CUDA arithmetic: the quantize-
+    dequantized BF16 tensor, its E2M1 values and E4M3 block scales."""
+    rows = x.to(torch.bfloat16).float().reshape(-1, x.shape[-1])
+    gs = torch.reciprocal(rows.abs().amax().clamp(min=1e-12)) * 2688.0
+    blocks = rows.reshape(rows.shape[0], -1, 16)
+    block_max = blocks.abs().amax(dim=-1, keepdim=True)
+    # On CUDA, dividing by 6 multiplies by FP32(1/6).
+    sixth = torch.tensor(1 / 6, dtype=torch.float32)
+    scale = (block_max * sixth * gs).clamp(0, 448.0).to(torch.float8_e4m3fn)
+    nonzero = scale.float() > 0
+    val = blocks * (gs / torch.where(nonzero, scale.float(), 1.0))
+    a = val.abs()
+    q = torch.where(
+        a <= 0.25,
+        0.0,
+        torch.where(
+            a < 0.75,
+            0.5,
+            torch.where(
+                a <= 1.25,
+                1.0,
+                torch.where(
+                    a < 1.75,
+                    1.5,
+                    torch.where(
+                        a <= 2.5,
+                        2.0,
+                        torch.where(a < 3.5, 3.0, torch.where(a <= 5.0, 4.0, 6.0)),
+                    ),
+                ),
+            ),
+        ),
+    )  # noqa: B950
+    q = torch.where(nonzero, torch.copysign(q, val), 0.0)
+    out = (q * (scale.float() / gs)).reshape_as(x).to(torch.bfloat16)
+    return out, q.reshape_as(x), scale.squeeze(-1)
+
+
+def _reference_qdq(x):
+    return _reference_nvfp4(x)[0]
+
+
+def _interleave(w):
+    return w.unflatten(0, (-1, 2, HEAD_DIM // 2)).transpose(1, 2).reshape_as(w)
+
+
+def _shapes():
+    shapes = {
+        "embed_tokens.weight": (VOCAB, D),
+        "norm.weight": (D,),
+    }
+    for i in range(LAYERS):
+        p = f"layers.{i}."
+        for norm in (
+            "input_layernorm",
+            "post_attention_layernorm",
+            "pre_feedforward_layernorm",
+            "post_feedforward_layernorm",
+        ):
+            shapes[f"{p}{norm}.weight"] = (D,)
+        for name, shape in (
+            ("self_attn.q_proj", (Q, D)),
+            ("self_attn.k_proj", (KV, D)),
+            ("self_attn.v_proj", (KV, D)),
+            ("self_attn.gate_proj", (Q, D)),
+            ("self_attn.o_proj", (D, Q)),
+            ("mlp.gate_proj", (F, D)),
+            ("mlp.up_proj", (F, D)),
+            ("mlp.down_proj", (D, F)),
+        ):
+            shapes[f"{p}{name}.weight"] = shape
+    return {PREFIX + k: v for k, v in shapes.items()} | {"lm_head.weight": (VOCAB, D)}
+
+
+def _hf_name(layer, module, name):
+    return (
+        f"{PREFIX}layers.{layer}.{HF_NAMES.get(name, f'{module}.{name}_proj')}.weight"
+    )
+
+
+def _groups():
+    """HF names of every set of tensors that shares one NVFP4 global scale."""
+    groups = [[f"{PREFIX}embed_tokens.weight"], ["lm_head.weight"]]
+    for i in range(LAYERS):
+        for module, names in FUSED.items():
+            groups.append([_hf_name(i, module, n) for n in names])
+        groups.append([f"{PREFIX}layers.{i}.self_attn.o_proj.weight"])
+        groups.append([f"{PREFIX}layers.{i}.mlp.down_proj.weight"])
+    return groups
+
+
+def _write_checkpoint(directory, snap):
+    g = torch.Generator().manual_seed(0)
+    weights = {}
+    for name, shape in _shapes().items():
+        scale = 0.1 if len(shape) == 1 else 0.05
+        weights[name] = (torch.randn(shape, generator=g) * scale).bfloat16()
+    if snap:
+        # Pre-snapped like an NVFP4 QAT export: each fused group quantized as one tensor.
+        for group in _groups():
+            fused = torch.cat([weights[n] for n in group])
+            fused[0, :16] = 0
+            fused[1, :3] = -0.0
+            fused = _reference_qdq(fused)
+            for name, part in zip(
+                group, fused.split([weights[n].shape[0] for n in group])
+            ):
+                weights[name] = part.clone()
+    names = sorted(weights)
+    shards = {"model-00001-of-00002.safetensors": names[::2]}
+    shards["model-00002-of-00002.safetensors"] = names[1::2]
+    weight_map = {}
+    for file, keys in shards.items():
+        save_file({k: weights[k] for k in keys}, str(directory / file))
+        weight_map.update(dict.fromkeys(keys, file))
+    (directory / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
+    text = {
+        "hidden_size": D,
+        "num_hidden_layers": LAYERS,
+        "num_attention_heads": HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "vocab_size": VOCAB,
+        "intermediate_size": F,
+        "max_position_embeddings": 64,
+        "rms_norm_eps": 1e-5,
+        "post_norm_eps": 1e-8,
+        "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+        "output_multiplier": 0.25,
+        "final_logit_softcapping": 20.0,
+        "sliding_window": 16,
+        "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+        "layer_rope_theta": [500000.0] * 3 + [0],
+    }
+    (directory / "config.json").write_text(
+        json.dumps({"model_type": "muse_glimmer", "text_config": text})
+    )
+    return weights
+
+
+def _input_scales():
+    return {
+        "fc1": [0.01 * (i + 1) for i in range(LAYERS)],
+        "fc2": [0.1 * (i + 1) for i in range(LAYERS)],
+    }
+
+
+def _bits(x):
+    return x.contiguous().view(torch.int16)
+
+
+class QuantizePtqNVFP4Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.src = self.root / "hf"
+        self.src.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _convert(self, snap=True, **kwargs):
+        weights = _write_checkpoint(self.src, snap)
+        out = self.root / "out"
+        quantize_checkpoint(self.src, out, scheme="nvfp4", **kwargs)
+        with torch.serialization.safe_globals([ExportableNVFP4Tensor]):
+            state = torch.load(out / "model.pt", weights_only=True)
+        params = json.loads((out / "params.json").read_text())
+        return weights, state, params, out
+
+    def _native(self, weights, layer, module, name):
+        w = weights[_hf_name(layer, module, name)]
+        return _interleave(w) if name in ("q", "k") else w
+
+    def test_presnapped_checkpoint_decodes_bit_exactly(self):
+        weights, state, _, _ = self._convert(snap=True)
+        quantized = [v for v in state.values() if isinstance(v, ExportableNVFP4Tensor)]
+        self.assertEqual(len(quantized), 2 + 8 * LAYERS)
+        expected = {
+            "embed_tokens.weight": weights[f"{PREFIX}embed_tokens.weight"],
+            "lm_head.weight": weights["lm_head.weight"],
+        }
+        for i in range(LAYERS):
+            for module, names in FUSED.items():
+                for name in names:
+                    expected[f"layers.{i}.{module}.{name}_proj.weight"] = self._native(
+                        weights, i, module, name
+                    )
+            for module, name in (("self_attn", "o"), ("mlp", "down")):
+                expected[f"layers.{i}.{module}.{name}_proj.weight"] = weights[
+                    _hf_name(i, module, name)
+                ]
+        global_scales = {}
+        for group in _groups():
+            amax = torch.cat([weights[n] for n in group]).float().abs().max()
+            for name in group:
+                key = name.removeprefix(PREFIX)
+                key = key.replace("self_attn.gate_proj", "self_attn.og_proj")
+                global_scales[key] = _nvfp4_global_scale(amax)
+        negative_zeros = 0
+        for key, want in expected.items():
+            w = state[key]
+            self.assertEqual(w.qdata.dtype, torch.uint32)
+            self.assertEqual(w.scale.dtype, torch.uint8)
+            self.assertEqual(w.per_tensor_scale.dtype, torch.float32)
+            values = f4_unpacked_to_f32(unpack_uint4(w.qdata.view(torch.uint8)))
+            scale = w.scale.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
+            self.assertEqual(w.global_scale, global_scales[key].item(), key)
+            gs = torch.tensor(w.global_scale, dtype=torch.float32)
+            decoded = (values * (scale / gs)).bfloat16()
+            self.assertTrue(torch.equal(_bits(decoded), _bits(want)), key)
+            self.assertTrue(torch.equal(_bits(w.dequantize()), _bits(want)), key)
+            cuda = CudaNVFP4Tensor.from_exportable(w)
+            self.assertTrue(torch.equal(_bits(cuda.dequantize()), _bits(want)), key)
+            negative_zeros += int((_bits(want) == -32768).sum())
+        self.assertGreater(negative_zeros, 0)
+
+    def test_matches_reference_on_unsnapped_weights(self):
+        weights, state, _, _ = self._convert(snap=False)
+        for group in _groups():
+            fused = torch.cat([weights[n] for n in group])
+            _, q, scale = _reference_nvfp4(fused)
+            rows = [weights[n].shape[0] for n in group]
+            amax = fused.float().abs().max()
+            for name, part_q, part_scale in zip(
+                group, q.split(rows), scale.split(rows)
+            ):
+                key = name.removeprefix(PREFIX)
+                key = key.replace("self_attn.gate_proj", "self_attn.og_proj")
+                if key.endswith(("q_proj.weight", "k_proj.weight")):
+                    part_q, part_scale = _interleave(part_q), _interleave(part_scale)
+                w = state[key]
+                values = f4_unpacked_to_f32(unpack_uint4(w.qdata.view(torch.uint8)))
+                self.assertTrue(torch.equal(values, part_q), key)
+                self.assertTrue(torch.equal(values.signbit(), part_q.signbit()), key)
+                self.assertTrue(torch.equal(w.scale, part_scale.view(torch.uint8)), key)
+                self.assertEqual(w.per_tensor_scale.item(), (amax / 2688.0).item())
+
+    def test_block_scale_order(self):
+        # BF16 block maxima whose E4M3 scale differs from those of the other
+        # operation orders: the scale divides by 6 on CUDA, then multiplies by gs.
+        sixth = torch.tensor(1 / 6, dtype=torch.float32)
+
+        def e4m3(v):
+            return v.clamp(0, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+
+        grid = torch.arange(1, 0x7F80, dtype=torch.int16).view(torch.bfloat16).float()
+        for other in (lambda m, gs: m * gs * sixth, lambda m, gs: m / 6 * gs):
+            for amax in grid[(grid > 1) & (grid < 64)]:
+                gs = _nvfp4_global_scale(amax)
+                maxima = grid[(grid <= amax) & (grid > amax * 2**-12)]
+                want = e4m3(maxima * sixth * gs)
+                differ = want != e4m3(other(maxima, gs))
+                if differ.any():
+                    break
+            self.assertTrue(differ.any())
+            weight = torch.zeros(int(differ.sum()) + 1, 16, dtype=torch.bfloat16)
+            weight[0, 0] = amax
+            weight[1:, 0] = -maxima[differ]
+            _, scales = _pack_nvfp4(weight, gs)
+            self.assertTrue(torch.equal(scales[1:, 0], want[differ]))
+
+    def test_rounding_ties_and_zero_blocks(self):
+        # gs = 1 and a block maximum of 6 give a block scale of exactly 1.
+        ties = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0]
+        weight = torch.zeros(3, 16, dtype=torch.bfloat16)
+        weight[0, 0] = 2688
+        weight[1] = torch.tensor(ties + [-t for t in ties])
+        weight[2] = -(2**-40)
+        gs = _nvfp4_global_scale(weight.float().abs().max())
+        self.assertEqual(gs.item(), 1.0)
+        codes, scales = _pack_nvfp4(weight, gs)
+        self.assertEqual(scales[1].view(torch.float8_e4m3fn).float().tolist(), [1.0])
+        magnitudes = [0, 2, 2, 4, 4, 6, 6, 7]
+        want = magnitudes + [m | 8 for m in magnitudes]
+        self.assertEqual(unpack_uint4(codes[1:2]).flatten().tolist(), want)
+        # A block whose scale underflows to 0 holds +0 codes, whatever the signs.
+        self.assertEqual(scales[2].tolist(), [0])
+        self.assertEqual(codes[2].tolist(), [0] * 8)
+
+    def test_fused_groups_share_one_global_scale(self):
+        _, state, _, _ = self._convert(snap=False)
+        for i in range(LAYERS):
+            for module, names in FUSED.items():
+                parts = [state[f"layers.{i}.{module}.{n}_proj.weight"] for n in names]
+                scales = {(w.per_tensor_scale.item(), w.global_scale) for w in parts}
+                self.assertEqual(len(scales), 1)
+            self.assertNotEqual(
+                state[f"layers.{i}.self_attn.q_proj.weight"].per_tensor_scale.item(),
+                state[f"layers.{i}.self_attn.o_proj.weight"].per_tensor_scale.item(),
+            )
+
+    def test_params_and_strict_load(self):
+        weights, state, params, out = self._convert()
+        self.assertFalse(params["fuse_qkv"])
+        self.assertFalse(params["fuse_gate_up"])
+        self.assertEqual(params["n_layers"], LAYERS)
+        self.assertEqual(params["global_attn_cfg"], "[16,16,16,0]")
+        config = MuseGlimmerConfig.from_json(str(out / "params.json"))
+        config.max_seq_len = 16
+        with torch.device("meta"):
+            model = MuseGlimmerModel(config)
+        model.load_state_dict(state, strict=True, assign=True)
+        materialize_runtime_buffers(model, torch.bfloat16)
+        dense = {
+            k: v.dequantize() if isinstance(v, ExportableNVFP4Tensor) else v
+            for k, v in state.items()
+        }
+        with torch.device("meta"):
+            reference = MuseGlimmerModel(config)
+        reference.load_state_dict(dense, strict=True, assign=True)
+        materialize_runtime_buffers(reference, torch.bfloat16)
+        tokens, pos = torch.tensor([[3, 7, 11, 5]]), torch.arange(4)
+        with torch.inference_mode():
+            logits = model.eval()(tokens, pos)
+            self.assertTrue(torch.isfinite(logits).all())
+            self.assertTrue(torch.equal(logits, reference.eval()(tokens, pos)))
+
+    def test_static_activation_scales(self):
+        scales = _input_scales()
+        for layout in (scales, {"modelopt_input_scale_2x": scales, "amax": {}}):
+            path = self.root / "scales.json"
+            path.write_text(json.dumps(layout))
+            _, state, _, out = self._convert(input_scales=path)
+            for key, w in state.items():
+                if not isinstance(w, ExportableNVFP4Tensor):
+                    continue
+                parts = key.split(".")
+                if len(parts) == 5 and parts[2] == "mlp":
+                    name = "fc2" if parts[3] == "down_proj" else "fc1"
+                    want = torch.tensor(scales[name][int(parts[1])]).item()
+                    self.assertEqual(w.act_per_tensor_scale, want, key)
+                else:
+                    self.assertIsNone(w.act_per_tensor_scale, key)
+            (out / "model.pt").unlink()
+            (out / "params.json").unlink()
+            out.rmdir()
+
+    def test_dynamic_activations_without_scales(self):
+        _, state, _, _ = self._convert()
+        for w in state.values():
+            if isinstance(w, ExportableNVFP4Tensor):
+                self.assertIsNone(w.act_per_tensor_scale)
+
+    def test_rejects_bad_input_scales(self):
+        _write_checkpoint(self.src, snap=True)
+        path = self.root / "scales.json"
+        bad = (
+            {"fc1": [0.1] * LAYERS},
+            {"fc1": [0.1] * (LAYERS - 1), "fc2": [0.1] * LAYERS},
+            {"fc1": [0.1] * LAYERS, "fc2": [0.0] * LAYERS},
+            {"fc1": [True] * LAYERS, "fc2": [0.1] * LAYERS},
+            {"fc1": [float("inf")] * LAYERS, "fc2": [0.1] * LAYERS},
+        )
+        for scales in bad:
+            path.write_text(json.dumps(scales))
+            with self.assertRaisesRegex(ValueError, "input scales"):
+                quantize_checkpoint(
+                    self.src, self.root / "out", scheme="nvfp4", input_scales=path
+                )
+        with self.assertRaisesRegex(ValueError, "nvfp4"):
+            quantize_checkpoint(self.src, self.root / "out", input_scales=path)
+        self.assertFalse((self.root / "out").exists())
+
+    def test_cuda_loader_fuses_with_one_global_scale(self):
+        path = self.root / "scales.json"
+        path.write_text(json.dumps(_input_scales()))
+        _, state, _, out = self._convert(input_scales=path)
+        with self.assertRaisesRegex(ValueError, "CUDA"):
+            load_torchao_model(str(out), max_seq_len=16)
+        model, config = load_torchao_model(str(out), max_seq_len=16, backend="cuda")
+        self.assertTrue(config.fuse_qko and config.fuse_gate_up)
+        for i, layer in enumerate(model.layers):
+            attn, mlp = layer.self_attn, layer.mlp
+            prefix = f"layers.{i}."
+            q = state[f"{prefix}self_attn.q_proj.weight"]
+            for linear in (attn.qko_proj, attn.v_proj):
+                self.assertIsInstance(linear.weight, CudaNVFP4Tensor)
+                self.assertEqual(linear.weight.per_tensor_scale.numel(), 1)
+                self.assertEqual(
+                    linear.weight.per_tensor_scale.item(), q.per_tensor_scale.item()
+                )
+                self.assertEqual(linear.weight.global_scale.numel(), 1)
+                self.assertEqual(linear.weight.global_scale.item(), q.global_scale)
+                self.assertIsNone(linear.weight.act_per_tensor_scale)
+            want = torch.cat(
+                [
+                    state[f"{prefix}self_attn.{n}_proj.weight"].dequantize()
+                    for n in ("q", "k", "og")
+                ]
+            )
+            self.assertTrue(
+                torch.equal(_bits(attn.qko_proj.weight.dequantize()), _bits(want))
+            )
+            gate_up = mlp.gate_up_proj.weight
+            self.assertIsInstance(gate_up, CudaNVFP4Tensor)
+            self.assertEqual(gate_up.per_tensor_scale.numel(), 1)
+            fc1, fc2 = _input_scales()["fc1"][i], _input_scales()["fc2"][i]
+            self.assertEqual(
+                gate_up.act_per_tensor_scale.item(), torch.tensor(fc1).item()
+            )
+            down = mlp.down_proj.weight
+            self.assertEqual(down.act_per_tensor_scale.item(), torch.tensor(fc2).item())
+        self.assertIsInstance(model.lm_head.weight, CudaNVFP4Tensor)
+        self.assertIsInstance(model.embed_tokens.weight, CudaNVFP4Tensor)
+
+
+class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
+    """``export_solo.py --torchao`` with an NVFP4 model.pt, up to the export."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "hf").mkdir()
+        _write_checkpoint(root / "hf", snap=True)
+        scales = root / "scales.json"
+        scales.write_text(json.dumps(_input_scales()))
+        self.ckpt = root / "nvfp4"
+        quantize_checkpoint(root / "hf", self.ckpt, scheme="nvfp4", input_scales=scales)
+        self.output_dir = root / "pte"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _main(self, *args, offgraph=True, ckpt=None):
+        from executorch.examples.models.muse_glimmer.export import export_solo
+
+        captured = {}
+
+        def export(path):
+            def run(model, config, output_dir, **kwargs):
+                captured.update(model=model, config=config, path=path, **kwargs)
+
+            return run
+
+        argv = ["export_solo.py", "--torchao", str(ckpt or self.ckpt), *args]
+        argv += ["--use-offgraph-kv-cache"] if offgraph else ["--max-seq-len", "64"]
+        argv += ["--output-dir", str(self.output_dir)]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            export_solo, "export_cuda_batching", export("offgraph")
+        ), mock.patch.object(
+            export_solo, "_export_cuda", export("ingraph")
+        ), mock.patch.object(
+            torch.cuda, "is_available", return_value=True
+        ):
+            export_solo.main()
+        self.captured = captured
+        return captured["model"], captured["config"]
+
+    def _act_dtypes(self, model):
+        layer = model.layers[0]
+        return {
+            "qko": layer.self_attn.qko_proj.weight.act_dtype,
+            "v": layer.self_attn.v_proj.weight.act_dtype,
+            "o": layer.self_attn.o_proj.weight.act_dtype,
+            "gate_up": layer.mlp.gate_up_proj.weight.act_dtype,
+            "down": layer.mlp.down_proj.weight.act_dtype,
+            "lm_head": model.lm_head.weight.act_dtype,
+        }
+
+    def test_cuda_export_loads_and_marks_nvfp4_weights(self):
+        model, config = self._main("--backend", "cuda")
+        self.assertEqual(config.n_layers, LAYERS)
+        bf16 = ("qko", "v", "o", "lm_head")
+        self.assertEqual(
+            self._act_dtypes(model),
+            {k: "bf16" if k in bf16 else "nvfp4" for k in self._act_dtypes(model)},
+        )
+        for i, layer in enumerate(model.layers):
+            gate_up, down = layer.mlp.gate_up_proj.weight, layer.mlp.down_proj.weight
+            fc1, fc2 = _input_scales()["fc1"][i], _input_scales()["fc2"][i]
+            self.assertEqual(
+                gate_up.act_per_tensor_scale.item(), torch.tensor(fc1).item()
+            )
+            self.assertEqual(down.act_per_tensor_scale.item(), torch.tensor(fc2).item())
+            self.assertEqual(gate_up.global_scale.numel(), 1)
+        self.assertIsInstance(model.embed_tokens.weight, CudaNVFP4Tensor)
+
+    @mock.patch.object(torch.cuda, "get_device_capability", return_value=(12, 0))
+    def test_attention_activation_dtype_flag(self, _):
+        model, _ = self._main("--backend", "cuda", "--nvfp4-attn-act", "mxfp8")
+        acts = self._act_dtypes(model)
+        self.assertEqual([acts[k] for k in ("qko", "v", "o")], ["mxfp8"] * 3)
+        self.assertEqual(acts["lm_head"], "bf16")
+
+    def test_in_graph_kv_cache(self):
+        """NVFP4 checkpoints also export with the in-graph KV cache, NVFP4 KV
+        on the full-attention layers included; 8da4w ones still need the
+        off-graph cache."""
+        model, config = self._main(
+            "--backend", "cuda", "--kv-cache-dtype", "nvfp4", offgraph=False
+        )
+        self.assertEqual(self.captured["path"], "ingraph")
+        self.assertEqual(self.captured["kv_cache_dtype"], "nvfp4")
+        self.assertEqual(config.max_seq_len, 64)
+        acts = self._act_dtypes(model)
+        self.assertEqual((acts["qko"], acts["gate_up"]), ("bf16", "nvfp4"))
+        root = Path(self.tmp.name)
+        (root / "hf8").mkdir()
+        _write_checkpoint(root / "hf8", snap=False)
+        quantize_checkpoint(root / "hf8", root / "8da4w", group_size=32)
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+            self._main("--backend", "cuda", offgraph=False, ckpt=root / "8da4w")
+
+    def test_mlx_backend_rejects_nvfp4(self):
+        """The CLI refuses a non-CUDA backend before it loads the model."""
+        from executorch.examples.models.muse_glimmer.export import common
+
+        for backend in ("mlx", "cpu"):
+            with self.assertRaisesRegex(NotImplementedError, "--backend cuda"):
+                common.validate_torchao_export(
+                    backend, torch.bfloat16, use_offgraph_kv_cache=True, nvfp4=True
+                )
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
+            self._main("--backend", "mlx")
+        self.assertIn("TorchAO NVFP4 export requires --backend cuda", stderr.getvalue())
+
+    def test_rejects_vision_and_dflash_target(self):
+        """NVFP4 PTQ checkpoints export the CUDA text decoder only: the CLIs
+        and the DFlash API refuse --mmproj and a DFlash target before they load
+        the model; 8da4w accepts both."""
+        from executorch.examples.models.muse_glimmer.export import common, export_dflash
+        from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
+
+        message = "NVFP4 PTQ checkpoints export the CUDA text decoder only"
+        for kwargs in ({"vision": True}, {"dflash": True}):
+            with self.assertRaisesRegex(NotImplementedError, message):
+                common.validate_torchao_export(
+                    "cuda",
+                    torch.bfloat16,
+                    use_offgraph_kv_cache=True,
+                    nvfp4=True,
+                    **kwargs,
+                )
+            common.validate_torchao_export(
+                "cuda", torch.bfloat16, use_offgraph_kv_cache=True, **kwargs
+            )
+
+        def refuses(run):
+            stderr = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(
+                stderr
+            ), mock.patch.object(checkpoint_loader, "load_torchao_model") as load:
+                run()
+            self.assertIn(message, stderr.getvalue())
+            load.assert_not_called()
+
+        refuses(lambda: self._main("--backend", "cuda", "--mmproj", "v.gguf"))
+        argv = ["export_dflash.py", "--target-torchao", str(self.ckpt)]
+        argv += ["--draft-gguf", "draft.gguf", "--backend", "cuda"]
+        with mock.patch.object(sys, "argv", argv + ["--use-offgraph-kv-cache"]):
+            refuses(export_dflash.main)
+        with self.assertRaisesRegex(NotImplementedError, message), mock.patch.object(
+            checkpoint_loader, "load_torchao_model"
+        ) as load:
+            export_dflash.export_dflash(
+                str(self.output_dir),
+                target_torchao=str(self.ckpt),
+                draft_gguf="draft.gguf",
+                backend="cuda",
+                use_offgraph_kv_cache=True,
+            )
+        load.assert_not_called()
+
+    def test_8da4w_vision_still_exports(self):
+        from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
+
+        root = Path(self.tmp.name)
+        (root / "hf8").mkdir()
+        _write_checkpoint(root / "hf8", snap=False)
+        quantize_checkpoint(root / "hf8", root / "8da4w", group_size=32)
+        vision, table = object(), object()
+        with mock.patch.object(
+            checkpoint_loader,
+            "load_mmproj_vision_model",
+            return_value=(vision, table, None),
+        ):
+            self._main("--backend", "cuda", "--mmproj", "v.gguf", ckpt=root / "8da4w")
+        self.assertEqual(self.captured["path"], "offgraph")
+        self.assertIs(self.captured["vision_model"], vision)
+        self.assertIs(self.captured["pos_embed_table"], table)
+
+    def test_dflash_target_loader_passes_the_backend(self):
+        from executorch.examples.models.muse_glimmer.export.export_dflash import (
+            _load_target,
+        )
+
+        args = (None, None, str(self.ckpt))
+        model, _ = _load_target(*args, "cuda", torch.bfloat16, 16, False)
+        self.assertIsInstance(model.layers[0].mlp.gate_up_proj.weight, CudaNVFP4Tensor)
+        with self.assertRaisesRegex(ValueError, "CUDA backend"):
+            _load_target(*args, "mlx", torch.bfloat16, 16, False)
+
+
+class QuantizePtq8da4wTest(unittest.TestCase):
+    def test_8da4w_still_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "hf").mkdir()
+            _write_checkpoint(root / "hf", snap=False)
+            quantize_checkpoint(root / "hf", root / "out", group_size=32)
+            params = json.loads((root / "out" / "params.json").read_text())
+            self.assertTrue(params["fuse_qkv"] and params["fuse_gate_up"])
+            model, _ = load_torchao_model(str(root / "out"), max_seq_len=16)
+            self.assertIsInstance(
+                model.layers[0].self_attn.qkv_proj.weight, Int4WeightInt8ActTensor
+            )
+            with torch.inference_mode():
+                logits = model(torch.tensor([[3, 7]]), torch.arange(2))
+            self.assertTrue(torch.isfinite(logits).all())
+
+
+if __name__ == "__main__":
+    unittest.main()

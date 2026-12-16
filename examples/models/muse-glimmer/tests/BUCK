@@ -262,6 +262,23 @@ fbcode_target(
 
 fbcode_target(
     _kind = python_unittest,
+    name = "quantize_ptq_test",
+    srcs = ["test_quantize_ptq.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/extension/llm/export:nvfp4",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest,
     name = "dflash2_test",
     srcs = ["test_dflash2.py"],
     labels = ["extended"],

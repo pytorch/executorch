@@ -213,7 +213,7 @@ def _load_target(
     if use_offgraph_kv_cache:
         options.update(max_seq_len=None, defer_runtime_buffers=True)
     if target_torchao is not None:
-        return load_torchao_model(target_torchao, **options)
+        return load_torchao_model(target_torchao, backend=backend, **options)
     if target_mlx is not None:
         return load_mlx_model(target_mlx, backend=backend, **options)
     return load_gguf_model(target_gguf, backend=backend, **options)
@@ -255,6 +255,8 @@ def export_dflash(
             backend,
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
+            nvfp4=common.is_nvfp4_torchao_checkpoint(target_torchao),
+            dflash=True,
         )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
@@ -1309,6 +1311,9 @@ def main() -> None:
         parser,
         args,
         torchao_flag="--target-torchao" if args.target_torchao else None,
+        nvfp4=bool(args.target_torchao)
+        and common.is_nvfp4_torchao_checkpoint(args.target_torchao),
+        dflash=True,
     )
     common.load_torchao_helion_kernels(parser, args, args.target_torchao)
     if args.backend == "cuda" and not torch.cuda.is_available():
