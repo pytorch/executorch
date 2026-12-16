@@ -13,10 +13,9 @@ import torch
 from executorch.backends.cuda.autotune.launch_params import clear_launch_param_cache
 from executorch.backends.cuda.cuda_backend import CudaBackend
 from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
-from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
-from executorch.backends.cuda.tests.nvfp4_test_utils import PackedLinear
-from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
-    nvfp4_quantize_activation,
+from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    nvfp4_activation_oracle,
+    PackedLinear,
 )
 from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
 
@@ -68,18 +67,11 @@ def test_prefill_4096_keeps_activation_dtype_for_dynamic_m(act):
             .load_program(str(path), data_path=str(data))
             .load_method("forward")
         )
-        weights = module.weight.dequantize().double()
         for m in (1, 5, 37, 64, 4096):
             value = torch.randn(m, 192, dtype=x.dtype)
             if act == "nvfp4":
-                q, s, pts = nvfp4_quantize_activation(value.cuda())
-                quantized = (
-                    CudaNVFP4Tensor(
-                        q.cpu(), s.cpu(), torch.ones(1), orig_dtype=torch.float64
-                    ).dequantize()
-                    * pts.cpu().double()[:, None]
-                )
-                reference = (quantized @ weights.T).bfloat16() + module.bias
+                oracle = nvfp4_activation_oracle(value, module.weight)
+                reference = oracle.bfloat16() + module.bias
             else:
                 reference = torch.nn.functional.linear(
                     value, module.weight.dequantize(), module.bias

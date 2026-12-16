@@ -22,8 +22,9 @@ capability (see the kernels' docstrings):
 ``mxfp8`` weights take ``triton::nvfp4_mxfp8`` for every M
 instead (no bucket, decode or dequant route), so prefill and decode compute
 the same products. NVFP4 ops always receive the weight's static activation
-scale. On CUDA, FP32 activations are quantized onto the NVFP4 or MXFP8 grid
-directly or rounded to BF16 (``bf16``), so ``nvfp4`` and ``mxfp8``
+scale. On CUDA, FP32 activations are rounded to BF16 (``bf16``; ``nvfp4``
+before quantizing onto the NVFP4 grid) or quantized onto the MXFP8 grid
+directly, so ``nvfp4`` and ``mxfp8``
 weights never run unquantized activations; FP16 activations raise for
 ``mxfp8`` weights. Real CPU tensors take a dense fallback that applies
 the torch reference quantizers first.
@@ -83,7 +84,7 @@ import torch.nn.functional as F
 from executorch.backends.cuda.nvfp4_tensor import (
     CudaNVFP4Tensor,
     mxfp8_qdq_reference,
-    nvfp4_quantize_activation_reference,
+    nvfp4_folded_activation_reference,
 )
 from executorch.backends.cuda.quantize_op_dispatch._gemm_family_dispatch import (
     can_launch_triton,
@@ -288,16 +289,18 @@ def _dequant_linear(flat, w, output_dtype=None):
 
 def _reference_linear(flat, w, dtype):
     """Dense fallback for real CPU tensors with the CUDA routes' operands:
-    NVFP4 or MXFP8 activations from the torch reference quantizers, or for
-    ``bf16`` the 16-bit activations (FP32 rounded to BF16), times
-    ``dequantize()``'s weights in that 16-bit dtype, accumulated in FP32."""
+    NVFP4 activations as a fake-quantized reference computes them, the row
+    global scale folded in before the 16-bit rounding
+    (``nvfp4_folded_activation_reference``), MXFP8 activations from the torch
+    reference quantizer, or for ``bf16`` the 16-bit activations (FP32 rounded
+    to BF16), times ``dequantize()``'s weights in that 16-bit dtype,
+    accumulated in FP32 and rounded once."""
     act16 = torch.bfloat16 if flat.dtype == torch.float32 else flat.dtype
     if w.act_dtype == "bf16":
-        act, g = flat.to(act16).float(), None
+        act = flat.to(act16).float()
     elif w.act_dtype == "nvfp4":
-        q, s, g = nvfp4_quantize_activation_reference(flat, w.act_per_tensor_scale)
-        one = torch.ones(1, device=flat.device)
-        act = CudaNVFP4Tensor(q, s, one, orig_dtype=torch.float32).dequantize()
+        act = nvfp4_folded_activation_reference(flat, w.act_per_tensor_scale)
+        act = act.float()
     elif w.act_dtype == "mxfp8":
         from executorch.backends.cuda.nvfp4_tensor import (
             nvfp4_to_mxfp8_weight_reference,
@@ -315,7 +318,7 @@ def _reference_linear(flat, w, dtype):
             act, _weight_rows(w, slice(i, j)).dequantize(act16).float()
         ),
     )
-    return (out if g is None else out * g[:, None]).to(dtype)
+    return out.to(dtype)
 
 
 _NATIVE_SMALL_M_MAX_ROWS = 16
@@ -438,6 +441,10 @@ def _nvfp4_linear(flat, w, policy, fp32_output=False):
         return _mxfp8_linear(flat, w, result_dtype or flat.dtype)
     bf16_input = w.act_dtype == "bf16" and flat.dtype == torch.float32
     act = flat.to(torch.bfloat16) if bf16_input else flat
+    if bf16_input and result_dtype is None:
+        # The result dtype follows the FP32 input, not the BF16 operands: the
+        # kernels store FP32, since widening a BF16 store cannot restore it.
+        result_dtype = torch.float32
     small_m = _small_m_op(act, w, output_dtype, policy, result_dtype)
     if small_m is not None:
         op, op_args = small_m

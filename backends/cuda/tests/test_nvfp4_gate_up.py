@@ -28,6 +28,7 @@ from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
     nvfp4_policy,
 )
 from executorch.backends.cuda.tests.nvfp4_test_utils import (
+    folded_activations,
     shards,
     split_k_scale_accumulator,
     split_k_scale_case,
@@ -81,6 +82,16 @@ def w4a4_gated_reference(x, weight):
     one = torch.ones(1, device=x.device)
     a = CudaNVFP4Tensor(q, s, one, orig_dtype=torch.float32).dequantize()
     gate, up = ((a * g[:, None]) @ weight.dequantize(torch.float32).T).chunk(2, -1)
+    return (F.silu(gate) * up).reshape(*x.shape[:-1], -1)
+
+
+def emulated_gated_reference(x, weight):
+    """The emulated NVFP4-activation routes' numerics: a fake-quantized
+    reference's BF16 activations (row scale folded in) times
+    ``dequantize()``'s BF16 weights, FP32 output."""
+    flat = x.reshape(-1, x.shape[-1])
+    a = folded_activations(flat, weight.act_per_tensor_scale).float()
+    gate, up = (a @ weight.dequantize(torch.bfloat16).float().T).chunk(2, -1)
     return (F.silu(gate) * up).reshape(*x.shape[:-1], -1)
 
 
@@ -338,7 +349,7 @@ def test_gated_linear_emulated_nvfp4_activations(m, monkeypatch):
     )
     weight = gate_up_weight("cuda", act_scale=0.002)
     x = torch.randn(m, 192, device="cuda", dtype=torch.bfloat16)
-    expected = w4a4_gated_reference(x, weight)
+    expected = emulated_gated_reference(x, weight)
     torch.testing.assert_close(gated(x, weight).float(), expected, rtol=0.03, atol=0.04)
 
 
@@ -540,7 +551,12 @@ def test_gated_linear_parameter_pte(monkeypatch):
         )
         for rows in (1, 5, 17, 64):
             value = torch.randn(rows, 192, dtype=x.dtype)
-            expected = w4a4_gated_reference(value.cuda(), weight).to(x.dtype)
+            reference = (
+                w4a4_gated_reference
+                if nvfp4_quantized_gemm._has_native_fp4_conversion()
+                else emulated_gated_reference
+            )
+            expected = reference(value.cuda(), weight).to(x.dtype)
             actual = method.execute([value])[0].cpu()
             torch.testing.assert_close(actual, expected.cpu(), rtol=0.03, atol=0.04)
 
@@ -603,7 +619,12 @@ def test_gated_linear_dequant_prefill_pte(monkeypatch):
         assert weight.per_tensor_scale.numel() > 1
         for rows in (5, 64, 65, 256):
             value = torch.randn(rows, 192, dtype=x.dtype)
-            expected = w4a4_gated_reference(value.cuda(), weight).to(x.dtype)
+            reference = (
+                w4a4_gated_reference
+                if nvfp4_quantized_gemm._has_native_fp4_conversion()
+                else emulated_gated_reference
+            )
+            expected = reference(value.cuda(), weight).to(x.dtype)
             actual = method.execute([value])[0].cpu()
             torch.testing.assert_close(actual, expected.cpu(), rtol=0.03, atol=0.04)
 
@@ -669,16 +690,106 @@ def test_gate_up_split_k_pte(row_scales, split):
         )
         for rows in (1, 5, 17, 37, 64):
             value = torch.randn(rows, 4224, dtype=x.dtype)
-            linear = nvfp4_nvfp4_gemm(
+            projected = nvfp4_nvfp4_gemm(
                 value.cuda(),
                 module.q.cuda(),
                 module.s.cuda(),
                 module.pts.cuda(),
                 split_k=split,
+                output_dtype=torch.float32,
             )
-            gate, up = linear.chunk(2, dim=1)
-            expected = torch.nn.functional.silu(gate) * up
+            gate, up = projected.chunk(2, dim=1)
             actual = method.execute([value])[0].cpu()
-            # Both GEMMs round to BF16 before SiLU; K accumulation may differ
-            # between independently selected tiles.
-            torch.testing.assert_close(actual, expected.cpu(), rtol=0.03, atol=0.04)
+            expected = (F.silu(gate) * up).to(actual.dtype).cpu()
+            # The fused op SiLU-gates its FP32 projections and rounds once, as
+            # the expected value does. Both GEMMs sum the same K16 products with
+            # the same scales at this split, but tune their tiles independently,
+            # so their FP32 sums may be added in a different order: allow rare
+            # one-ulp differences and nothing larger.
+            diff = (ordered_bits(actual) - ordered_bits(expected)).abs()
+            assert int((diff > 1).sum()) == 0
+            assert int((diff == 1).sum()) <= max(1, actual.numel() // 1000)
+
+
+def ordered_bits(t):
+    """BF16 values as integers in value order, so differences count ulps."""
+    b = t.view(torch.int16).int()
+    return torch.where(b < 0, -(b & 0x7FFF), b)
+
+
+def unit_gate_up(device, act):
+    """A gate/up weight whose gate and up projections of an input with 1 at
+    columns 0 and 16 are both exactly 1 + 2**-8 in FP32: E2M1 1.0 under block
+    scale 1 at column 0 and under block scale 2**-8 (E4M3 0x02) at column 16
+    (NVFP4 activations quantize those inputs exactly)."""
+    n, k = 32, 192
+    q = torch.zeros(n, k // 2, dtype=torch.uint8)
+    q[:, 0] = q[:, 8] = 0x02
+    s = torch.full((n, k // 16), 0x38, dtype=torch.uint8)
+    s[:, 1] = 0x02
+    return CudaNVFP4Tensor(q, s, torch.ones(1), act_dtype=act).to(device)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
+@pytest.mark.parametrize("act", ["nvfp4", "bf16"])
+@pytest.mark.parametrize("m", [1, 5, 37])
+def test_gated_linear_rounds_once(device, act, m):
+    # silu(1 + 2**-8) * (1 + 2**-8) = 0.73755... rounds once to BF16
+    # 0.73828125; rounding the projections to BF16 first (1.0) gives
+    # silu(1) = 0.73046875.
+    w = unit_gate_up(device, act)
+    x = torch.zeros(m, 192, device=device, dtype=torch.bfloat16)
+    x[:, 0] = x[:, 16] = 1
+    out = gated(x, w)
+    assert out.dtype == torch.bfloat16
+    assert out.unique().tolist() == [0.73828125]
+    one = torch.tensor(1 + 2**-8).bfloat16().float()
+    assert (F.silu(one) * one).bfloat16().item() == 0.73046875
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
+@pytest.mark.parametrize("act", ["nvfp4", "bf16"])
+def test_gated_linear_differs_from_release_order(device, act):
+    """The gated op rounds ``silu(gate) * up`` of FP32 projections once. A
+    reference that rounds each projection to BF16 before FP32 gating (the
+    release forward's order) differs in the last bit of many outputs: on real
+    gate/up weight slices (K = 6656) with dynamic NVFP4 activations, 8,204 of
+    23,328 outputs, 0.33% relative L2. Synthetic data of the same shape give
+    about half the outputs and 0.3-0.4%, pooled over the three row counts
+    (a single row varies more). This documents the difference; it is not an
+    accuracy bound."""
+    generator = torch.Generator(device=device).manual_seed(17)
+    n, k = 96, 6656
+    q = torch.randint(
+        0, 256, (n, k // 2), dtype=torch.uint8, device=device, generator=generator
+    )
+    s = (
+        (0.03 + torch.rand(n, k // 16, device=device, generator=generator) * 0.12)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    scale = torch.tensor([0.25], device=device)
+    w = CudaNVFP4Tensor(q, s, scale, act_dtype=act)
+    outs, releases = [], []
+    for m in (1, 16, 64):
+        x = torch.randn(m, k, device=device, generator=generator).bfloat16()
+        out = gated(x, w).float()
+        policy = nvfp4_policy()
+        if device == "cpu":
+            projected = nvfp4_dispatch._reference_linear(x, w, torch.float32)
+        else:
+            projected = nvfp4_dispatch._nvfp4_linear(x, w, policy, fp32_output=True)
+        gate, up = projected.chunk(2, dim=-1)
+        single = (F.silu(gate) * up).bfloat16().float()
+        release = (F.silu(gate.bfloat16().float()) * up.bfloat16().float()).bfloat16()
+        release = release.float()
+        # The op is the single-rounding result (rare one-ulp differences where
+        # the fused native kernel sums its K tiles in another order).
+        assert float((out != single).float().mean()) <= 0.01
+        outs.append(out.flatten())
+        releases.append(release.flatten())
+    out, release = torch.cat(outs), torch.cat(releases)
+    share = float((out != release).float().mean())
+    rel_l2 = float((out - release).norm() / release.norm())
+    assert 0.2 < share < 0.7, share
+    assert 1e-3 < rel_l2 < 1e-2, rel_l2

@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 from executorch.backends.cuda.nvfp4_tensor import (
     CudaNVFP4Tensor,
+    nvfp4_folded_activation_reference,
     nvfp4_quantize_activation_reference,
 )
 from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
@@ -27,6 +28,7 @@ from executorch.backends.cuda.quantize_op_dispatch.nvfp4_dispatch import (
     nvfp4_policy,
 )
 from executorch.backends.cuda.tests.test_nvfp4_act_numerics import (
+    folds,
     route_ops,
     ROUTES,
     TritonOps,
@@ -112,12 +114,12 @@ def nvfp4_values(x, static):
 def reference(x, w, static, ulps=0.5, folded=False):
     """``(ref, err, ulps)`` for ``within``: the exact product of the reference
     activations and the weights, and the FP32 accumulation bound. ``folded``:
-    the activations the dequant route consumes, ``e2m1 * fl(bs / gs)``
-    rounded to BF16 (checked against the reference in
-    ``test_nvfp4_act_spec.py``)."""
+    the activations the folding routes consume, ``e2m1 * fl(bs / gs)``
+    rounded to BF16 (``nvfp4_folded_activation_reference``, equal to the
+    kernels' in ``test_nvfp4_act_spec.py``)."""
     if folded:
         scale = None if static is None else torch.tensor([[static]], device=x.device)
-        a = kernels.nvfp4_act_qdq(x, scale, True)[0].double()
+        a = nvfp4_folded_activation_reference(x, scale).double()
     else:
         a = nvfp4_values(x, static)
     wd = w.dequantize(torch.float32).double()
@@ -199,7 +201,9 @@ def test_linear_routes_use_the_static_scale(route, native, monkeypatch, request)
     if route == "decode" and not native:
         # The dp4a GEMV on aligned weights, the dequantizing GEMV otherwise.
         assert dp4a == ([] if unaligned else [True])
-    fold = route == "dequant"
+    # The dequant route, the emulated tile and buckets and the dequantizing
+    # GEMV fold the row global scale into the activations.
+    fold = unaligned or folds(route, "nvfp4", native)
     assert within(out, *reference(x, w, STATIC, folded=fold)).all()
     dynamic = route_linear(route, x, weight(96, K, unaligned=unaligned), monkeypatch)
     assert within(dynamic, *reference(x, w, None, folded=fold)).all()
@@ -211,8 +215,15 @@ def relative_error(out, ref):
     return float((out.double() - ref).norm() / ref.norm())
 
 
-def gated_reference(x, w, static):
-    projected = nvfp4_values(x, static) @ w.dequantize(torch.float32).double().T
+def gated_reference(x, w, static, folded=False):
+    """The gated projection of the reference activations (``folded``: as in
+    ``reference``) and the weights, in FP64."""
+    if folded:
+        scale = None if static is None else torch.tensor([[static]], device=x.device)
+        a = nvfp4_folded_activation_reference(x, scale).double()
+    else:
+        a = nvfp4_values(x, static)
+    projected = a @ w.dequantize(torch.float32).double().T
     gate, up = projected.chunk(2, dim=-1)
     return F.silu(gate) * up
 
@@ -238,8 +249,9 @@ def test_gated_routes_use_the_static_scale(route, native, monkeypatch):
     assert STATIC in seen and None not in seen
     dynamic_w = CudaNVFP4Tensor(w.qdata, w.scale, w.per_tensor_scale)
     dynamic = nvfp4_gated_linear(x, dynamic_w, *nvfp4_policy())
-    static_ref = gated_reference(x, w, STATIC)
-    dynamic_ref = gated_reference(x, w, None)
+    fold = folds(route, "nvfp4", native)
+    static_ref = gated_reference(x, w, STATIC, fold)
+    dynamic_ref = gated_reference(x, w, None, fold)
     # The routes round the projections and the gating to BF16 (about 0.3%
     # here); the static scale saturates the outlier columns, which puts the
     # static and dynamic results several times their norm apart.
@@ -253,14 +265,15 @@ def test_cpu_fallback_uses_the_static_scale():
     x = activations(5, device="cpu")
     w = weight(96, K, STATIC, device="cpu")
     out = F.linear(x, w)
-    assert within(out, *reference(x, w, STATIC)).all()
-    assert not within(out, *reference(x, w, None)).all()
+    # The CPU fallback consumes the folded reference activations.
+    assert within(out, *reference(x, w, STATIC, folded=True)).all()
+    assert not within(out, *reference(x, w, None, folded=True)).all()
     gated = CudaNVFP4Tensor.fuse_along_output(
         [weight(48, K, STATIC, "cpu", 1), weight(48, K, STATIC, "cpu", 2)]
     )
     out = nvfp4_gated_linear(x, gated, *nvfp4_policy())
-    assert relative_error(out, gated_reference(x, gated, STATIC)) < 2**-7
-    assert relative_error(out, gated_reference(x, gated, None)) > 0.1
+    assert relative_error(out, gated_reference(x, gated, STATIC, True)) < 2**-7
+    assert relative_error(out, gated_reference(x, gated, None, True)) > 0.1
 
 
 def exportable(w, act=None, global_scale=None):

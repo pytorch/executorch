@@ -497,9 +497,12 @@ CUDA NVFP4 kernels by the CUDA loader at export time. Q/K/O-gate and gate/up
 projections are fused (one global scale per row where the shards differ).
 
 Each NVFP4 weight computes with one exact activation dtype on every GPU. The
-FFN projections quantize their activations to NVFP4: natively on SM120,
-through an exact emulation (quantize-dequantize onto the NVFP4 grid, then the
-BF16-activation kernels with the global scale in FP32) elsewhere. The LM head
+FFN projections quantize their activations to NVFP4: natively on SM120;
+elsewhere as a fake-quantized reference computes them (quantize-dequantize
+onto the NVFP4 grid with the global scale folded in and rounded to BF16, then
+the BF16-activation kernels), except that single-row decode keeps the native
+arithmetic on the dp4a GEMV (exact NVFP4 block products, global scales after
+the dot, within about an ulp of the reference). The LM head
 always computes with BF16 activations (weight-only on the exact NVFP4 weights),
 and so do the attention projections by default.
 `export_solo --nvfp4-attn-act {bf16,mxfp8,mxfp8_prefill}` selects theirs:
