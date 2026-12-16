@@ -482,12 +482,21 @@ def _check_activation(x, static_scale):
         raise ValueError("NVFP4 activation K must be divisible by 16")
     if not x.is_contiguous():
         raise ValueError("NVFP4 activation must be contiguous")
-    if not x.dtype.is_floating_point:
-        raise ValueError(f"NVFP4 activation must be floating point, got {x.dtype}")
+    if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        why = ""
+        if x.dtype.is_floating_point and x.dtype.itemsize == 1:
+            why = ": NVFP4 values reach 6 x 448 = 2688, which FP8 cannot represent"
+        raise ValueError(
+            f"NVFP4 activation must be BF16, FP16 or FP32, got {x.dtype}{why}"
+        )
     _check_static_scale(static_scale, x)
 
 
 def _launch_activation(x, static_scale, q, s, fold_global_scale=False):
+    # FP16 and FP32 activations quantize as their BF16 casts, as the
+    # fake-quant reference does; BF16 launches are unchanged.
+    if x.dtype != torch.bfloat16:
+        x = x.to(torch.bfloat16)
     m, k = x.shape
     g = torch.empty((m,), device=x.device, dtype=torch.float32)
     has_static = static_scale is not None
@@ -528,7 +537,8 @@ def _quantize_activation(x, static_scale):
 def _qdq_activation(x, static_scale, fold_global_scale=False):
     """The same NVFP4 activations as ``_quantize_activation``, dequantized
     without the row global scale: ``(y [M, K], g [M])`` with ``y`` in x's
-    dtype (BF16 for FP32 inputs), every value ``e2m1 * block scale`` exactly.
+    dtype (BF16 for FP32 inputs), every value ``e2m1 * block scale`` exactly
+    (FP16 and FP32 inputs quantize as their BF16 casts).
     With ``fold_global_scale``, ``y`` is the reference's dequantized
     activation ``e2m1 * fl(block scale / gs)`` rounded once to that dtype
     (``g`` is still returned, for information). Unchecked, like
@@ -866,18 +876,20 @@ def nvfp4_nvfp4_gemm(
     """NVFP4 activations x NVFP4 weights; the output is ``output_dtype`` or
     ``x.dtype``. Native FP4 tensor cores on SM120+ (``e2m1 * e4m3`` products
     exact, ``per_tensor_scale`` in the FP32 epilogue); elsewhere the same
-    quantizer's dequantized activations (exact in BF16/FP16) run the
-    BF16-activation tile with ``dequantize()``'s weights (``global_scale``:
-    decoded as ``e2m1 * (s / gs)``), and the row global scale is applied once
-    in the FP32 epilogue. ``global_scale`` is validated on both routes but
-    only changes the emulated weight decode."""
+    quantizer's dequantized activations with the row global scale folded in,
+    ``e2m1 * fl(block scale / gs)`` rounded once to 16 bits as a
+    fake-quantized reference computes them (``nvfp4_act_qdq(...,
+    fold_global_scale=True)``), run the BF16-activation tile with
+    ``dequantize()``'s weights (``global_scale``: decoded as ``e2m1 * (s /
+    gs)``) and no further row scaling. ``global_scale`` is validated on both
+    routes but only changes the emulated weight decode."""
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_static_scale(static_scale, x)
     _check_options(qdata, global_scale, output_dtype, split_k)
     kwargs = {} if split_k < 0 else {"split_k": split_k}
     max_rows = _max_rows(x.shape[0])
     if not _has_native_fp4_conversion():
-        y, g = _qdq_activation(x, static_scale)
+        y, _ = _qdq_activation(x, static_scale, fold_global_scale=True)
         launch = _launch_w4a16 if split_k < 0 else _launch_w4a16_impl
         return launch(
             y,
@@ -885,7 +897,6 @@ def nvfp4_nvfp4_gemm(
             scale,
             per_tensor_scale,
             max_rows,
-            g,
             output_dtype=output_dtype or x.dtype,
             global_scale=global_scale,
             **kwargs,
@@ -1464,7 +1475,8 @@ def nvfp4_nvfp4_decode(
     ``e2m1 * (s / gs)``); the native route keeps ``e2m1 * e4m3`` exact and
     applies ``per_tensor_scale`` in the FP32 epilogue. Native FP4 runs the
     NVFP4 GEMM's small-M tiles; elsewhere the quantizer's dequantized
-    activations run the GEMV with the row global scale in its FP32 epilogue."""
+    activations with the row global scale folded in, as in
+    ``nvfp4_nvfp4_gemm``, run the GEMV."""
     _check_operands(x, qdata, scale, per_tensor_scale)
     _check_static_scale(static_scale, x)
     _check_options(qdata, global_scale, output_dtype, split_k)
@@ -1478,7 +1490,7 @@ def nvfp4_nvfp4_decode(
         return launch(
             x, qdata, scale, per_tensor_scale, static_scale, max_rows, **kwargs
         )
-    y, g = _qdq_activation(x, static_scale)
+    y, _ = _qdq_activation(x, static_scale, fold_global_scale=True)
     launch = _launch_gemv if split_k < 0 else _launch_gemv_impl
     return launch(
         y,
@@ -1487,7 +1499,6 @@ def nvfp4_nvfp4_decode(
         per_tensor_scale,
         max_rows,
         unit_scale,
-        g,
         global_scale=global_scale,
         **kwargs,
     )
