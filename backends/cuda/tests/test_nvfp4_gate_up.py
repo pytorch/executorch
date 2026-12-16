@@ -364,6 +364,68 @@ def test_fused_gate_up_autotunes_split_k(act_scale):
     )
 
 
+def global_scale_gate_up(device, per_row):
+    """[gate; up] with ``global_scale`` gs and ``per_tensor_scale`` 1 / gs, as
+    a PTQ checkpoint packs them: one gs for both, or one each (per row)."""
+    scales = (4.0, 2.7 if per_row else 4.0)
+    parts = [
+        CudaNVFP4Tensor(
+            w.qdata, w.scale, torch.tensor([1 / gs], device=device), global_scale=gs
+        )
+        for w, gs in zip(shards(192, device=device), scales)
+    ]
+    return CudaNVFP4Tensor.fuse_along_output(parts)
+
+
+@pytest.mark.parametrize("per_row", [False, True])
+def test_global_scale_keeps_the_fused_route(per_row, monkeypatch):
+    # Native FP4 scales the exact e2m1 * e4m3 accumulator by per_tensor_scale
+    # on every NVFP4-activation route, so global_scale does not change it.
+    seen = []
+
+    def fused(x, qdata, scale, per_tensor_scale, *args, output_dtype=None, **_):
+        seen.append(per_tensor_scale)
+        return x.new_empty((x.shape[0], qdata.shape[0] // 2))
+
+    monkeypatch.setattr(nvfp4_gated_gemm, "nvfp4_nvfp4_gate_up", fused)
+    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: True)
+    fake = FakeTensorMode()
+    x = fake.from_tensor(torch.randn(37, 192, dtype=torch.bfloat16))
+    weight = fake.from_tensor(global_scale_gate_up("cpu", per_row))
+    with fake:
+        gated(x, weight)
+    assert len(seen) == 1 and seen[0] is weight.per_tensor_scale
+
+
+@CUDA
+@NATIVE_FP4
+@pytest.mark.parametrize("per_row", [False, True])
+def test_fused_gate_up_with_global_scale(per_row, monkeypatch):
+    weight = global_scale_gate_up("cuda", per_row)
+    x = torch.randn(37, 192, device="cuda", dtype=torch.bfloat16)
+    calls = []
+    monkeypatch.setattr(
+        nvfp4_gated_gemm,
+        "nvfp4_nvfp4_gate_up",
+        recorder("nvfp4_nvfp4_gate_up", calls, nvfp4_nvfp4_gate_up),
+    )
+    actual = gated(x, weight)
+    assert [name for name, _ in calls] == ["nvfp4_nvfp4_gate_up"]
+    args = (x, weight.qdata, weight.scale, weight.per_tensor_scale)
+    projected = nvfp4_nvfp4_gemm(
+        *args, output_dtype=torch.float32, global_scale=weight.global_scale
+    )
+    assert torch.equal(projected, nvfp4_nvfp4_gemm(*args, output_dtype=torch.float32))
+    gate, up = projected.chunk(2, dim=1)
+    expected = (F.silu(gate) * up).to(actual.dtype)
+    diff = (ordered_bits(actual) - ordered_bits(expected)).abs()
+    assert int((diff > 1).sum()) == 0
+    assert int((diff == 1).sum()) <= max(1, actual.numel() // 1000)
+    torch.testing.assert_close(
+        actual.float(), w4a4_gated_reference(x, weight), rtol=0.03, atol=0.04
+    )
+
+
 class GatedLinear(torch.nn.Module):
     def __init__(self):
         super().__init__()
