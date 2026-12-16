@@ -8,6 +8,7 @@ import unittest
 
 import torch
 from executorch.extension.llm.batching.sampler import (
+    _argmax_tile,
     BatchArgmax,
     BatchSampler,
     NUM_PARAMS,
@@ -122,6 +123,49 @@ class SampleRowsTest(unittest.TestCase):
             sample_rows(self.logits.bfloat16(), params).tolist(),
             torch.argmax(self.logits.bfloat16().float(), dim=-1).tolist(),
         )
+
+
+def argmax_edge_cases(vocab: int) -> torch.Tensor:
+    """Rows whose argmax depends on tie-breaking, NaN, and infinities."""
+    tile = _argmax_tile(vocab)
+    last = vocab - 1
+    rows = torch.randn(9, vocab)
+    rows[0, [3, 5]] = 50.0  # tie inside one tile
+    rows[1, [tile + 1, 2 * tile + 1, last]] = 50.0  # tie across tiles
+    rows[2] = 0.0  # all equal
+    rows[3] = float("-inf")  # nothing but -inf
+    rows[4, [tile, last]] = float("inf")
+    rows[5, [last, tile + 2]] = float("nan")  # NaN wins, first NaN
+    rows[6, [1, tile + 3]] = float("inf")
+    rows[6, 2 * tile] = float("nan")  # NaN beats +inf
+    rows[7, last] = 50.0  # winner in the padded last tile
+    rows[8, 0] = 50.0
+    return rows
+
+
+class ArgmaxTest(unittest.TestCase):
+    def test_matches_torch_argmax(self) -> None:
+        torch.manual_seed(0)
+        for vocab in (202048, 5000, 1025, 64):
+            logits = torch.cat([argmax_edge_cases(vocab), torch.randn(4, vocab) * 4])
+            expected = torch.argmax(logits, dim=-1)
+            params = params_of([[0.0, 1.0, 0, 0.5]] * logits.shape[0])
+            with self.subTest(vocab=vocab):
+                self.assertTrue(torch.equal(BatchArgmax()(logits), expected))
+                self.assertTrue(torch.equal(sample_rows(logits, params), expected))
+                self.assertTrue(
+                    torch.equal(
+                        BatchArgmax()(logits.bfloat16()),
+                        torch.argmax(logits.bfloat16().float(), dim=-1),
+                    )
+                )
+
+    def test_compiled_matches_torch_argmax(self) -> None:
+        torch.manual_seed(0)
+        compiled = torch.compile(BatchArgmax(), fullgraph=True)
+        logits = argmax_edge_cases(5000)
+        for rows in (logits, logits[5:6]):
+            self.assertTrue(torch.equal(compiled(rows), torch.argmax(rows, dim=-1)))
 
 
 class ExportTest(unittest.TestCase):
