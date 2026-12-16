@@ -540,6 +540,14 @@ bool SessionTable::greedy(SessionId session) const {
   return it != sessions_.end() && !(it->second.params.temperature > 0.0f);
 }
 
+std::optional<std::uint64_t> SessionTable::seed(SessionId session) const {
+  const auto it = sessions_.find(session);
+  if (it == sessions_.end() || it->second.sampler == nullptr) {
+    return std::nullopt;
+  }
+  return it->second.seed;
+}
+
 Result<PackedStep> SessionTable::pack(const BatchInput& batch) {
   SessionPlan plan;
   auto step = check(batch, plan);

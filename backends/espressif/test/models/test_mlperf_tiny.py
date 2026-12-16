@@ -84,7 +84,7 @@ test_cases = {
             _QD.quantize_per_tensor.default: 1,
             _QD.dequantize_per_tensor.default: 1,
             _ATEN.view_copy.default: 2,
-            _ATEN.permute_copy.default: 4,
+            _ATEN.permute_copy.default: 1,
         },
     ),
     "mobilenet_v1_025": ModelCase(
