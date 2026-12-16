@@ -130,11 +130,12 @@ def _columns(n):
 
 
 def _store_at(k, v, slots, k_rows, v_rows, position=None, **fused) -> None:
-    """nvfp4_kv_store writing token t into row ``slots[t]``: one row of a
-    column per slot, so the row rule is ``seq_cols``. RoPE rotates to
-    ``position``."""
+    """nvfp4_kv_store writing token t into row ``slots[t]``: one row of S + 1
+    columns, so the row rule is ``seq_cols`` and a slot of S, the scratch
+    column past the storage, is dropped. RoPE rotates to ``position``."""
     position = slots if position is None else position
-    nvfp4_kv_store(k, v, position, k_rows, v_rows, 1, _columns(1), slots, **fused)
+    columns = _columns(k_rows.shape[1] + 1)
+    nvfp4_kv_store(k, v, position, k_rows, v_rows, 1, columns, slots, **fused)
 
 
 def _held(k, v, position=None, inv_freq=None, k_norm_eps=None):
@@ -275,7 +276,6 @@ class NVFP4StoreTest(unittest.TestCase):
             k = k.to(torch.bfloat16)
             v[..., :16] = 0
             slots = torch.randperm(rows, device="cuda")[:tokens]
-            slots[3] = -1
             slots[5] = rows
             # One row past the storage, which a slot of `rows` must not reach.
             k_buf, v_buf = _packed(rows + 1, head_dim)
@@ -350,6 +350,39 @@ class NVFP4StoreTest(unittest.TestCase):
                 ValueError, "nvfp4_kv_store"
             ):
                 store()
+
+    def test_store_rejects_tokens_sharing_a_row(self) -> None:
+        # Column 0 of two holds a sequence, column 1 is the scratch.
+        _, k, v, _ = _inputs(0, 2, 64)
+        ks, vs = _packed(30, 64)
+        cols = torch.zeros(2, dtype=torch.long, device="cuda")
+        for position in ([3, 11], [3, -5]):
+            position = torch.tensor(position, device="cuda")
+            with self.assertRaisesRegex(ValueError, "two tokens write one storage row"):
+                nvfp4_kv_store(k, v, position, ks, vs, 8, _columns(2), cols)
+        # A row past the storage is not written, so tokens may share it.
+        position = torch.tensor([20, 60], device="cuda")
+        nvfp4_kv_store(k, v, position, ks, vs, 40, _columns(2), cols)
+        self.assertFalse(ks.any() or vs.any())
+        # Padding tokens of a static step all write the scratch column.
+        position = torch.zeros(2, dtype=torch.long, device="cuda")
+        nvfp4_kv_store(k, v, position, ks, vs, 8, _columns(2), torch.ones_like(cols))
+        self.assertTrue(ks[0, 1].any())
+        self.assertFalse(ks[0, 0].any() or ks[0, 2:].any())
+
+    def test_store_rejects_columns_outside_the_layout(self) -> None:
+        # Row 3's column 2 of two would be row 4's column 0, and its column -1
+        # row 2's column 1: another token's slot inside the storage.
+        _, k, v, _ = _inputs(0, 1, 64)
+        ks, vs = _packed(30, 64)
+        position = torch.tensor([3], device="cuda")
+        for col, columns in ((2, 2), (-1, 2), (0, 0)):
+            cols = torch.tensor([col], device="cuda")
+            with self.subTest(col=col, columns=columns), self.assertRaisesRegex(
+                ValueError, r"seq_cols in \[0, columns\)"
+            ):
+                nvfp4_kv_store(k, v, position, ks, vs, 8, _columns(columns), cols)
+        self.assertFalse(ks.any() or vs.any())
 
     def test_fused_norm_and_rope_write_the_in_graph_write_bytes(self) -> None:
         # The batched-sequence row rule, with K before its norm and RoPE: token
@@ -468,8 +501,12 @@ def _random_rows(rows: int, cols: int, head_dim: int):
     packed = []
     for _ in range(2):
         p = torch.randint(
-            0, 256, (rows, cols, N_KV_HEADS, nvfp4_kv_packed_dim(head_dim))
-        ).to(device="cuda", dtype=torch.uint8)
+            0,
+            256,
+            (rows, cols, N_KV_HEADS, nvfp4_kv_packed_dim(head_dim)),
+            device="cuda",
+            dtype=torch.uint8,
+        )
         p[..., head_dim // 2 :] = 0x30 + p[..., head_dim // 2 :] % 8
         packed.append(p)
     held = [
@@ -525,7 +562,7 @@ class NVFP4BatchedSequenceStepTest(unittest.TestCase):
             # Each sequence's column read as an in-graph cache.
             grid = (r.view(rows, cols, N_KV_HEADS, -1) for r in (k_rows, v_rows))
             k_grid, v_grid = grid
-            for q_start, q_len, col, kv_end in segments:
+            for q_start, q_len, col, kv_end, _ in segments:
                 seq_q = q[:, :, q_start : q_start + q_len]
                 column = [g[:, col].unsqueeze(0) for g in (k_grid, v_grid)]
                 kv_len = torch.tensor([kv_end], device="cuda")

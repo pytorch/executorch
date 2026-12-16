@@ -2,8 +2,8 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Exact NVFP4-activation decode GEMV with dp4a for NVIDIA GPUs without native
-FP4 (compute capability below 12).
+"""NVFP4-activation decode GEMV with dp4a for NVIDIA GPUs without native FP4
+(compute capability below 12), in the native FP4 MMA's arithmetic.
 
 Without FP4 tensor cores the BF16-activation GEMV is ALU bound: every weight is
 decoded to floating point and multiplied in FP32. Here the activations are
@@ -19,7 +19,25 @@ FP32, so the only roundings are the FP32 accumulation over blocks and the
 epilogue, which applies the activation and weight global scales together
 (``_global_scale``) as the native NVFP4 GEMM does. ``triton::nvfp4_nvfp4_decode``
 runs it on NVIDIA GPUs without native FP4 when the packed weight is 4-byte
-aligned; split-K stays tuned at AOTI compile time.
+aligned; split-K stays tuned at AOTI compile time. With native FP4 (SM120+)
+the op runs the native GEMM and never reaches this kernel.
+
+That arithmetic approximates a fake-quantized reference, which the other
+routes without native FP4 reproduce: the reference rounds each activation
+``e2m1 * fl(block scale / gs)`` and each weight ``e2m1 * fl(s / gs_w)`` to
+BF16 before the dot, while this kernel multiplies the exact NVFP4 values and
+scales the FP32 result. Measured against that reference (FP32 accumulation of
+its BF16 operands, K = 6656, random codes and activations): 46-49% of the
+BF16 outputs are identical and the relative L2 error is 0.29-0.31%, where
+rounding the reference's FP32 output to BF16 alone accounts for 0.165%; a
+single nonzero product gives 0.1611328125 against 0.16015625, and a weight
+whose ``e4m3 / gs`` and ``e4m3 * (1 / gs)`` round differently comes out one
+BF16 ulp off. Since both operands stay scale-free (each block sum at most
+16 * 2688**2), the FP32 accumulator cannot overflow on finite inputs: only a
+result beyond FP32's range does (all-ones activations against weights that
+decode to 2**112 give 2**120). Reproducing the reference's rounding here (or
+running its folded activations on the BF16-activation tile) costs 56-81% more
+kernel time on A100 and H100, about a fifth of A100 decode throughput.
 """
 
 import torch

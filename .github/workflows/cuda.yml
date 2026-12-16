@@ -763,7 +763,7 @@ jobs:
         # CUDA pipeline (inference, chunked prefill, export).
         pip install gguf
         export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
-        for kv_dtype in bf16 q4_gs32_zpf16; do
+        for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
           python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
             --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
             --output-dir "${ET_KV_COLUMNS_TINY_DIR}" --kv-cache-dtype "${kv_dtype}"

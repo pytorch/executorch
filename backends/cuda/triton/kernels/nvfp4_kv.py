@@ -615,7 +615,11 @@ def nvfp4_kv_store(
     (the modulo as ``torch.remainder``). ``columns`` is a one-element int32
     tensor on the device, read by the kernel, so a compiled or captured store
     follows the physical width the runtime sets. Tokens at rows outside [0, S)
-    are not written.
+    are not written. Each ``seq_cols[t]`` must lie in [0, ``columns``), and no
+    two tokens may write one row of a live column; the last column is the
+    layout's scratch, which every padding token of a static step writes and no
+    step reads. Eager calls outside CUDA-graph capture check both (a device
+    sync), traced, compiled and captured calls do not.
 
     With ``k_norm_eps`` and/or ``inv_freq``, ``k`` is K before its gainless
     RMS norm (D at most 256) and interleaved RoPE at ``positions``, applied
@@ -651,6 +655,18 @@ def nvfp4_kv_store(
             "contiguous [T] positions and seq_cols, int32 [1] columns, "
             "inv_freq [D/2] and k_norm_eps >= 0"
         )
+    if not is_fake(positions) and not torch.cuda.is_current_stream_capturing():
+        width = int(columns.item())
+        if width <= 0 or not bool(((seq_cols >= 0) & (seq_cols < width)).all()):
+            raise ValueError(
+                "nvfp4_kv_store: columns must be positive and every seq_cols in "
+                "[0, columns)"
+            )
+        slots = torch.remainder(positions, rows) * width + seq_cols
+        live = (slots >= 0) & (slots < k_storage.shape[1]) & (seq_cols != width - 1)
+        written = slots[live]
+        if written.unique().numel() != written.numel():
+            raise ValueError("nvfp4_kv_store: two tokens write one storage row")
     wrap_triton(_nvfp4_kv_store_kernel)[(T, B * H)](
         k,
         v,
