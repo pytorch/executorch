@@ -209,10 +209,15 @@ def _parse_tensor_value(
     if tensor.offset is None:
         raise ValueError("Tensor offset cannot be None")
 
-    return torch.frombuffer(
+    data = torch.frombuffer(
         output_buffer[tensor.offset : tensor.offset + tensor_bytes_size],
         dtype=torch_dtype,
-    ).view(tensor.sizes)
+    )
+    if not tensor.strides:
+        return data.view(tensor.sizes)
+    # The buffer holds the elements in memory order, which is not the order of
+    # the dims for a channels_last tensor.
+    return data.as_strided(tensor.sizes, tensor.strides)
 
 
 def inflate_runtime_output(
