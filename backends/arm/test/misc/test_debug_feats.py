@@ -15,7 +15,10 @@ import pytest
 
 import torch
 import tosa_serializer as ts
+from executorch.backends.arm.arm_vela import VelaCompileResult
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
+from executorch.backends.arm.ethosu.backend import EthosUBackend
+from executorch.backends.arm.ethosu.compile_spec import EthosUCompileSpec
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.runner_utils import dbg_tosa_fb_to_json
 from executorch.backends.arm.test.tester.arm_tester import ArmTester
@@ -27,6 +30,8 @@ from executorch.backends.arm.test.tester.test_pipeline import (
 )
 from executorch.backends.arm.tosa.backend import TOSABackend
 from executorch.backends.arm.tosa.partitioner import TOSAPartitioner
+from executorch.backends.arm.vgf.backend import VgfBackend
+from executorch.backends.arm.vgf.compile_spec import VgfCompileSpec
 from executorch.backends.test.harness.stages import StageType
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.backend_api import to_backend
@@ -367,6 +372,39 @@ def test_tosa_debug_json_per_partition(tmp_path, legacy_api):
     assert not (tmp_path / "debug.json").exists()
 
 
+@pytest.mark.parametrize(
+    "legacy_api", [False, True], ids=["edge-manager", "to-backend"]
+)
+@pytest.mark.parametrize("delegate_cond", [False, True], ids=["host-cond", "tosa-cond"])
+def test_tosa_debug_json_control_flow(tmp_path, legacy_api, delegate_cond):
+    """Only a conditional left on the host produces separate branch
+    delegates.
+    """
+
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            return torch.cond(x.sum() > 0, lambda t: t.sin(), lambda t: t.cos(), [x])
+
+    profile = "TOSA-1.0+FP+cf" if delegate_cond else "TOSA-1.0+FP"
+    spec = common.get_tosa_compile_spec(profile, str(tmp_path))
+    partitioner = TOSAPartitioner(spec.dump_debug_info(ArmCompileSpec.DebugMode.JSON))
+    program = torch.export.export(Conditional(), (torch.ones(4),))
+    if legacy_api:
+        to_backend(to_edge(program).exported_program(), partitioner)
+    else:
+        to_edge_transform_and_lower(program, partitioner=[partitioner])
+
+    binaries = list(tmp_path.glob("*.tosa"))
+    assert len(binaries) == (1 if delegate_cond else 3)
+    for binary in binaries:
+        assert json.loads(binary.with_suffix(".debug.json").read_text())
+    alias = tmp_path / "debug.json"
+    if delegate_cond:
+        assert alias.read_bytes() == binaries[0].with_suffix(".debug.json").read_bytes()
+    else:
+        assert not alias.exists()
+
+
 def test_tosa_debug_json_per_method(tmp_path):
     spec = _tosa_json_compile_spec(tmp_path)
     inputs = (torch.ones(4),)
@@ -383,6 +421,45 @@ def test_tosa_debug_json_per_method(tmp_path):
         assert [e["aten_info"]["operator_name"] for e in events] == [
             f"tosa.{opcode}.default"
         ]
+
+
+@pytest.mark.parametrize("backend", [VgfBackend, EthosUBackend])
+def test_tosa_debug_json_composed_backend(tmp_path, monkeypatch, backend):
+    """Check method names through both hardware backends without a hardware
+    compiler.
+    """
+    spec: ArmCompileSpec
+    compiled: bytes | VelaCompileResult
+    if backend is VgfBackend:
+        spec = VgfCompileSpec()
+        compiled = b"vgf"
+    else:
+        spec = EthosUCompileSpec("ethos-u85-256")
+        compiled = VelaCompileResult(processed_bytes=b"ethosu", scratch_size=0)
+    monkeypatch.setattr(backend, "_compile_tosa_flatbuffer", lambda *args: compiled)
+
+    class Abs(torch.nn.Module):
+        def forward(self, x):
+            return x.abs()
+
+    spec.dump_intermediate_artifacts_to(str(tmp_path))
+    spec.dump_debug_info(ArmCompileSpec.DebugMode.JSON)
+    programs = {}
+    for method in ("encode", "decode"):
+        exported = torch.export.export(Abs(), (torch.ones(4, dtype=torch.int32),))
+        program = to_edge(exported).exported_program()
+        for node in program.graph.nodes:
+            if node.op == "call_function":
+                node.meta["delegation_tag"] = "tag0"
+        programs[method] = [program]
+    backend.preprocess_multimethod(
+        programs, {method: [spec._to_list()] for method in programs}
+    )
+    for method in programs:
+        (binary,) = tmp_path.glob(f"output.{method}.tag0_*.tosa")
+        (event,) = json.loads(binary.with_suffix(".debug.json").read_text())
+        assert event["aten_info"]["operator_name"] == "tosa.ABS.default"
+    assert not (tmp_path / "debug.json").exists()
 
 
 def test_tosa_debug_json_untagged_partitions(tmp_path):
