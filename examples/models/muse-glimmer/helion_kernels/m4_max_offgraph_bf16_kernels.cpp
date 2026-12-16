@@ -2,17 +2,17 @@
 // executorch.examples.models.muse_glimmer.helion_kernels.m4_max_offgraph_bf16; regenerate rather than edit.
 //
 // Target apple-m4-max-offgraph-bf16: 4 off-graph cache attention chains,
-// pinned for Apple M4 Max.
+// pinned for Apple M4 Max, and run on Apple M4 Pro and Apple M4 too.
 //
 // Captured with Helion b36ebfa3d5b7e820f45daad682e0827cd96807a5 and torch 2.15.0 on Apple M4 Max,
 // from these inputs (generate_cache_kernels.inputs):
 //   capture d16be90def3a4d12
-//   generator e437dab2c32f3979
+//   generator b04c02c970558fe2
 //   kernel gqa_attention_combine a4ab83b6e040ac68
 //   kernel gqa_causal_attention_partial 07e89a1e5f25f12b
 //   kernel gqa_ring_window_attention_partial f31997a8e4398ba4
-//   registry 959066d625693c9a
-//   target 54b765cecf9f8cee
+//   registry 6a3e84c8eb002739
+//   target c76eb38b27c05848
 
 #include "MLXCacheKernels.h"
 
@@ -6227,6 +6227,7 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            exact_grid({2048, 1, 1}), {128, 1, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-    }});
+    },
+    {"Apple M4 Pro", "Apple M4"}});
 
 } // namespace

@@ -443,6 +443,7 @@ GraphInstance GraphBuilder::build() {
           "ggml: tensors without elements are not supported");
     }
   }
+  check_quantized_conversions(instance_.graph);
   return std::move(instance_);
 }
 
@@ -482,6 +483,7 @@ FoldGraph GraphBuilder::build_folds(
     instance_.outputs.push_back(std::move(value));
     fold.values.push_back(id);
   }
+  check_quantized_conversions(instance_.graph);
   fold.instance = std::move(instance_);
   return fold;
 }
