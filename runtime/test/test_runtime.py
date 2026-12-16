@@ -61,6 +61,19 @@ class ModuleDoubleTwice(torch.nn.Module):
         return y, y
 
 
+class ModuleCounter(torch.nn.Module):
+    """Adds `step` to a counter that the method keeps between calls."""
+
+    def __init__(self, step):
+        super().__init__()
+        self.step = step
+        self.register_buffer("count", torch.zeros(4))
+
+    def forward(self, x):
+        self.count.add_(self.step)
+        return self.count + x
+
+
 def _cache_inputs():
     return torch.ones(1, 4), torch.zeros(3, 4), torch.tensor([1])
 
@@ -116,6 +129,48 @@ class RuntimeTest(unittest.TestCase):
         method = program.load_method("forward")
         outputs = method.execute(inputs)
         self.assertTrue(torch.allclose(outputs[0], inputs[0] + inputs[1]))
+
+    def test_methods_keep_their_own_state(self):
+        # Mutable buffers are planned next to the intermediate values by
+        # default, so another method must not run in the same memory.
+        x = torch.zeros(4)
+        modules = {
+            "by_one": ModuleCounter(1),
+            "by_ten": ModuleCounter(10),
+            "double": ModuleDouble(),
+        }
+        buffer = (
+            to_edge({n: torch.export.export(m, (x,)) for n, m in modules.items()})
+            .to_executorch()
+            .buffer
+        )
+        program = Runtime.get().load_program(buffer)
+        for i in range(1, 4):
+            for name, expected in (("by_one", i), ("by_ten", 10 * i), ("double", 0)):
+                output = program.load_method(name).execute((x,))[0]
+                self.assertTrue(
+                    torch.equal(output, torch.full((4,), float(expected))),
+                    f"{name}, call {i}: {output}",
+                )
+
+    def test_methods_share_state_when_exported_to(self):
+        # share_mutable_buffers=True gives a buffer with the same name one place
+        # in every method, so the methods must run in the same memory.
+        x = torch.zeros(4)
+        modules = {"by_one": ModuleCounter(1), "by_ten": ModuleCounter(10)}
+        config = ExecutorchBackendConfig(
+            memory_planning_pass=MemoryPlanningPass(share_mutable_buffers=True)
+        )
+        buffer = (
+            to_edge({n: torch.export.export(m, (x,)) for n, m in modules.items()})
+            .to_executorch(config)
+            .buffer
+        )
+        program = Runtime.get().load_program(buffer)
+        methods = {name: program.load_method(name) for name in modules}
+        for name, expected in (("by_one", 1), ("by_ten", 11), ("by_one", 12)):
+            output = methods[name].execute((x,))[0]
+            self.assertTrue(torch.equal(output, torch.full((4,), float(expected))))
 
     def test_mutated_input_is_updated_in_place(self):
         # An unplanned input the method mutates is written where it lives. Its
