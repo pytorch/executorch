@@ -21,6 +21,7 @@ from executorch.exir import (
     ExecutorchProgram,
 )
 from executorch.exir._serialize._cord import Cord
+from executorch.exir.backend.partitioner import PartitionResult
 from executorch.exir.backend.test.op_partitioner_demo import (
     AddMulPartitionerDemo,
     AllNodesPartitionerDemo,
@@ -974,6 +975,62 @@ class TestProgramManagers(unittest.TestCase):
         edge = to_edge_transform_and_lower(export(Spectrum(), (x,)))
         program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
         torch.testing.assert_close(program.forward((x,))[0], Spectrum()(x))
+
+    def test_to_edge_transform_and_lower_keeps_ops_of_earlier_partitioner(self):
+        class RejectingPartitioner(NonDecompTestPartitioner):
+            # Lists linear as an op to preserve but rejects every node of it, as a
+            # backend does for a variant it cannot run, and delegates nothing.
+            def ops_to_not_decompose(self, ep):
+                ops, _ = super().ops_to_not_decompose(ep)
+                return ops, lambda node: node.target not in ops
+
+            def partition(self, exported_program):
+                return PartitionResult(
+                    tagged_exported_program=exported_program, partition_tags={}
+                )
+
+        model = TestLinear()
+        ep = _export(model, model._get_random_inputs(), pre_dispatch=True)
+        edge = to_edge_transform_and_lower(
+            ep,
+            compile_config=EdgeCompileConfig(),
+            partitioner=[NonDecompTestPartitioner(), RejectingPartitioner()],
+        )
+        # The second partitioner must not decompose the linear the first one kept.
+        self.assertEqual(
+            self._count_nodes(
+                edge.exported_program().graph_module,
+                [torch.ops.higher_order.executorch_call_delegate],
+            ),
+            1,
+        )
+
+    def test_to_edge_transform_and_lower_keeps_ops_of_later_partitioner(self):
+        class PassivePartitioner(NonDecompTestPartitioner):
+            # Preserves nothing and delegates nothing.
+            def ops_to_not_decompose(self, ep):
+                return [], None
+
+            def partition(self, exported_program):
+                return PartitionResult(
+                    tagged_exported_program=exported_program, partition_tags={}
+                )
+
+        model = TestLinear()
+        ep = _export(model, model._get_random_inputs(), pre_dispatch=True)
+        edge = to_edge_transform_and_lower(
+            ep,
+            compile_config=EdgeCompileConfig(),
+            partitioner=[PassivePartitioner(), NonDecompTestPartitioner()],
+        )
+        # The first partitioner must not decompose the linear the second one keeps.
+        self.assertEqual(
+            self._count_nodes(
+                edge.exported_program().graph_module,
+                [torch.ops.higher_order.executorch_call_delegate],
+            ),
+            1,
+        )
 
     def test_to_edge_transform_and_lower_with_exception(self):
         class TestLinear(torch.nn.Module):
