@@ -3,6 +3,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 from executorch.backends.arm.vgf.quantization_assessment import (
     VgfGraphNodeMetadata,
     VgfGraphQuantizationAssessment,
@@ -10,6 +14,7 @@ from executorch.backends.arm.vgf.quantization_assessment import (
 )
 from executorch.backends.arm.vgf.quantization_quality import VgfQuantizationMetrics
 from executorch.backends.arm.vgf.quantization_visualization import (
+    _decorate_graph,
     _entry_attributes,
     _namespace_from_fqn,
     build_vgf_quantization_visualization_entries,
@@ -82,3 +87,59 @@ def test_formats_expected_node_and_group_attributes() -> None:
     assert attrs["Cosine"] == "0.991"
     assert attrs["Saturation"] == "3.20%"
     assert _namespace_from_fqn(entry.module_fqn) == "blocks/7/mlp/fc1"
+
+
+def test_decorates_each_module_occurrence_with_its_own_fx_provenance() -> None:
+    """Repeated calls share metrics but keep distinct node attributes."""
+    assessment = _assessment()
+    module = assessment.modules["blocks.7.mlp.fc1"]
+    first = replace(
+        module.nodes[0],
+        fp32_debug_handles=(0, 101),
+        quantized_fx_node="addmm_17",
+        quantized_target="aten.addmm.default",
+        quantized_debug_handles=(202,),
+    )
+    second = replace(
+        module.nodes[0],
+        fp32_fx_node="linear_8",
+        fp32_capture_node="linear_8",
+        quantized_fx_node="linear_18",
+        quantized_capture_node="dequantize_per_tensor_default_8",
+        quantized_debug_handles=(303, 304),
+    )
+    assessment.modules[module.module_fqn] = replace(
+        module, occurrences=2, nodes=(first, second)
+    )
+    entries = build_vgf_quantization_visualization_entries(assessment)
+
+    # Exercise graph decoration without requiring the optional viewer package.
+    program = Mock()
+    program.graph_module.graph.nodes = [SimpleNamespace(meta={}) for _ in range(3)]
+    graph = SimpleNamespace(
+        nodes=[
+            SimpleNamespace(id=name, attrs=[])
+            for name in ("linear_8", "linear_7", "other")
+        ]
+    )
+    _decorate_graph(program, graph, entries, dict)
+    later, earlier, other = graph.nodes
+    attrs = {item["key"]: item["value"] for item in earlier.attrs}
+    assert attrs["FP32 FX Node"] == "linear_7"
+    assert attrs["FP32 Target"] == "aten.linear.default"
+    assert attrs["FP32 Capture Node"] == "linear_7"
+    assert attrs["FP32 Debug Handles"] == "0, 101"
+    assert attrs["Quantized FX Node"] == "addmm_17"
+    assert attrs["Quantized Target"] == "aten.addmm.default"
+    assert attrs["Quantized Capture Node"] == "dequantize_per_tensor_default_7"
+    assert attrs["Quantized Debug Handles"] == "202"
+    assert attrs["SNR"] == "17.8 dB"
+
+    attrs = {item["key"]: item["value"] for item in later.attrs}
+    assert attrs["FP32 Debug Handles"] == "N/A"
+    assert attrs["Quantized Debug Handles"] == "303, 304"
+    assert attrs["Quantized FX Node"] == "linear_18"
+    assert other.attrs == []
+    group = graph.groupNodeAttributes["blocks/7/mlp/fc1"]
+    assert group["SNR"] == "17.8 dB"
+    assert "Quantized Debug Handles" not in group
