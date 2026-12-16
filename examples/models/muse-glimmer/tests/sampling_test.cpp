@@ -274,6 +274,38 @@ bool probabilities_match(
   return true;
 }
 
+bool test_model_card_settings_apply_top_k_then_top_p() {
+  std::mt19937 rng(7);
+  std::normal_distribution<float> normal(0.0f, 3.0f);
+  std::vector<float> logits(256);
+  for (float& logit : logits) {
+    logit = normal(rng);
+  }
+  for (const double temperature : {0.7, 1.0, 1.3}) {
+    const auto probs = muse_glimmer::sampling_probabilities(
+        logits.data(), logits.size(), temperature, 64, 0.95);
+    const auto kept = std::count_if(
+        probs.begin(), probs.end(), [](float p) { return p > 0.0f; });
+    if (kept <= 1 || kept >= 64 ||
+        !probabilities_match(
+            probs, reference_probabilities(logits, temperature, 64, 0.95))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool test_top_p_after_top_k_drops_the_token_after_an_exact_boundary() {
+  // Top-64 of 128 equal logits leaves 1/64 each: the first 32 tokens reach
+  // top_p = 0.5 exactly, so the 33rd has no mass.
+  const std::vector<float> logits(128, 0.0f);
+  const auto probs = muse_glimmer::sampling_probabilities(
+      logits.data(), logits.size(), 1.0, 64, 0.5);
+  std::vector<float> expected(128, 0.0f);
+  std::fill(expected.begin(), expected.begin() + 32, 1.0f / 32.0f);
+  return probs == expected;
+}
+
 bool test_matches_full_sort_reference() {
   const std::vector<float> logits = {
       -2.0f, 1.2f, 0.3f, 4.0f, -0.7f, 2.1f, 1.2f, 0.0f};
@@ -501,6 +533,10 @@ int main() {
       {"top_p_includes_crossing_token", test_top_p_includes_crossing_token},
       {"top_p_tie_breaks_by_token_id", test_top_p_tie_breaks_by_token_id},
       {"top_k_then_top_p", test_top_k_then_top_p},
+      {"model_card_settings_apply_top_k_then_top_p",
+       test_model_card_settings_apply_top_k_then_top_p},
+      {"top_p_after_top_k_drops_the_token_after_an_exact_boundary",
+       test_top_p_after_top_k_drops_the_token_after_an_exact_boundary},
       {"top_k_tie_breaks_by_token_id", test_top_k_tie_breaks_by_token_id},
       {"full_vocab_overwrites_reused_probability_buffer",
        test_full_vocab_overwrites_reused_probability_buffer},
