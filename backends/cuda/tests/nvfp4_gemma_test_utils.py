@@ -32,10 +32,7 @@ class GemmaPacked(torch.nn.Module):
             act_per_tensor_scale=act_scale,
         )
         pack_embedding_for_cuda(self.embedding, {"weight": w})
-        pack_linear_for_cuda(self.linear, {"weight": w})
-        self.linear.weight = torch.nn.Parameter(
-            self.linear.weight.with_act_dtype(act_dtype), requires_grad=False
-        )
+        pack_linear_for_cuda(self.linear, {"weight": w}, nvfp4_act_dtype=act_dtype)
 
     def forward(self, ids, x):
         return self.embedding(ids), self.linear(x)

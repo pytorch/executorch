@@ -10,7 +10,7 @@ computes with; the weights are always the exact NVFP4 values:
 - ``nvfp4`` (default): activations quantized to NVFP4 (E2M1, one E4M3 scale
   per 16 elements along K, one FP32 global scale per row: dynamic, or the
   static ``act_per_tensor_scale``). Native FP4 tensor cores where they exist,
-  an exact emulation elsewhere.
+  an emulation elsewhere.
 - ``bf16``: weight-only; activations keep the model's 16-bit dtype.
 """
 
@@ -112,7 +112,9 @@ def nvfp4_block_scale_reference(amax, gs, training=None):
 
 def nvfp4_quantize_activation_reference(x, act_scale=None, training=None):
     """Torch NVFP4 activation quantizer with the kernels' semantics: ``(codes
-    [M, K/2], E4M3 scale bytes [M, K/16], g [M])``. NaN counts as 0. The
+    [M, K/2], E4M3 scale bytes [M, K/16], g [M])``. FP16 and FP32 inputs
+    quantize as their BF16 casts, as the fake-quant reference does. NaN
+    counts as 0. The
     global scale ``gs`` is ``1 / act_scale`` (static) or ``(1 / max(row_amax,
     1e-12)) * 2688`` (an Inf amax counts as FLT_MAX, as the reference's
     ``nan_to_num``), block scales ``bs`` are ``nvfp4_block_scale_reference``,
@@ -120,8 +122,30 @@ def nvfp4_quantize_activation_reference(x, act_scale=None, training=None):
     and ``g = 1 / gs`` is the decode multiplier. Every division has a tensor
     divisor: CUDA divides by a Python scalar as a multiply by its rounded
     reciprocal, not the kernels' IEEE division."""
+    codes, sf, gs = _activation_reference(x, act_scale, training)
+    g = (torch.ones_like(gs) / gs).reshape(-1)
+    return codes[:, ::2] | (codes[:, 1::2] << 4), sf.view(torch.uint8), g
+
+
+def nvfp4_folded_activation_reference(x, act_scale=None, training=None):
+    """The activations a fake-quantized reference computes, as
+    ``nvfp4_act_qdq(..., fold_global_scale=True)``: the quantizer's codes
+    times ``fl(bs / gs)`` (IEEE division), rounded once to x's dtype (BF16
+    for FP32 inputs)."""
+    codes, sf, gs = _activation_reference(x, act_scale, training)
+    grid = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), device=x.device)
+    magnitude = grid[(codes & 7).long()]
+    e2m1 = torch.where(codes >= 8, -magnitude, magnitude)
+    factor = (sf.float() / gs).repeat_interleave(16, 1)
+    dtype = torch.bfloat16 if x.dtype == torch.float32 else x.dtype
+    return (e2m1 * factor).to(dtype)
+
+
+def _activation_reference(x, act_scale, training):
+    """Unpacked E2M1 codes [M, K], ``float8_e4m3fn`` block scales [M, K/16]
+    and global scales gs [M, 1] of ``nvfp4_quantize_activation_reference``."""
     m, k = x.shape
-    x = x.float()
+    x = x.to(torch.bfloat16).float()
     blocks = torch.where(x.isnan(), 0.0, x).reshape(m, k // 16, 16)
     block_max = blocks.abs().amax(2)
     one = torch.ones_like(block_max[:, :1])
@@ -142,9 +166,7 @@ def nvfp4_quantize_activation_reference(x, act_scale=None, training=None):
         for t, strict in zip((0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0), (1, 0) * 4)
     )
     codes = torch.where(v.isnan(), 0, codes | (v.signbit().long() << 3))
-    codes = codes.reshape(m, k).to(torch.uint8)
-    g = (one / gs).reshape(m)
-    return codes[:, ::2] | (codes[:, 1::2] << 4), sf.view(torch.uint8), g
+    return codes.reshape(m, k).to(torch.uint8), sf, gs
 
 
 class CudaNVFP4Tensor(TorchAOBaseTensor):
