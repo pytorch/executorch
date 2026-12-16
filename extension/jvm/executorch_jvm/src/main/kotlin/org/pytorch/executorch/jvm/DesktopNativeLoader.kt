@@ -20,17 +20,21 @@ import java.util.concurrent.ConcurrentHashMap
  * always names the platform classifier and the artifact that provides it.
  */
 class NativeLibraryLoadException(message: String, cause: Throwable? = null) :
-    RuntimeException(message, cause)
+    UnsatisfiedLinkError(message) {
+  init {
+    cause?.let(::initCause)
+  }
+}
 
 /**
  * Loads ExecuTorch native libraries on desktop/server JVMs.
  *
- * Native binaries are packaged in per-platform classifier jars
- * (`org.pytorch:executorch-jvm-native-<classifier>`) under `natives/<classifier>/`, each
+ * Native binaries are packaged in per-platform classifier jars under `natives/<classifier>/`, each
  * accompanied by a `<library>.sha256` sidecar. [load] extracts the requested library into a
  * per-process temporary directory, verifies its SHA-256 against the sidecar, atomically moves it
  * into place, and loads it by absolute path. Extraction per library (rather than per jar) keeps
- * this usable for optional per-backend native artifacts later.
+ * this usable for optional per-backend native artifacts later. Set `executorch.jvm.extractionRoot`
+ * to choose the parent directory for the per-process extraction directory.
  *
  * This is the desktop counterpart of the Android loading path (soloader); see
  * extension/java/README.md rule 3.
@@ -42,6 +46,7 @@ internal constructor(
     private val osName: String,
     private val osArch: String,
     private val systemLoad: (String) -> Unit,
+    private val dependencies: Map<String, List<String>> = emptyMap(),
 ) {
 
   private val locks = ConcurrentHashMap<String, Any>()
@@ -58,18 +63,19 @@ internal constructor(
     if (libName in loaded) return
     synchronized(locks.computeIfAbsent(libName) { Any() }) {
       if (libName in loaded) return
+      dependencies[libName].orEmpty().forEach(::load)
       val classifier = classifier()
       val fileName = libraryFileName(classifier, libName)
       val resourcePath = "natives/$classifier/$fileName"
-      val target = extractionRoot.resolve("$classifier-$fileName")
+      val target = extractionRoot.resolve(fileName)
 
       if (!Files.exists(target)) {
         val bytes =
             readResource(resourcePath)
                 ?: throw NativeLibraryLoadException(
                     "Native library '$libName' for platform '$classifier' is not on the" +
-                        " classpath ($resourcePath). Add the platform artifact" +
-                        " org.pytorch:executorch-jvm-native-$classifier to your dependencies."
+                        " classpath ($resourcePath). Add the native artifact for this platform" +
+                        " to your dependencies."
                 )
         val expectedSha256 =
             readResource("$resourcePath.sha256")
@@ -77,10 +83,11 @@ internal constructor(
                 ?.trim()
                 ?.split(Regex("\\s+"))
                 ?.firstOrNull()
+                ?.takeIf { it.isNotEmpty() }
                 ?: throw NativeLibraryLoadException(
-                    "Checksum manifest for '$libName' is missing ($resourcePath.sha256)." +
-                        " The artifact executorch-jvm-native-$classifier is incomplete or was" +
-                        " repackaged; refusing to load an unverified native library."
+                    "Checksum manifest for '$libName' is missing or empty" +
+                        " ($resourcePath.sha256). The native artifact for '$classifier' is" +
+                        " incomplete or was repackaged; refusing to load an unverified library."
                 )
 
         val tmp = Files.createTempFile(extractionRoot, "$fileName.", ".tmp")
@@ -95,8 +102,8 @@ internal constructor(
           ) {
             throw NativeLibraryLoadException(
                 "Checksum mismatch for '$libName' ($resourcePath): expected" +
-                    " sha256=$expectedSha256 but extracted sha256=$actualSha256. The artifact" +
-                    " executorch-jvm-native-$classifier may be corrupted; refusing to load."
+                    " sha256=$expectedSha256 but extracted sha256=$actualSha256. The native" +
+                    " artifact for '$classifier' may be corrupted; refusing to load."
             )
           }
           Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE)
@@ -110,7 +117,7 @@ internal constructor(
         systemLoad(target.toAbsolutePath().toString())
       } catch (e: UnsatisfiedLinkError) {
         throw NativeLibraryLoadException(
-            "Failed to load '$libName' from $target for platform '$classifier':" + " ${e.message}",
+            "Failed to load '$libName' from $target for platform '$classifier': ${e.message}",
             e,
         )
       }
@@ -174,20 +181,30 @@ internal constructor(
           osName = System.getProperty("os.name"),
           osArch = System.getProperty("os.arch"),
           systemLoad = { path -> System.load(path) },
+          dependencies = mapOf("executorch" to listOf("fbjni")),
       )
     }
 
-    /** Process-wide loader instance. */
+    /** Loader instance scoped to this classloader. */
     @JvmStatic fun get(): DesktopNativeLoader = instance
 
-    /** Loads [libName] using the process-wide instance. See [DesktopNativeLoader.load]. */
+    /** Loads [libName] using this classloader's instance. See [DesktopNativeLoader.load]. */
     @JvmStatic fun loadLibrary(libName: String) = instance.load(libName)
 
     private fun createExtractionRoot(): Path {
       // Per-process directory: concurrent processes or classloaders never
       // share extracted files, so they cannot observe a partial extraction
       // or delete each other's libraries.
-      val dir = Files.createTempDirectory("executorch-jvm-${ProcessHandle.current().pid()}-")
+      val prefix = "executorch-jvm-${ProcessHandle.current().pid()}-"
+      val configuredRoot = System.getProperty("executorch.jvm.extractionRoot")
+      val dir =
+          if (configuredRoot.isNullOrBlank()) {
+            Files.createTempDirectory(prefix)
+          } else {
+            val parent = Path.of(configuredRoot)
+            Files.createDirectories(parent)
+            Files.createTempDirectory(parent, prefix)
+          }
       dir.toFile().deleteOnExit()
       return dir
     }

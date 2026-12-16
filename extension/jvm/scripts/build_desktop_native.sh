@@ -10,7 +10,7 @@
 # the fbjni shared library it depends on.
 #
 # Usage: extension/jvm/scripts/build_desktop_native.sh [build-dir]
-# Requires: cmake >= 3.24, ninja, a JDK (JAVA_HOME or java on PATH).
+# Requires: cmake >= 3.24, ninja or make, and a JDK (JAVA_HOME or java on PATH).
 
 set -euo pipefail
 
@@ -40,8 +40,12 @@ if [ -z "${JAVA_HOME:-}" ]; then
   fi
   if [ -z "${JAVA_HOME:-}" ]; then
     # Fall back to any locally installed JDK (newest first).
-    JAVA_HOME="$(ls -d "${HOME}"/Library/Java/JavaVirtualMachines/*/Contents/Home 2>/dev/null | sort -r | head -n1 || true)"
+    JAVA_HOME="$(ls -d "${HOME}"/Library/Java/JavaVirtualMachines/*/Contents/Home 2>/dev/null | sort -rV | head -n1 || true)"
   fi
+  export JAVA_HOME
+fi
+if [ -z "${JAVA_HOME:-}" ] && command -v java >/dev/null 2>&1 && command -v realpath >/dev/null 2>&1; then
+  JAVA_HOME="$(cd "$(dirname "$(realpath "$(command -v java)")")/.." && pwd)"
   export JAVA_HOME
 fi
 
@@ -54,42 +58,6 @@ EXTRA_CMAKE_ARGS=()
 if [ -n "${PYTHON_EXECUTABLE:-}" ]; then
   EXTRA_CMAKE_ARGS+=("-DPYTHON_EXECUTABLE=${PYTHON_EXECUTABLE}")
 fi
-if [ "$(uname -s)" = "Darwin" ]; then
-  # /usr/bin/cc routes through xcode-select; when it points at an Xcode.app
-  # whose license was never accepted every compile fails. The Command Line
-  # Tools toolchain is independent of the Xcode license — prefer it, and put
-  # it first on PATH so sub-builds do not hit the /usr/bin/make shim.
-  CLT_BIN="/Library/Developer/CommandLineTools/usr/bin"
-  if [ -x "${CLT_BIN}/clang" ]; then
-    export PATH="${CLT_BIN}:${PATH}"
-    if [ -z "${CC:-}" ]; then
-      export CC="${CLT_BIN}/clang"
-      export CXX="${CLT_BIN}/clang++"
-    fi
-  fi
-  # Pass the SDK explicitly so clang can locate it even without xcode-select.
-  SDKROOT_PATH="$(xcrun --show-sdk-path 2>/dev/null || true)"
-  if [ -z "${SDKROOT_PATH}" ]; then
-    for sdk in \
-      /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
-      /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk; do
-      [ -d "${sdk}" ] && SDKROOT_PATH="${sdk}" && break
-    done
-  fi
-  if [ -n "${SDKROOT_PATH}" ]; then
-    EXTRA_CMAKE_ARGS+=("-DCMAKE_OSX_SYSROOT=${SDKROOT_PATH}")
-    # This CLT's toolchain libc++ include dir is incomplete (e.g. <functional>
-    # is missing); the complete headers live in the SDK. clang only searches
-    # the toolchain dir, so add the SDK copy explicitly.
-    if [ -f "${SDKROOT_PATH}/usr/include/c++/v1/functional" ] && \
-       [ ! -f "${CLT_BIN}/../include/c++/v1/functional" ]; then
-      EXTRA_CMAKE_ARGS+=(
-        "-DCMAKE_CXX_FLAGS=-isystem ${SDKROOT_PATH}/usr/include/c++/v1"
-      )
-    fi
-  fi
-fi
-
 # flatc is codegenned against the pinned third-party/flatbuffers source; pass
 # a host-built binary to skip the ExternalProject host build entirely (it
 # re-runs compiler detection with the system toolchain). Build one with:

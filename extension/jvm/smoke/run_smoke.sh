@@ -5,8 +5,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# Compiles and runs the desktop JVM smoke test (DesktopSmoke.java) against the
-# real shared extension/java sources and the packaged native library.
+# Runs DesktopSmoke against the built API jar, a jar of the staged native
+# libraries, and the runtime classpath declared by the Gradle module.
 #
 # Prerequisites (run once, in order):
 #   extension/jvm/scripts/build_desktop_native.sh
@@ -18,10 +18,19 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
-JVM_MODULE="${REPO_ROOT}/extension/jvm/executorch_jvm"
+JVM_ROOT="${REPO_ROOT}/extension/jvm"
+JVM_MODULE="${JVM_ROOT}/executorch_jvm"
 BUILD_DIR="${REPO_ROOT}/cmake-out-desktop-jni"
 NATIVES_DIR="${BUILD_DIR}/natives-out"
-PTE="${REPO_ROOT}/extension/android/executorch_android/src/androidTest/resources/ModuleAdd.pte"
+PTE="${SCRIPT_DIR}/resources/ModuleAdd.pte"
+
+if [ -z "${JAVA_HOME:-}" ] && command -v /usr/libexec/java_home >/dev/null 2>&1; then
+  JAVA_HOME="$(/usr/libexec/java_home)"
+  export JAVA_HOME
+fi
+JAVAC="${JAVA_HOME:+$JAVA_HOME/bin/}javac"
+JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+JAR="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 
 [ -f "${PTE}" ] || { echo "ModuleAdd.pte not found at ${PTE}" >&2; exit 1; }
 [ -d "${NATIVES_DIR}/natives" ] || {
@@ -29,38 +38,49 @@ PTE="${REPO_ROOT}/extension/android/executorch_android/src/androidTest/resources
   exit 1
 }
 
-# --- 1. Compile the JVM module (shared extension/java sources + loader) ---
-cd "${REPO_ROOT}"
-if ! ./gradlew :extension:jvm:executorch_jvm:classes -q 2>/dev/null; then
-  (cd "${REPO_ROOT}/extension/jvm" && ./gradlew :executorch_jvm:classes -q 2>/dev/null) || \
-  (cd "${JVM_MODULE}" && ../../gradlew classes -q)
+# Build the real artifacts and export the dependencies a consumer would get.
+(cd "${JVM_ROOT}" && ./gradlew :executorch_jvm:jar :executorch_jvm:exportRuntimeClasspath -q)
+
+JVM_JAR="${JVM_MODULE}/build/libs/executorch_jvm.jar"
+RUNTIME_CP_FILE="${JVM_MODULE}/build/runtime-classpath.txt"
+NATIVE_JAR="${BUILD_DIR}/executorch-jvm-natives-smoke.jar"
+[ -f "${JVM_JAR}" ] || { echo "API jar not found at ${JVM_JAR}" >&2; exit 1; }
+[ -f "${RUNTIME_CP_FILE}" ] || { echo "runtime classpath not exported" >&2; exit 1; }
+(cd "${NATIVES_DIR}" && "${JAR}" cf "${NATIVE_JAR}" natives)
+
+CP="${JVM_JAR}:${NATIVE_JAR}:$(cat "${RUNTIME_CP_FILE}")"
+OUT="${BUILD_DIR}/smoke-classes"
+LOG="${BUILD_DIR}/smoke-output.log"
+mkdir -p "${OUT}"
+"${JAVAC}" --release 17 -cp "${CP}" -d "${OUT}" "${SCRIPT_DIR}/DesktopSmoke.java"
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  if ! (cd "${OUT}" && DYLD_PRINT_LIBRARIES=1 "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}" >"${LOG}" 2>&1); then
+    cat "${LOG}"
+    exit 1
+  fi
+
+  for library in libfbjni.dylib libexecutorch.dylib; do
+    if ! grep -E "executorch-jvm-[0-9]+-[^/]*/${library}" "${LOG}" >/dev/null; then
+      echo "ERROR: ${library} was not loaded from the staged artifact extraction directory" >&2
+      cat "${LOG}"
+      exit 1
+    fi
+  done
+  if grep -E 'cmake-out-desktop-jni.*lib(fbjni|executorch)\.dylib' "${LOG}" >/dev/null; then
+    echo "ERROR: a native library was loaded from the CMake build tree" >&2
+    cat "${LOG}"
+    exit 1
+  fi
+else
+  if ! (cd "${OUT}" && "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}" >"${LOG}" 2>&1); then
+    cat "${LOG}"
+    exit 1
+  fi
 fi
 
-CLASSES=""
-for d in \
-  "${JVM_MODULE}/build/classes/kotlin/main" \
-  "${JVM_MODULE}/build/classes/java/main"; do
-  [ -d "$d" ] && CLASSES="${CLASSES:+$CLASSES:}$d"
-done
-[ -n "${CLASSES}" ] || { echo "module classes not found under ${JVM_MODULE}/build" >&2; exit 1; }
-
-# --- 2. Dependency jars from the Gradle cache ------------------------------
-find_jar() { # name prefix, e.g. "nativeloader-0.10.5"
-  find "${HOME}/.gradle/caches" -name "$1.jar" -not -name '*sources*' -not -name '*javadoc*' 2>/dev/null | head -n1
-}
-JARS=""
-for pat in "nativeloader-*.jar" "fbjni-java-only-*.jar" "kotlin-stdlib-2*.jar" "kotlin-stdlib-jdk8-*.jar" "annotations-13.0.jar" "annotations-2*.jar"; do
-  j="$(find "${HOME}/.gradle/caches" -name "${pat}" -not -name '*sources*' -not -name '*javadoc*' 2>/dev/null | head -n1 || true)"
-  [ -n "${j}" ] && JARS="${JARS:+$JARS:}${j}"
-done
-[ -n "${JARS}" ] || { echo "dependency jars not found in ~/.gradle/caches" >&2; exit 1; }
-
-CP="${CLASSES}:${NATIVES_DIR}:${JARS}"
-
-# --- 3. Compile and run the smoke test -------------------------------------
-JAVAC="${JAVA_HOME:+$JAVA_HOME/bin/}javac"
-JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}java"
-OUT="${BUILD_DIR}/smoke-classes"
-mkdir -p "${OUT}"
-"${JAVAC}" -cp "${CP}" -d "${OUT}" "${SCRIPT_DIR}/DesktopSmoke.java"
-"${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}"
+grep '^SMOKE OK:' "${LOG}"
+if [ "$(uname -s)" = "Darwin" ]; then
+  echo "Native load proof:"
+  grep -E 'executorch-jvm-[0-9]+-[^/]*/lib(fbjni|executorch)\.dylib' "${LOG}"
+fi

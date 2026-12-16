@@ -11,9 +11,13 @@ package org.pytorch.executorch.jvm
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 
@@ -25,7 +29,14 @@ class DesktopNativeLoaderTest {
   @Before
   fun setUp() {
     extractionRoot = Files.createTempDirectory("loader-test-")
-    loadedPaths = mutableListOf()
+    loadedPaths = Collections.synchronizedList(mutableListOf())
+  }
+
+  @After
+  fun tearDown() {
+    Files.walk(extractionRoot).use { paths ->
+      paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+    }
   }
 
   private fun sha256Hex(bytes: ByteArray): String =
@@ -35,6 +46,7 @@ class DesktopNativeLoaderTest {
       osName: String = "Mac OS X",
       osArch: String = "aarch64",
       resources: Map<String, ByteArray> = emptyMap(),
+      dependencies: Map<String, List<String>> = emptyMap(),
   ) =
       DesktopNativeLoader(
           resourceProvider = { path -> resources[path]?.inputStream() },
@@ -42,13 +54,17 @@ class DesktopNativeLoaderTest {
           osName = osName,
           osArch = osArch,
           systemLoad = { loadedPaths.add(it) },
+          dependencies = dependencies,
+      )
+
+  private fun macArmLibrary(libName: String, libBytes: ByteArray): Map<String, ByteArray> =
+      mapOf(
+          "natives/macos-aarch64/lib$libName.dylib" to libBytes,
+          "natives/macos-aarch64/lib$libName.dylib.sha256" to sha256Hex(libBytes).toByteArray(),
       )
 
   private fun macArmResources(libBytes: ByteArray): Map<String, ByteArray> =
-      mapOf(
-          "natives/macos-aarch64/libexecutorch.dylib" to libBytes,
-          "natives/macos-aarch64/libexecutorch.dylib.sha256" to sha256Hex(libBytes).toByteArray(),
-      )
+      macArmLibrary("executorch", libBytes)
 
   @Test
   fun `loads a library after verifying its checksum`() {
@@ -59,7 +75,7 @@ class DesktopNativeLoaderTest {
     val loadedPath = Path.of(loadedPaths[0])
     assertTrue(Files.exists(loadedPath))
     assertTrue(loadedPath.startsWith(extractionRoot))
-    assertEquals("macos-aarch64-libexecutorch.dylib", loadedPath.fileName.toString())
+    assertEquals("libexecutorch.dylib", loadedPath.fileName.toString())
     assertTrue(libBytes.contentEquals(Files.readAllBytes(loadedPath)))
   }
 
@@ -72,9 +88,37 @@ class DesktopNativeLoaderTest {
   }
 
   @Test
-  fun `missing library fails naming the platform artifact`() {
-    val e = assertFailsWith<NativeLibraryLoadException> { fakeLoader().load("executorch") }
-    assertTrue(e.message!!.contains("executorch-jvm-native-macos-aarch64"), e.message)
+  fun `dependencies load first into the same extraction root`() {
+    val resources = macArmResources(byteArrayOf(1)) + macArmLibrary("fbjni", byteArrayOf(2))
+    fakeLoader(
+            resources = resources,
+            dependencies = mapOf("executorch" to listOf("fbjni")),
+        )
+        .load("executorch")
+
+    assertEquals(2, loadedPaths.size)
+    assertTrue(loadedPaths[0].endsWith("libfbjni.dylib"), loadedPaths[0])
+    assertTrue(loadedPaths[1].endsWith("libexecutorch.dylib"), loadedPaths[1])
+    assertEquals(Path.of(loadedPaths[0]).parent, Path.of(loadedPaths[1]).parent)
+  }
+
+  @Test
+  fun `concurrent loads extract and load only once`() {
+    val loader = fakeLoader(resources = macArmResources(byteArrayOf(9)))
+    val executor = Executors.newFixedThreadPool(4)
+    try {
+      val futures = (1..8).map { executor.submit { loader.load("executorch") } }
+      futures.forEach { it.get(10, TimeUnit.SECONDS) }
+    } finally {
+      executor.shutdownNow()
+    }
+    assertEquals(1, loadedPaths.size)
+  }
+
+  @Test
+  fun `missing library fails naming the platform`() {
+    val e = assertFailsWith<UnsatisfiedLinkError> { fakeLoader().load("executorch") }
+    assertTrue(e.message!!.contains("macos-aarch64"), e.message)
     assertTrue(loadedPaths.isEmpty())
   }
 
@@ -86,6 +130,21 @@ class DesktopNativeLoaderTest {
           fakeLoader(resources = resources).load("executorch")
         }
     assertTrue(e.message!!.contains("sha256"), e.message)
+    assertTrue(loadedPaths.isEmpty())
+  }
+
+  @Test
+  fun `blank checksum sidecar is reported as missing`() {
+    val resources =
+        mapOf(
+            "natives/macos-aarch64/libexecutorch.dylib" to byteArrayOf(1),
+            "natives/macos-aarch64/libexecutorch.dylib.sha256" to " \n".toByteArray(),
+        )
+    val e =
+        assertFailsWith<NativeLibraryLoadException> {
+          fakeLoader(resources = resources).load("executorch")
+        }
+    assertTrue(e.message!!.contains("missing or empty"), e.message)
     assertTrue(loadedPaths.isEmpty())
   }
 
@@ -150,6 +209,6 @@ class DesktopNativeLoaderTest {
             "natives/windows-x86_64/executorch.dll.sha256" to sha256Hex(libBytes).toByteArray(),
         )
     fakeLoader(osName = "Windows 11", osArch = "amd64", resources = resources).load("executorch")
-    assertTrue(loadedPaths[0].endsWith("windows-x86_64-executorch.dll"), loadedPaths[0])
+    assertTrue(loadedPaths[0].endsWith("executorch.dll"), loadedPaths[0])
   }
 }

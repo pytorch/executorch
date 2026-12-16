@@ -54,7 +54,7 @@ mkdir -p "${DEST}"
 copy_lib() {
   local name="$1"
   local src
-  src="$(find "${BUILD_DIR}" -name "${name}" -not -path '*/CMakeFiles/*' | head -n1)"
+  src="$(find "${BUILD_DIR}" -path "${OUT_DIR}" -prune -o -name "${name}" -not -path '*/CMakeFiles/*' -print | head -n1)"
   if [ -z "${src}" ]; then
     echo "ERROR: ${name} not found under ${BUILD_DIR}; run build_desktop_native.sh first" >&2
     exit 1

@@ -1,6 +1,5 @@
 pluginManagement {
   repositories {
-    google()
     gradlePluginPortal()
     mavenCentral()
     mavenLocal()

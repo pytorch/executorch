@@ -4,12 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# Desktop (host) build of the ExecuTorch JNI library. This is the desktop
-# counterpart of extension/android/CMakeLists.txt: same JNI sources, but no
-# Android toolchain, no logcat (log.cpp is Android-only by #ifdef), and fbjni
-# built from source for the host instead of the Android prefab AAR.
+# Desktop (host) build of the core ExecuTorch JNI library. This is the desktop
+# counterpart of extension/android/CMakeLists.txt, without the Android
+# toolchain, logcat, or LLM and training sources. fbjni is built for the host
+# instead of using the Android prefab AAR.
 
-cmake_minimum_required(VERSION 3.24) # 3.24 is required for WHOLE_ARCHIVE
+cmake_minimum_required(VERSION 3.24)
 
 project(executorch_jni_desktop)
 
@@ -30,7 +30,9 @@ find_package(JNI REQUIRED)
 # Build fbjni from source for the host. The Android build downloads the prefab
 # AAR from Maven; there is no published host binary, and fbjni supports host
 # builds natively (it is how fbjni's own tests run). Skip fbjni's test suite: it
-# downloads googletest at configure time.
+# downloads googletest at configure time. Keep this version in sync with the
+# fbjni-java-only dependency in executorch_jvm/build.gradle.
+set(FBJNI_VERSION 0.7.0)
 set(FBJNI_SKIP_TESTS
     ON
     CACHE BOOL "We only need libfbjni itself" FORCE
@@ -38,7 +40,9 @@ set(FBJNI_SKIP_TESTS
 include(FetchContent)
 FetchContent_Declare(
   fbjni
-  URL https://github.com/facebookincubator/fbjni/archive/refs/tags/v0.7.0.tar.gz
+  URL https://github.com/facebookincubator/fbjni/archive/refs/tags/v${FBJNI_VERSION}.tar.gz
+  URL_HASH
+    SHA256=9e356cc4db48634cc2b3199305c9f1bad396f5844847ff61ba3b3f8080577059
 )
 FetchContent_MakeAvailable(fbjni)
 
@@ -54,8 +58,17 @@ add_library(
 )
 
 # The shared sources load "executorch" (see ExecuTorchRuntime.kt / Module.kt),
-# so the desktop library keeps the same base name as the Android one.
-set_target_properties(executorch_jni PROPERTIES OUTPUT_NAME executorch)
+# so the desktop library keeps the same base name as the Android one. Use the
+# install RPATH in the build tree too, so verification exercises the same
+# sibling-library lookup as the packaged artifacts.
+set_target_properties(
+  executorch_jni PROPERTIES OUTPUT_NAME executorch BUILD_WITH_INSTALL_RPATH ON
+)
+if(APPLE)
+  set_target_properties(executorch_jni PROPERTIES INSTALL_RPATH "@loader_path")
+elseif(UNIX)
+  set_target_properties(executorch_jni PROPERTIES INSTALL_RPATH "$ORIGIN")
+endif()
 
 set(link_libraries
     executorch
@@ -91,12 +104,20 @@ target_include_directories(
 
 target_compile_options(
   executorch_jni
-  PUBLIC $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-deprecated-declarations -fPIC>
+  PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-deprecated-declarations -fPIC>
 )
 
-# Let dependent dylibs (fbjni) resolve from the same directory at load time.
 if(APPLE)
-  target_link_options(executorch_jni PRIVATE "LINKER:-rpath,@loader_path")
+  target_link_options(
+    executorch_jni PRIVATE
+    "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/exported_symbols.txt"
+  )
+elseif(UNIX)
+  target_link_options(
+    executorch_jni PRIVATE
+    "LINKER:--version-script,${EXECUTORCH_ROOT}/extension/android/jni/version_script.txt"
+  )
 endif()
+target_link_options_gc_sections(executorch_jni)
 
 target_link_libraries(executorch_jni ${link_libraries})

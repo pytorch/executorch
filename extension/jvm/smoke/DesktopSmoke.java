@@ -6,49 +6,37 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-import com.facebook.soloader.nativeloader.NativeLoader;
-import com.facebook.soloader.nativeloader.NativeLoaderDelegate;
 import org.pytorch.executorch.EValue;
 import org.pytorch.executorch.Module;
 import org.pytorch.executorch.Tensor;
-import org.pytorch.executorch.jvm.DesktopNativeLoader;
 
 /**
- * End-to-end smoke test for the desktop JVM flow: loads libexecutorch from the packaged
- * natives/ directory through DesktopNativeLoader, runs ModuleAdd.pte, and checks the output.
+ * End-to-end smoke test for the desktop JVM flow: calls Module.load with no loader setup, runs
+ * ModuleAdd.pte using only the built jars, and checks the output.
  *
- * <p>Usage: java -cp &lt;classes:natives:jars&gt; DesktopSmoke /path/to/ModuleAdd.pte
+ * <p>Usage: java -cp &lt;executorch-jar:natives-jar:runtime-jars&gt; DesktopSmoke
+ * /path/to/ModuleAdd.pte
  *
  * <p>Mirrors testAdd in extension/android's ModuleE2ETest.
  */
 public final class DesktopSmoke {
 
   public static void main(String[] args) {
+    try {
+      run(args);
+      // fbjni's HybridData destructor thread is non-daemon by design.
+      System.exit(0);
+    } catch (Throwable t) {
+      t.printStackTrace();
+      System.exit(1);
+    }
+  }
+
+  private static void run(String[] args) {
     if (args.length != 1) {
       System.err.println("usage: DesktopSmoke <path-to-ModuleAdd.pte>");
       System.exit(2);
     }
-
-    // Rule 3 (extension/java/README.md): on desktop the app wires native loading
-    // before touching any ExecuTorch class.
-    NativeLoader.init(
-        new NativeLoaderDelegate() {
-          @Override
-          public boolean loadLibrary(String shortName, int flags) {
-            DesktopNativeLoader.loadLibrary(shortName);
-            return true;
-          }
-
-          @Override
-          public String getLibraryPath(String libName) {
-            return libName; // unused: loadLibrary loads by absolute path
-          }
-
-          @Override
-          public int getSoSourcesVersion() {
-            return 0;
-          }
-        });
 
     Module module = Module.load(args[0]);
     try {

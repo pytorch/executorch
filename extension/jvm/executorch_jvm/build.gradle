@@ -13,7 +13,6 @@ spotless {
 
 repositories {
     mavenCentral()
-    google()
 }
 
 // The desktop jar targets Java 17 (the AAR stays on Java 11). fbjni's
@@ -24,10 +23,14 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
+tasks.withType(JavaCompile).configureEach {
+    options.release = 17
+}
+
 tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
     kotlinOptions {
         jvmTarget = "17"
-        freeCompilerArgs += ["-Xjvm-default=all"]
+        freeCompilerArgs += ["-Xjvm-default=all", "-Xjdk-release=17"]
     }
 }
 
@@ -38,20 +41,34 @@ sourceSets {
         // keeping it self-contained; spotless cannot target that directory
         // because it lives outside this module's project dir.
         java.srcDirs += ['../../java/src/main/java']
+        // This build only registers the core Module/Tensor JNI methods. Do not
+        // publish APIs whose native methods are absent from the desktop library.
+        java.exclude 'org/pytorch/executorch/training/**'
+        java.exclude 'org/pytorch/executorch/extension/llm/**'
+        java.exclude 'org/pytorch/executorch/extension/asr/**'
+        kotlin.exclude 'org/pytorch/executorch/training/**'
+        kotlin.exclude 'org/pytorch/executorch/extension/llm/**'
+        kotlin.exclude 'org/pytorch/executorch/extension/asr/**'
     }
 }
 
 dependencies {
-    // Referenced by the shared sources; both are pure-JVM artifacts and are
-    // never initialized on desktop (native loading goes through
-    // DesktopNativeLoader instead). fbjni ships a dedicated java-only jar for
-    // non-Android consumers; nativeloader publishes a plain jar next to its
-    // AAR.
-    compileOnly 'com.facebook.fbjni:fbjni-java-only:0.7.0'
-    compileOnly 'com.facebook.soloader:nativeloader:0.10.5@jar'
+    // fbjni's HybridData uses NativeLoader at runtime, so both jars are
+    // required on the desktop runtime classpath.
+    implementation 'com.facebook.fbjni:fbjni-java-only:0.7.0'
+    implementation 'com.facebook.soloader:nativeloader:0.10.5@jar'
 
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.jetbrains.kotlin:kotlin-test'
+}
+
+def runtimeClasspathFile = layout.buildDirectory.file('runtime-classpath.txt')
+tasks.register('exportRuntimeClasspath') {
+    inputs.files(configurations.runtimeClasspath)
+    outputs.file(runtimeClasspathFile)
+    doLast {
+        runtimeClasspathFile.get().asFile.text = configurations.runtimeClasspath.asPath
+    }
 }
 
 test {

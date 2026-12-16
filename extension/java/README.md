@@ -14,8 +14,9 @@ referencing this directory as an additional source root:
   `../../java/src/main/java` via `java.srcDirs`, so the shipping AAR embeds
   the same classes it always has — no new transitive dependency, unchanged
   bytecode target (Java 11), unchanged manifest.
-- A **desktop JVM** artifact is planned to compile the same sources into
-  its own jar; tracked in https://github.com/pytorch/executorch/pull/20761.
+- **Desktop JVM** (`extension/jvm/executorch_jvm`) compiles the core sources
+  into its own jar. LLM, training, and ASR sources are excluded until the
+  desktop native build registers their JNI methods.
 
 ## Contract for sources in this directory
 
@@ -32,15 +33,16 @@ referencing this directory as an additional source root:
    `e(tag: String, msg: String): Int`. Files in the root package reference
    `Log` by simple name; files in subpackages (`training/`,
    `extension/llm/`, `extension/asr/`) import it explicitly.
-3. **Native library loading.** Today the shared call sites
-   (`ExecuTorchRuntime`, `Module`, `TrainingModule`, `SGD`) each load the
-   native library through soloader's process-wide `NativeLoader`,
-   initializing it with `SystemDelegate` if no delegate is set yet.
-   `AsrModule` bypasses `NativeLoader` and calls `System.loadLibrary`
-   directly. A platform that needs different loading must therefore
-   initialize `NativeLoader` with its own delegate *before* any ExecuTorch
-   class initializes. The desktop artifact will replace this with an
-   explicit per-platform loading hook (same facade pattern as `Log`).
+3. **Native library loading.** The shared core call sites
+   (`ExecuTorchRuntime` and `Module`) use the internal
+   `org.pytorch.executorch.NativeLoaderFacade`. Each platform artifact
+   compiles exactly one implementation, following the same pattern as `Log`.
+   Android initializes soloader's `NativeLoader` with `SystemDelegate` when
+   needed. Desktop installs its delegate when needed, loads `fbjni` before
+   `executorch`, and requires no application setup for `Module.load`.
+   `TrainingModule` and `SGD` retain their existing Android loading path;
+   `AsrModule` retains its direct `System.loadLibrary` call. These APIs are
+   not included in the initial desktop jar.
 
 ## Adding a source here
 
