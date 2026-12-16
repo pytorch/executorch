@@ -12,19 +12,8 @@ Every NVFP4 weight stays NVFP4; ``mark_nvfp4_act_dtypes`` sets each linear's
 where the weights carry ``act_per_tensor_scale``), the LM head with BF16
 activations (weight-only), and the attention projections (fused ``qko`` /
 ``qkv`` or ``q`` / ``k`` / ``og``, ``v`` and ``o``) with ``attn_act_dtype``:
-``bf16`` (the CUDA export default), ``mxfp8`` or ``mxfp8_prefill``.
+``bf16`` (the CUDA export default) or ``mxfp8``.
 The embedding is a gather and has no activation dtype.
-
-``mxfp8_prefill`` runs a projection on the ``bf16`` path in methods whose M is
-bounded by 64 at export (decode, ``forward_{N}`` with N <= 64, DFlash verify)
-and on the ``mxfp8`` path in all others (prefill, ``forward_{N}`` with N > 64,
-``forward_others`` unless ``--max-step-tokens`` is at most 64), decided per
-method at export. A mixed prefill + decode step through ``forward_others``
-therefore takes the MXFP8 path for all its rows, and the prompt KV carries the
-MXFP8 activation and weight-conversion error.
-
-The marking does not look at the GPU; ``export_solo`` accepts ``mxfp8`` and
-``mxfp8_prefill`` only on an SM120 export GPU (native MXFP8 tensor cores).
 """
 
 import torch.nn as nn
@@ -33,7 +22,7 @@ from executorch.backends.cuda import nvfp4_tensor
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 
 DEFAULT_ATTN_ACT_DTYPE = "bf16"
-ATTN_ACT_DTYPES = ("bf16", "mxfp8", "mxfp8_prefill")
+ATTN_ACT_DTYPES = ("bf16", "mxfp8")
 LM_HEAD_ACT_DTYPE = "bf16"
 FFN_ACT_DTYPE = "nvfp4"
 
