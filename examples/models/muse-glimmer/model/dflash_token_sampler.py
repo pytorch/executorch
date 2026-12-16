@@ -7,14 +7,17 @@
 """Exportable DFlash sampling.
 
 The CUDA methods sample draft proposals and verify them against the target.
-Target sampling uses the filtering and inverse-CDF rules in
-``runtime/engine/sampling.h``. The DFlash2 sampler walks conditional scores
-in predecessor order, as in ``runtime/engine/dflash2_sampling.h``.
+Target filtering follows ``runtime/engine/sampling.h``. ``categorical_sample``
+keeps an inclusive inverse-CDF draw on the unscaled coin, so it can differ
+from the C++ draw when the coin is 0, lands on a CDF step or exceeds the kept
+mass. The DFlash2 sampler walks conditional scores in predecessor order, as
+in ``runtime/engine/dflash2_sampling.h``.
 """
 
 from __future__ import annotations
 
 import torch
+from executorch.extension.llm.batching.sampler import argmax_last_dim
 from torch import nn
 
 
@@ -29,7 +32,7 @@ def sampling_probabilities(
     """Returns ``[R, V]`` filtered probabilities and ``[R]`` argmax tokens."""
     vocab_size = logits.shape[-1]
     logits = logits.float()
-    greedy_tokens = torch.argmax(logits, dim=-1)
+    greedy_tokens = argmax_last_dim(logits).squeeze(-1)
 
     safe_temperature = torch.where(
         temperature > 0.0, temperature, torch.ones_like(temperature)
@@ -265,7 +268,7 @@ def verify_owners_greedy(
     target_logits: torch.Tensor, candidates: torch.Tensor
 ) -> torch.Tensor:
     """``verify_owners`` at temperature 0, without sorting the vocabulary."""
-    greedy = torch.argmax(target_logits.float(), dim=-1)
+    greedy = argmax_last_dim(target_logits.float()).squeeze(-1)
     accepted = greedy[:, :-1] == candidates[:, 1:]
     count = torch.cumprod(accepted.to(torch.int64), dim=1).sum(dim=1)
     return torch.stack([count, greedy.gather(1, count.unsqueeze(1)).squeeze(1)], 1)
