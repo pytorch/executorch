@@ -10,7 +10,7 @@ computes with; the weights are always the exact NVFP4 values:
 - ``nvfp4`` (default): activations quantized to NVFP4 (E2M1, one E4M3 scale
   per 16 elements along K, one FP32 global scale per row: dynamic, or the
   static ``act_per_tensor_scale``). Native FP4 tensor cores where they exist,
-  an exact emulation elsewhere.
+  an emulation elsewhere.
 - ``bf16``: weight-only; activations keep the model's 16-bit dtype.
 """
 
