@@ -4583,6 +4583,7 @@ _SHARING_ATTRS = (
 _KNOWN_UNSHAREABLE = {
     (QuantDtype.use_16a16w, False, True),
     (QuantDtype.use_16a2w, False, True),
+    (QuantDtype.use_16a2w, True, True),
     (QuantDtype.use_16a4w, False, True),
     (QuantDtype.use_16a4w, True, True),
     (QuantDtype.use_16a4w_block, False, True),

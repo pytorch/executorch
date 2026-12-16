@@ -90,6 +90,7 @@ def decode_chains():
 TARGET = HelionTarget(
     "apple-m4-max-offgraph-q4",
     chip="Apple M4 Max",
+    also_runs_on=("Apple M4 Pro", "Apple M4"),
     ops=(
         HelionOp(
             torch.ops.mlx_helion.cache_attention_compressed.default, decode_chains()

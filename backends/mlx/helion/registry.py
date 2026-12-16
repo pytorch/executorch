@@ -171,13 +171,18 @@ class HelionOp:
 @dataclass(frozen=True)
 class HelionTarget:
     """Pinned variants for one chip: the runtime runs them only on a GPU
-    whose Metal device name is ``chip`` (``"Apple M5 Max"``). Metal does not
-    report a GPU's core count, so a part of the same name with fewer cores
-    runs them too, correctly but possibly slower than its own pins would."""
+    whose Metal device name is ``chip`` (``"Apple M5 Max"``) or one of
+    ``also_runs_on``. Metal does not report a GPU's core count, so a part of
+    the same name with fewer cores runs them too, correctly but possibly
+    slower than its own pins would. ``also_runs_on`` names other chips of
+    ``chip``'s GPU generation (``"Apple M5 Pro"``, ``"Apple M5"``): the
+    kernels are captured on ``chip`` and tuned there, and compute the same
+    values on those chips."""
 
     name: str
     chip: str
     ops: tuple[HelionOp, ...]
+    also_runs_on: tuple[str, ...] = ()
 
     def variants_for(self, op: torch._ops.OpOverload) -> tuple[Variant, ...]:
         return next((o.variants for o in self.ops if o.op == op), ())
@@ -363,6 +368,9 @@ def register_helion_target(target: HelionTarget) -> None:
     ops = [o.op for o in target.ops]
     if len(set(ops)) != len(ops):
         raise ValueError(f"{target.name}: two entries for one op")
+    chips = (target.chip, *target.also_runs_on)
+    if len(set(chips)) != len(chips):
+        raise ValueError(f"{target.name}: a chip named twice in {chips}")
     for entry in target.ops:
         _check(target.name, entry)
     target = _frozen(target)

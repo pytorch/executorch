@@ -74,22 +74,26 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--kv-storage",
         choices=("fp32", "q4_gs32_zpf16", "q4_1"),
-        help="--backend mlx or cuda: the off-graph KV storage of the "
-        "full-attention layers (the windowed layers stay unquantized); the "
-        "worker's default otherwise, fp32 on MLX and the program's own on CUDA, "
-        "which refuses any other.",
+        help="The off-graph KV storage of the full-attention layers (the "
+        "windowed layers stay unquantized); the worker's default otherwise, "
+        "unquantized on MLX and native and the program's own on CUDA, which "
+        "refuses any other. Native takes fp32 (unquantized) or q4_1; its "
+        "unquantized layers and the DFlash draft store --native-kv-dtype.",
     )
     parser.add_argument(
         "--kv-quant-impl",
         choices=("auto", "emulated"),
-        help="--backend mlx or cuda: keep quantized KV layers compressed (auto, "
-        "the worker's default) or store their values unpacked (emulated).",
+        help="Keep quantized KV layers compressed (auto, the worker's default) "
+        "or store their values unpacked (emulated, MLX; native offers q4_1 "
+        "packed only and refuses emulated with it).",
     )
     parser.add_argument(
         "--native-kv-dtype",
         choices=("auto", "fp32", "fp16"),
         help="--backend native: the KV cache storage; auto, the default, is "
-        "fp16 on a GPU and fp32 on the CPU.",
+        "fp16 on a GPU and fp32 on the CPU. An explicit fp32 on a GPU stores "
+        "F32, which flash attention reads as F16: twice the memory, the same "
+        "output.",
     )
     parser.add_argument(
         "--native-cpu-threads",
@@ -306,11 +310,7 @@ def _validate_backend(parser, args):
             f"{args.backend} program carries its own draft"
         )
     if args.backend == "native":
-        if args.kv_storage is not None or args.kv_quant_impl is not None:
-            parser.error(
-                "--kv-storage and --kv-quant-impl need --backend mlx or cuda; "
-                "use --native-kv-dtype"
-            )
+        _validate_native_kv(parser, args)
         if args.native_cpu_threads is not None and args.native_cpu_threads < 0:
             parser.error("--native-cpu-threads must be nonnegative")
         if args.dflash and args.dflash_draft is None:
@@ -326,6 +326,16 @@ def _validate_backend(parser, args):
         return
     if args.data_path is None:
         parser.error("--backend cuda requires --data-path (aoti_cuda_blob.ptd)")
+
+
+def _validate_native_kv(parser, args):
+    if args.kv_storage == "q4_gs32_zpf16":
+        parser.error(
+            "--backend native takes --kv-storage fp32 (unquantized: F16 on a GPU "
+            "and FP32 on the CPU by default, per --native-kv-dtype) or q4_1"
+        )
+    if args.kv_storage == "q4_1" and args.kv_quant_impl == "emulated":
+        parser.error("--backend native offers --kv-storage q4_1 packed only")
 
 
 def _validate_paths(parser, args):
