@@ -45,8 +45,9 @@ Kernels
     interleaved RoPE + NVFP4 quantization, written straight into the cache slot
     (``pos`` or ``pos % ring`` for sliding-window ring buffers).  Mutates the
     four cache tensors in place; replaces the BF16 ``index_copy_``.
-  * ``nvfp4_kv_store``          -- NVFP4 quantization of K/V written straight
-    into given rows of packed storage (the off-graph cache's write).
+  * ``nvfp4_kv_store``          -- the same (optional) K RMS-norm + RoPE and
+    NVFP4 quantization, written straight into the rows of packed storage the
+    off-graph cache's batched-sequence layout places each token in.
   * ``triton::nvfp4_sdpa``      -- attention over the NVFP4 cache:
       - L_q == 1           : split-K flash decoding (+ reduce)
       - 2 <= L_q <= 16     : small-query split-K (statically known L_q)
@@ -347,6 +348,39 @@ def _quantize_row_store(
 
 
 @triton.jit
+def _load_k_row(
+    kbase,
+    stride_kd,
+    pos,
+    INVF_ptr,
+    eps,
+    HAS_ROPE: tl.constexpr,
+    NORM_K: tl.constexpr,
+    D: tl.constexpr,
+):
+    """One K head row as even/odd fp32 halves [D/2] of the BF16 values the
+    unfused graph would hold, RMS-normalized and rotated to ``pos`` when asked:
+    the K both NVFP4 writes quantize. The norm is the BF16 one
+    (``_bf16_rms_norm``, Inductor's F.rms_norm); RoPE rotates in fp32 and
+    rounds back to BF16, as rotate_interleaved does."""
+    half = tl.arange(0, D // 2)
+    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.bfloat16).to(tl.float32)
+    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.bfloat16).to(tl.float32)
+    if NORM_K:
+        ke, ko = _bf16_rms_norm(ke, ko, eps, D)
+    if HAS_ROPE:
+        inv = tl.load(INVF_ptr + half)
+        ang = pos.to(tl.float32) * inv
+        c = tl.cos(ang)
+        s = tl.sin(ang)
+        r1 = ke * c - ko * s
+        r2 = ke * s + ko * c
+        ke = r1.to(tl.bfloat16).to(tl.float32)
+        ko = r2.to(tl.bfloat16).to(tl.float32)
+    return ke, ko
+
+
+@triton.jit
 def _nvfp4_kv_write_kernel(
     K_ptr,
     V_ptr,
@@ -390,23 +424,8 @@ def _nvfp4_kv_write_kernel(
     row = (b * H + h).to(tl.int64) * L + slot
     half = tl.arange(0, D // 2)
 
-    # K and V are quantized as the BF16 values the unfused graph would hold:
-    # K after its BF16 RMS norm (``_bf16_rms_norm``, Inductor's F.rms_norm) and
-    # its RoPE (rotated in fp32, rounded back to BF16, as rotate_interleaved).
     kbase = K_ptr + b * stride_kb + t * stride_kt + h * stride_kh
-    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.bfloat16).to(tl.float32)
-    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.bfloat16).to(tl.float32)
-    if NORM_K:
-        ke, ko = _bf16_rms_norm(ke, ko, eps, D)
-    if HAS_ROPE:
-        inv = tl.load(INVF_ptr + half)
-        ang = pos.to(tl.float32) * inv
-        c = tl.cos(ang)
-        s = tl.sin(ang)
-        r1 = ke * c - ko * s
-        r2 = ke * s + ko * c
-        ke = r1.to(tl.bfloat16).to(tl.float32)
-        ko = r2.to(tl.bfloat16).to(tl.float32)
+    ke, ko = _load_k_row(kbase, stride_kd, pos, INVF_ptr, eps, HAS_ROPE, NORM_K, D)
     _quantize_row_store(
         ke, ko, KQ + row * (D // 2), KS + row * (D // 16), in_range, D, ARCH, TRAINING
     )
@@ -531,7 +550,10 @@ def _nvfp4_kv_write_fake(
 def _nvfp4_kv_store_kernel(
     K_ptr,
     V_ptr,
-    SLOT_ptr,
+    POS_ptr,
+    COL_ptr,
+    COLUMNS_ptr,
+    INVF_ptr,
     KC,
     VC,
     stride_kb,
@@ -544,22 +566,31 @@ def _nvfp4_kv_store_kernel(
     stride_vd,
     H,
     S,
+    rows,
+    eps: tl.float32,
+    HAS_ROPE: tl.constexpr,
+    NORM_K: tl.constexpr,
     D: tl.constexpr,
     ARCH: tl.constexpr,
     TRAINING: tl.constexpr = False,
 ):
     t = tl.program_id(0)
     bh = tl.program_id(1)
+    eps = eps.to(tl.float32)  # AOTI passes Python floats as f64
     b = bh // H
     h = bh % H
-    slot = tl.load(SLOT_ptr + t)
+    pos = tl.load(POS_ptr + t)
+    # torch.remainder: a non-negative row for any position.
+    slot = pos % rows
+    columns = tl.load(COLUMNS_ptr)
+    slot = tl.where(slot < 0, slot + rows, slot)
+    slot = slot * columns + tl.load(COL_ptr + t)
     live = (slot >= 0) & (slot < S)
     row = ((b * S + slot).to(tl.int64) * H + h) * (D // 2 + D // 16)
-    half = tl.arange(0, D // 2)
     kbase = K_ptr + b * stride_kb + h * stride_kh + t * stride_kt
-    ke = tl.load(kbase + (2 * half) * stride_kd).to(tl.bfloat16).to(tl.float32)
-    ko = tl.load(kbase + (2 * half + 1) * stride_kd).to(tl.bfloat16).to(tl.float32)
+    ke, ko = _load_k_row(kbase, stride_kd, pos, INVF_ptr, eps, HAS_ROPE, NORM_K, D)
     _quantize_row_store(ke, ko, KC + row, KC + row + D // 2, live, D, ARCH, TRAINING)
+    half = tl.arange(0, D // 2)
     vbase = V_ptr + b * stride_vb + h * stride_vh + t * stride_vt
     ve = tl.load(vbase + (2 * half) * stride_vd).to(tl.bfloat16).to(tl.float32)
     vo = tl.load(vbase + (2 * half + 1) * stride_vd).to(tl.bfloat16).to(tl.float32)
@@ -569,17 +600,33 @@ def _nvfp4_kv_store_kernel(
 def nvfp4_kv_store(
     k: torch.Tensor,
     v: torch.Tensor,
-    slots: torch.Tensor,
+    positions: torch.Tensor,
     k_storage: torch.Tensor,
     v_storage: torch.Tensor,
+    rows: int,
+    columns: torch.Tensor,
+    seq_cols: torch.Tensor,
+    inv_freq: Optional[torch.Tensor] = None,
+    k_norm_eps: Optional[float] = None,
 ) -> None:
     """Quantize ``k``/``v`` [B, H_kv, T, D] (any strides) to NVFP4 and write
-    token t into row ``slots[t]`` of packed storage [B, S, H_kv, D/2 + D/16].
+    token t into row ``(positions[t] mod rows) * columns + seq_cols[t]`` of
+    packed storage [B, S, H_kv, D/2 + D/16], the batched-sequence layout's slot
+    (the modulo as ``torch.remainder``). ``columns`` is a one-element int32
+    tensor on the device, read by the kernel, so a compiled or captured store
+    follows the physical width the runtime sets. Tokens at rows outside [0, S)
+    are not written. Each ``seq_cols[t]`` must lie in [0, ``columns``), and no
+    two tokens may write one row of a live column; the last column is the
+    layout's scratch, which every padding token of a static step writes and no
+    step reads. Eager calls outside CUDA-graph capture check both (a device
+    sync), traced, compiled and captured calls do not.
 
-    The quantization is ``triton::nvfp4_kv_write``'s without K norm and RoPE,
-    so a cache written from the same K/V holds the same bytes. Tokens at
-    slots outside [0, S) are not written. A plain launch, not an op: the off-graph
-    lowering traces it into the program, which owns the storage mutation.
+    With ``k_norm_eps`` and/or ``inv_freq``, ``k`` is K before its gainless
+    RMS norm (D at most 256) and interleaved RoPE at ``positions``, applied
+    here by ``triton::nvfp4_kv_write``'s code (``_load_k_row``), so the same
+    K/V and positions write the same bytes, those of the BF16 K the unfused
+    graph holds. A plain launch, not an op: the off-graph lowering traces it
+    into the program, which owns the storage mutation.
     """
     B, H, T, D = k.shape
     if (
@@ -589,20 +636,44 @@ def nvfp4_kv_store(
         or k_storage.shape != (B, k_storage.shape[1], H, nvfp4_kv_packed_dim(D))
         or v_storage.shape != k_storage.shape
         or not (k_storage.is_contiguous() and v_storage.is_contiguous())
-        or slots.shape != (T,)
-        or not slots.is_contiguous()
+        or rows <= 0
+        or not all(i.shape == (T,) and i.is_contiguous() for i in (positions, seq_cols))
+        or columns.shape != (1,)
+        or columns.dtype != torch.int32
+        or (inv_freq is not None and inv_freq.shape != (D // 2,))
+        or (
+            k_norm_eps is not None
+            and (k_norm_eps < 0 or D > Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM)
+        )
         or D < 32
         or D & (D - 1)
     ):
         raise ValueError(
-            "nvfp4_kv_store: k and v [B, H_kv, T, D] (D a power of two >= 32), "
-            "contiguous uint8 storage [B, S, H_kv, D/2 + D/16] and contiguous "
-            "slots [T]"
+            "nvfp4_kv_store: k and v [B, H_kv, T, D] (D a power of two >= 32, "
+            "at most 256 with k_norm_eps), "
+            "contiguous uint8 storage [B, S, H_kv, D/2 + D/16], positive rows, "
+            "contiguous [T] positions and seq_cols, int32 [1] columns, "
+            "inv_freq [D/2] and k_norm_eps >= 0"
         )
+    if not is_fake(positions) and not torch.cuda.is_current_stream_capturing():
+        width = int(columns.item())
+        if width <= 0 or not bool(((seq_cols >= 0) & (seq_cols < width)).all()):
+            raise ValueError(
+                "nvfp4_kv_store: columns must be positive and every seq_cols in "
+                "[0, columns)"
+            )
+        slots = torch.remainder(positions, rows) * width + seq_cols
+        live = (slots >= 0) & (slots < k_storage.shape[1]) & (seq_cols != width - 1)
+        written = slots[live]
+        if written.unique().numel() != written.numel():
+            raise ValueError("nvfp4_kv_store: two tokens write one storage row")
     wrap_triton(_nvfp4_kv_store_kernel)[(T, B * H)](
         k,
         v,
-        slots,
+        positions,
+        seq_cols,
+        columns,
+        positions if inv_freq is None else inv_freq,
         k_storage,
         v_storage,
         k.stride(0),
@@ -615,6 +686,10 @@ def nvfp4_kv_store(
         v.stride(3),
         H,
         k_storage.shape[1],
+        rows,
+        0.0 if k_norm_eps is None else float(k_norm_eps),
+        HAS_ROPE=inv_freq is not None,
+        NORM_K=k_norm_eps is not None,
         D=D,
         ARCH=cuda_arch(),
         TRAINING=nvfp4_training_scale_convention(),
