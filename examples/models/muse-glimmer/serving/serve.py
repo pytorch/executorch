@@ -199,10 +199,14 @@ def _normalize_image_request(
                 if len(images) >= max_images:
                     if max_images == 1:
                         raise _invalid_image(
-                            "Only one image_url part is supported per request."
+                            "This conversation already contains an image, and "
+                            "this model accepts one image per conversation. "
+                            "Remove the earlier image_url part to send a new image."
                         )
                     raise _invalid_image(
-                        f"At most {max_images} image_url parts are supported per request."
+                        f"At most {max_images} images are supported per "
+                        "conversation. Remove earlier image_url parts to send "
+                        "new ones."
                     )
                 image, size = _inline_image(part, remaining, max_image_bytes)
                 remaining -= size
@@ -415,6 +419,7 @@ class MuseGlimmerServingChat(ServingChat):
             history_messages=history_req.messages,
         )
         prompt_input = self._with_images(prompt_input, images)
+        self._reject_unsupported_images(prompt_input)
         if self._max_context:
             count = self._count_prompt_tokens(prompt_input)
             if count is not None:

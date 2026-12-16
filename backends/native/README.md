@@ -210,12 +210,16 @@ knowing the model's source code. Program loaders do not parse it.
 }
 ```
 
-- Each top-level key is a namespace: `llm`, or `x.<producer>.<purpose>` for an
-  extension, which cannot redefine `llm` names. Readers ignore keys they do not
-  know.
+- Each top-level key is a namespace: `llm`, `vision`, or
+  `x.<producer>.<purpose>` for an extension, which cannot redefine their names.
+  Readers ignore keys they do not know.
 - A namespace has a `version`, a `methods` map from method name to
   `{name: reference}`, and, only when weights are tied, `ties`, such as
   `{"output.weight": "token_embd.weight"}`.
+- An entry in `methods` declares that the package provides that method, even
+  when it names nothing, such as `"text_decoder": {}`. Features find the
+  methods they drive, such as `token_embedding` and `text_decoder`, by these
+  entries.
 - A weight's reference is the data key its method binds in `program.ptg`,
   whether `aliases.json` makes it an owner or an alias; a key the method does
   not bind is refused. Scales, zero points and other dependent tensors come
@@ -233,11 +237,19 @@ knowing the model's source code. Program loaders do not parse it.
 | `blk.N.inp` | `hidden_states[N]`: the input of decoder layer N | `[batch, seq, hidden]`, every row |
 | `result_output` | `logits` | `[batch, rows, vocab]`, rows per `metadata.json` `get_logits_to_keep_mode` |
 
+`vision` declares the methods of a package holding a vision encoder; version
+0.1 declares `vision_encoder` and names nothing:
+
+```json
+{"vision": {"version": "0.1", "methods": {"vision_encoder": {}}}}
+```
+
 `NativeProgramManager.save(path, annotations=...)` writes the member with a new
 package, and `exir.native.read_annotations` reads it back. In C++,
-`Annotations` in `runtime/Annotations.h` reads one namespace at the version a
-feature supports and resolves a name in a method to the data key a weight is
-bound to or a value id, throwing when it cannot. `Package::annotations_size()`
+`Annotations` in `runtime/Annotations.h` reads one namespace at any version
+its caller accepts, tells whether it declares a method (`has_method`), and
+resolves a name in a method to the data key a weight is bound to or a value id,
+throwing when it cannot. `Package::annotations_size()`
 is empty when the package has no member, which a feature can treat as an older
 package rather than a broken one. A feature resolves the names it needs in each
 method it prepares and turns itself off when one fails. For example, a DFlash
@@ -251,9 +263,11 @@ drafter for Muse Glimmer taps `blk.2.inp`, `blk.14.inp`, `blk.26.inp`,
 - A problem in its content, such as bad JSON, an unknown version or a name
   that no longer resolves, turns off only the features that need it. Its zip
   checksum is storage: `Package::verify()` checks it as it does every member's.
-- `llm` 0.x is pre-release: readers accept only the exact versions they
-  implement, and any 0.x revision may change names. From 1.0, minor versions
-  only add names.
+- A version is `MAJOR.MINOR`: two parts of digits, neither with a leading
+  zero. A reader reads its major at any minor up to the newest it implements
+  and refuses the rest: a minor only adds names, methods or fields, and any
+  other change takes a new major. Unknown fields are refused.
+  `exir.native.accepts_annotations_version` applies the rule in Python.
 - `export_hf_llm` finds names in the program each method was lowered from,
   matching nodes to modules by the `nn_module_stack` each node keeps, and leaves
   out a name that a node without one could change. It writes a name only when
@@ -434,8 +448,16 @@ The `ggml-cpu`, CUDA and HIP jobs then install the engine as
 `make muse-glimmer-batching-native` does, build the batching example's runner
 and worker against the install, and run
 `examples/models/muse-glimmer/runtime/test_native_startup.py`, its DFlash
-worker cases on fixtures from `export_dflash_fixtures.py`. On a GPU the worker
+worker cases on fixtures from `export_dflash_fixtures.py` and its image cases on
+one from `export_muse_glimmer_vision_fixture.py`. On a GPU the worker
 must first report GPU 0, and every case then runs with `--native_device=gpu`.
+The `ggml-cpu` job also builds and runs the example's vision input, encoder
+and bridge tests (`muse_glimmer_native_vision_{inputs,encoder,bridge}_test`,
+the bridge test on the multimodal toy), and runs the image encoder tests
+(`backends/native/test/test_export_image_encoder.py`, `test_gguf_mmproj.py`
+and `extension/llm/export/image_encoder/test/test_image_encoder.py`) with
+`native_ggml_ptn_runner` as their PTN runner and the exporter module as their
+export command; a skip in either fails the job.
 The CUDA and HIP architectures default to the CI runners'
 (`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.

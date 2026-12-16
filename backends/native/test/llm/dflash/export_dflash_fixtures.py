@@ -148,6 +148,9 @@ def main() -> None:
     root.mkdir(parents=True, exist_ok=True)
     target = str(root / "target.ptn")
     export_target(target)
+    # The target with token_embedding and text_decoder, which image prompts
+    # run.
+    export_target(str(root / "target_multimodal.ptn"), embeddings_methods=True)
     with tempfile.TemporaryDirectory() as scratch:
         for name, write in (
             ("draft", write_dflash_v1_gguf),

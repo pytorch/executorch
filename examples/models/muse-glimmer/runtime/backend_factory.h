@@ -61,6 +61,7 @@ struct MuseGlimmerBackendConfig {
   // modules from; empty uses this executable's own directory.
   std::string native_backend_dir;
   std::optional<int> offgraph_initial_capacity;
+  std::string native_vision_path;
 };
 
 struct MuseGlimmerBackend {
