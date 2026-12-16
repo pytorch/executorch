@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlTypes.h>
 #include <executorch/backends/native/runtime/graph/ScalarType.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/runtime/platform/assert.h>
@@ -160,6 +162,38 @@ GgmlSequenceCache::GgmlSequenceCache(
           cfg.initial_capacity,
           cfg.capacity,
           ring_rows(geometry, cfg)) {}
+
+void GgmlKvPool::check_packed_conversions(
+    bool gpu,
+    bool flash_attention,
+    bool f32_attention_kv) const {
+  if (!ggml_detail::converts_packed_kv(
+          gpu,
+          flash_attention,
+          f32_attention_kv,
+          std::numeric_limits<int64_t>::max())) {
+    return;
+  }
+  for (size_t i = 0; i < types_.size(); ++i) {
+    if (!ggml_is_quantized(types_[i].storage)) {
+      continue;
+    }
+    const cache::LayerGeometry& layer = geometry_.layers[i];
+    const int64_t rows = ring_rows_[i] > 0 ? ring_rows_[i] : capacity_;
+    const int64_t elements =
+        rows * layer.n_kv_heads * static_cast<int64_t>(layer.head_dim);
+    if (elements > ggml_detail::kMaxQuantizedConversionElements) {
+      throw std::invalid_argument(
+          "ggml cache: layer " + std::to_string(i) + " holds " +
+          std::to_string(elements) + " packed " +
+          ggml_type_name(types_[i].storage) +
+          " K/V elements (rows x KV heads x head dim), which attention would "
+          "convert to floats in one op, more than ggml's conversion indexes (" +
+          std::to_string(ggml_detail::kMaxQuantizedConversionElements) +
+          "); lower the capacity");
+    }
+  }
+}
 
 bool GgmlKvPool::stores_f32() const {
   return std::all_of(types_.begin(), types_.end(), [](const LayerType& layer) {
