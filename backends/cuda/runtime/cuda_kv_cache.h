@@ -156,7 +156,8 @@ class CudaKVCache {
 // memory `second` needs at W beyond what `first` frees can be held from the
 // shared allocator pool on the current device, `first` is admitted while
 // that memory is held and its growth is limited to W: `first` cannot take the
-// memory `second` needs to match `first`'s width. After a failed admission
+// memory `second` needs to match `first`'s width. A `second` already W wide,
+// such as one at its declared width, needs none. After a failed admission
 // the next W halves the distance to the required width. If no such W admits
 // `first`, the pair does not fit and nothing is admitted. While either cache
 // holds no storage, its admissions only record a width and reserve nothing,
@@ -287,7 +288,8 @@ std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
     const cache::CacheConfig& cfg);
 
 // Segments of a batched-sequence step: runs of one sequence's query rows. The
-// program declares seq_info [segments, 5].
+// program declares seq_info [segments, 5], or [segments, 4] if exported before
+// the physical pitch field.
 inline int batched_sequence_max_segments(int max_seqs) {
   return 2 * max_seqs;
 }
@@ -304,7 +306,7 @@ inline int batched_sequence_max_segments(int max_seqs) {
 // max_write - 1). Physical owner columns start at one and grow on admission
 // up to cfg.max_seqs, with one additional scratch column. A DFlash draft's
 // owner columns grow the same way, between its committed forwards; both use the
-// same five-field sequence metadata.
+// same sequence metadata.
 // A column resize temporarily holds both the old and replacement storage.
 // Under memory pressure, growth takes the widest width that fits, down to the
 // live owners plus scratch. Admission can therefore fail below max_seqs if
@@ -316,6 +318,10 @@ inline int batched_sequence_max_segments(int max_seqs) {
 // fit. Columns are administered over opaque storage rows, so every storage
 // format, BF16 or packed q4_gs32_zpf16 alike, grows the same way: the compiled
 // stores and attention kernels take the physical pitch from seq_info.
+// A program exported before seq_info carried that pitch declares
+// seq_info [segments, 4] and addresses every declared column: its cache
+// allocates them all at the first forward, without falling back, and never
+// resizes them; compact_columns() reports NotSupported.
 std::shared_ptr<cache::Cache> make_cuda_batched_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);
