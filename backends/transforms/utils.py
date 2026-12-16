@@ -24,6 +24,21 @@ from torch._subclasses.fake_tensor import (
     FakeTensorConverter,
     FakeTensorMode,
 )
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 from torch.export.graph_signature import (
     ExportGraphSignature,
     InputKind,
@@ -62,7 +77,7 @@ def _fake_mode_from_node(node: torch.fx.Node) -> FakeTensorMode:
     val = node.meta["val"]
     if isinstance(val, (tuple, list)):
         val = next(v for v in val if isinstance(v, FakeTensor))
-    return val.fake_mode
+    return get_fake_mode(val)
 
 
 def _get_fake_tensor_mode(graph: torch.fx.Graph, data: torch.Tensor) -> torch.Tensor:
