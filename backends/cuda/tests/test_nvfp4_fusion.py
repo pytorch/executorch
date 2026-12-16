@@ -142,6 +142,8 @@ def test_linear_routing(act, rows, fp32, expected, monkeypatch):
     calls = []
     record_calls(monkeypatch, nvfp4_quantized_gemm, LINEAR_OPS, calls)
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32" if fp32 else "input")
+    # The small-M buckets have their own routing test.
+    monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", "0")
     from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
     w = shards(192)[0].with_act_dtype(act)
@@ -260,18 +262,24 @@ def test_linear_policy_errors(dtype, output, error, match, monkeypatch):
         ("bf16", True, 16, {}, ("bf16", 16, False)),
         ("bf16", False, 4, {}, ("bf16", 4, False)),
         ("nvfp4", True, 1, {}, None),
+        # With native FP4, NVFP4 activations above 16 rows keep the native
+        # GEMM; the other activation dtypes take the buckets up to 64.
         ("nvfp4", True, 17, {}, None),
+        ("nvfp4", False, 17, {}, ("nvfp4", 32, True)),
+        ("bf16", True, 64, {}, ("bf16", 64, False)),
+        ("nvfp4", True, 65, {}, None),
+        ("bf16", False, 65, {}, None),
         ("nvfp4", True, 8, {"ET_CUDA_NVFP4_SMALL_M": "0"}, None),
-        # The FP32 prefill policy keeps M 5..16 off the buckets.
+        # The FP32 prefill policy keeps M 5..64 off the buckets.
         ("nvfp4", True, 8, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}, None),
-        # With native FP4, decode-size M keeps the decode ops.
-        ("nvfp4", True, 4, {}, None),
-        ("nvfp4", True, 2, {}, None),
-        ("bf16", True, 4, {}, None),
-        ("bf16", True, 2, {}, None),
+        # Decode-size M 2..4 takes the buckets too.
+        ("nvfp4", True, 4, {}, ("nvfp4", 4, True)),
+        ("bf16", True, 2, {}, ("bf16", 2, False)),
         # A dynamic M bounded by a bucket takes it; a wider bound does not.
         ("nvfp4", True, ("dynamic", 16), {}, ("nvfp4", 16, True)),
         ("nvfp4", True, ("dynamic", 64), {}, None),
+        ("bf16", True, ("dynamic", 64), {}, ("bf16", 64, False)),
+        ("bf16", True, ("dynamic", 128), {}, None),
     ],
 )
 def test_small_m_routing(act, native, rows, env, expected, monkeypatch):
@@ -403,6 +411,7 @@ def test_calibrated_activation_scale_reaches_nvfp4_ops(rows, op, monkeypatch):
 
     for name in ("nvfp4_nvfp4_gemm", "nvfp4_nvfp4_decode"):
         monkeypatch.setattr(nvfp4_quantized_gemm, name, recorder(name))
+    monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", "0")
     w = shards(192)[0]
     w = CudaNVFP4Tensor(
         w.qdata, w.scale, w.per_tensor_scale, act_per_tensor_scale=0.002
