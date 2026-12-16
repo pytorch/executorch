@@ -11,6 +11,15 @@ computes with; the weights are always the exact NVFP4 values:
   per 16 elements along K, one FP32 global scale per row: dynamic, or the
   static ``act_per_tensor_scale``). Native FP4 tensor cores where they exist,
   an emulation elsewhere.
+- ``mxfp8``: activations quantized to MXFP8 (E4M3, one UE8M0 scale per
+  32 elements along K, ``ceil(log2(block_amax / 448))``) times the NVFP4
+  weights converted to MXFP8 (up to half an E4M3 ulp off), on block-scaled FP8
+  tensor cores for every M (``nvfp4_mxfp8``), an exact emulation of
+  that grid elsewhere. Requires K % 32 == 0 and BF16/FP32 activations; the
+  static ``act_per_tensor_scale`` is not used.
+- ``mxfp8_prefill``: per linear, ``bf16`` when M is statically small (decode
+  and small-M steps) and ``mxfp8`` otherwise (prefill); see
+  ``nvfp4_dispatch``. Requires K % 32 == 0.
 - ``bf16``: weight-only; activations keep the model's 16-bit dtype.
 """
 
@@ -18,7 +27,7 @@ import torch
 from torch._subclasses.fake_tensor import is_fake
 from torchao.utils import TorchAOBaseTensor
 
-ACT_DTYPES = ("nvfp4", "bf16")
+ACT_DTYPES = ("nvfp4", "mxfp8", "mxfp8_prefill", "bf16")
 
 
 def _act_scale_tensor(act, qdata):
@@ -169,6 +178,52 @@ def _activation_reference(x, act_scale, training):
     return codes.reshape(m, k).to(torch.uint8), sf, gs
 
 
+def mxfp8_qdq_reference(x):
+    """Torch MXFP8 activation quantize-dequantize with the kernel's semantics
+    (``nvfp4_mxfp8``), as FP32 values."""
+    m, k = x.shape
+    blocks = x.float().reshape(m, k // 32, 32)
+    amax = torch.where(blocks.isnan(), 0.0, blocks.abs()).amax(2)
+    mantissa, exponent = torch.frexp(amax / torch.full_like(amax, 448.0))
+    e = torch.where(mantissa == 0.5, exponent - 1, exponent).clamp(-126, 127)
+    e = torch.where(amax.isinf(), 127, e)
+    scale = torch.exp2(e.float())[:, :, None]
+    q = (blocks / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    return (torch.where(blocks.isnan(), blocks, q) * scale).reshape(m, k)
+
+
+def nvfp4_to_mxfp8_weight_reference(qdata, scale, global_scale=None):
+    """Torch reference of ``nvfp4_mxfp8``'s weight conversion: the
+    MXFP8 weight values as FP32 [N, K], ``per_tensor_scale`` excluded. Per K32
+    group, block factors ``c = s16`` or ``s16 / global_scale``, ``e =
+    ceil(log2(6 * max|c| / 448))`` clamped to [-126, 127], source values
+    ``e2m1 * c`` (BF16-rounded with ``global_scale``: ``dequantize()``'s
+    weights), then ``e4m3_rne_satfinite(value * 2**-e) * 2**e``."""
+    from torchao.prototype.mx_formats.kernels import f4_unpacked_to_f32, unpack_uint4
+
+    n, half_k = qdata.shape
+    k = half_k * 2
+
+    def pow2(e):
+        return ((e + 127) << 23).to(torch.int32).view(torch.float32)
+
+    codes = f4_unpacked_to_f32(unpack_uint4(qdata)).reshape(n, k // 16, 16)
+    c = scale.view(torch.float8_e4m3fn).float()
+    if global_scale is not None:
+        c = c / global_scale.reshape(-1, 1).expand_as(c)
+    cmax = c.abs().reshape(n, k // 32, 2).amax(2)
+    bits = ((cmax * 6.0) / torch.full_like(cmax, 448.0)).view(torch.int32)
+    ex = (bits >> 23) & 255
+    e = ex - 127 + ((bits & 0x7FFFFF) != 0).int()
+    e = torch.where(ex == 0, -126, e).clamp(-126, 127)
+    values = codes * c[:, :, None]
+    if global_scale is not None:
+        values = values.bfloat16().float()
+    values = values.reshape(n, k // 32, 32) * pow2(1 - e)[:, :, None] * 0.5
+    w8 = values.clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    return (w8 * pow2(e)[:, :, None]).reshape(n, k)
+
+
 class CudaNVFP4Tensor(TorchAOBaseTensor):
     """Layout read by the CUDA kernels: ``qdata`` is ``(N, K / 2)`` uint8 with
     element ``2j`` in the low nibble of byte ``j`` (torchao order, unlike
@@ -238,6 +293,8 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             raise ValueError("NVFP4 output dtype must be floating point")
         if act_dtype not in ACT_DTYPES:
             raise ValueError(f"CUDA NVFP4 act_dtype must be one of {ACT_DTYPES}")
+        if act_dtype in ("mxfp8", "mxfp8_prefill") and half_k % 16:
+            raise ValueError(f"CUDA NVFP4 act_dtype {act_dtype} requires K % 32 == 0")
         if per_tensor_scale.numel() not in (1, n):
             raise ValueError(
                 "CUDA NVFP4 per_tensor_scale must be scalar or have N values"
@@ -399,6 +456,28 @@ class CudaNVFP4Tensor(TorchAOBaseTensor):
             act_per_tensor_scale=self.act_per_tensor_scale,
             global_scale=self.global_scale,
         )
+
+    def routed_as(self, act_dtype):
+        """This weight computing with ``act_dtype``, for the dispatch to route
+        an ``mxfp8_prefill`` linear: the same field tensors, without the
+        constructor's normalizing views, so a traced graph gains no op."""
+        if act_dtype not in ("bf16", "mxfp8"):
+            raise ValueError("CUDA NVFP4 weights route only as bf16 or mxfp8")
+        obj = torch.Tensor._make_wrapper_subclass(
+            type(self),
+            self.shape,
+            dtype=self.dtype,
+            device=self.device,
+            requires_grad=False,
+        )
+        obj.qdata, obj.scale = self.qdata, self.scale
+        obj.per_tensor_scale = self.per_tensor_scale
+        obj.block_size, obj.orig_dtype = self.block_size, self.orig_dtype
+        obj.unit_scale = self.unit_scale
+        obj.act_per_tensor_scale = self.act_per_tensor_scale
+        obj.act_dtype = act_dtype
+        obj.global_scale = self.global_scale
+        return obj
 
     def to(self, *args, **kwargs):
         kwargs = self._get_to_kwargs(*args, **kwargs)

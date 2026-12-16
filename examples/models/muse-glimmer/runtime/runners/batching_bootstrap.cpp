@@ -77,9 +77,10 @@ DEFINE_string(
     kv_storage,
     "",
     "CUDA and MLX: the off-graph KV storage of the full-attention layers, "
-    "fp32 (unquantized), q4_gs32_zpf16 or q4_1 (the windowed layers stay "
-    "unquantized); empty takes the program's on CUDA and fp32 on MLX. A CUDA "
-    "program fixes its storage when it is exported, so other storage is "
+    "fp32 (unquantized), q4_gs32_zpf16, q4_1 or nvfp4 (CUDA only; the "
+    "windowed layers stay unquantized); empty takes the program's on CUDA "
+    "and fp32 on MLX. A "
+    "CUDA program fixes its storage when it is exported, so other storage is "
     "refused");
 DEFINE_string(
     kv_quant_impl,
@@ -219,14 +220,15 @@ create_muse_glimmer_batching_runtime(
   for (const cache::KVStorage storage :
        {cache::KVStorage::FP32,
         cache::KVStorage::Q4_GS32_ZPF16,
-        cache::KVStorage::Q4_1}) {
+        cache::KVStorage::Q4_1,
+        cache::KVStorage::NVFP4}) {
     if (FLAGS_kv_storage == cache::kv_storage_traits(storage)->name) {
       kv_storage = storage;
     }
   }
   if (!kv_storage && !FLAGS_kv_storage.empty()) {
     throw std::invalid_argument(
-        "--kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
+        "--kv_storage must be fp32, q4_gs32_zpf16, q4_1 or nvfp4");
   }
   if (FLAGS_kv_quant_impl != "auto" && FLAGS_kv_quant_impl != "emulated") {
     throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
