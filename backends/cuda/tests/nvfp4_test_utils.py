@@ -5,7 +5,10 @@
 import os
 
 import torch
-from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+from executorch.backends.cuda.nvfp4_tensor import (
+    CudaNVFP4Tensor,
+    nvfp4_quantize_activation_reference,
+)
 from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
 
 EXHAUSTIVE = os.environ.get("EXECUTORCH_CUDA_EXHAUSTIVE_TESTS") == "1"
@@ -120,3 +123,49 @@ def dynamic_rows(mode, tensor, upper):
         constraint_sizes=[constraint] + [None] * (tensor.ndim - 1),
     )
     return mode.from_tensor(tensor, symbolic_context=context)
+
+
+def folded_activations(x, static=None):
+    """A fake-quantized reference's BF16 activations, ``e2m1 * fl(block scale
+    / gs)`` rounded once, from the torch reference quantizer's codes and block
+    scales."""
+    q, s, _ = nvfp4_quantize_activation_reference(x, static)
+    if static is None:
+        amax = x.float().abs().amax(1, keepdim=True).clamp(1e-12)
+        gs = (torch.ones_like(amax) / amax) * 2688.0
+    else:
+        gs = torch.ones_like(x[:, :1], dtype=torch.float32) / static.reshape(1, 1)
+    one = torch.ones(1, device=x.device)
+    unit = torch.full_like(s, 0x38)
+    e2m1 = CudaNVFP4Tensor(q, unit, one, orig_dtype=torch.float32).dequantize()
+    block = s.view(torch.float8_e4m3fn).float().repeat_interleave(16, 1)
+    return (e2m1 * (block / gs)).to(torch.bfloat16)
+
+
+def single_product_case(rows, device="cuda"):
+    """One nonzero product: activation 0.03125 in a K16 block of maximum 0.625
+    and a row of maximum 1 (dynamic gs 2688, block scale 288, E2M1 0.5),
+    against weight 3. The fake-quantized activation is BF16(0.5 * fl(288 /
+    2688)) = 0.053466796875 and the product rounds to BF16 0.16015625;
+    scaling 0.5 * 288 * 3 by the row's 1 / 2688 after the dot gives
+    0.1611328125 instead."""
+    x = torch.zeros(rows, 256, device=device, dtype=torch.bfloat16)
+    x[:, 0], x[:, 16], x[:, 17] = 1.0, 0.625, 0.03125
+    q = torch.zeros(4, 128, device=device, dtype=torch.uint8)
+    q[0, 8] = 0x50  # E2M1 3 at column 17
+    s = torch.full((4, 16), 0x38, device=device, dtype=torch.uint8)
+    return CudaNVFP4Tensor(q, s, torch.ones(1, device=device)), x, 0.16015625
+
+
+def overflow_case(rows, device="cuda"):
+    """All-ones activations (dynamic gs 2688, block scale 448, E2M1 6: the
+    fake-quantized value is 1) against weights decoding to 2**112 (E2M1 6,
+    block scale 448, global scale 2688 * 2**-112): the dot is 256 * 2**112 =
+    2**120. Accumulating the unscaled activations (2688) first would reach
+    2688 * 2**120, past FP32's range."""
+    x = torch.ones(rows, 256, device=device, dtype=torch.bfloat16)
+    q = torch.full((4, 128), 0x77, device=device, dtype=torch.uint8)
+    s = torch.full((4, 16), 0x7E, device=device, dtype=torch.uint8)
+    gs = torch.tensor([2688 * 2.0**-112], device=device)
+    w = CudaNVFP4Tensor(q, s, torch.ones_like(gs) / gs, global_scale=gs)
+    return w, x, 2.0**120
