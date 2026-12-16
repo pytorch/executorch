@@ -17,7 +17,7 @@ from executorch.backends.arm.operators.operator_validation_utils import (  # typ
     supported_data_layout_dtypes,
     validate_num_inputs,
 )
-from executorch.backends.arm.tosa.mapping import TosaArg
+from executorch.backends.arm.tosa.mapping import MX_DTYPES, TosaArg
 
 
 @register_node_visitor
@@ -31,8 +31,16 @@ class CastVisitor(NodeVisitor):
         inputs: List[TosaArg],
         output: TosaArg,
     ) -> None:
-        validate_num_inputs(self.target, inputs, 2)
-        supported_dtypes = supported_data_layout_dtypes(self.tosa_spec)
+        if isinstance(output.dtype, ts.ScaledDType):
+            # Composite casts may explicitly pass the default dtype=None.
+            num_inputs = 2 if node.args[1:] == (None,) else 1
+        else:
+            num_inputs = 1 if "dtype" in node.kwargs else 2
+        validate_num_inputs(self.target, inputs, num_inputs)
+        supported_dtypes = [
+            *supported_data_layout_dtypes(self.tosa_spec),
+            *MX_DTYPES.values(),
+        ]
         for tensor in (inputs[0], output):
             if tensor.dtype not in supported_dtypes:
                 valid_names = [str(dtype) for dtype in supported_dtypes]
