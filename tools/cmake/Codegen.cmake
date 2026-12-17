@@ -301,6 +301,15 @@ function(generate_bindings_for_kernels)
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     OUTPUT_STRIP_TRAILING_WHITESPACE
   )
+  if(NOT torchgen-result EQUAL 0 OR NOT IS_DIRECTORY "${torchgen-out}")
+    message(
+            FATAL_ERROR
+            "Could not locate torchgen using PYTHON_EXECUTABLE=${PYTHON_EXECUTABLE} "
+            "(exit code: ${torchgen-result}, output: '${torchgen-out}').\n"
+            "${torchgen-out-error}\n"
+            "Install PyTorch into that interpreter or point PYTHON_EXECUTABLE at one that has it."
+    )
+  endif()
   file(GLOB_RECURSE _torchgen_srcs "${torchgen-out}/*.py")
   # Not using module executorch.codegen.gen because it's not installed yet.
   set(_gen_command
