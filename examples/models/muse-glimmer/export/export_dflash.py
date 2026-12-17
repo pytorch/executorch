@@ -309,12 +309,57 @@ def _check_nvfp4_target(
     common.check_nvfp4_prefill_output()
 
 
+def _draft_loader(
+    draft_gguf, draft_mlx, draft_modelopt, backend, use_offgraph_kv_cache
+):
+    """The one draft checkpoint's loader, its path, and a check of its config
+    to run before any weights load."""
+    from executorch.examples.models.muse_glimmer.loaders import dflash_loader
+
+    drafts = [
+        (path, load, read)
+        for path, load, read in (
+            (
+                draft_gguf,
+                dflash_loader.load_dflash_gguf,
+                dflash_loader.read_dflash_gguf_config,
+            ),
+            (
+                draft_mlx,
+                dflash_loader.load_dflash_mlx,
+                dflash_loader.read_dflash_mlx_config,
+            ),
+            (
+                draft_modelopt,
+                dflash_loader.load_dflash_modelopt,
+                dflash_loader.read_dflash_modelopt_config,
+            ),
+        )
+        if path is not None
+    ]
+    if len(drafts) != 1:
+        raise ValueError("Choose exactly one draft checkpoint")
+    if draft_modelopt is not None and not (backend == "cuda" and use_offgraph_kv_cache):
+        raise ValueError(
+            "A ModelOpt NVFP4 draft requires the CUDA backend with an off-graph KV cache"
+        )
+    path, load, read = drafts[0]
+
+    def check_config():
+        config = read(path)
+        if draft_mlx is None:
+            validate_dflash_export_options(backend, use_offgraph_kv_cache, config)
+
+    return load, path, check_config
+
+
 def export_dflash(
     output_dir: str,
     target_gguf: str | None = None,
     target_mlx: str | None = None,
     draft_gguf: str | None = None,
     draft_mlx: str | None = None,
+    draft_modelopt: str | None = None,
     max_seq_len: int = 131072,
     activation_dtype: torch.dtype = torch.bfloat16,
     backend: str = "mlx",
@@ -337,8 +382,9 @@ def export_dflash(
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
-    Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
-    draft. TorchAO targets require BF16 activations and an off-graph KV cache;
+    Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF, MLX-affine or
+    (CUDA) ModelOpt W4A16 NVFP4 draft, whose NVFP4 linears take BF16
+    activations. TorchAO targets require BF16 activations and an off-graph KV cache;
     NVFP4 ones also the CUDA backend and the sequence ``kv_layout``.
     Supplying ``mmproj`` adds the ordinary target vision encoder.
     ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache, BF16,
@@ -360,8 +406,9 @@ def export_dflash(
     if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
         raise ValueError("helion_attention requires the CUDA off-graph KV cache")
     check_nvfp4_attn_act(backend, nvfp4_attn_act)
-    if (draft_gguf is None) == (draft_mlx is None):
-        raise ValueError("Choose exactly one draft checkpoint")
+    load_draft, draft_path, check_draft_config = _draft_loader(
+        draft_gguf, draft_mlx, draft_modelopt, backend, use_offgraph_kv_cache
+    )
     _check_target_kv_cache_dtype(
         kv_cache_dtype, backend, use_offgraph_kv_cache, kv_layout
     )
@@ -378,18 +425,8 @@ def export_dflash(
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
-    from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
-        load_dflash_gguf,
-        load_dflash_mlx,
-        read_dflash_gguf_config,
-        read_dflash_mlx_config,
-    )
 
-    if draft_gguf is not None:
-        draft_config = read_dflash_gguf_config(draft_gguf)
-        validate_dflash_export_options(backend, use_offgraph_kv_cache, draft_config)
-    if draft_mlx is not None:
-        read_dflash_mlx_config(draft_mlx, max_seq_len)
+    check_draft_config()
 
     # -- Load target model --
     print("=" * 60)
@@ -420,20 +457,12 @@ def export_dflash(
     print("=" * 60)
     print("Loading draft model...")
     print("=" * 60)
-    if draft_mlx is not None:
-        draft_model, draft_config = load_dflash_mlx(
-            draft_mlx,
-            backend=backend,
-            max_seq_len=max_seq_len,
-            activation_dtype=activation_dtype,
-        )
-    else:
-        draft_model, draft_config = load_dflash_gguf(
-            draft_gguf,
-            backend=backend,
-            max_seq_len=max_seq_len,
-            activation_dtype=activation_dtype,
-        )
+    draft_model, draft_config = load_draft(
+        draft_path,
+        backend=backend,
+        max_seq_len=max_seq_len,
+        activation_dtype=activation_dtype,
+    )
 
     vision_model = None
     pos_embed_table = None
@@ -1379,6 +1408,13 @@ def main() -> None:
         help="Path to an MLX affine-quantized DFlash draft dir "
         "(e.g. dflash-3l_wind2048-mlx-q5). Already quantized.",
     )
+    draft_src.add_argument(
+        "--draft-modelopt",
+        metavar="DIR",
+        default=None,
+        help="CUDA: a ModelOpt W4A16_NVFP4 DFlash2 draft directory (config.json "
+        "and model.safetensors). Its NVFP4 linears take BF16 activations.",
+    )
     parser.add_argument(
         "--backend",
         default="mlx",
@@ -1497,6 +1533,7 @@ def main() -> None:
         target_torchao=args.target_torchao,
         draft_gguf=args.draft_gguf,
         draft_mlx=args.draft_mlx,
+        draft_modelopt=args.draft_modelopt,
         output_dir=args.output_dir,
         max_seq_len=args.max_seq_len,
         activation_dtype=activation_dtype,
