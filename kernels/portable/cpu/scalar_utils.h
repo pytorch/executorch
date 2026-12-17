@@ -134,6 +134,27 @@ struct promote_type_with_scalar_type {
  *
  * If t is a complex type, then it will be preserved.
  */
+/**
+ * promote_type_with_scalar for a Scalar of dtype scalar_dtype, which is Bool,
+ * Long or Double, for constexpr compute functions.
+ */
+constexpr ScalarType promote_type_with_scalar_dtype(
+    ScalarType t,
+    ScalarType scalar_dtype,
+    bool half_to_float = false) {
+  if (half_to_float && t == ScalarType::Half) {
+    t = ScalarType::Float;
+  }
+  if (isComplexType(t) || scalar_dtype == ScalarType::Bool) {
+    return t;
+  }
+  if (scalar_dtype == ScalarType::Long) {
+    return isFloatingType(t) || isIntegralType(t, false) ? t : ScalarType::Long;
+  }
+  // ATen promotes an integral tensor and a floating Scalar to Float.
+  return isFloatingType(t) ? t : ScalarType::Float;
+}
+
 inline ScalarType promote_type_with_scalar(
     ScalarType t,
     Scalar scalar,

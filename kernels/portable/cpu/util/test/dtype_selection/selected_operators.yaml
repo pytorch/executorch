@@ -12,10 +12,12 @@ et_kernel_metadata:
   - v1/5;0|6;0|6;0|6;0
   aten::cat.out:
   - v1/5;0|5;0|5;0
+  aten::eq.Scalar_out:
+  - v1/3;0|11;0|11;0
   aten::flip.out:
   - v1/5;0|5;0|5;0
-  aten::mul.out:
-  - v1/5;0|6;0|6;0|6;0
+  aten::mm.out:
+  - v1/6;0|6;0|6;0|6;0
   aten::sub.out:
   - v1/1;
 include_all_non_op_selectives: false
@@ -40,13 +42,19 @@ operators:
     include_all_overloads: false
     is_root_operator: true
     is_used_for_training: true
+  aten::eq.Scalar_out:
+    debug_info:
+    - None
+    include_all_overloads: false
+    is_root_operator: true
+    is_used_for_training: true
   aten::flip.out:
     debug_info:
     - None
     include_all_overloads: false
     is_root_operator: true
     is_used_for_training: true
-  aten::mul.out:
+  aten::mm.out:
     debug_info:
     - None
     include_all_overloads: false
