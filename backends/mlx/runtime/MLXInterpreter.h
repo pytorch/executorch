@@ -1510,7 +1510,7 @@ inline void exec_full(const FullNode& n, ExecutionState& st, StreamOrDevice s) {
   auto shape = to_shape(n.shape, st);
   auto dtype = resolve_dtype(n.scalar_type);
   check_allocation_bounded(shape, dtype, "full");
-  st.set_tensor(n.out, full(shape, resolve_float(n.v, st), dtype, s));
+  st.set_tensor(n.out, full(shape, resolve_fill(n.v, dtype, st), dtype, s));
 }
 
 inline void
@@ -1519,7 +1519,7 @@ exec_full_like(const FullLikeNode& n, ExecutionState& st, StreamOrDevice s) {
   // Use input dtype if not specified
   auto dtype = n.scalar_type.has_value() ? resolve_dtype(n.scalar_type.value())
                                          : x.dtype();
-  st.set_tensor(n.out, full_like(x, resolve_float(n.v, st), dtype, s));
+  st.set_tensor(n.out, full_like(x, resolve_fill(n.v, dtype, st), dtype, s));
 }
 
 inline void exec_slice_update(
@@ -2112,10 +2112,35 @@ inline void exec_min(const MinNode& n, ExecutionState& st, StreamOrDevice s) {
   }
 }
 
+// MLX's argmax and argmin reject any empty input, but eager returns an empty
+// result unless the reduced axis itself is empty.
+inline std::optional<array> empty_arg_reduce(
+    const array& x,
+    int axis,
+    bool keepdims,
+    const char* op_name,
+    StreamOrDevice s) {
+  if (x.size() != 0) {
+    return std::nullopt;
+  }
+  axis = normalize_axis(axis, static_cast<int>(x.ndim()), op_name);
+  if (x.shape(axis) == 0) {
+    return std::nullopt;
+  }
+  auto shape = x.shape();
+  if (keepdims) {
+    shape[static_cast<size_t>(axis)] = 1;
+  } else {
+    shape.erase(shape.begin() + axis);
+  }
+  return zeros(shape, uint32, s);
+}
+
 inline void
 exec_argmax(const ArgmaxNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  st.set_tensor(n.out, argmax(x, n.axis, n.keepdims, s));
+  auto empty = empty_arg_reduce(x, n.axis, n.keepdims, "Argmax", s);
+  st.set_tensor(n.out, empty ? *empty : argmax(x, n.axis, n.keepdims, s));
 }
 
 inline void exec_random_bits(
@@ -2141,7 +2166,8 @@ inline void exec_random_bits(
 inline void
 exec_argmin(const ArgminNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  st.set_tensor(n.out, argmin(x, n.axis, n.keepdims, s));
+  auto empty = empty_arg_reduce(x, n.axis, n.keepdims, "Argmin", s);
+  st.set_tensor(n.out, empty ? *empty : argmin(x, n.axis, n.keepdims, s));
 }
 
 inline void
