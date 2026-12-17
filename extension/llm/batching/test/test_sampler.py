@@ -10,8 +10,10 @@ import torch
 from executorch.extension.llm.batching.sampler import (
     _argmax_tile,
     _cumsum,
+    _full_draw,
     _probabilities,
     _sorted_draw,
+    _use_cuts,
     BatchArgmax,
     BatchSampler,
     FAST_TOP_K,
@@ -366,16 +368,13 @@ class TopKThenTopPTest(unittest.TestCase):
 def sorted_rows(logits, params, top_k_then_top_p):
     """``sample_rows`` with every truncated row drawn from the sorted vocabulary."""
     logits = logits.float()
-    coin = params[:, 3:4]
     probabilities = _probabilities(logits, params)
-    full = torch.sum(_cumsum(probabilities) <= coin, -1).clamp(max=logits.shape[-1] - 1)
-    top_p, top_k = params[:, 1], params[:, 2]
-    use_top_k = (top_k > 0) & (top_k < logits.shape[-1])
-    use_top_p = (top_p > 0) & (top_p < 1)
-    if not top_k_then_top_p:
-        use_top_p = use_top_p & ~use_top_k
+    full = _full_draw(probabilities, params[:, 3:4])
+    use_top_k, use_top_p = _use_cuts(params, logits.shape[-1], top_k_then_top_p)
     sampled = torch.where(
-        use_top_k | use_top_p, _sorted_draw(logits, params, top_k_then_top_p), full
+        (use_top_k | use_top_p).squeeze(-1),
+        _sorted_draw(probabilities, params, use_top_k, use_top_p, top_k_then_top_p),
+        full,
     )
     return torch.where(params[:, 0] > 0, sampled, torch.argmax(logits, -1))
 
@@ -417,6 +416,56 @@ class SortFreeTest(unittest.TestCase):
                                 logits, params, top_k_then_top_p=top_k_then_top_p
                             ).tolist(),
                             sorted_rows(logits, params, top_k_then_top_p).tolist(),
+                        )
+
+    def test_full_draw_skips_tokens_without_mass(self) -> None:
+        # Mass on tokens 300 and 700 only. The tile sums put the first value
+        # of the second tile (token 512) one float step below the last value
+        # of the first, so a coin between them used to draw token 488.
+        logits = torch.full((1, 1024), float("-inf"))
+        logits[0, 300] = 0.01
+        logits[0, 700] = 0.0
+        params = params_of([[1.0, 1.0, 0, 0.0]])
+        cumulative = _cumsum(_probabilities(logits, params))
+        self.assertLess(cumulative[0, 512], cumulative[0, 511])
+        gap = cumulative[0, 512].item()
+        for coin in (0.0, gap, 0.6, 0.999999, 1.0):
+            params[0, 3] = coin
+            for top_k_then_top_p in (False, True):
+                token = sample_rows(
+                    logits, params, top_k_then_top_p=top_k_then_top_p
+                ).item()
+                self.assertIn(token, (300, 700), (coin, top_k_then_top_p))
+        params[0, 3] = gap
+        self.assertEqual(sample_rows(logits, params).item(), 300)
+
+    def test_nan_top_p_is_top_k_only_on_every_route(self) -> None:
+        logits = self.cases()[:1]
+        for top_k in (5, FAST_TOP_K + 36):
+            for coin in self.COINS:
+                nan = params_of([[1.0, float("nan"), top_k, coin]])
+                top_k_only = params_of([[1.0, 1.0, top_k, coin]])
+                for top_k_then_top_p in (False, True):
+                    with self.subTest(top_k=top_k, coin=coin, both=top_k_then_top_p):
+                        self.assertEqual(
+                            sample_rows(
+                                logits, nan, top_k_then_top_p=top_k_then_top_p
+                            ).tolist(),
+                            sample_rows(
+                                logits, top_k_only, top_k_then_top_p=top_k_then_top_p
+                            ).tolist(),
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                sampling_probabilities(
+                                    logits, nan, top_k_then_top_p=top_k_then_top_p
+                                ),
+                                sampling_probabilities(
+                                    logits,
+                                    top_k_only,
+                                    top_k_then_top_p=top_k_then_top_p,
+                                ),
+                            )
                         )
 
     def test_rows_on_every_route_share_a_call(self) -> None:
