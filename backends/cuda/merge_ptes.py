@@ -23,6 +23,7 @@ from executorch.backends.cuda.cuda_weight_collector import (
     decode_cuda_aoti_metadata,
     encode_cuda_aoti_metadata,
 )
+from executorch.backends.cuda.passes.lower_offgraph_kv import OFFGRAPH_KV_FQN_PREFIX
 from executorch.exir._serialize._cord import Cord
 from executorch.exir._serialize._named_data_store import (
     NamedDataStore,
@@ -284,6 +285,10 @@ def _validate_shared_weights(
             raise ValueError(
                 f"CUDA weight metadata differs for delegate {identity}, FQN {fqn!r}"
             )
+        if fqn.startswith(OFFGRAPH_KV_FQN_PREFIX):
+            # The runtime binds off-graph KV tensors to its KV pool; the export
+            # stores no data for them.
+            continue
         if (
             reference.blob_size(reference_entry.storage_key)
             != reference_entry.storage_nbytes
