@@ -67,6 +67,7 @@ from .utils import (
     get_htp_skip_reason,
     get_skip_decomp_table,
     has_data_dependent_shape,
+    has_runtime_scalar_arg,
     has_unsupported_dtype,
     is_quantized,
     must_stay_on_cpu,
@@ -166,6 +167,13 @@ class QnnOperatorSupport(OperatorSupportBase):
         if node.op != "call_function" or node.target in not_supported_operator:
             return False
 
+        # A Python builtin such as operator.floordiv on SymInts (dynamic size
+        # arithmetic) is not an operator QNN can build.
+        if node.target not in allow_list_operator and not hasattr(
+            node.target, "namespace"
+        ):
+            return False
+
         if not self._passes_backend_capability_checks(node):
             return False
 
@@ -205,6 +213,12 @@ class QnnOperatorSupport(OperatorSupportBase):
         if has_data_dependent_shape(node):
             logger.info(
                 f"[{self.phase}] {node.target.__name__} | Skipped, data-dependent shape"
+            )
+            return False
+
+        if has_runtime_scalar_arg(node):
+            logger.info(
+                f"[{self.phase}] {node.target.__name__} | Skipped, scalar argument is only known at runtime"
             )
             return False
 
