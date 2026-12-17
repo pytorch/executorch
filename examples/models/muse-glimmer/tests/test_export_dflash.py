@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 from unittest import TestCase
 from unittest.mock import patch
 
 import torch
 
-from executorch.examples.models.muse_glimmer.export import export_dflash
+from executorch.examples.models.muse_glimmer.export import export_dflash, export_solo
 
 
 class DFlashExportOptionsTest(TestCase):
@@ -249,3 +250,37 @@ class DFlashExportOptionsTest(TestCase):
                 self.assertEqual(result[0].item(), rejected_row + 1)
                 self.assertEqual(result[1].item(), 2)
                 self.assertTrue(torch.equal(result[2:], candidates))
+
+
+class DFlashNVFP4AttnActTest(TestCase):
+    """``--nvfp4-attn-act`` is export_solo's: its values and its default."""
+
+    @staticmethod
+    def _cli(*args: str):
+        argv = ["export_dflash", "--target-gguf", "target.gguf"]
+        argv += ["--draft-gguf", "draft.gguf", "--backend", "cuda"]
+        argv += ["--use-offgraph-kv-cache", *args]
+        with (
+            patch("sys.argv", argv),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(export_solo, "_nvfp4_attn_act_gpu_error", return_value=None),
+            patch.object(export_dflash, "export_dflash") as export,
+        ):
+            export_dflash.main()
+        return export.call_args.kwargs["nvfp4_attn_act"]
+
+    def test_cli_takes_every_solo_value(self) -> None:
+        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_attn_act import (
+            ATTN_ACT_DTYPES,
+        )
+
+        self.assertIsNone(self._cli())
+        for act in ATTN_ACT_DTYPES:
+            with self.subTest(act=act):
+                self.assertEqual(self._cli("--nvfp4-attn-act", act), act)
+
+    def test_api_default_is_solo_default(self) -> None:
+        # None: apply_nvfp4_attn_act takes DEFAULT_ATTN_ACT_DTYPE for both.
+        for export in (export_dflash.export_dflash, export_solo.export_and_lower):
+            parameter = inspect.signature(export).parameters["nvfp4_attn_act"]
+            self.assertIsNone(parameter.default, export.__name__)

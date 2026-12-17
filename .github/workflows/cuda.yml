@@ -761,7 +761,7 @@ jobs:
         # The batching export on a tiny model, the CLI's backend dispatch, the
         # NVFP4 MLP, loader and activation-dtype marking, and the tiny-model
         # CUDA pipeline (inference, chunked prefill, export).
-        pip install gguf
+        pip install gguf safetensors
         export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
         for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
           python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
@@ -782,7 +782,15 @@ jobs:
           examples/models/muse-glimmer/tests/test_nvfp4_mlp.py \
           examples/models/muse-glimmer/tests/test_nvfp4_loader.py \
           examples/models/muse-glimmer/tests/test_nvfp4_attn_act_marking.py \
+          examples/models/muse-glimmer/tests/test_cuda_sequence_export_inputs.py \
           examples/models/muse-glimmer/tests/test_cuda_pipeline.py
+
+        # The NVFP4 PTQ checks, and one real CUDA export of them: DFlash with
+        # vision over an NVFP4 target KV cache. The other CUDA exports would
+        # run past this job's timeout.
+        python -m pytest -v -o "addopts=" \
+          examples/models/muse-glimmer/tests/test_quantize_ptq.py \
+          -k "not test_cuda_export or (ExportDFlashTorchaoNVFP4Test and test_cuda_export_with_vision_nvfp4)"
 
         # The on-device sampler: eager, under torch.compile, and exported and
         # compiled with AOTInductor under the CUDA backend's compile options.

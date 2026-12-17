@@ -6,8 +6,9 @@
 
 """Export a Muse Glimmer target checkpoint to ExecuTorch.
 
-Supports GGUF, consolidated BF16, atomic safetensors, TorchAO 8da4w, and MLX-affine inputs. Vision
-exports add ``vision_encoder`` and write ``pos_embed.bin``.
+Supports GGUF, consolidated BF16, atomic safetensors, TorchAO 8da4w or NVFP4
+PTQ, and MLX-affine inputs. Vision exports add ``vision_encoder`` and write
+``pos_embed.bin``.
 
 ``--use-offgraph-kv-cache`` keeps the KV cache out of the program and exports
 the batching runtime's contract. On MLX that is the selected-logits decoder. On
@@ -165,6 +166,12 @@ def export_and_lower(
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
         )
+    common.check_loaded_nvfp4_export(
+        model,
+        backend,
+        use_offgraph_kv_cache=use_offgraph_kv_cache,
+        vision=vision_model is not None,
+    )
     apply_nvfp4_attn_act(model, backend, nvfp4_attn_act)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
@@ -496,6 +503,9 @@ def export_cuda_batching(  # noqa: C901
         OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
         parse_offgraph_kv_manifest,
     )
+    from executorch.examples.models.muse_glimmer.model.vision_tower import (
+        MuseGlimmerVisionEncoder,
+    )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
         nvfp4_kv_layer_dtypes,
@@ -554,6 +564,15 @@ def export_cuda_batching(  # noqa: C901
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
+    if has_vision and isinstance(vision_model, MuseGlimmerVisionEncoder):
+        # The loaded weight, which assign_state_dict does not check against
+        # the Linear's declared out_features.
+        width = vision_model.vision_proj.weight.shape[0]
+        if width != config.dim:
+            raise ValueError(
+                f"the vision projection outputs {width} features, but the "
+                f"decoder's dim is {config.dim}"
+            )
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
@@ -1224,19 +1243,25 @@ def _export_mlx(
 def add_nvfp4_attn_act_argument(parser) -> None:
     parser.add_argument(
         "--nvfp4-attn-act",
-        choices=("bf16", "mxfp8"),
+        choices=("bf16", "mxfp8", "mxfp8_prefill"),
         default=None,
         help="CUDA: activation dtype of the NVFP4 attention projections (qko/qkv "
         "or q/k/og, v, o). bf16 (default) runs them weight-only on the exact "
         "NVFP4 weights; mxfp8 quantizes their activations to MXFP8 and "
         "runs the block-scaled MXFP8 MMA on NVFP4 weight tiles requantized to "
-        "MXFP8 at every M (emulated on that grid without native MX). The FFN "
-        "always runs NVFP4 activations and the LM head BF16 activations. "
+        "MXFP8 at every M; "
+        "mxfp8_prefill runs bf16 in methods whose M is bounded by 64 at "
+        "export (decode, forward_N with N <= 64, DFlash verify) and mxfp8 in "
+        "all others (prefill, forward_N with N > 64, forward_others unless "
+        "--max-step-tokens <= 64; a mixed prefill + decode step through "
+        "forward_others then runs MXFP8 for every row). The FFN always runs "
+        "NVFP4 activations and the "
+        "LM head BF16 activations. "
         "Checkpoints without NVFP4 attention projections ignore the default; "
-        "an explicit value requires them. mxfp8 needs native MXFP8 tensor "
-        "cores (SM120) on the export GPU: on any other GPU, or without one, "
-        "the export fails before tracing instead of building the exact but "
-        "3-4x slower emulation.",
+        "an explicit value requires them. mxfp8 and mxfp8_prefill need native "
+        "MXFP8 tensor cores (SM120) on the export GPU: on any other GPU, or "
+        "without one, the export fails before tracing instead of building the "
+        "exact but 3-4x slower emulation.",
     )
 
 
@@ -1244,7 +1269,7 @@ def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
     """Why the export GPU cannot take ``nvfp4_attn_act``, or None. MXFP8
     attention activations need the native MXFP8 MMA (SM120); elsewhere the
     dispatch's capability check picks the exact but 3-4x slower emulation."""
-    if nvfp4_attn_act != "mxfp8":
+    if nvfp4_attn_act not in ("mxfp8", "mxfp8_prefill"):
         return None
     from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
         _has_native_fp4_conversion,
@@ -1482,8 +1507,8 @@ def main() -> None:
         "--activation-dtype",
         default=None,
         choices=list(common.ACTIVATION_DTYPES),
-        help="Activation compute dtype. TorchAO 8da4w requires bfloat16. Other MLX "
-        "inputs default to float16; CUDA uses bfloat16.",
+        help="Activation compute dtype. TorchAO 8da4w and NVFP4 require bfloat16. "
+        "Other MLX inputs default to float16; CUDA uses bfloat16.",
     )
     parser.add_argument(
         "--max-prefill-chunk",

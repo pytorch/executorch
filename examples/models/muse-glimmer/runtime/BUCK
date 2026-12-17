@@ -25,6 +25,7 @@ fbcode_target(
     visibility = ["PUBLIC"],
     deps = [
         "//executorch/extension/cuda:caller_stream",
+        "//executorch/extension/cuda:cuda_allocator",
         "//executorch/extension/llm/runner:stats",
         "//executorch/runtime/backend:interface",
     ],
