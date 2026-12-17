@@ -44,6 +44,27 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.cxx_library,
+    name = "cuda_batching_bootstrap",
+    srcs = ["runners/batching_bootstrap.cpp"],
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = ["runners/batching_bootstrap.h"],
+    preprocessor_flags = ["-DEXECUTORCH_BUILD_CUDA"],
+    visibility = ["PUBLIC"],
+    deps = [
+        "//executorch/extension/llm/batching:batching",
+        "//pytorch/tokenizers:hf_tokenizer",
+        "//pytorch/tokenizers:regex_lookahead",
+    ],
+    exported_deps = [
+        ":cuda_dflash_executor",
+        "//executorch/extension/llm/serving:serving_runtime",
+        "//pytorch/tokenizers:headers",
+    ],
+    external_deps = ["gflags"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
     name = "muse_glimmer_batching_preparation",
     srcs = [
         "embedding_materializer.cpp",
