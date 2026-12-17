@@ -49,6 +49,25 @@ class TestDataclassSerialization(unittest.TestCase):
             self.assertEqual(_json_to_dataclass(encoded, Value), original)
 
 
+    def test_union_float_accepts_json_int(self):
+        @dataclass
+        class Value:
+            val: Union[float, str]
+
+        self.assertEqual(
+            _json_to_dataclass(json.loads('{"val": 1}'), Value), Value(1.0)
+        )
+
+    def test_union_no_matching_type_raises_type_error(self):
+        @dataclass
+        class Value:
+            val: Union[float, str]
+
+        for value in ([1], True):
+            with self.assertRaisesRegex(TypeError, "val"):
+                _json_to_dataclass({"val": value}, Value)
+
+
 class MockDataSerializer(DataSerializer):
     """A mock DataSerializer for testing purposes."""
 

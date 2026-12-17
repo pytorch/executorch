@@ -140,8 +140,15 @@ def _json_to_dataclass(json_dict: Dict[str, Any], cls: Any = None) -> Any:
         # If T is a Union, then check which type in the Union it is and initialize.
         # eg. Double type in schema.py
         if get_origin(T) is Union:
-            res = [x for x in get_args(get_type_hints(cls)[key]) if x == type(value)]
-            data[key] = res[0](value)
+            candidates = get_args(get_type_hints(cls)[key])
+            matched = [x for x in candidates if x == type(value)]
+            if not matched and isinstance(value, int) and not isinstance(value, bool):
+                matched = [x for x in candidates if x is float]
+            if not matched:
+                raise TypeError(
+                    f"Invalid value for field {key}: {value!r} does not match {candidates}"
+                )
+            data[key] = matched[0](value)
             continue
 
         # If T is an enum then lookup the value in the enum otherwise try to
