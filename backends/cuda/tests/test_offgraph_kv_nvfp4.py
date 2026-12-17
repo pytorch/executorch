@@ -335,6 +335,24 @@ class NVFP4StoreTest(unittest.TestCase):
             "inv_freq shape": lambda: nvfp4_kv_store(
                 k, v, pos, ks, vs, 8, _columns(1), cols, inv_freq=_inv_freq(128)
             ),
+            # The kernel loads inv_freq as contiguous FP32.
+            "strided inv_freq": lambda: nvfp4_kv_store(
+                k, v, pos, ks, vs, 8, _columns(1), cols, inv_freq=_inv_freq(128)[::2]
+            ),
+            "BF16 inv_freq": lambda: nvfp4_kv_store(
+                k,
+                v,
+                pos,
+                ks,
+                vs,
+                8,
+                _columns(1),
+                cols,
+                inv_freq=_inv_freq(64).bfloat16(),
+            ),
+            "host inv_freq": lambda: nvfp4_kv_store(
+                k, v, pos, ks, vs, 8, _columns(1), cols, inv_freq=_inv_freq(64, "cpu")
+            ),
             "negative eps": lambda: nvfp4_kv_store(
                 k, v, pos, ks, vs, 8, _columns(1), cols, k_norm_eps=-1.0
             ),
@@ -1028,11 +1046,12 @@ class _KPrologue(torch.nn.Module):
         self.shifted_rope = shifted_rope
         self.stack_dim = stack_dim
 
-    def forward(self, q, k, v, position):
+    def forward(self, q, k, v, position, inv_freq=None):
         k = F.rms_norm(k, (64,), self.weight, EPS).transpose(1, 2)
         v = v.transpose(1, 2)
         rope_position = position + 1 if self.shifted_rope else position
-        cos, sin = _angles(rope_position, self.inv_freq)
+        inv_freq = self.inv_freq if inv_freq is None else inv_freq
+        cos, sin = _angles(rope_position, inv_freq)
         xc = k.float()
         x1, x2 = xc[..., 0::2], xc[..., 1::2]
         rotated = [x1 * cos - x2 * sin, x1 * sin + x2 * cos]
@@ -1045,10 +1064,12 @@ class _KPrologue(torch.nn.Module):
 class StorePrologueTest(unittest.TestCase):
     """What _store_prologue hands the NVFP4 store, on CPU edge programs."""
 
-    def _prologue(self, module):
+    def _prologue(self, module, *inv_freq):
         q = torch.randn(1, N_Q_HEADS, 4, 64, dtype=torch.bfloat16)
         k, v = (torch.randn(1, 4, N_KV_HEADS, 64, dtype=torch.bfloat16) for _ in "kv")
-        program = torch.export.export(module, (q, k, v, torch.arange(4)), strict=False)
+        program = torch.export.export(
+            module, (q, k, v, torch.arange(4), *inv_freq), strict=False
+        )
         edge = to_edge(
             program,
             compile_config=EdgeCompileConfig(
@@ -1075,6 +1096,13 @@ class StorePrologueTest(unittest.TestCase):
     def test_leaves_rope_at_other_positions_and_other_shapes_in_the_graph(self):
         for module in (_KPrologue(shifted_rope=True), _KPrologue(stack_dim=0)):
             self.assertIsNone(self._prologue(module))
+
+    def test_takes_over_rope_only_with_a_contiguous_inv_freq(self) -> None:
+        # The store loads inv_freq with unit stride.
+        inv_freq = _inv_freq(128, "cpu")
+        prologue = self._prologue(_KPrologue(), inv_freq[:32])
+        self.assertEqual(prologue.inv_freq.name, "inv_freq")
+        self.assertIsNone(self._prologue(_KPrologue(), inv_freq[::2]))
 
 
 class _Attention(torch.nn.Module):
