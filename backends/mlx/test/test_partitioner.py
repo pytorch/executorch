@@ -161,6 +161,14 @@ class TestMLXDynamicPooling(unittest.TestCase):
                 torch.testing.assert_close(method.execute(list(resized))[0], expected)
 
 
+class TestMLXPoolingPartitioner(unittest.TestCase):
+    def test_unbatched_pooling_stays_on_cpu(self):
+        for pool in (nn.MaxPool2d(2), nn.AvgPool2d(2)):
+            with self.subTest(pool=pool):
+                program = _lower(pool, (torch.randn(3, 8, 10),))
+                self.assertEqual(_delegate_count(program), 0)
+
+
 class TestMLXPartitionerConstantInputs(unittest.TestCase):
     class OptionalInput(nn.Module):
         def forward(self, x, optional, y):

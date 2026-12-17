@@ -5344,9 +5344,11 @@ def _emit_pool_nd(
     """
     x_node = P.args(n)[0]
     (x,) = P.slot_map([x_node])
-    shape = n.args[0].meta["val"].shape
+    meta_spatial = n.args[0].meta["val"].shape[2:]
+    if len(meta_spatial) != ndim:
+        raise ValueError(f"MLX pooling requires a batched rank-{ndim + 2} input.")
     batch, channels, *spatial = emit_shape(P, n.args[0], x)
-    literal = IntOrVid.from_literal
+    lit = IntOrVid.from_literal
 
     # 1. Transpose: channels-first [N, C, *spatial] -> channels-last [N, *spatial, C]
     to_cl = [0] + list(range(2, ndim + 2)) + [1]
@@ -5361,7 +5363,7 @@ def _emit_pool_nd(
 
     # 2. Pad spatial dims if needed
     spatial_padded = [
-        emit_add_int(P, size, literal(2 * pad)) if pad else size
+        emit_add_int(P, size, lit(2 * pad)) if pad else size
         for size, pad in zip(spatial, padding)
     ]
     if any(p > 0 for p in padding):
@@ -5382,7 +5384,7 @@ def _emit_pool_nd(
     # 3. Sliding windows -> [N, *out_spatial, *kernel_size, C]
     can_fast_path = all(
         k == s and statically_known_true((size + 2 * pad) % k == 0)
-        for size, pad, k, s in zip(shape[2:], padding, kernel_size, stride)
+        for size, pad, k, s in zip(meta_spatial, padding, kernel_size, stride)
     )
 
     if can_fast_path:
@@ -5392,7 +5394,7 @@ def _emit_pool_nd(
         #   -> transpose to gather output-spatial dims, then kernel dims, then C
         reshape_shape = [batch]
         for size, k in zip(spatial_padded, kernel_size):
-            reshape_shape.extend((emit_floordiv(P, size, literal(k)), literal(k)))
+            reshape_shape.extend((emit_floordiv(P, size, lit(k)), lit(k)))
         reshape_shape.append(channels)
 
         P.emit(
@@ -5420,32 +5422,33 @@ def _emit_pool_nd(
     else:
         # General path: as_strided to create sliding window view.
         # Input layout: [N, *spatial_padded, C] (channels-last, row-major)
-        elem_strides = [literal(1)]
-        for dimension in reversed([*spatial_padded, channels]):
-            elem_strides.append(emit_product(P, [elem_strides[-1], dimension]))
+        elem_strides = [lit(1)]
+        for size in reversed([*spatial_padded, channels]):
+            elem_strides.append(emit_product(P, [elem_strides[-1], size]))
         elem_strides.reverse()
 
         # as_strided shape: [N, *out_spatial, *kernel_size, C]
         out_spatial = [
             emit_add_int(
                 P,
-                emit_floordiv(P, emit_sub_int(P, size, literal(k)), literal(s)),
-                literal(1),
+                emit_floordiv(P, emit_sub_int(P, size, lit(k)), lit(s)),
+                lit(1),
             )
             for size, k, s in zip(spatial_padded, kernel_size, stride)
         ]
-        as_shape = [batch, *out_spatial, *map(literal, kernel_size), channels]
+        as_shape = [batch, *out_spatial, *map(lit, kernel_size), channels]
 
         # as_strided strides:
         #   batch:          elem_strides[0]
         #   out_spatial[i]: elem_strides[i+1] * stride[i]  (skip by pool stride)
         #   kernel[i]:      elem_strides[i+1]               (consecutive rows/cols)
         #   channel:        1
+        spatial_strides = elem_strides[1:-1]
         output_strides = [
-            emit_product(P, [elem_stride, literal(s)])
-            for elem_stride, s in zip(elem_strides[1:-1], stride)
+            emit_product(P, [elem_stride, lit(s)])
+            for elem_stride, s in zip(spatial_strides, stride)
         ]
-        as_strides = [elem_strides[0], *output_strides, *elem_strides[1:]]
+        as_strides = [elem_strides[0], *output_strides, *spatial_strides, lit(1)]
 
         P.emit(
             AsStridedNode(

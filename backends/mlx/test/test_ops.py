@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -1334,6 +1335,73 @@ class EmbeddingTest(OpTestCase):
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
         x = torch.randint(0, self.num_embeddings, (self.batch_size, self.seq_len))
         return (x,)
+
+
+@register_test
+class DynamicPoolTest(OpTestCase):
+    name = "dynamic_pool"
+    rtol = 1e-5
+    atol = 1e-5
+
+    def __init__(self, tag, pool, spatial, *, fast_path, spatial_mode="even"):
+        self.name = f"dynamic_pool_{tag}"
+        self.pool = pool
+        self.spatial = spatial
+        self.spatial_mode = spatial_mode
+        self.expected_node_counts = {
+            "ReshapeNode": int(fast_path),
+            "AsStridedNode": int(not fast_path),
+            "SymSizeNode": len(self.get_dynamic_shapes()["input"]),
+        }
+
+    @classmethod
+    def get_test_configs(cls) -> List["DynamicPoolTest"]:
+        return [
+            cls("max2d_even", nn.MaxPool2d(2), (8, 10), fast_path=True),
+            cls(
+                "max2d_unconstrained",
+                nn.MaxPool2d(2),
+                (8, 10),
+                fast_path=False,
+                spatial_mode="any",
+            ),
+            cls("max2d_overlap", nn.MaxPool2d(3, 2, 1), (8, 10), fast_path=False),
+            cls("avg2d_padded", nn.AvgPool2d(2, 2, 1), (8, 10), fast_path=True),
+            # torch.export specializes the length of MaxPool1d.
+            cls(
+                "max1d_batch",
+                nn.MaxPool1d(2),
+                (8,),
+                fast_path=True,
+                spatial_mode="static",
+            ),
+            cls("avg1d", nn.AvgPool1d(3, 2, 1), (8,), fast_path=False),
+            cls("avg3d", nn.AvgPool3d(2), (8, 10, 12), fast_path=True),
+            cls("max3d", nn.MaxPool3d(3, 2, 1), (8, 10, 12), fast_path=False),
+        ]
+
+    def create_model(self) -> nn.Module:
+        return self.pool
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        return (torch.randn(2, 3, *self.spatial),)
+
+    def create_test_inputs(self) -> Tuple[torch.Tensor, ...]:
+        step = {"static": 0, "even": 2, "any": 3}[self.spatial_mode]
+        return (torch.randn(3, 3, *(size + step for size in self.spatial)),)
+
+    def get_dynamic_shapes(self) -> Dict:
+        dims = {0: Dim("batch", min=1, max=4)}
+        if self.spatial_mode == "static":
+            return {"input": dims}
+        for axis in range(2, 2 + len(self.spatial)):
+            name = f"size_{axis}"
+            dims[axis] = (
+                2 * Dim(name, min=3, max=8)
+                if self.spatial_mode == "even"
+                else Dim(name, min=6, max=16)
+            )
+        return {"input": dims}
 
 
 class MaxPool1dModel(nn.Module):
