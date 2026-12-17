@@ -1,4 +1,4 @@
-# NXP eIQ Neutron Kernel Selective Kernel Registration
+# NXP eIQ Neutron Selective Kernel Registration
 
 The NXP ExecuTorch backend supports selective Neutron kernel registration for `Neutron-C` targets, which reduces the
 size of the Neutron Firmware. During the backend's conversion to the Neutron representation by the Neutron Compiler,
@@ -13,7 +13,7 @@ kernels in the Neutron Firmware, and allows the linker to include only the neces
 The Neutron Firmware is required for deployment on an edge device (e.g. `i.MX RT700`) and is
 distributed via the MCUXpresso SDK. The MCUXpresso SDK enables the building of a final application that is then flashed on 
 the edge device. For more details about this process, see
-[eIQ ExecuTorch Library User Guide](https://mcuxpresso.nxp.com/mcuxsdk/latest/html/middleware/eiq/executorch/docs/nxp/ugindex.html).
+[eIQ ExecuTorch Library User Guide](https://docs.mcuxpresso.nxp.com/mcuxsdk/latest/middleware/eiq/executorch/docs/nxp/ugindex.html).
 
 By default, for Neutron-C targets like `i.MX RT700`, all kernel implementations are present in the Neutron Firmware, which
 is linked to the final application. This enables an easy build process for any model, but increases the size of the
@@ -58,4 +58,4 @@ share the same version.
 ## MCUXpresso SDK build with kernel selection
 
 Copy your model PTE file and kernel selection file into the MCUXpresso SDK and follow its 
-[documentation](https://mcuxpresso.nxp.com/mcuxsdk/latest/html/middleware/eiq/executorch/docs/nxp/ugindex.html).
+[documentation](https://docs.mcuxpresso.nxp.com/mcuxsdk/latest/middleware/eiq/executorch/docs/nxp/ugindex.html).

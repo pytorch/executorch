@@ -24,7 +24,7 @@ There are three steps required to obtain profiling results for an NXP‑delegate
 ## Delegate a model with the profiling support
 
 Profiling data is generated only for a **profilable** model. 
-To delegate a model with profiling enabled, the `--use-profiling` flag must be set.
+To delegate a model with profiling enabled, the `--use_profiling` flag must be set.
 
 See the `aot_neutron_compile.py` example and its
 [README](https://github.com/pytorch/executorch/blob/main/examples/nxp/README.md)
@@ -161,7 +161,7 @@ status = method->execute();
 if (etdump_gen != nullptr) {
     executorch::etdump::ETDumpResult result = etdump_gen->get_etdump_data();
     if (result.buf != nullptr && result.size > 0) {
-        PRINTF("Add a brakepoint here and run this command in Debugger Console: "
+        PRINTF("Add a breakpoint here and run this command in Debugger Console: "
     	       "dump binary memory trace.etdump result.buf (result.buf + result.size)\r\n");
     }
 }
