@@ -20,6 +20,14 @@ def nvfp4_prefill_fp32_enabled():
     return value == "fp32"
 
 
+@torch._dynamo.assume_constant_result
+def nvfp4_small_m_enabled():
+    small_m = os.environ.get("ET_CUDA_NVFP4_SMALL_M", "1")
+    if small_m not in ("0", "1"):
+        raise ValueError("ET_CUDA_NVFP4_SMALL_M must be 0 or 1")
+    return small_m == "1"
+
+
 def nvfp4_prefill_output_dtype(x, fp32_prefill_output):
     if fp32_prefill_output and not statically_known_true(
         x.shape[0] <= NVFP4_DECODE_MAX_ROWS

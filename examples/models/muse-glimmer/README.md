@@ -524,7 +524,9 @@ and so do the attention projections by default.
 `mxfp8` runs them on MXFP8 activations (E4M3 with one power-of-two
 scale per 32 elements) and the block-scaled MXFP8 MMA, with the NVFP4 weight
 tiles requantized to MXFP8 in registers, at every M (emulated on that grid
-without native MX).
+without native MX). Linears with 2..16 rows (static, or
+dynamic bounded by 16) take the small-M bucket kernels, except decode-size
+ones on SM120 (`ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off).
 A weight's `act_per_tensor_scale`
 (the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
 NVFP4 activations) makes that scale static; without one, activations are
