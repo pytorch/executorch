@@ -4,9 +4,11 @@ def define_common_targets():
     runtime.cxx_library(
         name = "native_executor",
         srcs = [
+            "native_embedding_prefill.cpp",
             "native_executor.cpp",
         ],
         exported_headers = [
+            "native_embedding_prefill.h",
             "native_executor.h",
         ],
         visibility = ["PUBLIC"],
