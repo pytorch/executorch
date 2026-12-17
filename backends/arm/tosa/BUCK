@@ -58,6 +58,7 @@ fbcode_target(_kind = runtime.python_library,
         "fbsource//third-party/tosa_tools:serializer",
         "//caffe2:torch",
         ":specification",
+        ":tosa_mx_tensor",
     ],
 )
 fbcode_target(_kind = runtime.python_library,

@@ -100,7 +100,7 @@ def main() -> None:
     for name, formats in (
         (
             "offgraph_kv_formats",
-            write_offgraph_kv_formats(["q4_gs32_zpf16", "bf16", "bf16"]),
+            write_offgraph_kv_formats(["q4_gs32_zpf16", "bf16", "nvfp4"]),
         ),
         (
             "offgraph_kv_formats_empty",

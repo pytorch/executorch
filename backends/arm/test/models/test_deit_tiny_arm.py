@@ -148,7 +148,7 @@ def test_deit_tiny_tosa_INT(deit_tiny):
         aten_op=[],
         exir_op=[],
         use_to_edge_transform_and_lower=True,
-        atol=1.5,
+        atol=0.5,
         qtol=1,
         frobenius_threshold=None,
         cosine_threshold=None,
