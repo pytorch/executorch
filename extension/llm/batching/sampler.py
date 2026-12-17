@@ -220,11 +220,11 @@ def _truncated_sample(
     kept_cumulative = torch.cumsum(kept_probabilities, dim=-1)
     kept_mass = kept_cumulative[:, -1:]
     # First kept position whose cumulative mass passes coin * mass, else the
-    # last kept one (rounding).
+    # last kept one with mass (a coin of 1, or rounding).
     passes = kept & (coin * kept_mass < kept_cumulative)
-    last_kept = torch.where(kept, ranks, torch.zeros_like(ranks)).amax(
-        dim=-1, keepdim=True
-    )
+    last_kept = torch.where(
+        kept & (sorted_probabilities > 0.0), ranks, torch.zeros_like(ranks)
+    ).amax(dim=-1, keepdim=True)
     first_pass = torch.where(passes, ranks, torch.full_like(ranks, vocab_size)).amin(
         dim=-1, keepdim=True
     )
@@ -325,9 +325,7 @@ class BatchSampler(nn.Module):
     def forward(
         self, logits: torch.Tensor, params: torch.Tensor, keys: torch.Tensor
     ) -> torch.Tensor:
-        return sample_rows(
-            logits, params, keys, top_k_then_top_p=self.top_k_then_top_p
-        )
+        return sample_rows(logits, params, keys, top_k_then_top_p=self.top_k_then_top_p)
 
 
 class BatchArgmax(nn.Module):
