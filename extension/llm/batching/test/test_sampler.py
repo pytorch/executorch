@@ -510,6 +510,23 @@ class SortFreeTest(unittest.TestCase):
                             sorted_rows(logits, params, top_k_then_top_p).tolist(),
                         )
 
+    def test_coin_of_one_draws_a_token_with_mass(self) -> None:
+        # Mass on tokens 300 and 700 only. A coin of exactly 1 passes no kept
+        # position, so the draw falls back to the last kept token with mass,
+        # not the last of the top-k ranks, which have no mass here.
+        logits = torch.full((1, 1024), float("-inf"))
+        logits[0, 300] = 0.01
+        logits[0, 700] = 0.0
+        for top_k in (50, FAST_TOP_K + 36):
+            for top_p in (1.0, float("nan"), 0.999):
+                params = params_of([[1.0, top_p, top_k, 1.0]])
+                for top_k_then_top_p in (False, True):
+                    with self.subTest(top_k=top_k, top_p=top_p, both=top_k_then_top_p):
+                        token = draw(
+                            logits, params, top_k_then_top_p=top_k_then_top_p
+                        ).item()
+                        self.assertIn(token, (300, 700))
+
     def test_nan_top_p_is_top_k_only_on_every_route(self) -> None:
         logits = self.cases()[:1]
         for top_k in (5, FAST_TOP_K + 36):
