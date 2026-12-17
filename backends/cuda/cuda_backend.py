@@ -36,6 +36,7 @@ from executorch.backends.cuda.cuda_weight_collector import (
     CudaWeightCollector,
     trim_host_memory,
 )
+from executorch.backends.cuda.helion import helion_attention_swap
 from executorch.backends.cuda.passes import helion_cute
 from executorch.backends.cuda.passes.inline_cond_scalar_constants import (
     InlineCondScalarConstantsPass,
@@ -803,9 +804,132 @@ class _SetOffGraphKVFakeStorageSize(CustomGraphPass):
         return get_hash_for_files((__file__,))
 
 
-def _offgraph_kv_storage(node) -> Optional[torch.Tensor]:
+def _is_offgraph_kv_storage(value, fqn: str) -> bool:
+    """A [1, rows, ...] constant ``LowerOffGraphKVPass`` declared without bytes."""
+    return (
+        value is not None
+        and fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
+        and value.untyped_storage().nbytes() == 0
+        and value.dim() > 1
+        and value.shape[0] == 1
+    )
+
+
+# A compile's index of torch.cond branch inputs (_branch_inputs), per root graph:
+# (its operation count when indexed, {id(branch input buffer): (operand, owning
+# graph)}). _bounded_offgraph_kv_autotune_storage keeps one for its compile and
+# drops it on exit.
+_BranchInputs = dict[int, tuple[Any, int, dict[int, tuple[Any, Any]]]]
+
+
+def _unboxed(node):
+    from torch._inductor import ir
+
+    while isinstance(node, (ir.MutableBox, ir.BaseView)):
+        node = node.data
+    return node
+
+
+def _branch_inputs(root, index: _BranchInputs) -> dict[int, tuple[Any, Any]]:
+    """Every torch.cond branch input buffer under the graph ``root``, by
+    identity, with the operand it binds and the graph that operand belongs to:
+    each ``ir.Switch`` of a graph binds its branches' inputs, in their order
+    (``graph_input_names``), to its operands, and a branch may hold Switches of
+    its own. A graph without a Switch has none, and is not walked. ``index``,
+    the compile's, keeps them per root graph."""
+    from torch._inductor import ir
+
+    cached = index.get(id(root))
+    if cached is not None and cached[0] is root and cached[1] == len(root.operations):
+        return cached[2]
+    inputs: dict[int, tuple[Any, Any]] = {}
+    kinds = tuple(
+        kind
+        for kind in (getattr(ir, "Switch", None), getattr(ir, "Conditional", None))
+        if kind is not None
+    )
+    conds = any(isinstance(op, kinds) for op in (*root.operations, *root.buffers))
+    pending, seen = [root] if conds else [], set()
+    while pending:
+        graph = pending.pop()
+        if id(graph) in seen:
+            continue
+        seen.add(id(graph))
+        for op in (*graph.operations, *graph.buffers):
+            switch = getattr(ir, "Switch", None)
+            conditional = getattr(ir, "Conditional", None)
+            if switch is not None and isinstance(op, switch):
+                branches = list(op.branches or ())
+            elif conditional is not None and isinstance(op, conditional):
+                # (torch releases that lower torch.cond to ir.Conditional)
+                branches = [op.true_subgraph, op.false_subgraph]
+            else:
+                continue
+            operands = list(op.operands or ())
+            for branch in branches:
+                sub = getattr(branch, "graph", None)
+                if sub is None:
+                    continue
+                pending.append(sub)
+                for i, name in enumerate(sub.graph_input_names):
+                    box = sub.graph_inputs.get(name)
+                    if box is not None and i < len(operands):
+                        inputs[id(_unboxed(box))] = (operands[i], graph)
+    index[id(root)] = (root, len(root.operations), inputs)
+    return inputs
+
+
+def _branch_input_storage(node, branch_inputs: _BranchInputs) -> Optional[torch.Tensor]:
+    """The off-graph KV storage a torch.cond branch's input ``node`` binds, if
+    any. A branch is lowered as a subgraph whose inputs are buffers of its own
+    (``<branch>_argN_1``), bound to the operands its ``ir.Switch`` passes, so
+    a kernel in the branch reads the storage through such an input, not
+    through the constant (the CUDA backend's Helion attention swap passes a
+    layer's K and V storage to both branches of its torch.cond on the step
+    length). The input is followed by identity to its operand
+    (``_branch_inputs``), which must itself view the storage
+    (``_offgraph_kv_storage`` in the operand's graph: a branch nested in a
+    branch follows its parent's inputs in turn); its dtype and byte size must
+    then be the storage's. An input whose operand is anything else, a copy of
+    the storage among them, binds no storage. (The compile writes the
+    branches' kernel calls with the root graph as the current graph.)"""
+    from torch._inductor import ir
+    from torch._inductor.graph import SubgraphLowering
+    from torch._inductor.virtualized import V
+
+    if not isinstance(node, ir.InputBuffer) or isinstance(node, ir.ConstantBuffer):
+        return None
+    root = V.graph
+    while isinstance(root, SubgraphLowering):
+        root = root.parent
+    bound = _branch_inputs(root, branch_inputs).get(id(node))
+    if bound is None:
+        return None
+    operand, owner = bound
+    with V.set_graph_handler(owner):
+        storage = _offgraph_kv_storage(operand, branch_inputs)
+    if storage is None:
+        return None
+    nbytes = (
+        root.sizevars.optimization_hint(node.get_numel()) * node.get_dtype().itemsize
+    )
+    if (
+        storage.dtype != node.get_dtype()
+        or storage.numel() * storage.element_size() != nbytes
+    ):
+        raise RuntimeError(
+            f"the torch.cond branch input {node.get_name()} binds an off-graph "
+            f"KV storage of {storage.dtype} {list(storage.shape)} but is "
+            f"{node.get_dtype()} of {nbytes} bytes"
+        )
+    return storage
+
+
+def _offgraph_kv_storage(node, branch_inputs: _BranchInputs) -> Optional[torch.Tensor]:
     """The runtime-owned off-graph KV storage a kernel argument views, if any:
-    a [1, rows, ...] constant ``LowerOffGraphKVPass`` declared without bytes."""
+    a [1, rows, ...] constant ``LowerOffGraphKVPass`` declared without bytes, or
+    a torch.cond branch's input bound to one (``_branch_input_storage``, over
+    the compile's ``branch_inputs``)."""
     from torch._inductor import ir
     from torch._inductor.virtualized import V
 
@@ -823,15 +947,12 @@ def _offgraph_kv_storage(node) -> Optional[torch.Tensor]:
         else:
             break
     if not isinstance(node, ir.ConstantBuffer):
-        return None
+        # (a ConstantBuffer is an InputBuffer too)
+        return _branch_input_storage(node, branch_inputs)
     name = node.get_name()
     value = V.graph.constants.get(name)
-    fqn = V.graph.allocated_constant_name.get(name, "")
-    if (
-        value is None
-        or not fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
-        or value.untyped_storage().nbytes() != 0
-        or value.shape[0] != 1
+    if not _is_offgraph_kv_storage(
+        value, V.graph.allocated_constant_name.get(name, "")
     ):
         return None
     return value
@@ -859,27 +980,44 @@ def _bounded_example_size(size, stride, offset, itemsize, storage) -> list[int]:
     return [min(s, fit) if d == outer else s for d, s in enumerate(size)]
 
 
-def _reject_offgraph_kv_storage_copy(node, bounded_storages) -> None:
+def _reject_offgraph_kv_storage_copy(
+    node, bounded_storages, branch_inputs: _BranchInputs
+) -> None:
+    """Raise when the kernel argument ``node`` is a buffer of an off-graph KV
+    storage's declared byte size that does not view the storage itself
+    (``_offgraph_kv_storage``, a torch.cond branch's input bound to it
+    included): a copy of it."""
     from torch._inductor import ir
     from torch._inductor.virtualized import V
+
+    if _offgraph_kv_storage(node, branch_inputs) is not None:
+        return
 
     while isinstance(node, (ir.MutableBox, ir.BaseView)):
         node = node.data
     if not isinstance(node, ir.Buffer) or isinstance(node, ir.ConstantBuffer):
         return
+    from torch._inductor.graph import SubgraphLowering
+
     graph = V.graph
     cached = bounded_storages.get(id(graph))
     if cached is None or cached[0] is not graph:
+        # the storages are the root graph's constants; a torch.cond branch's
+        # subgraph reads them through its inputs (``_branch_input_storage``)
+        graphs = [graph]
+        while isinstance(graphs[-1], SubgraphLowering):
+            graphs.append(graphs[-1].parent)
         fqns = {}
-        for name, value in graph.constants.items():
-            fqn = graph.allocated_constant_name.get(name, "")
-            if (
-                fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
-                and value.untyped_storage().nbytes() == 0
-                and value.dim() > 1
-                and value.shape[1] > AUTOTUNE_MAX_KV_LEN
-            ):
-                fqns[value.numel() * value.element_size()] = fqn
+        for g in graphs:
+            for name, value in g.constants.items():
+                fqn = g.allocated_constant_name.get(name, "")
+                if (
+                    fqn.startswith(OFFGRAPH_KV_FQN_PREFIX)
+                    and value.untyped_storage().nbytes() == 0
+                    and value.dim() > 1
+                    and value.shape[1] > AUTOTUNE_MAX_KV_LEN
+                ):
+                    fqns[value.numel() * value.element_size()] = fqn
         cached = bounded_storages[id(graph)] = (graph, fqns)
     numel = graph.sizevars.optimization_hint(node.get_numel())
     fqn = cached[1].get(numel * node.get_dtype().itemsize)
@@ -919,11 +1057,12 @@ def _bounded_offgraph_kv_autotune_storage():
     orig_storage_arg = codegen._get_autotune_storage_arg
     orig_example = codegen.generate_example_arg_value
     bounded_storages = {}
+    branch_inputs: _BranchInputs = {}
 
     def storage_arg(buf, raw_arg):
         # A view of the storage gets its own bounded tensor below rather than
         # an as_strided view of a fabricated full-size one.
-        if _offgraph_kv_storage(buf) is not None:
+        if _offgraph_kv_storage(buf, branch_inputs) is not None:
             return None
         return orig_storage_arg(buf, raw_arg)
 
@@ -933,10 +1072,10 @@ def _bounded_offgraph_kv_autotune_storage():
             raw_arg, ir.TMADescriptor
         ):
             node = self._get_tensor_arg_ir_node(arg, raw_arg)
-        storage = None if node is None else _offgraph_kv_storage(node)
+        storage = None if node is None else _offgraph_kv_storage(node, branch_inputs)
         if storage is None:
             if node is not None:
-                _reject_offgraph_kv_storage_copy(node, bounded_storages)
+                _reject_offgraph_kv_storage_copy(node, bounded_storages, branch_inputs)
             return orig_example(self, arg, arg_type, raw_arg, **kwargs)
         if self.args_to_buffers.get(arg):
             name = arg
@@ -968,6 +1107,9 @@ def _bounded_offgraph_kv_autotune_storage():
     finally:
         codegen._get_autotune_storage_arg = staticmethod(orig_storage_arg)
         codegen.generate_example_arg_value = orig_example
+        # the indexes hold the compile's graphs, which go with it
+        bounded_storages.clear()
+        branch_inputs.clear()
 
 
 def _is_kv_buffer(name, v) -> bool:
@@ -1869,10 +2011,21 @@ class CudaBackend(AotiBackend, BackendDetails):
         for spec in compile_specs:
             if spec.key == OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC:
                 passes.append(CheckOffGraphKVStepWidthPass(spec.value, layout=layout))
+        # helion_attention_mode (or EXECUTORCH_CUDA_HELION_ATTENTION_MODE)
+        # ON: the off-graph KV lowering emits dynamic prefill steps'
+        # attention as native Helion calls of the SM120 BF16-KV attention plan
+        # behind a torch.cond on the step length, which LowerHelionPass lowers
+        # (helion_attention_swap).
+        attention = helion_attention_swap.HelionPrefillAttention.from_compile_specs(
+            compile_specs, _target_platform(compile_specs)
+        )
         for spec in compile_specs:
             if spec.key == OFFGRAPH_KV_COMPILE_SPEC:
                 passes.append(
-                    LowerOffGraphKVPass(parse_offgraph_kv_manifest(spec.value))
+                    LowerOffGraphKVPass(
+                        parse_offgraph_kv_manifest(spec.value),
+                        prefill_attention=attention,
+                    )
                 )
         config = _measured_routing_config(compile_specs)
         passes.append(
@@ -1885,6 +2038,10 @@ class CudaBackend(AotiBackend, BackendDetails):
                 method_name = "method"
             passes.append(MeasureChoicesPass(cls, compile_specs, config))
             passes.append(ApplyChoicesPass(method_name, config))
+        if attention is not None:
+            passes.append(
+                helion_attention_swap.FinishHelionPrefillAttentionPass(attention)
+            )
         passes.append(LowerHelionPass(target_platform=_target_platform(compile_specs)))
         return passes
 
