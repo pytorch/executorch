@@ -21,6 +21,7 @@ from executorch.backends.nxp.aten_passes.simulated_linear_bn_fusion_passes impor
 from executorch.backends.nxp.backend.compile_spec_defaults import (
     DEFAULT_COMPILE_SPEC,
     DEFAULT_TARGET,
+    DEFAULT_USE_QUANT_STATE_DICT,
 )
 from executorch.backends.nxp.backend.custom_delegation_options import (
     CustomDelegationOptions,
@@ -96,7 +97,7 @@ class NeutronRecipeConfig:
     Attributes:
         input_spec: Model input description. Accepts a single shape tuple, a list of
                     shape tuples (one per input), or a list of ModelInputSpec objects.
-        target: Neutron hardware target string. Default: "imxrt700".
+        target: Neutron hardware target string.
         operators_not_to_delegate: Optional list of op names excluded from NPU delegation.
                                    For example ["aten::convolution"].
         intermediates_dir: Optional directory to dump intermediate compilation artifacts.
@@ -136,7 +137,7 @@ class NeutronRecipeConfig:
     get_quantizer_fn: Callable[[], Quantizer] | None = None
     custom_delegation_options: CustomDelegationOptions | None = None
     remove_quant_io_ops: bool = False
-    use_quant_state_dict: bool = True
+    use_quant_state_dict: bool = DEFAULT_USE_QUANT_STATE_DICT
     use_neutron_for_format_conversion: bool = (
         DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion
     )

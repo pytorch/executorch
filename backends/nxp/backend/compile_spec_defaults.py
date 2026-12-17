@@ -5,8 +5,8 @@
 
 #
 # Single source of truth for the default values of the Neutron compile spec
-# options and for the default Neutron target. Reference the names defined here
-# instead of repeating the literal values.
+# options, the default Neutron target and the NXP lowering pipeline options.
+# Reference the names defined here instead of repeating the literal values.
 #
 # This module must stay free of any executorch imports, so that it can be
 # imported by the low level backend modules (the Neutron compiler manager and
@@ -17,6 +17,9 @@ from dataclasses import dataclass
 
 # The Neutron target platform used when the caller does not request a specific one.
 DEFAULT_TARGET = "imxrt700"
+
+# Whether the post-quantization parameter values are passed to the `NeutronPartitioner`.
+DEFAULT_USE_QUANT_STATE_DICT = True
 
 
 @dataclass(frozen=True)

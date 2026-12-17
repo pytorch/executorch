@@ -15,6 +15,7 @@ from executorch import exir
 from executorch.backends.nxp.backend.compile_spec_defaults import (
     DEFAULT_COMPILE_SPEC,
     DEFAULT_TARGET,
+    DEFAULT_USE_QUANT_STATE_DICT,
 )
 from executorch.backends.nxp.backend.custom_delegation_options import (
     CustomDelegationOptions,
@@ -191,7 +192,7 @@ def to_quantized_edge_program(
     custom_delegation_options: CustomDelegationOptions = CustomDelegationOptions(),  # noqa B008
     get_quantizer_fn: Callable[[], Quantizer] | None = None,
     use_neutron_for_format_conversion: bool = DEFAULT_COMPILE_SPEC.use_neutron_for_format_conversion,
-    use_quant_state_dict: bool = True,
+    use_quant_state_dict: bool = DEFAULT_USE_QUANT_STATE_DICT,
     fetch_constants_to_sram: bool = DEFAULT_COMPILE_SPEC.fetch_constants_to_sram,
     dump_kernel_selection_code: bool = DEFAULT_COMPILE_SPEC.dump_kernel_selection_code,
     use_profiling: bool = DEFAULT_COMPILE_SPEC.use_profiling,
