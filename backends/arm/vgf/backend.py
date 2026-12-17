@@ -34,11 +34,11 @@ from executorch.backends.arm._passes.arm_pass_manager import (
     PassInsertions,
     register_pass_insertions_before,
 )
-from executorch.backends.arm.common.source_handles import annotate_partition
 from executorch.backends.arm.common.debug import (
     preprocess_arm_multimethod,
     TosaDebugArtifact,
 )
+from executorch.backends.arm.common.source_handles import annotate_partition
 from executorch.backends.arm.tosa.backend import (
     arm_get_first_delegation_tag,
     TOSABackend,

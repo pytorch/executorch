@@ -589,6 +589,7 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
     _passes_required_after = set()
 
     def call(self, graph_module: GraphModule) -> PassResult:
+        """Fuse supported flow-offset grid samplers into VGF custom shaders."""
         modified = False
         for node in list(graph_module.graph.nodes):
             if node.op != "call_function":
