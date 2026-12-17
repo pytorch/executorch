@@ -199,6 +199,36 @@ inline size_t get_init_index(
     const size_t out_ix) {
   return get_init_index(in, std::optional<int64_t>(dim), out_ix);
 }
+
+// Checks for the templated helpers below. Not templates, so that their logs
+// name one function rather than every instantiation of those helpers.
+
+ET_NOINLINE inline void assert_valid_reduction_dim(
+    const executorch::aten::Tensor& in,
+    const std::optional<int64_t>& dim) {
+  if (!dim.has_value()) {
+    return;
+  }
+  if (in.dim() != 0) {
+    ET_CHECK_VALID_DIM(dim.value(), in.dim());
+  } else {
+    // Special handling for 0-D tensor; 0 or -1 is valid for PyTorch code
+    // `torch.mean(torch.tensor(2, dtype=float), dim=-1)`
+    ET_CHECK(dim.value() == 0 || dim.value() == -1);
+  }
+}
+
+ET_NOINLINE inline void assert_valid_reduction_out_ix(
+    const size_t out_ix,
+    const size_t out_numel) {
+  ET_CHECK_MSG(out_ix < out_numel, "Out index %zd is out of bounds", out_ix);
+}
+
+ET_NOINLINE inline void assert_nonempty_reduction_input(
+    const executorch::aten::Tensor& in) {
+  ET_CHECK_MSG(in.numel() > 0, "Input tensor must be nonempty");
+}
+
 //
 // Iteration Functions
 //
@@ -221,12 +251,8 @@ void apply_over_dim(
     return;
   }
 
-  if (in.dim() != 0) {
-    ET_CHECK_VALID_DIM(dim.value(), in.dim());
-  } else {
-    // Special handling for 0-D tensor; 0 or -1 is valid for PyTorch code
-    // `torch.mean(torch.tensor(2, dtype=float), dim=-1)`
-    ET_CHECK(dim.value() == 0 || dim.value() == -1);
+  assert_valid_reduction_dim(in, dim);
+  if (in.dim() == 0) {
     fn(in.numel(), 1, 0);
     return;
   }
@@ -268,17 +294,8 @@ void apply_over_dim(
     const size_t out_ix,
     const int64_t start = 0,
     const int64_t end = -1) {
-  if (dim.has_value()) {
-    if (in.dim() != 0) {
-      ET_CHECK_VALID_DIM(dim.value(), in.dim());
-    } else {
-      ET_CHECK(dim.value() == 0 || dim.value() == -1);
-    }
-  }
-  ET_CHECK_MSG(
-      out_ix < get_out_numel(in, dim),
-      "Out index %zd is out of bounds",
-      out_ix);
+  assert_valid_reduction_dim(in, dim);
+  assert_valid_reduction_out_ix(out_ix, get_out_numel(in, dim));
 
   if (in.numel() == 0) {
     return;
@@ -357,7 +374,7 @@ class ApplyOverDimListPlan {
 
   template <typename Fn>
   void execute(const Fn& fn, const size_t out_ix) const {
-    ET_CHECK_MSG(out_ix < out_numel_, "Out index %zd is out of bounds", out_ix);
+    assert_valid_reduction_out_ix(out_ix, out_numel_);
 
     switch (mode_) {
       case ExecutionMode::NothingToDo:
@@ -478,20 +495,9 @@ std::tuple<CTYPE_OUT, long> map_reduce_over_dim(
     const executorch::aten::Tensor& in,
     const std::optional<int64_t>& dim,
     const size_t out_ix) {
-  if (dim.has_value()) {
-    if (in.dim() != 0) {
-      ET_CHECK_VALID_DIM(dim.value(), in.dim());
-    } else {
-      ET_CHECK(dim.value() == 0 || dim.value() == -1);
-    }
-  }
-
-  ET_CHECK_MSG(
-      out_ix < get_out_numel(in, dim),
-      "Out index %zd is out of bounds",
-      out_ix);
-
-  ET_CHECK_MSG(in.numel() > 0, "Input tensor must be nonempty");
+  assert_valid_reduction_dim(in, dim);
+  assert_valid_reduction_out_ix(out_ix, get_out_numel(in, dim));
+  assert_nonempty_reduction_input(in);
 
   const size_t init_index = get_init_index(in, dim, out_ix);
 
@@ -542,8 +548,7 @@ class MapReduceOverDimListPlan {
       const MapOp& map_fun,
       const ReduceOp& reduce_fun,
       const size_t out_ix) const {
-    ET_CHECK_MSG(
-        plan_.get_input_tensor().numel() > 0, "Input tensor must be nonempty");
+    assert_nonempty_reduction_input(plan_.get_input_tensor());
 
     const size_t init_index =
         get_init_index(plan_.get_input_tensor(), plan_.get_dim_list(), out_ix);
