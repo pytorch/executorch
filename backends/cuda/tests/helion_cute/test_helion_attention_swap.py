@@ -681,7 +681,7 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 [manifest, CompileSpec(mode, b"DYNAMIC")]
             )
 
-    def test_the_swap_needs_an_sm120_gpu_and_a_linux_target(self) -> None:
+    def test_the_swap_needs_an_sm120_or_sm89_gpu_and_a_linux_target(self) -> None:
         before = _lowered(width=DYNAMIC_WIDTH, dynamic=True, device="cpu")
         for device, platform, reason in (
             (None, None, "the export GPU is not one the plan runs on"),
@@ -709,8 +709,14 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 )
                 with self.assertRaisesRegex(RuntimeError, reason):
                     FinishHelionPrefillAttentionPass(strict)(program)
-        # SM120 is compute capability 12.0 (not 12.1, a GB10)
-        for capability, sm120 in (((12, 0), True), ((12, 1), False), ((10, 0), False)):
+        # SM120 is compute capability 12.0 (not 12.1, a GB10); SM89 is 8.9
+        for capability, served in (
+            ((12, 0), True),
+            ((12, 1), False),
+            ((10, 0), False),
+            ((8, 9), True),
+            ((8, 0), False),
+        ):
             with patch.object(
                 torch.cuda, "is_available", return_value=True
             ), patch.object(
@@ -720,7 +726,7 @@ class HelionAttentionEmitterTest(_GivenPlan):
             ):
                 self.assertEqual(
                     _plan_capability(),
-                    capability if sm120 else None,
+                    capability if served else None,
                     capability,
                 )
 
@@ -812,24 +818,8 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 self.assertIsNone(result, capability)
             else:
                 self.assertIn(reason, result)
-        # a global layer's packed storage takes the plan on _PACKED_DEVICES only
-        with patch.object(
-            helion_attention_swap, "plan_capability", return_value=(8, 9)
-        ), patch.object(
-            helion_attention_swap, "missing_helion_plan", return_value=None
-        ), patch.object(
-            helion_attention_swap, "require_cute_export"
-        ):
-            attention, _ = _emitted(
-                width=DYNAMIC_WIDTH,
-                dynamic=True,
-                kv_dtype="q4_gs32_zpf16",
-                device="cpu",
-            )
-        (kept,) = [k for k in _kept(attention) if "packed" in k.reason]
-        self.assertTrue(kept.by_design)
-        self.assertIn("packed storage on compute capability 8.9", kept.reason)
-        self.assertFalse(attention.counts)
+        # SM89's packed storage: test_sm89_serves_the_scratch and
+        # test_sm89_keeps_sdpa_varlen_for_the_nvfp4_mode
 
     def test_kept_calls_are_reported_per_layer(self) -> None:  # noqa: C901
         cell_buffer = LowerOffGraphKVPass._cell_buffer
@@ -1632,6 +1622,66 @@ class HelionAttentionEmitterGraphTest(_GivenPlan):
             ],
             **kwargs,
         )
+
+    def test_sm89_serves_the_scratch(self) -> None:
+        # on SM89 a global layer's q4_gs32_zpf16 storage takes the plan over the
+        # BF16 scratch (_SCRATCH_DEVICES)
+        with patch.object(
+            helion_attention_swap, "plan_capability", return_value=(8, 9)
+        ):
+            # steps of up to 1024 rows reach an SM89 global layer's 513
+            attention, _ = _emitted(
+                width=1024,
+                dynamic=True,
+                kv_dtype="q4_gs32_zpf16",
+                maximum_capacity=4096,
+                device="cpu",
+            )
+        self.assertIn("global_q4", attention.counts)
+
+    def test_sm89_keeps_sdpa_varlen_for_the_nvfp4_mode(self) -> None:
+        # on SM89 a multi-sequence global layer's NVFP4 storage keeps
+        # sdpa_varlen, by design: the plan's NVFP4 mode decodes with an sm_100
+        # instruction (_PACKED_DEVICES)
+        with patch.object(
+            helion_attention_swap, "plan_capability", return_value=(8, 9)
+        ), patch.object(helion_attention_swap, "missing_nvfp4_plan", return_value=None):
+            attention, _ = self._nvfp4_two_sequences(strict=True)
+        (kept,) = [k for k in _kept(attention) if "packed" in k.reason]
+        self.assertTrue(kept.by_design)
+        self.assertIn("packed storage on compute capability 8.9", kept.reason)
+        self.assertFalse([s for s in _swaps(attention) if s.nvfp4])
+
+    def test_sm89_takes_its_own_routes(self) -> None:
+        # an SM89 export GPU routes a sliding layer from 257 rows and a global
+        # layer from 513 (ROUTES_SM89), the NVFP4 mode as elsewhere; another
+        # GPU takes ROUTES
+        swap = helion_attention_swap
+        for device, sliding, global_ in (
+            ((8, 9), swap.ROUTES_SM89["sliding"], swap.ROUTES_SM89["global"]),
+            ((12, 0), swap.ROUTES["sliding"], swap.ROUTES["global"]),
+            (None, swap.ROUTES["sliding"], swap.ROUTES["global"]),
+        ):
+            with self.subTest(device=device), patch.object(
+                swap, "plan_capability", return_value=device
+            ):
+                self.assertEqual(swap.route(2048), sliding)
+                self.assertEqual(swap.route(0), global_)
+                self.assertEqual(swap.route(0, True), swap.ROUTES["global_nvfp4"])
+        self.assertEqual(
+            (
+                swap.ROUTES_SM89["sliding"].min_query,
+                swap.ROUTES_SM89["global"].min_query,
+            ),
+            (257, 513),
+        )
+        # the conds of an SM89 program read those rows (steps of up to 1024 rows
+        # reach both)
+        with patch.object(swap, "plan_capability", return_value=(8, 9)):
+            _, program = _emitted(
+                width=1024, dynamic=True, maximum_capacity=4096, device="cpu"
+            )
+        self.assertEqual(self._first_rows(program), [257, 513])
 
     def test_nvfp4_global_layer_of_several_sequences_reads_its_storage(self) -> None:
         # in a program of two sequences the global layer's NVFP4 storage runs on
