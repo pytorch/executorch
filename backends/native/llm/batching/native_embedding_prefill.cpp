@@ -139,59 +139,15 @@ NativePreparedPrefill NativeEmbeddingPrefill::provider() const {
     }
     return std::nullopt;
   };
-  // The rows of each prepared slice of the current step, by its offset. The
-  // executor prepares a step's slices in order, so an offset at or before the
-  // last one starts a new step.
-  auto staged =
-      std::make_shared<std::vector<std::pair<size_t, std::vector<float>>>>();
+  // Holds nothing between calls: the executor keeps a step's rows, so copies
+  // of the provider share no state.
   return {
       .accepts = accepts,
-      .bind_slice =
-          [width = width_, staged](
-              EngineExecutable& executable,
-              size_t slot,
-              const batching::BatchInput&,
-              size_t offset,
-              size_t rows) {
-            const auto found = std::find_if(
-                staged->begin(), staged->end(), [&](const auto& slice) {
-                  return slice.first == offset;
-                });
-            if (found == staged->end() ||
-                found->second.size() != rows * width) {
-              staged->clear();
-              return false;
-            }
-            executable.resize_input(
-                slot,
-                {1, static_cast<int64_t>(rows), static_cast<int64_t>(width)});
-            executable.set_input(
-                slot,
-                found->second.data(),
-                found->second.size(),
-                ScalarType::Float);
-            staged->erase(found);
-            return true;
-          },
-      .prepare_slice =
-          [fill_slice, staged](
-              const batching::BatchInput& batch, size_t offset, size_t rows) {
-            if (!staged->empty() && offset <= staged->back().first) {
-              staged->clear();
-            }
-            auto data = fill_slice(batch, offset, rows);
-            if (!data) {
-              // The step fails; nothing it staged is bound.
-              staged->clear();
-              return false;
-            }
-            staged->emplace_back(offset, std::move(*data));
-            return true;
-          },
-      .validate =
-          [width = width_](const EngineExecutable& executable, size_t slot) {
-            return matches_embedding_input(executable, slot, width);
-          }};
+      .fill_slice = fill_slice,
+      .validate = [width = width_](
+                      const EngineExecutable& executable, size_t slot) {
+        return matches_embedding_input(executable, slot, width);
+      }};
 }
 
 } // namespace ptn

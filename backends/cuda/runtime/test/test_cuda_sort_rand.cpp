@@ -32,6 +32,7 @@
 #include <executorch/runtime/platform/platform.h>
 
 using executorch::backends::cuda::aoti_torch_cuda_rand;
+using executorch::backends::cuda::aoti_torch_cuda_randint_low_out;
 using executorch::backends::cuda::aoti_torch_cuda_sort_stable;
 using executorch::backends::cuda::aoti_torch_delete_tensor_object;
 using executorch::backends::cuda::aoti_torch_empty_strided;
@@ -178,8 +179,9 @@ TEST_F(CudaSortRandTest, RandProducesUnitInterval) {
 }
 
 // A method loaded on device 1 runs rand on the stream installed for device 1,
-// so a capture of that stream records its kernels. The graph is not launched:
-// the generator state stays on the device of the first call.
+// so a capture of that stream records its kernels. Device 1 gets its own
+// generator state, used by eager rand and randint calls and by a launch of the
+// captured graph. Device 0 still uses its own state, in a capture and outside.
 TEST_F(CudaSortRandTest, RandOnDevice1RunsOnItsStream) {
   int count = 0;
   ASSERT_EQ(cudaGetDeviceCount(&count), cudaSuccess);
@@ -199,7 +201,7 @@ TEST_F(CudaSortRandTest, RandOnDevice1RunsOnItsStream) {
         /*pin_memory=*/nullptr,
         out);
   };
-  // Outside the capture, so the generator state is set up.
+  // First on device 0, so that device 1 is not the first device to get a state.
   Tensor* out = nullptr;
   ASSERT_EQ(rand_on(0, &out), Error::Ok);
   EXPECT_EQ(aoti_torch_delete_tensor_object(out), Error::Ok);
@@ -210,6 +212,39 @@ TEST_F(CudaSortRandTest, RandOnDevice1RunsOnItsStream) {
   ASSERT_EQ(
       cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
   ASSERT_EQ(setCurrentCUDAStream(stream, 1), Error::Ok);
+  // Outside the capture too, so the state for device 1 is set up.
+  ASSERT_EQ(rand_on(1, &out), Error::Ok);
+  const std::vector<float> values = to_host<float>(out);
+  for (float value : values) {
+    ASSERT_GE(value, 0.0f);
+    ASSERT_LT(value, 1.0f);
+  }
+  // Zeros are in range too; different values show that the kernel wrote them.
+  ASSERT_FALSE(std::all_of(values.begin(), values.end(), [&](float value) {
+    return value == values[0];
+  }));
+  EXPECT_EQ(aoti_torch_delete_tensor_object(out), Error::Ok);
+  Tensor* ints = nullptr;
+  ASSERT_EQ(
+      aoti_torch_empty_strided(
+          static_cast<int64_t>(sizes.size()),
+          sizes.data(),
+          nullptr,
+          static_cast<int32_t>(slim_c10::ScalarType::Long),
+          static_cast<int32_t>(slim_c10::DeviceType::CUDA),
+          1,
+          &ints),
+      Error::Ok);
+  // From 1, so memory that randint left unwritten fails the range check.
+  ASSERT_EQ(
+      aoti_torch_cuda_randint_low_out(
+          ints, 1, 100, sizes.data(), static_cast<int64_t>(sizes.size())),
+      Error::Ok);
+  for (int64_t value : to_host<int64_t>(ints)) {
+    ASSERT_GE(value, 1);
+    ASSERT_LT(value, 100);
+  }
+  EXPECT_EQ(aoti_torch_delete_tensor_object(ints), Error::Ok);
   ASSERT_EQ(
       cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed),
       cudaSuccess);
@@ -228,8 +263,29 @@ TEST_F(CudaSortRandTest, RandOnDevice1RunsOnItsStream) {
             type == cudaGraphNodeTypeKernel;
       });
   EXPECT_GT(kernels, 0) << "rand ran on another stream";
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  EXPECT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
   EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
   clearCurrentCUDAStream(1);
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+
   ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  ASSERT_EQ(setCurrentCUDAStream(stream, 0), Error::Ok);
+  ASSERT_EQ(
+      cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed),
+      cudaSuccess);
+  EXPECT_EQ(rand_on(0, &out), Error::Ok);
+  EXPECT_EQ(aoti_torch_delete_tensor_object(out), Error::Ok);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  clearCurrentCUDAStream(0);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  ASSERT_EQ(rand_on(0, &out), Error::Ok);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  EXPECT_EQ(aoti_torch_delete_tensor_object(out), Error::Ok);
 }
