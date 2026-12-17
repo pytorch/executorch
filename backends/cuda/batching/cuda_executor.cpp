@@ -55,7 +55,9 @@ namespace metadata = ::executorch::extension::llm;
 namespace {
 
 // The compute capabilities forward_others_helion's attention kernels are built
-// for: the export's plan devices (SM120).
+// for in a program that does not record its own
+// (get_helion_attention_capability): one exported before the record, when SM120
+// was the only plan device. An SM89 export records its capability.
 constexpr std::pair<int, int> kHelionAttentionCapabilities[] = {{12, 0}};
 
 const char* storage_name(llm_cache::KVStorage storage) {
