@@ -475,9 +475,10 @@ def export_cuda_batching(  # noqa: C901
     ``max_kv_seqs`` private histories of up to ``config.max_seq_len`` each.
     ``kv_cache_dtype="q4_gs32_zpf16"`` stores the full-attention layers' K/V as
     q4_gs32_zpf16 rows (the sliding-window layers keep BF16), in the sequence
-    layout only; a DFlash draft keeps its own BF16 cache. ``kv_cache_dtype="nvfp4"``
-    stores them as NVFP4 rows (``nvfp4_kv.py``; the sliding-window layers keep
-    BF16), in the sequence layout only.
+    layout only. ``kv_cache_dtype="nvfp4"`` stores them as NVFP4 rows
+    (``nvfp4_kv.py``; the sliding-window layers keep BF16), in the sequence
+    layout only. Either applies to the target: a DFlash draft keeps its own
+    BF16 cache.
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
@@ -544,8 +545,6 @@ def export_cuda_batching(  # noqa: C901
                 "NVFP4 off-graph KV is implemented only for kv_layout='sequence' "
                 f"(batched-sequence), not {kv_layout!r}"
             )
-        if dflash_draft is not None:
-            raise ValueError("the NVFP4 off-graph KV cache does not support DFlash")
         from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
             check_nvfp4_kv_cache_supported,
         )

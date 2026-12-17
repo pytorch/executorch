@@ -743,6 +743,7 @@ class ExportDFlashTorchaoNVFP4Test(unittest.TestCase):
         )
         model = captured["model"]
         self.assertEqual(captured["kv_layout"], "sequence")
+        self.assertEqual(captured["kv_cache_dtype"], "bf16")
         self.assertIs(captured["dflash_draft"], self.draft)
         layer = model.layers[0]
         acts = {
@@ -763,6 +764,21 @@ class ExportDFlashTorchaoNVFP4Test(unittest.TestCase):
         packed = DFlashPackedExportModel(model, self.draft)
         self.assertIs(packed.lm_head, model.lm_head)
         self.assertIs(packed.embed_tokens, model.embed_tokens)
+
+    def test_quantized_target_kv_caches(self):
+        """The target's KV cache format does not depend on its weights: an
+        NVFP4 target exports over a q4_gs32_zpf16 cache. An NVFP4 cache packs
+        this checkpoint's one KV head of head_dim 32 into 18-byte columns,
+        which sdpa_varlen cannot read, so the export refuses it once the
+        target loads."""
+        sequence = ["--backend", "cuda", "--use-offgraph-kv-cache"]
+        sequence += ["--kv-layout", "sequence"]
+        captured = self._main(*sequence, "--kv-cache-dtype", "q4_gs32_zpf16")
+        self.assertEqual(captured["kv_cache_dtype"], "q4_gs32_zpf16")
+        self.assertEqual(captured["kv_layout"], "sequence")
+        self.assertIsInstance(captured["model"].embed_tokens.weight, CudaNVFP4Tensor)
+        with self.assertRaisesRegex(ValueError, "into 18 bytes"):
+            self._main(*sequence, "--kv-cache-dtype", "nvfp4")
 
     def test_rejects_in_graph_cell_mlx_and_vision(self):
         """The CLI and the API refuse the in-graph cache, the cell layout,

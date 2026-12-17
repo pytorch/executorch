@@ -65,6 +65,31 @@ N_Q_HEADS = 4
 SCALE = 0.125
 HEAD_DIMS = sweep((64, 128), (64,))
 MAX_SEQS = 3
+# DFlash verify on the target's full-attention layers, as (seq, start, tokens)
+# per step: a 16-row block per owner, causal over each owner's history, then
+# each owner rolls back (SPECULATIVE_REWINDS: the (seq, length) pairs before a
+# step) to its accepted length and the next block overwrites the rejected rows.
+# Two one-row steps then read up to rolled-back ends next to rejected rows not
+# yet overwritten, and a 72-row step, wider than sdpa_varlen's decode kernel
+# takes, runs the by-segment kernels and the BF16 scratch. Every step carries
+# one padding row, so the declared width is the widest step plus one.
+SPECULATIVE_STEPS = (
+    ((0, 0, 20), (1, 0, 9)),
+    ((0, 20, 16), (1, 9, 16)),
+    ((0, 24, 16), (1, 10, 16)),
+    ((1, 12, 16), (0, 40, 1)),
+    ((0, 41, 16), (1, 20, 16), (2, 0, 7)),
+    ((0, 45, 1), (1, 30, 1)),
+    ((0, 46, 16), (1, 31, 16), (2, 7, 40)),
+)
+SPECULATIVE_REWINDS = {
+    2: ((0, 24), (1, 10)),
+    3: ((1, 12),),
+    4: ((1, 20),),
+    5: ((0, 45), (1, 30)),
+}
+SPECULATIVE_CAPACITY = 64
+SPECULATIVE_MAX_WRITE = 73
 _TUNED_CONFIGS = {}
 
 
@@ -338,6 +363,24 @@ def _random_rows(rows: int, cols: int, head_dim: int):
     return packed, held
 
 
+class SpeculativeStepTableTest(unittest.TestCase):
+    """SPECULATIVE_STEPS' geometry, checked without a GPU."""
+
+    def test_steps_fit_their_storage_and_cross_the_decode_limit(self) -> None:
+        widths = [sum(n for *_, n in groups) + 1 for groups in SPECULATIVE_STEPS]
+        self.assertLessEqual(max(widths), SPECULATIVE_MAX_WRITE)
+        # sdpa_varlen's decode kernel takes up to 64 query rows.
+        self.assertGreater(max(widths), 64)
+        frontier = {}
+        for i, groups in enumerate(SPECULATIVE_STEPS):
+            frontier.update(SPECULATIVE_REWINDS.get(i, ()))
+            for seq, start, n in groups:
+                self.assertLess(seq, MAX_SEQS)
+                self.assertEqual(start, frontier.get(seq, 0), (i, seq))
+                self.assertLessEqual(start + n, SPECULATIVE_CAPACITY)
+                frontier[seq] = start + n
+
+
 class NVFP4BatchedSequenceStepTest(unittest.TestCase):
     """batched_sequence_step over NVFP4 columns: sdpa_varlen decodes them."""
 
@@ -345,7 +388,10 @@ class NVFP4BatchedSequenceStepTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         _skip_if_no_cuda()
 
-    def _run(self, steps, capacity, head_dim, window=0, max_write=16):
+    def _run(self, steps, capacity, head_dim, window=0, max_write=16, rewinds=None):
+        """``rewinds`` maps a step's index to the (sequence, length) pairs the
+        sequences roll back to before it; the device storage needs nothing,
+        as the next step's positions overwrite the dropped rows."""
         oracle = _Oracle.batched(4 * capacity, head_dim, (window,))
         self.addCleanup(oracle.close)
         cols = MAX_SEQS + 1
@@ -357,8 +403,11 @@ class NVFP4BatchedSequenceStepTest(unittest.TestCase):
         k_rows, v_rows = _packed(rows * cols, head_dim)
         k_bf16, v_bf16 = _bf16(rows * cols, head_dim)
         max_segments = batched_sequence_max_segments(MAX_SEQS)
-        for groups in steps:
+        for i, groups in enumerate(steps):
+            for seq, length in (rewinds or {}).get(i, ()):
+                oracle.cache.rewind(seq, length)
             seq_ids, q, k, v, position = _batch(groups, head_dim)
+            self.assertLess(len(seq_ids), max_write, "no room for the padding row")
             oracle.cache.declare_step(seq_ids)
             expected = oracle.step(q, k, v, position)
             # A static method one wider than the step: one padding row.
@@ -405,6 +454,17 @@ class NVFP4BatchedSequenceStepTest(unittest.TestCase):
         torch.manual_seed(20)
         for head_dim in HEAD_DIMS:
             self._run(BATCHED_SEQUENCE_STEPS, 32, head_dim)
+
+    def test_speculative_verify_steps_overwrite_rejected_rows(self) -> None:
+        torch.manual_seed(26)
+        for head_dim in HEAD_DIMS:
+            self._run(
+                SPECULATIVE_STEPS,
+                SPECULATIVE_CAPACITY,
+                head_dim,
+                max_write=SPECULATIVE_MAX_WRITE,
+                rewinds=SPECULATIVE_REWINDS,
+            )
 
     def test_windowed_ring_wraps(self) -> None:
         torch.manual_seed(21)
