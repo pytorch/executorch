@@ -6,6 +6,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// Tests the experimental batching API (facebook-hte-Deprecated).
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/runner.h>
 #include <executorch/extension/llm/batching/test/fake_executor.h>
@@ -2338,6 +2342,57 @@ TEST(SpeculativeTest, AcceptedRunUsesExecutorPosition) {
   EXPECT_EQ(seen[0].effective_position(), 0);
   EXPECT_EQ(seen[1].effective_position(), 2);
   EXPECT_EQ(seen[2].effective_position(), 5);
+}
+
+// An executor may leave one session's output out of a step, for example when
+// its logits cannot be sampled. Only that session fails; the others in the
+// step keep generating.
+TEST(FailureTest, MissingOutputFailsOnlyItsSession) {
+  class DroppingExecutor : public FakeExecutor {
+   public:
+    bool execute(
+        const executorch::extension::llm::batching::BatchInput& batch,
+        executorch::extension::llm::batching::BatchOutput& out) override {
+      if (!FakeExecutor::execute(batch, out)) {
+        return false;
+      }
+      for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
+        if (batch.inputs.size() > 1 && batch.inputs[i].sid == dropped &&
+            batch.inputs[i].produce_output) {
+          out.outputs[i].reset();
+          dropped_in_shared_step = true;
+        }
+      }
+      return true;
+    }
+
+    std::atomic<SessionId> dropped{0};
+    std::atomic<bool> dropped_in_shared_step{false};
+  } executor;
+  Fixture fixture(executor);
+  Session failing = open(fixture.runner);
+  executor.dropped = last_opened(executor);
+  Session healthy = open(fixture.runner);
+
+  executor.hold();
+  auto failing_updates = std::make_shared<Updates>();
+  GenerationHandle failing_handle =
+      generate(failing, tokens(2), config(8), failing_updates);
+  auto healthy_updates = std::make_shared<Updates>();
+  GenerationHandle healthy_handle =
+      generate(healthy, tokens(2), config(2), healthy_updates);
+  executor.release();
+
+  ASSERT_TRUE(failing_updates->wait());
+  ASSERT_TRUE(healthy_updates->wait());
+  failing_handle.wait();
+  healthy_handle.wait();
+  EXPECT_TRUE(executor.dropped_in_shared_step.load());
+  EXPECT_EQ(failing_updates->finish(), FinishReason::Failed);
+  EXPECT_EQ(
+      failing_handle.error_message(), "executor returned an invalid output");
+  EXPECT_EQ(healthy_updates->finish(), FinishReason::NewTokenLimit);
+  EXPECT_EQ(healthy_updates->tokens().size(), 2u);
 }
 
 TEST(FailureTest, SchedulerRejectionEndsTheGeneration) {

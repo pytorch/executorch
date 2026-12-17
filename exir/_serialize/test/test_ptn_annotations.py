@@ -16,6 +16,7 @@ from unittest import mock
 import torch
 from executorch.exir._serialize import _ptn
 from executorch.exir._serialize._ptn import (
+    accepts_annotations_version,
     ANNOTATIONS_ENTRY,
     read_annotations,
     write_ptn,
@@ -100,6 +101,11 @@ class PtnAnnotationsTest(unittest.TestCase):
         before = self._members()
         malformed: list[object] = [
             {"llm": {"version": "1", "methods": {}}},
+            {"llm": {"version": "0.1.0", "methods": {}}},
+            {"llm": {"version": "00.1", "methods": {}}},
+            {"llm": {"version": 0.1, "methods": {}}},
+            # The runtime parses each part into a uint32_t.
+            {"llm": {"version": "4294967296.0", "methods": {}}},
             {"llm": {"version": "0.1", "methods": {}, "rows": "all"}},
             {"llm": {"version": "0.1"}},
             {"llm": {"version": "0.1", "methods": {"forward": {"blk.0.inp": 3}}}},
@@ -114,6 +120,50 @@ class PtnAnnotationsTest(unittest.TestCase):
                 with self.assertRaises((TypeError, ValueError)):
                     self._write(annotations)  # pyre-ignore[6]
         self.assertEqual(self._members(), before)
+
+    def test_write_accepts_a_namespace_that_declares_a_method_by_name(self) -> None:
+        vision: dict[str, dict[str, object]] = {
+            "vision": {"version": "0.1", "methods": {"vision_encoder": {}}}
+        }
+
+        self._write(vision)
+
+        self.assertEqual(read_annotations(self.path), vision)
+
+    def test_accepts_an_older_minor_of_its_major(self) -> None:
+        for version, supported, accepted in [
+            ("0.1", "0.1", True),
+            ("0.0", "0.1", True),
+            ("10.3", "10.12", True),
+            ("4294967295.0", "4294967295.1", True),
+            ("0.2", "0.1", False),
+            ("1.0", "0.1", False),
+            ("0.1", "1.1", False),
+        ]:
+            with self.subTest(version=version, supported=supported):
+                self.assertEqual(
+                    accepts_annotations_version(version, supported), accepted
+                )
+
+    def test_never_accepts_a_malformed_version(self) -> None:
+        for version in [
+            "0.1.0",
+            "00.1",
+            "0.01",
+            "1",
+            "0.1 ",
+            "+0.1",
+            "0x1.0",
+            "\u0660.1",
+            "4294967296.0",
+            "1" * 5000 + ".0",
+            0.1,
+            None,
+        ]:
+            with self.subTest(version=version):
+                self.assertFalse(accepts_annotations_version(version, "9.9"))
+        with self.assertRaises(ValueError):
+            accepts_annotations_version("0.1", "0.1.0")
 
     def test_write_refuses_annotations_over_the_runtime_limits(self) -> None:
         before = self._members()

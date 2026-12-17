@@ -422,25 +422,45 @@ class SpeculativeExecutor final : public Executor {
     return samples_by_position_ || greedy(session);
   }
 
-  // Whether rows [first, first + rows) of `lease` are the session's rows from
-  // `start` on.
-  static bool leased(
+  // How many of rows [first, first + rows) of `lease`, from the first on, are
+  // the session's rows from `start` on.
+  static size_t leased_rows(
       const TapLease& lease,
       SessionId sid,
       size_t first,
       size_t rows,
       Position start) {
-    if (!lease.taps || lease.map.size() != lease.taps->rows() ||
-        first + rows > lease.map.size()) {
-      return false;
+    if (!lease.taps || lease.map.size() != lease.taps->rows()) {
+      return 0;
     }
-    for (size_t r = 0; r < rows; ++r) {
+    size_t r = 0;
+    for (; r < rows && first + r < lease.map.size(); ++r) {
       const TapRow& row = lease.map[first + r];
       if (row.sid != sid || row.position != start + static_cast<Position>(r)) {
-        return false;
+        break;
       }
     }
-    return true;
+    return r;
+  }
+
+  // A drafter reads one tap row for each row a step packs for its session, in
+  // order; short of that, the session decodes plain from then on. `misplaced`
+  // says the step leased tap rows for the session, but not at its rows' places.
+  void refuse_taps(
+      Session& session,
+      SessionId sid,
+      size_t packed,
+      size_t tapped,
+      bool misplaced) {
+    ET_LOG(
+        Error,
+        "speculative: session %" PRId64
+        " decodes plain: its %zu packed rows got %zu tap rows%s",
+        sid,
+        packed,
+        tapped,
+        misplaced ? ", out of order" : "");
+    drop(session);
   }
 
   // The most drafts each of `sessions` speculating sessions verifies in one
@@ -562,6 +582,8 @@ class SpeculativeExecutor final : public Executor {
       bool ok = true;
       bool output = false;
       bool observe = false;
+      bool taps_in_order = true;
+      size_t prepared = 0;
     };
     std::vector<Pending> spans;
     std::unordered_map<SessionId, size_t> where;
@@ -593,7 +615,7 @@ class SpeculativeExecutor final : public Executor {
             (*tokens)->begin() + input.offset,
             (*tokens)->begin() + input.offset + input.size);
       } else {
-        entry.ok = entry.ok && !committed_tokens_;
+        entry.prepared += input.size;
         entry.span.tokens.resize(entry.span.tokens.size() + input.size, 0);
       }
       // Only the session's last input leaves a token to draft after.
@@ -610,25 +632,42 @@ class SpeculativeExecutor final : public Executor {
         if (it == where.end()) {
           continue;
         }
-        CommittedSpan& span = spans.at(it->second).span;
+        Pending& entry = spans.at(it->second);
+        CommittedSpan& span = entry.span;
         if (span.taps.rows == 0) {
           span.taps = {lease.taps, r, 0};
         }
-        spans[it->second].ok = spans[it->second].ok &&
+        entry.taps_in_order = entry.taps_in_order &&
             r == span.taps.first + span.taps.rows &&
             lease.map[r].position ==
                 span.start + static_cast<Position>(span.taps.rows);
         ++span.taps.rows;
-      }
-      for (Pending& entry : spans) {
-        entry.ok = entry.ok && entry.span.taps.rows == entry.span.tokens.size();
       }
     }
 
     std::vector<std::pair<SessionId, ProposeRequest>> requests;
     for (Pending& entry : spans) {
       Session& session = sessions_.at(entry.sid);
-      if (!entry.ok) {
+      if (taps_ &&
+          (!entry.taps_in_order ||
+           entry.span.taps.rows != entry.span.tokens.size())) {
+        refuse_taps(
+            session,
+            entry.sid,
+            entry.span.tokens.size(),
+            entry.span.taps.rows,
+            !entry.taps_in_order);
+      } else if (committed_tokens_ && entry.prepared > 0) {
+        ET_LOG(
+            Info,
+            "speculative: session %" PRId64
+            " decodes plain: its drafter reads token ids and %zu of its %zu"
+            " packed rows are prepared",
+            entry.sid,
+            entry.prepared,
+            entry.span.tokens.size());
+        drop(session);
+      } else if (!entry.ok) {
         drop(session);
       } else if (const int max_n =
                      drafts_within_limit(target_->frontier(entry.sid));
@@ -804,9 +843,14 @@ class SpeculativeExecutor final : public Executor {
       accepted.emplace_back(&session, k);
       ContextRows rows;
       if (taps_) {
-        if (!leased(result.lease, owner.sid, first, k + 1, frontiers[j])) {
-          // A lease that does not hold the committed rows cannot draft ahead.
-          drop(session);
+        if (const size_t tapped = leased_rows(
+                result.lease, owner.sid, first, k + 1, frontiers[j]);
+            tapped != k + 1) {
+          const TapLease& lease = result.lease;
+          const bool misplaced = lease.taps &&
+              lease.map.size() == lease.taps->rows() &&
+              first + tapped < lease.map.size();
+          refuse_taps(session, owner.sid, k + 1, tapped, misplaced);
           continue;
         }
         rows = ContextRows{result.lease.taps, first, k + 1};

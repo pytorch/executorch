@@ -303,19 +303,25 @@ class Worker {
       return 1;
     }
     try {
+      // Readiness uses the ET_EXPERIMENTAL serving types.
+      // @lint-ignore CLANGTIDY facebook-hte-Deprecated
       const auto info = runtime_.info();
       const auto stops = runtime_.default_stop_strings();
-      queue_.push_back(
-          {nullptr,
-           Json({{"ready", true},
-                 {"supports_ignore_eos", true},
-                 {"default_stop_strings", stops ? Json(*stops) : Json(nullptr)},
-                 {"multiplexed", true},
-                 {"max_named_sessions", info.max_sessions},
-                 {"max_inflight_requests", config_.max_inflight_requests}})
-                   .dump() +
-               "\n",
-           false});
+      Json ready(
+          {{"ready", true},
+           {"supports_ignore_eos", true},
+           {"default_stop_strings", stops ? Json(*stops) : Json(nullptr)},
+           {"multiplexed", true},
+           // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+           {"max_named_sessions", info.max_sessions},
+           // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+           {"max_inflight_requests", config_.max_inflight_requests}});
+      // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+      if (config_.supports_image.has_value()) {
+        // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+        ready["supports_image"] = *config_.supports_image;
+      }
+      queue_.push_back({nullptr, ready.dump() + "\n", false});
       writer_ = std::thread([this] { write_loop(); });
       read_loop();
     } catch (...) {

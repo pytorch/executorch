@@ -12,11 +12,15 @@
 #if defined(EXECUTORCH_BUILD_NATIVE)
 #include <executorch/backends/native/llm/batching/native_executor.h>
 #include <executorch/backends/native/llm/dflash/NativeDFlashExecutor.h>
+#include <executorch/backends/native/runtime/Annotations.h>
 #include <executorch/backends/native/runtime/OffGraphCache.h>
 #include <executorch/backends/native/runtime/Program.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlBackendReportJson.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/examples/models/muse-glimmer/runtime/engine/native_vision_bridge.h>
+#include <executorch/examples/models/muse-glimmer/runtime/engine/native_vision_inputs.h>
+#include <executorch/extension/llm/runner/constants.h>
 #include <algorithm>
 #include <cstdio>
 #include <exception>
@@ -140,8 +144,35 @@ create_native_dflash(
   }
 }
 
-// Needs a package exported with export_hf_llm.py --offgraph_cache
-// --logits_to_keep selected; text only. DFlash pairs it with a draft package.
+// Image prompts run through the base's token_embedding and text_decoder, so
+// a base must declare both in its llm annotations and hold both methods.
+void check_multimodal_base(
+    const ptn::Package& package,
+    const ptn::Program& program) {
+  std::optional<ptn::Annotations> annotations;
+  try {
+    annotations.emplace(package, "llm", ptn::kLlmAnnotationsVersion);
+  } catch (const std::runtime_error& error) {
+    throw std::invalid_argument(
+        std::string("base PTN's llm annotations, which image prompts need, "
+                    "cannot be read: ") +
+        error.what());
+  }
+  const auto names = program.method_names();
+  for (const char* method :
+       {kForwardMethod, kTokenEmbeddingMethod, kTextModelMethod}) {
+    if (!annotations->has_method(method) ||
+        std::ranges::find(names, method) == names.end()) {
+      throw std::invalid_argument(
+          "base PTN does not declare forward, token_embedding and "
+          "text_decoder, which image prompts run; export it with "
+          "export_hf_llm.py --embeddings_methods on");
+    }
+  }
+}
+
+// Needs an off-graph package with selected logits. A separately paired image
+// encoder or a speculative draft is optional.
 runtime::Result<MuseGlimmerBackend> create_native_backend(
     const MuseGlimmerBackendConfig& config) {
   if (!config.use_dflash &&
@@ -179,9 +210,13 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
   }
   if (!config.data_path.empty() || !config.pos_embed_path.empty()) {
     return refuse_dflash(
-        "the .ptn holds the weights and serves text only; omit --data_path "
+        "the .ptn holds the weights; omit --data_path "
         "and --pos_embed_path");
   }
+  if (!config.native_vision_path.empty() && config.max_vision_patches <= 0) {
+    return refuse_dflash("Native vision requires a positive patch limit");
+  }
+  std::shared_ptr<NativeVisionBridge> vision;
   // A package without the method the executor serves, such as a draft, is
   // refused by name in every build.
   // Quantized storage covers the full-attention layers; windowed layers keep
@@ -205,8 +240,27 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
       layer_storage =
           cache::full_attention_storage(*geometry, *config.kv_storage);
     }
+    if (!config.native_vision_path.empty()) {
+      check_multimodal_base(package, program);
+      vision = NativeVisionBridge::create(
+          config.native_vision_path,
+          static_cast<size_t>(config.max_vision_patches));
+      std::fprintf(
+          stderr,
+          "Muse Glimmer native: vision encodes up to %zu patches an image, "
+          "the least of the vision PTN's bound, --max_vision_patches=%d "
+          "and %zu\n",
+          vision->max_patches(),
+          config.max_vision_patches,
+          kNativeDenseMaskMaxPatches);
+    }
   } catch (const std::exception& error) {
-    return refuse_dflash(config.model_path + ": " + error.what());
+    if (config.native_vision_path.empty()) {
+      return refuse_dflash(config.model_path + ": " + error.what());
+    }
+    return refuse_dflash(
+        config.model_path + " + " + config.native_vision_path + ": " +
+        error.what());
   }
   if (config.kv_quant_impl == cache::KVQuantImpl::Emulated &&
       std::ranges::find(layer_storage, cache::KVStorage::Q4_1) !=
@@ -256,6 +310,10 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
       .layer_storage = std::move(layer_storage),
       .kv_quant_impl = config.kv_quant_impl,
       .offgraph_initial_capacity = config.offgraph_initial_capacity};
+  if (vision) {
+    target.prepared_prefill = vision->provider(target.execution_policy);
+    target.prepare_decoder_embeddings = true;
+  }
   std::unique_ptr<batching::Executor> executor;
   int32_t vocab = 0;
   batching::Position session_tokens = 0;
@@ -264,12 +322,18 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
     ET_ASSIGN_OR_RETURN(
         dflash,
         create_native_dflash(config, std::move(target), options.device));
+    if (vision) {
+      vision->set_decoder([spec = dflash.get()] { return spec->target(); });
+    }
     vocab = dflash->vocab_size();
     session_tokens = dflash->max_session_tokens();
     step_tokens = dflash->preferred_batch_tokens();
     executor = std::move(dflash);
   } else {
     ET_ASSIGN_OR_RETURN(plain, ptn::NativeExecutor::create(std::move(target)));
+    if (vision) {
+      vision->set_decoder([decoder = plain.get()] { return decoder; });
+    }
     vocab = plain->vocab_size();
     session_tokens = plain->max_session_tokens();
     step_tokens = plain->preferred_batch_tokens();
@@ -284,18 +348,37 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
   if (session_tokens <= 1) {
     return refuse_dflash("sessions need room for a prompt and prediction");
   }
-  auto spec = std::make_shared<const MuseGlimmerPreparationSpec>(
-      MuseGlimmerPreparationSpec{
-          aten::ScalarType::Float,
-          /*hidden_dim=*/0,
-          session_tokens,
-          static_cast<int32_t>(step_tokens),
-          vocab,
-          /*has_vision=*/false,
-          /*max_soft_tokens=*/0,
-          config.image_limits,
-          config.bos_id});
-  return MuseGlimmerBackend{std::move(executor), std::move(spec)};
+  MuseGlimmerPreparationSpec spec{
+      aten::ScalarType::Float,
+      vision ? static_cast<int32_t>(vision->hidden_width()) : 0,
+      session_tokens,
+      static_cast<int32_t>(step_tokens),
+      vocab,
+      static_cast<bool>(vision),
+      vision ? static_cast<int64_t>(vision->max_patches()) /
+              (vision->merge() * vision->merge())
+             : 0,
+      config.image_limits,
+      config.bos_id};
+  if (vision) {
+    spec.prepare_native_image =
+        [weak = std::weak_ptr<NativeVisionBridge>(vision)](
+            // The callback uses the ET_EXPERIMENTAL batching types.
+            // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+            // @lint-ignore CLANGTIDY clang-diagnostic-deprecated-declarations
+            std::vector<batching::Token> tokens,
+            MuseGlimmerPlacedImage image) {
+          const auto bridge = weak.lock();
+          return bridge
+              ? bridge->prepare(std::move(tokens), std::move(image))
+              // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+              // @lint-ignore CLANGTIDY clang-diagnostic-deprecated-declarations
+              : batching::PreparedInputPtr{};
+        };
+  }
+  return MuseGlimmerBackend{
+      std::move(executor),
+      std::make_shared<const MuseGlimmerPreparationSpec>(std::move(spec))};
 }
 
 } // namespace

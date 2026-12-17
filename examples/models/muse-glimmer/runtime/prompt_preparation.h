@@ -5,17 +5,34 @@
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
+
+// This prompt preparer implements the ET_EXPERIMENTAL prepared-input API.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #pragma once
 
 #include <executorch/examples/models/muse-glimmer/runtime/engine/muse_glimmer_vision_runtime.h>
 #include <executorch/extension/llm/serving/types.h>
 #include <nlohmann/json_fwd.hpp>
+#include <functional>
 #include <memory>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace executorch::extension::llm {
+
+struct MuseGlimmerImageSpan {
+  size_t offset;
+  size_t size;
+};
+
+struct MuseGlimmerPlacedImage {
+  MuseGlimmerRGBImage image;
+  MuseGlimmerImageGrid grid;
+  MuseGlimmerImageSpan span;
+};
 
 // One instance per executor. Sharing this immutable value with the CPU preparer
 // binds its payloads to that exact executor, not just compatible tensor shapes.
@@ -32,17 +49,10 @@ struct MuseGlimmerPreparationSpec final {
   const batching::Token patch_id = kMuseGlimmerImagePatchTokenId;
   const batching::Token image_start_id = kMuseGlimmerImageStartTokenId;
   const batching::Token image_end_id = kMuseGlimmerImageEndTokenId;
-};
-
-struct MuseGlimmerImageSpan {
-  size_t offset;
-  size_t size;
-};
-
-struct MuseGlimmerPlacedImage {
-  MuseGlimmerRGBImage image;
-  MuseGlimmerImageGrid grid;
-  MuseGlimmerImageSpan span;
+  std::function<batching::PreparedInputPtr(
+      std::vector<batching::Token>,
+      MuseGlimmerPlacedImage)>
+      prepare_native_image = {};
 };
 
 class MuseGlimmerMaterializer;

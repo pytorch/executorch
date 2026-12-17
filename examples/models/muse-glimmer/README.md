@@ -280,14 +280,16 @@ On CUDA, a TorchAO 8da4w checkpoint can also be used with `--mmproj`:
 use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`
 instead of `--target-gguf` for DFlash export. Keep `--use-offgraph-kv-cache`
 and BF16 activations. The existing projector and host image preprocessing
-paths are unchanged. CUDA DFlash uses a BF16 KV cache; solo can also use
-`--kv-cache-dtype q4_gs32_zpf16` with `--kv-layout sequence`.
+paths are unchanged. Solo and DFlash can use `--kv-cache-dtype q4_gs32_zpf16`
+with `--kv-layout sequence` for the target; the DFlash draft cache stays BF16.
 
 The server's `--max-context` sets the per-session runtime limit and must not
 exceed the exported limit. Runtime cache allocation is separate from that limit.
-For MLX, off-graph exports use the checkpoint's native context limit rather than
-`--max-seq-len`, and KV storage grows as needed instead of allocating the full
-context up front.
+On CUDA both exporters take every target's context from `--max-seq-len`
+(default 131072), and warn when it differs from the context a GGUF or an 8da4w
+`params.json` declares. For MLX, off-graph exports use the checkpoint's native
+context limit rather than `--max-seq-len`, and KV storage grows as needed
+instead of allocating the full context up front.
 
 ### Helion attention kernels on Apple M5 Max
 
@@ -415,9 +417,11 @@ CUDA DFlash and both DFlash2 backends run draft attention over the trained block
 For example, a D = 16 artifact processes 16 positions when N = 3. DFlash2
 projects and scores only the first N proposals. Changing D requires a new export.
 
-The CUDA batching verifier accepts 2 to D - 1 proposals. Draft proposals are
-greedy on both batching backends. Per-request temperature, top-p, and top-k
-apply to target sampling.
+The CUDA batching verifier accepts 2 to D - 1 proposals. Per-request
+temperature, top-p, and top-k apply to target sampling. With artifacts that
+export the Gumbel samplers, CUDA DFlash2 drafts a sampled request without top-k
+or top-p with the same Gumbel noise the target samples with (see
+BATCHING_SERVING.md); other requests, and original DFlash, propose greedily.
 
 Choose concurrency and prefix-cache limits to fit available memory. Prefix
 snapshots are disabled by default; omit `--prefix-cache-entries` to disable them.
@@ -430,6 +434,20 @@ using the matching export directory. Send images as OpenAI `image_url` content
 parts containing inline base64 JPEG or PNG data URLs. The batching server accepts
 up to eight ordered images across each submitted conversation; use the complete
 history on follow-up turns. Remote image URLs and local image paths are not supported.
+
+For Native image serving (one image, with or without DFlash), export the base
+and the vision PTN from the same model (see the
+[batching serving guide](BATCHING_SERVING.md#native) for both commands) and
+pass `--native-vision-ptn` to the batching launcher beside `--model-path`. The
+launcher reads both PTNs' metadata and refuses a pair whose recorded sources
+differ: the Hub repository and revision, the SHA-256 of the exported
+`config.json`, and a local directory's config identity. A source either PTN
+does not record is not compared; a missing Hub source, as for a local model
+directory, is logged as a warning. The worker checks the vision PTN's
+contract and that its rows fit the base's `text_decoder`.
+With images, a DFlash draft must not tap `blk.0.inp`: in `text_decoder` it is
+the prompt's rows, an input rather than a value the base computes, so such a
+pair is refused at startup.
 
 The endpoint is `http://127.0.0.1:8000/v1/chat/completions`; the smoke request in
 [Serve](#serve) and the [Pi configuration](#use-from-pi) below work with this
@@ -501,3 +519,36 @@ export.
 For direct HTTP requests, the opt-out is
 `"chat_template_kwargs": { "return_reasoning": false }`. The flag must be a JSON
 boolean; strings, numbers, and `null` return a 400 error.
+
+## NVFP4 on CUDA
+
+Checkpoints whose linear and embedding weights are portable NVFP4 tensors
+(`ExportableNVFP4Tensor`, under the decoder's unfused names) are packed for the
+CUDA NVFP4 kernels by the CUDA loader at export time. Q/K/O-gate and gate/up
+projections are fused (one global scale per row where the shards differ).
+
+Each NVFP4 weight computes with one exact activation dtype on every GPU. The
+FFN projections quantize their activations to NVFP4: natively on SM120;
+elsewhere as a fake-quantized reference computes them (quantize-dequantize
+onto the NVFP4 grid with the global scale folded in and rounded to BF16, then
+the BF16-activation kernels). The LM head
+always computes with BF16 activations (weight-only on the exact NVFP4 weights),
+and so do the attention projections by default.
+`export_solo --nvfp4-attn-act {bf16,mxfp8}` selects theirs:
+`mxfp8` runs them on MXFP8 activations (E4M3 with one power-of-two
+scale per 32 elements) and the block-scaled MXFP8 MMA, with the NVFP4 weight
+tiles requantized to MXFP8 in registers, at every M (emulated on that grid
+without native MX).
+A weight's `act_per_tensor_scale`
+(the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
+NVFP4 activations) makes that scale static; without one, activations are
+scaled per row. Static scales must be on every linear with NVFP4 activations
+or on none. A fused attention group whose shards carry different
+activation scales stays unfused in every layer; gate and up must fuse (the
+single-rounding SiLU-gating needs one weight), so differing gate/up scales
+fail the CUDA export.
+`--nvfp4-attn-act mxfp8` needs native MXFP8 tensor cores (SM120, RTX 50-series)
+on the export GPU: on any other GPU, or with no CUDA GPU visible, `export_solo`
+fails before tracing instead of building the exact but 3-4x slower emulation;
+use `bf16` there. The op itself keeps the emulation, which the tests check on
+other GPUs.

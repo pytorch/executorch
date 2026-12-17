@@ -122,18 +122,36 @@ normalize_probabilities(float* probabilities, int64_t size, float sum) {
   detail::normalize_probabilities(probabilities, size, sum);
 }
 
+// Scales `coin` in [0, 1] by the float sum of `probs`, so a draw stays on
+// tokens with mass even when that sum rounds below 1. A coin of 1, which
+// some standard libraries' uniform distributions return, draws the last token
+// with mass.
 inline uint64_t
-categorical_sample(std::mt19937& rng, const float* probs, int64_t n) {
-  std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-  float r = dist(rng);
-  float cumsum = 0.0f;
+categorical_sample_from_coin(float coin, const float* probs, int64_t n) {
+  float total = 0.0f;
   for (int64_t i = 0; i < n; i++) {
+    total += probs[i];
+  }
+  const float target = coin * total;
+  float cumsum = 0.0f;
+  int64_t last_supported = n - 1;
+  for (int64_t i = 0; i < n; i++) {
+    if (probs[i] == 0.0f) {
+      continue;
+    }
+    last_supported = i;
     cumsum += probs[i];
-    if (cumsum >= r) {
+    if (target < cumsum) {
       return static_cast<uint64_t>(i);
     }
   }
-  return static_cast<uint64_t>(n - 1);
+  return static_cast<uint64_t>(last_supported);
+}
+
+inline uint64_t
+categorical_sample(std::mt19937& rng, const float* probs, int64_t n) {
+  std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+  return categorical_sample_from_coin(dist(rng), probs, n);
 }
 
 struct SamplingWorkspace {
@@ -142,6 +160,9 @@ struct SamplingWorkspace {
   std::vector<uint32_t> radix_keys;
   std::vector<int32_t> radix_scratch;
   std::array<int64_t, 256> radix_counts{};
+  // A top-k row's kept probabilities and their order, in token order.
+  std::vector<float> row_probabilities;
+  std::vector<int32_t> row_order;
 };
 
 namespace detail {
