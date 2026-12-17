@@ -2955,6 +2955,33 @@ class TestPasses(unittest.TestCase):
         self.assertGreater(reads, 0)
         self.assertEqual(reads, input_spec_reads(4))
 
+    def test_partitioner_drops_constant_partition_outputs(self):
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.rand(4))
+                self.shift = torch.nn.Parameter(torch.rand(4))
+
+            def forward(self, x):
+                scale = self.scale * 2
+                shift = self.shift * 3
+                return x * scale + shift, shift.exp()
+
+        ep = torch.export.export(Model(), (torch.randn(2, 4),))
+        nodes = {
+            node.name: node for node in ep.graph.nodes if node.op == "call_function"
+        }
+        # exp stays on CPU and reads shift, which QNN would fold into a static
+        # tensor and leave out of the context binary's outputs.
+        inside = [node for name, node in nodes.items() if name != "exp"]
+        (partition,) = QnnPartitioner._drop_constant_outputs(
+            [Partition(nodes=inside)], ep
+        )
+        self.assertEqual(
+            {node.name for node in partition.nodes},
+            {name for name in nodes if name not in ("exp", "mul_1")},
+        )
+
     def test_partitioner_keeps_integer_mutable_buffers_on_cpu(self):
         class Counter(torch.nn.Module):
             def __init__(self, step, dtype):
