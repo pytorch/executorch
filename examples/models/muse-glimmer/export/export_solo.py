@@ -6,8 +6,9 @@
 
 """Export a Muse Glimmer target checkpoint to ExecuTorch.
 
-Supports GGUF, consolidated BF16, atomic safetensors, TorchAO 8da4w, and MLX-affine inputs. Vision
-exports add ``vision_encoder`` and write ``pos_embed.bin``.
+Supports GGUF, consolidated BF16, atomic safetensors, TorchAO 8da4w or NVFP4
+PTQ, and MLX-affine inputs. Vision exports add ``vision_encoder`` and write
+``pos_embed.bin``.
 
 ``--use-offgraph-kv-cache`` keeps the KV cache out of the program and exports
 the batching runtime's contract. On MLX that is the selected-logits decoder. On
@@ -177,6 +178,12 @@ def export_and_lower(  # noqa: C901
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
         )
+    common.check_loaded_nvfp4_export(
+        model,
+        backend,
+        use_offgraph_kv_cache=use_offgraph_kv_cache,
+        vision=vision_model is not None,
+    )
     apply_nvfp4_attn_act(model, backend, nvfp4_attn_act)
     if backend == "cuda" and use_offgraph_kv_cache:
         if vision_fp32_mm != "none":
@@ -563,6 +570,9 @@ def export_cuda_batching(  # noqa: C901
         OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
         parse_offgraph_kv_manifest,
     )
+    from executorch.examples.models.muse_glimmer.model.vision_tower import (
+        MuseGlimmerVisionEncoder,
+    )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
         nvfp4_kv_layer_dtypes,
@@ -642,6 +652,15 @@ def export_cuda_batching(  # noqa: C901
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
+    if has_vision and isinstance(vision_model, MuseGlimmerVisionEncoder):
+        # The loaded weight, which assign_state_dict does not check against
+        # the Linear's declared out_features.
+        width = vision_model.vision_proj.weight.shape[0]
+        if width != config.dim:
+            raise ValueError(
+                f"the vision projection outputs {width} features, but the "
+                f"decoder's dim is {config.dim}"
+            )
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
@@ -1512,8 +1531,8 @@ def main() -> None:
         help="8da4w or NVFP4 directory as written by _quantize_ptq.py (model.pt "
         "and params.json). Requires BF16 activations. 8da4w requires "
         "--use-offgraph-kv-cache; NVFP4 requires --backend cuda, takes the "
-        "in-graph or the off-graph KV cache and exports the text decoder only "
-        "(no --mmproj).",
+        "in-graph or the off-graph KV cache, and --mmproj needs the off-graph "
+        "cache.",
     )
     src.add_argument(
         "--gguf",
@@ -1639,8 +1658,8 @@ def main() -> None:
         "--activation-dtype",
         default=None,
         choices=list(common.ACTIVATION_DTYPES),
-        help="Activation compute dtype. TorchAO 8da4w requires bfloat16. Other MLX "
-        "inputs default to float16; CUDA uses bfloat16.",
+        help="Activation compute dtype. TorchAO 8da4w and NVFP4 require bfloat16. "
+        "Other MLX inputs default to float16; CUDA uses bfloat16.",
     )
     parser.add_argument(
         "--max-prefill-chunk",
