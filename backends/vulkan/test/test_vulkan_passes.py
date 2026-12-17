@@ -1824,6 +1824,43 @@ class TestVulkanPasses(unittest.TestCase):
         gm = edge_program.exported_program().graph_module
         self.assertEqual(op_node_count(gm, "dequantize_affine.default"), 1)
 
+    def test_partitioner_leaves_unfused_quantized_linear_whole(self):
+        """An 8-bit dynamically quantized linear with 8-bit weights has no Vulkan
+        kernel. No node of it may be delegated, not even the linear or the
+        choose_qparams op that Vulkan supports alone, so that another backend
+        can take the whole pattern.
+        """
+        from executorch.backends.vulkan.partitioner.vulkan_partitioner import (
+            VulkanPartitioner,
+        )
+        from executorch.exir import to_edge_transform_and_lower
+        from executorch.exir.delegate import executorch_call_delegate
+        from torchao.quantization.granularity import PerAxis
+        from torchao.quantization.quant_api import (
+            Int8DynamicActivationIntxWeightConfig,
+            quantize_,
+        )
+        from torchao.utils import unwrap_tensor_subclass
+
+        model = torch.nn.Sequential(torch.nn.Linear(64, 64))
+        quantize_(
+            model,
+            Int8DynamicActivationIntxWeightConfig(
+                weight_dtype=torch.int8, weight_granularity=PerAxis(0)
+            ),
+        )
+        unwrap_tensor_subclass(model)
+        edge_program = to_edge_transform_and_lower(
+            torch.export.export(model, (torch.randn(2, 64),), strict=True),
+            partitioner=[VulkanPartitioner()],
+            compile_config=EdgeCompileConfig(_check_ir_validity=False),
+        )
+        gm = edge_program.exported_program().graph_module
+        delegates = [
+            node for node in gm.graph.nodes if node.target == executorch_call_delegate
+        ]
+        self.assertEqual(delegates, [])
+
     def test_fuse_q8ta_linear(self):
         """Test that sequential quantized linears fuse into q8ta_linear when output quantization is present."""
         from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (

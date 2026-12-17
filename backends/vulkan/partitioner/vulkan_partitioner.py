@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import operator
 from typing import (
     Any,
     Callable,
@@ -34,6 +35,10 @@ from executorch.backends.vulkan.op_registry import (
 )
 
 from executorch.backends.vulkan.patterns import PatternMatch
+from executorch.backends.vulkan.patterns.quantized_linear import (
+    linear_anchor_nodes,
+    QuantizedLinearMatch,
+)
 
 from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     VkMemoryLayout,
@@ -214,6 +219,42 @@ class VulkanSupportedOperators(OperatorSupportBase):
 
         return False, f"Unsupported node type: {node.format_node()}"
 
+    def is_unfused_quantized_linear(self, node: torch.fx.Node) -> bool:
+        """A linear with quantized weights that no fusable pattern covers. Its
+        dequantize ops have no Vulkan kernel, so delegating the linear alone would
+        split the pattern: another backend could no longer take it whole, and the
+        torchao ops left on CPU have no kernel there either."""
+        if node.target not in linear_anchor_nodes or node in self.fusable_nodes:
+            return False
+        dequantize_weight_node = getattr(
+            QuantizedLinearMatch(node), "dequantize_weight_node", None
+        )
+        return dequantize_weight_node is not None and not self._is_node_supported(
+            dequantize_weight_node
+        )
+
+    def is_unused_choose_qparams(self, node: torch.fx.Node) -> bool:
+        """A choose_qparams op, or one of its outputs, whose results are only
+        consumed by ops outside Vulkan, such as the dynamic input quantization of
+        a linear that is not delegated."""
+        if node.target == operator.getitem:
+            source = node.args[0]
+            return (
+                isinstance(source, torch.fx.Node)
+                and utils.is_choose_qparams_node(source)
+                and not self._is_node_supported(source)
+            )
+        if not utils.is_choose_qparams_node(node):
+            return False
+        consumers = [
+            consumer
+            for user in node.users
+            for consumer in (user.users if user.target == operator.getitem else [user])
+        ]
+        return len(consumers) > 0 and not any(
+            self._is_node_supported(consumer) for consumer in consumers
+        )
+
     def is_linear_permute(self, node: torch.fx.Node) -> Tuple[bool, bool]:
         """
         Detect if a node is a permute/transpose that precedes a call to a `mm` or
@@ -241,7 +282,9 @@ class VulkanSupportedOperators(OperatorSupportBase):
             exir_ops.edge.aten.addmm.default,
         ]:
             # Only mark this node if the target linear op is valid
-            if self.node_is_compatible(first_user)[0]:
+            if self.node_is_compatible(first_user)[
+                0
+            ] and not self.is_unfused_quantized_linear(first_user):
                 return True, True
             else:
                 return True, False
@@ -327,6 +370,16 @@ class VulkanSupportedOperators(OperatorSupportBase):
             # Check if this node is part of a fusable subgraph
             if node in self.fusable_nodes:
                 return True
+
+            if self.is_unfused_quantized_linear(node):
+                self.log_skip(node, "quantized linear has no Vulkan kernel")
+                return False
+
+            if self.is_unused_choose_qparams(node):
+                self.log_skip(
+                    node, "quantization parameters are only used outside Vulkan"
+                )
+                return False
 
         if not self.downcast_64_bit:
             native_dtypes = utils.DtypeSetList(
