@@ -512,7 +512,7 @@ def test_small_m_split_workspace_fits_the_bucket(launcher, bucket, m, n, monkeyp
     kernels._check_split(4096, 16, m=m, n=n)
     launch = {
         "rows": lambda: small_m.launch_rows(bucket, x, q, s, pts, False, 16),
-        "w4a16": lambda: small_m.launch_w4a16(bucket, x, q, s, pts, 16),
+        "w4a16": lambda: small_m.launch_w4a16(bucket, x, q, s, pts, False, 16),
         "w4a4": lambda: small_m.launch_w4a4(bucket, x, q, s, pts, None, 16),
     }[launcher]
     with pytest.raises(InvalidLaunchParam, match="workspace"):

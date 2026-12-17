@@ -77,8 +77,10 @@ def weight(act):
         ("bf16", True, 1, ["nvfp4_bf16_decode"]),
         ("bf16", False, 1, ["nvfp4_bf16_decode"]),
         ("bf16", False, 8, ["nvfp4_bf16_small_m_m8"]),
-        ("bf16", True, 37, ["nvfp4_bf16_gemm"]),
-        ("bf16", False, 37, ["nvfp4_bf16_gemm"]),
+        ("bf16", True, 37, ["nvfp4_bf16_small_m_m64"]),
+        ("bf16", False, 37, ["nvfp4_bf16_small_m_m64"]),
+        ("bf16", True, 200, ["nvfp4_bf16_gemm"]),
+        ("bf16", False, 200, ["nvfp4_bf16_gemm"]),
     ],
 )
 def test_routes_keep_the_activation_dtype(act, native, rows, expected, monkeypatch):

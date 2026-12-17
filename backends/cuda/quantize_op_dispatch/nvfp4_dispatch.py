@@ -43,12 +43,13 @@ The environment fixes the rest of the policy when the model is traced
 * ``ET_CUDA_NVFP4_PREFILL_OUTPUT``: ``input`` (default) keeps the activation
   dtype; ``fp32`` returns FP32 from prefill linears (M not statically <= 4).
 * ``ET_CUDA_NVFP4_SMALL_M``: ``1`` (default) routes linears whose M is in
-  2..16 (static, or dynamic with an upper bound <= 16) to the small-M bucket
-  ops of their activation dtype (``triton::nvfp4_nvfp4_small_m_m{B}`` /
-  ``triton::nvfp4_bf16_small_m_m{B}``, which time same-precision kernels and
-  split-K); with native FP4, M <= 4 keeps the decode ops, and the FP32
-  prefill output policy keeps M 5..16 off them. ``0`` keeps the decode and
-  prefill ops.
+  2..64 (static, or dynamic with an upper bound <= 64) to the small-M bucket
+  ops of their activation dtype (``triton::nvfp4_<act>_small_m_m{B}``, which
+  time same-precision kernels and split-K); with native FP4, ``nvfp4``
+  weights above 16 rows keep the native NVFP4 GEMM and BF16 gated gate/up
+  projections of ``nvfp4`` weights above 4 rows the fused
+  ``triton::nvfp4_nvfp4_gate_up``, and the FP32 prefill output policy keeps
+  M 5..64 off them. ``0`` keeps the decode and prefill ops.
 """
 
 import math
@@ -219,21 +220,33 @@ def _reference_linear(flat, w, dtype):
     return out.to(dtype)
 
 
+_NATIVE_SMALL_M_MAX_ROWS = 16
+
+
 def _small_m_op(act, w, output_dtype, policy, result_dtype=None):
     """The small-M bucket op of ``w``'s activation dtype and its arguments for
     this linear, or None.
 
-    Takes M in 2..16 (static or bounded) when ``ET_CUDA_NVFP4_SMALL_M`` is on;
-    with native FP4, decode-size M keeps the decode ops (equal or faster than
-    the buckets on an RTX 5090 at M = 2..4); the FP32 prefill output policy
-    keeps M 5..16 off them.
+    Takes M in 2..64 (static or bounded) when ``ET_CUDA_NVFP4_SMALL_M`` is on;
+    the FP32 prefill output policy keeps M 5..64 off them. With native FP4,
+    ``nvfp4`` weights above 16 rows keep the
+    native NVFP4 GEMM: about 1.8x faster than the 64-row bucket at the Muse
+    Glimmer shapes on an RTX 5090, and within a few percent of the 32-row
+    bucket. Elsewhere the buckets replace the FP32-decode tile (A100, Muse
+    Glimmer linears at M = 32 / 64: 1.5x; RTX 5090 weight-only at M = 17 / 32
+    / 64: 1.25-1.28x).
     """
     rows = act.shape[0]
+    native_nvfp4_prefill = (
+        w.act_dtype == "nvfp4"
+        and _has_native_fp4()
+        and not statically_known_true(rows <= _NATIVE_SMALL_M_MAX_ROWS)
+    )
     if (
         not policy.small_m
         or output_dtype is not None
+        or native_nvfp4_prefill
         or statically_known_true(rows <= 1)
-        or (statically_known_true(rows <= NVFP4_DECODE_MAX_ROWS) and _has_native_fp4())
     ):
         return None
     from executorch.backends.cuda.triton.kernels.nvfp4_small_m_gemm import (

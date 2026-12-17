@@ -204,9 +204,10 @@ def test_same_precision_tuning_is_kept():
     assert len(kernels._w4a4.configs) == 54
     assert nvfp4_output.NVFP4_DECODE_MAX_ROWS == 4
     small_m = nvfp4_small_m_gemm
-    assert small_m.SMALL_M_BUCKETS == (2, 4, 8, 16)
+    assert small_m.SMALL_M_BUCKETS == (2, 4, 8, 16, 32, 64)
     assert small_m.SMALL_M_SPLITS == (1, 2, 4, 8, 16)
     assert len(small_m._CANDIDATES) == 2 * len(small_m.SMALL_M_SPLITS)
-    assert len(small_m._W4A16_SMALL.configs) == 12
+    assert len(small_m._w4a16_permute.configs) == 36
     assert len(small_m._gemv_rows.configs) == 12
     assert len(small_m._W4A4_SMALL.configs) == 23
+    assert nvfp4_dispatch._NATIVE_SMALL_M_MAX_ROWS == 16
