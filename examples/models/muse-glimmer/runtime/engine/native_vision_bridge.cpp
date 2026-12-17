@@ -25,6 +25,7 @@ struct ImageRequest {
 } // namespace
 
 NativeVisionBridge::NativeVisionBridge(
+    Key,
     const std::string& path,
     size_t operator_max_patches)
     : encoder_(path, operator_max_patches), prefill_(encoder_.hidden_width()) {}
@@ -72,7 +73,9 @@ batching::PreparedInputPtr NativeVisionBridge::prepare(
       [weak = weak_from_this(), request = std::move(request), span](
           size_t first, size_t rows, runtime::Span<float> dst) {
         auto bridge = weak.lock();
-        if (!bridge || !bridge->decoder_) {
+        ptn::NativeExecutor* decoder =
+            bridge && bridge->decoder_ ? bridge->decoder_() : nullptr;
+        if (!decoder) {
           return false;
         }
         if (!request->image_rows) {
@@ -85,7 +88,7 @@ batching::PreparedInputPtr NativeVisionBridge::prepare(
             return false;
           }
         }
-        if (!bridge->decoder_->read_decoder_embeddings(
+        if (!decoder->read_decoder_embeddings(
                 {request->tokens.data() + first, rows}, dst)) {
           return false;
         }

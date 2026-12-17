@@ -197,11 +197,11 @@ def annotate_head_base(
 def write_dflash_v1_gguf(
     path: Path,
     mask_token_id: int = _MASK_TOKEN_ID,
-    target_layers: tuple[int, ...] = (0, 1),
+    target_layers: tuple[int, ...] = _TAPS,
 ) -> None:
     """A DFlash draft GGUF, without DFlash2's selector or convolutions, at the
     width of the target fixtures: two layers of random F32 weights, tapping
-    `target_layers`."""
+    `target_layers` (layers 0 and 1 by default)."""
     lengths = {
         "embedding_length": _DIM,
         "block_count": 2,
@@ -261,19 +261,23 @@ def write_dflash_v1_gguf(
 
 
 def export_target(
-    path: str, selected: bool = True, embeddings_methods: bool = False
+    path: str,
+    selected: bool = True,
+    layers: int = 2,
+    embeddings_methods: bool = False,
 ) -> None:
-    """A random two-layer Llama of the draft's width and vocabulary, exported
-    as any base model is, with its llm annotations; returning the logits of
-    the rows a third input selects, or else of its last token alone. With
-    `embeddings_methods`, it also has token_embedding and text_decoder."""
+    """A random Llama of `layers` layers (two by default) at the draft's width
+    and vocabulary, exported as any base model is, with its llm annotations;
+    returning the logits of the rows a third input selects, or else of its
+    last token alone. With `embeddings_methods`, it also has token_embedding
+    and text_decoder."""
     register_offgraph_attention("offgraph")
     torch.manual_seed(3)
     config = LlamaConfig(
         vocab_size=_VOCAB,
         hidden_size=_DIM,
         intermediate_size=512,
-        num_hidden_layers=len(_TAPS),
+        num_hidden_layers=layers,
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=64,
