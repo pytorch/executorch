@@ -291,6 +291,10 @@ DEFAULT_FORWARD_SIZES = (1, 2, 4, 8, 16, 32, 64)
 # The device samplers' widest call: one row per resident session, and the cell
 # cache holds at most 64 sequences.
 MAX_SAMPLE_ROWS = 64
+# The device samplers trace, and so autotune, at 2 rows: the narrowest width a
+# dynamic size traces at (a size-1 example specializes), near what most decode
+# steps sample.
+SAMPLE_TUNE_ROWS = 2
 SAMPLE_METHOD = "sample"
 ARGMAX_METHOD = "sample_argmax"
 
@@ -407,9 +411,10 @@ def sampler_programs(vocab_size: int, max_rows: int = MAX_SAMPLE_ROWS):
     from torch.export import Dim, export
 
     rows = Dim("sample_rows", min=1, max=max_rows)
-    logits = torch.zeros(max_rows, vocab_size)
-    params = torch.zeros(max_rows, NUM_PARAMS)
-    keys = torch.zeros(max_rows, 2, dtype=torch.long)
+    tune_rows = min(SAMPLE_TUNE_ROWS, max_rows)
+    logits = torch.zeros(tune_rows, vocab_size)
+    params = torch.zeros(tune_rows, NUM_PARAMS)
+    keys = torch.zeros(tune_rows, 2, dtype=torch.long)
     return {
         SAMPLE_METHOD: export(
             BatchSampler(),

@@ -38,7 +38,7 @@ def sampling_probabilities(
     """Returns ``[R, V]`` filtered probabilities and ``[R]`` argmax tokens."""
     vocab_size = logits.shape[-1]
     logits = logits.float()
-    greedy_tokens = torch.argmax(logits, dim=-1)
+    greedy_tokens = argmax_last_dim(logits).squeeze(-1)
 
     safe_temperature = torch.where(
         temperature > 0.0, temperature, torch.ones_like(temperature)
