@@ -28,18 +28,11 @@ ops_expected_absent_after_lowering = [
     "executorch_exir_dialects_edge__ops_aten_softmax_int",
 ]
 
-# TODO/MLETORCH-2163: Investigate Swin2SR delegation gaps around index/view
-# in FP and Q/DQ and clamp in INT.
+# TODO/MLETORCH-2163: Investigate Swin2SR delegation gaps around index/view in FP.
 swin2sr_fp_lowered_outer_graph_ops = {
     "torch.ops.higher_order.executorch_call_delegate": 2,
     "executorch_exir_dialects_edge__ops_aten_index_Tensor": 2,
     "executorch_exir_dialects_edge__ops_aten_view_copy_default": 2,
-}
-swin2sr_int_lowered_outer_graph_ops = {
-    "torch.ops.higher_order.executorch_call_delegate": 3,
-    "executorch_exir_dialects_edge__ops_aten_clamp_default": 4,
-    "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 5,
-    "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 5,
 }
 swin2sr_vgf_quant_lowered_outer_graph_ops = {
     "torch.ops.higher_order.executorch_call_delegate": 1,
@@ -93,10 +86,12 @@ def test_swin2sr_tosa_INT():
         model,
         model_inputs,
         aten_op=[],
-        exir_op=ops_expected_absent_after_lowering,
+        exir_op=[
+            *ops_expected_absent_after_lowering,
+            "executorch_exir_dialects_edge__ops_aten_clamp_default",
+        ],
         use_to_edge_transform_and_lower=True,
     )
-    pipeline.change_args("check_count.exir", swin2sr_int_lowered_outer_graph_ops)
     pipeline.run()
 
 
