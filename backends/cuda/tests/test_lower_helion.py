@@ -10,8 +10,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
-from dataclasses import dataclass
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -33,7 +35,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx import Graph, GraphModule
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.node import map_arg
-from torch.multiprocessing.reductions import StorageWeakRef
 from triton.runtime.jit import JITFunction
 
 try:
@@ -547,21 +548,69 @@ class HelionLaunchContractTest(unittest.TestCase):
         self.assertIn("return max_propagate_nan(x, 0)", bound)
 
     def test_rejects_old_helion_version(self) -> None:
+        requirement = "Helion 1.6.4 or newer; found Helion 1.5.2"
         with mock.patch.object(
             lower_helion.importlib.metadata,
             "version",
-            return_value="1.5.1",
+            return_value="1.5.2",
         ):
-            with self.assertRaisesRegex(RuntimeError, "Helion 1.5.2 or newer"):
+            with self.assertRaisesRegex(RuntimeError, requirement):
                 lower_helion._check_helion_version()
             # The check is wired into capture-module loading, not only a
             # standalone helper nobody calls.
             lower_helion._helion_capture_modules.cache_clear()
             try:
-                with self.assertRaisesRegex(RuntimeError, "Helion 1.5.2 or newer"):
+                with self.assertRaisesRegex(RuntimeError, requirement):
                     lower_helion._helion_capture_modules()
             finally:
                 lower_helion._helion_capture_modules.cache_clear()
+
+    def test_helion_version_by_its_whole_version(self) -> None:
+        # The release is the oldest taken and the one tested, by the whole
+        # version: a development build or release candidate of 1.6.4 (Helion
+        # main before the release) is refused, a newer Helion warns, and so
+        # does a build of 1.6.4 with a local version.
+        for version, outcome in (
+            ("1.6.4", None),
+            ("1.6.4.dev99+g02864129c", "refused"),
+            ("1.6.4.dev99", "refused"),
+            ("1.6.4rc1", "refused"),
+            ("1.6.3", "refused"),
+            ("1.5.2", "refused"),
+            ("not a version", "refused"),
+            ("1.6.4+g0123abcde", "warns"),
+            ("1.6.5.dev3+g0123abcde", "warns"),
+            ("1.6.5", "warns"),
+            ("1.7.0", "warns"),
+        ):
+            with self.subTest(version=version), mock.patch.object(
+                lower_helion.importlib.metadata, "version", return_value=version
+            ), warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                if outcome == "refused":
+                    with self.assertRaisesRegex(RuntimeError, "or newer; found Helion"):
+                        lower_helion._check_helion_version()
+                else:
+                    lower_helion._check_helion_version()
+                newer = [
+                    w
+                    for w in caught
+                    if "newer than the tested version" in str(w.message)
+                ]
+                self.assertEqual(bool(newer), outcome == "warns")
+
+    def test_the_cuda_ci_installs_the_minimum(self) -> None:
+        workflow = (
+            Path(__file__).resolve().parents[3] / ".github" / "workflows" / "cuda.yml"
+        )
+        if not workflow.exists():
+            self.skipTest(
+                "no .github/workflows/cuda.yml beside the tests (an internal build)"
+            )
+        self.assertIn(
+            f'pip install --no-deps "helion=={lower_helion._MIN_HELION_VERSION}"',
+            workflow.read_text(),
+        )
 
     def test_rejects_placeholder_mutation(self) -> None:
         graph = Graph()
@@ -628,7 +677,107 @@ class HelionLaunchContractTest(unittest.TestCase):
         captured.kernel.configs = [{"host_tensor_descriptors": True}]
         call = lower_helion._HelionCall(captured, [], (), ())
         with self.assertRaisesRegex(NotImplementedError, "host tensor descriptors"):
-            lower_helion._render_entrypoint(call)
+            lower_helion._render_triton_entrypoint(call)
+
+    def test_capture_keeps_the_triton_side_table(self) -> None:
+        # Dynamo's reset inside a capture leaves the process-wide Triton side
+        # table as it is: entries from before and from during the capture keep
+        # their indices, no index is reused, and the table's own reset is
+        # back afterwards (also after a nested capture).
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+        before, during, nested = object(), object(), object()
+        first = kernel_side_table.add_kernel(before)
+        with lower_helion.keep_triton_side_tables():
+            torch._dynamo.reset()
+            second = kernel_side_table.add_kernel(during)
+            with lower_helion.keep_triton_side_tables():
+                torch._dynamo.reset()
+                third = kernel_side_table.add_kernel(nested)
+            torch._dynamo.reset()
+        self.assertEqual(len({first, second, third}), 3)
+        self.assertIs(kernel_side_table.get_kernel(first), before)
+        self.assertIs(kernel_side_table.get_kernel(second), during)
+        self.assertIs(kernel_side_table.get_kernel(third), nested)
+        self.assertNotIn("reset_table", vars(kernel_side_table))
+
+    def test_capture_keeps_every_dynamo_side_table(self) -> None:
+        # Dynamo's reset also empties the Inductor-code table (and CuTeDSL's
+        # when loaded); a capture keeps them too.
+        from torch._higher_order_ops.wrap import inductor_code_side_table
+
+        class Code:
+            # The table holds its entries weakly, by the callable's own idx.
+            idx = -12345
+
+        code = Code()
+        with lower_helion.keep_triton_side_tables():
+            index = inductor_code_side_table.add_callable(code)
+            for table in lower_helion._dynamo_side_tables():
+                self.assertIs(table.reset_table, lower_helion._keep_side_table)
+            torch._dynamo.reset()
+        self.assertIs(inductor_code_side_table.get_callable(index), code)
+        for table in lower_helion._dynamo_side_tables():
+            self.assertNotIn("reset_table", vars(table))
+
+    def test_capture_keeps_entries_other_threads_add(self) -> None:
+        # Another thread's trace after Dynamo's reset inside a capture, while
+        # the capture is still open, and its replay or compile after the
+        # capture ends, find their kernel at the index they were given (a
+        # save and restore of the table around the capture would drop it).
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+        kernel, indices = object(), []
+        inside, added = threading.Event(), threading.Event()
+
+        def capture() -> None:
+            with lower_helion.keep_triton_side_tables():
+                torch._dynamo.reset()
+                inside.set()
+                self.assertTrue(added.wait(10))
+
+        def trace() -> None:
+            self.assertTrue(inside.wait(10))
+            indices.append(kernel_side_table.add_kernel(kernel))
+            added.set()
+
+        threads = [threading.Thread(target=capture), threading.Thread(target=trace)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertIs(kernel_side_table.get_kernel(indices[0]), kernel)
+
+    def test_captures_on_two_threads_take_turns(self) -> None:
+        # The no-op reset stays installed until the last of two overlapping
+        # captures ends: the second waits for the first.
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+
+        order = []
+        inside, release = threading.Event(), threading.Event()
+
+        def first() -> None:
+            with lower_helion.keep_triton_side_tables():
+                inside.set()
+                release.wait(10)
+                order.append("first")
+
+        def second() -> None:
+            with lower_helion.keep_triton_side_tables():
+                order.append("second")
+
+        one = threading.Thread(target=first)
+        one.start()
+        self.assertTrue(inside.wait(10))
+        two = threading.Thread(target=second)
+        two.start()
+        two.join(0.5)
+        self.assertTrue(two.is_alive())
+        release.set()
+        one.join(10)
+        two.join(10)
+        self.assertEqual(order, ["first", "second"])
+        self.assertNotIn("reset_table", vars(kernel_side_table))
 
     def test_rejects_unsupported_backend(self) -> None:
         kernel = SimpleNamespace(
@@ -679,275 +828,33 @@ class HelionLaunchContractTest(unittest.TestCase):
 class HelionCuteContractTest(unittest.TestCase):
     """GPU-free tests of the CuTe export helpers OSS CI can run anywhere."""
 
-    def test_xyz_pads_and_rejects_dynamic_dimensions(self) -> None:
-        self.assertEqual(helion_cute._xyz((2,)), (2, 1, 1))
-        self.assertEqual(helion_cute._xyz((2, 3, 4)), (2, 3, 4))
-        with self.assertRaisesRegex(NotImplementedError, "static launch dimensions"):
-            helion_cute._xyz((2.0,))
+    def test_disjoint_arguments_take_helion_s_assume_disjoint(self) -> None:
+        # read-only arguments named disjoint leave the launch's overlap checks
+        # through Helion's assume_disjoint; none without them; a Helion whose
+        # export lacks it is too old
+        def export_cute_kernel_to_c(
+            kernel, args, configs, workdir, prefix, input_alignment, assume_disjoint=()
+        ):
+            pass
 
-    def test_capture_launch_contract(self) -> None:
-        x = torch.zeros(4)
-        kernel = object()
+        def old_export_cute_kernel_to_c(
+            kernel, args, configs, workdir, prefix, input_alignment
+        ):
+            pass
 
-        def entrypoint(t, _launcher):
-            return _launcher(kernel, (4,), t, block=(128, 1, 1))
-
-        captured = helion_cute._capture_launch(entrypoint, "_launcher", (x,))
-        self.assertIs(captured.cute_kernel, kernel)
-        self.assertEqual(captured.grid, (4, 1, 1))
-        self.assertEqual(captured.block, (128, 1, 1))
-        self.assertEqual(captured.tensors, (x,))
-
-        def no_block(t, _launcher):
-            return _launcher(kernel, (4,), t)
-
-        with self.assertRaisesRegex(NotImplementedError, "Unexpected CuTe block"):
-            helion_cute._capture_launch(no_block, "_launcher", (x,))
-
-        def two_launches(t, _launcher):
-            _launcher(kernel, (4,), t)
-            _launcher(kernel, (4,), t)
-
-        with self.assertRaisesRegex(NotImplementedError, "single launch"):
-            helion_cute._capture_launch(two_launches, "_launcher", (x,))
-
-        def extra_kwarg(t, _launcher):
-            return _launcher(kernel, (4,), t, num_warps=4)
-
-        with self.assertRaisesRegex(NotImplementedError, "launch options"):
-            helion_cute._capture_launch(extra_kwarg, "_launcher", (x,))
-
-        def scalar_arg(t, _launcher):
-            return _launcher(kernel, (4,), t, 1)
-
-        with self.assertRaisesRegex(NotImplementedError, "tensor arguments only"):
-            helion_cute._capture_launch(scalar_arg, "_launcher", (x,))
-
-        def empty_grid(t, _launcher):
-            return _launcher(kernel, (0,), t, block=(128, 1, 1))
-
-        with self.assertRaisesRegex(NotImplementedError, "empty grid"):
-            helion_cute._capture_launch(empty_grid, "_launcher", (x,))
-
-    def test_shim_template_renders(self) -> None:
-        shim = helion_cute._SHIM_TEMPLATE.format(
-            prefix="helion_cute_x",
-            shim="aoti_torch_cuda_helion_cute_x",
-            parameters="AtenTensorHandle t0",
-            count=1,
-            ranks="1",
-            layout_arrays=(
-                "constexpr int64_t kSizes0[] = {4};\n"
-                "constexpr int64_t kStrides0[] = {1};"
-            ),
-            sizes="kSizes0",
-            strides="kStrides0",
-            handles="t0",
-            alignments="16",
-            pointer_args="pointers[0]",
-            grid="4, 1, 1",
+        new = types.SimpleNamespace(export_cute_kernel_to_c=export_cute_kernel_to_c)
+        old = types.SimpleNamespace(export_cute_kernel_to_c=old_export_cute_kernel_to_c)
+        self.assertEqual(
+            helion_cute._assume_disjoint(new, frozenset({2, 1}), frozenset({4})),
+            {"assume_disjoint": [1, 2]},
         )
-        self.assertIn("aoti_torch_cuda_helion_cute_x(AtenTensorHandle t0", shim)
-        self.assertIn("kAlignments[kCount] = {16}", shim)
-        self.assertIn("cute_dsl_helion_cute_x_wrapper", shim)
-        # Compile the rendered shim against a stub of the exported header
-        # when a CUDA toolkit is available, so template breakage is caught
-        # without a Blackwell GPU.
-        from torch._inductor.cpp_builder import get_cpp_compiler
-        from torch.utils.cpp_extension import CUDA_HOME
-
-        if CUDA_HOME is None:
-            self.skipTest("no CUDA toolkit to compile the rendered shim")
-        stub = (
-            "#pragma once\n#include <cstdint>\n"
-            "struct helion_cute_x_Kernel_Module_t { int unused; };\n"
-            "static void helion_cute_x_Kernel_Module_Load(\n"
-            "    helion_cute_x_Kernel_Module_t*) {}\n"
-            "static int32_t cute_dsl_helion_cute_x_wrapper(\n"
-            "    helion_cute_x_Kernel_Module_t*, void*, int, int, int,\n"
-            "    cudaStream_t) { return 0; }\n"
+        self.assertEqual(
+            helion_cute._assume_disjoint(old, frozenset(), frozenset()), {}
         )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "helion_cute_x.h").write_text(stub)
-            (root / "shim.cpp").write_text(shim)
-            subprocess.run(
-                [
-                    get_cpp_compiler(),
-                    "-c",
-                    "-fPIC",
-                    "-O2",
-                    "-std=c++17",
-                    f"-I{root}",
-                    f"-I{CUDA_HOME}/include",
-                    str(root / "shim.cpp"),
-                    "-o",
-                    str(root / "shim.o"),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-
-    def test_shim_rejects_mismatched_layouts(self) -> None:
-        # Link the rendered shim with stub AOTI accessors and call it:
-        # its exact-layout check is the only guard in a shipped .pte
-        # against a runtime operand the kernel was not compiled for.
-        import ctypes
-
-        from torch._inductor.cpp_builder import get_cpp_compiler
-        from torch.utils.cpp_extension import CUDA_HOME
-
-        if CUDA_HOME is None:
-            self.skipTest("no CUDA toolkit to build the rendered shim")
-        shim = helion_cute._SHIM_TEMPLATE.format(
-            prefix="helion_cute_x",
-            shim="aoti_torch_cuda_helion_cute_x",
-            parameters="AtenTensorHandle t0",
-            count=1,
-            ranks="2",
-            layout_arrays=(
-                "constexpr int64_t kSizes0[] = {4, 1};\n"
-                "constexpr int64_t kStrides0[] = {1, 1};"
-            ),
-            sizes="kSizes0",
-            strides="kStrides0",
-            handles="t0",
-            alignments="16",
-            pointer_args="pointers[0]",
-            grid="4, 1, 1",
-        )
-        header = (
-            "#pragma once\n#include <cstdint>\n"
-            "struct helion_cute_x_Kernel_Module_t { int unused; };\n"
-            "void helion_cute_x_Kernel_Module_Load("
-            "helion_cute_x_Kernel_Module_t*);\n"
-            "int32_t cute_dsl_helion_cute_x_wrapper("
-            "helion_cute_x_Kernel_Module_t*, void*, int, int, int,"
-            " cudaStream_t);\n"
-        )
-        stub = (
-            '#include <cuda_runtime.h>\n#include "helion_cute_x.h"\n'
-            "int wrapper_calls = 0;\n"
-            "void helion_cute_x_Kernel_Module_Load("
-            "helion_cute_x_Kernel_Module_t*) {}\n"
-            "int32_t cute_dsl_helion_cute_x_wrapper("
-            "helion_cute_x_Kernel_Module_t*, void*, int, int, int,"
-            " cudaStream_t) { ++wrapper_calls; return 0; }\n"
-            "struct FakeTensor { void* ptr; int64_t rank;"
-            " int64_t sizes[4]; int64_t strides[4]; };\n"
-            'extern "C" {\n'
-            "int32_t aoti_torch_get_data_ptr(FakeTensor* t, void** out)"
-            " { *out = t->ptr; return 0; }\n"
-            "int32_t aoti_torch_get_dim(FakeTensor* t, int64_t* out)"
-            " { *out = t->rank; return 0; }\n"
-            "int32_t aoti_torch_get_sizes(FakeTensor* t, int64_t** out)"
-            " { *out = t->sizes; return 0; }\n"
-            "int32_t aoti_torch_get_strides(FakeTensor* t, int64_t** out)"
-            " { *out = t->strides; return 0; }\n"
-            "int32_t aoti_torch_get_device_index(FakeTensor*, int32_t* out)"
-            " { *out = 0; return 0; }\n"
-            "int32_t aoti_torch_get_current_cuda_stream(int32_t, void** out)"
-            " { *out = nullptr; return 0; }\n"
-            "}\n"
-            'extern "C" const char* cudaGetErrorString(cudaError_t)'
-            ' { return "stub"; }\n'
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "helion_cute_x.h").write_text(header)
-            (root / "shim.cpp").write_text(shim)
-            (root / "stub.cpp").write_text(stub)
-            library = root / "libshim.so"
-            subprocess.run(
-                [
-                    get_cpp_compiler(),
-                    "-shared",
-                    "-fPIC",
-                    "-O2",
-                    "-std=c++17",
-                    f"-I{root}",
-                    f"-I{CUDA_HOME}/include",
-                    str(root / "shim.cpp"),
-                    str(root / "stub.cpp"),
-                    # The test process already exports the real
-                    # aoti_torch_* symbols; bind the shim to its stubs
-                    # and load it locally so the stubs cannot leak.
-                    "-Wl,-Bsymbolic",
-                    "-o",
-                    str(library),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            lib = ctypes.CDLL(str(library))
-            launch = lib.aoti_torch_cuda_helion_cute_x
-            launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            launch.restype = ctypes.c_int32
-            calls = ctypes.c_int.in_dll(lib, "wrapper_calls")
-
-            class Fake(ctypes.Structure):
-                _fields_ = [
-                    ("ptr", ctypes.c_void_p),
-                    ("rank", ctypes.c_int64),
-                    ("sizes", ctypes.c_int64 * 4),
-                    ("strides", ctypes.c_int64 * 4),
-                ]
-
-            buffer = ctypes.create_string_buffer(256)
-            aligned = (ctypes.addressof(buffer) + 15) // 16 * 16
-
-            def call(sizes, strides, ptr):
-                fake = Fake(
-                    ptr, 2, (sizes[0], sizes[1], 0, 0), (strides[0], strides[1], 0, 0)
-                )
-                before = calls.value
-                status = launch(ctypes.byref(fake), None)
-                return status, calls.value - before
-
-            self.assertEqual(call((4, 1), (1, 1), aligned), (0, 1))
-            self.assertEqual(call((5, 1), (1, 1), aligned), (1, 0))
-            self.assertEqual(call((4, 1), (2, 1), aligned), (1, 0))
-            self.assertEqual(call((4, 1), (1, 999), aligned), (0, 1))
-            self.assertEqual(call((4, 1), (1, 1), aligned + 4), (1, 0))
-
-    def test_runtime_archive_builds_and_defines_forwards(self) -> None:
-        from torch.utils.cpp_extension import CUDA_HOME
-
-        if CUDA_HOME is None:
-            self.skipTest("CUDA toolkit required")
-        with tempfile.TemporaryDirectory() as directory:
-            with (
-                mock.patch.object(helion_cute, "cache_dir", return_value=directory),
-                mock.patch.object(helion_cute, "_RUNTIME_ARCHIVE_DIRECTORY", None),
-            ):
-                runtime_directory = helion_cute._runtime_archive_directory()
-            archive = runtime_directory / f"lib{helion_cute._RUNTIME_LIBRARY}.a"
-            self.assertTrue(archive.is_file())
-            defined = subprocess.run(
-                ["nm", "--defined-only", str(archive)],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-            undefined = subprocess.run(
-                ["nm", "--undefined-only", str(archive)],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.split()
-            self.assertIn("cudaKernelSetAttributeForDevice", undefined)
-            self.assertNotIn("dlopen", undefined)
-            self.assertNotIn("dlsym", undefined)
-            for symbol in (
-                "_cudaLibraryLoadData",
-                "_cudaLaunchKernelEx",
-                "_cudaKernelSetAttributeForDevice",
-                "_cuTensorMapEncodeTiled",
-                "cuda_dialect_assert_success",
-            ):
-                self.assertIn(symbol, defined)
+        with self.assertRaisesRegex(RuntimeError, "this Helion is too old"):
+            helion_cute._assume_disjoint(old, frozenset({1}), frozenset())
+        with self.assertRaisesRegex(ValueError, "are written"):
+            helion_cute._assume_disjoint(new, frozenset({1, 4}), frozenset({4}))
 
     def test_cute_alignment_requires_known_storage_and_concrete_offset(self) -> None:
         aten = torch.ops.aten
@@ -1102,78 +1009,6 @@ class HelionCuteContractTest(unittest.TestCase):
                     ),
                 )
 
-    def test_cute_host_view_does_not_inherit_sample_pointer_alignment(self) -> None:
-        example = helion_cute._example_like(
-            torch.empty(8, dtype=torch.float32), aligned=False
-        )
-
-        def entrypoint(x, _launcher):
-            _launcher(object(), (1,), x[1:], x[1:].clone(), block=(1,))
-
-        captured = helion_cute._capture_launch(entrypoint, "_launcher", (example,))
-        alias, fresh = captured.tensors
-        self.assertEqual(alias.data_ptr() % 8, 0)
-        capped = helion_cute._cap_input_alias_alignment(
-            captured,
-            (example,),
-            {StorageWeakRef(example.untyped_storage()): 0},
-            frozenset(),
-        )
-        self.assertEqual(capped.alignment_caps, (4, None))
-        self.assertIs(capped.tensors[0], alias)
-        self.assertIs(capped.tensors[1], fresh)
-
-        @dataclass(frozen=True)
-        class Fact:
-            alignment: int
-
-        @dataclass(frozen=True)
-        class Signature:
-            entries: tuple[Fact, ...]
-
-        def build(kernel, tensors, grid, *, signature):
-            self.assertEqual(signature.entries, (Fact(4), Fact(16)))
-            self.assertIs(tensors[0], alias)
-            schema = tuple(
-                ("tensor", "torch.float32", 1, (7,), (1,), fact.alignment)
-                for fact in signature.entries
-            )
-            return SimpleNamespace(owned_tensors=[], schema=schema, launch_args=())
-
-        launcher = SimpleNamespace(
-            _cute_stage_under_aligned_operands=mock.Mock(return_value=None),
-            _cute_staged_plan_operands=mock.Mock(return_value=()),
-            _cute_arg_signature=mock.Mock(return_value=Signature((Fact(8), Fact(16)))),
-            _build_cute_schema_and_args=build,
-        )
-        arg_signature = SimpleNamespace(
-            schema_pointer_alignment=lambda entry: entry[-1]
-        )
-        with mock.patch.object(
-            helion_cute,
-            "_cute_launcher_modules",
-            return_value=(launcher, arg_signature, None, None),
-        ):
-            with self.assertRaisesRegex(NotImplementedError, "unexpected launch ABI"):
-                helion_cute._compile_and_export(capped, "probe", Path("."))
-            launcher._cute_staged_plan_operands.return_value = ((0, False),)
-            with self.assertRaisesRegex(NotImplementedError, "under-aligned operands"):
-                helion_cute._compile_and_export(capped, "probe", Path("."))
-
-    def test_example_like_offsets(self) -> None:
-        # Aligned arguments are compiled at their allocation; everything
-        # else gets an example one element into its storage, so only
-        # element alignment is assumed. LowerHelionPass keeps root
-        # operands whose offset is not 16-byte aligned out of the aligned
-        # set, so a view parameter takes the second branch.
-        tensor = torch.empty(257)
-        self.assertEqual(
-            helion_cute._example_like(tensor, aligned=True).storage_offset(), 0
-        )
-        self.assertEqual(
-            helion_cute._example_like(tensor, aligned=False).storage_offset(), 1
-        )
-
     def test_link_exported_launches_clears_and_remembers(self) -> None:
         helion_cute.begin_program()
         helion_cute._STATE.program_launches()["p"] = helion_cute._ExportedLaunch(
@@ -1248,96 +1083,117 @@ class HelionCuteContractTest(unittest.TestCase):
         finally:
             helion_cute.begin_program()
 
-    def test_compile_and_export_rejections(self) -> None:
-        tensor = torch.zeros(2)
-        captured = helion_cute._CapturedLaunch(
-            cute_kernel=object(),
-            grid=(1, 1, 1),
-            block=(1, 1, 1),
-            compile_options=None,
-            tensors=(tensor,),
-        )
+    def test_shim_passes_each_tensor_to_the_launcher(self) -> None:
+        # Link the rendered shim with a stub of Helion's checked launcher and
+        # stub AOTI accessors, and call it: it passes each AtenTensorHandle's
+        # pointer, dtype, rank, sizes and strides, in order, and the stream, and
+        # returns the launcher's status.
+        import ctypes
 
-        def fake_modules(build_result, stage=False):
-            launcher = SimpleNamespace(
-                _cute_stage_under_aligned_operands=lambda k, t: stage,
-                _build_cute_schema_and_args=lambda k, t, g: build_result,
+        from torch._inductor.cpp_builder import get_cpp_compiler
+        from torch.utils.cpp_extension import CUDA_HOME
+
+        if CUDA_HOME is None:
+            self.skipTest("no CUDA toolkit to build the rendered shim")
+        shim = helion_cute._SHIM_TEMPLATE.format(
+            prefix="helion_cute_x",
+            shim="aoti_torch_cuda_helion_cute_x",
+            parameters="AtenTensorHandle t0, AtenTensorHandle t1",
+            count=2,
+            handles="t0, t1",
+        )
+        launcher = (
+            "#pragma once\n#include <cstddef>\n#include <cstdint>\n"
+            "#include <cstdio>\n#include <cuda_runtime.h>\n"
+            "struct helion_cute_tensor { void* data; int32_t dtype;"
+            " int64_t rank; const int64_t* sizes; const int64_t* strides; };\n"
+            'extern "C" int32_t helion_cute_x_launch(const helion_cute_tensor*,'
+            " int32_t, cudaStream_t, char*, size_t);\n"
+        )
+        stub = (
+            '#include "helion_cute_x_launch.h"\n'
+            "#include <cstring>\n"
+            'extern "C" {\n'
+            "int64_t seen[2][5]; int32_t seen_count = 0; int32_t status = 0;\n"
+            "int32_t helion_cute_x_launch(const helion_cute_tensor* t, int32_t n,"
+            " cudaStream_t, char* error, size_t size) {\n"
+            "  seen_count = n;\n"
+            "  for (int i = 0; i < n; ++i) {\n"
+            "    seen[i][0] = reinterpret_cast<int64_t>(t[i].data);\n"
+            "    seen[i][1] = t[i].dtype; seen[i][2] = t[i].rank;\n"
+            "    seen[i][3] = t[i].sizes[0]; seen[i][4] = t[i].strides[0];\n"
+            "  }\n"
+            '  if (status != 0) snprintf(error, size, "refused");\n'
+            "  return status;\n"
+            "}\n"
+            "struct FakeTensor { void* ptr; int32_t dtype; int64_t rank;"
+            " int64_t sizes[4]; int64_t strides[4]; };\n"
+            "int32_t aoti_torch_get_data_ptr(FakeTensor* t, void** out)"
+            " { *out = t->ptr; return 0; }\n"
+            "int32_t aoti_torch_get_dtype(FakeTensor* t, int32_t* out)"
+            " { *out = t->dtype; return 0; }\n"
+            "int32_t aoti_torch_get_dim(FakeTensor* t, int64_t* out)"
+            " { *out = t->rank; return 0; }\n"
+            "int32_t aoti_torch_get_sizes(FakeTensor* t, int64_t** out)"
+            " { *out = t->sizes; return 0; }\n"
+            "int32_t aoti_torch_get_strides(FakeTensor* t, int64_t** out)"
+            " { *out = t->strides; return 0; }\n"
+            "int32_t aoti_torch_get_device_index(FakeTensor*, int32_t* out)"
+            " { *out = 0; return 0; }\n"
+            "int32_t aoti_torch_get_current_cuda_stream(int32_t, void** out)"
+            " { *out = nullptr; return 0; }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "helion_cute_x_launch.h").write_text(launcher)
+            (root / "shim.cpp").write_text(shim)
+            (root / "stub.cpp").write_text(stub)
+            library = root / "libshim.so"
+            subprocess.run(
+                [
+                    get_cpp_compiler(),
+                    "-shared",
+                    "-fPIC",
+                    "-O2",
+                    "-std=c++17",
+                    f"-I{root}",
+                    f"-I{CUDA_HOME}/include",
+                    str(root / "shim.cpp"),
+                    str(root / "stub.cpp"),
+                    # The test process already exports the real aoti_torch_*
+                    # symbols; bind the shim to its stubs.
+                    "-Wl,-Bsymbolic",
+                    "-o",
+                    str(library),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
             )
-            arg_signature = SimpleNamespace(schema_pointer_alignment=lambda entry: 16)
-            return launcher, arg_signature, object(), object()
+            lib = ctypes.CDLL(str(library))
+            launch = lib.aoti_torch_cuda_helion_cute_x
+            launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            launch.restype = ctypes.c_int32
 
-        valid = SimpleNamespace(
-            schema=(("tensor", 0, 0, 0, 0),),
-            owned_tensors=[],
-            launch_args=(tensor, 1, 1, 1),
-        )
-        cases = (
-            (fake_modules(valid, stage=True), "under-aligned"),
-            (
-                fake_modules(
-                    SimpleNamespace(
-                        schema=valid.schema,
-                        owned_tensors=[tensor],
-                        launch_args=valid.launch_args,
-                    )
-                ),
-                "workspace",
-            ),
-            (
-                fake_modules(
-                    SimpleNamespace(
-                        schema=(("scalar", 0, 0, 0, 0),),
-                        owned_tensors=[],
-                        launch_args=valid.launch_args,
-                    )
-                ),
-                "static tensor arguments only",
-            ),
-            (
-                fake_modules(
-                    SimpleNamespace(
-                        schema=(("tensor", 0, 0, 0),),
-                        owned_tensors=[],
-                        launch_args=valid.launch_args,
-                    )
-                ),
-                "static tensor arguments only",
-            ),
-            (
-                fake_modules(
-                    SimpleNamespace(
-                        schema=valid.schema,
-                        owned_tensors=[],
-                        launch_args=(tensor,),
-                    )
-                ),
-                "unexpected launch ABI",
-            ),
-        )
-        for modules, message in cases:
-            with self.subTest(message=message):
-                with mock.patch.object(
-                    helion_cute, "_cute_launcher_modules", return_value=modules
-                ):
-                    with tempfile.TemporaryDirectory() as directory:
-                        with self.assertRaisesRegex(NotImplementedError, message):
-                            helion_cute._compile_and_export(
-                                captured, "probe", Path(directory)
-                            )
+            class Fake(ctypes.Structure):
+                _fields_ = [
+                    ("ptr", ctypes.c_void_p),
+                    ("dtype", ctypes.c_int32),
+                    ("rank", ctypes.c_int64),
+                    ("sizes", ctypes.c_int64 * 4),
+                    ("strides", ctypes.c_int64 * 4),
+                ]
 
-    def test_error_check_macro_guard(self) -> None:
-        helion_cute._check_error_check_macro(
-            "#ifndef CUTE_DSL_CUDA_ERROR_CHECK\n"
-            "#define CUTE_DSL_CUDA_ERROR_CHECK(err) (void)(err)\n"
-            "#endif\n"
-            "CUTE_DSL_CUDA_ERROR_CHECK(load());\n"
-        )
-        with self.assertRaisesRegex(NotImplementedError, "never uses"):
-            helion_cute._check_error_check_macro("int placeholder;\n")
-        with self.assertRaisesRegex(NotImplementedError, "#ifndef guard"):
-            helion_cute._check_error_check_macro(
-                "#define CUTE_DSL_CUDA_ERROR_CHECK(err) (void)(err)\n"
-                "CUTE_DSL_CUDA_ERROR_CHECK(load());\n"
+            first = Fake(4096, 15, 2, (8, 64, 0, 0), (64, 1, 0, 0))
+            second = Fake(8192, 1, 1, (5, 0, 0, 0), (1, 0, 0, 0))
+            self.assertEqual(launch(ctypes.byref(first), ctypes.byref(second), None), 0)
+            seen = (ctypes.c_int64 * 10).in_dll(lib, "seen")
+            self.assertEqual(ctypes.c_int32.in_dll(lib, "seen_count").value, 2)
+            self.assertEqual(list(seen), [4096, 15, 2, 8, 64, 8192, 1, 1, 5, 1])
+            ctypes.c_int32.in_dll(lib, "status").value = -1
+            self.assertEqual(
+                launch(ctypes.byref(first), ctypes.byref(second), None), -1
             )
 
     def test_register_op_supports_more_than_26_arguments(self) -> None:
@@ -1346,6 +1202,84 @@ class HelionCuteContractTest(unittest.TestCase):
         )
         self.assertEqual(len(op._schema.arguments), 30)
         self.assertIn("a29!", str(op._schema))
+
+
+class _NamedTarget:
+    """A call_function target whose name is a Helion call's, for graphs
+    built without tracing a kernel."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.__name__ = name
+
+    def __call__(self, *args: object) -> None:
+        raise AssertionError("not run")
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class LoweringScheduleTest(unittest.TestCase):
+    """The order LowerHelionPass lowers a program's Helion calls in."""
+
+    def _program(
+        self, feed: bool
+    ) -> tuple[torch.fx.GraphModule, dict[str, torch.fx.Node]]:
+        # root: call h1, a cond whose true branch calls ht, then call h2 on
+        # the cond's output (feed) or on the input; the false branch has no
+        # call.
+        hop = _NamedTarget(lower_helion.HELION_HOP_NAMES[0])
+        nodes: dict[str, torch.fx.Node] = {}
+        true_graph = Graph()
+        v = true_graph.placeholder("v")
+        nodes["ht"] = true_graph.call_function(hop, (v,))
+        true_graph.output((nodes["ht"],))
+        false_graph = Graph()
+        w = false_graph.placeholder("w")
+        false_graph.output((w,))
+        graph = Graph()
+        x = graph.placeholder("x")
+        nodes["h1"] = graph.call_function(hop, (x,))
+        branches = (graph.get_attr("true_graph_0"), graph.get_attr("false_graph_0"))
+        nodes["cond"] = graph.call_function(
+            torch.ops.higher_order.cond, (True, *branches, (nodes["h1"],))
+        )
+        out = graph.call_function(operator.getitem, (nodes["cond"], 0))
+        nodes["h2"] = graph.call_function(hop, (out if feed else x,))
+        graph.output((nodes["h2"], out))
+        holder = torch.nn.Module()
+        holder.true_graph_0 = torch.fx.GraphModule(torch.nn.Module(), true_graph)
+        holder.false_graph_0 = torch.fx.GraphModule(torch.nn.Module(), false_graph)
+        return torch.fx.GraphModule(holder, graph), nodes
+
+    def _schedule(self, feed: bool, reasons_of: dict[str, str]) -> list[str]:
+        root, nodes = self._program(feed)
+        names = {node: name for name, node in nodes.items()}
+        modules = [m for m in root.modules() if isinstance(m, torch.fx.GraphModule)]
+        reasons = {nodes[name]: reason for name, reason in reasons_of.items()}
+        return [
+            f"{step} {names[node]}"
+            for step, _, node in lower_helion._lowering_schedule(modules, reasons)
+        ]
+
+    def test_schedule_keeps_the_module_order_without_a_cond_to_resolve(
+        self,
+    ) -> None:
+        # Every module's calls in turn, root first, as the pass lowered them
+        # before: without a cond stale for its branch calls, and with one
+        # whose output reaches no Helion call.
+        before = ["lower h1", "lower h2", "lower ht"]
+        self.assertEqual(self._schedule(True, {}), before)
+        self.assertEqual(self._schedule(False, {}), before)
+        self.assertEqual(self._schedule(False, {"cond": "cond"}), before)
+
+    def test_schedule_lowers_branch_calls_before_the_calls_they_feed(
+        self,
+    ) -> None:
+        self.assertEqual(
+            self._schedule(True, {"cond": "cond"}),
+            ["lower h1", "lower ht", "resolve cond", "lower h2"],
+        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -1368,6 +1302,14 @@ class LowerHelionTest(unittest.TestCase):
             static_shapes=static_shapes,
             index_dtype=index_dtype,
         )(fn)
+
+    def _has_hop(self, program) -> bool:
+        return any(
+            str(node.target) in lower_helion.HELION_HOP_NAMES
+            for module in program.graph_module.modules()
+            if isinstance(module, torch.fx.GraphModule)
+            for node in module.graph.nodes
+        )
 
     def _has_launch(self, graph) -> bool:
         # A launch that writes its arguments may be functionalized into a node
@@ -1701,11 +1643,11 @@ class LowerHelionTest(unittest.TestCase):
         torch.testing.assert_close(program.module()(x), expected)
         torch.testing.assert_close(program.module()(-x), model(-x))
 
-    def test_rejects_kernel_reading_cond_output_of_branch_kernels(self) -> None:
+    def test_kernel_reading_cond_output_of_branch_kernels(self) -> None:
         # A cond whose branches call Helion produces its real output
-        # layout only when those calls are lowered, after parent-graph
-        # calls; a parent call reading the cond output is rejected
-        # instead of being specialized on the recorded layout.
+        # layout only when those calls are lowered: the walk lowers them
+        # when it reaches the cond, so the parent call reading the cond
+        # output is specialized on that layout.
         kernel = self._kernel(
             _add_2d, helion.Config(block_sizes=[16, 64]), static_shapes=True
         )
@@ -1722,9 +1664,136 @@ class LowerHelionTest(unittest.TestCase):
                 )
                 return kernel(a[:, :64], a[:, :64])
 
-        program = torch.export.export(Model(), (x,), strict=True)
-        with self.assertRaisesRegex(NotImplementedError, "branches call Helion"):
-            LowerHelionPass()(program)
+        model = Model()
+        program = torch.export.export(model, (x,), strict=True)
+        LowerHelionPass()(program)
+        self.assertFalse(self._has_hop(program))
+        torch.testing.assert_close(program.module()(x), model(x))
+        torch.testing.assert_close(program.module()(-x), model(-x))
+
+    def test_chained_conds_of_branch_kernels(self) -> None:
+        # The second cond's operands are computed from the first cond's
+        # output: its branch calls are specialized on their real layouts once
+        # the first cond is resolved, and so is the call after both.
+        kernel = self._kernel(
+            _add_2d, helion.Config(block_sizes=[16, 64]), static_shapes=True
+        )
+        x = torch.rand(64, 256, device="cuda") + 0.5
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                y = x * 1
+                a = torch.cond(
+                    x.sum() > 0,
+                    lambda v: kernel(v, v),
+                    lambda v: kernel(v.neg(), v.neg()),
+                    (y[:, :128],),
+                )
+                # two operands computed from a
+                b = torch.cond(
+                    x.sum() > 0,
+                    lambda u, w: kernel(u, w),
+                    lambda u, w: kernel(w, u),
+                    (a + 1, a * 2),
+                )
+                return kernel(b[:, :64], b[:, :64])
+
+        model = Model()
+        program = torch.export.export(model, (x,), strict=True)
+        LowerHelionPass()(program)
+        self.assertFalse(self._has_hop(program))
+        torch.testing.assert_close(program.module()(x), model(x))
+        torch.testing.assert_close(program.module()(-x), model(-x))
+
+    def test_cond_on_a_kernel_reading_a_cond_output(self) -> None:
+        # A Helion call reads the first cond's output and the second cond
+        # reads the call's: lowering the call marks the second cond stale
+        # again, still for its branch calls, so it is still resolved.
+        kernel = self._kernel(
+            _add_2d, helion.Config(block_sizes=[16, 64]), static_shapes=True
+        )
+        x = (torch.rand(256, 64, device="cuda") + 0.5).t()
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                y = x * 1
+                a = torch.cond(
+                    x.sum() > 0,
+                    lambda v: kernel(v, v),
+                    lambda v: kernel(v.neg(), v.neg()),
+                    (y[:, :128],),
+                )
+                b = kernel(a, a)
+                c = torch.cond(
+                    x.sum() > 0,
+                    lambda v: kernel(v, v),
+                    lambda v: kernel(v.neg(), v.neg()),
+                    (b,),
+                )
+                return kernel(c[:, :64], c[:, :64])
+
+        model = Model()
+        program = torch.export.export(model, (x,), strict=True)
+        LowerHelionPass()(program)
+        self.assertFalse(self._has_hop(program))
+        torch.testing.assert_close(program.module()(x), model(x))
+        torch.testing.assert_close(program.module()(-x), model(-x))
+
+    def test_nested_cond_of_branch_kernels_feeding_a_kernel(self) -> None:
+        # Helion runs only in the inner cond's branches; the outer cond's
+        # output, which a root call reads, is resolved after the inner one.
+        # (Row-major operands: the outer branches' outputs share a layout
+        # as recorded and as lowered.)
+        kernel = self._kernel(
+            _add_2d, helion.Config(block_sizes=[16, 64]), static_shapes=True
+        )
+        x = torch.rand(64, 256, device="cuda") + 0.5
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                y = x * 1
+
+                def outer_true(v):
+                    return torch.cond(
+                        v.sum() > 0,
+                        lambda u: kernel(u, u),
+                        lambda u: kernel(u.neg(), u.neg()),
+                        (v,),
+                    )
+
+                a = torch.cond(x.sum() > 0, outer_true, lambda v: v * 3, (y[:, :128],))
+                return kernel(a[:, :64], a[:, :64])
+
+        model = Model()
+        program = torch.export.export(model, (x,), strict=True)
+        LowerHelionPass()(program)
+        self.assertFalse(self._has_hop(program))
+        torch.testing.assert_close(program.module()(x), model(x))
+        torch.testing.assert_close(program.module()(-x), model(-x))
+
+    def test_cond_of_branch_kernels_feeding_a_kernel_export_and_cpp_runtime(
+        self,
+    ) -> None:
+        # Through to_edge and the view-copy rewrite: the views computed
+        # from the resolved cond carry the copies' fakes until they are
+        # replayed.
+        kernel = self._kernel(
+            _add_2d, helion.Config(block_sizes=[16, 64]), static_shapes=True
+        )
+        x = torch.rand(64, 256, device="cuda") + 0.5
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                y = x * 1
+                a = torch.cond(
+                    x.sum() > 0,
+                    lambda v: kernel(v, v),
+                    lambda v: kernel(v.neg(), v.neg()),
+                    (y[:, :128],),
+                )
+                return kernel(a[:, 32:96], a[:, 32:96])
+
+        self._export_and_run(Model(), x, x[:, 32:96] * 4)
 
     def test_data_dependent_downstream_reads_after_pass(self) -> None:
         # A data-dependent op downstream of a restored view is replayed
@@ -1943,6 +2012,62 @@ class LowerHelionTest(unittest.TestCase):
         model = Model()
         y = x * 2
         self._export_and_run(model, x, (y * 2, y @ model.weight), rtol=1e-3, atol=1e-3)
+
+    def test_export_after_a_capture_keeps_kernel_indices(self) -> None:
+        # In one process, a program traced before a capture and one traced
+        # after it: each Triton wrapper names its own kernel (no index is
+        # reused across the two exports), and both replay. The capture's strict
+        # export resets Dynamo, which reaches the no-op reset, on a PyTorch
+        # without pytorch/pytorch#209701; with it there is no reset to keep, and
+        # the indices hold either way.
+        import triton
+        import triton.language as tl
+        from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+        from torch.library import wrap_triton
+
+        @triton.jit
+        def add_one(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            values = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, values + 1, mask=mask)
+
+        @triton.jit
+        def times_two(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
+            offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+            mask = offsets < n
+            values = tl.load(x_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, values * 2, mask=mask)
+
+        def module(kernel):
+            class Model(torch.nn.Module):
+                def forward(self, x):
+                    out = torch.empty_like(x)
+                    grid = (triton.cdiv(x.numel(), 128),)
+                    wrap_triton(kernel)[grid](x, out, x.numel(), BLOCK=128)
+                    return out
+
+            return Model()
+
+        def kernels(program):
+            return [
+                kernel_side_table.get_kernel(node.kwargs["kernel_idx"])
+                for node in program.graph.nodes
+                if node.op == "call_function" and "kernel_idx" in node.kwargs
+            ]
+
+        x = torch.randn(300, device="cuda")
+        first = torch.export.export(module(add_one), (x,))
+        with lower_helion.keep_triton_side_tables():
+            linear = torch.nn.Linear(4, 4, device="cuda")
+            torch.export.export(
+                linear, (torch.randn(2, 4, device="cuda"),), strict=True
+            )
+        second = torch.export.export(module(times_two), (x,))
+        self.assertEqual(kernels(first), [add_one])
+        self.assertEqual(kernels(second), [times_two])
+        torch.testing.assert_close(first.module()(x), x + 1)
+        torch.testing.assert_close(second.module()(x), x * 2)
 
     def test_two_kernels_export_and_cpp_runtime(self) -> None:
         add = self._kernel(_add, helion.Config(block_sizes=[256]), static_shapes=True)
@@ -2485,14 +2610,14 @@ class LowerHelionTest(unittest.TestCase):
                 JITFunction, "run", side_effect=AssertionError("unexpected launch")
             ),
             mock.patch.object(
-                helion_cute, "_capture_launch", wraps=helion_cute._capture_launch
-            ) as capture,
+                helion_cute, "export_cute_call", wraps=helion_cute.export_cute_call
+            ) as export_call,
         ):
             LowerHelionPass()(program)
-        # A CuTe launch never goes through JITFunction.run; capturing the
-        # launch (instead of calling the entrypoint with Helion's launcher)
-        # is what proves the pass did not launch it either.
-        self.assertEqual(capture.call_count, 1 if self.BACKEND == "cute" else 0)
+        # A CuTe launch never goes through JITFunction.run; Helion's export
+        # records the launch instead of making it, which is what proves the
+        # pass did not launch it either.
+        self.assertEqual(export_call.call_count, 1 if self.BACKEND == "cute" else 0)
         program.validate()
         self.assertTrue(self._has_launch(program.graph))
         launches = [
