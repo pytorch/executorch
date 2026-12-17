@@ -12,17 +12,19 @@ leave the device: an exporter adds it as a method next to the forward methods
 and keeps the forward's logits output and the sampler's inputs device-resident
 (``PropagateDeviceConfig``), and the runtime copies back only ``[R]`` tokens.
 
-By default it mirrors the host sampler in ``extension/llm/sampler/sampler.cpp``
-row by row, so a runtime may use either:
+Each row samples softmax(logits / temperature):
 
 - temperature 0 is exact argmax of the raw logits;
-- otherwise softmax(logits / temperature), then top-k when 0 < k < vocab,
-  else top-p when 0 < p < 1, else the full distribution;
-- top-k and top-p sample in descending-probability order, keeping the tokens
-  up to and including the one where the cumulative probability first exceeds
-  p; the full distribution samples in token order;
-- the uniform ``coin`` is an input, so the runtime draws it from the
-  sequence's own seeded generator and a seed reproduces the generation.
+- without top-k or top-p, the token is the Gumbel-max sample of
+  ``logits / temperature`` under noise keyed by the row's seed, the position
+  it samples and the token (:func:`gumbel_noise`), so a seed reproduces the
+  generation however its requests are batched, with no vocabulary sort;
+- with top-k (0 < k < vocab) or else top-p (0 < p < 1), the row samples the
+  kept prefix of the descending-probability order, keeping the tokens up to
+  and including the one where the cumulative probability first exceeds p, as
+  the host sampler in ``extension/llm/sampler/sampler.cpp`` does, with the
+  uniform ``coin`` the runtime draws from the sequence's seeded generator.
+  Only a step with such a row sorts the vocabulary.
 
 With ``top_k_then_top_p`` a row that sets both applies both: top-k first,
 then top-p over the renormalized top-k distribution, keeping each token whose
@@ -36,9 +38,9 @@ instead can change the tokens top-p keeps; top-k keeps the same tokens at
 every positive temperature.
 
 ``params`` packs each row's policy as float32 ``[temperature, top_p, top_k,
-coin]`` so a step uploads one small tensor. Ties between equal probabilities
-break toward the lower token id (stable sort), which the host's
-``std::partial_sort`` does not specify.
+coin]`` and ``keys`` its int64 ``[seed, position]``, so a step uploads two
+small tensors. Ties between equal probabilities break toward the lower token
+id (stable sort), which the host's ``std::partial_sort`` does not specify.
 """
 
 from __future__ import annotations
@@ -56,6 +58,72 @@ PARAM_COIN = 3
 NUM_PARAMS = 4
 
 
+_MASK32 = 0xFFFFFFFF
+
+
+def _mul32(value: torch.Tensor, factor: int) -> torch.Tensor:
+    """``value * factor`` modulo 2**32, with no int64 intermediate overflow."""
+    low = (value & 0xFFFF) * factor
+    high = ((value >> 16) * factor) & 0xFFFF
+    return (low + (high << 16)) & _MASK32
+
+
+def _mix32(value: torch.Tensor) -> torch.Tensor:
+    """MurmurHash3's 32-bit finalizer."""
+    value = value ^ (value >> 16)
+    value = _mul32(value, 0x85EBCA6B)
+    value = value ^ (value >> 13)
+    value = _mul32(value, 0xC2B2AE35)
+    return value ^ (value >> 16)
+
+
+def gumbel_noise(
+    seed: torch.Tensor, position: torch.Tensor, token: torch.Tensor
+) -> torch.Tensor:
+    """Standard Gumbel noise keyed by a session seed, absolute position and token.
+
+    The int64 arguments broadcast together; ``seed`` carries the session's
+    64-bit seed bit for bit. Two lanes each mix the position with a different
+    combination of the seed halves, so seeds sharing a half get neither equal
+    nor XOR-shifted rows. A row is a bijection of the token.
+    """
+    key = _mix32(seed & _MASK32)
+    low = _mix32(key ^ (position & _MASK32))
+    high = _mix32(
+        (
+            _mix32(_mix32(((seed >> 32) & _MASK32) ^ 0x9E3779B9) ^ (position & _MASK32))
+            + key
+        )
+        & _MASK32
+    )
+    bits = _mix32((_mix32(low ^ token) + high) & _MASK32)
+    # u = (bits + 0.5) / 2**32 lies strictly inside (0, 1). Upper-half draws
+    # take log1p of the exact complement, so -log(u) stays accurate near 1.
+    scale = 2.0**-32
+    lower = -torch.log((bits.float() + 0.5) * scale)
+    upper = -torch.log1p((((1 << 32) - bits).float() - 0.5) * -scale)
+    return -torch.log(torch.where(bits < (1 << 31), lower, upper))
+
+
+def gumbel_scores(
+    scores: torch.Tensor, temperature: torch.Tensor, noise: torch.Tensor
+) -> torch.Tensor:
+    """Scores whose last-axis argmax samples softmax(scores / T).
+
+    One graph serves every temperature: a zero temperature returns the scores
+    unchanged, so the argmax is greedy, and positive temperatures below 1e-6
+    count as 1e-6. Centering before dividing keeps the noise visible at tiny
+    temperatures and finite at huge ones.
+    """
+    scores = scores.float()
+    sampled = temperature > 0.0
+    safe = torch.where(
+        sampled, temperature.clamp(min=1e-6), torch.ones_like(temperature)
+    )
+    centered = scores - scores.amax(dim=-1, keepdim=True)
+    return torch.where(sampled, centered / safe + noise, scores)
+
+
 def argmax_last_dim(values: torch.Tensor) -> torch.Tensor:
     """``values.argmax(dim=-1, keepdim=True)`` as two reductions.
 
@@ -71,7 +139,7 @@ def argmax_last_dim(values: torch.Tensor) -> torch.Tensor:
     tile_max, tile_arg = padded.unflatten(-1, (tiles, tile)).max(dim=-1)
     best_tile = tile_max.argmax(dim=-1, keepdim=True)
     # A masked sum, not `gather`: Inductor guards an indirect load with a
-    # device-side assert, whose first launch stalls the method's first call.
+    # device-side assert, whose first launch stalls the first prefill.
     tile_ids = torch.arange(tiles, device=values.device)
     offset = torch.where(tile_ids == best_tile, tile_arg, 0).sum(dim=-1, keepdim=True)
     return best_tile * tile + offset
@@ -80,8 +148,7 @@ def argmax_last_dim(values: torch.Tensor) -> torch.Tensor:
 def _argmax_tile(vocab: int) -> int:
     """The power of two at or above sqrt(vocab).
 
-    A single [R, V] argmax runs on one thread block per row, so a decode step
-    that samples one row reads the whole vocabulary on one SM. About sqrt(V)
+    A single [B, V] argmax runs on one thread block per row. About sqrt(V)
     tiles of about sqrt(V) entries give the first reduction enough thread blocks
     and leave the second one short, for any vocabulary; the split depends on V
     alone, and Inductor picks each reduction's launch configuration for the GPU.
@@ -91,14 +158,13 @@ def _argmax_tile(vocab: int) -> int:
 
 def _filter(
     logits: torch.Tensor, params: torch.Tensor, top_k_then_top_p: bool
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Returns the softmax, its descending order (probabilities and token
-    ids), the kept prefix of that order, and which rows truncate."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns the descending order of softmax(logits / T) (probabilities and
+    token ids), the kept prefix of that order, and which rows truncate."""
     vocab_size = logits.shape[-1]
     temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
     top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
     top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
-
     safe_temperature = torch.where(
         temperature > 0.0, temperature, torch.ones_like(temperature)
     )
@@ -131,29 +197,23 @@ def _filter(
             ranks < top_k,
             torch.where(use_top_p, (cumulative - sorted_probabilities) <= top_p, True),
         )
-    return (
-        probabilities,
-        sorted_probabilities,
-        sorted_indices,
-        kept,
-        (use_top_k | use_top_p).squeeze(-1),
-    )
+    return sorted_probabilities, sorted_indices, kept, use_top_k | use_top_p
 
 
-def sample_rows(
-    logits: torch.Tensor, params: torch.Tensor, *, top_k_then_top_p: bool = False
+def _truncated_sample(
+    logits: torch.Tensor,
+    params: torch.Tensor,
+    untruncated: torch.Tensor,
+    top_k_then_top_p: bool,
 ) -> torch.Tensor:
-    """Draws one token per row of ``logits`` ``[R, V]``; returns int64 ``[R]``."""
+    """Top-k and top-p rows sample the kept prefix of the sorted distribution."""
     vocab_size = logits.shape[-1]
-    logits = logits.float()
-    stochastic = params[:, PARAM_TEMPERATURE] > 0.0
+    temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
     coin = params[:, PARAM_COIN : PARAM_COIN + 1]
-    greedy = argmax_last_dim(logits).squeeze(-1)
-    probabilities, sorted_probabilities, sorted_indices, kept, truncates = _filter(
+    sorted_probabilities, sorted_indices, kept, truncates = _filter(
         logits, params, top_k_then_top_p
     )
     ranks = torch.arange(vocab_size, device=logits.device).unsqueeze(0)
-
     kept_probabilities = torch.where(
         kept, sorted_probabilities, torch.zeros_like(sorted_probabilities)
     )
@@ -162,7 +222,9 @@ def sample_rows(
     # First kept position whose cumulative mass passes coin * mass, else the
     # last kept one (rounding).
     passes = kept & (coin * kept_mass < kept_cumulative)
-    last_kept = torch.sum(kept, dim=-1, keepdim=True) - 1
+    last_kept = torch.where(kept, ranks, torch.zeros_like(ranks)).amax(
+        dim=-1, keepdim=True
+    )
     first_pass = torch.where(passes, ranks, torch.full_like(ranks, vocab_size)).amin(
         dim=-1, keepdim=True
     )
@@ -172,13 +234,52 @@ def sample_rows(
         min=0, max=vocab_size - 1
     )
     truncated = sorted_indices.gather(-1, sorted_choice).squeeze(-1)
+    filtered = (temperature > 0.0) & truncates
+    return torch.where(filtered.squeeze(-1), truncated, untruncated)
 
-    # The full distribution samples in token order, as the host does.
-    full_cumulative = torch.cumsum(probabilities, dim=-1)
-    full = torch.sum(full_cumulative <= coin, dim=-1).clamp(max=vocab_size - 1)
 
-    sampled = torch.where(truncates, truncated, full)
-    return torch.where(stochastic, sampled, greedy)
+def _untruncated_sample(
+    logits: torch.Tensor, params: torch.Tensor, untruncated: torch.Tensor
+) -> torch.Tensor:
+    return untruncated.clone()
+
+
+def sample_rows(
+    logits: torch.Tensor,
+    params: torch.Tensor,
+    keys: torch.Tensor,
+    *,
+    top_k_then_top_p: bool = False,
+) -> torch.Tensor:
+    """Draws one token per row of ``logits`` ``[R, V]``; returns int64 ``[R]``.
+
+    ``params`` is float32 ``[R, 4]`` and ``keys`` int64 ``[R, 2]``, as the
+    module docstring describes. The ``torch.cond`` predicate is read back to
+    the host, so the method cannot be captured in a CUDA graph.
+    """
+    vocab_size = logits.shape[-1]
+    logits = logits.float()
+    temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
+    top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
+    top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
+    tokens = torch.arange(vocab_size, device=logits.device)
+    noise = gumbel_noise(keys[:, :1], keys[:, 1:], tokens)
+    untruncated = argmax_last_dim(gumbel_scores(logits, temperature, noise)).squeeze(-1)
+    filtered = (temperature > 0.0) & (
+        ((top_k > 0.0) & (top_k < vocab_size)) | ((top_p > 0.0) & (top_p < 1.0))
+    )
+
+    def truncated_rows(
+        logits: torch.Tensor, params: torch.Tensor, untruncated: torch.Tensor
+    ) -> torch.Tensor:
+        return _truncated_sample(logits, params, untruncated, top_k_then_top_p)
+
+    return torch.cond(
+        filtered.any(),
+        truncated_rows,
+        _untruncated_sample,
+        (logits, params, untruncated),
+    )
 
 
 def sampling_probabilities(
@@ -188,13 +289,14 @@ def sampling_probabilities(
     top_k_then_top_p: bool = False,
     greedy: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """The ``[R, V]`` distribution ``sample_rows`` draws each row from: the
-    kept tokens renormalized, or one-hot argmax at temperature 0. A caller
-    that already has the ``[R]`` argmax tokens passes them as ``greedy``."""
+    """The ``[R, V]`` distribution a top-k or top-p row of ``sample_rows``
+    draws from, for every row: the kept tokens renormalized, or one-hot argmax
+    at temperature 0. A caller that already has the ``[R]`` argmax tokens
+    passes them as ``greedy``."""
     logits = logits.float()
     if greedy is None:
         greedy = argmax_last_dim(logits).squeeze(-1)
-    _, sorted_probabilities, sorted_indices, kept, _ = _filter(
+    sorted_probabilities, sorted_indices, kept, _ = _filter(
         logits, params, top_k_then_top_p
     )
     kept_probabilities = torch.where(
@@ -214,14 +316,18 @@ def sampling_probabilities(
 
 
 class BatchSampler(nn.Module):
-    """``(logits [R, V], params [R, 4] float32) -> tokens [R] int64``."""
+    """``(logits [R, V], params [R, 4] float32, keys [R, 2] int64) -> [R] int64``."""
 
     def __init__(self, top_k_then_top_p: bool = False) -> None:
         super().__init__()
         self.top_k_then_top_p = top_k_then_top_p
 
-    def forward(self, logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
-        return sample_rows(logits, params, top_k_then_top_p=self.top_k_then_top_p)
+    def forward(
+        self, logits: torch.Tensor, params: torch.Tensor, keys: torch.Tensor
+    ) -> torch.Tensor:
+        return sample_rows(
+            logits, params, keys, top_k_then_top_p=self.top_k_then_top_p
+        )
 
 
 class BatchArgmax(nn.Module):

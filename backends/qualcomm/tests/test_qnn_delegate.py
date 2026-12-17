@@ -3468,6 +3468,60 @@ class TestQNNQuantizedOperator(TestQNN):
                 )
                 self.lower_module_and_test_output(qdq_module, sample_input)
 
+    @staticmethod
+    def _int8_weight_ranges(graph_module):
+        # (quant_min, quant_max) of every int8 per-channel weight dequantize.
+        return {
+            (n.args[4], n.args[5])
+            for n in graph_module.graph.nodes
+            if n.target == torch.ops.quantized_decomposed.dequantize_per_channel.default
+            and n.args[6] == torch.int8
+        }
+
+    @unittest.skipIf(
+        is_qnn_sdk_version_less_than("2.41"),
+        "UT pass after QNN 2.41.",
+    )
+    def test_qnn_backend_16a2w_conv2d_qat(self):
+        modules = [Conv2dSingle(), Conv2dSingle(bias=False)]  # noqa: F405
+        torch.manual_seed(8)
+        sample_input = (torch.randn([1, 1, 3, 3]),)
+        for i, module in enumerate(modules):
+            with self.subTest(i=i):
+                prepared = self.get_prepared_qat_module(
+                    module,
+                    sample_input,
+                    is_conv_per_channel=True,
+                    quant_dtype=QuantDtype.use_16a2w,
+                )
+                converted = self.get_converted_sgd_trained_module(
+                    module, prepared, sample_input
+                )
+                self.assertEqual(self._int8_weight_ranges(converted), {(-2, 1)})
+                self.lower_module_and_test_output(converted, sample_input)
+
+    @unittest.skipIf(
+        is_qnn_sdk_version_less_than("2.41"),
+        "UT pass after QNN 2.41.",
+    )
+    def test_qnn_backend_16a2w_linear_qat(self):
+        torch.manual_seed(8)
+        sample_input = (torch.randn([3, 512]),)
+        for i, use_bias in enumerate([False, True]):
+            with self.subTest(i=i):
+                module = Linear(use_bias=use_bias)  # noqa: F405
+                prepared = self.get_prepared_qat_module(
+                    module,
+                    sample_input,
+                    is_linear_per_channel=True,
+                    quant_dtype=QuantDtype.use_16a2w,
+                )
+                converted = self.get_converted_sgd_trained_module(
+                    module, prepared, sample_input
+                )
+                self.assertEqual(self._int8_weight_ranges(converted), {(-2, 1)})
+                self.lower_module_and_test_output(converted, sample_input)
+
     def test_qnn_backend_16a4w_conv2d(self):
         modules = [Conv2dSingle(), Conv2dSingle(bias=False)]  # noqa: F405
         sample_input = (torch.randn([1, 1, 3, 3]),)
