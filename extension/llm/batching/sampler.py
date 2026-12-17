@@ -26,6 +26,17 @@ Each row samples softmax(logits / temperature):
   uniform ``coin`` the runtime draws from the sequence's seeded generator.
   Only a step with such a row sorts the vocabulary.
 
+With ``top_k_then_top_p`` a row that sets both applies both: top-k first,
+then top-p over the renormalized top-k distribution, keeping each token whose
+preceding mass is still below p times the kept mass (the smallest prefix
+reaching p). A row that sets only top-k samples as by default. A row that sets
+only top-p takes the same exclusive cutoff, so it can differ from the default
+where the preceding mass lands on p or within float32 rounding of it.
+
+Both modes apply the temperature before the cuts. Applying it after the cuts
+instead can change the tokens top-p keeps; top-k keeps the same tokens at
+every positive temperature.
+
 ``params`` packs each row's policy as float32 ``[temperature, top_p, top_k,
 coin]`` and ``keys`` its int64 ``[seed, position]``, so a step uploads two
 small tensors. Ties between equal probabilities break toward the lower token
@@ -145,15 +156,15 @@ def _argmax_tile(vocab: int) -> int:
     return 1 << math.isqrt(max(vocab - 1, 0)).bit_length()
 
 
-def _truncated_sample(
-    logits: torch.Tensor, params: torch.Tensor, untruncated: torch.Tensor
-) -> torch.Tensor:
-    """Top-k and top-p rows sample the kept prefix of the sorted distribution."""
+def _filter(
+    logits: torch.Tensor, params: torch.Tensor, top_k_then_top_p: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns the descending order of softmax(logits / T) (probabilities and
+    token ids), the kept prefix of that order, and which rows truncate."""
     vocab_size = logits.shape[-1]
     temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
     top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
     top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
-    coin = params[:, PARAM_COIN : PARAM_COIN + 1]
     safe_temperature = torch.where(
         temperature > 0.0, temperature, torch.ones_like(temperature)
     )
@@ -162,26 +173,58 @@ def _truncated_sample(
         probabilities, dim=-1, descending=True, stable=True
     )
     ranks = torch.arange(vocab_size, device=logits.device).unsqueeze(0)
-    cumulative = torch.cumsum(sorted_probabilities, dim=-1)
 
     use_top_k = (top_k > 0.0) & (top_k < vocab_size)
-    use_top_p = ~use_top_k & (top_p > 0.0) & (top_p < 1.0)
-    # The kept prefix of the sorted distribution: k tokens for top-k; for
-    # top-p, every token whose preceding mass has not yet exceeded p.
-    kept = torch.where(
-        use_top_k,
-        ranks < top_k,
-        torch.where(use_top_p, (cumulative - sorted_probabilities) <= top_p, True),
+    top_p_in_range = (top_p > 0.0) & (top_p < 1.0)
+    if top_k_then_top_p:
+        use_top_p = top_p_in_range
+        in_top_k = ~use_top_k | (ranks < top_k)
+        top_k_probabilities = torch.where(
+            in_top_k, sorted_probabilities, torch.zeros_like(sorted_probabilities)
+        )
+        top_k_cumulative = torch.cumsum(top_k_probabilities, dim=-1)
+        in_nucleus = (
+            top_k_cumulative - top_k_probabilities
+        ) < top_p * top_k_cumulative[:, -1:]
+        kept = in_top_k & (~use_top_p | in_nucleus)
+    else:
+        use_top_p = ~use_top_k & top_p_in_range
+        cumulative = torch.cumsum(sorted_probabilities, dim=-1)
+        # The kept prefix of the sorted distribution: k tokens for top-k; for
+        # top-p, every token whose preceding mass has not yet exceeded p.
+        kept = torch.where(
+            use_top_k,
+            ranks < top_k,
+            torch.where(use_top_p, (cumulative - sorted_probabilities) <= top_p, True),
+        )
+    return sorted_probabilities, sorted_indices, kept, use_top_k | use_top_p
+
+
+def _truncated_sample(
+    logits: torch.Tensor,
+    params: torch.Tensor,
+    untruncated: torch.Tensor,
+    top_k_then_top_p: bool,
+) -> torch.Tensor:
+    """Top-k and top-p rows sample the kept prefix of the sorted distribution."""
+    vocab_size = logits.shape[-1]
+    temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
+    coin = params[:, PARAM_COIN : PARAM_COIN + 1]
+    sorted_probabilities, sorted_indices, kept, truncates = _filter(
+        logits, params, top_k_then_top_p
     )
+    ranks = torch.arange(vocab_size, device=logits.device).unsqueeze(0)
     kept_probabilities = torch.where(
         kept, sorted_probabilities, torch.zeros_like(sorted_probabilities)
     )
     kept_cumulative = torch.cumsum(kept_probabilities, dim=-1)
     kept_mass = kept_cumulative[:, -1:]
     # First kept position whose cumulative mass passes coin * mass, else the
-    # last kept one (rounding).
+    # last kept one with mass (a coin of 1, or rounding).
     passes = kept & (coin * kept_mass < kept_cumulative)
-    last_kept = torch.sum(kept, dim=-1, keepdim=True) - 1
+    last_kept = torch.where(
+        kept & (sorted_probabilities > 0.0), ranks, torch.zeros_like(ranks)
+    ).amax(dim=-1, keepdim=True)
     first_pass = torch.where(passes, ranks, torch.full_like(ranks, vocab_size)).amin(
         dim=-1, keepdim=True
     )
@@ -191,7 +234,7 @@ def _truncated_sample(
         min=0, max=vocab_size - 1
     )
     truncated = sorted_indices.gather(-1, sorted_choice).squeeze(-1)
-    filtered = (temperature > 0.0) & (use_top_k | use_top_p)
+    filtered = (temperature > 0.0) & truncates
     return torch.where(filtered.squeeze(-1), truncated, untruncated)
 
 
@@ -202,7 +245,11 @@ def _untruncated_sample(
 
 
 def sample_rows(
-    logits: torch.Tensor, params: torch.Tensor, keys: torch.Tensor
+    logits: torch.Tensor,
+    params: torch.Tensor,
+    keys: torch.Tensor,
+    *,
+    top_k_then_top_p: bool = False,
 ) -> torch.Tensor:
     """Draws one token per row of ``logits`` ``[R, V]``; returns int64 ``[R]``.
 
@@ -221,21 +268,64 @@ def sample_rows(
     filtered = (temperature > 0.0) & (
         ((top_k > 0.0) & (top_k < vocab_size)) | ((top_p > 0.0) & (top_p < 1.0))
     )
+
+    def truncated_rows(
+        logits: torch.Tensor, params: torch.Tensor, untruncated: torch.Tensor
+    ) -> torch.Tensor:
+        return _truncated_sample(logits, params, untruncated, top_k_then_top_p)
+
     return torch.cond(
         filtered.any(),
-        _truncated_sample,
+        truncated_rows,
         _untruncated_sample,
         (logits, params, untruncated),
     )
 
 
+def sampling_probabilities(
+    logits: torch.Tensor,
+    params: torch.Tensor,
+    *,
+    top_k_then_top_p: bool = False,
+    greedy: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The ``[R, V]`` distribution a top-k or top-p row of ``sample_rows``
+    draws from, for every row: the kept tokens renormalized, or one-hot argmax
+    at temperature 0. A caller that already has the ``[R]`` argmax tokens
+    passes them as ``greedy``."""
+    logits = logits.float()
+    if greedy is None:
+        greedy = argmax_last_dim(logits).squeeze(-1)
+    sorted_probabilities, sorted_indices, kept, _ = _filter(
+        logits, params, top_k_then_top_p
+    )
+    kept_probabilities = torch.where(
+        kept, sorted_probabilities, torch.zeros_like(sorted_probabilities)
+    )
+    kept_probabilities = kept_probabilities / kept_probabilities.sum(
+        dim=-1, keepdim=True
+    )
+    probabilities = torch.zeros_like(kept_probabilities).scatter(
+        -1, sorted_indices, kept_probabilities
+    )
+    one_hot = torch.nn.functional.one_hot(greedy, num_classes=logits.shape[-1]).to(
+        probabilities.dtype
+    )
+    stochastic = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1] > 0.0
+    return torch.where(stochastic, probabilities, one_hot)
+
+
 class BatchSampler(nn.Module):
     """``(logits [R, V], params [R, 4] float32, keys [R, 2] int64) -> [R] int64``."""
+
+    def __init__(self, top_k_then_top_p: bool = False) -> None:
+        super().__init__()
+        self.top_k_then_top_p = top_k_then_top_p
 
     def forward(
         self, logits: torch.Tensor, params: torch.Tensor, keys: torch.Tensor
     ) -> torch.Tensor:
-        return sample_rows(logits, params, keys)
+        return sample_rows(logits, params, keys, top_k_then_top_p=self.top_k_then_top_p)
 
 
 class BatchArgmax(nn.Module):
