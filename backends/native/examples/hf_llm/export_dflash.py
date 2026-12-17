@@ -91,6 +91,7 @@ from executorch.exir._serialize._ptn import (
     SAFETENSORS_ENTRY,
 )
 from executorch.exir.native import (
+    accepts_annotations_version,
     Call,
     read_annotations,
     read_metadata,
@@ -262,7 +263,7 @@ def base_pairing(base_ptn: str, taps: list[str], width: int) -> dict[str, str]:
     llm = read_annotations(base_ptn).get("llm")
     if (
         not isinstance(llm, dict)
-        or llm.get("version") != LLM_VERSION
+        or not accepts_annotations_version(llm.get("version"), LLM_VERSION)
         or not isinstance(llm.get("methods"), dict)
     ):
         raise ValueError(f"{base_ptn} has no llm {LLM_VERSION} annotations")
