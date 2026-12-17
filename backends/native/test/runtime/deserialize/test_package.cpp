@@ -230,6 +230,25 @@ TEST(PackageTest, ReadsStringMetadata) {
   EXPECT_THROW(package.metadata_strings("mixed"), std::runtime_error);
 }
 
+// Booleans read back as written; nothing else converts to one.
+TEST(PackageTest, ReadsBooleanMetadata) {
+  const TempPackage file(
+      {},
+      {{kMetadataEntry,
+        R"({"vision.includes_projection":true,"off":false,"one":1,)"
+        R"("text":"true","list":[true]})"}});
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(package.metadata_bool("vision.includes_projection"), true);
+  EXPECT_EQ(package.metadata_bool("off"), false);
+  EXPECT_EQ(package.metadata_bool("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_bool("one"), std::runtime_error);
+  EXPECT_THROW(package.metadata_bool("text"), std::runtime_error);
+  EXPECT_THROW(package.metadata_bool("list"), std::runtime_error);
+  const TempPackage none;
+  EXPECT_EQ(Package::load(none.path()).metadata_bool("off"), std::nullopt);
+}
+
 TEST(PackageTest, RejectsMalformedMetadata) {
   for (const std::string metadata :
        {R"([1])",
