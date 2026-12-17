@@ -74,6 +74,11 @@ class GgmlKvPool {
 
   bool stores_f32() const;
 
+  // @lint-ignore CLANGTIDY clang-diagnostic-deprecated-declarations
+  const executorch::extension::llm::cache::CacheGeometry& geometry() const {
+    return geometry_;
+  }
+
   // Throws std::invalid_argument when attention with these engine options
   // could convert more of a packed layer to floats in one op than ggml's
   // conversion indexes (converts_packed_kv, kMaxQuantizedConversionElements).
