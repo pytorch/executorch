@@ -845,9 +845,11 @@ _BINARY_OPS: List[Tuple[List[Any], Any, str, bool]] = [
 def _float64_compare_lift(node_cls: Any, b: Any) -> Tuple[Any, torch.dtype]:
     """Pick how to lift b for an int compare that eager runs in float64.
 
-    This delegate has no float64. For an int, i > 0.5 is i > 0 and i >= 0.5 is
-    i >= 1, so an int64 b gives eager's answer. A whole b matches eager up to
-    2^53. Returns None for b when no int can equal it.
+    This delegate has no float64 and keeps float64 tensors off it, so a is an
+    int or bool tensor. For an int, i > 0.5 is i > 0 and i >= 0.5 is i >= 1,
+    so an int64 b gives eager's answer. A whole b matches eager up to 2^53.
+    Returns None for b, for == and != only, when no int can equal it. Returns
+    float64 for a b it cannot lift, which keeps the op on the CPU.
     """
     if not isinstance(b, float) or not math.isfinite(b):
         return b, torch.float64
@@ -863,8 +865,11 @@ def _float64_compare_lift(node_cls: Any, b: Any) -> Tuple[Any, torch.dtype]:
 def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
     """Create a handler for a binary op: (a, b) -> node_cls(a, b, out).
 
-    When lift_b is True, a scalar b is lifted to a 0-D tensor in eager's
-    promoted dtype, or in float32 to multiply or divide float16 or bfloat16.
+    When lift_b is True, a scalar b is lifted to a 0-D tensor in the dtype
+    eager computes in. For a float16 or bfloat16 multiply or divide that is
+    float32, and the result is rounded back once. For an int compare that
+    eager runs in float64, which this delegate does not have,
+    _float64_compare_lift picks an int64 b, a constant result, or the CPU.
     """
 
     def handler(P: MLXProgramBuilder, n: Node) -> Slot:
@@ -1040,10 +1045,10 @@ for _targets, _node_cls, _op_name, _max_args in _REDUCTION_OPS:
 def _emit_fill(P: MLXProgramBuilder, n: Node, v: Any, make_fill: Callable) -> Slot:
     """Fill the output of n with v, with make_fill(out, v) making the fill node.
 
-    A fill node holds v as a double. Of the dtypes MLX takes, only int64 holds
-    ints a double cannot. Such a fill fills zeros and adds the int as a
-    constant. For full, unlike a broadcast of the constant, FullNode checks the
-    size.
+    A fill node holds v as a double. Of the dtypes this delegate takes, only
+    int64 holds ints a double cannot. Such a fill fills zeros and adds the int
+    as a constant. For full, unlike a broadcast of the constant, FullNode checks
+    the size.
     """
     dtype = n.meta["val"].dtype
     out = P.make_or_get_slot(n)

@@ -468,7 +468,8 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
             torch.set_default_dtype(default)
         self.assertEqual((delegates, err), (1, 0))
 
-        # Under a float64 default they are float64, which MLX cannot hold.
+        # Under a float64 default they are float64, which this delegate cannot
+        # hold.
         class Add(nn.Module):
             def forward(self, i):
                 return i + torch.scalar_tensor(1.5) + torch.full((4,), 1.5)
