@@ -213,10 +213,8 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
         "the .ptn holds the weights; omit --data_path "
         "and --pos_embed_path");
   }
-  if (!config.native_vision_path.empty() &&
-      (config.use_dflash || config.max_vision_patches <= 0)) {
-    return refuse_dflash(
-        "Native vision requires a positive patch limit and does not support DFlash");
+  if (!config.native_vision_path.empty() && config.max_vision_patches <= 0) {
+    return refuse_dflash("Native vision requires a positive patch limit");
   }
   std::shared_ptr<NativeVisionBridge> vision;
   // A package without the method the executor serves, such as a draft, is
@@ -244,7 +242,7 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
     }
     if (!config.native_vision_path.empty()) {
       check_multimodal_base(package, program);
-      vision = std::make_shared<NativeVisionBridge>(
+      vision = NativeVisionBridge::create(
           config.native_vision_path,
           static_cast<size_t>(config.max_vision_patches));
       std::fprintf(
@@ -324,6 +322,9 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
     ET_ASSIGN_OR_RETURN(
         dflash,
         create_native_dflash(config, std::move(target), options.device));
+    if (vision) {
+      vision->set_decoder([spec = dflash.get()] { return spec->target(); });
+    }
     vocab = dflash->vocab_size();
     session_tokens = dflash->max_session_tokens();
     step_tokens = dflash->preferred_batch_tokens();
@@ -331,7 +332,7 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
   } else {
     ET_ASSIGN_OR_RETURN(plain, ptn::NativeExecutor::create(std::move(target)));
     if (vision) {
-      vision->set_decoder(*plain);
+      vision->set_decoder([decoder = plain.get()] { return decoder; });
     }
     vocab = plain->vocab_size();
     session_tokens = plain->max_session_tokens();

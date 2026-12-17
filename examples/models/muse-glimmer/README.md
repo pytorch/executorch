@@ -435,8 +435,8 @@ parts containing inline base64 JPEG or PNG data URLs. The batching server accept
 up to eight ordered images across each submitted conversation; use the complete
 history on follow-up turns. Remote image URLs and local image paths are not supported.
 
-For Native image serving (one image), export the base and the vision PTN from
-the same model (see the
+For Native image serving (one image, with or without DFlash), export the base
+and the vision PTN from the same model (see the
 [batching serving guide](BATCHING_SERVING.md#native) for both commands) and
 pass `--native-vision-ptn` to the batching launcher beside `--model-path`. The
 launcher reads both PTNs' metadata and refuses a pair whose recorded sources
@@ -445,6 +445,9 @@ differ: the Hub repository and revision, the SHA-256 of the exported
 does not record is not compared; a missing Hub source, as for a local model
 directory, is logged as a warning. The worker checks the vision PTN's
 contract and that its rows fit the base's `text_decoder`.
+With images, a DFlash draft must not tap `blk.0.inp`: in `text_decoder` it is
+the prompt's rows, an input rather than a value the base computes, so such a
+pair is refused at startup.
 
 The endpoint is `http://127.0.0.1:8000/v1/chat/completions`; the smoke request in
 [Serve](#serve) and the [Pi configuration](#use-from-pi) below work with this

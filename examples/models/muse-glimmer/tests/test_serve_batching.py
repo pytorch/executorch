@@ -230,6 +230,20 @@ def test_native_vision_warns_for_a_base_without_metadata(
     assert "the base PTN records no general.source.repo_url" in caplog.text
 
 
+def test_native_vision_pairs_with_dflash(arguments, vision_pair, tmp_path):
+    _, vision = vision_pair
+    draft = tmp_path / "draft.ptn"
+    draft.write_bytes(b"draft")
+    args = serve_batching._parse_args(
+        arguments
+        + ["--backend", "native", "--dflash", "--dflash-draft", str(draft)]
+        + ["--native-vision-ptn", str(vision)]
+    )
+    argv = serve_batching._worker_command(args)
+    assert "--dflash=true" in argv
+    assert f"--native_vision_ptn={vision}" in argv
+
+
 @pytest.mark.parametrize(
     "options,expected",
     [

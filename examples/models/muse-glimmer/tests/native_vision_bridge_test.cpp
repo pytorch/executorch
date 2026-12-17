@@ -30,8 +30,7 @@ TEST(NativeVisionBridge, RefusesATokenLayoutThatDoesNotHoldTheImage) {
   runtime::runtime_init();
   const std::string digest(64, 'a');
   const VisionFixture fixture;
-  const auto bridge =
-      std::make_shared<NativeVisionBridge>(fixture.write(digest), 8);
+  const auto bridge = NativeVisionBridge::create(fixture.write(digest), 8);
   constexpr int w = 56;
   constexpr int h = 28;
   const auto prepare = [&](std::vector<batching::Token> tokens,
@@ -57,7 +56,7 @@ TEST(NativeVisionBridge, OverlaysBothSidesOfTheEngineSliceBoundary) {
   const std::string digest(64, 'a');
   const VisionFixture fixture;
   const auto vision_path = fixture.write(digest);
-  auto bridge = std::make_shared<NativeVisionBridge>(vision_path, 8);
+  auto bridge = NativeVisionBridge::create(vision_path, 8);
   ptn::NativeExecutorConfig config{
       .model_path = path,
       .make_host = [] { return ptn::GgmlEngineHost::create(); },
@@ -70,7 +69,7 @@ TEST(NativeVisionBridge, OverlaysBothSidesOfTheEngineSliceBoundary) {
       .prepare_decoder_embeddings = true};
   auto actual = ptn::NativeExecutor::create(config);
   ASSERT_TRUE(actual.ok());
-  bridge->set_decoder(**actual);
+  bridge->set_decoder([decoder = actual->get()] { return decoder; });
   ASSERT_TRUE((*actual)->initialize());
   const size_t chunk = (*actual)->preferred_batch_tokens();
   ASSERT_GT(chunk, 2u);
