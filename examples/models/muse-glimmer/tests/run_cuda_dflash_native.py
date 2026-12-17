@@ -23,21 +23,11 @@ NEAR_TIE_VARIABLE = "ET_MUSE_DFLASH_NEAR_TIE_GAP"
 NEAR_TIE_GAP = "0.1"
 
 
-def native_fp4():
-    """Whether the GPU converts FP4 natively, as the NVFP4 kernels decide it
-    (``_has_native_fp4_conversion``)."""
-    import torch
-
-    return (
-        torch.cuda.is_available()
-        and torch.version.hip is None
-        and torch.cuda.get_device_capability()[0] >= 12
-    )
-
-
 def near_tie_gap():
-    """The NVFP4-target tests' near-tie allowance: off with native FP4."""
-    return None if native_fp4() else NEAR_TIE_GAP
+    """The NVFP4-target tests' near-tie allowance, on every GPU: decode-shaped
+    and multi-row target steps run different kernels, which accumulate in
+    different orders."""
+    return NEAR_TIE_GAP
 
 
 def runner_env(fixture, near_tie_gap):
@@ -82,14 +72,14 @@ class CudaDFlashNativeTest(unittest.TestCase):
                 self.assertIsNone(case.find("skipped"))
 
     def test_nvfp4_target(self):
-        """DFlash on an NVFP4 target commits the target-only tokens. Without
-        native FP4, decode-shaped and multi-row target steps run different
-        kernels, so a random tiny model's near-tie can flip over a long run:
-        there a sequence may leave the target-only tokens once, after matching
-        every earlier token, where the target-only run's own logit row ranks
-        the DFlash token second, less than NEAR_TIE_GAP standard deviations
-        below; the rest must match target-only decoding teacher-forced on the
-        DFlash tokens. With native FP4 the tokens must match exactly."""
+        """DFlash on an NVFP4 target commits the target-only tokens.
+        Decode-shaped and multi-row target steps run different kernels, which
+        accumulate in different orders, so a random tiny model's near-tie can
+        flip over a long run: a sequence may leave the target-only tokens
+        once, after matching every earlier token, where the target-only run's
+        own logit row ranks the DFlash token second, less than NEAR_TIE_GAP
+        standard deviations below; the rest must match target-only decoding
+        teacher-forced on the DFlash tokens."""
         self.run_cases([GREEDY, GROW_COMPACT], near_tie_gap())
 
     def test_nvfp4_target_nvfp4_kv(self):
@@ -142,24 +132,16 @@ class NearTieEnvironmentTest(unittest.TestCase):
         self.assertEqual(env[NEAR_TIE_VARIABLE], NEAR_TIE_GAP)
         self.assertEqual(env["ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR"], "fixture")
 
-    def test_native_fp4_follows_the_kernels(self):
-        import torch
-
-        for capability, hip, native in (
-            ((8, 0), None, False),
-            ((9, 0), None, False),
-            ((12, 0), None, True),
-            ((12, 1), None, True),
-            ((13, 0), None, True),
-            ((12, 0), "6.2", False),
-        ):
-            with (
-                self.subTest(capability=capability, hip=hip),
-                mock.patch.object(torch.cuda, "is_available", return_value=True),
-                mock.patch.object(
-                    torch.cuda, "get_device_capability", return_value=capability
-                ),
-                mock.patch.object(torch.version, "hip", hip),
-            ):
-                self.assertEqual(native_fp4(), native)
-                self.assertEqual(near_tie_gap(), None if native else NEAR_TIE_GAP)
+    def test_every_nvfp4_target_case_passes_the_allowance(self):
+        names = [
+            name
+            for name in unittest.TestLoader().getTestCaseNames(CudaDFlashNativeTest)
+            if name.startswith("test_nvfp4_target")
+        ]
+        self.assertTrue(names)
+        for name in names:
+            with self.subTest(name), mock.patch.object(
+                CudaDFlashNativeTest, "run_cases"
+            ) as run_cases:
+                CudaDFlashNativeTest(name).debug()
+                self.assertEqual(run_cases.call_args.args[1], NEAR_TIE_GAP)

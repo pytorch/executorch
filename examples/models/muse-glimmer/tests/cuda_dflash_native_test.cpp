@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -34,6 +35,8 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+
+#include <unistd.h>
 
 namespace llm = executorch::extension::llm;
 namespace b = llm::batching;
@@ -629,8 +632,7 @@ constexpr char kNVFP4TargetMarker[] = "nvfp4_target";
 
 // The near-tie allowance of expect_target_only_tokens: the value of
 // ET_MUSE_DFLASH_NEAR_TIE_GAP, which must lie in (0, kMaxNearTieGap], for an
-// NVFP4-target fixture on a GPU without native FP4 (compute capability below
-// 12, as the NVFP4 kernels test it). Elsewhere nullopt: the tokens must match.
+// NVFP4-target fixture. Elsewhere nullopt: the tokens must match.
 std::optional<double> near_tie_gap(const std::string& dir) {
   const char* value = std::getenv("ET_MUSE_DFLASH_NEAR_TIE_GAP");
   if (!value || !*value) {
@@ -644,13 +646,7 @@ std::optional<double> near_tie_gap(const std::string& dir) {
                   << " is not a number in (0, " << kMaxNearTieGap << "]";
     return std::nullopt;
   }
-  int device = 0;
-  int major = 0;
-  if (dir.empty() || !std::ifstream(dir + "/" + kNVFP4TargetMarker) ||
-      cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(
-          &major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-      major >= 12) {
+  if (dir.empty() || !std::ifstream(dir + "/" + kNVFP4TargetMarker)) {
     return std::nullopt;
   }
   return gap;
@@ -839,11 +835,12 @@ struct TargetOnlyReference {
 // ET_MUSE_DFLASH_NEAR_TIE_GAP=<g> (see near_tie_gap), a sequence may leave them
 // once, after matching every earlier token, where the target-only run's own
 // logit row there ranks the DFlash token second, less than g standard
-// deviations below its greedy token: without native FP4, decode-shaped and
-// multi-row target steps run different kernels, so such near-ties of a random
-// NVFP4 model can flip. The rest of that sequence must then equal target-only
-// greedy decoding teacher-forced on the DFlash tokens up to and including the
-// flip, which repeats the target-only run's forwards over the DFlash prefix.
+// deviations below its greedy token: decode-shaped and multi-row target steps
+// run different kernels, which accumulate in different orders on every GPU,
+// so such near-ties of a random NVFP4 model can flip. The rest of that sequence
+// must then equal target-only greedy decoding teacher-forced on the DFlash
+// tokens up to and including the flip, which repeats the target-only run's
+// forwards over the DFlash prefix.
 void expect_target_only_tokens(
     TargetOnlyReference* reference,
     const std::vector<Tokens>& actual,
@@ -924,6 +921,13 @@ TEST(CudaDFlashNearTie, AcceptsOnlyABoundedGapForAnNVFP4Fixture) {
   ASSERT_EQ(setenv(name, "0.1", 1), 0);
   EXPECT_EQ(near_tie_gap(""), std::nullopt);
   EXPECT_EQ(near_tie_gap("/nonexistent"), std::nullopt);
+  char marked[] = "/tmp/near_tie_XXXXXX";
+  ASSERT_NE(mkdtemp(marked), nullptr);
+  const auto marker = std::string(marked) + "/" + kNVFP4TargetMarker;
+  std::ofstream(marker).put('\n');
+  EXPECT_EQ(near_tie_gap(marked), 0.1);
+  std::remove(marker.c_str());
+  rmdir(marked);
   ASSERT_EQ(unsetenv(name), 0);
   EXPECT_EQ(near_tie_gap("/nonexistent"), std::nullopt);
   if (saved) {
