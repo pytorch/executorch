@@ -567,13 +567,13 @@ activations and the LM head BF16 activations. Like `mxfp8`, `mxfp8_prefill`
 needs an SM120 export GPU and fails before tracing on any other.
 
 Linears with NVFP4 or BF16 activations (`mxfp8_prefill` on its `bf16` path
-included) and 2..16 rows (static, or dynamic bounded by 16) take the small-M
+included) and 2..64 rows (static, or dynamic bounded by 64) take the small-M
 bucket kernels, except:
 - `mxfp8` weights, and `mxfp8_prefill` on its `mxfp8` path, which run the
   MXFP8 kernel at every M;
-- on SM120, linears with 2..4 rows, which keep the decode kernels, and
-  gate/up projections with NVFP4 activations and BF16 inputs above 4 rows,
-  which keep the fused native gate/up kernel;
+- on SM120, linears with NVFP4 activations above 16 rows, which keep the
+  native NVFP4 GEMM, and gate/up projections with NVFP4 activations and BF16
+  inputs above 4 rows, which keep the fused native gate/up kernel;
 - linears above 4 rows under `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32`, which keep
   the FP32-output prefill kernels.
 
