@@ -267,3 +267,28 @@ TEST_F(OpAdaptiveAvgPool2DOutTest, ThreeDimensional) {
   ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY)
 #undef TEST_ENTRY
 }
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpAdaptiveAvgPool2DOutTest, OutputSizeMustFitInSizesType) {
+  torch::executor::testing::TensorFactory<ScalarType::Float> tf;
+  executorch::aten::Tensor self = tf.ones({1, 1, 4, 4});
+  executorch::aten::Tensor out = tf.zeros({1, 1, 5, 5});
+
+  // 2^32 + 5 narrows to 5 in 32-bit SizesType, so out would resize to the
+  // shape it already has while the loops run the full int64 count. Either
+  // spatial dim can carry the wrapping value.
+  const int64_t wrapping = (int64_t{1} << 32) + 5;
+  for (const std::vector<int64_t>& output_size_vec :
+       {std::vector<int64_t>{wrapping, 5},
+        std::vector<int64_t>{5, wrapping}}) {
+    context_ = torch::executor::KernelRuntimeContext();
+    ET_EXPECT_KERNEL_FAILURE(
+        context_,
+        op_adaptive_avg_pool2d_out(
+            self,
+            executorch::aten::ArrayRef<int64_t>(
+                output_size_vec.data(), output_size_vec.size()),
+            out));
+  }
+}
+#endif // USE_ATEN_LIB

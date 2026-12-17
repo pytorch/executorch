@@ -82,8 +82,8 @@ Tensor& _adaptive_avg_pool2d_out(
     const size_t ndim = in.dim();
     const int64_t in_H = in.size(ndim - 2);
     const int64_t in_W = in.size(ndim - 1);
-    const int64_t out_H = output_size[0];
-    const int64_t out_W = output_size[1];
+    const int64_t out_H = out.size(ndim - 2);
+    const int64_t out_W = out.size(ndim - 1);
 
     const size_t channels = in.size(ndim - 3);
     const size_t batch_size = ndim == 4 ? in.size(0) : 1;
