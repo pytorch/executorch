@@ -331,6 +331,23 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   )
   # TODO: Enable once every case passes.
   set_tests_properties(native_ggml_sample_test PROPERTIES DISABLED TRUE)
+
+  # Runs one method of a PTN on input files; the image encoder tests run it as
+  # GGML_VISION_PTN_RUNNER.
+  add_executable(
+    native_ggml_ptn_runner
+    runtime/ptn_runner_main.cpp runtime/ggml/ggml_ptn_runner.cpp
+    ${EXECUTORCH_ROOT}/backends/native/runtime/engine/ggml/GgmlEngineFlags.cpp
+  )
+  target_link_libraries(
+    native_ggml_ptn_runner PRIVATE native_runtime native_package native_engine
+                                   native_ggml_engine ${_native_test_gflags}
+  )
+  target_compile_options(
+    native_ggml_ptn_runner
+    PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-fexceptions>
+  )
   # native_ggml_sample_test_act_quant lets ggml quantize the activations of
   # weight-only quantized linears, judged against golden-int8_act.
   # native_ggml_sample_test_no_linear judges the other ops without it, except
