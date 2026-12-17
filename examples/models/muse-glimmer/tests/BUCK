@@ -63,6 +63,20 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "sampling_test",
+    srcs = ["sampling_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:engine_sampling"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "categorical_sample_test",
+    srcs = ["categorical_sample_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:engine_sampling"],
+)
+
+fbcode_target(
     _kind = cpp_unittest,
     name = "cuda_dflash_executor_test",
     srcs = ["cuda_dflash_executor_test.cpp"],

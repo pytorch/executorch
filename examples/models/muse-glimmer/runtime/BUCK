@@ -128,6 +128,18 @@ _NATIVE_VARIANTS = [
 
 fbcode_target(
     _kind = runtime.cxx_library,
+    name = "engine_sampling",
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = [
+        "engine/dflash2_sampling.h",
+        "engine/sampling.h",
+    ],
+    visibility = ["PUBLIC"],
+    exported_deps = ["//executorch/extension/tensor:tensor"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
     name = "muse_glimmer_batching_preparation_native",
     srcs = [
         "embedding_materializer.cpp",
