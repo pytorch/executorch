@@ -8,6 +8,8 @@
 
 #include <executorch/examples/models/muse-glimmer/runtime/engine/dflash2_sampling.h>
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -483,7 +485,7 @@ bool test_dflash2_invalid_candidates() {
 
 } // namespace
 
-int main() {
+TEST(MuseGlimmerSamplingTest, AllCases) {
   const struct {
     const char* name;
     bool (*run)();
@@ -515,11 +517,6 @@ int main() {
   };
 
   for (const auto& test : tests) {
-    if (!test.run()) {
-      std::fprintf(stderr, "FAILED: %s\n", test.name);
-      return 1;
-    }
+    EXPECT_TRUE(test.run()) << test.name;
   }
-  std::printf("All sampling tests passed.\n");
-  return 0;
 }
