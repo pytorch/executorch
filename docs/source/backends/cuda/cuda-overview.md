@@ -228,9 +228,69 @@ kernels it also rejects launches with scalar arguments (other than a dynamic ker
 values it computes from `M`), workspace tensors, empty
 grids, and launches that stage (copy) under-aligned operands. The Helion it takes records
 each call's host-semantic fingerprint at export. CuTe kernels need Helion's ahead-of-time C export
-(`helion.experimental.cute_export`); without it a CuTe call is refused with an
+(`helion.experimental.cute_export`); without it a CuTe call, and the Helion attention swap below, are refused with an
 error naming it.
 
+#### Prefill attention on Helion's SM120 BF16-KV attention plan
+
+`CompileSpec("helion_attention_mode", ...)`, or the environment variable
+`EXECUTORCH_CUDA_HELION_ATTENTION_MODE` for programs without the spec (read only for a program with the off-graph KV
+cache's manifest compile spec, the only programs it serves), makes the CUDA backend's off-graph KV lowering
+(`LowerOffGraphKVPass`) emit prefill steps' attention as native Helion calls of Helion's SM120
+BF16-KV attention plan, which `LowerHelionPass` lowers: the batched-sequence decomposition hands each
+attention call's facts to the swap's emitter (`HelionPrefillAttention`) where it would emit
+`triton::sdpa_varlen`. `OFF`, the default (and an empty value), builds no emitter: the lowering is unchanged. `ON`
+swaps a dynamic prefill step's eligible calls in a program of one sequence: on the off-graph KV
+cache's own `seq_info` of a program lowered for `max_seqs` 1, 16 q heads per kv head at head
+dimension 128, causal attention with the per-query window, every storage row backed, a contiguous
+query, and a length T that is the program's runtime size, bounded and able to reach its layer kind's
+first row. Each becomes a `torch.cond` on T that runs the plan's runtime-length kernel (one launch
+per range of T, configs picked on an RTX 5090) from that row up and `sdpa_varlen` below. One
+export-time table, `ROUTES` in `helion_attention_swap.py`, sets those rows per layer kind: a sliding
+layer from 192 rows, and a global layer from 256 rows. The values come from a sweep on an RTX 5080
+(1 and 16 sequences, histories up to 32k, with and without decode rows); the table's comment lists
+what they have not been validated on, the RTX 5090 among them. A static step's calls keep
+`sdpa_varlen`: the static steps of the programs the swap serves are decode widths (`forward_{N}` up
+to 64 rows, DFlash's verify blocks). The kernel reads the first row of `seq_info`.
+The storage is BF16, or q4_gs32_zpf16 or NVFP4 on a global layer, whose history `triton::kv_scratch` first decodes into a BF16 scratch. The scratch holds the whole pool,
+so every history runs on the plan, when the pool fits `sdpa_varlen`'s own scratch rows (131,072 at 2
+kv heads of 128) or its BF16 K and V take at most 2 GiB: a 1M-token `max_seq_len` at 2 kv heads of
+128 takes 1 GiB. The export's capture of such a call allocates the scratch on the GPU too. A larger
+pool (past 2M tokens at 2 kv heads) keeps `sdpa_varlen`, decided at export and counted with the calls
+left by design, so no program allocates a scratch past that limit. The report logs its choice at INFO
+level. A sliding layer's q4_gs32_zpf16 or NVFP4 ring keeps `sdpa_varlen`. The rows of the scratch past the history are never written, and the plan
+never reads them: its loads zero-fill the keys past `kv_end`. The swap runs only when the export GPU
+is an SM120 part (compute capability 12.0) and the target is not Windows; elsewhere every call keeps
+`sdpa_varlen`, with an INFO line. It needs Helion's C export (above) and its BF16-KV attention plan with the launch that takes the query length at
+run time on the export GPU (the plan
+module's `PLAN_CAPABILITIES`); without them every call keeps `sdpa_varlen`, with a warning naming what is missing.
+
+With the mode on, the swap's finish pass (`FinishHelionPrefillAttentionPass`, after the lowering)
+reports, per layer, what the emitter chose, and one summary line; it logs a warning for each call
+kept on `sdpa_varlen` for a reason other than the plan's design, with its failing check (a
+`seq_info` whose declared dtype or shape is not `seq_info.py`'s, a dynamic step whose length is
+not the program's runtime size, an unsupported storage or head geometry).
+`CompileSpec("helion_attention_strict", "ON")`, or the environment variable
+`EXECUTORCH_CUDA_HELION_ATTENTION_STRICT=ON` for programs without the spec (`OFF` or unset is off;
+`1` and `0` are accepted too), turns that warning into an error, for exports that must engage the
+plan; the strict mode also fails an export whose GPU, target or Helion cannot run the plan, and passes a
+method with no attention call. The calls the plan is not meant for stay
+`sdpa_varlen` in either case and are reported per layer at INFO level: a decode-width step (64 rows
+or fewer), any other static step, a dynamic step that never reaches its route's first row, a program
+of several sequences, DFlash's block attention (non-causal, or a context or symmetric window), a
+sliding layer's q4_gs32_zpf16 or NVFP4 ring, and a q4_gs32_zpf16 or NVFP4 pool past the whole-pool
+scratch's limit. Only the off-graph KV cache's batched-sequence lowering consults the emitter: an
+`sdpa_varlen` call a program makes itself, on its own `seq_info`, is not the plan's.
+
+The swap, `sdpa_varlen`'s kernels, `triton::kv_scratch` and `LowerOffGraphKVPass`'s declaration of
+the table read `seq_info`'s width and field positions from `backends/cuda/triton/kernels/seq_info.py`.
+What the swap checks against those constants is narrow: the declared shape and dtype of the
+off-graph KV cache's `seq_info` buffer, and the three reads of the plan's kernel source (ExecuTorch's
+copy, `backends/cuda/helion/kernels/bf16_kv_attention.py`, which keeps the literal indices
+`seq_info[0, 1]`, `[0, 2]`, `[0, 3]` that Helion's proof of it expects). The layout is also
+hard-coded, unchecked, in the CUDA runtime that fills the table
+(`backends/cuda/runtime/cuda_kv_cache.cpp`, four `int32` per row); a layout change edits it and
+`seq_info.py`, and the swap reports a changed declared shape or a source that reads other positions.
 
 
 ----
