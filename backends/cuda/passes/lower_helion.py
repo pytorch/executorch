@@ -885,6 +885,102 @@ def _weakest_aligned_arguments(
     return result
 
 
+def _cond_branch_paths(
+    root: GraphModule,
+) -> dict[int, tuple[tuple[Any, bool], ...]]:
+    """Per torch.cond branch (its module's id), the conds on the way to it from
+    ``root``, outermost first: each one's predicate (its sympy expression, or
+    None for a predicate that is not a size's) and whether the branch is its
+    true one."""
+    paths: dict[int, tuple[tuple[Any, bool], ...]] = {}
+
+    def visit(module: GraphModule, path: tuple[tuple[Any, bool], ...]) -> None:
+        for node in module.graph.nodes:
+            if (
+                node.op != "call_function"
+                or node.target is not torch.ops.higher_order.cond
+            ):
+                continue
+            predicate = node.args[0]
+            value = (
+                predicate.meta.get("val") if isinstance(predicate, Node) else predicate
+            )
+            expr = value.node.expr if isinstance(value, torch.SymBool) else None
+            for branch, taken in ((node.args[1], True), (node.args[2], False)):
+                if not (isinstance(branch, Node) and branch.op == "get_attr"):
+                    continue
+                submodule = module.get_submodule(str(branch.target))
+                if isinstance(submodule, GraphModule):
+                    paths[id(submodule)] = (*path, (expr, taken))
+                    visit(submodule, paths[id(submodule)])
+
+    visit(root, ())
+    return paths
+
+
+_FLIPPED = {
+    sympy.Ge: sympy.Le,
+    sympy.Gt: sympy.Lt,
+    sympy.Le: sympy.Ge,
+    sympy.Lt: sympy.Gt,
+}
+_NEGATED = {
+    sympy.Ge: sympy.Lt,
+    sympy.Gt: sympy.Le,
+    sympy.Le: sympy.Gt,
+    sympy.Lt: sympy.Ge,
+}
+
+
+def _predicate_range(expr: Any, taken: bool) -> tuple[Any, ValueRanges] | None:
+    """The size a torch.cond predicate compares with a constant, and the range
+    of it the predicate sends to its true (``taken``) or false branch; None for
+    any other predicate, which proves nothing of the sizes."""
+    from torch.utils._sympy.numbers import int_oo
+
+    relation = type(expr)
+    if relation not in _FLIPPED:
+        return None
+    lhs, rhs = expr.lhs, expr.rhs
+    if isinstance(lhs, sympy.Symbol) and rhs.is_Integer:
+        symbol, bound = lhs, int(rhs)
+    elif isinstance(rhs, sympy.Symbol) and lhs.is_Integer:
+        symbol, bound, relation = rhs, int(lhs), _FLIPPED[relation]
+    else:
+        return None
+    if not taken:
+        relation = _NEGATED[relation]
+    low, high = {
+        sympy.Ge: (bound, int_oo),
+        sympy.Gt: (bound + 1, int_oo),
+        sympy.Le: (-int_oo, bound),
+        sympy.Lt: (-int_oo, bound - 1),
+    }[relation]
+    return symbol, ValueRanges(low, high)
+
+
+def _branch_ranges(
+    declared: Any, path: tuple[tuple[Any, bool], ...]
+) -> dict[Any, ValueRanges]:
+    """The program's declared ranges (its ``range_constraints``) as a call in
+    the torch.cond branch ``path`` leads to sees them: each declared size the
+    path's predicates compare with a constant narrowed to the side they send
+    there, from below (the attention swap's ``T >= min_query``) or above; any
+    other predicate (a flag, a data-dependent one) leaves the declared range."""
+    ranges = dict(declared or {})
+    for expr, taken in path:
+        found = _predicate_range(expr, taken)
+        if found is None or found[0] not in ranges:
+            continue
+        symbol, narrowed = found
+        try:
+            ranges[symbol] = ranges[symbol] & narrowed
+        except ValueError:
+            # a branch no declared size reaches: its calls never run
+            continue
+    return ranges
+
+
 def _trace_helion_call(
     node: Node,
     target_platform: str | None = None,
@@ -2264,6 +2360,7 @@ class LowerHelionPass:
             for module in modules
         ]
         modified: dict[int, GraphModule] = {}
+        branch_paths = _cond_branch_paths(root)
         for step, module, node in _lowering_schedule(modules, reasons):
             if step == "resolve":
                 with _check_fake_replay(replay_envs, "Cond output layout replay"):
@@ -2283,10 +2380,18 @@ class LowerHelionPass:
                     self.target_platform,
                     weakest.get(node, frozenset()),
                     # A root-graph call runs at every size the program
-                    # declares; one in a torch.cond branch runs only at the
-                    # sizes its predicate sends there (the attention swap's
-                    # length guard), so it keeps the shape environment's range.
-                    exported_program.range_constraints if is_root else None,
+                    # declares; one in a torch.cond branch at every declared
+                    # size the predicates on its way let through, which only a
+                    # predicate comparing the size with a constant narrows (the
+                    # attention swap's length guard)
+                    (
+                        exported_program.range_constraints
+                        if is_root
+                        else _branch_ranges(
+                            exported_program.range_constraints,
+                            branch_paths.get(id(module), ()),
+                        )
+                    ),
                 )
                 _check_no_new_shape_guards(shape_guards)
             except Exception as error:

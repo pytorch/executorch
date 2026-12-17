@@ -289,6 +289,7 @@ def export_dflash(
     *,
     target_torchao: str | None = None,
     kv_cache_dtype: str = "bf16",
+    helion_attention: bool = False,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -297,8 +298,12 @@ def export_dflash(
     Supplying ``mmproj`` adds the ordinary target vision encoder.
     ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache (see
     ``export_cuda_batching``); the draft keeps a BF16 cache.
+    ``helion_attention`` also exports the target's prefill method with the CUDA
+    backend's Helion attention swap on (``export_cuda_batching``).
     """
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
+    if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
+        raise ValueError("helion_attention requires the CUDA off-graph KV cache")
     if (draft_gguf is None) == (draft_mlx is None):
         raise ValueError("Choose exactly one draft checkpoint")
     if kv_cache_dtype not in common.DFLASH_KV_CACHE_DTYPES:
@@ -415,6 +420,7 @@ def export_dflash(
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
             kv_cache_dtype=kv_cache_dtype,
+            helion_attention=helion_attention,
         )
         return
 
@@ -1371,6 +1377,13 @@ def main() -> None:
         "--use-offgraph-kv-cache --kv-layout sequence). The draft keeps BF16.",
     )
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
+    parser.add_argument(
+        "--helion-attention",
+        action="store_true",
+        help="CUDA with --use-offgraph-kv-cache --kv-layout sequence: also export "
+        "the target's prefill method with its attention on Helion's SM120 "
+        "BF16-KV attention plan, as export_solo.py --helion-attention does",
+    )
     common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
     logging.basicConfig()
@@ -1428,6 +1441,7 @@ def main() -> None:
         kv_layout=args.kv_layout,
         max_kv_seqs=args.max_kv_seqs,
         kv_cache_dtype=args.kv_cache_dtype,
+        helion_attention=args.helion_attention,
     )
 
 
