@@ -10,24 +10,33 @@
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #include <executorch/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.h>
 #include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/platform/runtime.h>
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+
+#include <unistd.h>
 
 namespace llm = executorch::extension::llm;
 namespace b = llm::batching;
@@ -615,6 +624,317 @@ rt::Result<llm::MuseGlimmerBackend> create_dflash2_fixture(
   return llm::create_muse_glimmer_backend(config);
 }
 
+// ET_MUSE_DFLASH_NEAR_TIE_GAP may not exceed this many standard deviations of a
+// logit row.
+constexpr double kMaxNearTieGap = 0.1;
+// export_cuda_dflash_tiny.py --nvfp4-target writes this file into its fixture.
+constexpr char kNVFP4TargetMarker[] = "nvfp4_target";
+
+// The near-tie allowance of expect_target_only_tokens: the value of
+// ET_MUSE_DFLASH_NEAR_TIE_GAP, which must lie in (0, kMaxNearTieGap], for an
+// NVFP4-target fixture. Elsewhere nullopt: the tokens must match.
+std::optional<double> near_tie_gap(const std::string& dir) {
+  const char* value = std::getenv("ET_MUSE_DFLASH_NEAR_TIE_GAP");
+  if (!value || !*value) {
+    return std::nullopt;
+  }
+  char* end = nullptr;
+  const double gap = std::strtod(value, &end);
+  if (end == value || *end != '\0' || !std::isfinite(gap) || gap <= 0 ||
+      gap > kMaxNearTieGap) {
+    ADD_FAILURE() << "ET_MUSE_DFLASH_NEAR_TIE_GAP=" << value
+                  << " is not a number in (0, " << kMaxNearTieGap << "]";
+    return std::nullopt;
+  }
+  if (dir.empty() || !std::ifstream(dir + "/" + kNVFP4TargetMarker)) {
+    return std::nullopt;
+  }
+  return gap;
+}
+
+// Where `other` ranks in a logit row whose greedy token is `winner`, and their
+// gap in standard deviations of the row.
+struct NearTie {
+  bool winner_first;
+  bool other_second;
+  double gap;
+};
+
+NearTie
+near_tie(const std::vector<float>& row, b::Token winner, b::Token other) {
+  const double mean = std::accumulate(row.begin(), row.end(), 0.0) / row.size();
+  double variance = 0;
+  for (const float value : row) {
+    variance += (value - mean) * (value - mean);
+  }
+  auto above = [&](b::Token token) {
+    return std::count_if(row.begin(), row.end(), [&](float value) {
+      return value > row[token];
+    });
+  };
+  return {
+      above(winner) == 0,
+      other != winner && above(other) <= 1,
+      (row[winner] - row[other]) / std::sqrt(variance / row.size())};
+}
+
+// Session k's logits by generated index: rows[k][g] sampled its g-th token.
+using LogitRows = std::vector<std::vector<std::vector<float>>>;
+
+// Target-only greedy decoding that keeps the logits it samples. Each batch
+// runs through execute_raw packed as CudaExecutor::execute packs it (inputs in
+// order, each selecting its last row) and is sampled by argmax_rows, as execute
+// samples greedy sessions, so a run issues the forwards of the session API's
+// target-only run. The k-th session opened takes forced[k][g] as its g-th
+// generated token while g < forced[k].size(), and the greedy token after.
+class RecordingTargetOnly final : public b::Executor {
+ public:
+  RecordingTargetOnly(
+      cb::CudaExecutor& target,
+      const std::vector<Tokens>& prompts,
+      const std::vector<Tokens>& forced)
+      : rows(prompts.size()),
+        target_(target),
+        prompts_(prompts),
+        forced_(forced) {
+    forced_.resize(prompts.size());
+  }
+  std::size_t preferred_batch_tokens() const override {
+    return target_.preferred_batch_tokens();
+  }
+  std::optional<b::SessionId> open_session() override {
+    if (opened_ == prompts_.size()) {
+      return std::nullopt;
+    }
+    const auto seq = target_.cache_control().seq_new();
+    if (!seq) {
+      return std::nullopt;
+    }
+    sessions_[next_] = {*seq, opened_++};
+    return next_++;
+  }
+  void close_session(b::SessionId sid) override {
+    const auto it = sessions_.find(sid);
+    if (it != sessions_.end()) {
+      target_.cache_control().seq_rm(it->second.seq);
+      sessions_.erase(it);
+    }
+  }
+  void set_sampling(
+      b::SessionId,
+      const b::SamplingParams&,
+      std::optional<std::uint64_t>) override {}
+  bool execute(const b::BatchInput& batch, b::BatchOutput& out) override {
+    out.outputs.clear();
+    out.outputs.resize(batch.inputs.size());
+    cb::RawTargetStep step;
+    for (const auto& input : batch.inputs) {
+      const auto it = sessions_.find(input.sid);
+      const auto* tokens = std::get_if<b::TokenInputPtr>(&input.payload);
+      if (it == sessions_.end() || !tokens || !*tokens) {
+        return false;
+      }
+      for (std::size_t i = 0; i < input.size; ++i) {
+        step.tokens.push_back((**tokens)[input.offset + i]);
+        step.positions.push_back(input.position + input.offset + i);
+        step.seq_ids.push_back(it->second.seq);
+      }
+      step.logit_indices.push_back(
+          input.produce_output
+              ? static_cast<std::int64_t>(step.tokens.size()) - 1
+              : -1);
+    }
+    const auto vocab = static_cast<std::size_t>(target_.vocab_size());
+    return target_.execute_raw(step, [&](const cb::RawTargetOutput& result) {
+      const auto& inputs = result.selected_indices;
+      if (inputs.empty()) {
+        return true;
+      }
+      const auto& logits = result.logits;
+      if (logits.scalar_type() != aten::ScalarType::Float ||
+          logits.device_type() != aten::DeviceType::CUDA) {
+        return false;
+      }
+      // The logits are borrowed until another method runs, and argmax_rows
+      // runs sample_argmax: copy the scores that pick the token first.
+      std::vector<float> host(inputs.size() * vocab);
+      if (cudaDeviceSynchronize() != cudaSuccess ||
+          cudaMemcpy(
+              host.data(),
+              logits.const_data_ptr<float>(),
+              host.size() * sizeof(float),
+              cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+      }
+      const auto greedy = target_.argmax_rows(logits, inputs.size());
+      if (!greedy) {
+        return false;
+      }
+      for (std::size_t r = 0; r < inputs.size(); ++r) {
+        const auto& input = batch.inputs[inputs[r]];
+        const auto& session = sessions_.at(input.sid);
+        const auto g = input.position + input.offset + input.size -
+            prompts_[session.index].size();
+        std::vector<float> row(
+            host.begin() + r * vocab, host.begin() + (r + 1) * vocab);
+        if (!std::all_of(row.begin(), row.end(), [](float value) {
+              return std::isfinite(value);
+            })) {
+          ADD_FAILURE() << "Non-finite target logits for session "
+                        << session.index << " token " << g;
+          return false;
+        }
+        const auto token = (*greedy)[r];
+        if (token >= row.size() ||
+            row[token] != *std::max_element(row.begin(), row.end())) {
+          ADD_FAILURE() << "The greedy token of session " << session.index
+                        << " token " << g << " is not the top of its logits";
+          return false;
+        }
+        auto& session_rows = rows[session.index];
+        session_rows.resize(std::max(session_rows.size(), g + 1));
+        session_rows[g] = std::move(row);
+        const auto& forced = forced_[session.index];
+        out.outputs[inputs[r]] =
+            b::Output{input.sid, {g < forced.size() ? forced[g] : token}};
+      }
+      return true;
+    });
+  }
+
+  LogitRows rows;
+
+ private:
+  struct Session {
+    std::int32_t seq;
+    std::size_t index;
+  };
+  cb::CudaExecutor& target_;
+  const std::vector<Tokens>& prompts_;
+  std::vector<Tokens> forced_;
+  std::map<b::SessionId, Session> sessions_;
+  b::SessionId next_ = 1;
+  std::size_t opened_ = 0;
+};
+
+// The target-only greedy decoding a test compares DFlash runs with: `run`
+// creates the target-only executor for fixture `dir`, drives it as the test
+// drives its own target-only run, `forced` as above, and returns the tokens.
+struct TargetOnlyReference {
+  std::string dir;
+  std::function<void(
+      const std::vector<Tokens>& forced,
+      std::vector<Tokens>& tokens,
+      LogitRows& rows)>
+      run;
+  // The unforced run, recorded once.
+  std::optional<std::pair<std::vector<Tokens>, LogitRows>> unforced{};
+};
+
+// DFlash greedy decoding must commit the target-only greedy tokens. With
+// ET_MUSE_DFLASH_NEAR_TIE_GAP=<g> (see near_tie_gap), a sequence may leave them
+// once, after matching every earlier token, where the target-only run's own
+// logit row there ranks the DFlash token second, less than g standard
+// deviations below its greedy token: decode-shaped and multi-row target steps
+// run different kernels, which accumulate in different orders on every GPU,
+// so such near-ties of a random NVFP4 model can flip. The rest of that sequence
+// must then equal target-only greedy decoding teacher-forced on the DFlash
+// tokens up to and including the flip, which repeats the target-only run's
+// forwards over the DFlash prefix.
+void expect_target_only_tokens(
+    TargetOnlyReference* reference,
+    const std::vector<Tokens>& actual,
+    const std::vector<Tokens>& expected) {
+  const auto gap_bound =
+      reference ? near_tie_gap(reference->dir) : std::nullopt;
+  if (!gap_bound) {
+    EXPECT_EQ(actual, expected);
+    return;
+  }
+  if (!reference->unforced) {
+    std::pair<std::vector<Tokens>, LogitRows> recorded;
+    ASSERT_NO_FATAL_FAILURE(
+        reference->run({}, recorded.first, recorded.second));
+    // The recorded rows are those that chose the expected tokens.
+    ASSERT_EQ(recorded.first, expected);
+    reference->unforced = std::move(recorded);
+  }
+  const auto& rows = reference->unforced->second;
+  ASSERT_EQ(actual.size(), expected.size());
+  std::vector<Tokens> forced(actual.size());
+  bool flipped = false;
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    SCOPED_TRACE(::testing::Message() << "sequence " << i);
+    ASSERT_EQ(actual[i].size(), expected[i].size());
+    const auto at = static_cast<std::size_t>(
+        std::mismatch(actual[i].begin(), actual[i].end(), expected[i].begin())
+            .first -
+        actual[i].begin());
+    if (at == actual[i].size()) {
+      continue;
+    }
+    ASSERT_LT(at, rows[i].size());
+    const auto tie = near_tie(rows[i][at], expected[i][at], actual[i][at]);
+    std::cout << "near-tie: sequence " << i << " token " << at << " took "
+              << actual[i][at] << " for " << expected[i][at] << ", gap "
+              << tie.gap << " standard deviations\n";
+    EXPECT_TRUE(tie.winner_first);
+    EXPECT_TRUE(tie.other_second)
+        << "the target-only row does not rank " << actual[i][at] << " second";
+    EXPECT_LT(tie.gap, *gap_bound);
+    forced[i].assign(actual[i].begin(), actual[i].begin() + at + 1);
+    flipped = true;
+  }
+  if (!flipped) {
+    return;
+  }
+  std::vector<Tokens> anchored;
+  LogitRows anchored_rows;
+  ASSERT_NO_FATAL_FAILURE(reference->run(forced, anchored, anchored_rows));
+  EXPECT_EQ(actual, anchored)
+      << "DFlash left target-only decoding teacher-forced on its own prefix";
+}
+
+TEST(CudaDFlashNearTie, RanksTheDFlashTokenInTheTargetOnlyRow) {
+  const std::vector<float> row{0.0f, 2.0f, 1.9f, 1.95f, -1.0f, 0.5f};
+  const auto tie = near_tie(row, 1, 3);
+  EXPECT_TRUE(tie.winner_first);
+  EXPECT_TRUE(tie.other_second);
+  EXPECT_GT(tie.gap, 0.0);
+  EXPECT_LT(tie.gap, 0.1);
+  EXPECT_FALSE(near_tie(row, 1, 2).other_second);
+  EXPECT_FALSE(near_tie(row, 1, 1).other_second);
+  EXPECT_FALSE(near_tie(row, 3, 1).winner_first);
+}
+
+TEST(CudaDFlashNearTie, AcceptsOnlyABoundedGapForAnNVFP4Fixture) {
+  const char* name = "ET_MUSE_DFLASH_NEAR_TIE_GAP";
+  const char* inherited = std::getenv(name);
+  const std::optional<std::string> saved =
+      inherited ? std::optional<std::string>(inherited) : std::nullopt;
+  for (const char* value : {"0", "-0.05", "0.2", "nan", "inf", "0,1", "gap"}) {
+    SCOPED_TRACE(value);
+    ASSERT_EQ(setenv(name, value, 1), 0);
+    EXPECT_NONFATAL_FAILURE(near_tie_gap("unused"), "is not a number in");
+  }
+  // A valid value applies only to a fixture marked as an NVFP4 target.
+  ASSERT_EQ(setenv(name, "0.1", 1), 0);
+  EXPECT_EQ(near_tie_gap(""), std::nullopt);
+  EXPECT_EQ(near_tie_gap("/nonexistent"), std::nullopt);
+  char marked[] = "/tmp/near_tie_XXXXXX";
+  ASSERT_NE(mkdtemp(marked), nullptr);
+  const auto marker = std::string(marked) + "/" + kNVFP4TargetMarker;
+  std::ofstream(marker).put('\n');
+  EXPECT_EQ(near_tie_gap(marked), 0.1);
+  std::remove(marker.c_str());
+  rmdir(marked);
+  ASSERT_EQ(unsetenv(name), 0);
+  EXPECT_EQ(near_tie_gap("/nonexistent"), std::nullopt);
+  if (saved) {
+    setenv(name, saved->c_str(), 1);
+  }
+}
+
 void check_8da4w_projector(
     const std::string& dir,
     const llm::MuseGlimmerBackendConfig& config,
@@ -770,15 +1090,9 @@ TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
 void check_packed_greedy_matches_target_only(const std::string& dir) {
   rt::runtime_init();
   constexpr int kMaxProposals = 16 - 1; // Exclude the anchor.
-  auto generate = [&](const std::string& fixture,
-                      std::optional<int> n_draft,
-                      std::vector<Tokens>& generated) {
-    auto backend = create_dflash2_fixture(fixture, n_draft);
-    ASSERT_TRUE(backend.ok());
-    auto& executor = *backend.get().executor;
-    ASSERT_TRUE(executor.initialize());
+  const std::vector<Tokens> prompts{{1, 7, 2}, {5, 2, 9, 11, 6, 4}};
+  auto decode = [&](b::Executor& executor, std::vector<Tokens>& generated) {
     std::vector<b::SessionId> owners;
-    const std::vector<Tokens> prompts{{1, 7, 2}, {5, 2, 9, 11, 6, 4}};
     b::BatchInput batch;
     for (const auto& prompt : prompts) {
       auto owner = executor.open_session();
@@ -787,7 +1101,7 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
       executor.set_sampling(*owner, {}, 0);
       batch.inputs.push_back(input(*owner, 0, prompt));
     }
-    generated.resize(owners.size());
+    generated.assign(owners.size(), {});
     while (!batch.inputs.empty()) {
       b::BatchOutput out;
       ASSERT_TRUE(executor.execute(batch, out));
@@ -810,6 +1124,16 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
       }
       batch = std::move(next);
     }
+  };
+  auto generate = [&](const std::string& fixture,
+                      std::optional<int> n_draft,
+                      std::vector<Tokens>& generated,
+                      llm::CudaDFlashStats* final_stats = nullptr) {
+    auto backend = create_dflash2_fixture(fixture, n_draft);
+    ASSERT_TRUE(backend.ok());
+    auto& executor = *backend.get().executor;
+    ASSERT_TRUE(executor.initialize());
+    ASSERT_NO_FATAL_FAILURE(decode(executor, generated));
     if (n_draft.has_value()) {
       auto& dflash = static_cast<DFlash&>(executor);
       const auto& stats = dflash.stats();
@@ -821,6 +1145,9 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
       EXPECT_GT(stats.hidden_rows_d2d, 0u);
       EXPECT_EQ(stats.hidden_rows_h2d, 0u);
       EXPECT_EQ(stats.hidden_rows_d2h == 0, !Peer::host_draft_inputs(dflash));
+      if (final_stats) {
+        *final_stats = stats;
+      }
     }
   };
   // These fixtures are absent from older fixture directories.
@@ -828,7 +1155,8 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
        {std::string(),
         std::string("/sequence"),
         std::string("/8da4w/bf16"),
-        std::string("/8da4w/q4_gs32_zpf16")}) {
+        std::string("/8da4w/q4_gs32_zpf16"),
+        std::string("/8da4w/nvfp4")}) {
     const auto fixture = dir + variant;
     if (!variant.empty() && !std::ifstream(fixture + "/model.pte")) {
       continue;
@@ -836,15 +1164,39 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
     SCOPED_TRACE(fixture);
     std::vector<Tokens> expected;
     ASSERT_NO_FATAL_FAILURE(generate(fixture, std::nullopt, expected));
+    TargetOnlyReference reference{
+        fixture,
+        [&](const std::vector<Tokens>& forced,
+            std::vector<Tokens>& tokens,
+            LogitRows& rows) {
+          auto backend = create_dflash2_fixture(fixture, std::nullopt);
+          ASSERT_TRUE(backend.ok());
+          auto& target = static_cast<cb::CudaExecutor&>(*backend->executor);
+          ASSERT_TRUE(target.initialize());
+          RecordingTargetOnly recording(target, prompts, forced);
+          ASSERT_NO_FATAL_FAILURE(decode(recording, tokens));
+          rows = std::move(recording.rows);
+        }};
+    std::map<int, std::vector<Tokens>> runs;
+    std::map<int, llm::CudaDFlashStats> stats;
     for (const int proposals : {3, 7, kMaxProposals, 0}) {
       SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << proposals);
-      std::vector<Tokens> actual;
-      ASSERT_NO_FATAL_FAILURE(generate(fixture, proposals, actual));
-      EXPECT_EQ(actual, expected);
+      auto& actual = runs[proposals];
+      ASSERT_NO_FATAL_FAILURE(
+          generate(fixture, proposals, actual, &stats[proposals]));
+      ASSERT_NO_FATAL_FAILURE(
+          expect_target_only_tokens(&reference, actual, expected));
     }
+    // dflash_n_draft=0 proposes every block row, the same configuration as
+    // kMaxProposals: the two runs issue the same forwards on any GPU.
+    EXPECT_EQ(runs[0], runs[kMaxProposals]);
+    EXPECT_EQ(stats[0].cycles, stats[kMaxProposals].cycles);
+    EXPECT_EQ(stats[0].accepted, stats[kMaxProposals].accepted);
     // An artifact exported before the Gumbel samplers drafts with
     // dflash2_sample_argmax, and one without dflash_verify_argmax verifies
-    // with dflash_verify_gumbel; older fixture directories lack them.
+    // with dflash_verify_gumbel; older fixture directories lack them. Both
+    // are this export with methods renamed, and every greedy sampler picks the
+    // same tokens, so they repeat this fixture's runs exactly.
     for (const std::string variant : {"/no_gumbel", "/no_argmax"}) {
       if (!std::ifstream(fixture + variant + "/model.pte")) {
         continue;
@@ -854,7 +1206,9 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
             ::testing::Message() << variant << " dflash_n_draft=" << proposals);
         std::vector<Tokens> actual;
         ASSERT_NO_FATAL_FAILURE(generate(fixture + variant, proposals, actual));
-        EXPECT_EQ(actual, expected);
+        EXPECT_EQ(actual, runs[proposals]);
+        ASSERT_NO_FATAL_FAILURE(
+            expect_target_only_tokens(&reference, actual, expected));
       }
     }
   }
@@ -927,7 +1281,8 @@ TEST(CudaDFlash2Native, CoupledSamplingIgnoresDraftCountAndPacking) {
        {std::string(),
         std::string("/sequence"),
         std::string("/8da4w/bf16"),
-        std::string("/8da4w/q4_gs32_zpf16")}) {
+        std::string("/8da4w/q4_gs32_zpf16"),
+        std::string("/8da4w/nvfp4")}) {
     const auto fixture = dir + variant;
     if (!variant.empty() && !std::ifstream(fixture + "/model.pte")) {
       continue;
@@ -1507,9 +1862,13 @@ void run_grow_and_compact(
 void expect_grow_and_compact(
     const GrowCompactRun& actual,
     const GrowCompactRun& expected,
-    const GrowCompactRun& unmoved) {
-  EXPECT_EQ(actual.generated, expected.generated);
-  EXPECT_EQ(unmoved.generated, expected.generated);
+    const GrowCompactRun& unmoved,
+    TargetOnlyReference* reference = nullptr) {
+  for (const auto* run : {&actual, &unmoved}) {
+    ASSERT_NO_FATAL_FAILURE(expect_target_only_tokens(
+        reference, run->generated, expected.generated));
+  }
+  EXPECT_EQ(actual.generated, unmoved.generated);
   EXPECT_EQ(actual.chunks, unmoved.chunks);
   EXPECT_EQ(actual.final_stats.proposed, unmoved.final_stats.proposed);
   EXPECT_EQ(actual.final_stats.accepted, unmoved.final_stats.accepted);
@@ -1788,6 +2147,22 @@ TEST(CudaDFlash2Native, SequenceColumnsGrowAndCompactDuringSpeculation) {
     ASSERT_NO_FATAL_FAILURE(
         run_grow_and_compact(*backend.get().executor, nullptr, expected));
   }
+  TargetOnlyReference reference{
+      dir,
+      [&](const std::vector<Tokens>& forced,
+          std::vector<Tokens>& tokens,
+          LogitRows& rows) {
+        auto backend =
+            create_dflash2_fixture(dir, std::nullopt, sessions, std::nullopt);
+        ASSERT_TRUE(backend.ok()) << static_cast<int>(backend.error());
+        auto& target = static_cast<cb::CudaExecutor&>(*backend->executor);
+        ASSERT_TRUE(target.initialize());
+        RecordingTargetOnly recording(target, kGrowCompactPrompts, forced);
+        GrowCompactRun run;
+        ASSERT_NO_FATAL_FAILURE(run_grow_and_compact(recording, nullptr, run));
+        tokens = std::move(run.generated);
+        rows = std::move(recording.rows);
+      }};
   for (const int proposals : {3, 7, 15}) {
     SCOPED_TRACE(::testing::Message() << "dflash_n_draft=" << proposals);
     GrowCompactRun runs[2];
@@ -1807,7 +2182,7 @@ TEST(CudaDFlash2Native, SequenceColumnsGrowAndCompactDuringSpeculation) {
           !moves,
           /*compare_dflash2_outputs=*/true));
     }
-    expect_grow_and_compact(runs[1], expected, runs[0]);
+    expect_grow_and_compact(runs[1], expected, runs[0], &reference);
     const auto& unmoved = runs[0].continuation_drafts;
     const auto& moved = runs[1].continuation_drafts;
     ASSERT_FALSE(unmoved.empty());
@@ -2349,6 +2724,95 @@ TEST_F(CudaDFlashNative, FinalWholeBlockFitsExactlyAndPreservesAllPrefillRows) {
   // The prompt's 32-row storage shrank once; a full block then fits it.
   EXPECT_EQ(Peer::hidden_capacity(*executor_, sid), 17u);
   EXPECT_EQ(Peer::hidden(*executor_, sid), hidden_rows(80, 16));
+}
+
+#if !defined(EXECUTORCH_USE_HIP)
+// A session's hidden rows come from the CUDA allocator's retaining pool in
+// stream order: after the first session, opening, prefilling and closing one
+// reuses the pool's memory instead of allocating device memory.
+TEST_F(CudaDFlashNative, RepeatedSessionsReuseThePooledHiddenRows) {
+  using executorch::extension::cuda::CudaAllocator;
+  if (!CudaAllocator::memory_pools_supported(-1)) {
+    GTEST_SKIP() << "CUDA memory pools required";
+  }
+  create();
+  ASSERT_TRUE(executor_);
+  const auto pool_attribute = [](cudaMemPoolAttr attribute) {
+    std::uint64_t value = 0;
+    const auto pool = CudaAllocator::pool_for_device(-1);
+    EXPECT_NE(pool, nullptr);
+    if (pool) {
+      EXPECT_EQ(cudaMemPoolGetAttribute(pool, attribute, &value), cudaSuccess);
+    }
+    return value;
+  };
+  std::uint64_t reserved = 0;
+  for (int session = 0; session < 6; ++session) {
+    SCOPED_TRACE(::testing::Message() << "session " << session);
+    const auto sid = open();
+    b::BatchOutput out;
+    ASSERT_TRUE(
+        executor_->execute({{input(sid, 0, Tokens(78, 1), false)}}, out));
+    Peer::check(*executor_, sid, 78);
+    ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+    const auto used = pool_attribute(cudaMemPoolAttrUsedMemCurrent);
+    const auto rows = Peer::hidden_capacity(*executor_, sid);
+    ASSERT_GT(rows, 0u);
+    executor_->close_session(sid);
+    ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+    const auto closed = pool_attribute(cudaMemPoolAttrUsedMemCurrent);
+    // 256-byte rows: hidden width 128 in BF16.
+    ASSERT_GE(used, closed);
+    EXPECT_GE(used - closed, rows * 256);
+    if (session == 0) {
+      reserved = pool_attribute(cudaMemPoolAttrReservedMemCurrent);
+      continue;
+    }
+    // The pool is shared, and trimming it is allowed; growing it is not.
+    EXPECT_LE(pool_attribute(cudaMemPoolAttrReservedMemCurrent), reserved);
+  }
+}
+#endif // !EXECUTORCH_USE_HIP
+
+// A call on another stream waits for the previous call's work, which device
+// memory freed in stream order relies on.
+TEST_F(CudaDFlashNative, CallOnAnotherStreamWaitsForThePreviousCall) {
+  create();
+  ASSERT_TRUE(executor_);
+  const auto first = open();
+  const auto second = open();
+  cudaStream_t stream;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  std::atomic<bool> open_gate{false};
+  // Opens the gate anyway if a call below waits for the gated stream.
+  std::thread watchdog([&open_gate] {
+    for (int i = 0; i < 1000 && !open_gate; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    open_gate = true;
+  });
+  {
+    executorch::extension::cuda::CallerStreamGuard guard(stream);
+    EXPECT_EQ(
+        cudaLaunchHostFunc(
+            stream,
+            [](void* gate) {
+              while (!static_cast<std::atomic<bool>*>(gate)->load()) {
+                std::this_thread::yield();
+              }
+            },
+            &open_gate),
+        cudaSuccess);
+    executor_->close_session(first);
+  }
+  executor_->close_session(second);
+  EXPECT_EQ(cudaStreamQuery(cudaStreamPerThread), cudaErrorNotReady);
+  open_gate = true;
+  watchdog.join();
+  EXPECT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 TEST_F(CudaDFlashNative, PromptWithinFreshContextWaitsThroughCloneAndRewind) {

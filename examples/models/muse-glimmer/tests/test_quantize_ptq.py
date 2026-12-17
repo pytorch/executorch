@@ -196,6 +196,18 @@ def _bits(x):
     return x.contiguous().view(torch.int16)
 
 
+def _nvfp4_checkpoint(root):
+    """An NVFP4 PTQ directory with static FFN activation scales under ``root``."""
+    (root / "hf").mkdir()
+    _write_checkpoint(root / "hf", snap=True)
+    scales = root / "scales.json"
+    scales.write_text(json.dumps(_input_scales()))
+    quantize_checkpoint(
+        root / "hf", root / "nvfp4", scheme="nvfp4", input_scales=scales
+    )
+    return root / "nvfp4"
+
+
 class QuantizePtqNVFP4Test(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -479,12 +491,7 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
-        (root / "hf").mkdir()
-        _write_checkpoint(root / "hf", snap=True)
-        scales = root / "scales.json"
-        scales.write_text(json.dumps(_input_scales()))
-        self.ckpt = root / "nvfp4"
-        quantize_checkpoint(root / "hf", self.ckpt, scheme="nvfp4", input_scales=scales)
+        self.ckpt = _nvfp4_checkpoint(root)
         self.output_dir = root / "pte"
 
     def tearDown(self):
@@ -584,51 +591,30 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
             self._main("--backend", "mlx")
         self.assertIn("TorchAO NVFP4 export requires --backend cuda", stderr.getvalue())
 
-    def test_rejects_vision_and_dflash_target(self):
-        """NVFP4 PTQ checkpoints export the CUDA text decoder only: the CLIs
-        and the DFlash API refuse --mmproj and a DFlash target before they load
-        the model; 8da4w accepts both."""
-        from executorch.examples.models.muse_glimmer.export import common, export_dflash
+    def test_rejects_vision(self):
+        """NVFP4 PTQ checkpoints export without a vision encoder: the CLI
+        refuses --mmproj before it loads the model; 8da4w accepts it."""
+        from executorch.examples.models.muse_glimmer.export import common
         from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
 
         message = "NVFP4 PTQ checkpoints export the CUDA text decoder only"
-        for kwargs in ({"vision": True}, {"dflash": True}):
-            with self.assertRaisesRegex(NotImplementedError, message):
-                common.validate_torchao_export(
-                    "cuda",
-                    torch.bfloat16,
-                    use_offgraph_kv_cache=True,
-                    nvfp4=True,
-                    **kwargs,
-                )
+        with self.assertRaisesRegex(NotImplementedError, message):
             common.validate_torchao_export(
-                "cuda", torch.bfloat16, use_offgraph_kv_cache=True, **kwargs
-            )
-
-        def refuses(run):
-            stderr = io.StringIO()
-            with self.assertRaises(SystemExit), contextlib.redirect_stderr(
-                stderr
-            ), mock.patch.object(checkpoint_loader, "load_torchao_model") as load:
-                run()
-            self.assertIn(message, stderr.getvalue())
-            load.assert_not_called()
-
-        refuses(lambda: self._main("--backend", "cuda", "--mmproj", "v.gguf"))
-        argv = ["export_dflash.py", "--target-torchao", str(self.ckpt)]
-        argv += ["--draft-gguf", "draft.gguf", "--backend", "cuda"]
-        with mock.patch.object(sys, "argv", argv + ["--use-offgraph-kv-cache"]):
-            refuses(export_dflash.main)
-        with self.assertRaisesRegex(NotImplementedError, message), mock.patch.object(
-            checkpoint_loader, "load_torchao_model"
-        ) as load:
-            export_dflash.export_dflash(
-                str(self.output_dir),
-                target_torchao=str(self.ckpt),
-                draft_gguf="draft.gguf",
-                backend="cuda",
+                "cuda",
+                torch.bfloat16,
                 use_offgraph_kv_cache=True,
+                nvfp4=True,
+                vision=True,
             )
+        common.validate_torchao_export(
+            "cuda", torch.bfloat16, use_offgraph_kv_cache=True, vision=True
+        )
+        stderr = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(
+            stderr
+        ), mock.patch.object(checkpoint_loader, "load_torchao_model") as load:
+            self._main("--backend", "cuda", "--mmproj", "v.gguf")
+        self.assertIn(message, stderr.getvalue())
         load.assert_not_called()
 
     def test_8da4w_vision_still_exports(self):
@@ -661,6 +647,208 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
             _load_target(*args, "mlx", torch.bfloat16, 16, False)
 
 
+def _tiny_draft():
+    """A DFlash draft for the synthetic checkpoint's target."""
+    from executorch.examples.models.muse_glimmer.model.dflash_model import (
+        DFlashConfig,
+        DFlashDraftModel,
+    )
+
+    config = DFlashConfig(
+        dim=D,
+        n_layers=1,
+        n_heads=HEADS,
+        n_kv_heads=KV_HEADS,
+        head_dim=HEAD_DIM,
+        ffn_dim=F,
+        vocab_size=VOCAB,
+        block_size=4,
+        target_layers=[0, LAYERS - 1],
+        mask_token_id=VOCAB - 1,
+        max_seq_len=64,
+    )
+    torch.manual_seed(0)
+    draft = DFlashDraftModel(config, max_context_length=64).to(torch.bfloat16).eval()
+    return draft, config
+
+
+class ExportDFlashTorchaoNVFP4Test(unittest.TestCase):
+    """``export_dflash.py --target-torchao`` with an NVFP4 model.pt: CUDA with
+    the off-graph KV cache in the sequence layout only."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.ckpt = _nvfp4_checkpoint(root)
+        self.output_dir = root / "pte"
+        self.draft, self.draft_config = _tiny_draft()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _patch_draft_loaders(self, stack):
+        from executorch.examples.models.muse_glimmer.loaders import dflash_loader
+
+        config, loaded = self.draft_config, (self.draft, self.draft_config)
+        for name, value in (
+            ("read_dflash_gguf_config", config),
+            ("load_dflash_gguf", loaded),
+        ):
+            stack.enter_context(
+                mock.patch.object(dflash_loader, name, return_value=value)
+            )
+
+    def _main(self, *args):
+        """``export_dflash.main`` up to the CUDA batching export."""
+        from executorch.examples.models.muse_glimmer.export import (
+            export_dflash,
+            export_solo,
+        )
+
+        captured = {}
+
+        def run(model, config, output_dir, **kwargs):
+            captured.update(model=model, config=config, **kwargs)
+
+        argv = ["export_dflash.py", "--target-torchao", str(self.ckpt)]
+        argv += ["--draft-gguf", "draft.gguf", "--output-dir", str(self.output_dir)]
+        with contextlib.ExitStack() as stack:
+            self._patch_draft_loaders(stack)
+            stack.enter_context(mock.patch.object(sys, "argv", argv + list(args)))
+            stack.enter_context(
+                mock.patch.object(export_solo, "export_cuda_batching", run)
+            )
+            stack.enter_context(
+                mock.patch.object(torch.cuda, "is_available", return_value=True)
+            )
+            export_dflash.main()
+        return captured
+
+    def test_offgraph_sequence_export_accepts_the_target(self):
+        from executorch.examples.models.muse_glimmer.export import common
+        from executorch.examples.models.muse_glimmer.model.dflash_model import (
+            DFlashPackedExportModel,
+        )
+
+        common.validate_torchao_export(
+            "cuda",
+            torch.bfloat16,
+            use_offgraph_kv_cache=True,
+            nvfp4=True,
+            dflash=True,
+            kv_layout="sequence",
+        )
+        captured = self._main(
+            "--backend", "cuda", "--use-offgraph-kv-cache", "--kv-layout", "sequence"
+        )
+        model = captured["model"]
+        self.assertEqual(captured["kv_layout"], "sequence")
+        self.assertEqual(captured["kv_cache_dtype"], "bf16")
+        self.assertIs(captured["dflash_draft"], self.draft)
+        layer = model.layers[0]
+        acts = {
+            "qko": layer.self_attn.qko_proj.weight.act_dtype,
+            "gate_up": layer.mlp.gate_up_proj.weight.act_dtype,
+            "down": layer.mlp.down_proj.weight.act_dtype,
+            "lm_head": model.lm_head.weight.act_dtype,
+        }
+        self.assertEqual(
+            acts,
+            {"qko": "bf16", "gate_up": "nvfp4", "down": "nvfp4", "lm_head": "bf16"},
+        )
+        self.assertEqual(
+            layer.mlp.down_proj.weight.act_per_tensor_scale.item(),
+            torch.tensor(_input_scales()["fc2"][0]).item(),
+        )
+        self.assertIsInstance(model.embed_tokens.weight, CudaNVFP4Tensor)
+        packed = DFlashPackedExportModel(model, self.draft)
+        self.assertIs(packed.lm_head, model.lm_head)
+        self.assertIs(packed.embed_tokens, model.embed_tokens)
+
+    def test_quantized_target_kv_caches(self):
+        """The target's KV cache format does not depend on its weights: an
+        NVFP4 target exports over a q4_gs32_zpf16 cache. An NVFP4 cache packs
+        this checkpoint's one KV head of head_dim 32 into 18-byte columns,
+        which sdpa_varlen cannot read, so the export refuses it once the
+        target loads."""
+        sequence = ["--backend", "cuda", "--use-offgraph-kv-cache"]
+        sequence += ["--kv-layout", "sequence"]
+        captured = self._main(*sequence, "--kv-cache-dtype", "q4_gs32_zpf16")
+        self.assertEqual(captured["kv_cache_dtype"], "q4_gs32_zpf16")
+        self.assertEqual(captured["kv_layout"], "sequence")
+        self.assertIsInstance(captured["model"].embed_tokens.weight, CudaNVFP4Tensor)
+        with self.assertRaisesRegex(ValueError, "into 18 bytes"):
+            self._main(*sequence, "--kv-cache-dtype", "nvfp4")
+
+    def test_rejects_in_graph_cell_mlx_and_vision(self):
+        """The CLI and the API refuse the in-graph cache, the cell layout,
+        the MLX backend and --mmproj before they load the target."""
+        from executorch.examples.models.muse_glimmer.export import export_dflash
+        from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
+
+        layout = "NVFP4 DFlash targets require --use-offgraph-kv-cache and --kv-layout sequence"
+        offgraph = ["--use-offgraph-kv-cache"]
+        sequence = [*offgraph, "--kv-layout", "sequence"]
+        api = {"use_offgraph_kv_cache": True, "kv_layout": "sequence"}
+        for args, options, message, error in (
+            (["--backend", "cuda"], {}, layout, ValueError),
+            (
+                ["--backend", "cuda", *offgraph],
+                {"use_offgraph_kv_cache": True},
+                layout,
+                ValueError,
+            ),
+            (
+                ["--backend", "mlx", *sequence],
+                {**api, "backend": "mlx"},
+                "TorchAO NVFP4 export requires --backend cuda",
+                NotImplementedError,
+            ),
+            (
+                ["--backend", "cuda", *sequence, "--mmproj", "v.gguf"],
+                {**api, "mmproj": "v.gguf"},
+                "no --mmproj vision encoder",
+                NotImplementedError,
+            ),
+        ):
+            with self.subTest(args=args), mock.patch.object(
+                checkpoint_loader, "load_torchao_model"
+            ) as load:
+                stderr = io.StringIO()
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(stderr):
+                    self._main(*args)
+                self.assertIn(message, stderr.getvalue())
+                with self.assertRaisesRegex(error, message):
+                    export_dflash.export_dflash(
+                        str(self.output_dir),
+                        target_torchao=str(self.ckpt),
+                        draft_gguf="draft.gguf",
+                        **{"backend": "cuda", **options},
+                    )
+                load.assert_not_called()
+
+    def test_cuda_export(self):
+        """A real CUDA DFlash export of the NVFP4 target (only the draft GGUF
+        loaders are replaced by the tiny draft)."""
+        from executorch.examples.models.muse_glimmer.export import export_dflash
+
+        with contextlib.ExitStack() as stack:
+            self._patch_draft_loaders(stack)
+            export_dflash.export_dflash(
+                str(self.output_dir),
+                target_torchao=str(self.ckpt),
+                draft_gguf="draft.gguf",
+                backend="cuda",
+                use_offgraph_kv_cache=True,
+                kv_layout="sequence",
+                max_kv_seqs=1,
+                max_step_tokens=16,
+                forward_sizes=[1, 4],
+                max_draft_owners=1,
+            )
+        self.assertTrue((self.output_dir / "model.pte").is_file())
+
+
 class QuantizePtq8da4wTest(unittest.TestCase):
     def test_8da4w_still_loads(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -677,6 +865,12 @@ class QuantizePtq8da4wTest(unittest.TestCase):
             with torch.inference_mode():
                 logits = model(torch.tensor([[3, 7]]), torch.arange(2))
             self.assertTrue(torch.isfinite(logits).all())
+
+
+# quantize_ptq_cuda_test runs the CUDA exports on a GPU host. Without CUDA they
+# are not defined rather than skipped.
+if not torch.cuda.is_available():
+    del ExportDFlashTorchaoNVFP4Test.test_cuda_export
 
 
 if __name__ == "__main__":

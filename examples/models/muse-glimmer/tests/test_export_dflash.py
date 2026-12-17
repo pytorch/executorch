@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 import torch
 
-from executorch.examples.models.muse_glimmer.export import export_dflash
+from executorch.examples.models.muse_glimmer.export import export_dflash, export_solo
 
 
 class DFlashExportOptionsTest(TestCase):
@@ -79,22 +80,38 @@ class DFlashExportOptionsTest(TestCase):
                     self.assertTrue(load.call_args.kwargs["defer_runtime_buffers"])
 
     def test_kv_cache_dtype_requires_the_cuda_offgraph_sequence_layout(self) -> None:
-        for backend, offgraph, kv_layout in (
-            ("mlx", True, "sequence"),
-            ("cuda", False, "sequence"),
-            ("cuda", True, "cell"),
-        ):
-            with self.subTest(backend=backend, offgraph=offgraph, kv_layout=kv_layout):
-                with self.assertRaisesRegex(ValueError, "CUDA off-graph KV cache"):
-                    export_dflash.export_dflash(
-                        "unused",
-                        target_gguf="target.gguf",
-                        draft_gguf="draft.gguf",
-                        backend=backend,
-                        use_offgraph_kv_cache=offgraph,
-                        kv_layout=kv_layout,
-                        kv_cache_dtype="q4_gs32_zpf16",
-                    )
+        # Both quantized target caches, before any checkpoint loads.
+        for kv_cache_dtype in ("q4_gs32_zpf16", "nvfp4"):
+            for backend, offgraph, kv_layout in (
+                ("mlx", True, "sequence"),
+                ("cuda", False, "sequence"),
+                ("cuda", True, "cell"),
+            ):
+                with self.subTest(
+                    kv_cache_dtype=kv_cache_dtype,
+                    backend=backend,
+                    offgraph=offgraph,
+                    kv_layout=kv_layout,
+                ):
+                    with self.assertRaisesRegex(ValueError, "CUDA off-graph KV cache"):
+                        export_dflash.export_dflash(
+                            "unused",
+                            target_gguf="target.gguf",
+                            draft_gguf="draft.gguf",
+                            backend=backend,
+                            use_offgraph_kv_cache=offgraph,
+                            kv_layout=kv_layout,
+                            kv_cache_dtype=kv_cache_dtype,
+                        )
+        with self.assertRaisesRegex(ValueError, "kv_cache_dtype must be one of"):
+            export_dflash.export_dflash(
+                "unused",
+                target_gguf="target.gguf",
+                draft_gguf="draft.gguf",
+                use_offgraph_kv_cache=True,
+                kv_layout="sequence",
+                kv_cache_dtype="fp8",
+            )
 
     def test_helion_attention_reaches_the_cuda_batching_export(self) -> None:
         loaders = "executorch.examples.models.muse_glimmer.loaders.dflash_loader."
@@ -157,27 +174,64 @@ class DFlashExportOptionsTest(TestCase):
             export_dflash.main()
         self.assertIs(export.call_args.kwargs["helion_attention"], True)
 
-    def test_cli_rejects_q4_kv_cache_outside_the_sequence_layout(self) -> None:
-        argv = [
-            "export_dflash",
-            "--target-gguf",
-            "target.gguf",
-            "--draft-gguf",
-            "draft.gguf",
-            "--backend",
-            "cuda",
-            "--use-offgraph-kv-cache",
-            "--kv-cache-dtype",
-            "q4_gs32_zpf16",
-        ]
+    @staticmethod
+    def _cli(*args: str):
+        """``export_dflash.main`` with a GGUF target up to ``export_dflash()``:
+        its keyword arguments, or the parser's error text."""
+        argv = ["export_dflash", "--target-gguf", "target.gguf"]
+        argv += ["--draft-gguf", "draft.gguf", *args]
         stderr = io.StringIO()
         with (
             patch("sys.argv", argv),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(export_dflash, "export_dflash") as export,
             contextlib.redirect_stderr(stderr),
-            self.assertRaises(SystemExit),
         ):
-            export_dflash.main()
-        self.assertIn("requires --kv-layout sequence", stderr.getvalue())
+            try:
+                export_dflash.main()
+            except SystemExit:
+                return None, stderr.getvalue()
+        return export.call_args.kwargs, stderr.getvalue()
+
+    def test_cli_rejects_quantized_kv_cache_outside_the_offgraph_sequence_layout(
+        self,
+    ) -> None:
+        offgraph = "requires --backend cuda and --use-offgraph-kv-cache"
+        for kv_cache_dtype in ("q4_gs32_zpf16", "nvfp4"):
+            for args, message in (
+                (["--backend", "cuda"], offgraph),
+                (
+                    ["--backend", "mlx", "--use-offgraph-kv-cache"]
+                    + ["--kv-layout", "sequence"],
+                    offgraph,
+                ),
+                (
+                    ["--backend", "cuda", "--use-offgraph-kv-cache"],
+                    "requires --kv-layout sequence",
+                ),
+            ):
+                with self.subTest(kv_cache_dtype=kv_cache_dtype, args=args):
+                    kwargs, stderr = self._cli(
+                        *args, "--kv-cache-dtype", kv_cache_dtype
+                    )
+                    self.assertIsNone(kwargs)
+                    self.assertIn(
+                        f"--kv-cache-dtype {kv_cache_dtype} {message}", stderr
+                    )
+
+    def test_cli_passes_the_target_kv_cache_dtype(self) -> None:
+        sequence = ["--backend", "cuda", "--use-offgraph-kv-cache"]
+        sequence += ["--kv-layout", "sequence"]
+        for kv_cache_dtype in ("bf16", "q4_gs32_zpf16", "nvfp4"):
+            with self.subTest(kv_cache_dtype=kv_cache_dtype):
+                kwargs, stderr = self._cli(
+                    *sequence, "--kv-cache-dtype", kv_cache_dtype
+                )
+                self.assertIsNotNone(kwargs, stderr)
+                self.assertEqual(kwargs["kv_cache_dtype"], kv_cache_dtype)
+                self.assertEqual(kwargs["kv_layout"], "sequence")
+        kwargs, _ = self._cli(*sequence)
+        self.assertEqual(kwargs["kv_cache_dtype"], "bf16")
 
     def test_cuda_speculative_chain_is_device_resident(self) -> None:
         configs = export_dflash._cuda_propagate_device_config()
@@ -257,3 +311,37 @@ class DFlashExportOptionsTest(TestCase):
                 self.assertEqual(result[0].item(), rejected_row + 1)
                 self.assertEqual(result[1].item(), 2)
                 self.assertTrue(torch.equal(result[2:], candidates))
+
+
+class DFlashNVFP4AttnActTest(TestCase):
+    """``--nvfp4-attn-act`` is export_solo's: its values and its default."""
+
+    @staticmethod
+    def _cli(*args: str):
+        argv = ["export_dflash", "--target-gguf", "target.gguf"]
+        argv += ["--draft-gguf", "draft.gguf", "--backend", "cuda"]
+        argv += ["--use-offgraph-kv-cache", *args]
+        with (
+            patch("sys.argv", argv),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(export_solo, "_nvfp4_attn_act_gpu_error", return_value=None),
+            patch.object(export_dflash, "export_dflash") as export,
+        ):
+            export_dflash.main()
+        return export.call_args.kwargs["nvfp4_attn_act"]
+
+    def test_cli_takes_every_solo_value(self) -> None:
+        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_attn_act import (
+            ATTN_ACT_DTYPES,
+        )
+
+        self.assertIsNone(self._cli())
+        for act in ATTN_ACT_DTYPES:
+            with self.subTest(act=act):
+                self.assertEqual(self._cli("--nvfp4-attn-act", act), act)
+
+    def test_api_default_is_solo_default(self) -> None:
+        # None: apply_nvfp4_attn_act takes DEFAULT_ATTN_ACT_DTYPE for both.
+        for export in (export_dflash.export_dflash, export_solo.export_and_lower):
+            parameter = inspect.signature(export).parameters["nvfp4_attn_act"]
+            self.assertIsNone(parameter.default, export.__name__)
