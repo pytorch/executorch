@@ -417,6 +417,34 @@ class NativeDFlashWorkerTest(unittest.TestCase):
                 "base PTN does not declare forward, token_embedding and",
             )
 
+    def test_dflash_serves_an_image_like_the_base_alone(self):
+        # The deep pair's drafts tap layers 1 and 2; text_decoder computes
+        # neither from its own input.
+        prompt = [{"ids": list(range(1000, 1005))}, _image(56, 28), {"ids": [3000]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            flags = self.vision_pair(tmp, base="target_deep.ptn")
+            want, _ = self.generate(
+                [*self.command(), *flags], [prompt], supports_image=True
+            )
+            for draft in ("draft_deep", "draft2_deep"):
+                with self.subTest(draft=draft):
+                    got, stderr = self.generate(
+                        [*self.dflash(draft, "--dflash_on_cpu"), *flags],
+                        [prompt],
+                        supports_image=True,
+                    )
+                    self.assertEqual(got, want)
+                    self.assertIn("drafts 15 tokens a step", stderr)
+
+    def test_refuses_a_draft_tapping_blk_0_with_images(self):
+        # The default drafts tap layers 0 and 1. In text_decoder blk.0.inp is
+        # the prompt's rows, an input rather than a value the base computes.
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [*self.dflash("draft", "--dflash_on_cpu"), *self.vision_pair(tmp)]
+            self.refuse(command, "dflash: initialization failed")
+            if _WORKER_ET_LOG:
+                self.refuse(command, "tap blk.0.inp on text_decoder")
+
     def test_a_paired_worker_serves_one_image_a_prompt(self):
         text = list(range(1000, 1005))
         # 28 x 56 pixels are 2 x 4 patches, two image rows; 28 x 28 are one.

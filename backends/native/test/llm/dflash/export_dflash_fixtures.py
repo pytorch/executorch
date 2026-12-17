@@ -170,6 +170,26 @@ def main() -> None:
                 str(root / f"{name}_huge_block.ptn"),
             )
 
+    # A three-layer target with token_embedding and text_decoder, and drafts
+    # tapping layers 1 and 2, values text_decoder computes for image prompts.
+    # The drafts are exported against the same target without those methods,
+    # as drafts of a published base are, and pair with this one by name.
+    deep = str(root / "target_deep.ptn")
+    export_target(deep, layers=3, embeddings_methods=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        text_only = str(Path(scratch) / "target_deep_text.ptn")
+        export_target(text_only, layers=3)
+        for name, write in (
+            ("draft_deep", write_dflash_v1_gguf),
+            ("draft2_deep", write_dflash_gguf),
+        ):
+            gguf = Path(scratch) / f"{name}.gguf"
+            write(gguf, target_layers=(1, 2))
+            method, _ = load_draft_method(str(gguf), text_only)
+            program = export_draft(method, max_context=32, max_owners=4)
+            metadata = draft_metadata(method.draft.config, 32)
+            save_draft(method, program, metadata, str(root / f"{name}.ptn"))
+
     write_draft_missing_weight(root / "draft.ptn", root / "draft_missing_weight.ptn")
     export_counting_drafts(root)
     export_mispaired_counting_drafts(root)

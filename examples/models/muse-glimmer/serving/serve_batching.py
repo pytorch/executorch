@@ -356,8 +356,6 @@ def _validate_vision_flags(parser, args):
     if args.native_vision_ptn is not None:
         if args.backend != "native":
             parser.error("Native vision options require --backend native")
-        if args.dflash:
-            parser.error("Native vision does not support --dflash")
         if args.max_vision_patches < _MIN_VISION_PATCHES:
             parser.error(f"Native vision needs at least {_MIN_VISION_PATCHES} patches")
 
