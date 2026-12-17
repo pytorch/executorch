@@ -811,7 +811,6 @@ class ExportDFlashTorchaoNVFP4Test(unittest.TestCase):
                     )
                 load.assert_not_called()
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_export(self):
         """A real CUDA DFlash export of the NVFP4 target (only the draft GGUF
         loaders are replaced by the tiny draft)."""
@@ -850,6 +849,12 @@ class QuantizePtq8da4wTest(unittest.TestCase):
             with torch.inference_mode():
                 logits = model(torch.tensor([[3, 7]]), torch.arange(2))
             self.assertTrue(torch.isfinite(logits).all())
+
+
+# quantize_ptq_cuda_test runs the CUDA exports on a GPU host. Without CUDA they
+# are not defined rather than skipped.
+if not torch.cuda.is_available():
+    del ExportDFlashTorchaoNVFP4Test.test_cuda_export
 
 
 if __name__ == "__main__":

@@ -10,7 +10,10 @@ import torch.nn.functional as F
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
 from executorch.backends.cuda.tests.nvfp4_test_utils import shards
-from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm
+from executorch.backends.cuda.triton.kernels import (
+    nvfp4_quantized_gemm,
+    nvfp4_small_m_gemm,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 LINEAR_OPS = {
@@ -26,7 +29,8 @@ LINEAR_OPS = {
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    monkeypatch.delenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", raising=False)
+    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_SMALL_M"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def record(monkeypatch, calls):
@@ -45,6 +49,22 @@ def record(monkeypatch, calls):
         for name in names:
             monkeypatch.setattr(module, name, op(name))
 
+    def family_op(prefix):
+        def bucket_op(bucket):
+            def run(x, qdata, *args):
+                calls.append((f"{prefix}{bucket}", x.dtype))
+                return x.new_empty((x.shape[0], qdata.shape[0]))
+
+            return run
+
+        return bucket_op
+
+    for family in ("NVFP4_BF16_SMALL_M", "NVFP4_NVFP4_SMALL_M"):
+        prefix = family.lower().replace("_small_m", "_small_m_m")
+        monkeypatch.setattr(
+            getattr(nvfp4_small_m_gemm, family), "op", family_op(prefix)
+        )
+
 
 def weight(act):
     w = shards(192)[0]
@@ -56,8 +76,11 @@ def weight(act):
     [
         ("bf16", True, 1, ["nvfp4_bf16_decode"]),
         ("bf16", False, 1, ["nvfp4_bf16_decode"]),
-        ("bf16", True, 37, ["nvfp4_bf16_gemm"]),
-        ("bf16", False, 37, ["nvfp4_bf16_gemm"]),
+        ("bf16", False, 8, ["nvfp4_bf16_small_m_m8"]),
+        ("bf16", True, 37, ["nvfp4_bf16_small_m_m64"]),
+        ("bf16", False, 37, ["nvfp4_bf16_small_m_m64"]),
+        ("bf16", True, 200, ["nvfp4_bf16_gemm"]),
+        ("bf16", False, 200, ["nvfp4_bf16_gemm"]),
     ],
 )
 def test_routes_keep_the_activation_dtype(act, native, rows, expected, monkeypatch):
