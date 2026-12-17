@@ -3,6 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import logging
+
 import numpy as np
 import torch
 
@@ -24,11 +26,14 @@ from executorch.backends.nxp.backend.ir.tflite_generator.builtin_options import 
     transpose_options,
 )
 from executorch.backends.nxp.backend.neutron_operator_support import (
+    is_tensor_invariant_permutation,
     transposition_is_supported_on_neutron,
 )
 from torch.fx import Node
 from torch.fx.passes.infra.partitioner import Partition
 from torch.nn import Parameter
+
+logger = logging.getLogger(__name__)
 
 Permutation = list[int]
 PermutationSupportDict = dict[str, dict[str, bool | Permutation]]
@@ -101,7 +106,7 @@ def get_supported_transpositions(
 
     # "To NCHW", main permutation, and "to NHWC" all merged.
     everything_merged_supported = transposition_is_supported_on_neutron(
-        input_shape,
+        channels_last_input_shape,
         everything_merged_permutation := translator.combine_permutations(
             translator.combine_permutations(to_nchw_perm, perm), to_nhwc_perm
         ),
@@ -131,6 +136,63 @@ def get_supported_transpositions(
             "perm": everything_merged_permutation,
         },
     }
+
+
+def _transpose_is_supported_with_formats(
+    node: Node, neutron_target_spec: NeutronTargetSpec
+):
+    input_format: DataFormat = node.args[0].meta[NXP_NODE_FORMAT]
+    output_format: DataFormat = node.meta[NXP_NODE_FORMAT]
+
+    perm_dict = get_supported_transpositions(node, neutron_target_spec)
+    match (input_format.is_channels_first(), output_format.is_channels_first()):
+        case (False, False):
+            # Simplest case. No format changes required.
+            return perm_dict["main"]["supported"]
+
+        case (True, False):
+            # Just the input must be permuted.
+            return (
+                perm_dict["separate_pre"]["supported"]
+                and perm_dict["main"]["supported"]
+            ) or perm_dict["merged_pre"]["supported"]
+
+        case (False, True):
+            # Just the output must be permuted.
+            return (
+                perm_dict["separate_post"]["supported"]
+                and perm_dict["main"]["supported"]
+            ) or perm_dict["merged_post"]["supported"]
+
+        case (True, True):
+            # Both input and output must be permuted.
+            return (
+                # Separate IO transpositions.
+                (
+                    perm_dict["separate_pre"]["supported"]
+                    and perm_dict["main"]["supported"]
+                    and perm_dict["separate_post"]["supported"]
+                )
+                # Separate input, merged output.
+                or (
+                    perm_dict["separate_pre"]["supported"]
+                    and perm_dict["merged_post"]["supported"]
+                )
+                # Merged input, separate output.
+                or (
+                    perm_dict["merged_pre"]["supported"]
+                    and perm_dict["separate_post"]["supported"]
+                )
+                # Merged input and output.
+                or perm_dict["everything_merged"]["supported"]
+            )
+
+        case _:
+            # Should never happen.
+            logger.warning(
+                "NXP backend: `DataFormat.is_channels_first()` didn't return a bool."
+            )
+            return False
 
 
 class PermuteCopyFormatHandler:
@@ -319,25 +381,28 @@ class PermuteCopyFormatHandler:
             node.args[0].meta[NXP_NODE_FORMAT],
             node.meta[NXP_NODE_FORMAT],
         )
-        if input_format.is_channels_first() and (not output_format.is_channels_first()):
-            perm = self._get_perm_and_handle_channels_first_input_and_formatless_output(
-                perm_dict, node, t_op, ops
-            )
-
-        elif not input_format.is_channels_first() and output_format.is_channels_first():
-            perm = self._get_perm_and_handle_formatless_input_and_channels_first_output(
-                perm_dict, node, t_op, ops
-            )
-
-        elif input_format.is_channels_first() and output_format.is_channels_first():
-            perm = self._get_perm_and_handle_channels_first_input_and_output(
-                perm_dict, node, t_op, ops
-            )
-
-        else:
-            perm = self._get_perm_and_handle_formatless_input_and_output(
-                perm_dict, node, t_op, ops
-            )
+        match (input_format.is_channels_first(), output_format.is_channels_first()):
+            case (True, False):
+                perm = self._get_perm_and_handle_channels_first_input_and_formatless_output(
+                    perm_dict, node, t_op, ops
+                )
+            case (False, True):
+                perm = self._get_perm_and_handle_formatless_input_and_channels_first_output(
+                    perm_dict, node, t_op, ops
+                )
+            case (True, True):
+                perm = self._get_perm_and_handle_channels_first_input_and_output(
+                    perm_dict, node, t_op, ops
+                )
+            case (False, False):
+                perm = self._get_perm_and_handle_formatless_input_and_output(
+                    perm_dict, node, t_op, ops
+                )
+            case _:
+                # Should never happen.
+                raise RuntimeError(
+                    "NXP backend: `DataFormat.is_channels_first()` didn't return a bool."
+                )
 
         perm_tensor = self.builder.create_tensor_for_data(
             np.array(perm, "int32"), "perm"
@@ -359,7 +424,7 @@ class PermuteCopyConverter(NodeConverter):
         parameters_mapping: dict[str, Parameter],
         custom_delegation_options: CustomDelegationOptions,
     ) -> bool:
-        if neutron_target_spec.is_subsystem():
+        if not cls.satisfies_target_wide_requirements(node, neutron_target_spec):
             return False
 
         if node_is_effectively_static_tensor(node.args[0], parameters_mapping):
@@ -374,6 +439,15 @@ class PermuteCopyConverter(NodeConverter):
             output_indices=[0],
         ):
             return False
+
+        if neutron_target_spec.is_subsystem():
+            # Neutron-S defines specific restrictions which need to be checked.
+            if not _transpose_is_supported_with_formats(node, neutron_target_spec):
+                return False
+
+        else:
+            # Neutron-C supports all permutations.
+            pass
 
         return True
 
@@ -397,11 +471,27 @@ class PermuteCopyConverter(NodeConverter):
         neutron_target_spec: NeutronTargetSpec,
         parameters_mapping: dict[str, Parameter],
     ) -> bool:
+        # The `permute_copy` can be converted to `Transpose` operators that don't move data around. These are
+        #  effectively reshapes, and are therefore not bound by the Neutron-S `Transpose` requirements. This fact is
+        #  currently not considered in this module (see EIEX-1266), but it must at least be considered in the case that
+        #  the `Transpose` would end up alone in a partition. In such a case, the IO formats would both be `FORMATLESS`
+        #  (as there wouldn't be any Conv/... that would make them channels first), so we only need to check that case.
+        input_format = node.args[0].meta[NXP_NODE_FORMAT]
+        output_format = node.meta[NXP_NODE_FORMAT]
+        if input_format == output_format == DataFormat.FORMATLESS:
+            input_shape = list(node.args[0].meta["val"].shape)
+            permutation = list(node.args[1])
+            is_effectively_reshape = is_tensor_invariant_permutation(
+                input_shape, permutation
+            )
+        else:
+            is_effectively_reshape = False
+
         has_static_input = node_is_effectively_static_tensor(
             node.args[0], parameters_mapping
         )
         is_alone_in_partition = cls.is_node_alone_in_partition(node, partition_list)
-        if has_static_input and is_alone_in_partition:
+        if (has_static_input or is_effectively_reshape) and is_alone_in_partition:
             # Transpose with a static input is a no-op on Neutron. If it was the only operator in the partition,
             #  Neutron Compiler would produce and empty graph, so delegation is prohibited.
             return False
