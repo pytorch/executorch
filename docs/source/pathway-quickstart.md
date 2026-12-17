@@ -73,9 +73,7 @@ Follow the {doc}`llm/llama` guide for the complete Llama export and deployment w
 For this CPU example, run the following in a Python 3.11–3.15 virtual environment:
 
 ```bash
-pip install executorch==1.7.0 torch==2.16.0 \
-  --index-url https://download.pytorch.org/whl/cpu \
-  --extra-index-url https://pypi.org/simple
+python -m pip install executorch==1.7.0 torch==2.16.0 --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
 Then verify export, XNNPACK lowering, serialization, and host execution:

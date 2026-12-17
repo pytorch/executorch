@@ -59,9 +59,7 @@ Copy these three files into an empty folder and follow along. No prior CMake kno
 **1. Install, and make a model file.**
 
 ```
-pip install executorch==1.7.0 torch==2.16.0 \
-  --index-url https://download.pytorch.org/whl/cpu \
-  --extra-index-url https://pypi.org/simple
+python -m pip install executorch==1.7.0 torch==2.16.0 --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
 Python and PyTorch are needed to export the model in step 1. The compiled
@@ -440,21 +438,16 @@ event tracer.
 
 ### Running on a GPU with the CUDA package
 
-On Linux, the package on PyPI is the CUDA build, for the same CUDA version as the `torch` package
-there. Releases also cover CUDA 13.2 and 13.4 on their own indexes, so you can pick the one
-matching the CUDA version you have (`cu132` or `cu134`). For CUDA 13.2:
+On Linux, the PyPI build of ExecuTorch 1.7.0 uses CUDA 13.2, matching PyTorch 2.16.0.
+To select CUDA 13.2 explicitly, install both packages from the matching wheel index.
 
 ```
-pip install executorch==1.7.0 torch==2.16.0 \
-  --index-url https://download.pytorch.org/whl/cu132 \
-  --extra-index-url https://pypi.org/simple
+python -m pip install executorch==1.7.0+cu132 torch==2.16.0+cu132 --extra-index-url https://download.pytorch.org/whl/cu132
 ```
 
 CUDA wheels are built for Python 3.11 through 3.15, which is every Python this project supports.
 
-The second index is required: a bare `--index-url` replaces PyPI rather than adding to it, and some
-dependencies are only on PyPI. The torch you install has to come from the same CUDA index, because
-exporting a model for CUDA runs through torch.
+For CUDA 13.4, use `cu134` in both package versions and the index URL.
 
 Everything above stays the same. Add the CUDA backend to both CMake lines:
 

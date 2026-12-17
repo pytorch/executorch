@@ -117,7 +117,9 @@ installation steps and later runs use pip.
   * `--optional-dependency <name>`: Install an optional Python dependency set.
     Repeat the flag to select more than one. Supported names are `ethos_u`,
     `vgf`, and `openvino`.
-  * `--use-pt-pinned-commit`: Use a PyTorch build you have already installed from the pinned commit. By default, the installer uses the PyTorch version specified in this checkout’s `torch_pin.py`.
+  * `--use-pt-pinned-commit` uses a PyTorch source build already installed in the active environment.
+    For ExecuTorch 1.7.0, build and install [PyTorch v2.16.0](https://github.com/pytorch/pytorch/releases/tag/v2.16.0)
+    before passing this flag. By default the installer selects the wheel version in `torch_pin.py`.
 
   For example, install the current checkout with the dependencies needed for
   Ethos-U ahead-of-time (AOT) export:

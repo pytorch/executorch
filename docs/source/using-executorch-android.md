@@ -47,10 +47,8 @@ packages may support fewer ABIs; for example, the QNN release AAR is
 
 ## Using AAR from Maven Central
 
-✅ Recommended for most developers
-ExecuTorch is available on Maven Central.
-For a model exported with ExecuTorch 1.7.0, add the matching Android runtime
-to your app's Gradle dependencies:
+Match the Android runtime to the ExecuTorch version used to export the model.
+For an ExecuTorch 1.7.0 model, use the following Gradle dependency.
 
 ```kotlin
 // app/build.gradle.kts
@@ -61,7 +59,8 @@ dependencies {
 }
 ```
 
-[Choose a version on Maven Central](https://central.sonatype.com/artifact/org.pytorch/executorch-android).
+Check the [versions on Maven Central](https://central.sonatype.com/artifact/org.pytorch/executorch-android).
+If your version is unavailable, you can [build the AAR from source](#building-from-source).
 Click the screenshot below to watch the demo video on how to add the package and run a simple ExecuTorch model with Android Studio.
 <a href="_static/img/android_studio.mp4">
 <img src="_static/img/android_studio.jpeg" width="800" alt="Integrating and Running ExecuTorch on Android">
@@ -172,13 +171,9 @@ see the [Qualcomm backend guide](backends-qualcomm.md).
 
 ## Building from Source
 
-```text
-./scripts/build_android_library.sh
-```
-
-is a helper script to build the Java library, native library, and packaged AAR.
-Install JDK 17, Android SDK Platform 34, and Android NDK r28c (the version used
-in ExecuTorch CI). Set `ANDROID_SDK` to the SDK and
+Start from a [release/1.7 checkout with submodules](using-executorch-building-from-source.md#environment-setup).
+Install JDK 17, Android SDK Platform 34, and Android NDK r28c. From the root
+of the checkout, set `ANDROID_SDK` to the SDK and
 `ANDROID_NDK` to the NDK root (the directory containing `NOTICE`).
 
 ```sh
@@ -187,7 +182,8 @@ export ANDROID_NDK=/path/to/android/sdk/ndk/28.2.13676358
 ./scripts/build_android_library.sh
 ```
 
-The build script passes `ANDROID_SDK` to Gradle as `ANDROID_HOME`.
+The script passes `ANDROID_SDK` to Gradle as `ANDROID_HOME` and writes the AAR to
+`extension/android/executorch_android/build/outputs/aar/`.
 
 NOTE: Currently, XNNPACK backend is always built with the script.
 

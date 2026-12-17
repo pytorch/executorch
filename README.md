@@ -74,16 +74,15 @@ new language-model architecture, see the
 
 ## Install
 
-Install ExecuTorch 1.7.0 with PyTorch 2.16.0 in a Python 3.11–3.15 environment:
+In a Python 3.11–3.15 environment, the full ExecuTorch 1.7.0 package installs
+PyTorch 2.16.0 as a dependency.
 
 ```bash
-pip install executorch==1.7.0 torch==2.16.0
+python -m pip install executorch==1.7.0
 ```
 
-On Linux this is the CUDA build, matching the `torch` package on PyPI. On macOS
-and Windows it is the CPU build. For the CPU-only Linux build or another CUDA
-version, see
-[Getting Started](docs/source/getting-started.md).
+On Linux, PyPI installs the CUDA 13.2 build. For CPU-only wheels on Linux or a
+specific CUDA version, see [Getting Started](docs/source/getting-started.md#installation).
 
 For nightly builds, see the [nightly installation instructions](docs/source/getting-started.md#nightly-builds).
 

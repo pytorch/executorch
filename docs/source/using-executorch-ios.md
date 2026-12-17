@@ -27,7 +27,8 @@ Link your binary with the ExecuTorch runtime and any backends or kernels used by
 
 ### Swift Package Manager
 
-The prebuilt ExecuTorch runtime, backend, and kernels are available as a [Swift PM](https://www.swift.org/documentation/package-manager/) package.
+The prebuilt ExecuTorch runtime, backend, and kernels are distributed as a [SwiftPM](https://www.swift.org/documentation/package-manager/) package.
+If the SwiftPM branch for your release is unavailable, you can [build the frameworks from source](#building-from-source).
 
 #### Xcode
 
