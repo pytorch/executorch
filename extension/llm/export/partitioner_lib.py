@@ -43,6 +43,8 @@ def get_vulkan_partitioner(
     dtype_override: Optional[str] = None,
     enable_dynamic_shape: bool = False,
     force_fp16: bool = False,
+    alias_buffer_mutations: bool = False,
+    skip_decode_activation_qparams: bool = False,
 ):
     assert (
         dtype_override == "fp32" or dtype_override is None
@@ -52,7 +54,12 @@ def get_vulkan_partitioner(
     )
 
     return VulkanPartitioner(
-        {"require_dynamic_shapes": enable_dynamic_shape, "force_fp16": force_fp16}
+        {
+            "require_dynamic_shapes": enable_dynamic_shape,
+            "force_fp16": force_fp16,
+            "alias_buffer_mutations": alias_buffer_mutations,
+            "skip_decode_activation_qparams": skip_decode_activation_qparams,
+        }
     )
 
 

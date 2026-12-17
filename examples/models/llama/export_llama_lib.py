@@ -983,6 +983,8 @@ def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
             dtype_override=dtype_override,
             checkpoint=llm_config.base.checkpoint,
             checkpoint_dtype=DType.from_torch_dtype(checkpoint_dtype),  # type: ignore
+            promote_quantization_to_fp32=llm_config.quantization.promote_to_fp32,
+            embedding_use_hqq=llm_config.quantization.embedding_use_hqq,
             tokenizer_path=llm_config.base.tokenizer_path,
             use_spin_quant=(
                 llm_config.quantization.use_spin_quant.value
@@ -1015,6 +1017,7 @@ def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
             coreml=llm_config.backend.coreml.enabled,
             coreml_ios=llm_config.backend.coreml.ios,
             vulkan=llm_config.backend.vulkan.enabled,
+            use_ring_kv_cache=llm_config.model.use_ring_kv_cache,
             mlx=llm_config.backend.mlx.enabled,
             samsung=llm_config.backend.samsung.enabled,
             use_qat=llm_config.quantization.use_qat,
@@ -1222,6 +1225,19 @@ def _validate_args(llm_config):
         and llm_config.model_identity.family == ModelFamily.gemma4
     ):
         raise ValueError("PT2E quantization is not supported for Gemma 4 export.")
+
+    if llm_config.model.use_attention_sink and not llm_config.model.use_ring_kv_cache:
+        raise ValueError("model.use_attention_sink requires model.use_ring_kv_cache")
+
+    if not llm_config.model.use_ring_kv_cache and not (
+        llm_config.backend.vulkan.enabled
+        and llm_config.model.use_kv_cache
+        and llm_config.model.use_sdpa_with_kv_cache
+    ):
+        raise ValueError(
+            "model.use_ring_kv_cache=False requires Vulkan with "
+            "model.use_kv_cache=True and model.use_sdpa_with_kv_cache=True"
+        )
 
     if llm_config.export.max_context_length < llm_config.export.max_seq_length:
         raise ValueError(
@@ -1688,6 +1704,8 @@ def _to_edge_and_lower_llama(  # noqa: C901
     soc_model: str = "SM8650",
     generate_etrecord: bool = False,
     verbose: bool = False,
+    vulkan_alias_buffer_mutations: bool = False,
+    vulkan_skip_decode_activation_qparams: bool = False,
 ):
     # Set before the edge export, because that is where the record is created.
     builder_exported.generate_etrecord = generate_etrecord
@@ -1703,6 +1721,8 @@ def _to_edge_and_lower_llama(  # noqa: C901
                 dtype_override,
                 enable_dynamic_shape,
                 vulkan_force_fp16,
+                alias_buffer_mutations=vulkan_alias_buffer_mutations,
+                skip_decode_activation_qparams=vulkan_skip_decode_activation_qparams,
             )
         )
         modelname = f"vulkan_{modelname}"
@@ -1988,6 +2008,15 @@ def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
     ):
         additional_passes.append(InitializedMutableBufferPass(["k_cache", "v_cache"]))
 
+    if (
+        llm_config.backend.vulkan.enabled
+        and llm_config.model.use_kv_cache
+        and not llm_config.model.use_ring_kv_cache
+    ):
+        additional_passes.append(
+            InitializedMutableBufferPass(["k_cache", "v_cache", "conv_state"])
+        )
+
     # For attention sink models, cache_positions must be initialized to -1
     # (sentinel for "empty slot"). Without this pass, ExecuTorch only serializes
     # shape+dtype for mutable buffers, leaving them zero-initialized at runtime,
@@ -2135,6 +2164,8 @@ def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
                 else None
             ),
             vulkan_force_fp16=llm_config.backend.vulkan.force_fp16,
+            vulkan_alias_buffer_mutations=llm_config.backend.vulkan.alias_buffer_mutations,
+            vulkan_skip_decode_activation_qparams=llm_config.backend.vulkan.skip_decode_activation_qparams,
             coreml_ios=llm_config.backend.coreml.ios,
             coreml_quantize=(
                 llm_config.backend.coreml.quantize.value
@@ -2292,6 +2323,8 @@ def _get_source_transforms(  # noqa
     *,
     checkpoint: Optional[str] = None,
     checkpoint_dtype: Optional[DType] = None,
+    promote_quantization_to_fp32: bool = False,
+    embedding_use_hqq: Optional[bool] = None,
     tokenizer_path: Optional[str] = None,
     use_spin_quant: Optional[str] = None,
     embedding_quantize: Optional[str] = None,
@@ -2308,6 +2341,7 @@ def _get_source_transforms(  # noqa
     static_quantize_kv_cache: bool = False,
     static_quantize_kv_cache_scale: float = 1.0 / 127.0,
     use_kv_cache: bool = False,
+    use_ring_kv_cache: bool = True,
     qnn: bool = False,
     vgf: bool = False,
     tosa: bool = False,
@@ -2340,6 +2374,8 @@ def _get_source_transforms(  # noqa
             it means that you want to run quantize transformations on the weights represented
             in their original dtype, while the overall dtype of the model maybe something
             different. If not specified, defaults to dtype_override.
+        promote_quantization_to_fp32: Promote floating-point weights before source quantization.
+        embedding_use_hqq: Optional embedding-only override of quantize_with_hqq.
         tokenizer_path: Path to the tokenizer file.
         use_spin_quant: Type of spin quant to use ("cuda" or "native").
         embedding_quantize: Type of embedding quantization.
@@ -2359,6 +2395,7 @@ def _get_source_transforms(  # noqa
         coreml: Whether to use CoreML.
         coreml_ios: CoreML iOS version.
         vulkan: Whether to use Vulkan.
+        use_ring_kv_cache: Whether sliding attention uses a ring cache.
         use_shared_embedding: Whether to use shared embedding.
         use_qat: Whether to use QAT.
         use_lora: LoRA rank (0 means no LoRA).
@@ -2374,6 +2411,11 @@ def _get_source_transforms(  # noqa
         checkpoint_dtype = dtype_override
 
     transforms = []
+    if promote_quantization_to_fp32:
+        if not (quantization_mode or embedding_quantize):
+            raise ValueError("quantization.promote_to_fp32 requires source quantization")
+        checkpoint_dtype = DType.fp32
+        transforms.append(lambda m: m.float())
 
     if use_spin_quant:
         if use_spin_quant == "cuda":
@@ -2414,7 +2456,11 @@ def _get_source_transforms(  # noqa
             get_quant_embedding_transform(
                 embedding_quantize,
                 use_shared_embedding,
-                quantize_with_hqq=quantize_with_hqq,
+                quantize_with_hqq=(
+                    quantize_with_hqq
+                    if embedding_use_hqq is None
+                    else embedding_use_hqq
+                ),
             )
         )
 
@@ -2522,6 +2568,13 @@ def _get_source_transforms(  # noqa
             else:
                 transforms.append(replace_sdpa_with_simple_sdpa)
             transforms.append(replace_kv_cache_with_coreml_kv_cache)
+
+        elif vulkan and not use_ring_kv_cache and use_sdpa_with_kv_cache:
+            from executorch.examples.models.llama.source_transformation.vulkan import (
+                prepare_vulkan_attention,
+            )
+
+            transforms.append(prepare_vulkan_attention)
 
         elif mlx:
             from executorch.backends.mlx.llm.source_transformation import (
