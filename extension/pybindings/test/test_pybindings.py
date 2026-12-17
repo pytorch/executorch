@@ -1109,8 +1109,8 @@ print("no deadlock")
     def test_daemon_threads_that_log_do_not_crash_at_exit(self):
         if self.kernel_mode != "portable":
             self.skipTest("the script below uses the portable bindings")
-        if not sys.platform.startswith("linux") or sys.version_info >= (3, 13, 8):
-            self.skipTest("the crash needs Linux and Python before 3.13.8")
+        if not sys.platform.startswith("linux"):
+            self.skipTest("off Linux, daemon threads write through Python")
 
         script = """
 import atexit

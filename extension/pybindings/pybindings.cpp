@@ -280,15 +280,16 @@ bool holds_gil() noexcept {
 // Whether this is a daemon thread that a write through Python could crash at
 // exit. Before 3.13.8, Python ends a daemon thread with pthread_exit if it then
 // waits for the GIL, and on Linux the unwinding runs the C++ destructors on its
-// stack, which touch Python objects without the GIL. So such a thread never
-// writes its lines through Python. The flag cannot change once the thread runs.
+// stack, which touch Python objects without the GIL. Later versions leave the
+// thread waiting, holding the lock of the stream it was writing to, and
+// Python's last flush of that stream aborts. So such a thread never writes its
+// lines through Python. The flag cannot change once the thread runs.
 bool on_daemon_thread() {
 #ifdef __linux__
-  thread_local const bool daemon = Py_Version < 0x030D0800 &&
-      py::module_::import("threading")
-          .attr("current_thread")()
-          .attr("daemon")
-          .cast<bool>();
+  thread_local const bool daemon = py::module_::import("threading")
+                                       .attr("current_thread")()
+                                       .attr("daemon")
+                                       .cast<bool>();
   return daemon;
 #else
   return false;
