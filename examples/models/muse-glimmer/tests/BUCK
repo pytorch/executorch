@@ -75,6 +75,47 @@ fbcode_target(
     ),
 )
 
+# CPU only: the CUDA export of a tiny model up to the Helion attention swap's
+# plan, so a change to the off-graph KV lowering, sdpa_varlen or the model that
+# stops the swap from engaging fails at its own diff.
+fbcode_target(
+    _kind = python_unittest,
+    name = "cuda_helion_swap_plan_test",
+    srcs = ["test_cuda_helion_swap_plan.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/aoti/passes:passes",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:cuda_passes",
+        "//executorch/backends/cuda:helion_attention_swap",
+        "//executorch/backends/cuda:helion_bf16_kv_attention",
+        "//executorch/backends/cuda:triton_kernels",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/exir/backend:compile_spec_schema",
+        "//executorch/exir:lib",
+        "//helion:helion",
+    ],
+)
+
+# SM120 GPU only (skips elsewhere): exports of a tiny model with the Helion
+# attention swap on, through the CUDA backend's AOTInductor compile, so a launch
+# operand ExecuTorch's CUDA shims cannot lower fails before a real export does.
+fbcode_target(
+    _kind = python_unittest,
+    name = "cuda_helion_aoti_export_test",
+    srcs = ["test_cuda_helion_aoti_export.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:helion_attention_swap",
+        "//executorch/backends/cuda:helion_bf16_kv_attention",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//helion:helion",
+    ],
+)
+
 fbcode_target(
     _kind = python_unittest,
     name = "dflash_speculative_verifier_test",
