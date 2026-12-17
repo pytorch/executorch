@@ -478,6 +478,8 @@ fbcode_target(
         "//executorch/exir:lib",
         "//executorch/exir:lowered_backend_module",
         "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/export:model_metadata",
+        "//executorch/runtime:runtime",
     ],
 )
 
