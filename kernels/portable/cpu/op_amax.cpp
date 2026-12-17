@@ -11,12 +11,18 @@
 
 #include <executorch/kernels/portable/cpu/util/math_util.h>
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
+
+} // namespace
 
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
@@ -27,6 +33,10 @@ Tensor& amax_out(
     ArrayRef<int64_t> dim_list,
     bool keepdim,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&amax_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -63,25 +73,28 @@ Tensor& amax_out(
       const int64_t reduce_size = in.size(d);
       const int64_t outer_size = in.numel() / reduce_size;
 
-      ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&]() {
-        const CTYPE* in_data = in.const_data_ptr<CTYPE>();
-        CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
-        for (int64_t i = 0; i < outer_size; i++) {
-          const CTYPE* row = in_data + i * reduce_size;
-          CTYPE max_v = row[0];
-          for (int64_t j = 1; j < reduce_size; j++) {
-            const CTYPE v = row[j];
-            max_v = utils::isnan_override(v) || v > max_v ? v : max_v;
-          }
-          out_data[i] = max_v;
-        }
-      });
+      dispatch(
+          kRealHBBF16DtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+            using CTYPE = typename decltype(in_dtype)::type;
+            const CTYPE* in_data = in.const_data_ptr<CTYPE>();
+            CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
+            for (int64_t i = 0; i < outer_size; i++) {
+              const CTYPE* row = in_data + i * reduce_size;
+              CTYPE max_v = row[0];
+              for (int64_t j = 1; j < reduce_size; j++) {
+                const CTYPE v = row[j];
+                max_v = utils::isnan_override(v) || v > max_v ? v : max_v;
+              }
+              out_data[i] = max_v;
+            }
+          });
       return out;
     }
   }
 
   ReduceOverDimListPlan plan(in, dim_list);
-  ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&]() {
+  dispatch(kRealHBBF16DtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+    using CTYPE = typename decltype(in_dtype)::type;
     CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
     const bool success = parallel_for_each_reduce_over_dim_list_output_index(
         in, dim_list, out, [&](const auto begin, const auto end) {

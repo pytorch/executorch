@@ -8,6 +8,7 @@
 
 #include <executorch/kernels/portable/cpu/util/math_util.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 #include <c10/util/irange.h>
@@ -18,6 +19,8 @@ namespace torch {
 namespace executor {
 namespace native {
 namespace {
+
+using ::executorch::runtime::kRealHBF16DtypeGroup;
 
 bool check_topk_args(
     const Tensor& in,
@@ -165,6 +168,10 @@ std::tuple<Tensor&, Tensor&> topk_values(
     bool sorted,
     Tensor& values,
     Tensor& indices) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&topk_values>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   auto out = std::tuple<Tensor&, Tensor&>({values, indices});
 
   ET_KERNEL_CHECK(
@@ -205,22 +212,16 @@ std::tuple<Tensor&, Tensor&> topk_values(
     return out;
   }
 
-  bool temp_mem_allocated = false;
-
-  ET_SWITCH_REALHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE, [&]() {
+  dispatch(kRealHBF16DtypeGroup, in_dtypes, ctx, name, [&](auto in_dtype) {
+    using CTYPE = typename decltype(in_dtype)::type;
     using elem_t = std::pair<CTYPE, int64_t>;
     size_t temp_mem_size = nonempty_size(in, dim) * sizeof(elem_t);
 
     elem_t* queue = (elem_t*)allocate_temp_memory(ctx, temp_mem_size);
-    if (queue == nullptr) {
-      return;
-    }
-    temp_mem_allocated = true;
+    ET_KERNEL_CHECK(ctx, queue != nullptr, MemoryAllocationFailed, );
 
     perform_topk<CTYPE>(in, k, dim, largest, sorted, values, indices, queue);
   });
-
-  ET_KERNEL_CHECK(ctx, temp_mem_allocated, MemoryAllocationFailed, out);
 
   return out;
 }

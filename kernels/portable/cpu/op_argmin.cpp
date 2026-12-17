@@ -12,12 +12,18 @@
 
 #include <executorch/kernels/portable/cpu/util/math_util.h>
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kRealHBF16DtypeGroup;
+
+} // namespace
 
 using executorch::aten::Tensor;
 using std::optional;
@@ -28,6 +34,10 @@ Tensor& argmin_out(
     optional<int64_t> dim,
     bool keepdim,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&argmin_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -48,7 +58,8 @@ Tensor& argmin_out(
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   static constexpr const char op_name[] = "argmin.out";
 
-  ET_SWITCH_REALHBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
+  dispatch(kRealHBF16DtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+    using CTYPE = typename decltype(in_dtype)::type;
     int64_t* out_data = out.mutable_data_ptr<int64_t>();
 
     const bool success = parallel_for_each_reduce_over_dim_output_index(

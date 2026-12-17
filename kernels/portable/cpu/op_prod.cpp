@@ -8,6 +8,7 @@
 #include <c10/util/irange.h>
 
 #include <executorch/kernels/portable/cpu/util/reduce_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 #include <type_traits>
@@ -20,6 +21,8 @@ using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
 
 namespace {
+
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
 
 // `*` on bool trips -Wint-in-bool-context; for bool the product is `&&`.
 template <typename T>
@@ -38,6 +41,11 @@ Tensor& prod_out(
     const Tensor& in,
     optional<ScalarType> dtype,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&prod_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<3>(out);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -46,12 +54,12 @@ Tensor& prod_out(
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, {}) == Error::Ok, InvalidArgument, out);
 
-  ScalarType in_type = in.scalar_type();
-  ScalarType out_type = out.scalar_type();
   static constexpr auto name = "prod.int_out";
 
-  ET_SWITCH_REALHBBF16_TYPES(in_type, ctx, name, CTYPE_IN, [&] {
-    ET_SWITCH_REALHBBF16_TYPES(out_type, ctx, name, CTYPE_OUT, [&] {
+  dispatch(kRealHBBF16DtypeGroup, in_dtypes, ctx, name, [&](auto in_dtype) {
+    using CTYPE_IN = typename decltype(in_dtype)::type;
+    dispatch(kRealHBBF16DtypeGroup, out_dtypes, ctx, name, [&](auto out_dtype) {
+      using CTYPE_OUT = typename decltype(out_dtype)::type;
       const auto data_in = in.const_data_ptr<CTYPE_IN>();
       auto data_out = out.mutable_data_ptr<CTYPE_OUT>();
       data_out[0] = static_cast<CTYPE_OUT>(1);
@@ -71,6 +79,11 @@ Tensor& prod_int_out(
     bool keepdim,
     optional<ScalarType> dtype,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&prod_int_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<5>(out);
+
   (void)ctx;
 
   ET_KERNEL_CHECK(
@@ -86,12 +99,12 @@ Tensor& prod_int_out(
       InvalidArgument,
       out);
 
-  ScalarType in_type = in.scalar_type();
-  ScalarType out_type = out.scalar_type();
   static constexpr auto name = "prod.int_out";
 
-  ET_SWITCH_REALHBBF16_TYPES(in_type, ctx, name, CTYPE_IN, [&] {
-    ET_SWITCH_REALHBBF16_TYPES(out_type, ctx, name, CTYPE_OUT, [&] {
+  dispatch(kRealHBBF16DtypeGroup, in_dtypes, ctx, name, [&](auto in_dtype) {
+    using CTYPE_IN = typename decltype(in_dtype)::type;
+    dispatch(kRealHBBF16DtypeGroup, out_dtypes, ctx, name, [&](auto out_dtype) {
+      using CTYPE_OUT = typename decltype(out_dtype)::type;
       CTYPE_OUT* out_data = out.mutable_data_ptr<CTYPE_OUT>();
       const bool success = parallel_for_each_reduce_over_dim_output_index(
           in, dim, out, [&](const auto begin, const auto end) {
