@@ -785,7 +785,12 @@ def _interleaved_rope(node, head_dim: int):
         return None
     position, inv_freq = tables[0]
     inv = inv_freq.meta["val"]
-    if inv.dtype != torch.float32 or tuple(inv.shape) != (head_dim // 2,):
+    # The store loads inv_freq as contiguous FP32.
+    if (
+        inv.dtype != torch.float32
+        or tuple(inv.shape) != (head_dim // 2,)
+        or not inv.is_contiguous()
+    ):
         return None
     return x, position, inv_freq
 
