@@ -18,6 +18,8 @@ namespace executorch::extension::llm {
 
 class NativeVisionEncoder final {
  public:
+  // An operator_max_patches of zero leaves the PTN's bound and
+  // kNativeDenseMaskMaxPatches as the limit.
   NativeVisionEncoder(const std::string& path, size_t operator_max_patches);
   ~NativeVisionEncoder();
 

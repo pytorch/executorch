@@ -124,7 +124,7 @@ runtime::Result<int64_t> check_vision_abi(
   if (!tensor_abi(output, dtype, {1, patches / 4, hidden})) {
     return Error::InvalidProgram;
   }
-  return std::min<int64_t>(patches, max_patches) / 4;
+  return (max_patches ? std::min<int64_t>(patches, max_patches) : patches) / 4;
 }
 } // namespace muse_glimmer_abi
 

@@ -406,8 +406,12 @@ class NativeDFlashWorkerTest(unittest.TestCase):
                 )
         with tempfile.TemporaryDirectory() as tmp:
             self.refuse(
-                [*self.command(), *self.vision_pair(tmp), "--max_vision_patches=0"],
-                "Native vision requires a positive patch limit",
+                [*self.command(), *self.vision_pair(tmp), "--max_vision_patches=4"],
+                "vision patch limit must fit two merge groups",
+            )
+            self.refuse(
+                [*self.command(), *self.vision_pair(tmp), "--max_vision_patches=3"],
+                "--max_vision_patches must be 0 (the model's limit) or at least 4",
             )
 
     def test_refuses_vision_with_a_base_without_the_embeddings_methods(self):
@@ -466,7 +470,7 @@ class NativeDFlashWorkerTest(unittest.TestCase):
         self.assertEqual(len(finals[3].get("generated_token_ids", ())), 20, finals[3])
         self.assertIn(
             "vision encodes up to 8 patches an image, the least of the vision "
-            "PTN's bound, --max_vision_patches=4096 and 4096",
+            "PTN's bound and 4096",
             stderr,
         )
 
