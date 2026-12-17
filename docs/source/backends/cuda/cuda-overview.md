@@ -186,7 +186,9 @@ kernel's Helion backend:
   than launching, on a mismatch.
 
 The pass runs after the backend's other passes and before AOTInductor. It never tunes or launches
-the kernel: picking the config, for example with Helion's autotuner, is a separate offline step.
+the kernel: picking the config, for example with Helion's autotuner, is a separate offline step. (The one
+exception is opt-in: the q4_zpf16_a8 swap below autotunes its static-M kernels at export when
+`EXECUTORCH_CUDA_HELION_Q4_ZPF16_A8_CUTE_AUTOTUNE` is set.)
 
 Dynamic Triton kernels need a finite `max=` for every dynamic `Dim`. Use `index_dtype=torch.int64` if the bounded range exceeds signed int32 or the generated index expressions cannot be proven safe in int32.
 
@@ -319,6 +321,43 @@ and reads each once, at its segment). The layout is also
 hard-coded, unchecked, in the CUDA runtime that fills the table
 (`backends/cuda/runtime/cuda_kv_cache.cpp`, five `int32` per row); a layout change edits it and
 `seq_info.py`, and the swap reports a changed declared shape or a source that reads other positions.
+
+
+#### q4_zpf16_a8 prefill linears on Helion's CuTe backend
+
+`backends/cuda/helion/kernels/q4_zpf16_a8.py` has Helion CuTe-backend versions of
+`triton::q4_zpf16_a8_gemm_prefill` and `triton::q4_zpf16_a8_gate_up_prefill` that take the ops'
+operands and return their outputs within a BF16 rounding. The compile spec
+`CompileSpec("helion_q4_zpf16_a8_kernel_mode", b"ON")` on a method makes the CUDA
+backend swap, on an SM120 GPU (compute capability 12.0; other GPUs keep the Triton ops), the calls whose M is static (and
+whose tensors stay within 32-bit indexing) for native Helion calls of these kernels before
+`LowerHelionPass`, which then lowers them through its CuTe path. Each call's kernel takes Helion's
+default config for the call's sizes, or the autotuned one with
+`EXECUTORCH_CUDA_HELION_Q4_ZPF16_A8_CUTE_AUTOTUNE=<effort>`. Calls with a dynamic M at group size
+256 whose M is at least 2 in the program's range and bounded, with every tensor within 32-bit indexing
+at the largest M,
+swap too, for kernels that take M at run time (`static_shapes=False`):
+one config per M range (`q4_zpf16_a8.M_RANGE_CONFIGS`, picked on an RTX 5090), each distinct config
+compiled into one launch, and one exported shim that reads M from the call's tensors, checks the other sizes,
+strides and alignments, and runs the range's launch. Other dynamic-M calls (smaller group sizes,
+which Helion lowers with its default lowering, and unbounded or larger M) keep ExecuTorch's Triton
+ops, and so do calls inside a `torch.cond` branch (the swap serves the program's root graph). The default (`OFF`)
+leaves the program unchanged; the activation quantizer, the decode GEMV and the small-M buckets
+always keep their Triton kernels. The kernels were tested on an RTX 5080 and an RTX 5090 (SM120) with
+Helion's main branch at "[cutedsl] Pick the int4 x int8 and BF16-KV attention range tables on RTX 5090"
+(pytorch/helion#5273); the dynamic-M kernels need "[cutedsl] Lower a root axis of runtime extent in the
+register-MMA DAG". With the mode `ON`, a swapped call that `LowerHelionPass` cannot lower (for example with an
+older Helion) fails the export instead of keeping the Triton op.
+Muse Glimmer's `export_solo.py --helion-q4-gemm` (which implies `--helion-attention`) sets the spec
+on the Helion prefill method only, so `forward_others` keeps the Triton ops and the worker's run-time
+capability check (`get_helion_attention_capability`) gates both swaps: a program exported on an RTX 4090
+runs its Helion kernels there and `forward_others` on any other GPU.
+
+On an SM89 GPU (compute capability 8.9, the RTX 4090) only the dynamic-M calls of the weights with SM89
+configs (`q4_zpf16_a8.M_RANGE_CONFIGS_SM89`, the decoder's group-size-256 linears, picked on an RTX 4090)
+swap: each becomes a `torch.cond` on M that runs Helion's flat-K kernel up to the weight's
+`q4_zpf16_a8.SM89_MAX_M` (128 to 512 rows) and the Triton op above it. Static-M calls keep the Triton ops
+there; Muse Glimmer's exports run M up to 64 on their static forward methods.
 
 
 ----
