@@ -68,11 +68,13 @@ def validate_torchao_export(
     nvfp4: bool = False,
     vision: bool = False,
     dflash: bool = False,
+    kv_layout: str | None = None,
 ) -> None:
     """Check the supported serving configuration for a PTQ checkpoint: packed
     8da4w needs the off-graph KV cache; NVFP4 (``nvfp4``) also exports with the
-    in-graph cache, but only the CUDA text decoder (no ``vision`` encoder, not
-    as a ``dflash`` target)."""
+    in-graph cache, but only the CUDA text decoder (no ``vision`` encoder), and
+    as a ``dflash`` target only with the off-graph cache and the sequence
+    ``kv_layout``."""
     scheme = "NVFP4" if nvfp4 else "8da4w"
     if not use_offgraph_kv_cache and not nvfp4:
         raise ValueError("TorchAO 8da4w export requires --use-offgraph-kv-cache")
@@ -80,10 +82,15 @@ def validate_torchao_export(
         raise ValueError(f"TorchAO {scheme} export requires bfloat16 activations")
     if nvfp4 and backend != "cuda":
         raise NotImplementedError("TorchAO NVFP4 export requires --backend cuda")
-    if nvfp4 and (vision or dflash):
+    if nvfp4 and vision:
         raise NotImplementedError(
             "NVFP4 PTQ checkpoints export the CUDA text decoder only "
-            "(no --mmproj vision encoder or DFlash draft)"
+            "(no --mmproj vision encoder)"
+        )
+    if nvfp4 and dflash and not (use_offgraph_kv_cache and kv_layout == "sequence"):
+        raise ValueError(
+            "NVFP4 DFlash targets require --use-offgraph-kv-cache and "
+            "--kv-layout sequence"
         )
     if backend not in ("cuda", "mlx"):
         raise NotImplementedError(
@@ -226,6 +233,7 @@ def activation_dtype_for_cli(
                 nvfp4=nvfp4,
                 vision=args.mmproj is not None,
                 dflash=dflash,
+                kv_layout=args.kv_layout,
             )
         except (ValueError, NotImplementedError) as error:
             parser.error(f"{torchao_flag}: {error}")
