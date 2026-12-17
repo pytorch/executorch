@@ -62,6 +62,7 @@ from executorch.examples.models.muse_glimmer.export.export_solo import (
 from executorch.examples.models.muse_glimmer.model.model import (
     FlatKVCache,
     materialize_runtime_buffers,
+    MuseGlimmerModel,
 )
 from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
     enable_offgraph_kv_cache,
@@ -258,7 +259,9 @@ class BatchingStepForwardTest(unittest.TestCase):
             [layer["policy"] == "flat" for layer in manifest["layers"]],
         )
 
-    def test_nvfp4_kv_cache_rejects_the_cell_layout_and_dflash(self) -> None:
+    def test_nvfp4_kv_cache_needs_the_sequence_layout_with_or_without_dflash(
+        self,
+    ) -> None:
         # The cell layout, also as export_and_lower's default.
         with self.assertRaisesRegex(
             NotImplementedError, "only for kv_layout='sequence'"
@@ -270,11 +273,11 @@ class BatchingStepForwardTest(unittest.TestCase):
                 use_offgraph_kv_cache=True,
                 kv_cache_dtype="nvfp4",
             )
-        for kv_layout, dflash_draft, error, message in (
-            ("cell", None, NotImplementedError, "only for kv_layout='sequence'"),
-            ("sequence", nn.Module(), ValueError, "does not support DFlash"),
-        ):
-            with self.assertRaisesRegex(error, message):
+        # With or without a DFlash draft, whose own cache stays BF16.
+        for dflash_draft in (None, nn.Module()):
+            with self.assertRaisesRegex(
+                NotImplementedError, "only for kv_layout='sequence'"
+            ):
                 export_cuda_batching(
                     build_random_tiny_model(),
                     TINY_CONFIG,
@@ -282,9 +285,49 @@ class BatchingStepForwardTest(unittest.TestCase):
                     max_step_tokens=16,
                     max_cells=128,
                     dflash_draft=dflash_draft,
-                    kv_layout=kv_layout,
+                    kv_layout="cell",
                     kv_cache_dtype="nvfp4",
                 )
+        # A DFlash target in the sequence layout passes the cache checks and
+        # stops at the next one.
+        with self.assertRaisesRegex(ValueError, "forward_sizes must include 1"):
+            export_cuda_batching(
+                build_random_tiny_model(),
+                TINY_CONFIG,
+                ".",
+                max_step_tokens=16,
+                max_cells=128,
+                forward_sizes=(2,),
+                dflash_draft=nn.Module(),
+                kv_layout="sequence",
+                kv_cache_dtype="nvfp4",
+            )
+
+    def test_nvfp4_kv_cache_rejects_unaligned_columns_with_or_without_dflash(
+        self,
+    ) -> None:
+        # head_dim 32 packs 18-byte columns per KV head, which sdpa_varlen
+        # cannot read with one KV head; two pass the cache checks.
+        for n_kv_heads, message in (
+            (1, "into 18 bytes"),
+            (2, "forward_sizes must include 1"),
+        ):
+            config = replace(TINY_CONFIG, head_dim=32, n_kv_heads=n_kv_heads)
+            for dflash_draft in (None, nn.Module()):
+                with self.subTest(
+                    n_kv_heads=n_kv_heads, dflash=dflash_draft is not None
+                ), self.assertRaisesRegex(ValueError, message):
+                    export_cuda_batching(
+                        MuseGlimmerModel(config).to(torch.bfloat16),
+                        config,
+                        ".",
+                        max_step_tokens=16,
+                        max_cells=128,
+                        forward_sizes=(2,),
+                        dflash_draft=dflash_draft,
+                        kv_layout="sequence",
+                        kv_cache_dtype="nvfp4",
+                    )
 
     def test_q4_gs32_zpf16_kv_cache_rejects_rope_global_layers(self) -> None:
         model = build_random_tiny_model()

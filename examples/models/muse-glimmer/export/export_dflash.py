@@ -270,6 +270,23 @@ def _load_target(
     return load_gguf_model(target_gguf, backend=backend, **options)
 
 
+def _check_target_kv_cache_dtype(
+    kv_cache_dtype: str, backend: str, use_offgraph_kv_cache: bool, kv_layout: str
+) -> None:
+    if kv_cache_dtype not in common.KV_CACHE_DTYPES:
+        raise ValueError(
+            f"kv_cache_dtype must be one of {common.KV_CACHE_DTYPES}, "
+            f"got {kv_cache_dtype!r}"
+        )
+    if kv_cache_dtype != "bf16" and not (
+        backend == "cuda" and use_offgraph_kv_cache and kv_layout == "sequence"
+    ):
+        raise ValueError(
+            f"kv_cache_dtype={kv_cache_dtype!r} requires the CUDA off-graph KV "
+            "cache in the sequence layout"
+        )
+
+
 def _check_nvfp4_target(
     target_model: torch.nn.Module,
     backend: str,
@@ -339,8 +356,9 @@ def export_dflash(
     NVFP4 ones also the CUDA backend and the sequence ``kv_layout``.
     Supplying ``mmproj`` adds the ordinary target vision encoder, except to a
     target with NVFP4 weights, which exports the text decoder only.
-    ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache (see
-    ``export_cuda_batching``); the draft keeps a BF16 cache. NVFP4
+    ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache, BF16,
+    q4_gs32_zpf16 or NVFP4 on its full-attention layers whatever its weights
+    (see ``export_cuda_batching``); the draft keeps a BF16 cache. NVFP4
     target linears take the activation dtypes of ``export_solo``
     (``apply_nvfp4_attn_act``); the draft calls the target's LM head, so its
     logits also take BF16 activations.
@@ -359,18 +377,9 @@ def export_dflash(
     check_nvfp4_attn_act(backend, nvfp4_attn_act)
     if (draft_gguf is None) == (draft_mlx is None):
         raise ValueError("Choose exactly one draft checkpoint")
-    if kv_cache_dtype not in common.DFLASH_KV_CACHE_DTYPES:
-        raise ValueError(
-            f"kv_cache_dtype must be one of {common.DFLASH_KV_CACHE_DTYPES} for "
-            f"DFlash, got {kv_cache_dtype!r}"
-        )
-    if kv_cache_dtype != "bf16" and not (
-        backend == "cuda" and use_offgraph_kv_cache and kv_layout == "sequence"
-    ):
-        raise ValueError(
-            f"kv_cache_dtype={kv_cache_dtype!r} requires the CUDA off-graph KV "
-            "cache in the sequence layout"
-        )
+    _check_target_kv_cache_dtype(
+        kv_cache_dtype, backend, use_offgraph_kv_cache, kv_layout
+    )
     if target_torchao is not None:
         common.validate_torchao_export(
             backend,
@@ -414,6 +423,10 @@ def export_dflash(
     _check_nvfp4_target(
         target_model, backend, use_offgraph_kv_cache, kv_layout, mmproj is not None
     )
+    if kv_cache_dtype == "nvfp4":
+        # export_cuda_batching checks it too; checked here before the draft
+        # loads.
+        common.check_nvfp4_kv_columns(target_model)
     # All transformed target entry points cast through this shared contract.
     target_model.activation_dtype = activation_dtype
     apply_nvfp4_attn_act(target_model, backend, nvfp4_attn_act)
@@ -1436,10 +1449,11 @@ def main() -> None:
     add_kv_layout_arguments(parser)
     parser.add_argument(
         "--kv-cache-dtype",
-        choices=common.DFLASH_KV_CACHE_DTYPES,
+        choices=common.KV_CACHE_DTYPES,
         default="bf16",
-        help="Target KV cache format, as in export_solo.py (CUDA with "
-        "--use-offgraph-kv-cache --kv-layout sequence). The draft keeps BF16.",
+        help="Target KV cache format of the full-attention layers, as in "
+        "export_solo.py (CUDA with --use-offgraph-kv-cache --kv-layout "
+        "sequence, also for nvfp4). The draft keeps BF16.",
     )
     add_nvfp4_attn_act_argument(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
@@ -1475,7 +1489,7 @@ def main() -> None:
         and common.is_nvfp4_torchao_checkpoint(args.target_torchao),
         dflash=True,
     )
-    common.validate_kv_cache_dtype_cli(parser, args)
+    common.validate_kv_cache_dtype_cli(parser, args, dflash=True)
     if (
         args.backend == "mlx"
         and args.use_offgraph_kv_cache

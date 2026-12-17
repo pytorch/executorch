@@ -42,12 +42,14 @@ def runner_env(fixture, near_tie_gap):
 
 
 class CudaDFlashNativeTest(unittest.TestCase):
-    def run_cases(self, cases, near_tie_gap=None):
-        """Export the NVFP4-target DFlash2 fixture and run ``cases`` on it."""
+    def run_cases(self, cases, near_tie_gap=None, kv_cache_dtype="bf16"):
+        """Export the NVFP4-target DFlash2 fixture with ``kv_cache_dtype`` as
+        its target cache and run ``cases`` on it."""
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(
                 [os.environ["ET_MUSE_DFLASH_EXPORTER"], "--output-dir", tmp]
-                + ["--kv-layout", "sequence", "--nvfp4-target"],
+                + ["--kv-layout", "sequence", "--nvfp4-target"]
+                + ["--kv-cache-dtype", kv_cache_dtype],
                 check=True,
             )
             report = Path(tmp) / "gtest.xml"
@@ -79,6 +81,17 @@ class CudaDFlashNativeTest(unittest.TestCase):
         standard deviations below; the rest must match target-only decoding
         teacher-forced on the DFlash tokens."""
         self.run_cases([GREEDY, GROW_COMPACT], near_tie_gap())
+
+    def test_nvfp4_target_nvfp4_kv(self):
+        """The same with NVFP4 rows in the target's full-attention cache: the
+        verify steps write every proposal's K/V row, attend causally over the
+        NVFP4 history and roll rejected rows back."""
+        self.run_cases([GREEDY, GROW_COMPACT], near_tie_gap(), "nvfp4")
+
+    def test_nvfp4_target_q4_gs32_zpf16_kv(self):
+        """The KV cache format does not depend on the target's weights: an
+        NVFP4 target also runs over a q4_gs32_zpf16 target cache."""
+        self.run_cases([GREEDY, GROW_COMPACT], near_tie_gap(), "q4_gs32_zpf16")
 
     def test_packed_decode(self):
         case = "CudaDFlash2Native.PackedOwnersCommitDifferentAcceptedPrefixes"

@@ -147,13 +147,14 @@ across one to four sessions.
 
 `export_cuda_dflash_tiny.py --nvfp4-target` exports the DFlash2 fixture with
 an NVFP4 target (BF16 activations on attention and the LM head, NVFP4 on the
-FFN) in the sequence layout, marked with an `nvfp4_target` file. Buck's
-`run_cuda_dflash_native.py` exports it and runs the sequence greedy and
-grow-and-compact cases on it. By hand:
+FFN) in the sequence layout, marked with an `nvfp4_target` file, and
+`--kv-cache-dtype` sets its target KV cache. Buck's `run_cuda_dflash_native.py`
+exports it and runs the sequence greedy and grow-and-compact cases on it. By
+hand:
 
 ```sh
 export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash2-nvfp4
-python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --nvfp4-target --output-dir "$ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR"
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --nvfp4-target --kv-cache-dtype nvfp4 --output-dir "$ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR"
 ET_MUSE_DFLASH_NEAR_TIE_GAP=0.1 cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_cuda_dflash_test \
   --gtest_filter='CudaDFlash2Native.SequencePackedGreedyMatchesTargetOnly:CudaDFlash2Native.SequenceColumnsGrowAndCompactDuringSpeculation'
 ```
