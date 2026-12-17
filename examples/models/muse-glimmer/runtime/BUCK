@@ -140,6 +140,18 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.cxx_library,
+    name = "row_sampling",
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = ["row_sampling.h"],
+    visibility = ["PUBLIC"],
+    exported_deps = [
+        ":engine_sampling",
+        "//executorch/extension/llm/batching:batching",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
     name = "muse_glimmer_batching_preparation_native",
     srcs = [
         "embedding_materializer.cpp",
