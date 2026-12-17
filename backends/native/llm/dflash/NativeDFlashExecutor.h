@@ -112,7 +112,8 @@ class NativeDFlashExecutor final
   // Proposals a step: the configured count, or a block less one for zero.
   int n_draft() const;
   // The executor's parts once initialized, for statistics and tests; null
-  // before.
+  // before. target() is also serving API: a prepared prefill embeds its text
+  // rows with it.
   NativeExecutor* target() const;
   NativeDFlashDrafter* drafter() const;
   // nullopt until initialize() succeeds.

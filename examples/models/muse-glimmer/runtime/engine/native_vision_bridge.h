@@ -6,7 +6,11 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <executorch/backends/native/llm/batching/native_embedding_prefill.h>
@@ -17,12 +21,27 @@ namespace executorch::extension::llm {
 
 class NativeVisionBridge final
     : public std::enable_shared_from_this<NativeVisionBridge> {
+  struct Key {
+    explicit Key() = default;
+  };
+
  public:
-  NativeVisionBridge(const std::string& path, size_t operator_max_patches);
+  // Shared, so the rows a prepared input fills reach the bridge only while
+  // it lives.
+  static std::shared_ptr<NativeVisionBridge> create(
+      const std::string& path,
+      size_t operator_max_patches) {
+    return std::make_shared<NativeVisionBridge>(
+        Key{}, path, operator_max_patches);
+  }
+  NativeVisionBridge(Key, const std::string& path, size_t operator_max_patches);
 
   ptn::NativePreparedPrefill provider(ptn::EngineExecutionPolicy policy);
-  void set_decoder(ptn::NativeExecutor& decoder) {
-    decoder_ = &decoder;
+  // `decoder` returns the executor that embeds the text rows. The executor
+  // calls it on its engine thread each time it fills a slice's image rows,
+  // after it initializes, so a speculative executor can name its base then.
+  void set_decoder(std::function<ptn::NativeExecutor*()> decoder) {
+    decoder_ = std::move(decoder);
   }
   // Image preparation uses the ET_EXPERIMENTAL batching types.
   // @lint-ignore CLANGTIDY facebook-hte-Deprecated
@@ -45,7 +64,7 @@ class NativeVisionBridge final
  private:
   NativeVisionEncoder encoder_;
   ptn::NativeEmbeddingPrefill prefill_;
-  ptn::NativeExecutor* decoder_ = nullptr;
+  std::function<ptn::NativeExecutor*()> decoder_;
 };
 
 } // namespace executorch::extension::llm
