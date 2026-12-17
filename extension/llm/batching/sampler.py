@@ -12,27 +12,32 @@ leave the device: an exporter adds it as a method next to the forward methods
 and keeps the forward's logits output and the sampler's inputs device-resident
 (``PropagateDeviceConfig``), and the runtime copies back only ``[R]`` tokens.
 
-It mirrors the host sampler in ``extension/llm/sampler/sampler.cpp`` row by
-row, so a runtime may use either:
+Each row samples softmax(logits / temperature):
 
 - temperature 0 is exact argmax of the raw logits;
-- otherwise softmax(logits / temperature), then top-k when 0 < k < vocab,
-  else top-p when 0 < p < 1, else the full distribution;
-- top-k and top-p sample in descending-probability order, keeping the tokens
-  up to and including the one where the cumulative probability first exceeds
-  p; the full distribution samples in token order;
-- the uniform ``coin`` is an input, so the runtime draws it from the
-  sequence's own seeded generator and a seed reproduces the generation.
+- without top-k or top-p, the token is the Gumbel-max sample of
+  ``logits / temperature`` under noise keyed by the row's seed, the position
+  it samples and the token (:func:`gumbel_noise`), so a seed reproduces the
+  generation however its requests are batched, with no vocabulary sort;
+- with top-k (0 < k < vocab) or else top-p (0 < p < 1), the row samples the
+  kept prefix of the descending-probability order, keeping the tokens up to
+  and including the one where the cumulative probability first exceeds p, as
+  the host sampler in ``extension/llm/sampler/sampler.cpp`` does, with the
+  uniform ``coin`` the runtime draws from the sequence's seeded generator.
+  Only a step with such a row sorts the vocabulary.
 
 ``params`` packs each row's policy as float32 ``[temperature, top_p, top_k,
-coin]`` so a step uploads one small tensor. Ties between equal probabilities
-break toward the lower token id (stable sort), which the host's
-``std::partial_sort`` does not specify.
+coin]`` and ``keys`` its int64 ``[seed, position]``, so a step uploads two
+small tensors. Ties between equal probabilities break toward the lower token
+id (stable sort), which the host's ``std::partial_sort`` does not specify.
 """
 
 from __future__ import annotations
 
+import math
+
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 PARAM_TEMPERATURE = 0
@@ -42,22 +47,117 @@ PARAM_COIN = 3
 NUM_PARAMS = 4
 
 
-def sample_rows(logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
-    """Draws one token per row of ``logits`` ``[R, V]``; returns int64 ``[R]``."""
+_MASK32 = 0xFFFFFFFF
+
+
+def _mul32(value: torch.Tensor, factor: int) -> torch.Tensor:
+    """``value * factor`` modulo 2**32, with no int64 intermediate overflow."""
+    low = (value & 0xFFFF) * factor
+    high = ((value >> 16) * factor) & 0xFFFF
+    return (low + (high << 16)) & _MASK32
+
+
+def _mix32(value: torch.Tensor) -> torch.Tensor:
+    """MurmurHash3's 32-bit finalizer."""
+    value = value ^ (value >> 16)
+    value = _mul32(value, 0x85EBCA6B)
+    value = value ^ (value >> 13)
+    value = _mul32(value, 0xC2B2AE35)
+    return value ^ (value >> 16)
+
+
+def gumbel_noise(
+    seed: torch.Tensor, position: torch.Tensor, token: torch.Tensor
+) -> torch.Tensor:
+    """Standard Gumbel noise keyed by a session seed, absolute position and token.
+
+    The int64 arguments broadcast together; ``seed`` carries the session's
+    64-bit seed bit for bit. Two lanes each mix the position with a different
+    combination of the seed halves, so seeds sharing a half get neither equal
+    nor XOR-shifted rows. A row is a bijection of the token.
+    """
+    key = _mix32(seed & _MASK32)
+    low = _mix32(key ^ (position & _MASK32))
+    high = _mix32(
+        (
+            _mix32(_mix32(((seed >> 32) & _MASK32) ^ 0x9E3779B9) ^ (position & _MASK32))
+            + key
+        )
+        & _MASK32
+    )
+    bits = _mix32((_mix32(low ^ token) + high) & _MASK32)
+    # u = (bits + 0.5) / 2**32 lies strictly inside (0, 1). Upper-half draws
+    # take log1p of the exact complement, so -log(u) stays accurate near 1.
+    scale = 2.0**-32
+    lower = -torch.log((bits.float() + 0.5) * scale)
+    upper = -torch.log1p((((1 << 32) - bits).float() - 0.5) * -scale)
+    return -torch.log(torch.where(bits < (1 << 31), lower, upper))
+
+
+def gumbel_scores(
+    scores: torch.Tensor, temperature: torch.Tensor, noise: torch.Tensor
+) -> torch.Tensor:
+    """Scores whose last-axis argmax samples softmax(scores / T).
+
+    One graph serves every temperature: a zero temperature returns the scores
+    unchanged, so the argmax is greedy, and positive temperatures below 1e-6
+    count as 1e-6. Centering before dividing keeps the noise visible at tiny
+    temperatures and finite at huge ones.
+    """
+    scores = scores.float()
+    sampled = temperature > 0.0
+    safe = torch.where(
+        sampled, temperature.clamp(min=1e-6), torch.ones_like(temperature)
+    )
+    centered = scores - scores.amax(dim=-1, keepdim=True)
+    return torch.where(sampled, centered / safe + noise, scores)
+
+
+def argmax_last_dim(values: torch.Tensor) -> torch.Tensor:
+    """``values.argmax(dim=-1, keepdim=True)`` as two reductions.
+
+    Ties and NaN resolve as in ``torch.argmax``: the first index of the maximum
+    wins within each tile, and the first such tile wins across tiles.
+    """
+    vocab = values.shape[-1]
+    tile = _argmax_tile(vocab)
+    tiles = -(-vocab // tile)
+    padded = F.pad(values, (0, tiles * tile - vocab), value=float("-inf"))
+    # Not reshape(-1, vocab).view(-1, tiles, tile): Inductor's pointless-view-pair
+    # check guards a dynamic leading size to `tiles` when their example sizes match.
+    tile_max, tile_arg = padded.unflatten(-1, (tiles, tile)).max(dim=-1)
+    best_tile = tile_max.argmax(dim=-1, keepdim=True)
+    # A masked sum, not `gather`: Inductor guards an indirect load with a
+    # device-side assert, whose first launch stalls the first prefill.
+    tile_ids = torch.arange(tiles, device=values.device)
+    offset = torch.where(tile_ids == best_tile, tile_arg, 0).sum(dim=-1, keepdim=True)
+    return best_tile * tile + offset
+
+
+def _argmax_tile(vocab: int) -> int:
+    """The power of two at or above sqrt(vocab).
+
+    A single [B, V] argmax runs on one thread block per row. About sqrt(V)
+    tiles of about sqrt(V) entries give the first reduction enough thread blocks
+    and leave the second one short, for any vocabulary; the split depends on V
+    alone, and Inductor picks each reduction's launch configuration for the GPU.
+    """
+    return 1 << math.isqrt(max(vocab - 1, 0)).bit_length()
+
+
+def _truncated_sample(
+    logits: torch.Tensor, params: torch.Tensor, untruncated: torch.Tensor
+) -> torch.Tensor:
+    """Top-k and top-p rows sample the kept prefix of the sorted distribution."""
     vocab_size = logits.shape[-1]
-    logits = logits.float()
     temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
     top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
     top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
     coin = params[:, PARAM_COIN : PARAM_COIN + 1]
-    greedy = torch.argmax(logits, dim=-1)
-
-    stochastic = temperature > 0.0
     safe_temperature = torch.where(
-        stochastic, temperature, torch.ones_like(temperature)
+        temperature > 0.0, temperature, torch.ones_like(temperature)
     )
     probabilities = torch.softmax(logits / safe_temperature, dim=-1)
-
     sorted_probabilities, sorted_indices = torch.sort(
         probabilities, dim=-1, descending=True, stable=True
     )
@@ -91,20 +191,51 @@ def sample_rows(logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
         min=0, max=vocab_size - 1
     )
     truncated = sorted_indices.gather(-1, sorted_choice).squeeze(-1)
+    filtered = (temperature > 0.0) & (use_top_k | use_top_p)
+    return torch.where(filtered.squeeze(-1), truncated, untruncated)
 
-    # The full distribution samples in token order, as the host does.
-    full_cumulative = torch.cumsum(probabilities, dim=-1)
-    full = torch.sum(full_cumulative <= coin, dim=-1).clamp(max=vocab_size - 1)
 
-    sampled = torch.where((use_top_k | use_top_p).squeeze(-1), truncated, full)
-    return torch.where(stochastic.squeeze(-1), sampled, greedy)
+def _untruncated_sample(
+    logits: torch.Tensor, params: torch.Tensor, untruncated: torch.Tensor
+) -> torch.Tensor:
+    return untruncated.clone()
+
+
+def sample_rows(
+    logits: torch.Tensor, params: torch.Tensor, keys: torch.Tensor
+) -> torch.Tensor:
+    """Draws one token per row of ``logits`` ``[R, V]``; returns int64 ``[R]``.
+
+    ``params`` is float32 ``[R, 4]`` and ``keys`` int64 ``[R, 2]``, as the
+    module docstring describes. The ``torch.cond`` predicate is read back to
+    the host, so the method cannot be captured in a CUDA graph.
+    """
+    vocab_size = logits.shape[-1]
+    logits = logits.float()
+    temperature = params[:, PARAM_TEMPERATURE : PARAM_TEMPERATURE + 1]
+    top_p = params[:, PARAM_TOP_P : PARAM_TOP_P + 1]
+    top_k = params[:, PARAM_TOP_K : PARAM_TOP_K + 1]
+    tokens = torch.arange(vocab_size, device=logits.device)
+    noise = gumbel_noise(keys[:, :1], keys[:, 1:], tokens)
+    untruncated = argmax_last_dim(gumbel_scores(logits, temperature, noise)).squeeze(-1)
+    filtered = (temperature > 0.0) & (
+        ((top_k > 0.0) & (top_k < vocab_size)) | ((top_p > 0.0) & (top_p < 1.0))
+    )
+    return torch.cond(
+        filtered.any(),
+        _truncated_sample,
+        _untruncated_sample,
+        (logits, params, untruncated),
+    )
 
 
 class BatchSampler(nn.Module):
-    """``(logits [R, V], params [R, 4] float32) -> tokens [R] int64``."""
+    """``(logits [R, V], params [R, 4] float32, keys [R, 2] int64) -> [R] int64``."""
 
-    def forward(self, logits: torch.Tensor, params: torch.Tensor) -> torch.Tensor:
-        return sample_rows(logits, params)
+    def forward(
+        self, logits: torch.Tensor, params: torch.Tensor, keys: torch.Tensor
+    ) -> torch.Tensor:
+        return sample_rows(logits, params, keys)
 
 
 class BatchArgmax(nn.Module):
