@@ -151,8 +151,6 @@ def export_and_lower(  # noqa: C901
         raise ValueError("helion_attention requires the CUDA off-graph KV cache")
     if helion_attention and kv_layout != "sequence":
         raise ValueError(_HELION_ATTENTION_LAYOUT_ERROR)
-    if helion_attention and max_kv_seqs != 1:
-        raise ValueError(_HELION_ATTENTION_SEQS_ERROR)
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
     _check_kv_cache_dtype(
@@ -330,14 +328,6 @@ _HELION_ATTENTION_LAYOUT_ERROR = (
     "helion_attention requires kv_layout='sequence' (--kv-layout sequence): the "
     "Helion attention swap serves the sequence layout's attention, and a "
     "cell-layout program's forward_others_helion would swap nothing"
-)
-
-# The swap serves programs of one sequence: with more, forward_others_helion
-# would be forward_others.
-_HELION_ATTENTION_SEQS_ERROR = (
-    "helion_attention requires max_kv_seqs=1 (--max-kv-seqs 1): the Helion "
-    "attention swap serves programs of one sequence, and with more "
-    "forward_others_helion would swap nothing"
 )
 
 
@@ -562,8 +552,6 @@ def export_cuda_batching(  # noqa: C901
     sequence_layout = kv_layout == "sequence"
     if helion_attention and not sequence_layout:
         raise ValueError(_HELION_ATTENTION_LAYOUT_ERROR)
-    if helion_attention and max_kv_seqs != 1:
-        raise ValueError(_HELION_ATTENTION_SEQS_ERROR)
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
     if kv_cache_dtype not in common.KV_CACHE_DTYPES:
@@ -1509,7 +1497,7 @@ def main() -> None:
         help="CUDA with --use-offgraph-kv-cache: also export "
         f"{HELION_ATTENTION_METHOD}, forward_others with its prefill attention on "
         "Helion's SM120 BF16-KV attention plan (an SM120 export GPU and Helion; "
-        "--kv-layout sequence --max-kv-seqs 1); the CUDA worker runs it unless "
+        "--kv-layout sequence); the CUDA worker runs it unless "
         "ET_CUDA_ENABLE_HELION_ATTENTION is 0, false, off or no",
     )
     parser.add_argument(

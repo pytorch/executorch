@@ -210,6 +210,7 @@ fbcode_target(
     name = "helion_bf16_kv_attention",
     srcs = [
         "helion/kernels/bf16_kv_attention.py",
+        "helion/kernels/nvfp4_kv_attention.py",
     ],
     visibility = [
         "//executorch/backends/cuda/...",
