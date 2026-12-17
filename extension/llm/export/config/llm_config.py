@@ -279,6 +279,8 @@ class ModelConfig:
                 raise ValueError(
                     "The value of use_attention_sink must be structured like '<sink_size>,<window_size>'"
                 )
+            if self.quantize_kv_cache and int(attention_sink_params[0]) > 0:
+                raise ValueError("quantize_kv_cache needs an attention sink size of 0")
 
 
 ################################################################################
@@ -292,7 +294,7 @@ class ExportConfig:
     Configures properties relevant to the export process.
 
     Attributes:
-        max_seq_length: Maximum length of sequence to evaluate.
+        max_seq_length: Maximum number of tokens in one call.
         max_context_length: Maximum of context for the model to remember.
         output_dir: Output dir to save the exported .pte file to.
         output_name: File name to override the exported .pte file.

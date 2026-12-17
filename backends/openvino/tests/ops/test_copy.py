@@ -59,9 +59,12 @@ class TestCopyOperator(BaseOpenvinoOpTest):
 
     def test_copy_of_constant_as_output(self):
         class CopyOfConstant(torch.nn.Module):
-            def __init__(self, kind, memory_format=None, dtype=torch.float32):
+            def __init__(
+                self, kind, memory_format=None, dtype=torch.float32, twice=False
+            ):
                 super().__init__()
                 self.memory_format = memory_format
+                self.twice = twice
                 if dtype.is_floating_point:
                     value = torch.randn(2, 3, 4, 5).to(dtype)
                 elif dtype == torch.bool:
@@ -82,12 +85,15 @@ class TestCopyOperator(BaseOpenvinoOpTest):
 
             def forward(self, x):
                 copy = self.constant.clone(memory_format=self.memory_format)
+                if self.twice:
+                    return copy, copy.clone(), x + self.constant
                 return copy, x + self.constant
 
         cases = {
             "parameter": (CopyOfConstant("parameter"), None),
             "buffer": (CopyOfConstant("buffer"), None),
             "lifted tensor": (CopyOfConstant("lifted tensor"), None),
+            "buffer, two copies": (CopyOfConstant("buffer", twice=True), None),
             # OpenVINO transposes an output in another dim order.
             "buffer, channels last": (
                 CopyOfConstant("buffer", torch.channels_last),
@@ -154,10 +160,6 @@ class TestCopyOperator(BaseOpenvinoOpTest):
             copy = buffer.clone().clone()
             return copy, copy + 1
 
-        def copy_and_copy_of_it(buffer, x):
-            copy = buffer.clone()
-            return copy, copy.clone(), buffer + x
-
         floats = torch.randn(2, 3, 4, 5)
         cases = {
             # The inner copy must leave too, or export finds a cycle.
@@ -172,8 +174,6 @@ class TestCopyOperator(BaseOpenvinoOpTest):
                 lambda b, x: (b.clone(), x + 1),
                 torch.tensor([0, 40000, 65535], dtype=torch.uint16),
             ),
-            # OpenVINO's PyTorch frontend cannot return one constant twice.
-            "two copies": (copy_and_copy_of_it, floats),
             # In a lower precision OpenVINO can round a float copy.
             "float16 precision": (
                 lambda b, x: (b.clone(), x + 1),
@@ -226,6 +226,50 @@ class TestCopyOperator(BaseOpenvinoOpTest):
         torch.testing.assert_close(second[0], first[0] + x1, **tolerance)
         for copy, sine in (first, second):
             torch.testing.assert_close(sine, torch.sin(copy), **tolerance)
+
+    def test_copy_of_buffer_after_a_change(self):
+        class CopyAfterChange(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("buffer", torch.randn(2, 3, 4, 5))
+
+            def forward(self, x):
+                self.buffer.add_(x)
+                return self.buffer.clone()
+
+        program = self.execute_layer_test(
+            CopyAfterChange(),
+            (torch.randn(2, 3, 4, 5),),
+            assert_output_equal=False,
+        )
+        # The partition returns the changed buffer and its copy, which stays in it.
+        operators = program.executorch_program.execution_plan[0].operators
+        self.assertNotIn(
+            "dim_order_ops::_clone_dim_order", [op.name for op in operators]
+        )
+
+        x1, x2 = torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)
+        first, second = self.execute_program(program, ((x1,), (x2,)))
+        torch.testing.assert_close(
+            second[0], first[0] + x2, atol=self.atol, rtol=self.rtol
+        )
+
+    def test_copy_of_an_output_read_inside(self):
+        class CopyAndReader(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(7, 5)
+
+            def forward(self, x):
+                s = x + 1
+                y = x * 2
+                c = y.clone()
+                return s, y, c, self.linear(c + 1)
+
+        # The copy of y stays in the partition, and comes back as y, which is not
+        # the first output.
+        program = self.execute_layer_test(CopyAndReader(), (torch.randn(3, 7),))
+        self.assertEqual(program.executorch_program.execution_plan[0].operators, [])
 
     def test_whole_program_returning_copy_of_input(self):
         if not self.device.startswith("CPU"):
