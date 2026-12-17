@@ -896,6 +896,35 @@ class TestPasses(unittest.TestCase):
             get_skip_decomp_table(),
         )
 
+    def test_layout_transform_dynamic_slice(self):
+        class DynamicSliceConv(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv1d(4, 4, 3, padding=1)
+
+            def forward(self, x, n):
+                # The slice's end is a SymInt node, read off n's dynamic dim.
+                return self.conv(x[:, :, : n.shape[0]])
+
+        edge_program = to_edge(
+            torch.export.export(
+                DynamicSliceConv(),
+                (torch.randn(1, 4, 64), torch.randn(16)),
+                dynamic_shapes=(None, {0: torch.export.Dim("t", min=3, max=63)}),
+                strict=False,
+            )
+        ).exported_program()
+        graph_module = LayoutTransform(edge_program, insert_permute=True)(
+            edge_program.graph_module
+        ).graph_module
+
+        self.assertTrue(
+            any(
+                node.target == exir_ops.edge.aten.permute_copy.default
+                for node in graph_module.graph.nodes
+            )
+        )
+
     def test_conv_backward_composite_lowering(self):
         x = torch.randn(1, 3, 8, 8)
         grad_output = torch.randn(1, 4, 4, 4)
