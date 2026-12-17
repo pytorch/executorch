@@ -31,7 +31,10 @@ fbcode_target(
         platform = "gpu-remote-execution",
         subplatform = "A100",
     ),
-    deps = ["//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor"],
+    deps = [
+        "//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor",
+        "//executorch/extension/cuda:cuda_allocator",
+    ],
     external_deps = [("cuda", None, "cuda-lazy"), "nlohmann_json"],
 )
 
@@ -46,6 +49,7 @@ fbcode_target(
     deps = [
         "//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor",
         "//executorch/extension/cuda:caller_stream",
+        "//executorch/extension/cuda:cuda_allocator",
         "//executorch/extension/llm/runner:stats",
         "//executorch/extension/tensor:tensor",
         "//executorch/kernels/portable:generated_lib",

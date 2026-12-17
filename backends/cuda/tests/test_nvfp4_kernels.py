@@ -44,7 +44,8 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    monkeypatch.delenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", raising=False)
+    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_SMALL_M"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.mark.parametrize(
