@@ -306,22 +306,6 @@ def _check_nvfp4_target(
         )
 
 
-def _check_nvfp4_kv_columns(target_model: torch.nn.Module) -> None:
-    """``sdpa_varlen`` reads packed KV columns at 4-byte aligned strides, and
-    an NVFP4 column holds ``head_dim / 2`` code and ``head_dim / 16`` scale
-    bytes per KV head: head_dim 32 with an odd KV head count does not fit."""
-    for i, layer in enumerate(target_model.layers):
-        attn = layer.self_attn
-        head = attn.head_dim // 2 + attn.head_dim // 16
-        if not attn.is_sliding and attn.n_kv_heads * head % 4:
-            raise ValueError(
-                f"kv_cache_dtype='nvfp4' packs layer {i}'s K/V columns into "
-                f"{attn.n_kv_heads * head} bytes ({attn.n_kv_heads} KV heads of "
-                f"{head} bytes at head_dim {attn.head_dim}), but sdpa_varlen "
-                "needs a multiple of 4; use the bf16 or q4_gs32_zpf16 cache"
-            )
-
-
 def export_dflash(
     output_dir: str,
     target_gguf: str | None = None,
@@ -425,7 +409,13 @@ def export_dflash(
         target_model, backend, use_offgraph_kv_cache, kv_layout, mmproj is not None
     )
     if kv_cache_dtype == "nvfp4":
-        _check_nvfp4_kv_columns(target_model)
+        # export_cuda_batching checks it too; checked here before the draft
+        # loads.
+        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+            check_nvfp4_kv_columns,
+        )
+
+        check_nvfp4_kv_columns(target_model)
     # All transformed target entry points cast through this shared contract.
     target_model.activation_dtype = activation_dtype
     apply_nvfp4_attn_act(target_model, backend, nvfp4_attn_act)
