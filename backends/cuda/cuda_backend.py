@@ -37,7 +37,11 @@ from executorch.backends.cuda.cuda_weight_collector import (
     trim_host_memory,
 )
 from executorch.backends.cuda.passes import helion_cute
+from executorch.backends.cuda.passes.inline_cond_scalar_constants import (
+    InlineCondScalarConstantsPass,
+)
 from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
+from executorch.backends.cuda.passes.lower_nvfp4_kv import LowerNVFP4KVWritePass
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
     CheckOffGraphKVStepWidthPass,
     LowerOffGraphKVPass,
@@ -1086,6 +1090,7 @@ MEASURED_ROUTING_MARGIN_COMPILE_SPEC = "measured_routing_margin"
 MEASURED_ROUTING_CACHE_DIR_COMPILE_SPEC = "measured_routing_cache_dir"
 MEASURED_ROUTING_WORKERS_COMPILE_SPEC = "measured_routing_workers"
 SHARE_WEIGHTS_COMPILE_SPEC = "share_weights"
+PORTABLE_X86_64_MARCH = "x86-64-v3"
 
 
 def _measured_routing_config(
@@ -1847,9 +1852,11 @@ class CudaBackend(AotiBackend, BackendDetails):
             RemoveAssertAsyncPass(),
             ReplaceComplexWithRealPass(),
             MoveCondPredicateToCpuPass(),
+            InlineCondScalarConstantsPass(),
             ReplaceInt64FloorDivWithFloatPass(),
             ReplaceFusedSdpaWithSdpaPass(),
             ReplaceMaskedCopyWithWherePass(),
+            LowerNVFP4KVWritePass(),
         ]
         layout = next(
             (
@@ -1988,6 +1995,15 @@ class CudaBackend(AotiBackend, BackendDetails):
             assert (
                 shim_library_path is None
             ), "shim_library_path should not be set for Linux"
+            # Inductor builds the host code with -march=native by default, which
+            # ties the program to the exporting CPU's instruction set (e.g.
+            # AVX-512). Target a baseline x86-64 CPU unless TORCHINDUCTOR_CPP_MARCH
+            # picks one.
+            if (
+                os.uname().machine == "x86_64"
+                and getattr(torch._inductor.config.cpp, "march", "") is None
+            ):
+                options["cpp.march"] = PORTABLE_X86_64_MARCH
         return options
 
     @classmethod

@@ -42,6 +42,7 @@ class SamplerTuneWidthTest(unittest.TestCase):
         logits = torch.randn(MAX_SAMPLE_ROWS, vocab)
         logits[:, [7, 250]] = 100.0
         params = torch.zeros(MAX_SAMPLE_ROWS, NUM_PARAMS)
+        keys = torch.zeros(MAX_SAMPLE_ROWS, 2, dtype=torch.long)
         for name, program in sampler_programs(vocab).items():
             self.assertEqual(program.example_inputs[0][0].shape[0], 2)
             call = program.module()
@@ -49,7 +50,7 @@ class SamplerTuneWidthTest(unittest.TestCase):
                 with self.subTest(method=name, rows=rows):
                     args = (logits[:rows],)
                     if name != ARGMAX_METHOD:
-                        args += (params[:rows],)
+                        args += (params[:rows], keys[:rows])
                     self.assertEqual(call(*args).tolist(), [7] * rows)
 
 
