@@ -10,6 +10,7 @@ from typing import Tuple
 
 import torch
 from executorch.backends.arm.ao_ext import MXFPOpConfig, to_mxfp
+from executorch.backends.arm.ao_ext.mxfp import mxfp_dtype_to_str
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.ops.mxfp.common import (
     MXFPTosaPipelineFP,
@@ -18,6 +19,8 @@ from executorch.backends.arm.test.ops.mxfp.common import (
 from executorch.backends.arm.test.tester.analyze_output_utils import (
     compare_rel_frobenius_and_cosine_similarity,
 )
+from executorch.backends.arm.test.tester.test_pipeline import TosaPipelineFP
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxType
 from torchao.prototype.mx_formats.mx_tensor import DTYPE_FP6_E2M3, DTYPE_FP6_E3M2
 
 aten_op = "torch.ops.tosa_mxfp.conv2d.default"
@@ -225,6 +228,7 @@ def _test_mxfp_conv2d_tosa_FP(
 
     test_input = module.get_inputs()
 
+    mx_type = TosaMxType.from_payload_format(mxfp_dtype_to_str(config.weight_dtype))
     pipeline = MXFPTosaPipelineFP[input_t1](
         module,
         (test_input,),
@@ -234,7 +238,7 @@ def _test_mxfp_conv2d_tosa_FP(
         cosine_threshold=cosine_threshold,
         mxfp_config=config,
         tosa_version="1.1",
-        tosa_extensions=["mxfp"],
+        tosa_extensions=["mx_common", mx_type.format_extension],
     )
     pipeline.run()
 
@@ -299,6 +303,7 @@ def _test_mxfp_conv2d_vgf(
 
     test_input = module.get_inputs()
 
+    mx_type = TosaMxType.from_payload_format(mxfp_dtype_to_str(config.weight_dtype))
     pipeline = MXFPVgfPipeline[input_t1](
         module,
         (test_input,),
@@ -307,7 +312,7 @@ def _test_mxfp_conv2d_vgf(
         frobenius_threshold=frobenius_threshold,
         cosine_threshold=cosine_threshold,
         mxfp_config=config,
-        tosa_spec="TOSA-1.1+FP+mxfp",
+        tosa_spec=f"TOSA-1.1+FP+mx_common+{mx_type.format_extension}",
     )
     pipeline.run()
 
@@ -443,3 +448,52 @@ def test_mxfp6_e3m2_conv2d_eager_cpu(
         frobenius_threshold=0.2,
         cosine_threshold=0.98,
     )
+
+
+@common.parametrize(
+    "format_case",
+    {
+        "fp4": (torch.float4_e2m1fn_x2, "mx_fp4e2m1fn"),
+        "fp6_e2m3": (DTYPE_FP6_E2M3, "mx_fp6e2m3fn"),
+        "fp6_e3m2": (DTYPE_FP6_E3M2, "mx_fp6e3m2fn"),
+        "fp8_e4m3": (torch.float8_e4m3fn, "mx_fp8e4m3fn"),
+        "fp8_e5m2": (torch.float8_e5m2, "mx_fp8e5m2"),
+    },
+)
+@common.parametrize(
+    "conv_case",
+    {
+        "pointwise": ((1, 32, 4, 5), 1, 1, 0, 1, False, torch.float32),
+        "padding_stride": ((1, 64, 6, 7), 3, 2, 1, 1, True, torch.float32),
+        "crop_stride": ((1, 32, 6, 8), 3, 2, 0, 1, False, torch.float32),
+        "dilated_bf16": ((1, 32, 7, 8), 3, 2, 2, 2, True, torch.bfloat16),
+    },
+)
+def test_composite_mxfp_conv2d_tosa_FP(format_case, conv_case):
+    payload_dtype, extension = format_case
+    shape, kernel, stride, pad, dilation, bias, dtype = conv_case
+    torch.manual_seed(42)
+    model = (
+        torch.nn.Sequential(
+            torch.nn.Conv2d(shape[1], 4, kernel, stride, pad, dilation, bias=bias)
+        )
+        .eval()
+        .to(dtype)
+    )
+    to_mxfp(
+        model,
+        MXFPOpConfig(weight_dtype=payload_dtype),
+    )
+    extensions = ["mx_common", extension]
+    if dtype == torch.bfloat16:
+        extensions.append("bf16")
+    pipeline = TosaPipelineFP[input_t1](
+        model,
+        (torch.randn(shape, dtype=dtype),),
+        aten_op=aten_op,
+        tosa_version="1.1",
+        tosa_extensions=extensions,
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    pipeline.run()

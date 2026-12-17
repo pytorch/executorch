@@ -3,6 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import pytest
 import torch
 from executorch.backends.arm.ao_ext import MXFPOpConfig, to_mxfp
 from executorch.backends.arm.ao_ext.mxfp import mxfp_dtype_to_str, MXFPDType
@@ -10,6 +11,26 @@ from executorch.backends.arm.ao_ext.ops import MXFPLinearOp
 
 from torch.export import export
 from torchao.prototype.mx_formats.mx_tensor import DTYPE_FP6_E2M3, DTYPE_FP6_E3M2
+
+
+@pytest.mark.parametrize("convolution", [False, True], ids=["linear", "conv2d"])
+def test_mxfp_eager_and_export_agree_under_cpu_autocast(convolution):
+    layer = torch.nn.Conv2d(32, 4, 1) if convolution else torch.nn.Linear(32, 4)
+    inputs = (torch.randn((2, 32, 4, 4) if convolution else (2, 32)),)
+    model = torch.nn.Sequential(layer).eval()
+    to_mxfp(model, MXFPOpConfig())
+    expected = model(*inputs)
+    target = (
+        torch.ops.tosa_mxfp.conv2d.default
+        if convolution
+        else torch.ops.tosa_mxfp.linear.default
+    )
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = model(*inputs)
+        exported = export(model, inputs, strict=False)
+    (source,) = exported.graph.find_nodes(op="call_function", target=target)
+    assert source.meta["val"].dtype == torch.float32
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class LinearModule(torch.nn.Module):
