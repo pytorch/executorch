@@ -117,7 +117,6 @@ def get_neutron_kernel_kinds(
     names.
 
     :param target: Target platform for which kernel kinds should be queried.
-    Defaults to "imxrt700".
     :return: Returns empty dict if neutron_compiler exits with an error.
     Otherwise, a dictionary where:
             - key: kernel ID (int)
