@@ -17,6 +17,7 @@ Start here for C++ development with ExecuTorch runtime APIs and essential tutori
 
 - {doc}`using-executorch-cpp` — Complete setup guide for C++ runtime integration
 - {doc}`using-executorch-building-from-source` — Building from Source
+- {doc}`cortex-m-deployment` — Deploy models with CMSIS or Zephyr
 
 ## Choose Backend for acceleration
 
@@ -38,6 +39,7 @@ extension-module
 extension-tensor
 using-executorch-cpp
 using-executorch-building-from-source
+cortex-m-deployment
 embedded-backends
 backends/arm-ethos-u/tutorials/ethos-u-getting-started
 raspberry_pi_llama_tutorial
