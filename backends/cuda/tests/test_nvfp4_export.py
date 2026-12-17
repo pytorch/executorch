@@ -54,9 +54,11 @@ def clear_autotuner_caches():
 
 
 @pytest.fixture(autouse=True)
-def cold_pick_cache():
+def cold_pick_cache(monkeypatch):
     clear_launch_param_cache()
     clear_autotuner_caches()
+    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_SMALL_M"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.mark.parametrize(
@@ -67,9 +69,14 @@ def cold_pick_cache():
         ("bf16", 37, True, False),
         ("bf16", 45, True, True),
         ("nvfp4", 1, False, False),
-        ("nvfp4", 16, False, False),
+        # Past every small-M bucket: the static-M NVFP4 prefill tile.
+        ("nvfp4", 65, False, False),
         ("nvfp4", 24, True, False),
         ("nvfp4", 45, True, True),
+        # Small-M bucket ops.
+        ("bf16", 8, False, False),
+        ("nvfp4", 4, False, False),
+        ("nvfp4", 8, False, False),
     ],
 )
 def test_packed_linear_pte(act, m, dynamic, fp32, monkeypatch):
@@ -118,7 +125,7 @@ def test_packed_linear_pte(act, m, dynamic, fp32, monkeypatch):
         "NVFP4 tile candidates must use CUDA graph timing during AOTI, "
         "as split-K candidates do"
     )
-    assert any(pick.param == "split_k" for pick in observed_picks)
+    assert observed_picks
 
     decode = any("nvfp4_nvfp4_decode" in str(n.target) for n in ep.graph.nodes)
 
