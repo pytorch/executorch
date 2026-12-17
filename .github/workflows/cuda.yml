@@ -662,6 +662,29 @@ jobs:
             echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend, a visible GPU or a CUDA toolkit is missing"
             exit 1
           fi
+
+          # The NVFP4 plan renders SM120 source on CPU. Keep CuTe local to
+          # these tests so the A10G doesn't run native Blackwell kernel tests.
+          HELION_VERSION=$(python -c "import importlib.metadata as m; print(m.version('helion'))")
+          plan_env=$(mktemp -d)
+          python -m venv --system-site-packages "${plan_env}"
+          "${plan_env}/bin/python" -m pip install "helion[cute]==${HELION_VERSION}"
+          NVFP4_PLAN_TEST=backends/cuda/tests/helion_cute/test_nvfp4_kv_attention_source.py
+          set +e
+          "${plan_env}/bin/python" -m pytest \
+            examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py \
+            "${NVFP4_PLAN_TEST}" -v -rs -o "addopts=" \
+            2>&1 | tee /tmp/helion_swap_plan_test.log
+          helion_swap_plan_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${helion_swap_plan_status}" -ne 0 ]; then
+            echo "::error::a Helion attention swap-plan test failed"
+            exit "${helion_swap_plan_status}"
+          fi
+          if grep -qE "[0-9]+ skipped" /tmp/helion_swap_plan_test.log; then
+            echo "::error::a Helion attention swap-plan test skipped in the CUDA job. Check Helion, Triton and the CuTe DSL."
+            exit 1
+          fi
         fi
 
         # Build ExecuTorch with CUDA support
@@ -687,7 +710,7 @@ jobs:
         else
           # GGUF reference dequantization for the CUDA backend and model tests.
           pip install gguf
-          IGNORES=()
+          IGNORES=("--ignore=${NVFP4_PLAN_TEST}")
           for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py backends/cuda/tests/test_lower_helion.py; do
             IGNORES+=("--ignore=${t}")
           done
