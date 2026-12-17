@@ -451,6 +451,13 @@ and worker against the install, and run
 worker cases on fixtures from `export_dflash_fixtures.py` and its image cases on
 one from `export_muse_glimmer_vision_fixture.py`. On a GPU the worker
 must first report GPU 0, and every case then runs with `--native_device=gpu`.
+The `ggml-cpu` job also builds and runs the example's vision input, encoder
+and bridge tests (`muse_glimmer_native_vision_{inputs,encoder,bridge}_test`,
+the bridge test on the multimodal toy), and runs the image encoder tests
+(`backends/native/test/test_export_image_encoder.py`, `test_gguf_mmproj.py`
+and `extension/llm/export/image_encoder/test/test_image_encoder.py`) with
+`native_ggml_ptn_runner` as their PTN runner and the exporter module as their
+export command; a skip in either fails the job.
 The CUDA and HIP architectures default to the CI runners'
 (`NATIVE_CUDA_ARCHITECTURES=86`, `NATIVE_HIP_ARCHITECTURES=gfx950`); set them
 for other GPUs, for example `80` for an A100 or `gfx942` for an MI300X.
