@@ -5,6 +5,11 @@
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
+
+// This prompt preparer implements the ET_EXPERIMENTAL prepared-input API.
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/examples/models/muse-glimmer/runtime/prompt_preparation.h>
 
 #include <executorch/extension/llm/serving/detail/prompt_preparer.h>
@@ -372,9 +377,12 @@ serving::PromptPreparationResult prepare_muse_glimmer_prompt(
     return !cancelled();
   };
   const auto append_image = [&](const nlohmann::json& encoded) {
-    if (!spec->has_vision || image_count == kMaxImagesPerPrompt) {
-      failure =
-          "a vision artifact and at most 8 images per prompt are required";
+    const size_t image_limit =
+        spec->prepare_native_image ? 1 : kMaxImagesPerPrompt;
+    if (!spec->has_vision || image_count == image_limit) {
+      failure = spec->prepare_native_image
+          ? "Native vision accepts at most one image per prompt"
+          : "a vision artifact and at most 8 images per prompt are required";
       return false;
     }
     if (!encoded.is_object() || encoded.size() != 3 ||
@@ -513,7 +521,9 @@ serving::ModelPreparationResult prepare_muse_glimmer_input(
       if (positions <= limit)
         tokens.insert(tokens.end(), ids->begin(), ids->end());
     } else if (const auto* source = segment.try_get_image()) {
-      if (!spec->has_vision || ++image_count > kMaxImagesPerPrompt ||
+      const size_t image_limit =
+          spec->prepare_native_image ? 1 : kMaxImagesPerPrompt;
+      if (!spec->has_vision || ++image_count > image_limit ||
           !source->is_uint8() || source->channels() != 3 ||
           !consume_image_pixels(
               source->width(),
@@ -525,6 +535,8 @@ serving::ModelPreparationResult prepare_muse_glimmer_input(
           source->width(), source->height(), spec->max_soft_tokens);
       if (!grid.ok())
         return invalid("image grid exceeds vision patch limit");
+      if (spec->prepare_native_image && grid->soft_tokens < 2)
+        return invalid("Native vision requires at least two image rows");
       const MuseGlimmerImageSpan span{
           positions + 1, static_cast<size_t>(grid->soft_tokens)};
       if (!first_token)
@@ -567,6 +579,13 @@ serving::ModelPreparationResult prepare_muse_glimmer_input(
         std::make_shared<serving::detail::TokenPreparedInput>(
             std::make_shared<const std::vector<batching::Token>>(
                 std::move(tokens))));
+  }
+  if (spec->prepare_native_image) {
+    auto backing = spec->prepare_native_image(
+        std::move(tokens), std::move(images.front()));
+    if (!backing)
+      return invalid("invalid Native image token layout");
+    return backing;
   }
   auto backing = std::make_shared<MuseGlimmerPreparedInput>(
       spec, std::move(tokens), std::move(images));

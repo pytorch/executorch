@@ -28,6 +28,7 @@ fbcode_target(
     _kind = runtime.genrule,
     name = "toy_multimodal_ptn",
     out = "toy_multimodal.ptn",
+    visibility = ["//executorch/examples/models/muse-glimmer/tests:native_vision_bridge_test"],
     cmd = "$(exe :export_toy_llm) $OUT --multimodal",
 )
 

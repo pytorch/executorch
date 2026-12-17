@@ -34,6 +34,9 @@ if _HAS_MUSE_GLIMMER:
         main,
         vision_metadata,
     )
+    from executorch.backends.native.examples.hf_llm.source_metadata import (
+        config_identity,
+    )
     from executorch.backends.native.serialization import (
         deserialize_program,
         validate_program,
@@ -282,12 +285,17 @@ class ExportImageEncoderTest(unittest.TestCase):
                 output, source, encoder = self._export_with_cli(
                     Path(tmp), reference, maximum
                 )
+                model = Path(tmp) / "model"
                 self.assertEqual(
                     read_metadata(str(output)),
                     {
                         "general.source.gguf.sha256": hashlib.sha256(
                             source.read_bytes()
                         ).hexdigest(),
+                        "general.source.config_json.sha256": hashlib.sha256(
+                            (model / "config.json").read_bytes()
+                        ).hexdigest(),
+                        **config_identity(model),
                         **_vision_metadata(reference),
                     },
                 )

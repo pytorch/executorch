@@ -36,6 +36,7 @@ import torch.nn as nn
 from executorch.backends.native.examples.hf_llm.export_hf_llm import _parameters_on_meta
 from executorch.backends.native.examples.hf_llm.gguf_mmproj import load_mmproj
 from executorch.backends.native.examples.hf_llm.source_metadata import (
+    config_json_digest,
     gguf_source_metadata,
     resolve_hf_source,
 )
@@ -172,6 +173,9 @@ def main(
         )
     revision, provenance = resolve_hf_source(args.model)
     config = AutoConfig.from_pretrained(args.model, revision=revision)
+    provenance |= config_json_digest(
+        args.model, provenance.get("general.source.revision")
+    )
     try:
         encoder = build_image_encoder(config)
         encoder.check_bound(args.max_patches)

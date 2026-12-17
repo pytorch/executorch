@@ -1,12 +1,11 @@
 # Muse Glimmer Batching Serving
 
 The batching runner and multiplexed worker support MLX and CUDA autoregressive
-generation with text only or with ordered images in the submitted
-conversation, and text-only generation on the native ggml engine. They are
-opt-in entry points; the
-legacy runners and export defaults remain unchanged. DFlash batching runs on MLX
-(text only), native (text only, with a draft package) and CUDA, which also
-serves images when exported with `--mmproj`.
+generation with text only or with ordered images in the submitted conversation.
+The Native ggml worker supports text and, with a paired vision PTN, one image.
+These are opt-in entry points; the legacy runners and export defaults remain
+unchanged. DFlash batching runs on MLX (text only), on Native with a draft PTN,
+and on CUDA with images when exported with `--mmproj`.
 CUDA specifics are in [CUDA](#cuda) below, native ones in [Native](#native).
 
 ## Export
@@ -608,6 +607,36 @@ python -m executorch.examples.models.muse_glimmer.serving.serve_batching \
   --max-context 8192
 ```
 
+To serve an image, export the base and the vision PTN from the same model. For
+a model with a vision config, `export_hf_llm` also writes the `token_embedding`
+and `text_decoder` methods image prompts run; the worker refuses a vision PTN
+paired with a base without them:
+
+```sh
+python -m executorch.backends.native.examples.hf_llm.export_hf_llm \
+  --model meta-models/Muse-Glimmer-30B \
+  --gguf /path/to/models/mg/model.gguf \
+  --offgraph_cache --logits_to_keep selected --max_seq_length 512 \
+  --output /path/to/models/mg-native/model.ptn
+python -m executorch.backends.native.examples.hf_llm.export_image_encoder \
+  --model meta-models/Muse-Glimmer-30B \
+  --mmproj /path/to/models/mg/mmproj-Muse-Glimmer-30B-Q4_K_M.gguf \
+  --output /path/to/models/mg-native/vision.ptn
+```
+
+Then pass `--native-vision-ptn` to the launcher; it refuses a vision PTN whose
+recorded source differs from the base's
+([details](README.md#start-the-batching-server)). Both exporters record the
+SHA-256 of the `config.json` they load, so export the base and the vision PTN
+from the same model config and revision: any edit to `config.json` between the
+two exports, even to a field the vision PTN does not use, makes the launcher
+refuse the pair.
+Native encodes at most 4096 patches an image, whatever the vision PTN's bound
+and `--max-vision-patches` allow, and logs its limit at startup.
+Native accepts one image per prompt. Prefix reuse is not enabled for Native
+image prompts. The launcher verifies the exact files; callers launching the
+worker directly must verify the base, vision and tokenizer hashes themselves.
+
 Sessions are sequences of the engine's cell cache: a batch puts several in one
 forward, and prefix snapshots clone a session's cells rather than copy them.
 The target pool can hold `--max-context` cells for each resident session
@@ -617,8 +646,8 @@ A direct Native worker run can pass a positive `--offgraph_initial_capacity`
 to reserve that many rows at startup, up to the pool's capacity. Setting it
 to capacity avoids later copies but uses more memory up front. The worker
 refuses startup if this allocation fails; it does not retry with fewer rows.
-`--max-context` must fit the package's exported context length. The native worker serves text only and
-reads its weights from the `.ptn`: `--pos-embed-path` and `--data-path` are
+`--max-context` must fit the package's exported context length. The Native worker reads its weights from
+its `.ptn`: `--pos-embed-path` and `--data-path` are
 rejected. `--native-device` picks `cpu` (default) or
 `gpu`, and `--native-kv-dtype` stores the cache as `fp16` on a GPU and
 `fp32` on the CPU (`auto`, the default), or as `fp32` or `fp16`.

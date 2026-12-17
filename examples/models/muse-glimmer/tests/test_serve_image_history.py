@@ -180,7 +180,7 @@ def test_reordered_tool_images_remain_bound_to_calls_through_replay(change):
 
 @pytest.mark.parametrize(
     "count,limit,expected",
-    [(8, 12, None), (9, 100, "8 image_url"), (8, 11, "11-byte limit")],
+    [(8, 12, None), (9, 100, "At most 8 images"), (8, 11, "11-byte limit")],
 )
 def test_image_budgets_span_messages_and_count_decoded_file_bytes(
     count, limit, expected
@@ -202,7 +202,7 @@ def test_default_legacy_limit_and_http_validation():
     client, prompts = client_for()
     response = post(client, [user([image(b"A"), image(b"B")])])
     assert response.status_code == 400
-    assert "Only one image_url part" in response.json()["error"]["message"]
+    assert "accepts one image per conversation" in response.json()["error"]["message"]
     response = post(client, [{"role": "tool", "content": [image(b"A")]}])
     assert response.status_code == 422
     assert "tool_call_id" in response.json()["error"]["message"]

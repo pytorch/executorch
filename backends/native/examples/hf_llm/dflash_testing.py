@@ -21,7 +21,12 @@ from executorch.backends.native.examples.hf_llm.export_dflash import (
     SELECTOR_TOP_K_KEY,
     TARGET_TAPS_KEY,
 )
-from executorch.backends.native.examples.hf_llm.export_hf_llm import OffGraphLastTokenLM
+from executorch.backends.native.examples.hf_llm.export_hf_llm import (
+    _strict_annotations,
+    export_embeddings_methods,
+    golden_samples,
+    OffGraphLastTokenLM,
+)
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     DFlashConfig,
     DFlashDraftModel,
@@ -229,10 +234,13 @@ def write_dflash_v1_gguf(path: Path, mask_token_id: int = _MASK_TOKEN_ID) -> Non
     writer.close()
 
 
-def export_target(path: str, selected: bool = True) -> None:
+def export_target(
+    path: str, selected: bool = True, embeddings_methods: bool = False
+) -> None:
     """A random two-layer Llama of the draft's width and vocabulary, exported
     as any base model is, with its llm annotations; returning the logits of
-    the rows a third input selects, or else of its last token alone."""
+    the rows a third input selects, or else of its last token alone. With
+    `embeddings_methods`, it also has token_embedding and text_decoder."""
     register_offgraph_attention("offgraph")
     torch.manual_seed(3)
     config = LlamaConfig(
@@ -259,8 +267,17 @@ def export_target(path: str, selected: bool = True) -> None:
         dynamic_shapes["logits_to_keep"] = {0: rows}
     with torch.no_grad():
         program = torch.export.export(wrapper, args, dynamic_shapes=dynamic_shapes)
-    package = to_native(program, metadata=wrapper.metadata())
-    package.save(path, annotations=llm_annotations(wrapper, model, package))
+    if not embeddings_methods:
+        package = to_native(program, metadata=wrapper.metadata())
+        package.save(path, annotations=llm_annotations(wrapper, model, package))
+        return
+    programs = {"forward": program} | export_embeddings_methods(wrapper, MAX_TOKENS + 1)
+    package = to_native(programs, metadata=wrapper.metadata())
+    samples = golden_samples(wrapper, [[1, 8, 15, 22]], 1, embeddings_methods=True)
+    package.save(
+        path,
+        annotations=_strict_annotations(wrapper, model, package, samples, False),
+    )
 
 
 # A counting target and a draft that proposes what it predicts but for one row,
