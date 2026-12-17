@@ -71,7 +71,7 @@ def act_dtypes(m):
 
 class TestMarkNVFP4ActDtypes(unittest.TestCase):
     def test_policy(self):
-        for attn_act in ("bf16", "mxfp8"):
+        for attn_act in ("bf16", "mxfp8", "mxfp8_prefill"):
             m = model()
             self.assertEqual(mark_nvfp4_act_dtypes(m, attn_act), 6)
             self.assertEqual(
@@ -167,6 +167,11 @@ class TestMarkNVFP4ActDtypes(unittest.TestCase):
         )
         apply_nvfp4_attn_act(marked, "cuda", "mxfp8")
         self.assertEqual(act_dtypes(marked)["attn"], {"mxfp8"})
+        apply_nvfp4_attn_act(marked, "cuda", "mxfp8_prefill")
+        self.assertEqual(
+            act_dtypes(marked),
+            {"attn": {"mxfp8_prefill"}, "ffn": {"nvfp4"}, "lm_head": "bf16"},
+        )
         unmarked = model()
         apply_nvfp4_attn_act(unmarked, "mlx", None)
         self.assertEqual(act_dtypes(unmarked)["attn"], {"nvfp4"})
@@ -199,7 +204,7 @@ def export_gpu(capability):
     HAS_TRITON, "the MXFP8 export GPU check imports the Triton NVFP4 kernels"
 )
 class TestMXFP8NeedsSM120(unittest.TestCase):
-    MXFP8_ACTS = ("mxfp8",)
+    MXFP8_ACTS = ("mxfp8", "mxfp8_prefill")
     BELOW_SM120 = (((8, 0), "sm_80"), ((8, 6), "sm_86"), ((9, 0), "sm_90"))
 
     def slow_message(self, act, arch):
@@ -432,8 +437,78 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
 
     @unittest.skipUnless(HAS_TRITON, "the GPU check imports the Triton kernels")
     def test_mxfp8_off_sm120_fails_before_loading(self):
-        with self.assertRaisesRegex(RuntimeError, "sm_90"):
-            self.export(None, tiny_dflash()[1], "mxfp8", (9, 0))
+        for act in ("mxfp8", "mxfp8_prefill"):
+            with self.subTest(act=act), self.assertRaisesRegex(RuntimeError, "sm_90"):
+                self.export(None, tiny_dflash()[1], act, (9, 0))
+
+    @unittest.skipUnless(
+        HAS_TRITON
+        and torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] < 12,
+        "needs an NVIDIA GPU below SM120",
+    )
+    def test_mxfp8_is_refused_on_this_gpu_before_loading(self):
+        from executorch.examples.models.muse_glimmer.export import export_dflash
+
+        major, minor = torch.cuda.get_device_capability()
+        for act in ("mxfp8", "mxfp8_prefill"):
+            with (
+                self.subTest(act=act),
+                mock.patch.object(export_dflash, "_load_target") as load,
+                self.assertRaisesRegex(
+                    RuntimeError, f"{act} needs native MXFP8 .*sm_{major}{minor}"
+                ),
+            ):
+                export_dflash.export_dflash(
+                    "unused",
+                    target_gguf="target.gguf",
+                    draft_gguf="draft.gguf",
+                    backend="cuda",
+                    use_offgraph_kv_cache=True,
+                    kv_layout="sequence",
+                    nvfp4_attn_act=act,
+                )
+            load.assert_not_called()
+
+    @unittest.skipUnless(HAS_TRITON, "the GPU check imports the Triton kernels")
+    def test_mxfp8_prefill_target_on_sm120(self):
+        target, draft = tiny_dflash(make_weight)
+        seen = self.export(target, draft, "mxfp8_prefill", (12, 0))
+        for name, act in seen["act"].items():
+            expected = "bf16"
+            if ".self_attn." in name:
+                expected = "mxfp8_prefill"
+            elif ".mlp." in name:
+                expected = "nvfp4"
+            self.assertEqual(act, expected, name)
+        self.assertIs(seen["packed"].lm_head, target.lm_head)
+        self.assertIs(seen["packed"].embed_tokens, target.embed_tokens)
+        self.assertFalse(
+            any(isinstance(p, CudaNVFP4Tensor) for p in draft.parameters())
+        )
+
+    @unittest.skipUnless(HAS_TRITON, "the GPU check imports the Triton kernels")
+    def test_default_follows_export_solo(self):
+        """Without a value the target takes export_solo's default attention
+        activation dtype, read from the same constant (on an SM120 export GPU,
+        which every value can take)."""
+        from executorch.examples.models.muse_glimmer.source_transformations import (
+            nvfp4_attn_act,
+        )
+
+        for default in nvfp4_attn_act.ATTN_ACT_DTYPES:
+            with self.subTest(default=default), mock.patch.object(
+                nvfp4_attn_act, "DEFAULT_ATTN_ACT_DTYPE", default
+            ):
+                seen = self.export(*tiny_dflash(make_weight), capability=(12, 0))
+                for name, act in seen["act"].items():
+                    expected = "bf16"
+                    if ".self_attn." in name:
+                        expected = default
+                    elif ".mlp." in name:
+                        expected = "nvfp4"
+                    self.assertEqual(act, expected, name)
 
     def test_nvfp4_attn_act_is_checked_before_reading_a_checkpoint(self):
         from executorch.examples.models.muse_glimmer.export import export_dflash
@@ -442,6 +517,7 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
         for backend, act, message in (
             ("mlx", "bf16", "requires --backend cuda"),
             ("mlx", "mxfp8", "requires --backend cuda"),
+            ("mlx", "mxfp8_prefill", "requires --backend cuda"),
             ("cuda", "fp8", "must be one of"),
         ):
             with (
@@ -487,6 +563,8 @@ class TestDFlashCLINVFP4AttnAct(unittest.TestCase):
             ([], (8, 0), None),
             (["--nvfp4-attn-act", "mxfp8"], (12, 0), "mxfp8"),
             (["--nvfp4-attn-act", "mxfp8"], (8, 0), SystemExit),
+            (["--nvfp4-attn-act", "mxfp8_prefill"], (12, 0), "mxfp8_prefill"),
+            (["--nvfp4-attn-act", "mxfp8_prefill"], (8, 0), SystemExit),
         ):
             with (
                 self.subTest(extra=extra),
