@@ -2,7 +2,7 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""NVFP4 linears for small M (2..16, static or bounded): one op per M bucket
+"""NVFP4 linears for small M (2..64, static or bounded): one op per M bucket
 and activation dtype.
 
 Packed decode steps (several sessions, or a speculative verify block) run the
@@ -12,20 +12,41 @@ families of bucket ops, one per activation dtype, time their candidates and
 split-K at AOTI compile time and keep the fastest; every candidate of a family
 computes with the same activations:
 
-- ``triton::nvfp4_bf16_small_m_m{M}`` (BF16/FP16 activations): ``rows``, a
-  CUDA-core GEMV that decodes each weight tile once and applies it to all M
-  rows, and ``w4a16``, a BF16 tensor-core GEMM on a 16-row tile with the
-  weights dequantized in registers.
+- ``triton::nvfp4_bf16_small_m_m{M}`` (BF16/FP16 activations).
 - ``triton::nvfp4_nvfp4_small_m_m{M}`` (NVFP4 activations, quantized per row
   with K16 E4M3 scales and a row global scale, or the weight's static scale):
   with native FP4 the FP4 tensor-core GEMM (``dot_scaled``) on a 16-row tile;
   elsewhere the activations are quantize-dequantized once with the row global
   scale folded in, ``e2m1 * fl(block scale / gs)`` rounded to the activation
-  dtype as a fake-quantized reference computes them, and run the ``rows`` and
-  ``w4a16`` candidates.
+  dtype as a fake-quantized reference computes them, and run the
+  BF16-activation candidates below.
+
+The BF16-activation candidates:
+
+- ``rows``: CUDA-core GEMV that decodes each weight tile once and applies it to
+  all M rows. Buckets 2 and 4 only, and only without native FP4: its
+  ``[M, BN, BK/2]`` product spills registers above 4 rows (4-8x slower than
+  ``w4a16`` at every Muse Glimmer shape on A100 and RTX 5090), and with native
+  FP4 it never beat ``w4a16`` by more than the near-tie margin at a Muse
+  Glimmer shape, so it is not timed there.
+- ``w4a16``: BF16/FP16 tensor-core GEMM with the weights decoded in registers
+  by byte permutes: each E2M1 code's 16-bit pattern comes from a PRMT lookup
+  and one packed FMA applies its scale. At global scale 1 that is the block
+  scale and the products are exact. Otherwise each weight must be
+  ``dequantize()``'s E2M1 x (block scale x global scale), rounded once: the
+  lookup gives each code's power of two (1.5 -> 1, 3 -> 2, 6 -> 4) and the FMA
+  multiplies it by the block's combined scale rounded once from FP32 to BF16,
+  or by that scale x 1.5 for the codes 1.5, 3 and 6, both exact products.
+  With no FP32 math per weight it runs 1.6-1.8x faster than an FP32-decode
+  tile at the Muse Glimmer shapes on A100 at global scale 1 (1.3-1.4x on an
+  RTX 5090), and 1.2-1.5x on A100 with a global scale, which pays for the
+  per-lane scale select. ROCm, which has no PTX, and FP16 activations with a
+  global scale (a tiny combined scale could round twice in FP16's range)
+  decode in FP32 and round each weight once to that dtype.
 
 Outside AOTI timing (eager, or when timing runs out of device memory) each op
-runs its first candidate without split-K, which is legal for every input.
+runs its first candidate without split-K (``w4a16``, or the native NVFP4
+GEMM), which is legal and fast for every input.
 """
 
 import torch
@@ -33,22 +54,24 @@ import triton
 import triton.language as tl
 
 from executorch.backends.cuda.autotune.launch_params import (
+    _size_hint,
     autotune_launch_param,
     InvalidLaunchParam,
 )
 from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _block_factor,
     _check_operands,
     _check_split,
     _check_static_scale,
     _decode_pair,
     _decode_scale,
+    _e4m3_f16,
     _has_native_fp4_conversion,
     _partial_offsets,
     _qdq_activation,
     _quantize_activation,
     _reduce_partials,
     _SMALL_M_CONFIGS,
-    _w4a16,
     _w4a4,
     SPLIT_K_CANDIDATES,
 )
@@ -67,22 +90,10 @@ from executorch.backends.cuda.triton.kernels.quantized_gemm_utils import (
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.library import wrap_triton
 
-SMALL_M_BUCKETS = (2, 4, 8, 16)
+SMALL_M_BUCKETS = (2, 4, 8, 16, 32, 64)
 _MODE_STRIDE = 64
-_MODE_IDS = {"rows": 0, "w4a16": 1}
-# Register budget of the rows kernel's [MB, BN, BK/2] product.
-_ROWS_MAX_ELEMENTS = 32768
-
-
-def _prune_rows(configs, named_args, **kwargs):
-    values = {**named_args, **kwargs}
-    mb = int(values["MB"])
-    fit = [
-        c
-        for c in configs
-        if mb * c.kwargs["BN"] * (c.kwargs["BK"] // 2) <= _ROWS_MAX_ELEMENTS
-    ]
-    return prune_nvfp4_stages(fit or configs[:1], named_args, **kwargs)
+_MODE_IDS = {"w4a16": 0, "rows": 1}
+_ROWS_MAX_BUCKET = 4
 
 
 @triton.autotune(
@@ -98,8 +109,8 @@ def _prune_rows(configs, named_args, **kwargs):
         ]
         for st in (1, 2)
     ],
-    key=["M", "N", "K", "SPLIT", "MB", "NATIVE", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE"],
-    prune_configs_by={"early_config_prune": _prune_rows},
+    key=["M", "N", "K", "SPLIT", "MB", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE"],
+    prune_configs_by={"early_config_prune": prune_nvfp4_stages},
     do_bench=autotune_do_bench,
 )
 @triton.jit
@@ -117,7 +128,6 @@ def _gemv_rows(
     MB: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-    NATIVE: tl.constexpr,
     ROW_PTS: tl.constexpr = False,
     UNIT_SCALE: tl.constexpr = False,
     ACT_SCALE: tl.constexpr = False,
@@ -141,7 +151,7 @@ def _gemv_rows(
         mask = (n[:, None] < N) & kmask[None, :]
         q = tl.load(Q + n[:, None] * (K // 2) + kk[None, :], mask, 0)
         b = tl.load(S + n[:, None] * (K // 16) + kk[None, :] // 8, mask, 0)
-        lo, hi = _decode_pair(q, b, pts, NATIVE, DIV_PTS)
+        lo, hi = _decode_pair(q, b, pts, False, DIV_PTS)
         if UNIT_SCALE:
             w0, w1 = lo, hi
         else:
@@ -161,25 +171,222 @@ def _gemv_rows(
     tl.store(Y + offsets, acc, (rows[:, None] < M) & (n[None, :] < N))
 
 
-_W4A16_SMALL = triton.autotune(
-    configs=[
-        triton.Config(
-            {"BM": 16, "BN": bn, "BK": bk, "GROUP_M": 1}, num_warps=w, num_stages=st
+def _e2m1_permute_asm(high_bytes, low_bytes, fma, select=False):
+    """PTX turning four bytes of E2M1 code pairs into their 16-bit values
+    times a 16-bit scale ($5, $6: the scales of bytes 0-1 and 2-3).
+    PRMT looks up each code's high and low byte (sign bit cleared), a third
+    PRMT replicates the sign bits, and two more interleave the bytes into
+    the (low code, high code) outputs; the FMA adds -0. With ``select`` the
+    codes 3, 5 and 7 take their scale from $7, $8 instead: a PRMT lookup
+    builds a 16-bit lane mask per output word and LOP3 picks the scale."""
+    if select:
+        scales = """
+        mov.b32 t0, 0xFF000000;
+        mov.b32 t1, 0xFF00FF00;
+        prmt.b32 k, t0, t1, m;
+        prmt.b32 kh, t0, t1, mh;
+        prmt.b32 k0, k, k, 0x2200;
+        prmt.b32 k1, kh, kh, 0x2200;
+        prmt.b32 k2, k, k, 0x3311;
+        prmt.b32 k3, kh, kh, 0x3311;
+        lop3.b32 s0, $5, $7, k0, 0xD8;
+        lop3.b32 s1, $6, $8, k1, 0xD8;
+        lop3.b32 s2, $5, $7, k2, 0xD8;
+        lop3.b32 s3, $6, $8, k3, 0xD8;"""
+    else:
+        scales = """
+        mov.b32 s0, $5;
+        mov.b32 s1, $6;
+        mov.b32 s2, $5;
+        mov.b32 s3, $6;"""
+    return tl.constexpr(
+        f"""{{
+        .reg .b32 m, mh, a, hw, lw, hw2, lw2, sg, sg2, h0, h1, l0, l1, z;
+        .reg .b32 t0, t1, k, kh, k0, k1, k2, k3, s0, s1, s2, s3;
+        mov.b32 h0, {high_bytes[0]:#010x};
+        mov.b32 h1, {high_bytes[1]:#010x};
+        mov.b32 l0, {low_bytes[0]:#010x};
+        mov.b32 l1, {low_bytes[1]:#010x};
+        mov.b32 z, 0x80008000;
+        and.b32 m, $4, 0x77777777;
+        shr.b32 mh, m, 16;
+        prmt.b32 hw, h0, h1, m;
+        prmt.b32 lw, l0, l1, m;
+        prmt.b32 hw2, h0, h1, mh;
+        prmt.b32 lw2, l0, l1, mh;
+        shl.b32 a, $4, 4;
+        prmt.b32 sg, a, $4, 0xD9C8;
+        prmt.b32 sg2, a, $4, 0xFBEA;
+        lop3.b32 hw, hw, sg, 0x80808080, 0xF8;
+        lop3.b32 hw2, hw2, sg2, 0x80808080, 0xF8;
+        prmt.b32 $0, lw, hw, 0x6240;
+        prmt.b32 $1, lw2, hw2, 0x6240;
+        prmt.b32 $2, lw, hw, 0x7351;
+        prmt.b32 $3, lw2, hw2, 0x7351;{scales}
+        fma.rn.{fma} $0, $0, s0, z;
+        fma.rn.{fma} $1, $1, s1, z;
+        fma.rn.{fma} $2, $2, s2, z;
+        fma.rn.{fma} $3, $3, s3, z;
+        }}"""
+    )
+
+
+# E2M1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 as BF16 / FP16 bytes.
+_E2M1_BF16 = _e2m1_permute_asm(
+    (0x3F3F3F00, 0x40404040), (0xC0800000, 0xC0804000), "bf16x2"
+)
+_E2M1_F16 = _e2m1_permute_asm((0x3E3C3800, 0x46444240), (0, 0), "f16x2")
+# Their powers of two 0, 0.5, 1, 1, 2, 2, 4, 4 as BF16 bytes.
+_E2M1_POW2_BF16 = _e2m1_permute_asm(
+    (0x3F3F3F00, 0x40404040), (0x80800000, 0x80800000), "bf16x2", select=True
+)
+
+
+@triton.jit
+def _decode_permute(q, scale):
+    """Bytes of two E2M1 codes and their block scale in the activation dtype
+    -> the exact (low, high) products in that dtype."""
+    if scale.dtype == tl.bfloat16:
+        return tl.inline_asm_elementwise(
+            _E2M1_BF16,
+            "=r,=r,=r,=r,r,r,r",
+            [q, scale],
+            dtype=(tl.bfloat16, tl.bfloat16),
+            is_pure=True,
+            pack=4,
         )
+    else:
+        return tl.inline_asm_elementwise(
+            _E2M1_F16,
+            "=r,=r,=r,=r,r,r,r",
+            [q, scale],
+            dtype=(tl.float16, tl.float16),
+            is_pure=True,
+            pack=4,
+        )
+
+
+@triton.jit
+def _decode_permute_scaled(q, scale, scale15):
+    """Bytes of two E2M1 codes, their block's (block scale x global scale)
+    rounded once to BF16 and that scale x 1.5 rounded once -> the (low, high)
+    BF16 weights, each E2M1 x (block scale x global scale) rounded once: a
+    power of two times ``scale15`` for the codes 1.5, 3 and 6, times
+    ``scale`` for the others (exact products in BF16's normal range)."""
+    return tl.inline_asm_elementwise(
+        _E2M1_POW2_BF16,
+        "=r,=r,=r,=r,r,r,r,r,r",
+        [q, scale, scale15],
+        dtype=(tl.bfloat16, tl.bfloat16),
+        is_pure=True,
+        pack=4,
+    )
+
+
+def _prune_w4a16(configs, named_args, **kwargs):
+    rows = max(16, triton.next_power_of_2(_size_hint({**named_args, **kwargs}["M"])))
+    fit = [c for c in configs if c.kwargs["BM"] <= rows]
+    return prune_nvfp4_stages(fit, named_args, **kwargs)
+
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BM": bm, "BN": bn, "BK": bk}, num_warps=w, num_stages=st)
+        for bm in (16, 32, 64)
         for bn, bk, w in [
-            (32, 128, 4),
-            (64, 64, 4),
+            (32, 256, 4),
             (64, 128, 4),
+            (64, 256, 4),
             (64, 256, 8),
-            (128, 64, 4),
+            (128, 128, 4),
             (128, 128, 8),
         ]
         for st in (2, 3)
     ],
-    key=["M", "N", "K", "SPLIT_K", "NATIVE", "ROW_PTS", "ACT_SCALE"],
-    prune_configs_by={"early_config_prune": prune_nvfp4_stages},
+    key=["M", "N", "K", "SPLIT_K", "ROW_PTS", "UNIT_SCALE", "ACT_SCALE"],
+    prune_configs_by={"early_config_prune": _prune_w4a16},
     do_bench=autotune_do_bench,
-)(_w4a16.fn)
+)
+@triton.jit
+def _w4a16_permute(
+    X,
+    Q,
+    S,
+    PTS,
+    AG,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    PERMUTE: tl.constexpr,
+    ROW_PTS: tl.constexpr = False,
+    UNIT_SCALE: tl.constexpr = False,
+    ACT_SCALE: tl.constexpr = False,
+    DIV_PTS: tl.constexpr = False,
+):
+    pid = tl.program_id(0)
+    split = tl.program_id(1)
+    nn = tl.cdiv(N, BN)
+    m = ((pid // nn) * BM + tl.arange(0, BM)).to(tl.int64)
+    n = ((pid % nn) * BN + tl.arange(0, BN)).to(tl.int64)
+    G: tl.constexpr = BK // 16
+    acc = tl.zeros((BM, BN), tl.float32)
+    if UNIT_SCALE:
+        pts = 1.0
+    elif ROW_PTS:
+        pts = tl.load(PTS + n, n < N, 0)[:, None]
+    else:
+        pts = tl.load(PTS)
+    chunk: tl.constexpr = tl.cdiv(K, BK * SPLIT_K)
+    for off in range(chunk):
+        block = split * chunk + off
+        kk = block * BK + tl.arange(0, BK)
+        a = tl.load(
+            X + m[:, None] * K + kk[None, :], (m[:, None] < M) & (kk[None, :] < K), 0
+        )
+        pair = block * (BK // 2) + tl.arange(0, BK // 2)
+        q = tl.load(
+            Q + n[:, None] * (K // 2) + pair[None, :],
+            (n[:, None] < N) & (pair[None, :] < K // 2),
+            0,
+        )
+        g = block * G + tl.arange(0, G)
+        b = tl.load(
+            S + n[:, None] * (K // 16) + g[None, :],
+            (n[:, None] < N) & (g[None, :] < K // 16),
+            0,
+        )
+        if PERMUTE and UNIT_SCALE:
+            sf = (_e4m3_f16(b) * 256.0).to(X.dtype.element_ty)
+            sf = tl.reshape(tl.broadcast_to(sf[:, :, None], (BN, G, 8)), (BN, BK // 2))
+            lo, hi = _decode_permute(q, sf)
+        elif PERMUTE:
+            # Block scale x global scale in FP32, one rounding to BF16 for
+            # each power-of-two class of codes.
+            sf = _block_factor(_e4m3_f16(b) * 256.0, pts, DIV_PTS)
+            s1 = tl.broadcast_to(sf.to(tl.bfloat16)[:, :, None], (BN, G, 8))
+            s15 = tl.broadcast_to((sf * 1.5).to(tl.bfloat16)[:, :, None], (BN, G, 8))
+            lo, hi = _decode_permute_scaled(
+                q, tl.reshape(s1, (BN, BK // 2)), tl.reshape(s15, (BN, BK // 2))
+            )
+        else:
+            sb = tl.reshape(tl.broadcast_to(b[:, :, None], (BN, G, 8)), (BN, BK // 2))
+            lo, hi = _decode_pair(q, sb, pts, False, DIV_PTS)
+            lo = lo.to(X.dtype.element_ty)
+            hi = hi.to(X.dtype.element_ty)
+        acc = tl.dot(a, tl.trans(tl.join(lo, hi).reshape((BN, BK))), acc)
+    if ACT_SCALE and SPLIT_K == 1:
+        acc = acc * tl.load(AG + m, m < M, 0)[:, None]
+    tl.store(
+        Y + split.to(tl.int64) * M * N + m[:, None] * N + n[None, :],
+        acc,
+        (m[:, None] < M) & (n[None, :] < N),
+    )
+
 
 _W4A4_SMALL = triton.autotune(
     configs=[c for c in _SMALL_M_CONFIGS if c.kwargs["BM"] == 16],
@@ -233,6 +440,10 @@ def launch_rows(
     activations, applied once in the FP32 epilogue or reducer;
     ``global_scale``: decode weights as ``e2m1 * (s / gs)``
     (``_launch_gemv_impl``); the output is ``output_dtype`` or ``x.dtype``."""
+    if bucket > _ROWS_MAX_BUCKET:
+        raise InvalidLaunchParam(f"rows spills registers above {_ROWS_MAX_BUCKET} rows")
+    if _has_native_fp4_conversion():
+        raise InvalidLaunchParam("rows serves GPUs without native FP4")
     m, k = x.shape
     n = qdata.shape[0]
     # The workspace must fit the bucket, the traced M's bound, not the
@@ -247,7 +458,6 @@ def launch_rows(
         lambda meta: (triton.cdiv(n, meta["BN"]), split),
         (x, qdata, scale, w, g, partial, m, n, k, split, bucket),
         6,
-        NATIVE=_has_native_fp4_conversion(),
         ROW_PTS=w.numel() != 1,
         UNIT_SCALE=unit_scale,
         ACT_SCALE=act_scale,
@@ -263,13 +473,13 @@ def launch_w4a16(
     qdata,
     scale,
     pts,
+    unit_scale,
     split,
     act_scale_rows=None,
     global_scale=None,
     output_dtype=None,
 ):
-    """``act_scale_rows``, ``global_scale`` and ``output_dtype`` as in
-    ``launch_rows``."""
+    """``act_scale_rows`` as in ``launch_rows``."""
     m, k = x.shape
     n = qdata.shape[0]
     _check_split(k, split, m=bucket, n=n)
@@ -278,12 +488,13 @@ def launch_w4a16(
     g = act_scale_rows if act_scale else pts
     w, div_pts = _decode_scale(pts, global_scale)
     launch_nvfp4_kernel(
-        _W4A16_SMALL,
+        _w4a16_permute,
         lambda meta: (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split),
         (x, qdata, scale, w, g, partial, m, n, k, split),
         6,
-        NATIVE=_has_native_fp4_conversion(),
+        PERMUTE=torch.version.hip is None and (unit_scale or x.dtype == torch.bfloat16),
         ROW_PTS=w.numel() != 1,
+        UNIT_SCALE=unit_scale,
         ACT_SCALE=act_scale,
         DIV_PTS=div_pts,
     )
@@ -312,7 +523,7 @@ def launch_w4a4(bucket, x, qdata, scale, pts, act_scale, split, output_dtype=Non
 
 # Split-K 32 never wins at these shapes; dropping it keeps AOTI compile time sane.
 SMALL_M_SPLITS = tuple(s for s in SPLIT_K_CANDIDATES if s <= 16)
-# "rows" split 1 first: the untimed default, legal for every input.
+# "w4a16" split 1 first: the untimed default, legal for every input.
 _CANDIDATES = tuple(
     mode * _MODE_STRIDE + split
     for mode in sorted(_MODE_IDS.values())
@@ -329,7 +540,7 @@ def _launch_impl(
     extra = (act_scale_rows, *decode)
     if mode == _MODE_IDS["rows"]:
         return launch_rows(bucket, x, qdata, scale, pts, unit_scale, split, *extra)
-    return launch_w4a16(bucket, x, qdata, scale, pts, split, *extra)
+    return launch_w4a16(bucket, x, qdata, scale, pts, unit_scale, split, *extra)
 
 
 _launch = autotune_launch_param(

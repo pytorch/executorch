@@ -180,6 +180,8 @@ def test_gated_linear_routing(act, dtype, rows, fp32, native, expected, monkeypa
             monkeypatch.setattr(module, name, recorder(name, calls))
     monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
     monkeypatch.setenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", "fp32" if fp32 else "input")
+    # The linear route's small-M buckets are tested with the linear dispatch.
+    monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", "0")
     fake = FakeTensorMode()
     x = fake.from_tensor(torch.randn(rows, 192, dtype=dtype))
     weight = fake.from_tensor(gate_up_weight("cpu").with_act_dtype(act))
@@ -223,6 +225,7 @@ def test_calibrated_activation_scale_reaches_gated_ops(native, monkeypatch):
     )
     monkeypatch.setattr(module, op, fake_op)
     monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
+    monkeypatch.setenv("ET_CUDA_NVFP4_SMALL_M", "0")
     fake = FakeTensorMode()
     x = fake.from_tensor(torch.randn(37, 192, dtype=torch.bfloat16))
     weight = fake.from_tensor(gate_up_weight("cpu", act_scale=0.002))
