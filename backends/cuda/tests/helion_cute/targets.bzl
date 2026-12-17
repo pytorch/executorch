@@ -28,6 +28,23 @@ def define_common_targets(is_fbcode = False):
         ],
     )
 
+    # Pre-varlen Helion checkouts still check the NVFP4 decoder. The full
+    # plan tests are listed at run time and run on the wheel in CUDA CI.
+    python_unittest(
+        name = "test_nvfp4_kv_attention_source",
+        srcs = [
+            "test_nvfp4_kv_attention_source.py",
+        ],
+        supports_static_listing = False,
+        deps = [
+            "fbsource//third-party/pypi/nvidia-cutlass-dsl:nvidia-cutlass-dsl",
+            "fbsource//third-party/pypi/pytest:pytest",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:helion_bf16_kv_attention",
+            "//helion:helion",
+        ],
+    )
+
     # The attention swap's tests. Every class but the SM120 one needs no GPU;
     # the SM120 class skips, as no remote-execution GPU is an SM120 part.
     # CondOperandLayoutTest loads an AOTInductor package, which needs libtorch's
