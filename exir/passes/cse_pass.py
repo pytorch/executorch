@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import struct
 from typing import Any
 
 import torch
@@ -183,8 +184,12 @@ class CSEPass(ExportPass):
         """
         if isinstance(obj, Node):
             return self._value_number(obj)
-        elif isinstance(obj, (int, float, str, bool, type(None))):
-            return obj
+        elif isinstance(obj, float):
+            # Python treats 2 == 2.0 == True and 0.0 == -0.0, but a scalar's type
+            # sets the result dtype and a zero's sign can change the result.
+            return (float, struct.pack("<d", obj))
+        elif isinstance(obj, (int, str, bool, type(None))):
+            return (type(obj), obj)
         elif isinstance(obj, (list, tuple)):
             return tuple(self._make_hashable(x) for x in obj)
         elif isinstance(obj, dict):

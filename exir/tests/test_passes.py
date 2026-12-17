@@ -4301,3 +4301,59 @@ class TestCSEPass(unittest.TestCase):
         self.assertTrue(result.modified)
         self.assertEqual(self._count_ops(result.graph_module, neg_target), 1)
         self.assertEqual(self._count_ops(result.graph_module, abs_target), 1)
+
+    def test_scalars_of_different_type_not_merged(self):
+        """clamp(x, 0, 9) is an integer tensor, clamp(x, 0.0, 9.0) is float."""
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.emb = torch.nn.Embedding(16, 4)
+
+            def forward(self, pos):
+                weight = pos.clamp(0.0, 9.0) / 9.0
+                idx = pos.clamp(0, 9)
+                return self.emb(idx) * weight.unsqueeze(-1)
+
+        pos = torch.tensor([-2, 1, 3, 12])
+        gm = self._to_edge_gm(M(), (pos,))
+        clamp = exir_ops.edge.aten.clamp.default
+        self.assertEqual(self._count_ops(gm, clamp), 2)
+
+        result = CSEPass()(gm)
+
+        self.assertEqual(self._count_ops(result.graph_module, clamp), 2)
+        dtypes = {
+            n.meta["val"].dtype
+            for n in result.graph_module.graph.nodes
+            if n.op == "call_function" and n.target == clamp
+        }
+        self.assertEqual(dtypes, {torch.int64, torch.float32})
+
+    def test_signed_zero_scalars_not_merged(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return 1.0 / x.clamp(min=0.0), 1.0 / x.clamp(min=-0.0)
+
+        gm = self._to_edge_gm(M(), (torch.tensor([-1.0, 2.0]),))
+        clamp = exir_ops.edge.aten.clamp.default
+        self.assertEqual(self._count_ops(gm, clamp), 2)
+
+        result = CSEPass()(gm)
+
+        self.assertEqual(self._count_ops(result.graph_module, clamp), 2)
+
+    def test_equal_scalars_still_merged(self):
+        class M(torch.nn.Module):
+            def forward(self, x):
+                return x.clamp(0.0, 1.0) * 2 + x.clamp(0.0, 1.0)
+
+        gm = self._to_edge_gm(M(), (torch.randn(4),))
+        clamp = exir_ops.edge.aten.clamp.default
+        if self._count_ops(gm, clamp) < 2:
+            self.skipTest("Export already deduplicated clamp ops")
+
+        result = CSEPass()(gm)
+
+        self.assertTrue(result.modified)
+        self.assertEqual(self._count_ops(result.graph_module, clamp), 1)
