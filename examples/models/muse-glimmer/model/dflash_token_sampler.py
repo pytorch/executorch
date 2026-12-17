@@ -41,48 +41,27 @@ def sampling_probabilities(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Returns ``[R, V]`` filtered probabilities and ``[R]`` argmax tokens."""
-    vocab_size = logits.shape[-1]
-    logits = logits.float()
-    greedy_tokens = argmax_last_dim(logits).squeeze(-1)
+    """Returns ``[R, V]`` filtered probabilities and ``[R]`` argmax tokens:
+    temperature, top-k, then top-p over the top-k distribution, the
+    batching target's ``TOP_K_THEN_TOP_P`` policy."""
+    rows = logits.shape[0]
+    greedy_tokens = argmax_last_dim(logits.float()).squeeze(-1)
 
-    safe_temperature = torch.where(
-        temperature > 0.0, temperature, torch.ones_like(temperature)
-    )
-    sorted_logits, sorted_indices = torch.sort(
-        logits / safe_temperature, dim=-1, descending=True, stable=True
-    )
-    ranks = torch.arange(vocab_size, device=logits.device)
-    effective_top_k = torch.where(
-        (top_k > 0) & (top_k < vocab_size), top_k, torch.full_like(top_k, vocab_size)
-    )
-    sorted_logits = torch.where(
-        ranks < effective_top_k,
-        sorted_logits,
-        torch.full_like(sorted_logits, float("-inf")),
-    )
-    sorted_probabilities = torch.softmax(sorted_logits, dim=-1)
+    def per_row(value: torch.Tensor) -> torch.Tensor:
+        return value.to(torch.float32).reshape(-1, 1).expand(rows, 1)
 
-    mass_before_token = (
-        torch.cumsum(sorted_probabilities, dim=-1) - sorted_probabilities
+    params = torch.cat(
+        [
+            per_row(temperature),
+            per_row(top_p),
+            per_row(top_k),
+            torch.zeros_like(per_row(temperature)),
+        ],
+        dim=1,
     )
-    top_p_enabled = (top_p > 0.0) & (top_p < 1.0)
-    sorted_probabilities = torch.where(
-        ~top_p_enabled | (mass_before_token < top_p),
-        sorted_probabilities,
-        torch.zeros_like(sorted_probabilities),
+    probabilities = batch_sampling_probabilities(
+        logits, params, top_k_then_top_p=True, greedy=greedy_tokens
     )
-    sorted_probabilities = sorted_probabilities / sorted_probabilities.sum(
-        dim=-1, keepdim=True
-    )
-    probabilities = torch.zeros_like(sorted_probabilities).scatter(
-        -1, sorted_indices, sorted_probabilities
-    )
-
-    greedy_probabilities = torch.nn.functional.one_hot(
-        greedy_tokens, num_classes=vocab_size
-    ).to(probabilities.dtype)
-    probabilities = torch.where(temperature > 0.0, probabilities, greedy_probabilities)
     return probabilities, greedy_tokens
 
 
