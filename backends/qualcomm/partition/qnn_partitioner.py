@@ -69,6 +69,7 @@ from .utils import (
     has_data_dependent_shape,
     has_unsupported_dtype,
     is_quantized,
+    is_unquantized_float,
     must_stay_on_cpu,
     warn_if_dilated_conv_may_not_fit_vtcm,
 )
@@ -284,9 +285,14 @@ class QnnPartitioner(Partitioner):
             skip_mutable_buffer (bool, optional): If True, mutable buffers are not delegated to QNN.
         """
         self.compiler_specs_snapshot = copy.deepcopy(compiler_specs)
-        self.backend = flatbuffer_to_option(
+        backend_options = flatbuffer_to_option(
             generate_qnn_executorch_option(self.compiler_specs_snapshot)
-        ).backend_options.backend_type
+        ).backend_options
+        self.backend = backend_options.backend_type
+        self.is_quantized_htp = self.backend == QnnExecuTorchBackendType.kHtpBackend and (
+            backend_options.htp_options is None
+            or backend_options.htp_options.precision != QnnExecuTorchHtpPrecision.kHtpFp16
+        )
 
         self.delegation_spec = DelegationSpec(
             QnnBackend.__name__, self.compiler_specs_snapshot
@@ -552,7 +558,11 @@ class QnnPartitioner(Partitioner):
                 logger.info(message)
             return nodes
 
+        # QNN cannot build a float op without encodings in a quantized graph, so
+        # it must be decomposed for another partitioner or CPU to take.
         return (
             do_not_decompose,
-            lambda node: filter_fn(node) and node not in decomposed(),
+            lambda node: filter_fn(node)
+            and node not in decomposed()
+            and not (self.is_quantized_htp and is_unquantized_float(node)),
         )
