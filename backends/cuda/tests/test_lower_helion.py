@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+import sympy
 import torch
 import triton
 import triton.language as tl
@@ -828,6 +829,172 @@ class HelionLaunchContractTest(unittest.TestCase):
 class HelionCuteContractTest(unittest.TestCase):
     """GPU-free tests of the CuTe export helpers OSS CI can run anywhere."""
 
+    def test_kernels_of_one_text_over_different_globals_export_apart(self) -> None:
+        # Two modules define one kernel text, `return operation(x)`, binding
+        # `operation` to torch.sin and to torch.cos: each exports once, to a
+        # host function and op of its own (Helion's exporter and the archive
+        # build stood in for; the host function runs the kernel's own function)
+        source = "def kernel(x):\n    return operation(x)\n"
+        kernels = []
+        for operation in (torch.sin, torch.cos):
+            module = types.ModuleType(f"kernel_over_{operation.__name__}")
+            module.operation = operation
+            exec(source, module.__dict__)
+            kernels.append(
+                SimpleNamespace(
+                    name="kernel",
+                    fn=module.kernel,
+                    configs=[{}],
+                    kernel_source=lambda: source,
+                    settings=SimpleNamespace(to_dict=lambda: {"backend": "cute"}),
+                )
+            )
+        exports = []
+
+        def export_cute_kernel_to_c(
+            kernel, args, configs, workdir, prefix, input_alignment, assume_disjoint=()
+        ):
+            exports.append(prefix)
+            host = lambda x, **launcher: kernel.fn(x)  # noqa: E731
+            return SimpleNamespace(
+                prefix=prefix,
+                launches=[SimpleNamespace(host_function=host)],
+                tensors=(),
+                launch=None,
+            )
+
+        def build_archive(export, workdir):
+            directory = Path(tempfile.mkdtemp())
+            (directory / f"lib{export.prefix}.a").touch()
+            return directory, ""
+
+        x = torch.ones(4)
+        cute = SimpleNamespace(export_cute_kernel_to_c=export_cute_kernel_to_c)
+        with mock.patch.object(
+            helion_cute, "cute_export", return_value=cute
+        ), mock.patch.object(helion_cute, "_check_export"), mock.patch.object(
+            helion_cute, "_build_archive", side_effect=build_archive
+        ), mock.patch.object(
+            helion_cute, "_mutable_tensors", return_value=[]
+        ), mock.patch.object(
+            helion_cute,
+            "_register_op",
+            side_effect=lambda prefix, mutable, launch: SimpleNamespace(prefix=prefix),
+        ), mock.patch.object(
+            helion_cute, "record_program_launch"
+        ), mock.patch.object(
+            torch.cuda, "get_device_capability", return_value=(12, 0)
+        ), mock.patch.dict(
+            helion_cute._STATE.exported
+        ):
+            sin, cos, sin_again = (
+                helion_cute.export_cute_call(k, (x,), None, frozenset(), frozenset())
+                for k in (*kernels, kernels[0])
+            )
+        self.assertEqual(len(exports), 2)
+        self.assertNotEqual(*exports)
+        self.assertIsNot(sin[1], cos[1])
+        self.assertIs(sin_again[1], sin[1])
+        self.assertAlmostEqual(float(sin[2](torch.tensor(1.0))), 0.84147, places=5)
+        self.assertAlmostEqual(float(cos[2](torch.tensor(1.0))), 0.54030, places=5)
+
+    def test_examples_are_checked_against_free_memory_before_allocating(self) -> None:
+        # a 16-sequence BF16 pool of 1M rows (17 columns, 2 kv heads of 128):
+        # 8.5 GiB each for K and V, which the C export's examples back whole
+        with FakeTensorMode():
+            pool = torch.empty(
+                1 << 20, 17, 2, 128, dtype=torch.bfloat16, device="cuda:0"
+            )
+        needed = helion_cute.example_bytes((pool, pool))
+        self.assertEqual(needed, 17 << 30)
+        with mock.patch.object(helion_cute, "free_device_bytes", return_value=32 << 30):
+            self.assertIsNone(helion_cute.example_memory_refusal(needed, pool.device))
+        with mock.patch.object(helion_cute, "free_device_bytes", return_value=None):
+            self.assertIsNone(helion_cute.example_memory_refusal(needed, pool.device))
+        kernel = SimpleNamespace(
+            name="whole_pool",
+            fn=lambda k, v: None,
+            configs=[{}],
+            kernel_source=lambda: "whole_pool",
+            settings=SimpleNamespace(to_dict=dict),
+        )
+        with mock.patch.object(
+            helion_cute, "free_device_bytes", return_value=16 << 30
+        ), mock.patch.object(
+            helion_cute, "_example", side_effect=AssertionError("allocated")
+        ), mock.patch.object(
+            helion_cute, "cute_export", return_value=SimpleNamespace()
+        ), mock.patch.object(
+            torch.cuda, "get_device_capability", return_value=(12, 0)
+        ):
+            self.assertEqual(
+                helion_cute.example_memory_refusal(needed, pool.device),
+                "17408 MiB of example operands, more than the 16384 MiB free on "
+                "the export GPU less 1024 MiB of headroom",
+            )
+            # the C export refuses before it allocates one example
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "'whole_pool' would allocate 17408 MiB of example operands",
+            ):
+                helion_cute.export_cute_call(
+                    kernel, (pool, pool), None, frozenset(), frozenset()
+                )
+
+    def test_cond_branches_see_the_declared_range_their_predicates_let_through(
+        self,
+    ) -> None:
+        # A call in a torch.cond branch runs at every declared size the
+        # predicates on its way let through: behind a flag, the whole declared
+        # range (min=1 included, which export's shape environment starts at
+        # 2); behind M >= 4 or M <= 8, that side of it
+        from torch.export import Dim
+
+        class Branches(torch.nn.Module):
+            def forward(self, flag, x):
+                def sin(x):
+                    return x.sin()
+
+                def cos(x):
+                    return x.cos()
+
+                m = x.shape[0]
+                return (
+                    torch.cond(flag, sin, cos, (x,))
+                    + torch.cond(m >= 4, sin, cos, (x,))
+                    + torch.cond(m <= 8, sin, cos, (x,))
+                )
+
+        program = torch.export.export(
+            Branches(),
+            (torch.tensor(True), torch.ones(6)),
+            dynamic_shapes={"flag": None, "x": {0: Dim("m", min=1, max=16)}},
+        )
+        (symbol,) = program.range_constraints
+        paths = lower_helion._cond_branch_paths(program.graph_module)
+        conds = [
+            n
+            for n in program.graph_module.graph.nodes
+            if n.target is torch.ops.higher_order.cond
+        ]
+        seen = []
+        for cond in conds:
+            for branch in cond.args[1:3]:
+                module = program.graph_module.get_submodule(branch.target)
+                declared = lower_helion._branch_ranges(
+                    program.range_constraints, paths[id(module)]
+                )[symbol]
+                seen.append((int(declared.lower), int(declared.upper)))
+        self.assertEqual(seen, [(1, 16), (1, 16), (4, 16), (1, 3), (1, 8), (9, 16)])
+        # a constant on the left reads the same; an expression in M proves nothing
+        m = sympy.Symbol("m", integer=True, positive=True)
+        self.assertEqual(
+            lower_helion._predicate_range(sympy.Le(192, m, evaluate=False), True),
+            lower_helion._predicate_range(sympy.Ge(m, 192), True),
+        )
+        self.assertIsNone(lower_helion._predicate_range(sympy.Ge(2 * m, 192), True))
+        self.assertIsNone(lower_helion._predicate_range(None, True))
+
     def test_disjoint_arguments_take_helion_s_assume_disjoint(self) -> None:
         # read-only arguments named disjoint leave the launch's overlap checks
         # through Helion's assume_disjoint; none without them; a Helion whose
@@ -1291,6 +1458,9 @@ class LowerHelionTest(unittest.TestCase):
     LAUNCH_MARKER = "triton_kernel_wrapper"
 
     def setUp(self) -> None:
+        # Independent AOTI exports can reuse Triton kernel names with different
+        # signatures. Do not reuse their cached launch parameters across tests.
+        torch._inductor.utils.clear_caches()
         # Tests that run the pass without compiling would otherwise leak
         # recorded CuTe launches into later fallback-kernel assertions.
         self.addCleanup(helion_cute.begin_program)
