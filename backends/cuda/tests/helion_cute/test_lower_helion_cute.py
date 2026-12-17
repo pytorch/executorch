@@ -423,6 +423,44 @@ class LowerHelionCuteTest(helion_tests.LowerHelionTest):
                 )
                 self.assertTrue(any("helion_cute" in t for t in targets), targets)
 
+    def test_lowering_checks_the_declared_m_range_in_a_cond_branch(self) -> None:
+        # An unrelated flag leaves M=1 reachable. Use a fixed-size output so
+        # Dynamo need not embed M in a nested Helion HOP's output_spec.
+        kernel = self._kernel(
+            helion_tests._scaled_tile_index,
+            helion_tests.helion.Config(block_sizes=[128]),
+            static_shapes=False,
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, flag, x, y):
+                return torch.cond(
+                    flag, lambda x, y: kernel(x, y), lambda x, y: y.neg(), (x, y)
+                )
+
+        program = torch.export.export(
+            Model(),
+            (
+                torch.tensor(True, device="cuda"),
+                torch.rand(8, device="cuda"),
+                torch.rand(128, device="cuda"),
+            ),
+            dynamic_shapes=(None, {0: torch.export.Dim("m", min=1, max=16)}, None),
+            strict=True,
+        )
+        (branch,) = [
+            module
+            for module in program.graph_module.modules()
+            if isinstance(module, torch.fx.GraphModule)
+            and any(
+                str(n.target) in lower_helion.HELION_HOP_NAMES
+                for n in module.graph.nodes
+            )
+        ]
+        self.assertIsNot(branch, program.graph_module)
+        with self.assertRaisesRegex(NotImplementedError, "declares M >= 1"):
+            LowerHelionPass()(program)
+
     def test_rejects_windows_target(self) -> None:
         kernel = self._kernel(
             helion_tests._add,
