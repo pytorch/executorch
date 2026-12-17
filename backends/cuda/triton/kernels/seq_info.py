@@ -27,7 +27,10 @@ reports any other as a layout change), and the plan's kernel source
 (``backends/cuda/helion/kernels/bf16_kv_attention.py``), which keeps the literal
 reads that Helion's proof of it (``helion/_compiler/cute/bf16_kv_attention.py``,
 ``bf16_kv_attention_sm120.py`` before the plan's rename) expects: the first
-row's ``seq_info[0, 1]``, ``[0, 2]`` and ``[0, 3]`` (``helion_attention_swap.plan_source``).
+row's ``seq_info[0, 1]``, ``[0, 2]`` and ``[0, 3]`` in its one-segment spelling;
+its varlen spelling, for several sequences, reads ``seq_info``'s columns and the
+columns field of the first row as the swap passes them
+(``helion_attention_swap.plan_source``).
 
 The layout is also hard-coded, and not checked against these constants, in the
 runtime that fills the table (``cuda_kv_cache.cpp``, five ``int32`` per row). A
