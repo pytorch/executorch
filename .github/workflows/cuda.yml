@@ -630,14 +630,19 @@ jobs:
             exit 1
           fi
 
-          # Helion kernels for backends/cuda/tests/test_lower_helion.py.
-          # Helion does not depend on torch, so this keeps the pinned torch
-          # nightly. 1.6.0 does not import on Python 3.11 (a dataclass with a
-          # mappingproxy default). The probe covers the private modules the
-          # pass reads outside the test's skip guard, so a renamed module is a
-          # collection error, not a skip.
-          pip install "helion==1.5.2"
-          python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel"
+          # Helion kernels for backends/cuda/tests/test_lower_helion.py, at the
+          # Helion release lower_helion's _MIN_HELION_VERSION names: the oldest
+          # Helion the pass takes and the one it is tested at, with the
+          # ahead-of-time C export the pass lowers CuTe calls through (it imports
+          # on this job's Python 3.11). --no-deps keeps the pinned torch nightly;
+          # Helion's own requirements come after it. The probe covers the private
+          # modules the pass reads outside the test's skip guard and the C
+          # export, so a renamed module is a collection error, not a skip.
+          pip install --no-deps "helion==1.6.4"
+          # Helion's own requirements, from its installed metadata
+          python -c "import importlib.metadata as m; print('\n'.join(r for r in m.requires('helion') or [] if 'extra ==' not in r))" > /tmp/helion_requirements.txt
+          pip install -r /tmp/helion_requirements.txt
+          python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel, helion.experimental.cute_export"
 
           # With Helion installed on this job's runner, the only skips left in
           # the lowering tests are a missing GPU or CUDA toolkit (the SM80 padded case is
