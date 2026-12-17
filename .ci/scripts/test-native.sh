@@ -192,11 +192,22 @@ if [[ "${component}" == ggml* ]]; then
   if [[ "${component}" == "ggml-cpu" ]]; then
     device=cpu
     python .ci/scripts/test_native_llm_runner.py --runner "${llm_runner}"
-    # native_batching_test skips without a package, so export one and fail if any
-    # case still skips.
+    # native_batching_test skips without its packages, so export them and fail if
+    # any case still skips.
     toy_package="${PWD}/${build_dir}/native_batching_toy.ptn"
     python backends/native/test/llm/batching/export_toy_llm.py "${toy_package}"
+    multimodal_toy="${PWD}/${build_dir}/native_batching_toy_multimodal.ptn"
+    python backends/native/test/llm/batching/export_toy_llm.py \
+      "${multimodal_toy}" --multimodal
+    bound_toys=()
+    for tokens in 129 130 256; do
+      bound_toys+=("${PWD}/${build_dir}/native_batching_toy_multimodal_${tokens}.ptn")
+      python backends/native/test/llm/batching/export_toy_llm.py \
+        "${bound_toys[-1]}" --multimodal --max_seq_length "${tokens}"
+    done
     ET_NATIVE_BATCHING_PTN="${toy_package}" \
+      ET_NATIVE_BATCHING_MULTIMODAL_PTN="${multimodal_toy}" \
+      ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS="$(IFS=:; echo "${bound_toys[*]}")" \
       "${build_dir}/backends/native/test/native_batching_test" \
       | tee "${build_dir}/native_batching_test.log"
     if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
@@ -213,7 +224,19 @@ if [[ "${component}" == ggml* ]]; then
     module_dir="${PWD}/${build_dir}/backends/native/runtime/engine/ggml/ggml/backends"
     toy_package="${PWD}/${build_dir}/native_batching_toy.ptn"
     python backends/native/test/llm/batching/export_toy_llm.py "${toy_package}"
-    ET_NATIVE_BATCHING_PTN="${toy_package}" "${module_dir}/native_batching_test" 2>&1 \
+    multimodal_toy="${PWD}/${build_dir}/native_batching_toy_multimodal.ptn"
+    python backends/native/test/llm/batching/export_toy_llm.py \
+      "${multimodal_toy}" --multimodal
+    bound_toys=()
+    for tokens in 129 130 256; do
+      bound_toys+=("${PWD}/${build_dir}/native_batching_toy_multimodal_${tokens}.ptn")
+      python backends/native/test/llm/batching/export_toy_llm.py \
+        "${bound_toys[-1]}" --multimodal --max_seq_length "${tokens}"
+    done
+    ET_NATIVE_BATCHING_PTN="${toy_package}" \
+      ET_NATIVE_BATCHING_MULTIMODAL_PTN="${multimodal_toy}" \
+      ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS="$(IFS=:; echo "${bound_toys[*]}")" \
+      "${module_dir}/native_batching_test" 2>&1 \
       | tee "${build_dir}/native_batching_test.log"
     if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
       echo "native_batching_test skipped a case" >&2
