@@ -12,6 +12,7 @@ from executorch.backends.nxp.backend.ops_aliases import (
 from executorch.exir import EdgeProgramManager
 from executorch.exir.pass_base import ExportPass
 from executorch.exir.passes.quantize_io_pass import QuantizeInputs, QuantizeOutputs
+from torch.export.graph_signature import OutputKind
 from torch.fx.passes.infra.pass_base import PassResult
 
 
@@ -57,7 +58,12 @@ class RemoveIOQuantOpsPass(ExportPass):
 
         outputs_to_quantization = []
 
-        user_outputs = list(outputs[0].args[0])
+        output_list = outputs[0].args[0]
+        user_outputs = [
+            output_list[i]
+            for i, spec in enumerate(exported_program.graph_signature.output_specs)
+            if spec.kind == OutputKind.USER_OUTPUT
+        ]
         for output_index, user_output in enumerate(user_outputs):
             if user_output.target != DequantizePerTensor:
                 continue

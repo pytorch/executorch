@@ -15,13 +15,13 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 import numpy as np
 
 import torch
-import torch.fx as fx
 
 from executorch.exir import EdgeProgramManager, ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 
 from executorch.exir.pass_base import ExportPass
 from executorch.exir.tensor import scalar_type_enum
+from torch.export.graph_signature import OutputKind, TensorArgument
 from torch.fx.passes.infra.pass_base import PassResult
 
 logger = logging.getLogger(__name__)
@@ -154,13 +154,15 @@ def quantize_output(exported_program, output_index):
 
     output_node = graph.output_node()
     output_list = list(output_node.args[0])
-    if output_index >= len(output_list):
+    user_output_positions = _user_output_positions(exported_program)
+    if output_index >= len(user_output_positions):
         raise ValueError(
-            f"{len(output_list)} outputs available, "
+            f"{len(user_output_positions)} outputs available, "
             + f"output index out of bounds: {output_index}"
         )
+    position = user_output_positions[output_index]
 
-    target_output = output_list[output_index]
+    target_output = output_list[position]
     if target_output.target not in [
         exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
         torch.ops.quantized_decomposed.dequantize_per_tensor.default,
@@ -168,8 +170,11 @@ def quantize_output(exported_program, output_index):
         raise ValueError(f"Output {output_index} is not a dequantize op")
 
     dequant = target_output
-    output_list[output_index] = dequant.args[0]
+    output_list[position] = dequant.args[0]
     output_node.args = (output_list,)
+    output_spec = exported_program.graph_signature.output_specs[position]
+    if isinstance(output_spec.arg, TensorArgument):
+        output_spec.arg = TensorArgument(name=dequant.args[0].name)
     dequant_args = dequant.args[1:]
     graph.eliminate_dead_code()
 
@@ -178,6 +183,16 @@ def quantize_output(exported_program, output_index):
     )
     logger.info(f"Dequantization parameters: {dequant_args}")
     return dequant_args
+
+
+def _user_output_positions(exported_program: ExportedProgram) -> List[int]:
+    """Positions of the user outputs in the graph's output list, which also
+    holds buffer mutations and other non-user outputs."""
+    return [
+        i
+        for i, spec in enumerate(exported_program.graph_signature.output_specs)
+        if spec.kind == OutputKind.USER_OUTPUT
+    ]
 
 
 def get_config_method_name(
@@ -359,11 +374,9 @@ def extract_io_quant_params(
 
     cfg = getattr(edge_prog, "_config_methods", {}) or {}
 
-    # We need GraphModule to find node names
-    gm = edge_prog.exported_program().graph_module
-
-    input_names = _gather_io_names(gm, side="input")
-    output_names = _gather_io_names(gm, side="output")
+    exported_program = edge_prog.exported_program()
+    input_names = _gather_io_names(exported_program, side="input")
+    output_names = _gather_io_names(exported_program, side="output")
 
     # Build the result dict
     result = {"inputs": {}, "outputs": {}}
@@ -385,30 +398,20 @@ def extract_io_quant_params(
     return result
 
 
-def _gather_io_names(gm: fx.GraphModule, side: str):
+def _gather_io_names(exported_program: ExportedProgram, side: str) -> List[str]:
     """
-    For 'input', returns placeholder names in graph order.
-    For 'output', returns names of output nodes.
+    For 'input', returns the user input names in signature order.
+    For 'output', returns the names of the user output nodes.
+    Parameters, buffers, constants and buffer mutations are skipped.
     """
     if side == "input":
-        return [n.name for n in gm.graph.nodes if n.op == "placeholder"]
+        return list(exported_program.graph_signature.user_inputs)
 
     if side == "output":
-
-        def _flatten(args):
-            out = []
-
-            def rec(x):
-                if isinstance(x, (tuple, list)):
-                    for y in x:
-                        rec(y)
-                elif isinstance(x, fx.Node):
-                    out.append(x)
-
-            rec(args)
-            return out
-
-        output_node = next(n for n in gm.graph.nodes if n.op == "output")
-        return [n.name for n in _flatten(output_node.args)]
+        output_list = exported_program.graph_module.graph.output_node().args[0]
+        return [
+            output_list[position].name
+            for position in _user_output_positions(exported_program)
+        ]
 
     raise ValueError(f"Unknown side: {side}")
