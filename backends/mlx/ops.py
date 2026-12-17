@@ -563,6 +563,44 @@ def _make_inplace_binary_handler(node_cls: Any, op_name: str):
     return handler
 
 
+def _emit_addsub(
+    P: MLXProgramBuilder,
+    node_cls: Any,
+    a: Slot,
+    b: Slot,
+    alpha: Any,
+    dtype: torch.dtype,
+    out: Slot,
+) -> None:
+    """Emit out = node_cls(a, alpha * b) for add or sub in dtype."""
+    cast_back = None
+    if alpha != 1:
+        if dtype == torch.float16 and not isinstance(alpha, Slot):
+            # Like eager's vectorized x86 kernel, round alpha to float16, scale in
+            # float32 and round once: 2 * b can overflow where a + 2 * b does not.
+            alpha = torch.tensor(alpha, dtype=dtype).item()
+            cast_back, dtype = dtype, torch.float32
+        alpha_slot = emit_lifted_constant(P, alpha, dtype)
+        _, tmp = P.make_tmp_slot()
+        P.emit(
+            MultiplyNode(
+                a=P.slot_to_tid(b),
+                b=P.slot_to_tid(alpha_slot),
+                out=P.slot_to_tid(tmp),
+            )
+        )
+        b = tmp
+    P.emit(node_cls(a=P.slot_to_tid(a), b=P.slot_to_tid(b), out=P.slot_to_tid(out)))
+    if cast_back is not None:
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(out),
+                out=P.slot_to_tid(out),
+                scalar_type=torch_dtype_to_scalar_type(cast_back),
+            )
+        )
+
+
 def _make_inplace_addsub_handler(node_cls: Any, op_name: str):
     """In-place add_/sub_ handler: handles the alpha kwarg and aliases out == arg0.
 
@@ -575,23 +613,11 @@ def _make_inplace_addsub_handler(node_cls: Any, op_name: str):
         require_args(args, 2, 2, op_name)
         require_kwargs(P.kwargs(n), {"alpha"}, op_name)
         a, b = args[0], args[1]
-        alpha = P.kwargs(n).get("alpha", 1)
-        if alpha != 1:
-            input_meta = n.args[0].meta.get("val")
-            dtype = input_meta.dtype if input_meta is not None else torch.float32
-            alpha_slot = emit_lifted_constant(P, alpha, dtype)
-            _, tmp = P.make_tmp_slot()
-            P.emit(
-                MultiplyNode(
-                    a=P.slot_to_tid(b),
-                    b=P.slot_to_tid(alpha_slot),
-                    out=P.slot_to_tid(tmp),
-                )
-            )
-            b = tmp
+        input_meta = n.args[0].meta.get("val")
+        dtype = input_meta.dtype if input_meta is not None else torch.float32
         alias = _inplace_alias_slot(P, n, a)
         out = alias if alias is not None else P.make_or_get_slot(n)
-        P.emit(node_cls(a=P.slot_to_tid(a), b=P.slot_to_tid(b), out=P.slot_to_tid(out)))
+        _emit_addsub(P, node_cls, a, b, P.kwargs(n).get("alpha", 1), dtype, out)
         if alias is not None:
             P.set_slot(n, alias)
         return out
@@ -1465,31 +1491,13 @@ def _add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.add.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.add.Tensor")
     a, b = args
-    # b and alpha take the output dtype, as int64 + 0.5 gives a float in eager.
+    # b takes the output dtype, as int64 + 0.5 gives a float in eager.
     out_meta = n.meta.get("val")
     dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
-    alpha = P.kwargs(n).get("alpha", 1)
-    if alpha != 1:
-        alpha_slot = emit_lifted_constant(P, alpha, dtype)
-        _, tmp = P.make_tmp_slot()
-        P.emit(
-            MultiplyNode(
-                a=P.slot_to_tid(b),
-                b=P.slot_to_tid(alpha_slot),
-                out=P.slot_to_tid(tmp),
-            )
-        )
-        b = tmp
     out = P.make_or_get_slot(n)
-    P.emit(
-        AddNode(
-            a=P.slot_to_tid(a),
-            b=P.slot_to_tid(b),
-            out=P.slot_to_tid(out),
-        )
-    )
+    _emit_addsub(P, AddNode, a, b, P.kwargs(n).get("alpha", 1), dtype, out)
     return out
 
 
@@ -4150,31 +4158,13 @@ def _sub_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.sub.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.sub.Tensor")
     a, b = args
-    # b and alpha take the output dtype, as int64 - 0.5 gives a float in eager.
+    # b takes the output dtype, as int64 - 0.5 gives a float in eager.
     out_meta = n.meta.get("val")
     dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
-    alpha = P.kwargs(n).get("alpha", 1)
-    if alpha != 1:
-        alpha_slot = emit_lifted_constant(P, alpha, dtype)
-        _, tmp = P.make_tmp_slot()
-        P.emit(
-            MultiplyNode(
-                a=P.slot_to_tid(b),
-                b=P.slot_to_tid(alpha_slot),
-                out=P.slot_to_tid(tmp),
-            )
-        )
-        b = tmp
     out = P.make_or_get_slot(n)
-    P.emit(
-        SubtractNode(
-            a=P.slot_to_tid(a),
-            b=P.slot_to_tid(b),
-            out=P.slot_to_tid(out),
-        )
-    )
+    _emit_addsub(P, SubtractNode, a, b, P.kwargs(n).get("alpha", 1), dtype, out)
     return out
 
 
