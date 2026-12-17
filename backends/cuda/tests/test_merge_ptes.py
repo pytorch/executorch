@@ -59,6 +59,7 @@ class TestMergeCudaPtes(unittest.TestCase):
         weight_key: str = "cuda_fqn_weight:cuda:model.weight",
         ptx_compute: int | None = None,
         data_name: str | None = None,
+        extra_specs: Sequence[tuple[str, bytes]] = (),
     ) -> CudaPteInput:
         if ptx_compute is None:
             ptx_compute = target_sm
@@ -82,6 +83,7 @@ class TestMergeCudaPtes(unittest.TestCase):
         )
         if data_name is not None:
             compile_specs.append(CompileSpec("data_name", data_name.encode()))
+        compile_specs += [CompileSpec(key, value) for key, value in extra_specs]
         delegate = BackendDelegate(
             id="CudaBackend",
             processed=BackendDelegateDataReference(DataLocation.INLINE, 0),
@@ -191,6 +193,43 @@ class TestMergeCudaPtes(unittest.TestCase):
                     .compile_specs
                 },
                 {"method_name"},
+            )
+
+    def test_merges_variants_compiled_with_and_without_helion(self) -> None:
+        # one method with Helion's kernels on SM89 and the default ones on SM120
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs = []
+            for target_sm, mode in ((120, b"OFF"), (89, b"ON")):
+                directory = root / f"sm{target_sm}"
+                directory.mkdir()
+                specs = [
+                    (key, mode)
+                    for key in (
+                        "helion_attention_mode",
+                        "helion_attention_strict",
+                        "helion_q4_zpf16_a8_kernel_mode",
+                    )
+                ]
+                inputs.append(
+                    self._write_artifact(
+                        directory,
+                        target_sm,
+                        f"sm{target_sm}-so".encode(),
+                        b"shared-weight",
+                        extra_specs=specs,
+                    )
+                )
+            merged = deserialize_pte_binary(bytes(merge_cuda_pte_files(inputs)))
+            delegate = merged.program.execution_plan[0].delegates[0]
+            metadata = decode_cuda_aoti_metadata(
+                merged.program.backend_delegate_data[delegate.processed.index].data
+            )
+            self.assertEqual(
+                [variant.target_sm for variant in metadata.variants], [89, 120]
+            )
+            self.assertEqual(
+                {spec.key for spec in delegate.compile_specs}, {"method_name"}
             )
 
     def test_uses_ptx_only_from_explicit_fallback(self) -> None:
