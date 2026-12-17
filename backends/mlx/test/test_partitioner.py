@@ -383,28 +383,38 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
     def test_int_fill_that_does_not_fit_int64_raises(self):
         # Eager raises for these. Casting them to int64 is undefined in C++.
         class Fill(nn.Module):
-            def __init__(self, v):
+            def __init__(self, v, like=False):
                 super().__init__()
-                self.v = v
+                self.v, self.like = v, like
 
             def forward(self, i):
+                if self.like:
+                    return i + torch.full_like(i, self.v)
                 return i + torch.full((2,), self.v, dtype=i.dtype)
 
         for v in (float("nan"), float("inf"), -float("inf"), 2.0**63):
-            with self.subTest(v=v):
-                program = _lower(Fill(v), (torch.arange(2),))
+            for like in (False, True):
+                with self.subTest(v=v, like=like):
+                    program = _lower(Fill(v, like), (torch.arange(2),))
+                    self.assertEqual(_cpu_ops(program), set())
+                    method = (
+                        Runtime.get()
+                        .load_program(program.buffer)
+                        .load_method("forward")
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "does not fit int64"):
+                        method.execute([torch.arange(2)])
+        # -2^63 is the smallest int64, so it fits.
+        i = torch.arange(2)
+        for like in (False, True):
+            with self.subTest(v=-(2.0**63), like=like):
+                model = Fill(-(2.0**63), like)
+                program = _lower(model, (i,))
                 self.assertEqual(_cpu_ops(program), set())
                 method = (
                     Runtime.get().load_program(program.buffer).load_method("forward")
                 )
-                with self.assertRaises(RuntimeError):
-                    method.execute([torch.arange(2)])
-        # -2^63 is the smallest int64, so it fits.
-        model, i = Fill(-(2.0**63)), torch.arange(2)
-        method = Runtime.get().load_program(_lower(model, (i,)).buffer)
-        self.assertTrue(
-            torch.equal(method.load_method("forward").execute([i])[0], model(i))
-        )
+                self.assertTrue(torch.equal(method.execute([i])[0], model(i)))
         # 2^53 + 1 is out of range for int32, and a double cannot hold it, so the
         # fill stays on the CPU, which raises. A double holds every int32, so a
         # valid int32 fill stays on MLX.
@@ -590,6 +600,32 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
                 )
                 for out, ref in zip(method.execute([i]), refs, strict=True):
                     self.assertTrue(torch.equal(out, ref))
+
+    def test_bool_and_int_tensors_take_the_promoted_dtype(self):
+        # Eager promotes before it compares or multiplies. A bool tensor and 2
+        # meet as int64, so True == 2 is False and True * 2 is 2. True == 0.5
+        # compares in float32 and is False. Under the float32 default, an int
+        # tensor and 16777217.0 compare in float32, which holds 16777217 as
+        # 16777216.
+        class Ops(nn.Module):
+            def forward(self, mask, i):
+                return (
+                    torch.ops.aten.eq.Scalar(mask, 2),
+                    torch.ops.aten.mul.Scalar(mask, 2),
+                    torch.ops.aten.eq.Scalar(mask, 0.5),
+                    torch.ops.aten.eq.Scalar(i, 16777217.0),
+                )
+
+        model = Ops()
+        inputs = (
+            torch.tensor([True, False, True]),
+            torch.tensor([16777216, 16777217, 16777218]),
+        )
+        program = _lower(model, inputs)
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
+            self.assertTrue(torch.equal(out, ref))
 
     def test_half_scaled_add_and_sub(self):
         # Like eager's vectorized x86 kernel, the delegate rounds alpha to
