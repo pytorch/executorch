@@ -29,11 +29,31 @@ swap serves and how it reports its choices. In short:
   names each call's aligned operands (``ALIGNED_OPERANDS_META``) and ranges of T
   (``M_RANGES_META``; each range's knobs are in ``T_RANGE_CONFIGS``) and
   reports, per layer, what the emitter chose.
-- The plan serves one sequence: the call reads the off-graph KV cache's own
-  ``seq_info`` of a program lowered for ``max_seqs`` 1. The kernel reads the
-  first row's ``q_len``, ``col`` and ``kv_end`` (``seq_info.py``) and no
-  ``q_start``: the runtime writes a one-sequence step's run of query rows,
-  from row 0, in the first row (``runtime/cuda_kv_cache.cpp``).
+- The call reads the off-graph KV cache's own ``seq_info``. In a program
+  lowered for ``max_seqs`` 1 the kernel is the source's one-segment spelling,
+  which reads the first row's ``q_len``, ``col`` and ``kv_end``
+  (``seq_info.py``) and no ``q_start``: the runtime writes a one-sequence
+  step's run of query rows, from row 0, in the first row
+  (``runtime/cuda_kv_cache.cpp``). In a program of several sequences it is
+  the plan's layout-agnostic (varlen) spelling, which serves every row of the
+  table in one launch: it reads ``q_start``, ``q_len``, ``kv_end`` and ``col``
+  as strided views of ``seq_info``'s columns and the storage as flat rows, a
+  key at row ``col + slot * stride``, the row stride the cache's physical
+  columns (the columns field of the first row), which the runtime grows and
+  compacts under the declared ones (``_varlen_arguments``). A global
+  layer's NVFP4 storage there runs on the plan's NVFP4 mode
+  (``kernels/nvfp4_kv_attention.py``), which reads the packed storage itself,
+  with no BF16 scratch, when Helion has it (``missing_nvfp4_plan``); a global
+  layer's q4_gs32_zpf16 storage keeps ``sdpa_varlen`` there
+  (``triton::kv_scratch`` decodes one sequence's history). A global layer's
+  BF16 call there also keeps ``sdpa_varlen`` for the step's segments of fewer
+  than its route's ``short_segment_rows`` rows (decode rows batched with a
+  prompt): the Helion call reads a ``q_len`` without
+  them and an ``sdpa_varlen`` call a copy of ``seq_info`` with only them, and the two outputs,
+  each zero on the rows it does not cover, are added. The plan sweeps a
+  segment's history in one CTA per kv head and group of 4 rows, so a decode
+  row with a long history would set the step's time; ``sdpa_varlen``'s decode
+  kernel splits it. A sliding layer's segments see at most its window.
 
 In a program of one sequence, a global layer's q4_gs32_zpf16 or NVFP4 storage
 (``nvfp4_kv.py``: E2M1 codes, then one E4M3 scale per 16 values, a unit global
@@ -114,9 +134,11 @@ from executorch.backends.cuda.triton.kernels.sdpa_varlen import (
 )
 from executorch.backends.cuda.triton.kernels.seq_info import (
     SEQ_INFO_COL,
+    SEQ_INFO_COLUMNS,
     SEQ_INFO_FIELDS,
     SEQ_INFO_KV_END,
     SEQ_INFO_Q_LEN,
+    SEQ_INFO_Q_START,
     SEQ_INFO_WIDTH,
 )
 from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
@@ -157,29 +179,44 @@ _CONFIG = {"block_sizes": [64, 8]}
 class Route(NamedTuple):
     """Which of a layer kind's dynamic prefill calls the plan serves: steps of
     at least ``min_query`` rows (a shorter step takes the torch.cond's
-    sdpa_varlen branch)."""
+    sdpa_varlen branch) and, in a program of several sequences, the step's
+    segments of at least ``short_segment_rows`` rows (the shorter ones keep
+    sdpa_varlen beside the Helion call, ``HelionPrefillAttention._emit``; 0:
+    every segment on the plan)."""
 
     min_query: int
+    short_segment_rows: int
 
 
-# The export-time routing policy, per layer kind: "sliding" and "global" (BF16
+# The export-time routing policy, per layer kind: "sliding", "global" (BF16
 # storage, or a program of one sequence's q4_gs32_zpf16 or NVFP4 storage over
-# its BF16 scratch). From a sweep on an RTX 5080 of sdpa_varlen against the plan at
+# its BF16 scratch) and "global_nvfp4" (a global layer's NVFP4 storage on the
+# plan's NVFP4 mode). From a sweep on an RTX 5080 of sdpa_varlen against the plan at
 # T_RANGE_CONFIGS (CUDA-graph replays; 1 and 16 sequences; histories 0, 8k and
 # 32k; with and without 15 decode rows at 2k and 32k; T on a 32-row grid): the
 # plan wins a sliding layer's steps from 160-192 rows and a BF16 global layer's
-# from 256. Not validated: the RTX 5090 (twice the SMs, other wave steps), steps
-# of several prompts, DFlash's verify blocks, decode rows past 32k in the sweep,
-# and end-to-end throughput.
+# from 256; the split wins where a step's decode rows see long histories (decode rows at
+# 100k: 2.18 ms on the plan alone, 1.06 ms split). "global_nvfp4", from the same
+# sweep at 16 sequences (T 64 .. 4096): the plan wins from 256 rows (geomean
+# 1.14x over the nine history/decode mixes at 256, 1.15x at 512, 1.13x at 1024,
+# 1.16x at 4096; 0.89-0.95x below 256), and the split loses more than it wins
+# (geomean over T >= 256 below the plan alone at 5 of 7 T), so it has none.
+# Not validated: the RTX 5090
+# (twice the SMs, other wave steps), steps of several prompts, DFlash's verify
+# blocks, decode rows past 32k in the sweep, and end-to-end throughput.
 ROUTES: dict[str, Route] = {
-    "sliding": Route(min_query=192),
-    "global": Route(min_query=256),
+    "sliding": Route(min_query=192, short_segment_rows=0),
+    "global": Route(min_query=256, short_segment_rows=17),
+    "global_nvfp4": Route(min_query=256, short_segment_rows=0),
 }
 
 
-def route(window: int) -> Route:
-    """The route of a sliding layer (``window`` > 0) or a global layer."""
-    return ROUTES["sliding" if window > 0 else "global"]
+def route(window: int, nvfp4: bool = False) -> Route:
+    """The route of a sliding layer (``window`` > 0), a global layer, or a
+    global layer's NVFP4 storage on the plan's NVFP4 mode (``nvfp4``)."""
+    if window > 0:
+        return ROUTES["sliding"]
+    return ROUTES["global_nvfp4" if nvfp4 else "global"]
 
 
 # The runtime-length kernel's configs by range of the query length T, per layer
@@ -236,12 +273,42 @@ T_RANGE_CONFIGS: dict[str, tuple[tuple[int | None, dict[str, object]], ...]] = {
     ),
 }
 
+# A global layer's NVFP4 storage in the plan's NVFP4 mode: one config for all T
+# (the sweep of ROUTES: 32-key blocks with the tail split, 2 CTAs per SM, the
+# best single config at every T from 256, within 1% of each step shape's best;
+# 48-key blocks 4-5% slower below 1024 rows).
+T_RANGE_CONFIGS["global_nvfp4"] = (
+    (
+        None,
+        {
+            "cute_bf16_kv_attn_bn": 32,
+            "cute_bf16_kv_attn_rev": True,
+            "cute_bf16_kv_attn_warps": 4,
+            "cute_bf16_kv_attn_ctas": 2,
+            "cute_bf16_kv_attn_tail": 16,
+        },
+    ),
+)
+
 # The Helion module of the BF16-KV attention plan. Helion renamed the plan's
-# modules and functions from their SM120 names without aliases: the probe takes
+# modules and functions from their SM120 names without aliases: each probe takes
 # the first name this Helion has, the new one, then the SM120 one.
 _PLAN_MODULES = (
     "helion._compiler.cute.bf16_kv_attention",
     "helion._compiler.cute.bf16_kv_attention_sm120",
+)
+# The position arguments of the plan's layout-agnostic (varlen) spelling, which
+# serves a program of several sequences, in the order its source takes them
+# after the query, K and V; a plan module with the spelling names them so.
+_VARLEN_VECTORS = ("q_start", "q_len", "kv_len", "kv_base", "kv_stride")
+# The Helion module whose proof admits the NVFP4 source
+# (kernels/nvfp4_kv_attention.py) to the plan, with its probe, by each name.
+_NVFP4_PLANS = (
+    ("helion._compiler.cute.nvfp4_pool_attention", "plan_nvfp4_pool_attention"),
+    (
+        "helion._compiler.cute.nvfp4_pool_attention_sm120",
+        "plan_nvfp4_pool_attention_sm120",
+    ),
 )
 
 
@@ -322,13 +389,18 @@ def _import_first(names: tuple[str, ...]) -> Any:
     return None
 
 
-def missing_helion_plan(capability: tuple[int, int] = (12, 0)) -> str | None:
+def missing_helion_plan(
+    segmented: bool = False, capability: tuple[int, int] = (12, 0)
+) -> str | None:
     """What the swaps need that this Helion lacks, or None: the BF16-KV
     attention plan on the export GPU's ``capability`` (the module's
     ``PLAN_CAPABILITIES``; SM120 where it names none) with its launch that takes
     the query length at run time, which adds the module's
-    ``_runtime_length_holds``. A plan module that fails
-    to import for another reason (no CuTe DSL) is named with its error."""
+    ``_runtime_length_holds``, and for a program of several sequences the
+    plan's layout-agnostic (varlen) spelling, whose position arguments the
+    module names in the order the swap passes them (``_VARLEN_VECTORS``). A
+    plan module that fails to import for another reason (no CuTe DSL) is named
+    with its error."""
     try:
         module = _import_first(_PLAN_MODULES)
     except ImportError as error:
@@ -348,7 +420,32 @@ def missing_helion_plan(capability: tuple[int, int] = (12, 0)) -> str | None:
             "the plan's launch that takes the query length at run time: this "
             "Helion is too old; update Helion"
         )
+    if segmented and getattr(module, "_VARLEN_VECTORS", None) != _VARLEN_VECTORS:
+        return (
+            "the plan's layout-agnostic (varlen) spelling for several sequences "
+            "per step: this Helion is too old for programs of several sequences; "
+            "update Helion"
+        )
     return None
+
+
+def missing_nvfp4_plan(capability: tuple[int, int] = (12, 0)) -> str | None:
+    """What a global layer's NVFP4 storage in a program of several sequences
+    needs that this Helion lacks, or None: the plan's NVFP4 mode (a module of
+    ``_NVFP4_PLANS`` with its probe)."""
+    for name, probe in _NVFP4_PLANS:
+        try:
+            module = _import_first((name,))
+        except ImportError as error:
+            return f"Helion's NVFP4-KV attention plan, which fails to import: {error}"
+        if module is not None and hasattr(module, probe):
+            if capability in getattr(module, "PLAN_CAPABILITIES", ((12, 0),)):
+                return None
+            return (
+                "Helion's NVFP4-KV attention plan on compute capability "
+                f"{capability[0]}.{capability[1]}, which it does not serve"
+            )
+    return "Helion's NVFP4-KV attention plan: this Helion is too old; update Helion"
 
 
 def _bf16_storage(arguments: dict[str, Any], k: torch.Tensor) -> bool:
@@ -380,7 +477,9 @@ def _q4_history(arguments: dict[str, Any], k: torch.Tensor) -> bool:
 
 
 def _nvfp4_history(arguments: dict[str, Any], k: torch.Tensor) -> bool:
-    """A global layer's NVFP4 storage (``_packed_history``)."""
+    """A global layer's NVFP4 storage (``_packed_history``): a program of one
+    sequence reads it over the BF16 scratch, a program of several on the plan's
+    NVFP4 mode, which reads the storage itself."""
     return _packed_history(arguments, k, KV_FORMAT_NVFP4)
 
 
@@ -463,9 +562,10 @@ def _dynamic_length(t: object, min_query: int) -> Ineligible | None:
 class Ineligible(NamedTuple):
     """Why the plan does not serve an ``sdpa_varlen`` call. ``by_design``: a
     call the plan is not meant for (a decode-width step, any other static step, a dynamic step that never
-    reaches its route's ``min_query`` rows, a program of several sequences, a
-    global block attention, a sliding layer's q4_gs32_zpf16 ring, a
-    q4_gs32_zpf16 pool too large for a whole-pool scratch); any other is a call the emitter should have put on
+    reaches its route's ``min_query`` rows, a global layer's q4_gs32_zpf16
+    storage in a program of several sequences, a global block attention, a sliding layer's
+    q4_gs32_zpf16 ring, a program of one sequence's q4_gs32_zpf16 pool too
+    large for a whole-pool scratch); any other is a call the emitter should have put on
     the plan (``HelionPrefillAttention.report``)."""
 
     reason: str
@@ -519,16 +619,18 @@ def eligibility(  # noqa: C901
             by_design=True,
         )
     rows = declared.shape[0]
-    if rows != batched_sequence_max_segments(1):
-        if any(rows == batched_sequence_max_segments(n) for n in range(2, rows + 1)):
-            return Ineligible(
-                f"seq_info has {rows} rows: a program of several sequences",
-                by_design=True,
-            )
+    if not any(rows == batched_sequence_max_segments(n) for n in range(1, rows + 1)):
         return Ineligible(
             f"seq_info has {rows} rows, not batched_sequence_max_segments(n) for any "
             "n: its layout changed, which backends/cuda/triton/kernels/seq_info.py "
             "and the readers it names must follow"
+        )
+    if rows != batched_sequence_max_segments(1) and _q4_history(arguments, k):
+        # triton::kv_scratch decodes the first segment's history
+        return Ineligible(
+            f"a global layer's q4_gs32_zpf16 storage in a program of several "
+            f"sequences (seq_info has {rows} rows)",
+            by_design=True,
         )
     if (
         arguments["is_causal"] is not True
@@ -546,7 +648,10 @@ def eligibility(  # noqa: C901
             f"a static step of {t} rows (the swap serves dynamic steps)",
             by_design=True,
         )
-    layer = route(window if isinstance(window, int) else 0)
+    # a global layer's NVFP4 storage in a program of several sequences runs on
+    # the plan's NVFP4 mode (HelionPrefillAttention.decide)
+    nvfp4 = rows != batched_sequence_max_segments(1) and _nvfp4_history(arguments, k)
+    layer = route(window if isinstance(window, int) else 0, nvfp4)
     if (unserved := _dynamic_length(t, layer.min_query)) is not None:
         return unserved
     if not (
@@ -590,11 +695,14 @@ def eligibility(  # noqa: C901
     for passed, reason in checks:
         if not passed:
             return Ineligible(reason)
-    # a global layer's q4_gs32_zpf16 or NVFP4 storage runs through a BF16
-    # scratch of the whole pool
-    if (_q4_history(arguments, k) or _nvfp4_history(arguments, k)) and (
-        refused := _whole_pool_refusal(k)
-    ) is not None:
+    # a program of one sequence reads a global layer's q4_gs32_zpf16 or NVFP4
+    # storage through a BF16 scratch of the whole pool (several sequences: q4
+    # keeps sdpa_varlen, above; the plan's NVFP4 mode reads NVFP4 storage itself)
+    if (
+        rows == batched_sequence_max_segments(1)
+        and (_q4_history(arguments, k) or _nvfp4_history(arguments, k))
+        and (refused := _whole_pool_refusal(k)) is not None
+    ):
         name = kv_format_spec(arguments["kv_format"]).name
         return Ineligible(
             f"a {name} pool of {k.shape[0]} rows whose scratch {refused}",
@@ -608,20 +716,43 @@ _DYNAMIC_KERNELS: dict[tuple[object, ...], tuple[Any, tuple[Any, ...]]] = {}
 _KERNELS_LOCK = threading.Lock()
 
 
-# The seq_info fields the kernel source reads, each as one assignment from the
-# first row: (field, the source's variable, its position in seq_info.py).
+# The seq_info fields the one-segment kernel source reads, each as one
+# assignment from the first row: (field, the source's variable, its position in
+# seq_info.py).
 _SOURCE_FIELDS = (
     ("q_len", "q_len", SEQ_INFO_Q_LEN),
     ("col", "col", SEQ_INFO_COL),
     ("kv_end", "kv_len", SEQ_INFO_KV_END),
 )
+# The varlen spelling's position arguments but the row stride, in the order of
+# _VARLEN_VECTORS, as seq_info's columns: each segment's field by its position in
+# seq_info.py (the row stride is the columns field of the first row:
+# _varlen_arguments).
+_VARLEN_FIELDS = (
+    ("q_start", SEQ_INFO_Q_START),
+    ("q_len", SEQ_INFO_Q_LEN),
+    ("kv_len", SEQ_INFO_KV_END),
+    ("kv_base", SEQ_INFO_COL),
+)
+assert tuple(f for f, _ in _VARLEN_FIELDS) == _VARLEN_VECTORS[:-1]
 
 
-def plan_source(window: int, scale: float) -> str:
+def plan_source(
+    window: int,
+    scale: float,
+    segmented: bool = False,
+    nvfp4: bool = False,
+    ring: int = 0,
+) -> str:
     """The tensor-only form of the kernel source for ``(window, scale)``,
-    checked to read ``seq_info``'s fields where ``seq_info.py`` puts them: the
-    source, and Helion's proof of it, read the first row's ``q_len``, ``col``
-    and ``kv_end`` by position, each in one assignment (``_SOURCE_FIELDS``)."""
+    checked against ``seq_info.py``'s layout: the one-segment source, and
+    Helion's proof of it, read the first row's ``q_len``, ``col`` and
+    ``kv_end`` by position, each in one assignment (``_SOURCE_FIELDS``). With
+    ``segmented`` it is the varlen spelling (``_varlen_source``; with ``nvfp4``
+    the NVFP4 source of a global layer), ``ring`` its ring (a sliding layer's
+    rows; 0 on a global layer)."""
+    if segmented:
+        return _varlen_source(window, scale, ring, nvfp4)
     # Helion is imported only when a program has a call to swap, by name:
     # the CUDA backend's Buck target depends on neither it nor the kernel
     # sources (helion_bf16_kv_attention), which opt-in targets add.
@@ -650,12 +781,84 @@ def plan_source(window: int, scale: float) -> str:
     return source
 
 
-def _tensor_only_source(window: int, scale: float) -> Callable[..., torch.Tensor]:
+def _varlen_source(
+    window: int,
+    scale: float,
+    ring: int,
+    nvfp4: bool = False,
+) -> str:
+    """The varlen spelling's tensor-only source (with ``nvfp4`` the NVFP4
+    source, a global layer's),
+    checked to take its position arguments in the order of ``_VARLEN_VECTORS``
+    after ``q``, ``k`` and ``v``, to read each once, at its segment (the row
+    stride at 0), each in one assignment, and to address a key at pool row
+    ``base + slot * stride``: the views ``_varlen_arguments`` passes, columns
+    of ``seq_info`` where ``seq_info.py`` puts the fields, are what it reads."""
+    if nvfp4:
+        nvfp4_kv_attention = importlib.import_module(
+            "executorch.backends.cuda.helion.kernels.nvfp4_kv_attention"
+        )
+
+        if window or ring:
+            raise ValueError("the NVFP4 source is a global layer's")
+        source = nvfp4_kv_attention.nvfp4_pool_varlen_prefill_attention_module_source(
+            scale
+        )
+        file, slot = "nvfp4_kv_attention.py", "key"
+        kernel = "nvfp4_pool_varlen_prefill_attention"
+    else:
+        bf16_kv_attention = importlib.import_module(
+            "executorch.backends.cuda.helion.kernels.bf16_kv_attention"
+        )
+
+        source = bf16_kv_attention.bf16_kv_varlen_prefill_attention_module_source(
+            window, ring, scale
+        )
+        file, slot = "bf16_kv_attention.py", "slot"
+        kernel = "bf16_kv_varlen_prefill_attention"
+    start = source.index(f"def {kernel}(")
+    header = source[start : source.index(") -> torch.Tensor:", start)]
+    parameters = tuple(
+        re.findall(r"^    (\w+): torch\.Tensor,$", header, flags=re.MULTILINE)
+    )
+    expected = ("q", "k", "v", *_VARLEN_VECTORS)
+    problems = []
+    if parameters != expected:
+        problems.append(f"takes ({', '.join(parameters)}), not ({', '.join(expected)})")
+    for name in _VARLEN_VECTORS:
+        index = "0" if name == "kv_stride" else "seg"
+        found = re.findall(rf"^\s*\w+ = {name}\[(\w+)\]$", source, flags=re.MULTILINE)
+        if found != [index]:
+            where = ", ".join(f"{name}[{f}]" for f in found) or "nowhere"
+            problems.append(f"reads {name} at {where}, not {name}[{index}]")
+    if not re.search(
+        rf"^\s*row = base \+ {slot} \* stride$", source, flags=re.MULTILINE
+    ):
+        problems.append(
+            f"addresses its keys elsewhere than at row base + {slot} * stride"
+        )
+    if problems:
+        raise RuntimeError(
+            f"The varlen attention source (backends/cuda/helion/kernels/{file}) "
+            f"{'; '.join(problems)}: the swap passes seq_info's columns "
+            "(backends/cuda/triton/kernels/seq_info.py) and the cache's physical "
+            "columns in that order"
+        )
+    return source
+
+
+def _tensor_only_source(
+    window: int,
+    scale: float,
+    segmented: bool = False,
+    nvfp4: bool = False,
+    ring: int = 0,
+) -> Callable[..., torch.Tensor]:
     """The tensor-only form of the kernel source for ``(window, scale)``
     (``plan_source``), loaded from its file in a directory this process owns
     (Helion reads a kernel's source from its file on each bind)."""
     global _SOURCE_DIRECTORY
-    source = plan_source(window, scale)
+    source = plan_source(window, scale, segmented, nvfp4, ring)
     digest = hashlib.sha256(source.encode()).hexdigest()[:16]
     name = f"executorch_helion_attention_{digest}"
     with _SOURCE_LOCK:
@@ -680,11 +883,24 @@ def _tensor_only_source(window: int, scale: float) -> Callable[..., torch.Tensor
                 del sys.modules[name]
                 raise
             _SOURCE_MODULES[name] = module
-        return _SOURCE_MODULES[name].bf16_kv_prefill_attention
+        kernel = "bf16_kv_prefill_attention"
+        if segmented:
+            kernel = (
+                "nvfp4_pool_varlen_prefill_attention"
+                if nvfp4
+                else "bf16_kv_varlen_prefill_attention"
+            )
+        return getattr(_SOURCE_MODULES[name], kernel)
 
 
 def dynamic_attention_kernel(
-    window: int, scale: float, low: int, high: int
+    window: int,
+    scale: float,
+    low: int,
+    high: int,
+    segmented: bool = False,
+    nvfp4: bool = False,
+    ring: int = 0,
 ) -> tuple[Any, tuple[tuple[int, int | None], ...]]:
     """The runtime-length Helion kernel of the tensor-only form for ``(window,
     scale)`` and the ranges of T it serves, ``(first, last or None)`` in the
@@ -692,8 +908,10 @@ def dynamic_attention_kernel(
     layer kind) that meets ``[low, high]``, neighbouring ranges of one config
     merged, since each range compiles a launch. The first range starts at
     ``low``, so the ranges cover the program's T although the torch.cond sends
-    T below its route's ``min_query`` to sdpa_varlen."""
-    key = (window, scale, low, high)
+    T below its route's ``min_query`` to sdpa_varlen. ``segmented``: the source's
+    varlen spelling (a program of several sequences), with ``ring`` its ring (a
+    sliding layer's rows); ``nvfp4``: the NVFP4 source."""
+    key = (window, scale, low, high, segmented, nvfp4, ring)
     with _KERNELS_LOCK:
         if key not in _DYNAMIC_KERNELS:
             helion = importlib.import_module("helion")
@@ -701,7 +919,7 @@ def dynamic_attention_kernel(
             ranges: list[tuple[int, int | None]] = []
             configs: list[dict[str, object]] = []
             first = low
-            for last, range_knobs in _range_table(window):
+            for last, range_knobs in _range_table(window, nvfp4):
                 if last is not None and last < first:
                     continue
                 config = {**_CONFIG, **range_knobs}
@@ -716,7 +934,7 @@ def dynamic_attention_kernel(
                 first = end + 1
             _DYNAMIC_KERNELS[key] = (
                 helion.kernel(
-                    _tensor_only_source(window, scale),
+                    _tensor_only_source(window, scale, segmented, nvfp4, ring),
                     backend="cute",
                     static_shapes=False,
                     configs=[helion.Config(**c) for c in configs],
@@ -726,8 +944,13 @@ def dynamic_attention_kernel(
         return _DYNAMIC_KERNELS[key]
 
 
-def _range_table(window: int) -> tuple[tuple[int | None, dict[str, object]], ...]:
-    """The layer kind's ranges of ``T_RANGE_CONFIGS``."""
+def _range_table(
+    window: int, nvfp4: bool = False
+) -> tuple[tuple[int | None, dict[str, object]], ...]:
+    """The layer kind's ranges of ``T_RANGE_CONFIGS`` (``nvfp4``: a global
+    layer's NVFP4 storage on the plan's NVFP4 mode)."""
+    if nvfp4:
+        return T_RANGE_CONFIGS["global_nvfp4"]
     return T_RANGE_CONFIGS["sliding" if window > 0 else "global"]
 
 
@@ -738,6 +961,18 @@ class _HelionCall(torch.nn.Module):
 
     def forward(self, q, k_cache, v_cache, seq_info):
         return self.kernel(q, k_cache, v_cache, seq_info)
+
+
+class _VarlenHelionCall(torch.nn.Module):
+    """``_HelionCall`` of the varlen spelling: the query, the flat K and V and
+    the position arguments (``_VARLEN_VECTORS``)."""
+
+    def __init__(self, kernel: Callable[..., torch.Tensor]) -> None:
+        super().__init__()
+        self.kernel = kernel
+
+    def forward(self, q, k, v, q_start, q_len, kv_len, kv_base, kv_stride):
+        return self.kernel(q, k, v, q_start, q_len, kv_len, kv_base, kv_stride)
 
 
 def _output_ancestors(graph_module: GraphModule) -> set[Node]:
@@ -775,9 +1010,10 @@ def capture_helion_call(
             ),
         )
         t = torch.export.Dim("helion_attention_t", min=low, max=high)
-        dynamic_shapes = ({1: t}, None, None, None)
+        dynamic_shapes = ({1: t}, *[None] * (len(examples) - 1))
+        call = (_HelionCall if len(examples) == 4 else _VarlenHelionCall)(kernel)
         program = torch.export.export(
-            _HelionCall(kernel), examples, dynamic_shapes=dynamic_shapes, strict=True
+            call, examples, dynamic_shapes=dynamic_shapes, strict=True
         )
         allocated = sum(e.untyped_storage().nbytes() for e in examples)
         del examples
@@ -887,6 +1123,58 @@ def _plan_info(info: torch.Tensor) -> torch.Tensor:
     return info.index_select(1, fields)
 
 
+def _varlen_arguments(
+    k: torch.Tensor, v: torch.Tensor, seq_info: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """The varlen spelling's arguments after the query, all views (no copy):
+    the K and V storage as flat ``[rows * columns, H_kv, row]`` rows,
+    ``seq_info``'s columns of the position arguments (``_VARLEN_FIELDS``), and
+    the columns field of its first row, the cache's physical columns, as the
+    row stride: the runtime grows and compacts a program of several sequences'
+    columns under the declared ones, and writes their number there."""
+    flat = tuple(x.view(-1, *x.shape[2:]) for x in (k, v))
+    fields = tuple(seq_info.select(1, position) for _, position in _VARLEN_FIELDS)
+    stride = seq_info[0, SEQ_INFO_COLUMNS : SEQ_INFO_COLUMNS + 1]
+    return (*flat, *fields, stride)
+
+
+# q_len's place among the Helion call's tensors (the query, K, V, then
+# _VARLEN_VECTORS)
+_VARLEN_Q_LEN = 3 + [f for f, _ in _VARLEN_FIELDS].index("q_len")
+# The view ops a functionalized trace spells as copies, by their copies.
+_COPY_VIEWS = {
+    torch.ops.aten.select_copy.int: torch.ops.aten.select.int,
+    torch.ops.aten.slice_copy.Tensor: torch.ops.aten.slice.Tensor,
+    torch.ops.aten.view_copy.default: torch.ops.aten.view.default,
+}
+
+
+def _views_of_copies(call: Node) -> bool:
+    """Spell the copy ops that make the Helion call ``call``'s tensors from
+    the torch.cond branch's operands as the views they are, where nothing but
+    such ops and the call reads them; whether any changed. A quantized store's
+    decomposition is traced functionalized, whose torch.cond branches spell a
+    view as a copy: of seq_info's columns, AOTInductor would have no kernel
+    for, and of the storage's flat rows, a copy of the whole storage. The call
+    only reads them, so the views give it the same values with no copy."""
+    views = set(_COPY_VIEWS.values())
+    changed = False
+    tensor_args = cast(dict[str, Any], call.kwargs["tensor_args"])
+    pending = list(tensor_args.values())
+    while pending:
+        node = pending.pop()
+        view = _COPY_VIEWS.get(_aten(node))
+        if view is None or any(
+            user is not call and _aten(user) not in (*_COPY_VIEWS, *views)
+            for user in node.users
+        ):
+            continue
+        node.target = view
+        changed = True
+        pending.append(node.args[0])
+    return changed
+
+
 def _aten(node: Node) -> Any:
     """``node``'s ATen operator (an edge operator's too)."""
     if isinstance(node.target, torch._ops.OpOverload):
@@ -911,17 +1199,28 @@ def _is_plan_info(node: Node) -> bool:
 
 
 class Swap(NamedTuple):
-    """A call the emitter puts on the plan: the plan's ``(window, scale)`` and
-    its kind (``sliding`` or ``global``, ``_q4`` or ``_nvfp4`` over a packed
-    storage's scratch, ``_dynamic`` behind a torch.cond on T)."""
+    """A call the emitter puts on the plan: the plan's ``(window, scale)``, its
+    kind (``sliding`` or ``global``, ``_q4`` or ``_nvfp4`` over a packed
+    storage's scratch, ``_nvfp4_fused`` over an NVFP4 storage itself,
+    ``_dynamic`` behind a torch.cond on T), whether the program has several
+    sequences (the source's varlen spelling), and whether the plan's NVFP4
+    mode reads a global layer's NVFP4 storage."""
 
     window: int
     scale: float
     kind: str
+    segmented: bool = False
+    nvfp4: bool = False
 
     @property
     def route(self) -> Route:
-        return route(self.window)
+        return route(self.window, self.nvfp4)
+
+    @property
+    def short_segment_rows(self) -> int:
+        """The rows below which a segment of a segmented call keeps
+        ``sdpa_varlen`` beside the Helion call (its route's; 0: none)."""
+        return self.route.short_segment_rows if self.segmented else 0
 
 
 class Decision(NamedTuple):
@@ -995,7 +1294,7 @@ class HelionPrefillAttention:
         """What the swaps need that this Helion lacks (``missing_helion_plan``,
         ``require_cute_export``), or None."""
         if segmented not in self._missing:
-            missing = missing_helion_plan(capability=capability)
+            missing = missing_helion_plan(segmented, capability)
             if missing is None:
                 try:
                     require_cute_export("The Helion attention swap")
@@ -1023,9 +1322,36 @@ class HelionPrefillAttention:
         if isinstance(picked, Ineligible):
             return picked
         window, scale = picked
-        segmented = False
+        # a program of several sequences: the varlen spelling
+        segmented = seq_info.shape[0] != batched_sequence_max_segments(1)
+        # a global layer's NVFP4 storage in a program of several sequences:
+        # the plan's NVFP4 mode reads the packed storage itself
+        nvfp4 = segmented and _nvfp4_history(arguments, k)
         kind = "sliding" if window > 0 else "global"
-        if _scratch(arguments) is not None:
+        if nvfp4:
+            if k.storage_offset() != 0 or v.storage_offset() != 0:
+                # the plan's launcher does not stage the packed views
+                return Ineligible(
+                    "a global layer's NVFP4 storage that does not start at its "
+                    "allocation"
+                )
+            if capability not in _PACKED_DEVICES:
+                # by design, before the NVFP4 mode is probed
+                return Ineligible(
+                    f"a global layer's packed storage on compute capability "
+                    f"{capability[0]}.{capability[1]} (the plan's packed paths run on "
+                    "SM120)",
+                    by_design=True,
+                )
+            if importlib.util.find_spec("helion") is not None:
+                missing = missing_nvfp4_plan(capability)
+                if missing is not None:
+                    return Ineligible(
+                        "a global layer's NVFP4 storage in a program of several "
+                        f"sequences needs {missing}"
+                    )
+            kind += "_nvfp4_fused"
+        elif _scratch(arguments) is not None:
             kind += "_nvfp4" if arguments["kv_format"] == KV_FORMAT_NVFP4 else "_q4"
         if kind != "sliding" and kind != "global" and capability not in _PACKED_DEVICES:
             return Ineligible(
@@ -1038,8 +1364,10 @@ class HelionPrefillAttention:
         if missing is not None:
             self._unswapped = (f"the swaps need {missing}", logging.WARNING)
             return Ineligible(f"the swaps need {missing}")
-        plan_source(window, scale)
-        return Swap(window, scale, kind)
+        # the varlen spelling's ring: a sliding layer's rows
+        ring = int(k.shape[0]) if segmented and window > 0 else 0
+        plan_source(window, scale, segmented, nvfp4, ring)
+        return Swap(window, scale, kind, segmented, nvfp4)
 
     def __call__(
         self,
@@ -1055,7 +1383,7 @@ class HelionPrefillAttention:
             return sdpa_varlen_attention(call, q, k, v, seq_info)
         self.decisions.append(Decision(call.layer_id, picked))
         self.counts[picked.kind] += 1
-        if call.kv_dtype != "bf16":
+        if not picked.nvfp4 and call.kv_dtype != "bf16":
             rows = k.shape[0]
             self._scratches[
                 (
@@ -1076,7 +1404,8 @@ class HelionPrefillAttention:
         """The Helion call ``capture_helion_call`` records for ``kernel`` on
         operands like ``fakes`` (the query's ``[H_q, T, D]``, K, V and
         ``seq_info``): its higher-order op, its arguments but the tensors, and
-        its tensor parameters in the order of ``fakes``. The capture runs
+        its tensor parameters in the order of ``fakes`` (the varlen spelling's: the
+        query's, the flat K and V and the position arguments). The capture runs
         outside the decomposition's trace: no proxy or fake mode, and no
         functorch transform (a quantized store's decomposition is traced under
         ``torch.func.functionalize``)."""
@@ -1084,6 +1413,8 @@ class HelionPrefillAttention:
             layout = (
                 swap.window,
                 swap.scale,
+                swap.segmented,
+                swap.nvfp4,
                 t_bounds,
                 tuple((tuple(f.shape), f.stride(), f.dtype) for f in fakes[1:]),
             )
@@ -1093,12 +1424,12 @@ class HelionPrefillAttention:
         (hop,) = [n for n in captured.graph.nodes if str(n.target) in HELION_HOP_NAMES]
         placeholders = [n for n in captured.graph.nodes if n.op == "placeholder"]
         names = {node: name for name, node in hop.kwargs["tensor_args"].items()}
-        if len(placeholders) != 4 or set(names) != set(placeholders):
+        if len(placeholders) != len(fakes) or set(names) != set(placeholders):
             raise RuntimeError("The captured Helion call has unexpected inputs")
         others = {k: v for k, v in hop.kwargs.items() if k != "tensor_args"}
         return hop.target, others, tuple(names[p] for p in placeholders)
 
-    def _emit(
+    def _emit(  # noqa: C901
         self,
         call: PrefillAttention,
         swap: Swap,
@@ -1109,21 +1440,27 @@ class HelionPrefillAttention:
     ) -> torch.Tensor:
         """``torch.cond(T >= min_query, helion, sdpa_varlen)``, traced: the
         Helion branch the runtime-length call (one launch per range of T) on a
-        contiguous copy of the query, the K and V storage views (or, with a
-        scratch, the BF16 scratch ``triton::kv_scratch`` decodes the history
-        into, and its copy of ``seq_info``) and ``seq_info``. A segmented call
-        with short segments (``Swap.short_segment_rows``) keeps them on
-        ``sdpa_varlen`` beside it: the Helion call reads a copy of
-        ``seq_info`` whose short segments have ``q_len`` 0, ``sdpa_varlen`` one
-        with only those, and the two outputs (each zero on the rows the other
-        covers) are added. The operands are pinned to their layouts
-        (``_pinned``)."""
+        contiguous copy of the query and, in a program of one sequence, the K
+        and V storage views (or, with a scratch, the BF16 scratch
+        ``triton::kv_scratch`` decodes the history into, and its copy of
+        ``seq_info``) and ``seq_info``'s fields the plan reads; in a program of
+        several sequences, the varlen spelling's arguments
+        (``_varlen_arguments``: the storage as flat rows, ``seq_info``'s
+        columns and the columns field of its first row, all views). A segmented
+        call with short segments (``Swap.short_segment_rows``) keeps them on
+        ``sdpa_varlen`` beside it: the Helion call reads ``q_len`` with the
+        short segments' 0, ``sdpa_varlen`` a copy of ``seq_info`` with only
+        those, and the two outputs (each zero on the rows the other covers) are
+        added. The operands are pinned to their layouts (``_pinned``)."""
         t = q.shape[2]
         t_bounds = length_bounds(cast(torch.SymInt, t))
         _, low, high = t_bounds
         assert high is not None
-        kernel, m_ranges = dynamic_attention_kernel(swap.window, swap.scale, low, high)
-        scratch = _scratch(_arguments(call, q, k, v, seq_info))
+        ring = int(k.shape[0]) if swap.segmented and swap.window > 0 else 0
+        kernel, m_ranges = dynamic_attention_kernel(
+            swap.window, swap.scale, low, high, swap.segmented, swap.nvfp4, ring
+        )
+        scratch = None if swap.nvfp4 else _scratch(_arguments(call, q, k, v, seq_info))
         with disable_proxy_modes_tracing(), unset_fake_temporarily():
             keys = k
             if scratch is not None:
@@ -1154,14 +1491,66 @@ class HelionPrefillAttention:
                     device="meta",
                 ),
             )
+            if swap.segmented:
+                # the varlen spelling's arguments (_varlen_arguments) of K, V
+                # and seq_info laid out as the program's
+                fakes = (
+                    fakes[0],
+                    *_varlen_arguments(
+                        *(
+                            torch.empty_strided(
+                                tuple(int(s) for s in x.shape),
+                                tuple(int(s) for s in x.stride()),
+                                dtype=x.dtype,
+                                device="meta",
+                            )
+                            for x in (k, v, seq_info)
+                        )
+                    ),
+                )
+                if swap.short_segment_rows:
+                    # the Helion call's q_len: a new vector, the short
+                    # segments' 0
+                    fakes = (
+                        *fakes[:_VARLEN_Q_LEN],
+                        torch.empty_like(
+                            fakes[_VARLEN_Q_LEN], memory_format=torch.contiguous_format
+                        ),
+                        *fakes[_VARLEN_Q_LEN + 1 :],
+                    )
         hop, kwargs, parameters = self._capture(kernel, swap, fakes, t_bounds)
         # The query's copy and the K and V it reads start their allocations:
         # the storage views (the off-graph KV storage itself, or the quantized
         # store's functional output) or the scratch's fresh allocations.
         self._launches[kwargs["kernel_idx"]] = (m_ranges, parameters[:3])
-        short_rows = 0
+        short_rows = swap.short_segment_rows
 
         def helion(q, k, v, seq_info, *plan_info):
+            if swap.segmented:
+                # views (a quantized store's functionalized trace spells them as
+                # copies, which the finish pass spells as views again)
+                arguments = list(_varlen_arguments(k, v, seq_info))
+                short_info = None
+                if short_rows:
+                    q_len = arguments[_VARLEN_Q_LEN - 1]
+                    short = q_len < short_rows
+                    zero = torch.zeros_like(q_len)
+                    arguments[_VARLEN_Q_LEN - 1] = torch.where(short, zero, q_len)
+                    short_info = seq_info.select_scatter(
+                        torch.where(short, q_len, zero), 1, SEQ_INFO_Q_LEN
+                    )
+                query = q.view(q.shape[1:]).clone(memory_format=torch.contiguous_format)
+                tensors = dict(zip(parameters, (query, *arguments)))
+                out = hop(
+                    tensor_args=tensors,
+                    **{
+                        **kwargs,
+                        "output_spec": _with_layout(kwargs["output_spec"], query),
+                    },
+                )[0].unsqueeze(0)
+                if short_info is not None:
+                    out = out + sdpa_varlen_attention(call, q, k, v, short_info)
+                return (out,)
             keys, values = k, v
             # the plan's fields of the off-graph seq_info: the shared copy
             # (wider tables), or the table itself
@@ -1209,7 +1598,11 @@ class HelionPrefillAttention:
         # the plan's fields also passes their copy, which the finish pass
         # shares across the forward's calls (_share_plan_info)
         tables = (seq_info,)
-        if seq_info.shape[1] != _PLAN_INFO_WIDTH and scratch is None:
+        if (
+            not swap.segmented
+            and seq_info.shape[1] != _PLAN_INFO_WIDTH
+            and scratch is None
+        ):
             tables = (seq_info, _plan_info(seq_info))
         operands = tuple(_pinned(x) for x in (q, k, v, *tables))
         return torch.ops.higher_order.cond(
@@ -1236,6 +1629,8 @@ class HelionPrefillAttention:
                 if launch is None:
                     continue
                 m_ranges, aligned = launch
+                if _views_of_copies(node):
+                    module.recompile()
                 tensors = node.kwargs["tensor_args"]
                 node.meta[ALIGNED_OPERANDS_META] = frozenset(
                     tensors[name].name for name in aligned
@@ -1285,7 +1680,7 @@ class HelionPrefillAttention:
         for decision in self.decisions:
             if decision.swap is not None:
                 swap = decision.swap
-                short = 0
+                short = swap.short_segment_rows
                 logger.info(
                     "helion_attention_swap: layer %d: %s on the plan from %d rows%s",
                     decision.layer_id,
