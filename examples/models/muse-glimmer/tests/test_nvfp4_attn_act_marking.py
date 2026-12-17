@@ -7,6 +7,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 import sys
 import types
 import unittest
@@ -371,7 +372,7 @@ def tiny_dflash(weight=None):
 
 
 class TestDFlashExportNVFP4Policy(unittest.TestCase):
-    def export(self, target, draft, nvfp4_attn_act=None, capability=None):
+    def export(self, target, draft, nvfp4_attn_act=None, capability=None, **options):
         """What ``export_dflash`` hands the CUDA batching export."""
         from executorch.examples.models.muse_glimmer.export import (
             export_dflash,
@@ -409,9 +410,8 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
                 target_gguf="target.gguf",
                 draft_gguf="draft.gguf",
                 backend="cuda",
-                use_offgraph_kv_cache=True,
-                kv_layout="sequence",
                 nvfp4_attn_act=nvfp4_attn_act,
+                **{"use_offgraph_kv_cache": True, "kv_layout": "sequence", **options},
             )
         return seen
 
@@ -429,6 +429,14 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
         self.assertFalse(
             any(isinstance(p, CudaNVFP4Tensor) for p in draft.parameters())
         )
+
+    def test_nvfp4_target_requires_the_offgraph_sequence_layout(self):
+        for options in ({"kv_layout": "cell"}, {"use_offgraph_kv_cache": False}):
+            with self.subTest(**options), self.assertRaisesRegex(
+                ValueError, "NVFP4 DFlash targets require"
+            ):
+                self.export(*tiny_dflash(make_weight), **options)
+        self.assertIn("params", self.export(*tiny_dflash(), kv_layout="cell"))
 
     @unittest.skipUnless(HAS_TRITON, "the GPU check imports the Triton kernels")
     def test_mxfp8_off_sm120_fails_before_loading(self):
@@ -459,6 +467,55 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
                 )
             load.assert_not_called()
             read.assert_not_called()
+
+    def test_nvfp4_target_refuses_vision(self):
+        from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
+
+        reached = RuntimeError("the vision encoder loads")
+        with mock.patch.object(
+            checkpoint_loader, "load_mmproj_vision_model", side_effect=reached
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "text decoder only"):
+                self.export(*tiny_dflash(make_weight), mmproj="mmproj.gguf")
+            with self.assertRaisesRegex(RuntimeError, "vision encoder loads"):
+                self.export(*tiny_dflash(), mmproj="mmproj.gguf")
+
+    def test_cli_refuses_vision_for_an_nvfp4_gguf_target(self):
+        from executorch.examples.models.muse_glimmer.export import export_dflash
+        from executorch.examples.models.muse_glimmer.loaders import (
+            checkpoint_loader,
+            dflash_loader,
+        )
+
+        target, draft = tiny_dflash(make_weight)
+        argv = ["export_dflash", "--target-gguf", "t", "--draft-gguf", "d"]
+        argv += ["--backend", "cuda", "--use-offgraph-kv-cache"]
+        argv += ["--kv-layout", "sequence", "--mmproj", "mmproj.gguf"]
+        loaded = (draft, draft.config)
+        with (
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(torch.cuda, "is_available", return_value=True),
+            mock.patch.object(
+                export_dflash, "_load_target", return_value=(target, target.config)
+            ),
+            mock.patch.object(
+                dflash_loader, "read_dflash_gguf_config", return_value=draft.config
+            ),
+            mock.patch.object(dflash_loader, "load_dflash_gguf", return_value=loaded),
+            mock.patch.object(checkpoint_loader, "load_mmproj_vision_model") as vision,
+            self.assertRaisesRegex(NotImplementedError, "text decoder only"),
+        ):
+            export_dflash.main()
+        vision.assert_not_called()
+
+    def test_nvfp4_target_refuses_the_fp32_prefill_output_policy(self):
+        with mock.patch.dict(os.environ, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}):
+            with self.assertRaisesRegex(ValueError, "PREFILL_OUTPUT=fp32"):
+                self.export(*tiny_dflash(make_weight))
+            # Only NVFP4 targets: a BF16 target exports as before.
+            self.assertIn("params", self.export(*tiny_dflash()))
+        with mock.patch.dict(os.environ, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "input"}):
+            self.assertIn("params", self.export(*tiny_dflash(make_weight)))
 
     def test_bf16_and_int4_targets_are_unchanged(self):
         from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (

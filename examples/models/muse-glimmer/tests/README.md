@@ -144,3 +144,26 @@ caches never resize; for the original DFlash every target and draft logit
 must match that run bit for bit. A CUDA numerical test compares the
 lowered draft's tiled top-k IDs and all conditional scores with eager execution
 across one to four sessions.
+
+`export_cuda_dflash_tiny.py --nvfp4-target` exports the DFlash2 fixture with
+an NVFP4 target (BF16 activations on attention and the LM head, NVFP4 on the
+FFN) in the sequence layout, marked with an `nvfp4_target` file. Buck's
+`run_cuda_dflash_native.py` exports it and runs the sequence greedy and
+grow-and-compact cases on it. By hand:
+
+```sh
+export ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR=/tmp/muse-glimmer-dflash2-nvfp4
+python examples/models/muse-glimmer/tests/export_cuda_dflash_tiny.py --nvfp4-target --output-dir "$ET_MUSE_DFLASH2_SEQUENCE_TINY_DIR"
+ET_MUSE_DFLASH_NEAR_TIE_GAP=0.1 cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_cuda_dflash_test \
+  --gtest_filter='CudaDFlash2Native.SequencePackedGreedyMatchesTargetOnly:CudaDFlash2Native.SequenceColumnsGrowAndCompactDuringSpeculation'
+```
+
+`ET_MUSE_DFLASH_NEAR_TIE_GAP=<g>`, with `0 < g <= 0.1`, applies only to a
+fixture with that marker on a GPU without native FP4 (compute capability below
+12), where decode-shaped and multi-row target steps run different kernels.
+There a sequence may leave target-only greedy decoding once, where the
+target-only run's own logit row ranks the DFlash token second, less than `g`
+standard deviations below the greedy token; the rest of the sequence must then
+match target-only decoding teacher-forced on the DFlash tokens. Otherwise the
+tokens must match exactly. `run_cuda_dflash_native.py` sets `g = 0.1` without
+native FP4 and clears an inherited value with it.
