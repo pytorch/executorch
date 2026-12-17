@@ -12,7 +12,8 @@ weights of ``packed_8da4w_linear``. Its lowering reads the kernels
 both NAX and non-NAX chips (``load_kernels`` / ``use_kernels``) and branches on
 the call's rows (x's leading dims): the launches compiled for exactly those
 rows if there are any, else ``packed_8da4w_linear``'s own lowering. Weights
-without Helion kernels lower as ``packed_8da4w_linear``.
+without Helion kernels, or without any for a static row count, lower as
+``packed_8da4w_linear``.
 
 A Helion branch is its launches in order, each reading the activation, its
 FP16 codes and their scales (the operator's ``activation_codes_fp16``,
@@ -34,12 +35,12 @@ process, at load for kernels of GPUs without NAX.
 """
 
 import json
+import math
 from pathlib import Path
 
 import torch
 from executorch.backends.mlx.builder.op_helpers import (
     emit_floordiv,
-    emit_if_else,
     emit_product,
     emit_shape,
     torch_dtype_to_scalar_type,
@@ -57,7 +58,6 @@ from executorch.backends.mlx.serialization.mlx_graph_schema import (
     IfNode,
     IntOrVid,
     MetalKernelNode,
-    ReshapeNode,
     TransposeNode,
 )
 from torch import Tensor
@@ -96,6 +96,13 @@ def use_kernels(kernels: dict, *more: dict) -> None:
     for kdict in (kernels, *more):
         for shape_key, entry in kdict.items():
             nax = bool(entry["nax"])
+            for spec in entry["exact"]:
+                rows = spec["rows"]
+                if isinstance(rows, bool) or not isinstance(rows, int) or rows < 1:
+                    raise ValueError(
+                        f"Helion kernels for {shape_key} hold a pipeline for "
+                        f"{rows!r} rows; row counts must be positive integers"
+                    )
             slot = merged.setdefault(shape_key, {})
             if nax in slot:
                 kind = "NAX" if nax else "non-NAX"
@@ -177,7 +184,23 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
     x, codes, scale, offset = (arg.meta["val"] for arg in node.args)
     operator._validate(x, codes, scale, offset)
     n, k, groups = codes.shape[0], 2 * codes.shape[1], scale.shape[1]
-    by_nax = _KERNELS.get(f"{n},{k},{k // groups}")
+    leading_dims = x.shape[:-1]
+    static_rows = (
+        math.prod(leading_dims)
+        if all(isinstance(d, int) for d in leading_dims)
+        else None
+    )
+    # A set without launches for the call's rows, any row count or the static
+    # one, lowers as if it were not loaded: no checks, and none of its
+    # load-time work.
+    by_nax = {
+        nax: entry
+        for nax, entry in _KERNELS.get(f"{n},{k},{k // groups}", {}).items()
+        if any(
+            static_rows is None or spec["rows"] == static_rows
+            for spec in entry["exact"]
+        )
+    }
     if not by_nax:
         return operator._lower(P, node)
     slots = P.args(node)
@@ -279,56 +302,47 @@ def _lower(P: MLXProgramBuilder, node: Node) -> Slot:  # noqa: C901
             entry["exact"],
             key=lambda s: (_FIRST.get(s["rows"], len(_FIRST)), s["rows"]),
         )
-
-        def to_operator():
-            P.emit(
-                IfNode(
-                    cond=lit(1),
-                    then_chain_idx=operator_chain,
-                    else_chain_idx=operator_chain,
-                )
-            )
+        if not rows.is_vid:
+            (spec,) = [s for s in exact if s["rows"] == rows.literal]
+            with P.new_chain() as chain:
+                helion(spec, rows, scales, offsets)
+            return chain
+        fewest = min(s["rows"] for s in exact)
 
         def from_exact(j):
-            if j == len(exact):
-                return to_operator()
             r = exact[j]["rows"]
-            # For rows >= 1, rows // r and r // rows are both nonzero only at r.
-            hit = emit_product(
-                P, [emit_floordiv(P, rows, lit(r)), emit_floordiv(P, lit(r), rows)]
-            )
-            emit_if_else(
-                P,
-                hit,
-                lambda: helion(exact[j], lit(r), scales, offsets),
-                lambda: from_exact(j + 1),
-            )
-
-        # Without a kernel for 1 row, decode would fail every exact check
-        # before reaching the operator. rows // fewest is zero for 0 rows and
-        # every row count below the table, so this one check sends those to the
-        # operator's lowering, which handles 0 rows itself.
-        fewest = min((s["rows"] for s in exact), default=1)
-        with P.new_chain() as chain:
-            if fewest > 1:
-                emit_if_else(
-                    P,
-                    emit_floordiv(P, rows, lit(fewest)),
-                    lambda: from_exact(0),
-                    to_operator,
+            # For rows >= 1, rows // r and r // rows are both nonzero only at
+            # r. The checks only run for rows >= fewest, where fewest // rows
+            # alone is nonzero only at fewest.
+            if r == fewest:
+                hit = emit_floordiv(P, lit(r), rows)
+            else:
+                hit = emit_product(
+                    P, [emit_floordiv(P, rows, lit(r)), emit_floordiv(P, lit(r), rows)]
                 )
-                return chain
-            emit_if_else(
-                P,
-                rows,
-                lambda: from_exact(0),
-                lambda: P.emit(
-                    ReshapeNode(
-                        x=P.slot_to_tid(slots[0]),
-                        out=P.slot_to_tid(out),
-                        shape=out_shape,
-                    )
-                ),
+            with P.new_chain() as kernel:
+                helion(exact[j], lit(r), scales, offsets)
+            if j + 1 == len(exact):
+                rest = operator_chain
+            else:
+                with P.new_chain() as rest:
+                    from_exact(j + 1)
+            P.emit(IfNode(cond=hit, then_chain_idx=kernel, else_chain_idx=rest))
+
+        # Row counts below every kernel, 0 included, go straight to the
+        # operator's lowering, which also reshapes 0 rows. Without a kernel
+        # for 1 row this takes one floor division, so that decode does not
+        # fail every exact check first.
+        with P.new_chain() as chain:
+            reaches_table = rows if fewest == 1 else emit_floordiv(P, rows, lit(fewest))
+            with P.new_chain() as checks:
+                from_exact(0)
+            P.emit(
+                IfNode(
+                    cond=reaches_table,
+                    then_chain_idx=checks,
+                    else_chain_idx=operator_chain,
+                )
             )
         return chain
 

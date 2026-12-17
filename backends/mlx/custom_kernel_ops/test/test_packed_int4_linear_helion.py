@@ -8,6 +8,7 @@
 or GPU needed. The kernels' numerics are checked where they are generated."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -91,6 +92,7 @@ PIPELINE2 = {
     "output": [1, "out"],
 }
 PIPELINE_NAMES = {"pipe2_l0", "pipe2_l1"}
+OTHER4, OTHER16 = _kernel("other4", 4), _kernel("other16", 16)
 
 
 class Linear(nn.Module):
@@ -115,10 +117,10 @@ class OperatorLinear(Linear):
 
 
 def lowered_graph(module, k=K, rows=None):
-    """Lower ``module`` for a dynamic row count, or a static one if ``rows``."""
-    x = torch.randn(1, rows or 5, k).bfloat16()
+    """Lower ``module`` for a dynamic row count, or for ``rows`` rows if given."""
+    x = torch.randn(1, 5 if rows is None else rows, k).bfloat16()
     seq = torch.export.Dim("seq", min=1, max=64)
-    dynamic_shapes = None if rows else ({1: seq},)
+    dynamic_shapes = ({1: seq},) if rows is None else None
     ep = torch.export.export(module, (x,), dynamic_shapes=dynamic_shapes, strict=False)
     lowered = to_edge_transform_and_lower(
         ep,
@@ -133,8 +135,8 @@ def lowered_graph(module, k=K, rows=None):
         return get_mlx_node_counts(pte), inspect_pte_file(pte)["graph"]
 
 
-def node_counts(module, k=K):
-    return lowered_graph(module, k)[0]
+def node_counts(module, k=K, rows=None):
+    return lowered_graph(module, k, rows)[0]
 
 
 def kernels_reached(graph, chain):
@@ -160,11 +162,18 @@ INT_OPS = {
     "FloorDivideIntNode": lambda a, b: a // b,
     "ModIntNode": lambda a, b: a % b,
 }
+CHECK_OPS = {*INT_OPS, "SymSizeNode", "DeviceHasNaxNode"}
 
 
-def branch_taken(graph, chain, rows):
-    """The first chain past the integer checks from ``chain`` for an input of
-    ``rows`` rows, and the number of integer ops the checks ran on the way."""
+def launch_names(specs):
+    return {launch["name"] for spec in specs for launch in spec["launches"]}
+
+
+def branch_taken(graph, chain, rows, stop=(), nax=1):
+    """The first chain from ``chain`` that does more than check integers, or
+    the first of ``stop`` reached, for an input of ``rows`` rows; and the
+    number of instructions the checks ran on the way, IfNodes included. A
+    SymSizeNode gives the input's rows and a DeviceHasNaxNode ``nax``."""
     chains = [c["instructions"] for c in graph["instruction_chains"]]
     env = {}
 
@@ -173,24 +182,29 @@ def branch_taken(graph, chain, rows):
 
     def run(ops):
         for n in ops:
-            env[n["out"]["vid"]] = INT_OPS[n["op_name"]](value(n["a"]), value(n["b"]))
+            if n["op_name"] == "SymSizeNode":
+                env[n["out"]["vid"]] = rows
+            elif n["op_name"] == "DeviceHasNaxNode":
+                env[n["out"]["vid"]] = nax
+            else:
+                env[n["out"]["vid"]] = INT_OPS[n["op_name"]](
+                    value(n["a"]), value(n["b"])
+                )
 
-    for n in chains[graph.get("main_chain_idx", 0)]:
-        if n.get("op_name") == "SymSizeNode":
-            env[n["out"]["vid"]] = rows
-        elif n.get("op_name") in INT_OPS:
-            run([n])
+    main = chains[graph.get("main_chain_idx", 0)]
+    run(n for n in main if n.get("op_name") in CHECK_OPS)
     ran = 0
-    while True:
+    while chain not in stop:
         *ops, last = chains[chain] or [{}]
         if last.get("op_name") != "IfNode" or any(
-            n.get("op_name") not in INT_OPS for n in ops
+            n.get("op_name") not in CHECK_OPS for n in ops
         ):
-            return chain, ran
+            break
         run(ops)
-        ran += len(ops)
+        ran += len(ops) + 1
         taken = value(last["cond"])
         chain = last["then_chain_idx"] if taken else last["else_chain_idx"]
+    return chain, ran
 
 
 def gates(graph, node_name):
@@ -228,6 +242,7 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
     def load(self, kernels):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             json.dump(kernels, f)
+        self.addCleanup(os.unlink, f.name)
         h.load_kernels(f.name)
         self.addCleanup(h._KERNELS.clear)
 
@@ -252,9 +267,7 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
         self.assertEqual(
             counts.get("MetalKernelNode"), 2 * 2 + operator["MetalKernelNode"]
         )
-        self.assertEqual(
-            counts.get("IfNode"), 1 + 2 + 1 + 1 + 1 + 1 + operator["IfNode"]
-        )
+        self.assertEqual(counts.get("IfNode"), 1 + 2 + 1 + 1 + 1 + operator["IfNode"])
 
     def load_both(self, nax, no_nax):
         """Load a NAX and a non-NAX kernel set for the test shape."""
@@ -262,68 +275,157 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
         for exact, kind in ((nax, True), (no_nax, False)):
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
                 json.dump({f"{N},{K},{GROUP}": {"exact": exact, "nax": kind}}, f)
+            self.addCleanup(os.unlink, f.name)
             files.append(f.name)
         h.load_kernels(",".join(files))
         self.addCleanup(h._KERNELS.clear)
 
     def test_each_row_count_takes_its_kernel_or_the_operator(self):
         # Rows 0-64 on both device sides of one program: a tuned row count
-        # reaches its own kernel, any other row count the operator's lowering,
-        # and 0 rows the operator's lowering or the reshape (both reshape).
-        # The NAX side has a 1-row kernel; the other side's fewest is 2.
-        self.load_both(EXACT, [PIPELINE2, _kernel("other4", 4)])
-        _, graph = lowered_graph(Linear())
-        chains = [c["instructions"] for c in graph["instruction_chains"]]
-        operator = switch_gate(graph)["else_chain_idx"]
-        gate = device_gate(graph)
-        sides = {
-            gate["then_chain_idx"]: {1: {"exact1"}, 16: {"exact16"}},
-            gate["else_chain_idx"]: {2: PIPELINE_NAMES, 4: {"other4"}},
-        }
-        every_kernel = KERNEL_NAMES | PIPELINE_NAMES | {"other4"}
-        for start, tuned in sides.items():
-            for rows in range(65):
-                leaf, _ = branch_taken(graph, start, rows)
-                names = kernels_reached(graph, leaf)
-                if rows in tuned:
-                    self.assertEqual(names & every_kernel, tuned[rows], rows)
-                elif rows == 0:
-                    reshape = [n.get("op_name") for n in chains[leaf]] == [
-                        "ReshapeNode"
-                    ]
-                    self.assertTrue(leaf == operator or reshape)
-                else:
-                    self.assertEqual(leaf, operator, rows)
+        # reaches its own kernel and any other row count the operator's
+        # lowering, which reshapes 0 rows. Rows below every kernel take one
+        # check (an integer op and its IfNode), a miss every exact check (the
+        # one at the fewest tuned rows is an integer op shorter). The NAX side
+        # has a 1-row kernel; the other side's fewest tuned rows are 2, then 4.
+        every_kernel = launch_names([*EXACT, PIPELINE2, OTHER4, OTHER16])
+        for others in ([PIPELINE2, OTHER4], [OTHER4, OTHER16]):
+            with self.subTest(fewest=min(spec["rows"] for spec in others)):
+                self.load_both(EXACT, others)
+                _, graph = lowered_graph(Linear())
+                chains = [c["instructions"] for c in graph["instruction_chains"]]
+                operator = switch_gate(graph)["else_chain_idx"]
+                gate = device_gate(graph)
+                for start, specs, nax in (
+                    (gate["then_chain_idx"], EXACT, 1),
+                    (gate["else_chain_idx"], others, 0),
+                ):
+                    tuned = {spec["rows"]: launch_names([spec]) for spec in specs}
+                    fewest = min(tuned)
+                    miss = (1 if fewest == 1 else 2) + 4 * len(tuned) - 2
+                    for rows in range(65):
+                        leaf, ran = branch_taken(
+                            graph, start, rows, stop={operator}, nax=nax
+                        )
+                        if rows in tuned:
+                            names = kernels_reached(graph, leaf) & every_kernel
+                            self.assertEqual(names, tuned[rows], rows)
+                            continue
+                        self.assertEqual(leaf, operator, rows)
+                        if rows == 0:
+                            end, _ = branch_taken(graph, start, rows, nax=nax)
+                            ops = [n.get("op_name") for n in chains[end]]
+                            self.assertEqual(ops, ["ReshapeNode"])
+                        elif rows < fewest:
+                            self.assertEqual(ran, 2, rows)
+                        else:
+                            self.assertEqual(ran, miss, rows)
 
     def test_decode_takes_one_check_without_a_1_row_kernel(self):
-        # One row reaches the operator's lowering after one integer op where no
-        # kernel is tuned for 1 row, instead of a check per tuned row count; a
-        # side with a 1-row kernel reaches it at its first check, as before.
-        self.load_both(EXACT, [PIPELINE2, _kernel("other4", 4)])
+        # One row reaches the operator's lowering after one integer op and its
+        # IfNode where no kernel is tuned for 1 row, instead of a check per
+        # tuned row count; a side with a 1-row kernel reaches it after the
+        # rows check and the 1-row check (1 // rows and its IfNode).
+        self.load_both(EXACT, [PIPELINE2, OTHER4])
         _, graph = lowered_graph(Linear())
         gate = device_gate(graph)
-        leaf, ran = branch_taken(graph, gate["else_chain_idx"], 1)
-        self.assertEqual(leaf, switch_gate(graph)["else_chain_idx"])
-        self.assertEqual(ran, 1)
-        leaf, ran = branch_taken(graph, gate["then_chain_idx"], 1)
-        self.assertEqual(kernels_reached(graph, leaf) & KERNEL_NAMES, {"exact1"})
-        self.assertEqual(ran, 3)
-
-    def test_static_rows_fold_the_checks(self):
-        # A static row count picks its kernel at export: no integer checks run.
-        self.load_both(EXACT, [PIPELINE2, _kernel("other4", 4)])
-        _, graph = lowered_graph(Linear(), rows=4)
-        leaf, ran = branch_taken(graph, device_gate(graph)["else_chain_idx"], 4)
-        self.assertEqual(ran, 0)
-        self.assertIn("other4", kernels_reached(graph, leaf))
-
-    def test_empty_kernel_set_takes_the_operator(self):
-        self.load({f"{N},{K},{GROUP}": {"exact": [], "nax": True}})
-        _, graph = lowered_graph(Linear())
-        start = device_gate(graph)["then_chain_idx"]
         operator = switch_gate(graph)["else_chain_idx"]
-        for rows in range(1, 5):
-            self.assertEqual(branch_taken(graph, start, rows)[0], operator, rows)
+        leaf, ran = branch_taken(
+            graph, gate["else_chain_idx"], 1, stop={operator}, nax=0
+        )
+        self.assertEqual(leaf, operator)
+        self.assertEqual(ran, 2)
+        leaf, ran = branch_taken(graph, gate["then_chain_idx"], 1, stop={operator})
+        self.assertEqual(kernels_reached(graph, leaf) & KERNEL_NAMES, {"exact1"})
+        self.assertEqual(ran, 1 + 2)
+
+    def test_branches_jump_straight_to_the_operator(self):
+        # A row count without a kernel takes an IfNode's zero side straight to
+        # the operator's lowering: no IfNode on a constant, and none whose two
+        # sides are the same chain, with dynamic or static rows.
+        for rows in (None, 1, 3):
+            with self.subTest(rows=rows):
+                self.load_both(EXACT, [PIPELINE2, OTHER4])
+                _, graph = lowered_graph(Linear(), rows=rows)
+                ifs = [
+                    n
+                    for c in graph["instruction_chains"]
+                    for n in c["instructions"]
+                    if n.get("op_name") == "IfNode"
+                ]
+                self.assertTrue(ifs)
+                self.assertEqual([n for n in ifs if "literal" in n["cond"]], [])
+                same = [n for n in ifs if n["then_chain_idx"] == n["else_chain_idx"]]
+                self.assertEqual(same, [])
+
+    def test_static_rows_pick_their_kernel_at_export(self):
+        # A static row count runs no checks. A side runs its kernel for that
+        # row count; a set without one lowers as if it were not loaded, so with
+        # neither the program is the operator's lowering, which reshapes 0 rows.
+        others = [PIPELINE2, OTHER4]
+        every_kernel = launch_names([*EXACT, *others])
+        for rows, nax_kernel, other_kernel in (
+            (16, "exact16", None),
+            (4, None, "other4"),
+            (1, "exact1", None),
+            (3, None, None),
+            (0, None, None),
+        ):
+            with self.subTest(rows=rows):
+                self.load_both(EXACT, others)
+                counts, graph = lowered_graph(Linear(), rows=rows)
+                if nax_kernel is None and other_kernel is None:
+                    self.assertEqual(counts, node_counts(OperatorLinear(), rows=rows))
+                    continue
+                chains = [c["instructions"] for c in graph["instruction_chains"]]
+                operator = switch_gate(graph)["else_chain_idx"]
+                gate = device_gate(graph)
+                for side, kernel in (
+                    (gate["then_chain_idx"], nax_kernel),
+                    (gate["else_chain_idx"], other_kernel),
+                ):
+                    if kernel is None:
+                        self.assertEqual(side, operator)
+                    else:
+                        ops = {n.get("op_name") for n in chains[side]}
+                        self.assertNotIn("IfNode", ops)
+                        names = kernels_reached(graph, side) & every_kernel
+                        self.assertEqual(names, {kernel})
+                self.load_both(
+                    EXACT if nax_kernel else [], others if other_kernel else []
+                )
+                self.assertEqual(counts, node_counts(Linear(), rows=rows))
+
+    def test_empty_kernel_sets_lower_as_if_absent(self):
+        # A side without kernels lowers as if it were not loaded: no checks and
+        # none of its load-time work. With neither side, the operator alone.
+        self.load_both([], [])
+        self.assertEqual(node_counts(Linear()), node_counts(OperatorLinear()))
+        for nax, no_nax in ((EXACT, []), ([], [PIPELINE2])):
+            with self.subTest(nax=bool(nax)):
+                self.load_both(nax, no_nax)
+                with_empty = node_counts(Linear())
+                self.load(
+                    {
+                        f"{N},{K},{GROUP}": {
+                            "exact": nax or no_nax,
+                            "nax": bool(nax),
+                        }
+                    }
+                )
+                self.assertEqual(with_empty, node_counts(Linear()))
+
+    def test_invalid_row_counts_are_rejected(self):
+        # A pipeline's row count must be a positive integer (0 would divide by
+        # zero in the checks); a rejected set leaves the loaded kernels as they
+        # were.
+        self.load(KERNELS)
+        loaded = json.dumps(h._KERNELS, sort_keys=True)
+        for rows in (0, -1, True, 2.0, "2"):
+            kernels = {f"{N},{K},{GROUP}": {"exact": [_kernel("x", rows)], "nax": True}}
+            with self.subTest(rows=rows):
+                with self.assertRaisesRegex(ValueError, "positive integers"):
+                    h.use_kernels(kernels)
+                self.assertEqual(json.dumps(h._KERNELS, sort_keys=True), loaded)
 
     def test_kernels_and_operator_read_one_copy_of_the_codes(self):
         _, operator_graph = lowered_graph(OperatorLinear())
@@ -472,6 +574,8 @@ class PackedInt4LinearHelionTest(unittest.TestCase):
         ) as f_no_nax:
             json.dump(KERNELS, f_nax)
             json.dump(non_nax, f_no_nax)
+        self.addCleanup(os.unlink, f_nax.name)
+        self.addCleanup(os.unlink, f_no_nax.name)
         h.load_kernels(f"{f_nax.name},{f_no_nax.name}")
         self.addCleanup(h._KERNELS.clear)
 
