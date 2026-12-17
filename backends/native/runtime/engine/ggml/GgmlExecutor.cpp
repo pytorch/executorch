@@ -317,7 +317,8 @@ void prefault(ByteSpan bytes) {
   static_cast<void>(*last);
 }
 
-class GgmlExecutable final : public EngineExecutable {
+class GgmlExecutable final : public EngineExecutable,
+                             private GgmlKvPool::Binding {
  public:
   GgmlExecutable(
       const Method& method,
@@ -348,11 +349,7 @@ class GgmlExecutable final : public EngineExecutable {
     }
     // Rejects unsupported ops and shapes at compile time, and sizes the
     // context's compute buffers for the largest inputs and key extents.
-    worst_case_ = std::make_shared<const GraphInstance>(
-        build_graph(full_host_key(), /*bind_rows=*/false));
-    state_.reserved.push_back(worst_case_);
-    check_host_integers_boundable(*worst_case_);
-    reserve(*worst_case_);
+    reserve_worst_case();
     // Only a compiled executable has initialized its fresh storage, or uses
     // lent constants.
     for (auto& [key, storage] : fresh_state_) {
@@ -504,6 +501,9 @@ class GgmlExecutable final : public EngineExecutable {
     try {
       if (valid(offgraph_position_)) {
         bind_offgraph(offgraph_step_->rows);
+        if (!worst_case_) {
+          reserve_worst_case();
+        }
       }
       if (options_.max_cached_graphs == 0) {
         GraphInstance instance = build_graph(evaluate_host_key());
@@ -664,10 +664,27 @@ class GgmlExecutable final : public EngineExecutable {
     track_compute_buffers();
   }
 
-  void release_allocation() {
+  void release_allocation() noexcept {
     ggml_backend_sched_synchronize(state_.scheduler.get());
     ggml_backend_sched_reset(state_.scheduler.get());
     state_.allocated = nullptr;
+  }
+
+  void reserve_worst_case() {
+    auto graph = std::make_shared<const GraphInstance>(
+        build_graph(full_host_key(), /*bind_rows=*/false));
+    check_host_integers_boundable(*graph);
+    state_.reserved.push_back(graph);
+    try {
+      reserve(*graph);
+    } catch (...) {
+      if (state_.scheduler) {
+        release_allocation();
+      }
+      state_.reserved.pop_back();
+      throw;
+    }
+    worst_case_ = std::move(graph);
   }
 
   // Growing the scheduler reserves `instance` with the others.
@@ -3095,40 +3112,43 @@ class GgmlExecutable final : public EngineExecutable {
         options_.device == GgmlDevice::Gpu,
         options_.flash_attention != GgmlFlashAttention::Off,
         options_.f32_attention_kv_for_testing);
+    observe_pool(kv_cache_.pool());
     bind_offgraph(1);
   }
 
-  // Grows the cache to `rows` and, if its storage moved, rebinds it, drops
-  // the graphs built over the old storage, which this executable keeps alive
-  // until then, and reserves the context's buffers for the worst case over
-  // the new storage.
-  void bind_offgraph(int64_t rows) {
-    kv_cache_.pool().reserve(primary_backend_, static_cast<int>(rows));
-    if (kv_cache_.pool().storage() == offgraph_storage_) {
+  void invalidate_kv_storage() noexcept override {
+    if (!offgraph_storage_) {
       return;
     }
-    if (state_.scheduler) {
-      release_allocation();
-    }
-    cached_graphs_.clear();
-    offgraph_storage_ = kv_cache_.pool().storage();
-    offgraph_cache_.block_queries =
-        kv_cache_.cells != nullptr && kv_cache_.cells->block_queries();
+    drop_graphs();
+    worst_case_.reset();
     offgraph_cache_.layers.clear();
-    for (const GgmlKvPool::Layer& layer : offgraph_storage_->layers) {
-      offgraph_cache_.layers.push_back(
+    std::erase_if(
+        state_.reserved, [](const auto& graph) { return graph.expired(); });
+    offgraph_storage_.reset();
+  }
+
+  void bind_offgraph(int64_t rows) {
+    kv_cache_.pool().reserve(primary_backend_, static_cast<int>(rows));
+    if (offgraph_storage_) {
+      return;
+    }
+    const auto& storage = kv_cache_.pool().storage();
+    OffGraphCacheBinding cache{
+        .layers = {},
+        .block_queries =
+            kv_cache_.cells != nullptr && kv_cache_.cells->block_queries()};
+    cache.layers.reserve(storage->layers.size());
+    for (const GgmlKvPool::Layer& layer : storage->layers) {
+      cache.layers.push_back(
           {.k = layer.k,
            .v = layer.v,
            .window = layer.window,
            .ring = layer.ring,
            .emulate = layer.emulate});
     }
-    if (worst_case_) {
-      worst_case_ = std::make_shared<const GraphInstance>(
-          build_graph(full_host_key(), /*bind_rows=*/false));
-      state_.reserved.push_back(worst_case_);
-      reserve(*worst_case_);
-    }
+    offgraph_cache_ = std::move(cache);
+    offgraph_storage_ = storage;
   }
 
   struct OffGraphStep {
