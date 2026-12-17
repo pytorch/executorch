@@ -1,0 +1,331 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+"""The Helion attention swap plans every attention layer of the Muse Glimmer CUDA export, on CPU.
+
+The real export path (``export_solo.export_cuda_batching``) on a tiny model
+with the plan's attention geometry (32 q / 2 kv heads, head dim 128, three
+sliding layers and one global), under the Muse Glimmer 1.5 evaluation's flags:
+the batched-sequence off-graph KV cache of one sequence, q4_gs32_zpf16 K/V for
+the global layer, a 1M-token context, 4096-token steps, forward sizes 1 and 4.
+The test stops the export at ``to_edge_transform_and_lower``, runs each cache
+method through ``to_edge`` and the CUDA backend's passes through the off-graph
+KV lowering on CPU (as ``CudaBackend.preprocess`` does, without moving the
+program to the device), whose Helion attention emitter decides each call, its
+emission stood in for: no capture, no GPU.
+
+``forward_others``, the dynamic prefill method, has every call swapped: the
+sliding layers' and the global layer's (over a BF16 scratch of the whole 1M-row
+pool, which fits the swap's scratch limit). The static methods' calls are decode-width steps, which the plan
+leaves by design. Nothing is left for any other reason, so the strict mode
+passes. With Helion installed, the plan's source reads ``seq_info`` as
+``seq_info.py`` lays it out; the swap and that source import no
+``helion._testing`` module. A change to what the plan reads of this program
+fails here at its own diff: the declared shape or dtype of ``seq_info``, the
+off-graph KV lowering's buffers and calls, the model's attention, or the kernel
+source's reads of ``seq_info``. (The C++ runtime and ``sdpa_varlen``'s kernels
+hard-code the field positions too, which this test does not see;
+``seq_info.py`` names them.)
+"""
+
+import ast
+import contextlib
+import importlib.util
+import tempfile
+import types
+import unittest
+from collections import Counter
+from dataclasses import replace
+from unittest.mock import patch
+
+if importlib.util.find_spec("triton") is None:
+    # the CUDA backend and its export passes import Triton (no macOS wheels)
+    raise unittest.SkipTest("the CUDA export's passes need Triton")
+
+import torch  # noqa: E402
+from executorch.backends.aoti.passes.replace_view_copy_with_view import (  # noqa: E402
+    ReplaceViewCopyWithViewPass,
+)
+from executorch.backends.cuda.cuda_backend import CudaBackend
+from executorch.backends.cuda.helion import helion_attention_swap
+from executorch.backends.cuda.passes import helion_cute
+from executorch.examples.models.muse_glimmer.export.export_solo import (
+    export_cuda_batching,
+)
+from executorch.examples.models.muse_glimmer.model.model import (
+    MuseGlimmerConfig,
+    MuseGlimmerModel,
+)
+from executorch.exir import EdgeCompileConfig, to_edge
+from executorch.exir.backend.compile_spec_schema import CompileSpec
+
+# The evaluation's flags: --max-seq-len 1048576 --max-step-tokens 4096
+# --forward-sizes 1,4 --kv-cache-dtype q4_gs32_zpf16 --max-kv-seqs 1
+MAX_SEQ_LEN = 1 << 20
+MAX_STEP_TOKENS = 4096
+FORWARD_SIZES = (1, 4)
+
+# Muse Glimmer's attention (32 q / 2 kv heads, head dim 128, three sliding
+# layers of window 2048 per global layer) on a tiny trunk.
+CONFIG = MuseGlimmerConfig(
+    dim=256,
+    n_layers=4,
+    n_heads=32,
+    n_kv_heads=2,
+    head_dim=128,
+    ffn_dim_multiplier=2.0,
+    vocab_size=256,
+    norm_eps=1e-5,
+    rope_theta=500_000.0,
+    use_qk_norm=True,
+    use_attn_o_gate=True,
+    output_soft_cap_temp=20.0,
+    global_attn_cfg="[2048,2048,2048,0]",
+    every_n_layers_nope=4,
+    normalize_tok_embeddings=True,
+    output_multiplier=0.19611613513,
+    post_norm_eps=1e-8,
+    max_seq_len=MAX_SEQ_LEN,
+)
+
+
+class _Captured(Exception):
+    pass
+
+
+def _exported(
+    max_seq_len: int,
+    max_step_tokens: int,
+    max_kv_seqs: int,
+    kv_cache_dtype: str,
+):
+    """The programs and partitioners ``export_cuda_batching`` hands to
+    ``to_edge_transform_and_lower`` for the tiny model at these flags."""
+    torch.manual_seed(0)
+    config = replace(CONFIG, max_seq_len=max_seq_len)
+    model = MuseGlimmerModel(config).to(torch.bfloat16).eval()
+    model.activation_dtype = torch.bfloat16
+    captured = {}
+
+    def capture(programs, partitioner, **kwargs):
+        captured.update(programs=programs, partitioner=partitioner)
+        raise _Captured
+
+    with (
+        tempfile.TemporaryDirectory() as out,
+        patch("executorch.exir.to_edge_transform_and_lower", side_effect=capture),
+    ):
+        try:
+            export_cuda_batching(
+                model,
+                config,
+                out,
+                max_step_tokens=max_step_tokens,
+                max_cells=max_step_tokens + 1,
+                forward_sizes=FORWARD_SIZES,
+                device_sampling=False,
+                kv_layout="sequence",
+                max_kv_seqs=max_kv_seqs,
+                kv_cache_dtype=kv_cache_dtype,
+            )
+        except _Captured:
+            pass
+    return captured["programs"], captured["partitioner"]
+
+
+class _SwapPlan(unittest.TestCase):
+    programs: dict
+    partitioner: dict
+
+    def _plan(self, name: str, strict: bool = True):
+        """What the Helion attention emitter decides for method ``name``:
+        to_edge, then the CUDA backend's passes through the off-graph KV
+        lowering, on CPU, the emitter's emission stood in for (no capture: it
+        records the call and keeps ``sdpa_varlen``), then its finish pass. The
+        export GPU and Helion's plan are taken as given."""
+        # Without Helion (OSS CI's CPU job) the plan's kernel source, which
+        # imports helion.language, is stood in for; with it, decide reads it.
+        source = (
+            patch.object(helion_attention_swap, "plan_source")
+            if importlib.util.find_spec("helion") is None
+            else contextlib.nullcontext()
+        )
+        (partitioner,) = self.partitioner[name]
+        specs = [
+            *partitioner.delegation_spec.compile_specs,
+            CompileSpec(helion_attention_swap.COMPILE_SPEC_KEY, b"ON"),
+            CompileSpec(
+                helion_attention_swap.STRICT_COMPILE_SPEC_KEY,
+                b"ON" if strict else b"OFF",
+            ),
+        ]
+        program = to_edge(
+            {name: self.programs[name]},
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, _skip_dim_order=True
+            ),
+        ).exported_program(name)
+        ReplaceViewCopyWithViewPass()(program.graph_module)
+        emitted = []
+
+        def emit(attention, call, swap, q, k, v, seq_info):
+            emitted.append(
+                types.SimpleNamespace(
+                    swap=swap,
+                    layer_id=call.layer_id,
+                    key_shape=tuple(k.shape),
+                    seq_info_shape=tuple(seq_info.shape),
+                    length=q.shape[2],
+                )
+            )
+            return helion_attention_swap.sdpa_varlen_attention(call, q, k, v, seq_info)
+
+        with patch.object(
+            helion_attention_swap.HelionPrefillAttention, "_emit", emit
+        ), patch.object(
+            helion_attention_swap, "plan_capability", return_value=(12, 0)
+        ), patch.object(
+            helion_attention_swap, "missing_helion_plan", return_value=None
+        ), patch.object(
+            helion_attention_swap, "require_cute_export"
+        ), source:
+            for custom_pass in CudaBackend.get_custom_passes(specs):
+                if isinstance(
+                    custom_pass, helion_attention_swap.FinishHelionPrefillAttentionPass
+                ):
+                    attention = custom_pass.attention
+                    self.assertEqual(attention.strict, strict)
+                    self.program = program
+                    custom_pass(program)
+                    return types.SimpleNamespace(
+                        swaps=[d.swap for d in attention.decisions if d.swap],
+                        skips=[d.kept for d in attention.decisions if d.kept],
+                        emitted=emitted,
+                    )
+                if getattr(custom_pass, "requires_exported_program", False):
+                    custom_pass(program)
+                else:
+                    custom_pass(program.graph_module)
+        self.fail("the CUDA backend's passes have no Helion attention emitter")
+
+
+class HelionAttentionSwapPlanTest(_SwapPlan):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.programs, cls.partitioner = _exported(
+            MAX_SEQ_LEN, MAX_STEP_TOKENS, 1, "q4_gs32_zpf16"
+        )
+
+    def test_every_attention_layer_of_the_dynamic_prefill_is_swapped(self) -> None:
+        plan = self._plan("forward_others")
+        self.assertEqual(
+            Counter(swap.kind for swap in plan.swaps),
+            {"sliding": 3, "global_q4": 1},
+            [skip.reason for skip in plan.skips],
+        )
+        self.assertFalse(plan.skips)
+        (global_call,) = [e for e in plan.emitted if e.swap.kind == "global_q4"]
+        # the 1M-row pool's BF16 scratch (1 GiB) fits the swap's limit: every
+        # history runs on the plan
+        self.assertEqual(global_call.key_shape[0], MAX_SEQ_LEN)
+        for swap in plan.swaps:
+            self.assertEqual(
+                swap.scale,
+                MuseGlimmerModel(replace(CONFIG, max_seq_len=64))
+                .layers[0]
+                .self_attn.attn_scale,
+            )
+            self.assertEqual(
+                swap.window, 2048 if swap.kind.startswith("sliding") else 0
+            )
+        if importlib.util.find_spec("helion") is not None:
+            # the plan reads seq_info's fields where seq_info.py puts them
+            self.assertIsInstance(
+                helion_attention_swap.plan_source(2048, plan.swaps[0].scale), str
+            )
+
+    def test_operands_the_export_gpu_cannot_back_keep_sdpa_varlen(self) -> None:
+        # The capture and the C export each back a swapped call's operands
+        # whole (the 1M-row pool's): with less free memory on the export GPU
+        # than they need (stood in for), every such call keeps sdpa_varlen,
+        # reported and never emitted; the strict mode refuses, naming the bytes.
+        swapped = len(self._plan("forward_others").swaps)
+        with patch.object(helion_cute, "free_device_bytes", return_value=256 << 20):
+            plan = self._plan("forward_others", strict=False)
+            self.assertEqual((plan.swaps, plan.emitted), ([], []))
+            kept = [skip for skip in plan.skips if not skip.by_design]
+            self.assertEqual(len(kept), swapped)
+            for skip in kept:
+                self.assertRegex(
+                    skip.reason,
+                    "^its capture and its C export each allocate [0-9]+ MiB of "
+                    "example operands, more than the 256 MiB free",
+                )
+            with self.assertRaisesRegex(RuntimeError, "MiB of example operands"):
+                self._plan("forward_others")
+
+    def test_the_step_length_is_the_token_width(self) -> None:
+        """Each swapped call's T, which its torch.cond compares with 256, is the
+        step's token width (the tokens input's dim), not the logits selector's
+        rows."""
+        plan = self._plan("forward_others")
+        signature = self.program.graph_signature
+        inputs = {
+            n.name: n.meta["val"]
+            for n in self.program.graph.nodes
+            if n.op == "placeholder" and n.name in signature.user_inputs
+        }
+        tokens, _, logits_to_keep = (inputs[name] for name in signature.user_inputs)
+        width, rows = tokens.shape[1], logits_to_keep.shape[0]
+        self.assertNotEqual(str(width), str(rows))
+        self.assertTrue(plan.emitted)
+        for call in plan.emitted:
+            self.assertEqual(str(call.length), str(width))
+
+    def test_the_swap_imports_no_helion_testing_module(self) -> None:
+        """The swap and its kernel source import only the ``helion`` library,
+        never ``helion._testing``."""
+        for name in (
+            helion_attention_swap.__name__,
+            "executorch.backends.cuda.helion.kernels.bf16_kv_attention",
+        ):
+            # through the module's loader, without running it (a zip PAR has
+            # no source files)
+            spec = importlib.util.find_spec(name)
+            self.assertIsNotNone(spec, name)
+            source = spec.loader.get_source(name)
+            self.assertIsNotNone(source, name)
+            tree = ast.parse(source)
+            imported = [
+                name
+                for node in ast.walk(tree)
+                for name in (
+                    [alias.name for alias in node.names]
+                    if isinstance(node, ast.Import)
+                    else (
+                        [node.module or ""]
+                        if isinstance(node, ast.ImportFrom)
+                        else (
+                            [node.value]
+                            if isinstance(node, ast.Constant)
+                            and isinstance(node.value, str)
+                            else []
+                        )
+                    )
+                )
+            ]
+            self.assertFalse(
+                [n for n in imported if n.startswith("helion._testing")], name
+            )
+
+    def test_static_methods_are_decode_steps(self) -> None:
+        for n in FORWARD_SIZES:
+            plan = self._plan(f"forward_{n}")
+            self.assertFalse(plan.swaps, n)
+            self.assertEqual(len(plan.skips), CONFIG.n_layers, n)
+            for skip in plan.skips:
+                self.assertTrue(skip.by_design, (n, skip.reason))
+                self.assertIn("decode-width step", skip.reason)

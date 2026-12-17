@@ -662,6 +662,22 @@ jobs:
             echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend, a visible GPU or a CUDA toolkit is missing"
             exit 1
           fi
+
+          # The CPU fixture substitutes the kernel source when Helion is absent.
+          # Here the swap-plan tests must read the real source without skips.
+          set +e
+          python -m pytest examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py -v -rs -o "addopts=" \
+            2>&1 | tee /tmp/helion_swap_plan_test.log
+          helion_swap_plan_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${helion_swap_plan_status}" -ne 0 ]; then
+            echo "::error::a Helion attention swap-plan test failed"
+            exit "${helion_swap_plan_status}"
+          fi
+          if grep -qE "[0-9]+ skipped" /tmp/helion_swap_plan_test.log; then
+            echo "::error::a Helion attention swap-plan test skipped in the CUDA job, which means Helion or Triton is missing"
+            exit 1
+          fi
         fi
 
         # Build ExecuTorch with CUDA support
