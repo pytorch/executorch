@@ -17,7 +17,7 @@ Start here for C++ development with ExecuTorch runtime APIs and essential tutori
 
 - {doc}`using-executorch-cpp` — Complete setup guide for C++ runtime integration
 - {doc}`using-executorch-building-from-source` — Building from Source
-- {doc}`cortex-m-deployment` — Start here to deploy a model on a Cortex-M device or board with CMSIS or Zephyr, with or without an Ethos-U NPU.
+- {doc}`cortex-m-deployment` — Deploy models with CMSIS or Zephyr
 
 ## Choose Backend for acceleration
 

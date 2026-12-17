@@ -1,6 +1,6 @@
-# ExecuTorch deployment on Arm Cortex-M
+# ExecuTorch deployment on Arm Cortex-M with Keil Studio
 
-The ExecuTorch workflow for Arm&reg; Cortex&reg;-M brings together three capabilities for building and testing CMSIS and Zephyr applications.
+This guide describes how to deploy ExecuTorch models on Arm&reg; Cortex&reg;-M using Keil Studio and CMSIS-Toolbox MLOps.
 
 - **Target-aware deployment** — [CMSIS-Toolbox MLOps](https://open-cmsis-pack.github.io/cmsis-toolbox/build-overview/#mlops-integration) passes the CPU and NPU settings for your selected device or board to the tools that prepare your model for the firmware build.
 - **Reproducible real-world data** — The [SDS Framework](https://www.keil.arm.com/packs/sds-arm/overview/) lets you record sensor data once and replay it on a simulator and a physical board to compare inference results.
@@ -12,7 +12,7 @@ The Arm article [Making Edge AI Development More Productive](https://developer.a
 
 **Start with the [ExecuTorch template](https://github.com/Arm-Examples/ExecuTorch-template#choose-a-template).** Choose a CMSIS or Zephyr project for your hardware, either a Cortex-M CPU alone or a Cortex-M CPU with an Ethos-U NPU.
 
-Each project includes the TinyCNN example so you can verify the setup before introducing your own model. The template’s tools use the model and target configuration to generate an **AI layer** containing the model program and the build settings for your application.
+Each project includes the TinyCNN example so you can verify the setup before introducing your own model. The template's tools use the model and target configuration to generate an **AI layer** containing the model program and the build settings for your application.
 
 <p align="center">
   <img src="_static/img/cortex-m-deployment.svg" alt="AI layer generation for CMSIS and Zephyr applications on Cortex-M" />
@@ -20,9 +20,7 @@ Each project includes the TinyCNN example so you can verify the setup before int
 
 To adapt the project to your hardware, select a [device](https://www.keil.arm.com/devices/) for a custom design or a [board](https://www.keil.arm.com/boards/) for a development kit from the Arm Keil catalog.
 
-CMSIS-Toolbox resolves the selected target and writes the model and processor settings to `*.cbuild-mlops.yml`. The [ExecuTorch template’s AI layer generator](https://github.com/Arm-Examples/ExecuTorch-template#create-the-ai-layer) reads this file and prepares one or more programs for the firmware. For a prebuilt `.pte`, the generator checks compatibility and packages the program unchanged.
-
-**Agentic AI development** lets you guide a coding agent through implementation and testing. In the [ExecuTorch Face Recognition example](https://github.com/Arm-examples/ExecuTorch-Face-Recognition), an agent used the CMSIS Developer Assistant (CDA) to implement and test face recognition on the Corstone-320 simulator, port the application to the Alif AppKit-E8 and add SDS recording and playback for repeatable tests. The project includes the [prompts used at each stage](https://github.com/Arm-examples/ExecuTorch-Face-Recognition#creating-the-application-with-cda-prompts).
+CMSIS-Toolbox resolves the selected target and writes the model and processor settings to `*.cbuild-mlops.yml`. The [ExecuTorch template's AI layer generator](https://github.com/Arm-Examples/ExecuTorch-template#create-the-ai-layer) reads this file and prepares one or more programs for the firmware. For a prebuilt `.pte`, the generator checks compatibility and packages the program unchanged.
 
 ## What do you need to get started?
 
@@ -43,11 +41,11 @@ The project configuration and generated AI layer determine which components your
 | Component | Purpose |
 | --- | --- |
 | [PyTorch::ExecuTorch](https://www.keil.arm.com/packs/executorch-pytorch/overview/) | ExecuTorch runtime, CPU operators and Ethos-U backend. |
-| [ARM::CMSIS-Ethos-U](https://github.com/ARM-software/CMSIS-Ethos-U) | Ethos-U driver interfaces and hardware integration for CMSIS applications. |
+| [ARM::CMSIS-Ethos-U](https://www.keil.arm.com/packs/cmsis-ethos-u-arm/overview/) | Ethos-U driver interfaces and hardware integration for CMSIS applications. |
 | [SDS Framework](https://www.keil.arm.com/packs/sds-arm/overview/) | Recording and playback of real-world data for repeatable testing. |
 | [Device Family Packs and Board Support Packs](https://www.keil.arm.com/packs/) | Target-specific processor settings, memory configuration and hardware support. |
 
-Zephyr applications use the [PyTorch::ExecuTorch](https://www.keil.arm.com/packs/executorch-pytorch/overview/) pack as an external Zephyr module and rely on Zephyr's native board support and Ethos-U driver integration.
+The Zephyr projects in the ExecuTorch template repository use the [PyTorch::ExecuTorch](https://www.keil.arm.com/packs/executorch-pytorch/overview/) pack as an external Zephyr module and rely on Zephyr's native board support and Ethos-U driver integration.
 
 ## How the AI layer fits into your application
 
@@ -64,6 +62,8 @@ The [Synchronous Data Stream (SDS) Framework](https://www.keil.arm.com/packs/sds
 SDS is part of the test setup. The deployed application can use live sensor inputs without SDS. See [Create repeatable tests with SDS](https://github.com/Arm-Examples/.github/blob/main/profile/executorch.md#create-repeatable-tests-with-sds) for the setup and examples.
 
 ## Examples and further reading
+
+**Agentic AI development** lets you guide a coding agent through implementation and testing. In the [ExecuTorch Face Recognition example](https://github.com/Arm-Examples/ExecuTorch-Face-Recognition), an agent used the CMSIS Developer Assistant (CDA) to implement and test face recognition on the Corstone-320 simulator, port the application to the Alif AppKit-E8 and add SDS recording and playback for repeatable tests. The project includes the [prompts used at each stage](https://github.com/Arm-Examples/ExecuTorch-Face-Recognition#creating-the-application-with-cda-prompts).
 
 The [ExecuTorch on Real Devices](https://github.com/Arm-Examples/#executorch-on-real-devices) collection shows how developers use coding agents to integrate models into applications, validate them on hardware and test them with recorded sensor data.
 

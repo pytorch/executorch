@@ -139,7 +139,7 @@ with open("model.pte", "wb") as f:
     f.write(executorch_program.buffer)
 ```
 
-To use a target-compatible `.pte` in a CMSIS or Zephyr application, see {doc}`/cortex-m-deployment`.
+To integrate a `.pte` using a CMSIS-based workflow, see {doc}`/cortex-m-deployment`. The `.pte` must match your target's Cortex-M CPU and optional Ethos-U NPU configuration. This workflow also supports Zephyr applications.
 
 ### 4. Cross-compile and run
 
