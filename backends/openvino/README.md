@@ -234,6 +234,7 @@ Before you begin, ensure OpenVINO 2025.4 or newer is installed and configured on
 3. Install OpenVINO backend Python requirements:
 
    ```bash
+   python install_requirements.py
    python -m pip install -r backends/openvino/requirements.txt
    ```
 
