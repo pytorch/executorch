@@ -43,6 +43,46 @@ namespace ptn {
 // is negative or the product overflows.
 int64_t tap_output_rows(const std::vector<int64_t>& sizes, int64_t width);
 
+// Where an executable binds a step's tokens or embedding rows, positions and
+// selector among its own inputs.
+struct NativeInputSlots {
+  std::optional<size_t> tokens = 0;
+  std::optional<size_t> embeddings;
+  size_t positions = 1;
+  size_t selector = 2;
+};
+
+// The slots of a decoder method's inputs, by name: `input_ids` or
+// `inputs_embeds`, `cache_position` and `logits_to_keep`. nullopt, logged,
+// when one is missing, an input repeats, or a name is none of these.
+std::optional<NativeInputSlots> native_input_slots(
+    const PreparedSignature& signature);
+
+// A Native prepared-input provider binds the embedding rows of a physical
+// slice to `text_decoder`'s `inputs_embeds`, at the slot the executor gives.
+// The executor binds the positions and selector, declares the cache step and
+// executes this invocation exactly once.
+struct NativePreparedPrefill {
+  std::function<bool(
+      const executorch::extension::llm::batching::PreparedInput&)>
+      accepts;
+  std::function<bool(
+      EngineExecutable&,
+      size_t embeddings_slot,
+      const executorch::extension::llm::batching::BatchInput&,
+      size_t offset,
+      size_t rows)>
+      bind_slice;
+  // Optional: readies a slice's rows before the step commits anything, for
+  // every prepared slice of the step in order. A refusal fails the step with
+  // every session unchanged; bind_slice then only binds what it readied.
+  std::function<bool(
+      const executorch::extension::llm::batching::BatchInput&,
+      size_t offset,
+      size_t rows)>
+      prepare_slice;
+};
+
 class NativeTapRows final
     : public executorch::extension::llm::batching::speculative::TapRows {
  public:
@@ -92,6 +132,7 @@ struct NativeExecutorConfig {
       executorch::extension::llm::cache::KVQuantImpl::Auto;
   // Optional positive initial row count; unset uses the cache default.
   std::optional<int> offgraph_initial_capacity;
+  std::optional<NativePreparedPrefill> prepared_prefill;
 };
 
 class NativeExecutor final
@@ -131,6 +172,9 @@ class NativeExecutor final
       const executorch::extension::llm::batching::BatchInput& batch,
       executorch::extension::llm::batching::BatchOutput& out) override;
 
+  bool accepts(const executorch::extension::llm::batching::PreparedInput& input)
+      const override;
+
   // SpeculativeTarget keeps physical cache IDs and engine handles private.
   executorch::extension::llm::batching::Executor& executor() override;
   bool check(
@@ -167,6 +211,9 @@ class NativeExecutor final
   // Native pairing API: create the drafter on the same host, using only
   // those loaded constants the engine proves identical to the draft's.
   EngineHost& engine_host() const;
+  // The one context every method of the package compiles in; its byte
+  // counters show what the methods load together.
+  const EngineContext& engine_context() const;
   // Whether tap rows come back in host memory rather than in a rows buffer
   // on the engine's device. initialize() decides it once, from the config's
   // taps_on_host and whether the engine has rows buffers; before that, the
