@@ -175,16 +175,20 @@ def test_w4a16_decode_is_exact(dtype, hip):
     yields E2M1 * E4M3 exactly in the activation dtype. An identity input
     checks exactness; a random one checks the scaled path against FP64
     products with dequantize()'s weights (E2M1 x (block scale x global scale)
-    rounded once to the activation dtype), where only FP32 accumulation order
-    and output rounding separate them."""
+    rounded once to the activation dtype), where only FP32 accumulation and
+    output rounding separate them: both are bounded relative to the row's
+    largest |x| @ |w|, which, unlike the result, cannot cancel."""
     k = 4096
     q, s = every_code_and_scale(k)
-    pts = torch.rand(126, device="cuda") + 0.5
-    x = (torch.randn(16, k, device="cuda") * 0.01).to(dtype)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    pts = torch.rand(126, device="cuda", generator=generator) + 0.5
+    x = (torch.randn(16, k, device="cuda", generator=generator) * 0.01).to(dtype)
     codes = torch.stack((q & 15, q >> 4), -1).reshape(126, -1).long()
     w = torch.tensor(E2M1, device="cuda", dtype=torch.float64)[codes]
     w = w * s.view(torch.float8_e4m3fn).double().repeat_interleave(16, 1)
-    expected = x.double() @ CudaNVFP4Tensor(q, s, pts).dequantize(dtype).double().T
+    reference = CudaNVFP4Tensor(q, s, pts).dequantize(dtype).double()
+    expected = x.double() @ reference.T
+    magnitude = (x.double().abs() @ reference.abs().T).amax(1, keepdim=True)
     # Columns 0..511 hold every code byte under every scale row.
     eye = torch.eye(512, k, device="cuda", dtype=dtype)
     cfg = small_m._w4a16_permute.configs[0]
@@ -211,8 +215,9 @@ def test_w4a16_decode_is_exact(dtype, hip):
     for split in (1, 4):
         with mock.patch.object(torch.version, "hip", hip):
             y = small_m.launch_w4a16(16, x, q, s, pts, False, split)
-        error = (y.double() - expected).abs() / expected.abs().amax(1, keepdim=True)
-        assert float(error.max()) < 4e-3, split
+        error = (y.double() - expected).abs() / magnitude
+        bound = torch.finfo(dtype).eps / 2 + k * torch.finfo(torch.float32).eps / 2
+        assert float(error.max()) < bound, split
 
 
 @pytest.mark.parametrize("permute", [True, False])
