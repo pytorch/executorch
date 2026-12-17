@@ -8,6 +8,10 @@ on:
       - "devtools/bundled_program/schema/**"
       - "exir/_serialize/generated/**"
       - "devtools/bundled_program/serialize/generated/**"
+      - "devtools/etdump/*.fbs"
+      - "devtools/etdump/*.py"
+      - "devtools/etdump/tests/serialize_test.py"
+      - ".github/workflows/validate_flatbuffer_gen.yml"
 
 jobs:
   exir-flatbuffer:
@@ -47,3 +51,12 @@ jobs:
             echo "Please run 'python devtools/bundled_program/serialize/generate_bundled_program.py' to regenerate the files and commit the changes."
             exit 1
           fi
+
+      - name: Validate ETDump FlatBuffer bindings
+        run: |
+          output_dir="$(mktemp -d)"
+          flatc --python --gen-onefile -o "$output_dir" devtools/etdump/etdump_schema_flatcc.fbs
+          diff -u devtools/etdump/etdump_schema_flatcc_generated.py "$output_dir/etdump_schema_flatcc_generated.py"
+
+      - name: Test ETDump decoder
+        run: python -m unittest executorch.devtools.etdump.tests.serialize_test
