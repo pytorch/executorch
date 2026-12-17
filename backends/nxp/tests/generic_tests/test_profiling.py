@@ -7,7 +7,7 @@ import ast
 import logging
 import os
 import re
-from typing import Any, Union
+from functools import partial
 
 import numpy as np
 
@@ -24,6 +24,8 @@ from executorch.backends.nxp.tests.profiling_utils import (
     get_neutron_compiler_version,
     get_neutron_driver_version,
     get_neutron_kernel_kinds,
+    get_neutron_npu_frequency_mhz,
+    parse_delegate_metadata,
 )
 from executorch.backends.nxp.tests.simple_models import AvgPool2dModule, SoftmaxModule
 from executorch.devtools.inspector._inspector import Inspector, TimeScale
@@ -43,14 +45,6 @@ def reseed_model_per_test_run():
 
 
 PATTERN_NEUTRON_MAP = r"Neutron to Edge map was created: (\{.*\})"
-
-# NPU frequency. Default value for the i.MXRT700 SoC is 324 MHz.
-NPU_FREQUENCY_HZ = 324000000  # 324 MHz
-
-
-def neutron_cycle_converter(event_name, time_in_cycles):
-    # Convert NPU cycles to milliseconds
-    return (time_in_cycles / NPU_FREQUENCY_HZ) * 1000  # ms
 
 
 def extract_map_from_logs(caplog):
@@ -77,113 +71,70 @@ def inspector_check(test_dir: str) -> None:
       5. The profiling dump event does not have associated op types.
     """
 
-    # Global mapping of Neutron kernel IDs to names used by the delegate metadata parser.
-    kernel_kinds = {}
-
-    def parse_delegate_metadata(
-        delegate_metadatas: list[bytes],
-    ) -> Union[list[str], dict[str, Any]]:
-        """Metadata parser for Neutron Backend metadata.
-
-        The parser deserializes delegate metadata and converts kernel IDs into human-readable kernel names when available.
-        The deserialized data is then added back to the corresponding event in the event block for user consumption.
-        """
-
-        metadata_list = []
-        for metadata_bytes in delegate_metadatas:
-            if len(metadata_bytes) == 1:
-                function_code = metadata_bytes[0]
-                if function_code == 0:
-                    metadata_list.append("Profiling dump")
-                else:
-                    metadata_list.append(
-                        kernel_kinds.get(
-                            function_code, "Neutron kernel " + str(function_code)
-                        )
-                    )
-            elif len(metadata_bytes) == 2:
-                metadata_list.append("Profiling dump")
-            else:
-                metadata_list.append("Invalid metadata size")
-        return metadata_list
-
     npu_results_path = os.path.join(test_dir, "results_npu")
     etrecord_path = os.path.join(npu_results_path, "etrecord.bin")
     etdump_path = os.path.join(npu_results_path, "trace.etdump")
-
-    # Verify profiling artifacts were generated.
-    for file_path in (etrecord_path, etdump_path):
-        assert os.path.isfile(
-            file_path
-        ), f"Required profiling file does not exist: {file_path}"
+    assert os.path.isfile(etrecord_path), f"Missing profiling file: {etrecord_path}"
+    assert os.path.isfile(etdump_path), f"Missing profiling file: {etdump_path}"
 
     # Validate driver/compiler version compatibility and load kernel names
     # used to decode delegate metadata.
+    kernel_kinds = {}
     driver_version = get_neutron_driver_version(etdump_path)
-    compiler_version = get_neutron_compiler_version()
     if driver_version:
         assert (
-            driver_version == compiler_version
+            driver_version == get_neutron_compiler_version()
         ), "Driver and compiler versions do not match"
         kernel_kinds = get_neutron_kernel_kinds()
 
-    # Create Inspector and parse profiling data.
+    # The NPU frequency is stored in the ETDump, the default is 324 MHz.
+    npu_cycles_per_ms = get_neutron_npu_frequency_mhz(etdump_path) * 1_000
+
     try:
         inspector = Inspector(
             etdump_path=etdump_path,
             etrecord=etrecord_path,
             source_time_scale=TimeScale.NS,
             target_time_scale=TimeScale.MS,
-            delegate_metadata_parser=parse_delegate_metadata,
-            delegate_time_scale_converter=neutron_cycle_converter,
+            delegate_metadata_parser=partial(
+                parse_delegate_metadata, kernel_kinds=kernel_kinds
+            ),
+            # Convert NPU cycles to milliseconds.
+            delegate_time_scale_converter=lambda _, cycles: cycles / npu_cycles_per_ms,
         )
         inspector.print_data_tabular(include_delegate_debug_data=True)
-
     except Exception as e:
         raise RuntimeError(
-            "Failed to create or run Inspector for "
-            f"etdump='{etdump_path}', "
+            f"Failed to run Inspector for etdump='{etdump_path}', "
             f"etrecord='{etrecord_path}'"
         ) from e
 
-    # Collect delegated profiling events whose names are numeric
-    # (0, 1, 2, ..., N). These events are emitted by the Neutron backend.
+    # Delegated events emitted by the Neutron backend have numeric names.
     numeric_events = [
         event
         for event_block in inspector.event_blocks
         for event in event_block.events
         if str(event.name).isdigit()
     ]
-
     assert numeric_events, "No numeric delegate profiling events found"
 
-    # All numeric delegate events except the last contain either
-    # resolved kernel names or fallback "Neutron kernel <id>" metadata.
-    for event in numeric_events[:-1]:
+    # All events except the last one are kernels. Their names are resolved
+    # if the kernel kinds are known, otherwise "Neutron kernel <id>" is used.
+    *kernel_events, dump_event = numeric_events
+    for event in kernel_events:
         metadata = event.delegate_debug_metadatas
-        if kernel_kinds:
-            assert "Neutron kernel" not in metadata, (
-                f"Event {event.name}: expected kernel kind, " f"got {metadata}"
-            )
-        else:
-            assert "Neutron kernel" in metadata, (
-                f"Event {event.name}: expected 'Neutron kernel', " f"got {metadata}"
-            )
+        assert ("Neutron kernel" not in metadata) == bool(
+            kernel_kinds
+        ), f"Event {event.name}: unexpected kernel metadata {metadata}"
 
-    # The final numeric event should represent the profiling dump.
-    profiling_dump_event = numeric_events[-1]
-    profiling_metadata = profiling_dump_event.delegate_debug_metadatas
-
-    assert "Profiling dump" in profiling_metadata, (
-        f"Event {profiling_dump_event.name}: "
-        f"expected 'Profiling dump', got {profiling_metadata}"
-    )
-
-    # Profiling dump event is expected to have no associated operators.
-    assert not profiling_dump_event.op_types, (
-        f"Event {profiling_dump_event.name}: expected empty op_types, "
-        f"got {profiling_dump_event.op_types}"
-    )
+    # The last event is the profiling dump. It has no associated operators.
+    dump_metadata = dump_event.delegate_debug_metadatas
+    assert (
+        "Profiling dump" in dump_metadata
+    ), f"Event {dump_event.name}: expected 'Profiling dump', got {dump_metadata}"
+    assert (
+        not dump_event.op_types
+    ), f"Event {dump_event.name}: expected empty op_types, got {dump_event.op_types}"
 
 
 class SimpleParallelPoolModel(torch.nn.Module):

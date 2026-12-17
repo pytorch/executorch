@@ -12,21 +12,24 @@ from executorch.devtools.etdump.serialize import deserialize_from_etdump_flatcc
 logger = logging.getLogger(__name__)
 
 
-def get_neutron_driver_version(etdump_path: str) -> str:
-    """
-    Extract the Neutron Driver version from an ETDump file.
+# NPU frequency used when the profiling dump metadata does not contain it.
+# Default value for the i.MXRT700 SoC is 324 MHz.
+DEFAULT_NPU_FREQUENCY_MHZ = 324
 
-    The Neutron Driver version is stored in the metadata of the last Neutron
-    delegate event. This event is emitted when the profiling dump is generated.
-    The version is encoded as a 16-bit value in little-endian format:
-    - 4 bits  - major version
-    - 4 bits  - minor version
-    - 4 bits  - patch version
-    - 4 bits  - reserved
+
+def _get_profiling_dump_metadata(etdump_path: str) -> bytes:
+    """
+    Return the metadata of the last Neutron delegate event of an ETDump file.
+
+    This event is emitted when the profiling dump is generated. Its metadata is
+    a little-endian sequence of 16-bit values:
+    - Neutron Driver version: 4 bits major, 4 bits minor, 4 bits patch and
+      4 bits reserved.
+    - NPU frequency in MHz. It is missing in ETDump files from older runtimes.
 
     :param etdump_path: Path to the ETDump binary file.
-    :return: Neutron Driver version string (e.g. "1.2.3") if successfully decoded,
-    otherwise empty string. Errors are logged instead of raised.
+    :return: The metadata bytes, or empty bytes if they cannot be read. Errors
+    are logged instead of raised.
     """
 
     try:
@@ -35,7 +38,7 @@ def get_neutron_driver_version(etdump_path: str) -> str:
         etdump = deserialize_from_etdump_flatcc(data)
     except Exception as e:
         logger.exception("Failed to load ETDump: %s", e)
-        return ""
+        return b""
 
     events = []
     try:
@@ -47,24 +50,75 @@ def get_neutron_driver_version(etdump_path: str) -> str:
                     and getattr(profile_event, "delegate_debug_id_int", 0) > 0
                 ):
                     events.append(event)
+        return bytes(events[-1].profile_event.delegate_debug_metadata or b"")
     except Exception as e:
         logger.exception("Failed while processing events: %s", e)
+        return b""
+
+
+def get_neutron_driver_version(etdump_path: str) -> str:
+    """
+    Extract the Neutron Driver version from an ETDump file.
+
+    The version is stored in the first 2 bytes of the metadata of the last
+    Neutron delegate event, see `_get_profiling_dump_metadata`.
+
+    :param etdump_path: Path to the ETDump binary file.
+    :return: Neutron Driver version string (e.g. "1.2.3") if successfully decoded,
+    otherwise empty string. Errors are logged instead of raised.
+    """
+
+    metadata = _get_profiling_dump_metadata(etdump_path)
+    if len(metadata) < 2:
+        logger.error("Invalid delegate_debug_metadata")
         return ""
 
-    try:
-        metadata = events[-1].profile_event.delegate_debug_metadata
-        if not metadata or len(metadata) < 2:
-            logger.error("Invalid delegate_debug_metadata")
-            return ""
+    version = int.from_bytes(metadata[:2], "little")
+    major, minor, patch = [(version >> shift) & 0xF for shift in (8, 4, 0)]
+    return f"{major}.{minor}.{patch}"
 
-        major, minor, patch = [
-            (int.from_bytes(metadata, "little") >> shift) & 0xF for shift in (8, 4, 0)
-        ]
-        return f"{major}.{minor}.{patch}"
 
-    except Exception as e:
-        logger.exception("Failed to extract version from metadata: %s", e)
-        return ""
+def get_neutron_npu_frequency_mhz(etdump_path: str) -> int:
+    """
+    Extract the NPU frequency in MHz from an ETDump file.
+
+    The frequency is stored in bytes 2 and 3 of the metadata of the last Neutron
+    delegate event, see `_get_profiling_dump_metadata`.
+
+    :param etdump_path: Path to the ETDump binary file.
+    :return: The NPU frequency in MHz, or `DEFAULT_NPU_FREQUENCY_MHZ` if the
+    metadata does not contain it.
+    """
+
+    metadata = _get_profiling_dump_metadata(etdump_path)
+    if len(metadata) < 4:
+        return DEFAULT_NPU_FREQUENCY_MHZ
+
+    return int.from_bytes(metadata[2:4], "little") or DEFAULT_NPU_FREQUENCY_MHZ
+
+
+def parse_delegate_metadata(
+    delegate_metadatas: list[bytes], kernel_kinds: dict[int, str]
+) -> list[str]:
+    """Metadata parser for Neutron Backend metadata.
+
+    Deserializes the delegate metadata and converts kernel IDs into kernel names
+    when available. The result is added back to the corresponding event in the
+    event block for user consumption.
+
+    :param delegate_metadatas: Raw metadata of the delegate events.
+    :param kernel_kinds: Mapping of Neutron kernel IDs to kernel names.
+    :return: One description string per metadata entry.
+    """
+
+    def parse(metadata: bytes) -> str:
+        if len(metadata) == 1 and metadata[0] != 0:
+            return kernel_kinds.get(metadata[0], f"Neutron kernel {metadata[0]}")
+        if len(metadata) in (1, 2, 4):
+            return "Profiling dump"
+        return "Invalid metadata size"
+
+    return [parse(metadata) for metadata in delegate_metadatas]
 
 
 def get_neutron_compiler_version() -> str:
