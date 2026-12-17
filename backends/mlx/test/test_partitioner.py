@@ -510,23 +510,38 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
         for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
             self.assertTrue(torch.equal(out, ref))
 
-    def test_float64_default_dtype_keeps_int_compare_on_the_cpu(self):
-        # Eager compares in float64 here, which MLX cannot hold. An int lift
-        # of 0.5 would give True at 0.
+    def test_float64_default_dtype_compares_a_fractional_scalar_exactly(self):
+        # Eager compares in float64 here. The CPU kernel compares in float32,
+        # which rounds 0.99999999 to 1 and 16777216.25 to 16777216. A negative
+        # b needs floor, not truncation: 0 > -0.5 is True.
         class Compare(nn.Module):
             def forward(self, i):
-                return i >= 0.5
+                return (
+                    i > 0.99999999,
+                    i <= 0.99999999,
+                    i > -0.5,
+                    i <= -0.5,
+                    i < 1.00000001,
+                    i >= 1.00000001,
+                    i > 16777216.25,
+                    i >= 0.5,
+                    i == 0.99999999,
+                    i != 16777216.25,
+                )
 
-        model, inputs = Compare(), (torch.arange(-2, 6),)
+        model = Compare()
+        inputs = (torch.tensor([-1, 0, 1, 2, 16777216, 16777217]),)
         default = torch.get_default_dtype()
         torch.set_default_dtype(torch.float64)
         try:
             program = _lower(model, inputs)
+            refs = model(*inputs)
         finally:
             torch.set_default_dtype(default)
+        self.assertEqual(_cpu_ops(program), set())
         method = Runtime.get().load_program(program.buffer).load_method("forward")
-        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
-        self.assertEqual(_delegate_count(program), 0)
+        for out, ref in zip(method.execute(list(inputs)), refs, strict=True):
+            self.assertTrue(torch.equal(out, ref))
 
     def test_float64_default_dtype_compares_a_whole_scalar_exactly(self):
         # Eager compares in float64, where 16777217 and 16777216 differ. A
