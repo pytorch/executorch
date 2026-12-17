@@ -394,11 +394,7 @@ def export_dflash(
     if kv_cache_dtype == "nvfp4":
         # export_cuda_batching checks it too; checked here before the draft
         # loads.
-        from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
-            check_nvfp4_kv_columns,
-        )
-
-        check_nvfp4_kv_columns(target_model)
+        common.check_nvfp4_kv_columns(target_model)
     # All transformed target entry points cast through this shared contract.
     target_model.activation_dtype = activation_dtype
     apply_nvfp4_attn_act(target_model, backend, nvfp4_attn_act)

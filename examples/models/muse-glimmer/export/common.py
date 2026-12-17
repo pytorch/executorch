@@ -316,6 +316,22 @@ class BoundMethodForward:
         return False
 
 
+def check_nvfp4_kv_columns(model: nn.Module) -> None:
+    """``sdpa_varlen`` reads packed KV columns at 4-byte aligned strides, and
+    an NVFP4 column holds ``head_dim / 2`` code and ``head_dim / 16`` scale
+    bytes per KV head: head_dim 32 with an odd KV head count does not fit."""
+    for i, layer in enumerate(model.layers):
+        attn = layer.self_attn
+        head = attn.head_dim // 2 + attn.head_dim // 16
+        if not attn.is_sliding and attn.n_kv_heads * head % 4:
+            raise ValueError(
+                f"kv_cache_dtype='nvfp4' packs layer {i}'s K/V columns into "
+                f"{attn.n_kv_heads * head} bytes ({attn.n_kv_heads} KV heads of "
+                f"{head} bytes at head_dim {attn.head_dim}), but sdpa_varlen "
+                "needs a multiple of 4; use the bf16 or q4_gs32_zpf16 cache"
+            )
+
+
 def mutable_buffer_metadata(model: nn.Module) -> str:
     """JSON list of per-session mutable KV-cache buffer FQNs.
 

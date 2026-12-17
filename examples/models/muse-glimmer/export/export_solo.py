@@ -560,6 +560,7 @@ def export_cuda_batching(  # noqa: C901
         )
 
         check_nvfp4_kv_cache_supported(model)
+        common.check_nvfp4_kv_columns(model)
         layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
@@ -1271,11 +1272,12 @@ def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
     dispatch's capability check picks the exact but 3-4x slower emulation."""
     if nvfp4_attn_act not in ("mxfp8", "mxfp8_prefill"):
         return None
-    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
-        _has_native_fp4_conversion,
-    )
-
-    if _has_native_fp4_conversion():
+    # The NVFP4 kernels' native-FP4 test, without importing them (and Triton).
+    if (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] >= 12
+    ):
         return None
     needs = (
         f"--nvfp4-attn-act {nvfp4_attn_act} needs native MXFP8 tensor cores "
