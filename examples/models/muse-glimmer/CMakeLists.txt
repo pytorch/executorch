@@ -154,12 +154,6 @@ if(EXECUTORCH_BUILD_CUDA OR TARGET mlxdelegate)
   )
   target_link_libraries(dflash_runner PUBLIC ${link_libraries})
 
-  add_executable(sampling_test tests/sampling_test.cpp)
-  target_include_directories(
-    sampling_test PUBLIC ${_common_include_directories}
-  )
-  target_link_libraries(sampling_test PUBLIC extension_tensor executorch)
-
   add_executable(dflash_timing_test tests/dflash_timing_test.cpp)
   target_include_directories(
     dflash_timing_test PUBLIC ${_common_include_directories}
@@ -425,9 +419,23 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       message(FATAL_ERROR "MG batching tests require extension_llm_serving")
     endif()
     enable_testing()
-    if(TARGET sampling_test)
-      add_test(NAME muse_glimmer_sampling COMMAND sampling_test)
-    endif()
+    # Tokenizer include paths contain regex.h; keep GoogleTest and its users on
+    # the same simple-regex ABI instead of the shadowed POSIX header.
+    add_subdirectory(
+      ${EXECUTORCH_ROOT}/third-party/googletest
+      ${CMAKE_CURRENT_BINARY_DIR}/googletest EXCLUDE_FROM_ALL
+    )
+    target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
+    foreach(_test sampling categorical_sample row_sampling)
+      add_executable(${_test}_test tests/${_test}_test.cpp)
+      target_include_directories(
+        ${_test}_test PRIVATE ${_common_include_directories}
+      )
+      target_link_libraries(
+        ${_test}_test PRIVATE extension_tensor executorch GTest::gtest_main
+      )
+      add_test(NAME muse_glimmer_${_test} COMMAND ${_test}_test)
+    endforeach()
     add_executable(muse_glimmer_batching_test tests/batching_runtime_test.cpp)
     target_link_libraries(
       muse_glimmer_batching_test PRIVATE muse_glimmer_batching_preparation
@@ -454,13 +462,6 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       endif()
     endif()
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "cuda")
-      # Tokenizer include paths contain regex.h; keep GoogleTest and its users
-      # on the same simple-regex ABI instead of the shadowed POSIX header.
-      add_subdirectory(
-        ${EXECUTORCH_ROOT}/third-party/googletest
-        ${CMAKE_CURRENT_BINARY_DIR}/dflash_googletest EXCLUDE_FROM_ALL
-      )
-      target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
       add_executable(
         muse_glimmer_cuda_dflash_test tests/cuda_dflash_executor_test.cpp
                                       tests/cuda_dflash_native_test.cpp
