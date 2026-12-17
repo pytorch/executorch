@@ -897,9 +897,22 @@ def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
                     )
                     return out
             if node_cls in (MultiplyNode, DivideNode):
+                # True division gives a float even for 2 ints, as 3 / 2 is 1.5.
+                dtype = n.meta["val"].dtype
                 if dtype in (torch.float16, torch.bfloat16):
                     # Like eager, use a float32 scalar and round the result once.
                     cast_back, dtype = dtype, torch.float32
+                    if not input_meta.dtype.is_floating_point:
+                        # Eager rounds an int input to the half dtype first.
+                        _, tmp = P.make_tmp_slot()
+                        P.emit(
+                            AsTypeNode(
+                                x=P.slot_to_tid(a),
+                                out=P.slot_to_tid(tmp),
+                                scalar_type=torch_dtype_to_scalar_type(cast_back),
+                            )
+                        )
+                        a = tmp
             b = emit_lifted_constant(P, b, dtype)
         out = P.make_or_get_slot(n)
         P.emit(node_cls(a=P.slot_to_tid(a), b=P.slot_to_tid(b), out=P.slot_to_tid(out)))
