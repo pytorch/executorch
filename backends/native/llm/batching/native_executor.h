@@ -76,12 +76,23 @@ struct NativePreparedPrefill {
       bind_slice;
   // Optional: readies a slice's rows before the step commits anything, for
   // every prepared slice of the step in order. A refusal fails the step with
-  // every session unchanged; bind_slice then only binds what it readied.
+  // every session unchanged; bind_slice then only binds what it readied. A
+  // provider keeping rows between the two belongs to one executor: copies of
+  // a config share it.
   std::function<bool(
       const executorch::extension::llm::batching::BatchInput&,
       size_t offset,
       size_t rows)>
       prepare_slice;
+  // Optional, in place of prepare_slice and bind_slice: a prepared slice's
+  // float rows, `rows` by text_decoder's embedding width, or nullopt to fail
+  // the step. The executor fills a step's prepared slices before anything
+  // commits, keeps the rows only for that run and binds each slice its own.
+  std::function<std::optional<std::vector<float>>(
+      const executorch::extension::llm::batching::BatchInput&,
+      size_t offset,
+      size_t rows)>
+      fill_slice;
   // Optional: whether the provider can bind `text_decoder`'s embeddings slot.
   std::function<bool(const EngineExecutable&, size_t embeddings_slot)> validate;
   // Optional: runs once on the engine thread when the executor initializes,

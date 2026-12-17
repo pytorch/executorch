@@ -20,9 +20,9 @@
 
 namespace ptn {
 
-// Binds the rows of prepared views to the decoder's embedding input, a
-// slice at a time. Producers fill only the requested rows, on the engine
-// thread.
+// Fills the rows of prepared views for the decoder's embedding input, a
+// slice at a time; the executor binds them. Producers fill only the
+// requested rows, on the engine thread.
 class NativeEmbeddingPrefill final {
  public:
   using FillRows = std::function<bool(

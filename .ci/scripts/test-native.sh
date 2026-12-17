@@ -205,9 +205,13 @@ if [[ "${component}" == ggml* ]]; then
       python backends/native/test/llm/batching/export_toy_llm.py \
         "${bound_toys[-1]}" --multimodal --max_seq_length "${tokens}"
     done
+    embedding_min_2_toy="${PWD}/${build_dir}/native_batching_toy_embedding_min_2.ptn"
+    python backends/native/test/llm/batching/export_toy_llm.py \
+      "${embedding_min_2_toy}" --multimodal --token_embedding_min_rows 2
     ET_NATIVE_BATCHING_PTN="${toy_package}" \
       ET_NATIVE_BATCHING_MULTIMODAL_PTN="${multimodal_toy}" \
       ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS="$(IFS=:; echo "${bound_toys[*]}")" \
+      ET_NATIVE_BATCHING_EMBEDDING_MIN_2_PTN="${embedding_min_2_toy}" \
       "${build_dir}/backends/native/test/native_batching_test" \
       | tee "${build_dir}/native_batching_test.log"
     if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
@@ -260,9 +264,13 @@ EOF
       python backends/native/test/llm/batching/export_toy_llm.py \
         "${bound_toys[-1]}" --multimodal --max_seq_length "${tokens}"
     done
+    embedding_min_2_toy="${PWD}/${build_dir}/native_batching_toy_embedding_min_2.ptn"
+    python backends/native/test/llm/batching/export_toy_llm.py \
+      "${embedding_min_2_toy}" --multimodal --token_embedding_min_rows 2
     ET_NATIVE_BATCHING_PTN="${toy_package}" \
       ET_NATIVE_BATCHING_MULTIMODAL_PTN="${multimodal_toy}" \
       ET_NATIVE_BATCHING_MULTIMODAL_BOUND_PTNS="$(IFS=:; echo "${bound_toys[*]}")" \
+      ET_NATIVE_BATCHING_EMBEDDING_MIN_2_PTN="${embedding_min_2_toy}" \
       "${module_dir}/native_batching_test" 2>&1 \
       | tee "${build_dir}/native_batching_test.log"
     if grep -q "SKIPPED" "${build_dir}/native_batching_test.log"; then
