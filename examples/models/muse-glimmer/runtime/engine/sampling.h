@@ -160,6 +160,9 @@ struct SamplingWorkspace {
   std::vector<uint32_t> radix_keys;
   std::vector<int32_t> radix_scratch;
   std::array<int64_t, 256> radix_counts{};
+  // A top-k row's kept probabilities and their order, in token order.
+  std::vector<float> row_probabilities;
+  std::vector<int32_t> row_order;
 };
 
 namespace detail {
