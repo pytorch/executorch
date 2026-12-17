@@ -55,7 +55,8 @@ NATIVE_FP4 = pytest.mark.skipif(not _has_native_fp4(), reason="native FP4 requir
 
 @pytest.fixture(autouse=True)
 def default_policy(monkeypatch):
-    monkeypatch.delenv("ET_CUDA_NVFP4_PREFILL_OUTPUT", raising=False)
+    for name in ("ET_CUDA_NVFP4_PREFILL_OUTPUT", "ET_CUDA_NVFP4_SMALL_M"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def gated(x, weight):
@@ -202,7 +203,7 @@ def test_gated_linear_policy_is_an_op_argument(monkeypatch):
     x = fake.from_tensor(torch.randn(37, 192, dtype=torch.bfloat16))
     weight = fake.from_tensor(gate_up_weight("cpu"))
     with fake:
-        nvfp4_gated_linear(x, weight, True)
+        nvfp4_gated_linear(x, weight, True, True)
     assert calls == [("nvfp4_nvfp4_gate_up", torch.float32)]
 
 
@@ -459,18 +460,26 @@ def test_gated_linear_export_traces_the_fused_op(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "variable,traced,loaded,expected",
+    "variable,traced,loaded,native,expected",
     [
         (
             "ET_CUDA_NVFP4_PREFILL_OUTPUT",
             "fp32",
             "input",
+            True,
             ("nvfp4_nvfp4_gate_up", torch.float32),
+        ),
+        (
+            "ET_CUDA_NVFP4_SMALL_M",
+            "0",
+            "1",
+            False,
+            ("nvfp4_nvfp4_gemm", torch.float32),
         ),
     ],
 )
 def test_saved_gated_program_keeps_its_traced_policy(
-    variable, traced, loaded, expected, monkeypatch
+    variable, traced, loaded, native, expected, monkeypatch
 ):
     # The policy is an op argument, so a saved program decomposes the same
     # under any environment.
@@ -480,10 +489,10 @@ def test_saved_gated_program_keeps_its_traced_policy(
         (nvfp4_quantized_gemm, "nvfp4_nvfp4_gemm"),
     ):
         monkeypatch.setattr(module, name, recorder(name, calls))
-    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: True)
+    monkeypatch.setattr(nvfp4_dispatch, "_has_native_fp4", lambda: native)
     monkeypatch.setenv(variable, traced)
     exported = torch.export.export(
-        GatedLinear().eval(), (torch.randn(17, 192, dtype=torch.bfloat16),)
+        GatedLinear().eval(), (torch.randn(8, 192, dtype=torch.bfloat16),)
     )
     buffer = io.BytesIO()
     torch.export.save(exported, buffer)
