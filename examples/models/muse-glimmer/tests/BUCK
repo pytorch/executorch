@@ -208,6 +208,8 @@ fbcode_target(
         # @oss-disable[end= ]: "//caffe2:libtorch_cuda",
         "//caffe2:torch",
         "//executorch/backends/cuda:cuda_backend",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:dflash_token_sampler",
         "//executorch/examples/models/muse-glimmer/source_transformations:sampler",
         "//executorch/extension/llm/batching:sampler",
     ],
