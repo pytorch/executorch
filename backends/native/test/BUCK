@@ -165,6 +165,29 @@ fbcode_target(
 )
 
 fbcode_target(
+    _kind = runtime.python_binary,
+    name = "export_muse_glimmer_vision_fixture",
+    srcs = ["export_muse_glimmer_vision_fixture.py"],
+    main_function = "executorch.backends.native.test.export_muse_glimmer_vision_fixture.main",
+    par_style = "xar",
+    deps = [
+        ":image_encoder_fixtures",
+        "//caffe2:torch",
+        "//executorch/backends/native/examples/hf_llm:export_image_encoder_lib",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
+
+# A vision PTN the Native worker's image tests pair with the DFlash fixtures.
+fbcode_target(
+    _kind = runtime.genrule,
+    name = "muse_glimmer_vision_fixture",
+    out = "vision.ptn",
+    cmd = "$(exe :export_muse_glimmer_vision_fixture) $OUT",
+    visibility = ["PUBLIC"],
+)
+
+fbcode_target(
     _kind = runtime.python_test,
     name = "test_gguf_mmproj",
     srcs = ["test_gguf_mmproj.py"],

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <optional>
 
 #include <nlohmann/json.hpp>
 
@@ -36,6 +37,7 @@ struct ET_EXPERIMENTAL MultiplexedWorkerConfig {
       const nlohmann::json&,
       const extension::llm::serving::PromptPreparationContext&)>
       prompt_preparer;
+  std::optional<bool> supports_image = std::nullopt;
 };
 
 // POSIX JSONL transport. Borrows both descriptors exclusively for the call;

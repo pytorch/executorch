@@ -73,6 +73,10 @@ int main(int argc, char** argv) {
         llm::create_muse_glimmer_batching_runtime(initial_capacity);
     executorch::examples::llm_server::MultiplexedWorkerConfig transport;
     transport.max_inflight_requests = FLAGS_max_inflight_requests;
+    // The readiness field belongs to the ET_EXPERIMENTAL worker config.
+    // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+    transport.supports_image =
+        batching_runtime->backend.preparation->has_vision;
     transport.max_input_frame_bytes = FLAGS_max_input_frame_bytes;
     transport.max_frame_bytes = 1024 * 1024;
     // The runtime compiles the model and uploads its weights before it is
