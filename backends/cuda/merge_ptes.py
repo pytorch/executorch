@@ -209,8 +209,17 @@ def _load_artifact(source: CudaPteInput) -> _Artifact:
 
 
 # Compile specs that only shape how a variant was exported, so variants that
-# differ in them still merge.
-_EXPORT_ONLY_SPEC_KEYS = ("cuda_include_ptx", "data_name")
+# differ in them still merge. The Helion swaps' modes (helion/helion_attention_swap.py,
+# helion/q4_zpf16_a8_swap.py) select the kernels a variant compiles for its GPU:
+# a method can run Helion's kernels on one GPU and the default ones on another
+# (Muse Glimmer's export_solo --helion-capability).
+_EXPORT_ONLY_SPEC_KEYS = (
+    "cuda_include_ptx",
+    "data_name",
+    "helion_attention_mode",
+    "helion_attention_strict",
+    "helion_q4_zpf16_a8_kernel_mode",
+)
 
 
 def _normalized_program(program: Program) -> Program:
