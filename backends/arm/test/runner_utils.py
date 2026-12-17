@@ -1188,7 +1188,11 @@ def vkml_emulation_layer_installed() -> bool:
         library_paths.extend(dyld_library_path.split(os.path.pathsep))
 
     deploy_exists = False
-    deploy_markers = ("emulation-layer/deploy", "emulation_layer/deploy")
+    deploy_markers = (
+        "emulation-layer/deploy",
+        "emulation_layer/deploy",
+        "emulation_layer/binaries",
+    )
     for path in library_paths:
         if any(marker in path for marker in deploy_markers) and os.path.isdir(path):
             deploy_exists = True

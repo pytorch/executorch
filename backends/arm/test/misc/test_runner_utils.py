@@ -23,6 +23,50 @@ class _FakeExecutorchProgramManager:
         return object()
 
 
+@pytest.mark.parametrize("layout", ["deploy", "binaries"])
+def test_vkml_emulation_layer_installed(
+    monkeypatch, tmp_path: Path, layout: str
+) -> None:
+    """Require an existing library directory for either wheel layout."""
+    lib = tmp_path / "emulation_layer" / layout / "lib"
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(lib))
+    monkeypatch.delenv("DYLD_LIBRARY_PATH", raising=False)
+    monkeypatch.setenv(
+        "VK_INSTANCE_LAYERS", "VK_LAYER_ML_Graph_Emulation:VK_LAYER_ML_Tensor_Emulation"
+    )
+    assert not runner_utils.vkml_emulation_layer_installed()
+    lib.mkdir(parents=True)
+    assert runner_utils.vkml_emulation_layer_installed()
+
+
+@pytest.mark.parametrize("layout", ["deploy", "binaries"])
+def test_setup_path_emulation_layer(tmp_path: Path, layout: str) -> None:
+    """Prefer binaries when both wheel layouts exist."""
+    package = tmp_path / "emulation_layer"
+    (package / "deploy").mkdir(parents=True)
+    (package / "__init__.py").touch()
+    root = package / layout
+    (root / "lib").mkdir(parents=True)
+    manifests = root / "share/vulkan/explicit_layer.d"
+    manifests.mkdir(parents=True)
+    script = Path(__file__).parents[2] / "scripts/mlsdk_utils.sh"
+    runner_utils._run_cmd(
+        [
+            "/bin/bash",
+            "-c",
+            'source "$1"; setup_path_script="$2"; setup_path_emulation_layer',
+            "bash",
+            str(script),
+            str(tmp_path / "setup_path"),
+        ],
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+    )
+    for suffix in ("sh", "fish"):
+        setup = (tmp_path / f"setup_path.{suffix}").read_text()
+        assert str(root / "lib") in setup
+        assert str(manifests) in setup
+
+
 def test_find_infer_shapes_binary_uses_path(monkeypatch) -> None:
     monkeypatch.setattr(
         runner_utils.shutil, "which", lambda name, path=None: "/tools/infer_shapes"
