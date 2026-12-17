@@ -267,6 +267,18 @@ def _insertion_point(
     return latest
 
 
+def _storage_node(node: torch.fx.Node) -> torch.fx.Node:
+    """The node whose storage holds node's value, looking through in-place ops."""
+    while True:
+        if _is_inplace_node(node):
+            # In-place ops always have self as the first arg.
+            node = node.args[0]  # pyre-ignore
+        elif shared := _storage_sharing_inputs(node):
+            node = shared[0]
+        else:
+            return node
+
+
 def _insert_copy(
     gm: torch.fx.GraphModule,
     mutated_outputs: List[Optional[str]],
@@ -340,6 +352,18 @@ def _insert_copy(
                 mutated_aliases |= mutated_alias
                 return_aliases |= return_alias
 
+        # A buffer that an earlier copy_ overwrites is cloned before the first
+        # copy_, so that a later one writes back its old value.
+        overwritten: Set[torch.fx.Node] = set()
+        for i, (position, mutated_node, return_node) in enumerate(copies):
+            if _storage_node(return_node) in overwritten:
+                with gm.graph.inserting_before(output_node):
+                    clone = gm.graph.call_function(
+                        torch.ops.aten.clone.default, (return_node,)
+                    )
+                copies[i] = (position, mutated_node, clone)
+            overwritten.add(mutated_node)
+
         for position, mutated_node, return_node in copies:
             if independent:
                 insert_after = _insertion_point(
@@ -376,9 +400,11 @@ def _inplace_lineage(
     output_arg: torch.fx.Node,
     gs: ExportGraphSignature,
     kind: SchemaKind,
+    target: str,
 ) -> bool:
     """
-    Walk the graph backwards to see if output_arg is ultimately the same as an input.
+    Walk the graph backwards to see if output_arg is ultimately the same as the
+    buffer or user input that target names.
     """
     if kind != OutputKind.BUFFER_MUTATION and kind != OutputKind.USER_INPUT_MUTATION:
         return False
@@ -390,12 +416,12 @@ def _inplace_lineage(
         else:
             return False
 
-    # If the output arg was a buffer then it needs to reach a buffer placeholder
+    # Reaching the placeholder of another buffer or input is not enough: its
+    # value still has to be copied into the target.
     if kind == OutputKind.BUFFER_MUTATION:
-        return output_arg.target in gs.inputs_to_buffers
-    # If the output arg was a user input then it needs to reach a user input placeholder
+        return gs.inputs_to_buffers.get(output_arg.target) == target
     assert kind == OutputKind.USER_INPUT_MUTATION
-    return output_arg.target in gs.user_inputs
+    return output_arg.target == target
 
 
 def insert_write_back_for_buffers_pass(
@@ -445,7 +471,8 @@ def insert_write_back_for_buffers_pass(
             not _inplace_lineage(
                 output_node.args[0][i],
                 ep.graph_signature,
-                ep.graph_signature.output_specs[i].kind,
+                out_spec.kind,
+                out_spec.target,
             )
         ):
             mutated_outputs.append(out_spec.target)
