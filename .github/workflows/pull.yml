@@ -1897,6 +1897,7 @@ jobs:
       contains(needs.changed-files.outputs.changed-files, '.github/workflows/pull.yml') ||
       contains(needs.changed-files.outputs.changed-files, 'backends/openvino') ||
       contains(needs.changed-files.outputs.changed-files, 'examples/openvino') ||
+      contains(needs.changed-files.outputs.changed-files, 'exir/backend/canonical_partitioners/group_partitioner.py') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/setup-openvino.sh') ||
       contains(needs.changed-files.outputs.changed-files, '.ci/scripts/test_openvino.sh')
     name: test-openvino-linux
