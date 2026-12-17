@@ -29,6 +29,13 @@ off-graph KV lowering's buffers and calls, the model's attention, or the kernel
 source's reads of ``seq_info``. (The C++ runtime and ``sdpa_varlen``'s kernels
 hard-code the field positions too, which this test does not see;
 ``seq_info.py`` names them.)
+
+``MuseInferenceSwapPlanTest`` plans the export muse-inference serves
+(``packaging/export_cuda.py``): BF16 K/V, 16 sequences per program, a
+131072-token context, 512-token steps. Every attention layer of its dynamic
+prefill swaps, with the kernel source's varlen spelling (one launch serves
+every sequence of a packed step); over q4_gs32_zpf16 K/V its global layer keeps
+``sdpa_varlen``, by design.
 """
 
 import ast
@@ -296,21 +303,6 @@ class HelionAttentionSwapPlanTest(_SwapPlan):
         for call in plan.emitted:
             self.assertEqual(str(call.length), str(width))
 
-    def test_helion_attention_needs_one_sequence(self) -> None:
-        # the swap serves programs of one sequence: with more,
-        # forward_others_helion would swap nothing, so the export refuses it
-        with self.assertRaisesRegex(ValueError, "--max-kv-seqs 1"):
-            export_cuda_batching(
-                None,
-                CONFIG,
-                "unused",
-                max_step_tokens=512,
-                max_cells=513,
-                kv_layout="sequence",
-                max_kv_seqs=2,
-                helion_attention=True,
-            )
-
     def test_the_swap_imports_no_helion_testing_module(self) -> None:
         """The swap and its kernel source import only the ``helion`` library,
         never ``helion._testing``."""
@@ -426,3 +418,41 @@ class HelionAttentionMethodTest(_SwapPlan):
                 kv_layout="cell",
                 helion_attention=True,
             )
+
+
+class MuseInferenceSwapPlanTest(_SwapPlan):
+    """muse-inference's CUDA export: --max-seq-len 131072 --max-step-tokens 512
+    --kv-layout sequence --max-kv-seqs 16 --forward-sizes 1,4, BF16 K/V."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.programs, cls.partitioner = _exported(131072, 512, 16, "bf16")
+
+    def test_every_attention_layer_of_the_dynamic_prefill_is_swapped(self) -> None:
+        plan = self._plan("forward_others")
+        self.assertEqual(
+            Counter(swap.kind for swap in plan.swaps),
+            {"sliding": 3, "global": 1},
+            [skip.reason for skip in plan.skips],
+        )
+        self.assertFalse(plan.skips)
+        # 32 rows of seq_info: the varlen spelling
+        for call in plan.emitted:
+            self.assertTrue(call.swap.segmented)
+            self.assertEqual(
+                call.seq_info_shape, (32, helion_attention_swap.SEQ_INFO_WIDTH)
+            )
+        if importlib.util.find_spec("helion") is not None:
+            self.assertIsInstance(
+                helion_attention_swap.plan_source(2048, plan.swaps[0].scale, True),
+                str,
+            )
+
+    def test_q4_global_layer_keeps_sdpa_varlen(self) -> None:
+        programs, partitioner = _exported(131072, 512, 16, "q4_gs32_zpf16")
+        self.programs, self.partitioner = programs, partitioner
+        plan = self._plan("forward_others")
+        self.assertEqual(Counter(swap.kind for swap in plan.swaps), {"sliding": 3})
+        (skip,) = plan.skips
+        self.assertTrue(skip.by_design)
+        self.assertIn("in a program of several sequences", skip.reason)
