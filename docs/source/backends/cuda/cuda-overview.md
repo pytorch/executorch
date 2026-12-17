@@ -117,9 +117,15 @@ For a complete working example, see the [CUDA export script](https://github.com/
 ### Models with Helion Kernels
 
 A model can call [Helion](https://github.com/pytorch/helion) kernels in its `forward`, and export
-it with the same `CudaPartitioner` flow as any other model. Export needs Helion 1.5.2 or newer (1.5.2 is the newest tested version; newer versions warn)
-installed (`pip install "helion==1.5.2"`; Helion 1.6.0 does not import on Python 3.11); the CUDA
-backend imports it only when a model calls Helion kernels. Give each
+it with the same `CudaPartitioner` flow as any other model. Export needs Helion 1.6.4 or newer, the release the
+CUDA CI tests: the first with its ahead-of-time C export for CuTe kernels (`helion.experimental.cute_export`, with
+export by ranges of one runtime size, strides in it and `write_c_launcher`) and the BF16-KV attention plan's varlen
+spelling. Install it with `pip install helion==1.6.4` (the CUDA CI installs it `--no-deps`, keeping its pinned torch
+nightly, then Helion's own requirements). The pass compares the whole version: a development build of 1.6.4
+(`1.6.4.devN+g...`, Helion main before the release) is older than 1.6.4 and refused, and a newer Helion warns.
+Helion and its CuTe DSL (`nvidia-cutlass-dsl`) take Python 3.10 or newer; the CUDA CI installs and imports it on
+Python 3.11.The CUDA
+backend imports Helion only when a model calls Helion kernels. Give each
 kernel one config that you selected and validated offline for the target GPU:
 
 ```python
@@ -157,9 +163,11 @@ kernel's Helion backend:
 
 - **Triton** (Helion's default): the pass captures the generated Triton launch, and AOTInductor
   compiles it like any other Triton kernel.
-- **CuTe** (`@helion.kernel(backend="cute", ...)`): the pass compiles the launch with the CuTe DSL
-  for the export GPU, exports it as an object file with a C entry point, and replaces the Helion op
-  with a custom op whose C implementation AOTInductor links into its shared library. The kernel then
+- **CuTe** (`@helion.kernel(backend="cute", ...)`): the pass compiles the launch for the export GPU
+  through Helion's ahead-of-time C export (`export_cute_kernel_to_c`: an object file with a C entry
+  point per config, and the export's checked C++ launcher, `write_c_launcher`), and replaces the
+  Helion op with a custom op whose C implementation, a shim from AOTInductor's tensor handles to
+  that launcher, AOTInductor links into its shared library. The kernel then
   lives in the `.pte` like the Triton kernels. Export needs `nvidia-cutlass-dsl` 4.7 or newer and a
   CUDA 12.6 or newer toolkit matching the CUDA major version PyTorch was built with; the program runs only on GPUs of the export GPU's architecture, and CuTe kernels
   are Linux-only (they are rejected when exporting for Windows). A CuTe kernel is compiled for the
@@ -172,9 +180,10 @@ kernel's Helion backend:
   weakest alignment among them. Calls with other layouts, or at a different alignment in
   another partition or method, get their own launch. A config that needs more than element
   alignment on an element-aligned operand
-  stages (copies) it, which this lowering rejects, so it cannot be exported at all. At run time
-  each call checks its arguments against the
-  compiled layout and alignment and fails the call, rather than launching, on a mismatch.
+  stages (copies) it, which Helion's export refuses, so it cannot be exported at all. At run time
+  Helion's launcher checks each call's arguments against the compiled dtypes, layouts and
+  alignments, and that the tensors the kernel writes overlap no other, and fails the call, rather
+  than launching, on a mismatch.
 
 The pass runs after the backend's other passes and before AOTInductor. It never tunes or launches
 the kernel: picking the config, for example with Helion's autotuner, is a separate offline step.
@@ -183,27 +192,45 @@ Dynamic Triton kernels need a finite `max=` for every dynamic `Dim`. Use `index_
 
 The pass supports:
 
-- Kernels on the Triton or CuTe backend with exactly one config. Triton kernels may use
+- Kernels on the Triton or CuTe backend with exactly one config, except the dynamic CuTe
+  kernels below. Triton kernels may use
   `static_shapes=False` and dynamic exported shapes (for example a dynamic sequence
   length `M` for prefill): sizes stay runtime arguments, so one `.pte` runs every size
   in the exported range (subject to the export-time rejections below). CuTe kernels are compiled by the CuTe DSL for one set of sizes,
-  so CuTe still needs static exported shapes and kernels defined with `static_shapes=True`.
+  so a CuTe kernel needs static exported shapes and `static_shapes=True`, unless its only
+  runtime size is one tensor dimension `M` (every other size static, every stride static or an
+  expression in `M`, such as the head stride `M * D` of a contiguous `[H, M, D]` query) and it is
+  defined with `static_shapes=False`. Such a kernel takes one config per range of `M`, named in the
+  call's `helion_m_ranges` metadata (`(first, last or None)` per config; without it a single
+  config serves every `M >= 2`). Helion's export by ranges of `M` compiles one launch per config,
+  with its grid, its integer arguments and any stride in `M` as C expressions of `M`, and its
+  launcher picks the launch by `M` and refuses an `M` outside the exported ranges. The ranges must
+  cover the program's range of `M`; a root-graph call's is the program's declared range
+  (`range_constraints`), so a dimension declared with `min=1` (export bounds a size below by 2 in
+  its shape environment) is refused at export rather than at run time.
 - Tensor arguments, several calls per model, several tensor outputs and calls inside `torch.cond`
-  branches (nested `torch.cond` included; Helion calls inside `while_loop`, `scan` or `map` bodies are rejected). A program may contain any number of distinct launches; each is exported under its
-  own name and, for CuTe, linked from its own archive (Triton kernels are compiled by AOTInductor itself). The CUDA calls the exported CuTe kernels make go through a small runtime of one-line forwards to the public CUDA runtime and driver APIs, written by this backend and linked once per delegate `.so`, however many CuTe launches it contains.
+  branches (nested `torch.cond` included; Helion calls inside `while_loop`, `scan` or `map` bodies are rejected),
+  including a Helion call on the output of a `torch.cond` whose branches call Helion: the pass lowers
+  that cond's branch calls first and then takes the cond's output layout from its lowered branches. A program may contain any number of distinct launches; each is exported under its
+  own name and, for CuTe, linked from its own archive (Triton kernels are compiled by AOTInductor itself). The CUDA calls the exported CuTe kernels make go through one-line forwards to the public CUDA runtime and driver APIs, which Helion builds (`build_cuda_runtime_forwards`) and this backend links once per delegate `.so`, however many CuTe launches it contains.
 - Kernels that write their inputs, buffers and dense views of them (for example one row of a
   larger tensor) in place, on both backends. The copy made for the write keeps the written
   tensor's strides; written tensors with gaps are rejected.
 
 It rejects, with an error during export, calls it cannot lower exactly: kernels on other Helion
 backends, kernels that leave the choice of config to Helion (no `config=`, so
-Helion autotunes on the first call, or more than one config), scalar, container or defaulted arguments, dynamic shapes on the CuTe backend or with a
-`static_shapes=True` kernel, dynamic shapes for written arguments, dynamic shapes for kernels that specialize a dynamic size with `hl.specialize`, Triton dynamic ranges whose generated index arithmetic (including masked tail lanes) cannot be proven to fit in signed int32 without `index_dtype=torch.int64`, shape assumptions introduced by lowering or replaying downstream layouts that were not in the exported program, a Helion call on a `torch.cond` output whose branches call Helion, a Helion call on a `while_loop` output that carries a restored view, outputs that alias inputs, outputs whose shape or dtype differs
+Helion autotunes on the first call, or more than one config outside a dynamic CuTe kernel), scalar, container or defaulted arguments, dynamic shapes on the CuTe backend other than
+the one runtime size above, dynamic shapes with a
+`static_shapes=True` kernel, dynamic shapes for written arguments, dynamic shapes for kernels that specialize a dynamic size with `hl.specialize`, Triton dynamic ranges whose generated index arithmetic (including masked tail lanes) cannot be proven to fit in signed int32 without `index_dtype=torch.int64`, shape assumptions introduced by lowering or replaying downstream layouts that were not in the exported program, a Helion call on a `torch.cond` output whose branches call Helion when the lowered branches return different layouts, a Helion call on a `while_loop` output that carries a restored view, outputs that alias inputs, outputs whose shape or dtype differs
 from the one recorded for the call, more than one launch site, host tensor descriptors, and
 launch options AOTInductor cannot reproduce, such as cooperative grids, clusters or PDL. For CuTe
-kernels it also rejects launches with scalar arguments, workspace tensors, dynamic layouts, empty
-grids, and launches that stage (copy) under-aligned operands. It needs Helion 1.5.2 or newer (newest tested: 1.5.2),
-which records each call's host-semantic fingerprint at export.
+kernels it also rejects launches with scalar arguments (other than a dynamic kernel's
+values it computes from `M`), workspace tensors, empty
+grids, and launches that stage (copy) under-aligned operands. The Helion it takes records
+each call's host-semantic fingerprint at export. CuTe kernels need Helion's ahead-of-time C export
+(`helion.experimental.cute_export`); without it a CuTe call is refused with an
+error naming it.
+
 
 
 ----
