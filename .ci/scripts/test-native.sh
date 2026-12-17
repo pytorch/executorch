@@ -218,12 +218,28 @@ if [[ "${component}" == ggml* ]]; then
       python -m pytest \
       backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
     # The image encoder tests skip without the Transformers Native pins, which
-    # this job installs, so fail if any case skips.
+    # this job installs, so fail if any case skips but those that need the
+    # Buck-built PTN runner or export binary.
     python -m pytest -v -rs \
-      extension/llm/export/image_encoder/test/test_image_encoder.py |
+      extension/llm/export/image_encoder/test/test_image_encoder.py \
+      backends/native/test/test_gguf_mmproj.py \
+      backends/native/test/test_export_image_encoder.py |
       tee "${build_dir}/image_encoder.log"
-    if grep -q "SKIPPED" "${build_dir}/image_encoder.log"; then
-      echo "the image encoder tests skipped a case" >&2
+    image_encoder_skips=(
+      ExportImageEncoderTest::test_packaged_cli_help_starts
+      ExportImageEncoderTest::test_cli_ptn_runs_like_hf
+      ExportImageEncoderTest::test_packed_mmproj_ptn_matches_dequantized_hf_control
+      ExportImageEncoderTest::test_packed_mmproj_default_matches_analytic_projected_rows
+      ExportImageEncoderTest::test_packed_mmproj_default_tracks_the_dequantized_hf_control
+      ExportImageEncoderTest::test_float_mmproj_ptn_runs_on_cpu_with_shape_changes
+    )
+    skipped="$(grep -oE '::[A-Za-z0-9_]+::[A-Za-z0-9_]+ SKIPPED' \
+      "${build_dir}/image_encoder.log" | sed -E 's/^:://; s/ SKIPPED$//' |
+      sort -u || true)"
+    unexpected="$(grep -vxF -f <(printf '%s\n' "${image_encoder_skips[@]}") \
+      <<<"${skipped}" || true)"
+    if [[ -n "${unexpected}" ]]; then
+      echo "the image encoder tests skipped: ${unexpected//$'\n'/ }" >&2
       exit 1
     fi
   fi
