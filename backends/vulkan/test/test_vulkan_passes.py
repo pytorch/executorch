@@ -984,6 +984,47 @@ class TestVulkanPasses(unittest.TestCase):
             0,
         )
 
+    def test_fusable_batch_norm_partitioning(self):
+        # A batch norm on a non-4d input has no kernel; it is delegated only when
+        # FuseBatchNormPass folds it into the conv1d or linear before it.
+        from executorch.backends.vulkan.partitioner.vulkan_partitioner import (
+            VulkanPartitioner,
+        )
+        from executorch.exir import to_edge_transform_and_lower
+
+        def cpu_batch_norms(model, inputs):
+            program = torch.export.export(model.eval(), inputs, strict=True)
+            edge = to_edge_transform_and_lower(
+                program,
+                partitioner=[VulkanPartitioner()],
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+            )
+            return sum(
+                "batch_norm" in str(n.target)
+                for n in edge.exported_program().graph.nodes
+            )
+
+        def with_stats(bn):
+            bn.running_mean.uniform_(-1, 1)
+            bn.running_var.uniform_(0.5, 2)
+            return bn
+
+        conv_bn = torch.nn.Sequential(
+            torch.nn.Conv1d(16, 16, 9, padding=4, groups=16),
+            with_stats(torch.nn.BatchNorm1d(16)),
+        )
+        linear_bn = torch.nn.Sequential(
+            torch.nn.Linear(32, 16), with_stats(torch.nn.BatchNorm1d(16))
+        )
+        self.assertEqual(cpu_batch_norms(conv_bn, (torch.randn(1, 16, 20),)), 0)
+        self.assertEqual(cpu_batch_norms(linear_bn, (torch.randn(4, 32),)), 0)
+        self.assertEqual(
+            cpu_batch_norms(
+                with_stats(torch.nn.BatchNorm1d(16)), (torch.randn(1, 16, 20),)
+            ),
+            1,
+        )
+
     def test_fuse_torchao_quantized_embedding(self):
         """A torchao-dialect 4-bit weight-only quantized embedding
         (torchao.dequantize_affine -> aten.embedding) should fuse into a single

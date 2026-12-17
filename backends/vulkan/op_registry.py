@@ -13,6 +13,7 @@ from typing import AbstractSet, Any, Callable, Dict, List, Optional, Tuple, Unio
 import executorch.backends.vulkan.custom_ops_lib  # noqa
 import executorch.backends.vulkan.utils as utils
 import torch
+from executorch.backends.transforms.addmm_mm_to_linear import addmm_can_be_linear
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 
@@ -2062,6 +2063,56 @@ def _check_batch_norm_is_4d(node: torch.fx.Node) -> bool:
     return val is not None and val.dim() == 4
 
 
+def _is_batch_norm_fusable(
+    node: torch.fx.Node, constant_nodes: AbstractSet[torch.fx.Node]
+) -> bool:
+    """Whether vulkan_preprocess's FuseBatchNormPass folds this batch norm into the
+    convolution or linear before it, mirroring FuseBatchNormPass.can_fuse()."""
+    producer = node.args[0]
+    if not isinstance(producer, torch.fx.Node) or len(producer.users) != 1:
+        return False
+    if producer.target == exir_ops.edge.aten.convolution.default:
+        conv_input = producer.args[0]
+        rank_ok = (
+            isinstance(conv_input, torch.fx.Node)
+            and "val" in conv_input.meta
+            and conv_input.meta["val"].dim() in (3, 4)
+        )
+        weight = producer.args[1]
+    elif producer.target == exir_ops.edge.aten.linear.default:
+        rank_ok = "val" in producer.meta and producer.meta["val"].dim() == 2
+        weight = producer.args[1]
+    elif producer.target == exir_ops.edge.aten.addmm.default and addmm_can_be_linear(
+        producer
+    ):
+        # AddmmToLinearTransform runs before FuseBatchNormPass in vulkan_preprocess.
+        rank_ok = producer.meta["val"].dim() == 2
+        weight = producer.args[2].args[0]
+    else:
+        return False
+    return (
+        rank_ok
+        and all(
+            isinstance(arg, torch.fx.Node) and arg in constant_nodes
+            for arg in (weight, node.args[1])
+        )
+        and all(
+            user.target == operator.getitem and user.args[1] == 0
+            for user in node.users
+        )
+    )
+
+
+def _check_batch_norm_is_supported(
+    node: torch.fx.Node, constant_nodes: AbstractSet[torch.fx.Node]
+) -> bool:
+    """The batch norm kernel takes a 4d input. On any other rank (after a conv1d
+    or a linear) the batch norm is only supported when it is fused away."""
+    return _check_batch_norm_is_4d(node) or _is_batch_norm_fusable(
+        node, constant_nodes
+    )
+
+
 @update_features(exir_ops.edge.aten._native_batch_norm_legit_no_training.default)
 def register_native_batch_norm_legit_no_training():
     return OpFeatures(
@@ -2069,7 +2120,7 @@ def register_native_batch_norm_legit_no_training():
         inputs_dtypes=utils.FP_T,
         supports_prepacking=True,
         supports_resize=True,
-        are_node_inputs_supported_fn=_check_batch_norm_is_4d,
+        are_node_inputs_supported_with_constants_fn=_check_batch_norm_is_supported,
     )
 
 
