@@ -16,11 +16,13 @@ method that needs a fallback kernel ExecuTorch's CUDA shims do not provide
 layers of window 2048 per global layer) with the swap on in its strict mode
 through ``export_cuda_batching``, in a spawned process of its own as a real
 export runs, and checks that the export writes its program and that every
-attention layer of the dynamic prefill swapped, in programs of one sequence:
-BF16 KV, q4_gs32_zpf16 KV and NVFP4 KV (the global layer over
-``triton::kv_scratch``'s BF16 scratch), NVFP4 also past the rows the compile
-autotunes over. They need an SM120 GPU and Helion with the plan; each export
-takes a few minutes.
+attention layer of the dynamic prefill swapped: BF16 KV over one sequence and
+16 (muse-inference's configuration), 16 sequences over q4_gs32_zpf16 KV (the
+global layer keeps ``sdpa_varlen``, by design), one sequence over q4_gs32_zpf16
+KV (the global layer over ``triton::kv_scratch``'s BF16 scratch), and NVFP4 KV
+over one sequence (the global layer over the BF16 scratch) and 16 (the global
+layer on the plan's NVFP4 mode). They need an SM120
+GPU and Helion with the plan; each export takes a few minutes.
 """
 
 import dataclasses
@@ -83,7 +85,7 @@ def _sm120_with_helion() -> bool:
         and torch.version.hip is None
         and torch.cuda.get_device_capability() == (12, 0)
         and importlib.util.find_spec("helion") is not None
-        and helion_attention_swap.missing_helion_plan() is None
+        and helion_attention_swap.missing_helion_plan(segmented=True) is None
     )
 
 
@@ -158,6 +160,14 @@ class HelionAttentionAotiExportTest(unittest.TestCase):
             kind: int(n) for kind, n in (part.split("=") for part in line.split(", "))
         }
 
+    def test_bf16_kv_of_16_sequences(self) -> None:
+        self.assertEqual(self._export(16, "bf16"), {"global": 1, "sliding": 3})
+
+    def test_q4_kv_of_16_sequences(self) -> None:
+        # the sliding layers keep BF16 storage; the global layer's q4 storage
+        # keeps sdpa_varlen, by design (kv_scratch decodes one sequence)
+        self.assertEqual(self._export(16, "q4_gs32_zpf16"), {"sliding": 3})
+
     def test_bf16_kv_of_one_sequence(self) -> None:
         self.assertEqual(self._export(1, "bf16"), {"global": 1, "sliding": 3})
 
@@ -183,6 +193,18 @@ class HelionAttentionAotiExportTest(unittest.TestCase):
         self.assertEqual(
             self._export(1, "nvfp4", max_seq_len=2 * AUTOTUNE_MAX_KV_LEN),
             {"global_nvfp4": 1, "sliding": 3},
+        )
+
+    @unittest.skipUnless(
+        _sm120_with_helion() and helion_attention_swap.missing_nvfp4_plan() is None,
+        "needs Helion's NVFP4-KV attention plan",
+    )
+    def test_nvfp4_kv_of_16_sequences(self) -> None:
+        # the global layer on the plan's NVFP4 mode; the sliding layers keep BF16
+        # storage
+        self.assertEqual(
+            self._export(16, "nvfp4"),
+            {"global_nvfp4_fused": 1, "sliding": 3},
         )
 
 

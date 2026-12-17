@@ -666,7 +666,9 @@ jobs:
           # The CPU fixture substitutes the kernel source when Helion is absent.
           # Here the swap-plan tests must read the real source without skips.
           set +e
-          python -m pytest examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py -v -rs -o "addopts=" \
+          # Also check the NVFP4 varlen plan against the pinned Helion wheel.
+          python -m pytest examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py \
+            backends/cuda/tests/helion_cute/test_nvfp4_kv_attention_source.py -v -rs -o "addopts=" \
             2>&1 | tee /tmp/helion_swap_plan_test.log
           helion_swap_plan_status=${PIPESTATUS[0]}
           set -e
