@@ -32,7 +32,7 @@ internal object NativeLoaderFacade {
   }
 
   @JvmStatic
-  fun loadLibrary(libraryName: String) {
-    DesktopNativeLoader.loadLibrary(libraryName)
+  fun loadExecuTorch() {
+    DesktopNativeLoader.loadLibrary("executorch")
   }
 }

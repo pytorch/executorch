@@ -109,12 +109,14 @@ target_compile_options(
 
 if(APPLE)
   target_link_options(
-    executorch_jni PRIVATE
+    executorch_jni
+    PRIVATE
     "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/exported_symbols.txt"
   )
 elseif(UNIX)
   target_link_options(
-    executorch_jni PRIVATE
+    executorch_jni
+    PRIVATE
     "LINKER:--version-script,${EXECUTORCH_ROOT}/extension/android/jni/version_script.txt"
   )
 endif()

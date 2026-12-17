@@ -250,7 +250,7 @@ private constructor(
 
   companion object {
     init {
-      NativeLoaderFacade.loadLibrary("executorch")
+      NativeLoaderFacade.loadExecuTorch()
     }
 
     /** Load mode for the module. Load the whole file as a buffer. */

@@ -16,7 +16,7 @@ class ExecuTorchRuntime private constructor() {
 
   companion object {
     init {
-      NativeLoaderFacade.loadLibrary("executorch")
+      NativeLoaderFacade.loadExecuTorch()
     }
 
     private val sInstance = ExecuTorchRuntime()

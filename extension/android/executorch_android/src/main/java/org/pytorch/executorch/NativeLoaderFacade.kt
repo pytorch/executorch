@@ -14,10 +14,10 @@ import com.facebook.soloader.nativeloader.SystemDelegate
 /** Android native loading used by the shared core sources. */
 internal object NativeLoaderFacade {
   @JvmStatic
-  fun loadLibrary(libraryName: String) {
+  fun loadExecuTorch() {
     if (!NativeLoader.isInitialized()) {
       NativeLoader.init(SystemDelegate())
     }
-    NativeLoader.loadLibrary(libraryName)
+    NativeLoader.loadLibrary("executorch")
   }
 }
