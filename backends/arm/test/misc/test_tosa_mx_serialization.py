@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-import tosa_reference_model as reference_model  # type: ignore[import-untyped]
 import tosa_serializer as ts
 from executorch.backends.arm.ao_ext.mxfp import (
     _quantize_tosa_reference,
@@ -23,6 +22,7 @@ from executorch.backends.arm.process_node import (
     process_inputs_to_lifted_tensor_constants,
     process_inputs_to_parameters,
 )
+from executorch.backends.arm.test.runner_utils import run_tosa_reference_model
 from executorch.backends.arm.tosa.constant_pool import TosaSerializerWithConstantPool
 from executorch.backends.arm.tosa.dialect.real_impl import _numpy_to_torch_tensor
 from executorch.backends.arm.tosa.mapping import map_dtype, TosaArg, TosaSpecialDtype
@@ -128,13 +128,12 @@ class _Graph:
             )
             for value in self.inputs
         ]
-        outputs, status = reference_model.run(
+        outputs = run_tosa_reference_model(
             serializer.serialize(),
             inputs,
             verbosity="LOW",
             initialize_variable_tensor_from_numpy=True,
         )
-        assert status == reference_model.GraphStatus.TOSA_VALID
         expected = output.meta["val"]
         return _numpy_to_torch_tensor(outputs[0], expected.dtype, expected.shape)
 
