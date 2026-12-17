@@ -315,8 +315,8 @@ def export(
         logits = torch.zeros(8, VOCAB)
         programs["sample"] = torch.export.export(
             BatchSampler(),
-            (logits, torch.zeros(8, NUM_PARAMS)),
-            dynamic_shapes=({0: sample_rows}, {0: sample_rows}),
+            (logits, torch.zeros(8, NUM_PARAMS), torch.zeros(8, 2, **long)),
+            dynamic_shapes=({0: sample_rows}, {0: sample_rows}, {0: sample_rows}),
             strict=True,
         )
         programs["sample_argmax"] = torch.export.export(

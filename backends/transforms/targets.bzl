@@ -452,6 +452,7 @@ def define_common_targets():
         deps = [
             "//caffe2:torch",
             ":propagate_view_copy_permute_pass",
+            ":remove_permutes_around_elementwise_ops",
             "//executorch/exir:lib",
             "//executorch/exir/dialects:lib",
             "fbsource//third-party/pypi/pytest:pytest",
@@ -854,6 +855,7 @@ def define_common_targets():
             "@EXECUTORCH_CLIENTS",
         ],
         deps = [
+            ":canonicalize_view_copy_permute_pass",
             ":channels_last_layout",
             ":permute_pass_utils",
             "//caffe2:torch",
