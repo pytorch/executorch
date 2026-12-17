@@ -30,6 +30,10 @@ from executorch.backends.cuda.passes.lower_offgraph_kv import (
     ring_attention_mask,
     ring_physical_capacity,
 )
+from executorch.backends.cuda.tests.offgraph_kv_test_utils import (
+    ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON,
+    rocm_torch_before,
+)
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -982,6 +986,10 @@ class OffGraphKVCellCompileTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         _skip_if_no_cuda()
 
+    @unittest.skipIf(
+        rocm_torch_before(torch.version.hip, torch.__version__, "2.15.0"),
+        ROCM_OFFGRAPH_AUTOTUNE_SKIP_REASON,
+    )
     def test_decode_and_prefill_from_two_tokens_lower(self) -> None:
         manifest = json.dumps(
             {
