@@ -510,6 +510,80 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
         for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
             self.assertTrue(torch.equal(out, ref))
 
+    def test_half_scaled_add_and_sub(self):
+        # Like eager's vectorized x86 kernel, the delegate rounds alpha to
+        # float16, computes a + alpha * b in float32 and rounds once. Eager's
+        # Arm kernel computes this in float16, so the expected values are
+        # computed here. In float16, 2 * 40000 alone is inf, but
+        # -65504 + 2 * 40000 = 14496. Adding 5 to 14496 gives 14504 in float16,
+        # so a sum left in float32 would show. bfloat16 has float32's range,
+        # so it rounds alpha * b to bfloat16 and then adds, as eager on Arm
+        # does. The export scripts' passes turn the sub into an in-place sub_,
+        # which must compute the same.
+        class ScaledAdd(nn.Module):
+            def forward(self, h, g, k, b):
+                return (
+                    torch.add(h, g, alpha=2) + 5 - 14496,
+                    torch.sub(-h, g, alpha=2),
+                    torch.add(k, k, alpha=0.1),
+                    torch.add(b, b, alpha=0.1),
+                )
+
+        def scaled(a, b, alpha):
+            alpha = torch.tensor(alpha, dtype=a.dtype).float()
+            return (a.float() + alpha * b.float()).to(a.dtype)
+
+        h = torch.full((64,), -65504.0, dtype=torch.float16)
+        g = torch.full((64,), 40000.0, dtype=torch.float16)
+        k = torch.linspace(-100, 100, 64, dtype=torch.float16)
+        b = torch.linspace(-100, 100, 64, dtype=torch.bfloat16)
+        expected = (
+            scaled(h, g, 2) + 5 - 14496,
+            scaled(-h, g, -2),
+            scaled(k, k, 0.1),
+            b + torch.tensor(0.1, dtype=torch.bfloat16) * b,
+        )
+        for passes in (None, get_default_passes()):
+            with self.subTest(default_passes=passes is not None):
+                program = to_edge_transform_and_lower(
+                    export(ScaledAdd(), (h, g, k, b), strict=False),
+                    transform_passes=passes,
+                    partitioner=[MLXPartitioner()],
+                    compile_config=EdgeCompileConfig(
+                        _check_ir_validity=False, _skip_dim_order=True
+                    ),
+                ).to_executorch()
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for out, ref in zip(
+                    method.execute([h, g, k, b]), expected, strict=True
+                ):
+                    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+        # A symbolic alpha stays on MLX, lifted in float16 as before, which
+        # rounds 2049 to 2048. 1 + 2048 rounds to 2048 too.
+        class SymAlpha(nn.Module):
+            def forward(self, h, x):
+                return torch.add(h, h, alpha=x.shape[0])
+
+        model, h = SymAlpha(), torch.ones(4, dtype=torch.float16)
+        ep = export(
+            model,
+            (h, torch.zeros(3)),
+            dynamic_shapes={"h": None, "x": {0: Dim("n", min=2, max=4096)}},
+            strict=False,
+        )
+        program = to_edge_transform_and_lower(
+            ep, partitioner=[MLXPartitioner()]
+        ).to_executorch()
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        x = torch.zeros(2049)
+        expected = torch.full_like(h, 2048)
+        self.assertTrue(torch.equal(method.execute([h, x])[0], expected))
+
     def test_float64_default_dtype_compares_a_fractional_scalar_exactly(self):
         # Eager compares in float64 here. The CPU kernel compares in float32,
         # which rounds 0.99999999 to 1 and 16777216.25 to 16777216. A negative
