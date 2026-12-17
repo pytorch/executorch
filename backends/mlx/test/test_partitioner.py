@@ -543,6 +543,43 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
         for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
             self.assertTrue(torch.equal(out, ref))
 
+    def test_int_tensor_and_scalar_under_a_half_default(self):
+        # Eager rounds the int input to the default dtype first: 257 is 256 in
+        # bfloat16, so 257 * 0.1 gives 25.625, and 65536 is inf in float16.
+        # Dividing by the int 3 gives a float too. The IR checks reject this
+        # graph, so turn them off, as the MLX export scripts do.
+        class MulDiv(nn.Module):
+            def forward(self, i):
+                return (
+                    torch.ops.aten.mul.Scalar(i, 0.1),
+                    torch.ops.aten.div.Scalar(i, 0.1),
+                    torch.ops.aten.div.Scalar(i, 3),
+                )
+
+        model = MulDiv()
+        default = torch.get_default_dtype()
+        for dtype, i in (
+            (torch.bfloat16, torch.tensor([257, 70001, -3])),
+            (torch.float16, torch.tensor([65536, 2049, -3])),
+        ):
+            with self.subTest(dtype=dtype):
+                torch.set_default_dtype(dtype)
+                try:
+                    program = to_edge_transform_and_lower(
+                        export(model, (i,), strict=False),
+                        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+                        partitioner=[MLXPartitioner()],
+                    ).to_executorch()
+                    refs = model(i)
+                finally:
+                    torch.set_default_dtype(default)
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for out, ref in zip(method.execute([i]), refs, strict=True):
+                    self.assertTrue(torch.equal(out, ref))
+
     def test_half_scaled_add_and_sub(self):
         # Like eager's vectorized x86 kernel, the delegate rounds alpha to
         # float16, computes a + alpha * b in float32 and rounds once. Eager's
