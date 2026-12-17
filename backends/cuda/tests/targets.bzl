@@ -366,6 +366,20 @@ def define_common_targets(is_fbcode = False):
         ],
     )
 
+    # The bounded off-graph KV autotune storage on torch.cond branch inputs, over
+    # hand-built Inductor graphs (CPU only).
+    python_unittest(
+        name = "test_offgraph_kv_branch_storage",
+        srcs = [
+            "test_offgraph_kv_branch_storage.py",
+        ],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/cuda:cuda_backend",
+            "//executorch/backends/cuda:triton_kernels",
+        ],
+    )
+
     python_unittest_remote_gpu(
         name = "test_autotune_inputs",
         srcs = [
