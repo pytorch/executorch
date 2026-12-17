@@ -8,9 +8,8 @@
 
 The target accepts GGUF, MLX-affine, or TorchAO 8da4w or NVFP4 PTQ weights;
 NVFP4 PTQ targets export for CUDA with the off-graph KV cache in the sequence
-layout, text only. The draft accepts GGUF or MLX-affine weights and shares the
-target embeddings and output head. ``--mmproj`` adds vision to any other
-target.
+layout. The draft accepts GGUF or MLX-affine weights and shares the target
+embeddings and output head. ``--mmproj`` adds vision to any target.
 """
 
 from __future__ import annotations
@@ -275,12 +274,11 @@ def _check_nvfp4_target(
     backend: str,
     use_offgraph_kv_cache: bool,
     kv_layout: str,
-    vision: bool,
 ) -> None:
     """Refuse what a loaded CUDA target with NVFP4 weights cannot export with,
-    before anything is traced: the in-graph cache, the cell layout, a vision
-    encoder, and the FP32 prefill output policy, whose multi-row K/V and hidden
-    taps neither the off-graph KV cache nor the DFlash draft takes."""
+    before anything is traced: the in-graph cache, the cell layout, and the
+    FP32 prefill output policy, whose multi-row K/V and hidden taps neither
+    the off-graph KV cache nor the DFlash draft takes."""
     if backend != "cuda":
         return
     from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
@@ -291,11 +289,6 @@ def _check_nvfp4_target(
         raise ValueError(
             "NVFP4 DFlash targets require --use-offgraph-kv-cache and "
             "--kv-layout sequence"
-        )
-    if vision:
-        raise NotImplementedError(
-            "NVFP4 DFlash targets export the text decoder only (no --mmproj "
-            "vision encoder)"
         )
     # Read as backends/cuda/triton/kernels/nvfp4_output.py reads it.
     if os.environ.get("ET_CUDA_NVFP4_PREFILL_OUTPUT", "input") == "fp32":
@@ -351,8 +344,7 @@ def export_dflash(
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
     draft. TorchAO targets require BF16 activations and an off-graph KV cache;
     NVFP4 ones also the CUDA backend and the sequence ``kv_layout``.
-    Supplying ``mmproj`` adds the ordinary target vision encoder, except to a
-    target with NVFP4 weights, which exports the text decoder only.
+    Supplying ``mmproj`` adds the ordinary target vision encoder.
     ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache, BF16,
     q4_gs32_zpf16 or NVFP4 on its full-attention layers whatever its weights
     (see ``export_cuda_batching``); the draft keeps a BF16 cache. NVFP4
@@ -421,9 +413,7 @@ def export_dflash(
         use_offgraph_kv_cache,
     )
 
-    _check_nvfp4_target(
-        target_model, backend, use_offgraph_kv_cache, kv_layout, mmproj is not None
-    )
+    _check_nvfp4_target(target_model, backend, use_offgraph_kv_cache, kv_layout)
     if kv_cache_dtype == "nvfp4":
         _check_nvfp4_kv_columns(target_model)
     # All transformed target entry points cast through this shared contract.
@@ -1379,8 +1369,7 @@ def main() -> None:
         metavar="DIR",
         help="8da4w or NVFP4 target directory written by _quantize_ptq.py (model.pt "
         "and params.json). Requires BF16 activations and --use-offgraph-kv-cache; "
-        "NVFP4 also requires --backend cuda and --kv-layout sequence, and takes "
-        "no --mmproj.",
+        "NVFP4 also requires --backend cuda and --kv-layout sequence.",
     )
     draft_src = parser.add_mutually_exclusive_group(required=True)
     draft_src.add_argument(

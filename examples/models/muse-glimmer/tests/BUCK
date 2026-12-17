@@ -301,6 +301,7 @@ fbcode_target(
         "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
         "//executorch/extension/llm/export:nvfp4",
         "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/gguf:gguf",
         "fbsource//third-party/pypi/safetensors:safetensors",
     ],
 )

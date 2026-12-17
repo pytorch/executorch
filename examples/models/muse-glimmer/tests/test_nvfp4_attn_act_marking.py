@@ -469,19 +469,18 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
             load.assert_not_called()
             read.assert_not_called()
 
-    def test_nvfp4_target_refuses_vision(self):
+    def test_nvfp4_target_loads_the_vision_encoder(self):
         from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
 
         reached = RuntimeError("the vision encoder loads")
         with mock.patch.object(
             checkpoint_loader, "load_mmproj_vision_model", side_effect=reached
         ):
-            with self.assertRaisesRegex(NotImplementedError, "text decoder only"):
-                self.export(*tiny_dflash(make_weight), mmproj="mmproj.gguf")
-            with self.assertRaisesRegex(RuntimeError, "vision encoder loads"):
-                self.export(*tiny_dflash(), mmproj="mmproj.gguf")
+            for weight in (make_weight, None):
+                with self.assertRaisesRegex(RuntimeError, "vision encoder loads"):
+                    self.export(*tiny_dflash(weight), mmproj="mmproj.gguf")
 
-    def test_cli_refuses_vision_for_an_nvfp4_gguf_target(self):
+    def test_cli_loads_vision_for_an_nvfp4_gguf_target(self):
         from executorch.examples.models.muse_glimmer.export import export_dflash
         from executorch.examples.models.muse_glimmer.loaders import (
             checkpoint_loader,
@@ -503,11 +502,15 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
                 dflash_loader, "read_dflash_gguf_config", return_value=draft.config
             ),
             mock.patch.object(dflash_loader, "load_dflash_gguf", return_value=loaded),
-            mock.patch.object(checkpoint_loader, "load_mmproj_vision_model") as vision,
-            self.assertRaisesRegex(NotImplementedError, "text decoder only"),
+            mock.patch.object(
+                checkpoint_loader,
+                "load_mmproj_vision_model",
+                side_effect=RuntimeError("the vision encoder loads"),
+            ) as vision,
+            self.assertRaisesRegex(RuntimeError, "vision encoder loads"),
         ):
             export_dflash.main()
-        vision.assert_not_called()
+        self.assertEqual(vision.call_args.args[0], "mmproj.gguf")
 
     def test_nvfp4_target_refuses_the_fp32_prefill_output_policy(self):
         with mock.patch.dict(os.environ, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}):

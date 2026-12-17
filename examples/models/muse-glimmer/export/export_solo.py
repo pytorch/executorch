@@ -1380,8 +1380,8 @@ def main() -> None:
         help="8da4w or NVFP4 directory as written by _quantize_ptq.py (model.pt "
         "and params.json). Requires BF16 activations. 8da4w requires "
         "--use-offgraph-kv-cache; NVFP4 requires --backend cuda, takes the "
-        "in-graph or the off-graph KV cache and exports the text decoder only "
-        "(no --mmproj).",
+        "in-graph or the off-graph KV cache, and --mmproj needs the off-graph "
+        "cache.",
     )
     src.add_argument(
         "--gguf",

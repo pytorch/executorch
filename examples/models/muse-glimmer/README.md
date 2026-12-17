@@ -276,7 +276,7 @@ This includes the vision encoder and writes its position-embedding data alongsid
 the model. The resulting export can serve both text-only and image requests;
 a separate text-only export is not required.
 
-On CUDA, a TorchAO 8da4w checkpoint can also be used with `--mmproj`:
+On CUDA, a TorchAO 8da4w or NVFP4 checkpoint can also be used with `--mmproj`:
 use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`
 instead of `--target-gguf` for DFlash export. Keep `--use-offgraph-kv-cache`
 and BF16 activations. The existing projector and host image preprocessing
