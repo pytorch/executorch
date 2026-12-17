@@ -137,6 +137,9 @@ def parse_compile_spec(  # noqa: C901
         if spec.key == "skip_memory_planning":
             options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
 
+        if spec.key == "skip_decode_activation_qparams":
+            options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
+
         if spec.key == "alias_buffer_mutations":
             options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
 
@@ -199,7 +202,12 @@ class VulkanBackend(BackendDetails):
                 FuseBatchNormPass(program),
                 AddmmToLinearTransform(),
                 InsertDtypePromotionPass(),
-                FusePatternsPass(compile_options.get("skip_fusion_patterns", ())),
+                FusePatternsPass(
+                    skip_patterns=compile_options.get("skip_fusion_patterns", ()),
+                    skip_decode_activation_qparams=compile_options.get(
+                        "skip_decode_activation_qparams", False
+                    ),
+                ),
                 Conv1dAsConv2dPass(),
                 # Fuses activations into the convolutions FusePatternsPass left
                 # unfused, such as conv1d.
