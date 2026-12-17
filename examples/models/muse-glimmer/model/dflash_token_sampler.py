@@ -10,9 +10,11 @@ The CUDA methods sample draft proposals and verify them against the target.
 For sampled requests without top-k or top-p, DFlash2 drafts, verification and
 target rows share Gumbel noise keyed by seed, position and token, and a
 proposal is accepted when it equals the target's Gumbel-max sample. Requests with top-k
-or top-p are verified by rejection sampling, which uses the filtering and
-inverse-CDF rules in ``runtime/engine/sampling.h``. The DFlash2 sampler walks
-conditional scores in predecessor order, as in
+or top-p are verified by rejection sampling, which uses the filtering rules in
+``runtime/engine/sampling.h``. ``categorical_sample`` keeps an inclusive
+inverse-CDF draw on the unscaled coin, so it can differ from the C++ draw when
+the coin is 0, lands on a CDF step or exceeds the kept mass. The DFlash2
+sampler walks conditional scores in predecessor order, as in
 ``runtime/engine/dflash2_sampling.h``.
 """
 
