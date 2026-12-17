@@ -102,7 +102,7 @@ bool ThreadPool::_unsafe_reset_threadpool(uint32_t new_thread_count) {
     ET_LOG(
         Info,
         "Methods loaded before this reset keep the old threadpool of %zu threads until they are destroyed.",
-        thread_count_);
+        get_thread_count());
   }
   threadpool_ = create_pthreadpool(new_thread_count);
   thread_count_ =
