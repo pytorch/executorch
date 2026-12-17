@@ -630,14 +630,19 @@ jobs:
             exit 1
           fi
 
-          # Helion kernels for backends/cuda/tests/test_lower_helion.py.
-          # Helion does not depend on torch, so this keeps the pinned torch
-          # nightly. 1.6.0 does not import on Python 3.11 (a dataclass with a
-          # mappingproxy default). The probe covers the private modules the
-          # pass reads outside the test's skip guard, so a renamed module is a
-          # collection error, not a skip.
-          pip install "helion==1.5.2"
-          python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel"
+          # Helion kernels for backends/cuda/tests/test_lower_helion.py, at the
+          # Helion release lower_helion's _MIN_HELION_VERSION names: the oldest
+          # Helion the pass takes and the one it is tested at, with the
+          # ahead-of-time C export the pass lowers CuTe calls through (it imports
+          # on this job's Python 3.11). --no-deps keeps the pinned torch nightly;
+          # Helion's own requirements come after it. The probe covers the private
+          # modules the pass reads outside the test's skip guard and the C
+          # export, so a renamed module is a collection error, not a skip.
+          pip install --no-deps "helion==1.6.4"
+          # Helion's own requirements, from its installed metadata
+          python -c "import importlib.metadata as m; print('\n'.join(r for r in m.requires('helion') or [] if 'extra ==' not in r))" > /tmp/helion_requirements.txt
+          pip install -r /tmp/helion_requirements.txt
+          python -c "import helion._compiler._dynamo.higher_order_ops, helion._compiler._dynamo.variables, helion.runtime.kernel, helion.experimental.cute_export"
 
           # With Helion installed on this job's runner, the only skips left in
           # the lowering tests are a missing GPU or CUDA toolkit (the SM80 padded case is
@@ -655,6 +660,22 @@ jobs:
           fi
           if grep -qE "[0-9]+ skipped" /tmp/lower_helion_test.log; then
             echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend, a visible GPU or a CUDA toolkit is missing"
+            exit 1
+          fi
+
+          # The CPU fixture substitutes the kernel source when Helion is absent.
+          # Here the swap-plan tests must read the real source without skips.
+          set +e
+          python -m pytest examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py -v -rs -o "addopts=" \
+            2>&1 | tee /tmp/helion_swap_plan_test.log
+          helion_swap_plan_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${helion_swap_plan_status}" -ne 0 ]; then
+            echo "::error::a Helion attention swap-plan test failed"
+            exit "${helion_swap_plan_status}"
+          fi
+          if grep -qE "[0-9]+ skipped" /tmp/helion_swap_plan_test.log; then
+            echo "::error::a Helion attention swap-plan test skipped in the CUDA job, which means Helion or Triton is missing"
             exit 1
           fi
         fi
@@ -720,7 +741,9 @@ jobs:
       id-token: write
       contents: read
     with:
-      timeout: 120
+      # test_cuda_pipeline.py's tiny-model exports take about 10 minutes on
+      # an H100.
+      timeout: 150
       runner: mt-l-x86aavx2-11-41-a10g
       gpu-arch-type: cuda
       gpu-arch-version: "13.2"
@@ -756,10 +779,12 @@ jobs:
 
         # Export serving-compatible synthetic artifacts for the native vision test.
         export ET_MUSE_8DA4W_VISION_DIR="${RUNNER_TEMP:-/tmp}/muse_glimmer_8da4w_vision"
-        # The batching export on a tiny model, and the CLI's backend dispatch.
+        # The batching export on a tiny model, the CLI's backend dispatch, the
+        # NVFP4 MLP, loader and activation-dtype marking, and the tiny-model
+        # CUDA pipeline (inference, chunked prefill, export).
         pip install gguf
         export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
-        for kv_dtype in bf16 q4_gs32_zpf16; do
+        for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
           python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
             --probe "${BATCHING_BIN_DIR}/muse_glimmer_runtime_kv_probe" \
             --output-dir "${ET_KV_COLUMNS_TINY_DIR}" --kv-cache-dtype "${kv_dtype}"
@@ -771,9 +796,14 @@ jobs:
           examples/models/muse-glimmer/tests/test_cuda_dflash_packed.py \
           examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wVisionTest \
           examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wValidationTest \
+          examples/models/muse-glimmer/tests/test_torchao_8da4w_cuda.py::Cuda8da4wExportTest::test_dflash_draft_export \
           examples/models/muse-glimmer/tests/test_dflash2.py::DFlash2CheckpointTest::test_unsupported_export_rejects_before_loading_weights \
           examples/models/muse-glimmer/tests/test_dflash_token_sampler.py \
-          examples/models/muse-glimmer/tests/test_checkpoint_context.py
+          examples/models/muse-glimmer/tests/test_checkpoint_context.py \
+          examples/models/muse-glimmer/tests/test_nvfp4_mlp.py \
+          examples/models/muse-glimmer/tests/test_nvfp4_loader.py \
+          examples/models/muse-glimmer/tests/test_nvfp4_attn_act_marking.py \
+          examples/models/muse-glimmer/tests/test_cuda_pipeline.py
 
         # The on-device sampler: eager, under torch.compile, and exported and
         # compiled with AOTInductor under the CUDA backend's compile options.

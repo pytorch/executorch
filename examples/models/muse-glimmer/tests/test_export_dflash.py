@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 from unittest import TestCase
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -52,6 +55,130 @@ class DFlashExportOptionsTest(TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported DFlash backend: cpu"):
             export_dflash.validate_dflash_export_options("cpu")
 
+    def test_offgraph_context_follows_export_solo(self) -> None:
+        # --max-seq-len for every CUDA target, native context for MLX.
+        loaders = "executorch.examples.models.muse_glimmer.loaders.checkpoint_loader."
+        for backend, max_seq_len in (("cuda", 4096), ("mlx", None)):
+            for source, loader in (
+                ("gguf", "load_gguf_model"),
+                ("torchao", "load_torchao_model"),
+            ):
+                with self.subTest(backend=backend, source=source), patch(
+                    loaders + loader
+                ) as load:
+                    export_dflash._load_target(
+                        "ckpt" if source == "gguf" else None,
+                        None,
+                        "ckpt" if source == "torchao" else None,
+                        backend,
+                        torch.bfloat16,
+                        4096,
+                        True,
+                    )
+                    self.assertEqual(load.call_args.kwargs["max_seq_len"], max_seq_len)
+                    self.assertTrue(load.call_args.kwargs["defer_runtime_buffers"])
+
+    def test_kv_cache_dtype_requires_the_cuda_offgraph_sequence_layout(self) -> None:
+        for backend, offgraph, kv_layout in (
+            ("mlx", True, "sequence"),
+            ("cuda", False, "sequence"),
+            ("cuda", True, "cell"),
+        ):
+            with self.subTest(backend=backend, offgraph=offgraph, kv_layout=kv_layout):
+                with self.assertRaisesRegex(ValueError, "CUDA off-graph KV cache"):
+                    export_dflash.export_dflash(
+                        "unused",
+                        target_gguf="target.gguf",
+                        draft_gguf="draft.gguf",
+                        backend=backend,
+                        use_offgraph_kv_cache=offgraph,
+                        kv_layout=kv_layout,
+                        kv_cache_dtype="q4_gs32_zpf16",
+                    )
+
+    def test_helion_attention_reaches_the_cuda_batching_export(self) -> None:
+        loaders = "executorch.examples.models.muse_glimmer.loaders.dflash_loader."
+        with (
+            patch.object(export_dflash, "validate_dflash_export_options"),
+            patch.object(
+                export_dflash,
+                "_load_target",
+                return_value=(MagicMock(), MagicMock(max_seq_len=4096)),
+            ),
+            patch(loaders + "read_dflash_gguf_config"),
+            patch(loaders + "load_dflash_gguf", return_value=(MagicMock(), None)),
+            patch(
+                "executorch.examples.models.muse_glimmer.export.export_solo."
+                "export_cuda_batching"
+            ) as export,
+        ):
+            export_dflash.export_dflash(
+                "unused",
+                target_gguf="target.gguf",
+                draft_gguf="draft.gguf",
+                backend="cuda",
+                use_offgraph_kv_cache=True,
+                kv_layout="sequence",
+                max_kv_seqs=1,
+                helion_attention=True,
+            )
+        self.assertIs(export.call_args.kwargs["helion_attention"], True)
+        # without the off-graph KV cache there is nothing to swap
+        with self.assertRaisesRegex(ValueError, "CUDA off-graph KV cache"):
+            export_dflash.export_dflash(
+                "unused",
+                target_gguf="target.gguf",
+                draft_gguf="draft.gguf",
+                backend="cuda",
+                helion_attention=True,
+            )
+
+    def test_cli_passes_helion_attention(self) -> None:
+        argv = [
+            "export_dflash",
+            "--target-gguf",
+            "target.gguf",
+            "--draft-gguf",
+            "draft.gguf",
+            "--backend",
+            "cuda",
+            "--use-offgraph-kv-cache",
+            "--kv-layout",
+            "sequence",
+            "--max-kv-seqs",
+            "1",
+            "--helion-attention",
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("torch.cuda.is_available", return_value=True),
+            patch.object(export_dflash, "export_dflash") as export,
+        ):
+            export_dflash.main()
+        self.assertIs(export.call_args.kwargs["helion_attention"], True)
+
+    def test_cli_rejects_q4_kv_cache_outside_the_sequence_layout(self) -> None:
+        argv = [
+            "export_dflash",
+            "--target-gguf",
+            "target.gguf",
+            "--draft-gguf",
+            "draft.gguf",
+            "--backend",
+            "cuda",
+            "--use-offgraph-kv-cache",
+            "--kv-cache-dtype",
+            "q4_gs32_zpf16",
+        ]
+        stderr = io.StringIO()
+        with (
+            patch("sys.argv", argv),
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit),
+        ):
+            export_dflash.main()
+        self.assertIn("requires --kv-layout sequence", stderr.getvalue())
+
     def test_cuda_speculative_chain_is_device_resident(self) -> None:
         configs = export_dflash._cuda_propagate_device_config()
         for method in (
@@ -68,6 +195,24 @@ class DFlashExportOptionsTest(TestCase):
             with self.subTest(method=method):
                 self.assertFalse(configs[method].skip_h2d_for_method_inputs)
                 self.assertTrue(configs[method].skip_d2h_for_method_outputs)
+
+    def test_cuda_packed_drafts_read_device_inputs(self) -> None:
+        from executorch.examples.models.muse_glimmer.export.export_solo import (
+            device_residency,
+        )
+
+        drafts = ("draft_forward", "draft_forward_1")
+        configs = device_residency(
+            ("forward_1", *drafts), True, ("dflash_verify",), device_inputs=drafts
+        )
+        for method in drafts:
+            with self.subTest(method=method):
+                self.assertTrue(configs[method].skip_h2d_for_method_inputs)
+                self.assertTrue(configs[method].skip_d2h_for_method_outputs)
+        self.assertFalse(configs["forward_1"].skip_h2d_for_method_inputs)
+        self.assertTrue(configs["dflash_verify"].skip_h2d_for_method_inputs)
+        host = device_residency(drafts, False, device_inputs=drafts)
+        self.assertFalse(host["draft_forward"].skip_h2d_for_method_inputs)
 
     def test_cuda_sampler_methods_accept_any_proposal_count(self) -> None:
         scalars = (torch.tensor([0.0]), torch.tensor([0]), torch.tensor([1.0]))

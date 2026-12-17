@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 import torch
 from executorch.backends.cuda.triton.kernels import triton_mutation_cache
+from executorch.backends.cuda.triton.kernels.nvfp4_kv import nvfp4_kv_store
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     kv_format_id,
     kv_format_spec,
@@ -25,8 +27,10 @@ from executorch.backends.cuda.triton.kernels.sdpa import sdpa  # noqa: F401
 from executorch.backends.cuda.triton.kernels.sdpa_varlen import (  # noqa: F401
     sdpa_varlen,
 )
+from executorch.backends.cuda.triton.kernels.seq_info import SEQ_INFO_WIDTH
 from executorch.backends.transforms.utils import create_constant_placeholder
 from executorch.exir.dialects._ops import ops as exir_ops
+from torch._guards import detect_fake_mode
 from torch.export import ExportedProgram
 from torch.export.graph_signature import InputKind
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -56,10 +60,10 @@ OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 # Layouts whose step packs tokens of several sequences on one axis.
 PACKED_LAYOUTS = ("cell", "batched-sequence")
 
-# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 packed rows (quant_kv.py),
-# which only the batched-sequence layout writes and reads. Each layer names its
-# own (the manifest's kv_dtype is the default). The pass only declares the
-# storage; the exporter publishes
+# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 (quant_kv.py) or NVFP4
+# (nvfp4_kv.py) packed rows, which only the batched-sequence layout writes and
+# reads. Each layer names its own (the manifest's kv_dtype is the default). The
+# pass only declares the storage; the exporter publishes
 # write_offgraph_kv_formats(offgraph_kv_layer_dtypes(manifest))
 # (extension/llm/export/model_metadata.py) so the runtime allocates the same
 # rows.
@@ -165,6 +169,11 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
         if layer_dtype not in KV_DTYPES:
             raise ValueError(
                 f"invalid off-graph KV dtype {layer_dtype!r} for layer {layer_id}"
+            )
+        if layer_dtype == "nvfp4" and layout != "batched-sequence":
+            raise NotImplementedError(
+                f"off-graph nvfp4 storage (layer {layer_id}) is implemented only "
+                f"for the batched-sequence layout, not {layout!r}"
             )
         if layer_dtype != "bf16" and layout != "batched-sequence":
             raise ValueError(
@@ -331,6 +340,57 @@ def cell_step(
     return out
 
 
+class PrefillAttention(NamedTuple):
+    """The attention call ``batched_sequence_step`` makes over a layer's
+    storage, as plain values: what a prefill-attention emitter
+    (``LowerOffGraphKVPass``'s ``prefill_attention``) decides from. The
+    storage views are ``[rows, columns, H, D]``; ``ring_rows`` is ``rows`` on
+    a ring layer, else 0."""
+
+    layer_id: int
+    scale: float
+    causal: bool
+    window: int
+    ring_rows: int
+    rows: int
+    columns: int
+    context_window: bool
+    symmetric_window: bool
+    kv_dtype: str
+
+
+# An emitter: ``(call, q, k, v, seq_info) -> out``, traced inside the
+# decomposition in place of ``sdpa_varlen_attention``.
+PrefillAttentionEmitter = Callable[
+    [PrefillAttention, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    torch.Tensor,
+]
+
+
+def sdpa_varlen_attention(
+    call: PrefillAttention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    seq_info: torch.Tensor,
+) -> torch.Tensor:
+    """The batched-sequence step's attention: ``triton::sdpa_varlen`` over the
+    storage views."""
+    return torch.ops.triton.sdpa_varlen(
+        q,
+        k,
+        v,
+        seq_info,
+        call.scale,
+        call.causal,
+        call.window,
+        call.ring_rows,
+        context_window=call.context_window,
+        symmetric_window=call.symmetric_window,
+        kv_format=kv_format_id(call.kv_dtype),
+    )
+
+
 def batched_sequence_step(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -351,6 +411,8 @@ def batched_sequence_step(
     symmetric_window: bool = False,
     kv_dtype: str = "bf16",
     k_norm_eps: float | None = None,
+    attention: PrefillAttentionEmitter | None = None,
+    layer_id: int = -1,
 ) -> torch.Tensor:
     """Write this step's K/V into each sequence's column, then attend.
 
@@ -369,9 +431,12 @@ def batched_sequence_step(
     DFlash. Ordinary attention uses each query's own past-window bound.
     ``kv_dtype`` (``KV_DTYPES``) is what the storage holds: a q4_gs32_zpf16 storage row
     is a token-head's packed bytes, which ``q4_gs32_zpf16_kv_store`` writes, applying
-    K's gainless RMS norm itself when given ``k_norm_eps``.
+    K's gainless RMS norm itself when given ``k_norm_eps``; an NVFP4 one those
+    ``nvfp4_kv_store`` writes.
     Five-field ``seq_info`` supplies the physical pitch for writes and attention
     in every storage format; ``columns`` remains the declared maximum.
+    ``attention`` (an emitter) computes the attention in place of
+    ``sdpa_varlen_attention``, given the call's facts (``layer_id``'s).
     """
     position = position.reshape(-1)
     seq_cols = seq_cols[: k.shape[2]]
@@ -387,6 +452,12 @@ def batched_sequence_step(
             seq_info[0, 4:],
             k_norm_eps,
         )
+    elif kv_dtype == "nvfp4":
+        if k_norm_eps is not None:
+            raise ValueError("this NVFP4 store does not apply K's RMS norm")
+        pitch = seq_info[0, 4].to(torch.int64)
+        slots = (position % rows) * pitch + seq_cols
+        nvfp4_kv_store(k, v, slots, k_storage, v_storage)
     else:
         if k_norm_eps is not None:
             raise ValueError("BF16 storage does not apply K's RMS norm")
@@ -395,18 +466,24 @@ def batched_sequence_step(
         _write(k_storage, slots, k)
         _write(v_storage, slots, v)
     heads, width = k_storage.shape[2], k_storage.shape[3]
-    out = torch.ops.triton.sdpa_varlen(
-        q,
-        k_storage.view(rows, columns, heads, width),
-        v_storage.view(rows, columns, heads, width),
-        seq_info,
+    call = PrefillAttention(
+        layer_id,
         scale,
         causal,
         window,
         rows if ring else 0,
-        context_window=context_window,
-        symmetric_window=symmetric_window,
-        kv_format=kv_format_id(kv_dtype),
+        rows,
+        columns,
+        context_window,
+        symmetric_window,
+        kv_dtype,
+    )
+    out = (attention or sdpa_varlen_attention)(
+        call,
+        q,
+        k_storage.view(rows, columns, heads, width),
+        v_storage.view(rows, columns, heads, width),
+        seq_info,
     )
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
@@ -425,6 +502,8 @@ def _batched_sequence_step_fn(
     symmetric_window: bool = False,
     kv_dtype: str = "bf16",
     prologue=None,
+    attention: PrefillAttentionEmitter | None = None,
+    layer_id: int = -1,
 ):
     def fn(q, k, v, position, k_storage, v_storage, seq_cols, seq_info):
         k, v, k_norm_eps = _store_operands(prologue, k, v)
@@ -448,6 +527,8 @@ def _batched_sequence_step_fn(
             symmetric_window,
             kv_dtype,
             k_norm_eps,
+            attention=attention,
+            layer_id=layer_id,
         )
 
     return fn
@@ -778,8 +859,16 @@ class CheckOffGraphKVStepWidthPass:
 class LowerOffGraphKVPass:
     requires_exported_program = True
 
-    def __init__(self, manifest: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        manifest: dict[str, Any],
+        prefill_attention: PrefillAttentionEmitter | None = None,
+    ) -> None:
+        """``prefill_attention``: the emitter of the batched-sequence layout's
+        attention calls (``batched_sequence_step``), or None for
+        ``sdpa_varlen``."""
         self._manifest = manifest
+        self._prefill_attention = prefill_attention
         self._masks: dict[tuple[str, int, int], Any] = {}
         self._cell_buffers: dict[str, Any] = {}
 
@@ -959,10 +1048,7 @@ class LowerOffGraphKVPass:
         seq_info = self._cell_buffer(
             exported_program,
             OFFGRAPH_KV_SEQ_INFO_FQN,
-            (
-                self._manifest["max_segments"],
-                5,
-            ),
+            (self._manifest["max_segments"], SEQ_INFO_WIDTH),
             torch.int32,
             device,
         )
@@ -988,6 +1074,8 @@ class LowerOffGraphKVPass:
             self._manifest.get("symmetric_window", False),
             layer["kv_dtype"],
             prologue,
+            self._prefill_attention,
+            node.args[4],
         )
         return fn, call_args, example_args
 
@@ -1030,14 +1118,19 @@ class LowerOffGraphKVPass:
         )
 
     @staticmethod
-    def _inline(graph, fn, example_args, call_args, before):
+    def _inline(graph, fn, example_args, call_args, before, fake_mode=False):
         """Trace ``fn`` and splice its body in ahead of ``before``.
 
         The decomposition is written once, as ordinary tensor code, and the
         tests import the very same functions -- so a test cannot agree with a
-        mask the pass does not actually emit.
+        mask the pass does not actually emit. With ``fake_mode`` it is traced
+        under its inputs' fake mode (a prefill-attention emitter's higher-order
+        ops dispatch only to a mode), and the subgraphs it traces (a
+        ``torch.cond``'s branches) become attributes of the graph's module.
         """
-        traced = make_fx(fn)(*example_args)
+        mode = detect_fake_mode(example_args) if fake_mode else None
+        with mode if mode is not None else contextlib.nullcontext():
+            traced = make_fx(fn)(*example_args)
         env = dict(
             zip(
                 [n for n in traced.graph.nodes if n.op == "placeholder"],
@@ -1051,6 +1144,16 @@ class LowerOffGraphKVPass:
                     continue
                 if traced_node.op == "output":
                     result = torch.fx.map_arg(traced_node.args[0], env.get)
+                    continue
+                if traced_node.op == "get_attr":
+                    owner = graph.owning_module
+                    name, index = traced_node.target, 0
+                    while hasattr(owner, name):
+                        index += 1
+                        name = f"{traced_node.target}_{index}"
+                    owner.register_module(name, getattr(traced, traced_node.target))
+                    env[traced_node] = graph.get_attr(name)
+                    env[traced_node].meta = dict(traced_node.meta)
                     continue
                 env[traced_node] = graph.node_copy(traced_node, lambda n: env[n])
         return result
@@ -1102,10 +1205,20 @@ class LowerOffGraphKVPass:
                     fn = torch.func.functionalize(fn, remove="mutations")
 
                 new_node = self._inline(
-                    graph_module.graph, fn, example_args, call_args, node
+                    graph_module.graph,
+                    fn,
+                    example_args,
+                    call_args,
+                    node,
+                    self._prefill_attention is not None,
                 )
                 new_node.meta = node.meta.copy()
                 node.replace_all_uses_with(new_node)
+                # The signature names the replacement where it named the call
+                # (a program output).
+                exported_program.graph_signature.replace_all_uses(
+                    node.name, new_node.name
+                )
                 graph_module.graph.erase_node(node)
                 modified = True
         if modified:

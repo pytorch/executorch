@@ -62,6 +62,21 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "nvfp4_tensor",
+    srcs = [
+        "nvfp4_tensor.py",
+    ],
+    visibility = [
+        "//executorch/...",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//pytorch/ao:torchao",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "quantize_op_dispatch",
     srcs = [
         "quantize_op_dispatch/__init__.py",
@@ -70,14 +85,17 @@ fbcode_target(
         "quantize_op_dispatch/int5_dispatch.py",
         "quantize_op_dispatch/int6_dispatch.py",
         "quantize_op_dispatch/int8_dispatch.py",
+        "quantize_op_dispatch/nvfp4_dispatch.py",
     ],
     visibility = [
         "//executorch/...",
     ],
     deps = [
+        ":autotune",
         ":coalesced_int4_tensor",
         ":dp4a_planar_int5_tensor",
         ":dp4a_planar_int6_tensor",
+        ":nvfp4_tensor",
         ":triton_kernels",
         "//caffe2:torch",
         "//pytorch/ao:torchao",
@@ -104,7 +122,9 @@ fbcode_target(
     name = "cuda_passes",
     srcs = [
         "passes/__init__.py",
+        "passes/inline_cond_scalar_constants.py",
         "passes/move_cond_predicate_to_cpu.py",
+        "passes/lower_nvfp4_kv.py",
         "passes/lower_offgraph_kv.py",
         "passes/remove_assert_async.py",
         "passes/replace_fused_sdpa.py",
@@ -153,6 +173,7 @@ fbcode_target(
     deps = [
         ":autotune",
         ":cuda_passes",
+        ":helion_attention_swap",
         ":lower_helion",
         ":triton_measured_routing",
         ":triton_replacement_pass",
@@ -164,6 +185,61 @@ fbcode_target(
         "//executorch/exir/backend:compile_spec_schema",
         "//executorch/exir/passes:replace_complex_with_real_pass",
         "//executorch/backends/aoti:aoti_backend",
+    ],
+)
+
+# The executorch.backends.cuda.helion package and its kernels subpackage.
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "helion_package",
+    srcs = [
+        "helion/__init__.py",
+        "helion/kernels/__init__.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+    ],
+)
+
+# The Helion sources of the attention plan. The attention swap imports them (and
+# Helion) by name, only when it swaps a call, so the CUDA backend depends on
+# neither; the targets that opt in to the swap (its tests, the Muse Glimmer
+# export) depend on this one.
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "helion_bf16_kv_attention",
+    srcs = [
+        "helion/kernels/bf16_kv_attention.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+        "//executorch/examples/models/muse-glimmer/...",
+    ],
+    deps = [
+        ":helion_package",
+        "//caffe2:torch",
+        "//helion:helion",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "helion_attention_swap",
+    typing = True,
+    srcs = [
+        "helion/helion_attention_swap.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+        "//executorch/examples/models/muse-glimmer/tests/...",
+    ],
+    deps = [
+        ":cuda_passes",
+        ":helion_package",
+        ":lower_helion",
+        ":triton_kernels",
+        "//caffe2:torch",
+        "fbsource//third-party/pypi/sympy:sympy",
     ],
 )
 
@@ -275,6 +351,12 @@ fbcode_target(
         "triton/kernels/int6_quantized_gemm.py",
         "triton/kernels/int8_act_quant.py",
         "triton/kernels/int8_quantized_gemm.py",
+        "triton/kernels/nvfp4_gated_gemm.py",
+        "triton/kernels/nvfp4_kv.py",
+        "triton/kernels/nvfp4_mxfp8.py",
+        "triton/kernels/nvfp4_output.py",
+        "triton/kernels/nvfp4_quantized_gemm.py",
+        "triton/kernels/nvfp4_tuning.py",
         "triton/kernels/int4_matmul.py",
         "triton/kernels/q4_zpf16_a8_gated_gemm.py",
         "triton/kernels/q4_zpf16_a8_prefill_gemm.py",
@@ -288,6 +370,7 @@ fbcode_target(
         "triton/kernels/quantized_gemm_utils.py",
         "triton/kernels/sdpa.py",
         "triton/kernels/sdpa_varlen.py",
+        "triton/kernels/seq_info.py",
         "triton/kernels/topk.py",
         "triton/kernels/tq4_sdpa.py",
         "triton/kernels/triton_mutation_cache.py",
@@ -301,6 +384,7 @@ fbcode_target(
         ":autotune",
         ":cpu_count",
         ":gguf_config",
+        ":nvfp4_tensor",
         ":triton_routing",
         "//caffe2:torch",
         "//executorch/exir/dialects:lib",

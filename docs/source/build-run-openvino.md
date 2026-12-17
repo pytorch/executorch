@@ -166,18 +166,17 @@ float32 as well as integer dtypes such as int32 and uint8.
 ## Copies
 
 OpenVINO turns a copy, such as `x.clone()`, into nothing, so a partition that returns
-a copy would return its input. The backend handles only these returned copies: a
-`clone()` or a full slice such as `x[:, :]` of a partition input or a constant, in
-the default dim order.
+a copy would return its input. The backend handles a returned `clone()` or full
+slice such as `x[:, :]` as follows.
 
 - A copy of a partition input (a real input, a buffer copied before the program
   changes it, or a value computed outside OpenVINO) runs on the CPU, outside
   OpenVINO.
+- A copy of a value computed in the partition stays in it.
 - A copy of a constant (a parameter, a buffer the program does not change, or a
   tensor attribute) stays in the partition, so the program stores the constant
   once. It stays only when:
   - nothing outside the partition reads the constant,
-  - no other output of the partition is a copy of the same constant,
   - its type is bool, uint8, int8, int16, int32, float16, bfloat16 or float32,
   - for a float copy, the precision is `f32`, the CPU default. On a GPU this
     needs `inference_precision` set to `f32`. The NPU does not accept `f32`, so
@@ -192,20 +191,16 @@ clone that runs on the CPU works only without a `memory_format` or with
 `torch.contiguous_format`. With `torch.preserve_format` it fails at run time,
 and with `torch.channels_last` it fails at export.
 
-Any other returned copy is not handled. It can come back with wrong values, or
-make ops in the partition that read it return wrong values, without an error.
-Examples are a copy made with `.to()`, a copy in another dim order such as
-`channels_last`, and a copy of a value computed inside the partition. A copy of
-a value that the partition also returns, such as `self.buf.clone()` after the
-program changes `self.buf`, fails to lower.
+Any other returned copy, such as one made with `.to()`, is not handled. It and
+the ops that read it can return wrong values, without an error.
 
 When a float32 constant holds a subnormal value, the CPU plugin turns its
 subnormal values and its negative zeros into zero. So a float32 copy that stays
 in the partition returns `[1e-40, -0.0, 1.0]` as `[0.0, 0.0, 1.0]`, and `x * b`
 reads such a constant `b` the same way.
 
-A whole program lowered with `to_backend` has no CPU part, so it gets none of
-the handling above. When it returns an input unchanged, in the default dim
+A whole program lowered with `to_backend` has no CPU part, so none of its copies
+run on the CPU. When it returns an input unchanged, in the default dim
 order, the backend copies it with OpenVINO's `Identity` on the CPU device. On an
 ARM CPU with float16 support, at `f16` or `bf16`, that copy of a float32 input
 is rounded, like the other float32 outputs. On every CPU, the copy of an int64
