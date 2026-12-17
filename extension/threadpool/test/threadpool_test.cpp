@@ -23,7 +23,6 @@
 #include <gtest/gtest.h>
 
 #if defined(__linux__) && !defined(__ANDROID__)
-#include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -183,8 +182,10 @@ bool exited_successfully(pid_t child) {
 // The handlers below are registered before the threadpool registers its own,
 // and lock a mutex across fork(), as an app can do to keep its own state whole.
 std::mutex app_mutex;
+std::atomic<bool> app_prepare_handler_ran{false};
 
 void lock_app_mutex() {
+  app_prepare_handler_ran = true;
   app_mutex.lock();
 }
 
@@ -220,11 +221,14 @@ void get_threadpool_in_child_handler() {
   if (child == 0) {
     ::executorch::extension::threadpool::ThreadPool* waited = nullptr;
     std::atomic<bool> locked{false};
+    // The first fork() set it.
+    app_prepare_handler_ran = false;
     std::thread waiter([&waited, &locked] {
       const std::lock_guard<std::mutex> lock{app_mutex};
       locked = true;
-      // Gives the fork below time to reach the fork handlers.
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      // A threadpool prepare handler would run before the app's.
+      while (!app_prepare_handler_ran) {
+      }
       waited = ::executorch::extension::threadpool::get_threadpool();
     });
     while (!locked) {
@@ -645,8 +649,10 @@ TEST(ThreadPoolTest, ForkedChildThreadsShareOneNewThreadpool) {
   ASSERT_TRUE(threadpool->_unsafe_reset_threadpool(32));
   // Forks only once every thread of the pool runs, for the reason in
   // fork_twice_with_handlers_that_get_threadpool(). No thread can finish its
-  // task before all have started, so none runs a second one.
+  // task before all have started, so none runs a second one. The alarm ends
+  // the test if a thread never starts, since the reset returns true then too.
   std::atomic<size_t> started{0};
+  alarm(10);
   threadpool->run(
       [&started](size_t) {
         ++started;
@@ -655,6 +661,7 @@ TEST(ThreadPoolTest, ForkedChildThreadsShareOneNewThreadpool) {
         }
       },
       32);
+  alarm(0);
   for (int i = 0; i < 20; ++i) {
     const pid_t child = fork();
     ASSERT_NE(child, -1);
@@ -746,7 +753,7 @@ TEST(ThreadPoolTest, ForkWhileForkedChildReplacesThreadpool) {
   // A bigger pool takes the child longer to replace.
   // @lint-ignore CLANGTIDY facebook-hte-Deprecated
   ASSERT_TRUE(threadpool->_unsafe_reset_threadpool(32));
-  // A grandchild exits with this if it was forked after the replacement.
+  // A grandchild exits with this if it was forked after replaced was set.
   constexpr int kForkedAfterReplacement = 2;
   int forks_during_replacement = 0;
   for (int i = 0; forks_during_replacement < 20; ++i) {
