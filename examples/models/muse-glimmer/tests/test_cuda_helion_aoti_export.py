@@ -54,8 +54,9 @@ from executorch.examples.models.muse_glimmer.model.model import (  # noqa: E402
 )
 
 MAX_SEQ_LEN = 8192
-# a dynamic prefill step reaches the plan's 256 rows
-MAX_STEP_TOKENS = 512
+# a dynamic prefill step reaches every layer kind's route (an SM89 global
+# layer's from 513 rows)
+MAX_STEP_TOKENS = 1024
 
 CONFIG = MuseGlimmerConfig(
     dim=256,
@@ -79,11 +80,13 @@ CONFIG = MuseGlimmerConfig(
 )
 
 
-def _sm120_with_helion() -> bool:
+def _gpu_with_helion(*capabilities: tuple[int, int]) -> bool:
+    """A GPU of one of ``capabilities`` and a Helion whose segmented plan serves
+    it."""
     return (
         torch.cuda.is_available()
         and torch.version.hip is None
-        and torch.cuda.get_device_capability() == (12, 0)
+        and torch.cuda.get_device_capability() in capabilities
         and importlib.util.find_spec("helion") is not None
         and helion_attention_swap.missing_helion_plan(segmented=True) is None
     )
@@ -136,7 +139,13 @@ def _export_in_this_process(
     return handler.messages, None
 
 
-@unittest.skipUnless(_sm120_with_helion(), "needs an SM120 GPU and Helion's plan")
+def _sm120_with_helion() -> bool:
+    return _gpu_with_helion((12, 0))
+
+
+@unittest.skipUnless(
+    _gpu_with_helion((12, 0), (8, 9)), "needs an SM120 or SM89 GPU and Helion's plan"
+)
 class HelionAttentionAotiExportTest(unittest.TestCase):
     def _export(
         self, max_kv_seqs: int, kv_cache_dtype: str, max_seq_len: int = MAX_SEQ_LEN
@@ -194,6 +203,13 @@ class HelionAttentionAotiExportTest(unittest.TestCase):
             self._export(1, "nvfp4", max_seq_len=2 * AUTOTUNE_MAX_KV_LEN),
             {"global_nvfp4": 1, "sliding": 3},
         )
+
+    @unittest.skipUnless(_gpu_with_helion((8, 9)), "needs an SM89 GPU")
+    def test_nvfp4_kv_of_16_sequences_on_sm89(self) -> None:
+        # the plan's NVFP4 mode decodes with an sm_100 instruction: on SM89 the
+        # global layer keeps sdpa_varlen, by design, and the strict export still
+        # writes its program
+        self.assertEqual(self._export(16, "nvfp4"), {"sliding": 3})
 
     @unittest.skipUnless(
         _sm120_with_helion() and helion_attention_swap.missing_nvfp4_plan() is None,
