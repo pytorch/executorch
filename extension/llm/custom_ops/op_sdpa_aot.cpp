@@ -160,7 +160,7 @@ Tensor& sdpa_with_kv_cache_out_no_context(
     const optional<double> scale,
     Tensor& output) {
   executorch::runtime::KernelRuntimeContext context{};
-  return torch::executor::native::sdpa_with_kv_cache_out(
+  Tensor& result = torch::executor::native::sdpa_with_kv_cache_out(
       context,
       q_projected,
       k_projected,
@@ -174,6 +174,10 @@ Tensor& sdpa_with_kv_cache_out_no_context(
       is_causal,
       scale,
       output);
+  TORCH_CHECK(
+      context.failure_state() == executorch::runtime::Error::Ok,
+      "sdpa_with_kv_cache failed");
+  return result;
 }
 
 at::Tensor sdpa_with_kv_cache_aten(
@@ -222,7 +226,7 @@ Tensor& custom_sdpa_out_no_context(
     const optional<double> scale,
     Tensor& output) {
   executorch::aten::RuntimeContext context{};
-  return torch::executor::native::custom_sdpa_out(
+  Tensor& result = torch::executor::native::custom_sdpa_out(
       context,
       q,
       k,
@@ -233,6 +237,10 @@ Tensor& custom_sdpa_out_no_context(
       is_causal,
       scale,
       output);
+  TORCH_CHECK(
+      context.failure_state() == executorch::runtime::Error::Ok,
+      "custom_sdpa failed");
+  return result;
 }
 
 at::Tensor custom_sdpa_aten(
@@ -274,7 +282,7 @@ Tensor& custom_quantized_sdpa_out_no_context(
     const bool is_seq_at_dim_2,
     Tensor& output) {
   executorch::aten::RuntimeContext context{};
-  return torch::executor::native::custom_quantized_sdpa_out(
+  Tensor& result = torch::executor::native::custom_quantized_sdpa_out(
       context,
       q,
       k,
@@ -292,6 +300,10 @@ Tensor& custom_quantized_sdpa_out_no_context(
       v_scales,
       is_seq_at_dim_2,
       output);
+  TORCH_CHECK(
+      context.failure_state() == executorch::runtime::Error::Ok,
+      "custom_quantized_sdpa failed");
+  return result;
 }
 
 at::Tensor custom_quantized_sdpa_aten(
