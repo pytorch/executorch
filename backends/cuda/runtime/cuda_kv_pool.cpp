@@ -122,6 +122,22 @@ void CudaKVPool::forget_handle(CudaDelegateHandle* handle) {
   bound_.erase(handle);
 }
 
+Error CudaKVPool::set_side_buffer_sizes(
+    size_t index,
+    std::vector<int64_t> sizes) {
+  SideBuffer& spec = side_specs_.at(index);
+  ET_CHECK_OR_RETURN_ERROR(
+      descriptors_.empty() && !allocated_,
+      InvalidProgram,
+      "offgraph_kv: %s is compiled with shape %s, but programs or storage "
+      "this cache already holds use %s",
+      spec.fqn.c_str(),
+      shape_string(sizes).data(),
+      shape_string(spec.sizes).data());
+  spec.sizes = std::move(sizes);
+  return Error::Ok;
+}
+
 bool CudaKVPool::serves(CudaDelegateHandle* handle) const {
   return descriptors_.find(handle) != descriptors_.end();
 }

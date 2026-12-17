@@ -23,12 +23,11 @@ import re
 import tempfile
 import types
 import unittest
-from dataclasses import asdict, replace
+from dataclasses import replace
 from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
-from executorch.examples.models.muse_glimmer._quantize_ptq import _pack
 from executorch.examples.models.muse_glimmer.export import common
 from executorch.examples.models.muse_glimmer.export.export_solo import (
     export_cuda_batching,
@@ -38,16 +37,15 @@ from executorch.examples.models.muse_glimmer.export.export_solo import (
 from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
     load_torchao_model,
 )
-from executorch.examples.models.muse_glimmer.model.model import (
-    MuseGlimmerConfig,
-    MuseGlimmerModel,
-)
+from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
 from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
-    Int4WeightInt8ActTensor,
     quantize_per_token_int8,
 )
 from executorch.examples.models.muse_glimmer.source_transformations.torchao_8da4w import (
     replace_8da4w_weights,
+)
+from executorch.examples.models.muse_glimmer.tests.torchao_8da4w_fixture import (
+    write_8da4w_checkpoint,
 )
 from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -75,36 +73,6 @@ MAX_STEP = 16
 TOKENS = torch.randint(
     0, CONFIG.vocab_size, (1, 13), generator=torch.Generator().manual_seed(3)
 )
-
-
-def write_checkpoint(path, group_size=256, *, config=CONFIG):
-    """Random weights packed by `_quantize_ptq._pack`; FP32 norm gains near 1."""
-    generator = torch.Generator().manual_seed(0)
-    state = {}
-    with torch.device("meta"):
-        shapes = {k: p.shape for k, p in MuseGlimmerModel(config).named_parameters()}
-    for name, shape in shapes.items():
-        if len(shape) == 2:
-            # Tile synthetic vocab rows instead of building a full FP32 serving table.
-            rows = (
-                min(CONFIG.vocab_size, shape[0])
-                if shape[0] == config.vocab_size
-                else shape[0]
-            )
-            weight = torch.randn(rows, shape[1], generator=generator) * 0.05
-            packed = _pack(weight, group_size)
-            if rows != shape[0]:
-                repeats = (shape[0] + rows - 1) // rows
-                packed = {
-                    key: value.repeat(repeats, 1)[: shape[0]]
-                    for key, value in packed.items()
-                }
-            state[name] = Int4WeightInt8ActTensor(**packed, group_size=group_size)
-        else:
-            state[name] = 1 + 0.1 * torch.randn(*shape, generator=generator)
-    torch.save(state, os.path.join(path, "model.pt"))
-    with open(os.path.join(path, "params.json"), "w") as f:
-        json.dump(asdict(config), f)
 
 
 def unpack(codes):
@@ -184,7 +152,7 @@ class Cuda8da4wTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.ckpt = cls.tmp.name
-        write_checkpoint(cls.ckpt)
+        write_8da4w_checkpoint(cls.ckpt, CONFIG)
 
     @classmethod
     def tearDownClass(cls):
@@ -471,7 +439,7 @@ class Cuda8da4wExportTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as ckpt,
             tempfile.TemporaryDirectory() as out,
         ):
-            write_checkpoint(ckpt)
+            write_8da4w_checkpoint(ckpt, CONFIG)
             model, config = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
             program = export_cuda_batching(
                 model,
@@ -538,7 +506,7 @@ class Cuda8da4wExportTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as ckpt,
             tempfile.TemporaryDirectory() as out,
         ):
-            write_checkpoint(ckpt)
+            write_8da4w_checkpoint(ckpt, CONFIG)
             model, config = load_torchao_model(ckpt, max_seq_len=CONFIG.max_seq_len)
             kv_dtypes = [
                 "bf16" if CONFIG.layer_window_size(i) else "q4_gs32_zpf16"
@@ -578,6 +546,107 @@ class Cuda8da4wExportTest(unittest.TestCase):
             self.assertEqual(
                 formats.tolist(), [OFFGRAPH_KV_FORMATS[d] for d in kv_dtypes]
             )
+
+    def test_dflash_draft_export(self):
+        """A DFlash draft traces the target's packed 8da4w embedding and output
+        head, which the target forwards share; a q4_gs32_zpf16 target cache
+        leaves the draft's cache BF16."""
+        from executorch.backends.cuda.cuda_weight_collector import (
+            decode_cuda_aoti_metadata,
+        )
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+        )
+        from executorch.examples.models.muse_glimmer.model.dflash_model import (
+            DFlashConfig,
+            DFlashDraftModel,
+        )
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+
+        draft_config = DFlashConfig(
+            dim=CONFIG.dim,
+            n_layers=1,
+            n_heads=4,
+            n_kv_heads=2,
+            head_dim=64,
+            ffn_dim=256,
+            vocab_size=CONFIG.vocab_size,
+            block_size=4,
+            target_layers=[1, 3],
+            mask_token_id=CONFIG.vocab_size - 1,
+            max_seq_len=CONFIG.max_seq_len,
+        )
+        for kv_cache_dtype in ("bf16", "q4_gs32_zpf16"):
+            with (
+                self.subTest(kv_cache_dtype=kv_cache_dtype),
+                tempfile.TemporaryDirectory() as ckpt,
+                tempfile.TemporaryDirectory() as out,
+            ):
+                write_8da4w_checkpoint(ckpt, CONFIG)
+                # As export_dflash.py loads it.
+                model, config = load_torchao_model(
+                    ckpt, max_seq_len=CONFIG.max_seq_len, defer_runtime_buffers=True
+                )
+                model.activation_dtype = torch.bfloat16
+                torch.manual_seed(0)
+                draft = DFlashDraftModel(draft_config, max_context_length=32)
+                program = export_cuda_batching(
+                    model,
+                    config,
+                    out,
+                    max_step_tokens=MAX_STEP,
+                    max_cells=MAX_STEP + 1,
+                    forward_sizes=(1, 4),
+                    device_sampling=False,
+                    dflash_draft=draft.to(torch.bfloat16).eval(),
+                    max_draft_owners=1,
+                    kv_layout="sequence",
+                    max_kv_seqs=1,
+                    kv_cache_dtype=kv_cache_dtype,
+                )
+                self.assertTrue(os.path.exists(os.path.join(out, "model.pte")))
+                weights = {}
+                for name in ("forward_1", "forward_others", "draft_forward"):
+                    (lowered,) = get_lowered_submodules(
+                        program.exported_program(name).graph_module
+                    )
+                    inner = lowered[1].original_module
+                    ops = {
+                        op.group(1)
+                        for node in inner.graph.nodes
+                        if (op := re.search(r"triton\W+(\w+)", str(node.target)))
+                    }
+                    self.assertTrue(
+                        {"q4_zpf16_embedding", "int8_act_quant"} <= ops, name
+                    )
+                    self.assertFalse(
+                        any(
+                            "dequantize_int4_tensor" in str(n.target)
+                            for n in inner.graph.nodes
+                        ),
+                        name,
+                    )
+                    weights[name] = {
+                        entry.fqn: entry.storage_key
+                        for entry in decode_cuda_aoti_metadata(
+                            lowered[1].processed_bytes
+                        ).entries
+                        if entry.fqn.startswith(("embed_tokens.", "lm_head."))
+                    }
+                    specs = {s.key: s.value for s in lowered[1].compile_specs}
+                    layers = json.loads(specs[OFFGRAPH_KV_COMPILE_SPEC])["layers"]
+                    dtypes = {layer.get("kv_dtype", "bf16") for layer in layers}
+                    if name == "draft_forward" or kv_cache_dtype == "bf16":
+                        self.assertEqual(dtypes, {"bf16"}, name)
+                    else:
+                        self.assertIn("q4_gs32_zpf16", dtypes, name)
+                # One copy of the packed embedding and output head.
+                self.assertEqual(
+                    {fqn.split(".")[0] for fqn in weights["draft_forward"]},
+                    {"embed_tokens", "lm_head"},
+                )
+                self.assertEqual(weights["forward_1"], weights["draft_forward"])
+                self.assertEqual(weights["forward_others"], weights["draft_forward"])
 
 
 @requires_cuda_and_triton
@@ -733,7 +802,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
         fixture_config = (
             replace(CONFIG, vocab_size=200192, max_seq_len=512) if serving else CONFIG
         )
-        write_checkpoint(out, config=fixture_config)
+        write_8da4w_checkpoint(out, fixture_config, vocab_tile_rows=CONFIG.vocab_size)
         model, config = load_torchao_model(
             out,
             max_seq_len=fixture_config.max_seq_len,
@@ -896,6 +965,7 @@ class Cuda8da4wValidationTest(unittest.TestCase):
                 return_value=(vision, table, None),
             ) as load_vision,
             patch.object(common, "has_torchao_8da4w_weights", return_value=True),
+            patch.object(export_solo, "apply_nvfp4_attn_act"),
             patch.object(export_solo, "export_cuda_batching") as export,
         ):
             main()

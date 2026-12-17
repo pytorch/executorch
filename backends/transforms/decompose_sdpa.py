@@ -11,6 +11,7 @@ import math
 from typing import Set, Type
 
 import torch
+from executorch.backends.transforms.utils import inherit_decomposition_provenance
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch._decomp import get_decompositions
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -118,7 +119,6 @@ class DecomposeScaledDotProductAttention(ExportPass):
                 last_decomposed_node = output_arg
 
         for decomposed_node in decomposed_module.graph.nodes:
-            decomposed_node.meta["nn_module_stack"] = node.meta.get("nn_module_stack")
             if decomposed_node.op == "placeholder":
                 continue
 
@@ -141,12 +141,7 @@ class DecomposeScaledDotProductAttention(ExportPass):
                 decomposed_node,
                 arg_transform=lambda x: decomposed_node_to_subgraph_node[x],
             )
-            subgraph_node.meta["nn_module_stack"] = node.meta.get("nn_module_stack")
-            subgraph_node.meta["source_fn_stack"] = [
-                *node.meta.get("source_fn_stack", []),
-                (node.name, node.target),
-                (subgraph_node.name, subgraph_node.target),
-            ]
+            inherit_decomposition_provenance(node, subgraph_node)
             decomposed_node_to_subgraph_node[decomposed_node] = subgraph_node
 
     def _decompose_sdpa_node(
