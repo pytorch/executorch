@@ -7,14 +7,16 @@
 """Lower native Helion kernel calls to launches AOTInductor can compile.
 
 AOTInductor cannot compile Helion's higher-order ops into a standalone C++
-wrapper. This pass renders each Helion call with its single, explicitly selected
-config, traces the generated host code with fake tensors and splices the result
-into the exported program:
+wrapper. This pass renders each Helion call with its explicitly selected
+config (a dynamic CuTe call's kernel has one per range of its runtime size,
+``M_RANGES_META``), traces the generated host code with fake tensors and splices
+the result into the exported program:
 
 - Triton kernels become ordinary ``wrap_triton`` launches, which AOTInductor
   compiles like any user Triton kernel.
-- CuTe kernels are compiled now and become calls to a custom op whose C
-  implementation AOTInductor links into its ``.so`` (see ``helion_cute.py``).
+- CuTe kernels are compiled now, through Helion's ahead-of-time C export, and
+  become calls to a custom op whose C implementation AOTInductor links into its
+  ``.so`` (see ``helion_cute.py``).
 
 Helion is imported only when a Helion call is found.
 """
@@ -29,6 +31,8 @@ import importlib
 import importlib.metadata
 import inspect
 import operator
+import sys
+import threading
 import warnings
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -64,23 +68,118 @@ _SUPPORTED_LAUNCH_OPTIONS = ("num_warps", "num_stages", "maxnreg", "enable_fp_fu
 # Helion has no public API for a call that torch.export captured: the HOPs, their
 # side table and their output spec belong to Helion's private torch.compile
 # integration, and so does the launcher parameter of a standalone entrypoint. The
-# pass reads that contract only through this section and otherwise uses Helion's
-# public API (Kernel.bind, BoundKernel.to_code). The CuTe path additionally reads
-# Helion's private CuTe launcher, checked in helion_cute._cute_launcher_modules.
-# The one other private trait the pass relies on is the functional HOP's
-# (outputs, {name: clone}) return layout, which _make_hop_replacement mirrors
-# and _reroute_hop_outputs indexes into.
-_HELION_HOP_NAMES = (
+# pass reads that contract through this section and otherwise uses Helion's
+# public API (Kernel.bind, BoundKernel.to_code) and, for CuTe kernels, its
+# experimental ahead-of-time C export (helion.experimental.cute_export, checked
+# in helion_cute.cute_export). The one other private trait the pass relies on
+# is the functional HOP's (outputs, {name: clone}) return layout, which
+# _make_hop_replacement mirrors and _reroute_hop_outputs indexes into; a pass
+# that splices a captured Helion call writes the HOP's output_spec in that layout.
+HELION_HOP_NAMES = (
     "helion_kernel_wrapper_mutation",
     "helion_kernel_wrapper_functional",
 )
+# The node metadata naming a Helion call's operand nodes that start at their
+# allocation beyond the program's inputs (see _weakest_aligned_arguments).
+ALIGNED_OPERANDS_META = "helion_aligned_operands"
+# The node metadata naming a Helion CuTe call's read-only operand nodes whose
+# declared span may run past their allocation over other tensors the call never
+# reads there (the off-graph KV storage views): its exported launch leaves them
+# out of its overlap checks (see helion_cute.export_cute_call).
+DISJOINT_OPERANDS_META = "helion_disjoint_operands"
+# The node metadata of a dynamic-shape Helion CuTe call naming the range of its
+# runtime size each of its kernel's configs serves: ((first, last or None), ...)
+# in the order of ``kernel.configs`` (see helion_cute.export_cute_call).
+# Without it a dynamic CuTe call's kernel has one config, for every size >= 2.
+M_RANGES_META = "helion_m_ranges"
+# The smallest runtime size a dynamic Helion call serves: Helion specializes
+# sizes 0 and 1.
+DYNAMIC_MIN_SIZE = 2
+
+
+# Held for the whole of a nested capture (``keep_triton_side_tables``), so the
+# captures of different threads take turns installing and removing the
+# side tables' no-op resets; reentrant, for a capture inside a capture.
+_CAPTURE_LOCK = threading.RLock()
+
+
+def _keep_side_table() -> None:
+    """A side table's ``reset_table`` during a capture: keeps the table."""
+
+
+def _dynamo_side_tables() -> list[Any]:
+    """The process-wide side tables ``torch._dynamo.reset()`` empties: Triton
+    kernels and their constant arguments, Inductor code, and CuTeDSL kernels
+    (when torch has loaded that module; importing it would register the
+    CuTeDSL user-kernel DSL)."""
+    from torch._higher_order_ops.triton_kernel_wrap import kernel_side_table
+    from torch._higher_order_ops.wrap import inductor_code_side_table
+
+    tables = [kernel_side_table, inductor_code_side_table]
+    cutedsl = sys.modules.get("torch._higher_order_ops.cutedsl_kernel_wrap")
+    if cutedsl is not None:
+        tables.append(cutedsl.cutedsl_kernel_side_table)
+    return tables
+
+
+@contextlib.contextmanager
+def keep_triton_side_tables():
+    """Keep the process-wide side tables that captured programs index into
+    (``triton_kernel_wrapper`` kernels and constant arguments, Inductor code,
+    CuTeDSL kernels) across a nested strict ``torch.export``, as a pass that
+    captures a call through one makes inside the backend's lowering. Strict
+    export resets Dynamo, and Dynamo's reset empties those tables (each
+    table's ``reset_table``, which torch meant for unit tests and calls safe
+    only single-threaded): the program being lowered, and any program that
+    another thread traces, replays or compiles meanwhile, would then name
+    indices that are gone or that name other entries. For the capture's
+    duration a reset keeps the tables instead, on every thread: honoring
+    another thread's reset would break the program being lowered the same
+    way. The tables only grow (entries are appended under each table's own
+    lock and no index is reused), so every index stays valid on every
+    thread, the capture's own entries included. The no-op is installed on
+    each table object, over its method, and the previous attribute is
+    restored when the capture ends; ``_CAPTURE_LOCK`` is held throughout, so
+    captures on different threads take turns and a capture may nest.
+
+    Temporary: pytorch/pytorch#209701 (landed) fixes this in PyTorch. Drop this
+    workaround once ExecuTorch's PyTorch pin includes it."""
+    with _CAPTURE_LOCK:
+        missing = object()
+        installed = []
+        try:
+            for table in _dynamo_side_tables():
+                installed.append((table, vars(table).get("reset_table", missing)))
+                table.reset_table = _keep_side_table
+            yield
+        finally:
+            for table, previous in reversed(installed):
+                if previous is missing:
+                    del table.reset_table
+                else:
+                    table.reset_table = previous
+
+
+def require_cute_export(what: str) -> None:
+    """Raise unless Helion has its ahead-of-time C export, which ``what``'s
+    CuTe calls are lowered through (``helion_cute.cute_export``)."""
+    try:
+        helion_cute.cute_export()
+    except RuntimeError as error:
+        raise RuntimeError(f"{what}: {error}") from error
+
+
 _LAUNCHER_PARAMETER = "_launcher"
 _TRITON_BACKEND = "triton"
 _CUTE_BACKEND = "cute"
 _HELION_RUNTIME_PREFIX = "helion."
-_HELION_REQUIREMENT = "Helion 1.5.2 or newer"
-_MIN_HELION_VERSION = (1, 5, 2)
-_TESTED_HELION_VERSION = (1, 5, 2)
+# The oldest Helion the pass takes, and the one the CUDA CI installs and tests:
+# the first release with what the pass and the CUDA backend's Helion attention
+# swap read (the ahead-of-time C export by ranges of a runtime size with strides
+# in it, and the BF16-KV plan's varlen spelling). A newer Helion is untested (a
+# warning).
+_MIN_HELION_VERSION = "1.6.4"
+_HELION_REQUIREMENT = f"Helion {_MIN_HELION_VERSION} or newer"
 
 
 class _CapturedHelionCall(NamedTuple):
@@ -107,33 +206,27 @@ def _check_helion_version() -> None:
         version = getattr(helion, "__version__", None)
     if version is None:
         return
-    parsed = []
-    for part in version.split(".")[:3]:
-        digits = ""
-        for character in part:
-            if not character.isdigit():
-                break
-            digits += character
-        if not digits:
-            raise RuntimeError(
-                f"Lowering Helion calls needs {_HELION_REQUIREMENT}; "
-                f"found Helion {version}"
-            )
-        parsed.append(int(digits))
-    if tuple(parsed) < _MIN_HELION_VERSION or (
-        tuple(parsed) == _MIN_HELION_VERSION
-        and any(mark in version for mark in ("rc", "dev", ".a", ".b"))
-    ):
+    from torch._vendor.packaging.version import InvalidVersion, Version
+
+    minimum = Version(_MIN_HELION_VERSION)
+    try:
+        found = Version(version)
+    except InvalidVersion:
+        found = None
+    # By the whole public version: a development build or release candidate of
+    # the minimum (1.6.4.devN, from Helion main before the release) is older.
+    if found is None or Version(found.public) < Version(minimum.public):
         raise RuntimeError(
             f"Lowering Helion calls needs {_HELION_REQUIREMENT}; "
             f"found Helion {version}"
         )
-    if tuple(parsed) > _TESTED_HELION_VERSION:
+    # A newer Helion, or a build of the minimum with a local version (a source
+    # build), is untested.
+    if Version(found.public) > Version(minimum.public) or found.local != minimum.local:
         warnings.warn(
-            f"Helion {version} is newer than the newest tested version "
-            f"({'.'.join(map(str, _TESTED_HELION_VERSION))}); the pass "
-            "reads Helion's private capture state, whose meaning may "
-            "have changed",
+            f"Helion {version} is newer than the tested version "
+            f"({_MIN_HELION_VERSION}); the pass reads Helion's private capture "
+            "state, whose meaning may have changed",
             stacklevel=2,
         )
 
@@ -281,15 +374,38 @@ def _parse_helion_call(captured: _CapturedHelionCall) -> _HelionCall:
             "Helion lowering supports only the Triton and CuTe backends; this "
             f"kernel uses {kernel.settings.backend!r}"
         )
-    if kernel.settings.backend == _CUTE_BACKEND and not kernel.settings.static_shapes:
+    # A dynamic-shape CuTe call (static_shapes=False, the call's sizes
+    # symbolic) exports one launch per config, each serving a range of its
+    # runtime size (helion_cute.export_cute_call); every other call has one
+    # config, and a CuTe one static shapes.
+    dynamic_cute = (
+        kernel.settings.backend == _CUTE_BACKEND
+        and not kernel.settings.static_shapes
+        and any(
+            isinstance(n, Node)
+            and isinstance(n.meta.get("val"), torch.Tensor)
+            and _has_symbolic_sizes(n.meta["val"])
+            for n in captured.tensor_args.values()
+        )
+    )
+    if (
+        kernel.settings.backend == _CUTE_BACKEND
+        and not kernel.settings.static_shapes
+        and not dynamic_cute
+    ):
         raise NotImplementedError(
             "Helion CuTe lowering requires a kernel defined with "
-            "static_shapes=True; the CuTe DSL compiles one kernel for "
-            "the exported sizes"
+            "static_shapes=True for a call with static sizes; the CuTe DSL "
+            "compiles one kernel for the exported sizes"
         )
-    if len(kernel.configs) != 1:
+    if len(kernel.configs) != 1 and not dynamic_cute:
         raise ValueError(
             "Select one Helion config offline with @helion.kernel(config=...) before CUDA lowering"
+        )
+    if dynamic_cute and not kernel.configs:
+        raise ValueError(
+            "Select at least one Helion config offline (one per range of the "
+            "runtime size) with @helion.kernel(configs=[...]) before CUDA lowering"
         )
     if captured.aliases_inputs:
         raise NotImplementedError(
@@ -325,10 +441,25 @@ def _check_arguments(call: _HelionCall) -> None:
     kernel = call.captured.kernel
 
     if any(_has_symbolic_sizes(fake) for fake in call.fake_arguments):
-        if kernel.settings.backend == _CUTE_BACKEND:
+        # A CuTe call's strides may be expressions in its runtime size (a
+        # [H, M, D] operand's H stride is M * D): Helion's C export by ranges
+        # of M computes and checks them from M (helion_cute.export_cute_call).
+        sizes = {
+            symbol
+            for fake in call.fake_arguments
+            for size in fake.shape
+            if isinstance(size, torch.SymInt)
+            for symbol in size.node.expr.free_symbols
+        }
+        if kernel.settings.backend == _CUTE_BACKEND and any(
+            not isinstance(stride, int) and not stride.node.expr.free_symbols <= sizes
+            for fake in call.fake_arguments
+            for stride in fake.stride()
+        ):
             raise NotImplementedError(
-                "Helion CuTe lowering does not support dynamic shapes; "
-                "the CuTe DSL compiles one kernel for the exported sizes"
+                "Helion CuTe lowering of dynamic shapes needs every stride to be "
+                "static or an expression in the runtime size; Helion's C export "
+                "by ranges of M takes one runtime size (helion_cute.export_cute_call)"
             )
         written = [
             fake
@@ -415,32 +546,19 @@ def _bind_helion_jit_helpers(source: str) -> str:
     return ast.unparse(ast.fix_missing_locations(tree))
 
 
-def _render_entrypoint(call: _HelionCall) -> tuple[Callable[..., Any], str]:
+def _render_triton_entrypoint(call: _HelionCall) -> Callable[..., Any]:
+    """The entrypoint of a Triton kernel's one config, rendered from the
+    call's fake arguments."""
     kernel = call.captured.kernel
     config = kernel.configs[0]
     if config.get("host_tensor_descriptors", False):
         raise NotImplementedError(
             "Helion lowering does not support host tensor descriptors"
         )
-    dynamic = any(_has_symbolic_sizes(fake) for fake in call.fake_arguments)
     try:
         bound = kernel.bind(call.fake_arguments)
     except Exception as error:
-        if not dynamic:
-            raise
-        # Helion cannot bind a kernel that specializes a symbolic size:
-        # the specialized value would be baked into the compiled kernel
-        # for the example size. Kernels that specialize only static
-        # sizes bind fine, so keep Helion's error and name that cause.
-        try:
-            host_source = inspect.getsource(kernel.fn)
-        except (OSError, TypeError):
-            host_source = ""
-        if "specialize(" in host_source:
-            error.add_note(
-                "this can happen when the kernel specializes a dynamic "
-                "size with hl.specialize"
-            )
+        _note_specialized_size(call, error)
         raise
     _check_capture_semantics(bound, call.captured)
     # The default output keeps Helion's runtime imports; with
@@ -448,10 +566,45 @@ def _render_entrypoint(call: _HelionCall) -> tuple[Callable[..., Any], str]:
     # without inlining them. AOTInductor compiles the kernels, so inference
     # still needs no Helion.
     source = bound.to_code(config)
-    if kernel.settings.backend == _TRITON_BACKEND:
-        _check_single_launch_site(source, kernel.name)
-        source = _bind_helion_jit_helpers(source)
-    return getattr(PyCodeCache.load(source), kernel.name), source
+    _check_single_launch_site(source, kernel.name)
+    source = _bind_helion_jit_helpers(source)
+    return getattr(PyCodeCache.load(source), kernel.name)
+
+
+def _check_cute_capture(call: _HelionCall) -> None:
+    """Reject a CuTe kernel whose host code or environment changed since
+    export: the binding of the call's fake arguments, of the kernel without its
+    configs (a config needs the facts of a real binding, such as its pointer
+    alignments, which Helion's export makes), against the captured
+    fingerprint."""
+    kernel = call.captured.kernel
+    kernel = type(kernel)(
+        kernel.fn, configs=[], settings=kernel.settings, key=kernel._key_fn
+    )
+    try:
+        bound = kernel.bind(call.fake_arguments)
+    except Exception as error:
+        _note_specialized_size(call, error)
+        raise
+    _check_capture_semantics(bound, call.captured)
+
+
+def _note_specialized_size(call: _HelionCall, error: Exception) -> None:
+    """Helion cannot bind a kernel that specializes a symbolic size: the
+    specialized value would be baked into the compiled kernel for the example
+    size. Kernels that specialize only static sizes bind fine, so keep
+    Helion's error and name that cause."""
+    if not any(_has_symbolic_sizes(fake) for fake in call.fake_arguments):
+        return
+    try:
+        host_source = inspect.getsource(call.captured.kernel.fn)
+    except (OSError, TypeError):
+        host_source = ""
+    if "specialize(" in host_source:
+        error.add_note(
+            "this can happen when the kernel specializes a dynamic size with "
+            "hl.specialize"
+        )
 
 
 def _make_hop_replacement(
@@ -645,7 +798,7 @@ def _cute_operand_facts(
         # when it is spliced. Do not promise their alignment to a call group.
         if (
             node in stale
-            or str(node.target) in _HELION_HOP_NAMES
+            or str(node.target) in HELION_HOP_NAMES
             or any(arg in unstable for arg in node.all_input_nodes)
         ):
             unstable.add(node)
@@ -683,7 +836,17 @@ def _weakest_aligned_arguments(
             continue
         if facts is None:
             facts = operand_facts()
-        aligned = {i for i, n in enumerate(call.argument_nodes) if n in facts.aligned}
+        # A pass that places a Helion call on operands it knows start at their
+        # allocation (a fresh output of a custom op, which the graph inference
+        # cannot see through, or an operand with a dynamic size) names them in
+        # the call's ALIGNED_OPERANDS_META; the exported launch checks the
+        # alignment of every operand on every call.
+        known = node.meta.get(ALIGNED_OPERANDS_META, frozenset())
+        aligned = {
+            i
+            for i, n in enumerate(call.argument_nodes)
+            if n in facts.aligned or n.name in known
+        }
         # Capture clones and separately configured Kernel objects can wrap the
         # same function. The function (not its name or code object) identifies
         # the implementation, including its closure.
@@ -691,7 +854,10 @@ def _weakest_aligned_arguments(
         family_key = (
             kernel.fn,
             repr(kernel.configs),
-            tuple((tuple(t.shape), t.dtype) for t in call.fake_arguments),
+            tuple(
+                (tuple(s if isinstance(s, int) else str(s) for s in t.shape), t.dtype)
+                for t in call.fake_arguments
+            ),
         )
         strides = None
         if all(n in facts.stable_layouts for n in call.argument_nodes):
@@ -723,6 +889,7 @@ def _trace_helion_call(
     node: Node,
     target_platform: str | None = None,
     aligned_arguments: frozenset[int] = frozenset(),
+    declared_ranges: Any = None,
 ) -> tuple[GraphModule, tuple[Node, ...]]:
     captured = _read_captured_call(node)
     call = _parse_helion_call(captured)
@@ -734,27 +901,40 @@ def _trace_helion_call(
             "Helion CuTe lowering is Linux-only; it cannot export a "
             "kernel for Windows"
         )
-    entrypoint, source = _render_entrypoint(call)
     triton_launches: list[tuple[JITFunction, Any, tuple[Any, ...], dict[str, Any]]] = []
     if call.captured.kernel.settings.backend == _CUTE_BACKEND:
+        _check_cute_capture(call)
         mutated = frozenset(
             i
             for i, name in enumerate(call.argument_names)
             if name in call.captured.tensors_to_clone
         )
-        launcher, launch_op = helion_cute.export_cute_launch(
-            entrypoint,
-            _LAUNCHER_PARAMETER,
-            source,
+        ranges = None
+        if any(_has_symbolic_sizes(fake) for fake in call.fake_arguments):
+            ranges = node.meta.get(M_RANGES_META)
+            if ranges is None and len(captured.kernel.configs) != 1:
+                raise NotImplementedError(
+                    "Helion CuTe lowering of a dynamic-shape kernel with "
+                    f"several configs needs the call's {M_RANGES_META}"
+                )
+        disjoint = node.meta.get(DISJOINT_OPERANDS_META, frozenset())
+        launcher, launch_op, entrypoint = helion_cute.export_cute_call(
+            captured.kernel,
             call.fake_arguments,
+            ranges,
             mutated,
             aligned_arguments,
+            declared_ranges,
+            frozenset(
+                i for i, n in enumerate(call.argument_nodes) if n.name in disjoint
+            ),
         )
 
         def is_launch(n: Node) -> bool:
             return n.target is launch_op
 
     else:
+        entrypoint = _render_triton_entrypoint(call)
 
         def launch_triton(kernel, grid, *args, **kwargs):
             triton_launches.append((kernel, grid, args, kwargs))
@@ -1242,7 +1422,9 @@ def _check_triton_index_arithmetic(  # noqa: C901
 
 def _check_index_range(kernel: Any, tensors: list[torch.Tensor]) -> None:
     """Check the exported range of each dynamic launch operand."""
-    if kernel.settings.backend != _TRITON_BACKEND:
+    if kernel.settings.backend != _TRITON_BACKEND and not any(
+        _has_symbolic_sizes(fake) for fake in tensors
+    ):
         return
     measures = []
     for fake in tensors:
@@ -1435,7 +1617,7 @@ def _refresh_view_fakes(
             continue
         # Helion calls themselves are replaced later, and their output
         # layouts are checked against the replacement then.
-        if str(node.target) in _HELION_HOP_NAMES:
+        if str(node.target) in HELION_HOP_NAMES:
             continue
         if node.target is torch.ops.higher_order.cond:
             operands = node.args[3] if len(node.args) >= 4 else ()
@@ -1584,21 +1766,25 @@ def _refresh_cond_branches(
         reached |= branch_reached
         branch_modules.append(branch_module)
         if any(
-            n.op == "call_function" and str(n.target) in _HELION_HOP_NAMES
+            n.op == "call_function" and str(n.target) in HELION_HOP_NAMES
             for n in branch_module.graph.nodes
         ):
             # The branch output's real layout is only known once the
-            # branch call is lowered, which happens after parent-graph
-            # calls; a parent call reading this cond's output cannot be
-            # specialized yet.
+            # branch call is lowered (_resolve_cond); a parent call reading
+            # this cond's output cannot be specialized before.
             stale.add(node)
             reasons[node] = "cond"
         output = branch_module.graph.output_node().args[0]
-        if any(
-            isinstance(leaf, Node) and leaf in branch_stale
+        stale_outputs = [
+            leaf
             for leaf in pytree.tree_leaves(output)
-        ):
+            if isinstance(leaf, Node) and leaf in branch_stale
+        ]
+        if stale_outputs:
             stale.add(node)
+            # A nested cond whose branches call Helion: resolved with it.
+            if any(reasons.get(leaf) == "cond" for leaf in stale_outputs):
+                reasons[node] = "cond"
     return branch_modules, reached
 
 
@@ -1615,6 +1801,14 @@ def _refresh_cond(
     )
     if branch_modules is None or node in stale:
         return True, reached
+    return _merge_cond_output(node, branch_modules, stale), reached
+
+
+def _merge_cond_output(
+    node: Node, branch_modules: list[GraphModule], stale: set[Node]
+) -> bool:
+    """Set a cond's fake from its branches' output fakes; True if its layout
+    changed, or if it is stale (the branches disagree)."""
     try:
         outputs = [
             map_arg(
@@ -1646,10 +1840,10 @@ def _refresh_cond(
         converted = _in_recorded_mode(node.meta["val"], outputs[0])
     except Exception:
         stale.add(node)
-        return True, reached
+        return True
     if disagree:
         stale.add(node)
-        return True, reached
+        return True
     current = node.meta["val"]
     currents = current if isinstance(current, (list, tuple)) else [current]
     converted_values = (
@@ -1667,7 +1861,7 @@ def _refresh_cond(
         for v, c in zip(converted_values, currents)
     )
     node.meta["val"] = converted
-    return changed, reached
+    return changed
 
 
 def _in_recorded_mode(recorded: Any, refreshed: Any) -> Any:
@@ -1685,22 +1879,28 @@ def _in_recorded_mode(recorded: Any, refreshed: Any) -> Any:
 
 
 def _reject_if_stale(
-    node: Node, stale: set[Node], reasons: dict[Node, str] | None = None
+    node: Node,
+    stale: set[Node],
+    reasons: dict[Node, str] | None = None,
+    defer_cond: bool = False,
 ) -> None:
     leaves = [
         leaf
         for leaf in pytree.tree_leaves((node.args, node.kwargs))
         if isinstance(leaf, Node) and leaf in stale
     ]
+    if defer_cond and reasons is not None:
+        # Stale only because a cond's branches call Helion: the main loop
+        # resolves that cond before it reaches this call (_lowering_schedule).
+        leaves = [leaf for leaf in leaves if reasons.get(leaf) != "cond"]
     if not leaves:
         return
     if reasons is not None and any(reasons.get(leaf) == "cond" for leaf in leaves):
         raise NotImplementedError(
             "Helion lowering does not support a Helion call on the "
-            "output of a torch.cond whose branches call Helion: the "
-            "branch calls are lowered after parent-graph calls, so "
-            "the output layout is not known when the parent call is "
-            "specialized"
+            "output of a torch.cond whose branches call Helion and "
+            "whose output layout it has not resolved when it reaches "
+            "the call"
         )
     raise NotImplementedError(
         "Helion lowering cannot recompute the layout of "
@@ -1723,8 +1923,159 @@ def _reject_stale_helion_calls(
                 "nested control flow other than torch.cond branches"
             )
         for node in module.graph.nodes:
-            if node.op == "call_function" and str(node.target) in _HELION_HOP_NAMES:
-                _reject_if_stale(node, stale, reasons)
+            if node.op == "call_function" and str(node.target) in HELION_HOP_NAMES:
+                _reject_if_stale(node, stale, reasons, defer_cond=True)
+
+
+def _reserve_node_names(graph: torch.fx.Graph) -> None:
+    """Reserve every node's name in ``graph``'s namespace. torch.export names
+    a cond branch's placeholders after the cond's operands by assigning
+    ``node.name``, which the namespace does not record, so a node spliced in
+    under such a name (a branch call's ``getitem_1`` beside a placeholder
+    ``getitem_1``) would duplicate it. The namespace's ``_used_names`` is
+    torch.fx's private record; a torch without it fails here, for a program
+    with Helion calls."""
+    used = getattr(getattr(graph, "_graph_namespace", None), "_used_names", None)
+    if not isinstance(used, set):
+        raise RuntimeError(
+            "torch.fx.Graph has no _graph_namespace._used_names set, which "
+            "LowerHelionPass reserves a cond branch's names in"
+        )
+    for node in graph.nodes:
+        used.add(node.name)
+
+
+def _cond_downstream(module: GraphModule, node: Node) -> set[Node]:
+    """``node`` and the nodes computed from it, in any module: the closure of
+    its users, entering a cond's branches through the placeholders of the
+    operands it reaches."""
+    seen = {node}
+    pending = [(module, node)]
+    while pending:
+        owner, current = pending.pop()
+        for user in current.users:
+            if user not in seen:
+                seen.add(user)
+                pending.append((owner, user))
+            if user.target is not torch.ops.higher_order.cond or len(user.args) < 4:
+                continue
+            # Each operand a cond is reached through, even one already seen.
+            operands = user.args[3]
+            if not isinstance(operands, (list, tuple)):
+                continue
+            positions = [i for i, operand in enumerate(operands) if operand is current]
+            for branch in user.args[1:3]:
+                if not isinstance(branch, Node) or branch.op != "get_attr":
+                    continue
+                branch_module = cast(
+                    GraphModule, owner.get_submodule(cast(str, branch.target))
+                )
+                placeholders = [
+                    n for n in branch_module.graph.nodes if n.op == "placeholder"
+                ]
+                for i in positions:
+                    if i < len(placeholders) and placeholders[i] not in seen:
+                        seen.add(placeholders[i])
+                        pending.append(
+                            (cast(GraphModule, branch_module), placeholders[i])
+                        )
+    return seen
+
+
+def _lowering_schedule(
+    modules: list[GraphModule], reasons: dict[Node, str]
+) -> list[tuple[str, GraphModule, Node]]:
+    """The order the main loop takes the Helion calls in: each module's
+    calls in graph order, the modules in ``modules``' order, as before. A
+    cond that is stale only because its branches call Helion (reason
+    ``"cond"``) and whose output reaches a Helion call is taken where it
+    stands: its branch modules' calls first (and those of the conds nested
+    in them), then a ``"resolve"`` step (``_resolve_cond``), so the calls
+    computed from its output see its real layout."""
+    steps: list[tuple[str, GraphModule, Node]] = []
+    scheduled: set[int] = set()
+
+    def reaches_call(module: GraphModule, node: Node) -> bool:
+        return any(
+            n.op == "call_function" and str(n.target) in HELION_HOP_NAMES
+            for n in _cond_downstream(module, node)
+        )
+
+    def visit(module: GraphModule, nested: bool) -> None:
+        scheduled.add(id(module))
+        for node in module.graph.nodes:
+            if node.op != "call_function":
+                continue
+            if str(node.target) in HELION_HOP_NAMES:
+                steps.append(("lower", module, node))
+            elif (
+                node.target is torch.ops.higher_order.cond
+                and reasons.get(node) == "cond"
+                and (nested or reaches_call(module, node))
+            ):
+                for branch in node.args[1:3]:
+                    branch_module = module.get_submodule(
+                        cast(str, cast(Node, branch).target)
+                    )
+                    if id(branch_module) not in scheduled:
+                        visit(cast(GraphModule, branch_module), nested=True)
+                steps.append(("resolve", module, node))
+
+    for module in modules:
+        if id(module) not in scheduled:
+            visit(module, nested=False)
+    return steps
+
+
+def _resolve_cond(
+    module: GraphModule, node: Node, stale: set[Node], reasons: dict[Node, str]
+) -> set[Node]:
+    """Once a cond's branch calls are lowered, set its output's fake from the
+    branches' outputs and re-specialize the nodes computed from it; returns
+    the stale set without the staleness those calls caused.
+
+    The branch placeholders already hold the final operand fakes (the
+    per-call refresh re-seeds them when a parent call before the cond is
+    lowered), and each branch call's own refresh kept the branch current,
+    so the branches are not replayed. The nodes computed from the cond, in
+    any module, lose their ``"cond"`` staleness and are recomputed: the walk
+    of the cond's module replays them, and refreshes a later cond they feed
+    (its branches with it); it marks again whatever still cannot be
+    recomputed (a later cond whose branches still call Helion marks its own
+    output)."""
+    resolved = {
+        n
+        for n in _cond_downstream(module, node)
+        if n in stale and reasons.get(n) == "cond"
+    }
+    stale = stale - resolved
+    for n in resolved:
+        reasons.pop(n, None)
+    branch_modules = [
+        cast(GraphModule, module.get_submodule(cast(str, branch.target)))
+        for branch in node.args[1:3]
+        if isinstance(branch, Node)
+    ]
+    if any(
+        isinstance(leaf, Node) and leaf in stale
+        for branch_module in branch_modules
+        for leaf in pytree.tree_leaves(branch_module.graph.output_node().args[0])
+    ):
+        stale.add(node)
+    else:
+        _merge_cond_output(node, branch_modules, stale)
+    # The resolved nodes count as changed: the views among them still carry
+    # the fakes recorded before the prepass skipped them, and a later cond
+    # one of them feeds is refreshed through its operands.
+    in_module = set(module.graph.nodes)
+    rest, _ = _refresh_view_fakes(
+        module,
+        seeds={node} | (resolved & in_module),
+        stale_seeds={n for n in in_module if n in stale},
+        replay_views=False,
+        reasons=reasons,
+    )
+    return stale | rest
 
 
 def _has_helion_branch(
@@ -1817,7 +2168,7 @@ def _refresh_program_fakes(
         module
         for module in modules
         if any(
-            node.op == "call_function" and str(node.target) in _HELION_HOP_NAMES
+            node.op == "call_function" and str(node.target) in HELION_HOP_NAMES
             for node in module.graph.nodes
         )
     ]
@@ -1841,8 +2192,11 @@ class LowerHelionPass:
     whose largest element offset or element count can exceed 2**31 - 1
     or whose generated address and mask arithmetic cannot be proven safe
     without index_dtype=torch.int64, and kernels that add unexported shape
-    assumptions; CuTe kernels must be defined with
-    static_shapes=True), multiple tensor outputs and functionalized input mutation.
+    assumptions; CuTe kernels must be defined with static_shapes=True,
+    except a static_shapes=False CuTe kernel whose one runtime size is a
+    tensor dimension M >= 2, with one config per range of M named in the
+    call's M_RANGES_META), multiple tensor outputs and functionalized input
+    mutation.
     Any number of distinct launches may be lowered: each distinct CuTe
     launch is exported under its own prefix and linked from its own
     archive, and calls with the same config and argument layouts share
@@ -1865,6 +2219,9 @@ class LowerHelionPass:
         stale, reasons, helion_module_ids, replay_envs = _refresh_program_fakes(
             root, modules
         )
+        if helion_module_ids:
+            for module in modules:
+                _reserve_node_names(module.graph)
         # A program an earlier pass run already lowered contains helion_cute
         # ops but no Helion calls; their archives still have to link.
         helion_cute.note_existing_launches(modules)
@@ -1891,75 +2248,84 @@ class LowerHelionPass:
                 node
                 for module in modules
                 for node in module.graph.nodes
-                if node.op == "call_function" and str(node.target) in _HELION_HOP_NAMES
+                if node.op == "call_function" and str(node.target) in HELION_HOP_NAMES
             ],
             lambda: _cute_operand_facts(root, aligned_roots, stale),
         )
-        for module in modules:
+        helion_conds = [
+            (
+                module,
+                [
+                    node
+                    for node in module.graph.nodes
+                    if _has_helion_branch(module, node, helion_module_ids)
+                ],
+            )
+            for module in modules
+        ]
+        modified: dict[int, GraphModule] = {}
+        for step, module, node in _lowering_schedule(modules, reasons):
+            if step == "resolve":
+                with _check_fake_replay(replay_envs, "Cond output layout replay"):
+                    stale = _resolve_cond(module, node, stale, reasons)
+                continue
             is_root = module is root
-            conds = [
-                node
-                for node in module.graph.nodes
-                if _has_helion_branch(module, node, helion_module_ids)
-            ]
-            modified = False
-            for node in list(module.graph.nodes):
-                if (
-                    node.op != "call_function"
-                    or str(node.target) not in _HELION_HOP_NAMES
-                ):
-                    continue
+            try:
+                _reject_if_stale(node, stale, reasons)
+                guard_fakes = tuple(
+                    arg.meta["val"]
+                    for arg in _read_captured_call(node).tensor_args.values()
+                    if isinstance(arg, Node) and "val" in arg.meta
+                )
+                shape_guards = _record_shape_guards(guard_fakes)
+                traced, inputs = _trace_helion_call(
+                    node,
+                    self.target_platform,
+                    weakest.get(node, frozenset()),
+                    # A root-graph call runs at every size the program
+                    # declares; one in a torch.cond branch runs only at the
+                    # sizes its predicate sends there (the attention swap's
+                    # length guard), so it keeps the shape environment's range.
+                    exported_program.range_constraints if is_root else None,
+                )
+                _check_no_new_shape_guards(shape_guards)
+            except Exception as error:
+                kernel_name = "unknown"
                 try:
-                    _reject_if_stale(node, stale, reasons)
-                    guard_fakes = tuple(
-                        arg.meta["val"]
-                        for arg in _read_captured_call(node).tensor_args.values()
-                        if isinstance(arg, Node) and "val" in arg.meta
-                    )
-                    shape_guards = _record_shape_guards(guard_fakes)
-                    traced, inputs = _trace_helion_call(
-                        node,
-                        self.target_platform,
-                        weakest.get(node, frozenset()),
-                    )
-                    _check_no_new_shape_guards(shape_guards)
-                except Exception as error:
-                    kernel_name = "unknown"
-                    try:
-                        kernel_name = _read_captured_call(node).kernel.name
-                    except Exception:
-                        pass
-                    error.add_note(
-                        f"while lowering Helion kernel {kernel_name!r} "
-                        f"(node {node.name})"
-                    )
-                    raise
-                replay_envs.update(_fake_shape_envs(traced.graph.nodes))
-                with _check_fake_replay(replay_envs, "Downstream fake layout replay"):
-                    replacement = _splice_traced_graph(
-                        module.graph, node, traced, inputs
-                    )
-                    _reroute_hop_outputs(
-                        module.graph,
-                        node,
-                        replacement,
-                        signature if is_root else None,
-                    )
-                    # Nodes computed from the replacement were specialized
-                    # on the layout recorded for the call; refresh them
-                    # from the replacement before later calls trace.
-                    seeds = {
-                        leaf
-                        for leaf in pytree.tree_leaves(replacement)
-                        if isinstance(leaf, Node)
-                    }
-                    new_stale, _ = _refresh_view_fakes(
-                        module, seeds=seeds, replay_views=False
-                    )
-                    stale |= new_stale
-                modified = True
+                    kernel_name = _read_captured_call(node).kernel.name
+                except Exception:
+                    pass
+                error.add_note(
+                    f"while lowering Helion kernel {kernel_name!r} "
+                    f"(node {node.name})"
+                )
+                raise
+            replay_envs.update(_fake_shape_envs(traced.graph.nodes))
+            with _check_fake_replay(replay_envs, "Downstream fake layout replay"):
+                replacement = _splice_traced_graph(module.graph, node, traced, inputs)
+                _reroute_hop_outputs(
+                    module.graph,
+                    node,
+                    replacement,
+                    signature if is_root else None,
+                )
+                # Nodes computed from the replacement were specialized
+                # on the layout recorded for the call; refresh them
+                # from the replacement before later calls trace.
+                seeds = {
+                    leaf
+                    for leaf in pytree.tree_leaves(replacement)
+                    if isinstance(leaf, Node)
+                }
+                new_stale, _ = _refresh_view_fakes(
+                    module, seeds=seeds, replay_views=False, reasons=reasons
+                )
+                stale |= new_stale
+            modified[id(module)] = module
+        for module, conds in helion_conds:
             for node in conds:
-                modified |= _pin_cond_operands(module.graph, node)
-            if modified:
-                module.graph.lint()
-                module.recompile()
+                if _pin_cond_operands(module.graph, node):
+                    modified[id(module)] = module
+        for module in modified.values():
+            module.graph.lint()
+            module.recompile()

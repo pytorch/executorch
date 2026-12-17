@@ -145,7 +145,14 @@ def export_and_lower(
     max_kv_seqs: int = 4,
     kv_cache_dtype: str = "bf16",
     nvfp4_attn_act: str | None = None,
+    helion_attention: bool = False,
 ) -> None:
+    if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
+        raise ValueError("helion_attention requires the CUDA off-graph KV cache")
+    if helion_attention and kv_layout != "sequence":
+        raise ValueError(_HELION_ATTENTION_LAYOUT_ERROR)
+    if helion_attention and max_kv_seqs != 1:
+        raise ValueError(_HELION_ATTENTION_SEQS_ERROR)
     if use_offgraph_kv_cache and use_turboquant:
         raise ValueError("off-graph KV cache and TurboQuant are mutually exclusive")
     _check_kv_cache_dtype(
@@ -180,6 +187,7 @@ def export_and_lower(
             kv_layout=kv_layout,
             max_kv_seqs=max_kv_seqs,
             kv_cache_dtype=kv_cache_dtype,
+            helion_attention=helion_attention,
             vision_model=vision_model,
             pos_embed_table=pos_embed_table,
             max_vision_patches=max_vision_patches,
@@ -307,6 +315,30 @@ def step_width_spec(method: str) -> bytes:
 
 # Image prompts reach the batching cache through this method.
 EMBEDDINGS_METHOD = "forward_from_embeddings"
+# forward_others with its prefill attention on Helion's SM120 BF16-KV attention
+# plan (--helion-attention); the CUDA worker runs it in place of forward_others
+# unless ET_CUDA_ENABLE_HELION_ATTENTION turns it off (0, false, off or no;
+# backends/cuda/batching/cuda_executor.h).
+HELION_ATTENTION_METHOD = "forward_others_helion"
+# The compute capability (major * 10 + minor) HELION_ATTENTION_METHOD's CuTe
+# kernels were compiled for: the CUDA worker runs that method only on a device
+# of that capability (backends/cuda/batching/cuda_executor.h).
+HELION_ATTENTION_CAPABILITY_METHOD = "get_helion_attention_capability"
+# The swap serves the sdpa_varlen calls the off-graph KV cache lowers attention
+# to in its sequence layout; a cell-layout program has none to swap.
+_HELION_ATTENTION_LAYOUT_ERROR = (
+    "helion_attention requires kv_layout='sequence' (--kv-layout sequence): the "
+    "Helion attention swap serves the sequence layout's attention, and a "
+    "cell-layout program's forward_others_helion would swap nothing"
+)
+
+# The swap serves programs of one sequence: with more, forward_others_helion
+# would be forward_others.
+_HELION_ATTENTION_SEQS_ERROR = (
+    "helion_attention requires max_kv_seqs=1 (--max-kv-seqs 1): the Helion "
+    "attention swap serves programs of one sequence, and with more "
+    "forward_others_helion would swap nothing"
+)
 
 
 def step_forward(
@@ -467,6 +499,7 @@ def export_cuda_batching(  # noqa: C901
     kv_layout: str = "cell",
     max_kv_seqs: int = 4,
     kv_cache_dtype: str = "bf16",
+    helion_attention: bool = False,
 ):
     """Exports the forward methods and writes the artifact.
 
@@ -478,6 +511,11 @@ def export_cuda_batching(  # noqa: C901
     layout only; a DFlash draft keeps its own BF16 cache. ``kv_cache_dtype="nvfp4"``
     stores them as NVFP4 rows (``nvfp4_kv.py``; the sliding-window layers keep
     BF16), in the sequence layout only.
+
+    ``helion_attention`` also exports ``HELION_ATTENTION_METHOD``,
+    ``forward_others`` with the CUDA backend's attention swap on (ON,
+    strict: an SM120 export GPU and a Helion with the plan), and keeps the swap
+    off on every other method; the worker picks one of the two at run time.
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
@@ -522,6 +560,10 @@ def export_cuda_batching(  # noqa: C901
     if kv_layout not in KV_LAYOUTS:
         raise ValueError(f"kv_layout must be one of {KV_LAYOUTS}, got {kv_layout!r}")
     sequence_layout = kv_layout == "sequence"
+    if helion_attention and not sequence_layout:
+        raise ValueError(_HELION_ATTENTION_LAYOUT_ERROR)
+    if helion_attention and max_kv_seqs != 1:
+        raise ValueError(_HELION_ATTENTION_SEQS_ERROR)
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
     if kv_cache_dtype not in common.KV_CACHE_DTYPES:
@@ -654,16 +696,19 @@ def export_cuda_batching(  # noqa: C901
             f"Exporting forward_others (T in [{max(widest_static, _CUDA_MIN_PREFILL_CHUNK)}, "
             f"{max_step_tokens}])..."
         )
-        programs["forward_others"] = export(
-            model,
-            (
-                torch.zeros((1, max_step_tokens), dtype=torch.long),
-                torch.arange(max_step_tokens, dtype=torch.long),
-                torch.zeros(example_rows, dtype=torch.long),
-            ),
-            dynamic_shapes=({1: width}, {0: width}, {0: rows}),
-            strict=True,
-        )
+        for name in ["forward_others"] + (
+            [HELION_ATTENTION_METHOD] if helion_attention else []
+        ):
+            programs[name] = export(
+                model,
+                (
+                    torch.zeros((1, max_step_tokens), dtype=torch.long),
+                    torch.arange(max_step_tokens, dtype=torch.long),
+                    torch.zeros(example_rows, dtype=torch.long),
+                ),
+                dynamic_shapes=({1: width}, {0: width}, {0: rows}),
+                strict=True,
+            )
     if has_vision:
         embeddings_width = Dim(
             "embeddings_width", min=_CUDA_MIN_PREFILL_CHUNK, max=max_step_tokens
@@ -759,6 +804,19 @@ def export_cuda_batching(  # noqa: C901
                     b"muse_glimmer_draft" if is_draft else b"muse_glimmer_target",
                 )
             )
+        if helion_attention:
+            from executorch.backends.cuda.helion import helion_attention_swap
+
+            on = name == HELION_ATTENTION_METHOD
+            specs += [
+                CompileSpec(
+                    helion_attention_swap.COMPILE_SPEC_KEY, b"ON" if on else b"OFF"
+                ),
+                CompileSpec(
+                    helion_attention_swap.STRICT_COMPILE_SPEC_KEY,
+                    b"ON" if on else b"OFF",
+                ),
+            ]
         return CudaPartitioner(specs)
 
     constant_methods = _solo_constant_methods(
@@ -779,6 +837,15 @@ def export_cuda_batching(  # noqa: C901
     )
     constant_methods["get_min_prefill_chunk"] = _CUDA_MIN_PREFILL_CHUNK
     constant_methods["use_sampling"] = False
+    if helion_attention:
+        from executorch.backends.cuda.helion import helion_attention_swap
+
+        # (an export GPU the plan does not run on fails in the strict swap)
+        capability = helion_attention_swap.plan_capability()
+        if capability is not None:
+            constant_methods[HELION_ATTENTION_CAPABILITY_METHOD] = (
+                capability[0] * 10 + capability[1]
+            )
     if sequence_layout:
         constant_methods[MAX_KV_SEQS_METHOD] = max_kv_seqs
     else:
@@ -1437,6 +1504,15 @@ def main() -> None:
     )
     add_kv_layout_arguments(parser)
     parser.add_argument(
+        "--helion-attention",
+        action="store_true",
+        help="CUDA with --use-offgraph-kv-cache: also export "
+        f"{HELION_ATTENTION_METHOD}, forward_others with its prefill attention on "
+        "Helion's SM120 BF16-KV attention plan (an SM120 export GPU and Helion; "
+        "--kv-layout sequence --max-kv-seqs 1); the CUDA worker runs it unless "
+        "ET_CUDA_ENABLE_HELION_ATTENTION is 0, false, off or no",
+    )
+    parser.add_argument(
         "--kv-cache-dtype",
         choices=common.KV_CACHE_DTYPES,
         default="bf16",
@@ -1611,6 +1687,7 @@ def main() -> None:
         max_kv_seqs=args.max_kv_seqs,
         kv_cache_dtype=args.kv_cache_dtype,
         nvfp4_attn_act=args.nvfp4_attn_act,
+        helion_attention=args.helion_attention,
     )
 
 
