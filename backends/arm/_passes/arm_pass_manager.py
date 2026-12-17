@@ -164,6 +164,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     PrepareGatherIndicesPass,
     PrepareIntegerClampPass,
     PromoteBoolOperandsPass,
+    PropagateMXFPCastsPass,
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,
     QuantizeClampArgumentsPass,
@@ -791,6 +792,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 *narrow_elementwise_passes,
                 DeduplicateConstShapesPass(),
                 EnsureUniqueOutputNodesPass(),
+                PropagateMXFPCastsPass(),
             ]
         )
 
