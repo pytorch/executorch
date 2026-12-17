@@ -50,7 +50,7 @@ case "${component}" in
       -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON
     )
     # TODO: run the other sample tests once they pass.
-    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml)
+    targets+=(run_hf_llm_ggml run_whisper_ggml_cpu native_ggml_engine_test native_llm_runner_utils_test run_classification_ggml_cpu native_output_check_test native_ggml_sample_test native_batching_test run_dflash_ggml native_ggml_ptn_runner)
     test_regex='^native_(ggml_engine|llm_runner_utils|output_check)_test$|^native_ggml_sample_test_(act_quant|no_linear)$'
     ;;
   ggml-dl)
@@ -222,28 +222,30 @@ if [[ "${component}" == ggml* ]]; then
       python -m pytest \
       backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
     # The image encoder tests skip without the Transformers Native pins, which
-    # this job installs, so fail if any case skips but those that need the
-    # Buck-built PTN runner or export binary.
-    python -m pytest -v -rs \
+    # this job installs, a PTN runner or the exporter's command line, so fail if
+    # any case skips.
+    exporter="${PWD}/${build_dir}/export_image_encoder"
+    cat >"${exporter}" <<'EOF'
+#!/bin/sh
+exec python -m executorch.backends.native.examples.hf_llm.export_image_encoder "$@"
+EOF
+    chmod +x "${exporter}"
+    GGML_VISION_PTN_RUNNER="${PWD}/${build_dir}/backends/native/test/native_ggml_ptn_runner" \
+      GGML_VISION_EXPORTER="${exporter}" python -m pytest -v -rs \
       extension/llm/export/image_encoder/test/test_image_encoder.py \
       backends/native/test/test_gguf_mmproj.py \
       backends/native/test/test_export_image_encoder.py |
       tee "${build_dir}/image_encoder.log"
-    image_encoder_skips=(
-      ExportImageEncoderTest::test_packaged_cli_help_starts
-      ExportImageEncoderTest::test_cli_ptn_runs_like_hf
-      ExportImageEncoderTest::test_packed_mmproj_ptn_matches_dequantized_hf_control
-      ExportImageEncoderTest::test_packed_mmproj_default_matches_analytic_projected_rows
-      ExportImageEncoderTest::test_packed_mmproj_default_tracks_the_dequantized_hf_control
-      ExportImageEncoderTest::test_float_mmproj_ptn_runs_on_cpu_with_shape_changes
-    )
-    skipped="$(grep -oE '::[A-Za-z0-9_]+::[A-Za-z0-9_]+ SKIPPED' \
-      "${build_dir}/image_encoder.log" | sed -E 's/^:://; s/ SKIPPED$//' |
-      sort -u || true)"
-    unexpected="$(grep -vxF -f <(printf '%s\n' "${image_encoder_skips[@]}") \
-      <<<"${skipped}" || true)"
-    if [[ -n "${unexpected}" ]]; then
-      echo "the image encoder tests skipped: ${unexpected//$'\n'/ }" >&2
+    if grep -q "SKIPPED" "${build_dir}/image_encoder.log"; then
+      echo "the image encoder tests skipped a case" >&2
+      exit 1
+    fi
+    # The export tests build small Transformers models on the CPU, so fail if
+    # any case skips.
+    python -m pytest -v -rs backends/native/examples/hf_llm/test_export_hf_llm.py |
+      tee "${build_dir}/export_hf_llm.log"
+    if grep -q "SKIPPED" "${build_dir}/export_hf_llm.log"; then
+      echo "test_export_hf_llm.py skipped a case" >&2
       exit 1
     fi
   fi
@@ -341,6 +343,20 @@ if [[ "${component}" == ggml* ]]; then
           -DCMAKE_PREFIX_PATH="${PWD}/cmake-out;${ROCM_PATH:-/opt/rocm}"
         )
       fi
+      mg_targets=(muse_glimmer_batching_runner muse_glimmer_batching_worker)
+      if [[ "${component}" == "ggml-cpu" ]]; then
+        # The encoder and bridge tests build vision packages with the schema
+        # header generated in this build tree.
+        mg_args+=(
+          -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON
+          -DMUSE_GLIMMER_NATIVE_SCHEMA_INCLUDE_DIR="${PWD}/${build_dir}/backends/native/runtime/include"
+        )
+        mg_targets+=(
+          muse_glimmer_native_vision_inputs_test
+          muse_glimmer_native_vision_encoder_test
+          muse_glimmer_native_vision_bridge_test
+        )
+      fi
       mg_dir="${PWD}/cmake-out/examples/models/muse-glimmer-batching"
       (
         cd examples/models/muse-glimmer
@@ -348,7 +364,19 @@ if [[ "${component}" == ggml* ]]; then
           "${mg_args[@]}"
       )
       cmake --build "${mg_dir}" --parallel "${build_jobs}" \
-        --target muse_glimmer_batching_runner muse_glimmer_batching_worker
+        --target "${mg_targets[@]}"
+      if [[ "${component}" == "ggml-cpu" ]]; then
+        # The bridge test serves the multimodal toy exported above.
+        for suite in inputs encoder bridge; do
+          ET_NATIVE_BATCHING_MULTIMODAL_PTN="${multimodal_toy}" \
+            "${mg_dir}/muse_glimmer_native_vision_${suite}_test" |
+            tee "${build_dir}/native_vision_${suite}_test.log"
+          if grep -q "SKIPPED" "${build_dir}/native_vision_${suite}_test.log"; then
+            echo "muse_glimmer_native_vision_${suite}_test skipped a case" >&2
+            exit 1
+          fi
+        done
+      fi
       export ET_NATIVE_DFLASH_FIXTURES="${PWD}/${build_dir}/dflash_fixtures"
       python backends/native/test/llm/dflash/export_dflash_fixtures.py \
         "${ET_NATIVE_DFLASH_FIXTURES}"
