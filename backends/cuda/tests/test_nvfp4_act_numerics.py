@@ -311,12 +311,19 @@ def run_split(route, x, w, split, monkeypatch):
     return OPS[route][w.act_dtype](x, w.qdata, w.scale, w.per_tensor_scale, **kwargs)
 
 
-def bucket_candidates(act, native):
-    """Every small-M candidate: native NVFP4 splits, or the ``mode_split``
-    values of the BF16-activation kernels."""
+def bucket_candidates(act, native, rows):
+    """Every small-M candidate legal here: native NVFP4 splits, or the
+    ``mode_split`` values of the BF16-activation kernels."""
+    small_m = nvfp4_small_m_gemm
     if act == "nvfp4" and native:
-        return nvfp4_small_m_gemm.SMALL_M_SPLITS
-    return nvfp4_small_m_gemm._CANDIDATES
+        return small_m.SMALL_M_SPLITS
+    rows_legal = not native and rows <= small_m._ROWS_MAX_BUCKET
+    return tuple(
+        mode * small_m._MODE_STRIDE + split
+        for name, mode in small_m._MODE_IDS.items()
+        if name == "w4a16" or rows_legal
+        for split in small_m.SMALL_M_SPLITS
+    )
 
 
 @pytest.mark.parametrize("pts", ["scalar", "row"])
@@ -324,16 +331,16 @@ def bucket_candidates(act, native):
 @pytest.mark.parametrize(
     "route,rows",
     [("decode", 3), ("tile", 37)]
-    + [("bucket", rows) for rows in sweep([2, 3, 8, 16], [3, 8])],
+    + [("bucket", rows) for rows in sweep([2, 3, 8, 16, 64], [3, 8])],
 )
 def test_split_k_cannot_change_the_output(route, rows, act, pts, native, monkeypatch):
-    if route == "bucket" and native and rows <= 4:
-        pytest.skip("native FP4 keeps decode-size M on the decode ops")
+    if route == "bucket" and act == "nvfp4" and native and rows > 16:
+        pytest.skip("native FP4 runs NVFP4 activations above 16 rows on the GEMM")
     k = 4096
     static = 1.0 if folds(route, act, native) else 1.125
     x, w, expected = exact_case(act, rows, k, pts, static)
     if route == "bucket":
-        candidates = bucket_candidates(act, native)
+        candidates = bucket_candidates(act, native, rows)
     else:
         candidates = split_candidates(route, act, native, k)
     for candidate in sweep(candidates, (*candidates[:2], candidates[-1])):

@@ -2,7 +2,7 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""NVFP4 linears for small M (2..16): per-activation-dtype bucket families."""
+"""NVFP4 linears for small M (2..64): per-activation-dtype bucket families."""
 
 import functools
 from unittest import mock
@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 from executorch.backends.cuda.autotune.launch_params import InvalidLaunchParam
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.quantize_op_dispatch._gemm_family_dispatch import (
@@ -107,17 +108,18 @@ def make_pts(kind, n):
     sweep(
         [
             (m, p, d)
-            for m in (2, 3, 4, 5, 8, 13, 16)
+            for m in (2, 3, 4, 5, 8, 13, 16, 33, 64)
             for p in ("unit", "scalar", "row")
             for d in (torch.bfloat16, torch.float16)
         ],
-        # Every global-scale kind and both dtypes on buckets 2, 4 and 8
+        # Every global-scale kind and both dtypes on buckets 2, 4, 8 and 64
         # (test_bucket_op_matches_reference covers bucket 16).
         [
             (2, "unit", torch.bfloat16),
             (3, "row", torch.float16),
             (5, "row", torch.bfloat16),
             (8, "scalar", torch.float16),
+            (64, "scalar", torch.bfloat16),
         ],
     ),
 )
@@ -134,9 +136,12 @@ def test_rows_and_w4a16_match_reference(m, pts_kind, dtype):
     x = (torch.randn(m, k, device="cuda") * 0.0625).to(dtype)
     expected = reference(x, q, s, pts)
     for split in sweep((1, 2, 8), (1, 8)):
-        rows = small_m.launch_rows(bucket, x, q, s, pts, unit, split)
-        w4a16 = small_m.launch_w4a16(bucket, x, q, s, pts, split)
-        for name, y in (("rows", rows), ("w4a16", w4a16)):
+        results = [("w4a16", small_m.launch_w4a16(bucket, x, q, s, pts, unit, split))]
+        if bucket <= small_m._ROWS_MAX_BUCKET and not native_fp4():
+            results.append(
+                ("rows", small_m.launch_rows(bucket, x, q, s, pts, unit, split))
+            )
+        for name, y in results:
             assert y.shape == (m, n) and y.dtype == x.dtype
             assert relative_error(y, expected) < 1e-2, (name, split)
         # The launchers' optional row scale on quantize-dequantized
@@ -144,38 +149,193 @@ def test_rows_and_w4a16_match_reference(m, pts_kind, dtype):
         # NVFP4 bucket ops fold it into the activations instead).
         a, g = nvfp4_act_qdq(x)
         nvfp4 = nvfp4_reference(x, q, s, pts)
-        rows = small_m.launch_rows(bucket, a, q, s, pts, unit, split, g)
-        w4a16 = small_m.launch_w4a16(bucket, a, q, s, pts, split, g)
-        for name, y in (("rows", rows), ("w4a16", w4a16)):
+        results = [
+            ("w4a16", small_m.launch_w4a16(bucket, a, q, s, pts, unit, split, g))
+        ]
+        if bucket <= small_m._ROWS_MAX_BUCKET and not native_fp4():
+            rows = small_m.launch_rows(bucket, a, q, s, pts, unit, split, g)
+            results.append(("rows", rows))
+        for name, y in results:
             assert relative_error(y, nvfp4) < 1e-2, (name, split)
+
+
+def every_code_and_scale(k=4096):
+    """Each of 126 rows holds every code byte under one finite scale byte."""
+    q = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(k // 512, 1)
+    q = q.reshape(1, k // 2).repeat(126, 1)
+    s = torch.arange(1, 127, device="cuda", dtype=torch.uint8)[:, None]
+    return q, s.repeat(1, k // 16)
+
+
+@pytest.mark.parametrize("hip", [None, "6.2"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_w4a16_decode_is_exact(dtype, hip):
+    """Every code byte against every finite scale byte: at unit global scale
+    the byte-permute decode (and ROCm's FP32 decode, run here on NVIDIA)
+    yields E2M1 * E4M3 exactly in the activation dtype. An identity input
+    checks exactness; a random one checks the scaled path against FP64
+    products with dequantize()'s weights (E2M1 x (block scale x global scale)
+    rounded once to the activation dtype), where only FP32 accumulation and
+    output rounding separate them: both are bounded relative to the row's
+    largest |x| @ |w|, which, unlike the result, cannot cancel."""
+    k = 4096
+    q, s = every_code_and_scale(k)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    pts = torch.rand(126, device="cuda", generator=generator) + 0.5
+    x = (torch.randn(16, k, device="cuda", generator=generator) * 0.01).to(dtype)
+    codes = torch.stack((q & 15, q >> 4), -1).reshape(126, -1).long()
+    w = torch.tensor(E2M1, device="cuda", dtype=torch.float64)[codes]
+    w = w * s.view(torch.float8_e4m3fn).double().repeat_interleave(16, 1)
+    reference = CudaNVFP4Tensor(q, s, pts).dequantize(dtype).double()
+    expected = x.double() @ reference.T
+    magnitude = (x.double().abs() @ reference.abs().T).amax(1, keepdim=True)
+    # Columns 0..511 hold every code byte under every scale row.
+    eye = torch.eye(512, k, device="cuda", dtype=dtype)
+    cfg = small_m._w4a16_permute.configs[0]
+    y = torch.empty((1, 512, 126), device="cuda")
+    grid = (triton.cdiv(512, cfg.kwargs["BM"]) * triton.cdiv(126, cfg.kwargs["BN"]), 1)
+    small_m._w4a16_permute.fn[grid](
+        eye,
+        q,
+        s,
+        torch.ones(1, device="cuda"),
+        torch.ones(1, device="cuda"),
+        y,
+        512,
+        126,
+        k,
+        1,
+        **cfg.kwargs,
+        PERMUTE=hip is None,
+        UNIT_SCALE=True,
+        num_warps=cfg.num_warps,
+        num_stages=cfg.num_stages,
+    )
+    assert torch.equal(y[0], w[:, :512].T.float())
+    for split in (1, 4):
+        with mock.patch.object(torch.version, "hip", hip):
+            y = small_m.launch_w4a16(16, x, q, s, pts, False, split)
+        error = (y.double() - expected).abs() / magnitude
+        bound = torch.finfo(dtype).eps / 2 + k * torch.finfo(torch.float32).eps / 2
+        assert float(error.max()) < bound, split
+
+
+@pytest.mark.parametrize("permute", [True, False])
+@pytest.mark.parametrize("pts", [0.37, 0.0014139811974018812, "row"])
+def test_w4a16_scaled_decode_matches_dequantize(pts, permute):
+    """With a global scale, every code byte under every finite scale byte
+    decodes to dequantize()'s BF16 weight, E2M1 x (block scale x global
+    scale) rounded once, in the byte-permute decode and in the FP32 one."""
+    k = 4096
+    q, s = every_code_and_scale(k)
+    row = pts == "row"
+    pts = make_pts("row", 126) if row else torch.tensor([pts], device="cuda")
+    w = CudaNVFP4Tensor(q, s, pts).dequantize(torch.bfloat16)
+    eye = torch.eye(512, k, device="cuda", dtype=torch.bfloat16)
+    cfg = small_m._w4a16_permute.configs[0]
+    y = torch.empty((1, 512, 126), device="cuda")
+    grid = (triton.cdiv(512, cfg.kwargs["BM"]) * triton.cdiv(126, cfg.kwargs["BN"]), 1)
+    small_m._w4a16_permute.fn[grid](
+        eye,
+        q,
+        s,
+        pts,
+        pts,
+        y,
+        512,
+        126,
+        k,
+        1,
+        **cfg.kwargs,
+        PERMUTE=permute,
+        ROW_PTS=row,
+        num_warps=cfg.num_warps,
+        num_stages=cfg.num_stages,
+    )
+    assert torch.equal(y[0], w[:, :512].T.float())
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("pts_kind", ["unit", "scalar", "row"])
 def test_one_hot_decodes_like_dequantize(pts_kind, dtype):
     """Each kernel's weight is dequantize()'s, value x (block scale x global
-    scale) rounded once, bit for bit."""
+    scale) rounded once, bit for bit, at every bucket and split."""
     n, k = 200, 1040
     q, s = weight(n, k, seed=2)
     pts = make_pts(pts_kind, n)
+    unit = pts_kind == "unit"
     w = CudaNVFP4Tensor(q, s, pts).dequantize(dtype)
     for m in small_m.SMALL_M_BUCKETS:
         x, expected = one_hot(w, m)
         for split in (1, 2):
-            rows = small_m.launch_rows(m, x, q, s, pts, pts_kind == "unit", split)
-            assert torch.equal(rows, expected), ("rows", m, split)
-            w4a16 = small_m.launch_w4a16(m, x, q, s, pts, split)
+            w4a16 = small_m.launch_w4a16(m, x, q, s, pts, unit, split)
             assert torch.equal(w4a16, expected), ("w4a16", m, split)
+            if m <= small_m._ROWS_MAX_BUCKET and not native_fp4():
+                rows = small_m.launch_rows(m, x, q, s, pts, unit, split)
+                assert torch.equal(rows, expected), ("rows", m, split)
 
 
-def test_rows_without_native_fp4_matches_native_decode():
-    """The software E2M1 decode feeds the rows kernel the same weights."""
-    n, k, m = 128, 512, 8
+@pytest.mark.parametrize(
+    "config",
+    sweep(
+        [c for c in small_m._w4a16_permute.configs if c.kwargs["BM"] > 16],
+        [
+            next(c for c in small_m._w4a16_permute.configs if c.kwargs["BM"] == bm)
+            for bm in (32, 64)
+        ],
+    ),
+    ids=str,
+)
+@pytest.mark.parametrize("permute", [True, False])
+def test_w4a16_large_tiles_match_reference(config, permute):
+    """Buckets 32 and 64 may pick any tile, in either decode (ROCm takes the
+    FP32 one); autotuning checks only the pick."""
+    n, k, m = 200, 1040, 33
+    q, s = weight(n, k, seed=2)
+    pts = make_pts("row", n)
+    x = (torch.randn(m, k, device="cuda") * 0.0625).to(torch.bfloat16)
+    expected = reference(x, q, s, pts)
+    for split in (1, 2):
+        y = torch.empty((split, m, n), device="cuda")
+        meta = config.kwargs
+        grid = (triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), split)
+        small_m._w4a16_permute.fn[grid](
+            x,
+            q,
+            s,
+            pts,
+            pts,
+            y,
+            m,
+            n,
+            k,
+            split,
+            **meta,
+            PERMUTE=permute,
+            ROW_PTS=True,
+            num_warps=config.num_warps,
+            num_stages=config.num_stages,
+        )
+        assert relative_error(y.sum(0), expected) < 1e-2, split
+
+
+def test_rows_limited_to_small_buckets():
+    q, s = weight(64, 256)
+    x = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(InvalidLaunchParam):
+        small_m.launch_rows(8, x, q, s, torch.ones(1, device="cuda"), False, 1)
+
+
+def test_rows_serves_only_gpus_without_native_fp4():
+    n, k, m = 128, 512, 4
     q, s = weight(n, k, seed=1)
     pts = torch.tensor([0.37], device="cuda")
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    with mock.patch.object(small_m, "_has_native_fp4_conversion", return_value=True):
+        with pytest.raises(InvalidLaunchParam):
+            small_m.launch_rows(4, x, q, s, pts, False, 1)
     with mock.patch.object(small_m, "_has_native_fp4_conversion", return_value=False):
-        y = small_m.launch_rows(8, x, q, s, pts, False, 1)
+        y = small_m.launch_rows(4, x, q, s, pts, False, 1)
     assert relative_error(y, reference(x, q, s, pts)) < 1e-2
 
 
@@ -196,8 +356,7 @@ def test_w4a4_matches_reference(m, pts_kind, static):
         y = small_m.launch_w4a4(m, x, q, s, pts, act, split)
         # NVFP4 activations: quantization error dominates.
         assert relative_error(y, expected) < 0.2
-        nvfp4 = nvfp4_reference(x, q, s, pts, act)
-        assert relative_error(y, nvfp4) < 1e-2
+        assert relative_error(y, nvfp4_reference(x, q, s, pts, act)) < 1e-2
 
 
 @pytest.mark.skipif(native_fp4(), reason="needs a GPU without native FP4")
@@ -265,16 +424,10 @@ def test_bucket_selection():
         m, k, device="cuda", dtype=dtype
     )
     for act in FAMILIES:
-        assert [bucket_of(x(m), q, s, pts, act) for m in (2, 3, 4, 5, 8, 9, 16)] == [
-            2,
-            4,
-            4,
-            8,
-            8,
-            16,
-            16,
-        ]
-        assert bucket_of(x(17), q, s, pts, act) is None
+        assert [
+            bucket_of(x(m), q, s, pts, act) for m in (2, 3, 4, 5, 8, 9, 16, 17, 64)
+        ] == [2, 4, 4, 8, 8, 16, 16, 32, 64]
+        assert bucket_of(x(65), q, s, pts, act) is None
         assert bucket_of(x(4, dtype=torch.float32), q, s, pts, act) is None
         assert bucket_of(x(4, k=128), q, s, pts, act) is None
 
@@ -301,9 +454,10 @@ def test_bucket_op_autotunes_same_precision_candidates(act, emulated, monkeypatc
         (pick,) = [p for p in stats.picks if p.param == "split"]
         assert set(pick.times_us) <= set(small_m.SMALL_M_SPLITS)
     else:
+        # rows serves buckets 2 and 4 without native FP4 only.
         (pick,) = [p for p in stats.picks if p.param == "mode_split"]
         modes = {c // small_m._MODE_STRIDE for c in pick.times_us}
-        assert modes == set(small_m._MODE_IDS.values())
+        assert modes == {small_m._MODE_IDS["w4a16"]}
     if act == "bf16":
         expected = reference(x, q, s, pts)
     elif native:
@@ -338,7 +492,7 @@ def test_emulated_bucket_folds_the_row_scale_into_the_activations(
 
 
 @pytest.mark.parametrize("act", ["bf16", "nvfp4"])
-@pytest.mark.parametrize("m", sweep([1, 2, 8, 16, 17], [1, 8, 17]))
+@pytest.mark.parametrize("m", sweep([1, 2, 8, 16, 17, 64, 65], [1, 8, 17, 65]))
 def test_linear_dispatch_routes_small_m(m, act, monkeypatch):
     from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch
 
@@ -355,9 +509,10 @@ def test_linear_dispatch_routes_small_m(m, act, monkeypatch):
 
     with mock.patch.object(FAMILIES[act], "op", op):
         y = F.linear(x, w)
-    # With native FP4, decode-size M keeps the decode ops.
-    decode = m == 1 or (m <= 4 and nvfp4_dispatch._has_native_fp4())
-    expected = [] if decode or m == 17 else [bucket_of(x, q, s, w.per_tensor_scale)]
+    # With native FP4, NVFP4 activations above 16 rows keep the native GEMM.
+    native_gemm = act == "nvfp4" and m > 16 and nvfp4_dispatch._has_native_fp4()
+    off = m == 1 or m > 64 or native_gemm
+    expected = [] if off else [bucket_of(x, q, s, w.per_tensor_scale)]
     assert calls == expected
     pts = w.per_tensor_scale
     reference_fn = nvfp4_reference if act == "nvfp4" else reference
