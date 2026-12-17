@@ -2830,6 +2830,14 @@ class EmbeddingsMethodsTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._dir.cleanup()
 
+    def test_the_package_records_the_config_it_loaded(self) -> None:
+        with open(os.path.join(self._dir.name, "model", "config.json"), "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        with zipfile.ZipFile(self.paths["on"]) as archive:
+            metadata = json.loads(archive.read("metadata.json"))
+        self.assertEqual(metadata["general.source.config_json.sha256"], digest)
+        self.assertIn("general.source.config.sha256", metadata)
+
     def test_auto_leaves_a_text_only_model_byte_identical(self) -> None:
         with (
             open(self.paths["off"], "rb") as off,

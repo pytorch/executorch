@@ -271,6 +271,8 @@ class MultiplexedWorkerClient:
         max_request_bytes: int = _MAX_REQUEST_BYTES,
         supports_ignore_eos: bool = False,
         default_stop_strings: list[str] | None = None,
+        *,
+        supports_image: bool | None = None,
     ):
         _validate_limits(
             max_named_sessions=max_named_sessions,
@@ -292,6 +294,7 @@ class MultiplexedWorkerClient:
             )
         self.default_stop_strings = default_stop_strings
         self.supports_ignore_eos = supports_ignore_eos
+        self.supports_image = supports_image
         self.max_named_sessions = max_named_sessions
         self.max_inflight_requests = max_inflight_requests
         self._mailbox_capacity = mailbox_capacity
@@ -922,6 +925,11 @@ async def spawn_multiplexed_worker(
             proc,
             max_named_sessions=msg.get("max_named_sessions", 0),
             supports_ignore_eos=msg.get("supports_ignore_eos") is True,
+            supports_image=(
+                msg.get("supports_image")
+                if type(msg.get("supports_image")) is bool
+                else None
+            ),
             default_stop_strings=msg.get("default_stop_strings"),
             max_inflight_requests=msg.get("max_inflight_requests", 64),
             mailbox_capacity=mailbox_capacity,

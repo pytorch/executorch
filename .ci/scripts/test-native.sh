@@ -352,6 +352,9 @@ if [[ "${component}" == ggml* ]]; then
       export ET_NATIVE_DFLASH_FIXTURES="${PWD}/${build_dir}/dflash_fixtures"
       python backends/native/test/llm/dflash/export_dflash_fixtures.py \
         "${ET_NATIVE_DFLASH_FIXTURES}"
+      export ET_NATIVE_VISION_FIXTURE="${PWD}/${build_dir}/vision_fixture.ptn"
+      python backends/native/test/export_muse_glimmer_vision_fixture.py \
+        "${ET_NATIVE_VISION_FIXTURE}"
       worker="${mg_dir}/muse_glimmer_batching_worker"
       # The cases that need a worker built without logging skip.
       startup_skips=(

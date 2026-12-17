@@ -303,6 +303,10 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
     endif()
     # The factory offers the native engine wherever it is installed.
     if(_native_ggml)
+      list(APPEND _batching_executor runtime/engine/native_vision_inputs.cpp
+           runtime/engine/native_vision_encoder.cpp
+           runtime/engine/native_vision_bridge.cpp
+      )
       list(APPEND _batching_backend_library native_batching
            native_dflash_executor native_ggml_engine
       )
@@ -331,6 +335,9 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       runtime/backend_factory.cpp ${_batching_executor}
       runtime/model_embeddings.cpp runtime/runners/batching_bootstrap.cpp
     )
+    if(_native_ggml)
+      target_compile_features(muse_glimmer_batching_runtime PRIVATE cxx_std_20)
+    endif()
     target_link_libraries(
       muse_glimmer_batching_runtime
       PUBLIC muse_glimmer_batching_preparation ${_batching_dependencies}
@@ -434,6 +441,59 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
                                          extension_llm_serving Threads::Threads
     )
     add_test(NAME muse_glimmer_batching COMMAND muse_glimmer_batching_test)
+    if(_native_ggml)
+      # Keep GoogleTest on the simple-regex ABI; the tokenizer's regex.h shadows
+      # the POSIX header in its consumers.
+      if(NOT TARGET GTest::gtest_main)
+        add_subdirectory(
+          ${EXECUTORCH_ROOT}/third-party/googletest
+          ${CMAKE_CURRENT_BINARY_DIR}/batching_googletest EXCLUDE_FROM_ALL
+        )
+        target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
+      endif()
+      add_executable(
+        muse_glimmer_native_vision_inputs_test
+        tests/test_native_vision_inputs.cpp
+        runtime/engine/native_vision_inputs.cpp
+      )
+      target_link_libraries(
+        muse_glimmer_native_vision_inputs_test
+        PRIVATE muse_glimmer_batching_preparation GTest::gtest_main
+      )
+      add_test(NAME muse_glimmer_native_vision_inputs
+               COMMAND muse_glimmer_native_vision_inputs_test
+      )
+      # The encoder and bridge tests write their vision packages with
+      # TestProgram.h, which includes the native graph schema header an
+      # ExecuTorch build generates under backends/native/runtime/include.
+      set(MUSE_GLIMMER_NATIVE_SCHEMA_INCLUDE_DIR
+          ""
+          CACHE
+            PATH
+            "The ExecuTorch build's backends/native/runtime/include directory"
+      )
+      if(MUSE_GLIMMER_NATIVE_SCHEMA_INCLUDE_DIR
+         AND TARGET muse_glimmer_batching_runtime
+      )
+        foreach(_vision_test native_vision_encoder native_vision_bridge)
+          add_executable(
+            muse_glimmer_${_vision_test}_test tests/${_vision_test}_test.cpp
+          )
+          target_include_directories(
+            muse_glimmer_${_vision_test}_test
+            PRIVATE ${MUSE_GLIMMER_NATIVE_SCHEMA_INCLUDE_DIR}
+                    ${EXECUTORCH_ROOT}/third-party/flatbuffers/include
+          )
+          target_link_libraries(
+            muse_glimmer_${_vision_test}_test
+            PRIVATE muse_glimmer_batching_runtime GTest::gtest_main
+          )
+          add_test(NAME muse_glimmer_${_vision_test}
+                   COMMAND muse_glimmer_${_vision_test}_test
+          )
+        endforeach()
+      endif()
+    endif()
     if(MUSE_GLIMMER_BUILD_BATCHING AND _batching_backend STREQUAL "mlx")
       add_executable(
         muse_glimmer_mlx_dflash_test tests/mlx_dflash_native_test.cpp

@@ -56,6 +56,7 @@ from executorch.backends.native.examples.hf_llm.hf_utils import (
     report_lowering,
 )
 from executorch.backends.native.examples.hf_llm.source_metadata import (
+    config_json_digest,
     gguf_source_metadata,
     resolve_hf_source,
 )
@@ -1459,6 +1460,9 @@ def main(  # noqa: C901
         args,
         model,
         lambda: AutoConfig.from_pretrained(args.model, revision=revision),
+    )
+    provenance |= config_json_digest(
+        args.model, provenance.get("general.source.revision")
     )
     if args.gguf:
         load_gguf(

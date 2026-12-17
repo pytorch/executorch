@@ -223,6 +223,7 @@ def make_client():
         evict_idle_sessions=False,
         matched_stop="",
         reports_matched_stop=True,
+        supports_image=None,
     ):
         fake = FakeRunner(
             tokens,
@@ -235,6 +236,7 @@ def make_client():
             reports_matched_stop=reports_matched_stop,
         )
         fake.supports_ignore_eos = supports_ignore_eos
+        fake.supports_image = supports_image
         fake.default_stop_strings = (
             None if default_stop_strings is None else list(default_stop_strings)
         )
