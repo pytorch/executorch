@@ -233,9 +233,8 @@ error naming it.
 
 #### Prefill attention on Helion's SM120 BF16-KV attention plan
 
-`CompileSpec("helion_attention_mode", ...)`, or the environment variable
-`EXECUTORCH_CUDA_HELION_ATTENTION_MODE` for programs without the spec (read only for a program with the off-graph KV
-cache's manifest compile spec, the only programs it serves), makes the CUDA backend's off-graph KV lowering
+`CompileSpec("helion_attention_mode", ...)` (read only for a program with the off-graph KV cache's manifest
+compile spec, the only programs it serves; no environment variable sets it) makes the CUDA backend's off-graph KV lowering
 (`LowerOffGraphKVPass`) emit prefill steps' attention as native Helion calls of Helion's SM120
 BF16-KV attention plan, which `LowerHelionPass` lowers: the batched-sequence decomposition hands each
 attention call's facts to the swap's emitter (`HelionPrefillAttention`) where it would emit
@@ -264,6 +263,18 @@ is an SM120 part (compute capability 12.0) and the target is not Windows; elsewh
 `sdpa_varlen`, with an INFO line. It needs Helion's C export (above) and its BF16-KV attention plan with the launch that takes the query length at
 run time on the export GPU (the plan
 module's `PLAN_CAPABILITIES`); without them every call keeps `sdpa_varlen`, with a warning naming what is missing.
+
+Muse Glimmer's batching export (`examples/models/muse-glimmer/export/export_solo.py --helion-attention`)
+sets the mode per method: it exports `forward_others_helion`, the dynamic prefill method with the swap on
+(`ON`, strict), beside `forward_others` with it off, over the same weights. It refuses the flag
+outside the sequence KV layout (`--kv-layout sequence`), whose `sdpa_varlen` calls the swap serves, and with
+`--max-kv-seqs` other than 1, since the swap serves programs of one sequence. The
+CUDA batching executor (`backends/cuda/batching/cuda_executor.h`) runs `forward_others_helion` when the
+program has it, the worker's CUDA device has the compute capability the export compiled it for
+(`get_helion_attention_capability`; for a program without that record, an SM120 part) and the environment variable
+`ET_CUDA_ENABLE_HELION_ATTENTION` is not `0`, `false`, `off` or `no` (any case; another value than those and
+`1`, `true`, `on` or `yes` is an error), so one export serves both attentions and the choice is
+made when the worker starts.
 
 With the mode on, the swap's finish pass (`FinishHelionPrefillAttentionPass`, after the lowering)
 reports, per layer, what the emitter chose, and one summary line; it logs a warning for each call
