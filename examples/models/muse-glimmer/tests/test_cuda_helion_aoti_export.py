@@ -99,17 +99,12 @@ class _Messages(logging.Handler):
 def _export_in_this_process(
     max_kv_seqs: int, kv_cache_dtype: str, max_seq_len: int = MAX_SEQ_LEN
 ) -> tuple[list[str], str | None]:
-    """Export the tiny model with the swap on (ON, strict) through the CUDA
-    backend's AOTInductor compile, in a process of its own: AOTInductor keeps a
+    """Export the tiny model with the swap on (``helion_attention``: ON and
+    strict on its second prefill method) through the CUDA backend's
+    AOTInductor compile, in a process of its own: AOTInductor keeps a
     per-process table of the Triton kernels it compiled, keyed by kernel name,
     which two programs reuse for different kernels. Returns the swap's log
     lines and None, or the export's traceback."""
-    os.environ.update(
-        {
-            helion_attention_swap.ENVIRONMENT_VARIABLE: "ON",
-            helion_attention_swap.STRICT_ENVIRONMENT_VARIABLE: "ON",
-        }
-    )
     handler = _Messages()
     helion_attention_swap.logger.addHandler(handler)
     helion_attention_swap.logger.setLevel(logging.INFO)
@@ -130,6 +125,7 @@ def _export_in_this_process(
                 kv_layout="sequence",
                 max_kv_seqs=max_kv_seqs,
                 kv_cache_dtype=kv_cache_dtype,
+                helion_attention=True,
             )
             if os.path.getsize(os.path.join(out, "model.pte")) == 0:
                 return handler.messages, "the export wrote an empty model.pte"

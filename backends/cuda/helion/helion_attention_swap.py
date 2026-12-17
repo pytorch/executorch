@@ -129,7 +129,6 @@ from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
 logger: logging.Logger = logging.getLogger(__name__)
 
 COMPILE_SPEC_KEY = "helion_attention_mode"
-ENVIRONMENT_VARIABLE = "EXECUTORCH_CUDA_HELION_ATTENTION_MODE"
 MODES = ("OFF", "ON")
 # ON (or 1): a call the emitter keeps on sdpa_varlen for any reason but the
 # plan's design raises instead of logging (FinishHelionPrefillAttentionPass),
@@ -249,8 +248,9 @@ _PLAN_MODULES = (
 
 
 def kernel_mode(compile_specs: Any) -> str:
-    """The mode the compile specs (or the environment) select; no value
-    is ``OFF``."""
+    """The mode the compile specs select; without the spec, or with no
+    value, ``OFF``. No environment variable sets it: a program's swap is on
+    only where its export asked for it (``export_solo --helion-attention``)."""
     mode = (
         next(
             (
@@ -258,7 +258,7 @@ def kernel_mode(compile_specs: Any) -> str:
                 for spec in compile_specs
                 if spec.key == COMPILE_SPEC_KEY
             ),
-            os.environ.get(ENVIRONMENT_VARIABLE, "OFF"),
+            "OFF",
         )
         .strip()
         .upper()
