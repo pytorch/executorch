@@ -269,13 +269,15 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
                 self.assertTrue(torch.equal(out, ref))
 
     def test_big_fill_with_a_dynamic_size(self):
-        # A FullNode holds its fill as a double, which rounds 2^53 + 1 to 2^53.
-        # Eager rounds a float fill of it the same way, but not an int fill. A
-        # full left on the CPU would not lower here, with a dynamic size. A
-        # broadcast instead of the FullNode would skip its 4 GB size check.
+        # A FullNode holds its fill as a double, which rounds 2^53 + 2^29 + 1
+        # to 2^53 + 2^29. Eager fills int64 with the exact int and float32
+        # with the int rounded once, to 2^53 + 2^30. A full left on the CPU
+        # would not lower here, with a dynamic size. A broadcast instead of the
+        # FullNode would skip its 4 GB size check.
         class BigFill(nn.Module):
             def forward(self, x):
-                return x + torch.full((x.shape[0],), 2**53 + 1, dtype=x.dtype)
+                big = 2**53 + 2**29 + 1
+                return x + torch.full((x.shape[0],), big, dtype=x.dtype)
 
         model = BigFill()
         for dtype in (torch.int64, torch.float32):
@@ -305,16 +307,18 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
 
     def test_int_fill_a_double_cannot_hold_stays_on_mlx(self):
         # FullLikeNode and FullNode hold the fill as a double, which cannot
-        # hold 2^53 + 1. Eager rounds a float fill of it the same way. As in
-        # full, an int64 fill like that fills zeros and adds the int as an
-        # int64 constant. The output dtype decides, not the input's.
+        # hold 2^53 + 2^29 + 1. As in full, an int64 fill like that fills
+        # zeros and adds the int as an int64 constant, and a float32 fill
+        # takes the int converted as in eager, also at 2^63 and above. The
+        # output dtype decides, not the input's.
         class BigFill(nn.Module):
             def forward(self, x, i):
-                big = 2**53 + 1
+                big = 2**53 + 2**29 + 1
                 ints = torch.full_like(x, -big, dtype=i.dtype)
                 floats = torch.full_like(i, big, dtype=x.dtype)
                 big_i = torch.scalar_tensor(big, dtype=i.dtype)
-                return x + floats + torch.scalar_tensor(big), i + ints, big_i
+                above = torch.full_like(x, 2**63 + 2**39 + 1)
+                return x + floats + torch.scalar_tensor(big), i + ints, big_i, above
 
         model, inputs = BigFill(), (torch.zeros(4), torch.arange(4))
         program = _lower(model, inputs)
@@ -323,7 +327,7 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
             path = Path(tmp) / "model.pte"
             path.write_bytes(program.buffer)
             counts = get_mlx_node_counts(path)
-        self.assertEqual(counts.get("FullLikeNode", 0), 2)
+        self.assertEqual(counts.get("FullLikeNode", 0), 3)
         self.assertEqual(counts.get("FullNode", 0), 2)
         method = Runtime.get().load_program(program.buffer).load_method("forward")
         for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):

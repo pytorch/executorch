@@ -1051,6 +1051,11 @@ def _emit_fill(P: MLXProgramBuilder, n: Node, v: Any, make_fill: Callable) -> Sl
     the size.
     """
     dtype = n.meta["val"].dtype
+    if isinstance(v, int) and dtype.is_floating_point:
+        # Through a double, a big int would be rounded before the fill rounds
+        # it to dtype. Convert it from an int tensor, as eager does.
+        int_dtype = torch.uint64 if v >= 2**63 else torch.int64
+        v = torch.tensor(v, dtype=int_dtype).to(dtype).item()
     out = P.make_or_get_slot(n)
     big = isinstance(v, int) and dtype == torch.int64 and float(v) != v
     fill_out = P.make_tmp_slot()[1] if big else out
