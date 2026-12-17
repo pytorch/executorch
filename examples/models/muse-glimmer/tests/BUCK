@@ -346,7 +346,7 @@ fbcode_target(
     _kind = python_unittest_remote_gpu,
     name = "cuda_dflash_packed_test",
     srcs = ["test_cuda_dflash_packed.py"],
-    labels = ["extended"],
+    labels = ["extended", tpx_labels.long_running],
     keep_gpu_sections = True,
     package_style = "inplace",
     remote_execution = re_test_utils.remote_execution(
