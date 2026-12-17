@@ -246,13 +246,16 @@ if(EXECUTORCH_BUILD_NATIVE_GGML)
   )
 
   if(TARGET native_batching)
-    # Skips unless ET_NATIVE_BATCHING_PTN names the output of
-    # llm/batching/export_toy_llm.py.
+    # Skips unless ET_NATIVE_BATCHING_PTN and ET_NATIVE_BATCHING_MULTIMODAL_PTN
+    # name the outputs of llm/batching/export_toy_llm.py, the second run with
+    # --multimodal.
     add_executable(native_batching_test llm/batching/test_native_executor.cpp)
     target_link_libraries(
-      native_batching_test PRIVATE native_batching native_ggml_engine
-                                   extension_llm_cache GTest::gtest_main
+      native_batching_test
+      PRIVATE native_batching native_ggml_engine native_graph_schema
+              extension_llm_cache GTest::gtest_main
     )
+    add_dependencies(native_batching_test native_graph_schema_gen)
     add_test(NAME native_batching_test COMMAND native_batching_test)
     target_compile_options(
       native_batching_test
