@@ -113,6 +113,9 @@ def _exported(
     max_kv_seqs: int,
     kv_cache_dtype: str,
     helion_attention: bool = False,
+    helion_q4_gemm: bool = False,
+    helion_capability: tuple[int, int] | None = None,
+    export_gpu: tuple[int, int] = (12, 0),
 ):
     """The programs and partitioners ``export_cuda_batching`` hands to
     ``to_edge_transform_and_lower`` for the tiny model at these flags."""
@@ -131,7 +134,7 @@ def _exported(
     with (
         tempfile.TemporaryDirectory() as out,
         patch("executorch.exir.to_edge_transform_and_lower", side_effect=capture),
-        patch.object(helion_attention_swap, "plan_capability", return_value=(12, 0)),
+        patch.object(helion_attention_swap, "plan_capability", return_value=export_gpu),
     ):
         try:
             export_cuda_batching(
@@ -146,6 +149,8 @@ def _exported(
                 max_kv_seqs=max_kv_seqs,
                 kv_cache_dtype=kv_cache_dtype,
                 helion_attention=helion_attention,
+                helion_q4_gemm=helion_q4_gemm,
+                helion_capability=helion_capability,
             )
         except _Captured:
             pass
@@ -392,6 +397,89 @@ class HelionAttentionMethodTest(_SwapPlan):
                 device_sampling=False,
                 kv_layout="cell",
                 helion_attention=True,
+            )
+
+
+class HelionQ4GemmMethodTest(unittest.TestCase):
+    """export_solo --helion-q4-gemm: the q4_zpf16_a8 GEMM swap in the Helion
+    prefill method only, so forward_others keeps every Triton op and the
+    run-time capability check covers both swaps (one program serves an RTX 4090
+    with its Helion kernels and other GPUs with forward_others)."""
+
+    def test_only_the_helion_method_swaps(self) -> None:
+        from executorch.backends.cuda.cuda_backend import CudaBackend
+        from executorch.backends.cuda.helion import q4_zpf16_a8_swap
+
+        programs, partitioner = _exported(
+            131072, 512, 16, "bf16", helion_attention=True, helion_q4_gemm=True
+        )
+        helion_passes = (
+            "ReplaceQ4Zpf16A8PrefillWithHelionPass",
+            "FinishHelionPrefillAttentionPass",
+        )
+        for name in programs:
+            (method_partitioner,) = partitioner[name]
+            specs = method_partitioner.delegation_spec.compile_specs
+            on = name == HELION_ATTENTION_METHOD
+            self.assertEqual(
+                q4_zpf16_a8_swap.kernel_mode(specs), "ON" if on else "OFF", name
+            )
+            with patch.object(
+                helion_attention_swap, "plan_capability", return_value=(8, 9)
+            ):
+                passes = {
+                    type(p).__name__ for p in CudaBackend.get_custom_passes(specs)
+                }
+            # no Helion swap runs in forward_others or the static methods
+            self.assertEqual(
+                {p for p in helion_passes if p in passes},
+                set(helion_passes) if on else set(),
+                name,
+            )
+
+    def test_helion_capability_of_another_gpu_compiles_the_default_kernels(
+        self,
+    ) -> None:
+        """--helion-capability 8.9 exported on an SM120 GPU: forward_others_helion
+        without Helion swaps, and the recorded capability 8.9, so the program
+        equals an RTX 4090 export's outside its CUDA libraries (merge_ptes)."""
+        from executorch.backends.cuda.helion import q4_zpf16_a8_swap
+
+        for export_gpu, swapped in (((12, 0), False), ((8, 9), True)):
+            programs, partitioner = _exported(
+                131072,
+                512,
+                16,
+                "bf16",
+                helion_attention=True,
+                helion_q4_gemm=True,
+                helion_capability=(8, 9),
+                export_gpu=export_gpu,
+            )
+            self.assertIn(HELION_ATTENTION_METHOD, programs)
+            self.assertEqual(_CONSTANTS[HELION_ATTENTION_CAPABILITY_METHOD], 89)
+            (method_partitioner,) = partitioner[HELION_ATTENTION_METHOD]
+            specs = method_partitioner.delegation_spec.compile_specs
+            mode = "ON" if swapped else "OFF"
+            self.assertEqual(q4_zpf16_a8_swap.kernel_mode(specs), mode)
+            self.assertEqual(helion_attention_swap.kernel_mode(specs), mode)
+
+    def test_helion_q4_gemm_needs_the_helion_method(self) -> None:
+        model = MuseGlimmerModel(CONFIG).to(torch.bfloat16).eval()
+        with (
+            tempfile.TemporaryDirectory() as out,
+            self.assertRaisesRegex(ValueError, "needs helion_attention"),
+        ):
+            export_cuda_batching(
+                model,
+                CONFIG,
+                out,
+                max_step_tokens=512,
+                max_cells=513,
+                forward_sizes=FORWARD_SIZES,
+                device_sampling=False,
+                kv_layout="sequence",
+                helion_q4_gemm=True,
             )
 
 
