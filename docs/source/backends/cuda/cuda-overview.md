@@ -277,7 +277,9 @@ pool (past 2M tokens at 2 kv heads) keeps `sdpa_varlen`, decided at export and c
 left by design, so no program allocates a scratch past that limit. The report logs its choice at INFO
 level. A sliding layer's q4_gs32_zpf16 or NVFP4 ring keeps `sdpa_varlen`. The rows of the scratch past the history are never written, and the plan
 never reads them: its loads zero-fill the keys past `kv_end`. The swap runs only when the export GPU
-is an SM120 part (compute capability 12.0) and the target is not Windows; elsewhere every call keeps
+is an SM120 part (compute capability 12.0) or an SM89 part (8.9, the RTX 4090, on its own routes,
+`ROUTES_SM89`, where a global layer's NVFP4 storage keeps `sdpa_varlen` in place of the plan's NVFP4 mode,
+which decodes with an sm_100 instruction) and the target is not Windows; elsewhere every call keeps
 `sdpa_varlen`, with an INFO line. It needs Helion's C export (above) and its BF16-KV attention plan with the launch that takes the query length at
 run time on the export GPU (the plan
 module's `PLAN_CAPABILITIES`); without them every call keeps `sdpa_varlen`, with a warning naming what is missing.
@@ -288,7 +290,7 @@ sets the mode per method: it exports `forward_others_helion`, the dynamic prefil
 outside the sequence KV layout (`--kv-layout sequence`), whose `sdpa_varlen` calls the swap serves. The
 CUDA batching executor (`backends/cuda/batching/cuda_executor.h`) runs `forward_others_helion` when the
 program has it, the worker's CUDA device has the compute capability the export compiled it for
-(`get_helion_attention_capability`; for a program without that record, an SM120 part) and the environment variable
+(`get_helion_attention_capability`; for a program without that record, an SM120 or SM89 part) and the environment variable
 `ET_CUDA_ENABLE_HELION_ATTENTION` is not `0`, `false`, `off` or `no` (any case; another value than those and
 `1`, `true`, `on` or `yes` is an error), so one export serves both attentions and the choice is
 made when the worker starts.
