@@ -7,6 +7,7 @@
  */
 
 #include <executorch/kernels/portable/cpu/pattern/pattern.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <cmath>
 
@@ -23,7 +24,12 @@ bool isnan_double(double x) {
 
 Tensor& isnan_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
   return internal::unary_ufunc_realhbbf16_to_bool(
-      isnan_float, isnan_double, ctx, in, out);
+      ::executorch::runtime::selected_dtypes<&isnan_out>(),
+      isnan_float,
+      isnan_double,
+      ctx,
+      in,
+      out);
 }
 
 } // namespace native

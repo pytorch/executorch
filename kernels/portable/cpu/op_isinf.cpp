@@ -7,6 +7,7 @@
  */
 
 #include <executorch/kernels/portable/cpu/pattern/pattern.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <cmath>
 
@@ -24,7 +25,12 @@ bool isinf_double(double x) {
 
 Tensor& isinf_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
   return internal::unary_ufunc_realhbbf16_to_bool(
-      isinf_float, isinf_double, ctx, in, out);
+      ::executorch::runtime::selected_dtypes<&isinf_out>(),
+      isinf_float,
+      isinf_double,
+      ctx,
+      in,
+      out);
 }
 
 } // namespace native

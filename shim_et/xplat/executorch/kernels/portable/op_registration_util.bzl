@@ -221,18 +221,21 @@ ATEN_OPS = (
         name = "op_abs",
         deps = [
             "//executorch/kernels/portable/cpu/util:functional_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_acos",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_acosh",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -318,18 +321,21 @@ ATEN_OPS = (
         name = "op_asin",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_asinh",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_atan",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -345,6 +351,7 @@ ATEN_OPS = (
         name = "op_atanh",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -382,6 +389,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:functional_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -460,6 +468,7 @@ ATEN_OPS = (
         name = "op_ceil",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -513,12 +522,14 @@ ATEN_OPS = (
         name = "op_cos",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_cosh",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -599,12 +610,14 @@ ATEN_OPS = (
         name = "op_erf",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_exp",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -621,6 +634,7 @@ ATEN_OPS = (
         name = "op_expm1",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -650,6 +664,7 @@ ATEN_OPS = (
         name = "op_floor",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -712,6 +727,7 @@ ATEN_OPS = (
             ":math_constants",
             "//executorch/kernels/portable/cpu/util:activation_ops_util",
             "//executorch/kernels/portable/cpu/util:functional_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -748,6 +764,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:functional_util",
             "//executorch/kernels/portable/cpu/util:math_util",
             ":scalar_utils",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -774,12 +791,14 @@ ATEN_OPS = (
         name = "op_isinf",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_isnan",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -798,6 +817,7 @@ ATEN_OPS = (
         deps = [
             "//executorch/kernels/portable/cpu/util:functional_util",
             ":scalar_utils",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -810,24 +830,28 @@ ATEN_OPS = (
         name = "op_log",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_log10",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_log1p",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_log2",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -855,6 +879,7 @@ ATEN_OPS = (
         deps = [
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             "//executorch/kernels/portable/cpu/util:functional_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -883,6 +908,7 @@ ATEN_OPS = (
         name = "op_logit",
         deps = [
             "//executorch/kernels/portable/cpu/util:functional_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1117,6 +1143,7 @@ ATEN_OPS = (
         name = "op_reciprocal",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1142,6 +1169,7 @@ ATEN_OPS = (
         deps = [
             "//executorch/kernels/portable/cpu/util:functional_util",
             "//executorch/kernels/portable/cpu/util:math_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1189,12 +1217,14 @@ ATEN_OPS = (
         name = "op_round",
         deps = [
             "//executorch/kernels/portable/cpu/util:functional_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_rsqrt",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1256,18 +1286,21 @@ ATEN_OPS = (
         deps = [
             "//executorch/kernels/portable/cpu/util:functional_util",
             "//executorch/kernels/portable/cpu/util:math_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_sin",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_sinh",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1312,6 +1345,7 @@ ATEN_OPS = (
         name = "op_sqrt",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1352,12 +1386,14 @@ ATEN_OPS = (
         name = "op_tan",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_tanh",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1386,6 +1422,7 @@ ATEN_OPS = (
         name = "op_trunc",
         deps = [
             "//executorch/kernels/portable/cpu/pattern:pattern",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1490,6 +1527,7 @@ ATEN_OPS = (
         name = "op__conj_physical",
         deps = [
             "//executorch/kernels/portable/cpu/util:functional_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
