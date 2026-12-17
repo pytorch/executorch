@@ -37,8 +37,13 @@ class Session final {
 
   bool is_prepared(std::string_view method_name) const;
 
-  // Throws on validation or engine failure. Outputs are copied only after
-  // every engine read succeeds.
+  // Each view carries its actual shape: a dynamic dimension may take any size
+  // within the method's bounds, with contiguous strides for that shape.
+  // Inputs whose shape changed are resized first. Output views must match the
+  // shapes the method produces, which is checked after it runs: a mismatch
+  // throws without writing any output, but leaves the session's state
+  // advanced. Throws on validation or engine failure. Outputs are copied only
+  // after every engine read succeeds.
   void run(
       std::string_view method_name,
       std::span<const ConstTensorView> inputs,
