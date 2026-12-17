@@ -62,6 +62,7 @@ from executorch.examples.models.muse_glimmer.export.export_solo import (
 from executorch.examples.models.muse_glimmer.model.model import (
     FlatKVCache,
     materialize_runtime_buffers,
+    MuseGlimmerModel,
 )
 from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
     enable_offgraph_kv_cache,
@@ -301,6 +302,32 @@ class BatchingStepForwardTest(unittest.TestCase):
                 kv_layout="sequence",
                 kv_cache_dtype="nvfp4",
             )
+
+    def test_nvfp4_kv_cache_rejects_unaligned_columns_with_or_without_dflash(
+        self,
+    ) -> None:
+        # head_dim 32 packs 18-byte columns per KV head, which sdpa_varlen
+        # cannot read with one KV head; two pass the cache checks.
+        for n_kv_heads, message in (
+            (1, "into 18 bytes"),
+            (2, "forward_sizes must include 1"),
+        ):
+            config = replace(TINY_CONFIG, head_dim=32, n_kv_heads=n_kv_heads)
+            for dflash_draft in (None, nn.Module()):
+                with self.subTest(
+                    n_kv_heads=n_kv_heads, dflash=dflash_draft is not None
+                ), self.assertRaisesRegex(ValueError, message):
+                    export_cuda_batching(
+                        MuseGlimmerModel(config).to(torch.bfloat16),
+                        config,
+                        ".",
+                        max_step_tokens=16,
+                        max_cells=128,
+                        forward_sizes=(2,),
+                        dflash_draft=dflash_draft,
+                        kv_layout="sequence",
+                        kv_cache_dtype="nvfp4",
+                    )
 
     def test_q4_gs32_zpf16_kv_cache_rejects_rope_global_layers(self) -> None:
         model = build_random_tiny_model()
