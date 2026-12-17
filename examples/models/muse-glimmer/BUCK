@@ -40,6 +40,7 @@ fbcode_target(
         "//executorch/backends/cuda:cuda_backend",
         "//executorch/backends/cuda:cuda_partitioner",
         "//executorch/backends/cuda:cuda_passes",
+        "//executorch/backends/cuda:helion_bf16_kv_attention",
         "//executorch/backends/cuda:quantize_op_dispatch",
         "//executorch/examples/models/gemma4_31b:quant",
         "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
