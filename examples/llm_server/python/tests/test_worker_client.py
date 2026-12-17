@@ -20,11 +20,9 @@ from dataclasses import dataclass, field
 import pytest
 from executorch.examples.llm_server.python import worker_client as worker_client_mod
 from executorch.examples.llm_server.python.errors import APIError
+from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
 from executorch.examples.llm_server.python.serving_chat import ServingChat
-from executorch.examples.llm_server.python.session_runtime import (
-    PromptInput,
-    SessionRuntime,
-)
+from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.llm_server.python.worker_client import (
     spawn_worker,
     WorkerClient,
@@ -317,12 +315,21 @@ def test_spawn_worker_keeps_the_image_capability(advertised, expected):
     client = spawn_worker(["/fake/worker"], popen=lambda *a, **k: proc)
     assert client.supports_image is expected
     serving = ServingChat(SessionRuntime(client), _Template(), "m")
-    image = {"image": {"encoding": "base64", "mime_type": "image/png", "data": "eA=="}}
+    image = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:,"}},
+                ],
+            }
+        ]
+    )
     if expected is False:
         with pytest.raises(APIError, match="does not support image inputs"):
-            serving._reject_unsupported_images(PromptInput(segments=[image]))
+            serving._reject_unsupported_images(image)
     else:
-        serving._reject_unsupported_images(PromptInput(segments=[image]))
+        serving._reject_unsupported_images(image)
 
 
 class _Template:

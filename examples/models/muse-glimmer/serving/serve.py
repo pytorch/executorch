@@ -386,6 +386,7 @@ class MuseGlimmerServingChat(ServingChat):
         # response cleanup; only image-aware prompt construction differs here.
         req = self._normalize_reasoning(req)
         self._reject_unsupported_params(req)
+        self._reject_unsupported_images(req)
         tool_context = ToolContext()
         if self._tools_active(req):
             budget = ToolOutputBudget()
@@ -419,7 +420,6 @@ class MuseGlimmerServingChat(ServingChat):
             history_messages=history_req.messages,
         )
         prompt_input = self._with_images(prompt_input, images)
-        self._reject_unsupported_images(prompt_input)
         if self._max_context:
             count = self._count_prompt_tokens(prompt_input)
             if count is not None:

@@ -14,6 +14,9 @@ from typing import cast
 
 import torch
 import torch.fx
+from executorch.backends.transforms.canonicalize_view_copy_permute_pass import (
+    CanonicalizeViewCopyPermutePass,
+)
 from executorch.backends.transforms.channels_last_layout import (
     is_permute_copy,
     PERMUTE_COPY_TARGETS,
@@ -884,13 +887,23 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         """Permutes a rewrite of this region removes, minus those it inserts for
         compensated consumers."""
         rewired = set(subgraph.edges_in)
-        removed = len({out for _, out in subgraph.edges_out}) + len(
-            {
-                permute
-                for permute, _ in subgraph.edges_in
-                if all((permute, user) in rewired for user in permute.users)
-            }
-        )
+        removed = len({out for _, out in subgraph.edges_out})
+        for permute in {inp for inp, _ in subgraph.edges_in}:
+            if not all((permute, user) in rewired for user in permute.users):
+                continue
+            # Upward propagation splits a cat output permute into reshape-only
+            # inputs. Counting those as savings would undo the split forever.
+            input_val = permute.all_input_nodes[0].meta.get("val")
+            dims = self.get_permutation(permute)
+            if (
+                isinstance(input_val, torch.Tensor)
+                and dims is not None
+                and CanonicalizeViewCopyPermutePass._is_singleton_permutation(
+                    input_val.shape, dims
+                )
+            ):
+                continue
+            removed += 1
         return removed - len({inp for inp, _ in subgraph.compensated_edges_out})
 
     def _removes_a_permute(self, subgraph: Subgraph) -> bool:
