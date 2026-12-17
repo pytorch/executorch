@@ -126,10 +126,12 @@ Result<std::unique_ptr<NativeExecutor>> NativeExecutor::create(
     state->prepared_prefill = std::move(config.prepared_prefill);
     if (state->prepared_prefill &&
         (!state->prepared_prefill->accepts ||
-         !state->prepared_prefill->bind_slice)) {
+         (!state->prepared_prefill->bind_slice &&
+          !state->prepared_prefill->fill_slice))) {
       ET_LOG(
           Error,
-          "NativeExecutor: a prepared prefill needs accepts and bind_slice");
+          "NativeExecutor: a prepared prefill needs accepts and bind_slice or "
+          "fill_slice");
       return Error::InvalidArgument;
     }
     state->prepare_decoder_embeddings = config.prepare_decoder_embeddings;
@@ -676,8 +678,11 @@ bool NativeExecutor::State::prepare_text_decoder(
   if (!slots || !slots->embeddings) {
     return refuse("text_decoder must take inputs_embeds");
   }
-  if (prepared_prefill->validate &&
-      !prepared_prefill->validate(*prepared.executable, *slots->embeddings)) {
+  if ((prepared_prefill->validate &&
+       !prepared_prefill->validate(*prepared.executable, *slots->embeddings)) ||
+      (prepared_prefill->fill_slice &&
+       prepared.executable->input_dtype(*slots->embeddings) !=
+           ScalarType::Float)) {
     return refuse(
         "the prepared prefill cannot bind text_decoder's inputs_embeds");
   }
@@ -730,6 +735,23 @@ bool NativeExecutor::State::prepare_text_decoder(
 // Compiles token_embedding for read_decoder_embeddings: token ids [1, T] to
 // floating rows [1, T, width], for any step's rows.
 bool NativeExecutor::State::prepare_token_embedding(int64_t width) {
+  // A slice fills each input's rows with one read, so a read can take as few
+  // as one row and as many as a step's.
+  const Method& embedding = program->get_method(llm::kTokenEmbeddingMethod);
+  const auto takes_rows = [&](const TensorMeta* meta) {
+    if (meta == nullptr || meta->sizes.size() < 2) {
+      return false;
+    }
+    const int64_t least =
+        meta->lower_bounds.empty() ? meta->sizes[1] : meta->lower_bounds[1];
+    return least <= 1 && meta->sizes[1] >= max_step_tokens;
+  };
+  if (!takes_rows(input_meta(embedding, "input_ids")) ||
+      !takes_rows(user_output_meta(embedding))) {
+    return refuse(
+        "token_embedding must take and return every row count from 1 to " +
+        std::to_string(max_step_tokens));
+  }
   auto compiled = context->compile(llm::kTokenEmbeddingMethod);
   if (compiled->num_inputs() != 1 || compiled->num_outputs() != 1) {
     return refuse("token_embedding must take input_ids and return its rows");
@@ -986,17 +1008,36 @@ bool NativeExecutor::run_impl(
       return static_cast<int>(std::find(begin, begin + n, !*begin) - begin);
     };
     // Prepared slices get their rows before anything commits, so a refused one
-    // fails the step with every session as it was.
-    if (step->prepared && state_->prepared_prefill->prepare_slice) {
+    // fails the step with every session as it was. Rows a provider fills live
+    // only for this run.
+    std::vector<std::vector<float>> filled;
+    if (step->prepared &&
+        (state_->prepared_prefill->fill_slice ||
+         state_->prepared_prefill->prepare_slice)) {
+      const auto& prefill = *state_->prepared_prefill;
       for (int off = 0, n = 0; off < total; off += n) {
         n = slice_at(off);
         // @lint-ignore CLANGTIDY facebook-hte-LocalUncheckedArrayBounds
-        if (prepared_rows[off] &&
-            !state_->prepared_prefill->prepare_slice(batch, off, n)) {
+        if (!prepared_rows[off]) {
+          continue;
+        }
+        if (!prefill.fill_slice) {
+          if (!prefill.prepare_slice(batch, off, n)) {
+            return false;
+          }
+          continue;
+        }
+        auto rows = prefill.fill_slice(batch, off, n);
+        if (!rows ||
+            rows->size() !=
+                static_cast<size_t>(n) *
+                    static_cast<size_t>(state_->embedding_width)) {
           return false;
         }
+        filled.push_back(std::move(*rows));
       }
     }
+    size_t next_filled = 0;
     std::vector<float>& logits = state_->decode_logits;
     for (int off = 0, n = 0; off < total; off += n) {
       n = slice_at(off);
@@ -1007,7 +1048,17 @@ bool NativeExecutor::run_impl(
       const NativeInputSlots& slots = prepared_slice
           ? state_->prepared_input_slots
           : state_->raw_input_slots;
-      if (prepared_slice &&
+      if (prepared_slice && state_->prepared_prefill->fill_slice) {
+        if (next_filled >= filled.size()) {
+          return false;
+        }
+        std::vector<float> rows = std::move(filled[next_filled++]);
+        executable.resize_input(
+            *slots.embeddings, {1, n, state_->embedding_width});
+        executable.set_input(
+            *slots.embeddings, rows.data(), rows.size(), ScalarType::Float);
+      } else if (
+          prepared_slice &&
           !state_->prepared_prefill->bind_slice(
               executable, *slots.embeddings, batch, off, n)) {
         return false;
