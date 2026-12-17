@@ -163,7 +163,7 @@ def test_mx_type(format_name, value_type):
     tensor_type.validate_spec(spec)
     for spec_string in [
         "TOSA-1.0+FP",
-        "TOSA-1.1+FP+mxfp",
+        "TOSA-1.1+FP",
         "TOSA-1.1+FP+mx_common",
         "TOSA-1.1+INT",
     ]:

@@ -67,6 +67,7 @@ fbcode_target(
     deps = [
         ":core",
         ":arm_pass_manager_base" if runtime.is_oss else ":arm_pass_manager_fb",
+        "//executorch/backends/arm:ao_ext",
         "//executorch/backends/arm:arm_vela",
         "//executorch/backends/transforms:aten_to_dialect_pass",
         "//executorch/backends/transforms:dim_maps",
