@@ -125,6 +125,7 @@ backends/transforms/fused_quant/
 frontends/fused_quant/
 ├── colorer.py                CLAIM_KEY, ColorerBase (claims ops for a backend),
 │                             ReleaseClaims (backward compatibility only)
+├── io_layout.py              explicit channels-last / permuted I/O boundary helpers
 ├── recipe.py                 the building blocks of a fused_quant ExportRecipe, and
 │                             the portable recipe built from them
 ├── quick_start.py            the portable recipe end to end on a small model
@@ -167,6 +168,30 @@ them for `to_executorch`.
 The example inputs are the calibration set. Calibration runs the model, so the recipe
 restores the model's own buffers (a KV cache, for instance) afterwards: both the caller's
 model and the exported program start from their initial state.
+
+## Channels-last I/O
+
+For recipes that enable `get_fused_quant_passes(channels_last=True)`,
+`io_layout.py` provides `to_channels_last_io` (and `permute_io` for custom
+permutations) to export a model with contiguous `(N, *spatial, C)` inputs and
+outputs — without relying on PyTorch `dim_order` (which is rank-4 only and does
+not guarantee output layout):
+
+```python
+from executorch.frontends.fused_quant.io_layout import (
+    to_channels_last_inputs,
+    to_channels_last_io,
+)
+
+nhwc_model, nhwc_inputs = to_channels_last_io(model, calibration_inputs)
+session = export(model=nhwc_model, example_inputs=nhwc_inputs, export_recipe=recipe)
+(out,) = session.run_method("forward", to_channels_last_inputs(test_inputs))
+```
+
+Both the returned model and inputs share the same permuted shapes, root module
+FQNs are preserved so anchored `QuantizationScheme.set_module_name(r"^...")`
+rules keep matching, and `ToChannelsLast` + permute cancellation eliminate the
+boundary transposes on 3-D (`NLC`), 4-D (`NHWC`), and 5-D (`NDHWC`) regions.
 
 ## Building a backend on fused_quant
 

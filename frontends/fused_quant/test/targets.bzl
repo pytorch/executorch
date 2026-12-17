@@ -3,6 +3,25 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 def define_common_targets():
 
     runtime.python_test(
+        name = "test_io_layout",
+        srcs = ["test_io_layout.py"],
+        typing = True,
+        preload_deps = ["//executorch/kernels/quantized:aot_lib"],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/transforms/fused_quant:passes",
+            "//executorch/exir:lib",
+            "//executorch/exir:pass_manager",
+            "//executorch/exir/dialects:lib",
+            "//executorch/export:lib",
+            "//executorch/frontends/fused_quant:io_layout",
+            "//executorch/frontends/fused_quant:quantizer",
+            "//executorch/frontends/fused_quant:recipe",
+            "//executorch/runtime:runtime",
+        ],
+    )
+
+    runtime.python_test(
         name = "test_recipe",
         srcs = ["test_recipe.py"],
         preload_deps = ["//executorch/kernels/quantized:aot_lib"],
