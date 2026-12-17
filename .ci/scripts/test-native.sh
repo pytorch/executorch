@@ -217,6 +217,15 @@ if [[ "${component}" == ggml* ]]; then
     NATIVE_WHISPER_RUNNER="${PWD}/${build_dir}/backends/native/examples/audio/run_whisper_ggml_cpu" \
       python -m pytest \
       backends/native/test/test_hf_whisper.py::WhisperNativeExportTest::test_ggml_runner_matches_eager
+    # The image encoder tests skip without the Transformers Native pins, which
+    # this job installs, so fail if any case skips.
+    python -m pytest -v -rs \
+      extension/llm/export/image_encoder/test/test_image_encoder.py |
+      tee "${build_dir}/image_encoder.log"
+    if grep -q "SKIPPED" "${build_dir}/image_encoder.log"; then
+      echo "the image encoder tests skipped a case" >&2
+      exit 1
+    fi
   fi
   if [[ "${component}" == "ggml-dl" ]]; then
     device=cpu
