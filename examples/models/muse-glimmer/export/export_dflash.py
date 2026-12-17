@@ -8,8 +8,9 @@
 
 The target accepts GGUF, MLX-affine, or TorchAO 8da4w or NVFP4 PTQ weights;
 NVFP4 PTQ targets export for CUDA with the off-graph KV cache in the sequence
-layout. The draft accepts GGUF or MLX-affine weights and shares the target
-embeddings and output head. ``--mmproj`` adds vision to any target.
+layout. The draft accepts GGUF, MLX-affine or (CUDA) ModelOpt W4A16 NVFP4
+weights and shares the target embeddings and output head. ``--mmproj`` adds
+vision to any target.
 """
 
 from __future__ import annotations
@@ -339,10 +340,14 @@ def _draft_loader(
     ]
     if len(drafts) != 1:
         raise ValueError("Choose exactly one draft checkpoint")
-    if draft_modelopt is not None and not (backend == "cuda" and use_offgraph_kv_cache):
-        raise ValueError(
-            "A ModelOpt NVFP4 draft requires the CUDA backend with an off-graph KV cache"
-        )
+    if draft_modelopt is not None:
+        if not (backend == "cuda" and use_offgraph_kv_cache):
+            raise ValueError(
+                "A ModelOpt NVFP4 draft requires the CUDA backend with an off-graph "
+                "KV cache"
+            )
+        # The draft's NVFP4 K/V feed the off-graph cache whatever the target.
+        common.check_nvfp4_prefill_output()
     path, load, read = drafts[0]
 
     def check_config():
@@ -359,7 +364,6 @@ def export_dflash(
     target_mlx: str | None = None,
     draft_gguf: str | None = None,
     draft_mlx: str | None = None,
-    draft_modelopt: str | None = None,
     max_seq_len: int = 131072,
     activation_dtype: torch.dtype = torch.bfloat16,
     backend: str = "mlx",
@@ -375,6 +379,7 @@ def export_dflash(
     max_kv_seqs: int = 4,
     *,
     target_torchao: str | None = None,
+    draft_modelopt: str | None = None,
     kv_cache_dtype: str = "bf16",
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
@@ -608,8 +613,14 @@ def prepare_cuda_packed_draft(
         raise ValueError("draft and target hidden dimensions must agree")
     if target_model.activation_dtype != torch.bfloat16:
         raise ValueError("CUDA packed DFlash requires bfloat16 activations")
-    if not 0 <= config.mask_token_id < target_config.vocab_size:
-        raise ValueError("draft mask_token_id must be in the target vocabulary")
+    if not 0 <= config.mask_token_id < target_config.vocab_size or (
+        config.selector_top_k and config.vocab_size != target_config.vocab_size
+    ):
+        raise ValueError(
+            "draft mask_token_id must be in the target vocabulary, whose "
+            f"{target_config.vocab_size} tokens a DFlash2 selector must cover "
+            f"(draft vocabulary {config.vocab_size})"
+        )
     add_dflash_hidden_tapping(target_model, list(config.target_layers))
     from executorch.examples.models.gemma4_31b.cuda_packers import (
         convert_quantized_tensors_for_cuda,
@@ -1499,6 +1510,12 @@ def main() -> None:
         validate_dflash_export_options(args.backend, args.use_offgraph_kv_cache)
     except ValueError as error:
         parser.error(str(error))
+    if args.draft_modelopt and not (
+        args.backend == "cuda" and args.use_offgraph_kv_cache
+    ):
+        parser.error(
+            "--draft-modelopt requires --backend cuda --use-offgraph-kv-cache."
+        )
     validate_nvfp4_attn_act_args(parser, args)
     activation_dtype = common.activation_dtype_for_cli(
         parser,

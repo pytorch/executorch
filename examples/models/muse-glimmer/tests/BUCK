@@ -313,6 +313,7 @@ fbcode_target(
     srcs = [
         "dflash_controlled_fixture.py",
         "generate_dflash_gguf_fixture.py",
+        "modelopt_dflash_fixture.py",
         "nvfp4_dflash_fixture.py",
         "test_mlx_pipeline.py",
         "test_pipeline.py",
@@ -325,6 +326,7 @@ fbcode_target(
         "//executorch/backends/cuda:coalesced_int4_tensor",
         "//executorch/backends/cuda:dp4a_planar_int6_tensor",
         "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
         "//executorch/examples/models/muse-glimmer:cuda_export",
@@ -342,6 +344,7 @@ fbcode_target(
     name = "nvfp4_attn_act_marking_test",
     srcs = ["test_nvfp4_attn_act_marking.py"],
     deps = [
+        ":dflash_fixtures",
         "//caffe2:torch",
         "//executorch/backends/cuda:nvfp4_tensor",
         "//executorch/examples/models/muse-glimmer:cuda_export",
@@ -358,7 +361,10 @@ fbcode_target(
     name = "dflash_modelopt_loader_test",
     srcs = ["test_dflash_modelopt_loader.py"],
     deps = [
+        ":dflash_fixtures",
         "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
         "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "fbsource//third-party/pypi/pytest:pytest",

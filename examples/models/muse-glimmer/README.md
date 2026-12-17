@@ -583,3 +583,8 @@ bucket kernels, except:
   the FP32-output prefill kernels.
 
 `ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off.
+
+`export_dflash --draft-modelopt DIR` takes a DFlash2 draft quantized by ModelOpt
+as `W4A16_NVFP4` (HF `config.json` and safetensors) in place of `--draft-gguf`,
+with `--backend cuda --use-offgraph-kv-cache`. Its NVFP4 linears compute with
+BF16 activations; the selector, convolutions and norms stay BF16.
