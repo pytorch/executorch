@@ -911,6 +911,13 @@ int main(int argc, char** argv) {
         llm::MuseGlimmerMLXExecutor::create(invalid).error() ==
             executorch::runtime::Error::InvalidArgument,
         "out-of-range proposal count was accepted");
+    llm::MuseGlimmerBackendConfig small_patch_cap;
+    small_patch_cap.model_path = root + "/reject_-1/model.pte";
+    small_patch_cap.max_vision_patches = 3;
+    require(
+        llm::MuseGlimmerMLXExecutor::create(small_patch_cap).error() ==
+            executorch::runtime::Error::InvalidArgument,
+        "a vision patch cap below 4 was accepted");
     std::cout
         << "Native MLX DFlash verification, fallback, replay, and legacy checks passed\n";
     return 0;

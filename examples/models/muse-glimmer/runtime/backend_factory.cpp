@@ -213,9 +213,6 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
         "the .ptn holds the weights; omit --data_path "
         "and --pos_embed_path");
   }
-  if (!config.native_vision_path.empty() && config.max_vision_patches <= 0) {
-    return refuse_dflash("Native vision requires a positive patch limit");
-  }
   std::shared_ptr<NativeVisionBridge> vision;
   // A package without the method the executor serves, such as a draft, is
   // refused by name in every build.
@@ -245,13 +242,16 @@ runtime::Result<MuseGlimmerBackend> create_native_backend(
       vision = NativeVisionBridge::create(
           config.native_vision_path,
           static_cast<size_t>(config.max_vision_patches));
+      const std::string cap = config.max_vision_patches
+          ? ", --max_vision_patches=" +
+              std::to_string(config.max_vision_patches) + " and "
+          : " and ";
       std::fprintf(
           stderr,
           "Muse Glimmer native: vision encodes up to %zu patches an image, "
-          "the least of the vision PTN's bound, --max_vision_patches=%d "
-          "and %zu\n",
+          "the least of the vision PTN's bound%s%zu\n",
           vision->max_patches(),
-          config.max_vision_patches,
+          cap.c_str(),
           kNativeDenseMaskMaxPatches);
     }
   } catch (const std::exception& error) {
@@ -401,6 +401,11 @@ MuseGlimmerDeviceReport muse_glimmer_native_device_report(
 
 runtime::Result<MuseGlimmerBackend> create_muse_glimmer_backend(
     const MuseGlimmerBackendConfig& config) {
+  ET_CHECK_OR_RETURN_ERROR(
+      config.max_vision_patches == 0 || config.max_vision_patches >= 4,
+      InvalidArgument,
+      "Muse Glimmer: max_vision_patches must be 0 (the model's limit) or at "
+      "least 4");
 #if defined(EXECUTORCH_BUILD_MLX)
   if (config.backend == "mlx") {
     return MuseGlimmerMLXExecutor::create(config);

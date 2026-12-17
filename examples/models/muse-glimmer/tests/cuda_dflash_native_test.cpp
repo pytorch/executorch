@@ -764,6 +764,38 @@ TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {
   ASSERT_NO_FATAL_FAILURE(run_8da4w_image_fixture(artifact, true));
 }
 
+TEST(Cuda8da4wVision, PatchCapDefaultsToTheProgramLimit) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  const auto artifact = std::string(dir) + "/solo";
+  const auto soft_tokens = [&](int max_vision_patches) -> rt::Result<int64_t> {
+    llm::MuseGlimmerBackendConfig config;
+    config.backend = "cuda";
+    config.model_path = artifact + "/model.pte";
+    config.data_path = artifact + "/aoti_cuda_blob.ptd";
+    config.max_sessions = 1;
+    config.max_session_tokens = 48;
+    config.max_vision_patches = max_vision_patches;
+    ET_ASSIGN_OR_RETURN(backend, llm::create_muse_glimmer_backend(config));
+    return backend.preparation->max_soft_tokens;
+  };
+  // The fixture publishes 64 patches: 16 soft tokens.
+  const int default_cap = llm::MuseGlimmerBackendConfig{}.max_vision_patches;
+  for (const auto& [cap, expected] : std::array<std::pair<int, int64_t>, 4>{
+           {{default_cap, 16}, {32, 8}, {7, 1}, {1 << 20, 16}}}) {
+    const auto tokens = soft_tokens(cap);
+    ASSERT_TRUE(tokens.ok()) << "cap=" << cap;
+    EXPECT_EQ(*tokens, expected) << "cap=" << cap;
+  }
+  for (const int cap : {3, -1}) {
+    EXPECT_EQ(soft_tokens(cap).error(), rt::Error::InvalidArgument)
+        << "cap=" << cap;
+  }
+}
+
 // Exercise the production factory (including metadata validation) and the real
 // quantized candidate selector. Compare two packed owners with target-only
 // greedy decoding across repeated rounds and a sliding-window boundary.

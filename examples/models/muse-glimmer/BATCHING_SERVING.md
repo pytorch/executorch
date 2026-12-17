@@ -27,7 +27,9 @@ python -m executorch.examples.models.muse_glimmer.export.export_solo \
 ```
 
 This artifact supports packed batching execution and is not interchangeable with
-an artifact exported for the legacy runners.
+an artifact exported for the legacy runners. The server encodes up to the
+artifact's exported patch limit (4096 here) unless `--max-vision-patches` lowers
+it.
 
 Off-graph MLX export uses the checkpoint's native context limit and ignores
 `--max-seq-len`, which remains a legacy export override. Nondefault values emit a
@@ -298,10 +300,14 @@ server remains single-image.
   receive 429 after admission.
 - `--max-context` must be greater than 1, fit a signed 32-bit integer, and be
   supported by the exported model.
-- `--max-vision-patches` defaults to 4096, versus the export CLI default of 16384.
-  It accepts 4 through 2147483647; the worker clips to the artifact's capacity and
-  complete four-patch groups. Higher caps can improve image detail at the cost of
-  more vision compute and memory; lower caps can reduce image quality.
+- `--max-vision-patches` defaults to the artifact's exported limit (the export CLI
+  `--max-vision-patches`, 16384 by default; at most 4096 on
+  [Native](#native)); 0 also selects it. An explicit cap accepts 4 through
+  2147483647; the worker clips it to the artifact's capacity and complete
+  four-patch groups. One image can take up to a quarter of the cap
+  in context positions, which count toward `--max-context`;
+  `--max-vision-patches 4096` limits it to 1024. Lower caps reduce vision
+  compute and memory at the cost of image detail.
 - `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB). For an image
   history, this budget applies to the sum of compressed JPEG/PNG file sizes after
   base64 decoding. The worker also bounds total decoded pixels; all image and

@@ -34,7 +34,8 @@ runtime::Error check_backends(
 // Metadata can be read during create(), but no backend may load off-engine.
 runtime::Error check_constant_method(Module& module, const char* name);
 // Checks vision_encoder's host-preprocessing ABI without loading it. Returns
-// the soft tokens one image may contribute.
+// the soft tokens one image may contribute, with the program's patch limit
+// capped by max_patches unless it is zero.
 runtime::Result<int64_t> check_vision_abi(
     Module& module,
     int32_t hidden,
