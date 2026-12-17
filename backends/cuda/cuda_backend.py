@@ -2011,7 +2011,7 @@ class CudaBackend(AotiBackend, BackendDetails):
         for spec in compile_specs:
             if spec.key == OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC:
                 passes.append(CheckOffGraphKVStepWidthPass(spec.value, layout=layout))
-        # helion_attention_mode (or EXECUTORCH_CUDA_HELION_ATTENTION_MODE)
+        # helion_attention_mode
         # ON: the off-graph KV lowering emits dynamic prefill steps'
         # attention as native Helion calls of the SM120 BF16-KV attention plan
         # behind a torch.cond on the step length, which LowerHelionPass lowers
