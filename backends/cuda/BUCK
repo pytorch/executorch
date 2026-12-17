@@ -174,6 +174,7 @@ fbcode_target(
         ":autotune",
         ":cuda_passes",
         ":helion_attention_swap",
+        ":helion_q4_zpf16_a8",
         ":lower_helion",
         ":triton_measured_routing",
         ":triton_replacement_pass",
@@ -259,6 +260,25 @@ fbcode_target(
         "//caffe2:torch",
         "//executorch/exir/dialects:lib",
         "fbsource//third-party/pypi/sympy:sympy",
+    ],
+)
+
+# Helion is imported only when the q4_zpf16_a8 kernel mode swaps a call.
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "helion_q4_zpf16_a8",
+    srcs = [
+        "helion/kernels/q4_zpf16_a8.py",
+        "helion/q4_zpf16_a8_swap.py",
+    ],
+    visibility = [
+        "//executorch/backends/cuda/...",
+    ],
+    deps = [
+        ":helion_package",
+        ":lower_helion",
+        "//caffe2:torch",
+        "//helion:helion",
     ],
 )
 
