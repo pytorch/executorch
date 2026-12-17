@@ -71,7 +71,7 @@ def act_dtypes(m):
 
 class TestMarkNVFP4ActDtypes(unittest.TestCase):
     def test_policy(self):
-        for attn_act in ("bf16", "mxfp8"):
+        for attn_act in ("bf16", "mxfp8", "mxfp8_prefill"):
             m = model()
             self.assertEqual(mark_nvfp4_act_dtypes(m, attn_act), 6)
             self.assertEqual(
@@ -167,6 +167,11 @@ class TestMarkNVFP4ActDtypes(unittest.TestCase):
         )
         apply_nvfp4_attn_act(marked, "cuda", "mxfp8")
         self.assertEqual(act_dtypes(marked)["attn"], {"mxfp8"})
+        apply_nvfp4_attn_act(marked, "cuda", "mxfp8_prefill")
+        self.assertEqual(
+            act_dtypes(marked),
+            {"attn": {"mxfp8_prefill"}, "ffn": {"nvfp4"}, "lm_head": "bf16"},
+        )
         unmarked = model()
         apply_nvfp4_attn_act(unmarked, "mlx", None)
         self.assertEqual(act_dtypes(unmarked)["attn"], {"nvfp4"})
@@ -199,7 +204,7 @@ def export_gpu(capability):
     HAS_TRITON, "the MXFP8 export GPU check imports the Triton NVFP4 kernels"
 )
 class TestMXFP8NeedsSM120(unittest.TestCase):
-    MXFP8_ACTS = ("mxfp8",)
+    MXFP8_ACTS = ("mxfp8", "mxfp8_prefill")
     BELOW_SM120 = (((8, 0), "sm_80"), ((8, 6), "sm_86"), ((9, 0), "sm_90"))
 
     def slow_message(self, act, arch):
