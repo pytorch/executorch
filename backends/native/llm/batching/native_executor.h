@@ -35,6 +35,7 @@
 #include <executorch/extension/llm/batching/speculative/speculative.h>
 #include <executorch/extension/llm/cache/cache.h>
 #include <executorch/runtime/core/result.h>
+#include <executorch/runtime/core/span.h>
 
 namespace ptn {
 
@@ -75,12 +76,28 @@ struct NativePreparedPrefill {
       bind_slice;
   // Optional: readies a slice's rows before the step commits anything, for
   // every prepared slice of the step in order. A refusal fails the step with
-  // every session unchanged; bind_slice then only binds what it readied.
+  // every session unchanged; bind_slice then only binds what it readied. A
+  // provider keeping rows between the two belongs to one executor: copies of
+  // a config share it.
   std::function<bool(
       const executorch::extension::llm::batching::BatchInput&,
       size_t offset,
       size_t rows)>
       prepare_slice;
+  // Optional, in place of prepare_slice and bind_slice: a prepared slice's
+  // float rows, `rows` by text_decoder's embedding width, or nullopt to fail
+  // the step. The executor fills a step's prepared slices before anything
+  // commits, keeps the rows only for that run and binds each slice its own.
+  std::function<std::optional<std::vector<float>>(
+      const executorch::extension::llm::batching::BatchInput&,
+      size_t offset,
+      size_t rows)>
+      fill_slice;
+  // Optional: whether the provider can bind `text_decoder`'s embeddings slot.
+  std::function<bool(const EngineExecutable&, size_t embeddings_slot)> validate;
+  // Optional: runs once on the engine thread when the executor initializes,
+  // after it compiles its methods.
+  std::function<void(EngineHost&)> initialize;
 };
 
 class NativeTapRows final
@@ -133,6 +150,9 @@ struct NativeExecutorConfig {
   // Optional positive initial row count; unset uses the cache default.
   std::optional<int> offgraph_initial_capacity;
   std::optional<NativePreparedPrefill> prepared_prefill;
+  // Compile the package's token_embedding for read_decoder_embeddings();
+  // needs a prepared prefill.
+  bool prepare_decoder_embeddings = false;
 };
 
 class NativeExecutor final
@@ -207,6 +227,16 @@ class NativeExecutor final
       executorch::extension::llm::batching::SessionId sid,
       float* logits,
       executorch::extension::llm::batching::Position position) override;
+
+  // The rows token_embedding returns for `tokens`, the rows text_decoder
+  // reads, without running a decoder or changing session state. Set
+  // prepare_decoder_embeddings before create(), then call on the engine
+  // thread after initialize(). Pass at most preferred_batch_tokens() IDs and
+  // exactly tokens.size() * width destination elements.
+  bool read_decoder_embeddings(
+      executorch::runtime::Span<
+          const executorch::extension::llm::batching::Token> tokens,
+      executorch::runtime::Span<float> destination);
 
   // Native pairing API: create the drafter on the same host, using only
   // those loaded constants the engine proves identical to the draft's.
