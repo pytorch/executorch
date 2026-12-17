@@ -379,6 +379,21 @@ def tiny_dflash(weight=None, **shape):
     return target, DFlashDraftModel(draft_config, max_context_length=64)
 
 
+def capture_batching_export(model, **kwargs):
+    """What a test reads of an ``export_cuda_batching`` call."""
+    return {
+        "params": [(n, id(p)) for n, p in model.named_parameters()],
+        "act": {
+            n: p.act_dtype
+            for n, p in model.named_parameters()
+            if isinstance(p, CudaNVFP4Tensor) and n != "embed_tokens.weight"
+        },
+        "vision": kwargs.get("vision_model"),
+        "pos_embed_table": kwargs.get("pos_embed_table"),
+        "kv_cache_dtype": kwargs.get("kv_cache_dtype"),
+    }
+
+
 class TestDFlashExportNVFP4Policy(unittest.TestCase):
     def export(self, target, draft, nvfp4_attn_act=None, capability=None, **options):
         """What ``export_dflash`` hands the CUDA batching export."""
@@ -392,13 +407,8 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
         )
 
         def capture(model, config, output_dir, **kwargs):
+            seen.update(capture_batching_export(model, **kwargs))
             seen["packed"] = DFlashPackedExportModel(model, kwargs["dflash_draft"])
-            seen["params"] = [(n, id(p)) for n, p in model.named_parameters()]
-            seen["act"] = {
-                n: p.act_dtype
-                for n, p in model.named_parameters()
-                if isinstance(p, CudaNVFP4Tensor) and n != "embed_tokens.weight"
-            }
 
         seen = {}
         load = (target, target.config) if target is not None else None
@@ -547,30 +557,64 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
             load.assert_not_called()
             read.assert_not_called()
 
-    def test_nvfp4_target_refuses_vision(self):
+    def test_vision_keeps_the_target_policy(self):
+        """The vision encoder reaches the batching export, and the target's
+        activation policy is that of its text-only export: for NVFP4 and BF16
+        targets, and for an NVFP4 target over an NVFP4 KV cache (two KV heads
+        of head_dim 32)."""
         from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
 
-        reached = RuntimeError("the vision encoder loads")
-        with mock.patch.object(
-            checkpoint_loader, "load_mmproj_vision_model", side_effect=reached
+        vision, table = mock.sentinel.vision, torch.zeros(1)
+        nvfp4_kv = {"head_dim": 32, "n_kv_heads": 2}
+        for weight, shape, kv_cache_dtype in (
+            (make_weight, {}, "bf16"),
+            (None, {}, "bf16"),
+            (make_weight, nvfp4_kv, "nvfp4"),
         ):
-            with self.assertRaisesRegex(NotImplementedError, "text decoder only"):
-                self.export(*tiny_dflash(make_weight), mmproj="mmproj.gguf")
-            with self.assertRaisesRegex(RuntimeError, "vision encoder loads"):
-                self.export(*tiny_dflash(), mmproj="mmproj.gguf")
+            options = {"kv_cache_dtype": kv_cache_dtype}
+            text = self.export(*tiny_dflash(weight, **shape), **options)
+            with self.subTest(
+                nvfp4=weight is not None, kv_cache_dtype=kv_cache_dtype
+            ), mock.patch.object(
+                checkpoint_loader,
+                "load_mmproj_vision_model",
+                return_value=(vision, table, None),
+            ) as load:
+                seen = self.export(
+                    *tiny_dflash(weight, **shape), mmproj="mmproj.gguf", **options
+                )
+                self.assertEqual(load.call_args.args[0], "mmproj.gguf")
+                self.assertIs(seen["vision"], vision)
+                self.assertIs(seen["pos_embed_table"], table)
+                self.assertEqual(seen["kv_cache_dtype"], kv_cache_dtype)
+                self.assertEqual(seen["act"], text["act"])
+                self.assertEqual(bool(seen["act"]), weight is not None)
 
-    def test_cli_refuses_vision_for_an_nvfp4_gguf_target(self):
-        from executorch.examples.models.muse_glimmer.export import export_dflash
+    def test_cli_loads_vision_for_a_loaded_nvfp4_target(self):
+        """The CLI hands the vision encoder of an already-loaded CUDA NVFP4
+        target (``_load_target`` stubbed) to the batching export, with the
+        text-only activation policy."""
+        from executorch.examples.models.muse_glimmer.export import (
+            export_dflash,
+            export_solo,
+        )
         from executorch.examples.models.muse_glimmer.loaders import (
             checkpoint_loader,
             dflash_loader,
         )
 
+        text = self.export(*tiny_dflash(make_weight))["act"]
         target, draft = tiny_dflash(make_weight)
         argv = ["export_dflash", "--target-gguf", "t", "--draft-gguf", "d"]
         argv += ["--backend", "cuda", "--use-offgraph-kv-cache"]
         argv += ["--kv-layout", "sequence", "--mmproj", "mmproj.gguf"]
         loaded = (draft, draft.config)
+        vision, table = mock.sentinel.vision, torch.zeros(1)
+        seen = {}
+
+        def capture(model, config, output_dir, **kwargs):
+            seen.update(capture_batching_export(model, **kwargs))
+
         with (
             mock.patch.object(sys, "argv", argv),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
@@ -581,11 +625,19 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
                 dflash_loader, "read_dflash_gguf_config", return_value=draft.config
             ),
             mock.patch.object(dflash_loader, "load_dflash_gguf", return_value=loaded),
-            mock.patch.object(checkpoint_loader, "load_mmproj_vision_model") as vision,
-            self.assertRaisesRegex(NotImplementedError, "text decoder only"),
+            mock.patch.object(
+                checkpoint_loader,
+                "load_mmproj_vision_model",
+                return_value=(vision, table, None),
+            ) as load,
+            mock.patch.object(export_solo, "export_cuda_batching", side_effect=capture),
         ):
             export_dflash.main()
-        vision.assert_not_called()
+        self.assertEqual(load.call_args.args[0], "mmproj.gguf")
+        self.assertIs(seen["vision"], vision)
+        self.assertIs(seen["pos_embed_table"], table)
+        self.assertEqual(seen["act"], text)
+        self.assertTrue(seen["act"])
 
     def test_nvfp4_target_refuses_the_fp32_prefill_output_policy(self):
         with mock.patch.dict(os.environ, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}):
@@ -622,6 +674,67 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
             target, draft = tiny_dflash(weight)
             params = [(n, id(p)) for n, p in target.named_parameters()]
             self.assertEqual(self.export(target, draft)["params"], params)
+
+
+class TestSoloExportNVFP4Policy(unittest.TestCase):
+    def export(self, model, **options):
+        """Which CUDA export ``export_and_lower`` reaches, and with what."""
+        from executorch.examples.models.muse_glimmer.export import export_solo
+
+        def path(name):
+            def run(model, config, output_dir, **kwargs):
+                seen.update(capture_batching_export(model, **kwargs), path=name)
+
+            return run
+
+        seen = {}
+        with (
+            export_gpu(None),
+            mock.patch.object(export_solo, "export_cuda_batching", path("offgraph")),
+            mock.patch.object(export_solo, "_export_cuda", path("ingraph")),
+        ):
+            export_solo.export_and_lower(
+                model, model.config, "unused", backend="cuda", **options
+            )
+        return seen
+
+    def test_vision_needs_the_offgraph_cache_with_nvfp4_weights(self):
+        """A loaded model with NVFP4 weights exports a vision encoder only
+        with the off-graph cache, whatever loaded it; in-graph it still
+        exports the text decoder, and BF16 weights in-graph vision."""
+        vision = {
+            "vision_model": mock.sentinel.vision,
+            "pos_embed_table": torch.ones(1),
+        }
+        offgraph = {"use_offgraph_kv_cache": True, "kv_layout": "sequence"}
+        with self.assertRaisesRegex(
+            NotImplementedError, "vision encoder only with --use-offgraph-kv-cache"
+        ):
+            self.export(tiny_dflash(make_weight)[0], **vision)
+        self.assertEqual(self.export(tiny_dflash(make_weight)[0])["path"], "ingraph")
+        seen = self.export(tiny_dflash()[0], **vision)
+        self.assertEqual(seen["path"], "ingraph")
+        self.assertIs(seen["vision"], mock.sentinel.vision)
+        nvfp4_kv = tiny_dflash(make_weight, head_dim=32, n_kv_heads=2)[0]
+        seen = self.export(nvfp4_kv, kv_cache_dtype="nvfp4", **offgraph, **vision)
+        self.assertEqual(seen["path"], "offgraph")
+        self.assertIs(seen["vision"], mock.sentinel.vision)
+        self.assertIs(seen["pos_embed_table"], vision["pos_embed_table"])
+        self.assertEqual(seen["kv_cache_dtype"], "nvfp4")
+        self.assertEqual(
+            seen["act"], self.export(tiny_dflash(make_weight)[0], **offgraph)["act"]
+        )
+
+    def test_offgraph_refuses_the_fp32_prefill_output_policy(self):
+        with mock.patch.dict(os.environ, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "fp32"}):
+            with self.assertRaisesRegex(ValueError, "PREFILL_OUTPUT=fp32"):
+                self.export(tiny_dflash(make_weight)[0], use_offgraph_kv_cache=True)
+            # The in-graph text policy and BF16 weights are unchanged.
+            self.assertEqual(
+                self.export(tiny_dflash(make_weight)[0])["path"], "ingraph"
+            )
+            seen = self.export(tiny_dflash()[0], use_offgraph_kv_cache=True)
+            self.assertEqual(seen["path"], "offgraph")
 
 
 @unittest.skipUnless(HAS_TRITON, "the GPU check imports the Triton kernels")
@@ -675,15 +788,25 @@ class _StopBeforeLowering(Exception):
 
 
 def traced_kernels(attn_act):
-    """Per method of a tiny NVFP4 DFlash target and its draft, the Triton
-    kernels ``export_dflash`` traces it to (lowering stopped), with
-    ``attn_act`` accepted as on an SM120 export GPU."""
+    """Per method of a tiny NVFP4 DFlash target with a vision encoder over an
+    NVFP4 target KV cache, and its draft, the Triton kernels ``export_dflash``
+    traces it to (lowering stopped), with ``attn_act`` accepted as on an SM120
+    export GPU."""
     import executorch.exir as exir
     from executorch.examples.models.muse_glimmer.export import (
         export_dflash,
         export_solo,
     )
-    from executorch.examples.models.muse_glimmer.loaders import dflash_loader
+    from executorch.examples.models.muse_glimmer.loaders import (
+        checkpoint_loader,
+        dflash_loader,
+    )
+    from executorch.examples.models.muse_glimmer.model.vision_tower import (
+        MuseGlimmerVisionEncoder,
+    )
+    from executorch.examples.models.muse_glimmer.vision.precompute import (
+        MuseGlimmerVisionConfig,
+    )
 
     def lower(programs, **kwargs):
         for name, program in programs.items():
@@ -695,7 +818,21 @@ def traced_kernels(attn_act):
         raise _StopBeforeLowering
 
     seen = {}
-    target, draft = tiny_dflash(make_weight)
+    target, draft = tiny_dflash(make_weight, head_dim=32, n_kv_heads=2)
+    vision_config = MuseGlimmerVisionConfig(
+        n_layers=1,
+        mlp_hidden=64,
+        adapter_dim=64,
+        hidden_size=target.config.dim,
+        patch_size=4,
+        pos_emb_grid_h=8,
+        pos_emb_grid_w=8,
+        latent_dim=64,
+        n_heads=2,
+        encoder_output_dim=256,
+    )
+    vision = MuseGlimmerVisionEncoder(vision_config).to(torch.bfloat16).eval()
+    table = torch.zeros(64, vision_config.latent_dim, dtype=torch.bfloat16)
     with (
         mock.patch.object(export_solo, "_nvfp4_attn_act_gpu_error", return_value=None),
         mock.patch.object(
@@ -706,6 +843,11 @@ def traced_kernels(attn_act):
         ),
         mock.patch.object(
             dflash_loader, "load_dflash_gguf", return_value=(draft, draft.config)
+        ),
+        mock.patch.object(
+            checkpoint_loader,
+            "load_mmproj_vision_model",
+            return_value=(vision, table, None),
         ),
         mock.patch.object(exir, "to_edge_transform_and_lower", side_effect=lower),
         contextlib.redirect_stdout(io.StringIO()),
@@ -720,6 +862,9 @@ def traced_kernels(attn_act):
             kv_layout="sequence",
             max_step_tokens=128,
             forward_sizes=(1, 16, 64),
+            mmproj="mmproj.gguf",
+            max_vision_patches=64,
+            kv_cache_dtype="nvfp4",
             nvfp4_attn_act=attn_act,
         )
     return seen
@@ -731,10 +876,12 @@ class TestDFlashMXFP8Paths(unittest.TestCase):
     attention activations. ``mxfp8`` runs the MXFP8 GEMM in every target
     method. ``mxfp8_prefill`` traces exactly the ``bf16`` export's kernels in
     each static ``forward_{N}`` (N <= 64: decode and the verify steps) and
-    exactly the ``mxfp8`` export's in the dynamic ones. The LM head keeps BF16
-    activations, and the draft has no NVFP4 linears (it calls the target's
-    NVFP4 embedding and LM head), so its methods trace the ``bf16`` export's
-    kernels with either value."""
+    exactly the ``mxfp8`` export's in the dynamic ones, the image prefill
+    ``forward_from_embeddings`` included. The LM head keeps BF16 activations,
+    and the draft has no NVFP4 linears (it calls the target's NVFP4 embedding
+    and LM head), so its methods trace the ``bf16`` export's kernels with
+    either value, as do ``embed_text`` (the embedding only) and the vision
+    encoder (no NVFP4 weights)."""
 
     MXFP8_GEMM = "triton.nvfp4_mxfp8.default"
     STATIC = re.compile(r"forward_\d+")
@@ -763,6 +910,9 @@ class TestDFlashMXFP8Paths(unittest.TestCase):
             {"forward_1", "forward_16", "forward_64", "forward_others"}, names
         )
         self.assertLessEqual({"draft_forward", "draft_forward_1"}, names)
+        self.assertLessEqual(
+            {"forward_from_embeddings", "embed_text", "vision_encoder"}, names
+        )
         for act, kernels in self.kernels.items():
             self.assertEqual(set(kernels), names, act)
 
@@ -790,6 +940,14 @@ class TestDFlashMXFP8Paths(unittest.TestCase):
                     kernels = self.kernels[act][name]
                     self.assertEqual(kernels, self.kernels["bf16"][name])
                     self.assertNotIn(self.MXFP8_GEMM, kernels)
+
+    def test_embed_text_and_vision_encoder_take_no_nvfp4_linear(self):
+        for act, kernels in self.kernels.items():
+            with self.subTest(act=act):
+                self.assertEqual(
+                    set(kernels["embed_text"]), {"triton.nvfp4_embedding.default"}
+                )
+                self.assertFalse([k for k in kernels["vision_encoder"] if "nvfp4" in k])
 
 
 if __name__ == "__main__":

@@ -37,6 +37,44 @@ def has_torchao_8da4w_weights(model: nn.Module) -> bool:
     )
 
 
+def check_nvfp4_prefill_output() -> None:
+    """Refuse the FP32 NVFP4 prefill output policy (read as
+    backends/cuda/triton/kernels/nvfp4_output.py reads it) for a model with
+    NVFP4 weights over the off-graph KV cache."""
+    if os.environ.get("ET_CUDA_NVFP4_PREFILL_OUTPUT", "input") == "fp32":
+        raise ValueError(
+            "ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32 gives NVFP4 weights FP32 K/V "
+            "and hidden taps in multi-row steps, which the off-graph KV cache "
+            "and a DFlash draft do not take; unset it or set it to input"
+        )
+
+
+NVFP4_IN_GRAPH_VISION = (
+    "NVFP4 weights export a --mmproj vision encoder only with "
+    "--use-offgraph-kv-cache"
+)
+
+
+def check_loaded_nvfp4_export(
+    model: nn.Module, backend: str, *, use_offgraph_kv_cache: bool, vision: bool
+) -> None:
+    """Refuse what a loaded CUDA model with NVFP4 weights cannot export with:
+    a ``vision`` encoder with the in-graph cache, and the FP32 prefill output
+    policy with the off-graph one."""
+    if backend != "cuda" or not isinstance(model, nn.Module):
+        return
+    from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    nvfp4 = (CudaNVFP4Tensor, ExportableNVFP4Tensor)
+    if not any(isinstance(weight, nvfp4) for weight in model.parameters()):
+        return
+    if use_offgraph_kv_cache:
+        check_nvfp4_prefill_output()
+    elif vision:
+        raise NotImplementedError(NVFP4_IN_GRAPH_VISION)
+
+
 def is_nvfp4_torchao_checkpoint(checkpoint_dir: str) -> bool:
     """Whether ``checkpoint_dir`` holds an NVFP4 ``model.pt`` written by
     ``_quantize_ptq.py --scheme nvfp4`` (read memory-mapped, so the weights'
@@ -69,10 +107,10 @@ def validate_torchao_export(
     kv_layout: str | None = None,
 ) -> None:
     """Check the supported serving configuration for a PTQ checkpoint: packed
-    8da4w needs the off-graph KV cache; NVFP4 (``nvfp4``) also exports with the
-    in-graph cache, but only the CUDA text decoder (no ``vision`` encoder), and
-    as a ``dflash`` target only with the off-graph cache and the sequence
-    ``kv_layout``."""
+    8da4w needs the off-graph KV cache; NVFP4 (``nvfp4``) also exports the CUDA
+    text decoder with the in-graph cache, takes a ``vision`` encoder only with
+    the off-graph cache, and is a ``dflash`` target only with the off-graph
+    cache and the sequence ``kv_layout``."""
     scheme = "NVFP4" if nvfp4 else "8da4w"
     if not use_offgraph_kv_cache and not nvfp4:
         raise ValueError("TorchAO 8da4w export requires --use-offgraph-kv-cache")
@@ -80,16 +118,13 @@ def validate_torchao_export(
         raise ValueError(f"TorchAO {scheme} export requires bfloat16 activations")
     if nvfp4 and backend != "cuda":
         raise NotImplementedError("TorchAO NVFP4 export requires --backend cuda")
-    if nvfp4 and vision:
-        raise NotImplementedError(
-            "NVFP4 PTQ checkpoints export the CUDA text decoder only "
-            "(no --mmproj vision encoder)"
-        )
     if nvfp4 and dflash and not (use_offgraph_kv_cache and kv_layout == "sequence"):
         raise ValueError(
             "NVFP4 DFlash targets require --use-offgraph-kv-cache and "
             "--kv-layout sequence"
         )
+    if nvfp4 and vision and not use_offgraph_kv_cache:
+        raise NotImplementedError(NVFP4_IN_GRAPH_VISION)
     if backend not in ("cuda", "mlx"):
         raise NotImplementedError(
             f"TorchAO {scheme} PTE export for {backend} is not implemented"
