@@ -37,6 +37,9 @@ from executorch.backends.cuda.cuda_weight_collector import (
     trim_host_memory,
 )
 from executorch.backends.cuda.passes import helion_cute
+from executorch.backends.cuda.passes.inline_cond_scalar_constants import (
+    InlineCondScalarConstantsPass,
+)
 from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
 from executorch.backends.cuda.passes.lower_nvfp4_kv import LowerNVFP4KVWritePass
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
@@ -1849,6 +1852,7 @@ class CudaBackend(AotiBackend, BackendDetails):
             RemoveAssertAsyncPass(),
             ReplaceComplexWithRealPass(),
             MoveCondPredicateToCpuPass(),
+            InlineCondScalarConstantsPass(),
             ReplaceInt64FloorDivWithFloatPass(),
             ReplaceFusedSdpaWithSdpaPass(),
             ReplaceMaskedCopyWithWherePass(),

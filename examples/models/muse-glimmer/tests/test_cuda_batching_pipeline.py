@@ -296,8 +296,8 @@ class BatchingStepForwardTest(unittest.TestCase):
             q4_gs32_zpf16_kv_layer_dtypes(model)
 
     def test_q4_gs32_zpf16_kv_cache_rejects_other_exports(self) -> None:
-        # Only the CUDA off-graph export in the sequence layout, without
-        # DFlash, stores q4_gs32_zpf16.
+        # Only the CUDA off-graph export in the sequence layout stores
+        # q4_gs32_zpf16.
         for options, error in (
             ({"use_offgraph_kv_cache": False}, "CUDA off-graph KV cache"),
             ({"backend": "mlx", "use_offgraph_kv_cache": True}, "off-graph KV"),
@@ -310,11 +310,8 @@ class BatchingStepForwardTest(unittest.TestCase):
                     ".",
                     **{"kv_cache_dtype": "q4_gs32_zpf16", **options},
                 )
-        for kv_layout, dflash_draft, error in (
-            ("cell", None, "kv_layout='sequence'"),
-            ("sequence", nn.Module(), "does not support DFlash"),
-        ):
-            with self.assertRaisesRegex(ValueError, error):
+        for dflash_draft in (None, nn.Module()):
+            with self.assertRaisesRegex(ValueError, "kv_layout='sequence'"):
                 export_cuda_batching(
                     build_random_tiny_model(),
                     TINY_CONFIG,
@@ -322,7 +319,7 @@ class BatchingStepForwardTest(unittest.TestCase):
                     max_step_tokens=16,
                     max_cells=128,
                     dflash_draft=dflash_draft,
-                    kv_layout=kv_layout,
+                    kv_layout="cell",
                     kv_cache_dtype="q4_gs32_zpf16",
                 )
 
