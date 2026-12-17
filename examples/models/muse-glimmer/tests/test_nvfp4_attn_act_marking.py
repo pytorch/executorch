@@ -346,8 +346,9 @@ class TestMXFP8NeedsSM120(unittest.TestCase):
                 export.assert_called_once()
 
 
-def tiny_dflash(weight=None):
-    """A tiny target (linear and embedding weights ``weight(n, k)``) and draft."""
+def tiny_dflash(weight=None, **shape):
+    """A tiny target (linear and embedding weights ``weight(n, k)``) and draft;
+    ``shape`` overrides their dimensions."""
     from executorch.examples.models.muse_glimmer.model.dflash_model import (
         DFlashConfig,
         DFlashDraftModel,
@@ -357,7 +358,7 @@ def tiny_dflash(weight=None):
         MuseGlimmerModel,
     )
 
-    shape = {"dim": 64, "n_heads": 4, "n_kv_heads": 2, "head_dim": 16}
+    shape = {"dim": 64, "n_heads": 4, "n_kv_heads": 2, "head_dim": 16, **shape}
     config = MuseGlimmerConfig(
         n_layers=2, global_attn_cfg="[16,0]", vocab_size=256, **shape
     )
@@ -594,6 +595,18 @@ class TestDFlashExportNVFP4Policy(unittest.TestCase):
             self.assertIn("params", self.export(*tiny_dflash()))
         with mock.patch.dict(os.environ, {"ET_CUDA_NVFP4_PREFILL_OUTPUT": "input"}):
             self.assertIn("params", self.export(*tiny_dflash(make_weight)))
+
+    def test_nvfp4_kv_cache_needs_4_byte_columns(self):
+        # head_dim 32 packs 18 bytes per KV head: one KV head breaks
+        # sdpa_varlen's alignment, two fit.
+        with self.assertRaisesRegex(ValueError, "into 18 bytes"):
+            self.export(*tiny_dflash(head_dim=32, n_kv_heads=1), kv_cache_dtype="nvfp4")
+        for weight in (None, make_weight):
+            seen = self.export(
+                *tiny_dflash(weight, head_dim=32, n_kv_heads=2),
+                kv_cache_dtype="nvfp4",
+            )
+            self.assertIn("params", seen)
 
     def test_bf16_and_int4_targets_are_unchanged(self):
         from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (

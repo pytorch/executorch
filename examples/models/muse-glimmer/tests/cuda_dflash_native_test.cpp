@@ -1155,7 +1155,8 @@ void check_packed_greedy_matches_target_only(const std::string& dir) {
        {std::string(),
         std::string("/sequence"),
         std::string("/8da4w/bf16"),
-        std::string("/8da4w/q4_gs32_zpf16")}) {
+        std::string("/8da4w/q4_gs32_zpf16"),
+        std::string("/8da4w/nvfp4")}) {
     const auto fixture = dir + variant;
     if (!variant.empty() && !std::ifstream(fixture + "/model.pte")) {
       continue;
@@ -1280,7 +1281,8 @@ TEST(CudaDFlash2Native, CoupledSamplingIgnoresDraftCountAndPacking) {
        {std::string(),
         std::string("/sequence"),
         std::string("/8da4w/bf16"),
-        std::string("/8da4w/q4_gs32_zpf16")}) {
+        std::string("/8da4w/q4_gs32_zpf16"),
+        std::string("/8da4w/nvfp4")}) {
     const auto fixture = dir + variant;
     if (!variant.empty() && !std::ifstream(fixture + "/model.pte")) {
       continue;

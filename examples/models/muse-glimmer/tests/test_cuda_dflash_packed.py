@@ -808,6 +808,94 @@ class PackedDraftCudaTest(unittest.TestCase):
         for name, found in keys.items():
             self.assertEqual(found, shared, name)
 
+    def check_nvfp4_kv_cache_keeps_the_draft_cache_bf16(self, nvfp4_weights):
+        """kv_cache_dtype="nvfp4" stores the target's full-attention layers as
+        NVFP4 rows in every target method and in the published formats; every
+        draft method stores BF16."""
+        from executorch.backends.cuda.passes.lower_offgraph_kv import (
+            OFFGRAPH_KV_COMPILE_SPEC,
+            parse_offgraph_kv_manifest,
+        )
+        from executorch.backends.cuda.triton.kernels.quant_kv import KV_FORMAT_NVFP4
+        from executorch.examples.models.muse_glimmer.export.export_solo import (
+            export_cuda_batching,
+        )
+        from executorch.examples.models.muse_glimmer.tests.nvfp4_dflash_fixture import (
+            nvfp4_tiny_target,
+        )
+        from executorch.exir.lowered_backend_module import get_lowered_submodules
+        from executorch.extension.llm.export.model_metadata import (
+            OFFGRAPH_KV_FORMATS_METHOD,
+        )
+        from executorch.runtime import Runtime, Verification
+
+        _, draft = models(block=16, head_dim=32)
+        # One sliding-window layer and one full-attention layer.
+        config = replace(
+            TINY_CONFIG,
+            dim=32,
+            n_layers=2,
+            head_dim=32,
+            max_seq_len=128,
+            global_attn_cfg="[16,0]",
+        )
+        if nvfp4_weights:
+            target, config = nvfp4_tiny_target(config)
+        else:
+            target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
+            target.activation_dtype = torch.bfloat16
+        with tempfile.TemporaryDirectory() as out, owned_schema_resources():
+            program = export_cuda_batching(
+                target,
+                config,
+                out,
+                max_step_tokens=16,
+                max_cells=128,
+                forward_sizes=(1, 4),
+                dflash_draft=draft,
+                max_draft_owners=2,
+                kv_layout="sequence",
+                max_kv_seqs=2,
+                kv_cache_dtype="nvfp4",
+            )
+            loaded = Runtime.get().load_program(
+                f"{out}/model.pte", verification=Verification.Minimal
+            )
+            formats = loaded.load_method(OFFGRAPH_KV_FORMATS_METHOD)
+            self.assertEqual(formats.execute([])[0].tolist(), [0, KV_FORMAT_NVFP4])
+        # Every method that attends over an off-graph cache.
+        cached = set()
+        for name in program.methods:
+            specs = {
+                s.key: s.value
+                for _, lowered, _ in get_lowered_submodules(
+                    program.exported_program(name).graph_module
+                )
+                for s in lowered.compile_specs
+            }
+            if OFFGRAPH_KV_COMPILE_SPEC not in specs:
+                continue
+            cached.add(name)
+            manifest = parse_offgraph_kv_manifest(specs[OFFGRAPH_KV_COMPILE_SPEC])
+            stored = [layer["kv_dtype"] for layer in manifest["layers"]]
+            if name.startswith("draft_"):
+                self.assertEqual(set(stored), {"bf16"}, name)
+            else:
+                self.assertEqual(manifest["layout"], "batched-sequence")
+                self.assertEqual(stored, ["bf16", "nvfp4"], name)
+        self.assertLessEqual(
+            {"forward_1", "forward_4", "forward_others", "draft_forward"},
+            cached,
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_nvfp4_target_kv_cache_keeps_the_draft_cache_bf16(self):
+        self.check_nvfp4_kv_cache_keeps_the_draft_cache_bf16(nvfp4_weights=True)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_bf16_target_nvfp4_kv_cache_keeps_the_draft_cache_bf16(self):
+        self.check_nvfp4_kv_cache_keeps_the_draft_cache_bf16(nvfp4_weights=False)
+
 
 class NVFP4TargetFixtureLayoutTest(unittest.TestCase):
     def test_takes_the_sequence_layout(self):
