@@ -929,6 +929,265 @@ TEST_F(CustomSdpaTest, RejectsOutputValueDtypeMismatch) {
           output));
 }
 
+TEST_F(CustomSdpaTest, QuantizedSdpaRejectsMissingValueParams) {
+  TensorFactory<executorch::aten::ScalarType::Char> tf_int8;
+  TensorFactory<executorch::aten::ScalarType::Float> tf_float;
+  const auto q = tf_int8.ones({1, 1, 1, 4});
+  const auto k = tf_int8.ones({1, 1, 1, 4});
+  const auto v = tf_int8.ones({1, 1, 1, 4});
+  const auto zero_points = tf_int8.zeros({1, 1, 1, 1});
+  const auto scales = tf_float.ones({1, 1, 1, 1});
+  for (const bool missing_scales : {true, false}) {
+    SCOPED_TRACE(missing_scales ? "no V scales" : "no V zero points");
+    auto output = tf_float.zeros({1, 1, 1, 4});
+    torch::executor::KernelRuntimeContext context;
+    torch::executor::native::custom_quantized_sdpa_out(
+        context,
+        q,
+        k,
+        v,
+        /*start_pos=*/0,
+        std::nullopt,
+        /*dropout_p=*/0.0,
+        /*is_causal=*/true,
+        std::nullopt,
+        zero_points,
+        scales,
+        zero_points,
+        scales,
+        missing_scales ? std::optional<executorch::aten::Tensor>{zero_points}
+                       : std::nullopt,
+        missing_scales ? std::nullopt
+                       : std::optional<executorch::aten::Tensor>{scales},
+        false,
+        output);
+    EXPECT_EQ(context.failure_state(), torch::executor::Error::InvalidArgument);
+  }
+}
+
+TEST_F(CustomSdpaTest, QuantizedSdpaRejectsValueParamsItCannotIndex) {
+  TensorFactory<executorch::aten::ScalarType::Char> tf_int8;
+  TensorFactory<executorch::aten::ScalarType::Float> tf_float;
+  const auto q = tf_int8.ones({1, 2, 2, 4});
+  const auto k = tf_int8.ones({1, 2, 2, 4});
+  const auto v = tf_int8.ones({1, 2, 2, 4});
+  const auto zero_points = tf_int8.zeros({1, 2, 2, 1});
+  const auto scales = tf_float.ones({1, 2, 2, 1});
+  const auto empty_scales = tf_float.ones({1, 2, 2, 0});
+  // The same values as `scales`, with dims 1 and 2 swapped in memory.
+  const auto transposed_scales =
+      tf_float.make_with_dimorder({1, 2, 2, 1}, {1, 1, 1, 1}, {0, 2, 1, 3});
+  for (const auto& v_scales : {empty_scales, transposed_scales}) {
+    auto output = tf_float.zeros({1, 2, 2, 4});
+    torch::executor::KernelRuntimeContext context;
+    torch::executor::native::custom_quantized_sdpa_out(
+        context,
+        q,
+        k,
+        v,
+        /*start_pos=*/0,
+        std::nullopt,
+        /*dropout_p=*/0.0,
+        /*is_causal=*/true,
+        std::nullopt,
+        zero_points,
+        scales,
+        zero_points,
+        scales,
+        zero_points,
+        v_scales,
+        false,
+        output);
+    EXPECT_EQ(context.failure_state(), torch::executor::Error::InvalidArgument);
+  }
+}
+
+TEST_F(CustomSdpaTest, QuantizedSdpaRejectsParamsWithDifferentStridesAtDim2) {
+  TensorFactory<executorch::aten::ScalarType::Char> tf_int8;
+  TensorFactory<executorch::aten::ScalarType::Float> tf_float;
+  const auto q = tf_int8.ones({1, 2, 2, 4});
+  const auto k = tf_int8.ones({1, 2, 2, 4});
+  const auto v = tf_int8.ones({1, 2, 2, 4});
+  const auto zero_points = tf_int8.zeros({1, 2, 2, 1});
+  const auto scales = tf_float.ones({1, 2, 2, 1});
+  // K's parameters with dims 1 and 2 swapped in memory, alike in scales and
+  // zero points.
+  const auto k_zero_points =
+      tf_int8.make_with_dimorder({1, 2, 2, 1}, {0, 0, 0, 0}, {0, 2, 1, 3});
+  const auto k_scales =
+      tf_float.make_with_dimorder({1, 2, 2, 1}, {1, 1, 1, 1}, {0, 2, 1, 3});
+  auto output = tf_float.zeros({1, 2, 2, 4});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      torch::executor::native::custom_quantized_sdpa_out(
+          context_,
+          q,
+          k,
+          v,
+          /*start_pos=*/0,
+          std::nullopt,
+          /*dropout_p=*/0.0,
+          /*is_causal=*/true,
+          std::nullopt,
+          zero_points,
+          scales,
+          k_zero_points,
+          k_scales,
+          zero_points,
+          scales,
+          false,
+          output));
+}
+
+TEST_F(CustomSdpaTest, SdpaRejectsAKeyOrValueItWouldReadPast) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  // [batch, position, head, dim]: a value with fewer heads than the key, then
+  // a key with fewer positions than the causal call at position 2 reads.
+  struct Case {
+    executorch::aten::Tensor key;
+    executorch::aten::Tensor value;
+    int64_t start_pos;
+  };
+  const std::vector<Case> cases{
+      {tf.ones({1, 1, 2, 4}), tf.ones({1, 1, 1, 4}), 0},
+      {tf.ones({1, 1, 2, 4}), tf.ones({1, 4, 2, 4}), 2}};
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.start_pos);
+    auto output = tf.zeros({1, 1, 2, 4});
+    torch::executor::KernelRuntimeContext context;
+    torch::executor::native::custom_sdpa_out(
+        context,
+        tf.ones({1, 1, 2, 4}),
+        c.key,
+        c.value,
+        c.start_pos,
+        std::nullopt,
+        /*dropout_p=*/0.0,
+        /*is_causal=*/true,
+        std::nullopt,
+        output);
+    EXPECT_EQ(context.failure_state(), torch::executor::Error::InvalidArgument);
+  }
+}
+
+TEST_F(CustomSdpaTest, SdpaRejectsAnUnmaskedCallPastItsKeys) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  // [batch, position, head, dim]: four key positions.
+  const auto keys = tf.ones({1, 4, 1, 4});
+  const auto call_at = [&](int64_t start_pos) {
+    auto output = tf.zeros({1, 1, 1, 4});
+    torch::executor::KernelRuntimeContext context;
+    torch::executor::native::custom_sdpa_out(
+        context,
+        tf.ones({1, 1, 1, 4}),
+        keys,
+        keys,
+        start_pos,
+        std::nullopt,
+        /*dropout_p=*/0.0,
+        /*is_causal=*/true,
+        std::nullopt,
+        output);
+    return context.failure_state();
+  };
+  EXPECT_EQ(call_at(3), torch::executor::Error::Ok);
+  EXPECT_EQ(call_at(4), torch::executor::Error::InvalidArgument);
+  EXPECT_EQ(call_at(-1), torch::executor::Error::InvalidArgument);
+}
+
+TEST_F(CustomSdpaTest, SdpaRejectsQueryHeadsThatDoNotSplitOverTheKeyHeads) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  // Three query heads over two key heads, then over none.
+  for (const int32_t key_heads : {2, 0}) {
+    SCOPED_TRACE(key_heads);
+    const auto keys = tf.ones({1, 4, key_heads, 4});
+    auto output = tf.zeros({1, 1, 3, 4});
+    torch::executor::KernelRuntimeContext context;
+    torch::executor::native::custom_sdpa_out(
+        context,
+        tf.ones({1, 1, 3, 4}),
+        keys,
+        keys,
+        /*start_pos=*/0,
+        std::nullopt,
+        /*dropout_p=*/0.0,
+        /*is_causal=*/true,
+        std::nullopt,
+        output);
+    EXPECT_EQ(context.failure_state(), torch::executor::Error::InvalidArgument);
+  }
+}
+
+TEST_F(CustomSdpaTest, SdpaRejectsAMaskThatDoesNotCoverTheCall) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  // A mask over three of the four key positions.
+  const auto keys = tf.ones({1, 4, 1, 4});
+  auto output = tf.zeros({1, 1, 1, 4});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      torch::executor::native::custom_sdpa_out(
+          context_,
+          tf.ones({1, 1, 1, 4}),
+          keys,
+          keys,
+          /*start_pos=*/0,
+          std::make_optional(tf.zeros({1, 3})),
+          /*dropout_p=*/0.0,
+          /*is_causal=*/false,
+          std::nullopt,
+          output));
+}
+
+TEST_F(CustomSdpaTest, SdpaOfAnEmptyQueryIsEmpty) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  const auto keys = tf.ones({1, 4, 1, 4});
+  auto output = tf.zeros({1, 0, 1, 4});
+  torch::executor::native::custom_sdpa_out(
+      context_,
+      tf.ones({1, 0, 1, 4}),
+      keys,
+      keys,
+      /*start_pos=*/0,
+      std::nullopt,
+      /*dropout_p=*/0.0,
+      /*is_causal=*/true,
+      std::nullopt,
+      output);
+  EXPECT_EQ(context_.failure_state(), torch::executor::Error::Ok);
+  EXPECT_EQ(output.numel(), 0);
+}
+
+TEST_F(CustomSdpaTest, FloatSdpaWithTheSequenceAtDim2AttendsToItsOwnKeys) {
+  TensorFactory<executorch::aten::ScalarType::Float> tf;
+  // [batch, head, position, dim] with two heads: the one-row call at position
+  // 0 attends to key 0 alone, whose values are 0; key 1's are 1.
+  std::vector<float> values(2 * 4 * 4, 0.0f);
+  for (int head = 0; head < 2; ++head) {
+    std::fill_n(values.begin() + (head * 4 + 1) * 4, 4, 1.0f);
+  }
+  auto output = tf.zeros({1, 2, 1, 4});
+  torch::executor::native::custom_quantized_sdpa_out(
+      context_,
+      tf.ones({1, 2, 1, 4}),
+      tf.ones({1, 2, 4, 4}),
+      tf.make({1, 2, 4, 4}, values),
+      /*start_pos=*/0,
+      std::nullopt,
+      /*dropout_p=*/0.0,
+      /*is_causal=*/false,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      std::nullopt,
+      /*is_seq_at_dim_2=*/true,
+      output);
+  EXPECT_EQ(context_.failure_state(), torch::executor::Error::Ok);
+  EXPECT_TENSOR_EQ(output, tf.zeros({1, 2, 1, 4}));
+}
+
 TEST(RowExactSdpaScopeTest, ScopesNestAndRestoreOnExit) {
   using executorch::extension::llm::RowExactSdpaScope;
   EXPECT_FALSE(RowExactSdpaScope::active());
