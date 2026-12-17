@@ -65,6 +65,7 @@ from executorch.backends.native.serialization.schema import (
     Output,
     OutputValueKind,
     PackedQuant,
+    ScalarType,
     TensorMeta,
 )
 
@@ -132,6 +133,11 @@ _BASE_TENSORS = {"token_embd.weight": "embed.weight", "output.weight": "head.wei
 
 _DRAFT_METHOD = "draft_forward"
 _UPDATE_AND_ATTEND = "torch.ops.kvcache.update_and_attend.default"
+# The graph inputs of a method that reads token ids, and of one that reads the
+# rows they embed to.
+_TOKENS_INPUT = "input_ids"
+_ROWS_INPUT = "inputs_embeds"
+_OWNER_METHOD = "forward"
 
 # A zip member's local header: its signature, its size, and where it keeps the
 # lengths of the name and extra field that follow it.
@@ -174,12 +180,21 @@ def _computed_outputs(method: Method) -> dict[str, list[Output]]:
     return outputs
 
 
-def _call_tokens(method: Method, metas: dict[str, TensorMeta]) -> int | None:
-    """The most tokens one call of `method` takes, from the bound of its
-    [1, tokens] first input, or None when it has none."""
+def _call_tokens(
+    method: Method, metas: dict[str, TensorMeta], where: str
+) -> int | None:
+    """The most tokens one call of `method` takes, from the row bound of its
+    token ids [1, tokens] or rows [1, tokens, width], found by name, or None
+    when their sizes leave it unbounded; a method with neither is refused."""
     inputs = method.graph.inputs or []
-    sizes = metas[inputs[0]].sizes if inputs and inputs[0] in metas else []
-    return sizes[-1].max if sizes else None
+    named = [name for name in (_TOKENS_INPUT, _ROWS_INPUT) if name in inputs]
+    if not named:
+        raise ValueError(
+            f"{where} takes neither {_TOKENS_INPUT} nor {_ROWS_INPUT}, only "
+            f"{inputs}"
+        )
+    sizes = metas[named[0]].sizes if named[0] in metas else []
+    return sizes[1].max if len(sizes) > 1 else None
 
 
 def _hidden_rows_width(sizes: list[SizeBound], tokens: int | None, named: str) -> int:
@@ -202,27 +217,37 @@ def _hidden_rows_width(sizes: list[SizeBound], tokens: int | None, named: str) -
 
 def _method_pairing(
     names: dict[str, str], method: Method, taps: list[str], width: int, where: str
-) -> dict[str, str]:
-    """The data keys of the base's tensors in `method`, once `names`, the
-    method's llm names, are checked to bind each to an immutable weight and
-    each of `taps` to its own tensor that one node computes, as a runner taps
-    it: hidden rows [1, rows, width_i] whose widths add up to `width`, the
-    draft's context row, and whose row bound holds a row for each token of
-    the method's widest call."""
+) -> tuple[dict[str, str], list[tuple[ScalarType, int]]]:
+    """The data keys of the base's tensors in `method`, and each tap's dtype
+    and width, once `names`, the method's llm names, are checked to bind each
+    tensor to an immutable weight and each of `taps` to its own tensor that
+    one node computes, as a runner taps it: hidden rows [1, rows, width_i]
+    whose widths add up to `width`, the draft's context row, and whose row
+    bound holds a row for each token of the method's widest call. A method
+    other than forward that reads rows instead of token ids binds no token
+    embeddings; forward owns the tensors the draft imports."""
     constants = {ref.data_key: ref for ref in method.constants or []}
+    inputs = set(method.graph.inputs or [])
+    reads_rows = (
+        method.name != _OWNER_METHOD
+        and _ROWS_INPUT in inputs
+        and _TOKENS_INPUT not in inputs
+    )
     keys = {}
     for name in _BASE_TENSORS:
+        if reads_rows and name == "token_embd.weight" and name not in names:
+            continue
         ref = constants.get(names[name]) if name in names else None
         if ref is None or ref.mutated:
             raise ValueError(f"{where} binds no immutable weight as {name}")
         keys[name] = ref.data_key
     weights = set(constants) | {ref.name for ref in constants.values()}
-    inputs = set(method.graph.inputs or [])
     computed = _computed_outputs(method)
     metas = {value.name: value.meta for value in method.graph.tensor_values or []}
-    tokens = _call_tokens(method, metas)
+    tokens = _call_tokens(method, metas, where)
     tapped = Counter(names.get(tap) for tap in taps)
     tapped_width = 0
+    signature = []
     for tap in taps:
         value = names.get(tap)
         if value is None:
@@ -239,14 +264,14 @@ def _method_pairing(
         if outputs[0].kind != OutputValueKind.TENSOR:
             raise ValueError(f"{where} names {value} as {tap}, which is no tensor")
         sizes = metas[value].sizes if value in metas else []
-        tapped_width += _hidden_rows_width(
-            sizes, tokens, f"{where} names {value} as {tap}"
-        )
+        tap_width = _hidden_rows_width(sizes, tokens, f"{where} names {value} as {tap}")
+        tapped_width += tap_width
+        signature.append((metas[value].dtype, tap_width))
     if tapped_width != width:
         raise ValueError(
             f"{where} taps {tapped_width} values a token; the draft reads {width}"
         )
-    return keys
+    return keys, signature
 
 
 def _same_tensor(path: str, key: str, other_path: str, other_key: str) -> bool:
@@ -279,6 +304,10 @@ def base_pairing(base_ptn: str, taps: list[str], width: int) -> dict[str, str]:
     ]
     if not methods:
         raise ValueError(f"{base_ptn} attends no off-graph cache")
+    # forward owns the tensors the draft imports.
+    methods.sort(key=lambda method: method.name != _OWNER_METHOD)
+    if methods[0].name != _OWNER_METHOD:
+        raise ValueError(f"{base_ptn} advances its cache in no {_OWNER_METHOD}")
     pairings = [
         _method_pairing(
             llm["methods"].get(method.name) or {},
@@ -289,12 +318,18 @@ def base_pairing(base_ptn: str, taps: list[str], width: int) -> dict[str, str]:
         )
         for method in methods
     ]
-    for method, pairing in zip(methods[1:], pairings[1:]):
-        for name, key in pairing.items():
-            first = pairings[0][name]
+    owner, signature = pairings[0]
+    for method, (keys, tapped) in zip(methods[1:], pairings[1:]):
+        if tapped != signature:
+            raise ValueError(
+                f"{base_ptn} {method.name} taps another dtype or width than "
+                f"{methods[0].name}"
+            )
+        for name, key in keys.items():
+            first = owner[name]
             if key != first and not _same_tensor(base_ptn, key, base_ptn, first):
                 raise ValueError(f"{base_ptn} {method.name} binds another {name}")
-    return pairings[0]
+    return owner
 
 
 def _read_package_tensor(path: str, key: str) -> tuple[torch.Tensor, TensorMeta]:

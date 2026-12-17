@@ -21,6 +21,7 @@ from executorch.backends.native.examples.hf_llm import export_dflash
 from executorch.backends.native.examples.hf_llm.dflash_testing import (
     annotate_head_base,
     export_head_base,
+    export_target,
     write_dflash_v1_gguf,
 )
 from executorch.backends.native.examples.hf_llm.export_dflash import (
@@ -369,6 +370,57 @@ class ExportDFlashTest(unittest.TestCase):
                     for k in ("token_embd.weight", "output.weight")
                 },
             )
+            # Every method that names an imported tensor binds forward's.
+            path, names = base("other_owner", methods=("forward", "text_decoder"))
+            names["text_decoder"]["output.weight"] = names["text_decoder"][
+                "token_embd.weight"
+            ]
+            annotate_head_base(packages[path], path, names)
+            with self.assertRaisesRegex(
+                ValueError, "text_decoder binds another output.weight"
+            ):
+                base_pairing(path, taps, width)
+            # A forward that reads rows still owns the imports, so one that
+            # binds no token embeddings is refused.
+            path, names = base(
+                "rows_forward",
+                methods=("forward", "text_decoder"),
+                rows_named=("forward",),
+            )
+            (forward,) = (
+                m for m in packages[path].program.methods if m.name == "forward"
+            )
+            self.assertIn("inputs_embeds", forward.graph.inputs)
+            del names["forward"]["token_embd.weight"]
+            annotate_head_base(packages[path], path, names)
+            with self.assertRaisesRegex(
+                ValueError, "forward binds no immutable weight as token_embd.weight"
+            ):
+                base_pairing(path, taps, width)
+            # forward owns the imports: a base without it is refused.
+            path, names = base("no_forward", methods=("prefill",))
+            annotate_head_base(packages[path], path, names)
+            with self.assertRaisesRegex(ValueError, "advances its cache in no forward"):
+                base_pairing(path, taps, width)
+            # Every method taps forward's dtypes and widths.
+            path, names = base("half_tap", methods=("forward", "prefill"))
+            annotate_head_base(packages[path], path, names)
+            pairing = export_dflash._method_pairing
+
+            def half_prefill(
+                names: dict[str, str], method: Method, *rest: object
+            ) -> tuple[dict[str, str], list[tuple[ScalarType, int]]]:
+                keys, tapped = pairing(names, method, *rest)
+                if method.name == "prefill":
+                    tapped = [(ScalarType.HALF, w) for _, w in tapped]
+                return keys, tapped
+
+            with mock.patch.object(
+                export_dflash, "_method_pairing", half_prefill
+            ), self.assertRaisesRegex(
+                ValueError, "prefill taps another dtype or width than forward"
+            ):
+                base_pairing(path, taps, width)
 
     def test_refuses_a_tap_that_is_no_tensor(self) -> None:
         meta = TensorMeta(ScalarType.FLOAT, [Dim(4, 4), Dim(2, 2)])
@@ -383,11 +435,15 @@ class ExportDFlashTest(unittest.TestCase):
                     ),
                     Node("hidden", OpKind.CALL_FUNCTION, outputs=[Output("hidden")]),
                 ],
+                inputs=["input_ids"],
                 tensor_values=[
+                    TensorValue(
+                        "input_ids", TensorMeta(ScalarType.LONG, [Dim(1, 1), Dim(1, 8)])
+                    ),
                     TensorValue(
                         "hidden",
                         TensorMeta(ScalarType.FLOAT, [Dim(1, 1), Dim(1, 8), Dim(2, 2)]),
-                    )
+                    ),
                 ],
             ),
             constants=[
@@ -398,10 +454,20 @@ class ExportDFlashTest(unittest.TestCase):
         names = {"token_embd.weight": "embed_key", "output.weight": "head_key"}
         self.assertEqual(
             _method_pairing(names | {"t": "hidden"}, method, ["t"], 2, "base"),
-            {"token_embd.weight": "embed_key", "output.weight": "head_key"},
+            (
+                {"token_embd.weight": "embed_key", "output.weight": "head_key"},
+                [(ScalarType.FLOAT, 2)],
+            ),
         )
         with self.assertRaisesRegex(ValueError, "names size as t, which is no tensor"):
             _method_pairing(names | {"t": "size"}, method, ["t"], 2, "base")
+        # A method that advances the cache takes token ids or rows, by name.
+        method.graph.inputs = ["tokens"]
+        with self.assertRaisesRegex(
+            ValueError,
+            r"base takes neither input_ids nor inputs_embeds, only \['tokens'\]",
+        ):
+            _method_pairing(names | {"t": "hidden"}, method, ["t"], 2, "base")
 
     def test_taps_are_hidden_rows_for_every_token_of_a_call(self) -> None:
         # One tap of width 2 in a method whose calls take up to 8 tokens.
@@ -453,6 +519,68 @@ class ExportDFlashTest(unittest.TestCase):
                 _method_pairing(
                     names, method([Dim(1, 1), rows, Dim(2, 2)]), ["t"], 2, "b"
                 )
+
+    def test_a_method_that_reads_rows_binds_no_token_embeddings(self) -> None:
+        # A method whose calls take up to 8 rows of width 2 instead of token
+        # ids, with one tap of width 2.
+        meta = TensorMeta(ScalarType.FLOAT, [Dim(4, 4), Dim(2, 2)])
+
+        def method(first: str, sizes: list[Dim]) -> Method:
+            return Method(
+                "text_decoder",
+                Graph(
+                    [Node("hidden", OpKind.CALL_FUNCTION, outputs=[Output("hidden")])],
+                    inputs=[first],
+                    tensor_values=[
+                        TensorValue(first, TensorMeta(ScalarType.FLOAT, sizes)),
+                        TensorValue(
+                            "hidden",
+                            TensorMeta(
+                                ScalarType.FLOAT, [Dim(1, 1), Dim(1, 8), Dim(2, 2)]
+                            ),
+                        ),
+                    ],
+                ),
+                constants=[NamedTensorRef("head", "head_key", meta)],
+            )
+
+        names = {"output.weight": "head_key", "t": "hidden"}
+        rows = method("inputs_embeds", [Dim(1, 1), Dim(1, 8), Dim(2, 2)])
+        self.assertEqual(
+            _method_pairing(names, rows, ["t"], 2, "b"),
+            ({"output.weight": "head_key"}, [(ScalarType.FLOAT, 2)]),
+        )
+        # forward owns the imports, so it binds token embeddings even when it
+        # reads rows.
+        with self.assertRaisesRegex(
+            ValueError, "binds no immutable weight as token_embd.weight"
+        ):
+            _method_pairing(
+                names, dataclasses.replace(rows, name="forward"), ["t"], 2, "b"
+            )
+        tokens = method("input_ids", [Dim(1, 1), Dim(1, 8)])
+        with self.assertRaisesRegex(
+            ValueError, "binds no immutable weight as token_embd.weight"
+        ):
+            _method_pairing(names, tokens, ["t"], 2, "b")
+        # The rows input is found by name, whatever the inputs' order: with
+        # `cache_position` first under another bound, rows bounded below the
+        # 8 tokens of `inputs_embeds` are refused.
+        reordered = method("cache_position", [Dim(1, 16)])
+        reordered.graph.inputs.append("inputs_embeds")
+        reordered.graph.tensor_values.append(
+            TensorValue(
+                "inputs_embeds",
+                TensorMeta(ScalarType.FLOAT, [Dim(1, 1), Dim(1, 8), Dim(2, 2)]),
+            )
+        )
+        reordered.graph.tensor_values[1] = TensorValue(
+            "hidden", TensorMeta(ScalarType.FLOAT, [Dim(1, 1), Dim(1, 4), Dim(2, 2)])
+        )
+        with self.assertRaisesRegex(
+            ValueError, "holds at most 4 rows a call; its calls take up to 8"
+        ):
+            _method_pairing(names, reordered, ["t"], 2, "b")
 
     def test_refuses_a_base_tensor_it_cannot_import(self) -> None:
         # Only plain float and GGUF-packed tensors are imported: an AffineGroup
@@ -658,3 +786,47 @@ class ExportDFlash2Test(ExportDFlashTest):
                 ValueError, "candidate selector covers 202048 tokens, its base 1024"
             ):
                 load_draft_method(self.draft_gguf, base)
+
+
+class ExportDFlashMethodsTest(unittest.TestCase):
+    """A draft paired with a base that also has token_embedding and
+    text_decoder, which reads embedded rows instead of token ids."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._dir = tempfile.TemporaryDirectory()
+        cls.root = Path(cls._dir.name)
+        cls.base = str(cls.root / "base.ptn")
+        export_target(cls.base, embeddings_methods=True)
+        cls.names = read_annotations(cls.base)["llm"]["methods"]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._dir.cleanup()
+
+    def _draft(self, target_layers: tuple[int, ...]) -> str:
+        path = self.root / f"draft_{'_'.join(map(str, target_layers))}.gguf"
+        write_dflash_v1_gguf(path, target_layers=target_layers)
+        return str(path)
+
+    def test_exports_with_forwards_imports(self) -> None:
+        self.assertNotIn("token_embd.weight", self.names["text_decoder"])
+        method, keys = load_draft_method(self._draft((1,)), self.base)
+        self.assertEqual(
+            keys,
+            {
+                name: self.names["forward"][name]
+                for name in ("token_embd.weight", "output.weight")
+            },
+        )
+        program = export_draft(method, max_context=32, max_owners=4)
+        path = str(self.root / "draft.ptn")
+        save_draft(method, program, draft_metadata(method.draft.config, 32), path)
+        check_imports(path, self.base, keys)
+
+    def test_refuses_a_tap_text_decoder_lacks(self) -> None:
+        # text_decoder's blk.0.inp would be its graph input, so it names none.
+        with self.assertRaisesRegex(
+            ValueError, "text_decoder names no value blk.0.inp"
+        ):
+            load_draft_method(self._draft((0, 1)), self.base)
