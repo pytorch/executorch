@@ -23,6 +23,7 @@ def test_serialize_preserves_default_dispatch(
 
     program = SimpleNamespace(buffer=b"pte")
     runner = Mock()
+    runner.session.profile = {"targets": {"cortex-m55": {}}}
     monkeypatch.setattr(bundleio, "runner", runner if use_bundleio else None)
 
     elf_path = tmp_path / "runner.elf"

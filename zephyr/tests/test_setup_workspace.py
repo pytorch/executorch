@@ -36,7 +36,7 @@ def test_reuse_workspace_without_updates(tmp_path, monkeypatch, explicit):
     monkeypatch.setattr(env, "tools", lambda install: {})
     result = env.prepare(install=True)
     assert result["ZEPHYR_BASE"] == str(root / "zephyr")
-    assert result["PYTHONPATH"].split(setup.os.pathsep)[0] == str(setup.ROOT / "src")
+    assert result["PYTHONPATH"] == str(setup.ROOT / "src")
     assert not calls
     assert json.loads(env.settings.read_text())["workspace"] == str(root)
 

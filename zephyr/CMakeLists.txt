@@ -15,6 +15,12 @@ if(CONFIG_EXECUTORCH)
   include(${EXECUTORCH_DIR}/tools/cmake/preset/zephyr.cmake)
 
   if(CONFIG_EXECUTORCH_USE_PINNED_CMSIS_NN)
+    if(CMSIS_NN_LOCAL_PATH)
+      message(
+        STATUS
+          "Ignoring CMSIS_NN_LOCAL_PATH because CONFIG_EXECUTORCH_USE_PINNED_CMSIS_NN=y"
+      )
+    endif()
     # Keep an untyped -D option from replacing the normal variable in the
     # Cortex-M subdirectory, which declares this cache entry as PATH.
     if(DEFINED CACHE{CMSIS_NN_LOCAL_PATH})

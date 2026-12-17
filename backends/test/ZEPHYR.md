@@ -4,7 +4,8 @@ Use `--zephyr-bundleio=BOARD` with a supported backend test or flow to run it
 through the [BundleIO sample](../../zephyr/samples/bundleio/README.md).
 `BOARD` can be a full Zephyr board target or an unambiguous short name from
 the sample's [board profiles](../../zephyr/samples/bundleio/boards.yaml).
-The flow suite only selects flows that support BundleIO on the chosen board.
+Backend tests skip execution when the board lacks the requested target or
+MAC count. The flow suite selects only supported flows.
 Without the flag, tests use their usual runner.
 
 ## Setup

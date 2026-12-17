@@ -508,9 +508,11 @@ class ArmTester(tester.Tester):
         # Allow custom ExecuTorch stage subclass
         if to_executorch_stage is None:
             to_executorch_stage = ToExecutorch()
-            if zephyr_bundleio.runner is not None and isinstance(
+            if isinstance(
                 self.compile_spec, EthosUCompileSpec
-            ):
+            ) and zephyr_bundleio.supports_target(self.compile_spec.target):
+                # BundleIO owns the input buffers. Avoid reserving them again
+                # in the board's activation arena.
                 to_executorch_stage.config.memory_planning_pass = MemoryPlanningPass(
                     alloc_graph_input=False
                 )

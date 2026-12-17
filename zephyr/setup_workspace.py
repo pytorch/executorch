@@ -379,7 +379,9 @@ class Environment:
         if str(ROOT) not in modules:
             modules.append(str(ROOT))
         env["ZEPHYR_EXTRA_MODULES"] = ";".join(modules)
-        env["PYTHONPATH"] = str(ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, (str(ROOT / "src"), env.get("PYTHONPATH")))
+        )
         self.saved["workspace"] = str(root)
         self.settings.parent.mkdir(parents=True, exist_ok=True)
         self.settings.write_text(json.dumps(self.saved, indent=2) + "\n")

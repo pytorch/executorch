@@ -40,4 +40,4 @@ except Exception:
 try:
     import executorch.extension.pybindings.portable_lib  # noqa: F401
 except Exception:
-    logger.warning("Failed to load optional portable_lib host runtime.")
+    logger.debug("Failed to load optional portable_lib host runtime.")

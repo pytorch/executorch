@@ -99,6 +99,17 @@ def test_bundle_real_inputs(tmp_path):
     assert len(list((tmp_path / "results").glob("*/program.bpte"))) == 1
 
 
+@pytest.mark.parametrize("target", ["ethos-u85-256", "ethos-u55-256", "cortex-m7"])
+def test_unsupported_target_skips_before_setup(monkeypatch, tmp_path, target):
+    session = Mock(board="example", profile={"targets": {"ethos-u55-128": {}}})
+    monkeypatch.setattr(bundleio, "runner", bundleio.Runner(session, tmp_path))
+    with pytest.raises(
+        pytest.skip.Exception, match=f"example does not support {target}"
+    ):
+        bundleio.runner_for(target)
+    session.prepare.assert_not_called()
+
+
 @pytest.mark.parametrize("workers", [2, "auto"])
 def test_reject_parallel_access(monkeypatch, workers):
     monkeypatch.setattr(bundleio, "runner", None)

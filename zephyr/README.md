@@ -42,6 +42,11 @@ for other builds, add the listed projects to your existing filter.
 
 ## Add ExecuTorch to the workspace
 
+If you already have a checkout, you can [use it as an extra Zephyr
+module](DEVELOPMENT.md#use-an-existing-workspace). CI uses this option to
+build the revision under test. Skip the submanifest step and keep `ET` set
+to your checkout.
+
 Add ExecuTorch as a project in `west.yml` or use the supplied submanifest.
 For the submanifest, copy
 [`executorch.yaml`](executorch.yaml) into `zephyr/submanifests/`:
@@ -74,8 +79,8 @@ west sdk install --gnu-toolchains arm-zephyr-eabi
 
 For other targets, follow the [Zephyr SDK setup guide](https://docs.zephyrproject.org/latest/develop/getting_started/index.html#install-the-zephyr-sdk).
 
-Set `ET` from the workspace root and initialize the checkout's submodules
-before building a sample:
+For a west-managed checkout, set `ET` from the workspace root and initialize
+the checkout's submodules before building a sample:
 
 ```sh
 export ET="$PWD/modules/lib/executorch"

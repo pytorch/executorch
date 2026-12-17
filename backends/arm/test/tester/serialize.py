@@ -91,10 +91,11 @@ class Serialize(BaseStages.Serialize):
             )
         inputs_flattened, _ = tree_flatten(inputs)
         # Backend integrations supply the target when opting in to BundleIO.
-        if zephyr_bundleio.runner is not None and self.zephyr_target is not None:
+        runner = zephyr_bundleio.runner_for(self.zephyr_target)
+        if runner is not None:
             if self.zephyr_target.startswith("ethos-u") and not self.use_portable_ops:
                 _check_cpu_operators(self.executorch_program_manager)
-            return zephyr_bundleio.runner.run(
+            return runner.run(
                 self.executorch_program_manager,
                 inputs_flattened,
                 self.zephyr_target,

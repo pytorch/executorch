@@ -112,6 +112,19 @@ class Runner:
 runner: Runner | None = None
 
 
+def supports_target(target: str) -> bool:
+    return runner is not None and target in runner.session.profile["targets"]
+
+
+def runner_for(target: str | None) -> Runner | None:
+    """Skip unsupported board runs without affecting host-only tests."""
+    if runner is None or target is None:
+        return None
+    if not supports_target(target):
+        pytest.skip(f"Board {runner.session.board} does not support {target}")
+    return runner
+
+
 def pytest_addoption(parser):
     group = parser.getgroup("Zephyr BundleIO sample")
     group.addoption(

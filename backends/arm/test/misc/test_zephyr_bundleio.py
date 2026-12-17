@@ -5,6 +5,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -20,7 +21,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_strict_kernel_mode_rejects_cpu_fallback(monkeypatch):
+@pytest.fixture
+def board_runner():
+    runner = Mock()
+    runner.session.board = "example"
+    runner.session.profile = {"targets": {"ethos-u55-128": {}, "ethos-u85-256": {}}}
+    return runner
+
+
+def test_strict_kernel_mode_rejects_cpu_fallback(monkeypatch, board_runner):
     from executorch.backends.arm.ethosu import EthosUCompileSpec
     from executorch.backends.arm.test.tester.serialize import Serialize
     from executorch.exir import to_edge
@@ -31,14 +40,14 @@ def test_strict_kernel_mode_rejects_cpu_fallback(monkeypatch):
 
     inputs = (torch.ones(2),)
     program = to_edge(torch.export.export(Model(), inputs)).to_executorch()
-    runner = SimpleNamespace(run=lambda *args: pytest.fail("Unexpected board access"))
-    monkeypatch.setattr(bundleio, "runner", runner)
+    monkeypatch.setattr(bundleio, "runner", board_runner)
     stage = Serialize(
         EthosUCompileSpec("ethos-u85-256"), None, zephyr_target="ethos-u85-256"
     )
     stage.run(program)
     with pytest.raises(ValueError, match="CPU operators"):
         stage.run_artifact(inputs)
+    board_runner.run.assert_not_called()
 
 
 def test_profile_macs_only_replace_defaults(tmp_path, monkeypatch):
@@ -59,9 +68,15 @@ def test_profile_macs_only_replace_defaults(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "selected,custom_stage", [(False, False), (True, False), (True, True)]
+    "target,custom_stage",
+    [
+        (None, False),
+        ("ethos-u55-128", False),
+        ("ethos-u55-256", False),
+        ("ethos-u55-128", True),
+    ],
 )
-def test_export_shares_bundle_inputs(monkeypatch, selected, custom_stage):
+def test_export_shares_bundle_inputs(monkeypatch, board_runner, target, custom_stage):
     from executorch.backends.arm.ethosu import EthosUCompileSpec
     from executorch.backends.arm.test.tester.arm_tester import ArmTester, ToExecutorch
 
@@ -69,20 +84,22 @@ def test_export_shares_bundle_inputs(monkeypatch, selected, custom_stage):
         def forward(self, x):
             return x + x
 
-    monkeypatch.setattr(bundleio, "runner", SimpleNamespace() if selected else None)
+    monkeypatch.setattr(bundleio, "runner", board_runner if target else None)
     inputs = (torch.ones(128),)
     stage = ToExecutorch() if custom_stage else None
-    tester = ArmTester(Model(), inputs, EthosUCompileSpec("ethos-u55-128"))
+    tester = ArmTester(Model(), inputs, EthosUCompileSpec(target or "ethos-u55-128"))
     tester.export().to_edge_transform_and_lower(partitioners=[]).to_executorch(stage)
     plan = tester.get_artifact().executorch_program.execution_plan[0]
-    shared = selected and not custom_stage
+    shared = target == "ethos-u55-128" and not custom_stage
     assert (plan.values[plan.inputs[0]].val.allocation_info is None) == shared
     assert plan.values[plan.outputs[0]].val.allocation_info is not None
     assert sum(plan.non_const_buffer_sizes) == inputs[0].nbytes * (1 if shared else 2)
 
 
 @pytest.mark.parametrize("selected", [False, True])
-def test_serialize_preserves_default_dispatch(tmp_path, monkeypatch, selected):
+def test_serialize_preserves_default_dispatch(
+    tmp_path, monkeypatch, board_runner, selected
+):
     from executorch.backends.arm.ethosu import EthosUCompileSpec
     from executorch.backends.arm.test.tester import serialize
     from executorch.backends.arm.test.tester.arm_tester import ArmTester
@@ -106,9 +123,8 @@ def test_serialize_preserves_default_dispatch(tmp_path, monkeypatch, selected):
     elf.touch()
     monkeypatch.setattr(serialize, "get_elf_path", lambda *args, **kwargs: str(elf))
     monkeypatch.setattr(serialize, "run_target", run_fvp)
-    monkeypatch.setattr(
-        bundleio, "runner", SimpleNamespace(run=run_sample) if selected else None
-    )
+    board_runner.run.side_effect = run_sample
+    monkeypatch.setattr(bundleio, "runner", board_runner if selected else None)
     tester.export().to_edge_transform_and_lower(partitioners=[]).to_executorch()
     program = tester.get_artifact()
     tester.serialize()
