@@ -602,16 +602,17 @@ class HelionAttentionEmitterTest(_GivenPlan):
         with patch.dict(
             os.environ,
             {
-                helion_attention_swap.ENVIRONMENT_VARIABLE: "on",
+                "EXECUTORCH_CUDA_HELION_ATTENTION_MODE": "on",
                 helion_attention_swap.STRICT_ENVIRONMENT_VARIABLE: "1",
             },
         ):
-            # the spec wins over the environment, which a program without
-            # the spec takes
+            # only the spec sets the mode (the former environment variable
+            # does nothing); the strict mode takes the environment without
+            # its spec
             self.assertEqual(
-                helion_attention_swap.kernel_mode([CompileSpec(mode, b"off")]), "OFF"
+                helion_attention_swap.kernel_mode([CompileSpec(mode, b"on")]), "ON"
             )
-            self.assertEqual(helion_attention_swap.kernel_mode([]), "ON")
+            self.assertEqual(helion_attention_swap.kernel_mode([]), "OFF")
             self.assertFalse(
                 helion_attention_swap.strict_mode([CompileSpec(strict, b"0")])
             )
@@ -620,7 +621,10 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 OFFGRAPH_KV_COMPILE_SPEC,
                 json.dumps(_manifest_dict(width=DYNAMIC_WIDTH)).encode(),
             )
-            attention = HelionPrefillAttention.from_compile_specs([manifest], "linux")
+            self.assertIsNone(HelionPrefillAttention.from_compile_specs([manifest]))
+            attention = HelionPrefillAttention.from_compile_specs(
+                [manifest, CompileSpec(mode, b"ON")], "linux"
+            )
             self.assertEqual(
                 (attention.strict, attention.target_platform), (True, "linux")
             )
@@ -652,17 +656,14 @@ class HelionAttentionEmitterTest(_GivenPlan):
             OFFGRAPH_KV_COMPILE_SPEC,
             json.dumps(_manifest_dict(width=DYNAMIC_WIDTH)).encode(),
         )
-        variable = helion_attention_swap.ENVIRONMENT_VARIABLE
-        strict = helion_attention_swap.STRICT_ENVIRONMENT_VARIABLE
+        mode = helion_attention_swap.COMPILE_SPEC_KEY
         # A program without the off-graph KV cache gets no emitter and no
-        # finish pass, whatever the environment says, an invalid value
-        # included.
-        for value in ("ON", "", "DYNAMIC"):
-            with self.subTest(value=value), patch.dict(
-                os.environ, {variable: value, strict: "1"}
-            ):
-                self.assertIsNone(HelionPrefillAttention.from_compile_specs([]))
-                passes = CudaBackend.get_custom_passes([])
+        # finish pass, whatever its specs say, an invalid value included.
+        for value in (b"ON", b"", b"DYNAMIC"):
+            with self.subTest(value=value):
+                specs = [CompileSpec(mode, value)]
+                self.assertIsNone(HelionPrefillAttention.from_compile_specs(specs))
+                passes = CudaBackend.get_custom_passes(specs)
                 self.assertFalse(
                     [
                         p
@@ -671,14 +672,16 @@ class HelionAttentionEmitterTest(_GivenPlan):
                     ]
                 )
         # With it, an empty value is OFF and an invalid one names OFF and ON.
-        for value, emits in (("", False), (" off ", False), ("on", True)):
-            with self.subTest(value=value), patch.dict(os.environ, {variable: value}):
-                attention = HelionPrefillAttention.from_compile_specs([manifest])
+        for value, emits in ((b"", False), (b" off ", False), (b"on", True)):
+            with self.subTest(value=value):
+                attention = HelionPrefillAttention.from_compile_specs(
+                    [manifest, CompileSpec(mode, value)]
+                )
                 self.assertEqual(attention is not None, emits)
-        with patch.dict(os.environ, {variable: "DYNAMIC"}), self.assertRaisesRegex(
-            ValueError, "Expected one of OFF, ON"
-        ):
-            HelionPrefillAttention.from_compile_specs([manifest])
+        with self.assertRaisesRegex(ValueError, "Expected one of OFF, ON"):
+            HelionPrefillAttention.from_compile_specs(
+                [manifest, CompileSpec(mode, b"DYNAMIC")]
+            )
 
     def test_the_swap_needs_an_sm120_gpu_and_a_linux_target(self) -> None:
         before = _lowered(width=DYNAMIC_WIDTH, dynamic=True, device="cpu")
