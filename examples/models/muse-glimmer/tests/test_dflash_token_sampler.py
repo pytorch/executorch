@@ -29,8 +29,6 @@ from executorch.extension.llm.batching.sampler import (
     _mix32,
     gumbel_noise,
     gumbel_scores,
-)
-from executorch.extension.llm.batching.sampler import (
     sampling_probabilities as batch_sampling_probabilities,
 )
 
