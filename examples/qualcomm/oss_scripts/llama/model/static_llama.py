@@ -283,6 +283,9 @@ class LlamaAttention(nn.Module):
         self.enable_masked_softmax = getattr(config, "enable_masked_softmax", False)
         self.use_qk_norm = config.use_qk_norm
         self.qk_norm_before_rope = config.qk_norm_before_rope
+        self.rope_before_head_transpose = getattr(
+            config, "rope_before_head_transpose", False
+        )
         # If None, assume each layer uses rope
         self.use_rope = (
             config.no_rope_layer_interval is None
@@ -348,6 +351,32 @@ class LlamaAttention(nn.Module):
                 persistent=False,
             )
 
+    def _qk_norm_rope(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.use_qk_norm and self.qk_norm_before_rope:
+            q = self.q_norm_fn(q)
+            k = self.k_norm_fn(k)
+
+        if self.use_rope:
+            if self.rope_before_head_transpose:
+                freqs_cos = freqs_cos[:, None, :]
+                freqs_sin = freqs_sin[:, None, :]
+            q = self.apply_rope_emb(q, freqs_cos, freqs_sin)
+            k = self.apply_rope_emb(k, freqs_cos, freqs_sin)
+
+        if self.use_qk_norm and not self.qk_norm_before_rope:
+            q = self.q_norm_fn(q)
+            k = self.k_norm_fn(k)
+        if getattr(self.config, "enable_r3", False):
+            q = torch.matmul(q, self.r3_weight)
+            k = torch.matmul(k, self.r3_weight)
+        return q, k
+
     def prepare_attention_conv(self):
         self.wq_conv = nn.Conv2d(
             self.dim,
@@ -410,25 +439,18 @@ class LlamaAttention(nn.Module):
         q = q.permute(0, 3, 1, 2).squeeze(-1)
         k = k.permute(0, 3, 1, 2).squeeze(-1)
         v = v.permute(0, 3, 1, 2).squeeze(-1)
-        q = q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
-        k = k.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        q = q.view(bsz, seq_len, self.n_heads, self.head_dim)
+        k = k.view(bsz, seq_len, self.n_kv_heads, self.head_dim)
         v = v.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
-
-        if self.use_qk_norm and self.qk_norm_before_rope:
-            q = self.q_norm_fn(q)
-            k = self.k_norm_fn(k)
-
-        if self.use_rope:
-            q = self.apply_rope_emb(q, freqs_cos, freqs_sin)
-            k = self.apply_rope_emb(k, freqs_cos, freqs_sin)
-
-        if self.use_qk_norm and not self.qk_norm_before_rope:
-            q = self.q_norm_fn(q)
-            k = self.k_norm_fn(k)
-        if getattr(self.config, "enable_r3", False):
-            q = torch.matmul(q, self.r3_weight)
-            k = torch.matmul(k, self.r3_weight)
-        k = k.transpose(2, 3)
+        if self.rope_before_head_transpose:
+            q, k = self._qk_norm_rope(q, k, freqs_cos, freqs_sin)
+            q = q.transpose(1, 2)
+            k = k.permute(0, 2, 3, 1)
+        else:
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            q, k = self._qk_norm_rope(q, k, freqs_cos, freqs_sin)
+            k = k.transpose(2, 3)
 
         kh, vh = None, None
         # kv cache mode
@@ -482,25 +504,18 @@ class LlamaAttention(nn.Module):
         q = self.wq(hidden_states)
         k = self.wk(hidden_states)
         v = self.wv(hidden_states)
-        q = q.view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
-        k = k.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        q = q.view(bsz, seq_len, self.n_heads, self.head_dim)
+        k = k.view(bsz, seq_len, self.n_kv_heads, self.head_dim)
         v = v.view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
-
-        if self.use_qk_norm and self.qk_norm_before_rope:
-            q = self.q_norm_fn(q)
-            k = self.k_norm_fn(k)
-
-        if self.use_rope:
-            q = self.apply_rope_emb(q, freqs_cos, freqs_sin)
-            k = self.apply_rope_emb(k, freqs_cos, freqs_sin)
-
-        if self.use_qk_norm and not self.qk_norm_before_rope:
-            q = self.q_norm_fn(q)
-            k = self.k_norm_fn(k)
-        if getattr(self.config, "enable_r3", False):
-            q = torch.matmul(q, self.r3_weight)
-            k = torch.matmul(k, self.r3_weight)
-        k = k.transpose(2, 3)
+        if self.rope_before_head_transpose:
+            q, k = self._qk_norm_rope(q, k, freqs_cos, freqs_sin)
+            q = q.transpose(1, 2)
+            k = k.permute(0, 2, 3, 1)
+        else:
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            q, k = self._qk_norm_rope(q, k, freqs_cos, freqs_sin)
+            k = k.transpose(2, 3)
 
         kh, vh = None, None
         # kv cache mode
