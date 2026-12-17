@@ -373,6 +373,7 @@ def define_common_targets():
         exported_deps = [
             ":math_util",
             "//executorch/extension/threadpool:threadpool",
+            "//executorch/runtime/kernel:dtype_dispatch",
             "//executorch/runtime/kernel:kernel_includes",
         ],
         visibility = ["//executorch/kernels/portable/cpu/...", "//executorch/kernels/optimized/cpu/..."],

@@ -7,12 +7,18 @@
  */
 
 #include <executorch/kernels/portable/cpu/util/math_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <tuple>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
+
+} // namespace
 
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
@@ -28,6 +34,10 @@ std::tuple<Tensor&, Tensor&> cummin_out(
     int64_t dim,
     Tensor& values,
     Tensor& indices) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&cummin_out>();
+  const auto self_dtypes = kSelectedDtypes.arg_dtypes<1>(self);
+
   std::tuple<Tensor&, Tensor&> ret_val(values, indices);
 
   ET_KERNEL_CHECK(
@@ -59,8 +69,13 @@ std::tuple<Tensor&, Tensor&> cummin_out(
   const size_t leading_dims = getLeadingDims(self, dim);
   const size_t trailing_dims = self.dim() == 0 ? 1 : getTrailingDims(self, dim);
 
-  ET_SWITCH_REALHBBF16_TYPES(
-      self.scalar_type(), ctx, "cummin.out", CTYPE, [&]() {
+  dispatch(
+      kRealHBBF16DtypeGroup,
+      self_dtypes,
+      ctx,
+      "cummin.out",
+      [&](auto in_dtype) {
+        using CTYPE = typename decltype(in_dtype)::type;
         const CTYPE* in_data = self.const_data_ptr<CTYPE>();
         CTYPE* values_data = values.mutable_data_ptr<CTYPE>();
         int64_t* indices_data = indices.mutable_data_ptr<int64_t>();
