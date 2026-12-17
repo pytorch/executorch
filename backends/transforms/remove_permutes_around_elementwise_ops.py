@@ -884,15 +884,17 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         return True
 
     def _net_permutes_removed(self, subgraph: Subgraph) -> int:
-        """Permutes a rewrite of this region removes, minus those it inserts for
-        compensated consumers."""
-        rewired = set(subgraph.edges_in)
-        removed = len({out for _, out in subgraph.edges_out})
-        for permute in {inp for inp, _ in subgraph.edges_in}:
-            if not all((permute, user) in rewired for user in permute.users):
-                continue
-            # Upward propagation splits a cat output permute into reshape-only
-            # inputs. Counting those as savings would undo the split forever.
+        """Count data-moving permutes removed, minus compensating permutes."""
+        removed = {out for _, out in subgraph.edges_out}
+        removed.update(
+            permute
+            for permute in {inp for inp, _ in subgraph.edges_in}
+            if all((permute, user) in subgraph.edges_in for user in permute.users)
+        )
+        # A reshape-only permute on either side of a region cannot pay for
+        # a restoring transpose, even when a slice made the exit singleton.
+        savings = 0
+        for permute in removed:
             input_val = permute.all_input_nodes[0].meta.get("val")
             dims = self.get_permutation(permute)
             if (
@@ -903,8 +905,8 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 )
             ):
                 continue
-            removed += 1
-        return removed - len({inp for inp, _ in subgraph.compensated_edges_out})
+            savings += 1
+        return savings - len({inp for inp, _ in subgraph.compensated_edges_out})
 
     def _removes_a_permute(self, subgraph: Subgraph) -> bool:
         """Whether rewriting this region reduces the number of permutes."""
