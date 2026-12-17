@@ -5,6 +5,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 from typing import Optional
 
 import torch
@@ -33,6 +34,27 @@ from torch.export.graph_signature import (
     TensorArgument,
 )
 from torch.fx import map_arg
+
+
+def inherit_decomposition_provenance(
+    parent: torch.fx.Node, child: torch.fx.Node
+) -> None:
+    """Attach the model origin to a child copied from a make_fx decomposition."""
+    for key in (
+        "debug_handle",
+        "stack_trace",
+        "nn_module_stack",
+        "torch_fn",
+        "from_node",
+    ):
+        value = parent.meta.get(key)
+        if value is not None:
+            child.meta[key] = copy.copy(value)
+    child.meta["source_fn_stack"] = [
+        *parent.meta.get("source_fn_stack", []),
+        (parent.name, parent.target),
+        (child.name, child.target),
+    ]
 
 
 def _fake_mode_from_node(node: torch.fx.Node) -> FakeTensorMode:
