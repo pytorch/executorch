@@ -196,6 +196,16 @@ inline void dtype_specialized_elementwise_fn_impl(
       });
 }
 
+// Fails ctx for an elementwise op whose tensors' dtypes don't fit its compute
+// dtype. Not a template, so that its log names one function rather than every
+// instantiation of validate_elementwise_fn_inputs.
+ET_NOINLINE inline bool fail_elementwise_fn_dtypes(KernelRuntimeContext& ctx) {
+  ET_LOG(
+      Error, "Check failed: the tensors' dtypes don't fit the compute dtype");
+  ctx.fail(Error::InvalidArgument);
+  return false;
+}
+
 template <typename CTYPE_COMPUTE, typename... Args>
 inline bool validate_elementwise_fn_inputs(
     KernelRuntimeContext& ctx,
@@ -210,12 +220,10 @@ inline bool validate_elementwise_fn_inputs(
     return internal::check_tensor_dtype(
         *input.first, input.second, compute_type);
   };
-  ET_KERNEL_CHECK(
-      ctx,
-      (check_input_dtype(inputs, compute_type) && ...) &&
-          internal::check_tensor_dtype(out, out_dtypes, compute_type),
-      InvalidArgument,
-      false);
+  if (!((check_input_dtype(inputs, compute_type) && ...) &&
+        internal::check_tensor_dtype(out, out_dtypes, compute_type))) {
+    return fail_elementwise_fn_dtypes(ctx);
+  }
 
   return true;
 }
