@@ -113,9 +113,9 @@ python -m extension.llm.export.export_llm \
   +export.max_context_length=1024 \
   +export.output_name="lfm3_1_7b_8da4w.pte"
 ```
-`max_seq_length` (the largest prefill chunk) must not exceed the sliding window (256): the
-sliding layers keep a ring buffer of `2 * sliding_window` positions, and a longer chunk would
-overwrite keys that its own first positions still attend to.
+With `max_context_length` above 512, `max_seq_length` (the largest prefill chunk) must not
+exceed the sliding window + 1 (257): the sliding layers keep a ring buffer of `2 * sliding_window`
+positions, and a longer chunk would overwrite keys that its own first positions still attend to.
 
 The full-attention layers have a fixed context limit: use one conversation per runner invocation and keep prompt tokens plus requested new tokens at or below `max_context_length` (1024 in this recipe). The sliding layers do not make the full-attention cache unlimited. The runner caps prefill chunks to the exported token-input bound without changing the metadata used for context-capacity checks.
 

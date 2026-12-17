@@ -62,6 +62,21 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "nvfp4_tensor",
+    srcs = [
+        "nvfp4_tensor.py",
+    ],
+    visibility = [
+        "//executorch/...",
+    ],
+    deps = [
+        "//caffe2:torch",
+        "//pytorch/ao:torchao",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "quantize_op_dispatch",
     srcs = [
         "quantize_op_dispatch/__init__.py",
@@ -70,14 +85,17 @@ fbcode_target(
         "quantize_op_dispatch/int5_dispatch.py",
         "quantize_op_dispatch/int6_dispatch.py",
         "quantize_op_dispatch/int8_dispatch.py",
+        "quantize_op_dispatch/nvfp4_dispatch.py",
     ],
     visibility = [
         "//executorch/...",
     ],
     deps = [
+        ":autotune",
         ":coalesced_int4_tensor",
         ":dp4a_planar_int5_tensor",
         ":dp4a_planar_int6_tensor",
+        ":nvfp4_tensor",
         ":triton_kernels",
         "//caffe2:torch",
         "//pytorch/ao:torchao",
@@ -104,7 +122,9 @@ fbcode_target(
     name = "cuda_passes",
     srcs = [
         "passes/__init__.py",
+        "passes/inline_cond_scalar_constants.py",
         "passes/move_cond_predicate_to_cpu.py",
+        "passes/lower_nvfp4_kv.py",
         "passes/lower_offgraph_kv.py",
         "passes/remove_assert_async.py",
         "passes/replace_fused_sdpa.py",
@@ -275,6 +295,12 @@ fbcode_target(
         "triton/kernels/int6_quantized_gemm.py",
         "triton/kernels/int8_act_quant.py",
         "triton/kernels/int8_quantized_gemm.py",
+        "triton/kernels/nvfp4_gated_gemm.py",
+        "triton/kernels/nvfp4_kv.py",
+        "triton/kernels/nvfp4_mxfp8.py",
+        "triton/kernels/nvfp4_output.py",
+        "triton/kernels/nvfp4_quantized_gemm.py",
+        "triton/kernels/nvfp4_tuning.py",
         "triton/kernels/int4_matmul.py",
         "triton/kernels/q4_zpf16_a8_gated_gemm.py",
         "triton/kernels/q4_zpf16_a8_prefill_gemm.py",
@@ -301,6 +327,7 @@ fbcode_target(
         ":autotune",
         ":cpu_count",
         ":gguf_config",
+        ":nvfp4_tensor",
         ":triton_routing",
         "//caffe2:torch",
         "//executorch/exir/dialects:lib",

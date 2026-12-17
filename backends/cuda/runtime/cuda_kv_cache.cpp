@@ -127,6 +127,20 @@ std::optional<std::vector<RowStorage>> storage_rows(
         rows.push_back(
             RowStorage{slimc10::ScalarType::Byte, head_dim / 2 + head_dim / 8});
         break;
+      case cache::KVStorage::NVFP4:
+        // A power of two of at least 32, as the lowering requires.
+        if (head_dim < 32 || (head_dim & (head_dim - 1)) != 0) {
+          ET_LOG(
+              Error,
+              "offgraph_kv: layer %zu: nvfp4 KV storage needs a power-of-two "
+              "head_dim of at least 32, not %d",
+              index,
+              head_dim);
+          return std::nullopt;
+        }
+        rows.push_back(RowStorage{
+            slimc10::ScalarType::Byte, head_dim / 2 + head_dim / 16});
+        break;
       case cache::KVStorage::Q4_1:
         ET_LOG(
             Error,
