@@ -50,3 +50,28 @@ project, presented [here](https://mcuxpresso.nxp.com/mcuxsdk/latest/html/middlew
 This project will guide you through the process of deploying your PTE model to the device.
 To get the MCUXpresso SDK follow this [guide](https://mcuxpresso.nxp.com/mcuxsdk/latest/html/middleware/eiq/executorch/docs/nxp/topics/getting_mcuxpresso.html),
 use the MCUXpresso SDK v26.06.00. 
+
+## Cross-compiling the runner for i.MX95 / i.MX943
+
+`executor_runner/cross_build_imx.sh` cross-compiles `nxp_executor_runner_<target>` for the board (AArch64 Linux):
+```commandline
+$ examples/nxp/executor_runner/cross_build_imx.sh --target=imx95
+```
+Supported targets are `imx95` and `imx943`. Requirements:
+* An x86_64 Linux host with `cmake`, `make`, `tar`, `curl` and `sha256sum`.
+* The `eiq_neutron_sdk` package installed for the `python` in `PATH`, in the version that includes the board library
+  (`target/<target>/<target>/libNeutronDriver.a`). Install it with `pip install -r backends/nxp/requirements-eiq.txt`.
+
+The script downloads the Arm GNU `aarch64-none-linux-gnu` toolchain, verifies its SHA-256 checksum and builds into
+`cmake-out-imx` in the `executorch` root folder (override with `--tools-dir=`). The toolchain is downloaded only once.
+Set `TOOLCHAIN_URL` and `TOOLCHAIN_SHA256` to use a mirror. The script prints the location of the binary at the end.
+
+`executor_runner/run_on_imx.sh` copies the runner, a model and a dataset to the board over SSH and runs it:
+```commandline
+$ examples/nxp/executor_runner/run_on_imx.sh --ip=<board-ip> \
+    --model=<model.pte> --dataset=<dataset-dir> --workdir=<dir-on-board>
+```
+`--ip`, `--model`, `--dataset` and `--workdir` are mandatory. `--user` (default `root`) and `--runner` are optional.
+The board type (i.MX95 or i.MX943) is read from the board to pick the runner built by `cross_build_imx.sh`.
+The output tensors and the ETDump trace are saved in the `results` folder inside the working directory on the board.
+SSH key login to the board is recommended, otherwise the password is requested several times.
