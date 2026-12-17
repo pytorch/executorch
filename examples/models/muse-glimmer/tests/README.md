@@ -159,11 +159,11 @@ ET_MUSE_DFLASH_NEAR_TIE_GAP=0.1 cmake-out/examples/models/muse-glimmer-batching/
 ```
 
 `ET_MUSE_DFLASH_NEAR_TIE_GAP=<g>`, with `0 < g <= 0.1`, applies only to a
-fixture with that marker on a GPU without native FP4 (compute capability below
-12), where decode-shaped and multi-row target steps run different kernels.
-There a sequence may leave target-only greedy decoding once, where the
-target-only run's own logit row ranks the DFlash token second, less than `g`
-standard deviations below the greedy token; the rest of the sequence must then
-match target-only decoding teacher-forced on the DFlash tokens. Otherwise the
-tokens must match exactly. `run_cuda_dflash_native.py` sets `g = 0.1` without
-native FP4 and clears an inherited value with it.
+fixture with that marker: decode-shaped and multi-row target steps run
+different kernels, which accumulate in different orders on every GPU. A
+sequence may leave target-only greedy decoding once, where the target-only
+run's own logit row ranks the DFlash token second, less than `g` standard
+deviations below the greedy token; the rest of the sequence must then match
+target-only decoding teacher-forced on the DFlash tokens. Otherwise the tokens
+must match exactly. `run_cuda_dflash_native.py` sets `g = 0.1` for the
+NVFP4-target cases and clears an inherited value for the others.
