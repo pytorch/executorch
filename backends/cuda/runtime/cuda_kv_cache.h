@@ -298,6 +298,13 @@ inline int batched_sequence_max_segments(int max_seqs) {
   return 2 * max_seqs;
 }
 
+// A program lowered for one sequence (max_seqs 1) runs at its declared
+// columns, its owner column and scratch: the CUDA backend's Helion attention
+// swap addresses such a program's K and V at the declared pitch, not at
+// seq_info's. Every batched-sequence step checks it: InvalidState for any
+// other width.
+runtime::Error check_one_sequence_columns(int max_seqs, int64_t columns);
+
 // Builder for cache::kind::kBatchedSequence: many sequences, each with a
 // private history in its own column, for a program lowered in the
 // batched-sequence layout.
