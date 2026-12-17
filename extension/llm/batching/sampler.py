@@ -246,4 +246,4 @@ class BatchArgmax(nn.Module):
     """
 
     def forward(self, logits: torch.Tensor) -> torch.Tensor:
-        return torch.argmax(logits.float(), dim=-1)
+        return argmax_last_dim(logits.float()).squeeze(-1)
