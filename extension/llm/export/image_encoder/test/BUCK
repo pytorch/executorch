@@ -1,0 +1,15 @@
+load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
+
+oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.python_test,
+    name = "test_image_encoder",
+    srcs = ["test_image_encoder.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/extension/llm/export/image_encoder:image_encoder",
+        "fbsource//third-party/pypi/transformers:transformers",
+    ],
+)
