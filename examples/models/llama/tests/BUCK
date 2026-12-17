@@ -59,8 +59,12 @@ fbcode_target(_kind = python_unittest,
     ],
     deps = [
         "//caffe2:torch",
+        "//executorch/backends/xnnpack/partition:xnnpack_partitioner",
         "//executorch/examples/models/lfm2:lfm2",
         "//executorch/examples/models/llama:llama_transformer",
+        "//executorch/exir:lib",
+        "//executorch/extension/pybindings:portable_lib",
+        "fbsource//third-party/pypi/parameterized:parameterized",
     ],
 )
 
