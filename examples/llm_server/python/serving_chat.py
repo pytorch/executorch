@@ -1067,19 +1067,24 @@ class ServingChat:
             if entered:
                 await lease.__aexit__(None, None, None)
 
-    def _reject_unsupported_images(self, prompt_input: PromptInput) -> None:
+    def _reject_unsupported_images(self, req: ChatCompletionRequest) -> None:
         # False means unsupported; an older worker may omit the capability.
-        if (
-            getattr(self._runtime, "supports_image", None) is False
-            and prompt_input.segments is not None
-            and any("image" in segment for segment in prompt_input.segments)
-        ):
-            raise APIError(
-                400,
-                "The worker does not support image inputs.",
-                "invalid_request_error",
-                "unsupported_parameter",
-            )
+        # Checked on the request: a template that cannot render an image drops
+        # it, leaving a text-only prompt.
+        if getattr(self._runtime, "supports_image", None) is not False:
+            return
+        for message in req.messages:
+            if isinstance(message.content, list) and any(
+                isinstance(part, dict)
+                and (part.get("type") == "image_url" or "image_url" in part)
+                for part in message.content
+            ):
+                raise APIError(
+                    400,
+                    "The worker does not support image inputs.",
+                    "invalid_request_error",
+                    "unsupported_parameter",
+                )
 
     async def _create(
         self,
@@ -1089,6 +1094,7 @@ class ServingChat:
         observer: Optional[Turn] = None,
     ):
         self._reject_unsupported_params(req)
+        self._reject_unsupported_images(req)
         if req.session_id is not None:
             self._validate_session_id(req.session_id)
         # tool_choice="none" must hide tools from the model: if we still render
@@ -1111,7 +1117,6 @@ class ServingChat:
             tools=template_tools,
             template_kwargs=template_kwargs,
         )
-        self._reject_unsupported_images(prompt_input)
         # Pre-flight context check against the tokens the worker will actually
         # assemble: for segments that is sum(len(ids)) + tokenized text, not the
         # rendered string, so a near-limit prompt agrees with the worker rather

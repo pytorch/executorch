@@ -131,6 +131,7 @@ fbcode_target(
     deps = [
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:dflash_token_sampler",
+        "//executorch/extension/llm/batching:sampler",
     ],
 )
 
@@ -152,6 +153,7 @@ fbcode_target(
         "//caffe2:torch",
         "//executorch/backends/cuda:cuda_backend",
         "//executorch/examples/models/muse-glimmer/source_transformations:sampler",
+        "//executorch/extension/llm/batching:sampler",
     ],
 )
 
@@ -184,6 +186,7 @@ fbcode_target(
         subplatform = "A100",
     ),
     deps = [
+        ":torchao_8da4w_fixture",
         "//caffe2:torch",
         "//executorch/backends/cuda:cuda_backend",
         "//executorch/backends/cuda:cuda_partitioner",
@@ -207,6 +210,21 @@ fbcode_target(
         "//executorch/extension/llm/export:gguf",
         "//executorch/extension/llm/export:model_metadata",
         "//executorch/runtime:runtime",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "torchao_8da4w_fixture",
+    srcs = ["torchao_8da4w_fixture.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.tests",
+    visibility = ["//executorch/examples/models/muse-glimmer/..."],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
     ],
 )
 
@@ -393,6 +411,7 @@ fbcode_target(
     package_style = "inplace",
     deps = [
         ":dflash_fixtures",
+        ":torchao_8da4w_fixture",
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",

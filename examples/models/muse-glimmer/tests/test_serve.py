@@ -675,23 +675,13 @@ def test_muse_glimmer_gates_images_before_generation(stream, supports_image):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_the_base_server_refuses_an_image_its_worker_does_not_support(
-    monkeypatch, stream
-):
+def test_the_base_server_refuses_an_image_its_worker_does_not_support(stream):
     # A plain ServingChat, so the gate is the one in its own _create.
     runtime = _ImageRuntime()
     runtime.supports_image = False
     serving = ServingChat(runtime, _ImageTemplate(), "muse_glimmer")
-    image = {"image": {"encoding": "base64", "mime_type": "image/png", "data": "eA=="}}
-    monkeypatch.setattr(
-        serving._transcript,
-        "build_prompt_input",
-        lambda **_: PromptInput(segments=[{"text": "a"}, image]),
-    )
-    req = ChatCompletionRequest(
-        model="muse_glimmer",
-        messages=[{"role": "user", "content": "a"}],
-        stream=stream,
+    req = _image_request("data:image/png;base64,eA==").model_copy(
+        update={"stream": stream}
     )
     with pytest.raises(APIError, match="does not support image inputs") as exc:
         asyncio.run(serving.create(req))
@@ -709,13 +699,17 @@ def test_image_capability_reaches_the_gate_through_the_session_runtime(advertise
     serving = serve.MuseGlimmerServingChat(
         SessionRuntime(worker), _ImageTemplate(), "muse_glimmer"
     )
-    image = {"image": {"encoding": "base64", "mime_type": "image/png", "data": "eA=="}}
-    serving._reject_unsupported_images(PromptInput(segments=[{"text": "a"}]))
+    serving._reject_unsupported_images(
+        ChatCompletionRequest(
+            model="muse_glimmer", messages=[{"role": "user", "content": "a"}]
+        )
+    )
+    image = _image_request("data:image/png;base64,eA==")
     if advertised is False:
         with pytest.raises(APIError, match="does not support image inputs"):
-            serving._reject_unsupported_images(PromptInput(segments=[image]))
+            serving._reject_unsupported_images(image)
     else:
-        serving._reject_unsupported_images(PromptInput(segments=[image]))
+        serving._reject_unsupported_images(image)
 
 
 def test_muse_glimmer_prompt_count_defers_images_to_native_worker():
