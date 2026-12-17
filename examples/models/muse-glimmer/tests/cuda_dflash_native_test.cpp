@@ -10,6 +10,7 @@
 #include <executorch/examples/models/muse-glimmer/runtime/cuda_dflash_executor.h>
 #include <executorch/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.h>
 #include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -757,14 +759,19 @@ class RecordingTargetOnly final : public b::Executor {
           logits.device_type() != aten::DeviceType::CUDA) {
         return false;
       }
-      const auto greedy = target_.argmax_rows(logits, inputs.size());
+      // The logits are borrowed until another method runs, and argmax_rows
+      // runs sample_argmax: copy the scores that pick the token first.
       std::vector<float> host(inputs.size() * vocab);
-      if (!greedy || cudaDeviceSynchronize() != cudaSuccess ||
+      if (cudaDeviceSynchronize() != cudaSuccess ||
           cudaMemcpy(
               host.data(),
               logits.const_data_ptr<float>(),
               host.size() * sizeof(float),
               cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
+      }
+      const auto greedy = target_.argmax_rows(logits, inputs.size());
+      if (!greedy) {
         return false;
       }
       for (std::size_t r = 0; r < inputs.size(); ++r) {
@@ -781,12 +788,19 @@ class RecordingTargetOnly final : public b::Executor {
                         << session.index << " token " << g;
           return false;
         }
+        const auto token = (*greedy)[r];
+        if (token >= row.size() ||
+            row[token] != *std::max_element(row.begin(), row.end())) {
+          ADD_FAILURE() << "The greedy token of session " << session.index
+                        << " token " << g << " is not the top of its logits";
+          return false;
+        }
         auto& session_rows = rows[session.index];
         session_rows.resize(std::max(session_rows.size(), g + 1));
         session_rows[g] = std::move(row);
         const auto& forced = forced_[session.index];
-        out.outputs[inputs[r]] = b::Output{
-            input.sid, {g < forced.size() ? forced[g] : (*greedy)[r]}};
+        out.outputs[inputs[r]] =
+            b::Output{input.sid, {g < forced.size() ? forced[g] : token}};
       }
       return true;
     });
@@ -2704,6 +2718,95 @@ TEST_F(CudaDFlashNative, FinalWholeBlockFitsExactlyAndPreservesAllPrefillRows) {
   // The prompt's 32-row storage shrank once; a full block then fits it.
   EXPECT_EQ(Peer::hidden_capacity(*executor_, sid), 17u);
   EXPECT_EQ(Peer::hidden(*executor_, sid), hidden_rows(80, 16));
+}
+
+#if !defined(EXECUTORCH_USE_HIP)
+// A session's hidden rows come from the CUDA allocator's retaining pool in
+// stream order: after the first session, opening, prefilling and closing one
+// reuses the pool's memory instead of allocating device memory.
+TEST_F(CudaDFlashNative, RepeatedSessionsReuseThePooledHiddenRows) {
+  using executorch::extension::cuda::CudaAllocator;
+  if (!CudaAllocator::memory_pools_supported(-1)) {
+    GTEST_SKIP() << "CUDA memory pools required";
+  }
+  create();
+  ASSERT_TRUE(executor_);
+  const auto pool_attribute = [](cudaMemPoolAttr attribute) {
+    std::uint64_t value = 0;
+    const auto pool = CudaAllocator::pool_for_device(-1);
+    EXPECT_NE(pool, nullptr);
+    if (pool) {
+      EXPECT_EQ(cudaMemPoolGetAttribute(pool, attribute, &value), cudaSuccess);
+    }
+    return value;
+  };
+  std::uint64_t reserved = 0;
+  for (int session = 0; session < 6; ++session) {
+    SCOPED_TRACE(::testing::Message() << "session " << session);
+    const auto sid = open();
+    b::BatchOutput out;
+    ASSERT_TRUE(
+        executor_->execute({{input(sid, 0, Tokens(78, 1), false)}}, out));
+    Peer::check(*executor_, sid, 78);
+    ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+    const auto used = pool_attribute(cudaMemPoolAttrUsedMemCurrent);
+    const auto rows = Peer::hidden_capacity(*executor_, sid);
+    ASSERT_GT(rows, 0u);
+    executor_->close_session(sid);
+    ASSERT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+    const auto closed = pool_attribute(cudaMemPoolAttrUsedMemCurrent);
+    // 256-byte rows: hidden width 128 in BF16.
+    ASSERT_GE(used, closed);
+    EXPECT_GE(used - closed, rows * 256);
+    if (session == 0) {
+      reserved = pool_attribute(cudaMemPoolAttrReservedMemCurrent);
+      continue;
+    }
+    // The pool is shared, and trimming it is allowed; growing it is not.
+    EXPECT_LE(pool_attribute(cudaMemPoolAttrReservedMemCurrent), reserved);
+  }
+}
+#endif // !EXECUTORCH_USE_HIP
+
+// A call on another stream waits for the previous call's work, which device
+// memory freed in stream order relies on.
+TEST_F(CudaDFlashNative, CallOnAnotherStreamWaitsForThePreviousCall) {
+  create();
+  ASSERT_TRUE(executor_);
+  const auto first = open();
+  const auto second = open();
+  cudaStream_t stream;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  std::atomic<bool> open_gate{false};
+  // Opens the gate anyway if a call below waits for the gated stream.
+  std::thread watchdog([&open_gate] {
+    for (int i = 0; i < 1000 && !open_gate; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    open_gate = true;
+  });
+  {
+    executorch::extension::cuda::CallerStreamGuard guard(stream);
+    EXPECT_EQ(
+        cudaLaunchHostFunc(
+            stream,
+            [](void* gate) {
+              while (!static_cast<std::atomic<bool>*>(gate)->load()) {
+                std::this_thread::yield();
+              }
+            },
+            &open_gate),
+        cudaSuccess);
+    executor_->close_session(first);
+  }
+  executor_->close_session(second);
+  EXPECT_EQ(cudaStreamQuery(cudaStreamPerThread), cudaErrorNotReady);
+  open_gate = true;
+  watchdog.join();
+  EXPECT_EQ(cudaStreamSynchronize(cudaStreamPerThread), cudaSuccess);
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
 TEST_F(CudaDFlashNative, PromptWithinFreshContextWaitsThroughCloneAndRewind) {

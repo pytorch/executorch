@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <thread>
 #include <unordered_map>
 
 namespace executorch::extension::llm {
@@ -87,7 +88,18 @@ float positional_uniform(
 std::optional<std::size_t>
 kept_hidden_rows(std::size_t rows, int draft_frontier, int position);
 
-// Growable device rows. Copies are ordered on the caller's stream.
+// The stream of a call and the thread that named it (cudaStreamPerThread is a
+// different stream on each thread), and whether an event marks the end of the
+// call's work.
+struct StreamUse {
+  void* stream;
+  std::thread::id thread;
+  bool recorded = false;
+};
+
+// Growable device rows from the CUDA allocator's pool. Copies and frees are
+// ordered on the caller's stream; work on the rows on another stream must be
+// ordered before them.
 class DeviceRows {
  public:
   explicit DeviceRows(std::size_t row_bytes) : row_bytes_(row_bytes) {}
@@ -99,7 +111,7 @@ class DeviceRows {
   // Growing keeps the first rows().
   bool reserve(std::size_t rows, void* stream);
   // Reallocates an empty buffer with more than rows of capacity to exactly
-  // rows. No queued work may still read the old rows.
+  // rows.
   bool shrink(std::size_t rows, void* stream);
   // From host or device memory.
   bool append(const void* source, std::size_t rows, void* stream);
@@ -439,6 +451,10 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   // Null for a text-only program.
   std::shared_ptr<MuseGlimmerModelEmbeddings> embeddings_;
   CudaDFlashStats stats_;
+  // Each public call runs after the previous one's device work (CallOrder), so
+  // the buffers below may free memory in the order of the current stream.
+  void* call_event_ = nullptr;
+  std::optional<cuda_dflash_detail::StreamUse> last_call_;
   cuda_dflash_detail::HiddenSnapshot verification_hidden_;
   cuda_dflash_detail::DeviceStaging verify_inputs_;
   // Each prefill slice's staged rows, with its owners' pending rows, which a
