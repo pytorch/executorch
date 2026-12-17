@@ -16,6 +16,7 @@ Each handler converts a specific PyTorch operation to the corresponding MLX grap
 
 from __future__ import annotations
 
+import math
 import operator
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -816,6 +817,24 @@ _BINARY_OPS: List[Tuple[List[Any], Any, str, bool]] = [
 ]
 
 
+def _float64_compare_lift(node_cls: Any, b: Any) -> Tuple[Any, torch.dtype]:
+    """Pick how to lift b for an int compare that eager runs in float64.
+
+    This delegate has no float64. For an int, i > 0.5 is i > 0 and i >= 0.5 is
+    i >= 1, so an int64 b gives eager's answer. A whole b matches eager up to
+    2^53. Returns None for b when no int can equal it.
+    """
+    if not isinstance(b, float) or not math.isfinite(b):
+        return b, torch.float64
+    if node_cls in (GreaterNode, LessEqualNode):
+        return math.floor(b), torch.int64
+    if node_cls in (LessNode, GreaterEqualNode):
+        return math.ceil(b), torch.int64
+    if b.is_integer():
+        return b, torch.int64
+    return None, torch.bool
+
+
 def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
     """Create a handler for a binary op: (a, b) -> node_cls(a, b, out).
 
@@ -838,9 +857,19 @@ def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
                     input_meta, n.args[1].meta["val"] if isinstance(b, Slot) else b
                 )
             if dtype == torch.float64 and n.meta["val"].dtype == torch.bool:
-                # MLX has no float64. int64 compares a whole b like eager up to 2^53.
-                if isinstance(b, float) and b.is_integer():
-                    dtype = torch.int64
+                b, dtype = _float64_compare_lift(node_cls, b)
+                if b is None:
+                    # No int equals a fractional b, so the result is constant.
+                    out = P.make_or_get_slot(n)
+                    P.emit(
+                        FullLikeNode(
+                            x=P.slot_to_tid(a),
+                            out=P.slot_to_tid(out),
+                            v=P.to_float_or_vid(float(node_cls is NotEqualNode)),
+                            scalar_type=torch_dtype_to_scalar_type(torch.bool),
+                        )
+                    )
+                    return out
             if node_cls in (MultiplyNode, DivideNode):
                 if dtype in (torch.float16, torch.bfloat16):
                     # Like eager, use a float32 scalar and round the result once.
