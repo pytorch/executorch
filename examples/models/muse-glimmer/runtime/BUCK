@@ -44,30 +44,6 @@ fbcode_target(
 
 fbcode_target(
     _kind = runtime.cxx_library,
-    name = "engine_sampling",
-    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
-    exported_headers = [
-        "engine/dflash2_sampling.h",
-        "engine/sampling.h",
-    ],
-    visibility = ["PUBLIC"],
-    exported_deps = ["//executorch/extension/tensor:tensor"],
-)
-
-fbcode_target(
-    _kind = runtime.cxx_library,
-    name = "row_sampling",
-    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
-    exported_headers = ["row_sampling.h"],
-    visibility = ["PUBLIC"],
-    exported_deps = [
-        ":engine_sampling",
-        "//executorch/extension/llm/batching:batching",
-    ],
-)
-
-fbcode_target(
-    _kind = runtime.cxx_library,
     name = "muse_glimmer_batching_preparation",
     srcs = [
         "embedding_materializer.cpp",
@@ -118,6 +94,30 @@ _NATIVE_VARIANTS = [
         "preprocessor_flags": ["-DET_LOG_ENABLED=0"],
     },
 ]
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "engine_sampling",
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = [
+        "engine/dflash2_sampling.h",
+        "engine/sampling.h",
+    ],
+    visibility = ["PUBLIC"],
+    exported_deps = ["//executorch/extension/tensor:tensor"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "row_sampling",
+    header_namespace = "executorch/examples/models/muse-glimmer/runtime",
+    exported_headers = ["row_sampling.h"],
+    visibility = ["PUBLIC"],
+    exported_deps = [
+        ":engine_sampling",
+        "//executorch/extension/llm/batching:batching",
+    ],
+)
 
 fbcode_target(
     _kind = runtime.cxx_library,
