@@ -7,11 +7,15 @@
 """Exportable DFlash sampling.
 
 The CUDA methods sample draft proposals and verify them against the target.
-Target filtering follows ``runtime/engine/sampling.h``. ``categorical_sample``
-keeps an inclusive inverse-CDF draw on the unscaled coin, so it can differ
-from the C++ draw when the coin is 0, lands on a CDF step or exceeds the kept
-mass. The DFlash2 sampler walks conditional scores in predecessor order, as
-in ``runtime/engine/dflash2_sampling.h``.
+For sampled requests without top-k or top-p, DFlash2 drafts, verification and
+target rows share Gumbel noise keyed by seed, position and token, and a
+proposal is accepted when it equals the target's Gumbel-max sample. Requests with top-k
+or top-p are verified by rejection sampling, which uses the filtering rules in
+``runtime/engine/sampling.h``. ``categorical_sample`` keeps an inclusive
+inverse-CDF draw on the unscaled coin, so it can differ from the C++ draw when
+the coin is 0, lands on a CDF step or exceeds the kept mass. The DFlash2
+sampler walks conditional scores in predecessor order, as in
+``runtime/engine/dflash2_sampling.h``.
 """
 
 from __future__ import annotations
@@ -19,6 +23,8 @@ from __future__ import annotations
 import torch
 from executorch.extension.llm.batching.sampler import (
     argmax_last_dim,
+    gumbel_noise,
+    gumbel_scores,
     sampling_probabilities as batch_sampling_probabilities,
 )
 from torch import nn
@@ -262,14 +268,86 @@ def verify_owners_greedy(
     return torch.stack([count, greedy.gather(1, count.unsqueeze(1)).squeeze(1)], 1)
 
 
-class DFlash2ArgmaxSampler(nn.Module):
-    """Greedy proposal sampling from a DFlash2 conditional candidate table."""
+def sample_rows_gumbel(
+    logits: torch.Tensor, temperature: torch.Tensor, keys: torch.Tensor
+) -> torch.Tensor:
+    """Gumbel-max tokens for ``[R, V]`` logits.
+
+    ``keys`` is int64 ``[R, 2]``: each row's seed and the position it samples.
+    """
+    tokens = torch.arange(logits.shape[-1], device=logits.device)
+    noise = gumbel_noise(keys[:, :1], keys[:, 1:], tokens)
+    scores = gumbel_scores(logits, temperature.unsqueeze(-1), noise)
+    return argmax_last_dim(scores).squeeze(-1)
+
+
+def verify_owners_gumbel(
+    target_logits: torch.Tensor,
+    candidates: torch.Tensor,
+    temperature: torch.Tensor,
+    keys: torch.Tensor,
+) -> torch.Tensor:
+    """Accepts each proposal that equals the target's Gumbel-max sample.
+
+    Row ``i`` takes the target's Gumbel-max sample at position
+    ``keys[:, 1] + i``, accepts the proposal equal to it, and emits it at the
+    first mismatch or the bonus row. The noise for a position does not depend
+    on whether earlier rows were emitted, so discarded rows reuse theirs next
+    round and committed tokens follow softmax(logits / T). Returns int64
+    ``[O, 2]`` like :func:`verify_owners`.
+    """
+    owners, width, vocab_size = target_logits.shape
+    positions = keys[:, 1:] + torch.arange(width, device=keys.device)
+    tokens = torch.arange(vocab_size, device=keys.device)
+    noise = gumbel_noise(keys[:, :1, None], positions.unsqueeze(-1), tokens)
+    scores = gumbel_scores(target_logits, temperature.view(owners, 1, 1), noise)
+    return verify_owners_greedy(scores, candidates)
+
+
+def dflash2_gumbel_scores(
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    temperature: torch.Tensor,
+    keys: torch.Tensor,
+) -> torch.Tensor:
+    """Couples DFlash2 conditional scores to :func:`verify_owners_gumbel`.
+
+    ``candidate_ids`` is ``[O, N, K]`` and ``scores`` ``[O, N, K, K]``; step
+    ``n`` proposes the token at position ``keys[:, 1] + n``.
+    """
+    owners, steps, _ = candidate_ids.shape
+    positions = keys[:, 1:] + torch.arange(steps, device=keys.device)
+    noise = gumbel_noise(keys[:, :1, None], positions.unsqueeze(-1), candidate_ids)
+    return gumbel_scores(scores, temperature.view(owners, 1, 1, 1), noise.unsqueeze(2))
+
+
+class DFlash2Sampler(nn.Module):
+    """DFlash2 proposals; see :func:`dflash2_gumbel_scores`. T = 0 is greedy."""
 
     def forward(
-        self, candidate_ids: torch.Tensor, scores: torch.Tensor
+        self,
+        candidate_ids: torch.Tensor,
+        scores: torch.Tensor,
+        temperature: torch.Tensor,
+        keys: torch.Tensor,
     ) -> torch.Tensor:
         """Return one token per owner and proposal, starting from the anchor."""
-        return torch.ops.triton.dflash2_sample_argmax(candidate_ids, scores)
+        return torch.ops.triton.dflash2_sample_argmax(
+            candidate_ids,
+            dflash2_gumbel_scores(candidate_ids, scores, temperature, keys),
+        )
+
+
+class DFlashTargetSampler(nn.Module):
+    """Row sampler; see :func:`sample_rows_gumbel`. T = 0 is greedy.
+
+    Samples coupled sessions' target rows outside verification.
+    """
+
+    def forward(
+        self, logits: torch.Tensor, temperature: torch.Tensor, keys: torch.Tensor
+    ) -> torch.Tensor:
+        return sample_rows_gumbel(logits, temperature, keys)
 
 
 class DFlashOwnerVerifier(nn.Module):
@@ -291,6 +369,19 @@ class DFlashOwnerArgmaxVerifier(nn.Module):
         self, target_logits: torch.Tensor, candidates: torch.Tensor
     ) -> torch.Tensor:
         return verify_owners_greedy(target_logits, candidates)
+
+
+class DFlashOwnerGumbelVerifier(nn.Module):
+    """Coupled batched draft verification; see :func:`verify_owners_gumbel`."""
+
+    def forward(
+        self,
+        target_logits: torch.Tensor,
+        candidates: torch.Tensor,
+        temperature: torch.Tensor,
+        keys: torch.Tensor,
+    ) -> torch.Tensor:
+        return verify_owners_gumbel(target_logits, candidates, temperature, keys)
 
 
 class DFlashTokenSampler(nn.Module):

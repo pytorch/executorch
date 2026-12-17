@@ -192,35 +192,40 @@ bool is_long_vector(const MethodMeta& meta, std::size_t output) {
       tensor->sizes().size() == 1;
 }
 
-// Validates an optional device sampler; false when the program lacks it.
-Result<bool> check_sampler(
+// Validates an optional device sampler: its input count, or 0 when the program
+// lacks it. A sampler with params may also take Long [R, 2] keys.
+Result<std::size_t> check_sampler(
     Module& module,
     const std::unordered_set<std::string>& names,
     const char* method,
     std::size_t num_inputs,
     std::int64_t vocab_size) {
   if (names.count(method) == 0) {
-    return false;
+    return 0;
   }
+  using ::executorch::aten::ScalarType;
   ET_ASSIGN_OR_RETURN(meta, module.method_meta(method));
-  bool valid = meta.num_inputs() == num_inputs && meta.num_outputs() == 1 &&
-      is_long_vector(meta, 0);
-  for (std::size_t i = 0; valid && i < num_inputs; ++i) {
+  const std::size_t inputs = meta.num_inputs();
+  bool valid = (inputs == num_inputs || (num_inputs == 2 && inputs == 3)) &&
+      meta.num_outputs() == 1 && is_long_vector(meta, 0);
+  for (std::size_t i = 0; valid && i < inputs; ++i) {
     const auto input = meta.input_tensor_meta(i);
     valid = input.ok() && input->sizes().size() == 2 &&
-        (i == 0
-             ? is_supported_logits_type(input->scalar_type()) &&
+        (i == 0 ? is_supported_logits_type(input->scalar_type()) &&
                  input->sizes()[1] == vocab_size
-             : input->scalar_type() == ::executorch::aten::ScalarType::Float &&
-                 input->sizes()[1] == 4);
+             : i == 1 ? input->scalar_type() == ScalarType::Float &&
+                 input->sizes()[1] == 4
+                      : input->scalar_type() == ScalarType::Long &&
+                 input->sizes()[1] == 2);
   }
   ET_CHECK_OR_RETURN_ERROR(
       valid,
       InvalidProgram,
       "CudaExecutor: %s must map [R, vocab] logits%s to Long [R] tokens",
       method,
-      num_inputs == 2 ? " and Float [R, 4] params" : "");
-  return true;
+      num_inputs == 2 ? ", Float [R, 4] params and optional Long [R, 2] keys"
+                      : "");
+  return inputs;
 }
 
 Error set_backend_options(
@@ -503,9 +508,13 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   ET_ASSIGN_OR_RETURN(
       vocab_size, metadata::check_vocab_size(published_vocab, method_vocab));
   ET_ASSIGN_OR_RETURN(
-      has_sampler, check_sampler(*module, names, kSampleMethod, 2, vocab_size));
+      sampler_inputs,
+      check_sampler(*module, names, kSampleMethod, 2, vocab_size));
   ET_ASSIGN_OR_RETURN(
-      has_argmax, check_sampler(*module, names, kArgmaxMethod, 1, vocab_size));
+      argmax_inputs,
+      check_sampler(*module, names, kArgmaxMethod, 1, vocab_size));
+  const bool has_sampler = sampler_inputs != 0;
+  const bool has_argmax = argmax_inputs != 0;
   ET_CHECK_OR_RETURN_ERROR(
       has_sampler || !has_argmax,
       InvalidProgram,
@@ -628,6 +637,7 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       has_argmax,
       config.kv_column_compaction_delay));
   executor->embeddings_method_ = embeddings_method;
+  executor->sampler_keys_ = sampler_inputs == 3;
   return executor;
 }
 
@@ -943,9 +953,16 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
       return true;
     }
     std::vector<SessionId> row_sessions;
+    std::vector<std::int64_t> row_positions;
     row_sessions.reserve(inputs.size());
+    row_positions.reserve(inputs.size());
     for (const std::size_t input_index : inputs) {
-      row_sessions.push_back(batch.inputs[input_index].sid);
+      const auto& input = batch.inputs[input_index];
+      row_sessions.push_back(input.sid);
+      // The position of the token this row samples.
+      row_positions.push_back(
+          static_cast<std::int64_t>(input.position) + input.offset +
+          input.size);
     }
     std::vector<Token> tokens_out;
     const bool device_logits =
@@ -966,7 +983,7 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
             kSampleMethod);
         return false;
       }
-      auto sampled = sample_on_device(logits, row_sessions);
+      auto sampled = sample_on_device(logits, row_sessions, row_positions);
       if (!sampled) {
         return false;
       }
@@ -991,8 +1008,9 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
 std::optional<std::vector<Token>> CudaExecutor::sample_rows(
     const ::executorch::aten::Tensor& logits,
     std::size_t rows,
-    const std::vector<float>& params) {
-  if (params.size() != rows * 4) {
+    const std::vector<float>& params,
+    const std::vector<std::int64_t>& keys) {
+  if (params.size() != rows * 4 || keys.size() != rows * 2) {
     return std::nullopt;
   }
   bool all_greedy = true;
@@ -1016,34 +1034,42 @@ std::optional<std::vector<Token>> CudaExecutor::sample_rows(
       rows > static_cast<std::size_t>(logits.numel() / vocab_size_)) {
     return std::nullopt;
   }
-  return run_device_sampler(logits, rows, params, false);
+  return run_device_sampler(logits, rows, params, keys, false);
 }
 
 std::optional<std::vector<Token>> CudaExecutor::sample_on_device(
     const ::executorch::aten::Tensor& logits,
-    const std::vector<SessionId>& sessions) {
+    const std::vector<SessionId>& sessions,
+    const std::vector<std::int64_t>& positions) {
   const bool all_greedy =
       std::all_of(sessions.begin(), sessions.end(), [this](SessionId session) {
         return sessions_.greedy(session);
       });
   // Every row's generator advances whichever method runs, as on the host.
   std::vector<float> params;
+  std::vector<std::int64_t> keys;
   params.reserve(sessions.size() * 4);
-  for (const SessionId session : sessions) {
-    const auto row = sessions_.device_sampling(session);
+  keys.reserve(sessions.size() * 2);
+  for (std::size_t i = 0; i < sessions.size(); ++i) {
+    const auto row = sessions_.device_sampling(sessions[i]);
     if (!row) {
       return std::nullopt;
     }
     params.insert(
         params.end(), {row->temperature, row->top_p, row->top_k, row->coin});
+    keys.insert(
+        keys.end(),
+        {static_cast<std::int64_t>(sessions_.seed(sessions[i]).value_or(0)),
+         positions[i]});
   }
-  return run_device_sampler(logits, sessions.size(), params, all_greedy);
+  return run_device_sampler(logits, sessions.size(), params, keys, all_greedy);
 }
 
 std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
     const ::executorch::aten::Tensor& logits,
     std::size_t row_count,
     const std::vector<float>& params,
+    const std::vector<std::int64_t>& keys,
     bool all_greedy) {
   using ::executorch::aten::ScalarType;
   using ::executorch::aten::SizesType;
@@ -1067,6 +1093,9 @@ std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
           kArgmaxMethod,
           std::vector<::executorch::runtime::EValue>{row_logits});
     }
+    // Params, then keys, each 16 bytes per row.
+    constexpr std::size_t kRowBytes = 4 * sizeof(float);
+    static_assert(kRowBytes == 2 * sizeof(std::int64_t));
     if (row_count > device_params_rows_) {
       if (device_params_ != nullptr) {
         (void)cudaFree(device_params_);
@@ -1074,12 +1103,13 @@ std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
         device_params_rows_ = 0;
       }
       ET_CHECK_OR_RETURN_ERROR(
-          cudaMalloc(&device_params_, row_count * 4 * sizeof(float)) ==
-              cudaSuccess,
+          cudaMalloc(&device_params_, row_count * 2 * kRowBytes) == cudaSuccess,
           MemoryAllocationFailed,
           "CudaExecutor: could not stage the sampler's params");
       device_params_rows_ = row_count;
     }
+    auto* device_keys = static_cast<std::uint8_t*>(device_params_) +
+        device_params_rows_ * kRowBytes;
     // The backend runs every method on the caller's stream if one is set,
     // else the per-thread stream; ordering the upload there puts it ahead of
     // the sampler.
@@ -1089,12 +1119,26 @@ std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
             params.data(),
             params.size() * sizeof(float),
             cudaMemcpyHostToDevice,
-            stream) == cudaSuccess,
+            stream) == cudaSuccess &&
+            (!sampler_keys_ ||
+             cudaMemcpyAsync(
+                 device_keys,
+                 keys.data(),
+                 keys.size() * sizeof(std::int64_t),
+                 cudaMemcpyHostToDevice,
+                 stream) == cudaSuccess),
         Internal,
         "CudaExecutor: could not upload the sampler's params");
     auto device_params =
         make_tensor_ptr({rows, 4}, device_params_, ScalarType::Float, cuda);
-    return module_->execute(kSampleMethod, {row_logits, device_params});
+    if (!sampler_keys_) {
+      return module_->execute(kSampleMethod, {row_logits, device_params});
+    }
+    return module_->execute(
+        kSampleMethod,
+        {row_logits,
+         device_params,
+         make_tensor_ptr({rows, 2}, device_keys, ScalarType::Long, cuda)});
   };
   const auto result = run_sampler();
   if (!result.ok() || result->empty() || !result->at(0).isTensor()) {
