@@ -23,6 +23,13 @@ def quantize_val(val, scale, zp, qmin, qmax):
     return float(min(max(torch.round(torch.Tensor([val / scale + zp])), qmin), qmax))
 
 
+def has_qparams(node: Node) -> bool:
+    return (
+        node.meta.get("input_qparams", {}) != {}
+        and node.meta.get("output_qparams", {}) != {}
+    )
+
+
 def extract_constant_scalar(arg: Any) -> float | None:
     if arg is None:
         return None
@@ -245,6 +252,7 @@ def _via_torch(fn: Callable[[torch.Tensor], torch.Tensor]) -> Callable[[float], 
 
 _ACTIVATION_FNS: dict[EdgeOpOverload, Callable[[float], float]] = {
     exir_ops.edge.aten.sigmoid.default: _stable_sigmoid,
+    exir_ops.edge.aten.hardswish.default: lambda x: x * min(6.0, max(0.0, x + 3)) / 6,
     exir_ops.edge.aten.tanh.default: math.tanh,
     exir_ops.edge.aten.silu.default: _stable_silu,
     exir_ops.edge.aten.gelu.default: _gelu,

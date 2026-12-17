@@ -110,6 +110,7 @@ def define_arm_tests():
         "misc/test_reshape_permute_5d_regression.py",
         "misc/test_tosa_constant_pool.py",
         "misc/test_tosa_mx_tensor.py",
+        "misc/test_tosa_mx_serialization.py",
         "misc/test_tosa_operator_support.py",
         "misc/tosa_dialect/test_data_layout_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
@@ -201,6 +202,7 @@ def define_arm_tests():
                 "//executorch/backends/arm/tosa:tosa_mx_tensor",
             ] if test_file in (
                 "misc/test_tosa_mx_tensor.py",
+                "misc/test_tosa_mx_serialization.py",
                 "misc/tosa_dialect/test_data_layout_ops.py",
                 "misc/tosa_dialect/test_tosa_resize.py",
             ) else []) + ([

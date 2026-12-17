@@ -11,6 +11,7 @@ from executorch.extension.llm.batching.sampler import (
     _argmax_tile,
     BatchArgmax,
     BatchSampler,
+    gumbel_noise,
     NUM_PARAMS,
     sample_rows,
     sampling_probabilities,
@@ -82,17 +83,39 @@ def params_of(rows):
     return torch.tensor(rows, dtype=torch.float32).reshape(-1, NUM_PARAMS)
 
 
+def keys_of(rows, seed=7, position=100):
+    return torch.tensor([[seed, position + i] for i in range(rows)])
+
+
+def gumbel_sample(logits, temperature, seed, position):
+    """The Gumbel-max sample of softmax(logits / temperature) for one row."""
+    noise = gumbel_noise(
+        torch.tensor(seed), torch.tensor(position), torch.arange(logits.numel())
+    )
+    scaled = (logits.float() - logits.float().max()) / temperature
+    return int(torch.argmax(scaled + noise))
+
+
+def sort_calls(graph_module):
+    return sum(
+        node.target == torch.ops.aten.sort.stable
+        for node in graph_module.graph.nodes
+        if node.op == "call_function"
+    )
+
+
 class SampleRowsTest(unittest.TestCase):
     def setUp(self) -> None:
         torch.manual_seed(0)
         self.logits = torch.randn(6, 50) * 3
+        self.keys = keys_of(6)
 
     def check(self, temperature, top_p, top_k, coins):
         for coin in coins:
             params = params_of(
                 [[temperature, top_p, top_k, coin]] * self.logits.shape[0]
             )
-            got = sample_rows(self.logits, params).tolist()
+            got = sample_rows(self.logits, params, self.keys).tolist()
             want = [
                 host_sample(row, temperature, top_p, top_k, coin) for row in self.logits
             ]
@@ -100,9 +123,6 @@ class SampleRowsTest(unittest.TestCase):
 
     def test_temperature_zero_is_argmax(self) -> None:
         self.check(0.0, 0.9, 5, [0.0, 0.5, 0.999])
-
-    def test_full_distribution_samples_in_token_order(self) -> None:
-        self.check(0.8, 1.0, 0, [0.0, 0.1, 0.37, 0.5, 0.92, 0.9999])
 
     def test_top_k(self) -> None:
         self.check(1.2, 1.0, 4, [0.0, 0.2, 0.55, 0.8, 0.9999])
@@ -114,6 +134,26 @@ class SampleRowsTest(unittest.TestCase):
         self.check(0.7, 0.85, 0, [0.0, 0.25, 0.5, 0.75, 0.9999])
         self.check(1.5, 0.2, 0, [0.0, 0.5, 0.9999])
 
+    def test_untruncated_rows_take_the_keyed_gumbel_max_sample(self) -> None:
+        for temperature, top_p, top_k in (
+            (0.8, 1.0, 0),
+            (1.0, 0.0, -1),
+            (1.3, 1.5, 50),
+        ):
+            for seed in (0, 7, (1 << 63) - 25, -(1 << 63) + 5, -1):
+                keys = keys_of(6, seed=seed, position=3)
+                params = params_of([[temperature, top_p, top_k, 0.5]] * 6)
+                want = [
+                    gumbel_sample(row, temperature, seed, 3 + i)
+                    for i, row in enumerate(self.logits)
+                ]
+                # The coin plays no part.
+                for coin in (0.5, 0.01):
+                    params[:, 3] = coin
+                    self.assertEqual(
+                        sample_rows(self.logits, params, keys).tolist(), want
+                    )
+
     def test_each_row_has_its_own_policy(self) -> None:
         rows = [
             [0.0, 1.0, 0, 0.3],
@@ -123,26 +163,66 @@ class SampleRowsTest(unittest.TestCase):
             [0.0, 0.5, 8, 0.9],
             [1.3, 0.95, 0, 0.99],
         ]
-        got = sample_rows(self.logits, params_of(rows)).tolist()
+        got = sample_rows(self.logits, params_of(rows), self.keys).tolist()
         want = [
             host_sample(logits, t, p, int(k), c)
             for logits, (t, p, k, c) in zip(self.logits, rows)
         ]
+        want[1] = gumbel_sample(self.logits[1], 0.9, 7, 101)
         self.assertEqual(got, want)
 
-    def test_matches_empirical_distribution(self) -> None:
-        logits = torch.tensor([[1.0, 2.0, 0.5, 3.0]])
-        coins = torch.rand(4000)
-        params = torch.stack([torch.tensor([1.0, 1.0, 0.0, float(c)]) for c in coins])
-        tokens = sample_rows(logits.expand(len(coins), -1), params)
-        frequencies = torch.bincount(tokens, minlength=4).double() / len(coins)
-        expected = torch.softmax(logits[0].double(), dim=-1)
-        self.assertLess(float((frequencies - expected).abs().max()), 0.03)
+    def test_rows_do_not_depend_on_their_batch(self) -> None:
+        rows = [
+            [1.0, 1.0, 0, 0.2],
+            [0.0, 0.9, 5, 0.4],
+            [0.8, 0.9, 0, 0.6],
+            [1.2, 1.0, 9, 0.8],
+            [0.7, 1.0, 0, 0.1],
+            [1.0, 0.0, 0, 0.9],
+        ]
+        params = params_of(rows)
+        together = sample_rows(self.logits, params, self.keys).tolist()
+        alone = [
+            int(
+                sample_rows(
+                    self.logits[i : i + 1], params[i : i + 1], self.keys[i : i + 1]
+                )
+            )
+            for i in range(len(rows))
+        ]
+        self.assertEqual(together, alone)
+
+    def test_gumbel_samples_follow_the_distribution(self) -> None:
+        logits = torch.tensor([1.0, 2.0, 0.5, 3.0, -1.0, 2.5])
+        for temperature in (0.7, 1.0, 1.6):
+            draws = 20000
+            keys = torch.stack(
+                [torch.arange(draws) * 7919 + 11, torch.arange(draws) % 977], dim=1
+            )
+            params = params_of([[temperature, 1.0, 0, 0.5]] * draws)
+            tokens = sample_rows(logits.expand(draws, -1), params, keys)
+            observed = torch.bincount(tokens, minlength=6).double()
+            expected = torch.softmax(logits.double() / temperature, dim=-1) * draws
+            chi_square = float(((observed - expected) ** 2 / expected).sum())
+            # 5 degrees of freedom: p = 0.001 at 20.5.
+            self.assertLess(chi_square, 20.5, temperature)
+
+    def test_samples_are_fixed_by_seed_and_position(self) -> None:
+        logits = torch.zeros(1, 1000)
+        params = params_of([[1.0, 1.0, 0, 0.5]])
+
+        def draw(seed, position):
+            return int(sample_rows(logits, params, torch.tensor([[seed, position]])))
+
+        self.assertEqual(draw(5, 40), draw(5, 40))
+        self.assertGreater(len({draw(5, p) for p in range(40)}), 30)
+        self.assertGreater(len({draw(s, 40) for s in range(40)}), 30)
+        self.assertGreater(len({draw((s << 32) | 5, 40) for s in range(40)}), 30)
 
     def test_bfloat16_logits(self) -> None:
         params = params_of([[0.0, 1.0, 0, 0.5]] * 6)
         self.assertEqual(
-            sample_rows(self.logits.bfloat16(), params).tolist(),
+            sample_rows(self.logits.bfloat16(), params, self.keys).tolist(),
             torch.argmax(self.logits.bfloat16().float(), dim=-1).tolist(),
         )
 
@@ -174,7 +254,11 @@ class ArgmaxTest(unittest.TestCase):
             params = params_of([[0.0, 1.0, 0, 0.5]] * logits.shape[0])
             with self.subTest(vocab=vocab):
                 self.assertTrue(torch.equal(BatchArgmax()(logits), expected))
-                self.assertTrue(torch.equal(sample_rows(logits, params), expected))
+                self.assertTrue(
+                    torch.equal(
+                        sample_rows(logits, params, keys_of(logits.shape[0])), expected
+                    )
+                )
                 self.assertTrue(
                     torch.equal(
                         BatchArgmax()(logits.bfloat16()),
@@ -188,6 +272,11 @@ class ArgmaxTest(unittest.TestCase):
         logits = argmax_edge_cases(5000)
         for rows in (logits, logits[5:6]):
             self.assertTrue(torch.equal(compiled(rows), torch.argmax(rows, dim=-1)))
+
+
+def draw(logits, params, **kwargs):
+    """``sample_rows`` with one fixed key per row."""
+    return sample_rows(logits, params, keys_of(logits.shape[0]), **kwargs)
 
 
 class TopKThenTopPTest(unittest.TestCase):
@@ -227,7 +316,7 @@ class TopKThenTopPTest(unittest.TestCase):
         for temperature in self.TEMPERATURES:
             for coin in (0.0, 0.1, 0.37, 0.5, 0.83, 0.97, 0.9999):
                 params = self.uniform_params(temperature, self.TOP_P, self.TOP_K, coin)
-                got = sample_rows(self.logits, params, top_k_then_top_p=True)
+                got = draw(self.logits, params, top_k_then_top_p=True)
                 want = []
                 for logits in self.logits:
                     kept, distribution = top_k_then_top_p_reference(
@@ -250,7 +339,7 @@ class TopKThenTopPTest(unittest.TestCase):
         )
         torch.testing.assert_close(got[0].double(), want, atol=1e-6, rtol=0)
         tokens = [
-            sample_rows(
+            draw(
                 logits, params_of([[2.0, 0.75, 4, coin]]), top_k_then_top_p=True
             ).item()
             for coin in (0.1, 0.6, 0.95)
@@ -271,7 +360,7 @@ class TopKThenTopPTest(unittest.TestCase):
         got = sampling_probabilities(logits, params(0.0), top_k_then_top_p=True)
         self.assertTrue(torch.equal(got, want))
         tokens = [
-            sample_rows(logits, params(coin), top_k_then_top_p=True).item()
+            draw(logits, params(coin), top_k_then_top_p=True).item()
             for coin in (0.0, 0.5, 0.999999)
         ]
         self.assertEqual(tokens, [0, 16, 31])
@@ -302,7 +391,7 @@ class TopKThenTopPTest(unittest.TestCase):
                 params = self.uniform_params(temperature, self.TOP_P, 1, coin)
                 self.assertTrue(
                     torch.equal(
-                        sample_rows(self.logits, params, top_k_then_top_p=True),
+                        draw(self.logits, params, top_k_then_top_p=True),
                         argmax,
                     )
                 )
@@ -322,17 +411,17 @@ class TopKThenTopPTest(unittest.TestCase):
         for coin in (0.05, 0.5, 0.95):
             params = params_of([policy + [coin] for policy in policies])
             self.assertEqual(
-                sample_rows(self.logits, params, top_k_then_top_p=True).tolist(),
-                sample_rows(self.logits, params).tolist(),
+                draw(self.logits, params, top_k_then_top_p=True).tolist(),
+                draw(self.logits, params).tolist(),
             )
 
     def test_greedy_is_unchanged(self) -> None:
         logits = torch.cat([self.logits, self.logits.bfloat16().float()])
         params = params_of([[0.0, self.TOP_P, self.TOP_K, 0.5]] * logits.shape[0])
         argmax = torch.argmax(logits, dim=-1)
-        self.assertTrue(torch.equal(sample_rows(logits, params), argmax))
+        self.assertTrue(torch.equal(draw(logits, params), argmax))
         self.assertTrue(
-            torch.equal(sample_rows(logits, params, top_k_then_top_p=True), argmax)
+            torch.equal(draw(logits, params, top_k_then_top_p=True), argmax)
         )
         self.assertTrue(
             torch.equal(
@@ -344,16 +433,19 @@ class TopKThenTopPTest(unittest.TestCase):
     def test_exports_with_dynamic_rows(self) -> None:
         rows = torch.export.Dim("rows", min=1, max=64)
         params = self.uniform_params(self.TEMPERATURE, self.TOP_P, self.TOP_K, 0.4)
+        keys = keys_of(self.logits.shape[0])
         sampler = torch.export.export(
             BatchSampler(top_k_then_top_p=True),
-            (self.logits, params),
-            dynamic_shapes=({0: rows}, {0: rows}),
+            (self.logits, params, keys),
+            dynamic_shapes=({0: rows}, {0: rows}, {0: rows}),
             strict=True,
         )
         for count in (1, 4):
             self.assertEqual(
-                sampler.module()(self.logits[:count], params[:count]).tolist(),
-                sample_rows(
+                sampler.module()(
+                    self.logits[:count], params[:count], keys[:count]
+                ).tolist(),
+                draw(
                     self.logits[:count], params[:count], top_k_then_top_p=True
                 ).tolist(),
             )
@@ -363,25 +455,46 @@ class ExportTest(unittest.TestCase):
     def test_modules_export_with_dynamic_rows(self) -> None:
         rows = torch.export.Dim("rows", min=1, max=64)
         logits = torch.randn(8, 50)
-        params = params_of([[0.7, 0.9, 0, 0.4]] * 8)
-        sampler = torch.export.export(
-            BatchSampler(),
-            (logits, params),
-            dynamic_shapes=({0: rows}, {0: rows}),
-            strict=True,
-        )
+        keys = keys_of(8)
         argmax = torch.export.export(
             BatchArgmax(), (logits,), dynamic_shapes=({0: rows},), strict=True
         )
-        for count in (1, 3, 8):
-            self.assertEqual(
-                sampler.module()(logits[:count], params[:count]).tolist(),
-                sample_rows(logits[:count], params[:count]).tolist(),
+        for policy in ([0.7, 0.9, 0, 0.4], [1.0, 1.0, 0, 0.4]):
+            params = params_of([policy] * 8)
+            sampler = torch.export.export(
+                BatchSampler(),
+                (logits, params, keys),
+                dynamic_shapes=({0: rows}, {0: rows}, {0: rows}),
+                strict=True,
             )
+            for count in (1, 3, 8):
+                inputs = (logits[:count], params[:count], keys[:count])
+                self.assertEqual(
+                    sampler.module()(*inputs).tolist(), sample_rows(*inputs).tolist()
+                )
+        for count in (1, 3, 8):
             self.assertEqual(
                 argmax.module()(logits[:count]).tolist(),
                 torch.argmax(logits[:count], dim=-1).tolist(),
             )
+
+    def test_only_steps_with_a_truncating_row_sort(self) -> None:
+        program = torch.export.export(
+            BatchSampler(),
+            (torch.randn(8, 50), params_of([[1.0, 1.0, 0, 0.5]] * 8), keys_of(8)),
+            strict=True,
+        )
+        graph = program.graph_module
+        (cond,) = [
+            node
+            for node in graph.graph.nodes
+            if node.target == torch.ops.higher_order.cond
+        ]
+        truncated, untruncated = (getattr(graph, arg.target) for arg in cond.args[1:3])
+        self.assertEqual(
+            (sort_calls(graph), sort_calls(untruncated), sort_calls(truncated)),
+            (0, 0, 1),
+        )
 
 
 if __name__ == "__main__":
