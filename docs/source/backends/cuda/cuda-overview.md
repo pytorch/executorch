@@ -186,7 +186,9 @@ kernel's Helion backend:
   than launching, on a mismatch.
 
 The pass runs after the backend's other passes and before AOTInductor. It never tunes or launches
-the kernel: picking the config, for example with Helion's autotuner, is a separate offline step.
+the kernel: picking the config, for example with Helion's autotuner, is a separate offline step. (The one
+exception is opt-in: the q4_zpf16_a8 swap below autotunes its static-M kernels at export when
+`EXECUTORCH_CUDA_HELION_Q4_ZPF16_A8_CUTE_AUTOTUNE` is set.)
 
 Dynamic Triton kernels need a finite `max=` for every dynamic `Dim`. Use `index_dtype=torch.int64` if the bounded range exceeds signed int32 or the generated index expressions cannot be proven safe in int32.
 
@@ -319,6 +321,41 @@ and reads each once, at its segment). The layout is also
 hard-coded, unchecked, in the CUDA runtime that fills the table
 (`backends/cuda/runtime/cuda_kv_cache.cpp`, five `int32` per row); a layout change edits it and
 `seq_info.py`, and the swap reports a changed declared shape or a source that reads other positions.
+
+
+#### q4_zpf16_a8 prefill linears on Helion's CuTe backend
+
+`backends/cuda/helion/kernels/q4_zpf16_a8.py` has Helion CuTe-backend versions of
+`triton::q4_zpf16_a8_gemm_prefill` and `triton::q4_zpf16_a8_gate_up_prefill` that take the ops'
+operands and return their outputs within a BF16 rounding. The compile spec
+`CompileSpec("helion_q4_zpf16_a8_kernel_mode", b"ON")` enables the swap for a method.
+On an SM120 GPU (compute capability 12.0), the CUDA backend replaces calls whose M is static and
+whose tensors stay within 32-bit indexing with native Helion calls before
+`LowerHelionPass`, which then lowers them through its CuTe path. Each call's kernel takes Helion's
+default config for the call's sizes, or the autotuned one with
+`EXECUTORCH_CUDA_HELION_Q4_ZPF16_A8_CUTE_AUTOTUNE=<effort>`. Calls with a dynamic M at group size
+256 whose M is at least 2 in the program's range and bounded, with every tensor within 32-bit indexing
+at the largest M, swap too, for kernels that take M at run time (`static_shapes=False`):
+one config per M range (`q4_zpf16_a8.M_RANGE_CONFIGS`, picked on an RTX 5090), each distinct config
+compiled into one launch, and one exported shim that reads M from the call's tensors, checks the other sizes,
+strides and alignments, and runs the range's launch. Other dynamic-M calls and calls inside a
+`torch.cond` branch keep the Triton ops. The default (`OFF`) leaves the program unchanged.
+The activation quantizer, decode GEMV and small-M buckets always keep their Triton kernels.
+With the mode `ON`, a failure to lower an eligible call fails the export.
+
+On SM89 (compute capability 8.9, the RTX 4090), only dynamic-M calls with a tuned group-size-256
+weight in `q4_zpf16_a8.M_RANGE_CONFIGS_SM89` can swap. Helion's flat-K kernel runs up to the
+weight's `SM89_MAX_M` cutoff (128 to 512 rows). If the program's M range crosses the cutoff,
+`torch.cond` selects the Triton op above it. Static methods keep Triton. With `--forward-sizes 1,4`,
+the dynamic method can receive fewer than 65 rows and uses the first config for those calls.
+
+`export_solo.py --helion-q4-gemm` implies `--helion-attention`. Both swaps apply only to
+`forward_others_helion`; `forward_others` keeps the default kernels. To use Helion only on the RTX 4090
+in a single program for an RTX 4090 and an RTX 5090, pass `--helion-q4-gemm --helion-capability 8.9`
+on **both** exports, then merge them with `executorch.backends.cuda.merge_ptes`. Both exports record
+8.9 and include the same methods. The RTX 5090 export uses default kernels even in the extra method.
+The worker selects `forward_others_helion` on the RTX 4090 and `forward_others` on the RTX 5090,
+each from its native CUDA library.
 
 
 ----
