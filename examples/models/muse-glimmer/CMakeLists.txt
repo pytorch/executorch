@@ -426,7 +426,7 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
       ${CMAKE_CURRENT_BINARY_DIR}/googletest EXCLUDE_FROM_ALL
     )
     target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
-    foreach(_test sampling categorical_sample)
+    foreach(_test sampling categorical_sample row_sampling)
       add_executable(${_test}_test tests/${_test}_test.cpp)
       target_include_directories(
         ${_test}_test PRIVATE ${_common_include_directories}
