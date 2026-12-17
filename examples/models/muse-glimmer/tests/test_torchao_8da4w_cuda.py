@@ -1029,9 +1029,11 @@ class Cuda8da4wValidationTest(unittest.TestCase):
                 "load_mmproj_vision_model",
                 return_value=(vision, table, None),
             ) as load_vision,
+            patch.object(export_solo, "apply_nvfp4_attn_act") as apply,
             patch.object(export_solo, "export_cuda_batching") as export,
         ):
             export_dflash.main()
+        self.assertEqual(apply.call_args.args, (target, "cuda", None))
         self.assertEqual(load_target.call_args.args, ("target",))
         self.assertTrue(load_target.call_args.kwargs["defer_runtime_buffers"])
         load_vision.assert_called_once_with(

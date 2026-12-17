@@ -291,6 +291,7 @@ def export_dflash(
     kv_cache_dtype: str = "bf16",
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
+    nvfp4_attn_act: str | None = None,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -298,14 +299,23 @@ def export_dflash(
     draft. TorchAO targets require BF16 activations and an off-graph KV cache.
     Supplying ``mmproj`` adds the ordinary target vision encoder.
     ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache (see
-    ``export_cuda_batching``); the draft keeps a BF16 cache.
+    ``export_cuda_batching``); the draft keeps a BF16 cache. NVFP4
+    target linears take the activation dtypes of ``export_solo``
+    (``apply_nvfp4_attn_act``); the draft calls the target's LM head, so its
+    logits also take BF16 activations.
     ``helion_attention`` also exports the target's prefill method with the CUDA
     backend's Helion attention swap on (``export_cuda_batching``), and with
     ``helion_q4_gemm`` that method's q4_zpf16_a8 prefill GEMMs on Helion's kernels.
     """
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        apply_nvfp4_attn_act,
+        check_nvfp4_attn_act,
+    )
+
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
     if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
         raise ValueError("helion_attention requires the CUDA off-graph KV cache")
+    check_nvfp4_attn_act(backend, nvfp4_attn_act)
     if (draft_gguf is None) == (draft_mlx is None):
         raise ValueError("Choose exactly one draft checkpoint")
     if kv_cache_dtype not in common.DFLASH_KV_CACHE_DTYPES:
@@ -360,6 +370,7 @@ def export_dflash(
 
     # All transformed target entry points cast through this shared contract.
     target_model.activation_dtype = activation_dtype
+    apply_nvfp4_attn_act(target_model, backend, nvfp4_attn_act)
     if use_offgraph_kv_cache:
         max_seq_len = target_config.max_seq_len
 
@@ -1369,6 +1380,8 @@ def main() -> None:
     parser.add_argument("--max-draft-owners", type=int, default=4)
     from executorch.examples.models.muse_glimmer.export.export_solo import (
         add_kv_layout_arguments,
+        add_nvfp4_attn_act_argument,
+        validate_nvfp4_attn_act_args,
     )
 
     add_kv_layout_arguments(parser)
@@ -1379,6 +1392,7 @@ def main() -> None:
         help="Target KV cache format, as in export_solo.py (CUDA with "
         "--use-offgraph-kv-cache --kv-layout sequence). The draft keeps BF16.",
     )
+    add_nvfp4_attn_act_argument(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
     parser.add_argument(
         "--helion-attention",
@@ -1403,6 +1417,7 @@ def main() -> None:
         validate_dflash_export_options(args.backend, args.use_offgraph_kv_cache)
     except ValueError as error:
         parser.error(str(error))
+    validate_nvfp4_attn_act_args(parser, args)
     activation_dtype = common.activation_dtype_for_cli(
         parser,
         args,
@@ -1453,6 +1468,7 @@ def main() -> None:
         kv_cache_dtype=args.kv_cache_dtype,
         helion_attention=args.helion_attention or args.helion_q4_gemm,
         helion_q4_gemm=args.helion_q4_gemm,
+        nvfp4_attn_act=args.nvfp4_attn_act,
     )
 
 
