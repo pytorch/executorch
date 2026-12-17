@@ -14,15 +14,18 @@ import unittest
 
 from pathlib import Path
 
+import executorch.codegen.gen as gen_module
 import executorch.codegen.tools.gen_oplist as gen_oplist
 
 import yaml
 from executorch.codegen.gen import (
+    compute_selected_dtype_calls,
     ComputeCodegenUnboxedKernels,
     gen_functions_declarations,
     gen_unboxing,
     generate,
     parse_yaml_files,
+    read_scalar_types,
     translate_native_yaml,
 )
 
@@ -928,3 +931,231 @@ Kernel(
         )
 
         self.assertEqual(expected_str, result)
+
+
+# The selected_dtype_calls.h that test_renders_header renders, from #pragma once.
+SELECTED_DTYPE_CALLS_HEADER = """#pragma once
+
+// generated
+
+#include <executorch/runtime/core/exec_aten/exec_aten.h>
+#include <executorch/runtime/kernel/kernel_runtime_context.h>
+
+#include <initializer_list>
+#include <type_traits>
+
+namespace at {
+namespace native {
+torch::executor::Tensor & op_out(torch::executor::KernelRuntimeContext & context, const torch::executor::Tensor & self, const torch::executor::Scalar & alpha, torch::executor::Tensor & out);
+} // namespace native
+} // namespace at
+
+// The ID of each selected kernel: its function pointer, as a type.
+namespace selected_kernels {
+constexpr std::integral_constant<torch::executor::Tensor & (*)(torch::executor::KernelRuntimeContext &, const torch::executor::Tensor &, const torch::executor::Scalar &, torch::executor::Tensor &), &at::native::op_out> op_out{};
+} // namespace selected_kernels
+
+// The kernel calls recorded for dtype selective build: one
+// visit(kernel ID, {the dtype of each kernel parameter}) per recorded call,
+// with Undefined for parameters that aren't tensors, and visit(kernel ID, {})
+// for a call whose dtypes couldn't be placed. Included by
+// executorch/runtime/kernel/dtype_selection.h.
+template <typename Visit>
+static constexpr void visit_selected_dtype_calls([[maybe_unused]] Visit&& visit) {
+  using ScalarType = ::executorch::aten::ScalarType;
+  visit(selected_kernels::op_out, {ScalarType::Undefined, ScalarType::Half, ScalarType::Undefined, ScalarType::Half});
+  visit(selected_kernels::op_out, {ScalarType::Undefined, ScalarType::Float, ScalarType::Undefined, ScalarType::Float});
+}
+"""
+
+
+def visit(*dtypes: str) -> str:
+    """The call compute_selected_dtype_calls emits for op_out with dtypes."""
+    names = ", ".join(f"ScalarType::{d}" for d in dtypes)
+    return f"visit(selected_kernels::op_out, {{{names}}});"
+
+
+class TestComputeSelectedDtypeCalls(unittest.TestCase):
+    def setUp(self) -> None:
+        # The start of scalar_type.h's list, with its line continuations.
+        header = tempfile.NamedTemporaryFile("w", suffix=".h", delete=False)
+        header.write(
+            "#define ET_FORALL_SCALAR_TYPES(_) \\\n"
+            "  _(uint8_t, Byte) /* 0 */ \\\n"
+            "  _(int8_t, Char) /* 1 */ \\\n"
+            "  _(int16_t, Short) /* 2 */ \\\n"
+            "  _(int32_t, Int) /* 3 */ \\\n"
+            "  _(int64_t, Long) /* 4 */ \\\n"
+            "  _(::executorch::runtime::etensor::Half, \\\n"
+            "    Half) /* 5 */ \\\n"
+            "  _(float, Float) /* 6 */\n"
+        )
+        header.close()
+        self.scalar_type_header = header.name
+        self.addCleanup(os.remove, header.name)
+
+    def test_read_scalar_types(self) -> None:
+        self.assertEqual(
+            read_scalar_types(self.scalar_type_header),
+            ["Byte", "Char", "Short", "Int", "Long", "Half", "Float"],
+        )
+
+    def compute(self, func: str, keys: list[str]) -> dict[str, str | list[str]]:
+        native_function, backend_index = NativeFunction.from_yaml(
+            {"func": func, "dispatch": {"CPU": "op_out"}},
+            loc=Location(__file__, 1),
+            valid_tags=set(),
+        )
+        backend_indices: dict[DispatchKey, dict[OperatorName, BackendMetadata]] = {
+            DispatchKey.CPU: {},
+            DispatchKey.QuantizedCPU: {},
+        }
+        BackendIndex.grow_index(backend_indices, backend_index)
+        op = f"custom::{native_function.func.name}"
+        selector = SelectiveBuilder.from_yaml_dict(
+            {
+                "operators": {
+                    op: {
+                        "is_root_operator": True,
+                        "is_used_for_training": True,
+                        "include_all_overloads": False,
+                    }
+                },
+                "et_kernel_metadata": {op: keys},
+            }
+        )
+        return compute_selected_dtype_calls(
+            native_functions=[native_function],
+            selector=selector,
+            kernel_index=ETKernelIndex.from_backend_indices(backend_indices),  # type: ignore[arg-type]
+            scalar_type_header=self.scalar_type_header,
+        )
+
+    def test_calls_align_to_kernel_parameters(self) -> None:
+        result = self.compute(
+            "custom::op.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)",
+            ["v1/6;0|3;0|3;0"],
+        )
+        sig = (
+            "torch::executor::Tensor & (*)(torch::executor::KernelRuntimeContext &, "
+            "const torch::executor::Tensor &, torch::executor::Tensor &)"
+        )
+        self.assertIn(
+            "torch::executor::Tensor & op_out(torch::executor::KernelRuntimeContext "
+            "& context, const torch::executor::Tensor & self, "
+            "torch::executor::Tensor & out);",
+            result["declarations"],
+        )
+        self.assertEqual(
+            result["kernel_ids"],
+            [
+                f"constexpr std::integral_constant<{sig}, &at::native::op_out> op_out{{}};"
+            ],
+        )
+        # The context comes first; the returned out's entry is dropped.
+        self.assertEqual(
+            result["calls"],
+            [
+                "using ScalarType = ::executorch::aten::ScalarType;",
+                visit("Undefined", "Float", "Int"),
+            ],
+        )
+
+    def test_non_tensor_none_and_ops_dict_parameters(self) -> None:
+        result = self.compute(
+            "custom::op.out(Tensor self, Scalar alpha, Tensor? weight=None, *, "
+            "Tensor(a!) out) -> Tensor(a!)",
+            ["v1/6;0|3;0|6;0|6;0", "v1/6;0|6;0|6;0", "v1/1;", "v1/6;0|6;0"],
+        )
+        self.assertEqual(
+            result["calls"][1:],
+            [
+                # ctx, self, alpha, weight, out
+                visit("Undefined", "Float", "Undefined", "Int", "Float"),
+                # weight was None.
+                visit("Undefined", "Float", "Undefined", "Undefined", "Float"),
+                # Can't be placed, so it keeps every dtype.
+                visit(),
+                # An ops_dict dtype name: every tensor has it, or weight is None.
+                visit("Undefined", "Char", "Undefined", "Char", "Char"),
+                visit("Undefined", "Char", "Undefined", "Undefined", "Char"),
+            ],
+        )
+
+    def test_ops_dict_dtype_names_mix(self) -> None:
+        result = self.compute(
+            "custom::op.out(Tensor self, Tensor other, Scalar alpha, *, "
+            "Tensor(a!) out) -> Tensor(a!)",
+            ["v1/3;", "v1/6;0,1"],
+        )
+        # Each of self, other and out is Int or Float.
+        self.assertEqual(len(result["calls"][1:]), 8)
+        self.assertIn(
+            visit("Undefined", "Int", "Float", "Undefined", "Float"),
+            result["calls"],
+        )
+
+    def test_too_many_ops_dict_dtype_name_calls_keep_every_dtype(self) -> None:
+        # 4 dtypes for 6 tensors are 4096 calls.
+        result = self.compute(
+            "custom::op.out(Tensor a, Tensor b, Tensor c, Tensor d, Tensor e, *, "
+            "Tensor(a!) out) -> Tensor(a!)",
+            ["v1/1;", "v1/3;", "v1/4;", "v1/6;"],
+        )
+        self.assertEqual(result["calls"], [visit()])
+
+    def test_default_key_keeps_every_dtype(self) -> None:
+        result = self.compute(
+            "custom::op.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)",
+            ["default", "v1/6;0|6;0|6;0"],
+        )
+        self.assertEqual(result["calls"], [visit()])
+
+    def test_out_variant_returns_its_outs(self) -> None:
+        # The emitter appends the outs as the return even for `-> ()`.
+        result = self.compute(
+            "custom::op.out(Tensor self, *, Tensor(a!)[] out) -> ()",
+            ["v1/6;0|3;0|3;0"],
+        )
+        self.assertEqual(
+            result["calls"][1:],
+            [visit("Undefined", "Float", "Int")],
+        )
+
+    def test_functional_op_returns_each_tensor(self) -> None:
+        result = self.compute(
+            "custom::op(Tensor self) -> (Tensor, Tensor)",
+            ["v1/6;0|6;0|3;0"],
+        )
+        self.assertEqual(
+            result["calls"][1:],
+            [visit("Undefined", "Float")],
+        )
+
+    def test_renders_header(self) -> None:
+        result = self.compute(
+            "custom::op.out(Tensor self, Scalar alpha, *, Tensor(a!) out) -> Tensor(a!)",
+            ["v1/5;0|5;0|5;0", "v1/6;0|6;0|6;0"],
+        )
+        # The wheel doesn't ship codegen templates, so fall back to the source tree.
+        template_dir = next(
+            d
+            for d in (
+                Path(gen_module.__file__).parent / "templates",
+                Path(__file__).parents[1] / "templates",
+            )
+            if (d / "selected_dtype_calls.h").exists()
+        )
+        with tempfile.TemporaryDirectory() as install_dir:
+            FileManager(
+                install_dir=install_dir,
+                template_dir=template_dir,
+                dry_run=False,
+            ).write(
+                "selected_dtype_calls.h",
+                lambda: {**result, "generated_comment": "generated"},
+            )
+            header = (Path(install_dir) / "selected_dtype_calls.h").read_text()
+        self.assertEqual(
+            header[header.index("#pragma once") :], SELECTED_DTYPE_CALLS_HEADER
+        )

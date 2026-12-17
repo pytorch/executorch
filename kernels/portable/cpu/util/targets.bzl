@@ -108,6 +108,9 @@ def define_common_targets():
             # GCC's C++ frontend rejects this C-only flag under -Werror.
             "ovr_config//compiler:gcc": [],
         }) if not runtime.is_oss else ["-Wno-missing-prototypes"],
+        exported_deps = [
+            "//executorch/runtime/kernel:dtype_dispatch",
+        ],
         deps = [
             "//executorch/runtime/kernel:kernel_includes",
         ],
