@@ -73,7 +73,7 @@ def test_mv3_tosa_INT():
         aten_op=[],
         exir_op=[],
         use_to_edge_transform_and_lower=True,
-        atol=0.5,
+        atol=0.3,
         qtol=1,
         frobenius_threshold=None,
         cosine_threshold=None,

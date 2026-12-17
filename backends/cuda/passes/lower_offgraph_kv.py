@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 
 import torch
 from executorch.backends.cuda.triton.kernels import triton_mutation_cache
+from executorch.backends.cuda.triton.kernels.nvfp4_kv import nvfp4_kv_store
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     kv_format_id,
     kv_format_spec,
@@ -56,10 +57,10 @@ OFFGRAPH_KV_SEQ_INFO_FQN = OFFGRAPH_KV_FQN_PREFIX + "seq_info"
 # Layouts whose step packs tokens of several sequences on one axis.
 PACKED_LAYOUTS = ("cell", "batched-sequence")
 
-# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 packed rows (quant_kv.py),
-# which only the batched-sequence layout writes and reads. Each layer names its
-# own (the manifest's kv_dtype is the default). The pass only declares the
-# storage; the exporter publishes
+# What a layer's storage holds: BF16 K/V, or q4_gs32_zpf16 (quant_kv.py) or NVFP4
+# (nvfp4_kv.py) packed rows, which only the batched-sequence layout writes and
+# reads. Each layer names its own (the manifest's kv_dtype is the default). The
+# pass only declares the storage; the exporter publishes
 # write_offgraph_kv_formats(offgraph_kv_layer_dtypes(manifest))
 # (extension/llm/export/model_metadata.py) so the runtime allocates the same
 # rows.
@@ -165,6 +166,11 @@ def parse_offgraph_kv_manifest(value: bytes) -> dict[str, Any]:  # noqa: C901
         if layer_dtype not in KV_DTYPES:
             raise ValueError(
                 f"invalid off-graph KV dtype {layer_dtype!r} for layer {layer_id}"
+            )
+        if layer_dtype == "nvfp4" and layout != "batched-sequence":
+            raise NotImplementedError(
+                f"off-graph nvfp4 storage (layer {layer_id}) is implemented only "
+                f"for the batched-sequence layout, not {layout!r}"
             )
         if layer_dtype != "bf16" and layout != "batched-sequence":
             raise ValueError(
@@ -369,7 +375,8 @@ def batched_sequence_step(
     DFlash. Ordinary attention uses each query's own past-window bound.
     ``kv_dtype`` (``KV_DTYPES``) is what the storage holds: a q4_gs32_zpf16 storage row
     is a token-head's packed bytes, which ``q4_gs32_zpf16_kv_store`` writes, applying
-    K's gainless RMS norm itself when given ``k_norm_eps``.
+    K's gainless RMS norm itself when given ``k_norm_eps``; an NVFP4 one those
+    ``nvfp4_kv_store`` writes.
     Five-field ``seq_info`` supplies the physical pitch for writes and attention
     in every storage format; ``columns`` remains the declared maximum.
     """
@@ -387,6 +394,12 @@ def batched_sequence_step(
             seq_info[0, 4:],
             k_norm_eps,
         )
+    elif kv_dtype == "nvfp4":
+        if k_norm_eps is not None:
+            raise ValueError("this NVFP4 store does not apply K's RMS norm")
+        pitch = seq_info[0, 4].to(torch.int64)
+        slots = (position % rows) * pitch + seq_cols
+        nvfp4_kv_store(k, v, slots, k_storage, v_storage)
     else:
         if k_norm_eps is not None:
             raise ValueError("BF16 storage does not apply K's RMS norm")

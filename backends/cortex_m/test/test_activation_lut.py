@@ -131,8 +131,9 @@ class ActivationLutEdgeTests(unittest.TestCase):
         }
         # gelu is the exception: torch exposes no in-place spelling for it.
         self.assertEqual(in_place, quantizer - {aten.gelu.default})
-        self.assertEqual(quantizer, set(_ACTIVATION_FNS))
-        for target in quantizer:
+        # Hardswish uses a LUT only when the multiply offset is out of range.
+        self.assertEqual(quantizer | {aten.hardswish.default}, set(_ACTIVATION_FNS))
+        for target in _ACTIVATION_FNS:
             with self.subTest(target=str(target)):
                 program = to_edge(
                     torch.export.export(torch.nn.Sigmoid(), (torch.ones(256),))

@@ -105,7 +105,7 @@ Then run the probe for each KV format:
 
 ```sh
 export ET_KV_COLUMNS_TINY_DIR=$(mktemp -d)
-for kv_dtype in bf16 q4_gs32_zpf16; do
+for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
   python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
     --probe cmake-out/examples/models/muse-glimmer-batching/muse_glimmer_runtime_kv_probe \
     --output-dir "$ET_KV_COLUMNS_TINY_DIR" --kv-cache-dtype "$kv_dtype"
