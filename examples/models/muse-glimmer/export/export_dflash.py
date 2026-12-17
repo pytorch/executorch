@@ -6,9 +6,11 @@
 
 """Export Muse Glimmer target and DFlash draft models to one ExecuTorch file.
 
-The target accepts GGUF, MLX-affine, or TorchAO 8da4w weights. The draft
-accepts GGUF or MLX-affine weights and shares the target embeddings and
-output head. ``--mmproj`` adds vision.
+The target accepts GGUF, MLX-affine, or TorchAO 8da4w or NVFP4 PTQ weights;
+NVFP4 PTQ targets export for CUDA with the off-graph KV cache in the sequence
+layout, text only. The draft accepts GGUF or MLX-affine weights and shares the
+target embeddings and output head. ``--mmproj`` adds vision to any other
+target.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import argparse
 import gc
 import json
 import logging
+import os
 import warnings
 from typing import TYPE_CHECKING
 
@@ -267,6 +270,42 @@ def _load_target(
     return load_gguf_model(target_gguf, backend=backend, **options)
 
 
+def _check_nvfp4_target(
+    target_model: torch.nn.Module,
+    backend: str,
+    use_offgraph_kv_cache: bool,
+    kv_layout: str,
+    vision: bool,
+) -> None:
+    """Refuse what a loaded CUDA target with NVFP4 weights cannot export with,
+    before anything is traced: the in-graph cache, the cell layout, a vision
+    encoder, and the FP32 prefill output policy, whose multi-row K/V and hidden
+    taps neither the off-graph KV cache nor the DFlash draft takes."""
+    if backend != "cuda":
+        return
+    from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+
+    if not any(isinstance(p, CudaNVFP4Tensor) for p in target_model.parameters()):
+        return
+    if not (use_offgraph_kv_cache and kv_layout == "sequence"):
+        raise ValueError(
+            "NVFP4 DFlash targets require --use-offgraph-kv-cache and "
+            "--kv-layout sequence"
+        )
+    if vision:
+        raise NotImplementedError(
+            "NVFP4 DFlash targets export the text decoder only (no --mmproj "
+            "vision encoder)"
+        )
+    # Read as backends/cuda/triton/kernels/nvfp4_output.py reads it.
+    if os.environ.get("ET_CUDA_NVFP4_PREFILL_OUTPUT", "input") == "fp32":
+        raise ValueError(
+            "ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32 gives an NVFP4 target FP32 K/V "
+            "and hidden taps in multi-row steps, which the off-graph KV cache "
+            "and the DFlash draft do not take; unset it or set it to input"
+        )
+
+
 def export_dflash(
     output_dir: str,
     target_gguf: str | None = None,
@@ -291,21 +330,33 @@ def export_dflash(
     kv_cache_dtype: str = "bf16",
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
+    nvfp4_attn_act: str | None = None,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
-    draft. TorchAO targets require BF16 activations and an off-graph KV cache.
-    Supplying ``mmproj`` adds the ordinary target vision encoder.
+    draft. TorchAO targets require BF16 activations and an off-graph KV cache;
+    NVFP4 ones also the CUDA backend and the sequence ``kv_layout``.
+    Supplying ``mmproj`` adds the ordinary target vision encoder, except to a
+    target with NVFP4 weights, which exports the text decoder only.
     ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache (see
-    ``export_cuda_batching``); the draft keeps a BF16 cache.
+    ``export_cuda_batching``); the draft keeps a BF16 cache. NVFP4
+    target linears take the activation dtypes of ``export_solo``
+    (``apply_nvfp4_attn_act``); the draft calls the target's LM head, so its
+    logits also take BF16 activations.
     ``helion_attention`` also exports the target's prefill method with the CUDA
     backend's Helion attention swap on (``export_cuda_batching``), and with
     ``helion_q4_gemm`` that method's q4_zpf16_a8 prefill GEMMs on Helion's kernels.
     """
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        apply_nvfp4_attn_act,
+        check_nvfp4_attn_act,
+    )
+
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
     if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
         raise ValueError("helion_attention requires the CUDA off-graph KV cache")
+    check_nvfp4_attn_act(backend, nvfp4_attn_act)
     if (draft_gguf is None) == (draft_mlx is None):
         raise ValueError("Choose exactly one draft checkpoint")
     if kv_cache_dtype not in common.DFLASH_KV_CACHE_DTYPES:
@@ -326,7 +377,9 @@ def export_dflash(
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
             nvfp4=common.is_nvfp4_torchao_checkpoint(target_torchao),
+            vision=mmproj is not None,
             dflash=True,
+            kv_layout=kv_layout,
         )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
@@ -358,8 +411,12 @@ def export_dflash(
         use_offgraph_kv_cache,
     )
 
+    _check_nvfp4_target(
+        target_model, backend, use_offgraph_kv_cache, kv_layout, mmproj is not None
+    )
     # All transformed target entry points cast through this shared contract.
     target_model.activation_dtype = activation_dtype
+    apply_nvfp4_attn_act(target_model, backend, nvfp4_attn_act)
     if use_offgraph_kv_cache:
         max_seq_len = target_config.max_seq_len
 
@@ -1310,8 +1367,10 @@ def main() -> None:
     target_src.add_argument(
         "--target-torchao",
         metavar="DIR",
-        help="8da4w target directory written by _quantize_ptq.py (model.pt and params.json). "
-        "Requires BF16 activations and --use-offgraph-kv-cache.",
+        help="8da4w or NVFP4 target directory written by _quantize_ptq.py (model.pt "
+        "and params.json). Requires BF16 activations and --use-offgraph-kv-cache; "
+        "NVFP4 also requires --backend cuda and --kv-layout sequence, and takes "
+        "no --mmproj.",
     )
     draft_src = parser.add_mutually_exclusive_group(required=True)
     draft_src.add_argument(
@@ -1347,7 +1406,8 @@ def main() -> None:
     parser.add_argument(
         "--mmproj",
         default=None,
-        help="Optional Muse Glimmer vision mmproj GGUF; adds vision_encoder.",
+        help="Optional Muse Glimmer vision mmproj GGUF; adds vision_encoder "
+        "(not with an NVFP4 target).",
     )
     parser.add_argument(
         "--max-vision-patches",
@@ -1369,6 +1429,8 @@ def main() -> None:
     parser.add_argument("--max-draft-owners", type=int, default=4)
     from executorch.examples.models.muse_glimmer.export.export_solo import (
         add_kv_layout_arguments,
+        add_nvfp4_attn_act_argument,
+        validate_nvfp4_attn_act_args,
     )
 
     add_kv_layout_arguments(parser)
@@ -1379,6 +1441,7 @@ def main() -> None:
         help="Target KV cache format, as in export_solo.py (CUDA with "
         "--use-offgraph-kv-cache --kv-layout sequence). The draft keeps BF16.",
     )
+    add_nvfp4_attn_act_argument(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
     parser.add_argument(
         "--helion-attention",
@@ -1403,6 +1466,7 @@ def main() -> None:
         validate_dflash_export_options(args.backend, args.use_offgraph_kv_cache)
     except ValueError as error:
         parser.error(str(error))
+    validate_nvfp4_attn_act_args(parser, args)
     activation_dtype = common.activation_dtype_for_cli(
         parser,
         args,
@@ -1453,6 +1517,7 @@ def main() -> None:
         kv_cache_dtype=args.kv_cache_dtype,
         helion_attention=args.helion_attention or args.helion_q4_gemm,
         helion_q4_gemm=args.helion_q4_gemm,
+        nvfp4_attn_act=args.nvfp4_attn_act,
     )
 
 
