@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #ifdef ET_USE_THREADPOOL
+#include <executorch/extension/threadpool/threadpool.h>
 #include <executorch/extension/threadpool/threadpool_guard.h>
 #endif
 
@@ -996,13 +997,33 @@ std::vector<uint8_t> tensor_bytes(const executorch::aten::Tensor& t) {
   return std::vector<uint8_t>(data, data + t.nbytes());
 }
 
-// run_sdpa(start_pos, rows) returns the output bytes of a causal call on query
-// rows [start_pos, start_pos + rows). Comparing bytes tells -0.0 from +0.0.
-// The start positions cover short prefixes and prefixes on both sides of the
-// kernel's 512-key KV block.
+// Runs `check` once per threadpool size; the size decides which parallel task,
+// and so which scratch slot, a head's rows run on.
+template <typename Check>
+void for_each_pool_size(const Check& check) {
+#ifdef ET_USE_THREADPOOL
+  auto* pool = ::executorch::extension::threadpool::get_threadpool();
+  const auto threads = static_cast<uint32_t>(pool->get_thread_count());
+  for (const uint32_t size : {1u, 2u, 3u, 4u}) {
+    SCOPED_TRACE(::testing::Message() << "pool=" << size);
+    // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+    pool->_unsafe_reset_threadpool(size);
+    check();
+  }
+  // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+  pool->_unsafe_reset_threadpool(threads);
+#else
+  check();
+#endif
+}
+
+// run_sdpa(start_pos, rows) returns the output bytes of a call on query rows
+// [start_pos, start_pos + rows). Comparing bytes tells -0.0 from +0.0. The
+// start positions cover short prefixes and prefixes on both sides of the
+// kernel's 512-key KV block. The one-row calls run outside the scope, as
+// single-token decodes do.
 template <typename RunSdpa>
 void expect_row_exact_calls_match_single_row_calls(const RunSdpa& run_sdpa) {
-  const executorch::extension::llm::RowExactSdpaScope row_exact;
   std::vector<int32_t> start_positions;
   for (int32_t start_pos = 0; start_pos < 8; ++start_pos) {
     start_positions.push_back(start_pos);
@@ -1010,41 +1031,47 @@ void expect_row_exact_calls_match_single_row_calls(const RunSdpa& run_sdpa) {
   for (int32_t start_pos = 500; start_pos < 514; ++start_pos) {
     start_positions.push_back(start_pos);
   }
-  for (const int32_t rows : {2, 3, 8}) {
-    for (const int32_t start_pos : start_positions) {
-      SCOPED_TRACE(
-          ::testing::Message()
-          << "rows=" << rows << " start_pos=" << start_pos);
-      std::vector<uint8_t> single_rows;
-      for (int32_t row = 0; row < rows; ++row) {
-        const std::vector<uint8_t> single = run_sdpa(start_pos + row, 1);
-        single_rows.insert(single_rows.end(), single.begin(), single.end());
+  for_each_pool_size([&] {
+    for (const int32_t rows : {2, 3, 8}) {
+      for (const int32_t start_pos : start_positions) {
+        SCOPED_TRACE(
+            ::testing::Message()
+            << "rows=" << rows << " start_pos=" << start_pos);
+        std::vector<uint8_t> single_rows;
+        for (int32_t row = 0; row < rows; ++row) {
+          const std::vector<uint8_t> single = run_sdpa(start_pos + row, 1);
+          single_rows.insert(single_rows.end(), single.begin(), single.end());
+        }
+        const executorch::extension::llm::RowExactSdpaScope row_exact;
+        EXPECT_EQ(run_sdpa(start_pos, rows), single_rows);
       }
-      EXPECT_EQ(run_sdpa(start_pos, rows), single_rows);
     }
-  }
+  });
 }
 
 template <executorch::aten::ScalarType DTYPE>
 void test_row_exact_calls_match_single_row_calls(
-    executorch::runtime::KernelRuntimeContext& context) {
+    executorch::runtime::KernelRuntimeContext& context,
+    int32_t heads = kRowExactHeads,
+    int32_t head_size = kRowExactHeadSize) {
   using CTYPE = typename TensorFactory<DTYPE>::ctype;
   TensorFactory<DTYPE> tf;
   const std::vector<int32_t> cache_sizes = {
-      1, kRowExactCacheSize, kRowExactHeads, kRowExactHeadSize};
-  constexpr int64_t kCacheValues = kRowExactCacheSize * kRowExactRowSize;
-  const std::vector<CTYPE> query = random_values<CTYPE>(kCacheValues, 0);
-  const auto key = tf.make(cache_sizes, random_values<CTYPE>(kCacheValues, 1));
+      1, kRowExactCacheSize, heads, head_size};
+  const int32_t row_size = heads * head_size;
+  const int64_t cache_values = int64_t{kRowExactCacheSize} * row_size;
+  const std::vector<CTYPE> query = random_values<CTYPE>(cache_values, 0);
+  const auto key = tf.make(cache_sizes, random_values<CTYPE>(cache_values, 1));
   const auto value =
-      tf.make(cache_sizes, random_values<CTYPE>(kCacheValues, 2));
+      tf.make(cache_sizes, random_values<CTYPE>(cache_values, 2));
 
   const auto run_sdpa = [&](int32_t start_pos, int32_t rows) {
-    auto output = tf.zeros({1, rows, kRowExactHeads, kRowExactHeadSize});
+    auto output = tf.zeros({1, rows, heads, head_size});
     torch::executor::native::custom_sdpa_out(
         context,
         tf.make(
-            {1, rows, kRowExactHeads, kRowExactHeadSize},
-            rows_of(query, start_pos, rows, kRowExactRowSize)),
+            {1, rows, heads, head_size},
+            rows_of(query, start_pos, rows, row_size)),
         key,
         value,
         start_pos,
@@ -1062,6 +1089,13 @@ void test_row_exact_calls_match_single_row_calls(
 TEST_F(CustomSdpaTest, RowExactFloatCallsMatchSingleRowCalls) {
   test_row_exact_calls_match_single_row_calls<
       executorch::aten::ScalarType::Float>(context_);
+}
+
+TEST_F(CustomSdpaTest, RowExactFloatRowsAtOtherAlignmentsMatchSingleRowCalls) {
+  // One 40-float head: row r of a batched call starts 160 * r bytes after row
+  // 0, so odd rows sit 32 bytes off the alignment of a one-row call's query.
+  test_row_exact_calls_match_single_row_calls<
+      executorch::aten::ScalarType::Float>(context_, 1, 40);
 }
 
 TEST_F(CustomSdpaTest, RowExactBFloat16CallsMatchSingleRowCalls) {
