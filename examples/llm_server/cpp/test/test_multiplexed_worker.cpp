@@ -143,10 +143,7 @@ class ProtocolTest : public ::testing::Test {
         batching::DecodeFirstScheduler::create(16, 8, 8),
         tokenizer_,
         runtime_config);
-    result_ = std::async(std::launch::async, [&, config] {
-      return run_multiplexed_worker(
-          *runtime_, input_[0], output_[1], config, hooks_);
-    });
+    launch(config);
     auto ready = receive();
     ASSERT_TRUE(ready.value("ready", false));
     ASSERT_TRUE(ready.value("multiplexed", false));
@@ -155,6 +152,43 @@ class ProtocolTest : public ::testing::Test {
     ASSERT_EQ(ready.at("max_named_sessions"), max_sessions);
     ASSERT_EQ(ready.at("max_inflight_requests"), config.max_inflight_requests);
     EXPECT_EQ(ready.at("default_stop_strings"), decoded_stops);
+  }
+
+  void launch(MultiplexedWorkerConfig config) {
+    result_ = std::async(std::launch::async, [&, config] {
+      return run_multiplexed_worker(
+          *runtime_, input_[0], output_[1], config, hooks_);
+    });
+  }
+
+  // Starts a worker whose runtime never becomes ready, and returns how long
+  // the worker took to exit with status 1.
+  std::chrono::milliseconds exit_before_ready(
+      std::chrono::milliseconds startup_timeout) {
+    signal(SIGPIPE, SIG_IGN);
+    EXPECT_EQ(pipe(input_), 0);
+    EXPECT_EQ(pipe(output_), 0);
+    serving::ServingRuntimeConfig runtime_config;
+    runtime_config.max_sessions = 4;
+    runtime_config.max_context_length = 8192;
+    runtime_config.max_requests = 8;
+    runtime_ = std::make_unique<serving::ServingRuntime>(
+        executor_,
+        batching::DecodeFirstScheduler::create(16, 8, 8),
+        tokenizer_,
+        runtime_config);
+    const auto begin = std::chrono::steady_clock::now();
+    MultiplexedWorkerConfig config;
+    config.startup_timeout = startup_timeout;
+    launch(config);
+    if (result_.wait_for(10s) != std::future_status::ready) {
+      // get() and teardown would wait out the startup timeout.
+      ADD_FAILURE() << "the worker is still waiting for its runtime";
+      std::abort();
+    }
+    EXPECT_EQ(result_.get(), 1);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - begin);
   }
 
   std::shared_ptr<CheckpointGate> gate() {
@@ -545,7 +579,7 @@ TEST_F(ProtocolTest, AdmissionFailureDoesNotPoisonOtherRequests) {
   send(generate(2));
   auto error = receive();
   EXPECT_EQ(error.at("request_id"), 2);
-  EXPECT_EQ(error.at("code"), "capacity_exhausted");
+  EXPECT_EQ(error.at("code"), "session_capacity_exhausted");
   send({{"op", "reset"}, {"request_id", 3}, {"session_id", "owned"}});
   EXPECT_TRUE(receive().value("reset", false));
   auto request = generate(4);
@@ -693,6 +727,7 @@ TEST_F(ProtocolTest, MaxUint64IdAndAutoBudgetAreAccepted) {
   send(request);
   auto done = receive();
   EXPECT_EQ(done.at("request_id"), std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ(done.at("matched_stop"), "x");
   EXPECT_TRUE(done.value("done", false));
   EXPECT_EQ(done.at("finish_reason"), "stop");
   EXPECT_EQ(finish(), 0);
@@ -1314,6 +1349,40 @@ TEST_F(ProtocolTest, TerminalNewlineRetriesKeepAdmissionReserved) {
   EXPECT_EQ(finish(), 0);
 }
 
+TEST_F(ProtocolTest, IdempotentCloseReportsWhetherSessionExisted) {
+  start();
+  send({{"op", "open"}, {"request_id", 1}, {"session_id", "s"}});
+  ASSERT_TRUE(receive().at("opened"));
+  for (uint64_t id = 2; id <= 3; ++id) {
+    send({{"op", "close"}, {"request_id", id}, {"session_id", "s"}});
+    auto response = receive();
+    EXPECT_TRUE(response.at("closed"));
+    EXPECT_EQ(response.at("existed"), id == 2);
+  }
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(ProtocolTest, RuntimeAdmissionRejectionReportsNotAdmitted) {
+  // Keep transport capacity available while filling the runtime request limit.
+  start({}, 4, 1);
+  executor_.hold();
+  send(generate(1, 1));
+  ASSERT_TRUE(wait_execute());
+  send(generate(2, 1));
+  auto refused = receive();
+  EXPECT_EQ(refused.at("request_id"), 2);
+  EXPECT_EQ(refused.at("code"), "capacity_exhausted");
+  EXPECT_EQ(refused.at("admitted"), false);
+  EXPECT_NE(refused.at("error"), "worker operation capacity exhausted");
+  executor_.release();
+  EXPECT_EQ(receive().at("token"), tokenizer_.piece);
+  EXPECT_TRUE(receive().value("done", false));
+  send(generate(3, 1));
+  EXPECT_EQ(receive().at("token"), tokenizer_.piece);
+  EXPECT_TRUE(receive().value("done", false));
+  EXPECT_EQ(finish(), 0);
+}
+
 TEST_F(ProtocolTest, OperationCapacityReservesCancellationResponses) {
   MultiplexedWorkerConfig config;
   config.max_inflight_requests = 1;
@@ -1322,7 +1391,9 @@ TEST_F(ProtocolTest, OperationCapacityReservesCancellationResponses) {
   send(generate(1, 100));
   ASSERT_TRUE(wait_execute());
   send(generate(2));
-  EXPECT_EQ(receive().at("code"), "capacity_exhausted");
+  auto refused = receive();
+  EXPECT_EQ(refused.at("code"), "capacity_exhausted");
+  EXPECT_EQ(refused.at("admitted"), false);
   send({{"op", "cancel"}, {"request_id", 3}, {"target_request_id", 1}});
   EXPECT_TRUE(receive().value("cancelled", false));
   executor_.release();
@@ -1394,4 +1465,14 @@ int main(int argc, char** argv) {
   }
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
+}
+
+TEST_F(ProtocolTest, StartupTimesOutWhileTheExecutorInitializes) {
+  executor_.initialize_delay = 500ms;
+  exit_before_ready(50ms);
+}
+
+TEST_F(ProtocolTest, FailedInitializationExitsBeforeTheStartupTimeout) {
+  executor_.fail_initialize = true;
+  EXPECT_LT(exit_before_ready(10min), 5s);
 }

@@ -10,10 +10,12 @@
  * appropriate vulkan structures.
  */
 
+#include <executorch/backends/arm/runtime/VGFCommandStream.h>
 #include <executorch/backends/arm/runtime/VGFExecutionStats.h>
 #include <executorch/backends/arm/runtime/VGFMutableAlias.h>
 #include <executorch/backends/arm/runtime/VGFSetup.h>
 #include <executorch/backends/arm/runtime/VGFShapeUtils.h>
+#include <executorch/backends/arm/runtime/VGFValidation.h>
 
 #include <executorch/runtime/platform/log.h>
 
@@ -526,7 +528,7 @@ static bool is_tensor_like_descriptor_type(VkDescriptorType descriptor_type) {
 
 static VkResult submit_and_wait_with_fence(
     VkDevice device,
-    VkQueue queue,
+    VgfRepr& repr,
     const VkSubmitInfo* submit_info) {
   VkFence fence = VK_NULL_HANDLE;
 
@@ -542,18 +544,22 @@ static VkResult submit_and_wait_with_fence(
     return result;
   }
 
-  result = vkQueueSubmit(queue, 1, submit_info, fence);
-  if (result != VK_SUCCESS) {
-    ET_LOG(Error, "Vulkan queue submit failed, error %d", result);
+  const VkResult submit_result = repr.submit_to_queue(submit_info, fence);
+  if (submit_result != VK_SUCCESS && submit_result != VK_ERROR_DEVICE_LOST) {
+    ET_LOG(Error, "Vulkan queue submit failed, error %d", submit_result);
     vkDestroyFence(device, fence, nullptr);
-    return result;
+    return submit_result;
   }
 
+  // Even a submit reporting device loss may have put the upload in flight.
   result = vkWaitForFences(
       device, 1, &fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
-
+  ET_CHECK_MSG(
+      result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST,
+      "Cannot free VGF upload resources while fence completion is unknown (%d)",
+      static_cast<int>(result));
   vkDestroyFence(device, fence, nullptr);
-  return result;
+  return submit_result == VK_ERROR_DEVICE_LOST ? submit_result : result;
 }
 
 static void record_image_layout_transition(
@@ -820,6 +826,13 @@ bool VgfRepr::map_persistent_io_memory() {
   unmap_persistent_io_memory();
 
   for (auto& io : IOs) {
+    // Cache maintenance cannot infer coherency from missing metadata.
+    if (!io.memory_properties_known ||
+        (io.memory_property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+      ET_LOG(Error, "VGF IO has unknown or non-host-visible memory properties");
+      unmap_persistent_io_memory();
+      return false;
+    }
     if (io.memory == VK_NULL_HANDLE) {
       ET_LOG(Error, "Cannot persistently map null Vulkan IO memory");
       unmap_persistent_io_memory();
@@ -831,7 +844,8 @@ bool VgfRepr::map_persistent_io_memory() {
     // IO resources may alias the same VkDeviceMemory. Vulkan memory must not be
     // mapped more than once at the same time, so map each unique memory once
     // and share the returned pointer across aliased IO entries.
-    // Make sure that memory is HOST_VISIBLE and HOST_COHERENT.
+    // IO memory is HOST_VISIBLE. Boundary tensors may intentionally use
+    // non-coherent memory; execute() performs explicit cache maintenance.
     bool found_existing_mapping = false;
     auto mapped_memory_it = std::find_if(
         persistent_mapped_memories.begin(),
@@ -883,6 +897,157 @@ void VgfRepr::unmap_persistent_io_memory() {
   }
 }
 
+executorch::runtime::Error VgfRepr::get_owned_mapped_boundary_buffer(
+    bool input,
+    size_t argument_index,
+    VgfMappedBoundaryBuffer* buffer) const {
+  if (buffer == nullptr) {
+    return executorch::runtime::Error::InvalidArgument;
+  }
+  *buffer = {};
+
+  const auto& mapping = input ? model_input_io_index : model_output_io_index;
+  const size_t argument_count = input ? model_input_count : model_output_count;
+  if (argument_index >= argument_count || argument_index >= mapping.size()) {
+    return executorch::runtime::Error::InvalidArgument;
+  }
+
+  const int mapped_io_index = mapping[argument_index];
+  if (mapped_io_index < 0) {
+    return executorch::runtime::Error::NotFound;
+  }
+  const size_t io_index = static_cast<size_t>(mapped_io_index);
+  if (io_index >= IOs.size()) {
+    return executorch::runtime::Error::Internal;
+  }
+
+  const IO& io = IOs[io_index];
+  if (!io.owned_mapped_boundary_eligible || io.persistent_memory == nullptr ||
+      io.memory == VK_NULL_HANDLE || !io.memory_properties_known) {
+    return executorch::runtime::Error::NotSupported;
+  }
+  if (io.memory_allocation_size > std::numeric_limits<size_t>::max()) {
+    return executorch::runtime::Error::NotSupported;
+  }
+
+  *buffer = VgfMappedBoundaryBuffer{
+      .data = io.persistent_memory,
+      .logical_nbytes = io.allocation_size,
+      .capacity_nbytes = static_cast<size_t>(io.memory_allocation_size),
+      .host_coherent = (io.memory_property_flags &
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0,
+      .generation = 0,
+  };
+  return executorch::runtime::Error::Ok;
+}
+
+bool VgfRepr::is_owned_mapped_io_pointer(
+    size_t io_index,
+    const void* pointer,
+    size_t logical_nbytes) const {
+  if (io_index >= IOs.size()) {
+    return false;
+  }
+  const IO& io = IOs[io_index];
+  if (!io.owned_mapped_boundary_eligible || io.persistent_memory == nullptr) {
+    return false;
+  }
+  const VgfMappedBoundaryBuffer buffer{
+      .data = io.persistent_memory,
+      .logical_nbytes = io.allocation_size,
+      .capacity_nbytes = io.allocation_size,
+      .host_coherent = (io.memory_property_flags &
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0,
+      .generation = 0,
+  };
+  return vgf_owned_mapped_buffer_matches(buffer, pointer, logical_nbytes);
+}
+
+bool VgfRepr::flush_io_host_writes(size_t io_index) {
+  if (io_index >= IOs.size()) {
+    ET_LOG(Error, "Invalid VGF IO index %zu for host flush", io_index);
+    return false;
+  }
+  const IO& io = IOs[io_index];
+  if (!io.memory_properties_known) {
+    ET_LOG(
+        Error,
+        "VGF IO %zu has unknown memory properties; cannot flush",
+        io_index);
+    return false;
+  }
+  if ((io.memory_property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
+    return true;
+  }
+  if (io.memory == VK_NULL_HANDLE ||
+      (io.memory_property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+    ET_LOG(Error, "VGF IO %zu is not flushable host-visible memory", io_index);
+    return false;
+  }
+
+  // Each direct boundary allocation is isolated and mapped from offset zero.
+  // VK_WHOLE_SIZE avoids sub-range/nonCoherentAtomSize alignment hazards.
+  const VkMappedMemoryRange range{
+      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+      .pNext = nullptr,
+      .memory = io.memory,
+      .offset = 0,
+      .size = VK_WHOLE_SIZE,
+  };
+  const VkResult result = vkFlushMappedMemoryRanges(vk_device, 1, &range);
+  if (result != VK_SUCCESS) {
+    ET_LOG(
+        Error,
+        "Failed to flush non-coherent VGF IO %zu, error %d",
+        io_index,
+        result);
+    return false;
+  }
+  return true;
+}
+
+bool VgfRepr::invalidate_io_host_reads(size_t io_index) {
+  if (io_index >= IOs.size()) {
+    ET_LOG(Error, "Invalid VGF IO index %zu for host invalidate", io_index);
+    return false;
+  }
+  const IO& io = IOs[io_index];
+  if (!io.memory_properties_known) {
+    ET_LOG(
+        Error,
+        "VGF IO %zu has unknown memory properties; cannot invalidate",
+        io_index);
+    return false;
+  }
+  if ((io.memory_property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
+    return true;
+  }
+  if (io.memory == VK_NULL_HANDLE ||
+      (io.memory_property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+    ET_LOG(
+        Error, "VGF IO %zu is not invalidatable host-visible memory", io_index);
+    return false;
+  }
+
+  const VkMappedMemoryRange range{
+      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+      .pNext = nullptr,
+      .memory = io.memory,
+      .offset = 0,
+      .size = VK_WHOLE_SIZE,
+  };
+  const VkResult result = vkInvalidateMappedMemoryRanges(vk_device, 1, &range);
+  if (result != VK_SUCCESS) {
+    ET_LOG(
+        Error,
+        "Failed to invalidate non-coherent VGF IO %zu, error %d",
+        io_index,
+        result);
+    return false;
+  }
+  return true;
+}
+
 VkResult allocate_memory(
     VkPhysicalDevice physical,
     VkDevice device,
@@ -911,6 +1076,74 @@ VkResult allocate_memory(
     *memory_type_index_out = memory_index;
   }
   return result;
+}
+
+static VkMemoryPropertyFlags memory_type_property_flags(
+    VkPhysicalDevice physical,
+    uint32_t memory_type_index) {
+  VkPhysicalDeviceMemoryProperties properties{};
+  vkGetPhysicalDeviceMemoryProperties(physical, &properties);
+  if (memory_type_index >= properties.memoryTypeCount) {
+    return 0;
+  }
+  return properties.memoryTypes[memory_type_index].propertyFlags;
+}
+
+// Boundary tensors are already VGF-owned, so they do not need an external-host
+// compatible memory type. Prefer the historical coherent/device-local choice,
+// but when zero-copy is built allow any tensor-compatible HOST_VISIBLE type and
+// perform explicit flush/invalidate for non-coherent memory.
+static VkResult allocate_boundary_host_visible_memory(
+    VkPhysicalDevice physical,
+    VkDevice device,
+    const VkMemoryRequirements2& memory_requirements,
+    VkDeviceMemory* memory,
+    uint32_t* memory_type_index_out,
+    VkMemoryPropertyFlags* memory_property_flags_out) {
+  constexpr VkMemoryPropertyFlags candidates[] = {
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+          VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+  };
+
+  for (const VkMemoryPropertyFlags aims : candidates) {
+    uint32_t memory_index = 0;
+    if (!find_memory_index(
+            physical, memory_requirements, aims, &memory_index)) {
+      continue;
+    }
+
+    const VkMemoryAllocateInfo allocate_info{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = memory_requirements.memoryRequirements.size,
+        .memoryTypeIndex = memory_index,
+    };
+    const VkResult result =
+        vkAllocateMemory(device, &allocate_info, nullptr, memory);
+    if (result != VK_SUCCESS) {
+      return result;
+    }
+
+    if (memory_type_index_out != nullptr) {
+      *memory_type_index_out = memory_index;
+    }
+    if (memory_property_flags_out != nullptr) {
+      *memory_property_flags_out =
+          memory_type_property_flags(physical, memory_index);
+    }
+    return VK_SUCCESS;
+  }
+
+  ET_LOG(
+      Error,
+      "Failed to find tensor-compatible DEVICE_LOCAL|HOST_VISIBLE memory for "
+      "VGF boundary");
+  return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
 VkResult create_tensor_unbound(
@@ -1210,7 +1443,8 @@ VkResult allocate_buffer(
     VkDeviceSize size,
     VkBufferUsageFlags usage,
     VkBuffer* buffer,
-    VkDeviceMemory* memory) {
+    VkDeviceMemory* memory,
+    uint32_t* memory_type_index_out = nullptr) {
   VkBufferCreateInfo buffer_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .pNext = nullptr,
@@ -1264,6 +1498,9 @@ VkResult allocate_buffer(
     return result;
   }
 
+  if (memory_type_index_out != nullptr) {
+    *memory_type_index_out = memory_index;
+  }
   return VK_SUCCESS;
 }
 
@@ -1350,7 +1587,7 @@ static bool allocate_resource_sampler(
 VkResult transition_image_layout(
     VkDevice device,
     VkCommandPool command_pool,
-    VkQueue queue,
+    VgfRepr& repr,
     VkImage image,
     VkImageLayout old_layout,
     VkImageLayout new_layout) {
@@ -1448,7 +1685,7 @@ VkResult transition_image_layout(
 
   // creates a temporary one-time command buffer, submits it once, waits, and
   // frees it immediately.
-  result = submit_and_wait_with_fence(device, queue, &submit_info);
+  result = submit_and_wait_with_fence(device, repr, &submit_info);
 
   vkFreeCommandBuffers(device, command_pool, 1, &command_buffer);
   return result;
@@ -1662,17 +1899,22 @@ bool VgfRepr::process_vgf(
     }
   }
 
+  const int segment_count = sequence_decoder->modelSequenceTableSize();
+  if (segment_count <= 0) {
+    ET_LOG(Error, "Expected at least one segment");
+    return false;
+  }
+  if (!validate_vgf_cross_table_references(
+          *sequence_decoder, *resource_decoder, *constant_decoder)) {
+    return false;
+  }
+
   // Parse the sequences in the VGF (there can be multiple segments).
   // Do not even walk decoder metadata unless Debug logging is compiled in.
   if constexpr (vgf_debug_logging_enabled()) {
     VGF_PROFILE_SCOPE(event_tracer, "VGF_INIT_DEBUG_PRINT_SEQUENCE");
 
     debug_print_sequence(sequence_decoder);
-  }
-  const int segment_count = sequence_decoder->modelSequenceTableSize();
-  if (segment_count <= 0) {
-    ET_LOG(Error, "Expected at least one segment");
-    return false;
   }
 
   // Extract modules
@@ -1880,10 +2122,10 @@ bool VgfRepr::process_vgf(
       const auto format =
           vgflib::ToVkFormat(resource_decoder->getVkFormat(mrt));
       if (!is_tensor_like_descriptor_type(descriptor_type) ||
-          format != VK_FORMAT_R8_SINT) {
+          (format != VK_FORMAT_R8_SINT && format != VK_FORMAT_R32_SFLOAT)) {
         ET_LOG(
             Error,
-            "Mutable buffer %u must use a signed INT8 tensor-like resource",
+            "Mutable buffer %u must use an INT8 or FP32 tensor-like resource",
             id);
         return false;
       }
@@ -2284,6 +2526,11 @@ bool VgfRepr::process_vgf(
             }
             VkDeviceMemory tensor_memory = VK_NULL_HANDLE;
             bool owns_memory = true;
+            uint32_t tensor_memory_type_index = UINT32_MAX;
+            VkMemoryPropertyFlags tensor_memory_property_flags = 0;
+            bool tensor_memory_properties_known = false;
+            VkDeviceSize tensor_memory_allocation_size =
+                tensor_memory_requirements.memoryRequirements.size;
             auto* alias_backing = get_alias_backing();
             if (alias_backing != nullptr) {
               if (!prepare_alias_memory(
@@ -2294,17 +2541,44 @@ bool VgfRepr::process_vgf(
                 destroy_tensor(vk_device, VK_NULL_HANDLE, tensor);
                 return false;
               }
+              // The alias group owns the VkDeviceMemory and selected its type.
+              // The current IO must use that same type for cache maintenance.
+              tensor_memory_type_index = alias_backing->memory_type_index;
+              tensor_memory_allocation_size = alias_backing->allocation_size;
+              tensor_memory_property_flags = memory_type_property_flags(
+                  vk_physical, tensor_memory_type_index);
+              tensor_memory_properties_known =
+                  tensor_memory_type_index != UINT32_MAX &&
+                  (tensor_memory_property_flags &
+                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             } else {
-              const VkMemoryPropertyFlags aims =
-                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
-                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-              result = allocate_memory(
-                  vk_physical,
-                  vk_device,
-                  tensor_memory_requirements,
-                  aims,
-                  &tensor_memory);
+              if (vgf_zero_copy_io_build_enabled()) {
+                result = allocate_boundary_host_visible_memory(
+                    vk_physical,
+                    vk_device,
+                    tensor_memory_requirements,
+                    &tensor_memory,
+                    &tensor_memory_type_index,
+                    &tensor_memory_property_flags);
+              } else {
+                // Preserve the historical allocation contract when the
+                // optimization is not compiled in.
+                const VkMemoryPropertyFlags aims =
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                result = allocate_memory(
+                    vk_physical,
+                    vk_device,
+                    tensor_memory_requirements,
+                    aims,
+                    &tensor_memory,
+                    &tensor_memory_type_index);
+                if (result == VK_SUCCESS) {
+                  tensor_memory_property_flags = memory_type_property_flags(
+                      vk_physical, tensor_memory_type_index);
+                }
+              }
               if (result != VK_SUCCESS) {
                 destroy_tensor(vk_device, VK_NULL_HANDLE, tensor);
                 ET_LOG(
@@ -2313,6 +2587,20 @@ bool VgfRepr::process_vgf(
                     i);
                 return false;
               }
+              tensor_memory_properties_known =
+                  tensor_memory_type_index != UINT32_MAX &&
+                  (tensor_memory_property_flags &
+                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+              ET_LOG(
+                  Debug,
+                  "VGF boundary tensor resource=%d memory_type=%u flags=0x%x "
+                  "coherent=%d",
+                  i,
+                  tensor_memory_type_index,
+                  static_cast<unsigned int>(tensor_memory_property_flags),
+                  static_cast<int>(
+                      (tensor_memory_property_flags &
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0));
             }
             result = bind_tensor_memory_and_create_view(
                 vk_device,
@@ -2348,6 +2636,21 @@ bool VgfRepr::process_vgf(
                    owns_memory,
                    true,
                    is_in});
+
+            // Only isolated tensor allocations are exposed for direct
+            // Method-boundary binding. Alias/image-backed resources keep
+            // the existing import/copy behavior.
+            IO& boundary_io = IOs.back();
+            boundary_io.memory_allocation_size = tensor_memory_allocation_size;
+            boundary_io.memory_type_index = tensor_memory_type_index;
+            boundary_io.memory_property_flags = tensor_memory_property_flags;
+            boundary_io.memory_properties_known =
+                tensor_memory_properties_known;
+            boundary_io.owned_mapped_boundary_eligible = owns_memory &&
+                !uses_alias_group && !image_aliasing &&
+                tensor_memory_properties_known &&
+                (tensor_memory_property_flags &
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
 
             auto zero_copy_metadata = make_vgf_zero_copy_io_metadata(
                 /*is_model_boundary_resource=*/true,
@@ -2399,6 +2702,9 @@ bool VgfRepr::process_vgf(
             }
             VkDeviceMemory buffer_memory = VK_NULL_HANDLE;
             bool owns_memory = true;
+            uint32_t buffer_memory_type_index = UINT32_MAX;
+            VkDeviceSize buffer_memory_allocation_size =
+                buffer_memory_requirements.memoryRequirements.size;
             auto* alias_backing = get_alias_backing();
             if (alias_backing != nullptr) {
               if (!prepare_alias_memory(
@@ -2409,6 +2715,8 @@ bool VgfRepr::process_vgf(
                 destroy_buffer(vk_device, buffer);
                 return false;
               }
+              buffer_memory_type_index = alias_backing->memory_type_index;
+              buffer_memory_allocation_size = alias_backing->allocation_size;
             } else {
               const VkMemoryPropertyFlags aims =
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
@@ -2419,7 +2727,8 @@ bool VgfRepr::process_vgf(
                   vk_device,
                   buffer_memory_requirements,
                   aims,
-                  &buffer_memory);
+                  &buffer_memory,
+                  &buffer_memory_type_index);
               if (result != VK_SUCCESS) {
                 destroy_buffer(vk_device, buffer);
                 ET_LOG(
@@ -2459,6 +2768,17 @@ bool VgfRepr::process_vgf(
                    owns_memory,
                    true,
                    is_in});
+            IO& boundary_buffer_io = IOs.back();
+            boundary_buffer_io.memory_allocation_size =
+                buffer_memory_allocation_size;
+            boundary_buffer_io.memory_type_index = buffer_memory_type_index;
+            boundary_buffer_io.memory_property_flags =
+                memory_type_property_flags(
+                    vk_physical, buffer_memory_type_index);
+            boundary_buffer_io.memory_properties_known =
+                buffer_memory_type_index != UINT32_MAX &&
+                (boundary_buffer_io.memory_property_flags &
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             zero_copy_io_metadata.push_back(make_vgf_zero_copy_io_metadata(
                 /*is_model_boundary_resource=*/true,
                 is_in,
@@ -2585,7 +2905,7 @@ bool VgfRepr::process_vgf(
               result = transition_image_layout(
                   vk_device,
                   vk_command_pool,
-                  vk_queue,
+                  *this,
                   image,
                   VK_IMAGE_LAYOUT_UNDEFINED,
                   initial_layout);
@@ -2644,6 +2964,7 @@ bool VgfRepr::process_vgf(
             }
             VkBuffer staging_buffer = VK_NULL_HANDLE;
             VkDeviceMemory staging_memory = VK_NULL_HANDLE;
+            uint32_t staging_memory_type_index = UINT32_MAX;
             result = allocate_buffer(
                 vk_physical,
                 vk_device,
@@ -2651,7 +2972,8 @@ bool VgfRepr::process_vgf(
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                     VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                 &staging_buffer,
-                &staging_memory);
+                &staging_memory,
+                &staging_memory_type_index);
             if (result != VK_SUCCESS) {
               ET_LOG(
                   Error,
@@ -2685,6 +3007,14 @@ bool VgfRepr::process_vgf(
                    true,
                    owns_image_memory,
                    is_in});
+            IO& staging_io = IOs.back();
+            staging_io.memory_type_index = staging_memory_type_index;
+            staging_io.memory_property_flags = memory_type_property_flags(
+                vk_physical, staging_memory_type_index);
+            staging_io.memory_properties_known =
+                staging_memory_type_index != UINT32_MAX &&
+                (staging_io.memory_property_flags &
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
             zero_copy_io_metadata.push_back(make_vgf_zero_copy_io_metadata(
                 /*is_model_boundary_resource=*/true,
                 is_in,
@@ -3018,7 +3348,7 @@ bool VgfRepr::process_vgf(
               result = transition_image_layout(
                   vk_device,
                   vk_command_pool,
-                  vk_queue,
+                  *this,
                   image,
                   VK_IMAGE_LAYOUT_UNDEFINED,
                   initial_layout);
@@ -3225,10 +3555,6 @@ bool VgfRepr::process_vgf(
       vector<VkDataGraphPipelineConstantARM> constants;
       auto constant_indexes =
           sequence_decoder->getSegmentConstantIndexes(segment_id);
-      if (!segment.use_data_graph_pipeline && !constant_indexes.empty()) {
-        ET_LOG(Error, "Constants are not supported with compute segments");
-        return false;
-      }
       if (segment.use_data_graph_pipeline) {
         for (uint32_t i : constant_indexes) {
           auto mrt_i = constant_decoder->getConstantMrtIndex(i);
@@ -4395,6 +4721,46 @@ bool VgfRepr::is_import_active(size_t io_index) const {
       zero_copy_binding_states_[io_index].import_active;
 }
 
+VkResult VgfRepr::wait_for_pending_execute() {
+  if (!execute_submission_pending_) {
+    return VK_SUCCESS;
+  }
+  ET_CHECK_MSG(vk_execute_fence != VK_NULL_HANDLE, "Missing pending VGF fence");
+  const VkResult result = vkWaitForFences(
+      vk_device,
+      1,
+      &vk_execute_fence,
+      VK_TRUE,
+      std::numeric_limits<uint64_t>::max());
+  if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
+    execute_submission_pending_ = false;
+  }
+  return result;
+}
+
+VkResult VgfRepr::wait_for_completion_locked() {
+  if (vk_device == VK_NULL_HANDLE) {
+    return VK_SUCCESS;
+  }
+  const VkResult result = uses_shared_device() ? wait_for_pending_execute()
+                                               : vkDeviceWaitIdle(vk_device);
+  ET_CHECK_MSG(
+      result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST,
+      "Cannot release VGF resources while GPU completion is unknown (%d)",
+      static_cast<int>(result));
+  execute_submission_pending_ = false;
+  return result;
+}
+
+void VgfRepr::invalidate_on_device_loss(VkResult result) {
+  if (result == VK_ERROR_DEVICE_LOST) {
+    if (execute_submission_pending_) {
+      wait_for_completion_locked();
+    }
+    invalidate_execution_state();
+  }
+}
+
 bool VgfRepr::release_execution_zero_copy_imports() {
   bool has_imported_slot = false;
   for (size_t io_index = 0; io_index < zero_copy_import_manager_.slot_count();
@@ -4414,7 +4780,7 @@ bool VgfRepr::release_execution_zero_copy_imports() {
   // reference imported EValue storage. execute_vgf() normally waits on its
   // fence, but a failed wait can leave a submission outstanding.
   if (execute_submission_pending_) {
-    const VkResult wait_result = vkQueueWaitIdle(vk_queue);
+    const VkResult wait_result = wait_for_completion_locked();
 
     // Device loss is terminal for this representation, but Vulkan permits its
     // child objects to be destroyed. free_vgf() synchronously ends every
@@ -4427,17 +4793,6 @@ bool VgfRepr::release_execution_zero_copy_imports() {
       invalidate_execution_state();
       return false;
     }
-
-    // Any other failure leaves completion unknown. There is no safe way to
-    // return control while Vulkan may still reference caller-owned memory, so
-    // use a fail-stop path rather than leaking the lifetime obligation across
-    // BackendInterface::execute().
-    ET_CHECK_MSG(
-        wait_result == VK_SUCCESS,
-        "Cannot establish VGF queue completion while caller-owned zero-copy "
-        "memory is imported (vkQueueWaitIdle=%d)",
-        static_cast<int>(wait_result));
-    execute_submission_pending_ = false;
   }
 
   // From this point no submitted work can reference the imported resources.
@@ -4528,6 +4883,7 @@ bool VgfRepr::flush_boundary_bindings(
           Error,
           "Failed to query VGF execute fence before binding refresh, error %d",
           fence_status);
+      invalidate_on_device_loss(fence_status);
       return false;
     }
 
@@ -4922,6 +5278,30 @@ bool VgfRepr::record_execute_command_buffer(VkCommandBuffer command_buffer) {
   return true;
 }
 
+// VGF_FUSED_MAIN_BEGIN (opt-in real producer/consumer commands)
+namespace {
+thread_local VgfFusedCommandStreamRequest* active_vgf_fused_stream = nullptr;
+} // namespace
+
+// cppcheck-suppress unusedFunction
+bool vgf_try_register_fused_command_stream(
+    VgfFusedCommandStreamRequest* request) noexcept {
+  if (request == nullptr || active_vgf_fused_stream != nullptr ||
+      request->attempted || request->submitted || request->completed) {
+    return false;
+  }
+  active_vgf_fused_stream = request;
+  return true;
+}
+
+// cppcheck-suppress unusedFunction
+void vgf_unregister_fused_command_stream(
+    const VgfFusedCommandStreamRequest* request) noexcept {
+  if (active_vgf_fused_stream == request) {
+    active_vgf_fused_stream = nullptr;
+  }
+}
+
 bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
   if (!execution_valid_) {
     ET_LOG(
@@ -4937,14 +5317,84 @@ bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
     return false;
   }
 
+  // Optional application command stream. The callback sees this VGF
+  // representation's actual VkDevice and family so it can record its own
+  // commands even when the generic shared-Vulkan-context bridge is absent.
+  // It is called under VGFBackend's mutex, and MUST NOT re-enter ExecuTorch.
+  VgfFusedCommandStreamRequest* fused = active_vgf_fused_stream;
+  std::array<VkCommandBuffer, 3> fused_commands{};
+  if (fused != nullptr) {
+    if (fused->attempted || fused->submitted || fused->completed ||
+        (fused->expected_device != VK_NULL_HANDLE &&
+         fused->expected_device != vk_device) ||
+        (fused->expected_queue_family_index != UINT32_MAX &&
+         fused->expected_queue_family_index != vk_queue_family_index) ||
+        (fused->prepare == nullptr &&
+         (fused->expected_device == VK_NULL_HANDLE ||
+          fused->expected_queue_family_index == UINT32_MAX))) {
+      ET_LOG(Error, "Invalid or reused VGF fused command-stream request");
+      return false;
+    }
+    // Fail closed even if the main-branch queue picker has moved into another
+    // translation unit and could not be changed by the installer.
+    // This check is active only when the strict graphics queue mode is set.
+    const char* graphics_required =
+        std::getenv("EXECUTORCH_VGF_FUSED_REQUIRE_GRAPHICS_QUEUE");
+    if (graphics_required != nullptr && graphics_required[0] == '1' &&
+        graphics_required[1] == '\0') {
+      uint32_t family_count = 0;
+      vkGetPhysicalDeviceQueueFamilyProperties(
+          vk_physical, &family_count, nullptr);
+      if (vk_queue_family_index >= family_count) {
+        ET_LOG(Error, "Invalid VGF fused graphics queue family index");
+        return false;
+      }
+      std::vector<VkQueueFamilyProperties> families(family_count);
+      vkGetPhysicalDeviceQueueFamilyProperties(
+          vk_physical, &family_count, families.data());
+      constexpr VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT |
+          VK_QUEUE_COMPUTE_BIT | VK_QUEUE_DATA_GRAPH_BIT_ARM;
+      if ((families[vk_queue_family_index].queueFlags & required) != required) {
+        ET_LOG(
+            Error,
+            "VGF fused stream needs graphics+compute+data graph queue; "
+            "selected family %u cannot run the requested commands",
+            vk_queue_family_index);
+        return false;
+      }
+    }
+    fused->attempted = true;
+    if (fused->prepare != nullptr) {
+      const VgfFusedDeviceContext context{
+          vk_physical, vk_device, vk_queue_family_index};
+      if (!fused->prepare(
+              fused->user_data, context, &fused->producer, &fused->consumer)) {
+        ET_LOG(Error, "VGF fused command recording callback failed");
+        return false;
+      }
+    }
+    if (fused->producer == VK_NULL_HANDLE ||
+        fused->consumer == VK_NULL_HANDLE ||
+        fused->producer == fused->consumer ||
+        fused->producer == vk_execute_cmd ||
+        fused->consumer == vk_execute_cmd) {
+      ET_LOG(Error, "VGF fused stream requires two distinct primary commands");
+      return false;
+    }
+    // The caller guarantees both commands were recorded on vk_device for
+    // vk_queue_family_index, and supplies Vulkan memory/layout barriers.
+    fused_commands = {fused->producer, vk_execute_cmd, fused->consumer};
+  }
+
   VkSubmitInfo submit{
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .pNext = nullptr,
       .waitSemaphoreCount = 0,
       .pWaitSemaphores = nullptr,
       .pWaitDstStageMask = nullptr,
-      .commandBufferCount = 1,
-      .pCommandBuffers = &vk_execute_cmd,
+      .commandBufferCount = fused != nullptr ? 3u : 1u,
+      .pCommandBuffers =
+          fused != nullptr ? fused_commands.data() : &vk_execute_cmd,
       .signalSemaphoreCount = 0,
       .pSignalSemaphores = nullptr,
   };
@@ -4962,32 +5412,37 @@ bool VgfRepr::execute_vgf(executorch::runtime::EventTracer* event_tracer) {
     result = vkResetFences(vk_device, 1, &vk_execute_fence);
     if (result != VK_SUCCESS) {
       ET_LOG(Error, "VGF/VkFence reset failed, error %d", result);
+      invalidate_on_device_loss(result);
       return false;
     }
 
     // Submit + fence wait only; reset is above.
     VGF_STATS_TIME(submit_wait_ns);
-    result = vkQueueSubmit(vk_queue, 1, &submit, vk_execute_fence);
+    result = submit_to_queue(&submit, vk_execute_fence);
+    // A submit reporting device loss still counts as pending for lifetimes.
+    execute_submission_pending_ =
+        result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST;
+    if (fused != nullptr) {
+      fused->submit_result = result;
+      fused->submitted = result == VK_SUCCESS;
+    }
     if (result != VK_SUCCESS) {
-      ET_LOG(Error, "VGF/VkFence wait failed, error %d", result);
+      ET_LOG(Error, "VGF queue submit failed, error %d", result);
+      invalidate_on_device_loss(result);
       return false;
     }
-    execute_submission_pending_ = true;
 
-    result = vkWaitForFences(
-        vk_device,
-        1,
-        &vk_execute_fence,
-        VK_TRUE,
-        std::numeric_limits<uint64_t>::max());
-    if (result == VK_SUCCESS) {
-      execute_submission_pending_ = false;
+    result = wait_for_pending_execute();
+    if (fused != nullptr) {
+      fused->wait_result = result;
+      fused->completed = result == VK_SUCCESS;
     }
   }
 
   if (result != VK_SUCCESS) {
     ET_LOG(
         Error, "VGF/VkCommandBuffer command submission or fence wait failed");
+    invalidate_on_device_loss(result);
     return false;
   }
 
@@ -5056,6 +5511,16 @@ void VgfRepr::invalidate_execution_state() {
   // execute is allowed to observe or reuse this torn-down representation.
   execution_valid_ = false;
   free_vgf();
+}
+
+VgfRepr::~VgfRepr() {
+  wait_for_completion_locked();
+  free_vgf();
+  if (vk_pipeline_cache != VK_NULL_HANDLE) {
+    // This cache is private to the representation.
+    vkDestroyPipelineCache(vk_device, vk_pipeline_cache, nullptr);
+    vk_pipeline_cache = VK_NULL_HANDLE;
+  }
 }
 
 void VgfRepr::free_vgf() {

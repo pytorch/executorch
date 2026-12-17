@@ -8,13 +8,16 @@
 
 Input projections remain unfused until loading so mixed-precision GGUF,
 prequantized safetensors, MLX-affine, and consolidated BF16 inputs share the
-same backend-packing path.
+same backend-packing path; only fused CUDA NVFP4 groups are packed during
+fusion.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import warnings
 
 import torch
 
@@ -324,6 +327,22 @@ _FUSION_GROUPS: dict[str, dict[str, list[str]]] = {
 }
 
 
+def _fuse_cuda_nvfp4(shards: list):
+    """Fuse NVFP4 shards as a ``CudaNVFP4Tensor`` (per-row global scales where
+    the shards differ); None when no shard is NVFP4."""
+    from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    nvfp4 = [isinstance(w, ExportableNVFP4Tensor) for w in shards]
+    if not any(nvfp4):
+        return None
+    if not all(nvfp4):
+        raise ValueError("CUDA NVFP4 fusion requires every shard to be NVFP4")
+    return CudaNVFP4Tensor.fuse_along_output(
+        [CudaNVFP4Tensor.from_exportable(w) for w in shards]
+    )
+
+
 def _fuse_state_dict(
     atomic_sd: dict, backend: str, n_layers: int
 ) -> tuple[dict, set[str]]:
@@ -331,8 +350,9 @@ def _fuse_state_dict(
 
     Returns a state dict keyed by the fused model's FQNs, plus the group templates
     that fused successfully. Fused entries use ``fuse_along_output``
-    (subclass-aware output-channel concat). A group stays atomic across every
-    layer if any layer contains incompatible quantization types.
+    (subclass-aware output-channel concat), except CUDA NVFP4 shards, which
+    are packed here (``_fuse_cuda_nvfp4``). A group stays atomic across
+    every layer if any layer contains incompatible quantization types.
     """
     from executorch.extension.llm.export.quant import fuse_along_output
 
@@ -351,8 +371,10 @@ def _fuse_state_dict(
                     group_sd[fused_fqn] = atomic_sd[fused_fqn]
                     group_consumed.add(fused_fqn)
                     continue
-                group_sd[fused_fqn] = fuse_along_output(
-                    [atomic_sd[f] for f in shard_fqns]
+                shards = [atomic_sd[f] for f in shard_fqns]
+                fused = _fuse_cuda_nvfp4(shards) if backend == "cuda" else None
+                group_sd[fused_fqn] = (
+                    fuse_along_output(shards) if fused is None else fused
                 )
                 group_consumed.update(shard_fqns)
         except ValueError as exc:
@@ -484,7 +506,8 @@ def _finalize(
     with torch.device("meta"):
         model = MuseGlimmerModel(config)
 
-    # Weights are already in portable form; assign directly (convert=identity).
+    # Weights are already in portable form, or CUDA NVFP4 tensors for fused
+    # groups; assign directly (convert=identity).
     assign_state_dict(model, fused_sd, convert=identity)
 
     if backend == "cuda":
@@ -493,7 +516,8 @@ def _finalize(
         )
 
         print("Converting quantized tensors for CUDA...")
-        convert_quantized_tensors_for_cuda(model)
+        # NVFP4 activations, as the fused groups' from_exportable gives them.
+        convert_quantized_tensors_for_cuda(model, nvfp4_act_dtype="nvfp4")
 
     # The off-graph MLX export replaces attention before materialization, so
     # the original meta KV buffers must not allocate their full context here.
@@ -702,6 +726,17 @@ def _mlx_native_context(mlx_dir: str) -> int:
     return value
 
 
+def _warn_context_override(
+    max_seq_len: int, declared, source: str, stacklevel: int
+) -> None:
+    if declared is not None and declared != max_seq_len:
+        warnings.warn(
+            f"using max_seq_len={max_seq_len} instead of the context {declared} "
+            f"that {source} declares",
+            stacklevel=stacklevel + 1,
+        )
+
+
 # Public entry points: max_seq_len=None requires checkpoint-native context.
 
 
@@ -718,6 +753,12 @@ def load_gguf_model(
     _validate_backend(backend)
     from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
 
+    if config is None and max_seq_len is not None:
+        try:
+            declared = _gguf_native_context(gguf_path)
+        except ValueError:
+            declared = None
+        _warn_context_override(max_seq_len, declared, gguf_path, stacklevel=2)
     if config is None:
         config = MuseGlimmerConfig(
             max_seq_len=(
@@ -738,6 +779,22 @@ def load_gguf_model(
     )
 
 
+def _prequantized_config(directory, max_seq_len):
+    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
+
+    params = os.path.join(directory, "params.json")
+    config = MuseGlimmerConfig.from_json(
+        params, require_native_context=max_seq_len is None
+    )
+    if max_seq_len is not None:
+        with open(params) as f:
+            declared = json.load(f).get("max_seq_len")
+        # Points at the caller of the public loader.
+        _warn_context_override(max_seq_len, declared, params, stacklevel=3)
+        config.max_seq_len = max_seq_len
+    return config
+
+
 def load_prequantized_model(
     prequantized_dir: str,
     max_seq_len: int | None = 16384,
@@ -748,15 +805,14 @@ def load_prequantized_model(
 ) -> tuple:
     """Load an atomic quantized safetensors checkpoint, packed for ``backend``."""
     _validate_backend(backend)
-    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
-
-    config = MuseGlimmerConfig.from_json(
-        os.path.join(prequantized_dir, "params.json"),
-        require_native_context=max_seq_len is None,
-    )
-    if max_seq_len is not None:
-        config.max_seq_len = max_seq_len
+    config = _prequantized_config(prequantized_dir, max_seq_len)
     safetensors_path = os.path.join(prequantized_dir, "model.safetensors")
+    if not os.path.isfile(safetensors_path) and os.path.isfile(
+        os.path.join(prequantized_dir, "model.pt")
+    ):
+        raise FileNotFoundError(
+            "--prequantized expects model.safetensors; use --torchao for model.pt"
+        )
     print(f"Loading quantized checkpoint from {safetensors_path}...")
     atomic_sd = _atomic_sd_from_safetensors(safetensors_path, activation_dtype)
     return (
@@ -769,6 +825,76 @@ def load_prequantized_model(
         ),
         config,
     )
+
+
+def load_torchao_model(
+    checkpoint_dir: str,
+    max_seq_len: int | None = None,
+    activation_dtype: torch.dtype = torch.bfloat16,
+    *,
+    backend: str | None = None,
+    defer_runtime_buffers: bool = False,
+) -> tuple:
+    """Load model.pt and params.json produced by the Muse Glimmer PTQ converter.
+
+    8da4w checkpoints load as written. NVFP4 checkpoints require
+    ``backend="cuda"`` and take the quantized-checkpoint tail: the CUDA
+    projection groups are fused and every weight is packed for the backend.
+    """
+    if activation_dtype != torch.bfloat16:
+        raise ValueError("PTQ checkpoints require BF16 activations")
+    from executorch.examples.models.muse_glimmer.model.model import (
+        materialize_runtime_buffers,
+        MuseGlimmerModel,
+    )
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+        Int4WeightInt8ActTensor,
+    )
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    config = _prequantized_config(checkpoint_dir, max_seq_len)
+    pt_path = os.path.join(checkpoint_dir, "model.pt")
+    # Already in the decoder's native layout; never re-quantize these weights.
+    with torch.serialization.safe_globals(
+        [Int4WeightInt8ActTensor, ExportableNVFP4Tensor]
+    ):
+        state = torch.load(pt_path, map_location="cpu", weights_only=True, mmap=True)
+    if not isinstance(state, dict):
+        raise ValueError("Expected a tensor-subclass state dict in model.pt")
+    with torch.device("meta"):
+        model = MuseGlimmerModel(config)
+    keys = [
+        f"{name}.weight"
+        for name, module in model.named_modules()
+        if isinstance(module, (torch.nn.Linear, torch.nn.Embedding))
+    ]
+    weight_type = type(state.get(keys[0]))
+    for key in keys:
+        if type(state.get(key)) is not weight_type or weight_type not in (
+            Int4WeightInt8ActTensor,
+            ExportableNVFP4Tensor,
+        ):
+            raise ValueError(
+                f"Expected an 8da4w or NVFP4 tensor-subclass weight for {key}, "
+                "the same for every linear and embedding"
+            )
+    if weight_type is ExportableNVFP4Tensor:
+        if backend != "cuda":
+            raise ValueError("NVFP4 PTQ checkpoints require the CUDA backend")
+        return (
+            _finalize(
+                state,
+                backend,
+                config,
+                activation_dtype,
+                defer_runtime_buffers=defer_runtime_buffers,
+            ),
+            config,
+        )
+    model.load_state_dict(state, strict=True, assign=True)
+    if not defer_runtime_buffers:
+        materialize_runtime_buffers(model, dtype=activation_dtype)
+    return model.eval(), config
 
 
 def load_and_quantize(

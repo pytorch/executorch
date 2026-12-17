@@ -10,6 +10,7 @@ import torch
 from executorch.backends.arm._passes import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node
 from executorch.backends.arm._passes.quant_args import QuantArgs
+from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
 from executorch.backends.transforms.utils import create_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -35,12 +36,11 @@ class LowerInt16RsqrtPass(ArmPass):
     _RSQRT = exir_ops.edge.aten.rsqrt.default
     _CAST = exir_ops.backend.tosa.CAST.default
     _CLZ = exir_ops.backend.tosa.CLZ.default
-    _MAXIMUM = exir_ops.backend.tosa.MAXIMUM.default
+    _CLAMP = exir_ops.backend.tosa.CLAMP.default
     _ADD = exir_ops.backend.tosa.ADD.default
     _MUL = exir_ops.backend.tosa.MUL.default
     _LOGICAL_LEFT_SHIFT = exir_ops.backend.tosa.LOGICAL_LEFT_SHIFT.default
     _TABLE = exir_ops.backend.tosa.TABLE.default
-    _RESCALE = exir_ops.backend.tosa.RESCALE.default
 
     def __init__(
         self,
@@ -168,12 +168,6 @@ class LowerInt16RsqrtPass(ArmPass):
                 math.sqrt(input_qargs.get_scale_per_tensor())
                 * output_qargs.get_scale_per_tensor()
             )
-            one_i32 = self._create_scalar_constant(
-                graph, insert_pos, node.name, "one_i32", 1, torch.int32
-            )
-            zero_i32 = self._create_scalar_constant(
-                graph, insert_pos, node.name, "zero_i32", 0, torch.int32
-            )
             qmax_output_i32 = self._create_scalar_constant(
                 graph,
                 insert_pos,
@@ -212,22 +206,28 @@ class LowerInt16RsqrtPass(ArmPass):
             )
 
             with graph.inserting_before(node):
-                x_i32 = create_node(
+                x_nonneg_i16 = create_node(
                     graph,
-                    self._CAST,
-                    args=(node.args[0], torch.int32),
+                    self._CLAMP,
+                    args=(node.args[0], 0, input_qargs.qmax),
                     from_node=node,
                 )
                 x_nonneg = create_node(
                     graph,
-                    self._MAXIMUM,
-                    args=(x_i32, zero_i32),
+                    self._CAST,
+                    args=(x_nonneg_i16, torch.int32),
+                    from_node=node,
+                )
+                x_pos_i16 = create_node(
+                    graph,
+                    self._CLAMP,
+                    args=(node.args[0], 1, input_qargs.qmax),
                     from_node=node,
                 )
                 x_pos = create_node(
                     graph,
-                    self._MAXIMUM,
-                    args=(x_nonneg, one_i32),
+                    self._CAST,
+                    args=(x_pos_i16, torch.int32),
                     from_node=node,
                 )
                 # Normalize each positive input into the stable [8192, 32767]
@@ -288,9 +288,9 @@ class LowerInt16RsqrtPass(ArmPass):
                     args=(table, half_shift),
                     from_node=node,
                 )
-                output_node = create_node(
+                shifted.meta["val"] = node.meta["val"].to(dtype=torch.int32)
+                output_node = create_rescale_node(
                     graph,
-                    self._RESCALE,
                     args=(
                         shifted,
                         output_qargs.dtype,
@@ -335,13 +335,13 @@ class LowerInt16RsqrtPass(ArmPass):
                 saturated_zero = create_node(
                     graph,
                     self._MUL,
-                    args=(qmax_output_i32, zero_mask),
+                    args=(qmax_output_i32, zero_mask, 0),
                     from_node=node,
                 )
                 masked_output = create_node(
                     graph,
                     self._MUL,
-                    args=(output_i32, nonzero_mask),
+                    args=(output_i32, nonzero_mask, 0),
                     from_node=node,
                 )
                 output_node = create_node(

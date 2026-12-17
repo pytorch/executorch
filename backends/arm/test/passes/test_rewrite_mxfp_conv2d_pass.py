@@ -3,18 +3,20 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import operator
-
 import executorch.backends.arm.tosa.dialect  # noqa: F401
+import pytest
 import torch
 from executorch.backends.arm._passes.rewrite_mxfp_conv2d import RewriteMXFPConv2dPass
 from executorch.backends.arm.ao_ext import MXFPOpConfig, to_mxfp
 from executorch.backends.arm.ao_ext.mxfp import mxfp_dtype_to_str
-from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
+from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
+from executorch.backends.arm.tosa.partitioner import TOSAPartitioner
 from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
 )
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor, TosaMxType
+from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch.export import export
 from torchao.prototype.mx_formats.mx_tensor import DTYPE_FP6_E2M3
@@ -68,19 +70,17 @@ def _rewrite_conv2d_module(
         (torch.randn(1, 32, 10, 12, dtype=model_dtype),),
         strict=False,
     )
-    tosa_spec = TosaSpecification.create_from_string("TOSA-1.1+FP+mxfp")
+    tosa_spec = TosaSpecification.create_from_string(
+        "TOSA-1.1+FP+bf16+mx_common+mx_fp8e4m3fn+mx_fp4e2m1fn+mx_fp6e2m3fn"
+    )
 
     with TosaLoweringContext(tosa_spec):
         graph_module = (
             RewriteMXFPConv2dPass(exported).call(exported.graph_module).graph_module
         )
 
-    cast_nodes = _nodes_from_target(
-        graph_module, exir_ops.backend.tosa.CAST_TO_BLOCK_SCALED.default
-    )
-    conv_nodes = _nodes_from_target(
-        graph_module, exir_ops.backend.tosa.CONV2D_BLOCK_SCALED.default
-    )
+    cast_nodes = _nodes_from_target(graph_module, exir_ops.backend.tosa.CAST.default)
+    conv_nodes = _nodes_from_target(graph_module, exir_ops.backend.tosa.CONV2D.default)
     return graph_module, cast_nodes, conv_nodes
 
 
@@ -92,13 +92,15 @@ def test_rewrite_mxfp_conv2d_replaces_custom_op() -> None:
     assert len(cast_nodes) == 1
     assert len(conv_nodes) == 1
     assert exir_ops.edge.aten.permute_copy.default in targets
-    assert operator.getitem in targets
 
-    cast_node = cast_nodes[0]
-    assert tuple(cast_node.meta["val"][0].shape) == (1, 10, 12, 32)
-    assert tuple(cast_node.meta["val"][1].shape) == (1, 10, 12, 1)
+    cast_value = cast_nodes[0].meta["val"]
+    assert isinstance(cast_value, TosaMxTensor)
+    assert cast_value.shape == (1, 10, 12, 32)
+    assert cast_value.scales.shape == (1, 10, 12, 1)
 
     conv_node = conv_nodes[0]
+    assert conv_node.args[3] == [1, 0, 1, 0]
+    assert conv_node.args[4] == [2, 2]
     assert tuple(conv_node.meta["val"].shape) == (1, 5, 6, 8)
 
 
@@ -131,65 +133,73 @@ def test_rewrite_mxfp_conv2d_preserves_inferred_bfloat16_output_cast() -> None:
     assert output_node.meta["val"][0].dtype == torch.bfloat16
 
 
-def test_rewrite_mxfp4_conv2d_marks_payloads() -> None:
-    model = _Conv2dModule(bias=True).eval()
+@pytest.mark.parametrize("dtype", [torch.float4_e2m1fn_x2, DTYPE_FP6_E2M3])
+def test_rewrite_mxfp_conv2d_preserves_payload_format(dtype) -> None:
+    _, (cast_node,), (conv_node,) = _rewrite_conv2d_module(
+        MXFPOpConfig(weight_dtype=dtype)
+    )
+    mx_type = TosaMxType.from_payload_format(mxfp_dtype_to_str(dtype))
+    weight_node = conv_node.args[1]
+    assert isinstance(weight_node, torch.fx.Node)
+    assert cast_node.meta["val"].mx_type == mx_type
+    assert weight_node.meta["val"].mx_type == mx_type
+
+
+@pytest.mark.parametrize("bias_dtype", [None, torch.float32, torch.bfloat16])
+def test_composite_conv2d_preserves_weight_components(bias_dtype):
+    model = _Conv2dModule(bias=bias_dtype is not None).eval()
     to_mxfp(
         model,
-        MXFPOpConfig(weight_dtype=torch.float4_e2m1fn_x2),
-        filter_fn=_is_conv2d,
+        MXFPOpConfig(
+            weight_dtype=torch.float4_e2m1fn_x2,
+        ),
     )
-    exported = export(model, (torch.randn(1, 32, 10, 12),), strict=False)
-    tosa_spec = TosaSpecification.create_from_string("TOSA-1.1+FP+mxfp")
-
-    with TosaLoweringContext(tosa_spec):
-        graph_module = (
-            RewriteMXFPConv2dPass(exported).call(exported.graph_module).graph_module
+    if bias_dtype is not None:
+        model.conv.bias = torch.nn.Parameter(
+            model.conv.bias.to(bias_dtype), requires_grad=False
         )
+    payload = model.conv.weight_qdata.clone()
+    scales = model.conv.weight_scale.view(torch.uint8).clone()
+    ep = export(model, (torch.randn(1, 32, 10, 12),), strict=False)
+    spec = TosaSpecification.create_from_string(
+        "TOSA-1.1+FP+bf16+mx_common+mx_fp4e2m1fn"
+    )
+    with TosaLoweringContext(spec):
+        gm = RewriteMXFPConv2dPass(ep)(ep.graph_module).graph_module
+    constants = [v for v in ep.state_dict.values() if isinstance(v, TosaMxTensor)]
+    assert len(constants) == 1
+    torch.testing.assert_close(constants[0].payload, payload, rtol=0, atol=0)
+    torch.testing.assert_close(
+        constants[0].scales.view(torch.uint8), scales, rtol=0, atol=0
+    )
+    (conv,) = _nodes_from_target(gm, exir_ops.backend.tosa.CONV2D.default)
+    assert conv.args[2].meta["val"].dtype == torch.float32
+    assert "conv.weight_qdata" not in ep.state_dict
+    assert "conv.weight_scale" not in ep.state_dict
+    gm.graph.lint()
 
-    conv_node = _nodes_from_target(
-        graph_module, exir_ops.backend.tosa.CONV2D_BLOCK_SCALED.default
-    )[0]
-    input_qdata_node = conv_node.args[0]
-    weight_qdata_node = conv_node.args[2]
 
-    assert isinstance(input_qdata_node, torch.fx.Node)
-    assert isinstance(weight_qdata_node, torch.fx.Node)
-    assert tuple(input_qdata_node.meta["val"].shape) == (1, 10, 12, 16)
-    assert tuple(weight_qdata_node.meta["val"].shape) == (8, 3, 3, 16)
-    assert (
-        input_qdata_node.meta[TosaSpecialDtype.meta_key()] == TosaSpecialDtype.FP4E2M1
+@pytest.mark.parametrize("axis", [2, 3], ids=["height", "width"])
+def test_composite_conv2d_rejects_symbolic_spatial_dims(axis, caplog):
+    model = _Conv2dModule().eval()
+    to_mxfp(
+        model,
+        MXFPOpConfig(
+            weight_dtype=torch.float4_e2m1fn_x2,
+        ),
     )
-    assert (
-        weight_qdata_node.meta[TosaSpecialDtype.meta_key()] == TosaSpecialDtype.FP4E2M1
+    ep = export(
+        model,
+        (torch.randn(1, 32, 10, 12),),
+        dynamic_shapes=({axis: torch.export.Dim("spatial", min=8, max=16)},),
+        strict=False,
     )
-    assert tuple(conv_node.meta["val"].shape) == (1, 5, 6, 8)
-
-
-def test_rewrite_mxfp6_conv2d_marks_payload_dtype() -> None:
-    graph_module, cast_nodes, conv_nodes = _rewrite_conv2d_module(
-        MXFPOpConfig(weight_dtype=DTYPE_FP6_E2M3)
+    edge = to_edge(ep, compile_config=EdgeCompileConfig(_check_ir_validity=False))
+    program = edge.exported_program()
+    partitioner = TOSAPartitioner(
+        TosaCompileSpec("TOSA-1.1+FP+shape+mx_common+mx_fp4e2m1fn")
     )
-    cast_node = cast_nodes[0]
-    conv_node = conv_nodes[0]
-    input_qdata_node = next(
-        node
-        for node in graph_module.graph.nodes
-        if node.op == "call_function"
-        and node.target == operator.getitem
-        and node.args[0] == cast_node
-        and node.args[1] == 0
-    )
-    weight_qdata_node = conv_node.args[2]
-
-    assert isinstance(input_qdata_node, torch.fx.Node)
-    assert isinstance(weight_qdata_node, torch.fx.Node)
-    assert cast_node.kwargs["output_dtype"] == mxfp_dtype_to_str(DTYPE_FP6_E2M3)
-    assert conv_node.kwargs["payload_dtype"] == mxfp_dtype_to_str(DTYPE_FP6_E2M3)
-    assert tuple(cast_node.meta["val"][0].shape) == (1, 10, 12, 32)
-    assert (
-        input_qdata_node.meta[TosaSpecialDtype.meta_key()] == TosaSpecialDtype.FP6E2M3
-    )
-    assert (
-        weight_qdata_node.meta[TosaSpecialDtype.meta_key()] == TosaSpecialDtype.FP6E2M3
-    )
-    assert tuple(conv_node.meta["val"].shape) == (1, 5, 6, 8)
+    with caplog.at_level("INFO"):
+        result = partitioner.partition(program)
+    assert not result.partition_tags
+    assert "Use fixed height and width" in caplog.text

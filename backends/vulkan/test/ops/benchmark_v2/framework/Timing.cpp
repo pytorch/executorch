@@ -13,6 +13,9 @@
 #include <executorch/backends/vulkan/test/ops/benchmark_v2/framework/RouteRegistry.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <iostream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,6 +30,16 @@ Report read_gpu_clock(GpuClock* clock) {
   return frequency ? Report(*frequency) : Report();
 }
 
+double median(const std::vector<double>& values) {
+  return latency_statistics(values).at("p50").get<double>();
+}
+
+int64_t monotonic_ns(Clock::time_point time) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             time.time_since_epoch())
+      .count();
+}
+
 Report profile_operator_shaders(
     const Json& spec,
     ComputeGraph& graph,
@@ -36,6 +49,7 @@ Report profile_operator_shaders(
     uint32_t query_limit,
     uint32_t warmup,
     uint32_t runs,
+    double unprofiled_operator_us,
     GpuClock* gpu_clock) {
   auto& context = *graph.context();
   context.flush();
@@ -83,7 +97,7 @@ Report profile_operator_shaders(
         shaders_per_invocation,
         {std::nullopt, std::nullopt, {"Shader binding metadata unavailable"}});
   }
-  if (shaders_per_invocation > query_limit / 2) {
+  if (shaders_per_invocation > query_limit / vkapi::kQueriesPerDispatch) {
     throw UnsupportedRoute(
         "Operator dispatch chain exceeds timestamp query capacity");
   }
@@ -91,13 +105,16 @@ Report profile_operator_shaders(
       ? 1u
       : std::min(
             count,
-            static_cast<uint32_t>(query_limit / (2 * shaders_per_invocation)));
-  if (count > 1) {
-    context.flush();
-    context.set_cmd(true);
-    context.cmd_reset_querypool();
-    encode_batch(count);
-  }
+            static_cast<uint32_t>(
+                query_limit /
+                (vkapi::kQueriesPerDispatch * shaders_per_invocation)));
+  // Re-record the batch inside a timestamp pair to measure profiling overhead.
+  context.flush();
+  context.set_cmd(true);
+  context.cmd_reset_querypool();
+  timestamps.begin(context.extract_cmd());
+  encode_batch(count);
+  timestamps.end(context.extract_cmd());
   vkapi::VulkanFence fence(context.device());
   auto replay = [&]() {
     context.submit_cmd_to_gpu(fence.get_submit_handle());
@@ -109,14 +126,22 @@ Report profile_operator_shaders(
   Report dispatches = Report::array();
   Report clock_samples = Report::array();
   std::vector<std::vector<double>> samples;
+  std::vector<std::vector<double>> barrier_samples;
+  std::vector<std::vector<double>> gap_samples;
+  std::vector<double> profiled_operator_us;
+  size_t order_violations = 0;
   for (uint32_t i = 0; i < runs; ++i) {
     const Report clock_start = read_gpu_clock(gpu_clock);
     replay();
     if (gpu_clock) {
       clock_samples.push_back({clock_start, read_gpu_clock(gpu_clock)});
     }
+    profiled_operator_us.push_back(timestamps.elapsed_us() / count);
     const auto shaders = context.querypool().get_shader_timestamp_ticks();
+    order_violations += vkapi::count_order_violations(shaders);
     std::vector<double> durations;
+    std::vector<double> barriers;
+    std::vector<double> gaps;
     for (size_t j = 0; j < shaders.size(); ++j) {
       const auto& shader = shaders[j];
       if (i == 0 && j < shaders_per_invocation) {
@@ -128,15 +153,35 @@ Report profile_operator_shaders(
              {"lwg_size",
               {{"method", "operator"}, {"value", shader.metadata.lwg}}}});
       }
-      durations.push_back(
-          timestamps.elapsed_us(shader.start_ticks, shader.end_ticks));
+      durations.push_back(timestamps.elapsed_us(
+          shader.barrier_finish_ticks, shader.shader_exec_finish_ticks));
+      barriers.push_back(timestamps.elapsed_us(
+          shader.previous_work_finish_ticks, shader.barrier_finish_ticks));
+      // The batch's first dispatch has no preceding dispatch.
+      gaps.push_back(
+          j == 0 ? std::nan("")
+                 : timestamps.elapsed_us(
+                       shaders[j - 1].shader_exec_finish_ticks,
+                       shader.previous_work_finish_ticks));
     }
     samples.push_back(std::move(durations));
+    barrier_samples.push_back(std::move(barriers));
+    gap_samples.push_back(std::move(gaps));
   }
   Report result = {
       {"shader_profile_invocations_per_batch", count},
+      {"shader_profile_order_violations", order_violations},
+      {"shader_profile_overhead_ratio",
+       median(profiled_operator_us) / unprofiled_operator_us},
       {"shader_breakdown",
-       shader_breakdown_report(dispatches, samples, count, spec, work)}};
+       shader_breakdown_report(
+           dispatches,
+           samples,
+           count,
+           spec,
+           work,
+           barrier_samples,
+           gap_samples)}};
   if (gpu_clock) {
     result["shader_profile_batch_observed_gpu_clock_freq_MHz"] =
         std::move(clock_samples);
@@ -208,16 +253,35 @@ Report measure(
   }
   const uint32_t warmup = spec.value("warmup_runs", 3u);
   const uint32_t runs = spec.value("benchmark_runs", 10u);
+  const double sustain_s = spec.value("sustain_s", 0.0);
   encode(count, false);
   std::vector<double> wall_samples;
   std::vector<double> gpu_samples;
   for (uint32_t i = 0; i < warmup; ++i) {
     replay();
   }
-  for (uint32_t i = 0; i < runs; ++i) {
-    wall_samples.push_back(measured_replay(wall_clock_samples));
+  Report sustain_window;
+  if (sustain_s > 0) {
+    // External hardware counter samplers align their captures to these lines.
+    const std::string name =
+        spec.value("name", spec.value("operator", spec.value("shader", "")));
+    const auto begin = Clock::now();
+    std::cerr << "sustain_begin monotonic_ns=" << monotonic_ns(begin)
+              << " case=" << name << std::endl;
+    do {
+      wall_samples.push_back(measured_replay(wall_clock_samples));
+    } while (Clock::now() - begin < std::chrono::duration<double>(sustain_s));
+    const auto end = Clock::now();
+    std::cerr << "sustain_end monotonic_ns=" << monotonic_ns(end)
+              << " case=" << name << std::endl;
+    sustain_window = {
+        {"begin", monotonic_ns(begin)}, {"end", monotonic_ns(end)}};
+  } else {
+    for (uint32_t i = 0; i < runs; ++i) {
+      wall_samples.push_back(measured_replay(wall_clock_samples));
+    }
   }
-  if (timestamps.available()) {
+  if (timestamps.available() && sustain_s == 0) {
     encode(count, true);
     for (uint32_t i = 0; i < warmup; ++i) {
       replay();
@@ -235,10 +299,14 @@ Report measure(
                                  : "dispatches_per_batch",
        count},
       {"warmup_runs", warmup},
-      {"benchmark_runs", runs},
-      {"gpu_timestamps_available", timestamps.available()},
-      {"timestamp_period_ns", timestamps.period_ns()},
-      {"timestamp_valid_bits", timestamps.valid_bits()}};
+      {"benchmark_runs", wall_samples.size()}};
+  if (sustain_s > 0) {
+    result["sustain_s"] = sustain_s;
+    result["sustain_monotonic_ns"] = std::move(sustain_window);
+  }
+  result["gpu_timestamps_available"] = timestamps.available();
+  result["timestamp_period_ns"] = timestamps.period_ns();
+  result["timestamp_valid_bits"] = timestamps.valid_bits();
   const Report measurements = measurement_report(
       count, spec.contains("operator"), gpu_samples, wall_samples);
   for (const auto& measurement : measurements.items()) {
@@ -257,7 +325,7 @@ Report measure(
   if (!throughput.empty()) {
     result["throughput"] = std::move(throughput);
   }
-  if (spec.contains("operator") && timestamps.available()) {
+  if (spec.contains("operator") && timestamps.available() && sustain_s == 0) {
     result.update(profile_operator_shaders(
         spec,
         graph,
@@ -267,6 +335,7 @@ Report measure(
         graph.graphconfig().context_config.query_pool_config.max_query_count,
         warmup,
         runs,
+        median(gpu_samples) / count,
         gpu_clock));
   }
   return result;

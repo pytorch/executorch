@@ -135,7 +135,9 @@ def _mxfp_linear_cpu(
     dequantized_weight = dequantized_weight.squeeze(0)
     if bias is not None:
         bias = bias.to(torch.float32)
-    return F.linear(dequantized_input, dequantized_weight, bias)
+    # Keep the eager result in FP32 to match the fake kernel and TOSA lowering.
+    with torch.autocast("cpu", enabled=False):
+        return F.linear(dequantized_input, dequantized_weight, bias)
 
 
 class MXFPLinearOp(torch.nn.Module):
@@ -216,7 +218,7 @@ def transform_linear_to_mxfp(
         scaling_mode=config.weight_scaling_mode,
     )
 
-    # The resulting TOSA op MATMUL_T_BLOCK_SCALED only works with tensors of
+    # The resulting TOSA MATMUL_T only works with tensors of
     # rank 3, therefore we prepend a batch dimension of 1 to the weight tensors
     # here.
     weight_qdata = weight_qdata.unsqueeze(0)

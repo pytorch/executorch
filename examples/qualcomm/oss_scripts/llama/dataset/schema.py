@@ -18,12 +18,12 @@ class MessageSample:
     This makes it directly compatible with HuggingFace chat templates and
     AutoProcessor inputs without any conversion.
 
-    files: image/audio URLs or local paths fed to the encoder.
+    files: URLs or local paths for one encoder, or paths grouped by "image"/"audio".
     messages: full conversation sequence used to build the decoder
               calibration token sequence.
     """
 
-    files: List[str] = field(default_factory=list)
+    files: List[str] | Dict[str, List[str]] = field(default_factory=list)
     messages: List[Dict[str, str]] = field(default_factory=list)
 
     def __post_init__(self):

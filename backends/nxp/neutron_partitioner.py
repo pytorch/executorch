@@ -7,6 +7,7 @@
 
 import logging
 import operator
+import os
 from dataclasses import dataclass
 from functools import partial
 from typing import Callable, final, Mapping
@@ -24,7 +25,6 @@ from executorch.backends.nxp.backend.edge_helper import (
 from executorch.backends.nxp.backend.edge_program_converter import (
     EdgeProgramToIRConverter,
 )
-from executorch.backends.nxp.backend.ir import logger
 from executorch.backends.nxp.backend.ir.converter.node_converter import is_not_qdq_node
 from torch.export.exported_program import ExportedProgram
 from torch.fx import Graph
@@ -34,7 +34,8 @@ from torch.nn import Parameter
 from executorch.backends.nxp.backend.ir.converter.node_converters.ops_converters import *  # noqa F403
 from executorch.backends.nxp.backend.neutron_target_spec import NeutronTargetSpec
 from executorch.backends.nxp.backend.node_format_inference import NodeFormatInference
-from executorch.backends.nxp.nxp_backend import NeutronBackend
+from executorch.backends.nxp.nxp_backend import get_compile_spec_value, NeutronBackend
+
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.backend.partitioner import (
     DelegationSpec,
@@ -43,6 +44,8 @@ from executorch.exir.backend.partitioner import (
 )
 from executorch.exir.backend.utils import tag_constant_data
 from executorch.exir.dialects._ops import ops as exir_ops
+
+logger = logging.getLogger(__name__)
 
 NXP_DO_NOT_DELEGATE = "NXP_DO_NOT_DELEGATE"
 NXP_DELEGATION_TAG = "delegation_tag"
@@ -129,7 +132,7 @@ class QDQClusterRecognizer:
             else:
                 return []
 
-        logging.debug(f"Dequant Cluster for {node} is: {qdq_cluster}")
+        logger.debug(f"Dequant Cluster for {node} is: {qdq_cluster}")
         return qdq_cluster
 
     def get_qdq_cluster_output_part(self, node: torch.fx.Node) -> list[torch.fx.Node]:
@@ -150,7 +153,7 @@ class QDQClusterRecognizer:
             consumers = [
                 ngn for ngn in list(node.graph.nodes) if n in ngn.all_input_nodes
             ]
-            logging.debug(f"\t Users for node {n} are: {consumers}")
+            logger.debug(f"\t Users for node {n} are: {consumers}")
             output_nodes_to_quant_or_helper = [
                 (self.is_quant_node(i) or self.is_auxiliary_node(i)) for i in consumers
             ]
@@ -159,14 +162,14 @@ class QDQClusterRecognizer:
             else:
                 return []
 
-        logging.debug(f"Quant Cluster for {node} is {qdq_cluster}")
+        logger.debug(f"Quant Cluster for {node} is {qdq_cluster}")
         return qdq_cluster
 
     def get_qdq_cluster(self, node: torch.fx.Node) -> list[torch.fx.Node]:
         """
         Returns the QDQ cluster of the operator, if quantized. If operator is not quantized, returns empty list.
         """
-        logging.debug(node)
+        logger.debug(node)
         input_qdq_cluster = self.get_qdq_cluster_input_part(node)
         output_qdq_cluster = self.get_qdq_cluster_output_part(node)
         if input_qdq_cluster and output_qdq_cluster:
@@ -179,7 +182,7 @@ class QDQClusterRecognizer:
         Tags a node and its related dequant and quant nodes with a specified cluster name
         """
         for node in nodes:
-            logging.info(f"Tagging node {node} as {cluster_name}")
+            logger.debug(f"Tagging node {node} as {cluster_name}")
             node.meta["cluster"] = cluster_name
 
     def tag_qdq_clusters(self, nodes: list[torch.fx.Node]):
@@ -362,10 +365,46 @@ class NeutronPartitioner(Partitioner):
         self.preserve_ops = preserve_ops or []
         self.check_op_support = check_op_support
 
+        # Number of finished `partition()` calls. Used to keep the dumps of multi-method programs apart.
+        self._partition_call_count = 0
+
         # dict: exir_op -> converter
         self.edge_op_to_converter = {}
         for exir_op, converter in supported_ops.items():
             self.edge_op_to_converter[exir_op._op] = converter
+
+    def _dump_partitioned_program(
+        self, exported_program: ExportedProgram, intermediates_dir: str
+    ):
+        """Save the tagged program as JSON for the Model Explorer GUI.
+
+        The dump is only a debugging aid, so a missing `model_explorer` installation is reported as a warning
+        and the export continues.
+
+        :param exported_program: The tagged program to save.
+        :param intermediates_dir: Directory to save the JSON file into.
+        """
+        try:
+            # The `model_explorer` package and the devtools visualization stack are optional dependencies, so the
+            # import is lazy and a missing package only skips the dump.
+            from executorch.devtools.visualization.visualization_utils import (
+                visualize_with_clusters,
+            )
+        except ImportError:
+            logger.warning(
+                "The partitioned graph was not saved, because `model_explorer` is not installed."
+            )
+            return
+
+        os.makedirs(intermediates_dir, exist_ok=True)
+
+        # The partitioner API does not expose the name of the partitioned method, so the number of the `partition()`
+        # call is used to keep the dumps of a multi-method program apart. See EIEX-1255.
+        json_file = os.path.join(
+            intermediates_dir, f"model_partitioned_{self._partition_call_count}.json"
+        )
+        visualize_with_clusters(exported_program, json_file)
+        logger.info(f"The partitioned graph was saved to `{json_file}`.")
 
     @staticmethod
     def _partition_contains_compute_nodes(
@@ -442,7 +481,6 @@ class NeutronPartitioner(Partitioner):
     def partition(self, exported_program: ExportedProgram) -> PartitionResult:
         # Run the CapabilityBasedPartitioner to return the largest possible
         # subgraphs containing the nodes with the tags
-        logging.info("NeutronPartitioner::partition")
         partition_tags = {}
         partition_list = []
 
@@ -454,8 +492,11 @@ class NeutronPartitioner(Partitioner):
 
         graph_module.recompile()
 
-        operators_not_to_delegate = self.delegation_spec[1][4].value.decode().split(",")
-        logging.info(f"Operators not to delegate: {operators_not_to_delegate}")
+        compile_specs = self.delegation_spec.compile_specs
+        operators_not_to_delegate = (
+            get_compile_spec_value(compile_specs, "operators_not_to_delegate") or ""
+        ).split(",")
+        logger.info(f"Operators not to delegate: {operators_not_to_delegate}")
 
         parameters_mapping = EdgeProgramToIRConverter.map_inputs_to_parameters(
             exported_program, self.post_quantization_state_dict
@@ -504,6 +545,12 @@ class NeutronPartitioner(Partitioner):
                 partition_tags[delegation_tag] = self.delegation_spec
 
         tag_constant_data(exported_program)
+
+        intermediates_dir = get_compile_spec_value(compile_specs, "intermediates_dir")
+        if intermediates_dir is not None:
+            self._dump_partitioned_program(exported_program, intermediates_dir)
+            self._partition_call_count += 1
+
         return PartitionResult(
             tagged_exported_program=exported_program, partition_tags=partition_tags
         )
@@ -524,7 +571,7 @@ class NeutronPartitioner(Partitioner):
         # When it does not have a converter, it usually means it is natively decomposed into simpler ops that have a converter.
         node_converter = self.edge_op_to_converter.get(node.target)
         if node_converter is None:
-            logger.w(
+            logger.warning(
                 f"Node of target {str(node.target)} might be decomposed to other edge operators "
                 + "because no appropriate NodeConverter exists."
             )

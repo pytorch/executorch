@@ -176,7 +176,7 @@ void linear_impl(WebGPUGraph& graph, const std::vector<int>& args) {
               "WebGPU linear: live M is 0 or exceeds the build-time max");
         }
         LinearParams p = make_linear_params(m, N, K, has_bias);
-        wgpuQueueWriteBuffer(g.queue(), params_buf, 0, &p, sizeof(p));
+        g.write_params(params_buf, 0, &p, sizeof(p));
         g.dispatch_at(dispatch_idx).workgroup_count_x = dispatch_x;
         g.dispatch_at(dispatch_idx).workgroup_count_y =
             (m + kTile - 1u) / kTile;

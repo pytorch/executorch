@@ -23,12 +23,9 @@ from executorch.exir._serialize._named_data_store import (
 from executorch.exir._serialize._serialize import serialize_for_executorch
 from executorch.exir._serialize.data_serializer import DataSerializer
 from executorch.exir._warnings import experimental
-from executorch.exir.backend.backend_api import (
-    MethodProgramsPartitionerSpec,
-    to_backend,
-)
 from executorch.exir.backend.partitioner import Partitioner
 from executorch.exir.capture._config import EdgeCompileConfig, ExecutorchBackendConfig
+from executorch.exir.constant_inputs import EDGE_LIFTED_TENSOR_CONSTANT_META
 from executorch.exir.delegate import executorch_call_delegate, is_lowered_module
 from executorch.exir.emit import emit_program, EmitterOutput
 from executorch.exir.emit._emitter import _DelegateDebugIdentifierMap
@@ -54,6 +51,7 @@ from executorch.exir.passes import (
     remove_unused_parameters_pass,
     ReplaceEmptyLikePass,
 )
+from executorch.exir.passes.constant_prop_pass import fold_constant_transposes
 from executorch.exir.passes.delegate_scratch_pass import DelegateScratchSpecPass
 from executorch.exir.passes.external_constants_pass import (
     external_constants_pass,
@@ -73,8 +71,14 @@ from executorch.exir.passes.remove_graph_asserts_pass import (
     RemoveGraphAssertsPass,
     RemoveNonCoreAtenOpGraphAssertsPass,
 )
-from executorch.exir.passes.remove_mixed_type_operators import RemoveMixedTypeOperators
+from executorch.exir.passes.remove_mixed_type_operators import (
+    PromoteMixedLayerNormPass,
+    RemoveMixedTypeOperators,
+)
 from executorch.exir.passes.replace_aten_with_edge_pass import aten_to_edge
+from executorch.exir.passes.replace_complex_with_real_pass import (
+    ReplaceComplexWithRealPass,
+)
 from executorch.exir.passes.replace_view_copy_with_view_pass import (
     ReplaceViewCopyWithViewPass,
 )
@@ -247,70 +251,119 @@ def _create_empty_etrecord():
     return ETRecord()
 
 
+def _find_first_user_input_placeholder(ep) -> Optional[torch.fx.Node]:
+    input_specs_iter = iter(ep.graph_signature.input_specs)
+    for node in ep.graph.nodes:
+        if node.op != "placeholder":
+            continue
+        input_spec = next(input_specs_iter, None)
+        if input_spec is None:
+            break
+        if input_spec.kind == InputKind.USER_INPUT:
+            return node
+    return None
+
+
+def _lift_constant_get_attr_node(
+    ep,
+    node: torch.fx.Node,
+    first_user_input: Optional[torch.fx.Node],
+    fake_mode,
+    buffers: list[str],
+    reserved_names: set[str],
+) -> Optional[InputSpec]:
+    constant_tensor = getattr(ep.graph_module, node.target)
+    if not isinstance(constant_tensor, torch.Tensor):
+        return None
+
+    index = len(buffers)
+    constant_tensor_fqn = f"_lifted_tensor_constant{index}"
+    while constant_tensor_fqn in reserved_names:
+        index += 1
+        constant_tensor_fqn = f"_lifted_tensor_constant{index}"
+    reserved_names.add(constant_tensor_fqn)
+    with ep.graph.inserting_before(first_user_input):
+        const_placeholder_node = ep.graph.placeholder(constant_tensor_fqn)
+        for k, v in node.meta.items():
+            const_placeholder_node.meta[k] = v
+        const_placeholder_node.meta[EDGE_LIFTED_TENSOR_CONSTANT_META] = True
+        if fake_mode is not None:
+            const_placeholder_node.meta["val"] = fake_mode.from_tensor(
+                constant_tensor, static_shapes=True
+            )
+        else:
+            const_placeholder_node.meta["val"] = constant_tensor
+        const_placeholder_node.meta["val"].constant = constant_tensor
+        node.replace_all_uses_with(const_placeholder_node)
+        ep.graph.erase_node(node)
+
+    buffers.append(constant_tensor_fqn)
+    ep.state_dict[constant_tensor_fqn] = constant_tensor
+    return InputSpec(
+        kind=InputKind.BUFFER,
+        arg=TensorArgument(name=const_placeholder_node.name),
+        target=constant_tensor_fqn,
+        persistent=True,
+    )
+
+
+def _prepend_lifted_constants_to_input_specs(
+    input_specs: list[InputSpec], lifted_constants: list[InputSpec]
+) -> list[InputSpec]:
+    if not lifted_constants:
+        return list(input_specs)
+
+    new_input_specs = []
+    pending_constants = list(lifted_constants)
+    for input_spec in input_specs:
+        if input_spec.kind == InputKind.USER_INPUT and pending_constants:
+            new_input_specs.extend(pending_constants)
+            pending_constants.clear()
+        new_input_specs.append(input_spec)
+    if pending_constants:
+        new_input_specs = pending_constants + new_input_specs
+    return new_input_specs
+
+
 def lift_constant_tensor_pass(ep):
     """
     Takes an ExportedProgram and returns the ExportedProgram modified in-place,
     with the constant tensors as buffers.
     """
-    if len([node for node in ep.graph.nodes if node.op == "placeholder"]) == 0:
+    placeholder_targets = {
+        node.target for node in ep.graph.nodes if node.op == "placeholder"
+    }
+    if not placeholder_targets:
         return ep
 
     graph_signature = ep.graph_signature
     buffers = list(graph_signature.buffers)
+    # A lifted buffer is a top-level attribute; it must not shadow a submodule.
+    reserved_names = placeholder_targets | {
+        fqn.partition(".")[0]
+        for state in (ep.state_dict, ep.constants)
+        for fqn in state
+    }
 
     fake_mode = _detect_fake_mode_from_gm(ep.graph_module)
 
-    first_user_input = None
+    # Scalar user_inputs can store literal values instead of placeholder names,
+    # so use input_specs to find the first user-input placeholder in graph order.
+    first_user_input = _find_first_user_input_placeholder(ep)
     lifted_constants = []
-    for node in ep.graph.nodes:
-        if node.op == "placeholder" and node.name in graph_signature.user_inputs:
-            first_user_input = node
-            break
 
     for node in ep.graph.nodes:
-        if node.op == "get_attr":
-            constant_tensor = getattr(ep.graph_module, node.target)
-            if not isinstance(constant_tensor, torch.Tensor):
-                continue
+        if node.op != "get_attr":
+            continue
+        lifted_input_spec = _lift_constant_get_attr_node(
+            ep, node, first_user_input, fake_mode, buffers, reserved_names
+        )
+        if lifted_input_spec is not None:
+            lifted_constants.append(lifted_input_spec)
 
-            constant_tensor_fqn = f"_lifted_tensor_constant{len(buffers)}"
-
-            with ep.graph.inserting_before(first_user_input):
-                # Insert the constant node before the first user input
-                const_placeholder_node = ep.graph.placeholder(constant_tensor_fqn)
-                for k, v in node.meta.items():
-                    const_placeholder_node.meta[k] = v
-                if fake_mode is not None:
-                    const_placeholder_node.meta["val"] = fake_mode.from_tensor(
-                        constant_tensor, static_shapes=True
-                    )
-                else:
-                    const_placeholder_node.meta["val"] = constant_tensor
-                const_placeholder_node.meta["val"].constant = constant_tensor
-                node.replace_all_uses_with(const_placeholder_node)
-                ep.graph.erase_node(node)
-
-                # Add the constant as a buffer to the graph signature
-                lifted_constants.append(
-                    InputSpec(
-                        kind=InputKind.BUFFER,
-                        arg=TensorArgument(name=const_placeholder_node.name),
-                        target=constant_tensor_fqn,
-                        persistent=True,
-                    )
-                )
-                buffers.append(constant_tensor_fqn)
-                ep.state_dict[constant_tensor_fqn] = constant_tensor
-
-    new_input_specs = []
-    for s in graph_signature.input_specs:
-        if s.kind == InputKind.USER_INPUT and len(lifted_constants) > 0:
-            new_input_specs.extend(lifted_constants)
-            lifted_constants.clear()
-        new_input_specs.append(s)
-    if len(lifted_constants) > 0:
-        new_input_specs = lifted_constants + new_input_specs
-    ep.graph_signature.input_specs = new_input_specs
+    ep.graph_signature.input_specs = _prepend_lifted_constants_to_input_specs(
+        graph_signature.input_specs, lifted_constants
+    )
     ep.graph_module.recompile()
     return ep
 
@@ -826,8 +879,8 @@ def _generate_edge_program(
     program = remove_unused_parameters_pass(program)
 
     if not config._skip_dim_order:
-        # Normalize constants, buffers and parameters before partitioning, so a
-        # delegate sees the layout the program stores, and before
+        # Normalize constants, buffers, parameters and inputs before
+        # partitioning, so a delegate sees the layout the program stores, and before
         # MemoryFormatOpsPass rewrites preserve-format copies, which cannot
         # represent arbitrary dim orders.
         program = convert_constant_dim_order_pass.convert_constant_dim_order_pass(
@@ -839,6 +892,7 @@ def _generate_edge_program(
     passes = [
         # Remove invalid assert ops, such as _assert_tensor_metadata
         RemoveNonCoreAtenOpGraphAssertsPass(),
+        PromoteMixedLayerNormPass(),
         # TODO move inside aten_to_edge passes after all users are migrated off v1 capture
         ReplaceViewOpsWithViewCopyOpsPass(),
     ]
@@ -884,8 +938,8 @@ def _generate_edge_program(
 
     # Normalize tensor constants introduced by the preceding passes. With
     # _skip_dim_order this is the only call, so it fixes the layout of
-    # parameters, buffers and constants, but ops computed from them keep the
-    # old strides.
+    # parameters, buffers, constants and inputs, but ops computed from them
+    # keep the old strides.
     edge_program = convert_constant_dim_order_pass.convert_constant_dim_order_pass(
         edge_program
     )
@@ -1253,6 +1307,8 @@ def _gen_edge_manager_for_partitioners(
                     _restore_transformed_ops_to_aten_ops(program)
             ops_set_to_not_decompose_by_program[name].extend(final_ops_to_preserve)
 
+        # Edge programs have no complex dtypes for ops such as mul.
+        ReplaceComplexWithRealPass()(program)
         edge_programs[name] = _generate_edge_program(
             config,
             program,
@@ -1344,6 +1400,14 @@ def to_edge_transform_and_lower(  # noqa: C901
     or wrong behavior.
 
     This API is the primary recommended way to lower to the CPU based XNNPack backend.
+
+    Unlike to_edge, it replaces complex numbers with real numbers before it builds the
+    Edge programs, since the Edge dialect has no complex dtypes for ops such as mul. A
+    complex tensor becomes a real tensor with a last dim of size 2 that holds its real and
+    imaginary parts, as torch.view_as_real gives. This includes complex constants,
+    parameters and buffers, so the returned programs store them in that layout. A program
+    that the pass cannot rewrite completely keeps all its complex numbers. See
+    ReplaceComplexWithRealPass.
 
     Args:
         programs: Can be a single ExportedProgram or a dictionary mapping function names
@@ -1572,6 +1636,7 @@ class EdgeProgramManager:
 
         self._edge_programs: Dict[str, ExportedProgram] = edge_programs
         self._config_methods = constant_methods
+        self._folded_methods: Set[str] = set()
 
         self._named_data_store = NamedDataStore()
         for _, program in self._edge_programs.items():
@@ -1712,6 +1777,13 @@ class EdgeProgramManager:
             EdgeProgramManager: A copy of the calling EdgeProgramManager with the
             specified subgraphs lowered.
         """
+        # backend_api imports executorch.exir.program (via program._fake_program),
+        # so importing it at module scope is circular.
+        from executorch.exir.backend.backend_api import (
+            MethodProgramsPartitionerSpec,
+            to_backend,
+        )
+
         new_edge_programs: Dict[str, ExportedProgram] = {}
         method_to_partitioner: Dict[str, Partitioner] = {}
         if not isinstance(partitioner, dict):
@@ -1749,11 +1821,39 @@ class EdgeProgramManager:
 
         Returns:
             ExecutorchProgramManager: A manager representing the state of the EdgeProgramManager
-            after it has been transformed to the ExecuTorch backend.
+            after it has been transformed to the ExecuTorch backend. Afterwards,
+            exported_program() of this EdgeProgramManager also returns the
+            lowered programs. An ExportedProgram taken from this manager before
+            the call is lowered in place only for methods in which
+            fold_constant_transposes folds nothing.
+
+        Raises:
+            RuntimeError: If an earlier call on this manager folded a weight
+                transpose and this call leaves fold_constant_transposes off,
+                which is the default, or uses external_constants. Copy the
+                manager before the first call to lower it more than once with
+                different settings.
         """
         config = config if config else ExecutorchBackendConfig()
+        # External constants are matched by name, which a fold would change.
+        fold = config.fold_constant_transposes and not config.external_constants
+        if self._folded_methods and not fold:
+            raise RuntimeError(
+                "An earlier to_executorch() call folded weight transposes in "
+                f"methods {sorted(self._folded_methods)}, so this manager cannot be "
+                "lowered again without fold_constant_transposes=True or with "
+                "external_constants. Copy the manager before the first call."
+            )
+        programs = self._edge_programs
+        if fold:
+            programs = fold_constant_transposes(programs, self._config_methods)
+        folded = {
+            name
+            for name, program in programs.items()
+            if program is not self._edge_programs[name]
+        }
         execution_programs: Dict[str, ExportedProgram] = {}
-        for name, program in self._edge_programs.items():
+        for name, program in programs.items():
             if config.do_quant_fusion_and_const_prop:
                 if program.graph_signature.backward_signature is not None:
                     raise Exception(
@@ -1831,6 +1931,10 @@ class EdgeProgramManager:
 
             _copy_module(program.graph_module, new_gm)
             execution_programs[name] = program
+        # A folded program was lowered on a copy. Hand it to this manager too,
+        # as every other program is lowered in place.
+        self._folded_methods.update(folded)
+        self._edge_programs.update(execution_programs)
         # After running memory planning on all entry points we can run the cross entry point memory planning
         if isinstance(config.memory_planning_pass, dict):
             for memory_planning_pass in config.memory_planning_pass.values():
@@ -1904,11 +2008,17 @@ class ExecutorchProgramManager:
         backend_config = backend_config or ExecutorchBackendConfig()
 
         # Emit methods
+        reserved_external_names = set()
+        if named_data is not None:
+            reserved_external_names.update(named_data.pte_data)
+            for entries in named_data.external_data.values():
+                reserved_external_names.update(entries)
         self._emitter_output: EmitterOutput = emit_program(
             self._execution_programs,
             backend_config.emit_stacktrace,
             self._config_methods,
             backend_config.emit_mutable_buffer_names,
+            reserved_external_names=reserved_external_names,
         )
 
         # Serialize emitter output, ready to be written to a file.
@@ -2032,6 +2142,11 @@ class ExecutorchProgramManager:
     def write_tensor_data_to_file(self, outdir) -> None:
         """
         Writes the serialized ExecuTorch data files to the directory at `outdir`.
+
+        Raises:
+            RuntimeError: File-backed data to write changed. The .ptd file being
+                written keeps what was written before the error.
+            OSError: A file could not be read or written.
         """
         assert self._tensor_data is not None
         for filename, cord in self._tensor_data.items():
@@ -2044,13 +2159,20 @@ class ExecutorchProgramManager:
     def save(self, path: str) -> None:
         """
         Saves the serialized ExecuTorch binary to the file at `path`.
+
+        Raises:
+            ValueError: `path` does not end with ".pte".
+            RuntimeError: File-backed data for the .pte or a .ptd file changed. If
+                it changed before the call, `path` is left as it was.
+            OSError: A file could not be read or written.
         """
         if path[-4:] != ".pte":
             logging.error(f"Path {path} does not end with .pte")
             raise ValueError(f"Path {path} does not end with .pte")
-        try:
-            with open(path, "wb") as file:
-                self.write_to_file(file)
-                logging.info(f"Saved exported program to {path}")
-        except Exception as e:
-            logging.error(f"Error while saving to {path}: {e}")
+        # Also the .ptd data, since callers write the .ptd files after the .pte.
+        for cord in [self._pte_data, *self._tensor_data.values()]:
+            for data in cord.file_backed_buffers():
+                data._checked_stat()
+        with open(path, "wb") as file:
+            self.write_to_file(file)
+        logging.info(f"Saved exported program to {path}")

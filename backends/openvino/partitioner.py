@@ -9,8 +9,15 @@
 from typing import Callable, final, List, Optional, Tuple
 
 import torch
-from executorch.backends.openvino.preprocess import OpenvinoBackend
+from executorch.backends.openvino.preprocess import (
+    _copy_source,
+    _inference_precision,
+    OpenvinoBackend,
+)
 from executorch.exir.backend.backend_details import CompileSpec
+from executorch.exir.backend.canonical_partitioners.group_partitioner import (
+    GroupBasedPartitioner,
+)
 from executorch.exir.backend.partitioner import (
     DelegationSpec,
     Partitioner,
@@ -22,14 +29,20 @@ from openvino.frontend.pytorch.torchdynamo.op_support import (  # type: ignore[i
 )
 
 from torch.export.exported_program import ExportedProgram
-from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
+from torch.fx.passes.infra.partitioner import Partition
 from torch.fx.passes.operator_support import OperatorSupportBase
 
-# OpenVINO converts these to nothing, so their output is their input.
-_COPY_OPS = {
-    "aten.alias_copy.default",
-    "aten.clone.default",
-    "dim_order_ops._clone_dim_order.default",
+# The runtime binds outputs of these types, and the CPU plugin computes 64-bit
+# types in 32 bits, so only copies of these types can return a constant.
+_CONSTANT_COPY_DTYPES = {
+    torch.bool,
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
 }
 
 
@@ -48,40 +61,77 @@ def _reads_only_bool(node: torch.fx.Node) -> bool:
     return bool(tensors) and all(t.dtype == torch.bool for t in tensors)
 
 
-def _copy_source(node: torch.fx.Node) -> Optional[torch.fx.Node]:
-    """The node's input, if OpenVINO returns that input as the node's output."""
-    if isinstance(node.target, str) or node.target.__name__ not in _COPY_OPS:
-        return None
-    source = node.args[0]
-    return source if isinstance(source, torch.fx.Node) else None
+def _constants(program: ExportedProgram) -> set[torch.fx.Node]:
+    """The placeholders that each partition reading them stores as its own
+    data (see tag_constant_data), so OpenVINO gets them as constants, not as
+    inputs."""
+    signature = program.graph_signature
+    mutated = set(signature.buffers_to_mutate.values())
+    names = {
+        *signature.inputs_to_parameters,
+        *signature.inputs_to_lifted_tensor_constants,
+        *(
+            name
+            for name, buffer in signature.inputs_to_buffers.items()
+            if buffer not in mutated
+        ),
+    }
+    return {
+        node
+        for node in program.graph.nodes
+        if node.op == "placeholder" and node.name in names
+    }
 
 
-def _remove_copies_of_inputs(partition: Partition) -> None:
-    """Leave out of the partition each copy that would return one of the
-    partition's inputs, unchanged, as one of its outputs.
+def _remove_copies_of_inputs(
+    partition: Partition, constants: set[torch.fx.Node], dtypes: set[torch.dtype]
+) -> None:
+    """Leave out of the partition each copy that would return, unchanged, one
+    of the partition's inputs or a constant OpenVINO cannot return.
 
     OpenVINO would return the input itself, and when the runtime binds the
     output buffers after the inputs, its CPU plugin does not write such an
     output and can overwrite the input with the output buffer's old contents.
-    Copies used only inside the partition stay, because OpenVINO reads every
-    input in the default dim order, which a copy left out could have changed.
+    A copy into another dim order leaves too. OpenVINO would return a
+    transpose of the input instead, but that was checked only on the CPU.
+    Copies used only inside the partition stay. A copy of a constant that only
+    this partition reads stays too, since the constant is not a partition
+    input. Such a copy still leaves when its type is not in dtypes, the types
+    OpenVINO can return.
     """
 
-    def copies_input(node: torch.fx.Node) -> bool:
+    def copied(node: torch.fx.Node) -> Optional[torch.fx.Node]:
         while (source := _copy_source(node)) is not None:
             if source not in partition.nodes:
-                return True
+                return source
             node = source
-        return False
+        return None
 
-    # Taking out a copy can make the copy it reads an output.
-    while leaving := [
-        node
-        for node in partition.nodes
-        if copies_input(node) and any(u not in partition.nodes for u in node.users)
-    ]:
+    # Taking out a copy can make another copy leave.
+    while True:
+        outputs = {
+            node: copied(node)
+            for node in partition.nodes
+            if any(user not in partition.nodes for user in node.users)
+        }
+        leaving = [
+            node
+            for node, source in outputs.items()
+            if source is not None
+            and not (
+                source in constants
+                and all(user in partition.nodes for user in source.users)
+                and node.meta["val"].dtype in dtypes
+            )
+        ]
+        if not leaving:
+            return
         for node in leaving:
-            partition.remove_node(node)
+            # The copies it reads leave with it. A copy of a constant left inside
+            # could feed it while the partition also reads it, a cycle.
+            while (inner := _copy_source(node)) is not None and node in partition.nodes:
+                partition.remove_node(node)
+                node = inner
 
 
 class OpenvinoOperatorsSupport(OperatorSupportBase):
@@ -126,14 +176,21 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         self._op_types_to_skip = op_types_to_skip
         self._op_names_to_skip = op_names_to_skip
         self._enabled_ops_by_name = enabled_ops_by_name
+        self._supported: dict[torch.fx.Node, bool] = {}
 
-    def is_node_supported(self, _, node: torch.fx.Node) -> bool:
+    def is_node_supported(self, submodules, node: torch.fx.Node) -> bool:
         """
         Checks if a given node is supported by OpenVINO.
 
         :param node: The FX graph node representing an operation.
         :return: True if the node is supported, otherwise False.
         """
+        # A getitem asks about its source, so each node is checked, and printed, once.
+        if node not in self._supported:
+            self._supported[node] = self._is_supported(submodules, node)
+        return self._supported[node]
+
+    def _is_supported(self, submodules, node: torch.fx.Node) -> bool:
         if node.op != "call_function":
             return False
 
@@ -143,15 +200,18 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         else:
             op_type = str(node.target)
 
+        if op_type == "getitem":
+            # No partition may take or return a tuple, and GroupBasedPartitioner
+            # leaves a getitem in a partition even when its input stays out.
+            inputs = node.all_input_nodes
+            return bool(inputs) and self.is_node_supported(submodules, inputs[0])
+
         if node.name in self._enabled_ops_by_name:
             return True
 
         supported_ops = (
             OperatorSupport(options)._support_dict | self.extended_support_dict
         )
-        if op_type == "getitem":
-            return True
-
         if op_type in self.bool_unsupported_ops and _reads_only_bool(node):
             print("Op not supported for bool tensors: ", "torch.ops." + str(op_type))
             return False
@@ -189,7 +249,6 @@ class OpenvinoPartitioner(Partitioner):
         self.delegation_spec = DelegationSpec(OpenvinoBackend.__name__, compile_spec)
         self._op_types_to_skip = op_types_to_skip
         self._op_names_to_skip = op_names_to_skip
-        self._enabled_ops_by_name: set = set()
 
     def ops_to_not_decompose(
         self,
@@ -203,7 +262,6 @@ class OpenvinoPartitioner(Partitioner):
         :return: A tuple consisting of a list of ops to keep and an optional filtering function.
         """
         ops_not_decompose = [
-            torch.ops.aten.pixel_shuffle.default,
             torch.ops.aten.upsample_bilinear2d.default,
             torch.ops.aten.upsample_bilinear2d.vec,
             torch.ops.aten.upsample_nearest2d.default,
@@ -245,7 +303,7 @@ class OpenvinoPartitioner(Partitioner):
                 return False
         return False
 
-    def capture_nncf_patterns(self, graph_module: torch.fx.GraphModule):
+    def capture_nncf_patterns(self, graph_module: torch.fx.GraphModule) -> set[str]:
         const_node = PatternNode
         const_node.op_types["get_attr"] = None
         const_node.op_types["placeholder"] = None
@@ -263,16 +321,16 @@ class OpenvinoPartitioner(Partitioner):
             bitwise_right_shift_node,
         ]
 
+        enabled_ops_by_name: set[str] = set()
         for node in graph_module.graph.nodes:
             if (
                 str(node.op) == "call_function"
                 and str(node.target.__name__) == "aten.stack.default"
             ):
                 enabled_ops: list = []
-                pattern_match = self.check_pattern(node, stack_node, enabled_ops)
-                if pattern_match:
-                    for pattern_op in enabled_ops:
-                        self._enabled_ops_by_name.add(pattern_op.name)
+                if self.check_pattern(node, stack_node, enabled_ops):
+                    enabled_ops_by_name.update(op.name for op in enabled_ops)
+        return enabled_ops_by_name
 
     def partition(self, exported_program: ExportedProgram) -> PartitionResult:
         """
@@ -281,21 +339,36 @@ class OpenvinoPartitioner(Partitioner):
         :param exported_program: The exported program.
         :return: A PartitionResult containing the partitioned graph and delegation tags.
         """
-        self.capture_nncf_patterns(exported_program.graph_module)
-        partitioner = CapabilityBasedPartitioner(
+        partitioner = GroupBasedPartitioner(
             exported_program.graph_module,
             OpenvinoOperatorsSupport(
                 self._op_types_to_skip,
                 self._op_names_to_skip,
-                self._enabled_ops_by_name,
+                enabled_ops_by_name=self.capture_nncf_patterns(
+                    exported_program.graph_module
+                ),
             ),
             allows_single_node_partition=True,
         )
         partition_list = partitioner.propose_partitions()
 
         partition_tags = {}
+        constants = _constants(exported_program)
+        options = {
+            spec.key: spec.value.decode() for spec in self.delegation_spec.compile_specs
+        }
+        precision = _inference_precision(
+            options.get("device", "CPU"), options.get("inference_precision")
+        )
+        # OpenVINO can round a float copy in any precision but f32, as an ARM
+        # CPU does in f16.
+        dtypes = {
+            dtype
+            for dtype in _CONSTANT_COPY_DTYPES
+            if precision == "f32" or not dtype.is_floating_point
+        }
         for partition in partition_list:
-            _remove_copies_of_inputs(partition)
+            _remove_copies_of_inputs(partition, constants, dtypes)
             for node in partition.nodes:
                 tag = f"tag{partition.id}"
                 node.meta["delegation_tag"] = tag

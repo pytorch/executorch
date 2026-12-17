@@ -256,10 +256,15 @@ def test_size_adjust_input_dynamic_conv_no_adjustment_needed():
 
 
 class PoolingModule(torch.nn.Module):
-    def __init__(self, kernel_size: int, stride: int, padding: int):
+    def __init__(
+        self, kernel_size: int, stride: int, padding: int, ceil_mode: bool = False
+    ):
         super().__init__()
         self.pool = torch.nn.MaxPool2d(
-            kernel_size=kernel_size, stride=stride, padding=padding
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            ceil_mode=ceil_mode,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -298,6 +303,25 @@ def test_size_adjust_input_static_pooling():
     assert not _needs_truncation(
         input_shape[3], kernel_size=kernel_size, stride=stride, padding=padding
     ), "Input width should not need truncation after transformation"
+
+
+def test_size_adjust_input_ceil_mode_trims_when_output_is_unchanged():
+    model = PoolingModule(kernel_size=1, stride=2, padding=0, ceil_mode=True)
+    inputs = (torch.randn(1, 3, 2, 2),)
+    edge_model = to_edge(
+        export(model, inputs),
+        compile_config=EdgeCompileConfig(
+            _core_aten_ops_exception_list=[torch.ops.aten.max_pool2d.default]
+        ),
+    )
+
+    edge_model = edge_model.transform([RemoveGetItemPass(), SizeAdjustInputPass()])
+    pool_node = next(
+        node
+        for node in edge_model.exported_program().graph.nodes
+        if node.target == exir_ops.edge.aten.max_pool2d.default
+    )
+    assert pool_node.args[0].meta["val"].shape[2:] == (1, 1)
 
 
 def test_size_adjust_input_static_pooling_no_adjustment_needed():

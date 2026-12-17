@@ -6,7 +6,9 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <executorch/examples/models/muse-glimmer/runtime/engine/sampling.h>
+#include <executorch/examples/models/muse-glimmer/runtime/engine/dflash2_sampling.h>
+
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
@@ -274,6 +276,38 @@ bool probabilities_match(
   return true;
 }
 
+bool test_model_card_settings_apply_top_k_then_top_p() {
+  std::mt19937 rng(7);
+  std::normal_distribution<float> normal(0.0f, 3.0f);
+  std::vector<float> logits(256);
+  for (float& logit : logits) {
+    logit = normal(rng);
+  }
+  for (const double temperature : {0.7, 1.0, 1.3}) {
+    const auto probs = muse_glimmer::sampling_probabilities(
+        logits.data(), logits.size(), temperature, 64, 0.95);
+    const auto kept = std::count_if(
+        probs.begin(), probs.end(), [](float p) { return p > 0.0f; });
+    if (kept <= 1 || kept >= 64 ||
+        !probabilities_match(
+            probs, reference_probabilities(logits, temperature, 64, 0.95))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool test_top_p_after_top_k_drops_the_token_after_an_exact_boundary() {
+  // Top-64 of 128 equal logits leaves 1/64 each: the first 32 tokens reach
+  // top_p = 0.5 exactly, so the 33rd has no mass.
+  const std::vector<float> logits(128, 0.0f);
+  const auto probs = muse_glimmer::sampling_probabilities(
+      logits.data(), logits.size(), 1.0, 64, 0.5);
+  std::vector<float> expected(128, 0.0f);
+  std::fill(expected.begin(), expected.begin() + 32, 1.0f / 32.0f);
+  return probs == expected;
+}
+
 bool test_matches_full_sort_reference() {
   const std::vector<float> logits = {
       -2.0f, 1.2f, 0.3f, 4.0f, -0.7f, 2.1f, 1.2f, 0.0f};
@@ -308,7 +342,7 @@ bool test_matches_full_sort_reference() {
 bool test_partition_top_p_matches_full_sort_reference() {
   std::mt19937 rng(12345);
   std::uniform_real_distribution<float> logit_distribution(-8.0f, 8.0f);
-  const double temperatures[] = {0.5, 1.0, 1.7};
+  const double temperatures[] = {0.5, 0.8, 1.0, 1.7};
   const double top_ps[] = {0.1, 0.5, 0.8, 0.95, 0.999};
   const int32_t top_ks[] = {0, 1, 7, 31, 127};
 
@@ -338,13 +372,159 @@ bool test_partition_top_p_matches_full_sort_reference() {
   return true;
 }
 
+bool test_dflash2_conditional_path() {
+  std::mt19937 rng(71);
+  muse_glimmer::SamplingWorkspace workspace;
+  const int64_t ids[] = {1, 2, 3, 4};
+  const float scores[] = {0, 1, 0, 1, 0, 2, 3, 0};
+  std::vector<uint64_t> candidates = {0, 0, 0};
+  std::vector<std::vector<float>> probabilities;
+  if (!muse_glimmer::sample_dflash2_path(
+          rng,
+          ids,
+          scores,
+          2,
+          2,
+          5,
+          0,
+          true,
+          candidates,
+          probabilities,
+          workspace) ||
+      candidates != std::vector<uint64_t>({0, 2, 3})) {
+    return false;
+  }
+  for (int draw = 0; draw < 100; ++draw) {
+    probabilities.assign(3, std::vector<float>(5, 7.0f));
+    if (!muse_glimmer::sample_dflash2_path(
+            rng,
+            ids,
+            scores,
+            2,
+            2,
+            5,
+            0.7,
+            false,
+            candidates,
+            probabilities,
+            workspace)) {
+      return false;
+    }
+    const int previous = candidates[1] == 1 ? 0 : 1;
+    const auto expected = muse_glimmer::sampling_probabilities(
+        scores + 4 + previous * 2, 2, 0.7, 0, 1.0);
+    if (!check_normalized(probabilities[1]) ||
+        !check_normalized(probabilities[2]) || probabilities[1][0] != 0 ||
+        probabilities[2][2] != 0 || !near(probabilities[2][3], expected[0]) ||
+        !near(probabilities[2][4], expected[1])) {
+      return false;
+    }
+  }
+  return muse_glimmer::sample_dflash2_path(
+             rng,
+             ids,
+             scores,
+             2,
+             2,
+             5,
+             0,
+             true,
+             candidates,
+             probabilities,
+             workspace) &&
+      candidates == std::vector<uint64_t>({0, 2, 3}) &&
+      std::all_of(
+             probabilities.begin(), probabilities.end(), [](const auto& row) {
+               return row.empty();
+             });
+}
+
+bool test_dflash2_rejection_distribution() {
+  std::mt19937 rng(19);
+  muse_glimmer::SamplingWorkspace workspace;
+  const int64_t ids[] = {1, 3};
+  const float scores[] = {2, -1, 2, -1};
+  const std::vector<float> target = {0.1, 0.2, 0.4, 0.3};
+  // The target has mass outside the draft's top-k support.
+  for (bool greedy : {false, true}) {
+    std::vector<int> counts(4, 0);
+    std::vector<uint64_t> candidates(2, 0);
+    std::vector<std::vector<float>> probabilities;
+    constexpr int trials = 100000;
+    for (int draw = 0; draw < trials; ++draw) {
+      if (!muse_glimmer::sample_dflash2_path(
+              rng,
+              ids,
+              scores,
+              1,
+              2,
+              4,
+              0.8,
+              greedy,
+              candidates,
+              probabilities,
+              workspace)) {
+        return false;
+      }
+      uint64_t token = candidates[1];
+      const float q = greedy ? 1.0f : probabilities[1][token];
+      if (!muse_glimmer::accept_with_probability(
+              rng, std::min(1.0f, target[token] / q))) {
+        auto residual = target;
+        token = greedy ? muse_glimmer::sample_excluding_token_in_place(
+                             rng, residual, token)
+                       : muse_glimmer::sample_from_residual_in_place(
+                             rng, residual, probabilities[1]);
+      }
+      ++counts[token];
+    }
+    for (int token = 0; token < 4; ++token) {
+      if (std::abs(static_cast<float>(counts[token]) / trials - target[token]) >
+          0.01f) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool test_dflash2_invalid_candidates() {
+  std::mt19937 rng(19);
+  muse_glimmer::SamplingWorkspace workspace;
+  const int64_t duplicates[] = {1, 1};
+  const int64_t out_of_range[] = {1, 4};
+  const float scores[] = {2, -1, 2, -1};
+  std::vector<uint64_t> candidates(2, 0);
+  std::vector<std::vector<float>> probabilities;
+  for (const int64_t* ids : {duplicates, out_of_range}) {
+    if (muse_glimmer::sample_dflash2_path(
+            rng,
+            ids,
+            scores,
+            1,
+            2,
+            4,
+            1,
+            false,
+            candidates,
+            probabilities,
+            workspace)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
-int main() {
+TEST(MuseGlimmerSamplingTest, AllCases) {
   const struct {
     const char* name;
     bool (*run)();
   } tests[] = {
+      {"dflash2_conditional_path", test_dflash2_conditional_path},
+      {"dflash2_rejection_distribution", test_dflash2_rejection_distribution},
+      {"dflash2_invalid_candidates", test_dflash2_invalid_candidates},
       {"argmax_index_tie_and_tail", test_argmax_index_tie_and_tail},
       {"max_value_all_negative_with_tail",
        test_max_value_all_negative_with_tail},
@@ -355,6 +535,10 @@ int main() {
       {"top_p_includes_crossing_token", test_top_p_includes_crossing_token},
       {"top_p_tie_breaks_by_token_id", test_top_p_tie_breaks_by_token_id},
       {"top_k_then_top_p", test_top_k_then_top_p},
+      {"model_card_settings_apply_top_k_then_top_p",
+       test_model_card_settings_apply_top_k_then_top_p},
+      {"top_p_after_top_k_drops_the_token_after_an_exact_boundary",
+       test_top_p_after_top_k_drops_the_token_after_an_exact_boundary},
       {"top_k_tie_breaks_by_token_id", test_top_k_tie_breaks_by_token_id},
       {"full_vocab_overwrites_reused_probability_buffer",
        test_full_vocab_overwrites_reused_probability_buffer},
@@ -369,11 +553,6 @@ int main() {
   };
 
   for (const auto& test : tests) {
-    if (!test.run()) {
-      std::fprintf(stderr, "FAILED: %s\n", test.name);
-      return 1;
-    }
+    EXPECT_TRUE(test.run()) << test.name;
   }
-  std::printf("All sampling tests passed.\n");
-  return 0;
 }

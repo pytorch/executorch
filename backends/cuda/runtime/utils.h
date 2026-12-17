@@ -224,6 +224,25 @@ inline executorch::runtime::Error _copy_slimtensor_to_etensor_impl(
     // element-by-element to match the ETensor's expected layout, then move the
     // result to the destination (CPU stays in place; GPU gets an H2D copy).
     // _check_tensor_metadata above already checked that this fits.
+    // The stream syncs below would end a CUDA graph capture on that stream.
+    if (stream && !(slim_tensor->is_cpu() && dst_device.is_cpu())) {
+      cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+      const cudaError_t err = cudaStreamIsCapturing(stream, &capture);
+      if (err != cudaSuccess) {
+        // Cleared, or the next launch check would report it.
+        (void)cudaGetLastError();
+        ET_LOG(
+            Error,
+            "CUDA graph capture query failed: %s",
+            cudaGetErrorString(err));
+        return executorch::runtime::Error::Internal;
+      }
+      ET_CHECK_OR_RETURN_ERROR(
+          capture == cudaStreamCaptureStatusNone,
+          NotSupported,
+          "An output that is not laid out like its ETensor cannot be copied "
+          "inside a CUDA graph capture");
+    }
     size_t span_nbytes = 0;
     _extent_nbytes(slim_tensor, &span_nbytes);
     std::vector<char> tmp(span_nbytes);
@@ -231,10 +250,13 @@ inline executorch::runtime::Error _copy_slimtensor_to_etensor_impl(
       std::memcpy(tmp.data(), src_data, span_nbytes);
     } else {
       if (stream) {
+        ET_CUDA_CHECK_OR_RETURN_ERROR(cudaMemcpyAsync(
+            tmp.data(), src_data, span_nbytes, cudaMemcpyDeviceToHost, stream));
         ET_CUDA_CHECK_OR_RETURN_ERROR(cudaStreamSynchronize(stream));
+      } else {
+        ET_CUDA_CHECK_OR_RETURN_ERROR(cudaMemcpy(
+            tmp.data(), src_data, span_nbytes, cudaMemcpyDeviceToHost));
       }
-      ET_CUDA_CHECK_OR_RETURN_ERROR(cudaMemcpy(
-          tmp.data(), src_data, span_nbytes, cudaMemcpyDeviceToHost));
     }
 
     const size_t ndim = slim_tensor->dim();

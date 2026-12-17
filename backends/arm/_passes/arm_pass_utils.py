@@ -10,13 +10,15 @@ import math
 import operator
 import traceback
 from inspect import isclass
-from typing import cast, Optional, Sequence
+from typing import Any, cast, Optional, Sequence
 
 import torch
 import torch.fx
 from executorch.backends.arm.common.debug import get_node_debug_info
 from executorch.backends.arm.common.type import ensure_type
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor, TosaMxType
+from executorch.backends.transforms.utils import create_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
@@ -30,7 +32,7 @@ from torch._export.utils import (
     is_param,
 )
 from torch._ops import OpOverload
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import FakeTensor, unset_fake_temporarily
 from torch.export.graph_signature import InputKind
 
 _Dim = int | torch.SymInt
@@ -143,6 +145,36 @@ def expand_around_channel(param: Sequence[int] | int, spatial_rank: int) -> list
     if len(param_list) == 1 and spatial_rank > 1:
         param_list = param_list * spatial_rank
     return param_list
+
+
+def create_constant_placeholder_from_node(
+    exp_program: ExportedProgram,
+    graph: torch.fx.Graph,
+    name: str,
+    kind: InputKind,
+    data: torch.Tensor,
+    persistent_buffer: bool | None = None,
+    *,
+    from_node: torch.fx.Node,
+) -> torch.fx.Node:
+    """Create a constant with provenance from the node that produced it."""
+    placeholder = create_constant_placeholder(
+        exp_program, graph, name, kind, data, persistent_buffer
+    )
+    excluded_keys = {
+        "val",
+        "tensor_meta",
+        "spec",
+        "input_qparams",
+        "output_qparams",
+        "quantization_annotation",
+        "is_input",
+        TosaSpecialDtype.meta_key(),
+    }
+    for key, value in from_node.meta.items():
+        if key not in excluded_keys:
+            placeholder.meta.setdefault(key, value)
+    return placeholder
 
 
 def create_node(
@@ -394,6 +426,25 @@ def _get_constant_scalar_value(value) -> float | None:
                 return None
 
     return None
+
+
+def get_compute_dtype(node: torch.fx.Node) -> torch.dtype | None:
+    """Return the dtype ``node`` computes in: the promoted dtype of its first
+    two operands for a boolean output with tensor or scalar operands, otherwise
+    its output dtype.
+    """
+    value = node.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        return None
+    if value.dtype != torch.bool or len(node.args) < 2:
+        return value.dtype
+    operands: list[Any] = [
+        arg.meta["val"] if isinstance(arg, torch.fx.Node) else arg
+        for arg in node.args[:2]
+    ]
+    if not all(isinstance(operand, (torch.Tensor, int, float)) for operand in operands):
+        return value.dtype
+    return torch.result_type(*operands)
 
 
 def _get_tensor_dtype(value) -> torch.dtype | None:
@@ -724,10 +775,11 @@ def is_strictly_positive_tensor_node(node: torch.fx.Node) -> bool:
     return False
 
 
-def get_first_fake_tensor(node: torch.fx.Node) -> FakeTensor:
+def get_first_fake_tensor(node: torch.fx.Node) -> FakeTensor | TosaMxTensor:
     """Returns a FakeTensor from the meta field of 'node'.
 
-    If the node contains many fake tensors, return the first one.
+    If the node contains many fake tensors, return the first one. MX tensors
+    retain their logical metadata when both storage components are fake.
 
     """
     if isinstance(
@@ -737,6 +789,11 @@ def get_first_fake_tensor(node: torch.fx.Node) -> FakeTensor:
     else:
         fake_tensor = node.meta["val"]
 
+    if isinstance(fake_tensor, TosaMxTensor) and all(
+        isinstance(component, FakeTensor)
+        for component in (fake_tensor.payload, fake_tensor.scales)
+    ):
+        return fake_tensor
     if not isinstance(fake_tensor, FakeTensor):
         raise TypeError(
             f'Expected a FakeTensor in meta["val"] of node {node}, but got '
@@ -828,3 +885,91 @@ def permute_fake_tensor_metadata(
         requires_grad=fake_tensor.requires_grad,
     )
     return FakeTensor(fake_tensor.fake_mode, meta_tensor, fake_tensor.fake_device)
+
+
+def get_mxfp_weight_type(node: torch.fx.Node) -> TosaMxType:
+    """Resolve the format of an MXFP Linear or Conv2d weight."""
+    schema = _get_aten_target(node)._schema
+    arguments = {
+        arg.name: (
+            node.args[i]
+            if i < len(node.args)
+            else node.kwargs.get(arg.name, arg.default_value)
+        )
+        for i, arg in enumerate(schema.arguments)
+    }
+    payload_format = arguments["weight_payload_dtype"]
+    if not payload_format:
+        payload = get_first_fake_tensor(
+            ensure_type(torch.fx.Node, arguments["weight_qdata"])
+        )
+        payload_format = {
+            torch.uint8: "f4e2m1",
+            torch.float8_e4m3fn: "f8e4m3",
+            torch.float8_e5m2: "f8e5m2",
+        }.get(payload.dtype, "")
+    mx_type = TosaMxType.from_payload_format(ensure_type(str, payload_format))
+    block_size = arguments["block_size"]
+    if block_size != mx_type.block_size.value:
+        raise ValueError(
+            f"{mx_type.type_id} requires block size {mx_type.block_size.value}, got {block_size}"
+        )
+    return mx_type
+
+
+def cast_mx_bias_to_fp32(
+    graph: torch.fx.Graph, bias: torch.fx.Node, source: torch.fx.Node
+) -> torch.fx.Node:
+    """Match the source op's FP32 bias arithmetic."""
+    value = get_first_fake_tensor(bias)
+    if value.dtype == torch.float32:
+        return bias
+    cast = create_node(
+        graph,
+        exir_ops.backend.tosa.CAST.default,
+        args=(bias, torch.float32),
+        from_node=source,
+    )
+    cast.meta["val"] = exir_ops.backend.tosa.CAST.default(value, torch.float32)
+    return cast
+
+
+def create_mx_weight_placeholder(
+    program: ExportedProgram,
+    payload_node: torch.fx.Node,
+    scales_node: torch.fx.Node,
+    mx_type: TosaMxType,
+) -> torch.fx.Node:
+    """Lift immutable MXFP storage without changing its codes or block layout.
+
+    Args:
+        program (ExportedProgram): Program owning the source constants.
+        payload_node (torch.fx.Node): Encoded weight payload placeholder.
+        scales_node (torch.fx.Node): E8M0 weight scale placeholder.
+        mx_type (TosaMxType): Complete MXFP element type.
+
+    Returns:
+        torch.fx.Node: Persistent buffer carrying both storage components.
+
+    """
+    if any(
+        not is_param_node(program, node) or is_mutable_buffer(program, node)
+        for node in (payload_node, scales_node)
+    ):
+        raise ValueError("MXFP weights and scales must be immutable constants")
+    with unset_fake_temporarily():
+        payload = get_param_tensor(program, payload_node)
+        scales = get_param_tensor(program, scales_node)
+        if payload is None or scales is None:
+            raise ValueError("MXFP weights require payloads and scales")
+        weight = TosaMxTensor(payload.contiguous(), scales.contiguous(), mx_type)
+    graph = program.graph_module.graph
+    with graph.inserting_after(payload_node):
+        return create_constant_placeholder(
+            program,
+            graph,
+            f"{payload_node.name}_{scales_node.name}_{mx_type.value_type.value}_mx",
+            InputKind.BUFFER,
+            weight,
+            persistent_buffer=True,
+        )

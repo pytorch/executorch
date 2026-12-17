@@ -16,7 +16,9 @@ from executorch.backends.arm.operators.node_visitor import NodeVisitor
 from executorch.backends.arm.tosa.dialect.shape import is_shape_op_node
 from executorch.backends.arm.tosa.mapping import TosaArg
 from executorch.backends.arm.tosa.specification import TosaSpecification
+from executorch.backends.arm.tosa.tosa_mx_tensor import MXFPValueType, TosaMxTensor
 from executorch.backends.arm.tosa.utils import normalize_symint
+from executorch.exir.dialects._ops import ops as exir_ops
 from torch._export.utils import (
     get_buffer,
     get_lifted_tensor_constant,
@@ -28,7 +30,31 @@ from torch._export.utils import (
 from torch.export.exported_program import ExportedProgram
 
 
-def _tensor_to_numpy(tensor: torch.Tensor) -> np.ndarray:
+def _tensor_to_numpy(
+    tensor: torch.Tensor,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    if isinstance(tensor, TosaMxTensor):
+        try:
+            import ml_dtypes  # type: ignore[import-not-found]
+        except ImportError as e:
+            raise RuntimeError(
+                "ml_dtypes is required to serialize composite MXFP tensors for TOSA. "
+                "Have you run setup.sh?"
+            ) from e
+
+        value_type = tensor.mx_type.value_type
+        values = cast(np.ndarray, _tensor_to_numpy(tensor.payload))
+        if value_type is MXFPValueType.FP4E2M1FN:
+            # The serializer packs logical FP4 codes; the tensor packs pairs.
+            values = np.stack((values & 15, values >> 4), axis=-1).reshape(tensor.shape)
+        storage_types = {
+            MXFPValueType.FP4E2M1FN: ml_dtypes.float4_e2m1fn,
+            MXFPValueType.FP6E2M3FN: ml_dtypes.float6_e2m3fn,
+            MXFPValueType.FP6E3M2FN: ml_dtypes.float6_e3m2fn,
+        }
+        if value_type in storage_types:
+            values = values.view(storage_types[value_type])
+        return values, cast(np.ndarray, _tensor_to_numpy(tensor.scales))
     tensor = tensor.detach().cpu().contiguous()
     if tensor.dtype in (
         torch.bfloat16,
@@ -102,7 +128,7 @@ def _is_packed_fp4_const(values: np.ndarray, tosa_arg: TosaArg) -> bool:
 
 def _add_const(
     tosa_graph: Any,
-    values: np.ndarray,
+    values: np.ndarray | tuple[np.ndarray, np.ndarray],
     tosa_arg: TosaArg,
     name: str,
 ) -> None:
@@ -113,6 +139,20 @@ def _add_const(
     storage when required.
 
     """
+    if isinstance(tosa_arg.dtype, ts.ScaledDType):
+        if not isinstance(values, tuple):
+            raise ValueError("Composite constants require payloads and scales")
+        payload, scales = values
+        tosa_graph.addUnpooledConst(
+            normalize_symint(tosa_arg.shape),
+            tosa_arg.dtype,
+            payload,
+            name=name,
+            scale_vals=scales,
+        )
+        return
+    if isinstance(values, tuple):
+        raise ValueError("Scalar constants cannot contain composite storage")
     if _is_packed_fp4_const(values, tosa_arg):
         # TOSA FP4 tensors have logical FP4 shape, but constants are stored as
         # packed bytes (two values per byte). Add the raw bytes as INT8 first
@@ -144,6 +184,11 @@ def process_call_function(
     node_visitors: Dict[str, NodeVisitor],
     tosa_spec: TosaSpecification,
 ):
+    if node.target == exir_ops.backend.tosa.CONST.default:
+        # Temporarily skip dialect constants: visitors still create serializer
+        # constants until the node-visitor flow is replaced by direct lowering.
+        return
+
     # Unpack arguments and convert
     try:
         inputs = [TosaArg(arg, tosa_spec) for arg in node.args]
@@ -197,6 +242,11 @@ def process_inputs(
         ) from e
 
     input_shape = tosa_arg.shape
+    if isinstance(tosa_arg.dtype, ts.ScaledDType):
+        tosa_graph.addPlaceholder(
+            normalize_symint(input_shape), tosa_arg.dtype, name=tosa_arg.name
+        )
+        return
     tensor = ts.TosaSerializerTensor(
         tosa_arg.name,
         normalize_symint(input_shape),

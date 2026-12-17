@@ -6,14 +6,19 @@
 
 """Export Muse Glimmer target and DFlash draft models to one ExecuTorch file.
 
-Target and draft inputs may be GGUF or MLX-affine checkpoints. The export
-shares token embeddings and the output head; ``--mmproj`` adds vision.
+The target accepts GGUF, MLX-affine, or TorchAO 8da4w or NVFP4 PTQ weights;
+NVFP4 PTQ targets export for CUDA with the off-graph KV cache in the sequence
+layout. The draft accepts GGUF or MLX-affine weights and shares the target
+embeddings and output head. ``--mmproj`` adds vision to any target.
 """
 
 from __future__ import annotations
 
 import argparse
 import gc
+import json
+import logging
+import warnings
 from typing import TYPE_CHECKING
 
 import torch
@@ -23,9 +28,17 @@ if TYPE_CHECKING:
     from executorch.exir.passes.propagate_device_pass import PropagateDeviceConfig
 
 
-def validate_dflash_export_options(backend: str, use_offgraph_kv_cache=False) -> None:
+def validate_dflash_export_options(
+    backend: str, use_offgraph_kv_cache=False, draft_config=None
+) -> None:
     if backend not in {"cuda", "mlx"}:
         raise ValueError(f"Unsupported DFlash backend: {backend}")
+    if (
+        draft_config is not None
+        and (draft_config.selector_top_k or draft_config.conv_kernel_size)
+        and not use_offgraph_kv_cache
+    ):
+        raise ValueError("DFlash2 currently requires --use-offgraph-kv-cache")
 
 
 def _share_graph_mutable_buffers(backend: str) -> bool:
@@ -97,16 +110,34 @@ def _export_cuda_sampler_methods(
 
 STATIC_DRAFT_PREFIX = "draft_forward_"
 VERIFY_METHOD = "dflash_verify"
+VERIFY_GUMBEL_METHOD = "dflash_verify_gumbel"
 VERIFY_ARGMAX_METHOD = "dflash_verify_argmax"
+SELECTOR_TOP_K_METHOD = "get_dflash_selector_top_k"
+DFLASH2_SAMPLE_METHOD = "dflash2_sample"
+TARGET_SAMPLE_METHOD = "dflash_target_sample"
 
 
 def cuda_owner_verifier_programs(
-    vocab_size: int, max_owners: int, block: int
+    vocab_size: int, max_owners: int, block: int, selector_top_k: int = 0
 ) -> dict[str, torch.export.ExportedProgram]:
-    """Batched on-device verification of up to ``max_owners`` draft blocks."""
+    """Export target verification, target row sampling and DFlash2 proposal
+    sampling.
+
+    Like the solo sampler, the Gumbel methods serve every temperature, and zero
+    selects the argmax. ``dflash2_sample`` couples DFlash2 proposals to the
+    target's samples. ``dflash_verify`` keeps rejection sampling for top-k and
+    top-p. As the solo sampler keeps ``sample_argmax``, ``dflash_verify_argmax``
+    verifies greedy owners without computing the Gumbel noise.
+    """
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        MAX_SAMPLE_ROWS,
+    )
     from executorch.examples.models.muse_glimmer.model.dflash_token_sampler import (
+        DFlash2Sampler,
         DFlashOwnerArgmaxVerifier,
+        DFlashOwnerGumbelVerifier,
         DFlashOwnerVerifier,
+        DFlashTargetSampler,
     )
     from torch.export import Dim, export
 
@@ -120,7 +151,10 @@ def cuda_owner_verifier_programs(
     logits = torch.zeros(max_owners, block, vocab_size)
     candidates = torch.zeros(max_owners, block, dtype=torch.long)
     params = torch.zeros(max_owners, block + 3)
-    return {
+    temperature = torch.ones(max_owners)
+    keys = torch.zeros(max_owners, 2, dtype=torch.long)
+    owner_shape = {0: owners}
+    methods = {
         VERIFY_METHOD: export(
             DFlashOwnerVerifier(),
             (logits, candidates, params),
@@ -131,6 +165,17 @@ def cuda_owner_verifier_programs(
             ),
             strict=True,
         ),
+        VERIFY_GUMBEL_METHOD: export(
+            DFlashOwnerGumbelVerifier(),
+            (logits, candidates, temperature, keys),
+            dynamic_shapes=(
+                {0: owners, 1: width},
+                {0: owners, 1: width},
+                owner_shape,
+                owner_shape,
+            ),
+            strict=True,
+        ),
         VERIFY_ARGMAX_METHOD: export(
             DFlashOwnerArgmaxVerifier(),
             (logits, candidates),
@@ -138,6 +183,38 @@ def cuda_owner_verifier_programs(
             strict=True,
         ),
     }
+    # Coupled target rows outside verification, as many as the target
+    # samplers take.
+    max_rows = MAX_SAMPLE_ROWS
+    rows = {0: Dim("gumbel_rows", min=1, max=max_rows)}
+    methods[TARGET_SAMPLE_METHOD] = export(
+        DFlashTargetSampler(),
+        (
+            torch.zeros(max_rows, vocab_size),
+            torch.ones(max_rows),
+            torch.zeros(max_rows, 2, dtype=torch.long),
+        ),
+        dynamic_shapes=(rows, rows, rows),
+        strict=True,
+    )
+    if selector_top_k:
+        # Register the CUDA Triton implementation used by the exported sampler.
+        from executorch.examples.models.muse_glimmer.source_transformations import (  # noqa: F401
+            cuda,
+        )
+
+        # CUDA's off-graph draft keeps both of these outputs on device.
+        proposals = Dim("sample_proposals", min=1, max=block - 1)
+        shape = {0: owners, 1: proposals}
+        ids = torch.zeros(max_owners, block - 1, selector_top_k, dtype=torch.long)
+        scores = torch.zeros(*ids.shape, selector_top_k)
+        methods[DFLASH2_SAMPLE_METHOD] = export(
+            DFlash2Sampler(),
+            (ids, scores, temperature, keys),
+            dynamic_shapes=(shape, shape, owner_shape, owner_shape),
+            strict=True,
+        )
+    return methods
 
 
 def _cuda_propagate_device_config() -> dict[str, PropagateDeviceConfig]:
@@ -160,6 +237,78 @@ def _cuda_propagate_device_config() -> dict[str, PropagateDeviceConfig]:
     }
 
 
+def _load_target(
+    target_gguf,
+    target_mlx,
+    target_torchao,
+    backend,
+    activation_dtype,
+    max_seq_len,
+    use_offgraph_kv_cache,
+):
+    from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+        load_gguf_model,
+        load_mlx_model,
+        load_torchao_model,
+    )
+
+    if sum(src is not None for src in (target_gguf, target_mlx, target_torchao)) != 1:
+        raise ValueError("Choose exactly one target checkpoint")
+    options = {"activation_dtype": activation_dtype, "max_seq_len": max_seq_len}
+    if use_offgraph_kv_cache:
+        options["defer_runtime_buffers"] = True
+        # As in export_solo.py: CUDA takes --max-seq-len, MLX off-graph export
+        # the checkpoint's native context.
+        if backend == "mlx":
+            options["max_seq_len"] = None
+    if target_torchao is not None:
+        return load_torchao_model(target_torchao, backend=backend, **options)
+    if target_mlx is not None:
+        return load_mlx_model(target_mlx, backend=backend, **options)
+    return load_gguf_model(target_gguf, backend=backend, **options)
+
+
+def _check_target_kv_cache_dtype(
+    kv_cache_dtype: str, backend: str, use_offgraph_kv_cache: bool, kv_layout: str
+) -> None:
+    if kv_cache_dtype not in common.KV_CACHE_DTYPES:
+        raise ValueError(
+            f"kv_cache_dtype must be one of {common.KV_CACHE_DTYPES}, "
+            f"got {kv_cache_dtype!r}"
+        )
+    if kv_cache_dtype != "bf16" and not (
+        backend == "cuda" and use_offgraph_kv_cache and kv_layout == "sequence"
+    ):
+        raise ValueError(
+            f"kv_cache_dtype={kv_cache_dtype!r} requires the CUDA off-graph KV "
+            "cache in the sequence layout"
+        )
+
+
+def _check_nvfp4_target(
+    target_model: torch.nn.Module,
+    backend: str,
+    use_offgraph_kv_cache: bool,
+    kv_layout: str,
+) -> None:
+    """Refuse what a loaded CUDA target with NVFP4 weights cannot export with,
+    before anything is traced: the in-graph cache, the cell layout, and the
+    FP32 prefill output policy, whose multi-row K/V and hidden taps neither
+    the off-graph KV cache nor the DFlash draft takes."""
+    if backend != "cuda":
+        return
+    from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+
+    if not any(isinstance(p, CudaNVFP4Tensor) for p in target_model.parameters()):
+        return
+    if not (use_offgraph_kv_cache and kv_layout == "sequence"):
+        raise ValueError(
+            "NVFP4 DFlash targets require --use-offgraph-kv-cache and "
+            "--kv-layout sequence"
+        )
+    common.check_nvfp4_prefill_output()
+
+
 def export_dflash(
     output_dir: str,
     target_gguf: str | None = None,
@@ -177,54 +326,93 @@ def export_dflash(
     draft_max_cells: int | None = None,
     max_draft_owners: int = 4,
     forward_sizes=None,
+    kv_layout: str = "cell",
+    max_kv_seqs: int = 4,
+    *,
+    target_torchao: str | None = None,
+    kv_cache_dtype: str = "bf16",
+    helion_attention: bool = False,
+    helion_q4_gemm: bool = False,
+    nvfp4_attn_act: str | None = None,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
-    The target comes from either a GGUF (``target_gguf``) or an MLX
-    affine-quantized safetensors dir (``target_mlx``); the draft likewise from a
-    DFlash GGUF (``draft_gguf``) or an MLX affine-quantized dir (``draft_mlx``,
-    an mlx_lm.convert output dir). Exactly one of each pair must be given, and
-    both must already be quantized. Supplying ``mmproj`` reuses the ordinary Muse Glimmer
-    mmproj loader and vision export contract to add ``vision_encoder``.
+    Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
+    draft. TorchAO targets require BF16 activations and an off-graph KV cache;
+    NVFP4 ones also the CUDA backend and the sequence ``kv_layout``.
+    Supplying ``mmproj`` adds the ordinary target vision encoder.
+    ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache, BF16,
+    q4_gs32_zpf16 or NVFP4 on its full-attention layers whatever its weights
+    (see ``export_cuda_batching``); the draft keeps a BF16 cache. NVFP4
+    target linears take the activation dtypes of ``export_solo``
+    (``apply_nvfp4_attn_act``); the draft calls the target's LM head, so its
+    logits also take BF16 activations.
+    ``helion_attention`` also exports the target's prefill method with the CUDA
+    backend's Helion attention swap on (``export_cuda_batching``), and with
+    ``helion_q4_gemm`` that method's q4_zpf16_a8 prefill GEMMs on Helion's kernels.
     """
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        apply_nvfp4_attn_act,
+        check_nvfp4_attn_act,
+    )
+
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
-    if use_offgraph_kv_cache and backend == "cuda" and mmproj is not None:
-        raise ValueError("the CUDA batching DFlash export is text-only")
+    if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
+        raise ValueError("helion_attention requires the CUDA off-graph KV cache")
+    check_nvfp4_attn_act(backend, nvfp4_attn_act)
+    if (draft_gguf is None) == (draft_mlx is None):
+        raise ValueError("Choose exactly one draft checkpoint")
+    _check_target_kv_cache_dtype(
+        kv_cache_dtype, backend, use_offgraph_kv_cache, kv_layout
+    )
+    if target_torchao is not None:
+        common.validate_torchao_export(
+            backend,
+            activation_dtype,
+            use_offgraph_kv_cache=use_offgraph_kv_cache,
+            nvfp4=common.is_nvfp4_torchao_checkpoint(target_torchao),
+            vision=mmproj is not None,
+            dflash=True,
+            kv_layout=kv_layout,
+        )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
     import executorch.extension.llm.export.int4  # noqa: F401
-    from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
-        load_gguf_model,
-        load_mlx_model,
-    )
     from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
         load_dflash_gguf,
         load_dflash_mlx,
+        read_dflash_gguf_config,
+        read_dflash_mlx_config,
     )
+
+    if draft_gguf is not None:
+        draft_config = read_dflash_gguf_config(draft_gguf)
+        validate_dflash_export_options(backend, use_offgraph_kv_cache, draft_config)
+    if draft_mlx is not None:
+        read_dflash_mlx_config(draft_mlx, max_seq_len)
 
     # -- Load target model --
     print("=" * 60)
     print("Loading target model...")
     print("=" * 60)
-    if target_mlx is not None:
-        target_model, target_config = load_mlx_model(
-            target_mlx,
-            backend=backend,
-            max_seq_len=None if use_offgraph_kv_cache else max_seq_len,
-            activation_dtype=activation_dtype,
-            **({"defer_runtime_buffers": True} if use_offgraph_kv_cache else {}),
-        )
-    else:
-        target_model, target_config = load_gguf_model(
-            target_gguf,
-            max_seq_len=None if use_offgraph_kv_cache else max_seq_len,
-            backend=backend,
-            activation_dtype=activation_dtype,
-            **({"defer_runtime_buffers": True} if use_offgraph_kv_cache else {}),
-        )
+    target_model, target_config = _load_target(
+        target_gguf,
+        target_mlx,
+        target_torchao,
+        backend,
+        activation_dtype,
+        max_seq_len,
+        use_offgraph_kv_cache,
+    )
 
+    _check_nvfp4_target(target_model, backend, use_offgraph_kv_cache, kv_layout)
+    if kv_cache_dtype == "nvfp4":
+        # export_cuda_batching checks it too; checked here before the draft
+        # loads.
+        common.check_nvfp4_kv_columns(target_model)
     # All transformed target entry points cast through this shared contract.
     target_model.activation_dtype = activation_dtype
+    apply_nvfp4_attn_act(target_model, backend, nvfp4_attn_act)
     if use_offgraph_kv_cache:
         max_seq_len = target_config.max_seq_len
 
@@ -247,6 +435,22 @@ def export_dflash(
             activation_dtype=activation_dtype,
         )
 
+    vision_model = None
+    pos_embed_table = None
+    if mmproj is not None:
+        from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
+            load_mmproj_vision_model,
+        )
+
+        print("=" * 60)
+        print("Loading vision encoder...")
+        print("=" * 60)
+        vision_model, pos_embed_table, _ = load_mmproj_vision_model(
+            mmproj,
+            backend=backend,
+            activation_dtype=activation_dtype,
+        )
+
     if use_offgraph_kv_cache and backend == "cuda":
         from executorch.examples.models.muse_glimmer.export.export_solo import (
             DEFAULT_FORWARD_SIZES,
@@ -265,24 +469,16 @@ def export_dflash(
             dflash_draft=draft_model,
             max_draft_owners=max_draft_owners,
             draft_max_cells=draft_max_cells,
+            vision_model=vision_model,
+            pos_embed_table=pos_embed_table,
+            max_vision_patches=max_vision_patches,
+            kv_layout=kv_layout,
+            max_kv_seqs=max_kv_seqs,
+            kv_cache_dtype=kv_cache_dtype,
+            helion_attention=helion_attention,
+            helion_q4_gemm=helion_q4_gemm,
         )
         return
-
-    vision_model = None
-    pos_embed_table = None
-    if mmproj is not None:
-        from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
-            load_mmproj_vision_model,
-        )
-
-        print("=" * 60)
-        print("Loading vision encoder...")
-        print("=" * 60)
-        vision_model, pos_embed_table, _ = load_mmproj_vision_model(
-            mmproj,
-            backend=backend,
-            activation_dtype=activation_dtype,
-        )
 
     backend_export = _export_dflash_mlx if backend == "mlx" else _export_dflash_cuda
     backend_export(
@@ -300,6 +496,33 @@ def export_dflash(
     )
 
 
+def _cuda_static_draft_programs(combined, block, hidden_width, max_owners, max_write):
+    """Trace fixed owner counts that the CUDA runtime can capture in a graph."""
+    from torch.export import export
+
+    programs = {}
+    with torch.no_grad():
+        for count in range(1, max_owners + 1):
+            width = count * block
+            # Context and queries write 2 * width K/V rows into one step.
+            if 2 * width > max_write:
+                break
+            programs[f"{STATIC_DRAFT_PREFIX}{count}"] = export(
+                combined,
+                (
+                    torch.zeros((count, block), dtype=torch.long),
+                    torch.zeros(
+                        (1, width, hidden_width),
+                        dtype=torch.bfloat16,
+                    ),
+                    torch.arange(2 * width, dtype=torch.long),
+                    torch.arange(2 * width, dtype=torch.long),
+                ),
+                strict=True,
+            )
+    return programs
+
+
 def prepare_cuda_packed_draft(
     target_model,
     target_config,
@@ -308,14 +531,26 @@ def prepare_cuda_packed_draft(
     max_step_tokens: int,
     max_cells: int,
     max_owners: int,
+    kv_layout: str = "cell",
+    max_kv_seqs: int = 4,
 ):
-    """Trace the packed draft and publish its independent cell geometry."""
-    from executorch.examples.models.muse_glimmer.export.export_solo import cell_manifest
+    """Trace the packed draft and publish its independent cache geometry.
+
+    On the sequence layout the draft keeps one private history per resident
+    session. Sliding layers use a symmetric per-query window; flat layers see
+    all of the context and draft block.
+    """
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        batched_sequence_manifest,
+        cell_manifest,
+        DRAFT_MAX_KV_SEQS_METHOD,
+    )
     from executorch.examples.models.muse_glimmer.model.dflash_model import (
         DFlashPackedExportModel,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         add_dflash_hidden_tapping,
+        dflash2_top_candidates,
         enable_dflash_offgraph_kv_cache,
         offgraph_kv_cache_geometry,
     )
@@ -333,7 +568,12 @@ def prepare_cuda_packed_draft(
     if type(max_step_tokens) is not int or max_step_tokens < 2:
         raise ValueError("packed DFlash max_step_tokens must be an integer >= 2")
     max_write = max_step_tokens + max_owners * block
-    if type(max_cells) is not int or max_cells <= max_write:
+    if kv_layout not in ("cell", "sequence"):
+        raise ValueError(f"kv_layout must be 'cell' or 'sequence', got {kv_layout!r}")
+    sequence_layout = kv_layout == "sequence"
+    if sequence_layout and (type(max_kv_seqs) is not int or max_kv_seqs <= 0):
+        raise ValueError("the sequence layout needs max_kv_seqs > 0")
+    if not sequence_layout and (type(max_cells) is not int or max_cells <= max_write):
         raise ValueError("draft max_cells must exceed context plus all owner blocks")
     if config.dim != target_config.dim:
         raise ValueError("draft and target hidden dimensions must agree")
@@ -348,10 +588,17 @@ def prepare_cuda_packed_draft(
 
     convert_quantized_tensors_for_cuda(draft_model)
     draft_model.to(torch.bfloat16)
-    manifest = cell_manifest(
-        enable_dflash_offgraph_kv_cache(draft_model, max_write), max_cells
+    single_manifest = enable_dflash_offgraph_kv_cache(draft_model, max_write)
+    manifest = (
+        batched_sequence_manifest(
+            single_manifest, max_kv_seqs, causal=False, symmetric_window=True
+        )
+        if sequence_layout
+        else cell_manifest(single_manifest, max_cells)
     )
-    combined = DFlashPackedExportModel(target_model, draft_model)
+    combined = DFlashPackedExportModel(
+        target_model, draft_model, dflash2_top_candidates
+    )
     owners = (
         Dim.STATIC if max_owners == 1 else Dim("draft_owners", min=1, max=max_owners)
     )
@@ -363,6 +610,12 @@ def prepare_cuda_packed_draft(
     )
     sample_owners = min(2, max_owners)
     sample_queries = sample_owners * block
+    proposal_inputs, proposal_shapes = (), ()
+    if config.selector_top_k:
+        proposal_inputs = (torch.arange(1, block),)
+        proposal_shapes = (
+            {0: Dim("draft_proposals", min=1, max=block - 1)} if block > 2 else None,
+        )
     with torch.no_grad():
         program = export(
             combined,
@@ -373,38 +626,18 @@ def prepare_cuda_packed_draft(
                 ),
                 torch.arange(2 + sample_queries, dtype=torch.long),
                 torch.arange(2 + sample_queries, dtype=torch.long),
-            ),
+            )
+            + proposal_inputs,
             dynamic_shapes=(
                 {0: owners} if max_owners > 1 else None,
                 {1: context},
                 {0: kv_width},
                 {0: kv_width},
-            ),
+            )
+            + proposal_shapes,
             strict=True,
         )
     programs = {"draft_forward": program}
-    # Static decode drafts for CUDA graphs: N owners, each with at most one
-    # block of fresh context. The runtime pads unused context rows into the
-    # cache's scratch cell, as forward_N pads unused tokens.
-    with torch.no_grad():
-        for count in range(1, max_owners + 1):
-            width = count * block
-            # Context and queries write 2 * width K/V rows into one step.
-            if 2 * width > max_write:
-                break
-            programs[f"{STATIC_DRAFT_PREFIX}{count}"] = export(
-                combined,
-                (
-                    torch.zeros((count, block), dtype=torch.long),
-                    torch.zeros(
-                        (1, width, config.n_target_layers * config.dim),
-                        dtype=torch.bfloat16,
-                    ),
-                    torch.arange(2 * width, dtype=torch.long),
-                    torch.arange(2 * width, dtype=torch.long),
-                ),
-                strict=True,
-            )
     geometry = offgraph_kv_cache_geometry(draft_model)
     metadata = {
         key.replace("get_", "get_draft_", 1): value for key, value in geometry.items()
@@ -417,7 +650,6 @@ def prepare_cuda_packed_draft(
             "get_dflash_target_layers": torch.tensor(
                 config.target_layers, dtype=torch.int32
             ),
-            "get_draft_offgraph_kv_max_cells": max_cells,
             "get_draft_max_step_tokens": max_write,
             "get_draft_max_owners": max_owners,
             "get_draft_dflash_block_size": block,
@@ -425,6 +657,28 @@ def prepare_cuda_packed_draft(
             "get_dflash_draft_cache_key": "muse_glimmer_draft",
         }
     )
+    if config.selector_top_k:
+        # One dynamic method projects the prefix chosen at worker startup.
+        # Capturing the full prefix would add a static method per owner count.
+        metadata[SELECTOR_TOP_K_METHOD] = config.selector_top_k
+    else:
+        programs.update(
+            _cuda_static_draft_programs(
+                combined,
+                block,
+                config.n_target_layers * config.dim,
+                max_owners,
+                max_write,
+            )
+        )
+    if sequence_layout:
+        metadata[DRAFT_MAX_KV_SEQS_METHOD] = max_kv_seqs
+        # Fixes each sequence column's rows, which the runtime must match.
+        metadata["get_draft_offgraph_kv_seq_capacity"] = json.loads(single_manifest)[
+            "maximum_capacity"
+        ]
+    else:
+        metadata["get_draft_offgraph_kv_max_cells"] = max_cells
     return programs, manifest, metadata
 
 
@@ -454,6 +708,7 @@ def _dflash_constant_methods(
         "get_block_size": exported_block_size,
         "get_mask_token_id": draft_config.mask_token_id,
         "get_n_target_layers": draft_config.n_target_layers,
+        SELECTOR_TOP_K_METHOD: draft_config.selector_top_k,
         "get_draft_sliding_window": (
             draft_config.sliding_window or 0
             if draft_config.sliding_window_pattern is not None
@@ -517,6 +772,19 @@ def _export_dflash_mlx(
     from torch.export import Dim, export
 
     max_prefill = min(512, target_config.max_seq_len) if use_offgraph_kv_cache else 512
+    exported_block_size = draft_config.block_size
+    if use_offgraph_kv_cache and not 2 <= exported_block_size <= max_prefill:
+        raise ValueError(
+            f"DFlash block must fit the target forward bound: block_size={exported_block_size}, "
+            f"expected 2 <= block_size <= {max_prefill}"
+        )
+
+    torchao_target = common.has_torchao_8da4w_weights(target_model)
+    if torchao_target:
+        common.validate_torchao_export(
+            "mlx", activation_dtype, use_offgraph_kv_cache=use_offgraph_kv_cache
+        )
+        common.transform_torchao_model_for_mlx(target_model)
 
     print("Applying target MLX source transforms (with hidden tapping)...")
     mlx_source_transformations_dflash_target(
@@ -543,13 +811,13 @@ def _export_dflash_mlx(
         target_model, draft_model, target_config, draft_config
     )
 
-    # Normalize every floating param/buffer AND quantized-weight scale to the
-    # activation dtype (mirrors export_solo.py's terminal ``model.to``). Critical
-    # for fp16: the MLX draft stores scales as float16 and the target as
-    # bfloat16, so without this a float16/bfloat16 mix promotes to float32 in MLX
-    # quantized_matmul -- which surfaces as an SDPA dtype mismatch (query in the
-    # activation dtype, cached K/V in float32) when exporting draft_forward.
-    combined.to(activation_dtype)
+    # The draft always needs matching activation and weight-scale dtypes.
+    # Retain checkpoint metadata, FP32 norm gains and FP32 runtime constants
+    # on a TorchAO target, as in the solo exporter.
+    if torchao_target:
+        draft_model.to(activation_dtype)
+    else:
+        combined.to(activation_dtype)
 
     # -- Export the target contract --
     target_seq_dim = Dim("target_seq_len", min=1, max=max_prefill)
@@ -606,15 +874,17 @@ def _export_dflash_mlx(
     print("=" * 60)
     print("Exporting draft_forward...")
     print("=" * 60)
-    exported_block_size = draft_config.block_size
     n_target = draft_config.n_target_layers
     dim = draft_config.dim
 
-    # Draft block length is dynamic: a single artifact can run any block length
-    # in [2, block_size] at runtime (min 2 avoids 0/1 specialization; max is the
-    # native trained block size). target_hidden keeps its dynamic new_ctx_len.
-    # Both dims feed the RoPE arange over (ctx_start + new_ctx_len + block_len).
-    block_dim = Dim("block_len", min=2, max=exported_block_size)
+    # Original DFlash varies the block length in [2, block_size]. DFlash2 keeps
+    # the trained block and varies the proposal prefix after the draft layers.
+    block_dim = (
+        Dim.STATIC
+        if draft_config.selector_top_k
+        or (use_offgraph_kv_cache and exported_block_size == 2)
+        else Dim("block_len", min=2, max=exported_block_size)
+    )
     new_ctx_dim = Dim("new_ctx_len", min=1, max=max_prefill)
 
     # input_pos for draft: [ctx_start_pos] — cache write offset
@@ -623,8 +893,6 @@ def _export_dflash_mlx(
     sample_queries = exported_block_size
     sample_owners, owner_dim = 1, Dim.STATIC
     if use_offgraph_kv_cache:
-        if not 2 <= exported_block_size <= max_prefill:
-            raise ValueError("DFlash block must fit the target forward bound")
         max_owners = max_prefill // exported_block_size
         owner_dim = Dim("draft_owners", min=1, max=max_owners) if max_owners > 1 else 1
         sample_owners = min(2, max_owners)
@@ -634,6 +902,16 @@ def _export_dflash_mlx(
         draft_extra = (torch.arange(2 + sample_queries, dtype=torch.long),)
         draft_shapes = {0: Dim.AUTO}
 
+    proposal_inputs, proposal_shapes = (), ()
+    if draft_config.selector_top_k:
+        proposal_inputs = (torch.arange(1, exported_block_size),)
+        proposal_shapes = (
+            (
+                {0: Dim("draft_proposals", min=1, max=exported_block_size - 1)}
+                if exported_block_size > 2
+                else None
+            ),
+        )
     with common.BoundMethodForward(combined, combined.draft_forward), torch.no_grad():
         draft_ep = export(
             combined,
@@ -642,13 +920,15 @@ def _export_dflash_mlx(
                 torch.randn(1, 2, n_target * dim, dtype=activation_dtype),
                 draft_input_pos,
             )
-            + draft_extra,
+            + draft_extra
+            + proposal_inputs,
             dynamic_shapes=(
                 {0: owner_dim, 1: block_dim},
                 {1: new_ctx_dim},
                 draft_shapes,
             )
-            + ((draft_shapes,) if use_offgraph_kv_cache else ()),
+            + ((draft_shapes,) if use_offgraph_kv_cache else ())
+            + proposal_shapes,
             strict=True,
         )
 
@@ -724,7 +1004,9 @@ def _export_dflash_mlx(
 
     et_prog = to_edge_transform_and_lower(
         methods,
-        transform_passes=get_default_passes(),
+        transform_passes=get_default_passes(
+            allow_lossy_rms_norm_weight_casts=not torchao_target
+        ),
         partitioner=partitioner,
         compile_config=EdgeCompileConfig(
             _check_ir_validity=False,
@@ -819,6 +1101,7 @@ def _export_dflash_cuda(
     max_target_prefill = min(
         target_config.max_seq_len - 1, target_model._sliding_window * 2
     )
+    target_model.set_max_prefill_chunk(max_target_prefill)
 
     # See _export_dflash_mlx: normalize params/buffers/scales to one dtype
     # before export so no mixed-precision promotion leaks into the graph.
@@ -1077,6 +1360,13 @@ def main() -> None:
         help="Path to target MLX affine-quantized safetensors dir "
         "(e.g. an mlx_lm.convert output dir).",
     )
+    target_src.add_argument(
+        "--target-torchao",
+        metavar="DIR",
+        help="8da4w or NVFP4 target directory written by _quantize_ptq.py (model.pt "
+        "and params.json). Requires BF16 activations and --use-offgraph-kv-cache; "
+        "NVFP4 also requires --backend cuda and --kv-layout sequence.",
+    )
     draft_src = parser.add_mutually_exclusive_group(required=True)
     draft_src.add_argument(
         "--draft-gguf",
@@ -1104,12 +1394,16 @@ def main() -> None:
         "--max-seq-len",
         type=int,
         default=131072,
-        help="KV cache size for target model.",
+        help="Target context/KV cache size for CUDA and legacy MLX export. "
+        "Ignored for MLX off-graph export, which uses the checkpoint's native "
+        "context limit.",
     )
     parser.add_argument(
         "--mmproj",
         default=None,
-        help="Optional Muse Glimmer vision mmproj GGUF; adds vision_encoder.",
+        help="Optional Muse Glimmer vision mmproj GGUF; adds vision_encoder "
+        "(NVFP4 targets need --backend cuda --use-offgraph-kv-cache "
+        "--kv-layout sequence).",
     )
     parser.add_argument(
         "--max-vision-patches",
@@ -1122,34 +1416,85 @@ def main() -> None:
         default=None,
         choices=list(common.ACTIVATION_DTYPES),
         help="Activation / KV-cache / unquantized-weight dtype. Defaults to "
-        "float16 for MLX and bfloat16 for CUDA.",
+        "bfloat16 for TorchAO targets or CUDA, float16 for other MLX targets.",
     )
     parser.add_argument("--use-offgraph-kv-cache", action="store_true")
     parser.add_argument("--max-step-tokens", type=int, default=4096)
     parser.add_argument("--max-cells", type=int, default=65536)
     parser.add_argument("--draft-max-cells", type=int, default=None)
     parser.add_argument("--max-draft-owners", type=int, default=4)
+    from executorch.examples.models.muse_glimmer.export.export_solo import (
+        add_kv_layout_arguments,
+        add_nvfp4_attn_act_argument,
+        validate_nvfp4_attn_act_args,
+    )
+
+    add_kv_layout_arguments(parser)
+    parser.add_argument(
+        "--kv-cache-dtype",
+        choices=common.KV_CACHE_DTYPES,
+        default="bf16",
+        help="Target KV cache format of the full-attention layers, as in "
+        "export_solo.py (CUDA with --use-offgraph-kv-cache --kv-layout "
+        "sequence, also for nvfp4). The draft keeps BF16.",
+    )
+    add_nvfp4_attn_act_argument(parser)
     parser.add_argument("--forward-sizes", default="1,2,4,8,16,32,64")
+    parser.add_argument(
+        "--helion-attention",
+        action="store_true",
+        help="CUDA with --use-offgraph-kv-cache --kv-layout sequence: also export "
+        "the target's prefill method with its attention on Helion's SM120 "
+        "BF16-KV attention plan, as export_solo.py --helion-attention does",
+    )
+    parser.add_argument(
+        "--helion-q4-gemm",
+        action="store_true",
+        help="With --target-torchao: also run that prefill method's int4 x int8 "
+        "prefill GEMMs on Helion's kernels, as export_solo.py --helion-q4-gemm "
+        "does; implies --helion-attention",
+    )
+    common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
+    logging.basicConfig()
+    logging.getLogger("executorch.backends.cuda.cuda_backend").setLevel(logging.INFO)
 
     try:
         validate_dflash_export_options(args.backend, args.use_offgraph_kv_cache)
     except ValueError as error:
         parser.error(str(error))
+    validate_nvfp4_attn_act_args(parser, args)
+    activation_dtype = common.activation_dtype_for_cli(
+        parser,
+        args,
+        torchao_flag="--target-torchao" if args.target_torchao else None,
+        nvfp4=bool(args.target_torchao)
+        and common.is_nvfp4_torchao_checkpoint(args.target_torchao),
+        dflash=True,
+    )
+    common.validate_kv_cache_dtype_cli(parser, args, dflash=True)
+    if (
+        args.backend == "mlx"
+        and args.use_offgraph_kv_cache
+        and args.max_seq_len != parser.get_default("max_seq_len")
+    ):
+        warnings.warn(
+            f"--max-seq-len={args.max_seq_len} is ignored for MLX off-graph export; "
+            "using the checkpoint's native context limit.",
+            stacklevel=2,
+        )
+    common.load_torchao_helion_kernels(parser, args, args.target_torchao)
     if args.backend == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is required for the cuda backend.")
     if args.backend == "cuda" and (args.target_mlx or args.draft_mlx):
         parser.error("MLX checkpoint directories are only supported by --backend mlx.")
-    if args.activation_dtype is None:
-        args.activation_dtype = "float16" if args.backend == "mlx" else "bfloat16"
-    if args.backend == "cuda" and args.activation_dtype != "bfloat16":
+    if args.backend == "cuda" and activation_dtype != torch.bfloat16:
         parser.error("The CUDA DFlash path currently requires bfloat16 activations.")
-
-    activation_dtype = common.ACTIVATION_DTYPES[args.activation_dtype]
 
     export_dflash(
         target_gguf=args.target_gguf,
         target_mlx=args.target_mlx,
+        target_torchao=args.target_torchao,
         draft_gguf=args.draft_gguf,
         draft_mlx=args.draft_mlx,
         output_dir=args.output_dir,
@@ -1164,6 +1509,12 @@ def main() -> None:
         draft_max_cells=args.draft_max_cells,
         max_draft_owners=args.max_draft_owners,
         forward_sizes=[int(n) for n in args.forward_sizes.split(",") if n],
+        kv_layout=args.kv_layout,
+        max_kv_seqs=args.max_kv_seqs,
+        kv_cache_dtype=args.kv_cache_dtype,
+        helion_attention=args.helion_attention or args.helion_q4_gemm,
+        helion_q4_gemm=args.helion_q4_gemm,
+        nvfp4_attn_act=args.nvfp4_attn_act,
     )
 
 

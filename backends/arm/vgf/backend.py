@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, final, List
 
 from executorch.backends.arm._passes import (
+    DecomposeGroupedConvPass,
     DecomposeQuantNodesPass,
     EnsureUniqueOutputNodesPass,
     InsertRescaleInt32Pass,
@@ -33,14 +34,20 @@ from executorch.backends.arm._passes.arm_pass_manager import (
     PassInsertions,
     register_pass_insertions_before,
 )
+from executorch.backends.arm.common.debug import (
+    preprocess_arm_multimethod,
+    TosaDebugArtifact,
+)
 from executorch.backends.arm.tosa.backend import (
     arm_get_first_delegation_tag,
     TOSABackend,
 )
 from executorch.backends.arm.vgf._passes import (
+    DecomposeVgfDepthwiseConv1dPass,
     FuseGridSamplerFlowOffsetPass,
     GroupIndependentCustomShadersPass,
     InsertGridSamplerGridDequantPass,
+    RewriteCustomSDPAToTosaCustomPass,
     RewriteGridSamplerToTosaCustomPass,
 )
 
@@ -51,6 +58,7 @@ from executorch.backends.arm.vgf.model_converter import (
 )
 from executorch.exir.backend.backend_details import BackendDetails, PreprocessResult
 from executorch.exir.backend.compile_spec_schema import CompileSpec
+from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass
 from torch.export import ExportedProgram
 from torch.export.graph_signature import InputKind, InputSpec, OutputKind, OutputSpec
@@ -63,6 +71,7 @@ STATUS_FAIL = "FAIL"
 VGF_BACKEND_NAME = "VgfBackend"
 MUTABLE_BUFFER_PAIRS_KEY = "mutable_buffer_pairs"
 MUTABLE_BUFFER_OWNERSHIP_KEY = "vgf_partitioned_mutable_buffer"
+_SUPPORTED_TOSA_CUSTOM_DOMAINS = frozenset({"com.arm.VulkanCustomShader"})
 
 
 @dataclass(frozen=True)
@@ -161,12 +170,14 @@ def _register_pass_before(target_pass_type: type, pass_: ExportPass) -> None:
 
 
 def _register_vgf_rewrite_passes() -> None:
-    """Register VGF-only custom shader lowering passes."""
+    """Register VGF-only lowering passes."""
+    _register_pass_before(DecomposeGroupedConvPass, DecomposeVgfDepthwiseConv1dPass())
     _register_pass_before(DecomposeQuantNodesPass, InsertGridSamplerGridDequantPass())
     _register_pass_before(
         InsertRescaleInt32Pass,
         FuseGridSamplerFlowOffsetPass(),
     )
+    _register_pass_before(RewriteConvPass, RewriteCustomSDPAToTosaCustomPass())
     _register_pass_before(RewriteConvPass, RewriteGridSamplerToTosaCustomPass())
     _register_pass_before(
         EnsureUniqueOutputNodesPass, GroupIndependentCustomShadersPass()
@@ -188,6 +199,57 @@ def _restore_registered_pass_insertions(
 ) -> None:
     _registered_pass_insertions.clear()
     _registered_pass_insertions.update(snapshot)
+
+
+def _iter_export_graph_modules(
+    edge_program: ExportedProgram,
+) -> list[tuple[str, Any]]:
+    graph_module = edge_program.graph_module
+    if graph_module is None or not hasattr(graph_module, "named_modules"):
+        return []
+
+    result: list[tuple[str, Any]] = []
+    seen: set[int] = set()
+    for module_name, module in graph_module.named_modules():
+        if not hasattr(module, "graph"):
+            continue
+        module_id = id(module)
+        if module_id in seen:
+            continue
+        seen.add(module_id)
+        result.append((module_name or "<root>", module))
+    return result
+
+
+def _unsupported_tosa_custom_domains(edge_program: ExportedProgram) -> list[str]:
+    unsupported: list[str] = []
+    for module_name, graph_module in _iter_export_graph_modules(edge_program):
+        for node in graph_module.graph.nodes:
+            if node.op != "call_function":
+                continue
+            if node.target != exir_ops.backend.tosa.CUSTOM.default:
+                continue
+            domain_name = node.kwargs.get("domain_name")
+            if domain_name in _SUPPORTED_TOSA_CUSTOM_DOMAINS:
+                continue
+            operator_name = node.kwargs.get("operator_name", "<unknown>")
+            unsupported.append(
+                f"{operator_name} [{domain_name}] in graph module {module_name}"
+            )
+    return unsupported
+
+
+def _validate_vgf_custom_domains(edge_program: ExportedProgram) -> None:
+    unsupported = _unsupported_tosa_custom_domains(edge_program)
+    if not unsupported:
+        return
+    rendered = ", ".join(unsupported)
+    raise RuntimeError(
+        "VGF only supports tosa.CUSTOM with domain_name "
+        "'com.arm.VulkanCustomShader'. Unsupported custom op domains: "
+        f"{rendered}. The current model-converter rejects generic tosa.CUSTOM "
+        "domains before VGF codegen."
+    )
 
 
 @final
@@ -306,6 +368,15 @@ class VgfBackend(BackendDetails):
         ]
         return ",".join(pairs).encode()
 
+    @classmethod
+    def preprocess_multimethod(
+        cls,
+        edge_programs: dict[str, list[ExportedProgram]],
+        compile_specs: dict[str, list[list[CompileSpec]]],
+    ) -> dict[str, list[PreprocessResult]]:
+        """Pass each method's identity to the TOSA debug writer."""
+        return preprocess_arm_multimethod(cls._preprocess, edge_programs, compile_specs)
+
     @staticmethod
     def preprocess(
         edge_program: ExportedProgram,
@@ -322,7 +393,16 @@ class VgfBackend(BackendDetails):
             PreprocessResult: Result containing the compiled VGF binary.
 
         """
-        logger.info(f"{VgfBackend.__name__} preprocess")
+        return VgfBackend._preprocess(edge_program, compile_specs, None)
+
+    @staticmethod
+    def _preprocess(
+        edge_program: ExportedProgram,
+        compile_specs: List[CompileSpec],
+        debug_artifact: TosaDebugArtifact | None,
+    ) -> PreprocessResult:
+        """Lower one partition with optional TOSA debug naming information."""
+        logger.debug(f"{VgfBackend.__name__} preprocess")
 
         insertions_snapshot = _snapshot_registered_pass_insertions()
         try:
@@ -368,11 +448,14 @@ class VgfBackend(BackendDetails):
             # compile spec list, containing only elements relevant for the
             # TOSABackend.
             tosa_compile_spec = TOSABackend.filter_tosa_compile_specs(compile_spec)
+            if debug_artifact is not None:
+                tosa_compile_spec._debug_artifact = debug_artifact
             # Backends doesn't allow inheritance, as stated in comments in exir/backend/backend_api.py
             # ('All backend implementation are final...'), so use composition instead.
             # preprocess returns the serialized TOSA flatbuffer in .processed_bytes,
             # which can be passed on to next compilation step.
             tosa_preprocess = TOSABackend._preprocess(edge_program, tosa_compile_spec)
+            _validate_vgf_custom_domains(edge_program)
 
             tag_name = arm_get_first_delegation_tag(edge_program.graph_module)
 
@@ -550,7 +633,7 @@ def vgf_compile(
             vgf_path,
         ]
         try:
-            subprocess.run(  # nosec B602, B603 - shell invocation constrained to trusted converter binary with trusted inputs
+            result = subprocess.run(  # nosec B602, B603 - shell invocation constrained to trusted converter binary with trusted inputs
                 conversion_command,
                 shell=False,
                 check=True,
@@ -590,6 +673,17 @@ def vgf_compile(
                 f"Stderr:\n{process_error.stderr.decode()}\n"
                 f"Stdout:\n{process_error.stdout.decode()}"
             )
+        else:
+            if len(result.stdout) > 0:
+                logger.debug(
+                    "model_converter stdout:\n%s",
+                    result.stdout.decode(errors="replace"),
+                )
+            if len(result.stderr) > 0:
+                logger.debug(
+                    "model_converter stderr:\n%s",
+                    result.stderr.decode(errors="replace"),
+                )
 
         if artifact_path:
             os.makedirs(artifact_path, exist_ok=True)

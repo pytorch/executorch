@@ -36,29 +36,54 @@
 
 namespace executorch::extension::threadpool {
 
-#if !defined(WIN32) && !defined(__EMSCRIPTEN__)
 namespace {
+#if !defined(WIN32) && !defined(__EMSCRIPTEN__)
 // After fork, the child process inherits the data-structures of the parent
 // process' thread-pool, but since those threads don't exist, the thread-pool
 // is corrupt. It's leaked in order to prevent segfaults.
 // Ref: https://github.com/pytorch/pytorch/issues/54752#issuecomment-810315302
-bool leak_corrupted_threadpool = false;
-
-void child_atfork() {
-  leak_corrupted_threadpool = true;
+std::atomic<bool> leak_corrupted_threadpool{false};
+// Incremented in every child that fork() creates.
+size_t fork_generation = 0;
+// Guards the replacement of the threadpool in a forked child. Never
+// destroyed, since fork() can still use it after static destructors run.
+std::mutex& leak_mutex() {
+  static auto& mutex = *new std::mutex();
+  return mutex;
 }
 
-} // namespace
+void child_atfork() {
+  // A thread that held the lock at fork() does not exist in the child.
+  new (&leak_mutex()) std::mutex();
+  leak_corrupted_threadpool = true;
+  ++fork_generation;
+}
 #endif
 
+std::shared_ptr<pthreadpool> create_pthreadpool(size_t thread_count) {
+#if !defined(WIN32) && !defined(__EMSCRIPTEN__)
+  // A holder of get_shared_pthreadpool() can release the last reference in a
+  // forked child, where the threadpool is corrupt, so it is leaked there.
+  return std::shared_ptr<pthreadpool>(
+      pthreadpool_create(thread_count),
+      [generation = fork_generation](pthreadpool_t threadpool) {
+        if (generation == fork_generation) {
+          pthreadpool_destroy(threadpool);
+        }
+      });
+#else
+  return std::shared_ptr<pthreadpool>(
+      pthreadpool_create(thread_count), pthreadpool_destroy);
+#endif
+}
+} // namespace
+
 ThreadPool::ThreadPool(size_t thread_count)
-    : threadpool_(pthreadpool_create(thread_count), pthreadpool_destroy),
+    : threadpool_(create_pthreadpool(thread_count)),
       thread_count_(
           threadpool_ ? pthreadpool_get_threads_count(threadpool_.get()) : 0) {}
 
 size_t ThreadPool::get_thread_count() const {
-  std::lock_guard<std::mutex> lock{mutex_};
-
   return thread_count_;
 }
 
@@ -70,17 +95,48 @@ bool ThreadPool::_unsafe_reset_threadpool(uint32_t new_thread_count) {
     return true;
   }
 
-  std::lock_guard<std::mutex> lock{mutex_};
-
-  threadpool_.reset(pthreadpool_create(new_thread_count));
-  thread_count_ =
-      threadpool_ ? pthreadpool_get_threads_count(threadpool_.get()) : 0;
+  auto new_threadpool = create_pthreadpool(new_thread_count);
+  if (!new_threadpool) {
+    const size_t thread_count = get_thread_count();
+    if (thread_count == 0) {
+      ET_LOG(
+          Error,
+          "Cannot create a threadpool of %u threads, and there is none to keep.",
+          new_thread_count);
+    } else {
+      ET_LOG(
+          Error,
+          "Cannot create a threadpool of %u threads; keeping the one of %zu threads.",
+          new_thread_count,
+          thread_count);
+    }
+    return false;
+  }
+  std::shared_ptr<pthreadpool> old_threadpool;
+  ET_UNUSED size_t old_thread_count = 0;
+  {
+    std::lock_guard<std::mutex> lock{mutex_};
+    std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
+    old_threadpool = std::move(threadpool_);
+    old_thread_count = thread_count_;
+    threadpool_ = std::move(new_threadpool);
+    thread_count_ = pthreadpool_get_threads_count(threadpool_.get());
+  }
+  // Logs after the locks are released, so that a log callback that queries
+  // this threadpool does not deadlock the reset.
+  if (old_threadpool.use_count() > 1) {
+    ET_LOG(
+        Info,
+        "Methods loaded before this reset keep the old threadpool of %zu threads until they are destroyed.",
+        old_thread_count);
+  }
   return true;
 }
 
 void ThreadPool::_unsafe_destroy_threadpool() {
-  std::lock_guard<std::mutex> lock{mutex_};
   ET_LOG(Info, "Destroying threadpool.");
+  std::lock_guard<std::mutex> lock{mutex_};
+  std::lock_guard<std::mutex> threadpool_lock{threadpool_mutex_};
   threadpool_.reset();
   thread_count_ = 0;
 }
@@ -122,8 +178,6 @@ void ThreadPool::run(
       0u);
 }
 
-// get_threadpool is not thread safe due to leak_corrupted_threadpool
-// Make this part threadsafe: TODO(kimishpatel)
 ThreadPool* get_threadpool() {
   executorch::runtime::runtime_init();
 
@@ -168,6 +222,8 @@ ThreadPool* get_threadpool() {
   // Never destroyed. At process exit Windows terminates the worker threads
   // before running a DLL's static destructors, so tearing the pool down there
   // waits on a lock a terminated worker may hold and the process never exits.
+  // A pool that a reset replaced is destroyed by its last holder instead, so
+  // the same can happen if a DLL's static destructor releases it.
   static auto& threadpool = *new std::unique_ptr<ThreadPool>(
       std::make_unique<ThreadPool>(num_threads));
 #else
@@ -180,13 +236,24 @@ ThreadPool* get_threadpool() {
   // @lint-ignore CLANGTIDY facebook-hte-std::once_flag
   static std::once_flag flag;
   // @lint-ignore CLANGTIDY facebook-hte-std::call_once
-  std::call_once(
-      flag, []() { pthread_atfork(nullptr, nullptr, child_atfork); });
-  if ET_UNLIKELY (leak_corrupted_threadpool) {
-    leak_corrupted_threadpool = false;
-    if (auto leaked = threadpool.release()) {
-      auto t = leaked->get_thread_count();
-      threadpool = std::make_unique<ThreadPool>(t);
+  std::call_once(flag, []() {
+    // Created before the handler is registered, so that the handler never
+    // allocates or waits for a static's guard inside fork().
+    leak_mutex();
+    pthread_atfork(nullptr, nullptr, child_atfork);
+  });
+  if ET_UNLIKELY (leak_corrupted_threadpool.load(std::memory_order_acquire)) {
+    // Several threads of the child can get here at once. One builds the new
+    // threadpool while the others wait, and the flag clears only once it is in
+    // place.
+    std::lock_guard<std::mutex> lock{leak_mutex()};
+    if (leak_corrupted_threadpool.load(std::memory_order_relaxed)) {
+      auto pool = std::make_unique<ThreadPool>(threadpool->get_thread_count());
+      // Swaps, so that the pointer is never null, even for a fork() right here,
+      // and leaks the inherited threadpool instead of destroying it.
+      threadpool.swap(pool);
+      (void)pool.release();
+      leak_corrupted_threadpool.store(false, std::memory_order_release);
     }
   }
 #endif
@@ -199,7 +266,18 @@ pthreadpool_t get_pthreadpool() {
   }
   ThreadPool* const threadpool = get_threadpool();
   ET_CHECK_MSG(threadpool, "Failed to acquire an instance of ThreadPool!");
+  std::lock_guard<std::mutex> lock{threadpool->threadpool_mutex_};
   return threadpool->threadpool_.get();
+}
+
+std::shared_ptr<pthreadpool> get_shared_pthreadpool() {
+  if (NoThreadPoolGuard::is_enabled()) {
+    return nullptr;
+  }
+  ThreadPool* const threadpool = get_threadpool();
+  ET_CHECK_MSG(threadpool, "Failed to acquire an instance of ThreadPool!");
+  std::lock_guard<std::mutex> lock{threadpool->threadpool_mutex_};
+  return threadpool->threadpool_;
 }
 
 } // namespace executorch::extension::threadpool

@@ -163,10 +163,12 @@ def LOGICAL_NOT(input1: torch.Tensor) -> torch.Tensor:
 
 
 @register_fake_tosa_op(
-    "NEGATE(Tensor input1) -> Tensor",
+    "NEGATE(Tensor input1, Scalar input_zp=0, Scalar output_zp=0) -> Tensor",
     DUAL_PROFILE_SPECS,
 )
-def NEGATE(input1: torch.Tensor) -> torch.Tensor:
+def NEGATE(
+    input1: torch.Tensor, input_zp: int | float = 0, output_zp: int | float = 0
+) -> torch.Tensor:
     _validate_negate_dtype(input1.dtype)
     return torch.empty_like(input1, dtype=input1.dtype)
 

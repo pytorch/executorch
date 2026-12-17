@@ -2,23 +2,6 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
-"""Summary of non-working cases.
-
-FP:
-    Op(scalar, tensor):
-        One issue is that lift_constant_tensor_pass looks for a fake_tensor in
-        the meta of the first node which does not work the first node is a
-        scalar. Fixing that, the lowering fails since
-        edge_program.graph_signatures.inputs_to_buffers is changed from
-        {"_lifted_tensor_constant0":"_lifted_tensor_constant0"} to
-        {"x":"_lifted_tensor_constant0"} somewhere in _transform in the to_edge
-        step. This makes ArmPartitioner miss tagging the data in
-        tag_constant_data.
-        # MLETORCH-408
-    Sub or inplace-sub with an integer input.
-
-"""
-
 from typing import Tuple
 
 import torch
@@ -147,11 +130,13 @@ for dtype in dtypes:
         tensor = torch.rand(size[1])
         scalar = dtype[1]
         tensor_scalar_tests[test_name + "_ts"] = (tensor, scalar)
-        # # Don't add (scalar, tensor) test case for .Scalar ops.
-        # if op[0][-6:] == "Scalar":
-        # continue
-
         tensor_scalar_tests[test_name + "_st"] = (scalar, tensor)
+
+tensor_scalar_overload_tests = {
+    test_name: test_data
+    for test_name, test_data in tensor_scalar_tests.items()
+    if test_name.endswith("_ts")
+}
 
 tensor_const_tests = {}
 for size in sizes:
@@ -159,37 +144,30 @@ for size in sizes:
     tensor = torch.rand(size[1])
     tensor_const_tests[test_name] = (tensor,)
 
-xfails = {
-    "int_r1_st": "MLETORCH-408: Arithmetic ops can't handle scalars first",
-    "int_r4_st": "MLETORCH-408: Arithmetic ops can't handle scalars first",
-    "float_r1_st": "MLETORCH-408: Arithmetic ops can't handle scalars first",
-    "float_r4_st": "MLETORCH-408: Arithmetic ops can't handle scalars first",
-}
-
 
 # ADD FP ------------------------------------------------------
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_tests)
 def test_add_tensor_tosa_FP_scalar(test_data):
     """Tests regular add with one scalar input."""
-    pipeline = TosaPipelineFP[input_t1](Add(), test_data, aten_op=Add.aten_op)
+    pipeline = TosaPipelineFP[input_t1](Add(), test_data, aten_op=[])
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_tests)
 def test_add_tensor_tosa_FP_inplace(test_data):
     """Tests inplace add with one scalar input."""
     pipeline = TosaPipelineFP[input_t1](AddInplace(), test_data, aten_op=[])
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_const_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_const_tests)
 def test_add_tensor_tosa_FP_const(test_data):
     """Tests regular add with one scalar input, with one of inputs constant."""
     pipeline = TosaPipelineFP[input_t1](AddConst(), test_data, aten_op=AddConst.aten_op)
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_overload_tests)
 def test_add_scalar_tosa_FP(test_data):
     """Tests a scalar add with one scalar input."""
     pipeline = TosaPipelineFP[input_t1](
@@ -222,7 +200,7 @@ def test_add_tensor_tosa_INT_const(test_data):
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_overload_tests)
 def test_add_scalar_tosa_INT(test_data):
     """Tests a scalar add with one scalar input."""
     pipeline = TosaPipelineINT[input_t1](AddScalar(), test_data, aten_op=Add.aten_op)
@@ -232,21 +210,21 @@ def test_add_scalar_tosa_INT(test_data):
 # SUB FP ------------------------------------------------------
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_tests)
 def test_sub_tensor_tosa_FP_scalar(test_data):
     """Tests regular sub with one scalar input."""
-    pipeline = TosaPipelineFP[input_t1](Sub(), test_data, aten_op=Sub.aten_op)
+    pipeline = TosaPipelineFP[input_t1](Sub(), test_data, aten_op=[])
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_tests)
 def test_sub_tensor_tosa_FP_inplace(test_data):
     """Tests inplace sub with one scalar input."""
     pipeline = TosaPipelineFP[input_t1](SubInplace(), test_data, aten_op=[])
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_overload_tests)
 def test_sub_scalar_tosa_FP(test_data):
     """Tests a scalar sub with one scalar input."""
     pipeline = TosaPipelineFP[input_t1](
@@ -270,7 +248,7 @@ def test_sub_tensor_tosa_INT_inplace(test_data):
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_overload_tests)
 def test_sub_scalar_tosa_INT(test_data):
     """Tests a scalar sub with one scalar input."""
     pipeline = TosaPipelineINT[input_t1](SubScalar(), test_data, aten_op=Sub.aten_op)
@@ -278,21 +256,21 @@ def test_sub_scalar_tosa_INT(test_data):
 
 
 # MUL FP ------------------------------------------------------
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_tests)
 def test_mul_tensor_tosa_FP_scalar(test_data):
     """Tests regular mul with one scalar input."""
-    pipeline = TosaPipelineFP[input_t1](Mul(), test_data, aten_op=Mul.aten_op)
+    pipeline = TosaPipelineFP[input_t1](Mul(), test_data, aten_op=[])
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_tests)
 def test_mul_tensor_tosa_FP_inplace(test_data):
     """Tests inplace mul with one scalar input."""
     pipeline = TosaPipelineFP[input_t1](MulInplace(), test_data, aten_op=[])
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_overload_tests)
 def test_mul_scalar_tosa_FP(test_data):
     """Tests a scalar mul with one scalar input."""
     pipeline = TosaPipelineFP[input_t1](
@@ -316,7 +294,7 @@ def test_mul_tensor_tosa_INT_inplace(test_data):
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_overload_tests)
 def test_mul_scalar_tosa_INT(test_data):
     """Tests a scalar mul with one scalar input."""
     pipeline = TosaPipelineINT[input_t1](MulScalar(), test_data, aten_op=Mul.aten_op)
@@ -324,21 +302,21 @@ def test_mul_scalar_tosa_INT(test_data):
 
 
 # DIV FP ------------------------------------------------------
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_tests)
 def test_div_tensor_tosa_FP_scalar(test_data):
     """Tests regular div with one scalar input."""
-    pipeline = TosaPipelineFP[input_t1](Div(), test_data, aten_op=Div.aten_op)
+    pipeline = TosaPipelineFP[input_t1](Div(), test_data, aten_op=[])
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_tests)
 def test_div_tensor_tosa_FP_inplace(test_data):
     """Tests inplace div with one scalar input."""
     pipeline = TosaPipelineFP[input_t1](DivInplace(), test_data, aten_op=[])
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_overload_tests)
 def test_div_scalar_tosa_FP(test_data):
     """Tests a scalar div with one scalar input."""
     pipeline = TosaPipelineFP[input_t1](
@@ -370,7 +348,7 @@ def test_div_tensor_tosa_INT_inplace(test_data):
     pipeline.run()
 
 
-@common.parametrize("test_data", tensor_scalar_tests, xfails=xfails)
+@common.parametrize("test_data", tensor_scalar_overload_tests)
 def test_div_scalar_tosa_INT(test_data):
     """Tests a scalar div with one scalar input."""
     pipeline = TosaPipelineINT[input_t1](DivScalar(), test_data, aten_op=[])
