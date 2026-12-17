@@ -6520,29 +6520,38 @@ TEST(GgmlEngineTest, RowsBufferOutputsRefuseRunsOfNoColumns) {
   EXPECT_THROW(executable->execute(), std::runtime_error);
 }
 
-// forward: off-graph attention over 4 tokens; wide: 64 muls of a 64 x 64
-// input, a larger graph than forward's.
-std::vector<uint8_t> make_attention_and_wide_program() {
+// An off-graph attention method and a 64-mul method that forces scheduler
+// growth when compiled later. With `two_decoders`, forward runs one token
+// and text_decoder runs four on the same cache.
+std::vector<uint8_t> make_attention_and_wide_program(
+    bool two_decoders = false,
+    int64_t dim = kOffGraphDim) {
   TestProgram program;
-  program.input(
-      "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, 4, kOffGraphDim});
-  program.input(
-      "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
-  program.input(
-      "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, 4, kOffGraphDim});
-  program.input("position", fbs::ScalarType::LONG, {4, 1});
-  program.call(
-      "attention",
-      "torch.ops.kvcache.update_and_attend.default",
-      {{"q", std::string("q")},
-       {"k", std::string("k")},
-       {"v", std::string("v")},
-       {"position", std::string("position")},
-       {"layer_id", int64_t{0}},
-       {"scale", kOffGraphScale}},
-      fbs::ScalarType::FLOAT,
-      {1, kOffGraphHeads, 4, kOffGraphDim});
-  program.end_method("forward", "attention");
+  const auto decoder = [&](const char* name, int64_t tokens) {
+    program.input(
+        "q", fbs::ScalarType::FLOAT, {1, kOffGraphHeads, tokens, dim});
+    program.input(
+        "k", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
+    program.input(
+        "v", fbs::ScalarType::FLOAT, {1, kOffGraphKvHeads, tokens, dim});
+    program.input("position", fbs::ScalarType::LONG, {tokens, 1});
+    program.call(
+        "attention",
+        "torch.ops.kvcache.update_and_attend.default",
+        {{"q", std::string("q")},
+         {"k", std::string("k")},
+         {"v", std::string("v")},
+         {"position", std::string("position")},
+         {"layer_id", int64_t{0}},
+         {"scale", kOffGraphScale}},
+        fbs::ScalarType::FLOAT,
+        {1, kOffGraphHeads, tokens, dim});
+    program.end_method(name, "attention");
+  };
+  decoder("forward", two_decoders ? 1 : 4);
+  if (two_decoders) {
+    decoder("text_decoder", 4);
+  }
   program.input("x", fbs::ScalarType::FLOAT, {64, 64});
   std::string last = "x";
   for (int i = 0; i < 64; ++i) {
@@ -6615,6 +6624,48 @@ TEST(GgmlEngineTest, RowsBuffersFreedAfterTheCacheGrewAreNotReservedAgain) {
   std::vector<float> out(64 * 64);
   wide->get_output(0, out.data(), out.size(), ScalarType::Float);
   EXPECT_EQ(out, std::vector<float>(64 * 64, std::ldexp(1.0f, 64)));
+}
+
+TEST(GgmlEngineTest, IdleDecoderReleasesKvBeforeSchedulerGrowth) {
+  constexpr int kDim = 64;
+  auto cache = install_cache(
+      16,
+      2,
+      ScalarType::Float,
+      kDim,
+      {0},
+      std::nullopt,
+      kv::kind::kBatchedCell,
+      {kv::KVStorage::Q4_1});
+  auto host = GgmlEngineHost::create({
+      .graph_size = 1,
+      .flash_attention = GgmlFlashAttention::Off,
+  });
+  auto context = make_context(
+      *host, make_attention_and_wide_program(true, kDim), cache.options);
+  auto forward = context->compile("forward");
+  auto decoder = context->compile("text_decoder");
+  auto& pool = static_cast<GgmlCellCache&>(*cache.cache).pool();
+  ASSERT_EQ(pool.storage()->rows, 2);
+  ASSERT_EQ(pool.storage()->layers.at(0).k->type, GGML_TYPE_Q4_1);
+  const std::weak_ptr<const GgmlKvPool::Storage> old_storage = pool.storage();
+
+  auto& batch = cache.batch();
+  const auto seq = batch.seq_new();
+  ASSERT_TRUE(seq.has_value());
+  CellReference reference({0}, kDim, kv::KVStorage::Q4_1);
+  ASSERT_LT(reference.step(*forward, batch, {{*seq, 0}}), 1e-4f);
+  ASSERT_LT(
+      reference.step(
+          *decoder, batch, {{*seq, 1}, {*seq, 2}, {*seq, 3}, {*seq, 4}}),
+      1e-4f);
+  ASSERT_GT(pool.storage()->rows, 2);
+  EXPECT_TRUE(old_storage.expired());
+
+  const size_t allocations = context->compute_buffer_allocations();
+  auto wide = context->compile("wide");
+  EXPECT_GT(context->compute_buffer_allocations(), allocations);
+  EXPECT_LT(reference.step(*forward, batch, {{*seq, 5}}), 1e-4f);
 }
 
 // Each (method, variance key) runs a 1x1 convolution with weight `w`, then a
@@ -8933,25 +8984,40 @@ TEST(GgmlEngineTest, AttentionOnlyKvCachesAreF16WhereTheGpuRunsAttention) {
   }
 }
 
-// "prefill" over 4 queries and "decode" over 1, each attending the same
-// zero-initialized [1, 8, 2, 64] key and value caches through custom_sdpa.
-std::vector<uint8_t> make_methods_sharing_kv_caches_program() {
+// Two decoders attend the same [1, 8, 2, 64] K/V buffers through custom_sdpa.
+std::vector<uint8_t> make_methods_sharing_kv_caches_program(
+    bool with_embedding = false) {
   TestProgram program;
   for (const auto& [name, queries] :
-       {std::pair{"prefill", int64_t{4}}, std::pair{"decode", int64_t{1}}}) {
+       {std::pair{"forward", int64_t{4}},
+        std::pair{"text_decoder", int64_t{1}}}) {
     program.input("q", fbs::ScalarType::FLOAT, {1, queries, 2, 64});
-    program.buffer("k_cache", {1, 8, 2, 64});
-    program.buffer("v_cache", {1, 8, 2, 64});
+    program.buffer("state/k_cache", {1, 8, 2, 64});
+    program.buffer("state/v_cache", {1, 8, 2, 64});
     program.call(
         "attended",
         "torch.ops.llama.custom_sdpa.default",
         {{"query", std::string("q")},
-         {"key", std::string("k_cache")},
-         {"value", std::string("v_cache")},
+         {"key", std::string("state/k_cache")},
+         {"value", std::string("state/v_cache")},
          {"start_pos", int64_t{0}}},
         fbs::ScalarType::FLOAT,
         {1, queries, 2, 64});
     program.end_method(name, "attended");
+  }
+  if (with_embedding) {
+    program.input("input_ids", fbs::ScalarType::LONG, {1, 1});
+    program.float_constant("embeddings", {2, 128});
+    // An unused K binding and an absent V binding must not veto F16.
+    program.buffer("state/k_cache", {1, 8, 2, 64});
+    program.call(
+        "rows",
+        "torch.ops.aten.embedding.default",
+        {{"weight", std::string("embeddings")},
+         {"indices", std::string("input_ids")}},
+        fbs::ScalarType::FLOAT,
+        {1, 1, 128});
+    program.end_method("token_embedding", "rows");
   }
   return program.finish_program();
 }
@@ -8965,7 +9031,8 @@ bool gpu_runs_only_the_first_attention_asked_about() {
 // whichever compiles first.
 TEST(GgmlEngineTest, MethodsSharingKvCachesStoreThemInOneType) {
   for (const auto& [first, second] :
-       {std::pair{"prefill", "decode"}, std::pair{"decode", "prefill"}}) {
+       {std::pair{"forward", "text_decoder"},
+        std::pair{"text_decoder", "forward"}}) {
     SCOPED_TRACE(first);
     gpu_attention_asked = 0;
     auto host = GgmlEngineHost::create(GgmlEngineOptions{
@@ -8980,9 +9047,43 @@ TEST(GgmlEngineTest, MethodsSharingKvCachesStoreThemInOneType) {
   auto host = GgmlEngineHost::create(GgmlEngineOptions{
       .gpu_runs_f16_attention_for_testing = gpu_runs_attention});
   auto context = make_context(*host, make_methods_sharing_kv_caches_program());
-  auto prefill = context->compile("prefill");
-  auto decode = context->compile("decode");
+  auto prefill = context->compile("forward");
+  auto decode = context->compile("text_decoder");
   EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * 2 * 64 * 2);
+}
+
+TEST(GgmlEngineTest, ThreeMethodsKeepOneInGraphF16KvCache) {
+  constexpr size_t kWidth = 2 * 64;
+  auto host = GgmlEngineHost::create(GgmlEngineOptions{
+      .gpu_runs_f16_attention_for_testing = gpu_runs_attention});
+  std::vector<float> weights(2 * kWidth, 0.5f);
+  std::fill_n(weights.begin(), kWidth, -0.25f);
+  auto context = make_float_constant_context(
+      *host,
+      make_methods_sharing_kv_caches_program(/*with_embedding=*/true),
+      {{"embeddings", "2,128", weights}});
+  auto embedding = context->compile("token_embedding");
+  EXPECT_EQ(context->f16_kv_cache_bytes(), 0);
+  auto forward = context->compile("forward");
+  auto decoder = context->compile("text_decoder");
+  EXPECT_EQ(context->f16_kv_cache_bytes(), 2 * 8 * kWidth * sizeof(uint16_t));
+
+  const int64_t token = 1;
+  embedding->set_input(0, &token, 1, ScalarType::Long);
+  embedding->execute();
+  std::vector<float> rows(kWidth);
+  embedding->get_output(0, rows.data(), rows.size(), ScalarType::Float);
+  EXPECT_EQ(rows, std::vector<float>(kWidth, 0.5f));
+  const auto check_decode = [](EngineExecutable& executable,
+                               const std::vector<float>& input) {
+    executable.set_input(0, input.data(), input.size(), ScalarType::Float);
+    executable.execute();
+    std::vector<float> output(input.size());
+    executable.get_output(0, output.data(), output.size(), ScalarType::Float);
+    EXPECT_EQ(output, std::vector<float>(input.size(), 0.0f));
+  };
+  check_decode(*forward, std::vector<float>(4 * kWidth, 0.5f));
+  check_decode(*decoder, rows);
 }
 
 // Attention over caches in shapes the SDPA lowerings refuse.

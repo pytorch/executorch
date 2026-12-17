@@ -46,14 +46,32 @@ class GgmlKvPool {
     ggml_type emulate = GGML_TYPE_COUNT;
   };
 
-  // One allocation of K/V storage. A regrow moves the rows into a new one;
-  // the old one lives on while any executable still holds it.
+  // One allocation of K/V storage, replaced when the pool grows.
   struct Storage {
     ggml_context_ptr context;
     ggml_backend_buffer_ptr buffer;
     std::vector<Layer> layers;
     // Rows of every growing layer.
     int rows = 0;
+  };
+
+  // A borrower of the pool's tensors. Growth invalidates every binding before
+  // releasing the old storage, including bindings in other engine contexts.
+  class Binding {
+   protected:
+    Binding() = default;
+    ~Binding();
+    Binding(const Binding&) = delete;
+    Binding& operator=(const Binding&) = delete;
+    Binding(Binding&&) = delete;
+    Binding& operator=(Binding&&) = delete;
+
+    void observe_pool(GgmlKvPool& pool);
+
+   private:
+    friend class GgmlKvPool;
+    virtual void invalidate_kv_storage() noexcept = 0;
+    GgmlKvPool* pool_ = nullptr;
   };
 
   // `types` holds each layer's storage types; `ring_rows` each layer's fixed
@@ -90,11 +108,16 @@ class GgmlKvPool {
       bool flash_attention,
       bool f32_attention_kv) const;
 
-  // The current storage; null before the first reserve. Graphs built over a
-  // storage stay valid while their executable holds it.
+  // The current storage; null before the first reserve.
   const std::shared_ptr<const Storage>& storage() const {
     return storage_;
   }
+
+  GgmlKvPool(const GgmlKvPool&) = delete;
+  GgmlKvPool& operator=(const GgmlKvPool&) = delete;
+  GgmlKvPool(GgmlKvPool&&) = delete;
+  GgmlKvPool& operator=(GgmlKvPool&&) = delete;
+  ~GgmlKvPool();
 
  private:
   executorch::extension::llm::cache::CacheGeometry geometry_;
@@ -104,6 +127,7 @@ class GgmlKvPool {
   int capacity_;
   ggml_backend_buffer_type_t buffer_type_ = nullptr;
   std::shared_ptr<const Storage> storage_;
+  std::vector<Binding*> bindings_;
 };
 
 // The off-graph KV cache of one sequence for the ggml engine: the neutral
