@@ -42,6 +42,13 @@ fbcode_target(
 ]
 
 fbcode_target(
+    _kind = runtime.genrule,
+    name = "toy_multimodal_ptn_embedding_min_2",
+    out = "toy_multimodal_embedding_min_2.ptn",
+    cmd = "$(exe :export_toy_llm) $OUT --multimodal --token_embedding_min_rows 2",
+)
+
+fbcode_target(
     _kind = runtime.cxx_test,
     name = "native_batching_test",
     srcs = ["test_native_executor.cpp"],
@@ -50,6 +57,7 @@ fbcode_target(
             "$(location :toy_multimodal_ptn_{})".format(tokens)
             for tokens in (129, 130, 256)
         ]),
+        "ET_NATIVE_BATCHING_EMBEDDING_MIN_2_PTN": "$(location :toy_multimodal_ptn_embedding_min_2)",
         "ET_NATIVE_BATCHING_MULTIMODAL_PTN": "$(location :toy_multimodal_ptn)",
         "ET_NATIVE_BATCHING_PTN": "$(location :toy_ptn)",
     },
