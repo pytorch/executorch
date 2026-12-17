@@ -2250,6 +2250,50 @@ class TestPasses(unittest.TestCase):
         #     return (copy__default, copy__default_1, aten_add_tensor)
         self.assertEqual(count_copies(gm), 2)
 
+    def test_mutable_buffers_write_back_requires_the_same_destination(self) -> None:
+        class CopyBuffers(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("a", torch.zeros(4))
+                self.register_buffer("b", torch.ones(4))
+                self.register_buffer("state", torch.zeros(4))
+                self.register_buffer("own", torch.zeros(4))
+
+            def forward(self, x):
+                self.a.copy_(self.b)
+                self.state.copy_(x)
+                self.own.add_(x)
+                return self.a + self.state + self.own
+
+        ep = to_edge(
+            export(CopyBuffers(), (torch.ones(4),), strict=True)
+        ).exported_program()
+        nodes = {node.name: node for node in ep.graph.nodes}
+        buffers = {
+            name: nodes[node_name]
+            for node_name, name in ep.graph_signature.inputs_to_buffers.items()
+        }
+        mutations = {
+            name: nodes[node_name]
+            for node_name, name in ep.graph_signature.buffers_to_mutate.items()
+        }
+        (x,) = (nodes[name] for name in ep.graph_signature.user_inputs)
+        self.assertIs(mutations["a"], buffers["b"])
+        self.assertIs(mutations["state"], x)
+        own_update = mutations["own"]
+        self.assertIs(own_update.args[0], buffers["own"])
+        # Model the already-in-place form that the write-back pass accepts.
+        own_update.target = torch.ops.aten.add_.Tensor
+
+        gm, signature = insert_write_back_for_buffers_pass(ep)
+        copies = [
+            node.args
+            for node in gm.graph.nodes
+            if node.target == torch.ops.aten.copy_.default
+        ]
+        self.assertCountEqual(copies, [(buffers["a"], buffers["b"]), (buffers["state"], x)])
+        self.assertEqual(signature.buffers_to_mutate[own_update.name], "own")
+
     def test_mutable_buffers_write_back_is_inserted_early(self) -> None:
         class EarlyMutationModule(torch.nn.Module):
             def __init__(self):

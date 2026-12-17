@@ -9,9 +9,15 @@
 #pragma once
 
 #include <executorch/backends/vulkan/runtime/graph/ComputeGraph.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/ExecuteNode.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/utils/QuantizationConfig.h>
 
 namespace vkcompute {
+
+vkapi::ShaderInfo pick_linear_dqa_qw_shader(
+    ComputeGraph* graph,
+    const std::vector<ArgGroup>& args,
+    const std::vector<ValueRef>& resize_args);
 
 void add_linear_dqa_qw_node(
     ComputeGraph& graph,
