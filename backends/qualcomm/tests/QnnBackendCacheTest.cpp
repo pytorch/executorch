@@ -53,7 +53,8 @@ TEST_F(QnnBackendCacheTest, RestrictsToRequestedGraphs) {
   cache_.SetGraphNames("graph_a");
   cache_.SetGraphNames("graph_b");
   cache_.EnableGraphs({"graph_a"});
-  EXPECT_EQ(cache_.GetEnabledGraphNames(), (std::vector<std::string>{"graph_a"}));
+  EXPECT_EQ(
+      cache_.GetEnabledGraphNames(), (std::vector<std::string>{"graph_a"}));
   EXPECT_EQ(cache_.GetGraphNames(), (std::vector<std::string>{"graph_a"}));
 }
 

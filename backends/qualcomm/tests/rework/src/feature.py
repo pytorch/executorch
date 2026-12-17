@@ -408,9 +408,7 @@ class LoadMethodGraphOnly:
                 assert "Loading only graph" not in msg, "unexpected selective load"
 
             has_preload = "--preload_method_index" in run.extra_cmds
-            expected_load_count = (
-                2 if has_preload and run.cached_method is None else 1
-            )
+            expected_load_count = 2 if has_preload and run.cached_method is None else 1
             assert expected_load_count == msg.count(
                 f"Loaded {run.num_graphs_loaded} graph(s) from the context binary"
             ), (
