@@ -21,6 +21,7 @@ class TestOffGraphKVFormats(unittest.TestCase):
         for kv_dtypes, ids in (
             (["q4_gs32_zpf16", "bf16", "bf16", "q4_gs32_zpf16"], [1, 0, 0, 1]),
             (["q4_gs32_zpf16", "q4_gs32_zpf16"], [1, 1]),
+            (["bf16", "nvfp4", "bf16", "nvfp4"], [0, 3, 0, 3]),
         ):
             published = write_offgraph_kv_formats(kv_dtypes)
             self.assertEqual(list(published), [OFFGRAPH_KV_FORMATS_METHOD])

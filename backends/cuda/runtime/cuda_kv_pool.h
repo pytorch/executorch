@@ -83,6 +83,13 @@ class CudaKVPool final {
   void forget_handle(CudaDelegateHandle* handle);
   bool serves(CudaDelegateHandle* handle) const;
 
+  // Load time, while no noted program carries this pool's constants and before
+  // allocation: declares side buffer `index` with the shape the programs were
+  // compiled with.
+  runtime::Error set_side_buffer_sizes(
+      size_t index,
+      std::vector<int64_t> sizes);
+
   // Whole-model check: every layer and side buffer was found in some program.
   runtime::Error validate() const;
 

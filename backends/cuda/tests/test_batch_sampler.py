@@ -23,6 +23,7 @@ from executorch.extension.llm.batching.sampler import (
     _argmax_tile,
     BatchArgmax,
     BatchSampler,
+    sample_rows,
 )
 
 
@@ -31,7 +32,11 @@ def export_sampler(directory: Path, vocab: int, method: str = "sample", rows: in
     dim = torch.export.Dim("rows", min=1, max=64)
     if method == "sample":
         module = BatchSampler()
-        inputs = (torch.zeros(rows, vocab), torch.zeros(rows, 4))
+        inputs = (
+            torch.zeros(rows, vocab),
+            torch.zeros(rows, 4),
+            torch.zeros(rows, 2, dtype=torch.long),
+        )
     else:
         module = BatchArgmax()
         inputs = (torch.zeros(rows, vocab),)
@@ -101,8 +106,39 @@ class CudaBatchSamplerTest(unittest.TestCase):
                             if cumulative > threshold:
                                 expected.append(token)
                                 break
-                    actual = method.execute([logits.cuda(), params.cuda()])[0]
+                    keys = torch.zeros(count, 2, dtype=torch.long)
+                    actual = method.execute(
+                        [logits.cuda(), params.cuda(), keys.cuda()]
+                    )[0]
                     self.assertEqual(actual.cpu().tolist(), expected)
+
+    def test_untruncated_rows_match_eager_and_mixed_steps_keep_top_k(self):
+        from executorch.runtime import Runtime
+
+        vocab = 202048
+        torch.manual_seed(0)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = export_sampler(Path(temporary), vocab)
+            method = Runtime.get().load_program(path).load_method("sample")
+            untruncated = [(1.0, 1.0, 0.0), (0.6, 0.0, -1.0), (1.4, 1.0, vocab)]
+            mixed = untruncated + [(0.7, 0.8, 4.0), (0.0, 0.5, 2.0)]
+            for settings in (untruncated, mixed):
+                for count in (1, 5, 64):
+                    with self.subTest(rows=count, mixed=settings is mixed):
+                        logits = torch.randn(count, vocab) * 3
+                        # A top-k row keeps one of tokens 0..3.
+                        logits[:, :4] += 40
+                        rows = [settings[i % len(settings)] for i in range(count)]
+                        params = torch.tensor([row + (0.37,) for row in rows])
+                        keys = torch.stack(
+                            [torch.arange(count) * 1000003, torch.arange(count) + 9],
+                            dim=1,
+                        )
+                        inputs = [logits.cuda(), params.cuda(), keys.cuda()]
+                        self.assertEqual(
+                            method.execute(inputs)[0].cpu().tolist(),
+                            sample_rows(*inputs).cpu().tolist(),
+                        )
 
     def test_argmax_traced_at_decode_width_matches_torch_at_every_row_count(self):
         from executorch.runtime import Runtime

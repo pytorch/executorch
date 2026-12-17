@@ -58,8 +58,9 @@ inline constexpr char kMaxSeqsMethod[] = "get_offgraph_kv_max_seqs";
 inline constexpr char kMinSelectedRowsMethod[] = "get_min_prefill_chunk";
 // Optional device samplers (extension/llm/batching/sampler.py). With them the
 // forward methods may return device-resident logits: kSampleMethod takes
-// (logits [R, V], params [R, 4] float32) and kArgmaxMethod (logits [R, V]),
-// both returning Long [R], and only the tokens come back to the host.
+// (logits [R, V], params [R, 4] float32, keys [R, 2] int64), or without keys
+// from programs exported before them, and kArgmaxMethod (logits [R, V]), both
+// returning Long [R], and only the tokens come back to the host.
 inline constexpr char kSampleMethod[] = "sample";
 inline constexpr char kArgmaxMethod[] = "sample_argmax";
 // Optional dynamic forward over the same cache that takes decoder inputs
@@ -237,13 +238,15 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
       const ::executorch::aten::Tensor& logits,
       std::size_t rows);
   // Samples device logits with the exported sampler. params is row-major
-  // [rows, 4] float32: temperature, top_p, top_k and a uniform coin, as
+  // [rows, 4] float32: temperature, top_p, top_k and a uniform coin, and keys
+  // [rows, 2] int64: each row's seed and the position it samples, as
   // extension/llm/batching/sampler.py consumes them. All-greedy rows take
   // sample_argmax.
   std::optional<std::vector<llm_batching::Token>> sample_rows(
       const ::executorch::aten::Tensor& logits,
       std::size_t rows,
-      const std::vector<float>& params);
+      const std::vector<float>& params,
+      const std::vector<std::int64_t>& keys);
   ::executorch::extension::Module& module() {
     return *module_;
   }
@@ -302,10 +305,13 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
       const ::executorch::aten::Tensor& logits,
       std::size_t rows,
       const std::vector<float>& params,
+      const std::vector<std::int64_t>& keys,
       bool all_greedy);
+  // positions[i] is the position of the token row i samples.
   std::optional<std::vector<llm_batching::Token>> sample_on_device(
       const ::executorch::aten::Tensor& logits,
-      const std::vector<llm_batching::SessionId>& sessions);
+      const std::vector<llm_batching::SessionId>& sessions,
+      const std::vector<std::int64_t>& positions);
   bool execute_embeddings(
       const RawTargetStep& step,
       const std::function<bool(const RawTargetOutput&)>& consume);
@@ -335,6 +341,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   llm_batching::util::SessionTable sessions_;
   bool has_sampler_;
   bool has_argmax_;
+  // kSampleMethod takes keys; programs exported before them do not.
+  bool sampler_keys_ = false;
   // Device staging for the sampler's params, grown to the widest row count.
   void* device_params_ = nullptr;
   std::size_t device_params_rows_ = 0;

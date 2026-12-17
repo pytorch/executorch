@@ -11,6 +11,9 @@ from executorch.backends.cortex_m.edge_compile_config import (
     cortex_m_edge_compile_config,
 )
 from executorch.backends.cortex_m.passes.cortex_m_pass_manager import CortexMPassManager
+from executorch.backends.cortex_m.passes.decompose_hardswish_pass import (
+    DecomposeHardswishPass,
+)
 from executorch.backends.cortex_m.quantizer.quantizer import CortexMQuantizer
 from executorch.backends.cortex_m.target_config import CortexM, CortexMTargetConfig
 from executorch.exir import memory, to_edge, to_edge_transform_and_lower
@@ -20,10 +23,12 @@ from executorch.exir.pass_base import ExportPass
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 
 
-def _quantize(model, inputs, use_explicit_layout=False):
+def _quantize(model, inputs, use_explicit_layout=False, quantizer=None):
+    if quantizer is None:
+        quantizer = CortexMQuantizer(use_explicit_layout=use_explicit_layout)
     prepared = prepare_pt2e(
         torch.export.export(model.eval(), inputs).module(),
-        CortexMQuantizer(use_explicit_layout=use_explicit_layout),
+        quantizer,
     )
     with torch.no_grad():
         prepared(*inputs)
@@ -35,6 +40,42 @@ def _quantize(model, inputs, use_explicit_layout=False):
         if node.target == torch.ops.quantized_decomposed.dequantize_per_tensor.default
     ][-1]
     return torch.export.export(quantized, inputs), expected, output_scale
+
+
+def _count(program, target):
+    return sum(
+        node.op == "call_function" and node.target == target
+        for node in program.graph.nodes
+    )
+
+
+def _run_cortex_m_passes(exported, final_pass, use_explicit_layout=False):
+    pass_list = (
+        CortexMPassManager.explicit_layout_pass_list
+        if use_explicit_layout
+        else CortexMPassManager.legacy_pass_list
+    )
+    edge = to_edge(exported, compile_config=cortex_m_edge_compile_config())
+    pass_idx = pass_list.index(final_pass)
+    return CortexMPassManager(
+        edge.exported_program(),
+        passes=pass_list[: pass_idx + 1],
+    ).transform()
+
+
+@pytest.mark.parametrize("use_explicit_layout", [False, True])
+def test_positive_hardswish_uses_lut(use_explicit_layout):
+    inputs = (torch.linspace(0, 1, 256),)
+    exported, expected, scale = _quantize(
+        torch.nn.Hardswish(), inputs, use_explicit_layout
+    )
+    lowered = to_edge(
+        exported, compile_config=cortex_m_edge_compile_config()
+    ).transform(CortexMPassManager(use_explicit_layout=use_explicit_layout))
+    program = lowered.exported_program()
+    assert _count(program, exir_ops.edge.cortex_m.quantized_activation.default) == 1
+    assert _count(program, exir_ops.edge.cortex_m.quantized_mul.default) == 0
+    torch.testing.assert_close(program.module()(*inputs), expected, rtol=0, atol=scale)
 
 
 @pytest.mark.parametrize("use_explicit_layout", [False, True])
@@ -129,6 +170,33 @@ def test_transform_uses_each_method_program():
         "other",
         "version",
     }
+
+
+@pytest.mark.parametrize("use_explicit_layout", [False, True])
+def test_unquantized_hardswish_skips_decomposition(use_explicit_layout):
+    class StandaloneHardswish(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.hardswish(x)
+
+    inputs = (torch.randn(2, 3, 4, 5),)
+    quantizer = CortexMQuantizer(
+        use_explicit_layout=use_explicit_layout
+    ).set_node_target(torch.ops.aten.hardswish.default, None)
+    exported, expected, _ = _quantize(
+        StandaloneHardswish(),
+        inputs,
+        use_explicit_layout,
+        quantizer=quantizer,
+    )
+    program = _run_cortex_m_passes(
+        exported, DecomposeHardswishPass, use_explicit_layout=use_explicit_layout
+    )
+    program.validate()
+
+    assert _count(program, exir_ops.edge.aten.hardswish.default) == 1
+    assert _count(program, exir_ops.edge.aten.minimum.default) == 0
+    assert _count(program, exir_ops.edge.aten.mul.Tensor) == 0
+    torch.testing.assert_close(program.module()(*inputs), expected)
 
 
 def test_empty_pass_list_reports_no_change():

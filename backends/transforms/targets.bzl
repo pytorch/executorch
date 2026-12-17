@@ -49,6 +49,7 @@ def define_common_targets():
         srcs = ["decompose_sdpa.py"],
         visibility = ["PUBLIC"],
         deps = [
+            ":utils",
             "//caffe2:torch",
             "//executorch/exir:pass_base",
         ],
