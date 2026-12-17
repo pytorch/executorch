@@ -1253,11 +1253,12 @@ def _nvfp4_attn_act_gpu_error(nvfp4_attn_act: str | None) -> str | None:
     dispatch's capability check picks the exact but 3-4x slower emulation."""
     if nvfp4_attn_act not in ("mxfp8", "mxfp8_prefill"):
         return None
-    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
-        _has_native_fp4_conversion,
-    )
-
-    if _has_native_fp4_conversion():
+    # The NVFP4 kernels' native-FP4 test, without importing them (and Triton).
+    if (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] >= 12
+    ):
         return None
     needs = (
         f"--nvfp4-attn-act {nvfp4_attn_act} needs native MXFP8 tensor cores "
