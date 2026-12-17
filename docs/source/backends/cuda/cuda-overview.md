@@ -117,9 +117,15 @@ For a complete working example, see the [CUDA export script](https://github.com/
 ### Models with Helion Kernels
 
 A model can call [Helion](https://github.com/pytorch/helion) kernels in its `forward`, and export
-it with the same `CudaPartitioner` flow as any other model. Export needs Helion 1.5.2 or newer (1.5.2 is the newest tested version; newer versions warn)
-installed (`pip install "helion==1.5.2"`; Helion 1.6.0 does not import on Python 3.11); the CUDA
-backend imports it only when a model calls Helion kernels. Give each
+it with the same `CudaPartitioner` flow as any other model. Export needs Helion 1.6.4 or newer, the release the
+CUDA CI tests: the first with its ahead-of-time C export for CuTe kernels (`helion.experimental.cute_export`, with
+export by ranges of one runtime size, strides in it and `write_c_launcher`) and the BF16-KV attention plan's varlen
+spelling. Install it with `pip install helion==1.6.4` (the CUDA CI installs it `--no-deps`, keeping its pinned torch
+nightly, then Helion's own requirements). The pass compares the whole version: a development build of 1.6.4
+(`1.6.4.devN+g...`, Helion main before the release) is older than 1.6.4 and refused, and a newer Helion warns.
+Helion and its CuTe DSL (`nvidia-cutlass-dsl`) take Python 3.10 or newer; the CUDA CI installs and imports it on
+Python 3.11.The CUDA
+backend imports Helion only when a model calls Helion kernels. Give each
 kernel one config that you selected and validated offline for the target GPU:
 
 ```python
@@ -157,9 +163,11 @@ kernel's Helion backend:
 
 - **Triton** (Helion's default): the pass captures the generated Triton launch, and AOTInductor
   compiles it like any other Triton kernel.
-- **CuTe** (`@helion.kernel(backend="cute", ...)`): the pass compiles the launch with the CuTe DSL
-  for the export GPU, exports it as an object file with a C entry point, and replaces the Helion op
-  with a custom op whose C implementation AOTInductor links into its shared library. The kernel then
+- **CuTe** (`@helion.kernel(backend="cute", ...)`): the pass compiles the launch for the export GPU
+  through Helion's ahead-of-time C export (`export_cute_kernel_to_c`: an object file with a C entry
+  point per config, and the export's checked C++ launcher, `write_c_launcher`), and replaces the
+  Helion op with a custom op whose C implementation, a shim from AOTInductor's tensor handles to
+  that launcher, AOTInductor links into its shared library. The kernel then
   lives in the `.pte` like the Triton kernels. Export needs `nvidia-cutlass-dsl` 4.7 or newer and a
   CUDA 12.6 or newer toolkit matching the CUDA major version PyTorch was built with; the program runs only on GPUs of the export GPU's architecture, and CuTe kernels
   are Linux-only (they are rejected when exporting for Windows). A CuTe kernel is compiled for the
@@ -172,9 +180,10 @@ kernel's Helion backend:
   weakest alignment among them. Calls with other layouts, or at a different alignment in
   another partition or method, get their own launch. A config that needs more than element
   alignment on an element-aligned operand
-  stages (copies) it, which this lowering rejects, so it cannot be exported at all. At run time
-  each call checks its arguments against the
-  compiled layout and alignment and fails the call, rather than launching, on a mismatch.
+  stages (copies) it, which Helion's export refuses, so it cannot be exported at all. At run time
+  Helion's launcher checks each call's arguments against the compiled dtypes, layouts and
+  alignments, and that the tensors the kernel writes overlap no other, and fails the call, rather
+  than launching, on a mismatch.
 
 The pass runs after the backend's other passes and before AOTInductor. It never tunes or launches
 the kernel: picking the config, for example with Helion's autotuner, is a separate offline step.
@@ -183,27 +192,105 @@ Dynamic Triton kernels need a finite `max=` for every dynamic `Dim`. Use `index_
 
 The pass supports:
 
-- Kernels on the Triton or CuTe backend with exactly one config. Triton kernels may use
+- Kernels on the Triton or CuTe backend with exactly one config, except the dynamic CuTe
+  kernels below. Triton kernels may use
   `static_shapes=False` and dynamic exported shapes (for example a dynamic sequence
   length `M` for prefill): sizes stay runtime arguments, so one `.pte` runs every size
   in the exported range (subject to the export-time rejections below). CuTe kernels are compiled by the CuTe DSL for one set of sizes,
-  so CuTe still needs static exported shapes and kernels defined with `static_shapes=True`.
+  so a CuTe kernel needs static exported shapes and `static_shapes=True`, unless its only
+  runtime size is one tensor dimension `M` (every other size static, every stride static or an
+  expression in `M`, such as the head stride `M * D` of a contiguous `[H, M, D]` query) and it is
+  defined with `static_shapes=False`. Such a kernel takes one config per range of `M`, named in the
+  call's `helion_m_ranges` metadata (`(first, last or None)` per config; without it a single
+  config serves every `M >= 2`). Helion's export by ranges of `M` compiles one launch per config,
+  with its grid, its integer arguments and any stride in `M` as C expressions of `M`, and its
+  launcher picks the launch by `M` and refuses an `M` outside the exported ranges. The ranges must
+  cover the program's range of `M`; a root-graph call's is the program's declared range
+  (`range_constraints`), so a dimension declared with `min=1` (export bounds a size below by 2 in
+  its shape environment) is refused at export rather than at run time.
 - Tensor arguments, several calls per model, several tensor outputs and calls inside `torch.cond`
-  branches (nested `torch.cond` included; Helion calls inside `while_loop`, `scan` or `map` bodies are rejected). A program may contain any number of distinct launches; each is exported under its
-  own name and, for CuTe, linked from its own archive (Triton kernels are compiled by AOTInductor itself). The CUDA calls the exported CuTe kernels make go through a small runtime of one-line forwards to the public CUDA runtime and driver APIs, written by this backend and linked once per delegate `.so`, however many CuTe launches it contains.
+  branches (nested `torch.cond` included; Helion calls inside `while_loop`, `scan` or `map` bodies are rejected),
+  including a Helion call on the output of a `torch.cond` whose branches call Helion: the pass lowers
+  that cond's branch calls first and then takes the cond's output layout from its lowered branches. A program may contain any number of distinct launches; each is exported under its
+  own name and, for CuTe, linked from its own archive (Triton kernels are compiled by AOTInductor itself). The CUDA calls the exported CuTe kernels make go through one-line forwards to the public CUDA runtime and driver APIs, which Helion builds (`build_cuda_runtime_forwards`) and this backend links once per delegate `.so`, however many CuTe launches it contains.
 - Kernels that write their inputs, buffers and dense views of them (for example one row of a
   larger tensor) in place, on both backends. The copy made for the write keeps the written
   tensor's strides; written tensors with gaps are rejected.
 
 It rejects, with an error during export, calls it cannot lower exactly: kernels on other Helion
 backends, kernels that leave the choice of config to Helion (no `config=`, so
-Helion autotunes on the first call, or more than one config), scalar, container or defaulted arguments, dynamic shapes on the CuTe backend or with a
-`static_shapes=True` kernel, dynamic shapes for written arguments, dynamic shapes for kernels that specialize a dynamic size with `hl.specialize`, Triton dynamic ranges whose generated index arithmetic (including masked tail lanes) cannot be proven to fit in signed int32 without `index_dtype=torch.int64`, shape assumptions introduced by lowering or replaying downstream layouts that were not in the exported program, a Helion call on a `torch.cond` output whose branches call Helion, a Helion call on a `while_loop` output that carries a restored view, outputs that alias inputs, outputs whose shape or dtype differs
+Helion autotunes on the first call, or more than one config outside a dynamic CuTe kernel), scalar, container or defaulted arguments, dynamic shapes on the CuTe backend other than
+the one runtime size above, dynamic shapes with a
+`static_shapes=True` kernel, dynamic shapes for written arguments, dynamic shapes for kernels that specialize a dynamic size with `hl.specialize`, Triton dynamic ranges whose generated index arithmetic (including masked tail lanes) cannot be proven to fit in signed int32 without `index_dtype=torch.int64`, shape assumptions introduced by lowering or replaying downstream layouts that were not in the exported program, a Helion call on a `torch.cond` output whose branches call Helion when the lowered branches return different layouts, a Helion call on a `while_loop` output that carries a restored view, outputs that alias inputs, outputs whose shape or dtype differs
 from the one recorded for the call, more than one launch site, host tensor descriptors, and
 launch options AOTInductor cannot reproduce, such as cooperative grids, clusters or PDL. For CuTe
-kernels it also rejects launches with scalar arguments, workspace tensors, dynamic layouts, empty
-grids, and launches that stage (copy) under-aligned operands. It needs Helion 1.5.2 or newer (newest tested: 1.5.2),
-which records each call's host-semantic fingerprint at export.
+kernels it also rejects launches with scalar arguments (other than a dynamic kernel's
+values it computes from `M`), workspace tensors, empty
+grids, and launches that stage (copy) under-aligned operands. The Helion it takes records
+each call's host-semantic fingerprint at export. CuTe kernels need Helion's ahead-of-time C export
+(`helion.experimental.cute_export`); without it a CuTe call, and the Helion attention swap below, are refused with an
+error naming it.
+
+#### Prefill attention on Helion's SM120 BF16-KV attention plan
+
+`CompileSpec("helion_attention_mode", ...)`, or the environment variable
+`EXECUTORCH_CUDA_HELION_ATTENTION_MODE` for programs without the spec (read only for a program with the off-graph KV
+cache's manifest compile spec, the only programs it serves), makes the CUDA backend's off-graph KV lowering
+(`LowerOffGraphKVPass`) emit prefill steps' attention as native Helion calls of Helion's SM120
+BF16-KV attention plan, which `LowerHelionPass` lowers: the batched-sequence decomposition hands each
+attention call's facts to the swap's emitter (`HelionPrefillAttention`) where it would emit
+`triton::sdpa_varlen`. `OFF`, the default (and an empty value), builds no emitter: the lowering is unchanged. `ON`
+swaps a dynamic prefill step's eligible calls in a program of one sequence: on the off-graph KV
+cache's own `seq_info` of a program lowered for `max_seqs` 1, 16 q heads per kv head at head
+dimension 128, causal attention with the per-query window, every storage row backed, a contiguous
+query, and a length T that is the program's runtime size, bounded and able to reach its layer kind's
+first row. Each becomes a `torch.cond` on T that runs the plan's runtime-length kernel (one launch
+per range of T, configs picked on an RTX 5090) from that row up and `sdpa_varlen` below. One
+export-time table, `ROUTES` in `helion_attention_swap.py`, sets those rows per layer kind: a sliding
+layer from 192 rows, and a global layer from 256 rows. The values come from a sweep on an RTX 5080
+(1 and 16 sequences, histories up to 32k, with and without decode rows); the table's comment lists
+what they have not been validated on, the RTX 5090 among them. A static step's calls keep
+`sdpa_varlen`: the static steps of the programs the swap serves are decode widths (`forward_{N}` up
+to 64 rows, DFlash's verify blocks). The kernel reads the first row of `seq_info`.
+The storage is BF16, or q4_gs32_zpf16 or NVFP4 on a global layer, whose history `triton::kv_scratch` first decodes into a BF16 scratch. The scratch holds the whole pool,
+so every history runs on the plan, when the pool fits `sdpa_varlen`'s own scratch rows (131,072 at 2
+kv heads of 128) or its BF16 K and V take at most 2 GiB: a 1M-token `max_seq_len` at 2 kv heads of
+128 takes 1 GiB. The export's capture of such a call allocates the scratch on the GPU too. A larger
+pool (past 2M tokens at 2 kv heads) keeps `sdpa_varlen`, decided at export and counted with the calls
+left by design, so no program allocates a scratch past that limit. The report logs its choice at INFO
+level. A sliding layer's q4_gs32_zpf16 or NVFP4 ring keeps `sdpa_varlen`. The rows of the scratch past the history are never written, and the plan
+never reads them: its loads zero-fill the keys past `kv_end`. The swap runs only when the export GPU
+is an SM120 part (compute capability 12.0) and the target is not Windows; elsewhere every call keeps
+`sdpa_varlen`, with an INFO line. It needs Helion's C export (above) and its BF16-KV attention plan with the launch that takes the query length at
+run time on the export GPU (the plan
+module's `PLAN_CAPABILITIES`); without them every call keeps `sdpa_varlen`, with a warning naming what is missing.
+
+With the mode on, the swap's finish pass (`FinishHelionPrefillAttentionPass`, after the lowering)
+reports, per layer, what the emitter chose, and one summary line; it logs a warning for each call
+kept on `sdpa_varlen` for a reason other than the plan's design, with its failing check (a
+`seq_info` whose declared dtype or shape is not `seq_info.py`'s, a dynamic step whose length is
+not the program's runtime size, an unsupported storage or head geometry).
+`CompileSpec("helion_attention_strict", "ON")`, or the environment variable
+`EXECUTORCH_CUDA_HELION_ATTENTION_STRICT=ON` for programs without the spec (`OFF` or unset is off;
+`1` and `0` are accepted too), turns that warning into an error, for exports that must engage the
+plan; the strict mode also fails an export whose GPU, target or Helion cannot run the plan, and passes a
+method with no attention call. The calls the plan is not meant for stay
+`sdpa_varlen` in either case and are reported per layer at INFO level: a decode-width step (64 rows
+or fewer), any other static step, a dynamic step that never reaches its route's first row, a program
+of several sequences, DFlash's block attention (non-causal, or a context or symmetric window), a
+sliding layer's q4_gs32_zpf16 or NVFP4 ring, and a q4_gs32_zpf16 or NVFP4 pool past the whole-pool
+scratch's limit. Only the off-graph KV cache's batched-sequence lowering consults the emitter: an
+`sdpa_varlen` call a program makes itself, on its own `seq_info`, is not the plan's.
+
+The swap, `sdpa_varlen`'s kernels, `triton::kv_scratch` and `LowerOffGraphKVPass`'s declaration of
+the table read `seq_info`'s width and field positions from `backends/cuda/triton/kernels/seq_info.py`.
+What the swap checks against those constants is narrow: the declared shape and dtype of the
+off-graph KV cache's `seq_info` buffer, and the three reads of the plan's kernel source (ExecuTorch's
+copy, `backends/cuda/helion/kernels/bf16_kv_attention.py`, which keeps the literal indices
+`seq_info[0, 1]`, `[0, 2]`, `[0, 3]` that Helion's proof of it expects). The layout is also
+hard-coded, unchecked, in the CUDA runtime that fills the table
+(`backends/cuda/runtime/cuda_kv_cache.cpp`, four `int32` per row); a layout change edits it and
+`seq_info.py`, and the swap reports a changed declared shape or a source that reads other positions.
 
 
 ----
