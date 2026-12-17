@@ -74,7 +74,6 @@ TOP_K_TILE = 4096
 SCAN_TILE = 512
 
 
-
 _MASK32 = 0xFFFFFFFF
 
 
@@ -327,12 +326,14 @@ def _fast_draw(
         torch.where(kept, ordered, torch.zeros_like(ordered)), dim=-1
     )
     # First kept position whose cumulative mass passes coin * mass, else the
-    # last kept one (rounding).
+    # last kept one with mass (a coin of 1, or rounding).
     passes = kept & (coin * kept_cumulative[:, -1:] < kept_cumulative)
     first = torch.where(passes, ranks, torch.full_like(ranks, count)).amin(
         dim=-1, keepdim=True
     )
-    last = torch.where(kept, ranks, torch.zeros_like(ranks)).amax(dim=-1, keepdim=True)
+    last = torch.where(kept & (ordered > 0.0), ranks, torch.zeros_like(ranks)).amax(
+        dim=-1, keepdim=True
+    )
     chosen = torch.where(first < count, first, last)
     value = torch.where(ranks == chosen, ordered, 0.0).sum(dim=-1, keepdim=True)
     # Equal probabilities break toward the lower token id.
@@ -359,12 +360,14 @@ def _sorted_draw(
     )
     kept_cumulative = torch.cumsum(kept_probabilities, dim=-1)
     kept_mass = kept_cumulative[:, -1:]
+    # First kept position whose cumulative mass passes coin * mass, else the
+    # last kept one with mass (a coin of 1, or rounding).
     passes = kept & (coin * kept_mass < kept_cumulative)
     # No arithmetic with Python scalars: inside `torch.cond` the CUDA backend
     # fails to trace the tensor constants Edge lifts them to.
-    last_kept = torch.where(kept, ranks, torch.zeros_like(ranks)).amax(
-        dim=-1, keepdim=True
-    )
+    last_kept = torch.where(
+        kept & (sorted_probabilities > 0.0), ranks, torch.zeros_like(ranks)
+    ).amax(dim=-1, keepdim=True)
     first_pass = torch.where(passes, ranks, torch.full_like(ranks, vocab_size)).amin(
         dim=-1, keepdim=True
     )
@@ -497,9 +500,7 @@ class BatchSampler(nn.Module):
     def forward(
         self, logits: torch.Tensor, params: torch.Tensor, keys: torch.Tensor
     ) -> torch.Tensor:
-        return sample_rows(
-            logits, params, keys, top_k_then_top_p=self.top_k_then_top_p
-        )
+        return sample_rows(logits, params, keys, top_k_then_top_p=self.top_k_then_top_p)
 
 
 class BatchArgmax(nn.Module):
