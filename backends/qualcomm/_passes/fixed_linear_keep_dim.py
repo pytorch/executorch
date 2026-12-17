@@ -39,7 +39,11 @@ class FixedLinearKeepDim(ExportPass):
             # Since QNN has no keep dims for linear op, we will need to add squeeze and unsqueeze around linear node
             # TODO: Find a more general conditional statement.
             linear_output = linear_node.meta["val"]
-            if linear_output.dim() >= 3:
+            # A symbolic size cannot be written into the views below; such a
+            # linear has dynamic shapes, which QNN does not take anyway.
+            if linear_output.dim() >= 3 and all(
+                isinstance(d, int) for d in linear_output.shape
+            ):
                 with graph_module.graph.inserting_after(input_node):
                     input_users = list(input_node.users.keys())
                     input_tensor = input_node.meta["val"]
