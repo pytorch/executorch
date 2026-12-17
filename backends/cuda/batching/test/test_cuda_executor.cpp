@@ -551,9 +551,11 @@ TEST(CudaExecutorHelionAttentionTest, RunsOnlyOnTheCapabilityItWasExportedFor) {
   EXPECT_FALSE(cb::helion_attention_capability_matches(120, 8, 9));
   EXPECT_TRUE(cb::helion_attention_capability_matches(89, 8, 9));
   EXPECT_FALSE(cb::helion_attention_capability_matches(89, 12, 0));
-  // One exported before the record: the capabilities the kernels are built
-  // for.
+  // One exported before the record: SM120, the only plan device then. An
+  // untagged program's Helion method may hold SM120 kernels only, so an SM89
+  // device keeps forward_others.
   EXPECT_TRUE(cb::helion_attention_capability_matches(std::nullopt, 12, 0));
+  EXPECT_FALSE(cb::helion_attention_capability_matches(std::nullopt, 8, 9));
   EXPECT_FALSE(cb::helion_attention_capability_matches(std::nullopt, 10, 0));
 }
 
