@@ -640,7 +640,15 @@ def nvfp4_kv_store(
         or not all(i.shape == (T,) and i.is_contiguous() for i in (positions, seq_cols))
         or columns.shape != (1,)
         or columns.dtype != torch.int32
-        or (inv_freq is not None and inv_freq.shape != (D // 2,))
+        or (
+            inv_freq is not None
+            and (
+                inv_freq.shape != (D // 2,)
+                or inv_freq.dtype != torch.float32
+                or not inv_freq.is_contiguous()
+                or inv_freq.device != k.device
+            )
+        )
         or (
             k_norm_eps is not None
             and (k_norm_eps < 0 or D > Q4_GS32_ZPF16_KV_NORM_MAX_HEAD_DIM)
@@ -653,7 +661,7 @@ def nvfp4_kv_store(
             "at most 256 with k_norm_eps), "
             "contiguous uint8 storage [B, S, H_kv, D/2 + D/16], positive rows, "
             "contiguous [T] positions and seq_cols, int32 [1] columns, "
-            "inv_freq [D/2] and k_norm_eps >= 0"
+            "contiguous float32 inv_freq [D/2] on k's device and k_norm_eps >= 0"
         )
     if not is_fake(positions) and not torch.cuda.is_current_stream_capturing():
         width = int(columns.item())
