@@ -239,19 +239,35 @@ compile spec, the only programs it serves; no environment variable sets it) make
 BF16-KV attention plan, which `LowerHelionPass` lowers: the batched-sequence decomposition hands each
 attention call's facts to the swap's emitter (`HelionPrefillAttention`) where it would emit
 `triton::sdpa_varlen`. `OFF`, the default (and an empty value), builds no emitter: the lowering is unchanged. `ON`
-swaps a dynamic prefill step's eligible calls in a program of one sequence: on the off-graph KV
-cache's own `seq_info` of a program lowered for `max_seqs` 1, 16 q heads per kv head at head
-dimension 128, causal attention with the per-query window, every storage row backed, a contiguous
-query, and a length T that is the program's runtime size, bounded and able to reach its layer kind's
-first row. Each becomes a `torch.cond` on T that runs the plan's runtime-length kernel (one launch
-per range of T, configs picked on an RTX 5090) from that row up and `sdpa_varlen` below. One
-export-time table, `ROUTES` in `helion_attention_swap.py`, sets those rows per layer kind: a sliding
-layer from 192 rows, and a global layer from 256 rows. The values come from a sweep on an RTX 5080
-(1 and 16 sequences, histories up to 32k, with and without decode rows); the table's comment lists
-what they have not been validated on, the RTX 5090 among them. A static step's calls keep
-`sdpa_varlen`: the static steps of the programs the swap serves are decode widths (`forward_{N}` up
-to 64 rows, DFlash's verify blocks). The kernel reads the first row of `seq_info`.
-The storage is BF16, or q4_gs32_zpf16 or NVFP4 on a global layer, whose history `triton::kv_scratch` first decodes into a BF16 scratch. The scratch holds the whole pool,
+swaps a dynamic prefill step's eligible calls: 16 q heads per kv head at head dimension 128, causal attention with the per-query window, every storage row
+backed, a contiguous query, and a length T that is the program's runtime size, bounded and able to
+reach its layer kind's first row. Each becomes a `torch.cond` on T that runs the plan's runtime-length
+kernel (one launch per range of T, configs picked on an RTX 5090) from that row up and `sdpa_varlen`
+below. One export-time table, `ROUTES` in `helion_attention_swap.py`, sets those rows and the
+short-segment split per layer kind: a sliding layer from 192 rows, a global layer from 256 rows
+(with the split at 17 rows in a program of several sequences), and a global layer's NVFP4 storage on
+the plan's NVFP4 mode from 256 rows (no split; one config for every T). The values come from a sweep on an RTX
+5080 (1 and 16 sequences, histories up to 32k, with and without decode rows); the table's comment
+lists what they have not been validated on, the RTX 5090 among them. A
+static step's calls keep `sdpa_varlen`: the static steps of the programs the swap serves are decode
+widths (`forward_{N}` up to 64 rows, DFlash's verify blocks). In a program lowered for
+`max_seqs` 1 the kernel is the source's one-segment spelling, which reads the first row of
+`seq_info`; in a program of several sequences it is Helion's layout-agnostic (varlen) spelling, one launch
+serving every sequence of a packed step: it reads `seq_info`'s `q_start`, `q_len`, `kv_end` and `col`
+columns as strided views and the storage as flat rows, a key at row `col + slot * stride`, the row
+stride the cache's physical columns (the columns field of the first row), which the runtime grows and
+compacts under the declared ones; it needs Helion's varlen spelling of the plan, and BF16 or, on a global layer, NVFP4 storage (below; a
+global layer's q4_gs32_zpf16 storage keeps `sdpa_varlen` there, by design: `triton::kv_scratch`
+decodes one sequence's history). A global layer's BF16 call there also keeps `sdpa_varlen` for the step's segments of fewer than its route's
+`short_segment_rows` (17; decode rows batched with a prompt): the Helion call reads a `q_len` without
+them, an `sdpa_varlen` call a copy of `seq_info` with only them, and their outputs (each zero on the rows it does
+not cover) are added. The plan sweeps a segment's history in one CTA per kv head and group of 4 rows,
+so a decode row at a long history would otherwise set the step's time; `sdpa_varlen`'s decode kernel
+splits that sweep. On an RTX 5080, a 512-row step of a 509-row prompt at 8K history and 3 decode
+rows at 100K takes 1.06 ms this way, against 2.18 ms on the plan alone and 1.39 ms on `sdpa_varlen`;
+a step without short segments pays about 18 us for the split, the empty `sdpa_varlen` call and the
+add.
+The storage is BF16, or q4_gs32_zpf16 or NVFP4 on a global layer, whose history, in a program of one sequence, `triton::kv_scratch` first decodes into a BF16 scratch. In a program of several sequences, a global layer's NVFP4 storage runs on the plan's NVFP4 mode (the source is `backends/cuda/helion/kernels/nvfp4_kv_attention.py`), which reads the packed storage itself and decodes each K and V tile to the values `triton::kv_scratch` would write, with no BF16 scratch and no bound on the history's rows; the storage must be the runtime buffer's from its start, since the plan's launcher does not stage its views, and with a Helion that lacks the mode the call keeps `sdpa_varlen`, named as a call the plan should have served. The scratch holds the whole pool,
 so every history runs on the plan, when the pool fits `sdpa_varlen`'s own scratch rows (131,072 at 2
 kv heads of 128) or its BF16 K and V take at most 2 GiB: a 1M-token `max_seq_len` at 2 kv heads of
 128 takes 1 GiB. The export's capture of such a call allocates the scratch on the GPU too. A larger
@@ -267,8 +283,7 @@ module's `PLAN_CAPABILITIES`); without them every call keeps `sdpa_varlen`, with
 Muse Glimmer's batching export (`examples/models/muse-glimmer/export/export_solo.py --helion-attention`)
 sets the mode per method: it exports `forward_others_helion`, the dynamic prefill method with the swap on
 (`ON`, strict), beside `forward_others` with it off, over the same weights. It refuses the flag
-outside the sequence KV layout (`--kv-layout sequence`), whose `sdpa_varlen` calls the swap serves, and with
-`--max-kv-seqs` other than 1, since the swap serves programs of one sequence. The
+outside the sequence KV layout (`--kv-layout sequence`), whose `sdpa_varlen` calls the swap serves. The
 CUDA batching executor (`backends/cuda/batching/cuda_executor.h`) runs `forward_others_helion` when the
 program has it, the worker's CUDA device has the compute capability the export compiled it for
 (`get_helion_attention_capability`; for a program without that record, an SM120 part) and the environment variable
@@ -287,20 +302,22 @@ not the program's runtime size, an unsupported storage or head geometry).
 plan; the strict mode also fails an export whose GPU, target or Helion cannot run the plan, and passes a
 method with no attention call. The calls the plan is not meant for stay
 `sdpa_varlen` in either case and are reported per layer at INFO level: a decode-width step (64 rows
-or fewer), any other static step, a dynamic step that never reaches its route's first row, a program
-of several sequences, DFlash's block attention (non-causal, or a context or symmetric window), a
-sliding layer's q4_gs32_zpf16 or NVFP4 ring, and a q4_gs32_zpf16 or NVFP4 pool past the whole-pool
-scratch's limit. Only the off-graph KV cache's batched-sequence lowering consults the emitter: an
+or fewer), any other static step, a dynamic step that never reaches its route's first row, a global layer's
+q4_gs32_zpf16 storage in a program of several sequences, DFlash's block attention (non-causal, or a
+context or symmetric window), a sliding layer's q4_gs32_zpf16 or NVFP4 ring, and a program of one sequence's
+q4_gs32_zpf16 or NVFP4 pool past the whole-pool scratch's limit. Only the off-graph KV cache's batched-sequence lowering consults the emitter: an
 `sdpa_varlen` call a program makes itself, on its own `seq_info`, is not the plan's.
 
 The swap, `sdpa_varlen`'s kernels, `triton::kv_scratch` and `LowerOffGraphKVPass`'s declaration of
 the table read `seq_info`'s width and field positions from `backends/cuda/triton/kernels/seq_info.py`.
 What the swap checks against those constants is narrow: the declared shape and dtype of the
-off-graph KV cache's `seq_info` buffer, and the three reads of the plan's kernel source (ExecuTorch's
-copy, `backends/cuda/helion/kernels/bf16_kv_attention.py`, which keeps the literal indices
-`seq_info[0, 1]`, `[0, 2]`, `[0, 3]` that Helion's proof of it expects). The layout is also
+off-graph KV cache's `seq_info` buffer, and the reads of the plan's kernel source (ExecuTorch's
+copy, `backends/cuda/helion/kernels/bf16_kv_attention.py`, which keeps the literal indices that
+Helion's proof of it expects: `seq_info[0, 1]`, `[0, 2]`, `[0, 3]` in the one-segment spelling;
+the varlen spelling takes its position arguments in the order the swap passes `seq_info`'s columns
+and reads each once, at its segment). The layout is also
 hard-coded, unchecked, in the CUDA runtime that fills the table
-(`backends/cuda/runtime/cuda_kv_cache.cpp`, four `int32` per row); a layout change edits it and
+(`backends/cuda/runtime/cuda_kv_cache.cpp`, five `int32` per row); a layout change edits it and
 `seq_info.py`, and the swap reports a changed declared shape or a source that reads other positions.
 
 

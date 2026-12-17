@@ -638,7 +638,8 @@ jobs:
           # Helion's own requirements come after it. The probe covers the private
           # modules the pass reads outside the test's skip guard and the C
           # export, so a renamed module is a collection error, not a skip.
-          pip install --no-deps "helion==1.6.4"
+          HELION_VERSION=1.6.4
+          pip install --no-deps "helion==${HELION_VERSION}"
           # Helion's own requirements, from its installed metadata
           python -c "import importlib.metadata as m; print('\n'.join(r for r in m.requires('helion') or [] if 'extra ==' not in r))" > /tmp/helion_requirements.txt
           pip install -r /tmp/helion_requirements.txt
@@ -663,10 +664,16 @@ jobs:
             exit 1
           fi
 
-          # The CPU fixture substitutes the kernel source when Helion is absent.
-          # Here the swap-plan tests must read the real source without skips.
+          # The NVFP4 plan renders SM120 source on CPU. Keep CuTe local to
+          # these tests so the A10G doesn't run native Blackwell kernel tests.
+          plan_env=$(mktemp -d)
+          python -m venv --system-site-packages "${plan_env}"
+          "${plan_env}/bin/python" -m pip install "helion[cute]==${HELION_VERSION}"
+          NVFP4_PLAN_TEST=backends/cuda/tests/helion_cute/test_nvfp4_kv_attention_source.py
           set +e
-          python -m pytest examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py -v -rs -o "addopts=" \
+          "${plan_env}/bin/python" -m pytest \
+            examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py \
+            "${NVFP4_PLAN_TEST}" -v -rs -o "addopts=" \
             2>&1 | tee /tmp/helion_swap_plan_test.log
           helion_swap_plan_status=${PIPESTATUS[0]}
           set -e
@@ -675,7 +682,7 @@ jobs:
             exit "${helion_swap_plan_status}"
           fi
           if grep -qE "[0-9]+ skipped" /tmp/helion_swap_plan_test.log; then
-            echo "::error::a Helion attention swap-plan test skipped in the CUDA job, which means Helion or Triton is missing"
+            echo "::error::a Helion attention swap-plan test skipped in the CUDA job. Check Helion, Triton and the CuTe DSL."
             exit 1
           fi
         fi
@@ -703,7 +710,7 @@ jobs:
         else
           # GGUF reference dequantization for the CUDA backend and model tests.
           pip install gguf
-          IGNORES=()
+          IGNORES=("--ignore=${NVFP4_PLAN_TEST}")
           for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py backends/cuda/tests/test_lower_helion.py; do
             IGNORES+=("--ignore=${t}")
           done
