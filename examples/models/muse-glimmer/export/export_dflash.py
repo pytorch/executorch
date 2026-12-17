@@ -6,9 +6,11 @@
 
 """Export Muse Glimmer target and DFlash draft models to one ExecuTorch file.
 
-The target accepts GGUF, MLX-affine, or TorchAO 8da4w weights. The draft
-accepts GGUF or MLX-affine weights and shares the target embeddings and
-output head. ``--mmproj`` adds vision.
+The target accepts GGUF, MLX-affine, or TorchAO 8da4w or NVFP4 PTQ weights;
+NVFP4 PTQ targets export for CUDA with the off-graph KV cache in the sequence
+layout, text only. The draft accepts GGUF or MLX-affine weights and shares the
+target embeddings and output head. ``--mmproj`` adds vision to any other
+target.
 """
 
 from __future__ import annotations
@@ -333,7 +335,8 @@ def export_dflash(
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
     Choose a GGUF, MLX-affine, or TorchAO target, and a GGUF or MLX-affine
-    draft. TorchAO targets require BF16 activations and an off-graph KV cache.
+    draft. TorchAO targets require BF16 activations and an off-graph KV cache;
+    NVFP4 ones also the CUDA backend and the sequence ``kv_layout``.
     Supplying ``mmproj`` adds the ordinary target vision encoder, except to a
     target with NVFP4 weights, which exports the text decoder only.
     ``kv_cache_dtype`` sets the target's off-graph CUDA KV cache (see
@@ -374,7 +377,9 @@ def export_dflash(
             activation_dtype,
             use_offgraph_kv_cache=use_offgraph_kv_cache,
             nvfp4=common.is_nvfp4_torchao_checkpoint(target_torchao),
+            vision=mmproj is not None,
             dflash=True,
+            kv_layout=kv_layout,
         )
 
     import executorch.extension.llm.export.gguf  # noqa: F401
@@ -1362,8 +1367,10 @@ def main() -> None:
     target_src.add_argument(
         "--target-torchao",
         metavar="DIR",
-        help="8da4w target directory written by _quantize_ptq.py (model.pt and params.json). "
-        "Requires BF16 activations and --use-offgraph-kv-cache.",
+        help="8da4w or NVFP4 target directory written by _quantize_ptq.py (model.pt "
+        "and params.json). Requires BF16 activations and --use-offgraph-kv-cache; "
+        "NVFP4 also requires --backend cuda and --kv-layout sequence, and takes "
+        "no --mmproj.",
     )
     draft_src = parser.add_mutually_exclusive_group(required=True)
     draft_src.add_argument(
