@@ -7,16 +7,26 @@
  */
 
 #include <executorch/kernels/portable/cpu/util/functional_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kComplexHDtypeGroup;
+
+} // namespace
 
 using executorch::aten::Tensor;
 
 Tensor&
 _conj_physical_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&_conj_physical_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   ET_KERNEL_CHECK_MSG(
       ctx,
       resize_tensor(out, in.sizes()) == Error::Ok,
@@ -32,7 +42,8 @@ _conj_physical_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   static constexpr const char op_name[] = "_conj_physical.out";
 
-  ET_SWITCH_COMPLEXH_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
+  dispatch(kComplexHDtypeGroup, in_dtypes, ctx, op_name, [&](auto in_dtype) {
+    using CTYPE = typename decltype(in_dtype)::type;
     apply_unary_map_fn<CTYPE, CTYPE>(
         [](const CTYPE val_in) -> CTYPE {
           return CTYPE(val_in.real_, -val_in.imag_);

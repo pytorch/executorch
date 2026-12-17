@@ -11,16 +11,26 @@
 
 #include <executorch/kernels/portable/cpu/util/functional_util.h>
 #include <executorch/kernels/portable/cpu/util/math_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kRealHBF16DtypeGroup;
+
+} // namespace
 
 using executorch::aten::Tensor;
 
 Tensor& sign_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&sign_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+
   (void)ctx;
 
   // Resize for dynamic shape
@@ -40,19 +50,21 @@ Tensor& sign_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
   if (in.scalar_type() == executorch::aten::ScalarType::Bool) {
     memcpy(out.mutable_data_ptr(), in.const_data_ptr(), in.nbytes());
   } else {
-    ET_SWITCH_REALHBF16_TYPES(in.scalar_type(), ctx, "sign.out", CTYPE, [&] {
-      apply_unary_map_fn(
-          [](const CTYPE val_in) {
-            if (utils::isnan_override(val_in)) {
-              return val_in;
-            } else {
-              return static_cast<CTYPE>((val_in > 0) - (val_in < 0));
-            }
-          },
-          in.const_data_ptr<CTYPE>(),
-          out.mutable_data_ptr<CTYPE>(),
-          in.numel());
-    });
+    dispatch(
+        kRealHBF16DtypeGroup, in_dtypes, ctx, "sign.out", [&](auto in_dtype) {
+          using CTYPE = typename decltype(in_dtype)::type;
+          apply_unary_map_fn(
+              [](const CTYPE val_in) {
+                if (utils::isnan_override(val_in)) {
+                  return val_in;
+                } else {
+                  return static_cast<CTYPE>((val_in > 0) - (val_in < 0));
+                }
+              },
+              in.const_data_ptr<CTYPE>(),
+              out.mutable_data_ptr<CTYPE>(),
+              in.numel());
+        });
   }
 
   return out;
