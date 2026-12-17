@@ -310,6 +310,11 @@ class ExportedSamplerCudaTest(unittest.TestCase):
         self.assertTrue(0 <= got.item() < 202048)
 
 
+def _keys(rows: int) -> torch.Tensor:
+    """Distinct ``[seed, position]`` keys, one per row."""
+    return torch.stack([torch.arange(rows) * 1000003, torch.arange(rows) + 9], dim=1)
+
+
 def _nucleus_boundary_case(rows: int, vocab: int) -> tuple[torch.Tensor, torch.Tensor]:
     """128 equal finite logits at top-k 64 and top-p 0.5, with coins across
     [0, 1). Top-64 leaves 1/64 each and the first 32 reach top_p exactly, so
@@ -326,9 +331,11 @@ class SamplerProgramsTest(unittest.TestCase):
     def test_sample_applies_top_p_after_top_k(self) -> None:
         logits, params = _nucleus_boundary_case(rows=8, vocab=256)
         sample = sampler_programs(vocab_size=256, max_rows=8)[SAMPLE_METHOD]
-        got = sample.module()(logits, params)
+        keys = _keys(8)
+        got = sample.module()(logits, params, keys)
         self.assertEqual(
-            got.tolist(), sample_rows(logits, params, top_k_then_top_p=True).tolist()
+            got.tolist(),
+            sample_rows(logits, params, keys, top_k_then_top_p=True).tolist(),
         )
         self.assertEqual(got.min().item(), 0)
         self.assertEqual(got.max().item(), 31)
@@ -358,6 +365,7 @@ class ExportedBatchSamplingCudaTest(unittest.TestCase):
             (
                 torch.zeros(cls.ROWS, cls.VOCAB, device="cuda"),
                 torch.zeros(cls.ROWS, 4, device="cuda"),
+                torch.zeros(cls.ROWS, 2, dtype=torch.long, device="cuda"),
             ),
             os.path.join(cls.workdir.name, "batch_sampler.pt2"),
         )
@@ -416,8 +424,9 @@ class ExportedBatchSamplingCudaTest(unittest.TestCase):
             params = torch.cat(
                 [policies, torch.rand(self.ROWS, 1, generator=generator)], dim=1
             )
-            got = self.sampler(logits.cuda(), params.cuda()).cpu()
-            want = sample_rows(logits, params, top_k_then_top_p=True)
+            keys = _keys(self.ROWS)
+            got = self.sampler(logits.cuda(), params.cuda(), keys.cuda()).cpu()
+            want = sample_rows(logits, params, keys, top_k_then_top_p=True)
             for row in range(self.ROWS):
                 coin = float(params[row, 3])
                 if params[row, 0] > 0 and (
@@ -433,9 +442,11 @@ class ExportedBatchSamplingCudaTest(unittest.TestCase):
 
     def test_nucleus_boundary_matches_the_host(self) -> None:
         logits, params = _nucleus_boundary_case(self.ROWS, self.VOCAB)
-        got = self.sampler(logits.cuda(), params.cuda()).cpu()
+        keys = _keys(self.ROWS)
+        got = self.sampler(logits.cuda(), params.cuda(), keys.cuda()).cpu()
         self.assertEqual(
-            got.tolist(), sample_rows(logits, params, top_k_then_top_p=True).tolist()
+            got.tolist(),
+            sample_rows(logits, params, keys, top_k_then_top_p=True).tolist(),
         )
         self.assertEqual(got.min().item(), 0)
         self.assertEqual(got.max().item(), 31)

@@ -71,14 +71,15 @@ int main(int argc, char** argv) {
     for (const auto storage :
          {llm::cache::KVStorage::FP32,
           llm::cache::KVStorage::Q4_GS32_ZPF16,
-          llm::cache::KVStorage::Q4_1}) {
+          llm::cache::KVStorage::Q4_1,
+          llm::cache::KVStorage::NVFP4}) {
       if (FLAGS_kv_storage == llm::cache::kv_storage_traits(storage)->name) {
         config.kv_storage = storage;
       }
     }
     if (!config.kv_storage && !FLAGS_kv_storage.empty()) {
       throw std::invalid_argument(
-          "--kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
+          "--kv_storage must be fp32, q4_gs32_zpf16, q4_1 or nvfp4");
     }
     if (FLAGS_kv_quant_impl != "auto" && FLAGS_kv_quant_impl != "emulated") {
       throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
