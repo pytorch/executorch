@@ -25,11 +25,19 @@ import torch
 import torch.nn.functional as F
 from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
 from executorch.backends.cuda.tests.nvfp4_test_utils import EXHAUSTIVE
+from executorch.backends.cuda.triton.kernels.nvfp4_output import NVFP4_DECODE_MAX_ROWS
+from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+    _has_native_fp4_conversion,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="NVIDIA CUDA required",
 )
+
+# The native-FP4 kernels have no emulated path, and the dispatch selects them
+# only on SM120 or newer, so their cases exist only there.
+NATIVE_FP4 = _has_native_fp4_conversion()
 
 # 2688 / 0.370166: block scale byte 5 decodes differently as s / gs and
 # s * (1 / gs), so the tests tell the two orders apart.
@@ -111,13 +119,11 @@ def one_hot_rows(k, cols, device="cuda"):
     return x
 
 
-@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("native", [False, True] if NATIVE_FP4 else [False])
 @pytest.mark.parametrize("row_gs", [False, True])
 def test_gemv_and_tile_decode_in_the_spec_order(row_gs, native, monkeypatch):
     from executorch.backends.cuda.triton.kernels import nvfp4_quantized_gemm as k
 
-    if native and not k._has_native_fp4_conversion():
-        pytest.skip("native FP4 decode needs SM120")
     if not native:
         monkeypatch.setattr(k, "_has_native_fp4_conversion", lambda: False)
     n, kk = 80, 256
@@ -251,11 +257,17 @@ ROUTES = [
     (100, "1"),
 ]
 
+# With native FP4 the fused gate/up GEMM serves NVFP4 activations above the
+# decode rows; test_fused_gate_up_rounds_once covers it.
+GATED_ROUTES = [
+    (act, static, m, small)
+    for act, static in (("nvfp4", None), ("nvfp4", 0.004), ("bf16", None))
+    for m, small in ROUTES
+    if not (NATIVE_FP4 and act == "nvfp4" and m > NVFP4_DECODE_MAX_ROWS)
+]
 
-@pytest.mark.parametrize("m,small", ROUTES)
-@pytest.mark.parametrize(
-    "act,static", [("nvfp4", None), ("nvfp4", 0.004), ("bf16", None)]
-)
+
+@pytest.mark.parametrize("act,static,m,small", GATED_ROUTES)
 def test_gated_routes_round_once(act, static, m, small, monkeypatch):
     from executorch.backends.cuda.quantize_op_dispatch import nvfp4_dispatch as d
 
@@ -266,8 +278,7 @@ def test_gated_routes_round_once(act, static, m, small, monkeypatch):
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 3
     policy = d.nvfp4_policy()
     out = torch.ops.triton.nvfp4_gated_linear(x, w, *policy)
-    if d._fused_gate_up(x, w, None):
-        pytest.skip("the native fused gate/up GEMM: see the fused test")
+    assert not d._fused_gate_up(x, w, None)
     projected = d._nvfp4_linear(x, w, policy, fp32_output=True)
     assert projected.dtype == torch.float32
     gate, up = projected[:, : n // 2], projected[:, n // 2 :]
@@ -278,38 +289,41 @@ def test_gated_routes_round_once(act, static, m, small, monkeypatch):
     assert not torch.equal(bits(twice), bits(expected))
 
 
-@pytest.mark.parametrize("m", [1, 4, 16, 100])
-@pytest.mark.parametrize("static", [None, 0.004])
-def test_fused_gate_up_rounds_once(m, static):
-    from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import (
-        nvfp4_nvfp4_gate_up,
-    )
-    from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
-        _has_native_fp4_conversion,
-        nvfp4_nvfp4_gemm,
-    )
+if NATIVE_FP4:
 
-    if not _has_native_fp4_conversion():
-        pytest.skip("the fused gate/up GEMM needs native FP4")
-    n, k = 192, 512
-    w = gated_weight(n, k, static=static)
-    torch.manual_seed(m)
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 3
-    weight = (w.qdata, w.scale, w.per_tensor_scale, w.act_per_tensor_scale)
-    out = nvfp4_nvfp4_gate_up(x, *weight, split_k=1)
-    projected = nvfp4_nvfp4_gemm(x, *weight, split_k=1, output_dtype=torch.float32)
-    gate, up = projected[:, : n // 2], projected[:, n // 2 :]
-    expected = (F.silu(gate) * up).to(torch.bfloat16)
-    # Same K16 products and global scales; the two GEMMs may sum the K tiles
-    # in a different order, so allow rare one-ulp differences.
-    diff = (bits(out).int() - bits(expected).int()).abs()
-    assert int((diff > 1).sum()) == 0 and int((diff == 1).sum()) <= out.numel() // 1000
-    for split in (2, 4):
-        split_out = nvfp4_nvfp4_gate_up(x, *weight, split_k=split)
-        ref = nvfp4_nvfp4_gemm(x, *weight, split_k=split, output_dtype=torch.float32)
-        expected = (F.silu(ref[:, : n // 2]) * ref[:, n // 2 :]).to(torch.bfloat16)
-        diff = (bits(split_out).int() - bits(expected).int()).abs()
-        assert int((diff > 1).sum()) == 0
+    @pytest.mark.parametrize("m", [1, 4, 16, 100])
+    @pytest.mark.parametrize("static", [None, 0.004])
+    def test_fused_gate_up_rounds_once(m, static):
+        from executorch.backends.cuda.triton.kernels.nvfp4_gated_gemm import (
+            nvfp4_nvfp4_gate_up,
+        )
+        from executorch.backends.cuda.triton.kernels.nvfp4_quantized_gemm import (
+            nvfp4_nvfp4_gemm,
+        )
+
+        n, k = 192, 512
+        w = gated_weight(n, k, static=static)
+        torch.manual_seed(m)
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 3
+        weight = (w.qdata, w.scale, w.per_tensor_scale, w.act_per_tensor_scale)
+        out = nvfp4_nvfp4_gate_up(x, *weight, split_k=1)
+        projected = nvfp4_nvfp4_gemm(x, *weight, split_k=1, output_dtype=torch.float32)
+        gate, up = projected[:, : n // 2], projected[:, n // 2 :]
+        expected = (F.silu(gate) * up).to(torch.bfloat16)
+        # Same K16 products and global scales; the two GEMMs may sum the K tiles
+        # in a different order, so allow rare one-ulp differences.
+        diff = (bits(out).int() - bits(expected).int()).abs()
+        assert (
+            int((diff > 1).sum()) == 0 and int((diff == 1).sum()) <= out.numel() // 1000
+        )
+        for split in (2, 4):
+            split_out = nvfp4_nvfp4_gate_up(x, *weight, split_k=split)
+            ref = nvfp4_nvfp4_gemm(
+                x, *weight, split_k=split, output_dtype=torch.float32
+            )
+            expected = (F.silu(ref[:, : n // 2]) * ref[:, n // 2 :]).to(torch.bfloat16)
+            diff = (bits(split_out).int() - bits(expected).int()).abs()
+            assert int((diff > 1).sum()) == 0
 
 
 def test_silu_mul_op_matches_torch():
