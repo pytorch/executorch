@@ -7,6 +7,7 @@
  */
 
 #include <executorch/kernels/portable/cpu/pattern/bitwise_op.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 
 #include <functional>
 
@@ -19,9 +20,12 @@ Tensor& bitwise_and_Tensor_out(
     const Tensor& a,
     const Tensor& b,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&bitwise_and_Tensor_out>();
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "bitwise_and.Tensor_out");
-  return internal::bitwise_tensor_out<std::bit_and, op_name>(ctx, a, b, out);
+  return internal::bitwise_tensor_out<std::bit_and>(
+      kSelectedDtypes, ctx, a, b, out, op_name);
 }
 
 Tensor& bitwise_and_Scalar_out(
@@ -29,9 +33,12 @@ Tensor& bitwise_and_Scalar_out(
     const Tensor& a,
     const Scalar& b,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&bitwise_and_Scalar_out>();
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "bitwise_and.Scalar_out");
-  return internal::bitwise_scalar_out<std::bit_and, op_name>(ctx, a, b, out);
+  return internal::bitwise_scalar_out<std::bit_and>(
+      kSelectedDtypes, ctx, a, b, out, op_name);
 }
 
 } // namespace native

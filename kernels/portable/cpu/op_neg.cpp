@@ -7,16 +7,35 @@
  */
 
 #include <executorch/kernels/portable/cpu/util/elementwise_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <executorch/runtime/platform/assert.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kRealHBF16DtypeGroup;
+using utils::SupportedTensorDtypes;
+
+// neg_out computes in in's dtype.
+constexpr ScalarType neg_compute_dtype(ScalarType in) {
+  return in;
+}
+
+} // namespace
 
 using executorch::aten::Tensor;
 
 Tensor& neg_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&neg_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<2>(out);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&neg_compute_dtype>(in_dtypes);
+
   (void)ctx;
 
   // Resize for dynamic shape
@@ -34,17 +53,22 @@ Tensor& neg_out(KernelRuntimeContext& ctx, const Tensor& in, Tensor& out) {
       ctx, tensors_have_same_dim_order(in, out), InvalidArgument, out);
 
   ET_DEFINE_OPERATOR_NAME(op_name, "neg.out");
-  ET_SWITCH_REALHBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
-    utils::internal::apply_unitensor_elementwise_fn<
-        CTYPE,
-        op_name,
-        utils::SupportedTensorDtypes::SAME_AS_COMMON>(
-        [](const auto& val_in) { return -val_in; },
-        ctx,
-        in,
-        utils::SupportedTensorDtypes::REALHBF16,
-        out);
-  });
+  dispatch(
+      kRealHBF16DtypeGroup,
+      compute_dtypes,
+      ctx,
+      op_name,
+      [&](auto compute_dtype) {
+        utils::apply_selected_elementwise_fn(
+            [](const auto& val_in) { return -val_in; },
+            ctx,
+            op_name,
+            compute_dtype,
+            utils::tensor_from_dtypes<SupportedTensorDtypes::SAME_AS_COMMON>(
+                out_dtypes),
+            utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBF16>(
+                in_dtypes));
+      });
 
   return out;
 }

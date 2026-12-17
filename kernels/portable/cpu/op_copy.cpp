@@ -10,11 +10,23 @@
 
 #include <executorch/kernels/portable/cpu/util/broadcast_util.h>
 #include <executorch/kernels/portable/cpu/util/elementwise_util.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+using ::executorch::runtime::kRealHBBF16DtypeGroup;
+using utils::SupportedTensorDtypes;
+
+// copy_out and copy_ compute in in's dtype.
+constexpr ScalarType copy_compute_dtype(ScalarType in) {
+  return in;
+}
+
+} // namespace
 
 using Tensor = executorch::aten::Tensor;
 
@@ -28,6 +40,14 @@ Tensor& copy_out(
     const Tensor& src,
     bool non_blocking,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&copy_out>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto src_dtypes = kSelectedDtypes.arg_dtypes<2>(src);
+  const auto out_dtypes = kSelectedDtypes.arg_dtypes<4>(out);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&copy_compute_dtype>(in_dtypes);
+
   (void)ctx;
   // Right now we only support blocking data transfer
   ET_KERNEL_CHECK(ctx, non_blocking == false, InvalidArgument, out);
@@ -53,19 +73,27 @@ Tensor& copy_out(
       tensors_have_same_dtype(src, out)) {
     std::memcpy(out.mutable_data_ptr(), src.const_data_ptr(), src.nbytes());
   } else {
-    ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&]() {
-      utils::apply_bitensor_elementwise_fn<
-          CTYPE,
-          op_name,
-          utils::SupportedTensorDtypes::REALHBBF16>(
-          [](ET_UNUSED const CTYPE _, const CTYPE val_src) { return val_src; },
-          ctx,
-          in,
-          utils::SupportedTensorDtypes::REALHBBF16,
-          src,
-          utils::SupportedTensorDtypes::REALHBBF16,
-          out);
-    });
+    dispatch(
+        kRealHBBF16DtypeGroup,
+        compute_dtypes,
+        ctx,
+        op_name,
+        [&](auto compute_dtype) {
+          using CTYPE = typename decltype(compute_dtype)::type;
+          utils::apply_selected_elementwise_fn(
+              [](ET_UNUSED const CTYPE _, const CTYPE val_src) {
+                return val_src;
+              },
+              ctx,
+              op_name,
+              compute_dtype,
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  out_dtypes),
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  in_dtypes),
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  src_dtypes));
+        });
   }
 
   return out;
@@ -76,6 +104,13 @@ Tensor& copy_(
     Tensor& in,
     const Tensor& src,
     bool non_blocking) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&copy_>();
+  const auto in_dtypes = kSelectedDtypes.arg_dtypes<1>(in);
+  const auto src_dtypes = kSelectedDtypes.arg_dtypes<2>(src);
+  const auto compute_dtypes =
+      kSelectedDtypes.compute_dtypes<&copy_compute_dtype>(in_dtypes);
+
   (void)ctx;
   // Right now we only support blocking data transfer
   ET_KERNEL_CHECK(ctx, non_blocking == false, InvalidArgument, in);
@@ -96,19 +131,27 @@ Tensor& copy_(
       tensors_have_same_dtype(src, in)) {
     std::memcpy(in.mutable_data_ptr(), src.const_data_ptr(), src.nbytes());
   } else {
-    ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&]() {
-      utils::apply_bitensor_elementwise_fn<
-          CTYPE,
-          op_name,
-          utils::SupportedTensorDtypes::REALHBBF16>(
-          [](ET_UNUSED const CTYPE _, const CTYPE val_src) { return val_src; },
-          ctx,
-          in,
-          utils::SupportedTensorDtypes::REALHBBF16,
-          src,
-          utils::SupportedTensorDtypes::REALHBBF16,
-          in);
-    });
+    dispatch(
+        kRealHBBF16DtypeGroup,
+        compute_dtypes,
+        ctx,
+        op_name,
+        [&](auto compute_dtype) {
+          using CTYPE = typename decltype(compute_dtype)::type;
+          utils::apply_selected_elementwise_fn(
+              [](ET_UNUSED const CTYPE _, const CTYPE val_src) {
+                return val_src;
+              },
+              ctx,
+              op_name,
+              compute_dtype,
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  in_dtypes),
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  in_dtypes),
+              utils::tensor_from_dtypes<SupportedTensorDtypes::REALHBBF16>(
+                  src_dtypes));
+        });
   }
 
   return in;

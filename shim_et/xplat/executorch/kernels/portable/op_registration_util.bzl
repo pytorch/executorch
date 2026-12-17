@@ -338,6 +338,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -372,6 +373,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -390,6 +392,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -400,6 +403,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -410,6 +414,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -420,6 +425,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -464,6 +470,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:math_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -499,6 +506,7 @@ ATEN_OPS = (
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
             ":scalar_utils",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -548,6 +556,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:math_util",
             ":scalar_utils",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -555,6 +564,7 @@ ATEN_OPS = (
         deps = [
             ":scalar_utils",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -579,6 +589,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -648,6 +659,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:math_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -658,6 +670,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:math_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -690,6 +703,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -707,6 +721,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/runtime/core/exec_aten/util:scalar_type_util",
             "//executorch/runtime/core/exec_aten/util:tensor_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -724,6 +739,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -774,6 +790,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -830,6 +847,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -847,6 +865,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -857,6 +876,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -873,6 +893,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -910,6 +931,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:math_util",
             ":scalar_utils",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -948,6 +970,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:math_util",
             ":scalar_utils",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -964,6 +987,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             ":scalar_utils",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -983,6 +1007,7 @@ ATEN_OPS = (
         name = "op_native_dropout",
         deps = [
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1007,12 +1032,14 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
         name = "op_neg",
         deps = [
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1059,6 +1086,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1124,6 +1152,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:math_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1175,6 +1204,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1218,6 +1248,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:elementwise_util",
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1302,6 +1333,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(
@@ -1435,6 +1467,7 @@ ATEN_OPS = (
             "//executorch/kernels/portable/cpu/util:broadcast_util",
             "//executorch/kernels/portable/cpu/util:dtype_util",
             "//executorch/kernels/portable/cpu/util:elementwise_util",
+            "//executorch/runtime/kernel:dtype_selection",
         ],
     ),
     op_target(

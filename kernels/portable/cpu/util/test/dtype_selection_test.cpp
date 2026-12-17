@@ -9,8 +9,9 @@
 // Built like a dtype selective build of the portable kernels: both
 // EXECUTORCH_SELECTIVE_BUILD_DTYPE defines, the headers generated for
 // dtype_selection/selected_operators.yaml, and op_add.cpp, op_cat.cpp,
-// op_flip.cpp and op_mul.cpp compiled the same way.
+// op_eq.cpp, op_flip.cpp and op_mm.cpp compiled the same way.
 
+#include <executorch/kernels/portable/cpu/pattern/comparison_op.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 #include <executorch/runtime/kernel/dtype_selection.h>
@@ -31,6 +32,7 @@ using ::executorch::runtime::Error;
 using ::executorch::runtime::kAllDtypes;
 using ::executorch::runtime::kDispatchableDtypes;
 using ::executorch::runtime::KernelRuntimeContext;
+using ::executorch::runtime::ScalarDtypes;
 using ::executorch::runtime::selected_dtypes;
 using ::executorch::runtime::testing::TensorFactory;
 
@@ -52,15 +54,20 @@ Tensor& cat_out(
     ArrayRef<Tensor> tensors,
     int64_t dim,
     Tensor& out);
+Tensor& eq_scalar_out(
+    KernelRuntimeContext& ctx,
+    const Tensor& a,
+    const Scalar& b,
+    Tensor& out);
 Tensor& flip_out(
     KernelRuntimeContext& ctx,
     const Tensor& in,
     ArrayRef<int64_t> dims,
     Tensor& out);
-Tensor& mul_out(
+Tensor& mm_out(
     KernelRuntimeContext& ctx,
-    const Tensor& a,
-    const Tensor& b,
+    const Tensor& in,
+    const Tensor& mat2,
     Tensor& out);
 } // namespace torch::executor::native
 
@@ -120,6 +127,18 @@ static_assert(
 static_assert(
     selected_dtypes<&native::cat_out>().dtypes_for_arg<1>() ==
     dtype_bit(ScalarType::Half));
+
+// The recorder doesn't record a Scalar's dtype, so an Int tensor compared with
+// a Scalar may compute in Int (an int Scalar) or Float (a floating one).
+using EqScalarSelection =
+    std::remove_const_t<decltype(selected_dtypes<&native::eq_scalar_out>())>;
+static_assert(
+    ComputeDtypes<
+        EqScalarSelection,
+        &native::internal::comparison_scalar_compute_dtype,
+        ArgDtypes<EqScalarSelection, 1>,
+        ScalarDtypes<EqScalarSelection, 2>>::dtypes() ==
+    (dtype_bit(ScalarType::Int) | dtype_bit(ScalarType::Float)));
 
 // A key with one dtype, as ops_dict writes, applies to every tensor.
 static_assert(
@@ -184,6 +203,26 @@ TEST_F(DtypeSelectionTest, CatKeepsTheListDtype) {
   EXPECT_EQ(mixed_ctx.failure_state(), Error::NotSupported);
 }
 
+TEST_F(DtypeSelectionTest, EqScalarComputesInEveryScalarDtype) {
+  TensorFactory<ScalarType::Int> tf_int;
+  TensorFactory<ScalarType::Bool> tf_bool;
+  TensorFactory<ScalarType::Float> tf_float;
+  Tensor out = tf_bool.zeros({2});
+  KernelRuntimeContext ctx;
+  native::eq_scalar_out(ctx, tf_int.make({2}, {1, 2}), 2, out);
+  EXPECT_EQ(ctx.failure_state(), Error::Ok);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({2}, {false, true}));
+
+  KernelRuntimeContext float_scalar_ctx;
+  native::eq_scalar_out(float_scalar_ctx, tf_int.make({2}, {1, 2}), 1.5, out);
+  EXPECT_EQ(float_scalar_ctx.failure_state(), Error::Ok);
+  EXPECT_TENSOR_EQ(out, tf_bool.make({2}, {false, false}));
+
+  KernelRuntimeContext float_ctx;
+  native::eq_scalar_out(float_ctx, tf_float.ones({2}), 1, out);
+  EXPECT_EQ(float_ctx.failure_state(), Error::NotSupported);
+}
+
 TEST_F(DtypeSelectionTest, Flip) {
   TensorFactory<ScalarType::Half> tf_half;
   TensorFactory<ScalarType::Float> tf_float;
@@ -200,16 +239,15 @@ TEST_F(DtypeSelectionTest, Flip) {
   EXPECT_EQ(float_ctx.failure_state(), Error::NotSupported);
 }
 
-// mul is not migrated, so it uses the legacy selection.
+// mm is not migrated, so it uses the legacy selection.
 TEST_F(DtypeSelectionTest, UnmigratedOpUsesLegacySelection) {
-  TensorFactory<ScalarType::Half> tf_half;
   TensorFactory<ScalarType::Float> tf_float;
-  Tensor out = tf_float.zeros({2});
+  Tensor out = tf_float.zeros({1, 1});
   KernelRuntimeContext ctx;
-  native::mul_out(
-      ctx, tf_half.make({2}, {1, 2}), tf_float.make({2}, {3, 4}), out);
+  native::mm_out(
+      ctx, tf_float.make({1, 2}, {1, 2}), tf_float.make({2, 1}, {3, 4}), out);
   EXPECT_EQ(ctx.failure_state(), Error::Ok);
-  EXPECT_TENSOR_EQ(out, tf_float.make({2}, {3, 8}));
+  EXPECT_TENSOR_EQ(out, tf_float.make({1, 1}, {11}));
 }
 
 // The unpruned switch has a case for each dtype in kDispatchableDtypes and no

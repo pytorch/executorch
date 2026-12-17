@@ -7,6 +7,7 @@
  */
 
 #include <executorch/kernels/portable/cpu/pattern/logical_op.h>
+#include <executorch/runtime/kernel/dtype_selection.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 #include <cmath>
 
@@ -26,9 +27,12 @@ Tensor& logical_xor_out(
     const Tensor& a,
     const Tensor& b,
     Tensor& out) {
+  static constexpr auto kSelectedDtypes =
+      ::executorch::runtime::selected_dtypes<&logical_xor_out>();
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "logical_xor.out");
-  return internal::logical_tensor_out<op_name>(logical_xor, ctx, a, b, out);
+  return internal::logical_tensor_out(
+      kSelectedDtypes, logical_xor, ctx, a, b, out, op_name);
 }
 
 } // namespace native
