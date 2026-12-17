@@ -281,7 +281,8 @@ use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`
 instead of `--target-gguf` for DFlash export. Keep `--use-offgraph-kv-cache`
 and BF16 activations. The existing projector and host image preprocessing
 paths are unchanged. Solo and DFlash can use `--kv-cache-dtype q4_gs32_zpf16`
-with `--kv-layout sequence` for the target; the DFlash draft cache stays BF16.
+or `nvfp4` with `--kv-layout sequence` for the target, whatever its weight
+format; the DFlash draft cache stays BF16.
 
 The server's `--max-context` sets the per-session runtime limit and must not
 exceed the exported limit. Runtime cache allocation is separate from that limit.
@@ -520,7 +521,9 @@ onto the NVFP4 grid with the global scale folded in and rounded to BF16, then
 the BF16-activation kernels). The LM head
 always computes with BF16 activations (weight-only on the exact NVFP4 weights),
 and so do the attention projections by default.
-`export_solo --nvfp4-attn-act {bf16,mxfp8}` selects theirs:
+`export_solo --nvfp4-attn-act {bf16,mxfp8}` selects theirs
+(`export_dflash` takes the same flag for an NVFP4 target; the draft shares the
+target's NVFP4 embedding and LM head, so its logits take BF16 activations too):
 `mxfp8` runs them on MXFP8 activations (E4M3 with one power-of-two
 scale per 32 elements) and the block-scaled MXFP8 MMA, with the NVFP4 weight
 tiles requantized to MXFP8 in registers, at every M (emulated on that grid

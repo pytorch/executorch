@@ -475,9 +475,10 @@ def export_cuda_batching(  # noqa: C901
     ``max_kv_seqs`` private histories of up to ``config.max_seq_len`` each.
     ``kv_cache_dtype="q4_gs32_zpf16"`` stores the full-attention layers' K/V as
     q4_gs32_zpf16 rows (the sliding-window layers keep BF16), in the sequence
-    layout only; a DFlash draft keeps its own BF16 cache. ``kv_cache_dtype="nvfp4"``
-    stores them as NVFP4 rows (``nvfp4_kv.py``; the sliding-window layers keep
-    BF16), in the sequence layout only.
+    layout only. ``kv_cache_dtype="nvfp4"`` stores them as NVFP4 rows
+    (``nvfp4_kv.py``; the sliding-window layers keep BF16), in the sequence
+    layout only. Either applies to the target: a DFlash draft keeps its own
+    BF16 cache.
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
@@ -544,8 +545,6 @@ def export_cuda_batching(  # noqa: C901
                 "NVFP4 off-graph KV is implemented only for kv_layout='sequence' "
                 f"(batched-sequence), not {kv_layout!r}"
             )
-        if dflash_draft is not None:
-            raise ValueError("the NVFP4 off-graph KV cache does not support DFlash")
         from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
             check_nvfp4_kv_cache_supported,
         )
@@ -1293,15 +1292,42 @@ def apply_nvfp4_attn_act(model, backend: str, nvfp4_attn_act: str | None) -> Non
     )
 
 
+def check_nvfp4_attn_act(backend: str, nvfp4_attn_act: str | None) -> None:
+    """Refuse an explicit ``nvfp4_attn_act`` before any checkpoint is read: an
+    unknown value, a backend other than CUDA, or MXFP8 off SM120
+    (``_nvfp4_attn_act_gpu_error``). Whether the target has NVFP4 attention
+    projections is checked once it is loaded (``apply_nvfp4_attn_act``)."""
+    if nvfp4_attn_act is None:
+        return
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_attn_act import (
+        ATTN_ACT_DTYPES,
+    )
+
+    if nvfp4_attn_act not in ATTN_ACT_DTYPES:
+        raise ValueError(
+            f"--nvfp4-attn-act must be one of {ATTN_ACT_DTYPES}, "
+            f"got {nvfp4_attn_act!r}."
+        )
+    if backend != "cuda":
+        raise ValueError("--nvfp4-attn-act requires --backend cuda.")
+    error = _nvfp4_attn_act_gpu_error(nvfp4_attn_act)
+    if error:
+        raise RuntimeError(error)
+
+
+def validate_nvfp4_attn_act_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    try:
+        check_nvfp4_attn_act(args.backend, args.nvfp4_attn_act)
+    except (ValueError, RuntimeError) as error:
+        parser.error(str(error))
+
+
 def _validate_nvfp4_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> None:
-    if args.backend == "cuda":
-        error = _nvfp4_attn_act_gpu_error(args.nvfp4_attn_act)
-        if error:
-            parser.error(error)
-    if args.nvfp4_attn_act is not None and args.backend != "cuda":
-        parser.error("--nvfp4-attn-act requires --backend cuda.")
+    validate_nvfp4_attn_act_args(parser, args)
     if args.kv_cache_dtype == "nvfp4" and (args.backend != "cuda" or args.turboquant):
         parser.error("--kv-cache-dtype nvfp4 requires CUDA without --turboquant.")
     if (
