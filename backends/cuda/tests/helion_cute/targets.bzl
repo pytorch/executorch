@@ -28,6 +28,22 @@ def define_common_targets(is_fbcode = False):
         ],
     )
 
+    # ExecuTorch's copy of the NVFP4-KV attention source is Helion's (CPU only;
+    # skips without a Helion that has the plan's NVFP4 mode).
+    python_unittest(
+        name = "test_nvfp4_kv_attention_source",
+        srcs = [
+            "test_nvfp4_kv_attention_source.py",
+        ],
+        deps = [
+            "fbsource//third-party/pypi/nvidia-cutlass-dsl:nvidia-cutlass-dsl",
+            "fbsource//third-party/pypi/pytest:pytest",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:helion_bf16_kv_attention",
+            "//helion:helion",
+        ],
+    )
+
     # The attention swap's tests. Every class but the SM120 one needs no GPU;
     # the SM120 class skips, as no remote-execution GPU is an SM120 part.
     # CondOperandLayoutTest loads an AOTInductor package, which needs libtorch's
