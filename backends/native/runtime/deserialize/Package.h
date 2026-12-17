@@ -183,6 +183,8 @@ class Package {
   std::optional<std::vector<std::string>> metadata_strings(
       const std::string& name) const;
   std::optional<bool> metadata_bool(const std::string& name) const;
+  // Integers read as numbers too.
+  std::optional<double> metadata_double(const std::string& name) const;
 
   // The annotations.json member's size in bytes; nullopt when the package has
   // none, so a feature can tell an older package from a broken one.
