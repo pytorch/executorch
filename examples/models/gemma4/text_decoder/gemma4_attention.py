@@ -203,19 +203,7 @@ class Gemma4Attention(nn.Module):
         else:
             self.rotary_dim = self.head_dim
 
-        # RoPE: store only inv_freq; cos/sin computed on the fly per forward.
-        # Partial RoPE pads with zeros for non-rotated dims so rotate_half pairs correctly.
-        rope_angles = self.rotary_dim // 2
-        inv_freq_rotated = 1.0 / (
-            self.rope_theta
-            ** (torch.arange(0, self.rotary_dim, 2).float() / self.head_dim)
-        )
-        nope_angles = self.head_dim // 2 - rope_angles
-        if nope_angles > 0:
-            inv_freq = torch.cat([inv_freq_rotated, torch.zeros(nope_angles)])
-        else:
-            inv_freq = inv_freq_rotated
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.register_buffer("inv_freq", self._make_inv_freq(), persistent=False)
 
         # KV cache — skip allocation for shared layers (they use donor's KV)
         self.use_index_copy = config.use_index_copy_for_kv_cache
@@ -238,6 +226,28 @@ class Gemma4Attention(nn.Module):
         # Initialized here as fallback for standalone usage.
         self.register_buffer("causal_mask", None, persistent=False)
         self.register_buffer("sliding_window_mask", None, persistent=False)
+
+    def _make_inv_freq(self) -> torch.Tensor:
+        # Partial RoPE pads with zeros for non-rotated dims so rotate_half pairs correctly.
+        inv_freq = 1.0 / (
+            self.rope_theta
+            ** (torch.arange(0, self.rotary_dim, 2).float() / self.head_dim)
+        )
+        nope_angles = self.head_dim // 2 - self.rotary_dim // 2
+        if nope_angles > 0:
+            inv_freq = torch.cat([inv_freq, torch.zeros(nope_angles)])
+        return inv_freq
+
+    def materialize_buffers(self, device: torch.device) -> None:
+        with torch.device(device):
+            self.inv_freq = self._make_inv_freq()
+        if self.kv_cache is not None:
+            self.kv_cache.k_cache = torch.zeros_like(
+                self.kv_cache.k_cache, device=device
+            )
+            self.kv_cache.v_cache = torch.zeros_like(
+                self.kv_cache.v_cache, device=device
+            )
 
     def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
         """Repeat KV heads to match Q heads for MQA/GQA."""

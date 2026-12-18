@@ -96,18 +96,18 @@ class Gemma4Model:
         self.dtype = dtype
         self.checkpoint_path = checkpoint_path
 
-        self.model_ = Gemma4ForCausalLM(config)
-
         if self.use_llm_export:
+            with torch.device("meta"):
+                self.model_ = Gemma4ForCausalLM(config)
             self._load_converted_checkpoint(checkpoint_path)
             self.model_ = Gemma4TextDecoder(self.model_.eval(), config)
             self.model_.checkpoint_dtype = self.dtype
-        elif checkpoint_path is not None:
-            self._load_checkpoint(checkpoint_path)
         else:
-            self._init_random_weights()
-
-        if not self.use_llm_export:
+            self.model_ = Gemma4ForCausalLM(config)
+            if checkpoint_path is not None:
+                self._load_checkpoint(checkpoint_path)
+            else:
+                self._init_random_weights()
             self.model_ = self.model_.to(dtype=dtype)
 
     def _load_converted_checkpoint(self, checkpoint_path: str) -> None:
@@ -122,6 +122,7 @@ class Gemma4Model:
         result = self.model_.load_state_dict(checkpoint, strict=False, assign=True)
         if result.unexpected_keys:
             raise ValueError(f"Unexpected Gemma text weights: {result.unexpected_keys}")
+        self.model_.model.materialize_buffers(torch.device("cpu"))
 
     def _load_checkpoint(self, checkpoint_path: str) -> None:
         """Load checkpoint with weight conversion."""
