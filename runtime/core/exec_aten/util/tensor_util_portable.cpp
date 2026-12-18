@@ -33,10 +33,17 @@ Error get_dim_order(
       "Size needs to be equal to the number of dimensions of the tensor size %zu, tensor.dim() %zu",
       out_dim_order_size,
       tensor.dim_order().size());
-  std::memcpy(
-      out_dim_order,
-      tensor.dim_order().data(),
-      tensor.dim_order().size() * sizeof(executorch::aten::DimOrderType));
+  if (out_dim_order_size > 0) {
+    ET_CHECK_OR_RETURN_ERROR(
+        out_dim_order != nullptr,
+        InvalidArgument,
+        "out_dim_order must not be null for non-zero tensor rank %zu",
+        out_dim_order_size);
+    std::memcpy(
+        out_dim_order,
+        tensor.dim_order().data(),
+        out_dim_order_size * sizeof(executorch::aten::DimOrderType));
+  }
   return Error::Ok;
 }
 
@@ -170,6 +177,10 @@ Error copy_tensor_data(
           (t_dst.nbytes() == 0 && t_src.nbytes() == 0),
       InvalidArgument,
       "ExecutionPlan input supposed to preallocated but has nullptr for data");
+  ET_CHECK_OR_RETURN_ERROR(
+      t_src.const_data_ptr() != nullptr || t_src.nbytes() == 0,
+      InvalidArgument,
+      "Source tensor data pointer must not be null for non-empty tensor");
   // inputs with a size 0 dimension can be nullptr
   if (t_src.const_data_ptr() != nullptr) {
     ET_CHECK_OR_RETURN_ERROR(
@@ -192,8 +203,11 @@ Error copy_tensor_data(
         "Export with MemoryPlanningPass(alloc_graph_input=False) to share the caller's memory.",
         static_cast<int>(t_dst.device().type()),
         static_cast<int>(t_src.device().type()));
-    std::memcpy(
-        t_dst.mutable_data_ptr(), t_src.const_data_ptr(), t_src.nbytes());
+    if (t_src.nbytes() > 0 &&
+        t_dst.mutable_data_ptr() != t_src.const_data_ptr()) {
+      std::memcpy(
+          t_dst.mutable_data_ptr(), t_src.const_data_ptr(), t_src.nbytes());
+    }
   }
   return Error::Ok;
 }
