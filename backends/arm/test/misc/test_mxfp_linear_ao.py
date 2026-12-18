@@ -264,6 +264,11 @@ class _LayoutBeforeMXFP(torch.nn.Module):
             x = x.transpose(0, 1)
         elif self.operation == "slice":
             x = x[..., 32:96]
+        elif self.operation == "overlapping-slices":
+            return self.linear(x[:, :64]), self.linear(x[:, 32:96])
+        elif self.operation == "chain":
+            x = x[..., 32:64]
+            x = torch.cat([x, x], dim=-1).reshape(-1, 64)
         elif self.operation == "misaligned-slice":
             x = x[..., 16:80]
         elif self.operation == "partial-concat":
@@ -285,7 +290,9 @@ class _LayoutBeforeMXFP(torch.nn.Module):
     [
         ("reshape", (2, 3, 64), "RESHAPE"),
         ("transpose", (2, 3, 64), "TRANSPOSE"),
-        ("slice", (2, 128), "SLICE"),
+        ("slice", (2, 128), None),
+        ("overlapping-slices", (2, 96), "SLICE"),
+        ("chain", (2, 3, 96), "CONCAT"),
         ("concat", (2, 32), "CONCAT"),
         ("split-blocks", (2, 64, 8), None),
         ("misaligned-slice", (2, 128), None),
@@ -322,14 +329,34 @@ def test_layout_conversion_propagation_end_to_end(
         program, program.graph_module
     )
     if composite_op:
-        target = getattr(exir_ops.backend.tosa, composite_op).default
-        assert any(
-            n.target == target and isinstance(n.meta.get("val"), TosaMxTensor)
+        tosa = exir_ops.backend.tosa
+        target = getattr(tosa, composite_op).default
+        composite = [
+            n
             for n in graph.graph.nodes
-        )
+            if n.target == target and isinstance(n.meta.get("val"), TosaMxTensor)
+        ]
+        assert composite
+        if operation == "overlapping-slices":
+            assert len(composite) == 2
+            assert composite[0].args[0] is composite[1].args[0]
+            casts = [n for n in graph.graph.nodes if n.target == tosa.CAST.default]
+            assert len(casts) == 1
+            assert casts[0].meta["val"].numel() == input.numel()
+        if operation == "chain":
+            concat = composite[0]
+            cast = concat.args[0][0]
+            assert cast.target == tosa.CAST.default
+            assert cast.args[0].target == tosa.SLICE.default
+            assert any(
+                user.target == tosa.RESHAPE.default
+                and isinstance(user.meta["val"], TosaMxTensor)
+                for user in concat.users
+            )
     else:
         forbidden = {
             "split-blocks": exir_ops.backend.tosa.TRANSPOSE.default,
+            "slice": exir_ops.backend.tosa.SLICE.default,
             "misaligned-slice": exir_ops.backend.tosa.SLICE.default,
             "partial-concat": exir_ops.backend.tosa.CONCAT.default,
         }
@@ -414,7 +441,8 @@ def test_resize_conversion_propagation_end_to_end(format_name, mode, size):
         if n.target == exir_ops.backend.tosa.RESIZE.default
         and isinstance(n.meta.get("val"), TosaMxTensor)
     ]
-    assert bool(composite_resizes) == (mode == "nearest")
+    shrinks = size[0] * size[1] < input.shape[-2] * input.shape[-1]
+    assert bool(composite_resizes) == (mode == "nearest" and not shrinks)
 
 
 class _SharedMXFPInput(torch.nn.Module):
