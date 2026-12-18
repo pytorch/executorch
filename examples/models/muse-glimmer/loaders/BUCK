@@ -14,7 +14,9 @@ fbcode_target(
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/extension/llm/export:load",
+        "//executorch/extension/llm/export:nvfp4",
         "//executorch/extension/llm/export:quant",
         "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/safetensors:safetensors",
     ],
 )
