@@ -926,6 +926,18 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         self.assertEqual(len(out), len(expected))
         for got, want in zip(out, expected):
             self.assertTrue(torch.equal(got, want))
+        # An int32 index goes through the clamp's int32 path. rows and cols are
+        # separate tensors, since export merges inputs that are the same tensor.
+        index = torch.arange(4, dtype=torch.int32)
+        program = _lower(Index(), (x, index, index.clone(), y))
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        rows = torch.tensor([8, 2**31 - 1, -9, -1], dtype=torch.int32)
+        cols = torch.tensor([9, -(2**31), 2, -1], dtype=torch.int32)
+        out = method.execute([x, rows, cols, y])
+        self.assertEqual(len(out), len(expected))
+        for got, want in zip(out, expected):
+            self.assertTrue(torch.equal(got, want))
 
     def test_scatter_add_clamps_out_of_range_indices(self):
         class ScatterAdd(nn.Module):
@@ -1014,7 +1026,7 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         # so the delegate returns the input.
         out = run(IndexPut(), empty, torch.tensor([0]), torch.ones(1, 4))
         self.assertTrue(torch.equal(out, empty))
-        # MLX itself returns an empty x unchanged, before the clamp matters.
+        # scatter_add returns the input the same way.
         index = torch.zeros(1, 4, dtype=torch.long)
         out = run(ScatterAdd(), empty, index, torch.ones(1, 4))
         self.assertTrue(torch.equal(out, empty))

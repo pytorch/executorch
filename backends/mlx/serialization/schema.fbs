@@ -485,8 +485,8 @@ table QuantizedMatmulNode {
 // Scatter-add: accumulate updates into input at index positions along an axis
 // Maps to mlx::scatter_add_axis(a, indices, updates, axis)
 // Index values are clamped like ScatterNode's, so a bad index adds into the
-// first or last element instead of memory outside x. indices must have the
-// same rank as x. If the axis is empty, x is returned.
+// first or last element instead of memory outside x. If the axis is empty, x
+// is returned. Otherwise indices must have the same rank as x.
 table ScatterAddNode {
     x: Tid (required);          // Input tensor to scatter into
     indices: Tid (required);    // Index tensor
