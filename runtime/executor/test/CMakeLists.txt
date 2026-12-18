@@ -257,6 +257,17 @@ target_include_directories(
           "${EXECUTORCH_ROOT}/third-party/flatbuffers/include"
 )
 
+et_cxx_test(
+  tensor_parser_alignment_test SOURCES tensor_parser_alignment_test.cpp
+  EXTRA_LIBS extension_data_loader program_schema
+)
+
+target_include_directories(
+  tensor_parser_alignment_test
+  PRIVATE "${CMAKE_INSTALL_PREFIX}/schema/include"
+          "${EXECUTORCH_ROOT}/third-party/flatbuffers/include"
+)
+
 list(TRANSFORM _test_backend_compiler_lib__srcs PREPEND "${EXECUTORCH_ROOT}/")
 add_library(
   test_backend_compiler_lib STATIC ${_test_backend_compiler_lib__srcs}

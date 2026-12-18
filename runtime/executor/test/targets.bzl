@@ -352,6 +352,21 @@ def define_common_targets(is_fbcode = False):
             env = modules_env,
         )
 
+        for aten_mode in get_aten_mode_options():
+            aten_suffix = ("_aten" if aten_mode else "")
+
+            runtime.cxx_test(
+                name = "tensor_parser_alignment_test" + aten_suffix,
+                srcs = [
+                    "tensor_parser_alignment_test.cpp",
+                ],
+                deps = [
+                    "//executorch/runtime/executor:program" + aten_suffix,
+                    "//executorch/extension/data_loader:buffer_data_loader",
+                    "//executorch/schema:program",
+                ],
+            )
+
         runtime.cxx_test(
             name = "tensor_parser_aten_test",
             srcs = [
