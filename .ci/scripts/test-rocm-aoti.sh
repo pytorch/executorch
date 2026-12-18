@@ -141,6 +141,7 @@ ROCM_EXCLUDED_TESTS=(
   # This focused job does not install the optional fla-core package.
   --ignore=backends/cuda/tests/test_chunk_gated_delta_rule.py
   # Defer specialized SDPA suites until their CI cost is measured.
+  --ignore=backends/cuda/tests/test_sdpa_key_ranges.py
   --ignore=backends/cuda/tests/test_tq4_sdpa.py
   --ignore=backends/cuda/tests/test_triton_sdpa.py
   --ignore=backends/cuda/tests/test_triton_sdpa_splitk.py
