@@ -172,7 +172,7 @@ class QuantizedKVCache(nn.Module):
             torch.iinfo(self.quantized_cache_dtype).min,
             torch.iinfo(self.quantized_cache_dtype).max,
             self.quantized_cache_dtype,
-            self.cache_fp_type,
+            k_val.dtype,
         )
         v_out = torch.ops.quantized_decomposed.dequantize_per_token(
             self.v_cache,
@@ -181,7 +181,7 @@ class QuantizedKVCache(nn.Module):
             torch.iinfo(self.quantized_cache_dtype).min,
             torch.iinfo(self.quantized_cache_dtype).max,
             self.quantized_cache_dtype,
-            self.cache_fp_type,
+            v_val.dtype,
         )
 
         # When returning float values we just use the last value
