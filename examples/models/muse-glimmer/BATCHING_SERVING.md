@@ -325,8 +325,8 @@ server remains single-image.
   compute and memory at the cost of image detail.
 - `--max-image-bytes` is 1 byte through 20 MiB (default 20 MiB). It bounds the
   combined JPEG, PNG and MP4 files after base64 decoding. The worker counts
-  images and both resized frames in each sampled pair against a shared 16 Mi-pixel
-  budget. Visual embeddings, timestamps and text must fit the model context.
+  decoded images against a 16 Mi-pixel budget, and images plus both resized
+  frames of each sampled video pair against a 96 Mi-pixel budget. Visual embeddings, timestamps and text must fit the model context.
 - `--max-request-bytes` is positive and at most 32 MiB (default 32 MiB), including
   JSONL framing and the newline. It must be at least
   `4 * ceil(max_image_bytes / 3) + 1024`; lower both limits together when needed.
@@ -472,7 +472,7 @@ pool; `--logits` samples on the host instead. Add `--mmproj` for images: the
 token forwards are unchanged, and the artifact gains `vision_encoder`,
 `embed_text` and a dynamic `forward_from_embeddings` over the same cache, which
 runs the prefill steps that carry visual embeddings. For inline MP4 and mixed
-requests, see [Glimmer 1.5 video](README.md#serve-glimmer-15-video-on-mlx-or-cuda)
+requests, see [Muse Glimmer 1.5 video](README.md#serve-muse-glimmer-15-video-on-mlx-or-cuda)
 for the shared export and optional FFmpeg build.
 
 Build with `make muse-glimmer-batching-cuda` on Linux, then serve:
@@ -660,9 +660,16 @@ python -m executorch.backends.native.examples.hf_llm.export_image_encoder \
   --output /path/to/models/mg-native/vision.ptn
 ```
 
-Then pass `--native-vision-ptn` to the launcher; it refuses a vision PTN whose
-recorded source differs from the base's
-([details](README.md#start-the-batching-server)). Both exporters record the
+Then pass `--native-vision-ptn` to the launcher beside `--model-path`. The
+launcher reads both PTNs' metadata and refuses a pair whose recorded sources
+differ: the Hub repository and revision, the SHA-256 of the exported
+`config.json`, and a local directory's config identity. A source either PTN does
+not record is not compared; a missing Hub source, as for a local model
+directory, is logged as a warning. The worker checks the vision PTN's contract
+and that its rows fit the base's `text_decoder`. With images, a DFlash draft
+must not tap `blk.0.inp`: in `text_decoder` it is the prompt's rows, an input
+rather than a value the base computes, so such a pair is refused at startup.
+Both exporters record the
 SHA-256 of the `config.json` they load, so export the base and the vision PTN
 from the same model config and revision: any edit to `config.json` between the
 two exports, even to a field the vision PTN does not use, makes the launcher
