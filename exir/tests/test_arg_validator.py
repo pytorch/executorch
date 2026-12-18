@@ -88,3 +88,16 @@ class TestArgValidator(unittest.TestCase):
             validator.violating_ops[ops.edge.aten.cat.default][0],
             {"tensors": torch.bfloat16, "__ret_0": torch.float32},
         )
+
+    def test_tensor_list_return_with_data_dependent_sizes(self) -> None:
+        # meta["val"] for a sole Tensor[] return is one list, not one entry per tensor.
+        class M(torch.nn.Module):
+            def forward(self, x, sizes):
+                return x.split(sizes.tolist())
+
+        inputs = (torch.randn(10, 4), torch.tensor([3, 7]))
+        ep = export(M(), inputs, strict=False)
+        egm = to_edge(ep).exported_program().graph_module
+        validator = EdgeOpArgValidator(egm)
+        validator.run(*inputs)
+        self.assertEqual(len(validator.violating_ops), 0)
