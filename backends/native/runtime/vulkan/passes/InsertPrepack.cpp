@@ -46,9 +46,10 @@ bool needs_prepack(const Node& node) {
   if (key.starts_with(kPrefix)) {
     key.remove_prefix(kPrefix.size());
   }
-  constexpr std::array<std::string_view, 9> kOps{
+  constexpr std::array<std::string_view, 10> kOps{
       "aten._to_copy.default",
       "aten.add.Tensor",
+      "aten.cat.default",
       "aten.clone.default",
       "aten.index.Tensor",
       "aten.mul.Tensor",
