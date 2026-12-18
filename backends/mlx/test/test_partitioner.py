@@ -805,6 +805,65 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         expected = IndexAdd()(x, torch.tensor([7, 7, 0]), values)
         self.assertTrue(torch.allclose(out, expected))
 
+    def test_index_clamps_out_of_range_indices(self):
+        class Index(nn.Module):
+            def forward(self, x, rows, cols, y):
+                return (
+                    x[rows],
+                    torch.index_select(x, 0, rows),
+                    torch.index_select(x, 1, cols),
+                    x[rows, cols],
+                    torch.nn.functional.embedding(rows, x),
+                    # Indexed axes 1 and 2 catch a clamp to the wrong axis.
+                    y[:, rows, cols],
+                )
+
+        x, y = torch.arange(32.0).reshape(8, 4), torch.arange(64.0).reshape(2, 8, 4)
+        program = _lower(Index(), (x, torch.arange(4), torch.arange(4), y))
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        # Eager raises on 8, 2**32, -9, 9 and -(2**32) - 1, and index_select and
+        # embedding also on -1. The delegate counts -1 from the end and clamps
+        # the others to the nearest end instead of reading outside x. An index
+        # cut to 32 bits would pick the wrong end for 2**32 and -(2**32) - 1.
+        rows = torch.tensor([8, 2**32, -9, -1])
+        cols = torch.tensor([9, -(2**32) - 1, 2, -1])
+        out = method.execute([x, rows, cols, y])
+        expected = Index()(x, torch.tensor([7, 7, 0, 7]), torch.tensor([3, 0, 2, 3]), y)
+        self.assertEqual(len(out), len(expected))
+        for got, want in zip(out, expected):
+            self.assertTrue(torch.equal(got, want))
+
+    def test_scatter_add_clamps_out_of_range_indices(self):
+        class ScatterAdd(nn.Module):
+            def forward(self, x, rows, cols, src):
+                return (
+                    x.scatter_add(0, rows, src[:4]),
+                    x.scatter_add(-1, cols, src[:, :2]),
+                )
+
+        x, src = torch.zeros(8, 4), torch.ones(8, 4)
+        rows = torch.zeros(4, 4, dtype=torch.long)
+        cols = torch.zeros(8, 2, dtype=torch.long)
+        program = _lower(ScatterAdd(), (x, rows, cols, src))
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        # Eager raises on 8, 2**32, -9, 5, -(2**32) - 1 and -1. The delegate
+        # counts -1 from the end and clamps the others to the nearest end
+        # instead of writing outside x.
+        rows = torch.tensor([[8], [2**32], [-9], [-1]]).repeat(1, 4)
+        cols = torch.tensor([[5, -1], [-(2**32) - 1, 1]]).repeat(4, 1)
+        out = method.execute([x, rows, cols, src])
+        expected = ScatterAdd()(
+            x,
+            torch.tensor([[7], [7], [0], [7]]).repeat(1, 4),
+            torch.tensor([[3, 3], [0, 1]]).repeat(4, 1),
+            src,
+        )
+        self.assertEqual(len(out), len(expected))
+        for got, want in zip(out, expected):
+            self.assertTrue(torch.equal(got, want))
+
     def test_empty_axis(self):
         class IndexPut(nn.Module):
             def forward(self, x, index, values):
@@ -869,6 +928,16 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         # Eager raises; with no element to clamp to, the delegate must too.
         with self.assertRaisesRegex(RuntimeError, "empty axis"):
             run(Gather(), torch.zeros(3, 0), torch.zeros(3, 2, dtype=torch.long))
+        # MLX raises these. The clamp relies on that, as it gives -1 on an empty axis.
+        for take in takes:
+            with self.assertRaisesRegex(RuntimeError, "non-empty take"):
+                run(Take(take), empty, torch.tensor([0]))
+        with self.assertRaisesRegex(RuntimeError, "input is empty"):
+            run(Index(), empty, torch.tensor([0]), torch.tensor([0]))
+        # Eager returns an empty result, but the delegate refuses a slice of
+        # size 0 on a dim that is not indexed.
+        with self.assertRaisesRegex(RuntimeError, "gather: invalid dimension 0"):
+            run(Index(), torch.zeros(2, 3, 0), torch.tensor([0]), torch.tensor([0]))
 
     def test_unsupported_forms_run_on_the_cpu(self):
         class IndexPut(nn.Module):

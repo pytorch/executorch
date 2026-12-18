@@ -184,6 +184,13 @@ inline void exec_tile(const TileNode& n, ExecutionState& st, StreamOrDevice s) {
   st.set_tensor(n.out, tile(x, reps, s));
 }
 
+// Bounds match int64 indices, the torch default, so MLX does not cast them.
+// Other dtypes keep int32 bounds, since -size or size - 1 may not fit them.
+inline array clamp_indices(const array& indices, int size, StreamOrDevice s) {
+  const Dtype t = indices.dtype() == int64 ? int64 : int32;
+  return clip(indices, array(-size, t), array(size - 1, t), s);
+}
+
 inline void exec_take_along_axis(
     const TakeAlongAxisNode& n,
     ExecutionState& st,
@@ -198,7 +205,7 @@ inline void exec_take_along_axis(
     throw std::runtime_error("TakeAlongAxis: cannot take from an empty axis");
   }
   // Clamped like ScatterNode: mlx::take_along_axis would read out of range.
-  const auto clamped = clip(indices, array(-size), array(size - 1), s);
+  const auto clamped = clamp_indices(indices, size, s);
   st.set_tensor(n.out, take_along_axis(x, clamped, axis, s));
 }
 
@@ -219,8 +226,12 @@ inline void exec_take(const TakeNode& n, ExecutionState& st, StreamOrDevice s) {
       break;
     }
     case 2: { // Tid (tensor of indices)
+      const int size = x.shape(axis);
       const auto& indices = st.const_tensor_ref(n.index.tid);
-      st.set_tensor(n.out, take(x, indices, axis, s));
+      // Clamped like ScatterNode: mlx::take would read out of range. On an
+      // empty axis, mlx::take itself rejects a non-empty index.
+      const auto clamped = clamp_indices(indices, size, s);
+      st.set_tensor(n.out, take(x, clamped, axis, s));
       break;
     }
     default:
@@ -1095,15 +1106,27 @@ exec_gather(const GatherNode& n, ExecutionState& st, StreamOrDevice s) {
           "GatherNode: axis " + std::to_string(axis) +
           " out of range for input with ndim " + std::to_string(rank));
     }
+    // The clamp below only keeps the start of a slice inside x, so a slice on
+    // an indexed axis must have size 1, which the handler always emits.
+    if (n.slice_sizes[static_cast<size_t>(axis)] != 1) {
+      throw std::runtime_error(
+          "GatherNode: slice size must be 1 on indexed axis " +
+          std::to_string(axis));
+    }
   }
 
   Shape slice_sizes(n.slice_sizes.begin(), n.slice_sizes.end());
   check_allocation_bounded(slice_sizes, x.dtype(), "gather");
 
+  // Clamped like ScatterNode: mlx::gather checks each slice size against its
+  // axis, but not the index values, so a bad index would read outside x. On an
+  // empty indexed axis, mlx::gather itself rejects a non-empty read.
   std::vector<array> indices;
   indices.reserve(n.indices.size());
-  for (auto tid : n.indices) {
-    indices.push_back(st.const_tensor_ref(tid));
+  for (size_t i = 0; i < n.indices.size(); ++i) {
+    const int size = x.shape(n.axes[i]);
+    indices.push_back(
+        clamp_indices(st.const_tensor_ref(n.indices[i]), size, s));
   }
 
   st.set_tensor(n.out, gather(x, indices, n.axes, slice_sizes, s));
@@ -1114,9 +1137,14 @@ inline void exec_scatter_add(
     ExecutionState& st,
     StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  const auto& indices = st.const_tensor_ref(n.indices);
+  const int axis =
+      normalize_axis(n.axis, static_cast<int>(x.ndim()), "ScatterAdd");
+  const int size = x.shape(axis);
+  // Clamped like ScatterNode: mlx::scatter_add_axis would write out of range.
+  // It writes nothing into an empty x, so an empty axis needs no check.
+  const auto indices = clamp_indices(st.const_tensor_ref(n.indices), size, s);
   const auto& updates = st.const_tensor_ref(n.updates);
-  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, n.axis, s));
+  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, axis, s));
 }
 
 inline void
@@ -1167,7 +1195,7 @@ exec_scatter(const ScatterNode& n, ExecutionState& st, StreamOrDevice s) {
       st.set_tensor(n.out, x);
       return;
     }
-    indices[i] = clip(indices[i], array(-size), array(size - 1), s);
+    indices[i] = clamp_indices(indices[i], size, s);
   }
 
   if (n.reduce == "none") {
