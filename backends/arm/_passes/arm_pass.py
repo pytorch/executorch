@@ -266,6 +266,15 @@ class ArmOpTargetedPass(ArmPass):
     target_ops: Collection[Any] = ()
     check_allowed_to_transform = False
 
+    @staticmethod
+    def _tensor_value(arg: Any) -> torch.Tensor | None:
+        value = arg.meta.get("val") if isinstance(arg, Node) else None
+        return value if isinstance(value, torch.Tensor) else None
+
+    def can_transform(self, node: Node) -> bool:
+        """Return False only when this target is known to need no changes."""
+        return True
+
     def has_target_node(self, graph_module: GraphModule) -> bool:
         """Return whether the graph module tree contains a target node.
 
@@ -278,13 +287,6 @@ class ArmOpTargetedPass(ArmPass):
         """
         visited_graph_modules = set()
 
-        def target_node_can_trigger_pass(node: Node) -> bool:
-            if not self.check_allowed_to_transform:
-                return True
-            if self.allowed_to_transform(node.meta):
-                return True
-            return False
-
         def graph_has_target(module: GraphModule) -> bool:
             if id(module) in visited_graph_modules:
                 return False
@@ -296,7 +298,13 @@ class ArmOpTargetedPass(ArmPass):
                     target=target,
                     sort=False,
                 ):
-                    if target_node_can_trigger_pass(node):
+                    if (
+                        self.check_allowed_to_transform
+                        and not self.allowed_to_transform(node.meta)
+                    ):
+                        continue
+                    # Nested metadata can be stale until the parent is retraced.
+                    if module is not graph_module or self.can_transform(node):
                         return True
 
             return any(

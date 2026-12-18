@@ -29,6 +29,12 @@ class PromoteBoolOperandsPass(ArmOpTargetedPass):
         exir_ops.edge.aten.mul.Tensor,
     }
 
+    def can_transform(self, node: torch.fx.Node) -> bool:
+        return any(
+            (value := self._tensor_value(arg)) is None or value.dtype == torch.bool
+            for arg in node.args
+        )
+
     def call_operator(self, op, args, kwargs, meta):
         if op not in self.target_ops:
             return super().call_operator(op, args, kwargs, meta)
