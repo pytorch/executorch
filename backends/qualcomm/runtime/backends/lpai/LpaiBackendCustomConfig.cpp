@@ -16,8 +16,11 @@ namespace qnn {
 
 LpaiBackendCustomConfig::LpaiBackendCustomConfig(
     const SocInfo* soc_info,
-    const QnnExecuTorchLpaiBackendOptions* lpai_options)
-    : soc_info_(soc_info), lpai_options_(lpai_options) {}
+    const QnnExecuTorchLpaiBackendOptions* lpai_options,
+    const std::string& custom_prepare_config_file)
+    : soc_info_(soc_info),
+      lpai_options_(lpai_options),
+      custom_prepare_config_file_(custom_prepare_config_file) {}
 
 QnnLpaiBackend_CustomConfig_t*
 LpaiBackendCustomConfig::AllocBackendCustomConfig() {
@@ -36,7 +39,7 @@ QnnLpaiBackend_CustomConfigHwInfo_t* LpaiBackendCustomConfig::AllocHwInfo() {
 }
 
 std::vector<QnnBackend_CustomConfig_t>
-LpaiBackendCustomConfig::CreateBackendCustomConfig() {
+LpaiBackendCustomConfig::CreateBackendCustomConfigCommon() {
   std::vector<QnnBackend_CustomConfig_t> ret;
   QnnLpaiBackend_CustomConfig_t* p_custom_config = nullptr;
 

@@ -32,7 +32,7 @@ Error QnnDlcManager::LoadQnnIrLibrary() {
   return Error::Ok;
 }
 
-Error QnnDlcManager::Create() {
+Error QnnDlcManager::Create(uint32_t partition_index) {
   return Error::Ok;
 }
 
@@ -42,11 +42,16 @@ Error QnnDlcManager::Configure(const std::vector<std::string>& graph_names) {
 
 Error QnnDlcManager::SetUpDlcEnvironment(
     const Qnn_Version_t& coreApiVersion,
-    const std::vector<std::string>& graph_names) {
+    const std::vector<std::string>& graph_names,
+    uint32_t partition_index) {
   return Error::Ok;
 }
 
-void QnnDlcManager::Destroy() {}
+void QnnDlcManager::Destroy() {
+  // Drop the QnnLogger before QnnManager::Destroy() frees the
+  // QnnImplementation* it borrows, or ~QnnLogger use-after-frees it.
+  backend_bundle_ptr_.reset(new QnnBackendBundle());
+}
 
 } // namespace qnn
 } // namespace backends
