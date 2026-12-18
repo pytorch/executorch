@@ -861,7 +861,11 @@ void gated_delta_rule_recurrence(
   auto* state_data = final_state_out.mutable_data_ptr<float>();
   auto* output_data = out.mutable_data_ptr<float>();
 
-  const int64_t scratch_numel = 2 * v_head_dim;
+  // (batch, KV head) pairs are independent. Each gets its own (v_pred, delta)
+  // slab, so parallel_for chunks never share scratch and nothing depends on
+  // thread ids.
+  const int64_t scratch_per_head = 2 * v_head_dim;
+  const int64_t scratch_numel = scratch_per_head * batch_size * num_kv_heads;
   std::unique_ptr<float[]> fallback_scratch;
   float* scratch_data = nullptr;
   Result<void*> scratch = ctx.allocate_temp(
@@ -875,140 +879,154 @@ void gated_delta_rule_recurrence(
     scratch_data = fallback_scratch.get();
   }
   ET_KERNEL_CHECK(ctx, scratch_data != nullptr, MemoryAllocationFailed, );
-  float* v_pred = scratch_data;
-  float* delta = scratch_data + v_head_dim;
 
-  for (int64_t batch = 0; batch < batch_size; ++batch) {
-    for (int64_t kv_head = 0; kv_head < num_kv_heads; ++kv_head) {
-      const auto kv_offset = batch * kv_batch_stride + kv_head * qk_head_stride;
-      const auto value_offset =
-          batch * value_batch_stride + kv_head * value_head_stride;
-      const auto beta_offset =
-          batch * beta_batch_stride + kv_head * beta_head_stride;
-      const auto state_offset =
-          batch * state_batch_stride + kv_head * state_head_stride;
+  torch::executor::parallel_for(
+      0,
+      batch_size * num_kv_heads,
+      /*grain_size=*/1,
+      [&](int64_t bh_begin, int64_t bh_end) {
+        for (int64_t bh = bh_begin; bh < bh_end; ++bh) {
+          float* v_pred = scratch_data + bh * scratch_per_head;
+          float* delta = v_pred + v_head_dim;
+          const int64_t batch = bh / num_kv_heads;
+          const int64_t kv_head = bh % num_kv_heads;
+          const auto kv_offset =
+              batch * kv_batch_stride + kv_head * qk_head_stride;
+          const auto value_offset =
+              batch * value_batch_stride + kv_head * value_head_stride;
+          const auto beta_offset =
+              batch * beta_batch_stride + kv_head * beta_head_stride;
+          const auto state_offset =
+              batch * state_batch_stride + kv_head * state_head_stride;
 
-      const auto* k_head = key_data + kv_offset;
-      const auto* decay_head =
-          decay_data + batch * decay_batch_stride + kv_head * decay_head_stride;
-      const auto* value_head = value_data + value_offset;
-      const auto* beta_head = beta_data + beta_offset;
-      const auto* initial_state_head = initial_state_data + state_offset;
-      auto* state_head = state_data + state_offset;
-      auto* output_group = output_data + batch * output_batch_stride +
-          kv_head * query_heads_per_kv * value_head_stride;
+          const auto* k_head = key_data + kv_offset;
+          const auto* decay_head = decay_data + batch * decay_batch_stride +
+              kv_head * decay_head_stride;
+          const auto* value_head = value_data + value_offset;
+          const auto* beta_head = beta_data + beta_offset;
+          const auto* initial_state_head = initial_state_data + state_offset;
+          auto* state_head = state_data + state_offset;
+          auto* output_group = output_data + batch * output_batch_stride +
+              kv_head * query_heads_per_kv * value_head_stride;
 
-      // Functional: seed the running state from initial_state without mutating
-      // the (read-only) input.
-      std::copy(
-          initial_state_head,
-          initial_state_head + state_head_stride,
-          state_head);
+          // Functional: seed the running state from initial_state without
+          // mutating the (read-only) input.
+          std::copy(
+              initial_state_head,
+              initial_state_head + state_head_stride,
+              state_head);
 
-      for (int64_t token = 0; token < sequence_length; ++token) {
-        const auto* k_t = k_head + token * qk_seq_stride;
-        const auto* decay_t = decay_head + token * decay_seq_stride;
-        const auto* v_t = value_head + token * value_seq_stride;
-        const float beta_t = beta_head[token];
+          for (int64_t token = 0; token < sequence_length; ++token) {
+            const auto* k_t = k_head + token * qk_seq_stride;
+            const auto* decay_t = decay_head + token * decay_seq_stride;
+            const auto* v_t = value_head + token * value_seq_stride;
+            const float beta_t = beta_head[token];
 
-        // The recurrence needs only two passes over the K x V state S:
-        //   pass 1 (read-only): v_pred = (Diag(decay) S)^T k
-        //   pass 2 (read+write): S = Diag(decay) S + k (x) delta;  o = S^T q
-        // Decay is folded into both passes (never materialized separately), and
-        // the rank-1 write and output readout share pass 2, so S is streamed
-        // twice per token instead of four times. Multiply groupings match the
-        // naive form, so results are identical up to floating-point contraction
-        // (e.g. compiler FMA).
+            // The recurrence needs only two passes over the K x V state S:
+            //   pass 1 (read-only): v_pred = (Diag(decay) S)^T k
+            //   pass 2 (read+write): S = Diag(decay) S + k (x) delta;  o = S^T
+            //   q
+            // Decay is folded into both passes (never materialized separately),
+            // and the rank-1 write and output readout share pass 2, so S is
+            // streamed twice per token instead of four times. Multiply
+            // groupings match the naive form, so results are identical up to
+            // floating-point contraction (e.g. compiler FMA).
 
-        // Pass 1: predicted value off the decayed state (S left untouched).
-        std::fill(v_pred, v_pred + v_head_dim, 0.0f);
-        for (int64_t k_idx = 0; k_idx < k_head_dim; ++k_idx) {
-          const float decay_value = decay_t[k_idx * decay_channel_stride];
-          const float key_value = k_t[k_idx];
-          const auto* state_row = state_head + k_idx * v_head_dim;
-          vec_axpy(v_pred, state_row, decay_value * key_value, v_head_dim);
-        }
+            // Pass 1: predicted value off the decayed state (S left untouched).
+            std::fill(v_pred, v_pred + v_head_dim, 0.0f);
+            for (int64_t k_idx = 0; k_idx < k_head_dim; ++k_idx) {
+              const float decay_value = decay_t[k_idx * decay_channel_stride];
+              const float key_value = k_t[k_idx];
+              const auto* state_row = state_head + k_idx * v_head_dim;
+              vec_axpy(v_pred, state_row, decay_value * key_value, v_head_dim);
+            }
 
-        // delta = beta * (v - v_pred).
-        for (int64_t v_idx = 0; v_idx < v_head_dim; ++v_idx) {
-          delta[v_idx] = (v_t[v_idx] - v_pred[v_idx]) * beta_t;
-        }
+            // delta = beta * (v - v_pred).
+            for (int64_t v_idx = 0; v_idx < v_head_dim; ++v_idx) {
+              delta[v_idx] = (v_t[v_idx] - v_pred[v_idx]) * beta_t;
+            }
 
-        if (query_heads_per_kv == 1) {
-          const auto* q_t = query_data + batch * query_batch_stride +
-              kv_head * qk_head_stride + token * qk_seq_stride;
-          auto* output_t = output_group + token * value_seq_stride;
-          std::fill(output_t, output_t + v_head_dim, 0.0f);
-          for (int64_t k_idx = 0; k_idx < k_head_dim; ++k_idx) {
-            const float decay_value = decay_t[k_idx * decay_channel_stride];
-            const float key_value = k_t[k_idx];
-            const float query_value = q_t[k_idx];
-            auto* state_row = state_head + k_idx * v_head_dim;
-            vec_state_update_and_output(
-                state_row,
-                delta,
-                output_t,
-                decay_value,
-                key_value,
-                query_value,
-                v_head_dim);
-          }
-          continue;
-        }
+            if (query_heads_per_kv == 1) {
+              const auto* q_t = query_data + batch * query_batch_stride +
+                  kv_head * qk_head_stride + token * qk_seq_stride;
+              auto* output_t = output_group + token * value_seq_stride;
+              std::fill(output_t, output_t + v_head_dim, 0.0f);
+              for (int64_t k_idx = 0; k_idx < k_head_dim; ++k_idx) {
+                const float decay_value = decay_t[k_idx * decay_channel_stride];
+                const float key_value = k_t[k_idx];
+                const float query_value = q_t[k_idx];
+                auto* state_row = state_head + k_idx * v_head_dim;
+                vec_state_update_and_output(
+                    state_row,
+                    delta,
+                    output_t,
+                    decay_value,
+                    key_value,
+                    query_value,
+                    v_head_dim);
+              }
+              continue;
+            }
 
-        for (int64_t k_idx = 0; k_idx < k_head_dim; ++k_idx) {
-          const float decay_value = decay_t[k_idx * decay_channel_stride];
-          const float key_value = k_t[k_idx];
-          auto* state_row = state_head + k_idx * v_head_dim;
-          int64_t idx = 0;
+            for (int64_t k_idx = 0; k_idx < k_head_dim; ++k_idx) {
+              const float decay_value = decay_t[k_idx * decay_channel_stride];
+              const float key_value = k_t[k_idx];
+              auto* state_row = state_head + k_idx * v_head_dim;
+              int64_t idx = 0;
           // Kept Apple-only: under FMA contraction delta * key + state * decay
           // rounds differently from the scalar loop below.
 #if defined(__APPLE__) && defined(__ARM_NEON)
-          constexpr int64_t vector_size = 4;
-          for (; idx + 2 * vector_size <= v_head_dim; idx += 2 * vector_size) {
-            const float32x4_t state_vec0 = vld1q_f32(state_row + idx);
-            const float32x4_t state_vec1 =
-                vld1q_f32(state_row + idx + vector_size);
-            const float32x4_t delta_vec0 = vld1q_f32(delta + idx);
-            const float32x4_t delta_vec1 = vld1q_f32(delta + idx + vector_size);
-            const float32x4_t updated_vec0 = vmlaq_n_f32(
-                vmulq_n_f32(state_vec0, decay_value), delta_vec0, key_value);
-            const float32x4_t updated_vec1 = vmlaq_n_f32(
-                vmulq_n_f32(state_vec1, decay_value), delta_vec1, key_value);
-            vst1q_f32(state_row + idx, updated_vec0);
-            vst1q_f32(state_row + idx + vector_size, updated_vec1);
-          }
-          for (; idx + vector_size <= v_head_dim; idx += vector_size) {
-            const float32x4_t state_vec = vld1q_f32(state_row + idx);
-            const float32x4_t delta_vec = vld1q_f32(delta + idx);
-            const float32x4_t updated_vec = vmlaq_n_f32(
-                vmulq_n_f32(state_vec, decay_value), delta_vec, key_value);
-            vst1q_f32(state_row + idx, updated_vec);
-          }
+              constexpr int64_t vector_size = 4;
+              for (; idx + 2 * vector_size <= v_head_dim;
+                   idx += 2 * vector_size) {
+                const float32x4_t state_vec0 = vld1q_f32(state_row + idx);
+                const float32x4_t state_vec1 =
+                    vld1q_f32(state_row + idx + vector_size);
+                const float32x4_t delta_vec0 = vld1q_f32(delta + idx);
+                const float32x4_t delta_vec1 =
+                    vld1q_f32(delta + idx + vector_size);
+                const float32x4_t updated_vec0 = vmlaq_n_f32(
+                    vmulq_n_f32(state_vec0, decay_value),
+                    delta_vec0,
+                    key_value);
+                const float32x4_t updated_vec1 = vmlaq_n_f32(
+                    vmulq_n_f32(state_vec1, decay_value),
+                    delta_vec1,
+                    key_value);
+                vst1q_f32(state_row + idx, updated_vec0);
+                vst1q_f32(state_row + idx + vector_size, updated_vec1);
+              }
+              for (; idx + vector_size <= v_head_dim; idx += vector_size) {
+                const float32x4_t state_vec = vld1q_f32(state_row + idx);
+                const float32x4_t delta_vec = vld1q_f32(delta + idx);
+                const float32x4_t updated_vec = vmlaq_n_f32(
+                    vmulq_n_f32(state_vec, decay_value), delta_vec, key_value);
+                vst1q_f32(state_row + idx, updated_vec);
+              }
 #endif
-          for (; idx < v_head_dim; ++idx) {
-            state_row[idx] =
-                state_row[idx] * decay_value + key_value * delta[idx];
-          }
-        }
+              for (; idx < v_head_dim; ++idx) {
+                state_row[idx] =
+                    state_row[idx] * decay_value + key_value * delta[idx];
+              }
+            }
 
-        for (int64_t group_head = 0; group_head < query_heads_per_kv;
-             ++group_head) {
-          const auto query_head = kv_head * query_heads_per_kv + group_head;
-          const auto* q_t = query_data + batch * query_batch_stride +
-              query_head * qk_head_stride + token * qk_seq_stride;
-          auto* output_t = output_group + group_head * value_head_stride +
-              token * value_seq_stride;
-          std::fill(output_t, output_t + v_head_dim, 0.0f);
-          for (int64_t k_idx = 0; k_idx < k_head_dim; ++k_idx) {
-            const float query_value = q_t[k_idx];
-            const auto* state_row = state_head + k_idx * v_head_dim;
-            vec_axpy(output_t, state_row, query_value, v_head_dim);
+            for (int64_t group_head = 0; group_head < query_heads_per_kv;
+                 ++group_head) {
+              const auto query_head = kv_head * query_heads_per_kv + group_head;
+              const auto* q_t = query_data + batch * query_batch_stride +
+                  query_head * qk_head_stride + token * qk_seq_stride;
+              auto* output_t = output_group + group_head * value_head_stride +
+                  token * value_seq_stride;
+              std::fill(output_t, output_t + v_head_dim, 0.0f);
+              for (int64_t k_idx = 0; k_idx < k_head_dim; ++k_idx) {
+                const float query_value = q_t[k_idx];
+                const auto* state_row = state_head + k_idx * v_head_dim;
+                vec_axpy(output_t, state_row, query_value, v_head_dim);
+              }
+            }
           }
         }
-      }
-    }
-  }
+      });
 }
 
 // Chunk length for the chunkwise recurrence. Kept small so that
