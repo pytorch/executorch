@@ -702,10 +702,10 @@ class TestSoloExportNVFP4Policy(unittest.TestCase):
         """A loaded model with NVFP4 weights exports a vision encoder only
         with the off-graph cache, whatever loaded it; in-graph it still
         exports the text decoder, and BF16 weights in-graph vision."""
-        vision = {
-            "vision_model": mock.sentinel.vision,
-            "pos_embed_table": torch.ones(1),
-        }
+        vision_model = types.SimpleNamespace(
+            config=types.SimpleNamespace(enable_video=False)
+        )
+        vision = {"vision_model": vision_model, "pos_embed_table": torch.ones(1)}
         offgraph = {"use_offgraph_kv_cache": True, "kv_layout": "sequence"}
         with self.assertRaisesRegex(
             NotImplementedError, "vision encoder only with --use-offgraph-kv-cache"
@@ -714,11 +714,11 @@ class TestSoloExportNVFP4Policy(unittest.TestCase):
         self.assertEqual(self.export(tiny_dflash(make_weight)[0])["path"], "ingraph")
         seen = self.export(tiny_dflash()[0], **vision)
         self.assertEqual(seen["path"], "ingraph")
-        self.assertIs(seen["vision"], mock.sentinel.vision)
+        self.assertIs(seen["vision"], vision_model)
         nvfp4_kv = tiny_dflash(make_weight, head_dim=32, n_kv_heads=2)[0]
         seen = self.export(nvfp4_kv, kv_cache_dtype="nvfp4", **offgraph, **vision)
         self.assertEqual(seen["path"], "offgraph")
-        self.assertIs(seen["vision"], mock.sentinel.vision)
+        self.assertIs(seen["vision"], vision_model)
         self.assertIs(seen["pos_embed_table"], vision["pos_embed_table"])
         self.assertEqual(seen["kv_cache_dtype"], "nvfp4")
         self.assertEqual(

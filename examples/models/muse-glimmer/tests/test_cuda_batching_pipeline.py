@@ -668,7 +668,9 @@ class BatchingExportTest(unittest.TestCase):
             mmproj = os.path.join(ckpt_dir, "mmproj.gguf")
             build_mmproj_gguf(mmproj)
             vision, pos_table, _ = load_mmproj_vision_model(
-                mmproj, config=_mmproj_vision_config(), backend="cuda"
+                mmproj,
+                config=replace(_mmproj_vision_config(), pos_emb_ij=True),
+                backend="cuda",
             )
             program = export_cuda_batching(
                 model,
@@ -726,6 +728,9 @@ class BatchingExportTest(unittest.TestCase):
             self.assertEqual(
                 loaded.load_method("get_vision_hidden_size").execute([])[0],
                 TINY_CONFIG.dim,
+            )
+            self.assertEqual(
+                loaded.load_method("get_vision_pos_emb_ij").execute([])[0], True
             )
 
     def test_exports_forward_methods_over_a_cell_cache(self) -> None:

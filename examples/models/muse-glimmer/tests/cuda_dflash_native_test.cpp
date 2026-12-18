@@ -939,7 +939,8 @@ void check_8da4w_projector(
     const std::string& dir,
     const llm::MuseGlimmerBackendConfig& config,
     const llm::MuseGlimmerPreparationSpec& spec,
-    const llm::MuseGlimmerRGBImage& image) {
+    const llm::MuseGlimmerRGBImage& image,
+    bool shared) {
   Module module(config.model_path, std::vector<std::string>{config.data_path});
   std::mutex mutex;
   llm::MuseGlimmerVisionRuntimeConfig vision_config;
@@ -948,34 +949,72 @@ void check_8da4w_projector(
   vision_config.pos_embed_path = config.pos_embed_path;
   vision_config.expected_hidden_dim = spec.hidden_dim;
   vision_config.max_image_tokens = spec.max_soft_tokens;
+  vision_config.shared_pooling = shared;
+  vision_config.pos_emb_ij = shared;
   llm::MuseGlimmerVisionRuntime vision(vision_config);
-  const auto actual =
-      vision.prepare_decoded_image(image.rgb.data(), image.width, image.height);
-  ASSERT_TRUE(actual.ok());
-  ASSERT_EQ(actual->num_soft_tokens, 2);
-  ASSERT_EQ(
-      actual->embeddings.size(), 2 * static_cast<size_t>(spec.hidden_dim));
-  std::vector<float> expected(actual->embeddings.size());
-  std::ifstream reference(dir + "/vision_reference.bin", std::ios::binary);
-  ASSERT_TRUE(reference.read(
-      reinterpret_cast<char*>(expected.data()),
-      expected.size() * sizeof(float)));
-  double error = 0.0;
-  double norm = 0.0;
-  for (size_t i = 0; i < expected.size(); ++i) {
-    const float value =
-        aten::BFloat16(actual->embeddings[i], aten::BFloat16::from_bits());
-    ASSERT_TRUE(std::isfinite(value));
-    const double delta = value - expected[i];
-    error += delta * delta;
-    norm += static_cast<double>(expected[i]) * expected[i];
+  auto check = [&](const llm::MuseGlimmerRGBImage& input,
+                   int rows,
+                   const std::string& file,
+                   std::vector<uint16_t>* capture = nullptr) {
+    const auto actual = vision.prepare_decoded_image(
+        input.rgb.data(),
+        input.width,
+        input.height,
+        input.second_frame.empty() ? nullptr : input.second_frame.data());
+    ASSERT_TRUE(actual.ok());
+    ASSERT_EQ(actual->num_soft_tokens, rows);
+    ASSERT_EQ(
+        actual->embeddings.size(), rows * static_cast<size_t>(spec.hidden_dim));
+    std::vector<float> expected(actual->embeddings.size());
+    std::ifstream reference(dir + "/" + file, std::ios::binary);
+    ASSERT_TRUE(reference.read(
+        reinterpret_cast<char*>(expected.data()),
+        expected.size() * sizeof(float)));
+    double error = 0.0;
+    double norm = 0.0;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const float value =
+          aten::BFloat16(actual->embeddings[i], aten::BFloat16::from_bits());
+      ASSERT_TRUE(std::isfinite(value));
+      const double delta = value - expected[i];
+      error += delta * delta;
+      norm += static_cast<double>(expected[i]) * expected[i];
+    }
+    ASSERT_GT(norm, 0.0);
+    // Allow BF16 differences from compiler scheduling and accumulation order.
+    EXPECT_LT(std::sqrt(error / norm), 0.05);
+    if (capture) {
+      *capture = actual->embeddings;
+    }
+  };
+  check(image, 2, "vision_reference.bin");
+  if (!shared) {
+    return;
   }
-  ASSERT_GT(norm, 0.0);
-  // Allow BF16 differences from compiler scheduling and accumulation order.
-  EXPECT_LT(std::sqrt(error / norm), 0.05);
+  for (int width : {56, 112}) {
+    llm::MuseGlimmerRGBImage pair{{}, width, 56, {}};
+    for (int i = 0; i < width * 56 * 3; ++i) {
+      pair.rgb.push_back(static_cast<uint8_t>(i));
+      pair.second_frame.push_back(static_cast<uint8_t>(255 - i));
+    }
+    if (width == 112) {
+      // Same 32 patches, alternating 8, 2, 8 rows on one loaded method.
+      llm::MuseGlimmerRGBImage still{pair.rgb, width, 56, {}};
+      std::vector<uint16_t> before, after;
+      check(still, 8, "image_112.bin", &before);
+      check(pair, 2, "video_112.bin");
+      check(still, 8, "image_112.bin", &after);
+      EXPECT_EQ(before, after);
+    } else {
+      check(pair, 1, "video_56.bin");
+    }
+  }
 }
 
-void run_8da4w_image_fixture(const std::string& dir, bool use_dflash) {
+void run_8da4w_image_fixture(
+    const std::string& dir,
+    bool use_dflash,
+    bool shared = false) {
   llm::MuseGlimmerBackendConfig config;
   config.backend = "cuda";
   config.model_path = dir + "/model.pte";
@@ -996,6 +1035,11 @@ void run_8da4w_image_fixture(const std::string& dir, bool use_dflash) {
 
   const auto& spec = backend->preparation;
   ASSERT_TRUE(spec && spec->has_vision);
+#ifdef MUSE_GLIMMER_VIDEO
+  EXPECT_EQ(spec->has_video, shared);
+#else
+  EXPECT_FALSE(spec->has_video);
+#endif
   constexpr int kWidth = 56;
   constexpr int kHeight = 28;
   const auto grid =
@@ -1005,7 +1049,8 @@ void run_8da4w_image_fixture(const std::string& dir, bool use_dflash) {
   llm::MuseGlimmerRGBImage image{
       std::vector<std::uint8_t>(kWidth * kHeight * 3, 127), kWidth, kHeight};
   if (!use_dflash) {
-    ASSERT_NO_FATAL_FAILURE(check_8da4w_projector(dir, config, *spec, image));
+    ASSERT_NO_FATAL_FAILURE(
+        check_8da4w_projector(dir, config, *spec, image, shared));
   }
   b::PreparedInputPtr prompt = std::make_shared<llm::MuseGlimmerPreparedInput>(
       spec,
@@ -1070,7 +1115,7 @@ TEST(Cuda8da4wVision, SoloImagePrefillAndDecode) {
   }
   rt::runtime_init();
   ASSERT_NO_FATAL_FAILURE(
-      run_8da4w_image_fixture(std::string(dir) + "/solo", false));
+      run_8da4w_image_fixture(std::string(dir) + "/solo", false, true));
 }
 
 TEST(Cuda8da4wVision, DFlashImagePrefillAndDraft) {

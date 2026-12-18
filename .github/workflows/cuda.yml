@@ -759,7 +759,7 @@ jobs:
       script: |
         set -eux
         bash ./install_executorch.sh
-        conda install -y -c conda-forge 'libstdcxx-ng>=12'
+        conda install -y -c conda-forge 'libstdcxx-ng>=12' 'ffmpeg=8.0.*'
         export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
 
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_ci.py' -v
@@ -772,6 +772,8 @@ jobs:
         cmake -S "${PWD}/examples/models/muse-glimmer" \
           -B "${BATCHING_BIN_DIR}" -DMUSE_GLIMMER_BUILD_BATCHING=ON \
           -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON \
+          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR=/opt/conda/include \
+          -DCMAKE_LIBRARY_PATH=/opt/conda/lib \
           -DMUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE=ON
         bash .ci/scripts/build_muse_glimmer_batching_smoke.sh "${BATCHING_BIN_DIR}"
         cmake --build "${BATCHING_BIN_DIR}" \
@@ -812,6 +814,7 @@ jobs:
           examples/models/muse-glimmer/tests/test_dflash_modelopt_loader.py \
           examples/models/muse-glimmer/tests/test_nvfp4_attn_act_marking.py \
           examples/models/muse-glimmer/tests/test_cuda_sequence_export_inputs.py \
+          examples/models/muse-glimmer/tests/test_convert_hf_checkpoint.py \
           examples/models/muse-glimmer/tests/test_cuda_pipeline.py
 
         # The NVFP4 PTQ checks, and one real CUDA export of them: DFlash with

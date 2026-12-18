@@ -238,11 +238,17 @@ fbcode_target(
     ),
     deps = [
         "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
         "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
         "//executorch/examples/models/muse-glimmer/source_transformations:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/exir:lib",
         "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/gguf:gguf",
         "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/safetensors:safetensors",
     ],
 )
 
@@ -416,6 +422,23 @@ fbcode_target(
 
 fbcode_target(
     _kind = python_unittest,
+    name = "convert_hf_checkpoint_test",
+    srcs = ["test_convert_hf_checkpoint.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/loaders:convert_hf_checkpoint",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/extension/llm/export:nvfp4",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest,
     name = "quantize_ptq_test",
     srcs = ["test_quantize_ptq.py"],
     # The CUDA export tests exist only on a CUDA host (quantize_ptq_cuda_test).
@@ -560,4 +583,11 @@ fbcode_target(
         "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
         "//executorch/examples/models/muse-glimmer:cuda_export",
     ],
+)
+
+fbcode_target(
+    _kind = cpp_unittest,
+    name = "vision_pos_emb_parity_test",
+    srcs = ["vision_pos_emb_parity_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/vision:preprocess"],
 )

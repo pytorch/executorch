@@ -67,6 +67,10 @@ struct ET_EXPERIMENTAL GenerationUpdate {
   std::vector<Token> tokens;
   std::optional<FinishReason> finish_reason;
   std::string error_message;
+  // With FinishReason::Failed: the executor refused the step for lack of
+  // device memory before running it, so the session kept its state and the
+  // request may be retried.
+  bool resource_exhausted = false;
 };
 
 // Reports tokens as they are produced, in order, and several at once when a
