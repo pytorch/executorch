@@ -203,6 +203,9 @@ class ET_EXPERIMENTAL SGD {
    *
    * @param[in] named_gradients The gradients of the tensors specified by the
    * fully qualified name.
+   *
+   * @retval Error::InvalidArgument if a parameter is not Float, or if its
+   * gradient has another dtype, shape or dim order.
    */
   ::executorch::runtime::Error step(
       const std::map<std::string_view, executorch::aten::Tensor>&

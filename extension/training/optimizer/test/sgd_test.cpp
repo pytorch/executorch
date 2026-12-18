@@ -9,6 +9,7 @@
 #include <executorch/extension/training/optimizer/sgd.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
+#include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
 #include <executorch/runtime/core/span.h>
 #include <executorch/runtime/platform/runtime.h>
 
@@ -22,6 +23,7 @@ using executorch::aten::Tensor;
 using ::executorch::extension::training::optimizer::SGD;
 using ::executorch::extension::training::optimizer::SGDOptions;
 using ::executorch::extension::training::optimizer::SGDParamState;
+using ::executorch::runtime::Error;
 using ::executorch::runtime::testing::TensorFactory;
 
 class SGDOptimizerTest : public ::testing::Test {
@@ -84,6 +86,49 @@ TEST_F(SGDOptimizerTest, SGDOptimizerSimple) {
   auto p1 = static_cast<const float*>(
       named_parameters.at("param1").unsafeGetTensorImpl()->data());
   EXPECT_NEAR(p1[0], 2.0, 0.1);
+}
+
+TEST_F(SGDOptimizerTest, SGDOptimizerRejectsUnsupportedDtypes) {
+  TensorFactory<ScalarType::Half> half_tf;
+  TensorFactory<ScalarType::BFloat16> bfloat16_tf;
+  TensorFactory<ScalarType::Double> double_tf;
+
+  // Momentum, so that a step also creates a state buffer.
+  SGDOptions options{0.1, 0.9};
+  std::vector<std::pair<Tensor, Tensor>> params_and_grads = {
+      {half_tf.ones({2, 2}), half_tf.ones({2, 2})},
+      {bfloat16_tf.ones({2, 2}), bfloat16_tf.ones({2, 2})},
+      {double_tf.ones({2, 2}), double_tf.ones({2, 2})},
+  };
+  for (auto& [param, grad] : params_and_grads) {
+    SGD optimizer({{"param1", param}}, options);
+    EXPECT_EQ(optimizer.step({{"param1", grad}}), Error::InvalidArgument);
+  }
+  EXPECT_TENSOR_EQ(params_and_grads[0].first, half_tf.ones({2, 2}));
+  EXPECT_TENSOR_EQ(params_and_grads[1].first, bfloat16_tf.ones({2, 2}));
+  EXPECT_TENSOR_EQ(params_and_grads[2].first, double_tf.ones({2, 2}));
+}
+
+TEST_F(SGDOptimizerTest, SGDOptimizerRejectsMismatchedGradients) {
+  TensorFactory<ScalarType::Float> tf;
+  TensorFactory<ScalarType::Half> half_tf;
+
+  Tensor param = tf.ones({2, 2});
+  SGD optimizer({{"param1", param}}, SGDOptions{0.1});
+
+  EXPECT_EQ(
+      optimizer.step({{"param1", tf.ones({2, 1})}}), Error::InvalidArgument);
+  EXPECT_EQ(
+      optimizer.step({{"param1", half_tf.ones({2, 2})}}),
+      Error::InvalidArgument);
+  EXPECT_TENSOR_EQ(param, tf.ones({2, 2}));
+
+  Tensor channels_last_param = tf.full_channels_last({1, 2, 2, 2}, 1);
+  SGD channels_last_optimizer(
+      {{"param1", channels_last_param}}, SGDOptions{0.1});
+  EXPECT_EQ(
+      channels_last_optimizer.step({{"param1", tf.ones({1, 2, 2, 2})}}),
+      Error::InvalidArgument);
 }
 
 TEST_F(SGDOptimizerTest, SGDOptimizerComplex) {
