@@ -1116,6 +1116,45 @@ TEST(Cuda8da4wVision, PatchCapDefaultsToTheProgramLimit) {
   }
 }
 
+TEST(Cuda8da4wVision, ImagesOffLeavesTheVisionEncoderUnloaded) {
+  const auto* dir = std::getenv("ET_MUSE_8DA4W_VISION_DIR");
+  if (!dir || !*dir) {
+    GTEST_SKIP() << "Set ET_MUSE_8DA4W_VISION_DIR to the exported fixtures";
+  }
+  rt::runtime_init();
+  for (const bool use_dflash : {false, true}) {
+    for (const bool images : {true, false}) {
+      const auto artifact =
+          std::string(dir) + (use_dflash ? "/dflash2" : "/solo");
+      llm::MuseGlimmerBackendConfig config;
+      config.backend = "cuda";
+      config.model_path = artifact + "/model.pte";
+      config.data_path = artifact + "/aoti_cuda_blob.ptd";
+      config.pos_embed_path = artifact + "/pos_embed.bin";
+      config.max_sessions = 1;
+      config.max_session_tokens = 48;
+      config.use_dflash = use_dflash;
+      config.enable_vision = images;
+      auto backend = llm::create_muse_glimmer_backend(config);
+      ASSERT_TRUE(backend.ok())
+          << "dflash=" << use_dflash << " images=" << images;
+      ASSERT_TRUE(backend->executor->initialize());
+      EXPECT_EQ(backend->preparation->has_vision, images);
+      if (!use_dflash) {
+        auto& module =
+            static_cast<cb::CudaExecutor&>(*backend->executor).module();
+        EXPECT_EQ(module.is_method_loaded("vision_encoder"), images);
+      }
+    }
+  }
+  llm::MuseGlimmerBackendConfig mlx;
+  mlx.backend = "mlx";
+  mlx.enable_vision = false;
+  EXPECT_EQ(
+      llm::create_muse_glimmer_backend(mlx).error(),
+      rt::Error::InvalidArgument);
+}
+
 // Exercise the production factory (including metadata validation) and the real
 // quantized candidate selector. Compare two packed owners with target-only
 // greedy decoding across repeated rounds and a sliding-window boundary.
