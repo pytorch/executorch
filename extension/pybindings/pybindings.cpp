@@ -1884,6 +1884,13 @@ class DLPackTensorView final {
           sizes_,
           runtime::elementSize(scalar_type_));
       data_ = converted_.data();
+    } else if (nbytes_ != 0 && read_only()) {
+      // A method may write its inputs. A layout conversion already made a
+      // writable copy, so only copy here when the layouts match.
+      converted_.assign(
+          static_cast<const uint8_t*>(data_),
+          static_cast<const uint8_t*>(data_) + nbytes_);
+      data_ = converted_.data();
     }
     strides_ = std::move(strides);
     dim_order_.assign(dim_order.begin(), dim_order.end());
@@ -1950,20 +1957,16 @@ class DLPackTensorView final {
     }
   }
 
+  bool read_only() const {
+    return versioned_ != nullptr &&
+        (versioned_->flags & dlpack::kFlagReadOnly) != 0;
+  }
+
   void read(const dlpack::Tensor& tensor) {
     initialize(tensor);
-    if (versioned_ == nullptr ||
-        (versioned_->flags & dlpack::kFlagReadOnly) == 0 || nbytes_ == 0) {
-      return;
-    }
-    // A method may write its inputs, so read-only memory is read from a copy.
-    if (!device_.is_cpu()) {
+    if (nbytes_ != 0 && !device_.is_cpu() && read_only()) {
       throw py::value_error("Read-only DLPack device inputs are not supported");
     }
-    converted_.assign(
-        static_cast<const uint8_t*>(data_),
-        static_cast<const uint8_t*>(data_) + nbytes_);
-    data_ = converted_.data();
   }
 
   static executorch::aten::ScalarType scalar_type_from_dlpack(
