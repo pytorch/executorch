@@ -162,6 +162,7 @@ union XNodeUnion {
   XNNApproxGelu: _XNNNode1x1,
   XNNDepthToSpace2d,
   XNNStaticMean: _XNNStaticReduce,
+  XNNStaticMax: _XNNStaticReduce,
 }
 
 union XValueUnion {
