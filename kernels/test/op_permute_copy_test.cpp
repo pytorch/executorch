@@ -475,3 +475,27 @@ TEST_F(OpPermuteCopyTest, DynamicShapeUnbound) {
   op_permute_copy_out(x, perm_aref, out);
   EXPECT_TENSOR_EQ(out, expected);
 }
+
+TEST_F(OpPermuteCopyTest, ChannelsLastAndMixedDimOrders) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor input =
+      tf.make({2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                             12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor expected =
+      tf.make({2, 2, 3, 2}, {0,  6,  1,  7,  2,  8,  3,  9,  4,  10, 5,  11,
+                             12, 18, 13, 19, 14, 20, 15, 21, 16, 22, 17, 23});
+  const std::vector<int64_t> dims = {0, 2, 3, 1};
+
+  for (const bool in_cl : {false, true}) {
+    for (const bool out_cl : {false, true}) {
+      Tensor out = out_cl ? tf.zeros_channels_last({2, 2, 3, 2})
+                          : tf.zeros({2, 2, 3, 2});
+      op_permute_copy_out(
+          in_cl ? tf.channels_last_like(input) : input,
+          IntArrayRef(dims.data(), dims.size()),
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf.channels_last_like(expected) : expected);
+    }
+  }
+}

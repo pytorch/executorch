@@ -9,9 +9,9 @@
 #include <c10/util/irange.h>
 #include <cinttypes>
 #include <cstdint>
-#include <cstring>
 
 #include <executorch/kernels/portable/cpu/scalar_utils.h>
+#include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
 #include <executorch/kernels/portable/cpu/util/index_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
@@ -31,12 +31,11 @@ void scatter_src_helper(
     const Tensor& index,
     const Tensor& src,
     Tensor& out) {
-  const CTYPE* in_data = in.const_data_ptr<CTYPE>();
   const int64_t* index_data = index.const_data_ptr<int64_t>();
   const CTYPE* src_data = src.const_data_ptr<CTYPE>();
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-  memcpy(out_data, in_data, in.nbytes());
+  copy_across_dim_orders(in, out);
 
   if (dim < 0) {
     dim += nonzero_dim(in);
@@ -54,7 +53,7 @@ void scatter_src_helper(
     size_t out_coord[kTensorDimensionLimit];
     for (const auto i : c10::irange(out.dim())) {
       if (i == dim) {
-        out_coord[i] = index_data[ix];
+        out_coord[i] = index_data[coordinateToIndex(index, ix_coord)];
       } else {
         out_coord[i] = ix_coord[i];
       }
@@ -72,11 +71,10 @@ void scatter_value_helper(
     const Tensor& index,
     CTYPE_VAL val,
     Tensor& out) {
-  const CTYPE* in_data = in.const_data_ptr<CTYPE>();
   const int64_t* index_data = index.const_data_ptr<int64_t>();
   CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
-  memcpy(out_data, in_data, in.nbytes());
+  copy_across_dim_orders(in, out);
 
   if (dim < 0) {
     dim += nonzero_dim(in);
@@ -91,7 +89,7 @@ void scatter_value_helper(
     size_t out_coord[kTensorDimensionLimit];
     for (const auto i : c10::irange(out.dim())) {
       if (i == dim) {
-        out_coord[i] = index_data[ix];
+        out_coord[i] = index_data[coordinateToIndex(index, ix_coord)];
       } else {
         out_coord[i] = ix_coord[i];
       }

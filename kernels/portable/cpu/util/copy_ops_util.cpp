@@ -9,6 +9,7 @@
 
 #include <c10/util/irange.h>
 #include <c10/util/safe_numerics.h>
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -44,6 +45,37 @@ bool is_1d_empty(const Tensor& t) {
 }
 
 } // namespace
+
+void copy_across_dim_orders(const Tensor& from, Tensor& to) {
+  if (from.nbytes() == 0) {
+    return;
+  }
+  size_t from_strides[kTensorDimensionLimit];
+  size_t to_strides[kTensorDimensionLimit];
+  executorch::runtime::memoizeTrailingDims(from, from_strides);
+  executorch::runtime::memoizeTrailingDims(to, to_strides);
+  const char* from_data = static_cast<const char*>(from.const_data_ptr());
+  char* to_data = static_cast<char*>(to.mutable_data_ptr());
+  if (std::equal(from_strides, from_strides + from.dim(), to_strides)) {
+    std::memcpy(to_data, from_data, from.nbytes());
+    return;
+  }
+  const size_t element_size = from.element_size();
+  size_t coordinate[kTensorDimensionLimit];
+  for (const auto i : c10::irange(from.numel())) {
+    indexToCoordinate(from, i, coordinate);
+    std::memcpy(
+        to_data +
+            executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
+                to, coordinate, to_strides) *
+                element_size,
+        from_data +
+            executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
+                from, coordinate, from_strides) *
+                element_size,
+        element_size);
+  }
+}
 
 bool check_as_strided_copy_args(
     const Tensor& in,

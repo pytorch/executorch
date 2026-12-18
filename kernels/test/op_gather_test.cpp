@@ -391,3 +391,44 @@ TEST_F(OpGatherOutTest, SecondIndexOutOfBoundsDies) {
   ET_EXPECT_KERNEL_FAILURE(
       context_, op_gather_out(self, 0, index, sparse_grad, out));
 }
+
+TEST_F(OpGatherOutTest, ChannelsLastAndMixedDimOrders) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  // Channels last stores dim 1 innermost, so gather along it as well as dim 3.
+  const int64_t dims[2] = {3, 1};
+  const Tensor indices[2] = {
+      tf_index.make({2, 2, 2, 3}, {2, 0, 1, 1, 1, 0, 0, 2, 2, 2, 1, 0,
+                                   1, 0, 0, 0, 1, 2, 2, 2, 1, 0, 0, 1}),
+      tf_index.make({2, 2, 2, 3}, {1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0,
+                                   0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1})};
+  const Tensor expected[2] = {
+      tf_data.make(
+          {2, 2, 2, 3}, {2,  0,  1,  4,  4,  3,  6,  8,  8,  11, 10, 9,
+                         13, 12, 12, 15, 16, 17, 20, 20, 19, 21, 21, 22}),
+      tf_data.make(
+          {2, 2, 2, 3}, {6,  1,  8,  3,  4,  11, 6,  7,  2,  3,  10, 5,
+                         12, 19, 20, 21, 16, 17, 18, 19, 20, 15, 16, 23})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 2; ++i) {
+    for (int layout = 0; layout < 8; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool out_cl = layout & 4;
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_gather_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          false,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}

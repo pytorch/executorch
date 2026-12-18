@@ -76,3 +76,29 @@ TEST_F(OpRollOutTest, BoolTensor) {
   op_roll_out(input, shifts, dims, out);
   EXPECT_TENSOR_EQ(out, out_expected);
 }
+
+TEST_F(OpRollOutTest, ChannelsLastAndMixedDimOrders) {
+  TensorFactory<ScalarType::Float> tf;
+  Tensor input =
+      tf.make({2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                             12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor expected =
+      tf.make({2, 2, 2, 3}, {7,  8,  6,  10, 11, 9,  1,  2,  0,  4,  5,  3,
+                             19, 20, 18, 22, 23, 21, 13, 14, 12, 16, 17, 15});
+  const std::vector<int64_t> shifts = {1, 2};
+  const std::vector<int64_t> dims = {1, 3};
+
+  for (const bool in_cl : {false, true}) {
+    for (const bool out_cl : {false, true}) {
+      Tensor out = out_cl ? tf.zeros_channels_last({2, 2, 2, 3})
+                          : tf.zeros({2, 2, 2, 3});
+      op_roll_out(
+          in_cl ? tf.channels_last_like(input) : input,
+          ArrayRef<int64_t>(shifts.data(), shifts.size()),
+          ArrayRef<int64_t>(dims.data(), dims.size()),
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf.channels_last_like(expected) : expected);
+    }
+  }
+}
