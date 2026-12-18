@@ -1,0 +1,22 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
+native_rope:
+  parameter_names_with_default_values:
+    DTYPE: float
+    POS_DTYPE: int32
+    FREQ_DTYPE: float
+  generate_variant_forall:
+    DTYPE:
+      - VALUE: float
+      - VALUE: half
+    POS_DTYPE:
+      - VALUE: int32
+    FREQ_DTYPE:
+      - VALUE: float
+      - VALUE: half
+  shader_variants:
+    - NAME: native_rope

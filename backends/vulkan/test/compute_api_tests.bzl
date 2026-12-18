@@ -24,6 +24,7 @@ def define_compute_api_test_targets():
         fb_xplat_cxx_binary(
             name = "vulkan_compute_api_test_bin{}".format(suffix),
             srcs = [
+                "float_to_half_staging_test.cpp",
                 "utils/test_utils.cpp",
                 "vulkan_compute_api_test.cpp",
             ],
@@ -49,6 +50,7 @@ def define_compute_api_test_targets():
     fb_xplat_cxx_test(
         name = "vulkan_compute_api_test{}".format(suffix),
         srcs = [
+            "float_to_half_staging_test.cpp",
             "utils/test_utils.cpp",
             "vulkan_compute_api_test.cpp",
         ],
