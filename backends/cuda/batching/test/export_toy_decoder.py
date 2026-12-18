@@ -37,6 +37,13 @@ batched-sequence layout):
 - ``embeddings_refused/``: ``embeddings_device``'s program rewritten into ones
   CudaExecutor::create() refuses (see ``REFUSED``), plus an unchanged rewrite
   it accepts; they use ``embeddings_device``'s data file.
+- ``taps_host/`` and ``taps_device/``: ``forward_1``, ``forward_4``,
+  ``forward_others`` and ``forward_from_embeddings``, taking host and device
+  embeddings, every forward also returning each token's last hidden state as
+  taps, the second output a drafter reads.
+- ``taps_refused/``: ``taps_device``'s program rewritten into ones
+  CudaExecutor::create() refuses (see ``TAPS_REFUSED``), plus an unchanged
+  rewrite it accepts; they use ``taps_device``'s data file.
 
 Each has ``expected.txt``: one ``prompt;continuation`` line per prompt, the
 greedy continuation computed eagerly with the neutral reference cache.
@@ -106,6 +113,9 @@ class ToyDecoder(nn.Module):
         return self.from_embeddings(self.embed(tokens), input_pos, logits_to_keep)
 
     def from_embeddings(self, x, input_pos, logits_to_keep):
+        return self.head(self.hidden(x, input_pos)[:, logits_to_keep, :])[0].float()
+
+    def hidden(self, x, input_pos):
         length = x.shape[1]
         position = input_pos.reshape(-1, 1)
         for layer in range(len(WINDOWS)):
@@ -119,7 +129,22 @@ class ToyDecoder(nn.Module):
                 q, k, v, position, layer, d**-0.5, q.dtype
             )
             x = x + self.o[layer](y.transpose(1, 2).reshape(1, length, -1))
-        return self.head(x[:, logits_to_keep, :])[0].float()
+        return x
+
+
+class TappedForward(nn.Module):
+    """A forward that also returns every token's last hidden state as taps."""
+
+    def __init__(self, model: ToyDecoder, embedded: bool) -> None:
+        super().__init__()
+        self.model = model
+        self.embedded = embedded
+
+    def forward(self, x, input_pos, logits_to_keep):
+        hidden = self.model.hidden(
+            x if self.embedded else self.model.embed(x), input_pos
+        )
+        return self.model.head(hidden[:, logits_to_keep, :])[0].float(), hidden
 
 
 class EmbedText(nn.Module):
@@ -269,6 +294,13 @@ ARTIFACTS = {
         "embeddings": "device",
         "device_sampling": True,
     },
+    "taps_host": {"static": (1, 4), "min_rows": 5, "embeddings": "host", "taps": True},
+    "taps_device": {
+        "static": (1, 4),
+        "min_rows": 5,
+        "embeddings": "device",
+        "taps": True,
+    },
 }
 
 
@@ -285,6 +317,7 @@ def export(
     head_dim: int = HEAD_DIM,
     max_seqs: int = 0,
     embeddings: str | None = None,
+    taps: bool = False,
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -338,13 +371,14 @@ def export(
     width = Dim("width", min=widest_static, max=max_step)
     rows = Dim("rows", min=min_rows, max=max_step)
     programs = {}
+    token_forward = TappedForward(model, embedded=False) if taps else model
     with torch.no_grad():
         for n in static_widths:
             programs[f"forward_{n}"] = torch.export.export(
-                model, inputs(n), strict=True
+                token_forward, inputs(n), strict=True
             )
         programs["forward_others"] = torch.export.export(
-            model,
+            token_forward,
             inputs(max_step),
             dynamic_shapes=({1: width}, {0: width}, {0: rows}),
             strict=True,
@@ -352,7 +386,11 @@ def export(
         if embeddings:
             embedded = Dim("embedded", min=min_rows, max=max_step)
             programs["forward_from_embeddings"] = torch.export.export(
-                ForwardFromEmbeddings(model),
+                (
+                    TappedForward(model, embedded=True)
+                    if taps
+                    else ForwardFromEmbeddings(model)
+                ),
                 (
                     torch.zeros(1, max_step, DIM, dtype=torch.bfloat16),
                     torch.arange(max_step, **long),
@@ -474,6 +512,19 @@ REFUSED = (
     "embed_text_wrong_hidden",
     "embed_text_rows_on_another_device",
 )
+# Rewrites of taps_device's program whose forwards disagree on their outputs,
+# or all return taps execute_raw cannot read.
+TAPS_REFUSED = (
+    "embeddings_untapped",
+    "embeddings_narrow_taps",
+    "embeddings_float_taps",
+    "embeddings_taps_elsewhere",
+    "embeddings_logits_elsewhere",
+    "embeddings_half_logits",
+    "forward_narrow_taps",
+    "long_taps",
+    "rank2_taps",
+)
 
 
 def _tensor(plan, index: int, output: bool = False):
@@ -516,24 +567,66 @@ def _break_device_inputs(name: str, plans) -> None:
         _tensor(embed, 0, output=True).extra_tensor_info.device_index = 1
 
 
+def _move_elsewhere(value) -> None:
+    from executorch.exir.schema import DeviceType, ExtraTensorInfo
+
+    info = value.extra_tensor_info or ExtraTensorInfo()
+    info.device_type = (
+        DeviceType.CPU if info.device_type == DeviceType.CUDA else DeviceType.CUDA
+    )
+    value.extra_tensor_info = info
+
+
+def _break_taps(name: str, plans) -> None:
+    from executorch.exir.schema import ScalarType
+
+    forward = plans["forward_from_embeddings"]
+    if name == "embeddings_untapped":
+        forward.outputs.pop()
+    elif name == "embeddings_narrow_taps":
+        _tensor(forward, 1, output=True).sizes[-1] //= 2
+    elif name == "embeddings_float_taps":
+        _tensor(forward, 1, output=True).scalar_type = ScalarType.FLOAT
+    elif name == "embeddings_taps_elsewhere":
+        _move_elsewhere(_tensor(forward, 1, output=True))
+    elif name == "embeddings_logits_elsewhere":
+        _move_elsewhere(_tensor(forward, 0, output=True))
+    elif name == "embeddings_half_logits":
+        _tensor(forward, 0, output=True).scalar_type = ScalarType.HALF
+    elif name == "forward_narrow_taps":
+        _tensor(plans["forward_4"], 1, output=True).sizes[-1] //= 2
+    elif name in ("long_taps", "rank2_taps"):
+        for plan_name, plan in plans.items():
+            if not plan_name.startswith("forward"):
+                continue
+            taps = _tensor(plan, 1, output=True)
+            if name == "long_taps":
+                taps.scalar_type = ScalarType.LONG
+            else:
+                taps.sizes = taps.sizes[1:]
+                taps.dim_order = [0, 1]
+
+
 def write_refused(output_dir: str) -> None:
     from executorch.exir._serialize._program import (
         deserialize_pte_binary,
         serialize_pte_binary,
     )
 
-    with open(os.path.join(output_dir, "embeddings_device", "model.pte"), "rb") as f:
-        source = f.read()
-    os.makedirs(os.path.join(output_dir, "embeddings_refused"), exist_ok=True)
-    for name in ("unchanged",) + REFUSED:
-        pte = deserialize_pte_binary(source)
-        _break_device_inputs(
-            name, {plan.name: plan for plan in pte.program.execution_plan}
-        )
-        with open(
-            os.path.join(output_dir, "embeddings_refused", f"{name}.pte"), "wb"
-        ) as f:
-            f.write(bytes(serialize_pte_binary(pte, extract_delegate_segments=True)))
+    for source_name, refused_name, names, rewrite in (
+        ("embeddings_device", "embeddings_refused", REFUSED, _break_device_inputs),
+        ("taps_device", "taps_refused", TAPS_REFUSED, _break_taps),
+    ):
+        with open(os.path.join(output_dir, source_name, "model.pte"), "rb") as f:
+            source = f.read()
+        os.makedirs(os.path.join(output_dir, refused_name), exist_ok=True)
+        for name in ("unchanged",) + names:
+            pte = deserialize_pte_binary(source)
+            rewrite(name, {plan.name: plan for plan in pte.program.execution_plan})
+            with open(os.path.join(output_dir, refused_name, f"{name}.pte"), "wb") as f:
+                f.write(
+                    bytes(serialize_pte_binary(pte, extract_delegate_segments=True))
+                )
 
 
 def main() -> None:
@@ -554,6 +647,7 @@ def main() -> None:
             artifact.get("head_dim", HEAD_DIM),
             artifact.get("max_seqs", 0),
             embeddings=artifact.get("embeddings"),
+            taps=artifact.get("taps", False),
         )
     write_refused(output_dir)
 
