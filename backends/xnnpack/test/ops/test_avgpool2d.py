@@ -65,6 +65,38 @@ class TestAvgPool2d(unittest.TestCase):
             .check_not(["torch.ops.higher_order.executorch_call_delegate"])
         )
 
+    def test_fp32_avgpool2d_unbatched(self):
+        inputs = (torch.randn(3, 10, 10),)
+        (
+            Tester(self.AvgPool2d(), inputs)
+            .export()
+            .check_count({"torch.ops.aten.avg_pool2d.default": 1})
+            .to_edge_transform_and_lower()
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .check_xnnpack_node_count({"XNNAvgPooling2d": 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
+
+    def test_fp32_avgpool2d_unbatched_chain(self):
+        """
+        A 3D pool2d can follow another one, or a conv1d.
+        """
+        inputs = (torch.randn(3, 12, 12),)
+        for first in (torch.nn.MaxPool2d(2), torch.nn.Conv1d(12, 8, 3)):
+            with self.subTest(first=first):
+                (
+                    Tester(torch.nn.Sequential(first, torch.nn.AvgPool2d(2)), inputs)
+                    .export()
+                    .to_edge_transform_and_lower()
+                    .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+                    .check_xnnpack_node_count({"XNNAvgPooling2d": 1})
+                    .to_executorch()
+                    .serialize()
+                    .run_method_and_compare_outputs()
+                )
+
     def test_fp32_avgpool2d_count_include_pad_unsupported(self):
         """
         The XNNPACK backend does not support count_include_pad=True with
