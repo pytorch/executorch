@@ -51,3 +51,7 @@ install(
   FILES_MATCHING
   PATTERN "*.h"
 )
+
+if(BUILD_TESTING)
+  add_subdirectory(test)
+endif()
