@@ -34,6 +34,8 @@ fbcode_target(_kind = runtime.python_library,
 fbcode_target(_kind = runtime.python_library,
     name = "serialize",
     srcs = [
+        "_flatbuffer.py",
+        "etdump_schema_flatcc_generated.py",
         "serialize.py",
     ],
     resources = {
@@ -47,6 +49,8 @@ fbcode_target(_kind = runtime.python_library,
         "//executorch/runtime/test/...",
     ],
     deps = [
+        "fbsource//third-party/pypi/flatbuffers:flatbuffers",
+        "fbsource//third-party/pypi/numpy:numpy",
         "fbsource//third-party/pypi/setuptools:setuptools",
         ":schema_flatcc",
         "//executorch/exir/_serialize:lib",
