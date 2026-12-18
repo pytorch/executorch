@@ -45,7 +45,8 @@ TensorInfo tensor_info(const Graph& graph, ValueId id, const char* position) {
     }
     dim_order.push_back(static_cast<uint8_t>(dim_index));
   }
-  return TensorInfo(meta.dtype, meta.sizes, std::move(dim_order));
+  return TensorInfo(
+      meta.dtype, meta.sizes, std::move(dim_order), meta.lower_bounds);
 }
 
 } // namespace
