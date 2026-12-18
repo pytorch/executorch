@@ -486,6 +486,99 @@ TEST_F(XNNWeightsCacheTest, ConvertedCopyIsPackedUnderItsOwnName) {
   EXPECT_EQ(names.get(), std::vector<std::string>{"weight.fp32"});
 }
 
+TEST_F(XNNWeightsCacheTest, PackingsWithDifferentSeedsAreReleasedSeparately) {
+  // Two runtimes pack the same weight for different microkernels, so XNNPACK
+  // looks it up with different seeds.
+  XNNWeightsCache weight_cache;
+  xnn_weights_cache_t provider = weight_cache.get();
+  constexpr size_t kPackedSize = 64;
+  xnn_weights_cache_look_up_key key{};
+
+  std::array<size_t, 2> offsets{};
+  std::array<std::vector<std::string>, 2> names;
+  for (uint32_t i = 0; i < 2; ++i) {
+    weight_cache.initialize_for_runtime(
+        memory_allocator_.get(), data_map_.get());
+    Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
+    ASSERT_EQ(weight.error(), Error::Ok);
+    key.kernel = weight.get();
+    key.seed = i + 1;
+    ASSERT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+    void* packed = provider->reserve_space(provider->context, kPackedSize);
+    ASSERT_NE(packed, nullptr);
+    memset(packed, key.seed, kPackedSize);
+    offsets[i] = provider->look_up_or_insert(
+        provider->context, &key, packed, kPackedSize);
+    ASSERT_NE(offsets[i], SIZE_MAX);
+    Result<std::vector<std::string>> added =
+        weight_cache.finalize_for_runtime();
+    ASSERT_EQ(added.error(), Error::Ok);
+    ASSERT_EQ(added->size(), 1);
+    names[i] = added.get();
+  }
+
+  // Releasing the first runtime's packing must keep the second one's.
+  ASSERT_EQ(weight_cache.delete_packed_data(names[0]), Error::Ok);
+  const auto* packed = static_cast<const uint8_t*>(
+      provider->offset_to_addr(provider->context, offsets[1]));
+  ASSERT_NE(packed, nullptr);
+  EXPECT_EQ(packed[0], 2);
+
+  // It is still found, by its seed only.
+  weight_cache.initialize_for_runtime(memory_allocator_.get(), data_map_.get());
+  Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
+  ASSERT_EQ(weight.error(), Error::Ok);
+  key.kernel = weight.get();
+  EXPECT_EQ(provider->look_up(provider->context, &key), offsets[1]);
+  key.seed = 1;
+  EXPECT_EQ(provider->look_up(provider->context, &key), SIZE_MAX);
+
+  ASSERT_EQ(weight_cache.finalize_for_runtime().error(), Error::Ok);
+  ASSERT_EQ(weight_cache.delete_packed_data(names[1]), Error::Ok);
+  ASSERT_EQ(weight_cache.delete_packed_data(names[1]), Error::Ok);
+  EXPECT_TRUE(weight_cache.get_packed_data_names().empty());
+}
+
+TEST_F(XNNWeightsCacheTest, PackingsWithDifferentSeedsAreBothSavedToFile) {
+  const std::string cache_path = std::string("/tmp/xnn_weights_cache_seeds_") +
+      std::to_string(::getpid()) + ".packed_cache";
+  ::unlink(cache_path.c_str());
+  constexpr size_t kPackedSize = 64;
+
+  // The first launch packs the weight for two seeds, the second one finds both.
+  for (int launch = 0; launch < 2; ++launch) {
+    XNNWeightsCache weight_cache;
+    xnn_weights_cache_t provider = weight_cache.get();
+    weight_cache.set_packed_cache_path(cache_path);
+    for (uint32_t seed = 1; seed <= 2; ++seed) {
+      weight_cache.initialize_for_runtime(
+          memory_allocator_.get(), data_map_.get());
+      Result<const uint8_t*> weight = weight_cache.load_unpacked_data("weight");
+      ASSERT_EQ(weight.error(), Error::Ok);
+      xnn_weights_cache_look_up_key key{};
+      key.kernel = weight.get();
+      key.seed = seed;
+      size_t offset = provider->look_up(provider->context, &key);
+      if (launch == 0) {
+        ASSERT_EQ(offset, SIZE_MAX);
+        void* packed = provider->reserve_space(provider->context, kPackedSize);
+        ASSERT_NE(packed, nullptr);
+        memset(packed, seed, kPackedSize);
+        offset = provider->look_up_or_insert(
+            provider->context, &key, packed, kPackedSize);
+      }
+      ASSERT_NE(offset, SIZE_MAX);
+      const auto* packed = static_cast<const uint8_t*>(
+          provider->offset_to_addr(provider->context, offset));
+      EXPECT_EQ(packed[0], seed);
+      ASSERT_EQ(weight_cache.finalize_for_runtime().error(), Error::Ok);
+    }
+    ASSERT_EQ(weight_cache.save_packed_index(), Error::Ok);
+  }
+
+  ::unlink(cache_path.c_str());
+}
+
 TEST_F(XNNWeightsCacheTest, UnnamedEntryOutlivesReleaseOfNamedEntries) {
   XNNWeightsCache weight_cache;
   xnn_weights_cache_t provider = weight_cache.get();
