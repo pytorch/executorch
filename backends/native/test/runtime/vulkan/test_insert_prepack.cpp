@@ -73,6 +73,24 @@ Method make_method() {
 }
 
 // cppcheck-suppress-begin syntaxError
+TEST(InsertPrepackTest, PrepacksRepeatedConstantInCatList) {
+  Method method = make_method();
+  Node& cat = method.graph.node(2);
+  cat.target = "torch.ops.aten.cat.default";
+  cat.inputs = {
+      {.name = "tensors", .arg = TensorListArg{.ids = {1, 0, 1}}},
+      {.name = "dim", .arg = IntArg{.value = 0}}};
+  method.graph.node(3).target = "torch.ops.aten.linear.default";
+  method.graph.rebuild_def_use();
+
+  ASSERT_EQ(insert_prepack_nodes(method), 1);
+  EXPECT_EQ(
+      method.graph.node(2).inputs.front().arg.as_tensor_list().ids,
+      (std::vector<ValueId>{4, 0, 4}));
+  EXPECT_EQ(
+      method.graph.node(3).input_value_ids(), (std::vector<ValueId>{2, 1}));
+}
+
 TEST(InsertPrepackTest, SharesOnePrepackAcrossConsumers) {
   Method method = make_method();
 
@@ -87,6 +105,39 @@ TEST(InsertPrepackTest, SharesOnePrepackAcrossConsumers) {
   EXPECT_EQ(graph.node(2).input_value_ids(), std::vector<ValueId>({0, 4}));
   EXPECT_EQ(graph.node(3).input_value_ids(), std::vector<ValueId>({2, 4}));
   EXPECT_EQ(graph.value(4).role, ValueRole::ConstantTensor);
+}
+
+TEST(InsertPrepackTest, ViewAliasesPrepackedConstant) {
+  Method method = make_method();
+  Node& view = method.graph.node(2);
+  view.target = "torch.ops.aten.view.default";
+  view.inputs = {
+      {.name = "self", .arg = TensorArg{1}},
+      {.name = "size", .arg = IntListArg{.values = {4}}}};
+  method.graph.value(2).alias_id = 1;
+  method.graph.rebuild_def_use();
+
+  ASSERT_EQ(insert_prepack_nodes(method), 1);
+  EXPECT_EQ(method.graph.node(2).input_value_ids(), std::vector<ValueId>({4}));
+  EXPECT_EQ(method.graph.value(2).alias_id, 4);
+  EXPECT_EQ(
+      method.graph.node(3).input_value_ids(), (std::vector<ValueId>{2, 4}));
+}
+
+TEST(InsertPrepackTest, PrepacksConstantViewCopyInput) {
+  Method method = make_method();
+  Node& view = method.graph.node(2);
+  view.target = "torch.ops.aten.view_copy.default";
+  view.inputs = {
+      {.name = "self", .arg = TensorArg{1}},
+      {.name = "size", .arg = IntListArg{.values = {4}}}};
+  method.graph.node(3).target = "torch.ops.aten.linear.default";
+  method.graph.rebuild_def_use();
+
+  ASSERT_EQ(insert_prepack_nodes(method), 1);
+  EXPECT_EQ(method.graph.node(2).input_value_ids(), std::vector<ValueId>({4}));
+  EXPECT_EQ(
+      method.graph.node(3).input_value_ids(), (std::vector<ValueId>{2, 1}));
 }
 
 TEST(InsertPrepackTest, PrepacksConstantSliceInput) {
