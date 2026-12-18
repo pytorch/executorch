@@ -115,31 +115,37 @@ class DFlashExportOptionsTest(TestCase):
 
     def test_helion_attention_reaches_the_cuda_batching_export(self) -> None:
         loaders = "executorch.examples.models.muse_glimmer.loaders.dflash_loader."
-        with (
-            patch.object(export_dflash, "validate_dflash_export_options"),
-            patch.object(
-                export_dflash,
-                "_load_target",
-                return_value=(MagicMock(), MagicMock(max_seq_len=4096)),
-            ),
-            patch(loaders + "read_dflash_gguf_config"),
-            patch(loaders + "load_dflash_gguf", return_value=(MagicMock(), None)),
-            patch(
-                "executorch.examples.models.muse_glimmer.export.export_solo."
-                "export_cuda_batching"
-            ) as export,
-        ):
-            export_dflash.export_dflash(
-                "unused",
-                target_gguf="target.gguf",
-                draft_gguf="draft.gguf",
-                backend="cuda",
-                use_offgraph_kv_cache=True,
-                kv_layout="sequence",
-                max_kv_seqs=1,
-                helion_attention=True,
-            )
-        self.assertIs(export.call_args.kwargs["helion_attention"], True)
+        for helion_capability in (None, (12, 0)):
+            with (
+                self.subTest(helion_capability=helion_capability),
+                patch.object(export_dflash, "validate_dflash_export_options"),
+                patch.object(
+                    export_dflash,
+                    "_load_target",
+                    return_value=(MagicMock(), MagicMock(max_seq_len=4096)),
+                ),
+                patch(loaders + "read_dflash_gguf_config"),
+                patch(loaders + "load_dflash_gguf", return_value=(MagicMock(), None)),
+                patch(
+                    "executorch.examples.models.muse_glimmer.export.export_solo."
+                    "export_cuda_batching"
+                ) as export,
+            ):
+                export_dflash.export_dflash(
+                    "unused",
+                    target_gguf="target.gguf",
+                    draft_gguf="draft.gguf",
+                    backend="cuda",
+                    use_offgraph_kv_cache=True,
+                    kv_layout="sequence",
+                    max_kv_seqs=1,
+                    helion_attention=True,
+                    helion_capability=helion_capability,
+                )
+                self.assertIs(export.call_args.kwargs["helion_attention"], True)
+                self.assertEqual(
+                    export.call_args.kwargs["helion_capability"], helion_capability
+                )
         # without the off-graph KV cache there is nothing to swap
         with self.assertRaisesRegex(ValueError, "CUDA off-graph KV cache"):
             export_dflash.export_dflash(
@@ -173,6 +179,32 @@ class DFlashExportOptionsTest(TestCase):
         ):
             export_dflash.main()
         self.assertIs(export.call_args.kwargs["helion_attention"], True)
+
+    def test_helion_capability_requires_helion_attention(self) -> None:
+        with self.assertRaisesRegex(ValueError, "it needs helion_attention"):
+            export_dflash.export_dflash(
+                "unused",
+                target_gguf="target.gguf",
+                draft_gguf="draft.gguf",
+                backend="cuda",
+                use_offgraph_kv_cache=True,
+                kv_layout="sequence",
+                helion_capability=(12, 0),
+            )
+
+    def test_cli_passes_helion_capability(self) -> None:
+        sequence = ["--backend", "cuda", "--use-offgraph-kv-cache"]
+        sequence += ["--kv-layout", "sequence"]
+        for helion in ("--helion-attention", "--helion-q4-gemm"):
+            with self.subTest(helion=helion):
+                kwargs, stderr = self._cli(
+                    *sequence, helion, "--helion-capability", "12.0"
+                )
+                self.assertIsNotNone(kwargs, stderr)
+                self.assertIs(kwargs["helion_attention"], True)
+                self.assertEqual(kwargs["helion_capability"], (12, 0))
+        kwargs, _ = self._cli(*sequence, "--helion-attention")
+        self.assertIsNone(kwargs["helion_capability"])
 
     @staticmethod
     def _cli(*args: str):
