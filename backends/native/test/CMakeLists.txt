@@ -120,6 +120,10 @@ if(EXECUTORCH_BUILD_NATIVE_VULKAN)
            COMMAND native_vulkan_engine_test
                    --gtest_filter=VulkanStateWritebackTest.*
   )
+  add_test(NAME native_vulkan_engine_test_rope
+           COMMAND native_vulkan_engine_test
+                   --gtest_filter=VulkanEngineTest.StandaloneRope*
+  )
   target_compile_options(
     native_vulkan_engine_test
     PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/EHsc>
