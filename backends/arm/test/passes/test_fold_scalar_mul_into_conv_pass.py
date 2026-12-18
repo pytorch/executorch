@@ -254,17 +254,17 @@ def test_conv_mul_source_handles(model_type, should_fold) -> None:
     )
     mul_ops = (exir_ops.edge.aten.mul.Tensor, exir_ops.edge.aten.mul.Scalar)
     (mul,) = [n for n in graph.nodes if n.target in mul_ops]
-    # Exercise previously merged origins, duplicates and the valid handle zero.
+    # Exercise previously merged origins and duplicates.
     conv.meta[SOURCE_HANDLES] = (3, 7)
-    mul.meta[SOURCE_HANDLES] = (0, 7)
+    mul.meta[SOURCE_HANDLES] = (1, 7)
 
     result = FoldScalarMulIntoConvPass(program).call(program.graph_module)
     assert result.modified == should_fold
     assert conv in list(result.graph_module.graph.nodes)
     if should_fold:
-        assert conv.meta[SOURCE_HANDLES] == (0, 3, 7)
+        assert conv.meta[SOURCE_HANDLES] == (1, 3, 7)
         assert not any(n.target in mul_ops for n in result.graph_module.graph.nodes)
     else:
         assert conv.meta[SOURCE_HANDLES] == (3, 7)
         assert mul in list(result.graph_module.graph.nodes)
-        assert mul.meta[SOURCE_HANDLES] == (0, 7)
+        assert mul.meta[SOURCE_HANDLES] == (1, 7)

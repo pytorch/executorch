@@ -11,15 +11,17 @@ Use this module to construct and serialize TOSA operators from FX nodes.
 """
 
 import json
-
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
 import torch
 import tosa_serializer as ts
-
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
-from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
+from executorch.backends.arm.common.source_handles import (
+    SOURCE_HANDLES,
+    SOURCE_VERSION,
+    SOURCE_VERSION_KEY,
+)
 from executorch.backends.arm.debug.schema import DebugHook
 from executorch.backends.arm.operators.operator_validation_utils import (
     validate_num_inputs,
@@ -70,8 +72,8 @@ class NodeVisitor:
     ) -> None:
         """Serialize a TOSA operator into the graph.
 
-        When a ``DebugHook`` is active, attach location metadata (in JSON) to
-        the operator for traceability.
+        The JSON location can contain TOSA debug metadata, versioned Edge
+        provenance, or both.
 
         Args:
             node (torch.fx.Node): Source FX node being lowered.
@@ -96,7 +98,8 @@ class NodeVisitor:
             if self.debug_hook.mode == ArmCompileSpec.DebugMode.TOSA:
                 location_data = debug_info.to_dict()
 
-        if handles := getattr(node, "meta", {}).get(SOURCE_HANDLES):
+        if handles := node.meta.get(SOURCE_HANDLES):
+            location_data[SOURCE_VERSION_KEY] = SOURCE_VERSION
             location_data[SOURCE_HANDLES] = handles
 
         tosa_graph.addOperator(

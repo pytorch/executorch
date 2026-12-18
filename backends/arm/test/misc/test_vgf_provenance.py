@@ -3,15 +3,42 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import base64
 import json
 from array import array
+from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
-from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
+import tosa_serializer as ts
+from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
+from executorch.backends.arm.common.source_handles import (
+    annotate_partition,
+    SOURCE_HANDLES,
+    SOURCE_VERSION_KEY,
+)
+from executorch.backends.arm.common.spirv_debug import (
+    instructions,
+    OP_ENTRY_POINT,
+    shader_dispatch_mapping,
+    tag_shader_dispatch,
+)
+from executorch.backends.arm.debug.schema import DebugHook
+from executorch.backends.arm.operators.node_visitor import NodeVisitor
+from executorch.backends.arm.operators.op_tosa_custom import CustomVisitor
+from executorch.backends.arm.test import common
 from executorch.backends.arm.vgf import VgfCompileSpec, VgfPartitioner
-from executorch.backends.arm.vgf.debug_handle_map import _module_mapping
-from executorch.backends.arm.vgf.model_converter import find_model_converter_binary
+from executorch.backends.arm.vgf.debug_handle_map import (
+    _module_mapping,
+    _source_handles,
+    vgf_debug_key,
+)
+from executorch.backends.arm.vgf.shaders.grid_sampler import (
+    build_grid_sampler_2d_payload,
+    decode_payload,
+    encode_payload,
+)
 from executorch.devtools.etrecord import (
     get_delegate_partition_provenance,
     parse_etrecord,
@@ -32,17 +59,110 @@ def _instruction(opcode, *operands):
 
 
 def test_debug_operation_maps_instruction_operands():
+    assert vgf_debug_key(1, 23) == "vgf/segment/1/spirv/23"
     # These are graph debug records, independent of their ordering relative
     # to each other. Debug record IDs (40/41/42) are not operation IDs (7/9).
     words = [0x07230203, 0x10000, 0, 64, 0]
     words += _instruction(11, 2, *_string_words("NonSemantic.Graph.DebugInfo.1"))
-    words += _instruction(7, 3, *_string_words(json.dumps({SOURCE_HANDLES: [0, 6]})))
-    words += _instruction(7, 4, *_string_words(json.dumps({SOURCE_HANDLES: [12]})))
+    words += _instruction(
+        7,
+        3,
+        *_string_words(json.dumps({SOURCE_VERSION_KEY: 1, SOURCE_HANDLES: [1, 6]})),
+    )
+    words += _instruction(
+        7, 4, *_string_words(json.dumps({SOURCE_VERSION_KEY: 1, SOURCE_HANDLES: [12]}))
+    )
     words += _instruction(7, 5, *_string_words("aten.add.Tensor"))
     words += _instruction(12, 1, 40, 2, 2, 8, 3, 7, 9)
     words += _instruction(12, 1, 41, 2, 2, 8, 4, 7)
     words += _instruction(12, 1, 42, 2, 2, 8, 5, 11)
-    assert _module_mapping(memoryview(array("I", words))) == {7: (0, 6, 12), 9: (0, 6)}
+    assert _module_mapping(memoryview(array("I", words))) == {7: (1, 6, 12), 9: (1, 6)}
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, None, "7"])
+def test_reject_unset_or_invalid_handles(invalid):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["debug_handle"] = 8
+    op = graph.call_function(torch.abs, (x,))
+    op.meta["debug_handle"] = invalid
+    graph.output(op)
+    assert not annotate_partition(torch.fx.GraphModule({}, graph))
+    assert all(SOURCE_HANDLES not in node.meta for node in graph.nodes)
+    with pytest.raises(ValueError, match="Invalid source Edge handles"):
+        _source_handles(json.dumps({SOURCE_VERSION_KEY: 1, SOURCE_HANDLES: [invalid]}))
+
+
+def test_tosa_location_preserves_debug_schema_and_versioned_handles():
+    hook = DebugHook(ArmCompileSpec.DebugMode.TOSA)
+    visitor = NodeVisitor(VgfCompileSpec().tosa_spec, debug_hook=hook)
+    graph = torch.fx.Graph()
+    op = graph.call_function(torch.abs, (graph.placeholder("x"),))
+    op.meta[SOURCE_HANDLES] = (4, 8)
+    serializer = mock.Mock()
+    visitor._serialize_operator(op, serializer, ts.Op.ABS, ["x"], ["y"])
+    location = serializer.addOperator.call_args.kwargs["location"]
+    metadata = json.loads(location)
+    assert metadata["aten_info"]["node_name"] == op.name
+    assert metadata["event_id"] == 0
+    assert _source_handles(location) == (4, 8)
+    metadata[SOURCE_VERSION_KEY] = 2
+    assert _source_handles(json.dumps(metadata)) == ()
+    assert _source_handles(location[:-1]) == ()
+
+
+def test_shader_record_round_trip():
+    payload = build_grid_sampler_2d_payload(0, 0, False, output_shape=(1, 4, 8, 8))
+    original = memoryview(base64.b64decode(payload["shader_code"])).cast("I")
+    (entry_id,) = [
+        args[1]
+        for _, opcode, args in instructions(original)
+        if opcode == OP_ENTRY_POINT
+    ]
+    tagged = tag_shader_dispatch(encode_payload(payload), (7, 3, 7))
+    code = decode_payload(tagged)["shader_code"]
+    words = memoryview(base64.b64decode(code)).cast("I")
+    assert words[3] == original[3] + 1
+    assert len(list(instructions(words))) == len(list(instructions(original))) + 1
+    assert shader_dispatch_mapping(words, payload["entry_point"]) == {entry_id: (3, 7)}
+    with pytest.raises(ValueError, match="already contains"):
+        tag_shader_dispatch(tagged, (9,))
+    with pytest.raises(ValueError, match="different entry point"):
+        shader_dispatch_mapping(words, "renamed")
+
+
+@pytest.mark.parametrize(
+    "shader",
+    [
+        {"shader_code": "AAAA"},
+        {"shader_code": "bad!", "entry_point": "main"},
+        {"shader_code": "AAAA", "entry_point": "main"},
+    ],
+)
+def test_shader_tag_failure_preserves_original_attributes(shader, caplog):
+    attrs = encode_payload({"shader_language": "SPIR-V", **shader})
+    graph = torch.fx.Graph()
+    node = graph.call_function(
+        ops.backend.tosa.CUSTOM.default,
+        ([],),
+        {
+            "operator_name": "example",
+            "domain_name": "com.arm.VulkanCustomShader",
+            "implementation_attrs": attrs,
+        },
+    )
+    node.meta[SOURCE_HANDLES] = (3,)
+    visitor = CustomVisitor(VgfCompileSpec().tosa_spec)
+    with mock.patch.object(ts, "TosaSerializerAttribute") as factory:
+        visitor.define_node(
+            node,
+            mock.Mock(),
+            [SimpleNamespace(special=[])],
+            SimpleNamespace(name="out"),
+        )
+    call = factory.return_value.CustomAttribute.call_args
+    assert call.kwargs["implementation_attrs"] == attrs
+    assert "Keeping untagged shader" in caplog.text
 
 
 class _KeepSinPortable(OperatorSupportBase):
@@ -66,14 +186,17 @@ class _SplitModel(torch.nn.Module):
 def _compiled_ops(binary, *, only_opcodes=None):
     # Derive the oracle from actual TOSA instructions in the final module,
     # independently of the DebugOperation records used by the implementation.
-    import vgfpy as vgf
+    vgf = pytest.importorskip("vgfpy")
 
     buf = memoryview(binary)
     header = vgf.CreateHeaderDecoder(buf, vgf.HeaderSize(), len(buf))
     offset, size = header.GetModuleTableOffset(), header.GetModuleTableSize()
     modules = vgf.CreateModuleTableDecoder(buf[offset : offset + size], size)
     assert modules.size() == 1
-    words = modules.getSPIRVModuleCode(0)
+    return _graph_ops(modules.getSPIRVModuleCode(0), 0, only_opcodes)
+
+
+def _graph_ops(words, segment, only_opcodes):
     tosa_set = None
     by_opcode = {}
     pos = 5
@@ -89,13 +212,11 @@ def _compiled_ops(binary, *, only_opcodes=None):
                 continue
             # Each requested opcode must identify a unique compiled operation.
             assert args[3] not in by_opcode
-            by_opcode[args[3]] = f"vgf/segment/0/spirv/{args[1]}"
+            by_opcode[args[3]] = vgf_debug_key(segment, args[1])
     return by_opcode
 
 
-@pytest.mark.skipif(
-    not find_model_converter_binary(), reason="needs ML SDK Model Converter"
-)
+@common.SkipIfNoModelConverter
 @pytest.mark.parametrize("repeat,enabled", [(False, True), (True, True), (True, False)])
 def test_etrecord_compiled_operation_map(tmp_path, repeat, enabled):
     edge = to_edge_transform_and_lower(
@@ -128,6 +249,8 @@ def test_etrecord_compiled_operation_map(tmp_path, repeat, enabled):
             12: ops.edge.aten.sigmoid.default,
             27: ops.edge.aten.mul.Tensor,
         }
+        unknown = compiled.keys() - targets.keys()
+        assert not unknown, f"Unknown TOSA opcodes: {unknown}"
         expected[handles] = {
             key: tuple(sorted(source[targets[opcode]]))
             for opcode, key in compiled.items()
@@ -156,13 +279,14 @@ def test_etrecord_compiled_operation_map(tmp_path, repeat, enabled):
         assert p.backend_id == "VgfBackend"
         oracle = expected[frozenset(p.source_debug_handles)]
         assert p.delegate_debug_map == (oracle if enabled else {})
+        if enabled:
+            mapped = set().union(*p.delegate_debug_map.values())
+            assert mapped == set(p.source_debug_handles)
 
 
-@pytest.mark.skipif(
-    not find_model_converter_binary(), reason="needs ML SDK Model Converter"
-)
+@common.SkipIfNoModelConverter
 def test_grid_sampler_dispatch_provenance(tmp_path):
-    import vgfpy as vgf
+    vgf = pytest.importorskip("vgfpy")
 
     class Mixed(torch.nn.Module):
         def forward(self, x, grid):
@@ -216,19 +340,21 @@ def test_grid_sampler_dispatch_provenance(tmp_path):
     (partition,) = get_delegate_partition_provenance(parse_etrecord(str(path)))[
         "forward"
     ]
-    compute = {
-        k: v
-        for k, v in partition.delegate_debug_map.items()
-        if k.startswith("vgf/segment/1/")
-    }
-    assert compute == {
-        f"vgf/segment/1/spirv/{entry_id}": (sampler.meta["debug_handle"],)
-    }
+    abs_nodes = list(
+        module.original_module.graph.find_nodes(
+            op="call_function", target=ops.edge.aten.abs.default
+        )
+    )
+    assert len(abs_nodes) == 2
+    expected = {vgf_debug_key(1, entry_id): (sampler.meta["debug_handle"],)}
+    for segment, node in zip((0, 2), abs_nodes, strict=True):
+        words = modules.getSPIRVModuleCode(sequence.getSegmentModuleIndex(segment))
+        abs_key = _graph_ops(words, segment, {31})[31]
+        expected[abs_key] = (node.meta["debug_handle"],)
+    assert partition.delegate_debug_map == expected
 
 
-@pytest.mark.skipif(
-    not find_model_converter_binary(), reason="needs ML SDK Model Converter"
-)
+@common.SkipIfNoModelConverter
 def test_etrecord_conv_mul_source_handles(tmp_path):
     class ConvTimesConstant(torch.nn.Module):
         def __init__(self):

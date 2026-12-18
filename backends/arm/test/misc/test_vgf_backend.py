@@ -14,14 +14,12 @@ import executorch.backends.arm.tosa.dialect  # noqa: F401
 import pytest
 import torch
 import tosa_serializer as ts
-
 from executorch.backends.arm._passes import EnsureUniqueOutputNodesPass, RewriteConvPass
 from executorch.backends.arm._passes.arm_pass_manager import (
     _registered_pass_insertions,
     clear_registered_pass_insertions,
     PassInsertions,
 )
-
 from executorch.backends.arm.operator_support.tosa_supported_operators import (
     CheckResolvedTensorShapes,
 )
@@ -340,6 +338,40 @@ def test_vgf_preprocess_rejects_unsupported_tosa_custom_domain_in_subgraph(
         )
 
     tosa_preprocess.assert_called_once()
+
+
+@pytest.mark.parametrize("use_flag", [False, True])
+@pytest.mark.parametrize(
+    "error",
+    [
+        ImportError("missing vgfpy"),
+        ValueError("bad record"),
+        RuntimeError("decoder"),
+        None,
+    ],
+)
+def test_provenance_failure_keeps_compiled_binary(monkeypatch, caplog, use_flag, error):
+    _set_up_fake_vgf_preprocess(monkeypatch)
+    program = _fake_exported_program_with_tosa_custom("com.arm.VulkanCustomShader")
+    for node in program.graph_module.graph.nodes:
+        if node.op == "call_function":
+            node.meta["debug_handle"] = 1
+    spec = VgfCompileSpec(
+        emit_debug_info=not use_flag,
+        compiler_flags=["--emit-debug-info"] if use_flag else [],
+    )
+    monkeypatch.setattr(
+        vgf_backend.TOSABackend,
+        "_preprocess",
+        mock.Mock(return_value=PreprocessResult(processed_bytes=b"tosa")),
+    )
+    reader = mock.Mock(side_effect=error, return_value={})
+    monkeypatch.setattr(vgf_backend, "read_vgf_debug_handle_map", reader)
+    result = vgf_backend.VgfBackend.preprocess(program, spec._to_list())
+    reader.assert_called_once_with(b"vgf")
+    assert result.processed_bytes == b"vgf"
+    assert result.debug_handle_map is None
+    assert "VGF provenance" in caplog.text
 
 
 def test_compile_tosa_flatbuffer_does_not_emit_debug_info_by_default(

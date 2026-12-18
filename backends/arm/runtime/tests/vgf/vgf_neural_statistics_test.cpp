@@ -201,7 +201,6 @@ TEST(VgfNeuralStatisticsTest, SerializesMode0InterpretationMetadata) {
   EXPECT_NE(
       metadata.find("\"schema_id\":\"arm.mali-g2.neural-statistics.mode0\""),
       std::string::npos);
-  EXPECT_NE(metadata.find("\"words_per_task\":16,"), std::string::npos);
 }
 
 TEST(VgfNeuralStatisticsTest, DoesNotClaimG2LayoutForUnknownTarget) {

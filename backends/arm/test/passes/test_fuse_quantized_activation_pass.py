@@ -191,6 +191,8 @@ def test_fused_activation_handles_survive_qparam_folding_tosa_INT(target, args) 
     }
     linear.meta[SOURCE_HANDLES] = (3,)
     activation.meta[SOURCE_HANDLES] = (7, 11)
+    (quantizer,) = activation.users
+    quantizer.meta[SOURCE_HANDLES] = (13,)
 
     fused = FuseQuantizedActivationPass().call(graph_module)
     folded = FoldAndAnnotateQParamsPass().call(fused.graph_module)
@@ -199,7 +201,7 @@ def test_fused_activation_handles_survive_qparam_folding_tosa_INT(target, args) 
         node for node in folded.graph_module.graph.nodes if node.op == "call_function"
     )
     assert survivor.target == exir_ops.edge.aten.linear.default
-    assert survivor.meta[SOURCE_HANDLES] == (3, 7, 11)
+    assert survivor.meta[SOURCE_HANDLES] == (3, 7, 11, 13)
 
 
 def test_relu_with_tensor_qparams_is_not_fuseable() -> None:
@@ -248,3 +250,34 @@ def test_saturating_hardtanh_fusion_preserves_quantized_values() -> None:
         node.target for node in graph_module.graph.nodes if node.op == "call_function"
     )
     assert counts[exir_ops.edge.aten.hardtanh.default] == 0
+
+
+@pytest.mark.parametrize("keep_shared", [False, True])
+def test_folded_dequantize_origins_follow_only_removed_nodes(keep_shared):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    dq = graph.call_function(
+        exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+        (x, 0.1, 0, -128, 127, torch.int8),
+    )
+    dq.meta[SOURCE_HANDLES] = (1,)
+    first = graph.call_function(exir_ops.edge.aten.abs.default, (dq,))
+    second = graph.call_function(exir_ops.edge.aten.neg.default, (dq,))
+    graph.output((first, second))
+    module = torch.fx.GraphModule({}, graph)
+    first.meta.update({SOURCE_HANDLES: (3,), "input_qparams": {}})
+    second.meta.update({SOURCE_HANDLES: (4,), "input_qparams": {}})
+    fold = FoldAndAnnotateQParamsPass()
+    pending = {}
+    for consumer in (first, second):
+        if consumer is second and keep_shared:
+            break
+        qparams, removed = fold._extract_input_params([dq])
+        assert qparams is not None
+        fold._annotate_input_params(
+            module, consumer, 0, qparams, removed, folded_inputs=pending
+        )
+    graph.lint()
+    assert (dq in graph.nodes) == keep_shared
+    assert first.meta[SOURCE_HANDLES] == ((3,) if keep_shared else (1, 3))
+    assert second.meta[SOURCE_HANDLES] == ((4,) if keep_shared else (1, 4))

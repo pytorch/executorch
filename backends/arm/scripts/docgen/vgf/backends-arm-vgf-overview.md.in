@@ -58,22 +58,28 @@ See [Partitioner API](arm-vgf-partitioner.md) for more information of the Partit
 
 ### Source handles for compiled VGF operations
 
-Export with `VgfCompileSpec(emit_debug_info=True)` and generate an ETRecord.
-After loading it, call `get_delegate_partition_provenance(record)` from
-`executorch.devtools.etrecord`. Each partition's `delegate_debug_map` uses
-keys of the form `vgf/segment/<sequence index>/spirv/<result ID>`. Resolve
-them within that method, delegate instruction and compiled artifact. Each
-value contains the originating Edge debug handles. Several IDs may carry
-the same handle, and a fused operation can carry several handles.
+Generate an ETRecord and enable `VgfCompileSpec(emit_debug_info=True)` or
+pass `--emit-debug-info` in `compiler_flags`. After loading the ETRecord,
+call `get_delegate_partition_provenance(record)` from `executorch.devtools.etrecord`.
+Use the method name and the partition's `instruction_id` to select a delegate.
+Its `delegate_debug_map` maps `vgf/segment/<sequence index>/spirv/<result ID>`
+to the originating Edge debug handles. These static identifiers are local to
+the compiled delegate and may differ from runtime profiling IDs.
 
-The map comes from explicit `NonSemantic.Graph.DebugInfo.1` operation records
-in the final graph module. For an embedded SPIR-V custom compute shader,
-a debug-only OpString identifies the dispatched entry-point function and its
-source handles. Internal shader instructions have no individual Edge mapping.
-Operations without recorded origins and external or source-text shader
-implementations have no source entry. The VGF SDK Python
-decoder (`vgfpy`) is included in the VGF extra. Intermediate file dumping
-is optional.
+The zero-based sequence index distinguishes segments that reuse SPIR-V IDs.
+A graph ID identifies an operation result. Model Converter 0.11.0, pinned
+by the VGF extra, must copy the versioned TOSA location JSON into the
+`NonSemantic.Graph.DebugInfo.1` DebugOperation name. For an embedded SPIR-V
+compute shader, a debug-only OpString records the entry-point function ID.
+The mapping covers the dispatch as a whole. A fused operation may have
+several handles, and several operations can share a handle.
+
+Provenance is best effort. Compiler-generated helpers without known origins,
+external shaders and source-text shaders may have no entry. If tagging fails,
+export keeps the original shader. A missing `vgfpy` decoder or unreadable
+debug records can leave the map empty. Export logs a warning and keeps the
+compiled binary. Reading the map requires no intermediate files, so you can
+omit `dump_intermediate_artifacts_to()`.
 
 ## Quantization
 

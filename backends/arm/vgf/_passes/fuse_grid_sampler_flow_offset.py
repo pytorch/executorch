@@ -582,6 +582,25 @@ def _get_quantized_sampler_io(
     return image, quantizers
 
 
+def _removed_sampler_nodes(sampler: Node, image: Node, flow: Node) -> set[Node]:
+    """Follow only inputs that become dead when the sampler is erased."""
+    removed = {sampler}
+    pending = list(sampler.all_input_nodes)
+    while pending:
+        current = pending.pop()
+        if (
+            current in removed
+            or current in (image, flow)
+            or current.op != "call_function"
+        ):
+            continue
+        # Reconsider a shared input when its last matched user joins the set.
+        if all(user in removed for user in current.users) and not current.is_impure():
+            removed.add(current)
+            pending.extend(current.all_input_nodes)
+    return removed
+
+
 class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
     """Fuse ``grid_sample(canonical_grid + flow)`` into one custom shader."""
 
@@ -690,6 +709,7 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
                 args=(custom_input, list(NHWC_ORDER)),
             )
             nhwc_input.meta = dict(custom_input.meta)
+            nhwc_input.meta.pop(SOURCE_HANDLES, None)
             _set_fake_tensor_meta(
                 nhwc_input,
                 exir_ops.edge.aten.permute_copy.default(
@@ -706,18 +726,11 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
                 },
             )
             custom_node.meta = dict(node.meta)
-            # The matched shader replaces exactly the slice between its original
-            # quantized inputs and the sampler's output quantizers.
-            if SOURCE_HANDLES in node.meta:
-                boundary = {input_tensor, flow}
-                contributors = set()
-                pending = list(output_quantizers) + [node]
-                while pending:
-                    current = pending.pop()
-                    if current not in contributors and current not in boundary:
-                        contributors.add(current)
-                        pending.extend(current.all_input_nodes)
-                merge_source_handles(custom_node, *contributors)
+            merge_source_handles(
+                custom_node,
+                *output_quantizers,
+                *_removed_sampler_nodes(node, input_tensor, flow),
+            )
             if "input_qparams" in custom_node.meta:
                 custom_node.meta["input_qparams"] = {
                     0: custom_node.meta["input_qparams"][0]
@@ -728,6 +741,7 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
             custom_output = torch.empty_like(nhwc_input.meta["val"])
             _set_fake_tensor_meta(custom_node, [custom_output])
             getitem.meta = dict(node.meta)
+            getitem.meta.pop(SOURCE_HANDLES, None)
             _set_fake_tensor_meta(getitem, custom_output)
         with graph.inserting_after(getitem):
             output = graph.call_function(
@@ -735,6 +749,7 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
                 args=(getitem, list(NHWC_INVERSE_ORDER)),
             )
             output.meta = dict(node.meta)
+            output.meta.pop(SOURCE_HANDLES, None)
             _set_fake_tensor_meta(
                 output,
                 exir_ops.edge.aten.permute_copy.default(

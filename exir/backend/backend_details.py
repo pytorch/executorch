@@ -7,12 +7,10 @@
 import copy
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from executorch.exir._serialize._named_data_store import NamedDataStoreOutput
 from executorch.exir._warnings import experimental
-
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from torch.export.exported_program import ExportedProgram
 
@@ -55,8 +53,14 @@ class DelegateScratchSpec:
 @dataclass
 class PreprocessResult:
     processed_bytes: bytes = bytes()
+    # Keep single-handle dictionaries assignable (dict is invariant in its values).
     debug_handle_map: Optional[
-        Union[Mapping[int, Tuple[int, ...]], Mapping[str, Tuple[int, ...]]]
+        Union[
+            Dict[int, Tuple[int]],
+            Dict[str, Tuple[int]],
+            Dict[int, Tuple[int, ...]],
+            Dict[str, Tuple[int, ...]],
+        ]
     ] = None
     # Data Store output created from NamedDataStore.
 
@@ -83,13 +87,6 @@ class PreprocessResult:
     # scratch_specs is not empty, because the runtime keeps scratch on the
     # delegate and each call has its own.
     share_handle_across_calls: bool = False
-
-    def __post_init__(self) -> None:
-        # ETRecord serializes delegate maps as JSON objects.
-        if self.debug_handle_map is not None and not isinstance(
-            self.debug_handle_map, dict
-        ):
-            self.debug_handle_map = dict(self.debug_handle_map)
 
 
 """
@@ -158,7 +155,8 @@ class BackendDetails(ABC):
                 program in the backend.
                 debug_handle_map: An optional map from integer or string identifiers in
                 the compiled graph to tuples of source debug handles. A fused operation
-                can have multiple source handles.
+                can have multiple source handles. Static string identifiers need
+                not match delegate debug IDs emitted by the runtime.
         """
         # Users should return a compiled blob - a binary that can run the desired
         # program in the backend.

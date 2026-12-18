@@ -16,6 +16,7 @@ from executorch.backends.transforms.dim_maps import (
     ViewMap,
 )
 from executorch.backends.transforms.permute_view_meta import refresh_permute_view_meta
+from executorch.exir.debug_handle_utils import merge_source_handles
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.export.exported_program import ExportedProgram
@@ -259,6 +260,7 @@ class FuseIdenticalInputTransformsPass(ExportPass):
                 kwargs=dict(transform.kwargs),
             )
         new_node.meta = self._new_transform_meta(node, transform)
+        merge_source_handles(new_node, *transforms)
         refresh_permute_view_meta(new_node)
 
         for user in list(node.users):

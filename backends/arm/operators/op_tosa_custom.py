@@ -4,11 +4,11 @@
 # LICENSE file in the root directory of this source tree.
 
 import json
+import logging
 from typing import Any, List
 
 import torch
 import tosa_serializer as ts
-
 from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.common.spirv_debug import tag_shader_dispatch
 from executorch.backends.arm.operators.node_visitor import (
@@ -16,6 +16,8 @@ from executorch.backends.arm.operators.node_visitor import (
     register_node_visitor,
 )
 from executorch.backends.arm.tosa.mapping import TosaArg
+
+logger = logging.getLogger(__name__)
 
 _VULKAN_CUSTOM_SHADER_DOMAIN = "com.arm.VulkanCustomShader"
 
@@ -163,7 +165,10 @@ class CustomVisitor(NodeVisitor):
         if domain_name == _VULKAN_CUSTOM_SHADER_DOMAIN and node.meta.get(
             SOURCE_HANDLES
         ):
-            impl_list = tag_shader_dispatch(impl_list, node.meta[SOURCE_HANDLES])
+            try:
+                impl_list = tag_shader_dispatch(impl_list, node.meta[SOURCE_HANDLES])
+            except (ImportError, ValueError) as exc:
+                logger.warning("Keeping untagged shader %s: %s", operator_name, exc)
 
         attr = ts.TosaSerializerAttribute()
         attr.CustomAttribute(

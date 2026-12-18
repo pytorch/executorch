@@ -33,7 +33,7 @@ def test_reverse_visitor_emits_tosa_reverse() -> None:
     tosa_graph = CapturingTosaGraph()
 
     visitor.define_node(
-        cast(Node, SimpleNamespace(kwargs={"axis": 1})),
+        cast(Node, SimpleNamespace(meta={}, kwargs={"axis": 1})),
         tosa_graph,
         [cast(TosaArg, _tensor_arg("input", ts.DType.FP32))],
         cast(TosaArg, _tensor_arg("output", ts.DType.FP32)),
@@ -52,7 +52,7 @@ def test_reverse_visitor_rejects_bfloat16_without_extension() -> None:
 
     with pytest.raises(ValueError):
         visitor.define_node(
-            cast(Node, SimpleNamespace(kwargs={"axis": 0})),
+            cast(Node, SimpleNamespace(meta={}, kwargs={"axis": 0})),
             tosa_graph,
             [cast(TosaArg, _tensor_arg("input", ts.DType.BF16))],
             cast(TosaArg, _tensor_arg("output", ts.DType.BF16)),

@@ -128,7 +128,7 @@ ExecuTorch keeps `debug_database`, `statistics_info`, and
 `statistics_mode`, `target`, and `counter_layout` fields next to those blobs so
 offline tooling does not have to infer the mode from counter-value patterns.
 
-The registered counter layout currently covers Arm Mali-G2 targets, with 16 words per task in mode 0 and 64 in mode 1. For an
+The registered counter layout currently covers Arm Mali-G2 targets. For an
 unrecognized target, `counter_layout.available` is false rather than claiming
 that the G2 schema applies. Inspector continues to accept legacy schema-v1
 ETDumps, but v1 records do not contain enough information to identify the mode

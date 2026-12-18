@@ -168,10 +168,10 @@ def _fuse_pair(first: Node, second: Node) -> bool:
     if new_min is not None and new_max is not None and new_min > new_max:
         return False
 
+    merge_source_handles(second, first)
     # Rewire the survivor to read first's input, writing a canonical
     # (input, min, max) layout and dropping any stale min/max spelled as kwargs
     # on the original clamp.
-    merge_source_handles(second, first)
     second.args = (first_input, new_min, new_max)
     if second.kwargs:
         second.kwargs = {

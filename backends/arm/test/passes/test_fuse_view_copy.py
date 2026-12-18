@@ -6,12 +6,12 @@
 
 import torch
 from executorch.backends.arm._passes import CanonicalizeViewCopyPermutePass
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.transforms.fuse_view_copy import FuseViewCopyTransform
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
-
 
 _VIEW = exir_ops.edge.aten.view_copy.default
 _PERMUTE = exir_ops.edge.aten.permute_copy.default
@@ -135,3 +135,21 @@ def test_canonicalize_fuses_view_introduced_from_permute_tosa_FP():
         ],
     )
     pipeline.run()
+
+
+def test_fused_views_keep_origins_across_unary_ops() -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    first = graph.call_function(_VIEW, (x, [2, 3]))
+    unary = graph.call_function(exir_ops.edge.aten.abs.default, (first,))
+    last = graph.call_function(_VIEW, (unary, [3, 2]))
+    graph.output(last)
+    first.meta[SOURCE_HANDLES] = (2,)
+    unary.meta[SOURCE_HANDLES] = (4,)
+    last.meta[SOURCE_HANDLES] = (6,)
+    _, modified = FuseViewCopyTransform()._merge_view_copy_chains(graph)
+    graph.lint()
+    assert modified
+    assert first.meta[SOURCE_HANDLES] == (2, 6)
+    assert unary.meta[SOURCE_HANDLES] == (4,)
+    assert last not in graph.nodes

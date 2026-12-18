@@ -83,7 +83,7 @@ class FuseQuantizedActivationPass(ArmPass):
 
             quant_node = next(iter(node.users))
             FuseQuantizedActivationPass._set_quant_qmin_to_zp(quant_node)
-            # Output quantizer folding keeps the producer and erases the quantizer.
+            # Later Q/DQ folding keeps the producer, so attach the activation there.
             merge_source_handles(input_node, node)
             node.replace_all_uses_with(input_node)
             graph_module.graph.erase_node(node)
