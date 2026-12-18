@@ -73,9 +73,7 @@ def test_mobilenet_v3_mse_cpu_vs_npu(
     model_verifier = BaseGraphVerifier(
         1,
         [
-            NonDelegatedNode("aten_add_tensor", 13),
-            NonDelegatedNode("aten_div_tensor", 9),
-            NonDelegatedNode("aten_clamp_default", 18),
+            NonDelegatedNode("aten_add_tensor", 4),
         ],
     )
     train_fn = (
