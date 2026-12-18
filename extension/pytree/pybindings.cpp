@@ -8,8 +8,10 @@
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <cassert>
 #include <memory>
 #include <stack>
+#include <type_traits>
 
 #include "executorch/extension/pytree/pytree.h"
 
@@ -186,15 +188,16 @@ class PyTree {
     }
   }
 
-  template <typename T>
-  py::object unflatten_internal(const PyTreeSpec& spec, T&& leaves_it) const {
+  template <typename NextLeaf>
+  py::object unflatten_internal(const PyTreeSpec& spec, NextLeaf& next_leaf)
+      const {
     switch (spec.kind()) {
       case Kind::NamedTuple:
       case Kind::Tuple: {
         const size_t size = spec.size();
         py::tuple tuple(size);
         for (size_t i = 0; i < size; ++i) {
-          tuple[i] = unflatten_internal(spec[i], leaves_it);
+          tuple[i] = unflatten_internal(spec[i], next_leaf);
         }
         return std::move(tuple);
       }
@@ -202,7 +205,7 @@ class PyTree {
         const size_t size = spec.size();
         py::list list(size);
         for (size_t i = 0; i < size; ++i) {
-          list[i] = unflatten_internal(spec[i], leaves_it);
+          list[i] = unflatten_internal(spec[i], next_leaf);
         }
         return std::move(list);
       }
@@ -212,7 +215,7 @@ class PyTree {
         const size_t size = spec.size();
         py::list list(size);
         for (size_t i = 0; i < size; ++i) {
-          list[i] = unflatten_internal(spec[i], leaves_it);
+          list[i] = unflatten_internal(spec[i], next_leaf);
         }
         py::object o = reg->unflatten(list, spec.handle->custom_type_context);
         return o;
@@ -235,15 +238,18 @@ class PyTree {
                     " in pytree dict; must be int or string");
             }
           }();
-          dict[py_key] = unflatten_internal(spec[i], leaves_it);
+          dict[py_key] = unflatten_internal(spec[i], next_leaf);
         }
         return std::move(dict);
       }
       case Kind::Leaf: {
-        py::object o =
-            py::reinterpret_borrow<py::object>(*std::forward<T>(leaves_it));
-        leaves_it++;
-        return o;
+        auto leaf = next_leaf();
+        if (!leaf) {
+          throw py::value_error(
+              "too few leaves for TreeSpec (expected " +
+              std::to_string(leaves_num()) + ")");
+        }
+        return leaf;
       }
       case Kind::None: {
         return py::none();
@@ -284,7 +290,31 @@ class PyTree {
 
   template <typename T>
   py::object tree_unflatten(T leaves) const {
-    return unflatten_internal(spec_, leaves.begin());
+    auto it = leaves.begin();
+    auto next_leaf = [&]() -> py::object {
+      if constexpr (std::is_same_v<T, py::iterable>) {
+        // Comparing a py::iterator to its sentinel can fetch again after
+        // StopIteration. Pull once per leaf and once to check for leftovers.
+        auto leaf = py::reinterpret_steal<py::object>(PyIter_Next(it.ptr()));
+        if (!leaf && PyErr_Occurred()) {
+          throw py::error_already_set();
+        }
+        return leaf;
+      } else {
+        // tree_map passes a vector of handles.
+        if (it == leaves.end()) {
+          return {};
+        }
+        return py::reinterpret_borrow<py::object>(*it++);
+      }
+    };
+    auto result = unflatten_internal(spec_, next_leaf);
+    if (next_leaf()) {
+      throw py::value_error(
+          "too many leaves for TreeSpec (expected " +
+          std::to_string(leaves_num()) + ")");
+    }
+    return result;
   }
 
   bool operator==(const PyTree& rhs) {
