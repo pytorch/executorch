@@ -1592,3 +1592,118 @@ def test_changed_model_context_cannot_restore_old_generated_tokens(
         ) == (not changed)
 
     asyncio.run(scenario())
+
+
+def _muse_stop_message(stream, parser, answer, stop, reasoning="Think."):
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
+    raw = (
+        f" to=self<|message|>{reasoning}<|eom|>"
+        f"<|start|>assistant to=user<|message|>{answer}<|eot|>"
+    )
+    serving = serve.MuseGlimmerServingChat(
+        _FakeRuntime([{"text": raw}]),
+        _StubTemplate(),
+        "test-model",
+        reasoning_extractor=serve._extract_muse_glimmer_reasoning,
+        content_filter_specials=serve._MUSE_GLIMMER_HEADER_SPECIALS,
+        streaming_parser_factory=MuseGlimmerStreamParser if parser else None,
+    )
+    return asyncio.run(
+        _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[ChatMessage(role="user", content="Answer.")],
+                stream=stream,
+                stop=[stop],
+                chat_template_kwargs={"return_reasoning": True},
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize("stream,parser", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "answer,stop",
+    [
+        ("Answer: 42\n\nQuestion: next?\n\nAnswer: 7", "\n\n"),
+        ("Answer: 42\nMore", "\n"),
+    ],
+)
+def test_request_stop_cuts_the_answer_where_it_lies(stream, parser, answer, stop):
+    # The visible body is stripped and bodies are joined with blank lines, so
+    # only a stop's raw position tells whether it lies in the answer.
+    message = _muse_stop_message(stream, parser, answer, stop)
+    assert message.get("content", "").strip() == "Answer: 42"
+
+
+def test_request_stop_splits_the_turn_once_however_many_matches(monkeypatch):
+    calls = []
+    recipient_bodies = serve.recipient_bodies
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return recipient_bodies(*args, **kwargs)
+
+    monkeypatch.setattr(serve, "recipient_bodies", counted)
+    reasoning = "step\n" * 2000
+    message = _muse_stop_message(False, False, "Answer: 42\nMore", "\n", reasoning)
+    assert message.get("content", "").strip() == "Answer: 42"
+    # Splitting once per newline in the reasoning would take thousands.
+    assert len(calls) < 20
+
+
+@pytest.mark.parametrize("stream,parser", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "answer,content",
+    [
+        ("1, 2, 3, 4, 5, 6, 8, 9, 10", "1, 2, 3, 4, 5, 6, 8, 9, 10"),
+        ("1, 2, 3, 4, 5, 6, 7, 8, 9, 10", "1, 2, 3, 4, 5, 6,"),
+    ],
+)
+def test_request_stop_matches_only_the_visible_answer(stream, parser, answer, content):
+    from executorch.examples.models.muse_glimmer.serving.stream_parser import (
+        MuseGlimmerStreamParser,
+    )
+
+    reasoning = "Count: 1, 2, 3, 4, 5, 6, 7, 8."
+    raw = (
+        f" to=self<|message|>{reasoning}<|eom|>"
+        f"<|start|>assistant to=user<|message|>{answer}<|eot|>"
+    )
+
+    class Runtime(_FakeRuntime):
+        async def generate_stream(
+            self, session_id, prompt, options, stats=None, *, observer=None
+        ):
+            self.worker_stops = list(options.stop)
+            async for token in super().generate_stream(
+                session_id, prompt, options, stats
+            ):
+                yield token
+
+    runtime = Runtime([{"text": raw}])
+    serving = serve.MuseGlimmerServingChat(
+        runtime,
+        _StubTemplate(),
+        "test-model",
+        reasoning_extractor=serve._extract_muse_glimmer_reasoning,
+        content_filter_specials=serve._MUSE_GLIMMER_HEADER_SPECIALS,
+        streaming_parser_factory=MuseGlimmerStreamParser if parser else None,
+    )
+    message = asyncio.run(
+        _create_message(
+            serving,
+            ChatCompletionRequest(
+                messages=[ChatMessage(role="user", content="Count to ten.")],
+                stream=stream,
+                stop=["7"],
+                chat_template_kwargs={"return_reasoning": True},
+            ),
+        )
+    )
+    assert message["reasoning_content"] == reasoning
+    assert message.get("content", "").strip() == content
+    assert "7" not in runtime.worker_stops

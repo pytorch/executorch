@@ -6209,6 +6209,12 @@ _REDUCTION_CONFIGS_5 = [
     {"shape": (2, 3, 4), "dim": 1, "keepdim": False, "dtype": torch.float32},
 ]
 
+_MEAN_CONFIGS = _REDUCTION_CONFIGS_6 + [
+    {"shape": (8, 4, 1, 32), "dim": -2, "keepdim": False, "dtype": torch.bfloat16},
+    {"shape": (8, 4, 1, 32), "dim": 2, "keepdim": True, "dtype": torch.float16},
+    {"shape": (8, 4, 4, 32), "dim": 2, "keepdim": False, "dtype": torch.bfloat16},
+]
+
 _PROD_CONFIGS = [
     {"shape": (8,), "dim": 0, "keepdim": False, "dtype": torch.float32},
     {"shape": (4, 4), "dim": -1, "keepdim": False, "dtype": torch.float32},
@@ -6228,7 +6234,7 @@ _LOGSUMEXP_CONFIGS = [
 # fmt: off
 _REDUCTION_OP_TESTS = [
     {"op_name": "sum",       "op_fn": torch.sum,       "configs": _REDUCTION_CONFIGS_6},
-    {"op_name": "mean",      "op_fn": torch.mean,      "configs": _REDUCTION_CONFIGS_6},
+    {"op_name": "mean",      "op_fn": torch.mean,      "configs": _MEAN_CONFIGS},
     {"op_name": "amax",      "op_fn": torch.amax,      "configs": _REDUCTION_CONFIGS_6},
     {"op_name": "amin",      "op_fn": torch.amin,      "configs": _REDUCTION_CONFIGS_6},
     {"op_name": "argmax",    "op_fn": torch.argmax,    "configs": _REDUCTION_CONFIGS_6},

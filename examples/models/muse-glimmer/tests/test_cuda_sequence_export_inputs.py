@@ -23,6 +23,9 @@ from executorch.examples.models.muse_glimmer.export.export_solo import (
 )
 from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
 from executorch.examples.models.muse_glimmer.tests.test_pipeline import TINY_CONFIG
+from executorch.examples.models.muse_glimmer.vision.precompute import (
+    MuseGlimmerVisionConfig,
+)
 from executorch.extension.llm.batching.sampler import NUM_PARAMS
 from executorch.extension.llm.cache.reference_cache import (
     CacheConfig,
@@ -79,6 +82,9 @@ class SequenceExportInputsTest(unittest.TestCase):
             raise CapturedPrograms
 
         stub = torch.export.export(torch.nn.Identity(), (torch.ones(2, 2),))
+        vision = torch.nn.Identity()
+        # The export reads the encoder's position grid convention.
+        vision.config = MuseGlimmerVisionConfig()
         with (
             tempfile.TemporaryDirectory() as out,
             patch("executorch.exir.to_edge_transform_and_lower", side_effect=capture),
@@ -94,7 +100,7 @@ class SequenceExportInputsTest(unittest.TestCase):
                 forward_sizes=(1, 2, 4, 8),
                 kv_layout="sequence",
                 max_kv_seqs=4,
-                vision_model=torch.nn.Identity(),
+                vision_model=vision,
                 pos_embed_table=torch.ones(4, 32),
                 max_vision_patches=4,
             )

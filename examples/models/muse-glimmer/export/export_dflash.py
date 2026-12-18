@@ -384,6 +384,8 @@ def export_dflash(
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
     nvfp4_attn_act: str | None = None,
+    vision_pos_emb_ij: bool = False,
+    vision_video: bool = False,
 ) -> None:
     """Export DFlash target + draft to one CUDA or MLX .pte.
 
@@ -411,6 +413,12 @@ def export_dflash(
     if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
         raise ValueError("helion_attention requires the CUDA off-graph KV cache")
     check_nvfp4_attn_act(backend, nvfp4_attn_act)
+    if vision_video:
+        if not mmproj:
+            raise ValueError("vision_video requires an mmproj")
+        common.validate_video_vision_export(
+            backend, use_offgraph_kv_cache, max_vision_patches
+        )
     load_draft, draft_path, check_draft_config = _draft_loader(
         draft_gguf, draft_mlx, draft_modelopt, backend, use_offgraph_kv_cache
     )
@@ -479,8 +487,16 @@ def export_dflash(
         print("=" * 60)
         print("Loading vision encoder...")
         print("=" * 60)
+        from executorch.examples.models.muse_glimmer.vision.precompute import (
+            MuseGlimmerVisionConfig,
+        )
+
         vision_model, pos_embed_table, _ = load_mmproj_vision_model(
             mmproj,
+            config=MuseGlimmerVisionConfig(
+                pos_emb_ij=vision_pos_emb_ij or vision_video,
+                enable_video=vision_video,
+            ),
             backend=backend,
             activation_dtype=activation_dtype,
         )
@@ -732,6 +748,7 @@ def _dflash_constant_methods(
     exported_block_size: int,
     has_vision: bool,
     max_vision_patches: int,
+    vision_pos_emb_ij: bool = False,
 ) -> dict[str, object]:
     """Constant methods baked into the .pte and read back by the runners.
 
@@ -763,6 +780,9 @@ def _dflash_constant_methods(
     if has_vision:
         constant_methods["get_vision_hidden_size"] = target_config.dim
         constant_methods["get_max_vision_patches"] = int(max_vision_patches)
+        # Absent means the legacy xy position grid, so older exports keep it.
+        if vision_pos_emb_ij:
+            constant_methods["get_vision_pos_emb_ij"] = True
     return constant_methods
 
 
@@ -853,8 +873,8 @@ def _export_dflash_mlx(
 
     # The draft always needs matching activation and weight-scale dtypes.
     # Retain checkpoint metadata, FP32 norm gains and FP32 runtime constants
-    # on a TorchAO target, as in the solo exporter.
-    if torchao_target:
+    # on a TorchAO target or one with FP32 norm gains, as in the solo exporter.
+    if torchao_target or target_config.fp32_norm_gains:
         draft_model.to(activation_dtype)
     else:
         combined.to(activation_dtype)
@@ -903,6 +923,7 @@ def _export_dflash_mlx(
         )
 
     vision_ep = None
+    vision_pos_emb_ij = vision_model is not None and vision_model.config.pos_emb_ij
     if vision_model is not None:
         print("=" * 60)
         vision_ep = common.export_vision_encoder(
@@ -1004,6 +1025,7 @@ def _export_dflash_mlx(
         exported_block_size=exported_block_size,
         has_vision=vision_ep is not None,
         max_vision_patches=max_vision_patches,
+        vision_pos_emb_ij=vision_pos_emb_ij,
     )
 
     if use_offgraph_kv_cache:
@@ -1022,6 +1044,7 @@ def _export_dflash_mlx(
                 has_vision=vision_ep is not None,
                 max_vision_patches=max_vision_patches,
                 use_offgraph_kv_cache=True,
+                vision_pos_emb_ij=vision_pos_emb_ij,
             )
         )
         draft_geometry = write_cache_geometry(
@@ -1045,7 +1068,9 @@ def _export_dflash_mlx(
     et_prog = to_edge_transform_and_lower(
         methods,
         transform_passes=get_default_passes(
-            allow_lossy_rms_norm_weight_casts=not torchao_target
+            allow_lossy_rms_norm_weight_casts=not (
+                torchao_target or target_config.fp32_norm_gains
+            )
         ),
         partitioner=partitioner,
         compile_config=EdgeCompileConfig(
@@ -1123,6 +1148,7 @@ def _export_dflash_cuda(
 
     max_prefill = 512
     has_vision = vision_model is not None
+    vision_pos_emb_ij = has_vision and vision_model.config.pos_emb_ij
 
     print("Applying target CUDA source transforms (with hidden tapping)...")
     cuda_source_transformations(target_model)
@@ -1332,6 +1358,7 @@ def _export_dflash_cuda(
         exported_block_size=exported_block_size,
         has_vision=has_vision,
         max_vision_patches=max_vision_patches,
+        vision_pos_emb_ij=vision_pos_emb_ij,
     )
     constant_methods.update(
         {
@@ -1403,8 +1430,9 @@ def main() -> None:
     target_src.add_argument(
         "--target-torchao",
         metavar="DIR",
-        help="8da4w or NVFP4 target directory written by _quantize_ptq.py (model.pt "
-        "and params.json). Requires BF16 activations and --use-offgraph-kv-cache; "
+        help="8da4w or NVFP4 target directory written by _quantize_ptq.py, or by "
+        "loaders/convert_hf_checkpoint.py from the official INT4 checkpoint "
+        "(model.pt and params.json). Requires BF16 activations and --use-offgraph-kv-cache; "
         "NVFP4 also requires --backend cuda and --kv-layout sequence.",
     )
     draft_src = parser.add_mutually_exclusive_group(required=True)
@@ -1451,6 +1479,17 @@ def main() -> None:
         help="Optional Muse Glimmer vision mmproj GGUF; adds vision_encoder "
         "(NVFP4 targets need --backend cuda --use-offgraph-kv-cache "
         "--kv-layout sequence).",
+    )
+    parser.add_argument(
+        "--vision-video",
+        action="store_true",
+        help="Share vision_encoder across images and Glimmer 1.5 video (off-graph MLX or CUDA).",
+    )
+    parser.add_argument(
+        "--vision-pos-emb-ij",
+        action="store_true",
+        help="The mmproj encoder samples its position grid with ij coordinates "
+        "(Muse Glimmer 1.5); the default is the 1.0 xy grid.",
     )
     parser.add_argument(
         "--max-vision-patches",
@@ -1556,6 +1595,8 @@ def main() -> None:
         activation_dtype=activation_dtype,
         backend=args.backend,
         mmproj=args.mmproj,
+        vision_pos_emb_ij=args.vision_pos_emb_ij,
+        vision_video=args.vision_video,
         max_vision_patches=args.max_vision_patches,
         use_offgraph_kv_cache=args.use_offgraph_kv_cache,
         max_step_tokens=args.max_step_tokens,
