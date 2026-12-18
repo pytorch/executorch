@@ -2043,11 +2043,14 @@ print("lines through Python:", stream.text().count(expected))
         method = self.load_prog_fn(exported_program.buffer).load_method("forward")
         # Distinct values, so reading the transposed data in the exported
         # layout would permute them.
-        values = np.arange(4, dtype=np.float32).reshape(2, 2).T
+        values = torch.arange(4, dtype=torch.float32).reshape(2, 2).T
+        expected = values * 2
         for executor in (module, method):
             with self.subTest(executor=type(executor)):
-                output = executor(DLPackOnly(values))[0]
-                torch.testing.assert_close(output, torch.from_numpy(values * 2))
+                output = executor(DLPackOnly(values.numpy()))[0]
+                torch.testing.assert_close(output, expected)
+                read_only = values.__dlpack__(max_version=(1, 0), read_only=True)
+                torch.testing.assert_close(executor(read_only)[0], expected)
 
     def test_borrowed_result_feedback_has_bounded_ownership(self):
         if self.kernel_mode != "portable":
@@ -2588,13 +2591,18 @@ print("float8 results round trip through DLPack")
         )
         program = self.load_prog_fn(exported_program.buffer)
         method = program.load_method("forward")
-        array = inputs[0].numpy()
-        method.set_inputs(memoryview(array).toreadonly())
-        array.fill(3)
-
-        method.execute()
-
-        self.assertTrue(torch.equal(method.get_outputs()[0], torch.full((2, 2), 2.0)))
+        value = inputs[0]
+        expected = torch.full_like(value, 2)
+        sources = [memoryview(value.numpy()).toreadonly()]
+        if self.kernel_mode == "portable":
+            sources.append(value.__dlpack__(max_version=(1, 0), read_only=True))
+        for source in sources:
+            with self.subTest(source=type(source)):
+                value.fill_(1)
+                method.set_inputs(source)
+                value.fill_(3)
+                method.execute()
+                torch.testing.assert_close(method.get_outputs()[0], expected)
 
     def test_numpy_input_in_another_layout_is_converted(self):
         model = ModuleChannelsLast()
