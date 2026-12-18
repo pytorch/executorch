@@ -21,9 +21,10 @@ class PropagateMXFPCastsPass(ArmPass):
     complete blocks along the final axis and the shapes are static. The
     operation then rearranges or copies the existing payloads and scales.
 
-    For example, a nearest resize followed by an MXFP CAST becomes an MXFP CAST
-    followed by a composite nearest resize. Floating-point users keep using the
-    original resize, and casts to different MXFP formats stay separate.
+    Stop at a shrinking slice or nearest resize when its input has a single
+    user. For shared inputs, propagating further lets overlapping slices reuse
+    one conversion. Floating-point users keep the original operations, and casts
+    to different MXFP formats stay separate.
 
     """
 
@@ -72,6 +73,12 @@ class PropagateMXFPCastsPass(ArmPass):
                 or operand_value.shape[-1] % block_size
             ):
                 return False
+        if (
+            node.target in (tosa.SLICE.default, tosa.RESIZE.default)
+            and len(inputs[0].users) == 1
+            and value.numel() < inputs[0].meta["val"].numel()
+        ):
+            return False
         if node.target == tosa.TRANSPOSE.default:
             return node.args[1][-1] == value.ndim - 1
         if node.target == tosa.SLICE.default:

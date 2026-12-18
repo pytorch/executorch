@@ -21,6 +21,28 @@ class ArgmaxToInt32(torch.nn.Module):
         return tensor.argmax(dim=1).to(torch.int32)
 
 
+@pytest.mark.parametrize("profile", ["TOSA-1.0+FP", "TOSA-1.1+FP+bf16"])
+def test_integer_helper_cast_keeps_legacy_lowering(profile):
+    class IntegerCast(torch.nn.Module):
+        def forward(self, tensor):
+            return tensor.to(torch.int32)
+
+    program = to_edge(
+        torch.export.export(IntegerCast(), (torch.ones(2, 3, dtype=torch.int16),))
+    ).exported_program()
+    with TosaLoweringContext(TosaSpecification.create_from_string(profile)):
+        result = ExirToTosaPass(program)(program.graph_module)
+    assert result is not None
+    assert any(
+        node.target == exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+        for node in result.graph_module.graph.nodes
+    )
+    assert not any(
+        node.target == exir_ops.backend.tosa.CAST.default
+        for node in result.graph_module.graph.nodes
+    )
+
+
 class CastToInt32(torch.nn.Module):
     def forward(self, tensor):
         return tensor.to(torch.int32)
@@ -50,7 +72,7 @@ class PointwiseOperands(torch.nn.Module):
         (CastChain(), 2, torch.float32),
     ],
 )
-def test_lowering_preserves_remaining_dimension_order_copies(
+def test_lowering_converts_remaining_dimension_order_copies_to_casts(
     module, expected_casts, expected_dtype
 ):
     inputs = (torch.randn(2, 3),)
@@ -62,13 +84,13 @@ def test_lowering_preserves_remaining_dimension_order_copies(
     assert result is not None
     assert (
         sum(
-            node.target == exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+            node.target == exir_ops.backend.tosa.CAST.default
             for node in result.graph_module.graph.nodes
         )
         == expected_casts
     )
     assert not any(
-        node.target == exir_ops.backend.tosa.CAST.default
+        node.target == exir_ops.edge.dim_order_ops._to_dim_order_copy.default
         for node in result.graph_module.graph.nodes
     )
     output = result.graph_module.graph.output_node().args[0][0]

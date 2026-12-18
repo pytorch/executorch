@@ -6,7 +6,7 @@
 import pytest
 import torch
 from executorch.backends.arm._passes.arm_pass_manager import ArmPassManager
-from executorch.backends.arm.ao_ext import MXFPOpConfig, to_mxfp
+from executorch.backends.arm.ao_ext import Matmul, MXFPOpConfig, to_mxfp
 from executorch.backends.arm.ao_ext.mxfp import mxfp_dtype_to_str, MXFPDType
 from executorch.backends.arm.ao_ext.ops import MXFPLinearOp
 from executorch.backends.arm.ao_ext.ops.mxfp_linear_op import MXFPMatmulOp
@@ -21,6 +21,7 @@ from executorch.exir.delegate import executorch_call_delegate
 from executorch.exir.dialects._ops import ops as exir_ops
 
 from torch.export import export
+from torchao.prototype.mx_formats.config import ScaleCalculationMode
 from torchao.prototype.mx_formats.mx_tensor import DTYPE_FP6_E2M3, DTYPE_FP6_E3M2
 
 MXFP_DTYPES = {
@@ -264,6 +265,11 @@ class _LayoutBeforeMXFP(torch.nn.Module):
             x = x.transpose(0, 1)
         elif self.operation == "slice":
             x = x[..., 32:96]
+        elif self.operation == "overlapping-slices":
+            return self.linear(x[:, :64]), self.linear(x[:, 32:96])
+        elif self.operation == "chain":
+            x = x[..., 32:64]
+            x = torch.cat([x, x], dim=-1).reshape(-1, 64)
         elif self.operation == "misaligned-slice":
             x = x[..., 16:80]
         elif self.operation == "partial-concat":
@@ -285,7 +291,9 @@ class _LayoutBeforeMXFP(torch.nn.Module):
     [
         ("reshape", (2, 3, 64), "RESHAPE"),
         ("transpose", (2, 3, 64), "TRANSPOSE"),
-        ("slice", (2, 128), "SLICE"),
+        ("slice", (2, 128), None),
+        ("overlapping-slices", (2, 96), "SLICE"),
+        ("chain", (2, 3, 96), "CONCAT"),
         ("concat", (2, 32), "CONCAT"),
         ("split-blocks", (2, 64, 8), None),
         ("misaligned-slice", (2, 128), None),
@@ -322,14 +330,34 @@ def test_layout_conversion_propagation_end_to_end(
         program, program.graph_module
     )
     if composite_op:
-        target = getattr(exir_ops.backend.tosa, composite_op).default
-        assert any(
-            n.target == target and isinstance(n.meta.get("val"), TosaMxTensor)
+        tosa = exir_ops.backend.tosa
+        target = getattr(tosa, composite_op).default
+        composite = [
+            n
             for n in graph.graph.nodes
-        )
+            if n.target == target and isinstance(n.meta.get("val"), TosaMxTensor)
+        ]
+        assert composite
+        if operation == "overlapping-slices":
+            assert len(composite) == 2
+            assert composite[0].args[0] is composite[1].args[0]
+            casts = [n for n in graph.graph.nodes if n.target == tosa.CAST.default]
+            assert len(casts) == 1
+            assert casts[0].meta["val"].numel() == input.numel()
+        if operation == "chain":
+            concat = composite[0]
+            cast = concat.args[0][0]
+            assert cast.target == tosa.CAST.default
+            assert cast.args[0].target == tosa.SLICE.default
+            assert any(
+                user.target == tosa.RESHAPE.default
+                and isinstance(user.meta["val"], TosaMxTensor)
+                for user in concat.users
+            )
     else:
         forbidden = {
             "split-blocks": exir_ops.backend.tosa.TRANSPOSE.default,
+            "slice": exir_ops.backend.tosa.SLICE.default,
             "misaligned-slice": exir_ops.backend.tosa.SLICE.default,
             "partial-concat": exir_ops.backend.tosa.CONCAT.default,
         }
@@ -414,7 +442,8 @@ def test_resize_conversion_propagation_end_to_end(format_name, mode, size):
         if n.target == exir_ops.backend.tosa.RESIZE.default
         and isinstance(n.meta.get("val"), TosaMxTensor)
     ]
-    assert bool(composite_resizes) == (mode == "nearest")
+    shrinks = size[0] * size[1] < input.shape[-2] * input.shape[-1]
+    assert bool(composite_resizes) == (mode == "nearest" and not shrinks)
 
 
 class _SharedMXFPInput(torch.nn.Module):
@@ -545,3 +574,131 @@ def test_mxfp_matmul_stays_outside_tosa_delegates():
     targets = {node.target for node in edge.exported_program().graph.nodes}
     assert exir_ops.edge.tosa_mxfp.matmul.default in targets
     assert executorch_call_delegate not in targets
+
+
+class _MatmulModuleFrontend(torch.nn.Module):
+    def __init__(self, lhs, rhs, role):
+        super().__init__()
+        self.matmul = Matmul(
+            lhs_weight=lhs if role in ("weight-act", "weight-weight") else None,
+            rhs_weight=rhs if role in ("act-weight", "weight-weight") else None,
+        )
+
+    def forward(self, lhs, rhs):
+        return self.matmul(lhs, rhs)
+
+
+@pytest.mark.parametrize(
+    "role", ["act-act", "act-weight", "weight-act", "weight-weight"]
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_matmul_module_quantization(role, dtype):
+    lhs = (torch.arange(192).reshape(3, 64) % 5 - 2).to(dtype)
+    rhs = (torch.arange(512).reshape(64, 8) % 3 - 1).to(dtype)
+    model = _MatmulModuleFrontend(lhs, rhs, role).eval()
+    args = (
+        None if role in ("weight-act", "weight-weight") else lhs,
+        None if role in ("act-weight", "weight-weight") else rhs,
+    )
+    assert model(*args).dtype == dtype
+    torch.testing.assert_close(model(*args), lhs @ rhs, rtol=0, atol=0)
+    to_mxfp(model, MXFPOpConfig(weight_dtype=torch.float4_e2m1fn_x2))
+    assert isinstance(model.matmul, MXFPMatmulOp)
+    torch.testing.assert_close(
+        model(*args), (lhs.float() @ rhs.float()).to(dtype), rtol=0, atol=0
+    )
+    graph = export(model, args, strict=False).graph
+    matmul = next(
+        n for n in graph.nodes if n.target == torch.ops.tosa_mxfp.matmul.default
+    )
+    assert matmul.kwargs["lhs_format"] == "f4e2m1"
+    assert matmul.kwargs["rhs_format"] == "f4e2m1"
+
+
+@pytest.mark.parametrize(
+    "role", ["act-act", "act-weight", "weight-act", "weight-weight"]
+)
+def test_matmul_partial_quantization_preserves_bf16(role):
+    lhs = torch.ones(2, 32, dtype=torch.bfloat16)
+    rhs = torch.ones(32, 8, dtype=torch.bfloat16)
+    model = torch.nn.Sequential(
+        _MatmulModuleFrontend(lhs, rhs, role),
+        torch.nn.Linear(8, 4, bias=False, dtype=torch.bfloat16),
+    ).eval()
+    args = (
+        None if role in ("weight-act", "weight-weight") else lhs,
+        None if role in ("act-weight", "weight-weight") else rhs,
+    )
+    expected = model[1](model[0](*args))
+    to_mxfp(model, MXFPOpConfig(), filter_fn=lambda _, name: name == "0.matmul")
+    assert isinstance(model[0].matmul, MXFPMatmulOp)
+    assert isinstance(model[1], torch.nn.Linear)
+    actual = model[1](model[0](*args))
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    exported = export(model[0], args, strict=False).module()
+    torch.testing.assert_close(model[1](exported(*args)), expected, rtol=0, atol=0)
+
+
+def test_matmul_module_quantization_respects_formats_and_filter():
+    from torchao.quantization import quantize_
+
+    model = torch.nn.ModuleDict({"selected": Matmul(), "untouched": Matmul()})
+    quantize_(
+        model,
+        MXFPOpConfig(lhs_dtype=torch.float4_e2m1fn_x2, rhs_dtype=torch.float8_e5m2),
+        filter_fn=lambda _, name: name == "selected",
+    )
+    assert isinstance(model["untouched"], Matmul)
+    lhs, rhs = torch.randn(3, 64), torch.randn(64, 8)
+    torch.testing.assert_close(model["untouched"](lhs, rhs), lhs @ rhs)
+    graph = export(model["selected"], (lhs, rhs), strict=False).graph
+    matmul = next(
+        n for n in graph.nodes if n.target == torch.ops.tosa_mxfp.matmul.default
+    )
+    assert matmul.kwargs["lhs_format"] == "f4e2m1"
+    assert matmul.kwargs["rhs_format"] == "f8e5m2"
+
+
+@pytest.mark.parametrize(
+    "mode,scale_byte,payload_byte",
+    [(ScaleCalculationMode.RCEIL, 128, 0x55), (ScaleCalculationMode.FLOOR, 127, 0x77)],
+)
+def test_matmul_module_weight_scaling(mode, scale_byte, payload_byte):
+    weight = torch.nn.Parameter(torch.full((32, 1), 6.5))
+    model = torch.nn.ModuleDict({"matmul": Matmul(rhs_weight=weight)})
+    assert model["matmul"].rhs_weight is weight
+    to_mxfp(
+        model,
+        MXFPOpConfig(weight_dtype=torch.float4_e2m1fn_x2, weight_scaling_mode=mode),
+    )
+    assert (model["matmul"].rhs_payload == payload_byte).all()
+    assert (model["matmul"].rhs_scale.view(torch.uint8) == scale_byte).all()
+
+
+class _MixedMatmulFrontend(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, 32)
+        self.conv = torch.nn.Conv2d(32, 32, 1)
+        self.matmul = Matmul()
+
+    def forward(self, lhs, rhs, image):
+        return self.linear(lhs) + self.matmul(lhs, rhs), self.conv(image)
+
+
+def test_matmul_quantization_retains_linear_and_conv2d_handlers():
+    model = _MixedMatmulFrontend().eval()
+    to_mxfp(model, MXFPOpConfig(weight_dtype=torch.float4_e2m1fn_x2))
+    args = (torch.randn(2, 64), torch.randn(64, 32), torch.randn(1, 32, 2, 2))
+    targets = {n.target for n in export(model, args, strict=False).graph.nodes}
+    assert {
+        torch.ops.tosa_mxfp.linear.default,
+        torch.ops.tosa_mxfp.conv2d.default,
+        torch.ops.tosa_mxfp.matmul.default,
+    } <= targets
+
+
+@pytest.mark.parametrize("operand", ["lhs_dtype", "rhs_dtype"])
+def test_matmul_quantization_rejects_invalid_formats(operand):
+    with pytest.raises(ValueError, match="Unsupported matmul operand dtype"):
+        MXFPOpConfig(**{operand: torch.float32})

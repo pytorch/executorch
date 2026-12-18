@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -8,6 +9,7 @@ import logging
 from typing import cast, Set, Type
 
 from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass_utils import get_clamp_bounds
 from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
     QuantizeClampArgumentsPass,
 )
@@ -18,11 +20,7 @@ from torch.fx import GraphModule, Node
 
 logger: logging.Logger = logging.getLogger(__name__)
 
-# aten.clamp.default argument positions: (input, min, max). min and/or max may
-# be None (meaning -inf / +inf respectively).
 _ARG_INPUT = 0
-_ARG_MIN = 1
-_ARG_MAX = 2
 
 _CLAMP_OP = exir_ops.edge.aten.clamp.default
 
@@ -119,17 +117,6 @@ def _get_input(node: Node) -> Node | None:
     return arg if isinstance(arg, Node) else None
 
 
-def _get_bounds(node: Node) -> tuple[float | None, float | None]:
-    # Bounds may be spelled positionally or as min=/max= kwargs; fall back to
-    # kwargs so an explicitly-authored clamp doesn't have a bound silently
-    # dropped (which would widen the fused range).
-    args = node.args
-    kwargs = node.kwargs
-    min_val = args[_ARG_MIN] if len(args) > _ARG_MIN else kwargs.get("min")
-    max_val = args[_ARG_MAX] if len(args) > _ARG_MAX else kwargs.get("max")
-    return cast("float | None", min_val), cast("float | None", max_val)
-
-
 def _compose_lower(a: float | None, b: float | None) -> float | None:
     """Compose two clamp lower bounds -- the tighter (larger) wins."""
     if a is None:
@@ -158,8 +145,8 @@ def _fuse_pair(first: Node, second: Node) -> bool:
     first_input = _get_input(first)
     if first_input is None:
         return False
-    min1, max1 = _get_bounds(first)
-    min2, max2 = _get_bounds(second)
+    min1, max1 = get_clamp_bounds(first)
+    min2, max2 = get_clamp_bounds(second)
     new_min = _compose_lower(min1, min2)
     new_max = _compose_upper(max1, max2)
 
