@@ -684,6 +684,20 @@ class MulTensorModule(torch.nn.Module):
         return x * y
 
 
+class MulTensorConstantModule(torch.nn.Module):
+    """Multiplies the input by a constant tensor. The constant is the first or the second operand."""
+
+    def __init__(self, constant_shape, constant_first: bool = False):
+        super().__init__()
+        self.constant_first = constant_first
+        self.register_buffer("constant", torch.rand(constant_shape) + 0.5)
+
+    def forward(self, x):
+        if self.constant_first:
+            return self.constant * x
+        return x * self.constant
+
+
 class MaxPoolMulTensorModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
