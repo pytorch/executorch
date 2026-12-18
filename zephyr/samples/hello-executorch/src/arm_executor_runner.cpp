@@ -9,7 +9,6 @@
 #include <errno.h>
 #include <executorch/examples/arm/common/arm_memory_allocator.h>
 #include <executorch/extension/data_loader/buffer_data_loader.h>
-#include <executorch/extension/runner_util/inputs.h>
 #include <executorch/runtime/core/memory_allocator.h>
 #include <executorch/runtime/executor/program.h>
 #include <executorch/runtime/platform/log.h>
@@ -43,7 +42,6 @@ static bool model_pte_runtime_initialized = false;
 using executorch::aten::ScalarType;
 using executorch::aten::Tensor;
 using executorch::aten::TensorImpl;
-using executorch::extension::BufferCleanup;
 using executorch::extension::BufferDataLoader;
 using executorch::runtime::Error;
 using executorch::runtime::EValue;
@@ -113,20 +111,12 @@ unsigned char* ethosu_fast_scratch = dedicated_sram;
 
 namespace {
 
-Result<BufferCleanup> prepare_input_tensors(
+Error prepare_input_tensors(
     Method& method,
     MemoryAllocator& allocator,
     const std::vector<std::pair<char*, size_t>>& input_buffers) {
   MethodMeta method_meta = method.method_meta();
   size_t num_inputs = method_meta.num_inputs();
-  size_t num_allocated = 0;
-
-  void** inputs =
-      static_cast<void**>(allocator.allocate(num_inputs * sizeof(void*)));
-  ET_CHECK_OR_RETURN_ERROR(
-      inputs != nullptr,
-      MemoryAllocationFailed,
-      "Could not allocate memory for pointers to input buffers.");
 
   for (size_t i = 0; i < num_inputs; i++) {
     auto tag = method_meta.input_tag(i);
@@ -145,22 +135,19 @@ Result<BufferCleanup> prepare_input_tensors(
         data_ptr != nullptr,
         MemoryAllocationFailed,
         "Could not allocate memory for input buffers.");
-    inputs[num_allocated++] = data_ptr;
 
-    Error err = Error::Ok;
     if (input_buffers.size() > 0) {
       auto [buffer, buffer_size] = input_buffers.at(i);
       if (buffer_size != tensor_meta->nbytes()) {
         ET_LOG(
             Error,
-            "input size (%d) and tensor size (%d) mismatch!",
+            "input size (%zu) and tensor size (%zu) mismatch!",
             buffer_size,
             tensor_meta->nbytes());
-        err = Error::InvalidArgument;
-      } else {
-        ET_LOG(Info, "Copying read input to tensor.");
-        std::memcpy(data_ptr, buffer, buffer_size);
+        return Error::InvalidArgument;
       }
+      ET_LOG(Info, "Copying read input to tensor.");
+      std::memcpy(data_ptr, buffer, buffer_size);
     }
 
     TensorImpl impl = TensorImpl(
@@ -189,17 +176,14 @@ Result<BufferCleanup> prepare_input_tensors(
       }
     }
 
-    err = method.set_input(t, i);
-
+    Error err = method.set_input(t, i);
     if (err != Error::Ok) {
       ET_LOG(
           Error, "Failed to prepare input %zu: 0x%" PRIx32, i, (uint32_t)err);
-      // The BufferCleanup will free the inputs when it goes out of scope.
-      BufferCleanup cleanup({inputs, num_allocated});
       return err;
     }
   }
-  return BufferCleanup({inputs, num_allocated});
+  return Error::Ok;
 }
 
 } // namespace
@@ -334,17 +318,16 @@ int main(int argc, const char* argv[]) {
   {
     // Here you would add code to get input from your Hardware
     // Get inputs from SEMIHOSTING or fake it with a lot of "1"
-    // Use "static" to force to compiler to remove this when it goes out of
-    // scope
-    static auto prepared_inputs =
+    Error input_err =
         ::prepare_input_tensors(*method, method_allocator, input_buffers);
 
-    if (!prepared_inputs.ok()) {
+    if (input_err != Error::Ok) {
       ET_LOG(
-          Info,
+          Error,
           "Preparing inputs tensors for method %s failed with status 0x%" PRIx32,
           method_name,
-          static_cast<uint32_t>(prepared_inputs.error()));
+          static_cast<uint32_t>(input_err));
+      return 1;
     }
   }
 #if defined(ET_DUMP_INPUT)
