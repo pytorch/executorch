@@ -1,5 +1,5 @@
 ---
-name: custom_op_enablement
+name: custom-op-enablement
 description: Enable a user-defined PyTorch operator on QNN via a QNN Op Package (custom kernel). Use when the op has no QNN equivalent and cannot be composed from existing QNN ops, or when overriding a built-in QNN op with your own kernel. Covers HTP and LPAI/eNPU.
 ---
 
