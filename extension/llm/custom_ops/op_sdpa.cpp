@@ -24,7 +24,7 @@
 #include <memory>
 #include <new>
 #include <vector>
-#if defined(__APPLE__) && defined(__ARM_NEON)
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(__APPLE__))
 #include <arm_neon.h>
 #endif
 
@@ -713,7 +713,7 @@ Tensor& sdpa_with_kv_cache_out(
 
 ET_INLINE void vec_scale(float* data, float scale, int64_t size) {
   int64_t idx = 0;
-#if defined(__APPLE__) && defined(__ARM_NEON)
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(__APPLE__))
   constexpr int64_t vector_size = 4;
   for (; idx + 2 * vector_size <= size; idx += 2 * vector_size) {
     const float32x4_t data_vec0 = vld1q_f32(data + idx);
@@ -733,7 +733,7 @@ ET_INLINE void vec_scale(float* data, float scale, int64_t size) {
 
 ET_INLINE void vec_axpy(float* y, const float* x, float alpha, int64_t size) {
   int64_t idx = 0;
-#if defined(__APPLE__) && defined(__ARM_NEON)
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(__APPLE__))
   constexpr int64_t vector_size = 4;
   for (; idx + 2 * vector_size <= size; idx += 2 * vector_size) {
     const float32x4_t x_vec0 = vld1q_f32(x + idx);
@@ -763,7 +763,7 @@ ET_INLINE void vec_state_update_and_output(
     float query,
     int64_t size) {
   int64_t idx = 0;
-#if defined(__APPLE__) && defined(__ARM_NEON)
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(__APPLE__))
   constexpr int64_t vector_size = 4;
   for (; idx + 2 * vector_size <= size; idx += 2 * vector_size) {
     const float32x4_t state_vec0 = vld1q_f32(state + idx);
@@ -900,9 +900,10 @@ void gated_delta_rule_recurrence(
 
       // Functional: seed the running state from initial_state without mutating
       // the (read-only) input.
-      for (int64_t idx = 0; idx < state_head_stride; ++idx) {
-        state_head[idx] = initial_state_head[idx];
-      }
+      std::copy(
+          initial_state_head,
+          initial_state_head + state_head_stride,
+          state_head);
 
       for (int64_t token = 0; token < sequence_length; ++token) {
         const auto* k_t = k_head + token * qk_seq_stride;
@@ -960,6 +961,8 @@ void gated_delta_rule_recurrence(
           const float key_value = k_t[k_idx];
           auto* state_row = state_head + k_idx * v_head_dim;
           int64_t idx = 0;
+          // Kept Apple-only: under FMA contraction delta * key + state * decay
+          // rounds differently from the scalar loop below.
 #if defined(__APPLE__) && defined(__ARM_NEON)
           constexpr int64_t vector_size = 4;
           for (; idx + 2 * vector_size <= v_head_dim; idx += 2 * vector_size) {
@@ -1178,9 +1181,7 @@ void gated_delta_rule_chunked(
           auto* __restrict__ S = state_data + bh * state_head_stride;
 
           // Seed the running state from the (read-only) initial_state.
-          for (const auto idx : c10::irange(state_head_stride)) {
-            S[idx] = init_head[idx];
-          }
+          std::copy(init_head, init_head + state_head_stride, S);
 
           for (const auto chunk : c10::irange(num_chunks)) {
             const int64_t base = chunk * CHUNK_SIZE;
