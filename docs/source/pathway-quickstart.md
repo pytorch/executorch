@@ -19,7 +19,7 @@ Select the scenario that most closely matches what you are trying to accomplish 
 
 **Fastest path: Export → Run**
 
-1. Install: `pip install executorch`
+1. [Install ExecuTorch 1.7.0 and PyTorch 2.16.0](getting-started.md#installation).
 2. Export with {doc}`getting-started` (Exporting section)
 3. Run with Python runtime or deploy to {doc}`android-section` / {doc}`ios-section`
 
@@ -70,10 +70,10 @@ Follow the {doc}`llm/llama` guide for the complete Llama export and deployment w
 
 ## The 5-Minute Setup
 
-If you have not yet installed ExecuTorch, run the following in a Python 3.11–3.15 virtual environment:
+For this CPU example, run the following in a Python 3.11–3.15 virtual environment:
 
 ```bash
-pip install executorch
+python -m pip install executorch==1.7.0 torch==2.16.0 --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
 Then verify export, XNNPACK lowering, serialization, and host execution:
@@ -126,7 +126,7 @@ performance validation in the target application.
 * - **Task**
   - **Code / Command**
 * - Install ExecuTorch
-  - `pip install executorch`
+  - [Install the 1.7 packages for your platform](getting-started.md#installation).
 * - Export with XNNPACK (mobile CPU)
   - `to_edge_transform_and_lower(torch.export.export(model, inputs), partitioner=[XnnpackPartitioner()])`
 * - Export with Core ML (iOS)
@@ -255,7 +255,7 @@ Choosing the right backend has the largest impact on performance. Use this table
 * - **Symptom**
   - **Quick Fix**
 * - `ImportError: No module named executorch`
-  - Run `pip install executorch` in your active virtual environment
+  - Follow the [installation instructions](getting-started.md#installation) in your active virtual environment
 * - Export fails with `torch._dynamo` error
   - Ensure your model is `export`-compatible; see {doc}`export-overview`
 * - `.pte` file runs but produces wrong output

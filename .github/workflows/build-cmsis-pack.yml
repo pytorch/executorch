@@ -54,7 +54,7 @@ jobs:
     # The reusable workflow needs pytorch's self-hosted runner pool, which
     # forks cannot reach; skip the build there.
     if: github.repository == 'pytorch/executorch'
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -159,7 +159,7 @@ jobs:
 
   test-cmsis-pack-zephyr:
     needs: [docker-image, build-cmsis-pack]
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       contents: read
     with:

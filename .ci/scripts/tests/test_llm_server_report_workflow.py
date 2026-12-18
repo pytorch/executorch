@@ -26,7 +26,8 @@ class LLMServerReportWorkflowTest(unittest.TestCase):
         )
         linux = workflow["jobs"]["linux"]
         self.assertEqual(
-            linux["uses"], "pytorch/test-infra/.github/workflows/linux_job_v3.yml@main"
+            linux["uses"],
+            "pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16",
         )
         self.assertEqual(
             linux["with"]["upload-test-run-reports"],

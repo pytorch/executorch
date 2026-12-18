@@ -8,7 +8,7 @@ on:
 
 jobs:
   claude-code:
-    uses: pytorch/test-infra/.github/workflows/_claude-code.yml@main
+    uses: pytorch/test-infra/.github/workflows/_claude-code.yml@release/2.16
     with:
       timeout_minutes: 120
       # No other effort level is recognized. The issue body is read only on issue

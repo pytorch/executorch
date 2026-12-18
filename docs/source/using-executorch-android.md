@@ -47,22 +47,20 @@ packages may support fewer ABIs; for example, the QNN release AAR is
 
 ## Using AAR from Maven Central
 
-✅ Recommended for most developers
-ExecuTorch is available on Maven Central.
-Add `org.pytorch:executorch-android` to your app's Gradle dependencies. Replace
-`X.Y.Z` with a version from Maven Central that matches the ExecuTorch release
-used to export the model:
+Match the Android runtime to the ExecuTorch version used to export the model.
+For an ExecuTorch 1.7.0 model, use the following Gradle dependency.
 
 ```kotlin
 // app/build.gradle.kts
-val executorchVersion = "X.Y.Z"
+val executorchVersion = "1.7.0"
 
 dependencies {
     implementation("org.pytorch:executorch-android:$executorchVersion")
 }
 ```
 
-[Choose a version on Maven Central](https://central.sonatype.com/artifact/org.pytorch/executorch-android).
+Check the [versions on Maven Central](https://central.sonatype.com/artifact/org.pytorch/executorch-android).
+If your version is unavailable, you can [build the AAR from source](#building-from-source).
 Click the screenshot below to watch the demo video on how to add the package and run a simple ExecuTorch model with Android Studio.
 <a href="_static/img/android_studio.mp4">
 <img src="_static/img/android_studio.jpeg" width="800" alt="Integrating and Running ExecuTorch on Android">
@@ -76,11 +74,13 @@ and `FLAVOR` is `xnnpack`, `qnn`, or `vulkan`. Match the version and backend to
 the model export. The QNN flavor also needs the separate
 [Qualcomm runtime dependency](#qualcomm-qnn-dependency).
 
-For example, download the XNNPACK 1.4.1 artifact and verify its checksum:
+For example, download the XNNPACK 1.7.0 artifact and verify its checksum:
 
 ```sh
-curl -fLO https://ossci-android.s3.amazonaws.com/executorch/release/1.4.1-xnnpack/executorch.aar
-curl -fLO https://ossci-android.s3.amazonaws.com/executorch/release/1.4.1-xnnpack/executorch.aar.sha256sums
+version=1.7.0
+aar_url="https://ossci-android.s3.amazonaws.com/executorch/release/${version}-xnnpack/executorch.aar"
+curl -fLO "${aar_url}"
+curl -fLO "${aar_url}.sha256sums"
 shasum -a 256 -c executorch.aar.sha256sums
 ```
 
@@ -153,10 +153,10 @@ Now you can compile your app with the ExecuTorch Android library.
 
 ### Qualcomm QNN dependency
 
-The `1.4.1-qnn` AAR contains the ExecuTorch runtime and QNN backend, but not
+The `1.7.0-qnn` AAR contains the ExecuTorch runtime and QNN backend, but not
 Qualcomm's runtime libraries. In addition to the dependencies above, add the
 QNN runtime version used by the
-[1.4.1 release workflow](https://github.com/pytorch/executorch/blob/v1.4.1/.github/workflows/android-release-artifacts.yml):
+[1.7 release workflow](https://github.com/pytorch/executorch/blob/release/1.7/.github/workflows/android-release-artifacts.yml):
 
 ```kotlin
 dependencies {
@@ -171,13 +171,9 @@ see the [Qualcomm backend guide](backends-qualcomm.md).
 
 ## Building from Source
 
-```text
-./scripts/build_android_library.sh
-```
-
-is a helper script to build the Java library, native library, and packaged AAR.
-Install JDK 17, Android SDK Platform 34, and Android NDK r28c (the version used
-in ExecuTorch CI). Set `ANDROID_SDK` to the SDK and
+Start from a [release/1.7 checkout with submodules](using-executorch-building-from-source.md#environment-setup).
+Install JDK 17, Android SDK Platform 34, and Android NDK r28c. From the root
+of the checkout, set `ANDROID_SDK` to the SDK and
 `ANDROID_NDK` to the NDK root (the directory containing `NOTICE`).
 
 ```sh
@@ -186,7 +182,8 @@ export ANDROID_NDK=/path/to/android/sdk/ndk/28.2.13676358
 ./scripts/build_android_library.sh
 ```
 
-The build script passes `ANDROID_SDK` to Gradle as `ANDROID_HOME`.
+The script passes `ANDROID_SDK` to Gradle as `ANDROID_HOME` and writes the AAR to
+`extension/android/executorch_android/build/outputs/aar/`.
 
 NOTE: Currently, XNNPACK backend is always built with the script.
 

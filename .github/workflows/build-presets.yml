@@ -18,7 +18,7 @@ jobs:
     uses: ./.github/workflows/_docker-image.yml
 
   apple:
-    uses: pytorch/test-infra/.github/workflows/macos_job.yml@main
+    uses: pytorch/test-infra/.github/workflows/macos_job.yml@release/2.16
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +39,7 @@ jobs:
 
   zephyr:
     needs: docker-image
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -82,7 +82,7 @@ jobs:
         cmake --build cmake-out -j$(( $(nproc) - 1 ))
   linux:
     needs: docker-image
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -118,7 +118,7 @@ jobs:
         cmake --build cmake-out -j$(( $(nproc) - 1 ))
 
   windows:
-    uses: pytorch/test-infra/.github/workflows/windows_job.yml@main
+    uses: pytorch/test-infra/.github/workflows/windows_job.yml@release/2.16
     strategy:
       fail-fast: false
       matrix:

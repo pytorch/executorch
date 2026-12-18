@@ -17,21 +17,24 @@ The following are required to install the ExecuTorch host libraries, needed to e
 ## Installation
 To use ExecuTorch, you will need to install both the Python package and the appropriate platform-specific runtime libraries. Pip is the recommended way to install the ExecuTorch python package. Consider installing it within a virtual environment, such as one provided by [conda](https://docs.conda.io/projects/conda/en/latest/user-guide/getting-started.html#creating-environments) or [venv](https://packaging.python.org/en/latest/guides/installing-using-pip-and-virtual-environments/#create-and-use-virtual-environments).
 
-Install PyTorch in the same command. The ExecuTorch package does not declare it
-as a dependency, because the build you need depends on your hardware, so pip
-cannot choose one for you. Installing ExecuTorch on its own gives an environment
-where exporting a model stops with `No module named 'torch'`.
+The full ExecuTorch 1.7.0 package installs PyTorch 2.16.0. The default PyPI
+build uses CUDA 13.2 on Linux. The same command installs the standard Apple
+silicon wheel on macOS and the CPU wheel on Windows.
 
-Both packages come from the same package index. Find your machine in the table
-below and put the name from it in place of `<variant>`:
-
-```
-pip install executorch torch \
-  --index-url https://download.pytorch.org/whl/<variant> \
-  --extra-index-url https://pypi.org/simple
+```bash
+python -m pip install executorch==1.7.0
 ```
 
-| Machine you export on | Variant |
+On Linux or Windows, use the following command for CPU-only wheels.
+
+```bash
+python -m pip install executorch==1.7.0+cpu torch==2.16.0+cpu --extra-index-url https://download.pytorch.org/whl/cpu
+```
+
+For CUDA, replace `cpu` in both package versions and the index URL with the
+variant for your toolkit. Pip uses PyPI for the remaining dependencies.
+
+| Host build | Variant |
 | --- | --- |
 | CPU only | `cpu` |
 | NVIDIA GPU, CUDA 13.2 | `cu132` |
@@ -40,30 +43,23 @@ pip install executorch torch \
 The CUDA packages are built for Linux, on x86_64 and ARM64, and for Windows on
 x86_64. On Windows they run CUDA programs from C++, and programs for the CUDA
 backend are exported on Linux (see [CUDA on Windows](using-executorch-cpp.md#cuda-on-windows)).
-Use the `cpu` variant on macOS. If your CUDA version is not in the table,
-choose the closest lower one with the same major version, because CUDA works
-across minor versions but not across major ones. There is no package for CUDA 12,
-so on CUDA 12 use the `cpu` variant or build from source. On CUDA 13.0 or 13.1 no
-lower variant exists, so use `cu132`.
-
-Without `--index-url`, pip takes both packages from PyPI, which follows the same
-layout for both. On Linux they are the CUDA build, for the CUDA version PyTorch
-publishes there. On macOS and Windows they are the CPU build. The Linux packages
-also work on a machine without a GPU, but they download the CUDA libraries. Use
-the `cpu` variant to skip them.
-
-To get a change that has landed on the `main` branch but is not in a release
-yet, use a nightly build. These are rebuilt every day. Put `nightly/` in front
-of the variant name, for example `nightly/cu132`, and add `--pre` to the
-command, otherwise pip skips development versions. Nightly builds cover the same
-variants.
-
-The second index is needed because a bare `--index-url` replaces PyPI instead of
-adding to it, and some dependencies are published only on PyPI.
-
-To build the framework from source, see [Building From Source](using-executorch-building-from-source.md). Backend delegates may require additional dependencies. See the appropriate backend documentation for more information.
+For CUDA export on Linux, use the matching CUDA Toolkit. Some backends require
+additional dependencies listed in their [backend guides](backends-overview.md).
+If the 1.7 wheel for your platform is unavailable, you can
+[build from the release branch](using-executorch-building-from-source.md#environment-setup).
 
 > **_NOTE:_** On Windows, ExecuTorch requires a [Visual Studio Developer Powershell](https://learn.microsoft.com/en-us/visualstudio/ide/reference/command-prompt-powershell?view=vs-2022). Running from outside of a developer prompt will manifest as errors related to CL.exe.
+
+### Nightly builds
+
+For a nightly build from `main`, use unpinned package names, add `--pre`,
+and select the nightly index for your variant. For example, for a CPU build:
+
+```bash
+pip install --upgrade --pre executorch torch \
+  --index-url https://download.pytorch.org/whl/nightly/cpu \
+  --extra-index-url https://pypi.org/simple
+```
 
 <hr/>
 
@@ -173,14 +169,15 @@ To add the library to your app, add the following dependency to gradle build rul
 
 ```kotlin
 // app/build.gradle.kts
-val executorchVersion = "X.Y.Z" // Replace with a version from Maven Central.
+val executorchVersion = "1.7.0"
 
 dependencies {
   implementation("org.pytorch:executorch-android:$executorchVersion")
 }
 ```
 
-[Choose an available version on Maven Central](https://central.sonatype.com/artifact/org.pytorch/executorch-android).
+If 1.7.0 is unavailable on [Maven Central](https://central.sonatype.com/artifact/org.pytorch/executorch-android),
+you can [build the matching AAR from source](using-executorch-android.md#building-from-source).
 
 #### Runtime APIs
 Models can be loaded and run from Java or Kotlin using the experimental
@@ -216,7 +213,7 @@ execution paths on Apple platforms. The runtime libraries are distributed as
 To get started with Xcode, go to File > Add Package Dependencies and paste the
 ExecuTorch repository URL into the search bar. For Dependency Rule, select
 **Branch** and enter the `swiftpm-X.Y.Z` branch that matches the ExecuTorch
-release used to export the model, for example `swiftpm-1.4.1`. The dependency
+release used to export the model, for example `swiftpm-1.7.0`. The dependency
 can also be added to `Package.swift`; see
 [Using ExecuTorch on iOS](using-executorch-ios.md) for details.
 
@@ -232,11 +229,11 @@ For more information on iOS integration, including an API reference, logging set
 ExecuTorch provides C++ APIs, which can be used to target embedded or mobile devices. The C++ APIs provide a greater level of control compared to other language bindings, allowing for advanced memory management, data loading, and platform integration.
 
 #### Installation
-On Linux and macOS, current main/nightly wheels ship the runtime as prebuilt
+On Linux, macOS, and Windows, ExecuTorch 1.7 wheels ship the runtime as prebuilt
 libraries with headers and a CMake package, so there is nothing to build:
 
 ```
-pip install --upgrade --pre executorch --extra-index-url https://download.pytorch.org/whl/nightly/cpu
+python -m pip install executorch==1.7.0 torch==2.16.0 --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
 ```cmake
@@ -252,7 +249,7 @@ For a platform the package does not cover, or to change build options, build fro
 CMake is the preferred build system for the ExecuTorch C++ runtime. To use with CMake, clone the ExecuTorch repository as a subdirectory of your project, and use CMake's `add_subdirectory("executorch")` to include the dependency. The `executorch` target, as well as kernel and backend targets will be made available to link against. The runtime can also be built standalone to support diverse toolchains. See [Using ExecuTorch with C++](using-executorch-cpp.md) and [Building from Source](using-executorch-building-from-source.md) for a detailed description of build integration, targets, and cross compilation.
 
 ```
-git clone -b viable/strict https://github.com/pytorch/executorch.git
+git clone -b release/1.7 --recurse-submodules https://github.com/pytorch/executorch.git
 ```
 ```cmake
 # Set CMAKE_CXX_STANDARD to 17 or above.
@@ -316,4 +313,4 @@ ExecuTorch provides a high-degree of customizability to support diverse hardware
 - [Using ExecuTorch with C++](using-executorch-cpp.md) for embedded and mobile native development.
 - [Profiling and Debugging](using-executorch-troubleshooting.md) for developer tooling and debugging.
 - [API Reference](export-to-executorch-api-reference.rst) for a full description of available APIs.
-- [Examples](https://github.com/pytorch/executorch/tree/main/examples) for demo apps and example code.
+- [Examples](https://github.com/pytorch/executorch/tree/release/1.7/examples) for demo apps and example code.
