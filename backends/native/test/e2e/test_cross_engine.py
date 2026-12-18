@@ -38,9 +38,6 @@ from transformers import Gemma2Config, Gemma2ForCausalLM, LlamaConfig, LlamaForC
 _ENGINES = ("ggml_ptn_runner", "vulkan_ptn_runner")
 _FP32_KV_ONLY = ("vulkan_ptn_runner",)
 _VULKAN_UNSUPPORTED_OPS = {
-    "test_dynamic_half_casts": "aten.silu.default",
-    "test_tiny_llama": "aten.silu.default",
-    "test_tiny_llama_gguf": "aten.silu.default",
     "test_negative_dim_glu": "aten.glu.default",
 }
 _MAX_SEQ = 16

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -277,9 +278,9 @@ struct IntOperand {
   bool is_list = false;
 };
 
-// output = target(input, operands...) over a [2, 2] input by default. A
-// `list_output` is a one-element Tensor[] return; otherwise `output` aliases
-// `input`.
+// Input and output share dtype. A list output wraps the result in a
+// one-element Tensor[]. A tensor output aliases the input unless aliases_input
+// is false.
 std::vector<uint8_t> make_unary_program(
     const char* target,
     const std::vector<int64_t>& output_shape,
@@ -287,25 +288,20 @@ std::vector<uint8_t> make_unary_program(
     bool list_output,
     const std::vector<int64_t>& input_shape = {2, 2},
     const std::vector<int64_t>& input_lower_bounds = {},
-    const std::vector<int64_t>& output_lower_bounds = {}) {
+    const std::vector<int64_t>& output_lower_bounds = {},
+    bool aliases_input = true,
+    fbs::ScalarType dtype = fbs::ScalarType::FLOAT) {
   flatbuffers::FlatBufferBuilder builder;
   const std::vector<flatbuffers::Offset<fbs::TensorValue>> tensor_values = {
       fbs::CreateTensorValueDirect(
           builder,
           "input",
-          create_tensor_meta(
-              builder,
-              fbs::ScalarType::FLOAT,
-              input_shape,
-              input_lower_bounds)),
+          create_tensor_meta(builder, dtype, input_shape, input_lower_bounds)),
       fbs::CreateTensorValueDirect(
           builder,
           "output",
           create_tensor_meta(
-              builder,
-              fbs::ScalarType::FLOAT,
-              output_shape,
-              output_lower_bounds)),
+              builder, dtype, output_shape, output_lower_bounds)),
   };
   const std::vector<flatbuffers::Offset<fbs::Output>> input_outputs = {
       fbs::CreateOutputDirect(builder, "input")};
@@ -318,7 +314,8 @@ std::vector<uint8_t> make_unary_program(
                         nullptr,
                         fbs::OutputValueKind::TENSOR_LIST,
                         &list_names)
-                  : fbs::CreateOutputDirect(builder, "output", "input")};
+                  : fbs::CreateOutputDirect(
+                        builder, "output", aliases_input ? "input" : nullptr)};
   std::vector<flatbuffers::Offset<fbs::NamedArgument>> op_inputs = {
       fbs::CreateNamedArgumentDirect(
           builder, "self", create_tensor_arg(builder, "input"))};
@@ -3386,7 +3383,212 @@ CompiledProgram compile_program(
   return result;
 }
 
+float silu_reference(float x) {
+  return x / (1.0f + std::exp(-x));
+}
+
+float silu_float_tolerance(float expected) {
+  return std::max(1e-12f, 5e-6f * std::abs(expected));
+}
+
 // cppcheck-suppress-begin syntaxError
+TEST(VulkanEngineTest, SiluRanksAndNonfiniteValues) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const std::vector<float> values = {
+      -18.0f, -12.0f, -8.0f, -1.0f, -0.0f, 0.0f, 1.0f, 8.0f, inf, -inf, nan};
+  for (const auto dtype : {fbs::ScalarType::FLOAT, fbs::ScalarType::HALF}) {
+    for (const std::vector<int64_t>& shape :
+         {std::vector<int64_t>{},
+          {9},
+          {3, 5},
+          {2, 3, 5},
+          {2, 3, 5, 7},
+          // Exceed the 3D texture width to exercise buffer storage.
+          {65537}}) {
+      SCOPED_TRACE(fbs::EnumNameScalarType(dtype));
+      SCOPED_TRACE(::testing::PrintToString(shape));
+      auto compiled = compile_program(make_unary_program(
+          "torch.ops.aten.silu.default",
+          shape,
+          {},
+          /*list_output=*/false,
+          shape,
+          {},
+          {},
+          /*aliases_input=*/false,
+          dtype));
+      const size_t numel = std::accumulate(
+          shape.begin(), shape.end(), int64_t{1}, std::multiplies<>());
+      for (const size_t offset : {size_t{0}, size_t{6}}) {
+        SCOPED_TRACE(offset);
+        std::vector<float> input(numel);
+        for (size_t i = 0; i < numel; ++i) {
+          input[i] = values[(i + offset) % values.size()];
+        }
+        compiled.executable->set_input(
+            0, input.data(), numel, ScalarType::Float);
+        compiled.executable->execute();
+        EXPECT_EQ(compiled.executable->output_sizes(0), shape);
+        std::vector<float> output(numel);
+        compiled.executable->get_output(
+            0, output.data(), numel, ScalarType::Float);
+        for (size_t i = 0; i < numel; ++i) {
+          const float expected = silu_reference(input[i]);
+          if (std::isnan(expected)) {
+            EXPECT_TRUE(std::isnan(output[i]));
+          } else if (std::isinf(expected)) {
+            EXPECT_EQ(output[i], expected);
+          } else if (expected == 0.0f) {
+            EXPECT_EQ(output[i], expected);
+            EXPECT_EQ(std::signbit(output[i]), std::signbit(expected));
+          } else {
+            // FP16 stores may flush subnormals or round toward zero.
+            if (dtype == fbs::ScalarType::HALF && output[i] == 0.0f &&
+                std::abs(expected) < 0x1p-14f) {
+              EXPECT_EQ(std::signbit(output[i]), std::signbit(expected));
+              continue;
+            }
+            EXPECT_NEAR(
+                output[i],
+                expected,
+                dtype == fbs::ScalarType::HALF
+                    ? std::max(0x1p-24f, 0x1p-10f * std::abs(expected))
+                    : silu_float_tolerance(expected));
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(VulkanEngineTest, SiluOfStoredParameter) {
+  CallProgram program;
+  const std::vector<float> values = {-4.0f, 0.0f, 3.0f};
+  program.constant("weight", {3});
+  program.call(
+      "silu",
+      "torch.ops.aten.silu.default",
+      {3},
+      {program.tensor_arg("self", "weight")});
+  auto compiled = compile_program(
+      program.finish({"silu"}), stored_floats({{"weight", {3}, values}}));
+  compiled.executable->execute();
+  std::vector<float> output(values.size());
+  compiled.executable->get_output(
+      0, output.data(), output.size(), ScalarType::Float);
+  for (size_t i = 0; i < values.size(); ++i) {
+    const float expected = silu_reference(values[i]);
+    EXPECT_NEAR(output[i], expected, silu_float_tolerance(expected));
+  }
+}
+
+TEST(VulkanEngineTest, SiluRepacksBufferInputToTexture) {
+  // index.Tensor produces a buffer while the SiLU output uses a texture.
+  CallProgram p;
+  p.input("x", {2, 2});
+  p.input("index", {1}, fbs::ScalarType::LONG);
+  p.call(
+      "column",
+      "torch.ops.aten.index.Tensor",
+      {2, 1},
+      {p.tensor_arg("self", "x"), p.last_dim_indices_arg("index")});
+  p.call(
+      "silu",
+      "torch.ops.aten.silu.default",
+      {2, 1},
+      {p.tensor_arg("self", "column")});
+  auto compiled = compile_program(p.finish({"silu"}));
+  const std::vector<float> x = {1.0f, -2.0f, -3.0f, 4.0f};
+  const int64_t index = 1;
+  compiled.executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  compiled.executable->set_input(1, &index, 1, ScalarType::Long);
+  compiled.executable->execute();
+  std::vector<float> output(2);
+  compiled.executable->get_output(
+      0, output.data(), output.size(), ScalarType::Float);
+  for (size_t i = 0; i < output.size(); ++i) {
+    const float expected = silu_reference(x[2 * i + index]);
+    EXPECT_NEAR(output[i], expected, silu_float_tolerance(expected));
+  }
+}
+
+TEST(VulkanEngineTest, SigmoidOfIndexedInputAndStoredParameter) {
+  CallProgram p;
+  p.input("x", {2, 2});
+  p.input("index", {1}, fbs::ScalarType::LONG);
+  p.constant("weight", {2, 1});
+  p.call(
+      "column",
+      "torch.ops.aten.index.Tensor",
+      {2, 1},
+      {p.tensor_arg("self", "x"), p.last_dim_indices_arg("index")});
+  p.call(
+      "indexed_sigmoid",
+      "torch.ops.aten.sigmoid.default",
+      {2, 1},
+      {p.tensor_arg("self", "column")});
+  p.call(
+      "weight_sigmoid",
+      "torch.ops.aten.sigmoid.default",
+      {2, 1},
+      {p.tensor_arg("self", "weight")});
+  const std::vector<float> weight = {-1.0f, 0.0f};
+  auto compiled = compile_program(
+      p.finish({"indexed_sigmoid", "weight_sigmoid"}),
+      stored_floats({{"weight", {2, 1}, weight}}));
+
+  const std::vector<float> x = {1.0f, -2.0f, -3.0f, 4.0f};
+  const int64_t index = 1;
+  compiled.executable->set_input(0, x.data(), x.size(), ScalarType::Float);
+  compiled.executable->set_input(1, &index, 1, ScalarType::Long);
+  compiled.executable->execute();
+  std::array<float, 2> indexed_output;
+  std::array<float, 2> weight_output;
+  compiled.executable->get_output(
+      0, indexed_output.data(), indexed_output.size(), ScalarType::Float);
+  compiled.executable->get_output(
+      1, weight_output.data(), weight_output.size(), ScalarType::Float);
+  for (size_t i = 0; i < weight.size(); ++i) {
+    EXPECT_NEAR(
+        indexed_output[i], 1.0f / (1.0f + std::exp(-x[2 * i + index])), 1e-6f);
+    EXPECT_NEAR(weight_output[i], 1.0f / (1.0f + std::exp(-weight[i])), 1e-6f);
+  }
+}
+
+TEST(VulkanEngineTest, SiluDynamicReplay) {
+  auto compiled = compile_program(make_unary_program(
+      "torch.ops.aten.silu.default",
+      {3, 5, 7},
+      {},
+      /*list_output=*/false,
+      {3, 5, 7},
+      {1, 1, 1},
+      {1, 1, 1},
+      /*aliases_input=*/false));
+  float start = -2.0f;
+  for (const std::vector<int64_t>& shape :
+       {std::vector<int64_t>{1, 1, 1}, {2, 3, 5}, {3, 5, 7}, {1, 1, 1}}) {
+    compiled.executable->resize_input(0, shape);
+    const size_t numel = std::accumulate(
+        shape.begin(), shape.end(), int64_t{1}, std::multiplies<>());
+    std::vector<float> input(numel);
+    for (size_t i = 0; i < numel; ++i) {
+      input[i] = start + static_cast<float>(i) / 32.0f;
+    }
+    start += 1.0f;
+    compiled.executable->set_input(0, input.data(), numel, ScalarType::Float);
+    compiled.executable->execute();
+    EXPECT_EQ(compiled.executable->output_sizes(0), shape);
+    std::vector<float> output(numel);
+    compiled.executable->get_output(0, output.data(), numel, ScalarType::Float);
+    for (size_t i = 0; i < numel; ++i) {
+      const float expected = silu_reference(input[i]);
+      EXPECT_NEAR(output[i], expected, silu_float_tolerance(expected));
+    }
+  }
+}
+
 TEST(VulkanEngineTest, ExecutesStaticAddAndValidatesIoElementCounts) {
   CompiledProgram compiled =
       compile_program(make_add_program(fbs::ScalarType::FLOAT));
