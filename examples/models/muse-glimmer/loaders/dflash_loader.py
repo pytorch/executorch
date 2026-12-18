@@ -359,6 +359,12 @@ def read_dflash_modelopt_config(
     """Read and validate a ModelOpt DFlash2 draft's HF ``config.json`` and
     tensor names, shapes and dtypes without loading weights.
 
+    The logit scale and softcap the selector scores with come from
+    ``dflash_config`` (``output_multiplier``, ``final_logit_softcapping``)
+    when given, else 1.0 and none: these DFlash2 drafters use neither,
+    whatever the target's. ``max_seq_len`` defaults to the checkpoint's
+    context, as the GGUF draft config keeps its own.
+
     HF ``target_layer_ids`` name the decoder layer whose *output* is tapped
     (``hidden_states[i + 1]``); ``DFlashConfig.target_layers`` name the layer
     whose *input* is tapped, as the GGUF ``dflash.target_layers`` do, so each
@@ -394,6 +400,7 @@ def read_dflash_modelopt_config(
         selector_rank=d["selector_rank"],
         selector_top_k=d["selector_top_k"],
         **_modelopt_attention(c),
+        # Absent scales keep DFlashConfig's 1.0 / no softcap, never the target's.
         **{key: d[key] for key in _MODELOPT_SCALES if d.get(key) is not None},
     )
     _check_modelopt_tensors(modelopt_dir, config, quant.get("exclude_modules"))
@@ -535,6 +542,9 @@ def load_dflash_modelopt(
 ) -> tuple:
     """Load a ModelOpt ``W4A16_NVFP4`` DFlash2 draft (HF ``config.json`` and
     safetensors) for the CUDA backend and return ``(model, config)``.
+
+    ``max_seq_len`` sizes runtime buffers; the config keeps the checkpoint's
+    context, as ``load_dflash_gguf``'s does.
 
     Its quantized linears become ``ExportableNVFP4Tensor`` weights with BF16
     activations (weight-only); the selector, convolutions and norms load as

@@ -67,6 +67,10 @@ def test_synthetic_checkpoint_loads_bit_exact(tiny_checkpoint):
     model, config = load_dflash_modelopt(str(path), max_seq_len=256)
     assert config.target_layers == [1, 3]
     assert config.sliding_window_pattern == [True, False]
+    # The checkpoint's context, as the GGUF draft config keeps it.
+    assert config.max_seq_len == 4096
+    # These DFlash2 drafters: no logit scale or softcap unless configured.
+    assert (config.output_multiplier, config.final_logit_softcapping) == (1.0, None)
     assert (config.selector_top_k, config.conv_group_size) == (4, 16)
     quantized = [k for k in tensors if f"{k}_scale" in tensors]
     assert len(quantized) == 1 + 7 * 2
@@ -291,6 +295,8 @@ REAL = os.environ.get("ET_DFLASH_MODELOPT_DIR")
 @pytest.mark.skipif(not REAL, reason="ET_DFLASH_MODELOPT_DIR is not set")
 def test_real_checkpoint():
     config = read_dflash_modelopt_config(REAL)
+    assert config.output_multiplier == 1.0
+    assert config.final_logit_softcapping is None
     assert config.target_layers == [2, 14, 26, 38, 50]
     assert (config.dim, config.n_layers, config.block_size) == (6656, 5, 16)
     assert (config.mask_token_id, config.sliding_window) == (201818, 2048)
