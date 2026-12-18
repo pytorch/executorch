@@ -7452,6 +7452,8 @@ class TestQNNQuantizedModel(TestQNN):
 
 
 class TestQNNFloatingPointUtils(TestQNN):
+    _is_quantized_utils = False
+
     # TODO: refactor to support different backends
     def setUp(self):
         TestQNN.atol = 1e-1
@@ -7645,6 +7647,37 @@ class TestQNNFloatingPointUtils(TestQNN):
         max_sf_size = update_spill_fill_size(edge_prog.exported_program())
         self.assertNotEqual(0, max_sf_size)
 
+    def test_qnn_backend_spill_fill_buffer_size_multi_program(self):
+        # Regression test: update_spill_fill_size's list branch must apply
+        # max_sf_buf_size to every lowered module, not just the last one.
+        module = LargeTensorLinear()  # noqa: F405
+        sample_input = (torch.randn(1, 256, 512),)
+        graph_names = ["graph_a", "graph_b"]
+        backend_options = generate_htp_compiler_spec(
+            use_fp16=True,
+            use_multi_contexts=True,
+        )
+        compiler_spec = generate_qnn_executorch_compiler_spec(
+            soc_model=self.chipset_table[TestQNN.soc_model],
+            backend_options=backend_options,
+        )
+        edge_prog_mgr = to_edge_transform_and_lower_to_qnn(
+            {graph_name: module for graph_name in graph_names},
+            {graph_name: sample_input for graph_name in graph_names},
+            {graph_name: compiler_spec for graph_name in graph_names},
+        )
+        update_spill_fill_size(
+            [edge_prog_mgr.exported_program(name) for name in graph_names]
+        )
+        for name in graph_names:
+            for m in edge_prog_mgr.exported_program(
+                name
+            ).graph_module._modules.values():
+                option = flatbuffer_to_option(m.compile_specs[0].value)
+                self.assertNotEqual(
+                    0, option.backend_options.htp_options.max_sf_buf_size
+                )
+
     def test_qnn_backend_multi_contexts(self):
         module = SimpleModel()  # noqa: F405
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
@@ -7732,40 +7765,160 @@ class TestQNNFloatingPointUtils(TestQNN):
     def test_qnn_backend_multi_graphs(self):
         if self.enable_x86_64:
             self.skipTest("weight sharing is not supported on host machine")
-
-        seq_conv = Conv2dSequential()  # noqa: F405
-        # weight sharing
-        modules = [seq_conv, seq_conv.second]
-        sample_inputs = [(torch.randn([1, 1, 3, 3]),), (torch.randn([1, 3, 3, 3]),)]
-        graph_names = ["seq_conv", "single_conv"]
-        backend_options = generate_htp_compiler_spec(
-            use_fp16=True,
-            use_weight_sharing=True,
+        modules, sample_inputs, graph_names, executorch_prog = (
+            self._lower_weight_shared_multi_graphs()
         )
-        compiler_specs = [
-            generate_qnn_executorch_compiler_spec(
-                soc_model=self.chipset_table[TestQNN.soc_model],
-                backend_options=backend_options,
-            )
-        ] * len(graph_names)
-
-        modules_dict = {}
-        sample_inputs_dict = {}
-        compiler_specs_dict = {}
-        for i, graph_name in enumerate(graph_names):
-            modules_dict[graph_name] = modules[i]
-            sample_inputs_dict[graph_name] = sample_inputs[i]
-            compiler_specs_dict[graph_name] = compiler_specs[i]
-        delegated_program = to_edge_transform_and_lower_to_qnn(
-            modules_dict, sample_inputs_dict, compiler_specs_dict
-        )
-        executorch_prog = delegated_program.to_executorch()
         for index, module in enumerate(modules):
             self.verify_output(
                 module=module,
                 sample_inputs=sample_inputs[index],
                 executorch_prog=executorch_prog,
                 method_index=index,
+            )
+
+    def test_qnn_backend_runtime_option_load_method_graph_only(self):
+        if self.enable_x86_64:
+            self.skipTest("weight sharing is not supported on host machine")
+        modules, sample_inputs, graph_names, executorch_prog = (
+            self._lower_weight_shared_multi_graphs()
+        )
+        for index, module in enumerate(modules):
+            self.verify_output(
+                module=module,
+                sample_inputs=sample_inputs[index],
+                executorch_prog=executorch_prog,
+                method_index=index,
+                extra_cmds=" --load_method_graph_only",
+                output_callback=self._check_load_method_graph_only_log(
+                    graph_names[index]
+                ),
+            )
+
+    def test_qnn_backend_runtime_option_load_method_graph_only_single_graph(self):
+        # A single-graph binary must fall back to loading the whole context.
+        module = SimpleModel()  # noqa: F405
+        sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
+        if self._is_quantized_utils:
+            module = self.get_qdq_module(module, sample_input)
+        backend_options = generate_htp_compiler_spec(
+            use_fp16=not self._is_quantized_utils
+        )
+        TestQNN.compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=self.chipset_table[TestQNN.soc_model],
+            backend_options=backend_options,
+        )
+
+        def output_callback(msg):
+            if isinstance(msg, subprocess.CompletedProcess):
+                msg = msg.stdout
+            self.assertNotIn("Loading only graph", msg)
+            self.assertIn("Loaded 1 graph(s) from the context binary", msg)
+
+        self.lower_module_and_test_output(
+            module,
+            sample_input,
+            extra_cmds=" --load_method_graph_only",
+            output_callback=output_callback,
+        )
+
+    def test_qnn_backend_runtime_option_load_method_graph_only_online_prepare(self):
+        # An online-prepare (DLC) payload must fall back to loading the whole
+        # context; there is no QNN context binary to selectively deserialize.
+
+        module = SimpleModel()  # noqa: F405
+        sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
+        if self._is_quantized_utils:
+            module = self.get_qdq_module(module, sample_input)
+        backend_options = generate_htp_compiler_spec(
+            use_fp16=not self._is_quantized_utils
+        )
+        TestQNN.compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=self.chipset_table[TestQNN.soc_model],
+            backend_options=backend_options,
+            online_prepare=True,
+        )
+
+        def output_callback(msg):
+            if isinstance(msg, subprocess.CompletedProcess):
+                msg = msg.stdout
+            self.assertNotIn("Loading only graph", msg)
+
+        self.lower_module_and_test_output(
+            module,
+            sample_input,
+            extra_cmds=" --load_method_graph_only",
+            output_callback=output_callback,
+        )
+
+    def test_qnn_backend_runtime_option_load_method_graph_only_reload(self):
+        # Load graph_a, then graph_b within one spill-fill group, destroying
+        # graph_a (the group owner) either before or after graph_b is loaded.
+        if self.enable_x86_64:
+            self.skipTest("weight sharing is not supported on host machine")
+        module = LargeTensorLinear()  # noqa: F405
+        sample_input = (torch.randn(1, 256, 512),)
+        graph_names = ["graph_a", "graph_b"]
+        backend_options = generate_htp_compiler_spec(
+            use_fp16=True,
+            use_weight_sharing=True,
+            use_multi_contexts=True,
+        )
+        compiler_spec = generate_qnn_executorch_compiler_spec(
+            soc_model=self.chipset_table[TestQNN.soc_model],
+            backend_options=backend_options,
+        )
+        delegated_program = to_edge_transform_and_lower_to_qnn(
+            {graph_name: module for graph_name in graph_names},
+            {graph_name: sample_input for graph_name in graph_names},
+            {graph_name: compiler_spec for graph_name in graph_names},
+        )
+        max_sf_size = update_spill_fill_size(
+            [delegated_program.exported_program(name) for name in graph_names]
+        )
+        self.assertNotEqual(0, max_sf_size)
+        executorch_prog = delegated_program.to_executorch()
+
+        def check_log(method_graph_only, num_groups, cache_hit=False):
+            def output_callback(msg):
+                if method_graph_only:
+                    for graph_name in graph_names:
+                        self.assertIn(
+                            f"Loading only graph {graph_name} from the context binary",
+                            msg,
+                        )
+                    self.assertEqual(
+                        2, msg.count("Loaded 1 graph(s) from the context binary")
+                    )
+                else:
+                    self.assertNotIn("Loading only graph", msg)
+                    self.assertEqual(
+                        1 if cache_hit else 2,
+                        msg.count("Loaded 2 graph(s) from the context binary"),
+                    )
+                self.assertEqual(
+                    num_groups, msg.count("Starting a new spill-fill group")
+                )
+                self.assertEqual(
+                    cache_hit,
+                    f"Use cached delegate handle for current method: {graph_names[1]}"
+                    in msg,
+                )
+
+            return output_callback
+
+        for extra_cmds, method_graph_only, num_groups, cache_hit in [
+            ("", False, 2, False),
+            (" --destroy_preload_after_load", False, 1, True),
+            (" --load_method_graph_only", True, 2, False),
+            (" --load_method_graph_only --destroy_preload_after_load", True, 1, False),
+        ]:
+            self.verify_output(
+                module=module,
+                sample_inputs=sample_input,
+                executorch_prog=executorch_prog,
+                method_index=1,
+                extra_cmds=f" --preload_method_index 0{extra_cmds}",
+                output_callback=check_log(method_graph_only, num_groups, cache_hit),
             )
 
     def test_qnn_backend_profile_op(self):
@@ -8241,6 +8394,8 @@ class TestQNNFloatingPointUtils(TestQNN):
 
 
 class TestQNNQuantizedUtils(TestQNN):
+    _is_quantized_utils = True
+
     def setUp(self):
         match get_backend_type(self.backend):
             case QnnExecuTorchBackendType.kHtpBackend:
@@ -8729,6 +8884,38 @@ class TestQNNQuantizedUtils(TestQNN):
         max_sf_size = update_spill_fill_size(edge_prog.exported_program())
         self.assertNotEqual(0, max_sf_size)
 
+    def test_qnn_backend_spill_fill_buffer_size_multi_program(self):
+        # Regression test: update_spill_fill_size's list branch must apply
+        # max_sf_buf_size to every lowered module, not just the last one.
+        module = LargeTensorLinear()  # noqa: F405
+        sample_input = (torch.randn(1, 256, 512),)
+        module = self.get_qdq_module(module, sample_input)
+        graph_names = ["graph_a", "graph_b"]
+        backend_options = generate_htp_compiler_spec(
+            use_fp16=False,
+            use_multi_contexts=True,
+        )
+        compiler_spec = generate_qnn_executorch_compiler_spec(
+            soc_model=self.chipset_table[TestQNN.soc_model],
+            backend_options=backend_options,
+        )
+        edge_prog_mgr = to_edge_transform_and_lower_to_qnn(
+            {graph_name: module for graph_name in graph_names},
+            {graph_name: sample_input for graph_name in graph_names},
+            {graph_name: compiler_spec for graph_name in graph_names},
+        )
+        update_spill_fill_size(
+            [edge_prog_mgr.exported_program(name) for name in graph_names]
+        )
+        for name in graph_names:
+            for m in edge_prog_mgr.exported_program(
+                name
+            ).graph_module._modules.values():
+                option = flatbuffer_to_option(m.compile_specs[0].value)
+                self.assertNotEqual(
+                    0, option.backend_options.htp_options.max_sf_buf_size
+                )
+
     def test_qnn_backend_graph_level_mixed_precision(self):
         module = SimpleModel()  # noqa: F405
         sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
@@ -8855,42 +9042,9 @@ class TestQNNQuantizedUtils(TestQNN):
     def test_qnn_backend_multi_graphs(self):
         if self.enable_x86_64:
             self.skipTest("weight sharing is not supported on host machine")
-
-        seq_conv = Conv2dSequential()  # noqa: F405
-        # weight sharing
-        modules = [seq_conv, seq_conv.second]
-        sample_inputs = [(torch.randn([1, 1, 3, 3]),), (torch.randn([1, 3, 3, 3]),)]
-        graph_names = ["seq_conv", "single_conv"]
-        backend_options = generate_htp_compiler_spec(
-            use_fp16=False,
-            use_weight_sharing=True,
+        modules, sample_inputs, graph_names, executorch_prog = (
+            self._lower_weight_shared_multi_graphs()
         )
-        compiler_specs = [
-            generate_qnn_executorch_compiler_spec(
-                soc_model=self.chipset_table[TestQNN.soc_model],
-                backend_options=backend_options,
-            )
-        ] * len(graph_names)
-        modules_dict = {}
-        sample_inputs_dict = {}
-        compiler_specs_dict = {}
-        for i, graph_name in enumerate(graph_names):
-            module_exported = torch.export.export(modules[i], sample_inputs[i]).module()
-            module_prepared = prepare_pt2e(
-                module_exported,
-                make_quantizer(
-                    backend=get_backend_type(self.backend), soc_model=self.soc_model
-                ),
-            )
-            module_prepared(*sample_inputs[i])
-            modules_dict[graph_name] = convert_pt2e(module_prepared)
-            sample_inputs_dict[graph_name] = sample_inputs[i]
-            compiler_specs_dict[graph_name] = compiler_specs[i]
-        delegated_program = to_edge_transform_and_lower_to_qnn(
-            modules_dict, sample_inputs_dict, compiler_specs_dict
-        )
-
-        executorch_prog = delegated_program.to_executorch()
         for index, module in enumerate(modules):
             self.verify_output(
                 module=module,
@@ -8898,6 +9052,84 @@ class TestQNNQuantizedUtils(TestQNN):
                 executorch_prog=executorch_prog,
                 method_index=index,
             )
+
+    def test_qnn_backend_runtime_option_load_method_graph_only(self):
+        if self.enable_x86_64:
+            self.skipTest("weight sharing is not supported on host machine")
+        modules, sample_inputs, graph_names, executorch_prog = (
+            self._lower_weight_shared_multi_graphs()
+        )
+        for index, module in enumerate(modules):
+            self.verify_output(
+                module=module,
+                sample_inputs=sample_inputs[index],
+                executorch_prog=executorch_prog,
+                method_index=index,
+                extra_cmds=" --load_method_graph_only",
+                output_callback=self._check_load_method_graph_only_log(
+                    graph_names[index]
+                ),
+            )
+
+    def test_qnn_backend_runtime_option_load_method_graph_only_single_graph(self):
+        # A single-graph binary must fall back to loading the whole context.
+        module = SimpleModel()  # noqa: F405
+        sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
+        if self._is_quantized_utils:
+            module = self.get_qdq_module(module, sample_input)
+        backend_options = generate_htp_compiler_spec(
+            use_fp16=not self._is_quantized_utils
+        )
+        TestQNN.compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=self.chipset_table[TestQNN.soc_model],
+            backend_options=backend_options,
+        )
+
+        def output_callback(msg):
+            if isinstance(msg, subprocess.CompletedProcess):
+                msg = msg.stdout
+            self.assertNotIn("Loading only graph", msg)
+            self.assertIn("Loaded 1 graph(s) from the context binary", msg)
+
+        self.lower_module_and_test_output(
+            module,
+            sample_input,
+            extra_cmds=" --load_method_graph_only",
+            output_callback=output_callback,
+        )
+
+    def test_qnn_backend_runtime_option_load_method_graph_only_online_prepare(self):
+        # An online-prepare (DLC) payload must fall back to loading the whole
+        # context; there is no QNN context binary to selectively deserialize.
+        if self.enable_x86_64:
+            self.skipTest("TODO: add online_prepare support on host platform")
+        if get_backend_type(self.backend) == QnnExecuTorchBackendType.kLpaiBackend:
+            self.skipTest("LPAI does not support online_prepare.")
+
+        module = SimpleModel()  # noqa: F405
+        sample_input = (torch.ones(1, 32, 28, 28), torch.ones(1, 32, 28, 28))
+        if self._is_quantized_utils:
+            module = self.get_qdq_module(module, sample_input)
+        backend_options = generate_htp_compiler_spec(
+            use_fp16=not self._is_quantized_utils
+        )
+        TestQNN.compiler_specs = generate_qnn_executorch_compiler_spec(
+            soc_model=self.chipset_table[TestQNN.soc_model],
+            backend_options=backend_options,
+            online_prepare=True,
+        )
+
+        def output_callback(msg):
+            if isinstance(msg, subprocess.CompletedProcess):
+                msg = msg.stdout
+            self.assertNotIn("Loading only graph", msg)
+
+        self.lower_module_and_test_output(
+            module,
+            sample_input,
+            extra_cmds=" --load_method_graph_only",
+            output_callback=output_callback,
+        )
 
     def test_qnn_backend_profile_op(self):
         TestQNN.profile_level = 2
