@@ -342,7 +342,11 @@ ValueRef prepack_int4_linear_weight_transposed_interleaved(
     storage_type = utils::kBuffer;
   }
 
-  std::vector<int64_t> qmat2_sizes{K, N_div2};
+  // The interleaved packed layout stores each row as whole texels with a row
+  // stride of qmat2_sizes.x / 4 texels. Pad the row width to a multiple of 4
+  // bytes: when N % 8 == 4 the unpadded stride would round down and the rows
+  // written by different pack workgroups would overlap.
+  std::vector<int64_t> qmat2_sizes{K, utils::align_up_4(N_div2)};
   ValueRef qmat2 = graph.add_tensor(
       qmat2_sizes, vkcompute::vkapi::kByte, storage_type, utils::kWidthPacked);
 
@@ -355,6 +359,10 @@ ValueRef prepack_int4_linear_weight_transposed_interleaved(
       ? "pack_int4_linear_weight_transposed_interleaved"
       : "pack_int4_linear_weight_transposed_interleaved_nobitw8buffer";
   add_storage_type_suffix(kernel_name, storage_type);
+
+  // Row count of the source weight tensor. The pack shader cannot derive it
+  // from qmat2_sizes, whose x is the padded row width.
+  const int32_t in_numrows = utils::safe_downcast<int32_t>(N);
 
   graph.prepack_nodes().emplace_back(new PrepackNode(
       graph,
@@ -369,7 +377,8 @@ ValueRef prepack_int4_linear_weight_transposed_interleaved(
       // Specialization Constants
       {},
       // Push Constants
-      {graph.sizes_pc_of(qmat2)}));
+      {graph.sizes_pc_of(qmat2),
+       PushConstantDataInfo(&in_numrows, sizeof(in_numrows))}));
 
   return qmat2;
 }

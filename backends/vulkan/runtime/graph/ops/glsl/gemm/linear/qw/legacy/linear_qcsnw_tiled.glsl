@@ -192,14 +192,16 @@ void main() {
         scaled_sums.w = sums[r * TILE_TXCOLS * 4 + ${c} * 4 + 3] * scales[${c}].w;
 
       $if OUT_STORAGE == "buffer":
-        if (out_row + r < out_sizes.y) {
+        if (out_row + r < out_sizes.y && out_txcol + ${c} < out_row_txstride) {
           out_bufi = (out_row + r) * out_row_txstride + out_txcol;
           t_out[out_bufi + ${c}] = scaled_sums;
         }
       $else:
-        imageStore(
-          t_out,
-          ivec3(out_txcol + ${c}, out_row + r, 0),
-          scaled_sums);
+        if (out_row + r < out_sizes.y && out_txcol + ${c} < divup4(out_sizes.x)) {
+          imageStore(
+            t_out,
+            ivec3(out_txcol + ${c}, out_row + r, 0),
+            scaled_sums);
+        }
   }
 }

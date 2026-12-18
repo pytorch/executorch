@@ -181,14 +181,17 @@ void main() {
   [[unroll]] for (int r = 0; r < TILE_ROWS; ++r) {
     $for c in range(TILE_TXCOLS):
       $if OUT_STORAGE == "buffer":
-        if (out_row + r < out_sizes.y) {
+        if (out_row + r < out_sizes.y && out_txcol + ${c} < out_row_txstride) {
           out_bufi = (out_row + r) * out_row_txstride + out_txcol;
           t_out[out_bufi + ${c}] = sums[r][${c}] * scales[${c}];
         }
       $else:
-        imageStore(
-          t_out,
-          ivec3(out_txcol + ${c}, out_row + r, 0),
-          sums[r][${c}] * scales[${c}]);
+        if (out_row + r < out_sizes.y &&
+            out_txcol + ${c} < uint(divup4(out_sizes.x))) {
+          imageStore(
+            t_out,
+            ivec3(out_txcol + ${c}, out_row + r, 0),
+            sums[r][${c}] * scales[${c}]);
+        }
   }
 }
