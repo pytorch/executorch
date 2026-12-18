@@ -56,6 +56,11 @@ DEFINE_bool(
 DEFINE_string(tokenizer, "", "Matching Hugging Face tokenizer JSON");
 DEFINE_string(data_path, "", "Optional external weights file");
 DEFINE_string(pos_embed_path, "", "Optional vision positional table path");
+DEFINE_bool(
+    image,
+    true,
+    "CUDA: serve images when the program has a vision_encoder; --image=false "
+    "serves text only and never loads the encoder");
 #if defined(EXECUTORCH_BUILD_CUDA)
 DEFINE_string(backend, "cuda", "Executor backend");
 #elif defined(EXECUTORCH_BUILD_MLX)
@@ -297,6 +302,7 @@ create_muse_glimmer_batching_runtime(
   backend.model_path = FLAGS_pte;
   backend.data_path = FLAGS_data_path;
   backend.pos_embed_path = FLAGS_pos_embed_path;
+  backend.enable_vision = FLAGS_image;
   backend.max_sessions = static_cast<int>(physical);
   backend.max_session_tokens = FLAGS_max_session_tokens;
   backend.max_vision_patches = FLAGS_max_vision_patches;
