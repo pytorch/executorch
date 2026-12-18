@@ -6,7 +6,7 @@
 import math
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node, set_node_arg
 from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
     get_input_qparams,
@@ -80,7 +80,7 @@ def _supports_quantized_grid_sampler_path(node: torch.fx.Node) -> bool:
     return int(input_val.shape[1]) in (3, 4)
 
 
-class InsertGridSamplerGridDequantPass(ArmPass):
+class InsertGridSamplerGridDequantPass(ArmOpTargetedPass):
     """Insert an explicit float boundary for quantized grid_sample grid inputs.
 
     This runs before quant-node decomposition so the standard Arm quant passes
@@ -94,15 +94,13 @@ class InsertGridSamplerGridDequantPass(ArmPass):
 
     """
 
+    target_ops = (exir_ops.edge.aten.grid_sampler_2d.default,)
     _passes_required_after: set[type[ExportPass]] = set()
 
     def call(self, graph_module: torch.fx.GraphModule):
         modified = False
         for node in list(graph_module.graph.nodes):
-            if (
-                node.op != "call_function"
-                or node.target != exir_ops.edge.aten.grid_sampler_2d.default
-            ):
+            if node.op != "call_function" or node.target not in self.target_ops:
                 continue
 
             grid = node.args[1]
