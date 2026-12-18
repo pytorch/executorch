@@ -44,6 +44,7 @@
 #define UNARY_OP_BITWISE_NOT 19
 #define UNARY_OP_RELU 20
 #define UNARY_OP_ELU 21
+#define UNARY_OP_SILU 22
 
 #ifdef UNARY_OP_IS_FLOAT
 float gelu_erf(float x) {
@@ -133,6 +134,7 @@ bool unary_op_preserves_zero(const int op_type) {
     case UNARY_OP_TAN:
     case UNARY_OP_RELU:
     case UNARY_OP_ELU:
+    case UNARY_OP_SILU:
       return true;
     default:
       return false;
@@ -170,6 +172,8 @@ OUT_T apply_unary_op(
       return OUT_T(-X);
     case UNARY_OP_SIGMOID:
       return OUT_T(1 / (1 + exp(-1 * X)));
+    case UNARY_OP_SILU:
+      return OUT_T(X / (1.0 + exp(-X)));
     case UNARY_OP_SIN:
       return OUT_T(sin(X));
     case UNARY_OP_SQRT:

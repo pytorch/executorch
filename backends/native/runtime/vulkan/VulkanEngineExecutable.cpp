@@ -265,7 +265,8 @@ bool binds_output_storage(std::string_view key) {
 // later layout steps can leave unlike the input's.
 bool reads_self_as_output(std::string_view key) {
   return key == "aten.constant_pad_nd.default" ||
-      key == "aten.permute_copy.default" || key == "aten.repeat.default";
+      key == "aten.permute_copy.default" || key == "aten.repeat.default" ||
+      vulkan::uses_unary_kernel(key);
 }
 
 // Texture texels address [C * N, H, W] with W or H packed, and
@@ -316,13 +317,14 @@ bool reads_any_input_layout(std::string_view key) {
 }
 
 bool preserves_packed_layout(std::string_view key) {
-  constexpr std::array<std::string_view, 7> kOps{
+  constexpr std::array<std::string_view, 8> kOps{
       "aten._to_copy.default",
       "aten.add.Tensor",
       "aten.constant_pad_nd.default",
       "aten.mul.Tensor",
       "aten.native_layer_norm.default",
       "aten.sigmoid.default",
+      "aten.silu.default",
       "aten.sub.Tensor"};
   return std::ranges::find(kOps, key) != kOps.end();
 }
@@ -826,6 +828,8 @@ class VulkanEngineExecutable final : public EngineExecutable {
       check_cache_position_input(data, numel, src_dtype, *bound, rows_written);
       pending_cache_rows_written_.at(i) = rows_written;
     }
+    // With FP16 buffers, uploading FP32 data to a half input rounds to nearest
+    // even on the host. Devices without FP16 buffers use FP32 staging.
     graph_->maybe_cast_and_copy_into_staging(
         input_staging_.at(i), data, numel, to_vk_dtype(src_dtype));
   }
