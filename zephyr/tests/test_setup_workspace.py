@@ -17,6 +17,13 @@ sys.modules[spec.name] = setup
 spec.loader.exec_module(setup)
 
 
+@pytest.fixture(autouse=True)
+def mock_west(monkeypatch):
+    # The tests simulate west commands, so the host need not have west installed.
+    west = importlib.util.spec_from_loader("west", loader=None)
+    monkeypatch.setitem(sys.modules, "west", importlib.util.module_from_spec(west))
+
+
 def workspace(path):
     (path / ".west").mkdir(parents=True)
     base = path / "zephyr"
