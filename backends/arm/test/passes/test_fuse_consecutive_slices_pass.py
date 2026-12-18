@@ -132,6 +132,7 @@ def test_shared_slice_source_handles(keep_first: bool) -> None:
     with TosaLoweringContext(TOSA_FP_SPEC):
         result = FuseConsecutiveSlicesPass().call(gm)
     assert result.modified
-    assert [n.meta[SOURCE_HANDLES] for n in _slice_nodes(gm)] == (
+    expected: list[tuple[int, ...]] = (
         [(1,), (2,), (3,)] if keep_first else [(1, 2), (1, 3)]
     )
+    assert [n.meta[SOURCE_HANDLES] for n in _slice_nodes(gm)] == expected
