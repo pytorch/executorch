@@ -11,6 +11,8 @@
  *
  * Requires:
  * - t_output to be declared in the shader layout
+ * - output_sizes to be declared in the shader layout, holding the logical
+ *   sizes of the output tensor (read only for buffer-backed outputs)
  *
  * Settings:
  * - OUTPUT_BUFFER to indicate t_output is a vec4 buffer, otherwise texture
@@ -30,7 +32,24 @@ void write_output_x4(
     const int m,
     const int N4) {
 #ifdef OUTPUT_BUFFER
-  t_output[m * N4 + n4] = VEC4_T(out_texel);
+  const int N = output_sizes.x;
+  if ((N & 3) == 0) {
+    t_output[m * N4 + n4] = VEC4_T(out_texel);
+  } else {
+    // Buffer-backed tensors are densely packed, so each output row starts at
+    // scalar offset m * N, which is not texel aligned when N % 4 != 0. A
+    // full texel store would write past the end of the row into the next
+    // row, and past the end of the buffer on the last row. Store each
+    // in-range lane individually instead.
+    const VEC4_T v = VEC4_T(out_texel);
+    const int n = 4 * n4;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+      if (n + i < N) {
+        const int idx = m * N + n + i;
+        t_output[idx >> 2][idx & 3] = v[i];
+      }
+    }
+  }
 #else
   imageStore(t_output, ivec3(n4, m, 0), VEC4_T(out_texel));
 #endif
