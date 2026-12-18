@@ -149,8 +149,8 @@ DEFINE_uint64(
     "Maximum input JSONL frame bytes");
 DEFINE_int32(
     max_vision_patches,
-    4096,
-    "Vision patch cap, further limited by artifact");
+    0,
+    "Vision patch cap, at most the artifact's limit; 0 uses that limit");
 DEFINE_int64(
     max_image_pixels,
     16 * 1024 * 1024,
@@ -220,6 +220,10 @@ create_muse_glimmer_batching_runtime(
     throw std::invalid_argument(
         "--prefix_checkpoint_prompt_end=every requires "
         "--prefix_cache_entries > 0");
+  }
+  if (FLAGS_max_vision_patches != 0 && FLAGS_max_vision_patches < 4) {
+    throw std::invalid_argument(
+        "--max_vision_patches must be 0 (the model's limit) or at least 4");
   }
   std::optional<cache::KVStorage> kv_storage;
   for (const cache::KVStorage storage :

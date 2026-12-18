@@ -312,6 +312,7 @@ fbcode_target(
     visibility = ["PUBLIC"],
     deps = [
         ":cuda_backend",
+        ":cuda_passes",
         "//caffe2:torch",
         "//executorch/exir/_serialize:lib",
         "//executorch/exir:schema",
@@ -398,6 +399,7 @@ fbcode_target(
         "triton/kernels/nvfp4_mxfp8.py",
         "triton/kernels/nvfp4_output.py",
         "triton/kernels/nvfp4_quantized_gemm.py",
+        "triton/kernels/nvfp4_small_m_gemm.py",
         "triton/kernels/nvfp4_tuning.py",
         "triton/kernels/int4_matmul.py",
         "triton/kernels/q4_zpf16_a8_gated_gemm.py",

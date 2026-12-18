@@ -18,6 +18,7 @@ ZEPHYR_SAMPLES_README_PATH="zephyr/samples/hello-executorch/README.md"
 TARGETS_ARG="${TARGET_LIST:-}"
 SKIP_ZEPHYR_SETUP=0
 SETUP_ONLY=0
+CMSIS_PACK=""
 ZEPHYR_DEV_ROOT="${ZEPHYR_DEV_ROOT:-out/zephyr/workspaces/upstream}"
 
 usage() {
@@ -31,6 +32,7 @@ Options:
   --zephyr-dev-root <path>             Zephyr workspace directory (default: ${ZEPHYR_DEV_ROOT})
   --skip-zephyr-setup                  Reuse an existing Zephyr workspace
   --setup-only                         Set up Zephyr workspace and exit without running sample tests
+  --cmsis-pack <path>                  Build a Cortex-M sample from an existing CMSIS-Pack archive
   -h, --help                           Show this help
 EOF
 }
@@ -69,6 +71,15 @@ while [[ $# -gt 0 ]]; do
       SKIP_ZEPHYR_SETUP=1
       shift
       ;;
+    --cmsis-pack)
+      require_value "$1" "${2:-}"
+      if [[ ! -f "$2" ]]; then
+        echo "ERROR: CMSIS-Pack archive not found: $2" >&2
+        exit 1
+      fi
+      CMSIS_PACK="$(realpath "$2")"
+      shift 2
+      ;;
     --setup-only)
       SETUP_ONLY=1
       shift
@@ -96,8 +107,8 @@ if [[ ${SKIP_ZEPHYR_SETUP} -eq 1 && ${SETUP_ONLY} -eq 1 ]]; then
   exit 1
 fi
 
-if [[ ${SETUP_ONLY} -eq 0 && -z "${TARGETS_ARG}" ]]; then
-  echo "ERROR: --targets or TARGET_LIST must be set" >&2
+if [[ ${SETUP_ONLY} -eq 0 && -z "${TARGETS_ARG}" && -z "${CMSIS_PACK}" ]]; then
+  echo "ERROR: --targets, TARGET_LIST, or --cmsis-pack must be set" >&2
   usage >&2
   exit 1
 fi
@@ -188,16 +199,28 @@ run_setup_with_sdk_cache() (
   run_command_block_from_readme "${guide}" "<!-- RUN ${marker} -->"
 )
 
-setup_from_zephyr() (
-  run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN install_reqs -->"
+setup_from_zephyr() {
   cd "${ET_WORKSPACE}"
-  if [[ ! -f .west/config ]]; then
-    run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN west_init -->"
+  if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
+    run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN install_reqs -->"
+    if [[ ! -f .west/config ]]; then
+      run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN west_init -->"
+    fi
   fi
   export ZEPHYR_BASE="${ET_WORKSPACE}/zephyr"
-  run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN west_update -->"
-  run_setup_with_sdk_cache "${ZEPHYR_README}" west_sdk_install
-)
+  if [[ -n "${CMSIS_PACK}" ]]; then
+    # Keep the pack's project filter local to this build.
+    smoke_dir="$(mktemp -d "${ET_WORKSPACE}/cmsis-pack.XXXXXXXX")"
+    export WEST_CONFIG_LOCAL="${smoke_dir}/west-config"
+    cp .west/config "${WEST_CONFIG_LOCAL}"
+    west config manifest.project-filter -- '-.*,+zephyr,+cmsis,+cmsis_6,+cmsis-nn,+cmsis-dsp'
+  fi
+  if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
+    run_command_block_from_readme "${ZEPHYR_README}" "<!-- RUN west_update -->"
+    run_setup_with_sdk_cache "${ZEPHYR_README}" west_sdk_install
+  fi
+  cd "${ET}"
+}
 
 setup_from_executorch() {
   local zephyr_env
@@ -215,13 +238,27 @@ if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
 fi
 ET_WORKSPACE="$(realpath "${ZEPHYR_DEV_ROOT}")"
 export ET_WORKSPACE
+
+# The pack supplies the ExecuTorch module. No model export or FVP is needed.
+if [[ -n "${CMSIS_PACK}" ]]; then
+  setup_from_zephyr
+  if [[ ${SETUP_ONLY} -eq 1 ]]; then
+    exit 0
+  fi
+  cd "${ET_WORKSPACE}"
+  python3 -m zipfile -e "${CMSIS_PACK}" "${smoke_dir}/pack"
+  west build -b mps2/an521/cpu0 \
+    -s "${EXECUTORCH_PROJ_ROOT}/backends/arm/cmsis_pack/test/zephyr" \
+    -d "${smoke_dir}/build" -- \
+    "-DZEPHYR_EXTRA_MODULES=${smoke_dir}/pack"
+  test -s "${smoke_dir}/build/zephyr/zephyr.elf"
+  exit 0
+fi
+
 if [[ ${SETUP_FROM} == executorch ]]; then
   setup_from_executorch
 else
-  if [[ ${SKIP_ZEPHYR_SETUP} -eq 0 ]]; then
-    setup_from_zephyr
-  fi
-  export ZEPHYR_BASE="${ET_WORKSPACE}/zephyr"
+  setup_from_zephyr
   if [[ ! -f "${ZEPHYR_BASE}/west.yml" ]]; then
     echo "ERROR: No Zephyr workspace at ${ET_WORKSPACE}" >&2
     exit 1

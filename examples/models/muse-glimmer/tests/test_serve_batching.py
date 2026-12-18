@@ -84,10 +84,7 @@ def test_native_vision_takes_a_path_and_keeps_pte_out(arguments, vision_pair, ca
     argv = serve_batching._worker_command(args)
     assert f"--native_vision_ptn={vision}" in argv
     names = {flag.split("=", 1)[0] for flag in argv[1:]}
-    assert {name for name in names if "vision" in name} == {
-        "--native_vision_ptn",
-        "--max_vision_patches",
-    }
+    assert {name for name in names if "vision" in name} == {"--native_vision_ptn"}
     for backend in ("cuda", "mlx"):
         with pytest.raises(SystemExit):
             serve_batching._parse_args(arguments + ["--backend", backend] + flags)
@@ -393,6 +390,13 @@ def test_worker_forwards_mg_options(arguments):
     assert flags["--prefix_checkpoint_interval"] == "512"
 
 
+@pytest.mark.parametrize("options", [[], ["--max-vision-patches", "0"]])
+def test_worker_takes_the_model_vision_patch_limit_by_default(arguments, options):
+    args = serve_batching._parse_args(arguments + options)
+    command = serve_batching._worker_command(args)
+    assert not any(arg.startswith("--max_vision_patches") for arg in command)
+
+
 @pytest.mark.parametrize("options,enabled", [([], "false"), (["--dflash"], "true")])
 def test_dflash_is_opt_in(arguments, options, enabled):
     args = serve_batching._parse_args(arguments + options)
@@ -425,6 +429,7 @@ def test_draft_count_forwarded(arguments, n_draft):
         ("--upload-timeout", "nan"),
         ("--upload-timeout", "inf"),
         ("--max-queued-requests", str(1 << 31)),
+        ("--max-vision-patches", "-1"),
         ("--max-vision-patches", "3"),
         ("--max-vision-patches", str(1 << 31)),
         ("--prefix-checkpoint-interval", "8"),

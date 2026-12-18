@@ -87,7 +87,8 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         "Muse Glimmer MLX: --kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
     if (config.backend != "mlx" || config.model_path.empty() ||
         config.max_sessions <= 0 || config.max_session_tokens < 0 ||
-        config.max_session_tokens == 1 || config.max_vision_patches < 4 ||
+        config.max_session_tokens == 1 ||
+        (config.max_vision_patches != 0 && config.max_vision_patches < 4) ||
         config.image_limits.max_encoded_bytes == 0 ||
         config.image_limits.max_image_pixels <= 0 ||
         config.image_limits.max_image_dimension <= 0 ||

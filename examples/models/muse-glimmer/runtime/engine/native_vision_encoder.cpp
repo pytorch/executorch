@@ -171,8 +171,10 @@ NativeVisionEncoder::NativeVisionEncoder(
   const auto [bound, width] =
       check_vision_signature(program_->get_method(kMethod), merge_);
   const auto group = static_cast<size_t>(merge_ * merge_);
-  max_patches_ =
-      std::min({bound, operator_max_patches, kNativeDenseMaskMaxPatches});
+  max_patches_ = std::min(bound, kNativeDenseMaskMaxPatches);
+  if (operator_max_patches) {
+    max_patches_ = std::min(max_patches_, operator_max_patches);
+  }
   max_patches_ -= max_patches_ % group;
   if (max_patches_ < 2 * group) {
     throw std::invalid_argument("vision patch limit must fit two merge groups");

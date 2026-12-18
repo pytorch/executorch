@@ -21,10 +21,8 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
     "float16": torch.float16,
 }
 # KV storage: BF16 everywhere, or q4_gs32_zpf16 (off-graph) or nvfp4 (in-graph or
-# off-graph) on the full-attention layers.
+# off-graph; a DFlash target off-graph only) on the full-attention layers.
 KV_CACHE_DTYPES = ("bf16", "q4_gs32_zpf16", "nvfp4")
-# The target KV cache formats a DFlash export supports.
-DFLASH_KV_CACHE_DTYPES = ("bf16", "q4_gs32_zpf16")
 
 
 def has_torchao_8da4w_weights(model: nn.Module) -> bool:
@@ -37,6 +35,44 @@ def has_torchao_8da4w_weights(model: nn.Module) -> bool:
     return any(
         isinstance(weight, Int4WeightInt8ActTensor) for weight in model.parameters()
     )
+
+
+def check_nvfp4_prefill_output() -> None:
+    """Refuse the FP32 NVFP4 prefill output policy (read as
+    backends/cuda/triton/kernels/nvfp4_output.py reads it) for a model with
+    NVFP4 weights over the off-graph KV cache."""
+    if os.environ.get("ET_CUDA_NVFP4_PREFILL_OUTPUT", "input") == "fp32":
+        raise ValueError(
+            "ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32 gives NVFP4 weights FP32 K/V "
+            "and hidden taps in multi-row steps, which the off-graph KV cache "
+            "and a DFlash draft do not take; unset it or set it to input"
+        )
+
+
+NVFP4_IN_GRAPH_VISION = (
+    "NVFP4 weights export a --mmproj vision encoder only with "
+    "--use-offgraph-kv-cache"
+)
+
+
+def check_loaded_nvfp4_export(
+    model: nn.Module, backend: str, *, use_offgraph_kv_cache: bool, vision: bool
+) -> None:
+    """Refuse what a loaded CUDA model with NVFP4 weights cannot export with:
+    a ``vision`` encoder with the in-graph cache, and the FP32 prefill output
+    policy with the off-graph one."""
+    if backend != "cuda" or not isinstance(model, nn.Module):
+        return
+    from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    nvfp4 = (CudaNVFP4Tensor, ExportableNVFP4Tensor)
+    if not any(isinstance(weight, nvfp4) for weight in model.parameters()):
+        return
+    if use_offgraph_kv_cache:
+        check_nvfp4_prefill_output()
+    elif vision:
+        raise NotImplementedError(NVFP4_IN_GRAPH_VISION)
 
 
 def is_nvfp4_torchao_checkpoint(checkpoint_dir: str) -> bool:
@@ -68,11 +104,13 @@ def validate_torchao_export(
     nvfp4: bool = False,
     vision: bool = False,
     dflash: bool = False,
+    kv_layout: str | None = None,
 ) -> None:
     """Check the supported serving configuration for a PTQ checkpoint: packed
-    8da4w needs the off-graph KV cache; NVFP4 (``nvfp4``) also exports with the
-    in-graph cache, but only the CUDA text decoder (no ``vision`` encoder, not
-    as a ``dflash`` target)."""
+    8da4w needs the off-graph KV cache; NVFP4 (``nvfp4``) also exports the CUDA
+    text decoder with the in-graph cache, takes a ``vision`` encoder only with
+    the off-graph cache, and is a ``dflash`` target only with the off-graph
+    cache and the sequence ``kv_layout``."""
     scheme = "NVFP4" if nvfp4 else "8da4w"
     if not use_offgraph_kv_cache and not nvfp4:
         raise ValueError("TorchAO 8da4w export requires --use-offgraph-kv-cache")
@@ -80,11 +118,13 @@ def validate_torchao_export(
         raise ValueError(f"TorchAO {scheme} export requires bfloat16 activations")
     if nvfp4 and backend != "cuda":
         raise NotImplementedError("TorchAO NVFP4 export requires --backend cuda")
-    if nvfp4 and (vision or dflash):
-        raise NotImplementedError(
-            "NVFP4 PTQ checkpoints export the CUDA text decoder only "
-            "(no --mmproj vision encoder or DFlash draft)"
+    if nvfp4 and dflash and not (use_offgraph_kv_cache and kv_layout == "sequence"):
+        raise ValueError(
+            "NVFP4 DFlash targets require --use-offgraph-kv-cache and "
+            "--kv-layout sequence"
         )
+    if nvfp4 and vision and not use_offgraph_kv_cache:
+        raise NotImplementedError(NVFP4_IN_GRAPH_VISION)
     if backend not in ("cuda", "mlx"):
         raise NotImplementedError(
             f"TorchAO {scheme} PTE export for {backend} is not implemented"
@@ -226,15 +266,17 @@ def activation_dtype_for_cli(
                 nvfp4=nvfp4,
                 vision=args.mmproj is not None,
                 dflash=dflash,
+                kv_layout=args.kv_layout,
             )
         except (ValueError, NotImplementedError) as error:
             parser.error(f"{torchao_flag}: {error}")
     return dtype
 
 
-def validate_kv_cache_dtype_cli(parser, args) -> None:
-    # nvfp4 is checked by export_solo._validate_nvfp4_args.
-    if args.kv_cache_dtype in ("bf16", "nvfp4"):
+def validate_kv_cache_dtype_cli(parser, args, *, dflash: bool = False) -> None:
+    # Solo nvfp4 is checked by export_solo._validate_nvfp4_args: it also has an
+    # in-graph NVFP4 KV cache.
+    if args.kv_cache_dtype == "bf16" or (args.kv_cache_dtype == "nvfp4" and not dflash):
         return
     if args.backend != "cuda" or not args.use_offgraph_kv_cache:
         parser.error(
@@ -272,6 +314,22 @@ class BoundMethodForward:
         except AttributeError:
             pass
         return False
+
+
+def check_nvfp4_kv_columns(model: nn.Module) -> None:
+    """``sdpa_varlen`` reads packed KV columns at 4-byte aligned strides, and
+    an NVFP4 column holds ``head_dim / 2`` code and ``head_dim / 16`` scale
+    bytes per KV head: head_dim 32 with an odd KV head count does not fit."""
+    for i, layer in enumerate(model.layers):
+        attn = layer.self_attn
+        head = attn.head_dim // 2 + attn.head_dim // 16
+        if not attn.is_sliding and attn.n_kv_heads * head % 4:
+            raise ValueError(
+                f"kv_cache_dtype='nvfp4' packs layer {i}'s K/V columns into "
+                f"{attn.n_kv_heads * head} bytes ({attn.n_kv_heads} KV heads of "
+                f"{head} bytes at head_dim {attn.head_dim}), but sdpa_varlen "
+                "needs a multiple of 4; use the bf16 or q4_gs32_zpf16 cache"
+            )
 
 
 def mutable_buffer_metadata(model: nn.Module) -> str:

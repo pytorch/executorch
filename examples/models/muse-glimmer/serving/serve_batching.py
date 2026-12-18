@@ -199,7 +199,12 @@ def _parse_args(argv=None):
         default=0,
         help="Transient capture rows; 0 (default): size from session/request limits",
     )
-    parser.add_argument("--max-vision-patches", type=int, default=4096)
+    parser.add_argument(
+        "--max-vision-patches",
+        type=int,
+        default=None,
+        help="Vision patch cap, at most the model's limit (default or 0: that limit)",
+    )
     parser.add_argument(
         "--prefix-checkpoint-prompt-end",
         choices=("initial", "every"),
@@ -267,8 +272,11 @@ def _parse_args(argv=None):
     if args.dflash_n_draft and not args.dflash:
         parser.error("--dflash-n-draft requires --dflash")
     _validate_native_dflash(parser, args)
-    if not 4 <= args.max_vision_patches <= _INT32_MAX:
-        parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
+    args.max_vision_patches = args.max_vision_patches or None
+    if args.max_vision_patches is not None and not (
+        4 <= args.max_vision_patches <= _INT32_MAX
+    ):
+        parser.error(f"--max-vision-patches must be 0 or between 4 and {_INT32_MAX}")
     if args.max_context <= 1:
         parser.error("--max-context must be greater than 1")
     _validate_image_byte_limits(parser, args)
@@ -356,7 +364,10 @@ def _validate_vision_flags(parser, args):
     if args.native_vision_ptn is not None:
         if args.backend != "native":
             parser.error("Native vision options require --backend native")
-        if args.max_vision_patches < _MIN_VISION_PATCHES:
+        if (
+            args.max_vision_patches is not None
+            and args.max_vision_patches < _MIN_VISION_PATCHES
+        ):
             parser.error(f"Native vision needs at least {_MIN_VISION_PATCHES} patches")
 
 
