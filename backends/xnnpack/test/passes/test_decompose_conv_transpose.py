@@ -19,14 +19,17 @@ from executorch.backends.xnnpack._passes.decompose_depthwise_conv_transpose impo
 )
 from executorch.backends.xnnpack._passes.fuse_activation_pass import FuseActivationPass
 from executorch.backends.xnnpack.test.tester import RunPasses, Tester
+from executorch.exir import to_edge
 from executorch.exir._serialize import _deserialize_pte_binary
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.pass_manager import ExportedProgramPassManager
 from executorch.exir.passes.external_constants_pass import (
     delegate_external_constants_pass_unlifted,
 )
 from executorch.extension.flat_tensor.serialize.serialize import (
     _deserialize_to_flat_tensor,
 )
+from torch.fx.passes.infra.pass_base import PassResult
 
 
 class TestDecomposeConvTransposePass(unittest.TestCase):
@@ -115,6 +118,31 @@ class TestDecomposeConvTransposePass(unittest.TestCase):
                         {self.conv: 1, self.view: 2, self.permute: 1, self.slice: 0},
                     )
                     self._check_lowered(module, inputs)
+
+    def test_after_a_modifying_pass_in_one_manager(self):
+        module = self._deconv(1, 6, 3, 4, 2).eval()
+        inputs = (torch.randn(1, 6, 7),)
+        exported_program = to_edge(
+            torch.export.export(module, inputs)
+        ).exported_program()
+
+        def modifying_pass(graph_module: torch.fx.GraphModule) -> PassResult:
+            return PassResult(graph_module, True)
+
+        transformed = ExportedProgramPassManager(
+            [modifying_pass, DecomposeConvTransposePass(exported_program)]
+        )(exported_program).exported_program
+
+        transformed.validate()
+        self.assertFalse(
+            any(
+                node.target == exir_ops.edge.aten.convolution.default and node.args[6]
+                for node in transformed.graph_module.graph.nodes
+            )
+        )
+        torch.testing.assert_close(
+            transformed.module()(*inputs), module(*inputs), atol=1e-4, rtol=1e-4
+        )
 
     def test_1d_single_step(self):
         # Streaming decoders run one input step per call.
