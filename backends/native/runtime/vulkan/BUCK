@@ -1,4 +1,5 @@
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target", "non_fbcode_target")
+load("@fbsource//xplat/executorch/backends/vulkan:targets.bzl", "vulkan_spv_shader_lib")
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 load(":targets.bzl", "define_common_targets")
 
@@ -24,6 +25,41 @@ non_fbcode_target(
         "//executorch/backends/vulkan:vulkan_compute_api",
         "//executorch/backends/vulkan:vulkan_graph_runtime",
     ],
+    visibility = ["PUBLIC"],
+)
+
+# Shaders for the engine's own operators, generated with access to ET-VK's GLSL
+# headers. As with the runtime above, fbcode links the xplat library.
+fbcode_target(
+    _kind = native.cxx_library,
+    name = "xplat_vulkan_shaders",
+    exported_deps = [
+        "@fbsource//xplat/executorch/backends/native/runtime/vulkan:native_vulkan_shaderlib",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+non_fbcode_target(
+    _kind = runtime.filegroup,
+    name = "vulkan_shaders",
+    srcs = glob(["ops/glsl/**/*"]),
+)
+
+non_fbcode_target(
+    _kind = vulkan_spv_shader_lib,
+    name = "native_vulkan_shaderlib",
+    header_filegroups = {
+        "//xplat/executorch/backends/vulkan:vulkan_graph_runtime_shaders": "runtime/graph/ops/glsl",
+    },
+    spv_filegroups = {
+        ":vulkan_shaders": "ops/glsl",
+    },
+)
+
+non_fbcode_target(
+    _kind = runtime.cxx_library,
+    name = "xplat_vulkan_shaders",
+    exported_deps = [":native_vulkan_shaderlib"],
     visibility = ["PUBLIC"],
 )
 
