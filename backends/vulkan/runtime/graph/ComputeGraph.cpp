@@ -1293,7 +1293,41 @@ void ComputeGraph::clear_deferred_cmds() {
   deferred_cmd_list_.clear();
 }
 
+void ComputeGraph::transition_persistent_tensors_to_read() {
+  if (persistent_tensors_.empty()) {
+    return;
+  }
+  auto lock = context_->dispatch_lock();
+  vkapi::PipelineBarrier barrier{};
+  for (const ValueRef ref : persistent_tensors_) {
+    vTensorPtr tensor = get_tensor(ref);
+    if (tensor->has_buffer_storage()) {
+      tensor->buffer(barrier, vkapi::PipelineStage::COMPUTE);
+    } else {
+      tensor->image(barrier, vkapi::PipelineStage::COMPUTE);
+    }
+  }
+  context_->register_barrier(barrier);
+}
+
+void ComputeGraph::mark_persistent(const ValueRef ref) {
+  VK_CHECK_COND(
+      !prepack_started_, "Register persistent tensors before prepack");
+  VK_CHECK_COND(val_is_tensor(ref), "Expected a persistent tensor");
+  for (const SharedObject& object : shared_objects_) {
+    for (const ValueRef user : object.users) {
+      VK_CHECK_COND(
+          !val_is_view_of(ref, user),
+          "Persistent tensor ",
+          ref,
+          " uses shared storage");
+    }
+  }
+  persistent_tensors_.push_back(ref);
+}
+
 void ComputeGraph::prepack() {
+  prepack_started_ = true;
   int i = 0;
   bool submitted = false;
   const bool reduce_peak_memory = total_constant_nbytes_ > 10 * MB;
@@ -1324,6 +1358,11 @@ void ComputeGraph::prepack() {
     node->encode(this);
     i++;
   }
+  for (const ValueRef ref : persistent_tensors_) {
+    create_dedicated_allocation_for(ref);
+  }
+  // Replaying a transition from UNDEFINED can discard earlier writes.
+  transition_persistent_tensors_to_read();
   submit_current_cmd_and_wait(/*final_use=*/true);
   context_->flush();
   staging_nbytes_in_cmd_ = 0;
@@ -1384,6 +1423,8 @@ void ComputeGraph::execute() {
         context_->set_cmd(true);
       }
     }
+
+    transition_persistent_tensors_to_read();
 
     // A fence wait alone does not make the GPU's writes visible to the host,
     // which reads output staging once execute() returns.
