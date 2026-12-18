@@ -44,6 +44,26 @@ class Conv2dModule(torch.nn.Module):
         return self.conv(x)
 
 
+class ReshapeResizeConcatConvModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(16, 4, kernel_size=1, bias=False)
+
+    def forward(self, x0, x1, x2, x3):
+        x0 = x0.reshape(1, 4, 16, 16)
+        x1 = x1.reshape(1, 4, 8, 8)
+        x2 = x2.reshape(1, 4, 4, 4)
+        x3 = x3.reshape(1, 4, 2, 2)
+        # x0 is a RESIZE with scale of 1(noop RESIZE) that will be
+        # removed by the backends/arm/_passes/remove_noop_pass.py.
+        # Ensure we don't have TRANSPOSEs before/after the CONCAT.
+        x0 = torch.nn.functional.interpolate(x0, size=(16, 16), mode="nearest")
+        x1 = torch.nn.functional.interpolate(x1, size=(16, 16), mode="nearest")
+        x2 = torch.nn.functional.interpolate(x2, size=(16, 16), mode="nearest")
+        x3 = torch.nn.functional.interpolate(x3, size=(16, 16), mode="nearest")
+        return self.conv(torch.cat((x3, x2, x1, x0), dim=1))
+
+
 class Conv3dModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -474,6 +494,16 @@ cases = {
 }
 
 cases_int = {
+    "reshape_resize_concat_conv": TransposeCountCase(
+        ReshapeResizeConcatConvModule(),
+        (
+            torch.randn(1, 4, 256),
+            torch.randn(1, 4, 64),
+            torch.randn(1, 4, 16),
+            torch.randn(1, 4, 4),
+        ),
+        5,
+    ),
     "permute_silu_permute": TransposeCountCase(
         PermuteSiluPermute(),
         (torch.randn(1, 2, 3, 4),),
@@ -549,7 +579,10 @@ cases_channels_last = {
 }
 
 
-@common.parametrize("case", cases | cases_int)
+@common.parametrize(
+    "case",
+    cases | cases_int,
+)
 def test_transpose_counts_tosa_FP(case: TransposeCountCase) -> None:
     pipeline = TosaPipelineFP[InputT](case.module, case.inputs, aten_op=[])
     pipeline.count_tosa_ops({"TRANSPOSE": case.expected_transposes})
