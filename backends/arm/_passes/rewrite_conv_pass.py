@@ -5,6 +5,7 @@
 
 
 import itertools
+from functools import partial
 from typing import Any, cast, Set, Type
 
 import torch
@@ -16,6 +17,8 @@ from executorch.backends.arm._passes.arm_pass_utils import (
     get_constant_placeholder_kind,
     get_first_fake_tensor,
     get_param_tensor,
+    is_mutable_buffer,
+    is_param_node,
     is_persistent_buffer,
     permute_fake_tensor_metadata,
 )
@@ -42,6 +45,7 @@ from executorch.backends.arm.constants import (
     ODHWI_ORDER,
     OHWI_ORDER,
 )
+from executorch.backends.arm.tosa.cast_support import supported_tosa_casts
 from executorch.backends.arm.tosa.mapping import (
     TOSA_CONTROL_FLOW_SOURCE_NODE_META,
     TosaSpecialDtype,
@@ -49,6 +53,7 @@ from executorch.backends.arm.tosa.mapping import (
 from executorch.backends.arm.tosa.specification import (
     get_context_shape_env,
     get_context_spec,
+    Tosa_1_1,
 )
 from executorch.backends.transforms.fuse_duplicate_users_pass import (
     build_node_signature,
@@ -170,19 +175,10 @@ class RewriteConvPass(ArmPass):
         self,
         graph_module: torch.fx.GraphModule,
         node: torch.fx.Node,
-        weight_node: torch.fx.Node,
-        input_fake_tensor: torch.Tensor,
+        output_dtype: torch.dtype,
     ) -> torch.fx.Node:
         output_channels = get_first_fake_tensor(node).shape[1]
-        # Add a zero bias with the dtype TOSA expects: int32 for
-        # quantized conv, fp16 for FP8 conv, and the output dtype otherwise.
-        if self._is_quantized_conv(node):
-            bias_data = torch.zeros(size=(output_channels,), dtype=torch.int32)
-        elif input_fake_tensor.dtype in self._FP8_DTYPES:
-            bias_data = torch.zeros(size=(output_channels,), dtype=torch.float16)
-        else:
-            output_dtype = node.meta["val"].dtype
-            bias_data = torch.zeros(size=(output_channels,), dtype=output_dtype)
+        bias_data = torch.zeros(size=(output_channels,), dtype=output_dtype)
 
         # Constant placeholders must appear before user-input placeholders in
         # the graph. Insert the synthetic bias at the first placeholder slot
@@ -209,7 +205,10 @@ class RewriteConvPass(ArmPass):
         graph_module: torch.fx.GraphModule,
         node: torch.fx.Node,
         bias_node: torch.fx.Node,
+        output_dtype: torch.dtype,
     ) -> torch.fx.Node:
+        if get_first_fake_tensor(bias_node).dtype == output_dtype:
+            return bias_node
         bias_tensor = get_param_tensor(  # type: ignore[arg-type]
             self.exported_program, bias_node
         )
@@ -224,9 +223,9 @@ class RewriteConvPass(ArmPass):
             return create_constant_placeholder_from_node(
                 self.exported_program,
                 graph=graph_module.graph,
-                name=f"{node.name}_bias_fp16",
+                name=f"{node.name}_bias",
                 kind=kind,
-                data=bias_tensor.to(torch.float16),
+                data=bias_tensor.to(output_dtype),
                 persistent_buffer=persistent_buffer,
                 from_node=bias_node,
             )
@@ -337,6 +336,72 @@ class RewriteConvPass(ArmPass):
         self._mark_bias_as_int48_if_needed(conv_node, rewritten_bias_node)
         return rewritten_bias_node
 
+    def _fold_widening_casts(
+        self, node: torch.fx.Node, x: torch.fx.Node, weight: torch.fx.Node
+    ) -> tuple[torch.fx.Node, torch.fx.Node, torch.Tensor | None]:
+        """Use the original weight when both operands were widened to FP32."""
+        cast = exir_ops.edge.dim_order_ops._to_dim_order_copy.default
+        slice_op = exir_ops.edge.aten.slice_copy.Tensor
+        weight_cast = weight.all_input_nodes[0] if weight.target == slice_op else weight
+        if weight_cast.target != cast:
+            return x, weight, None
+        target_dtype = get_first_fake_tensor(weight_cast).dtype
+        if target_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            return x, weight, None
+        constant = weight_cast.all_input_nodes[0]
+        if not is_param_node(self.exported_program, constant) or is_mutable_buffer(
+            self.exported_program, constant
+        ):
+            return x, weight, None
+        original = get_param_tensor(self.exported_program, constant)
+        if original is None or original.dtype not in (
+            *self._FP8_DTYPES,
+            torch.float16,
+            torch.bfloat16,
+        ):
+            return x, weight, None
+        value = original
+        if weight.target == slice_op:
+            value = torch.ops.aten.slice_copy.Tensor(
+                original, *weight.args[1:], **weight.kwargs
+            )
+
+        # Preserve the exported convolution precision for 16-bit destinations.
+        if target_dtype != torch.float32:
+            return x, constant, value.to(target_dtype)
+
+        slices = []
+        operand = x
+        while operand.target == slice_op:
+            slices.append(operand)
+            operand = operand.all_input_nodes[0]
+        dtype = value.dtype
+        spec = get_context_spec()
+        if (
+            operand.target != cast
+            or operand.kwargs.get("dtype") != torch.float32
+            or get_first_fake_tensor(operand.all_input_nodes[0]).dtype != dtype
+            or not isinstance(spec, Tosa_1_1)
+            or (dtype, torch.float32) not in supported_tosa_casts(spec)
+            or (
+                dtype in (torch.float16, torch.bfloat16)
+                and not node.args[6]
+                and self._is_depthwise_conv(node)
+            )
+            or not torch.isfinite(value.float()).all()
+        ):
+            return x, constant, value.float()
+
+        source = operand.all_input_nodes[0]
+        # Replay grouping and cropping only on this convolution's input.
+        with node.graph.inserting_before(node):
+            for old in reversed(slices):
+                new = node.graph.node_copy(old)
+                new.update_arg(0, source)
+                new.meta["val"] = get_first_fake_tensor(old).to(dtype)
+                source = new
+        return source, constant, value
+
     def _rewrite_weight(
         self,
         graph_module: torch.fx.GraphModule,
@@ -344,6 +409,7 @@ class RewriteConvPass(ArmPass):
         conv_node: torch.fx.Node,
         permute_dims: tuple[int, ...],
         name_suffix: str,
+        deferred_weight: torch.Tensor | None,
         reshape_dims: tuple[int, ...] | None = None,
     ) -> torch.fx.Node:
         """Create a convolution-local weight in the layout required by TOSA."""
@@ -361,9 +427,16 @@ class RewriteConvPass(ArmPass):
                 )
             source_node = rescale_node.args[0]
 
-        constant_source, weight_tensor, parent_rescales = (
-            self._resolve_control_flow_constant(source_node)
-        )
+        if deferred_weight is None:
+            constant_source, weight_tensor, parent_rescales = (
+                self._resolve_control_flow_constant(source_node)
+            )
+        else:
+            constant_source, weight_tensor, parent_rescales = (
+                weight_node,
+                deferred_weight,
+                [],
+            )
 
         if rescale_node is not None:
             # RESCALE is elementwise, so reshape the constant before it instead
@@ -857,8 +930,8 @@ class RewriteConvPass(ArmPass):
             and input_fake_tensor.dtype == torch.int16
         )
         is_fp8_conv = (
-            tosa_node_fake_tensor.dtype == torch.float16
-            and input_fake_tensor.dtype in self._FP8_DTYPES
+            input_fake_tensor.dtype in self._FP8_DTYPES
+            and tosa_node_fake_tensor.dtype != get_first_fake_tensor(node).dtype
         )
         if is_a8w8_conv:
             node_replacement, node_replacement_fake_tensor = self.insert_output_rescale(
@@ -926,10 +999,18 @@ class RewriteConvPass(ArmPass):
                     node
                 )
 
+            x, weight, deferred_weight = self._fold_widening_casts(node, x, weight)
+            rewrite_weight = partial(
+                self._rewrite_weight,
+                graph_module,
+                weight,
+                node,
+                deferred_weight=deferred_weight,
+            )
+
             input_fake_tensor = ensure_type(FakeTensor, get_first_fake_tensor(x))
-            weight_fake_tensor = get_first_fake_tensor(weight)
             input_shape = input_fake_tensor.shape
-            weight_shape = weight_fake_tensor.shape
+            weight_shape = get_first_fake_tensor(node.args[1]).shape
             spatial_rank = len(input_shape) - 2
             stride_list = expand_around_channel(stride, spatial_rank)
             dilation_list = expand_around_channel(dilation, spatial_rank)
@@ -937,12 +1018,26 @@ class RewriteConvPass(ArmPass):
 
             stride = tuple(stride_list)
 
-            has_bias = bias is not None
-            if not has_bias:
-                bias = self._add_bias(graph_module, node, weight, input_fake_tensor)
+            input_dtype = input_fake_tensor.dtype
+            if input_dtype in self._FP8_DTYPES:
+                if isinstance(get_context_spec(), Tosa_1_1):
+                    acc_type, output_dtype = "FP32", torch.float32
+                else:
+                    acc_type, output_dtype = "FP16", torch.float16
+            elif input_dtype.is_floating_point:
+                acc_type = "FP32"
+                output_dtype = get_first_fake_tensor(node).dtype
+            else:
+                acc_type = "INT48" if input_dtype == torch.int16 else "INT32"
+                output_dtype = torch.int32
+
+            if bias is None:
+                bias = self._add_bias(graph_module, node, output_dtype)
             elif isinstance(bias, torch.fx.Node):
-                if input_fake_tensor.dtype in self._FP8_DTYPES:
-                    bias = self._rewrite_fp8_bias(graph_module, node, bias)
+                if input_dtype in self._FP8_DTYPES:
+                    bias = self._rewrite_fp8_bias(
+                        graph_module, node, bias, output_dtype
+                    )
                 elif (
                     self._is_quantized_conv(node)
                     and get_first_fake_tensor(bias).dtype != torch.int32
@@ -1021,10 +1116,7 @@ class RewriteConvPass(ArmPass):
                             from_node=node,
                         )
                         x.meta["val"] = input_tensor_for_tosa_fake
-                weight = self._rewrite_weight(
-                    graph_module,
-                    weight,
-                    node,
+                weight = rewrite_weight(
                     permute_dims=weight_permute_dims,
                     name_suffix="ohwi",
                     reshape_dims=weight_reshape_dims,
@@ -1089,10 +1181,7 @@ class RewriteConvPass(ArmPass):
                     if target_op == exir_ops.backend.tosa.DEPTHWISE_CONV2D.default:
                         in_channels = input_fake_tensor.shape[1]
                         channel_multiplier = weight_shape[0] // in_channels
-                        weight = self._rewrite_weight(
-                            graph_module,
-                            weight,
-                            node,
+                        weight = rewrite_weight(
                             permute_dims=(1, 2, 0),
                             name_suffix="hwicm",
                             reshape_dims=(
@@ -1103,10 +1192,7 @@ class RewriteConvPass(ArmPass):
                             ),
                         )
                     else:
-                        weight = self._rewrite_weight(
-                            graph_module,
-                            weight,
-                            node,
+                        weight = rewrite_weight(
                             permute_dims=(0, 2, 1),
                             name_suffix="ohwi",
                             reshape_dims=(
@@ -1135,10 +1221,7 @@ class RewriteConvPass(ArmPass):
                         input_fake_tensor, pre_permute_dims
                     )
                     x.meta["val"] = input_tensor_for_tosa_fake
-                    weight = self._rewrite_weight(
-                        graph_module,
-                        weight,
-                        node,
+                    weight = rewrite_weight(
                         permute_dims=ODHWI_ORDER,
                         name_suffix="odhwi",
                     )
@@ -1161,10 +1244,7 @@ class RewriteConvPass(ArmPass):
                     kh, kw = weight_shape[2], weight_shape[3]
                     in_channels = input_fake_tensor.shape[1]
                     m_length = weight_shape[0] // in_channels
-                    weight = self._rewrite_weight(
-                        graph_module,
-                        weight,
-                        node,
+                    weight = rewrite_weight(
                         permute_dims=HWCM_ORDER,
                         name_suffix="hwicm",
                         reshape_dims=(kh, kw, in_channels, m_length),
@@ -1185,10 +1265,7 @@ class RewriteConvPass(ArmPass):
                         input_fake_tensor, pre_permute_dims
                     )
                     x.meta["val"] = input_tensor_for_tosa_fake
-                    weight = self._rewrite_weight(
-                        graph_module,
-                        weight,
-                        node,
+                    weight = rewrite_weight(
                         permute_dims=NHWC_ORDER,
                         name_suffix="ohwi",
                     )
@@ -1204,15 +1281,6 @@ class RewriteConvPass(ArmPass):
                 )
 
             input_zp, weight_zp = get_zero_points(node, (x, weight))
-            input_dtype = input_tensor_for_tosa_fake.dtype
-            if input_dtype == torch.int16:
-                acc_type = "INT48"
-            elif input_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-                acc_type = "FP16"
-            elif input_dtype in (torch.float16, torch.bfloat16, torch.float32):
-                acc_type = "FP32"
-            else:
-                acc_type = "INT32"
             conv_kwargs = {"local_bound": False, "acc_type": acc_type}
 
             # Compute fake tensor BEFORE materializing SymInts into FX nodes,
@@ -1227,6 +1295,12 @@ class RewriteConvPass(ArmPass):
                 weight_zp,
                 **conv_kwargs,
             )
+
+            if tosa_node_fake_tensor.dtype != output_dtype:
+                raise ValueError(
+                    f"{node.name} expected {output_dtype} convolution output, "
+                    f"got {tosa_node_fake_tensor.dtype}"
+                )
 
             # ``Graph.create_node`` rejects raw SymInts in call_function args.
             # If ``pad`` contains symbolic entries, materialize them into FX
