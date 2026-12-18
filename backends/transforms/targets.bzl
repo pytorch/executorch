@@ -181,6 +181,13 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "move_relu_before_permute",
+        srcs = ["move_relu_before_permute.py"],
+        visibility = ["//executorch/backends/..."],
+        deps = ["//caffe2:torch"],
+    )
+
+    runtime.python_library(
         name = "fuse_consecutive_linears",
         srcs = ["fuse_consecutive_linears.py"],
         visibility = ["//executorch/backends/..."],
