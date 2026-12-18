@@ -54,12 +54,20 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
  private:
   void free_everything();
 
+  // All blocks of one size. A round ends at each reset() that keeps the
+  // cache. In the current round, the blocks before next are handed out. In
+  // an older round none are, whatever next says, so allocate() rewinds the
+  // entry on first use and reset() only advances round_.
+  struct Blocks {
+    SmallVector<void*, 16> ptrs;
+    size_t next = 0;
+    uint64_t round = 0;
+  };
+  FlatHashMap<size_t, Blocks> blocks_by_size_;
+  uint64_t round_ = 1;
+
  protected:
-  // Invariants.
-  // New invariants must be written.
-  FlatHashMap<size_t, SmallVector<void*, 16>> available_map_;
-  FlatHashMap<void*, size_t> allocation_map_;
-  // Since allocation_map_ and other member variables are mutated/read via
+  // Since blocks_by_size_ and other member variables are mutated/read via
   // all public APIs, we need a mutex to protect concurrent access to these
   // instance members.
   std::mutex mutex_;
@@ -83,6 +91,8 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
   void* allocate(
       size_t size,
       size_t alignment = kCachingAllocatorDefaultAlignment) override;
+  // Past max_size, frees every block. Otherwise makes every block available
+  // again. Never allocates.
   void reset() override;
   ~CPUCachingAllocator();
 };
