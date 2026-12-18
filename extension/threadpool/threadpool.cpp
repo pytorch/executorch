@@ -18,6 +18,10 @@
 
 #include <cpuinfo.h>
 
+#if !defined(WIN32) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+#endif
+
 // At most one mode should be set.
 #if (                                                       \
     defined(EXECUTORCH_THREADPOOL_USE_ALL_LOGICAL_CORES) && \
@@ -45,8 +49,9 @@ namespace {
 std::atomic<bool> leak_corrupted_threadpool{false};
 // Incremented in every child that fork() creates.
 size_t fork_generation = 0;
-// Guards the replacement of the threadpool in a forked child. Never
-// destroyed, since fork() can still use it after static destructors run.
+// Guards the replacement of the threadpool in a forked child. No prepare
+// handler locks it, since an app's prepare handler could then wait for an app
+// mutex held by a thread that waits for this one.
 std::mutex& leak_mutex() {
   static auto& mutex = *new std::mutex();
   return mutex;
