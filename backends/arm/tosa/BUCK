@@ -9,6 +9,15 @@ load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 oncall("executorch")
 
 fbcode_target(_kind = runtime.python_library,
+    name = "reference_model",
+    srcs = ["reference_model.py"],
+    deps = [
+        "//executorch/backends/arm/test:tosa_reference_model_worker",
+        "fbsource//third-party/pypi/numpy:numpy",
+    ],
+)
+
+fbcode_target(_kind = runtime.python_library,
     name = "schemas",
     srcs = ["schemas/__init__.py"],
     resources = [
