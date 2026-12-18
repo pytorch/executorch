@@ -787,9 +787,10 @@ class _StopBeforeLowering(Exception):
     pass
 
 
-def traced_kernels(attn_act):
+def traced_kernels(attn_act, draft_modelopt=None):
     """Per method of a tiny NVFP4 DFlash target with a vision encoder over an
-    NVFP4 target KV cache, and its draft, the Triton kernels ``export_dflash``
+    NVFP4 target KV cache, and its draft (or the ModelOpt NVFP4 draft
+    directory ``draft_modelopt``), the Triton kernels ``export_dflash``
     traces it to (lowering stopped), with ``attn_act`` accepted as on an SM120
     export GPU."""
     import executorch.exir as exir
@@ -833,6 +834,11 @@ def traced_kernels(attn_act):
     )
     vision = MuseGlimmerVisionEncoder(vision_config).to(torch.bfloat16).eval()
     table = torch.zeros(64, vision_config.latent_dim, dtype=torch.bfloat16)
+    draft_options = (
+        {"draft_modelopt": draft_modelopt}
+        if draft_modelopt
+        else {"draft_gguf": "draft.gguf"}
+    )
     with (
         mock.patch.object(export_solo, "_nvfp4_attn_act_gpu_error", return_value=None),
         mock.patch.object(
@@ -856,7 +862,6 @@ def traced_kernels(attn_act):
         export_dflash.export_dflash(
             "unused",
             target_gguf="target.gguf",
-            draft_gguf="draft.gguf",
             backend="cuda",
             use_offgraph_kv_cache=True,
             kv_layout="sequence",
@@ -866,6 +871,7 @@ def traced_kernels(attn_act):
             max_vision_patches=64,
             kv_cache_dtype="nvfp4",
             nvfp4_attn_act=attn_act,
+            **draft_options,
         )
     return seen
 
@@ -948,6 +954,67 @@ class TestDFlashMXFP8Paths(unittest.TestCase):
                     set(kernels["embed_text"]), {"triton.nvfp4_embedding.default"}
                 )
                 self.assertFalse([k for k in kernels["vision_encoder"] if "nvfp4" in k])
+
+
+@unittest.skipUnless(HAS_TRITON, "the NVFP4 linears trace to Triton kernels")
+class TestDFlashModelOptDraftPaths(unittest.TestCase):
+    """A ModelOpt NVFP4 draft traces its linears to the BF16-activation NVFP4
+    kernels only, over an ``mxfp8_prefill`` target with vision and an NVFP4
+    target KV cache."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+
+        import torch._inductor.config as inductor_config
+        from executorch.examples.models.muse_glimmer.tests.modelopt_dflash_fixture import (
+            tiny_config,
+            write_modelopt_checkpoint,
+        )
+
+        cls.addClassCleanup(inductor_config.load_config, inductor_config.save_config())
+        config = tiny_config(block_size=16, mask_token_id=255, target_layer_ids=[0])
+        config.update(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=256,
+            layer_types=["sliding_attention"],
+        )
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        write_modelopt_checkpoint(directory.name, config)
+        with mock.patch.dict(os.environ):
+            for name in (
+                "ET_CUDA_NVFP4_PREFILL_OUTPUT",
+                "ET_CUDA_NVFP4_PREFILL_IMPL",
+                "ET_CUDA_NVFP4_SMALL_M",
+            ):
+                os.environ.pop(name, None)
+            cls.kernels = traced_kernels("mxfp8_prefill", draft_modelopt=directory.name)
+
+    def test_methods(self):
+        self.assertLessEqual(
+            {
+                "draft_forward",
+                "embed_text",
+                "forward_from_embeddings",
+                "vision_encoder",
+            },
+            set(self.kernels),
+        )
+
+    def test_draft_linears_take_bf16_activation_nvfp4_kernels(self):
+        kernels = self.kernels["draft_forward"]
+        self.assertTrue(any(".nvfp4_bf16_" in k for k in kernels), kernels)
+        self.assertFalse(
+            [k for k in kernels if ".nvfp4_mxfp8" in k or ".nvfp4_nvfp4" in k], kernels
+        )
+
+    def test_vision_encoder_takes_no_nvfp4_kernel(self):
+        self.assertFalse([k for k in self.kernels["vision_encoder"] if "nvfp4" in k])
 
 
 if __name__ == "__main__":

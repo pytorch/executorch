@@ -809,6 +809,7 @@ jobs:
           examples/models/muse-glimmer/tests/test_checkpoint_context.py \
           examples/models/muse-glimmer/tests/test_nvfp4_mlp.py \
           examples/models/muse-glimmer/tests/test_nvfp4_loader.py \
+          examples/models/muse-glimmer/tests/test_dflash_modelopt_loader.py \
           examples/models/muse-glimmer/tests/test_nvfp4_attn_act_marking.py \
           examples/models/muse-glimmer/tests/test_cuda_sequence_export_inputs.py \
           examples/models/muse-glimmer/tests/test_cuda_pipeline.py
