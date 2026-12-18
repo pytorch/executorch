@@ -252,6 +252,8 @@ def define_arm_tests():
                 "//executorch/exir:schema",
                 "//executorch/exir/_serialize:lib",
             ] if test_file == "misc/test_diff_pte.py" else []) + ([
+                "//executorch/backends/arm/_passes:passes",
+            ] if test_file == "passes/test_integer_bounds.py" else []) + ([
                 "//executorch/backends/transforms:fuse_identical_input_transforms_pass",
                 "//executorch/backends/transforms:utils",
             ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []) + ([
