@@ -10,6 +10,7 @@ from __future__ import annotations
 import gc
 import unittest
 import weakref
+from inspect import signature
 from unittest.mock import call, Mock, patch
 
 import torch
@@ -35,6 +36,7 @@ from executorch.export.stages import (
 from torch.export import ExportedProgram
 from torchao.core.config import AOBaseConfig
 from torchao.quantization.pt2e import MinMaxObserver
+from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e
 from torchao.quantization.pt2e.quantizer import (
     QuantizationAnnotation,
     QuantizationSpec,
@@ -681,6 +683,10 @@ class TestQuantizeStage(unittest.TestCase):
         result_artifact = stage.get_artifacts()
         self.assertEqual(result_artifact, artifact)
 
+    @unittest.skipUnless(
+        "fold_quantize_into_mutable_buffers" in signature(convert_pt2e).parameters,
+        "Installed TorchAO lacks mutable-buffer folding in convert_pt2e",
+    )
     @torch.no_grad()
     def test_mutable_buffer_storage_folding(self) -> None:
         class State(torch.nn.Module):

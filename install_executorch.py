@@ -174,7 +174,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--use-pt-pinned-commit",
         action="store_true",
-        help="build from the pinned PyTorch commit instead of nightly",
+        help="use the already installed PyTorch build from the pinned commit",
     )
     parser.add_argument(
         "--editable",
@@ -224,13 +224,10 @@ def main(args):
         return
 
     check_and_update_submodules()
-    # This option is used in CI to make sure that PyTorch build from the pinned commit
-    # is used instead of nightly. CI jobs wouldn't be able to catch regression from the
-    # latest PT commit otherwise
-    use_pytorch_nightly = not args.use_pt_pinned_commit
+    use_release_wheels = not args.use_pt_pinned_commit
 
     # Step 1: Install core dependencies first
-    install_requirements(use_pytorch_nightly)
+    install_requirements(use_release_wheels)
 
     # Step 2: Install core package
     package_spec = "."
@@ -252,11 +249,15 @@ def main(args):
     )
     if args.verbose:
         cmd.append("-v")
-    subprocess.run(cmd, check=True)
+    package_env = os.environ.copy()
+    package_env["_EXECUTORCH_USE_PT_PINNED_COMMIT"] = (
+        "1" if args.use_pt_pinned_commit else "0"
+    )
+    subprocess.run(cmd, check=True, env=package_env)
 
     # Step 3: Extra (optional) packages that is only useful for running examples.
     if not args.minimal:
-        install_optional_example_requirements(use_pytorch_nightly)
+        install_optional_example_requirements(use_release_wheels)
 
 
 if __name__ == "__main__":

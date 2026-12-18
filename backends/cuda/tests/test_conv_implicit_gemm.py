@@ -1019,7 +1019,10 @@ class ImplicitGemmLoweringTest(unittest.TestCase):
         # aten.convolution; to_edge_transform_and_lower keeps conv_transpose1d,
         # which the backend rewrites as a convolution (outside the 1-D range),
         # and conv_transpose3d.
-        self.lower_and_run(model, inputs, 2, 1e-4, route="required", to_backend=True)
+        with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
+            self.lower_and_run(
+                model, inputs, 2, 1e-4, route="required", to_backend=True
+            )
         output = self.lower_and_run(
             model, inputs, 1, self.fp32_tolerance(), route="required"
         )
