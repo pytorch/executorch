@@ -543,7 +543,14 @@ class Module {
   }
 
   /**
-   * Sets a single input value for a specific method.
+   * Sets a single input value for a specific method. The next executions use it
+   * when they do not pass this input. A default-constructed EValue clears a
+   * tensor input: executions that do not pass it then fail.
+   *
+   * If the input is memory-planned, its data is copied. Otherwise only the data
+   * pointer is kept: the caller must keep the data alive, and a value passed to
+   * an execution replaces it. An input that the method updates in place or
+   * returns also keeps the last value it had.
    *
    * @param[in] method_name The name of the method.
    * @param[in] input_value The EValue to set as the method input.
@@ -760,11 +767,20 @@ class Module {
       const std::string& method_name);
   runtime::Result<std::vector<size_t>> get_max_mem_planned_buffer_sizes();
 
+  /// A copy of an input given to set_input(), installed again by execute().
+  struct PresetInput {
+    bool cleared = false;
+    std::vector<executorch::aten::SizesType> sizes;
+    std::vector<executorch::aten::StridesType> strides;
+    std::vector<uint8_t> data;
+  };
+
   struct MethodHolder {
     std::unique_ptr<PlannedMemory> planned_memory;
     std::unique_ptr<runtime::MemoryManager> memory_manager;
     std::unique_ptr<Method> method;
     std::vector<Kernel> kernel_registry;
+    std::unordered_map<size_t, PresetInput> preset_inputs;
   };
 
   std::string file_path_;

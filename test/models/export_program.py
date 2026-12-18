@@ -101,6 +101,25 @@ class ModuleAdd(nn.Module):
         return (torch.randn(2, 2), torch.randn(2, 2), 1.0)
 
 
+# The memory of x and y is reused once they have been added.
+class ModuleAddSinMulCos(nn.Module):
+    def forward(self, x, y):
+        return torch.cos(torch.sin(x + y) * 2.0)
+
+    def get_random_inputs(self):
+        return (torch.randn(2, 2), torch.randn(2, 2))
+
+
+# Updates one of its inputs in place.
+class ModuleInputState(nn.Module):
+    def forward(self, x, state):
+        state.add_(x)
+        return state * 2.0
+
+    def get_random_inputs(self):
+        return (torch.randn(2, 2), torch.randn(2, 2))
+
+
 class ModuleAddHalf(nn.Module):
     def __init__(self):
         super().__init__()

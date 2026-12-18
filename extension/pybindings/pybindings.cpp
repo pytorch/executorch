@@ -3772,15 +3772,13 @@ struct PyModule final {
           "' failed while setting its inputs, so the inputs it would reuse "
           "may be a mix of two calls. Pass every input on the next call.");
     }
-#ifndef USE_ATEN_LIB
     const auto loaded_method = module_->method(method_name);
     THROW_IF_ERROR(
         loaded_method.error(),
         "Failed to execute method %s, error: 0x%" PRIx32,
         method_name.c_str(),
         static_cast<uint32_t>(loaded_method.error()));
-    const Method& method = *loaded_method.get();
-#endif
+    Method& method = *loaded_method.get();
     std::vector<InputOwner> new_input_owners(inputs_size);
     std::vector<EValue> cpp_inputs;
     cpp_inputs.reserve(inputs_size);
@@ -4008,7 +4006,7 @@ struct PyModule final {
     // Install the inputs first: only a failure there can leave a mix of two
     // calls installed, since the runtime does not roll back a prefix.
     for (size_t i = 0; i < inputs_size; ++i) {
-      const auto status = module_->set_input(method_name, cpp_inputs[i], i);
+      const auto status = method.set_input(cpp_inputs[i], i);
       if (status != Error::Ok) {
         failed_methods_.insert(method_name);
         THROW_IF_ERROR(
@@ -4023,8 +4021,7 @@ struct PyModule final {
       if (!retained[i].planned) {
         continue;
       }
-      const auto status =
-          module_->set_input(method_name, retained[i].planned, i);
+      const auto status = method.set_input(retained[i].planned, i);
       if (status != Error::Ok) {
         failed_methods_.insert(method_name);
         THROW_IF_ERROR(
