@@ -11,9 +11,9 @@
 #include <executorch/examples/models/muse-glimmer/runtime/engine/dflash2_sampling.h>
 #include <executorch/examples/models/muse-glimmer/runtime/engine/sampling.h>
 #include <executorch/examples/models/muse-glimmer/runtime/model_embeddings.h>
+#include <executorch/examples/models/muse-glimmer/runtime/row_sampling.h>
 #include <executorch/extension/llm/batching/executor_utils.h>
 #include <executorch/extension/llm/runner/model_metadata.h>
-#include <executorch/extension/llm/sampler/sampler.h>
 #include <executorch/extension/llm/sampler/util.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 
@@ -38,24 +38,7 @@ Error check_mlx_backends(const runtime::MethodMeta& meta) {
   return muse_glimmer_abi::check_backends(meta, kBackend);
 }
 
-uint64_t prediction_seed(uint64_t seed, batching::Position position) {
-  // SplitMix64: absolute prediction positions, not forward or draw counts.
-  uint64_t value =
-      seed + 0x9e3779b97f4a7c15ULL * (static_cast<uint64_t>(position) + 1);
-  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-  value ^= value >> 31;
-  // Sampler's xorshift generator has an absorbing state at zero.
-  return value == 0 ? 0x9e3779b97f4a7c15ULL : value;
-}
-
-std::mt19937 draw_rng(uint64_t seed, batching::Position position, int purpose) {
-  const auto value =
-      prediction_seed(seed ^ prediction_seed(purpose, 0), position);
-  std::seed_seq words{
-      static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32)};
-  return std::mt19937(words);
-}
+using row_sampling::draw_rng;
 } // namespace
 
 struct MuseGlimmerMLXExecutor::DFlash {
@@ -104,7 +87,8 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         "Muse Glimmer MLX: --kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
     if (config.backend != "mlx" || config.model_path.empty() ||
         config.max_sessions <= 0 || config.max_session_tokens < 0 ||
-        config.max_session_tokens == 1 || config.max_vision_patches < 4 ||
+        config.max_session_tokens == 1 ||
+        (config.max_vision_patches != 0 && config.max_vision_patches < 4) ||
         config.image_limits.max_encoded_bytes == 0 ||
         config.image_limits.max_image_pixels <= 0 ||
         config.image_limits.max_image_dimension <= 0 ||
@@ -680,34 +664,15 @@ std::optional<batching::Token> MuseGlimmerMLXExecutor::sample_row(
       row >= logits.size(1)) {
     return std::nullopt;
   }
-  const auto& params = *it->second.sampling;
-  if (dflash_) {
-    const auto* values = logits.const_data_ptr<float>() +
-        static_cast<size_t>(row) * spec_->vocab_size;
-    if (!std::all_of(values, values + spec_->vocab_size, [](float v) {
-          return std::isfinite(v);
-        })) {
-      return std::nullopt;
-    }
-    if (draft || params.temperature == 0) {
-      return muse_glimmer::argmax_index(values, spec_->vocab_size);
-    }
-    const auto p = muse_glimmer::sampling_probabilities(
-        values,
-        spec_->vocab_size,
-        params.temperature,
-        params.top_k,
-        params.top_p);
-    auto rng = draw_rng(it->second.seed, prediction_position, 0);
-    return muse_glimmer::categorical_sample(rng, p.data(), p.size());
-  }
-  Sampler sampler(
+  return row_sampling::sample_logits_row(
+      logits.const_data_ptr<float>() +
+          static_cast<size_t>(row) * spec_->vocab_size,
       spec_->vocab_size,
-      params.temperature,
-      params.top_p,
-      prediction_seed(it->second.seed, prediction_position));
-  sampler.set_topk(params.top_k);
-  return batching::sample_from_row(logits, row, sampler);
+      *it->second.sampling,
+      it->second.seed,
+      prediction_position,
+      draft,
+      sampling_workspace_);
 }
 
 bool MuseGlimmerMLXExecutor::rewind(SessionState& state, int position) {
@@ -1158,7 +1123,8 @@ bool MuseGlimmerMLXExecutor::execute_impl(
         const auto token =
             sample_row(logits, static_cast<int>(row), input.sid, end);
         if (!token) {
-          return false;
+          // Only this session fails: the runner rejects its missing output.
+          continue;
         }
         // This singleton prediction remains uncommitted until runner feedback.
         pending.outputs[index] = batching::Output{input.sid, {*token}};

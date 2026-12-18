@@ -184,7 +184,7 @@ TEST(PackageTest, ReadsMetadataByName) {
   const TempPackage file(
       {},
       {{kMetadataEntry,
-        R"({"get_n_caches":2,"get_windows":[0,4096],"arch":"llama","tied":true})"}});
+        R"({"get_n_caches":2,"get_windows":[0,4096],"arch":"llama","tied":true,"temperature":0.3})"}});
   const Package package = Package::load(file.path());
 
   EXPECT_EQ(package.metadata_int("get_n_caches"), 2);
@@ -196,9 +196,17 @@ TEST(PackageTest, ReadsMetadataByName) {
   EXPECT_THROW(package.metadata_ints("get_n_caches"), std::runtime_error);
   EXPECT_THROW(package.metadata_int("arch"), std::runtime_error);
   EXPECT_THROW(package.metadata_int("tied"), std::runtime_error);
+  EXPECT_EQ(package.metadata_double("temperature"), 0.3);
+  EXPECT_EQ(package.metadata_double("get_n_caches"), 2.0);
+  EXPECT_EQ(package.metadata_double("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_double("arch"), std::runtime_error);
+  EXPECT_THROW(package.metadata_double("tied"), std::runtime_error);
+  EXPECT_THROW(package.metadata_double("get_windows"), std::runtime_error);
   EXPECT_NO_THROW(package.verify());
 
   const TempPackage none;
+  EXPECT_EQ(
+      Package::load(none.path()).metadata_double("temperature"), std::nullopt);
   EXPECT_EQ(
       Package::load(none.path()).metadata_int("get_n_caches"), std::nullopt);
   EXPECT_EQ(Package::load(none.path()).metadata_string("arch"), std::nullopt);
@@ -228,6 +236,25 @@ TEST(PackageTest, ReadsStringMetadata) {
   EXPECT_THROW(package.metadata_string("taps"), std::runtime_error);
   EXPECT_THROW(package.metadata_strings("arch"), std::runtime_error);
   EXPECT_THROW(package.metadata_strings("mixed"), std::runtime_error);
+}
+
+// Booleans read back as written; nothing else converts to one.
+TEST(PackageTest, ReadsBooleanMetadata) {
+  const TempPackage file(
+      {},
+      {{kMetadataEntry,
+        R"({"vision.includes_projection":true,"off":false,"one":1,)"
+        R"("text":"true","list":[true]})"}});
+  const Package package = Package::load(file.path());
+
+  EXPECT_EQ(package.metadata_bool("vision.includes_projection"), true);
+  EXPECT_EQ(package.metadata_bool("off"), false);
+  EXPECT_EQ(package.metadata_bool("missing"), std::nullopt);
+  EXPECT_THROW(package.metadata_bool("one"), std::runtime_error);
+  EXPECT_THROW(package.metadata_bool("text"), std::runtime_error);
+  EXPECT_THROW(package.metadata_bool("list"), std::runtime_error);
+  const TempPackage none;
+  EXPECT_EQ(Package::load(none.path()).metadata_bool("off"), std::nullopt);
 }
 
 TEST(PackageTest, RejectsMalformedMetadata) {

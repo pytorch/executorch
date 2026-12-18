@@ -1196,7 +1196,11 @@ def vkml_emulation_layer_installed() -> bool:
         library_paths.extend(dyld_library_path.split(os.path.pathsep))
 
     deploy_exists = False
-    deploy_markers = ("emulation-layer/deploy", "emulation_layer/deploy")
+    deploy_markers = (
+        "emulation-layer/deploy",
+        "emulation_layer/deploy",
+        "emulation_layer/binaries",
+    )
     for path in library_paths:
         if any(marker in path for marker in deploy_markers) and os.path.isdir(path):
             deploy_exists = True
@@ -1332,6 +1336,31 @@ def run_tosa_graph(
             f"Unknown TOSA specification: {tosa_version}. No refererence model available to run for this specification version"
         )
 
+    outputs_np = run_tosa_reference_model(
+        graph,
+        inputs_np,
+        verbosity=_tosa_refmodel_loglevel(logger.getEffectiveLevel()),
+        debug_mode="ALL" if logger.getEffectiveLevel() <= logging.DEBUG else None,
+    )
+
+    # Convert output numpy arrays to tensors with same dim_order as the output nodes
+    result = [
+        numpy_to_torch_tensor(output_array, node)
+        for output_array, node in zip(outputs_np, output_node.args[0])  # type: ignore[arg-type]
+    ]
+
+    return result
+
+
+def run_tosa_reference_model(
+    graph: bytes,
+    inputs_np: list[np.ndarray],
+    *,
+    verbosity: str,
+    debug_mode: str | None = None,
+    initialize_variable_tensor_from_numpy: bool = False,
+) -> list[np.ndarray]:
+    """Run a serialized graph, isolating the reference model when requested."""
     if os.environ.get("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS") == "1":
         # Keep the reference model's OpenMP runtime separate from PyTorch's.
         worker = _resources.files(arm_test_package).joinpath(
@@ -1348,8 +1377,9 @@ def run_tosa_graph(
                     sys.executable,
                     str(script),
                     directory,
-                    _tosa_refmodel_loglevel(logger.getEffectiveLevel()),
-                    "ALL" if logger.getEffectiveLevel() <= logging.DEBUG else "",
+                    verbosity,
+                    debug_mode or "",
+                    str(int(initialize_variable_tensor_from_numpy)),
                 ],
                 env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
             )
@@ -1363,22 +1393,16 @@ def run_tosa_graph(
         outputs_np, status = reference_model.run(
             graph,
             inputs_np,
-            verbosity=_tosa_refmodel_loglevel(logger.getEffectiveLevel()),
-            debug_mode="ALL" if logger.getEffectiveLevel() <= logging.DEBUG else None,
-            initialize_variable_tensor_from_numpy=False,
+            verbosity=verbosity,
+            debug_mode=debug_mode,
+            initialize_variable_tensor_from_numpy=initialize_variable_tensor_from_numpy,
             is_unbuffered=True,
         )
         assert (
             status == reference_model.GraphStatus.TOSA_VALID
         ), "Non-valid TOSA given to reference model."
 
-    # Convert output numpy arrays to tensors with same dim_order as the output nodes
-    result = [
-        numpy_to_torch_tensor(output_array, node)
-        for output_array, node in zip(outputs_np, output_node.args[0])  # type: ignore[arg-type]
-    ]
-
-    return result
+    return outputs_np
 
 
 def get_target_board(compile_spec: ArmCompileSpec) -> str | None:

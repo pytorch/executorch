@@ -78,11 +78,12 @@ DEFINE_string(
     kv_storage,
     "",
     "CUDA, MLX and native: the off-graph KV storage of the full-attention "
-    "layers, fp32 (unquantized), q4_gs32_zpf16 or q4_1 (the windowed layers "
-    "stay unquantized); empty takes the program's on CUDA and unquantized on "
-    "MLX and native. A CUDA program fixes its storage when it is exported, so "
-    "other storage is refused. Native takes fp32 (unquantized) or q4_1; its "
-    "unquantized layers and the DFlash draft store --native_kv_dtype");
+    "layers, fp32 (unquantized), q4_gs32_zpf16, q4_1 or nvfp4 (CUDA only; "
+    "the windowed layers stay unquantized); empty takes the program's on CUDA "
+    "and unquantized on MLX and native. A CUDA program fixes its storage when "
+    "it is exported, so other storage is refused. Native takes fp32 "
+    "(unquantized) or q4_1; its unquantized layers and the DFlash draft store "
+    "--native_kv_dtype");
 DEFINE_string(
     kv_quant_impl,
     "auto",
@@ -148,12 +149,13 @@ DEFINE_uint64(
     "Maximum input JSONL frame bytes");
 DEFINE_int32(
     max_vision_patches,
-    4096,
-    "Vision patch cap, further limited by artifact");
+    0,
+    "Vision patch cap, at most the artifact's limit; 0 uses that limit");
 DEFINE_int64(
     max_image_pixels,
     16 * 1024 * 1024,
     "Maximum decoded image pixels");
+DEFINE_string(native_vision_ptn, "", "Native image encoder PTN (optional).");
 DEFINE_uint64(bos_id, 200000, "BOS token ID");
 DEFINE_uint64(eos_id, 200001, "Additional EOS token ID (never eom)");
 
@@ -181,6 +183,7 @@ create_muse_glimmer_batching_runtime(
     for (const char* flag :
          {"native_device",
           "native_kv_dtype",
+          "native_vision_ptn",
           "native_cpu_threads",
           "native_dequantize_weight_only_for_testing",
           "native_f32_attention_kv_for_testing",
@@ -218,18 +221,23 @@ create_muse_glimmer_batching_runtime(
         "--prefix_checkpoint_prompt_end=every requires "
         "--prefix_cache_entries > 0");
   }
+  if (FLAGS_max_vision_patches != 0 && FLAGS_max_vision_patches < 4) {
+    throw std::invalid_argument(
+        "--max_vision_patches must be 0 (the model's limit) or at least 4");
+  }
   std::optional<cache::KVStorage> kv_storage;
   for (const cache::KVStorage storage :
        {cache::KVStorage::FP32,
         cache::KVStorage::Q4_GS32_ZPF16,
-        cache::KVStorage::Q4_1}) {
+        cache::KVStorage::Q4_1,
+        cache::KVStorage::NVFP4}) {
     if (FLAGS_kv_storage == cache::kv_storage_traits(storage)->name) {
       kv_storage = storage;
     }
   }
   if (!kv_storage && !FLAGS_kv_storage.empty()) {
     throw std::invalid_argument(
-        "--kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
+        "--kv_storage must be fp32, q4_gs32_zpf16, q4_1 or nvfp4");
   }
   if (FLAGS_kv_quant_impl != "auto" && FLAGS_kv_quant_impl != "emulated") {
     throw std::invalid_argument("--kv_quant_impl must be auto or emulated");
@@ -303,6 +311,7 @@ create_muse_glimmer_batching_runtime(
   backend.dflash_stats = FLAGS_dflash_stats;
   backend.native_device = FLAGS_native_device;
   backend.native_kv_dtype = FLAGS_native_kv_dtype;
+  backend.native_vision_path = FLAGS_native_vision_ptn;
   backend.kv_storage = kv_storage;
   backend.kv_quant_impl = FLAGS_kv_quant_impl == "emulated"
       ? cache::KVQuantImpl::Emulated

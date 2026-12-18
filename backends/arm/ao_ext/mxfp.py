@@ -20,7 +20,6 @@ from torchao.prototype.mx_formats.mx_tensor import (
     DTYPE_FP6_E2M3,
     DTYPE_FP6_E3M2,
     to_dtype,
-    to_mx,
 )
 from torchao.quantization import quantize_
 
@@ -164,26 +163,20 @@ def _cast_to_block_scaled_cpu_ref(
     output_dtype: MXFPDType,
     block_size: int,
 ) -> torch.Tensor:
-    """Emulate legacy TOSA activation conversion using TorchAO RCEIL."""
-    input_scale, input_qdata = to_mx(
-        input.to(torch.float32).contiguous(),
-        elem_dtype=output_dtype,
-        block_size=block_size,
-        scaling_mode=ScaleCalculationMode.RCEIL,
-    )
-    return to_dtype(
-        input_qdata,
-        input_scale,
-        output_dtype,
-        block_size,
-        torch.float32,
-    )
+    """Emulate composite TOSA activation conversion on CPU."""
+    payload, scales = _quantize_tosa_reference(input, output_dtype, block_size)
+    return to_dtype(payload, scales, output_dtype, block_size, torch.float32)
 
 
 @experimental("This API is experimental and may change without notice.")
 @dataclass
 class MXFPOpConfig(AOBaseConfig):
-    """Configuration for Arm MXFP source transforms."""
+    """Configuration for Arm MXFP source transforms.
+
+    Activations use TOSA reference scaling. Precomputed weights use
+    ``weight_scaling_mode``.
+
+    """
 
     weight_dtype: MXFPDType = torch.float8_e4m3fn
     weight_scaling_mode: ScaleCalculationMode = ScaleCalculationMode.RCEIL

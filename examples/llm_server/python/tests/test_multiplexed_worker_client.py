@@ -1883,6 +1883,41 @@ def test_ignore_eos_capability_comes_from_native_readiness(advertised, stops):
     _run(scenario())
 
 
+@pytest.mark.parametrize(
+    "advertised, expected",
+    [(None, None), (False, False), (True, True), ("false", None)],
+)
+def test_image_capability_is_tristate(advertised, expected):
+    async def scenario():
+        frame = {"ready": True, "multiplexed": True}
+        if advertised is not None:
+            frame["supports_image"] = advertised
+        async with _real_client(
+            f"print({json.dumps(frame)!r}, flush=True)", negotiate=True
+        ) as client:
+            assert client.supports_image is expected
+
+    _run(scenario())
+
+
+def test_image_capability_keeps_the_positional_stop_strings():
+    async def scenario():
+        client = MultiplexedWorkerClient(
+            _AsyncProc(), 0, 64, 64, 1024, 1 << 20, 1 << 20, False, ["<stop>"]
+        )
+        try:
+            assert client.default_stop_strings == ["<stop>"]
+            assert client.supports_image is None
+        finally:
+            await client.close()
+        with pytest.raises(TypeError):
+            MultiplexedWorkerClient(
+                _AsyncProc(), 0, 64, 64, 1024, 1 << 20, 1 << 20, False, None, True
+            )
+
+    _run(scenario())
+
+
 @pytest.mark.parametrize("admitted", [None, False, True])
 def test_wire_admission_error_preserves_known_admission(admitted):
     async def scenario():

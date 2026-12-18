@@ -8,8 +8,11 @@
 """Batching launcher wiring; model formatting is shared with the legacy launcher."""
 
 import asyncio
+import json
 import sys
+from pathlib import Path
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 import pytest
 
@@ -45,6 +48,197 @@ def arguments(tmp_path):
         "--max-context",
         "4096",
     ]
+
+
+_HUB = {
+    "general.source.repo_url": "model-repository",
+    "general.source.revision": "abc123",
+    "general.source.config_json.sha256": "e" * 64,
+    "general.source.config.sha256": "c" * 64,
+}
+_LOCAL = {
+    key: value
+    for key, value in _HUB.items()
+    if key not in ("general.source.repo_url", "general.source.revision")
+}
+
+
+def _package(path, values):
+    with ZipFile(path, "w") as output:
+        output.writestr("metadata.json", json.dumps(values))
+
+
+@pytest.fixture
+def vision_pair(arguments, tmp_path):
+    """Writes the base at --model-path and a vision PTN from the same model."""
+    model, vision = Path(arguments[3]), tmp_path / "vision.ptn"
+    _package(model, _HUB)
+    _package(vision, _HUB | {"general.source.gguf.sha256": "9" * 64})
+    return model, vision
+
+
+def test_native_vision_takes_a_path_and_keeps_pte_out(arguments, vision_pair, capsys):
+    _, vision = vision_pair
+    flags = ["--native-vision-ptn", str(vision)]
+    args = serve_batching._parse_args(arguments + ["--backend", "native"] + flags)
+    argv = serve_batching._worker_command(args)
+    assert f"--native_vision_ptn={vision}" in argv
+    names = {flag.split("=", 1)[0] for flag in argv[1:]}
+    assert {name for name in names if "vision" in name} == {"--native_vision_ptn"}
+    for backend in ("cuda", "mlx"):
+        with pytest.raises(SystemExit):
+            serve_batching._parse_args(arguments + ["--backend", backend] + flags)
+        assert (
+            "Native vision options require --backend native" in capsys.readouterr().err
+        )
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(
+            arguments + ["--backend", "native"] + flags + ["--max-vision-patches", "4"]
+        )
+    assert "at least 8 patches" in capsys.readouterr().err
+    vision.unlink()
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--backend", "native"] + flags)
+    assert "--native-vision-ptn must name an existing file" in (capsys.readouterr().err)
+
+
+@pytest.mark.parametrize(
+    "key,other",
+    [
+        ("general.source.repo_url", "other-repository"),
+        ("general.source.revision", "def456"),
+        ("general.source.config_json.sha256", "f" * 64),
+        ("general.source.config.sha256", "d" * 64),
+    ],
+)
+def test_native_vision_refuses_a_ptn_of_another_model(
+    arguments, vision_pair, capsys, key, other
+):
+    _, vision = vision_pair
+    _package(vision, _HUB | {key: other})
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(
+            arguments + ["--backend", "native", "--native-vision-ptn", str(vision)]
+        )
+    error = capsys.readouterr().err
+    assert "come from different models" in error
+    assert "from the same model config and revision" in error
+    assert f"{key}={_HUB[key]}" in error and f"{key}={other}" in error
+
+
+@pytest.mark.parametrize("local", ["base", "vision", "both"])
+def test_native_vision_refuses_another_config_for_local_exports(
+    arguments, vision_pair, capsys, local
+):
+    """A local export records no Hub source, so only the config digest tells a
+    PTN of another model, such as another release, from the base's."""
+    model, vision = vision_pair
+    other = _HUB | {"general.source.config_json.sha256": "f" * 64}
+    _package(model, _LOCAL if local in ("base", "both") else _HUB)
+    _package(
+        vision,
+        {key: other[key] for key in _LOCAL} if local in ("vision", "both") else other,
+    )
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(
+            arguments + ["--backend", "native", "--native-vision-ptn", str(vision)]
+        )
+    assert "general.source.config_json.sha256=" + "f" * 64 in capsys.readouterr().err
+
+
+def test_native_vision_accepts_local_exports_of_one_config(
+    arguments, vision_pair, caplog
+):
+    model, vision = vision_pair
+    _package(model, _LOCAL)
+    _package(vision, _LOCAL)
+    with caplog.at_level("WARNING"):
+        args = serve_batching._parse_args(
+            arguments + ["--backend", "native", "--native-vision-ptn", str(vision)]
+        )
+    assert args.native_vision_ptn == str(vision)
+    assert "records no general.source.repo_url" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "missing,warned",
+    [
+        ("general.source.repo_url", True),
+        ("general.source.revision", True),
+        ("general.source.config_json.sha256", False),
+        ("general.source.config.sha256", False),
+    ],
+)
+@pytest.mark.parametrize("package", ["base", "vision"])
+def test_native_vision_skips_a_source_a_ptn_does_not_record(
+    arguments, vision_pair, caplog, missing, warned, package
+):
+    model, vision = vision_pair
+    local = {key: value for key, value in _HUB.items() if key != missing}
+    _package(model if package == "base" else vision, local)
+    with caplog.at_level("WARNING"):
+        args = serve_batching._parse_args(
+            arguments + ["--backend", "native", "--native-vision-ptn", str(vision)]
+        )
+    assert args.native_vision_ptn == str(vision)
+    warning = (
+        f"Not comparing the Hub source of the vision PTN and the base: the "
+        f"{package} PTN records no general.source.repo_url/general.source.revision"
+    )
+    assert (warning in caplog.text) == warned
+
+
+def test_native_vision_accepts_a_pair_from_one_model(arguments, vision_pair, caplog):
+    _, vision = vision_pair
+    with caplog.at_level("WARNING"):
+        serve_batching._parse_args(
+            arguments + ["--backend", "native", "--native-vision-ptn", str(vision)]
+        )
+    assert "Not comparing" not in caplog.text
+
+
+@pytest.mark.parametrize("content", [None, b"{not json"])
+def test_native_vision_refuses_a_file_that_is_not_a_ptn(
+    arguments, vision_pair, capsys, content
+):
+    _, vision = vision_pair
+    if content is None:
+        vision.write_bytes(b"not a zip")
+    else:
+        with ZipFile(vision, "w") as output:
+            output.writestr("metadata.json", content)
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(
+            arguments + ["--backend", "native", "--native-vision-ptn", str(vision)]
+        )
+    assert "not a PTN or invalid PTN metadata" in capsys.readouterr().err
+
+
+def test_native_vision_warns_for_a_base_without_metadata(
+    arguments, vision_pair, caplog
+):
+    model, vision = vision_pair
+    with ZipFile(model, "w") as output:
+        output.writestr("program.bin", b"")
+    with caplog.at_level("WARNING"):
+        serve_batching._parse_args(
+            arguments + ["--backend", "native", "--native-vision-ptn", str(vision)]
+        )
+    assert "the base PTN records no general.source.repo_url" in caplog.text
+
+
+def test_native_vision_pairs_with_dflash(arguments, vision_pair, tmp_path):
+    _, vision = vision_pair
+    draft = tmp_path / "draft.ptn"
+    draft.write_bytes(b"draft")
+    args = serve_batching._parse_args(
+        arguments
+        + ["--backend", "native", "--dflash", "--dflash-draft", str(draft)]
+        + ["--native-vision-ptn", str(vision)]
+    )
+    argv = serve_batching._worker_command(args)
+    assert "--dflash=true" in argv
+    assert f"--native_vision_ptn={vision}" in argv
 
 
 @pytest.mark.parametrize(
@@ -196,6 +390,13 @@ def test_worker_forwards_mg_options(arguments):
     assert flags["--prefix_checkpoint_interval"] == "512"
 
 
+@pytest.mark.parametrize("options", [[], ["--max-vision-patches", "0"]])
+def test_worker_takes_the_model_vision_patch_limit_by_default(arguments, options):
+    args = serve_batching._parse_args(arguments + options)
+    command = serve_batching._worker_command(args)
+    assert not any(arg.startswith("--max_vision_patches") for arg in command)
+
+
 @pytest.mark.parametrize("options,enabled", [([], "false"), (["--dflash"], "true")])
 def test_dflash_is_opt_in(arguments, options, enabled):
     args = serve_batching._parse_args(arguments + options)
@@ -228,6 +429,7 @@ def test_draft_count_forwarded(arguments, n_draft):
         ("--upload-timeout", "nan"),
         ("--upload-timeout", "inf"),
         ("--max-queued-requests", str(1 << 31)),
+        ("--max-vision-patches", "-1"),
         ("--max-vision-patches", "3"),
         ("--max-vision-patches", str(1 << 31)),
         ("--prefix-checkpoint-interval", "8"),
@@ -465,7 +667,7 @@ def test_other_backends_reject_native_options(arguments, capsys, extra, message)
             "--dflash-max-verify-rows must be nonnegative",
         ),
         (["--dflash", "--dflash-draft", "absent.ptn"], "--dflash-draft must name"),
-        (["--pos-embed-path", "FILE"], "omit --pos-embed-path"),
+        (["--pos-embed-path", "FILE"], "does not use --pos-embed-path"),
         (["--data-path", "FILE"], "omit --data-path"),
     ],
 )
@@ -592,6 +794,40 @@ def test_image_frame_capacity(arguments, shortfall):
     else:
         args = serve_batching._parse_args(argv)
         assert args.max_request_bytes == request_bytes
+
+
+def test_a_vision_pair_sets_one_image_a_prompt(arguments, vision_pair, monkeypatch):
+    _, vision = vision_pair
+
+    class Worker:
+        async def close(self):
+            pass
+
+    class Runtime:
+        def __init__(self, instance):
+            pass
+
+        async def aclose_worker(self):
+            pass
+
+    async def spawn(command, **kwargs):
+        return Worker()
+
+    monkeypatch.setattr(
+        serve_batching, "ChatTemplate", lambda *args, **kwargs: _StubTemplate()
+    )
+    monkeypatch.setattr(serve_batching, "SessionRuntime", Runtime)
+    monkeypatch.setattr(serve_batching, "spawn_multiplexed_worker", spawn)
+    args = serve_batching._parse_args(
+        arguments + ["--backend", "native", "--native-vision-ptn", str(vision)]
+    )
+    app = serve_batching.build_app_from_args(args)
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            assert app.state.serving._max_images == 1
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("constructor_failure", [False, True])

@@ -32,6 +32,7 @@ from executorch.examples.llm_server.python.protocol import (  # noqa: E402
 from executorch.examples.llm_server.python.serving_chat import ServingChat  # noqa: E402
 from executorch.examples.llm_server.python.session_runtime import (  # noqa: E402
     PromptInput,
+    SessionRuntime,
 )
 from executorch.examples.models.muse_glimmer.serving import serve  # noqa: E402
 
@@ -574,7 +575,7 @@ def test_normalize_image_request_rejects_multiple_images():
         serve._normalize_image_request(request, 1024)
 
     assert error.value.code == "invalid_image"
-    assert "Only one" in error.value.message
+    assert "accepts one image per conversation" in error.value.message
 
 
 class _ImageTemplate:
@@ -645,6 +646,70 @@ def test_muse_glimmer_serving_injects_image_segment_into_runtime(stream):
         ]
     )
     assert len(request.messages[0].content) == 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("supports_image", [False, None, True])
+def test_muse_glimmer_gates_images_before_generation(stream, supports_image):
+    runtime = _ImageRuntime()
+    runtime.supports_image = supports_image
+    serving = serve.MuseGlimmerServingChat(runtime, _ImageTemplate(), "muse_glimmer")
+    req = _image_request("data:image/png;base64,eA==").model_copy(
+        update={"stream": stream}
+    )
+    if supports_image is False:
+        with pytest.raises(APIError, match="does not support image inputs") as exc:
+            asyncio.run(serving.create(req))
+        assert exc.value.status == 400
+        assert runtime.prompt is None
+        text = ChatCompletionRequest(
+            model="muse_glimmer",
+            messages=[{"role": "user", "content": "text alone"}],
+            stream=stream,
+        )
+        assert asyncio.run(_create_message(serving, text))["content"] == "answer"
+        assert runtime.prompt is not None
+    else:
+        assert asyncio.run(_create_message(serving, req))["content"] == "answer"
+        assert runtime.prompt is not None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_base_server_refuses_an_image_its_worker_does_not_support(stream):
+    # A plain ServingChat, so the gate is the one in its own _create.
+    runtime = _ImageRuntime()
+    runtime.supports_image = False
+    serving = ServingChat(runtime, _ImageTemplate(), "muse_glimmer")
+    req = _image_request("data:image/png;base64,eA==").model_copy(
+        update={"stream": stream}
+    )
+    with pytest.raises(APIError, match="does not support image inputs") as exc:
+        asyncio.run(serving.create(req))
+    assert exc.value.status == 400
+    assert runtime.prompt is None
+
+
+@pytest.mark.parametrize("advertised", [False, None, True, "absent"])
+def test_image_capability_reaches_the_gate_through_the_session_runtime(advertised):
+    worker = (
+        SimpleNamespace()
+        if advertised == "absent"
+        else SimpleNamespace(supports_image=advertised)
+    )
+    serving = serve.MuseGlimmerServingChat(
+        SessionRuntime(worker), _ImageTemplate(), "muse_glimmer"
+    )
+    serving._reject_unsupported_images(
+        ChatCompletionRequest(
+            model="muse_glimmer", messages=[{"role": "user", "content": "a"}]
+        )
+    )
+    image = _image_request("data:image/png;base64,eA==")
+    if advertised is False:
+        with pytest.raises(APIError, match="does not support image inputs"):
+            serving._reject_unsupported_images(image)
+    else:
+        serving._reject_unsupported_images(image)
 
 
 def test_muse_glimmer_prompt_count_defers_images_to_native_worker():

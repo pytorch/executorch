@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import math
 from itertools import chain
 from typing import Callable, cast, Dict, Iterator, Set, Type
 
@@ -163,6 +164,86 @@ class TableOps:
         return chain(TableOps.unary_table_ops, TableOps.special_table_ops)
 
 
+def _range_end_code(
+    value: float, out_quantargs: QuantArgs, scale: float
+) -> float | None:
+    """Unrounded shifted output code at a range end, clamped to [qmin, qmax].
+
+    The clamp also maps an infinite op value to the end of the output range, so
+    only NaN leaves the end undefined.
+
+    """
+    if math.isnan(value):
+        return None
+    y_code = (
+        value / out_quantargs.get_scale_per_tensor() + out_quantargs.get_zp_per_tensor()
+    )
+    return min(max(y_code, out_quantargs.qmin), out_quantargs.qmax) / scale
+
+
+def _line_at(code: int, x0: int, v0: float, x1: int, v1: float) -> float:
+    """The line through (x0, v0) and (x1, v1), evaluated at `code`."""
+    if x0 == x1:
+        return v1
+    return v1 + (v1 - v0) * (code - x1) / (x1 - x0)
+
+
+def _extend_edge_segments(
+    in_quantargs: QuantArgs,
+    out_quantargs: QuantArgs,
+    codes: torch.Tensor,
+    y: torch.Tensor,
+    lut_values: torch.Tensor,
+    rshift: int,
+) -> None:
+    """Set the entries at the knots just outside [qmin, qmax], in place.
+
+    Valid inputs interpolate toward these entries, but the entries are not
+    outputs themselves. After the in-range entries are shifted to int16, each
+    outer entry is placed on the edge segment's line through the op's value at
+    qmin or qmax, then clamped to int16 and TOSA's int16 step limit.
+
+    """
+    qmin, qmax = in_quantargs.qmin, in_quantargs.qmax
+    lowest_knot = int(codes[0])
+    highest_knot = int(codes[-1])
+    shift_scale = float(1 << rshift)
+    qmin_code = _range_end_code(float(y[0]), out_quantargs, shift_scale)
+    qmax_code = _range_end_code(float(y[-1]), out_quantargs, shift_scale)
+    if lowest_knot < qmin and qmax < lowest_knot + 128:
+        # The whole range sits inside one segment, so both entries must lie on
+        # the line through the op's values at qmin and qmax.
+        v_min = qmin_code if qmin_code is not None else qmax_code
+        v_max = qmax_code if qmax_code is not None else qmin_code
+        if v_min is None or v_max is None:
+            return
+        raw_lo = _line_at(lowest_knot, qmax, v_max, qmin, v_min)
+        raw_hi = _line_at(highest_knot, qmin, v_min, qmax, v_max)
+        lo = min(max(round(raw_lo), -32768), 32767)
+        hi = min(max(round(raw_hi), -32768), 32767)
+        delta = min(max(hi - lo, -32768), 32767)
+        lo = (lo + hi - delta) // 2
+        lut_values[codes == lowest_knot] = lo
+        lut_values[codes == highest_knot] = lo + delta
+        return
+    for knot, end, end_code, inner_step, min_delta, max_delta in (
+        (lowest_knot, qmin, qmin_code, 128, -32767, 32768),
+        (highest_knot, qmax, qmax_code, -128, -32768, 32767),
+    ):
+        if knot == end:
+            continue
+        inner = knot + inner_step
+        neighbor = int(lut_values[(inner + 32768) // 128])
+        raw = (
+            float(neighbor)
+            if end_code is None
+            else _line_at(knot, inner, float(neighbor), end, end_code)
+        )
+        lo_bound = max(-32768, neighbor + min_delta)
+        hi_bound = min(32767, neighbor + max_delta)
+        lut_values[codes == knot] = min(max(round(raw), lo_bound), hi_bound)
+
+
 class InsertTableOpsPass(QuantizedElementwiseToLUTPass, ArmPass):
     """Lower quantized pointwise regions to INT8 or INT16 TOSA TABLE.
 
@@ -310,57 +391,49 @@ class InsertTableOpsPass(QuantizedElementwiseToLUTPass, ArmPass):
         in_quantargs: QuantArgs,
         out_quantargs: QuantArgs,
     ) -> tuple[torch.Tensor, int]:
-        """Compute LUT values for a INT16 TOSA.TABLE with 32 bit output.
-        In practice the output is 23 bits that should be interpreted as 16 'whole' bits and 7 fractional bits, see
-        the specification: https://github.com/arm/tosa-specification/blob/main/chapters/ewise_binary.adoc#table. This means that the output
-        will interpreted as 2**7=128 times too large unless accounted for by rescaling down the table output.
+        """Compute INT16 TOSA.TABLE entries and the post-table RESCALE shift.
 
-        Quantization can be either int16 or int32 which means that the op output could be larger than the 23 bits from
-        the TOSA.TABLE output. In that case, we need to rescale up the output.
+        TOSA interpolates input code c between table[(c >> 7) + 256] and the
+        next entry, returning a 23-bit (16.7) value; see
+        https://github.com/arm/tosa-specification/blob/main/chapters/ewise_binary.adoc#table.
+        Entry k is sampled at knot code 128 * k - 32768, shifted from the
+        in-range int16 or int32 outputs to fit in int16, fitted at any outer
+        knots to the edge segments through qmin and qmax, and step-limited so
+        every adjacent difference fits in int16. Returns (lut_values,
+        rescale_lshift), where rescale_lshift can be negative.
 
-        To handle this we need to:
-        1) Make sure that our table values fit within 16 bits.
-        2) Insert a rescale after the table to handle the x128 from the fractional bits and match the quantization.
-
-        The function returns rescale_lshift which says how much to rescale after the table. This value can negative.
         """
-
-        def f(x: torch.Tensor) -> torch.Tensor:
-            int16_max = torch.iinfo(torch.int16).max
-            has_full_int16_upper_range = (
-                in_quantargs.dtype == torch.int16 and in_quantargs.qmax == int16_max
-            )
-            x = x.clamp(in_quantargs.qmin, in_quantargs.qmax).to(
-                dtype=in_quantargs.dtype
-            )
-            # Dont use the 7 LSBs.
-            x = in_quantargs.dequantize_value((x & ~0x7F))
-            if has_full_int16_upper_range:
-                # TOSA uses table[512] as the virtual right endpoint when
-                # interpolating raw INT16 input codes [32640, 32767]. Evaluate
-                # its real value at affine code 32768 without casting to int16.
-                x[-1] = (
-                    int16_max + 1 - in_quantargs.get_zp_per_tensor()
-                ) * in_quantargs.get_scale_per_tensor()
-            x = torch_op(x)
-            return out_quantargs.quantize_value(x)
-
-        lut_values = f(
-            torch.linspace(
-                start=in_quantargs.qmin,
-                end=in_quantargs.qmax + 1,
-                steps=513,
-                # use torch.int32 to avoid overflow for end=in_quantargs.qmax + 1.
-                dtype=torch.int32,
-            )
+        knots = torch.arange(-32768, 32769, 128, dtype=torch.int32)
+        qmin, qmax = in_quantargs.qmin, in_quantargs.qmax
+        lowest_knot = (qmin // 128) * 128
+        highest_knot = ((qmax + 127) // 128) * 128
+        codes = knots.clamp(lowest_knot, highest_knot)
+        x = in_quantargs.dequantize_value(
+            codes.clamp(qmin, qmax).to(dtype=in_quantargs.dtype)
         )
+        y = torch_op(x)
+        valid = ~torch.isnan(y)
+        if bool(valid.all()):
+            clean_y = y
+        elif bool(valid.any()):
+            valid_idx = torch.where(valid)[0]
+            nearest = (torch.arange(len(y))[:, None] - valid_idx).abs().argmin(dim=1)
+            clean_y = y[valid_idx[nearest]]
+        else:
+            clean_y = torch.zeros_like(y)
+        lut_values = out_quantargs.quantize_value(clean_y)
         # Python extrema avoid INT32_MIN overflow; -32768 needs only 15 value bits.
         magnitude = max(int(lut_values.max()), -int(lut_values.min()) - 1, 0)
         rshift = max(magnitude.bit_length() - 15, 0)
         # The 7 fractional bits are equivalent to a lshift of 7, so subtract 7 from the lshift we do.
         rescale_lshift = rshift - 7
-        lut_values = lut_values >> rshift
-        return lut_values.to(dtype=torch.int16), rescale_lshift
+        lut_values = (lut_values >> rshift).to(dtype=torch.int16)
+        _extend_edge_segments(in_quantargs, out_quantargs, codes, y, lut_values, rshift)
+        steps = lut_values.to(torch.int32).diff()
+        if int(steps.min()) < -32768 or int(steps.max()) > 32767:
+            lut_values = lut_values >> 1
+            rescale_lshift += 1
+        return lut_values, rescale_lshift
 
     def generate_table_values(
         self,

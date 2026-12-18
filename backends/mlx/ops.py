@@ -1,6 +1,7 @@
 #
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -20,6 +21,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 from executorch.backends.mlx.builder.op_helpers import (
+    emit_add_int,
     emit_floordiv,
     emit_if_else,
     emit_lifted_constant,
@@ -817,8 +819,8 @@ _BINARY_OPS: List[Tuple[List[Any], Any, str, bool]] = [
 def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
     """Create a handler for a binary op: (a, b) -> node_cls(a, b, out).
 
-    When lift_b is True, scalar b values are lifted to 0-D constant tensors
-    via emit_lifted_constant, using a's dtype.
+    When lift_b is True, a scalar b is lifted to a 0-D tensor in eager's
+    promoted dtype, or in float32 to multiply or divide float16 or bfloat16.
     """
 
     def handler(P: MLXProgramBuilder, n: Node) -> Slot:
@@ -826,12 +828,34 @@ def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
         require_args(args, 2, 2, op_name)
         require_kwargs(P.kwargs(n), set(), op_name)
         a, b = args[0], args[1]
+        cast_back = None
         if lift_b and (not isinstance(b, Slot) or b.id_type != IdType.Tensor):
             input_meta = n.args[0].meta.get("val")
-            dtype = input_meta.dtype if input_meta is not None else torch.float32
+            dtype = torch.float32
+            if input_meta is not None:
+                # An int tensor compares with 0.5 as a float, so 0 >= 0.5 is False.
+                dtype = torch.result_type(
+                    input_meta, n.args[1].meta["val"] if isinstance(b, Slot) else b
+                )
+            if dtype == torch.float64 and n.meta["val"].dtype == torch.bool:
+                # MLX has no float64. int64 compares a whole b like eager up to 2^53.
+                if isinstance(b, float) and b.is_integer():
+                    dtype = torch.int64
+            if node_cls in (MultiplyNode, DivideNode):
+                if dtype in (torch.float16, torch.bfloat16):
+                    # Like eager, use a float32 scalar and round the result once.
+                    cast_back, dtype = dtype, torch.float32
             b = emit_lifted_constant(P, b, dtype)
         out = P.make_or_get_slot(n)
         P.emit(node_cls(a=P.slot_to_tid(a), b=P.slot_to_tid(b), out=P.slot_to_tid(out)))
+        if cast_back is not None:
+            P.emit(
+                AsTypeNode(
+                    x=P.slot_to_tid(out),
+                    out=P.slot_to_tid(out),
+                    scalar_type=torch_dtype_to_scalar_type(cast_back),
+                )
+            )
         return out
 
     handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
@@ -954,7 +978,7 @@ _FULL_OPS: List[Tuple[List[Any], str, Optional[float]]] = [
 
 
 def _make_full_handler(op_name: str, fixed_fill: Optional[float]):
-    """Create a handler for full/zeros/ones: shape -> FullNode(shape, v, dtype)."""
+    """Create a handler for full/zeros/ones: shape -> a tensor of v in dtype."""
 
     has_fill_arg = fixed_fill is None
     n_args = 2 if has_fill_arg else 1
@@ -968,24 +992,30 @@ def _make_full_handler(op_name: str, fixed_fill: Optional[float]):
 
         shape = args[0]
         shape_iovs = [P.to_int_or_vid(d) for d in shape]
-        v = (
-            P.to_float_or_vid(args[1])
-            if has_fill_arg
-            else FloatOrVid.from_literal(fixed_fill)
-        )
-        dtype = n.kwargs.get("dtype")
-        if dtype is None:
-            dtype = torch.float32
-
+        v = args[1] if has_fill_arg else fixed_fill
+        dtype = n.meta["val"].dtype
         out = P.make_or_get_slot(n)
+        # Of the dtypes MLX takes, only int64 holds ints a double cannot. Add such
+        # a fill to zeros as a constant: unlike a broadcast, FullNode checks the size.
+        big = isinstance(v, int) and dtype == torch.int64 and float(v) != v
+        full_out = P.make_tmp_slot()[1] if big else out
         P.emit(
             FullNode(
-                out=P.slot_to_tid(out),
+                out=P.slot_to_tid(full_out),
                 shape=shape_iovs,
-                v=v,
+                v=P.to_float_or_vid(0 if big else v),
                 scalar_type=torch_dtype_to_scalar_type(dtype),
             )
         )
+        if big:
+            fill = emit_lifted_constant(P, v, dtype)
+            P.emit(
+                AddNode(
+                    a=P.slot_to_tid(full_out),
+                    b=P.slot_to_tid(fill),
+                    out=P.slot_to_tid(out),
+                )
+            )
         return out
 
     handler.__name__ = f"_{op_name.replace('.', '_')}_handler"
@@ -1027,7 +1057,7 @@ def _make_full_like_handler(op_name: str, fixed_fill: Optional[float]):
 
         x = args[0]
         v = (
-            P.to_float_or_vid(args[1])
+            P.to_float_or_vid(args[1], n.meta["val"].dtype)
             if has_fill_arg
             else FloatOrVid.from_literal(fixed_fill)
         )
@@ -1406,8 +1436,9 @@ def _add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.add.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.add.Tensor")
     a, b = args
-    input_meta = n.args[0].meta.get("val")
-    dtype = input_meta.dtype if input_meta is not None else torch.float32
+    # b and alpha take the output dtype, as int64 + 0.5 gives a float in eager.
+    out_meta = n.meta.get("val")
+    dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
     alpha = P.kwargs(n).get("alpha", 1)
@@ -4090,8 +4121,9 @@ def _sub_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.sub.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.sub.Tensor")
     a, b = args
-    input_meta = n.args[0].meta.get("val")
-    dtype = input_meta.dtype if input_meta is not None else torch.float32
+    # b and alpha take the output dtype, as int64 - 0.5 gives a float in eager.
+    out_meta = n.meta.get("val")
+    dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
     alpha = P.kwargs(n).get("alpha", 1)
@@ -4170,9 +4202,11 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     if x_meta is None:
         raise ValueError("Input tensor metadata not found for leaky_relu")
     dtype = x_meta.dtype
+    # Like eager, multiply float16 and bfloat16 by a float32 slope and round once.
+    slope_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
 
     zero_slot = emit_lifted_constant(P, 0.0, dtype)
-    slope_slot = emit_lifted_constant(P, negative_slope, dtype)
+    slope_slot = emit_lifted_constant(P, negative_slope, slope_dtype)
 
     _, cond_slot = P.make_tmp_slot()
     P.emit(
@@ -4191,6 +4225,14 @@ def _leaky_relu_handler(P: MLXProgramBuilder, n: Node) -> Slot:
             out=P.slot_to_tid(scaled_slot),
         )
     )
+    if slope_dtype != dtype:
+        P.emit(
+            AsTypeNode(
+                x=P.slot_to_tid(scaled_slot),
+                out=P.slot_to_tid(scaled_slot),
+                scalar_type=torch_dtype_to_scalar_type(dtype),
+            )
+        )
 
     out = P.make_or_get_slot(n)
     P.emit(
@@ -4326,10 +4368,12 @@ def _clamp_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     min_val = args[1] if len(args) > 1 else None
     max_val = args[2] if len(args) > 2 else None
 
-    x_meta = n.args[0].meta.get("val")
-    if x_meta is None:
-        raise ValueError("Input tensor metadata not found for clamp")
-    dtype = x_meta.dtype
+    out_meta = n.meta.get("val")
+    if out_meta is None:
+        raise ValueError("Output tensor metadata not found for clamp")
+    # The bounds take the output dtype, since eager clamps an int tensor with
+    # min=0.5 as a float.
+    dtype = out_meta.dtype
 
     out = P.make_or_get_slot(n)
 
@@ -4613,7 +4657,7 @@ def _bitwise_not_handler(P: MLXProgramBuilder, n: Node) -> Slot:
 
 @REGISTRY.register(target=[torch.ops.aten.scalar_tensor.default])
 def _scalar_tensor_handler(P: MLXProgramBuilder, n: Node) -> Slot:
-    """This is equivalent to torch.full([], scalar, dtype=dtype)."""
+    """Fill a 0-D tensor with the scalar in the output dtype."""
     args = P.args(n)
     kwargs = P.kwargs(n)
     require_args(args, 1, 1, "aten.scalar_tensor")
@@ -4627,23 +4671,12 @@ def _scalar_tensor_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     scalar_value = args[0]
 
     out = P.make_or_get_slot(n)
-
-    # Get dtype from kwargs, default to float32
-    dtype = n.kwargs.get("dtype")
-    if dtype is None:
-        # Infer dtype from scalar type
-        if isinstance(scalar_value, bool):
-            dtype = torch.bool
-        elif isinstance(scalar_value, int):
-            dtype = torch.int64
-        else:
-            dtype = torch.float32
-
+    dtype = n.meta["val"].dtype
     P.emit(
         FullNode(
             out=P.slot_to_tid(out),
             shape=[],  # 0-D tensor (scalar)
-            v=P.to_float_or_vid(scalar_value),
+            v=P.to_float_or_vid(scalar_value, dtype),
             scalar_type=torch_dtype_to_scalar_type(dtype),
         )
     )
@@ -5342,12 +5375,11 @@ def _emit_pool_nd(
     """
     x_node = P.args(n)[0]
     (x,) = P.slot_map([x_node])
-    x_meta = n.args[0].meta["val"]
-    shape = list(x_meta.shape)  # [N, C, *spatial]
-
-    N = shape[0]
-    C = shape[1]
-    spatial = shape[2:]  # length == ndim
+    meta_spatial = n.args[0].meta["val"].shape[2:]
+    if len(meta_spatial) != ndim:
+        raise ValueError(f"MLX pooling requires a batched rank-{ndim + 2} input.")
+    batch, channels, *spatial = emit_shape(P, n.args[0], x)
+    lit = IntOrVid.from_literal
 
     # 1. Transpose: channels-first [N, C, *spatial] -> channels-last [N, *spatial, C]
     to_cl = [0] + list(range(2, ndim + 2)) + [1]
@@ -5361,7 +5393,10 @@ def _emit_pool_nd(
     )
 
     # 2. Pad spatial dims if needed
-    spatial_padded = [s + 2 * p for s, p in zip(spatial, padding)]
+    spatial_padded = [
+        emit_add_int(P, size, lit(2 * pad)) if pad else size
+        for size, pad in zip(spatial, padding)
+    ]
     if any(p > 0 for p in padding):
         pad_width = [0, 0]  # batch dim: no pad
         for p in padding:
@@ -5378,12 +5413,9 @@ def _emit_pool_nd(
         )
 
     # 3. Sliding windows -> [N, *out_spatial, *kernel_size, C]
-    out_spatial = [
-        (sp - k) // s + 1 for sp, k, s in zip(spatial_padded, kernel_size, stride)
-    ]
-
     can_fast_path = all(
-        k == s and sp % k == 0 for k, s, sp in zip(kernel_size, stride, spatial_padded)
+        k == s and statically_known_true((size + 2 * pad) % k == 0)
+        for size, pad, k, s in zip(meta_spatial, padding, kernel_size, stride)
     )
 
     if can_fast_path:
@@ -5391,16 +5423,16 @@ def _emit_pool_nd(
         # [N, *spatial_padded, C]
         #   -> reshape [N, sp0//k0, k0, sp1//k1, k1, ..., C]
         #   -> transpose to gather output-spatial dims, then kernel dims, then C
-        reshape_shape = [N]
-        for sp, k in zip(spatial_padded, kernel_size):
-            reshape_shape += [sp // k, k]
-        reshape_shape += [C]
+        reshape_shape = [batch]
+        for size, k in zip(spatial_padded, kernel_size):
+            reshape_shape.extend((emit_floordiv(P, size, lit(k)), lit(k)))
+        reshape_shape.append(channels)
 
         P.emit(
             ReshapeNode(
                 x=P.slot_to_tid(cur),
                 out=P.slot_to_tid(cur),
-                shape=[IntOrVid.from_literal(d) for d in reshape_shape],
+                shape=reshape_shape,
             )
         )
 
@@ -5421,35 +5453,40 @@ def _emit_pool_nd(
     else:
         # General path: as_strided to create sliding window view.
         # Input layout: [N, *spatial_padded, C] (channels-last, row-major)
-        dims = [N] + spatial_padded + [C]
-        elem_strides = []
-        acc = 1
-        for d in reversed(dims):
-            elem_strides.append(acc)
-            acc *= d
+        elem_strides = [lit(1)]
+        for size in reversed([*spatial_padded, channels]):
+            elem_strides.append(emit_product(P, [elem_strides[-1], size]))
         elem_strides.reverse()
 
         # as_strided shape: [N, *out_spatial, *kernel_size, C]
-        as_shape = [N] + out_spatial + kernel_size + [C]
+        out_spatial = [
+            emit_add_int(
+                P,
+                emit_floordiv(P, emit_sub_int(P, size, lit(k)), lit(s)),
+                lit(1),
+            )
+            for size, k, s in zip(spatial_padded, kernel_size, stride)
+        ]
+        as_shape = [batch, *out_spatial, *map(lit, kernel_size), channels]
 
         # as_strided strides:
         #   batch:          elem_strides[0]
         #   out_spatial[i]: elem_strides[i+1] * stride[i]  (skip by pool stride)
         #   kernel[i]:      elem_strides[i+1]               (consecutive rows/cols)
         #   channel:        1
-        as_strides = [elem_strides[0]]
-        for i in range(ndim):
-            as_strides.append(elem_strides[i + 1] * stride[i])
-        for i in range(ndim):
-            as_strides.append(elem_strides[i + 1])
-        as_strides.append(1)
+        spatial_strides = elem_strides[1:-1]
+        output_strides = [
+            emit_product(P, [elem_stride, lit(s)])
+            for elem_stride, s in zip(spatial_strides, stride)
+        ]
+        as_strides = [elem_strides[0], *output_strides, *spatial_strides, lit(1)]
 
         P.emit(
             AsStridedNode(
                 x=P.slot_to_tid(cur),
                 out=P.slot_to_tid(cur),
-                shape=[IntOrVid.from_literal(d) for d in as_shape],
-                strides=[IntOrVid.from_literal(d) for d in as_strides],
+                shape=as_shape,
+                strides=as_strides,
                 offset=0,
             )
         )

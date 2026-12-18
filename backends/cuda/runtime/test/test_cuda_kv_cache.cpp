@@ -1041,6 +1041,60 @@ TEST_F(CudaKVCacheTest, LayersStoreTheirOwnFormat) {
   }
 }
 
+TEST_F(CudaKVCacheTest, NVFP4LayerStoresPackedByteRows) {
+  // A 64-wide head packs into 32 code bytes, then 4 scale bytes.
+  constexpr int kNVFP4Dim = 64;
+  constexpr int kPacked = 36;
+  auto cfg = config(8, 4, 4);
+  cfg.layer_storage = {cache::KVStorage::NVFP4};
+  cache::CacheGeometry geometry;
+  geometry.layers = {{{cache::LayerPolicy::Kind::Flat, 0}, kHeads, kNVFP4Dim}};
+  const std::vector<std::string> fqns = {
+      "__et_offgraph_kv_layer_0_k", "__et_offgraph_kv_layer_0_v"};
+  for (const auto compiled_dtype :
+       {slimc10::ScalarType::Byte, slimc10::ScalarType::BFloat16}) {
+    SCOPED_TRACE(slimc10::toString(compiled_dtype));
+    const bool packed = compiled_dtype == slimc10::ScalarType::Byte;
+    auto cache_ptr = cu::make_cuda_sequence_kv_cache(geometry, cfg);
+    ASSERT_NE(cache_ptr, nullptr);
+    auto& kv = *cache_ptr->as<cu::CudaKVCache>();
+    FakeContainer container{{"flat_k", "flat_v"}, fqns, {}, 0};
+    for (const auto& fqn : fqns) {
+      declare(
+          container,
+          fqn,
+          compiled_dtype,
+          {1, 8, kHeads, packed ? kPacked : kNVFP4Dim});
+    }
+    auto handle = make_handle(container);
+    // A program compiled for BF16 storage is not this cache's.
+    if (!packed) {
+      EXPECT_FALSE(kv.note_handle(&handle).ok());
+      continue;
+    }
+    ASSERT_TRUE(kv.note_handle(&handle).get());
+    ASSERT_EQ(kv.prepare_step(4, cudaStreamPerThread), Error::Ok);
+    ASSERT_EQ(kv.rebind_for_execute(&handle), Error::Ok);
+    EXPECT_EQ(container.bound["flat_k"].dtype, slimc10::ScalarType::Byte);
+    EXPECT_EQ(
+        container.bound["flat_v"].sizes,
+        (std::vector<int64_t>{1, 8, kHeads, kPacked}));
+    EXPECT_EQ(kv.metrics().allocated_bytes, 2 * 4 * kHeads * kPacked);
+    kv.forget_handle(&handle);
+  }
+
+  // Every layout packs power-of-two heads of at least 32 values.
+  cfg.max_seqs = 2;
+  EXPECT_NE(cu::make_cuda_cell_kv_cache(geometry, cfg), nullptr);
+  EXPECT_NE(cu::make_cuda_batched_sequence_kv_cache(geometry, cfg), nullptr);
+  for (const int head_dim : {16, 48}) {
+    geometry.layers[0].head_dim = head_dim;
+    EXPECT_EQ(cu::make_cuda_sequence_kv_cache(geometry, cfg), nullptr);
+    EXPECT_EQ(cu::make_cuda_cell_kv_cache(geometry, cfg), nullptr);
+    EXPECT_EQ(cu::make_cuda_batched_sequence_kv_cache(geometry, cfg), nullptr);
+  }
+}
+
 TEST(OffGraphKVStepWidthTest, ParsesInputIndexAndDim) {
   const auto parsed = cu::parse_offgraph_kv_step_width("12:3");
   ASSERT_EQ(parsed.error(), Error::Ok);
@@ -4491,6 +4545,77 @@ TEST_F(CudaRuntimeColumnCacheTest, ActiveStepRejectsResizeUntilExplicitAbort) {
   ASSERT_EQ(step(*cache_ptr, handle, {*id}), Error::Ok);
   EXPECT_EQ(control->pos(*id), 1);
   kv->forget_handle(&handle);
+}
+
+// A program lowered for one sequence declares two columns, its owner's and the
+// scratch, and the Helion attention plan addresses its K and V at that declared
+// pitch: its cache runs at exactly two columns through steps, compaction and
+// its owner closing and a new one opening (never narrower: the owner and the
+// scratch each take a column; never wider: max_seqs + 1 bounds every width),
+// and seq_info's columns field says so.
+TEST_F(CudaRuntimeColumnCacheTest, OneSequenceProgramRunsAtItsDeclaredColumns) {
+  constexpr int kOneSequence = 1;
+  constexpr int kTwoColumns = kOneSequence + 1;
+  auto cfg = config(kCapacity, 4, kMaxWrite);
+  cfg.max_seqs = kOneSequence;
+  auto cache_ptr =
+      cu::make_cuda_batched_sequence_kv_cache(flat_and_ring(2), cfg);
+  auto* control = cache_ptr->as<cache::BatchControl>();
+  auto* kv = cache_ptr->as<cu::CudaKVCache>();
+  auto fake = flat_and_ring_container();
+  fake.internal_names.insert(
+      fake.internal_names.end(), {"seq_cols", "seq_info"});
+  fake.fqns.insert(
+      fake.fqns.end(),
+      {"__et_offgraph_kv_seq_cols", "__et_offgraph_kv_seq_info"});
+  for (size_t index = 0; index < 4; ++index) {
+    declare(
+        fake,
+        fake.fqns[index],
+        slimc10::ScalarType::BFloat16,
+        {1,
+         (index < 2 ? kCapacity : kMaxWrite + 1) * kTwoColumns,
+         kHeads,
+         kDim});
+  }
+  declare(fake, fake.fqns[4], slimc10::ScalarType::Long, {kMaxWrite});
+  declare(fake, fake.fqns[5], slimc10::ScalarType::Int, {2 * kOneSequence, 5});
+  auto handle = make_handle(fake);
+  ASSERT_TRUE(kv->note_handle(&handle).get());
+  const auto expect_two_columns = [&](const char* when) {
+    SCOPED_TRACE(when);
+    EXPECT_EQ(kv->metrics().physical_columns, kTwoColumns);
+    EXPECT_EQ(read_info(fake.bound["seq_info"].data, 1)[0][4], kTwoColumns);
+  };
+  auto id = control->seq_new();
+  ASSERT_TRUE(id.has_value());
+  EXPECT_FALSE(control->seq_new().has_value());
+  ASSERT_EQ(step(*cache_ptr, handle, {*id, *id, *id}), Error::Ok);
+  expect_two_columns("the first step");
+  ASSERT_EQ(
+      step(*cache_ptr, handle, std::vector<int32_t>(kMaxWrite, *id)),
+      Error::Ok);
+  expect_two_columns("a full step");
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  ASSERT_EQ(step(*cache_ptr, handle, {*id}), Error::Ok);
+  expect_two_columns("compaction with the owner open");
+  ASSERT_TRUE(control->seq_rm(*id));
+  ASSERT_EQ(kv->compact_columns(0, std::chrono::milliseconds{0}), Error::Ok);
+  id = control->seq_new();
+  ASSERT_TRUE(id.has_value());
+  ASSERT_EQ(step(*cache_ptr, handle, {*id, *id}), Error::Ok);
+  expect_two_columns("compaction without an owner, then a new owner");
+  EXPECT_EQ(kv->metrics().column_resize_count, 0);
+  kv->forget_handle(&handle);
+}
+
+// Every step of such a program checks that width: another is an error, not
+// attention at the wrong rows.
+TEST(CudaRuntimeOneSequenceColumnsTest, OnlyItsDeclaredColumns) {
+  EXPECT_EQ(cu::check_one_sequence_columns(1, 2), Error::Ok);
+  EXPECT_EQ(cu::check_one_sequence_columns(1, 1), Error::InvalidState);
+  EXPECT_EQ(cu::check_one_sequence_columns(1, 3), Error::InvalidState);
+  EXPECT_EQ(cu::check_one_sequence_columns(4, 3), Error::Ok);
 }
 
 // A program exported before seq_info carried the physical pitch addresses

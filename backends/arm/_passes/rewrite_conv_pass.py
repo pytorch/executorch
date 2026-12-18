@@ -33,6 +33,7 @@ from executorch.backends.arm._passes.tosa_lowering_utils import (
     rescale_tensor,
     set_rescale_args,
 )
+from executorch.backends.arm.common.type import ensure_type
 from executorch.backends.arm.constants import (
     HWCM_ORDER,
     NHWC_INVERSE_ORDER,
@@ -925,7 +926,7 @@ class RewriteConvPass(ArmPass):
                     node
                 )
 
-            input_fake_tensor = get_first_fake_tensor(x)
+            input_fake_tensor = ensure_type(FakeTensor, get_first_fake_tensor(x))
             weight_fake_tensor = get_first_fake_tensor(weight)
             input_shape = input_fake_tensor.shape
             weight_shape = weight_fake_tensor.shape

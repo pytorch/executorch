@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -365,10 +366,12 @@ class ClampTest(OpTestCase):
         shape: Tuple[int, ...] = (2, 3, 4),
         min_val: Optional[float] = None,
         max_val: Optional[float] = None,
+        dtype: torch.dtype = torch.float32,
     ):
         self.shape = shape
         self.min_val = min_val
         self.max_val = max_val
+        self.dtype = dtype
 
         # Build descriptive name
         parts = ["clamp"]
@@ -380,6 +383,8 @@ class ClampTest(OpTestCase):
             parts.append("none")
         shape_str = "x".join(str(s) for s in shape)
         parts.append(shape_str)
+        if dtype != torch.float32:
+            parts.append(str(dtype).replace("torch.", ""))
         self.name = "_".join(parts)
 
     @classmethod
@@ -395,14 +400,18 @@ class ClampTest(OpTestCase):
             cls(shape=(10,), min_val=-1.0, max_val=1.0),
             cls(shape=(4, 8), min_val=0.0, max_val=None),  # ReLU-like
             cls(shape=(2, 8, 16), min_val=-0.25, max_val=0.75),
+            # Eager clamps an int tensor with fractional bounds in float32.
+            cls(shape=(4, 8), min_val=-0.5, max_val=1.5, dtype=torch.int64),
         ]
 
     def create_model(self) -> nn.Module:
         return ClampModel(self.min_val, self.max_val)
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        if not self.dtype.is_floating_point:
+            return (torch.randint(-3, 4, self.shape, dtype=self.dtype),)
         # Create inputs with values that span beyond typical clamp range
-        x = torch.randn(self.shape) * 2  # values roughly in [-4, 4]
+        x = torch.randn(self.shape, dtype=self.dtype) * 2  # values roughly in [-4, 4]
         return (x,)
 
 
@@ -488,12 +497,20 @@ class LeakyReLUTest(OpTestCase):
         self,
         shape: Tuple[int, ...] = (2, 3, 4),
         negative_slope: Optional[float] = 0.01,
+        dtype: torch.dtype = torch.float32,
     ):
         self.shape = shape
         self.negative_slope = negative_slope
+        self.dtype = dtype
         shape_str = "x".join(str(s) for s in shape)
         slope_str = "default" if negative_slope is None else f"slope{negative_slope}"
         self.name = f"leaky_relu_{slope_str}_{shape_str}"
+        if dtype != torch.float32:
+            # Exact: like eager, this multiplies by a float32 slope and rounds once.
+            self.name += "_" + str(dtype).replace("torch.", "")
+            self.rtol = self.atol = 0.0
+            # The boundary casts the output anyway, so pin the cast back.
+            self.expected_node_counts = {"AsTypeNode": 1}
 
     @classmethod
     def get_test_configs(cls) -> List["LeakyReLUTest"]:
@@ -504,6 +521,9 @@ class LeakyReLUTest(OpTestCase):
             cls(shape=(10,), negative_slope=0.2),
             cls(shape=(10,), negative_slope=1.5),
             cls(shape=(2, 8, 16), negative_slope=0.01),
+            # 1e5 overflows float16, and 0.1 is not exact in bfloat16.
+            cls(shape=(10,), negative_slope=100000.0, dtype=torch.float16),
+            cls(shape=(10,), negative_slope=0.1, dtype=torch.bfloat16),
         ]
 
     def create_model(self) -> nn.Module:
@@ -513,7 +533,7 @@ class LeakyReLUTest(OpTestCase):
         numel = 1
         for size in self.shape:
             numel *= size
-        x = torch.linspace(-4.0, 4.0, steps=numel).reshape(self.shape)
+        x = torch.linspace(-4.0, 4.0, steps=numel).reshape(self.shape).to(self.dtype)
         return (x,)
 
 
@@ -1334,6 +1354,73 @@ class EmbeddingTest(OpTestCase):
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
         x = torch.randint(0, self.num_embeddings, (self.batch_size, self.seq_len))
         return (x,)
+
+
+@register_test
+class DynamicPoolTest(OpTestCase):
+    name = "dynamic_pool"
+    rtol = 1e-5
+    atol = 1e-5
+
+    def __init__(self, tag, pool, spatial, *, fast_path, spatial_mode="even"):
+        self.name = f"dynamic_pool_{tag}"
+        self.pool = pool
+        self.spatial = spatial
+        self.spatial_mode = spatial_mode
+        self.expected_node_counts = {
+            "ReshapeNode": int(fast_path),
+            "AsStridedNode": int(not fast_path),
+            "SymSizeNode": len(self.get_dynamic_shapes()["input"]),
+        }
+
+    @classmethod
+    def get_test_configs(cls) -> List["DynamicPoolTest"]:
+        return [
+            cls("max2d_even", nn.MaxPool2d(2), (8, 10), fast_path=True),
+            cls(
+                "max2d_unconstrained",
+                nn.MaxPool2d(2),
+                (8, 10),
+                fast_path=False,
+                spatial_mode="any",
+            ),
+            cls("max2d_overlap", nn.MaxPool2d(3, 2, 1), (8, 10), fast_path=False),
+            cls("avg2d_padded", nn.AvgPool2d(2, 2, 1), (8, 10), fast_path=True),
+            # torch.export specializes the length of MaxPool1d.
+            cls(
+                "max1d_batch",
+                nn.MaxPool1d(2),
+                (8,),
+                fast_path=True,
+                spatial_mode="static",
+            ),
+            cls("avg1d", nn.AvgPool1d(3, 2, 1), (8,), fast_path=False),
+            cls("avg3d", nn.AvgPool3d(2), (8, 10, 12), fast_path=True),
+            cls("max3d", nn.MaxPool3d(3, 2, 1), (8, 10, 12), fast_path=False),
+        ]
+
+    def create_model(self) -> nn.Module:
+        return self.pool
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        return (torch.randn(2, 3, *self.spatial),)
+
+    def create_test_inputs(self) -> Tuple[torch.Tensor, ...]:
+        step = {"static": 0, "even": 2, "any": 3}[self.spatial_mode]
+        return (torch.randn(3, 3, *(size + step for size in self.spatial)),)
+
+    def get_dynamic_shapes(self) -> Dict:
+        dims = {0: Dim("batch", min=1, max=4)}
+        if self.spatial_mode == "static":
+            return {"input": dims}
+        for axis in range(2, 2 + len(self.spatial)):
+            name = f"size_{axis}"
+            dims[axis] = (
+                2 * Dim(name, min=3, max=8)
+                if self.spatial_mode == "even"
+                else Dim(name, min=6, max=16)
+            )
+        return {"input": dims}
 
 
 class MaxPool1dModel(nn.Module):
@@ -5686,6 +5773,8 @@ class BitwiseAndScalarTest(OpTestCase):
     def get_test_configs(cls) -> List["BitwiseAndScalarTest"]:
         return [
             cls(shape=(16,), dtype=torch.bool, scalar=True),
+            # Eager computes bool & 2 in int64, so True & 2 is 0.
+            cls(shape=(4, 4), dtype=torch.bool, scalar=2),
             cls(shape=(4, 4), dtype=torch.int32, scalar=7),
             cls(shape=(2, 3, 4), dtype=torch.int64, scalar=13),
         ]
@@ -5731,6 +5820,8 @@ class BitwiseOrScalarTest(OpTestCase):
     def get_test_configs(cls) -> List["BitwiseOrScalarTest"]:
         return [
             cls(shape=(16,), dtype=torch.bool, scalar=True),
+            # Eager computes bool | 2 in int64, so True | 2 is 3.
+            cls(shape=(4, 4), dtype=torch.bool, scalar=2),
             cls(shape=(4, 4), dtype=torch.int32, scalar=7),
             cls(shape=(2, 3, 4), dtype=torch.int64, scalar=13),
         ]
@@ -5776,6 +5867,8 @@ class BitwiseXorScalarTest(OpTestCase):
     def get_test_configs(cls) -> List["BitwiseXorScalarTest"]:
         return [
             cls(shape=(16,), dtype=torch.bool, scalar=True),
+            # Eager computes bool ^ 2 in int64, so True ^ 2 is 3.
+            cls(shape=(4, 4), dtype=torch.bool, scalar=2),
             cls(shape=(4, 4), dtype=torch.int32, scalar=7),
             cls(shape=(2, 3, 4), dtype=torch.int64, scalar=13),
         ]
@@ -5837,6 +5930,7 @@ class CompareScalarModel(nn.Module):
 def _make_compare_scalar_test(
     op_name: str,
     op_fn: Callable,
+    int_scalar: float,
 ) -> type:
     """Generate a registered OpTestCase subclass for a comparison Scalar op."""
 
@@ -5862,9 +5956,14 @@ def _make_compare_scalar_test(
                 cls(shape=(16,), scalar=0.0, dtype=torch.float32),
                 cls(shape=(4, 4), scalar=0.5, dtype=torch.float32),
                 cls(shape=(2, 3, 4), scalar=-1.0, dtype=torch.float32),
+                # Eager compares an int tensor with a fractional scalar in float32.
+                cls(shape=(16,), scalar=int_scalar, dtype=torch.int64),
             ]
 
         def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+            if not self.dtype.is_floating_point:
+                # Holds 0, the only int where truncating the scalar changes the result.
+                return (torch.arange(-8, 8, dtype=self.dtype).reshape(self.shape),)
             return (torch.randn(self.shape, dtype=self.dtype),)
 
         def create_model(self) -> nn.Module:
@@ -5875,13 +5974,15 @@ def _make_compare_scalar_test(
     return _Test
 
 
+# Lifted as an int, int_scalar would be 0, which changes each result at 0:
+# 0 < 0.5 is True, 0 < 0 is not. For <= and >, only a negative scalar does.
 _COMPARE_SCALAR_TESTS = [
-    {"op_name": "less_scalar", "op_fn": torch.lt},
-    {"op_name": "less_equal_scalar", "op_fn": torch.le},
-    {"op_name": "greater_scalar", "op_fn": torch.gt},
-    {"op_name": "greater_equal_scalar", "op_fn": torch.ge},
-    {"op_name": "equal_scalar", "op_fn": torch.eq},
-    {"op_name": "not_equal_scalar", "op_fn": torch.ne},
+    {"op_name": "less_scalar", "op_fn": torch.lt, "int_scalar": 0.5},
+    {"op_name": "less_equal_scalar", "op_fn": torch.le, "int_scalar": -0.5},
+    {"op_name": "greater_scalar", "op_fn": torch.gt, "int_scalar": -0.5},
+    {"op_name": "greater_equal_scalar", "op_fn": torch.ge, "int_scalar": 0.5},
+    {"op_name": "equal_scalar", "op_fn": torch.eq, "int_scalar": 0.5},
+    {"op_name": "not_equal_scalar", "op_fn": torch.ne, "int_scalar": -0.5},
 ]
 
 for _entry in _COMPARE_SCALAR_TESTS:
@@ -6357,7 +6458,9 @@ class FullLikeTest(OpTestCase):
 
 
 class FullModel(nn.Module):
-    def __init__(self, shape: Tuple[int, ...], fill_value: float, dtype: torch.dtype):
+    def __init__(
+        self, shape: Tuple[int, ...], fill_value: float, dtype: Optional[torch.dtype]
+    ):
         super().__init__()
         self.shape = shape
         self.fill_value = fill_value
@@ -6399,7 +6502,7 @@ class FullTest(OpTestCase):
         self,
         shape: Tuple[int, ...] = (2, 3, 4),
         fill_value: float = 1.5,
-        dtype: torch.dtype = torch.float32,
+        dtype: Optional[torch.dtype] = torch.float32,
     ):
         self.shape = shape
         self.fill_value = fill_value
@@ -6407,6 +6510,8 @@ class FullTest(OpTestCase):
         shape_str = "x".join(str(s) for s in shape)
         dtype_str = str(dtype).replace("torch.", "")
         self.name = f"full_{shape_str}_{fill_value}_{dtype_str}"
+        if dtype is None or not dtype.is_floating_point:
+            self.rtol = self.atol = 0.0
 
     @classmethod
     def get_test_configs(cls) -> List["FullTest"]:
@@ -6422,6 +6527,15 @@ class FullTest(OpTestCase):
             cls(shape=(2, 3, 4), fill_value=0.0, dtype=torch.float32),
             cls(shape=(2, 3, 4), fill_value=1.0, dtype=torch.float32),
             cls(shape=(2, 3, 4), fill_value=-1.0, dtype=torch.float32),
+            # float32 would hold it as 16777216.
+            cls(shape=(2,), fill_value=16777217, dtype=torch.int64),
+            cls(shape=(2,), fill_value=16777217, dtype=None),
+            # A double would hold it as -2^53.
+            cls(shape=(2,), fill_value=-(2**53 + 1), dtype=torch.int64),
+            # Eager wraps -1 to 255.
+            cls(shape=(4,), fill_value=-1, dtype=torch.uint8),
+            # Through int64, 0.5 would give False.
+            cls(shape=(2,), fill_value=0.5, dtype=torch.bool),
         ]
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:

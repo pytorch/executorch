@@ -16,10 +16,14 @@ from unittest.mock import patch
 import torch
 from executorch.examples.models.muse_glimmer.export import common
 from executorch.examples.models.muse_glimmer.export.export_solo import (
+    ARGMAX_METHOD,
     export_cuda_batching,
+    MAX_SAMPLE_ROWS,
+    sampler_programs,
 )
 from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
 from executorch.examples.models.muse_glimmer.tests.test_pipeline import TINY_CONFIG
+from executorch.extension.llm.batching.sampler import NUM_PARAMS
 from executorch.extension.llm.cache.reference_cache import (
     CacheConfig,
     LayerPolicy,
@@ -30,6 +34,24 @@ from executorch.extension.llm.cache.update_and_attend import REGISTRY
 
 class CapturedPrograms(Exception):
     pass
+
+
+class SamplerTuneWidthTest(unittest.TestCase):
+    def test_samplers_trace_at_decode_width_and_take_every_row_count(self):
+        vocab = 300
+        logits = torch.randn(MAX_SAMPLE_ROWS, vocab)
+        logits[:, [7, 250]] = 100.0
+        params = torch.zeros(MAX_SAMPLE_ROWS, NUM_PARAMS)
+        keys = torch.zeros(MAX_SAMPLE_ROWS, 2, dtype=torch.long)
+        for name, program in sampler_programs(vocab).items():
+            self.assertEqual(program.example_inputs[0][0].shape[0], 2)
+            call = program.module()
+            for rows in (1, 2, 3, MAX_SAMPLE_ROWS):
+                with self.subTest(method=name, rows=rows):
+                    args = (logits[:rows],)
+                    if name != ARGMAX_METHOD:
+                        args += (params[:rows], keys[:rows])
+                    self.assertEqual(call(*args).tolist(), [7] * rows)
 
 
 @unittest.skipUnless(
