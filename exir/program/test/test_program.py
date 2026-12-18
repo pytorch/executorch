@@ -7,9 +7,12 @@
 # pyre-unsafe
 
 import copy
+import errno
+import io
 import os
 import tempfile
 import unittest
+from functools import partial
 from typing import Any, Dict
 from unittest.mock import patch
 
@@ -43,6 +46,7 @@ from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
 
 from executorch.extension.export_util.utils import save_pte_program
 from executorch.extension.pybindings.portable_lib import (
+    _load_for_executorch,
     _load_for_executorch_from_buffer,
 )
 from torch._export.verifier import SpecViolationError, Verifier
@@ -1435,9 +1439,9 @@ class TestProgramManagers(unittest.TestCase):
             write_old_outputs()
             with self.assertRaisesRegex(RuntimeError, "has 4 bytes"):
                 et.write_tensor_data_to_file(directory)
-            # Cut short, so it fails to load, unlike the old .ptd next to a new .pte.
+            # Empty, so it fails to load, unlike the old .ptd next to a new .pte.
             with open(outputs[2], "rb") as f:
-                self.assertEqual(b"FileBacked", f.read())
+                self.assertEqual(b"", f.read())
             write_unchanged(1)
             # Until the last case, file-backed data is only in a .ptd, as with CUDA. The
             # last case fails if save_pte_program writes the .ptd files first.
@@ -1468,6 +1472,119 @@ class TestProgramManagers(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "in_ptd changed"):
                 save_pte_program(et, pte, directory)
             check_old_outputs()
+
+    def _save_file_backed(self, directory: str) -> Any:
+        # Saves a program whose .pte and .ptd data come from files, and checks that it runs.
+        model = TestLinear()
+        inputs = model._get_random_inputs()
+        et = to_edge(torch.export.export(model, inputs, strict=True)).to_executorch(
+            ExecutorchBackendConfig(external_constants=True)
+        )
+        (name,) = et._tensor_data
+        outputs = {
+            "pte": os.path.join(directory, "model.pte"),
+            "ptd": os.path.join(directory, f"{name}.ptd"),
+        }
+        sources = {}
+        for output, data in (
+            ("pte", et.buffer),
+            ("ptd", bytes(et._tensor_data[name])),
+        ):
+            sources[output] = os.path.join(directory, f"{output}_data")
+            with open(sources[output], "wb") as f:
+                f.write(data)
+            os.utime(sources[output], (1_000_000_000, 1_000_000_000))
+        et._pte_data = Cord(FileBackedData(sources["pte"]))
+        et._tensor_data[name] = Cord(FileBackedData(sources["ptd"]))
+        writes = {
+            "pte": partial(et.save, outputs["pte"]),
+            "ptd": partial(et.write_tensor_data_to_file, directory),
+        }
+        for write in writes.values():
+            write()
+        module = _load_for_executorch(outputs["pte"], data_path=outputs["ptd"])
+        torch.testing.assert_close(module.forward(inputs)[0], model(*inputs))
+        # Windows cannot rewrite a file that a loaded program still maps.
+        del module
+        return inputs, outputs, sources, writes
+
+    def _write_and_check_empty(
+        self,
+        write: Any,
+        error: Any,
+        inputs: Any,
+        outputs: Dict[str, str],
+        output: str,
+        raw: Any,
+        buffer_size: int,
+        touch: bool = True,
+    ) -> None:
+        class TouchAfterRead(io.FileIO):
+            # Only the modification time changes, so the copy is complete and only the
+            # check after it raises.
+            def read(self, size: int = -1) -> bytes:
+                result = super().read(size)
+                os.utime(self.name, (1_000_000_002, 1_000_000_002))
+                return result
+
+        with patch(
+            f"{ExecutorchProgramManager.__module__}.open",
+            lambda path, mode: io.BufferedWriter(raw(path, "w"), buffer_size),
+            create=True,
+        ), patch(
+            f"{FileBackedData.__module__}.open",
+            TouchAfterRead if touch else io.FileIO,
+            create=True,
+        ), self.assertRaises(
+            error
+        ):
+            write()
+        self.assertEqual(0, os.path.getsize(outputs[output]))
+        with self.assertRaises(RuntimeError):
+            _load_for_executorch(outputs["pte"], data_path=outputs["ptd"]).forward(
+                inputs
+            )
+
+    def test_a_write_that_raises_leaves_an_empty_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inputs, outputs, sources, writes = self._save_file_backed(directory)
+            for output, write in writes.items():
+                with self.subTest(output=output):
+                    # A small buffer, so the copy reaches the file before the check raises.
+                    self._write_and_check_empty(
+                        write, RuntimeError, inputs, outputs, output, io.FileIO, 16
+                    )
+                    os.utime(sources[output], (1_000_000_000, 1_000_000_000))
+                    write()
+
+    def test_a_write_that_raises_on_a_full_disk_leaves_an_empty_file(self):
+        class FullDisk(io.FileIO):
+            # Takes the first 100 bytes, then raises, like a disk that fills up.
+            def write(self, data: Any) -> int:
+                room = 100 - self.tell()
+                if room <= 0:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return super().write(data[:room])
+
+        with tempfile.TemporaryDirectory() as directory:
+            inputs, outputs, sources, writes = self._save_file_backed(directory)
+            for output, write in writes.items():
+                # A buffer larger than the outputs, so nothing reaches the disk before the
+                # last flush.
+                for touch, error in ((True, RuntimeError), (False, OSError)):
+                    with self.subTest(output=output, changed=touch):
+                        self._write_and_check_empty(
+                            write,
+                            error,
+                            inputs,
+                            outputs,
+                            output,
+                            FullDisk,
+                            1 << 20,
+                            touch,
+                        )
+                        os.utime(sources[output], (1_000_000_000, 1_000_000_000))
+                        write()
 
     def test__transform_override_verifiers(self):
         """Test that _transform can override verifiers in the exported program."""
