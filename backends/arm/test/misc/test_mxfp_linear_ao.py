@@ -9,6 +9,7 @@ from executorch.backends.arm._passes.arm_pass_manager import ArmPassManager
 from executorch.backends.arm.ao_ext import MXFPOpConfig, to_mxfp
 from executorch.backends.arm.ao_ext.mxfp import mxfp_dtype_to_str, MXFPDType
 from executorch.backends.arm.ao_ext.ops import MXFPLinearOp
+from executorch.backends.arm.ao_ext.ops.mxfp_linear_op import MXFPMatmulOp
 from executorch.backends.arm.test.runner_utils import TosaReferenceModelDispatch
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.tosa.partitioner import TOSAPartitioner
@@ -16,6 +17,7 @@ from executorch.backends.arm.tosa.specification import TosaSpecification
 
 from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor, TosaMxType
 from executorch.exir import EdgeCompileConfig, to_edge, to_edge_transform_and_lower
+from executorch.exir.delegate import executorch_call_delegate
 from executorch.exir.dialects._ops import ops as exir_ops
 
 from torch.export import export
@@ -487,3 +489,87 @@ def test_shared_input_different_formats_and_fallback(fallback):
         actual = edge.exported_program().module()(x)
     torch.testing.assert_close(actual, model(x), rtol=1e-5, atol=1e-6)
     assert edge.to_executorch().buffer
+
+
+@pytest.mark.parametrize("format_name", MXFP_DTYPES)
+@pytest.mark.parametrize("role", ["act-act", "act-weight", "weight-act"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_mxfp_matmul_eager_and_export(format_name, role, dtype):
+    lhs = (torch.arange(384).reshape(2, 3, 64) % 5 - 2).to(dtype)
+    rhs = (torch.arange(512).reshape(1, 64, 8) % 3 - 1).to(dtype)
+    model = MXFPMatmulOp(
+        MXFP_DTYPES[format_name],
+        MXFP_DTYPES[format_name],
+        lhs_weight=lhs if role == "weight-act" else None,
+        rhs_weight=rhs if role == "act-weight" else None,
+    ).eval()
+    args = (
+        None if role == "weight-act" else lhs,
+        None if role == "act-weight" else rhs,
+    )
+    actual = model(*args)
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual, lhs.float() @ rhs.float(), rtol=0, atol=0)
+    exported = export(model, args, strict=False)
+    matmul = next(
+        node
+        for node in exported.graph.nodes
+        if node.target == torch.ops.tosa_mxfp.matmul.default
+    )
+    assert matmul.kwargs["lhs_format"] == format_name
+    assert matmul.kwargs["rhs_format"] == format_name
+    assert (matmul.kwargs.get("lhs_scale") is not None) == (role == "weight-act")
+    assert (matmul.kwargs.get("rhs_scale") is not None) == (role == "act-weight")
+
+
+def test_mxfp_matmul_mixed_formats_use_reference_rounding():
+    lhs = torch.zeros(1, 32)
+    lhs[0, :2] = torch.tensor([6.5, 0.5])
+    rhs = torch.ones(32, 1)
+    model = MXFPMatmulOp(torch.float4_e2m1fn_x2, torch.float8_e5m2)
+    expected = torch.tensor([[6.5]])
+    torch.testing.assert_close(model(lhs, rhs), expected, rtol=0, atol=0)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        torch.testing.assert_close(model(lhs, rhs), expected, rtol=0, atol=0)
+    graph = export(model, (lhs, rhs), strict=False).graph
+    matmul = next(
+        n for n in graph.nodes if n.target == torch.ops.tosa_mxfp.matmul.default
+    )
+    assert matmul.kwargs["lhs_format"] == "f4e2m1"
+    assert matmul.kwargs["rhs_format"] == "f8e5m2"
+
+
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        ((64,), (64, 8)),
+        ((3, 33), (33, 8)),
+        ((3, 64), (32, 8)),
+        ((2, 3, 64), (3, 64, 8)),
+    ],
+)
+def test_mxfp_matmul_rejects_invalid_shapes(shapes):
+    with pytest.raises((ValueError, RuntimeError)):
+        MXFPMatmulOp()(*(torch.randn(shape) for shape in shapes))
+
+
+def test_mxfp_matmul_rejects_legacy_activation_scaling():
+    with pytest.raises(ValueError, match="TOSA-reference activation scaling"):
+        MXFPMatmulOp(activation_scaling_policy="rceil")
+
+
+def test_mxfp_matmul_stays_outside_tosa_delegates():
+    model = MXFPMatmulOp().eval()
+    args = (torch.randn(2, 64), torch.randn(64, 8))
+    edge = to_edge_transform_and_lower(
+        export(model, args, strict=False),
+        partitioner=[
+            TOSAPartitioner(
+                TosaCompileSpec("TOSA-1.1+FP+mx_common+mx_fp8e4m3fn+matmul_t")
+            )
+        ],
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    )
+    targets = {node.target for node in edge.exported_program().graph.nodes}
+    assert exir_ops.edge.tosa_mxfp.matmul.default in targets
+    assert executorch_call_delegate not in targets
