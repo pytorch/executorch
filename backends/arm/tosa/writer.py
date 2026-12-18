@@ -82,8 +82,6 @@ def tensor_info(node: torch.fx.Node, index: int | None = None) -> TensorInfo:
     )
     if isinstance(value, TosaMxTensor):
         return TensorInfo(name + suffix, shape, value.mx_type)
-    if dtype == TosaSpecialDtype.FP4E2M1 and value.dtype == torch.uint8:
-        shape = (*shape[:-1], shape[-1] * 2)
     return TensorInfo(name + suffix, shape, dtype or value.dtype)
 
 
