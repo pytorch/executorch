@@ -387,3 +387,18 @@ def define_common_targets(is_fbcode = False):
                 "ET_MODULE_ADD_CONSTANT_WITH_DEVICE_DATA_PATH": "$(location fbcode//executorch/test/models:exported_program_with_device_info[ModuleAddConstantWithDeviceProgram.ptd])",
             },
         )
+
+        runtime.cxx_test(
+            name = "constant_storage_test",
+            srcs = [
+                "constant_storage_test.cpp",
+            ],
+            deps = [
+                ":managed_memory_manager",
+                "//executorch/runtime/executor:program",
+                "//executorch/extension/data_loader:buffer_data_loader",
+                "//executorch/extension/data_loader:file_data_loader",
+                "//executorch/extension/data_loader:mmap_data_loader",
+                "//executorch/schema:program",
+            ],
+        )
