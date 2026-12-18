@@ -8,10 +8,15 @@ import operator
 
 import torch
 from executorch.backends.espressif.utils.quantization import SOFTMAX_MAX_WIDTH
+from executorch.backends.transforms.fused_quant.pre_quantize_passes.tensor_constants import (
+    add_constant,
+    get_constant,
+)
 from executorch.backends.transforms.permute_pass_utils import get_arg, set_arg
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
 )
+from executorch.exir.passes.constant_prop_pass import _nodes_written_in_place
 from executorch.frontends.fused_quant.quantizer.quantizer import (
     annotate_output_qspec,
     ConvolutionQuantizer,
@@ -19,6 +24,8 @@ from executorch.frontends.fused_quant.quantizer.quantizer import (
     get_core_aten_quantizers,
     OpQuantizer,
 )
+from torch.export.graph_signature import InputKind
+from torch.nn.utils.fusion import fuse_conv_bn_weights
 from torchao.quantization.pt2e.quantizer import (
     DerivedQuantizationSpec,
     FixedQParamsQuantizationSpec,
@@ -215,6 +222,86 @@ def _share_read_qparams(
                 annotation.input_qspec_map[arg] = SharedQuantizationSpec(source)
 
 
+def _fold_eval_conv_bn(model: torch.fx.GraphModule) -> None:
+    """TorchAO 0.18's PTQ fold misses convolutions decomposed to core ATen."""
+    graph = model.graph
+    batch_norms = graph.find_nodes(
+        op="call_function",
+        target=torch.ops.aten._native_batch_norm_legit_no_training.default,
+    )
+    if not batch_norms:
+        return
+    written = _nodes_written_in_place(model)
+    modified = False
+    for bn in batch_norms:
+        conv = get_arg(bn, "input", torch.fx.Node)
+        if (
+            conv.target != torch.ops.aten.convolution.default
+            or get_arg(conv, "transposed") is not False
+            or len(conv.users) != 1
+            or not bn.users
+            or any(
+                user.target is not operator.getitem or user.args != (bn, 0)
+                for user in bn.users
+            )
+            or any(Q_ANNOTATION_KEY in node.meta for node in (conv, bn, *bn.users))
+            or any(
+                Q_ANNOTATION_KEY in user.meta
+                for output in bn.users
+                for user in output.users
+            )
+        ):
+            continue
+        params = [
+            get_arg(conv, "weight"),
+            get_arg(conv, "bias"),
+            *(
+                get_arg(bn, name)
+                for name in ("running_mean", "running_var", "weight", "bias")
+            ),
+        ]
+        if any(
+            arg is not None
+            and (
+                not isinstance(arg, torch.fx.Node)
+                or arg.op != "get_attr"
+                or arg in written
+            )
+            for arg in params
+        ):
+            continue
+        weight, bias, mean, var, scale, shift = (
+            get_constant(arg) if arg is not None else None for arg in params
+        )
+        eps = get_arg(bn, "eps")
+        if (
+            weight is None
+            or mean is None
+            or var is None
+            or not isinstance(eps, (float, int))
+        ):
+            continue
+        fused_weight, fused_bias = fuse_conv_bn_weights(
+            weight, bias, mean, var, eps, scale, shift
+        )
+        # Parameters may be shared with another convolution that has a different BN.
+        for name, value in (("weight", fused_weight), ("bias", fused_bias)):
+            set_arg(
+                conv,
+                name,
+                add_constant(
+                    model, f"{conv.name}_bn_{name}", value, InputKind.PARAMETER
+                ),
+            )
+        for output in list(bn.users):
+            output.replace_all_uses_with(conv)
+            graph.erase_node(output)
+        graph.erase_node(bn)
+        modified = True
+    if modified:
+        model.recompile()
+
+
 class _EspFusedQuantizer(FusedQuantQuantizer):
     """Fused Quant quantizer for the Espressif operator-library backend.
 
@@ -279,6 +366,12 @@ class _EspFusedQuantizer(FusedQuantQuantizer):
                 *get_core_aten_quantizers(config, weighted_config),
             ]
         )
+
+    def transform_for_annotation(
+        self, model: torch.fx.GraphModule
+    ) -> torch.fx.GraphModule:
+        _fold_eval_conv_bn(model)
+        return super().transform_for_annotation(model)
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
         existing_annotations = {
