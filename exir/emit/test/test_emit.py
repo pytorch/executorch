@@ -840,6 +840,29 @@ class TestEmit(unittest.TestCase):
         outputs = loaded_model(inputs)[0]
         torch.allclose(outputs, f(*inputs))
 
+    def test_run_emit_map_and_scan_channels_last(self) -> None:
+        """The loop body may return a channels_last tensor, while the stacked
+        output is in the default dim order."""
+        from torch._higher_order_ops.scan import scan
+
+        class MapChannelsLast(torch.nn.Module):
+            def forward(self, xs: torch.Tensor) -> torch.Tensor:
+                return torch_map(lambda x: x.to(memory_format=torch.channels_last), xs)
+
+        class ScanChannelsLast(torch.nn.Module):
+            def forward(self, xs: torch.Tensor) -> torch.Tensor:
+                def combine_fn(carry, x):
+                    return carry + 1, x.to(memory_format=torch.channels_last)
+
+                return scan(combine_fn, torch.zeros(1), xs)[1]
+
+        inputs = (torch.arange(48.0).reshape(2, 2, 2, 2, 3),)
+        for module in (MapChannelsLast(), ScanChannelsLast()):
+            with self.subTest(module=type(module).__name__):
+                program = to_edge(export(module, inputs, strict=True)).to_executorch()
+                loaded_model = _load_for_executorch_from_buffer(program.buffer)
+                self.assertTrue(torch.equal(loaded_model(inputs)[0], inputs[0]))
+
     def test_emit_scan_basic(self) -> None:
         """Test basic scan emission: verifies instruction structure for cumulative sum."""
         from torch._higher_order_ops.scan import scan

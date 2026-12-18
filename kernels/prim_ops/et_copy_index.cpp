@@ -124,9 +124,6 @@ void et_copy_index(KernelRuntimeContext& context, Span<EValue*> stack) {
       /* void */,
       "Failed to resize copy_to tensor");
 
-  auto copy_to_ptr = copy_to.const_data_ptr();
-  auto copy_from_ptr = copy_from.const_data_ptr();
-
   // If we've reached here, it means the copy_to tensor has been
   // successfully resized so we can now copy over the data from
   // copy_from into the copy_to tensor.
@@ -148,11 +145,41 @@ void et_copy_index(KernelRuntimeContext& context, Span<EValue*> stack) {
       InvalidArgument,
       /* void */,
       "Buffer overflow; offset overflow or copy_to tensor is smaller than copy_from tensor.");
-  memcpy(
-      // NOLINTNEXTLINE(performance-no-int-to-ptr)
-      (void*)((uintptr_t)copy_to_ptr + offset),
-      copy_from_ptr,
-      size_copy_from);
+
+  // The loop body may return a tensor in another dim order than copy_to, e.g.
+  // channels_last, so one memcpy is only right when the strides match. The
+  // stride of a dim of size 1 does not matter.
+  const size_t element_size = copy_from.element_size();
+  const size_t numel = copy_from.numel();
+  const ssize_t dim = copy_from.dim();
+  const auto from_strides = copy_from.strides();
+  const auto to_strides = copy_to.strides();
+  const char* from = static_cast<const char*>(copy_from.const_data_ptr());
+  char* to = static_cast<char*>(copy_to.mutable_data_ptr()) + offset;
+  bool same_strides = true;
+  for (ssize_t d = 0; d < dim; ++d) {
+    same_strides &=
+        copy_from.size(d) == 1 || from_strides[d] == to_strides[d + 1];
+  }
+  if (same_strides) {
+    memcpy(to, from, size_copy_from);
+    return;
+  }
+  for (size_t i = 0; i < numel; ++i) {
+    size_t remaining = i;
+    size_t from_index = 0;
+    size_t to_index = 0;
+    for (ssize_t d = dim - 1; d >= 0; --d) {
+      const size_t coordinate = remaining % copy_from.size(d);
+      remaining /= copy_from.size(d);
+      from_index += coordinate * from_strides[d];
+      to_index += coordinate * to_strides[d + 1];
+    }
+    memcpy(
+        to + to_index * element_size,
+        from + from_index * element_size,
+        element_size);
+  }
 }
 
 } // namespace function
