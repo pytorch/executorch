@@ -9,6 +9,7 @@
 #include <executorch/extension/module/module.h>
 
 #include <functional>
+#include <new>
 
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/extension/data_loader/mmap_data_loader.h>
@@ -58,6 +59,19 @@ runtime::Result<bool> is_ptn_source(runtime::DataLoader& loader) {
   // PTN packages are ZIP archives, whose signatures begin with "PK". The PTN
   // provider performs full package validation after this routing check.
   return bytes[0] == 'P' && bytes[1] == 'K';
+}
+
+// The size comes from the program, so a damaged or hostile program can ask for
+// more memory than exists. Report that as an error instead of aborting.
+runtime::Result<std::unique_ptr<uint8_t[]>> allocate_planned_buffer(
+    size_t size) {
+  std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[size]());
+  ET_CHECK_OR_RETURN_ERROR(
+      buffer != nullptr,
+      MemoryAllocationFailed,
+      "Failed to allocate %zu bytes of planned memory",
+      size);
+  return buffer;
 }
 
 runtime::Result<std::unique_ptr<runtime::DataLoader>> make_data_loader(
@@ -431,15 +445,16 @@ runtime::Result<std::unordered_set<std::string>> Module::method_names() {
   return result;
 }
 
-std::unique_ptr<Module::PlannedMemory> Module::make_planned_memory(
-    const std::vector<size_t>& buffer_sizes) {
+runtime::Result<std::unique_ptr<Module::PlannedMemory>>
+Module::make_planned_memory(const std::vector<size_t>& buffer_sizes) {
   auto planned = std::make_unique<PlannedMemory>();
   planned->planned_buffers.reserve(buffer_sizes.size());
   planned->planned_spans.reserve(buffer_sizes.size());
   for (size_t size : buffer_sizes) {
-    planned->planned_buffers.emplace_back(size);
-    planned->planned_spans.emplace_back(
-        planned->planned_buffers.back().data(), size);
+    auto buffer = allocate_planned_buffer(size);
+    ET_CHECK_OK_OR_RETURN_ERROR(buffer.error());
+    planned->planned_spans.emplace_back(buffer->get(), size);
+    planned->planned_buffers.push_back(std::move(*buffer));
   }
   planned->planned_memory =
       std::make_unique<runtime::HierarchicalAllocator>(runtime::Span(
@@ -447,10 +462,10 @@ std::unique_ptr<Module::PlannedMemory> Module::make_planned_memory(
   return planned;
 }
 
-std::unique_ptr<Module::PlannedMemory>
+runtime::Result<std::unique_ptr<Module::PlannedMemory>>
 Module::make_planned_memory_with_shared_arenas(
     const std::vector<size_t>& buffer_sizes,
-    std::vector<std::vector<uint8_t>>& shared_arenas) {
+    const std::vector<runtime::Span<uint8_t>>& shared_arenas) {
   auto planned = std::make_unique<PlannedMemory>();
   planned->planned_buffers.reserve(buffer_sizes.size());
   planned->planned_spans.reserve(buffer_sizes.size());
@@ -460,9 +475,10 @@ Module::make_planned_memory_with_shared_arenas(
       planned->planned_spans.emplace_back(
           shared_arenas[i].data(), shared_arenas[i].size());
     } else {
-      planned->planned_buffers.emplace_back(buffer_sizes[i]);
-      planned->planned_spans.emplace_back(
-          planned->planned_buffers.back().data(), buffer_sizes[i]);
+      auto buffer = allocate_planned_buffer(buffer_sizes[i]);
+      ET_CHECK_OK_OR_RETURN_ERROR(buffer.error());
+      planned->planned_spans.emplace_back(buffer->get(), buffer_sizes[i]);
+      planned->planned_buffers.push_back(std::move(*buffer));
     }
   }
   planned->planned_memory =
@@ -491,9 +507,10 @@ Module::make_planned_memory_with_devices(
     planned->planned_devices.push_back(device.get());
 
     if (device->is_cpu()) {
-      planned->planned_buffers.emplace_back(size.get());
-      planned->planned_spans.emplace_back(
-          planned->planned_buffers.back().data(), size.get());
+      auto buffer = allocate_planned_buffer(size.get());
+      ET_CHECK_OK_OR_RETURN_ERROR(buffer.error());
+      planned->planned_spans.emplace_back(buffer->get(), size.get());
+      planned->planned_buffers.push_back(std::move(*buffer));
     } else {
       // Allocate device memory via DeviceAllocator and store the RAII buffer.
       planned->planned_buffers.emplace_back(); // empty CPU placeholder
@@ -628,7 +645,9 @@ runtime::Error Module::load_method(
       } else if (!share_memory_arenas_) {
         auto sizes_res = get_mem_planned_buffer_sizes(method_name);
         ET_CHECK_OK_OR_RETURN_ERROR(sizes_res.error());
-        method_holder.planned_memory = make_planned_memory(sizes_res.get());
+        auto planned_res = make_planned_memory(sizes_res.get());
+        ET_CHECK_OK_OR_RETURN_ERROR(planned_res.error());
+        method_holder.planned_memory = std::move(planned_res.get());
         planned_memory = method_holder.planned_memory->planned_memory.get();
       } else {
         auto sizes_res = get_mem_planned_buffer_sizes(method_name);
@@ -640,12 +659,21 @@ runtime::Error Module::load_method(
           auto& max_sizes = max_res.get();
           // Only share for mem_id=1,2.
           size_t shared = (max_sizes.size() > 2) ? 2 : max_sizes.size();
+          std::vector<std::unique_ptr<uint8_t[]>> buffers;
+          std::vector<runtime::Span<uint8_t>> arenas;
           for (size_t i = 0; i < shared; i++) {
-            shared_arenas_.emplace_back(max_sizes[i]);
+            auto buffer = allocate_planned_buffer(max_sizes[i]);
+            ET_CHECK_OK_OR_RETURN_ERROR(buffer.error());
+            arenas.emplace_back(buffer->get(), max_sizes[i]);
+            buffers.push_back(std::move(*buffer));
           }
+          shared_arena_buffers_ = std::move(buffers);
+          shared_arenas_ = std::move(arenas);
         }
-        method_holder.planned_memory =
+        auto planned_res =
             make_planned_memory_with_shared_arenas(sizes, shared_arenas_);
+        ET_CHECK_OK_OR_RETURN_ERROR(planned_res.error());
+        method_holder.planned_memory = std::move(planned_res.get());
         planned_memory = method_holder.planned_memory->planned_memory.get();
       }
     }

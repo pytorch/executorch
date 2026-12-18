@@ -739,7 +739,7 @@ class Module {
 
  private:
   struct PlannedMemory {
-    std::vector<std::vector<uint8_t>> planned_buffers;
+    std::vector<std::unique_ptr<uint8_t[]>> planned_buffers;
     std::vector<runtime::Span<uint8_t>> planned_spans;
     std::vector<runtime::DeviceMemoryBuffer> device_buffers;
     /// Per-buffer Device (type + index) metadata used by
@@ -748,11 +748,12 @@ class Module {
     std::vector<runtime::etensor::Device> planned_devices;
     std::unique_ptr<runtime::HierarchicalAllocator> planned_memory;
   };
-  std::unique_ptr<PlannedMemory> make_planned_memory(
+  runtime::Result<std::unique_ptr<PlannedMemory>> make_planned_memory(
       const std::vector<size_t>& buffer_sizes);
-  std::unique_ptr<PlannedMemory> make_planned_memory_with_shared_arenas(
+  runtime::Result<std::unique_ptr<PlannedMemory>>
+  make_planned_memory_with_shared_arenas(
       const std::vector<size_t>& buffer_sizes,
-      std::vector<std::vector<uint8_t>>& shared_arenas);
+      const std::vector<runtime::Span<uint8_t>>& shared_arenas);
   runtime::Result<std::unique_ptr<PlannedMemory>>
   make_planned_memory_with_devices(
       const ET_RUNTIME_NAMESPACE::MethodMeta& method_meta);
@@ -779,7 +780,8 @@ class Module {
   std::vector<std::unique_ptr<runtime::DataLoader>> data_map_loaders_;
   std::vector<std::unique_ptr<NamedDataMap>> named_data_maps_;
   std::unique_ptr<NamedDataMap> merged_data_map_;
-  std::vector<std::vector<uint8_t>> shared_arenas_;
+  std::vector<std::unique_ptr<uint8_t[]>> shared_arena_buffers_;
+  std::vector<runtime::Span<uint8_t>> shared_arenas_;
   ET_DEPRECATED std::vector<uint8_t> debug_buffer_;
   // Module-owned deep-copy of the backend options most recently installed
   // via load(LoadBackendOptionsMap, ...). `backend_options_storage_` owns
