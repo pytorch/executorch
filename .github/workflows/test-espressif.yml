@@ -76,7 +76,7 @@ jobs:
           - { target: esp32s3, name: ESP32-S3, kernels: ansi }
           - { target: esp32p4, name: ESP32-P4, kernels: optimized }
           - { target: esp32s31, name: ESP32-S31, kernels: optimized }
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -100,7 +100,7 @@ jobs:
   test-host:
     name: Espressif host tests
     needs: docker-image
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -123,7 +123,7 @@ jobs:
   test-idf-component:
     name: ESP-IDF component
     needs: docker-image
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
@@ -150,7 +150,7 @@ jobs:
       fail-fast: false
       matrix:
         idf-version: [v6.1, v6.0.1]
-    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@main
+    uses: pytorch/test-infra/.github/workflows/linux_job_v3.yml@release/2.16
     permissions:
       id-token: write
       contents: read
