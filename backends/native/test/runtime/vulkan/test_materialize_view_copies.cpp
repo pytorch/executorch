@@ -77,24 +77,16 @@ Graph make_permute_graph(bool dynamic_source) {
 TEST(MaterializeViewCopiesTest, ReplacesSelectedAliasWithCopy) {
   Graph graph = make_view_graph();
 
-  EXPECT_EQ(materialize_view_copies(graph, {1}), 1);
+  EXPECT_TRUE(materialize_view_copy(graph, graph.node(0)));
   EXPECT_EQ(graph.node(0).target, "torch.ops.aten.view_copy.default");
   EXPECT_EQ(graph.value(1).alias_id, kInvalid);
-}
-
-TEST(MaterializeViewCopiesTest, LeavesUnselectedViewAsAlias) {
-  Graph graph = make_view_graph();
-
-  EXPECT_EQ(materialize_view_copies(graph, {}), 0);
-  EXPECT_EQ(graph.node(0).target, "torch.ops.aten.view.default");
-  EXPECT_EQ(graph.value(1).alias_id, 0);
 }
 
 TEST(MaterializeViewCopiesTest, CopiesSelectedStaticPermuteWithNegativeDims) {
   Graph graph = make_permute_graph(/*dynamic_source=*/false);
   graph.node(0).inputs[1].arg = IntListArg{.values = {-1, 0}};
 
-  EXPECT_EQ(materialize_view_copies(graph, {1}), 1);
+  EXPECT_TRUE(materialize_view_copy(graph, graph.node(0)));
   EXPECT_EQ(graph.node(0).target, "torch.ops.aten.permute_copy.default");
   EXPECT_EQ(graph.value(1).alias_id, kInvalid);
   EXPECT_EQ(
@@ -115,7 +107,7 @@ TEST(MaterializeViewCopiesTest, LeavesMutatedViewAsAlias) {
   graph.schedule.push_back(1);
   graph.rebuild_def_use();
 
-  EXPECT_EQ(materialize_view_copies(graph, {1}), 0);
+  EXPECT_FALSE(materialize_view_copy(graph, graph.node(0)));
   EXPECT_EQ(graph.node(0).target, "torch.ops.aten.view.default");
   EXPECT_EQ(graph.value(1).alias_id, 0);
 }
@@ -133,7 +125,7 @@ TEST(MaterializeViewCopiesTest, LeavesViewOfMutatedSourceAsAlias) {
   graph.schedule.push_back(1);
   graph.rebuild_def_use();
 
-  EXPECT_EQ(materialize_view_copies(graph, {1}), 0);
+  EXPECT_FALSE(materialize_view_copy(graph, graph.node(0)));
   EXPECT_EQ(graph.node(0).target, "torch.ops.aten.view.default");
   EXPECT_EQ(graph.value(1).alias_id, 0);
 }
@@ -154,7 +146,7 @@ TEST(MaterializeViewCopiesTest, LeavesViewWithMutatedSiblingAsAlias) {
   graph.schedule.push_back(1);
   graph.rebuild_def_use();
 
-  EXPECT_EQ(materialize_view_copies(graph, {1}), 0);
+  EXPECT_FALSE(materialize_view_copy(graph, graph.node(0)));
   EXPECT_EQ(graph.node(0).target, "torch.ops.aten.view.default");
   EXPECT_EQ(graph.value(1).alias_id, 0);
 }
@@ -163,7 +155,7 @@ TEST(MaterializeViewCopiesTest, IgnoresInvalidOutput) {
   Graph graph = make_view_graph();
   graph.node(0).outputs[0].value_id = kInvalid;
 
-  EXPECT_EQ(materialize_view_copies(graph, {1}), 0);
+  EXPECT_FALSE(materialize_view_copy(graph, graph.node(0)));
   EXPECT_EQ(graph.node(0).target, "torch.ops.aten.view.default");
 }
 
@@ -240,7 +232,7 @@ TEST(MaterializeViewCopiesTest, CopiesTransposeAsPermute) {
       {.name = "dim1", .arg = IntArg{.value = 0}},
   };
 
-  EXPECT_EQ(materialize_view_copies(graph, {1}), 1);
+  EXPECT_TRUE(materialize_view_copy(graph, graph.node(0)));
   EXPECT_EQ(graph.node(0).target, "torch.ops.aten.permute_copy.default");
   ASSERT_EQ(graph.node(0).inputs.size(), 2);
   EXPECT_EQ(graph.node(0).inputs[1].name, "dims");
