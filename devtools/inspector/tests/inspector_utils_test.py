@@ -198,6 +198,24 @@ class TestInspectorUtils(unittest.TestCase):
                     _parse_tensor_value(tensor, None).dtype, expected.dtype
                 )
 
+    def test_parse_tensor_value_uses_strides(self):
+        x = torch.arange(24.0).reshape(1, 2, 3, 4)
+        cases = {
+            "contiguous": x,
+            "channels_last": x.contiguous(memory_format=torch.channels_last),
+            "transposed": x.transpose(1, 3),
+        }
+        for name, expected in cases.items():
+            with self.subTest(name):
+                tensor = flatcc.Tensor(
+                    scalar_type=flatcc.ScalarType.FLOAT,
+                    sizes=list(expected.shape),
+                    strides=list(expected.stride()),
+                    offset=0,
+                )
+                parsed = _parse_tensor_value(tensor, bytes(expected.untyped_storage()))
+                self.assertTrue(torch.equal(parsed, expected))
+
     def test_parse_tensor_value_rejects_unsupported_scalar_types(self):
         # ETDump stores no scale or zero point, so quantized tensors cannot
         # be decoded from the raw bytes. Float8 types have no decoding
