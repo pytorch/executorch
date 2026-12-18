@@ -158,6 +158,7 @@ set(all_test_sources
     "op__to_dim_order_copy_test.cpp"
     "op__clone_dim_order_test.cpp"
     "op__adaptive_avg_pool2d_test.cpp"
+    "op__adaptive_avg_pool3d_test.cpp"
     "op_abs_test.cpp"
     "op_acos_test.cpp"
     "op_acosh_test.cpp"
