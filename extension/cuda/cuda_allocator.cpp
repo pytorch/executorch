@@ -67,6 +67,7 @@ constexpr uint64_t kMemPoolReleaseThreshold = UINT64_MAX;
 struct MemPoolState {
   std::mutex mutex;
   std::unordered_map<int, cudaMemPool_t> pools;
+  std::unordered_map<int, cudaStream_t> deallocation_streams;
 };
 
 MemPoolState& mem_pool_state() {
@@ -180,18 +181,13 @@ cudaMemPool_t mem_pool_for(int device) {
   return pool;
 }
 
-// Whether `device` supports the stream-ordered allocator. Devices without
-// memory pools, such as data-center GPUs in TCC mode on Windows, reject
-// cudaMallocAsync and cudaMemPoolCreate with cudaErrorNotSupported, so their
-// allocations take the synchronous path instead. Asked on every allocation,
-// so the answer is cached per device in atomics rather than behind a lock. An
-// attribute query that fails is treated as supported, which keeps the
-// stream-ordered path and its own error reporting.
+// Whether this allocator uses memory pools on `device`: not on GPUs without
+// them (TCC mode on Windows) nor without a deallocation stream. Cached in
+// atomics since every allocation asks; a failed query keeps the pool path.
 constexpr int kPoolSupportCacheSize = 64;
 enum PoolSupport : int { kPoolSupportUnknown = 0, kPoolsSupported, kNoPools };
 std::atomic<int> g_pool_support[kPoolSupportCacheSize] = {};
-// Set once any device is found without memory pools, so a free can skip
-// looking up which device its pointer is on while every device has them.
+// Set once some device goes without pools; until then frees skip the lookup.
 std::atomic<bool> g_device_without_pools_seen{false};
 
 bool device_supports_memory_pools(int device) {
@@ -208,20 +204,35 @@ bool device_supports_memory_pools(int device) {
   if (err != cudaSuccess) {
     (void)cudaGetLastError();
   }
-  const bool supported = err != cudaSuccess || value != 0;
+  // An uncached answer must never change, so it uses the attribute alone.
+  bool supported = err != cudaSuccess ||
+      (value != 0 &&
+       (!cached ||
+        CudaAllocator::deallocation_stream_for_device(
+            static_cast<DeviceIndex>(device)) != nullptr));
+  // Before the store, so a thread reading a cached "no pools" sees the flag.
   if (!supported) {
     g_device_without_pools_seen.store(true, std::memory_order_release);
   }
   if (cached) {
     int expected = kPoolSupportUnknown;
-    const int answer = supported ? kPoolsSupported : kNoPools;
-    if (g_pool_support[device].compare_exchange_strong(expected, answer) &&
-        !supported) {
+    if (!g_pool_support[device].compare_exchange_strong(
+            expected, supported ? kPoolsSupported : kNoPools)) {
+      // Racing first checks can differ; all must follow the stored answer.
+      supported = expected == kPoolsSupported;
+    } else if (!supported && value == 0) {
       ET_LOG(
           Info,
           "CUDA device %d does not support memory pools; stream-ordered "
           "allocations use cudaMalloc and cudaFree instead, and CUDA graphs "
           "are not used.",
+          device);
+    } else if (!supported) {
+      ET_LOG(
+          Error,
+          "CUDA device %d has no deallocation stream, so the CUDA allocator "
+          "does not use its memory pools: stream-ordered allocations use "
+          "cudaMalloc and cudaFree instead, and CUDA graphs are not used.",
           device);
     }
   }
@@ -862,22 +873,34 @@ cudaError_t CudaAllocator::synchronize_device(DeviceIndex index) {
   // wait does not refuse the frees.
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   (void)cudaThreadExchangeStreamCaptureMode(&mode);
-  // A pool free that still fails, such as one that a capture on a blocking
-  // stream refuses, is queued again, or its memory would be lost.
+  // Memory that cannot be freed now is queued again, or it would be lost.
   std::vector<MemoryAfterDeviceWait::Block> rejected;
+  // Checked lazily, so a pass with only free functions makes no stream.
+  bool has_pools = false;
+  cudaStream_t stream = nullptr;
+  bool looked_up = false;
   for (const auto& block : pending) {
     if (block.free != nullptr) {
       block.free(block.ptr);
-    } else if (
+      continue;
+    }
+    if (!looked_up) {
+      has_pools = device_supports_memory_pools(device);
+      stream = has_pools
+          ? deallocation_stream_for_device(static_cast<DeviceIndex>(device))
+          : nullptr;
+      looked_up = true;
+    }
+    if ((has_pools && stream == nullptr) ||
         deallocate_stream_ordered(
-            block.ptr, static_cast<DeviceIndex>(device), nullptr) !=
-        Error::Ok) {
+            block.ptr, static_cast<DeviceIndex>(device), stream) != Error::Ok) {
       rejected.push_back(block);
     }
   }
   // A cudaMalloc, such as one from torch, and a trim of the pool can use the
-  // memory only once these frees have run.
-  const cudaError_t freed = cudaStreamSynchronize(nullptr);
+  // memory only once these frees have run. A cudaFree has run when it returns.
+  const cudaError_t freed =
+      stream != nullptr ? cudaStreamSynchronize(stream) : cudaSuccess;
   (void)cudaThreadExchangeStreamCaptureMode(&mode);
   (void)cudaGetLastError();
   const std::lock_guard<std::mutex> lock(state.mutex);
@@ -972,6 +995,31 @@ cudaMemPool_t CudaAllocator::pool_for_device(DeviceIndex index) {
   const std::lock_guard<std::mutex> lock(state.mutex);
   const auto it = state.pools.find(device);
   return it == state.pools.end() ? nullptr : it->second;
+}
+
+cudaStream_t CudaAllocator::deallocation_stream_for_device(DeviceIndex index) {
+  const int device = resolve_device(index);
+  if (device < 0) {
+    return nullptr;
+  }
+  auto& state = mem_pool_state();
+  const std::lock_guard<std::mutex> lock(state.mutex);
+  cudaStream_t& stream = state.deallocation_streams[device];
+  if (stream == nullptr) {
+    auto guard = CUDAGuard::create(device);
+    const cudaError_t err =
+        guard.ok() ? cudaStreamCreate(&stream) : cudaErrorInvalidDevice;
+    if (err != cudaSuccess) {
+      ET_LOG(
+          Error,
+          "Could not create the deallocation stream for CUDA device %d: %s",
+          device,
+          cudaGetErrorString(err));
+      (void)cudaGetLastError();
+      stream = nullptr;
+    }
+  }
+  return stream;
 }
 #endif // !EXECUTORCH_USE_HIP
 

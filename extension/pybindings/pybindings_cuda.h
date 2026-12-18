@@ -11,11 +11,9 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 #ifdef EXECUTORCH_PYBINDINGS_CUDA
 #include <executorch/extension/cuda/caller_stream.h>
@@ -124,53 +122,30 @@ inline void refuse_other_device_during_capture(int index) {
 }
 
 #if defined(EXECUTORCH_PYBINDINGS_CUDA) && !defined(EXECUTORCH_USE_HIP)
-// The stream that frees dropped results on the current device `index`. It is
-// made with the device's first result, while the GPU still has memory: a
-// thread's cudaStreamPerThread is made at its first use, which fails when the
-// GPU is full. Like that stream, it runs after work on the legacy default
-// stream but does not wait for other blocking streams, one of which may be
-// capturing a CUDA graph, and nothing captures on it. Drops can come until the
-// process exits, so neither the stream nor this table is ever destroyed.
-inline cudaError_t cuda_result_free_stream(int index, cudaStream_t* stream) {
-  static auto* mutex = new std::mutex();
-  static auto* streams = new std::vector<cudaStream_t>();
-  const std::lock_guard<std::mutex> lock(*mutex);
-  if (static_cast<size_t>(index) >= streams->size()) {
-    streams->resize(index + 1, nullptr);
-  }
-  cudaStream_t& slot = (*streams)[index];
-  cudaError_t status = cudaSuccess;
-  if (slot == nullptr) {
-    status = cudaStreamCreate(&slot);
-    if (status != cudaSuccess) {
-      (void)cudaGetLastError();
-      slot = nullptr;
-    }
-  }
-  *stream = slot;
-  return status;
-}
-
 // Memory of a result that no other library got is used only by these bindings:
 // by copies on the legacy default stream, and by method calls, which wait for
 // the device before they return. A call recorded into a CUDA graph does not;
 // executorch.runtime.cuda tells callers to keep such a result alive while the
-// graph is in use. So its drop frees it at once on the device's free stream
-// and waits for that, so that a cudaMalloc, such as one from torch, can use
-// the memory. In relaxed mode, these calls do not end a CUDA graph capture on
-// any thread.
+// graph is in use. So its drop frees it at once, with cudaFree without memory
+// pools, or on the allocator's deallocation stream, waiting for that, so that
+// a cudaMalloc, such as one from torch, can use the memory. In relaxed mode,
+// these calls do not end a CUDA graph capture on any thread.
 inline void free_unshared_cuda_result(void* data, int index) {
   using executorch::extension::cuda::CudaAllocator;
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   (void)cudaThreadExchangeStreamCaptureMode(&mode);
   {
     auto guard = executorch::extension::cuda::CUDAGuard::create(index);
-    cudaStream_t stream = nullptr;
-    cudaError_t status = guard.ok() ? cuda_result_free_stream(index, &stream)
-                                    : cudaErrorInvalidDevice;
-    if (status == cudaSuccess) {
+    const bool has_pools =
+        guard.ok() && CudaAllocator::memory_pools_supported(index);
+    const cudaStream_t stream = has_pools
+        ? CudaAllocator::deallocation_stream_for_device(index)
+        : nullptr;
+    if (guard.ok() && !has_pools) {
+      CudaAllocator::deallocate_async(data, index, nullptr);
+    } else if (stream != nullptr) {
       CudaAllocator::deallocate_async(data, index, stream);
-      status = cudaStreamSynchronize(stream);
+      const cudaError_t status = cudaStreamSynchronize(stream);
       if (status != cudaSuccess) {
         ET_LOG(
             Error,
@@ -183,9 +158,8 @@ inline void free_unshared_cuda_result(void* data, int index) {
       ET_LOG(
           Error,
           "Could not free the memory of a dropped ExecuTorchResult on CUDA "
-          "device %d at once, so it is freed after the next device wait: %s",
-          index,
-          cudaGetErrorString(status));
+          "device %d at once, so it is freed after a later device wait",
+          index);
       CudaAllocator::deallocate_after_device_wait(data, index);
     }
     (void)cudaGetLastError();
@@ -333,9 +307,6 @@ inline std::shared_ptr<void> allocate_cuda_result(size_t nbytes, int index) {
     throw std::runtime_error(
         "Failed to select CUDA device " + std::to_string(index));
   }
-  // Made now, while the GPU has memory, for the drop.
-  cudaStream_t free_stream = nullptr;
-  (void)cuda_result_free_stream(index, &free_stream);
   // On the default stream, which the copies into and out of results use.
   auto allocation = executorch::extension::cuda::CudaAllocator::allocate_async(
       nbytes, index, nullptr);
