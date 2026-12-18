@@ -283,8 +283,11 @@ if(MUSE_GLIMMER_BUILD_BATCHING OR MUSE_GLIMMER_BUILD_BATCHING_TESTS)
                                              tokenizers::tokenizers
   )
   if(_batching_backend STREQUAL "cuda")
-    # The vision runtime copies device-resident outputs back to the host.
-    target_link_libraries(muse_glimmer_batching_preparation PUBLIC CUDA::cudart)
+    # The vision runtime copies device-resident outputs, on the backend's stream
+    # and device.
+    target_link_libraries(
+      muse_glimmer_batching_preparation PUBLIC CUDA::cudart extension_cuda
+    )
   endif()
 
   if(MUSE_GLIMMER_BUILD_BATCHING)

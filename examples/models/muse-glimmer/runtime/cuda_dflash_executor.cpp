@@ -726,8 +726,18 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
                                        : config.model_path.substr(0, slash)) +
         "/pos_embed.bin";
   }
-  auto model_embeddings =
-      std::make_shared<MuseGlimmerModelEmbeddings>(spec, std::move(path));
+  if (target.embeds_on_device()) {
+    ET_ASSIGN_OR_RETURN(vision, target.module().method_meta("vision_encoder"));
+    ET_ASSIGN_OR_RETURN(rows, vision.output_tensor_meta(0));
+    ET_CHECK_OR_RETURN_ERROR(
+        rows.device().type() == aten::DeviceType::CUDA,
+        InvalidProgram,
+        "Muse Glimmer CUDA: %s takes device inputs, but vision_encoder "
+        "returns host rows",
+        cb::kEmbeddingsMethod);
+  }
+  auto model_embeddings = std::make_shared<MuseGlimmerModelEmbeddings>(
+      spec, std::move(path), target.embeds_on_device());
   Module* module = &target.module();
   ET_CHECK_OK_OR_RETURN_ERROR(target.set_input_embedder(
       {[model_embeddings, module] {
@@ -738,6 +748,19 @@ Result<std::shared_ptr<const MuseGlimmerPreparationSpec>> make_cuda_preparation(
        },
        [model_embeddings, module](const std::vector<batching::Input>& inputs) {
          return model_embeddings->materialize(*module, inputs);
+       },
+       [model_embeddings](const std::vector<batching::Input>& inputs)
+           -> Result<cb::EmbeddingPlan> {
+         ET_ASSIGN_OR_RETURN(rows, model_embeddings->plan(inputs));
+         cb::EmbeddingPlan plan{std::move(rows.tokens), {}};
+         for (auto& image : rows.images) {
+           plan.spans.push_back(
+               {image.row,
+                image.count,
+                std::move(image.embeddings),
+                image.source_row});
+         }
+         return plan;
        }}));
   if (embeddings) {
     *embeddings = std::move(model_embeddings);
@@ -964,6 +987,12 @@ Result<MuseGlimmerBackend> MuseGlimmerCudaDFlashExecutor::create(
           config.bos_id < static_cast<std::uint64_t>(target->vocab_size()),
       InvalidProgram,
       "Muse Glimmer DFlash vocabulary cannot hold its special tokens");
+  // Prepared target steps carry host embeddings.
+  ET_CHECK_OR_RETURN_ERROR(
+      !target->embeds_on_device(),
+      NotSupported,
+      "Muse Glimmer DFlash: the target's %s takes device inputs",
+      cb::kEmbeddingsMethod);
   std::shared_ptr<MuseGlimmerModelEmbeddings> embeddings;
   ET_ASSIGN_OR_RETURN(
       spec, make_cuda_preparation(*target, config, max_context, &embeddings));

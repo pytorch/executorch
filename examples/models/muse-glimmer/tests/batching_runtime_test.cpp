@@ -337,6 +337,90 @@ void multi_image_slices() {
       "replayed slice re-encoded an image or embedded wrong boundary IDs");
 }
 
+// Device rows go once a plan reaches the image's last row, outliving the plan
+// only while it is held, and a re-prefill encodes the RGB again. Host rows
+// stay for the prompt's lifetime.
+void device_rows_release() {
+  auto identity = spec();
+  static uint16_t device_storage[4];
+  for (const bool device : {true, false}) {
+    const batch::PreparedInputPtr prompt = image_input(identity);
+    llm::MuseGlimmerMaterializer materializer(identity);
+    int calls = 0;
+    auto encode = [&](const llm::MuseGlimmerRGBImage&)
+        -> Result<llm::PreparedMuseGlimmerImage> {
+      ++calls;
+      llm::PreparedMuseGlimmerImage image{{}, 2, 2, 0};
+      if (device) {
+        // Stands in for CUDA rows: planning does not read them.
+        image.device_embeddings = ext::make_tensor_ptr(
+            {1, 2, 2},
+            device_storage,
+            ScalarType::Half,
+            executorch::aten::Device(executorch::aten::DeviceType::CUDA, 0),
+            executorch::aten::TensorShapeDynamism::STATIC,
+            [](void*) {});
+      } else {
+        image.embeddings.assign(4, 7);
+      }
+      return image;
+    };
+    auto plan = [&](size_t offset, size_t size) {
+      auto rows =
+          materializer.plan({{1, false, offset, size, prompt, 0}}, encode);
+      require(rows.ok() && rows->images.size() == 1, "image rows not planned");
+      return std::move(*rows);
+    };
+    plan(0, 3);
+    std::weak_ptr<executorch::aten::Tensor> last;
+    {
+      const auto rows = plan(3, 2);
+      require(
+          calls == 1 && rows.images[0].source_row == 1,
+          "the image's last row re-encoded it");
+      last = rows.images[0].embeddings;
+      require(!last.expired(), "rows went while a plan held them");
+    }
+    require(
+        last.expired() == device,
+        device ? "planned device rows outlived their plan"
+               : "host rows were released");
+    plan(2, 2);
+    require(
+        calls == (device ? 2 : 1),
+        device ? "a re-prefill did not encode the image again"
+               : "a re-prefill re-encoded host rows");
+    // A rewind into the middle of an image whose rows went encodes it again
+    // and splices from the same source row.
+    const auto middle = plan(3, 1);
+    const auto& image = middle.images[0];
+    require(
+        image.row == 0 && image.count == 1 && image.source_row == 1,
+        "a rewind into an image's middle spliced the wrong rows");
+    require(
+        calls == (device ? 3 : 1),
+        device ? "a rewind into released rows did not encode the image again"
+               : "a rewind re-encoded host rows");
+    const auto* data =
+        static_cast<const uint16_t*>(image.embeddings->const_data_ptr());
+    require(
+        device ? data == device_storage
+               : std::all_of(data, data + 4, [](uint16_t v) { return v == 7; }),
+        "the rows a rewind spliced differ from the image's");
+    // Two inputs of one step that end the same image share one encoding.
+    const int before = calls;
+    auto both = materializer.plan(
+        {{1, false, 2, 2, prompt, 0}, {2, false, 2, 2, prompt, 0}}, encode);
+    require(
+        both.ok() && both->images.size() == 2 &&
+            both->images[0].embeddings == both->images[1].embeddings,
+        "two inputs of one step did not share the image's rows");
+    require(
+        calls == before + (device ? 1 : 0),
+        "two inputs of one step encoded the image twice");
+  }
+}
+
 // Uppercase letters denote solid-color images; lowercase letters are text.
 // A logical row is (token, 0) or (pixel, one-based image row). Equal images
 // share a logical identity but each occurrence has its own lazy encoding.
@@ -1110,6 +1194,7 @@ int main(int argc, char** argv) {
   try {
     materialization();
     multi_image_slices();
+    device_rows_release();
     multi_image_row_matrix();
     preparation();
     mixed_identity();

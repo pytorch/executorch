@@ -15,6 +15,7 @@
 // width up to 65.
 
 #include <executorch/backends/cuda/batching/cuda_executor.h>
+#include <executorch/extension/cuda/caller_stream.h>
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/prefix_cache.h>
 #include <executorch/extension/llm/batching/runner.h>
@@ -23,13 +24,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -1051,3 +1055,695 @@ INSTANTIATE_TEST_SUITE_P(
     Toy,
     CudaExecutorWidthsTest,
     ::testing::Values("mg_widths"));
+
+namespace {
+
+// Must match export_toy_decoder.py.
+constexpr int kVocab = 32;
+constexpr int kDim = 64;
+constexpr std::uint16_t kEmbedScaleBits = 0x4080; // bf16 4.0
+
+// A prompt of token rows and rows from device memory, as a vision prompt is.
+struct Segment {
+  std::vector<batching::Token> tokens;
+  int device_rows = 0;
+};
+
+struct ToyPrompt {
+  // Device rows hold a placeholder token, which no one embeds.
+  std::vector<std::int64_t> tokens;
+  // Host [rows, kDim] bf16: every row as the program should see it.
+  std::vector<std::uint16_t> rows;
+  // Into one device tensor holding every device row of the prompt.
+  std::vector<cb::EmbeddingSpan> spans;
+};
+
+::executorch::extension::TensorPtr upload(
+    const std::uint16_t* rows,
+    std::size_t count) {
+  void* data = nullptr;
+  EXPECT_EQ(
+      cudaMalloc(&data, count * kDim * sizeof(std::uint16_t)), cudaSuccess);
+  EXPECT_EQ(
+      cudaMemcpy(
+          data,
+          rows,
+          count * kDim * sizeof(std::uint16_t),
+          cudaMemcpyHostToDevice),
+      cudaSuccess);
+  return ::executorch::extension::make_tensor_ptr(
+      {1,
+       static_cast<::executorch::aten::SizesType>(count),
+       static_cast<::executorch::aten::SizesType>(kDim)},
+      data,
+      ::executorch::aten::ScalarType::BFloat16,
+      ::executorch::aten::Device(::executorch::aten::DeviceType::CUDA, 0),
+      ::executorch::aten::TensorShapeDynamism::STATIC,
+      [](void* ptr) { (void)cudaFree(ptr); });
+}
+
+ToyPrompt make_prompt(const std::vector<Segment>& segments) {
+  ToyPrompt prompt;
+  std::vector<std::uint16_t> device_rows;
+  std::vector<std::pair<std::size_t, std::size_t>> runs;
+  for (const auto& segment : segments) {
+    for (const auto token : segment.tokens) {
+      prompt.tokens.push_back(static_cast<std::int64_t>(token));
+      prompt.rows.resize(prompt.rows.size() + kDim, 0);
+      prompt.rows[prompt.rows.size() - kDim + token] = kEmbedScaleBits;
+    }
+    if (segment.device_rows > 0) {
+      runs.emplace_back(prompt.tokens.size(), segment.device_rows);
+    }
+    for (int r = 0; r < segment.device_rows; ++r) {
+      prompt.tokens.push_back(0);
+      for (int d = 0; d < kDim; ++d) {
+        // Multiples of 1/16 in [-0.5, 0.5], exact in bf16, distinct per row.
+        const int step = static_cast<int>(
+            (prompt.tokens.size() * 31 + d * 7 + runs.size() * 13) % 17);
+        const float value = (step - 8) / 16.0f;
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        prompt.rows.push_back(static_cast<std::uint16_t>(bits >> 16));
+      }
+      device_rows.insert(
+          device_rows.end(), prompt.rows.end() - kDim, prompt.rows.end());
+    }
+  }
+  if (!runs.empty()) {
+    auto pool = upload(device_rows.data(), device_rows.size() / kDim);
+    std::size_t source_row = 0;
+    for (const auto& [row, count] : runs) {
+      prompt.spans.push_back({row, count, pool, source_row});
+      source_row += count;
+    }
+  }
+  return prompt;
+}
+
+// Each row's logits, in row order, from one raw step of every row of `prompt`
+// at positions [0, rows) of a new sequence.
+std::vector<float> run_rows(
+    cb::CudaExecutor& exec,
+    const ToyPrompt& prompt,
+    std::optional<std::vector<cb::EmbeddingSpan>> spans) {
+  const auto seq = exec.cache_control().seq_new();
+  EXPECT_TRUE(seq.has_value());
+  const std::size_t total = prompt.tokens.size();
+  cb::RawTargetStep step;
+  step.tokens = prompt.tokens;
+  step.seq_ids.assign(total, seq.value_or(0));
+  for (std::size_t i = 0; i < total; ++i) {
+    step.positions.push_back(static_cast<std::int64_t>(i));
+    step.logit_indices.push_back(static_cast<std::int64_t>(i));
+  }
+  if (spans) {
+    step.embedding_spans = std::move(spans);
+  } else {
+    std::vector<std::uint8_t> bytes(prompt.rows.size() * sizeof(std::uint16_t));
+    std::memcpy(bytes.data(), prompt.rows.data(), bytes.size());
+    step.embeddings = ::executorch::extension::make_tensor_ptr(
+        {1,
+         static_cast<::executorch::aten::SizesType>(total),
+         static_cast<::executorch::aten::SizesType>(kDim)},
+        std::move(bytes),
+        ::executorch::aten::ScalarType::BFloat16);
+  }
+  std::vector<float> logits(total * kVocab, NAN);
+  const bool ok = exec.execute_raw(step, [&](const cb::RawTargetOutput& out) {
+    const auto rows = out.selected_indices.size();
+    std::vector<float> host(rows * kVocab);
+    EXPECT_EQ(out.logits.scalar_type(), ::executorch::aten::ScalarType::Float);
+    EXPECT_EQ(
+        cudaMemcpy(
+            host.data(),
+            out.logits.const_data_ptr(),
+            host.size() * sizeof(float),
+            cudaMemcpyDefault),
+        cudaSuccess);
+    for (std::size_t r = 0; r < rows; ++r) {
+      const auto row = step.logit_indices[out.selected_indices[r]];
+      std::copy_n(
+          host.begin() + r * kVocab, kVocab, logits.begin() + row * kVocab);
+    }
+    return true;
+  });
+  EXPECT_TRUE(ok);
+  exec.cache_control().seq_rm(seq.value_or(0));
+  return logits;
+}
+
+// The whole prompt as one device span, assembled on the host.
+std::vector<cb::EmbeddingSpan> host_assembled_spans(const ToyPrompt& prompt) {
+  const std::size_t total = prompt.tokens.size();
+  return {{0, total, upload(prompt.rows.data(), total), 0}};
+}
+
+// Every row ran (no NaN left) and both agree bit for bit.
+bool bitwise_equal(const std::vector<float>& a, const std::vector<float>& b) {
+  const auto finite = [](float value) { return std::isfinite(value); };
+  return a.size() == b.size() && std::all_of(a.begin(), a.end(), finite) &&
+      std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// Every row ran, and both agree to 1e-3 of the largest logit: two programs
+// compile separately and can pick different kernels.
+bool close(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size() || a.empty()) {
+    return false;
+  }
+  float error = 0.0f;
+  float largest = 0.0f;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+      return false;
+    }
+    error = std::max(error, std::abs(a[i] - b[i]));
+    largest = std::max(largest, std::abs(b[i]));
+  }
+  return largest > 0.0f && error <= 1e-3f * largest;
+}
+
+// A prepared prompt for the executor's own steps.
+class ToyPrepared final : public batching::PreparedInput {
+ public:
+  explicit ToyPrepared(std::shared_ptr<const ToyPrompt> prompt)
+      : prompt(std::move(prompt)) {}
+  const void* kind() const override {
+    return &kKind;
+  }
+  std::size_t size() const override {
+    return prompt->tokens.size();
+  }
+  batching::PreparedInputPtr suffix(std::size_t) const override {
+    return nullptr;
+  }
+  static char kKind;
+  const std::shared_ptr<const ToyPrompt> prompt;
+};
+char ToyPrepared::kKind;
+
+// Both ABIs' embedders over toy prompts and token feedback.
+cb::InputEmbedder toy_embedder() {
+  const auto slices = [](const std::vector<batching::Input>& inputs) {
+    ToyPrompt step;
+    for (const auto& input : inputs) {
+      const ToyPrompt* prompt = nullptr;
+      ToyPrompt feedback;
+      if (const auto* tokens =
+              std::get_if<batching::TokenInputPtr>(&input.payload)) {
+        feedback = make_prompt({{**tokens}});
+        prompt = &feedback;
+      } else {
+        prompt = static_cast<const ToyPrepared&>(
+                     *std::get<batching::PreparedInputPtr>(input.payload))
+                     .prompt.get();
+      }
+      const std::size_t base = step.tokens.size();
+      const std::size_t end = input.offset + input.size;
+      step.tokens.insert(
+          step.tokens.end(),
+          prompt->tokens.begin() + input.offset,
+          prompt->tokens.begin() + end);
+      step.rows.insert(
+          step.rows.end(),
+          prompt->rows.begin() + input.offset * kDim,
+          prompt->rows.begin() + end * kDim);
+      for (const auto& span : prompt->spans) {
+        const std::size_t from = std::max(span.row, input.offset);
+        const std::size_t until = std::min(span.row + span.count, end);
+        if (from < until) {
+          step.spans.push_back(
+              {base + from - input.offset,
+               until - from,
+               span.source,
+               span.source_row + from - span.row});
+        }
+      }
+    }
+    return step;
+  };
+  return {
+      nullptr,
+      [](const batching::PreparedInput& input) {
+        return input.kind() == &ToyPrepared::kKind;
+      },
+      [slices](const std::vector<batching::Input>& inputs)
+          -> ::executorch::runtime::Result<::executorch::extension::TensorPtr> {
+        auto step = slices(inputs);
+        std::vector<std::uint8_t> bytes(
+            step.rows.size() * sizeof(std::uint16_t));
+        std::memcpy(bytes.data(), step.rows.data(), bytes.size());
+        return ::executorch::extension::make_tensor_ptr(
+            {1,
+             static_cast<::executorch::aten::SizesType>(step.tokens.size()),
+             kDim},
+            std::move(bytes),
+            ::executorch::aten::ScalarType::BFloat16);
+      },
+      [slices](const std::vector<batching::Input>& inputs)
+          -> ::executorch::runtime::Result<cb::EmbeddingPlan> {
+        auto step = slices(inputs);
+        return cb::EmbeddingPlan{std::move(step.tokens), std::move(step.spans)};
+      }};
+}
+
+class CudaExecutorEmbeddingsTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+      GTEST_SKIP() << "CUDA device required";
+    }
+    const char* dir = std::getenv("ET_CUDA_BATCHING_TOY_DIR");
+    if (dir == nullptr || *dir == '\0') {
+      GTEST_SKIP() << "ET_CUDA_BATCHING_TOY_DIR is not set; run "
+                      "export_toy_decoder.py first";
+    }
+    dir_ = dir;
+  }
+
+  std::unique_ptr<cb::CudaExecutor> executor(
+      const char* artifact,
+      std::optional<cb::InputEmbedder> embedder = std::nullopt,
+      cb::CudaExecutorOptions options = {}) const {
+    auto created = cb::CudaExecutor::create(
+        module(artifact),
+        /*max_sessions=*/2,
+        kMaxContext,
+        kBFloat16,
+        /*initial_capacity=*/16,
+        options);
+    EXPECT_EQ(created.error(), Error::Ok) << artifact;
+    if (!created.ok()) {
+      return nullptr;
+    }
+    auto exec = std::move(created.get());
+    if (embedder) {
+      EXPECT_EQ(exec->set_input_embedder(std::move(*embedder)), Error::Ok);
+    }
+    EXPECT_TRUE(exec->initialize()) << artifact;
+    return exec;
+  }
+
+  std::unique_ptr<Module> module(const char* artifact) const {
+    const auto dir = dir_ + "/" + artifact;
+    return std::make_unique<Module>(
+        dir + "/model.pte",
+        std::vector<std::string>{dir + "/aoti_cuda_blob.ptd"},
+        Module::LoadMode::File,
+        /*event_tracer=*/nullptr,
+        /*memory_allocator=*/nullptr,
+        /*temp_allocator=*/nullptr,
+        /*share_memory_arenas=*/false);
+  }
+
+  // Image at the start, middle and end, several images, none, nothing but
+  // device rows, and a prompt wider than one forward_from_embeddings step.
+  static std::vector<std::vector<Segment>> layouts() {
+    return {
+        {{{3, 5, 9}}},
+        {{{}, 4}, {{7, 2, 11}}},
+        {{{1, 6}}, {{}, 3}, {{8, 8, 4}}},
+        {{{2, 9, 13, 5}}, {{}, 5}},
+        {{{4}}, {{}, 2}, {{6, 1}}, {{}, 3}, {{10}}, {{}, 1}, {{12, 3}}},
+        {{{}, 6}},
+        {{{5, 7}}, {{}, 12}, {{9, 1, 3}}, {{}, 20}, {{2, 4, 6, 8}}},
+    };
+  }
+
+  std::string dir_;
+};
+
+} // namespace
+
+TEST_F(CudaExecutorEmbeddingsTest, DeviceAssemblyMatchesHostAssembledRows) {
+  for (const char* artifact :
+       {"embeddings_device", "embeddings_device_sampling"}) {
+    SCOPED_TRACE(artifact);
+    auto exec = executor(artifact);
+    ASSERT_NE(exec, nullptr);
+    EXPECT_TRUE(exec->embeds_on_device());
+    for (const auto& layout : layouts()) {
+      const auto prompt = make_prompt(layout);
+      SCOPED_TRACE(prompt.tokens.size());
+      const auto assembled = run_rows(*exec, prompt, prompt.spans);
+      const auto reference =
+          run_rows(*exec, prompt, host_assembled_spans(prompt));
+      EXPECT_TRUE(bitwise_equal(assembled, reference));
+    }
+  }
+}
+
+TEST_F(
+    CudaExecutorEmbeddingsTest,
+    DeviceAssemblyMatchesHostAssembledRowsOnACallerStream) {
+  // The backend runs eagerly on a caller's stream: it refuses one with graphs.
+  cb::CudaExecutorOptions options;
+  options.cuda_graph_for_static_methods = false;
+  auto exec = executor("embeddings_device", std::nullopt, options);
+  ASSERT_NE(exec, nullptr);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+  {
+    ::executorch::extension::cuda::CallerStreamGuard guard(stream);
+    for (const auto& layout : layouts()) {
+      const auto prompt = make_prompt(layout);
+      SCOPED_TRACE(prompt.tokens.size());
+      const auto assembled = run_rows(*exec, prompt, prompt.spans);
+      const auto reference =
+          run_rows(*exec, prompt, host_assembled_spans(prompt));
+      EXPECT_TRUE(bitwise_equal(assembled, reference));
+    }
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST_F(CudaExecutorEmbeddingsTest, DeviceProgramMatchesTheHostProgram) {
+  auto host = executor("embeddings_host");
+  auto device = executor("embeddings_device");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(device, nullptr);
+  EXPECT_FALSE(host->embeds_on_device());
+  for (const auto& layout : layouts()) {
+    const auto prompt = make_prompt(layout);
+    SCOPED_TRACE(prompt.tokens.size());
+    EXPECT_TRUE(close(
+        run_rows(*device, prompt, prompt.spans),
+        run_rows(*host, prompt, std::nullopt)));
+  }
+}
+
+TEST_F(CudaExecutorEmbeddingsTest, RefusesDeviceInputsItCannotAssemble) {
+  const auto data = dir_ + "/embeddings_device/aoti_cuda_blob.ptd";
+  const auto create = [&](const char* name) {
+    return cb::CudaExecutor::create(
+               std::make_unique<Module>(
+                   dir_ + "/embeddings_refused/" + name + ".pte",
+                   std::vector<std::string>{data},
+                   Module::LoadMode::File),
+               /*max_sessions=*/2,
+               kMaxContext,
+               kBFloat16,
+               /*initial_capacity=*/16)
+        .error();
+  };
+  // The rewrite itself keeps the program valid.
+  EXPECT_EQ(create("unchanged"), Error::Ok);
+  for (const char* name :
+       {"host_and_device_inputs",
+        "planned_input",
+        "inputs_on_two_devices",
+        "no_embed_text",
+        "embed_text_float_rows",
+        "embed_text_host_rows",
+        "embed_text_device_tokens",
+        "embed_text_narrow_tokens",
+        "embed_text_wrong_hidden",
+        "embed_text_rows_on_another_device"}) {
+    EXPECT_EQ(create(name), Error::InvalidProgram) << name;
+  }
+}
+
+TEST_F(CudaExecutorEmbeddingsTest, PreparedPromptsGenerateAsOnTheHostProgram) {
+  const auto prompt = std::make_shared<const ToyPrompt>(
+      make_prompt({{{3, 1}}, {{}, 4}, {{9, 2, 6}}, {{}, 3}}));
+  std::vector<std::vector<batching::Token>> generations;
+  for (const char* artifact :
+       {"embeddings_host", "embeddings_device", "embeddings_device_sampling"}) {
+    SCOPED_TRACE(artifact);
+    auto exec = executor(artifact, toy_embedder());
+    ASSERT_NE(exec, nullptr);
+    const auto sid = exec->open_session();
+    ASSERT_TRUE(sid);
+    exec->set_sampling(*sid, {}, 0);
+    batching::PreparedInputPtr prepared =
+        std::make_shared<const ToyPrepared>(prompt);
+    ASSERT_TRUE(exec->accepts(*prepared));
+    // Prefill in two slices that split the first device run.
+    const std::size_t split = 4;
+    batching::BatchOutput out;
+    ASSERT_TRUE(exec->execute({{{*sid, false, 0, split, prepared, 0}}}, out));
+    ASSERT_TRUE(exec->execute(
+        {{{*sid, true, split, prompt->tokens.size() - split, prepared, 0}}},
+        out));
+    ASSERT_TRUE(out.outputs[0]);
+    std::vector<batching::Token> tokens{out.outputs[0]->tokens.at(0)};
+    for (int i = 1; i < kNewTokens; ++i) {
+      batching::BatchOutput next;
+      ASSERT_TRUE(exec->execute(
+          {{{*sid,
+             true,
+             0,
+             1,
+             std::make_shared<const std::vector<batching::Token>>(
+                 std::vector<batching::Token>{tokens.back()}),
+             static_cast<batching::Position>(
+                 prompt->tokens.size() + tokens.size() - 1)}}},
+          next));
+      ASSERT_TRUE(next.outputs[0]);
+      tokens.push_back(next.outputs[0]->tokens.at(0));
+    }
+    std::uint64_t embedded = 0;
+    for (const auto& method : exec->method_calls()) {
+      if (method.name == cb::kEmbeddingsMethod) {
+        embedded = method.calls;
+      }
+    }
+    EXPECT_EQ(embedded, 2u);
+    exec->close_session(*sid);
+    generations.push_back(std::move(tokens));
+  }
+  EXPECT_EQ(generations[1], generations[0]);
+  EXPECT_EQ(generations[2], generations[0]);
+}
+
+TEST_F(CudaExecutorEmbeddingsTest, RejectsPlansTheProgramCannotTake) {
+  auto device = executor("embeddings_device");
+  auto host = executor("embeddings_host");
+  ASSERT_NE(device, nullptr);
+  ASSERT_NE(host, nullptr);
+  const auto prompt = make_prompt({{{3, 5}}, {{}, 3}, {{7, 1}}, {{}, 2}});
+  const auto total = prompt.tokens.size();
+  const auto pool = prompt.spans.front().source;
+
+  const auto rejects = [](cb::CudaExecutor& exec,
+                          const ToyPrompt& prompt,
+                          std::optional<std::vector<cb::EmbeddingSpan>> spans,
+                          bool host_rows) {
+    const auto seq = exec.cache_control().seq_new();
+    cb::RawTargetStep step;
+    const auto total = prompt.tokens.size();
+    step.tokens = prompt.tokens;
+    step.seq_ids.assign(total, seq.value_or(0));
+    for (std::size_t i = 0; i < total; ++i) {
+      step.positions.push_back(static_cast<std::int64_t>(i));
+    }
+    step.logit_indices.push_back(static_cast<std::int64_t>(total) - 1);
+    step.embedding_spans = std::move(spans);
+    if (host_rows) {
+      step.embeddings = ::executorch::extension::make_tensor_ptr(
+          {1, static_cast<::executorch::aten::SizesType>(total), kDim},
+          std::vector<std::uint8_t>(total * kDim * 2),
+          ::executorch::aten::ScalarType::BFloat16);
+    }
+    const bool ran =
+        exec.execute_raw(step, [](const cb::RawTargetOutput&) { return true; });
+    const int written = exec.cache_control().pos(seq.value_or(0));
+    exec.cache_control().seq_rm(seq.value_or(0));
+    return !ran && written == 0;
+  };
+
+  EXPECT_FALSE(rejects(*device, prompt, prompt.spans, false));
+  // The program's ABI decides: no host rows on the device program, no spans on
+  // the host program, and never both.
+  EXPECT_TRUE(rejects(*device, prompt, std::nullopt, true));
+  EXPECT_TRUE(rejects(*host, prompt, prompt.spans, false));
+  EXPECT_TRUE(rejects(*device, prompt, prompt.spans, true));
+
+  auto bad = [&](auto&& edit) {
+    auto plan = prompt;
+    edit(plan);
+    return rejects(*device, plan, plan.spans, false);
+  };
+  // Every token must be in the vocabulary, placeholders under spans too.
+  EXPECT_TRUE(bad([](auto& plan) { plan.tokens[0] = kVocab; }));
+  EXPECT_TRUE(bad([](auto& plan) { plan.tokens[1] = -1; }));
+  EXPECT_TRUE(bad([](auto& plan) { plan.tokens[2] = kVocab + 100; }));
+  EXPECT_TRUE(bad([](auto& plan) { std::swap(plan.spans[0], plan.spans[1]); }));
+  EXPECT_TRUE(
+      bad([](auto& plan) { plan.spans[1].row = plan.spans[0].row + 1; }));
+  EXPECT_TRUE(bad([&](auto& plan) { plan.spans[1].count = total; }));
+  EXPECT_TRUE(bad([&](auto& plan) { plan.spans[1].row = total + 1; }));
+  EXPECT_TRUE(bad([](auto& plan) { plan.spans[0].count = 0; }));
+  EXPECT_TRUE(bad([](auto& plan) { plan.spans[1].source_row = 4; }));
+  EXPECT_TRUE(bad([](auto& plan) { plan.spans[0].source = nullptr; }));
+  EXPECT_TRUE(bad([&](auto& plan) {
+    plan.spans[0].source = ::executorch::extension::make_tensor_ptr(
+        {1, 5, kDim},
+        std::vector<std::uint8_t>(5 * kDim * 2),
+        ::executorch::aten::ScalarType::BFloat16);
+  }));
+  EXPECT_TRUE(bad([&](auto& plan) {
+    plan.spans[0].source = ::executorch::extension::make_tensor_ptr(
+        {1, 5, kDim},
+        pool->mutable_data_ptr(),
+        ::executorch::aten::ScalarType::Half,
+        pool->device());
+  }));
+  EXPECT_TRUE(bad([&](auto& plan) {
+    plan.spans[0].source = ::executorch::extension::make_tensor_ptr(
+        {1, 2, kDim * 2},
+        pool->mutable_data_ptr(),
+        ::executorch::aten::ScalarType::BFloat16,
+        pool->device());
+  }));
+}
+
+TEST_F(CudaExecutorEmbeddingsTest, EmbedderMustMatchTheProgram) {
+  for (const auto& [artifact, device] :
+       {std::pair{"embeddings_host", false},
+        std::pair{"embeddings_device", true}}) {
+    SCOPED_TRACE(artifact);
+    auto created = cb::CudaExecutor::create(
+        module(artifact), 1, kMaxContext, kBFloat16, /*initial_capacity=*/16);
+    ASSERT_EQ(created.error(), Error::Ok);
+    auto& exec = *created.get();
+    EXPECT_EQ(exec.embeds_on_device(), device);
+    auto missing = toy_embedder();
+    if (device) {
+      missing.plan = nullptr;
+    } else {
+      missing.materialize = nullptr;
+    }
+    EXPECT_EQ(exec.set_input_embedder(missing), Error::InvalidArgument);
+    EXPECT_EQ(exec.set_input_embedder(toy_embedder()), Error::Ok);
+  }
+  auto created = cb::CudaExecutor::create(
+      module("dense"), 1, kMaxContext, kBFloat16, /*initial_capacity=*/16);
+  ASSERT_EQ(created.error(), Error::Ok);
+  EXPECT_FALSE(created.get()->embeds_on_device());
+  EXPECT_EQ(
+      created.get()->set_input_embedder(toy_embedder()), Error::NotSupported);
+}
+
+TEST_F(
+    CudaExecutorEmbeddingsTest,
+    TwoSequencesInOneWideStepMatchTheHostProgram) {
+  const auto a = make_prompt({{{5, 7}}, {{}, 12}, {{9, 1, 3}}, {{}, 3}});
+  const auto b = make_prompt({{{}, 4}, {{2, 4}}, {{}, 9}, {{6, 8, 10}}});
+  auto host = executor("embeddings_host");
+  auto device = executor("embeddings_device");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(device, nullptr);
+  const auto run = [&](cb::CudaExecutor& exec, bool plan) {
+    const auto sa = exec.cache_control().seq_new();
+    const auto sb = exec.cache_control().seq_new();
+    EXPECT_TRUE(sa && sb);
+    cb::RawTargetStep step;
+    std::vector<cb::EmbeddingSpan> spans;
+    std::vector<std::uint16_t> rows;
+    for (const auto& [prompt, seq] : {std::pair{&a, *sa}, std::pair{&b, *sb}}) {
+      const std::size_t base = step.tokens.size();
+      step.tokens.insert(
+          step.tokens.end(), prompt->tokens.begin(), prompt->tokens.end());
+      for (std::size_t i = 0; i < prompt->tokens.size(); ++i) {
+        step.seq_ids.push_back(seq);
+        step.positions.push_back(static_cast<std::int64_t>(i));
+        step.logit_indices.push_back(static_cast<std::int64_t>(base + i));
+      }
+      for (auto span : prompt->spans) {
+        span.row += base;
+        spans.push_back(span);
+      }
+      rows.insert(rows.end(), prompt->rows.begin(), prompt->rows.end());
+    }
+    const auto total = step.tokens.size();
+    EXPECT_GT(total, static_cast<std::size_t>(kMaxStep));
+    if (plan) {
+      step.embedding_spans = std::move(spans);
+    } else {
+      std::vector<std::uint8_t> bytes(rows.size() * 2);
+      std::memcpy(bytes.data(), rows.data(), bytes.size());
+      step.embeddings = ::executorch::extension::make_tensor_ptr(
+          {1, static_cast<::executorch::aten::SizesType>(total), kDim},
+          std::move(bytes),
+          ::executorch::aten::ScalarType::BFloat16);
+    }
+    std::vector<float> logits(total * kVocab, NAN);
+    EXPECT_TRUE(exec.execute_raw(step, [&](const cb::RawTargetOutput& out) {
+      std::vector<float> h(out.selected_indices.size() * kVocab);
+      EXPECT_EQ(
+          cudaMemcpy(
+              h.data(),
+              out.logits.const_data_ptr(),
+              h.size() * 4,
+              cudaMemcpyDefault),
+          cudaSuccess);
+      for (std::size_t r = 0; r < out.selected_indices.size(); ++r) {
+        const auto row = step.logit_indices[out.selected_indices[r]];
+        std::copy_n(
+            h.begin() + r * kVocab, kVocab, logits.begin() + row * kVocab);
+      }
+      return true;
+    }));
+    exec.cache_control().seq_rm(*sa);
+    exec.cache_control().seq_rm(*sb);
+    return logits;
+  };
+  EXPECT_TRUE(close(run(*device, true), run(*host, false)));
+}
+
+TEST_F(
+    CudaExecutorEmbeddingsTest,
+    MixedPreparedAndTokenBatchGeneratesAsOnTheHostProgram) {
+  const auto prompt = std::make_shared<const ToyPrompt>(
+      make_prompt({{{3, 1}}, {{}, 4}, {{9, 2, 6}}, {{}, 3}}));
+  const std::vector<batching::Token> text{4, 11, 2, 7, 13};
+  std::vector<std::vector<batching::Token>> generations;
+  for (const char* artifact :
+       {"embeddings_host", "embeddings_device", "embeddings_device_sampling"}) {
+    SCOPED_TRACE(artifact);
+    auto exec = executor(artifact, toy_embedder());
+    ASSERT_NE(exec, nullptr);
+    const auto a = exec->open_session();
+    const auto b = exec->open_session();
+    ASSERT_TRUE(a && b);
+    exec->set_sampling(*a, {}, 0);
+    exec->set_sampling(*b, {}, 0);
+    batching::BatchOutput out;
+    ASSERT_TRUE(exec->execute(
+        {{{*b,
+           true,
+           0,
+           text.size(),
+           std::make_shared<const std::vector<batching::Token>>(text),
+           0}}},
+        out));
+    ASSERT_TRUE(out.outputs[0]);
+    std::vector<batching::Token> tb{out.outputs[0]->tokens.at(0)};
+    batching::PreparedInputPtr prepared =
+        std::make_shared<const ToyPrepared>(prompt);
+    // One step: b's decode row, then a's whole image prompt.
+    batching::BatchOutput mixed;
+    ASSERT_TRUE(exec->execute(
+        {{{*b,
+           true,
+           0,
+           1,
+           std::make_shared<const std::vector<batching::Token>>(
+               std::vector<batching::Token>{tb.back()}),
+           static_cast<batching::Position>(text.size())},
+          {*a, true, 0, prompt->tokens.size(), prepared, 0}}},
+        mixed));
+    ASSERT_TRUE(mixed.outputs[0] && mixed.outputs[1]);
+    std::vector<batching::Token> gen{
+        tb[0], mixed.outputs[0]->tokens.at(0), mixed.outputs[1]->tokens.at(0)};
+    generations.push_back(gen);
+    exec->close_session(*a);
+    exec->close_session(*b);
+  }
+  EXPECT_EQ(generations[1], generations[0]);
+  EXPECT_EQ(generations[2], generations[0]);
+}

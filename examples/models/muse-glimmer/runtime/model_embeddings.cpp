@@ -135,10 +135,12 @@ runtime::Result<int64_t> check_vision_abi(
 
 MuseGlimmerModelEmbeddings::MuseGlimmerModelEmbeddings(
     std::shared_ptr<const MuseGlimmerPreparationSpec> spec,
-    std::string pos_embed_path)
+    std::string pos_embed_path,
+    bool device_embeddings)
     : spec_(std::move(spec)),
       materializer_(spec_),
-      pos_embed_path_(std::move(pos_embed_path)) {}
+      pos_embed_path_(std::move(pos_embed_path)),
+      device_embeddings_(device_embeddings) {}
 
 Error MuseGlimmerModelEmbeddings::initialize(Module& module) {
   ET_CHECK_OK_OR_RETURN_ERROR(module.load_method("embed_text"));
@@ -154,6 +156,7 @@ Error MuseGlimmerModelEmbeddings::initialize(Module& module) {
     config.max_encoded_bytes = spec_->image_limits.max_encoded_bytes;
     config.max_image_dimension = spec_->image_limits.max_image_dimension;
     config.max_image_pixels = spec_->image_limits.max_image_pixels;
+    config.device_embeddings = device_embeddings_;
     vision_ = std::make_unique<MuseGlimmerVisionRuntime>(std::move(config));
   }
   return Error::Ok;
@@ -164,14 +167,7 @@ runtime::Result<TensorPtr> MuseGlimmerModelEmbeddings::materialize(
     const std::vector<batching::Input>& inputs) {
   return materializer_.materialize(
       inputs,
-      [&](const MuseGlimmerRGBImage& image)
-          -> runtime::Result<PreparedMuseGlimmerImage> {
-        if (!vision_) {
-          return Error::InvalidState;
-        }
-        return vision_->prepare_decoded_image(
-            image.rgb.data(), image.width, image.height);
-      },
+      [this](const MuseGlimmerRGBImage& image) { return encode(image); },
       [&](const std::vector<int64_t>& tokens) -> runtime::Result<TensorPtr> {
         auto input = make_tensor_ptr(
             {1, static_cast<aten::SizesType>(tokens.size())}, tokens);
@@ -186,6 +182,22 @@ runtime::Result<TensorPtr> MuseGlimmerModelEmbeddings::materialize(
         // the module's shared output arena.
         return make_tensor_ptr(outputs[0].toTensor());
       });
+}
+
+runtime::Result<MuseGlimmerMaterializer::Rows> MuseGlimmerModelEmbeddings::plan(
+    const std::vector<batching::Input>& inputs) {
+  return materializer_.plan(inputs, [this](const MuseGlimmerRGBImage& image) {
+    return encode(image);
+  });
+}
+
+runtime::Result<PreparedMuseGlimmerImage> MuseGlimmerModelEmbeddings::encode(
+    const MuseGlimmerRGBImage& image) {
+  if (!vision_) {
+    return Error::InvalidState;
+  }
+  return vision_->prepare_decoded_image(
+      image.rgb.data(), image.width, image.height);
 }
 
 } // namespace executorch::extension::llm

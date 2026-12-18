@@ -30,6 +30,13 @@ batched-sequence layout):
   publishes (get_offgraph_kv_formats), at head dim 32, the least NVFP4 packs.
   Its eager continuation passes that layer's K/V through NVFP4, as the cache
   stores them.
+- ``embeddings_host/``, ``embeddings_device/`` and
+  ``embeddings_device_sampling/``: sparse's methods plus ``embed_text`` and a
+  dynamic ``forward_from_embeddings`` over [5, 32] rows, taking host inputs,
+  device inputs, and device inputs with device logits and samplers.
+- ``embeddings_refused/``: ``embeddings_device``'s program rewritten into ones
+  CudaExecutor::create() refuses (see ``REFUSED``), plus an unchanged rewrite
+  it accepts; they use ``embeddings_device``'s data file.
 
 Each has ``expected.txt``: one ``prompt;continuation`` line per prompt, the
 greedy continuation computed eagerly with the neutral reference cache.
@@ -96,8 +103,10 @@ class ToyDecoder(nn.Module):
             self.head.weight[successor, torch.arange(VOCAB)] = 1.0
 
     def forward(self, tokens, input_pos, logits_to_keep):
-        x = self.embed(tokens)
-        length = tokens.shape[1]
+        return self.from_embeddings(self.embed(tokens), input_pos, logits_to_keep)
+
+    def from_embeddings(self, x, input_pos, logits_to_keep):
+        length = x.shape[1]
         position = input_pos.reshape(-1, 1)
         for layer in range(len(WINDOWS)):
             d = self.head_dim
@@ -111,6 +120,24 @@ class ToyDecoder(nn.Module):
             )
             x = x + self.o[layer](y.transpose(1, 2).reshape(1, length, -1))
         return self.head(x[:, logits_to_keep, :])[0].float()
+
+
+class EmbedText(nn.Module):
+    def __init__(self, model: ToyDecoder) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, tokens):
+        return self.model.embed(tokens)
+
+
+class ForwardFromEmbeddings(nn.Module):
+    def __init__(self, model: ToyDecoder) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, x, input_pos, logits_to_keep):
+        return self.model.from_embeddings(x, input_pos, logits_to_keep)
 
 
 def _layer_kv_dtypes(kv_dtype: str) -> list[str]:
@@ -230,6 +257,18 @@ ARTIFACTS = {
         "head_dim": 32,
         "max_seqs": 4,
     },
+    "embeddings_host": {"static": (1, 2, 4, 8), "min_rows": 5, "embeddings": "host"},
+    "embeddings_device": {
+        "static": (1, 2, 4, 8),
+        "min_rows": 5,
+        "embeddings": "device",
+    },
+    "embeddings_device_sampling": {
+        "static": (1, 2, 4, 8),
+        "min_rows": 5,
+        "embeddings": "device",
+        "device_sampling": True,
+    },
 }
 
 
@@ -245,6 +284,7 @@ def export(
     kv_dtype: str = "bf16",
     head_dim: int = HEAD_DIM,
     max_seqs: int = 0,
+    embeddings: str | None = None,
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -309,7 +349,27 @@ def export(
             dynamic_shapes=({1: width}, {0: width}, {0: rows}),
             strict=True,
         )
+        if embeddings:
+            embedded = Dim("embedded", min=min_rows, max=max_step)
+            programs["forward_from_embeddings"] = torch.export.export(
+                ForwardFromEmbeddings(model),
+                (
+                    torch.zeros(1, max_step, DIM, dtype=torch.bfloat16),
+                    torch.arange(max_step, **long),
+                    torch.zeros(max_step, **long),
+                ),
+                dynamic_shapes=({1: embedded}, {0: embedded}, {0: rows}),
+                strict=True,
+            )
     forward_methods = list(programs)
+    if embeddings:
+        with torch.no_grad():
+            programs["embed_text"] = torch.export.export(
+                EmbedText(model),
+                (torch.zeros(1, max_step, **long),),
+                dynamic_shapes=({1: Dim("embed_width", min=1, max=max_step)},),
+                strict=True,
+            )
     if device_sampling:
         sample_rows = Dim("sample_rows", min=1, max=8)
         logits = torch.zeros(8, VOCAB)
@@ -358,10 +418,15 @@ def export(
         constant_methods["get_min_prefill_chunk"] = min_rows
     # With device sampling the forwards' logits stay on the device, planned in
     # device memory, and the samplers take them there.
+    device_embeddings = embeddings == "device"
     device = {
         name: PropagateDeviceConfig(
-            skip_d2h_for_method_outputs=device_sampling and name in forward_methods,
-            skip_h2d_for_method_inputs=device_sampling and name not in forward_methods,
+            skip_d2h_for_method_outputs=(device_sampling and name in forward_methods)
+            or (device_embeddings and name == "embed_text"),
+            skip_h2d_for_method_inputs=(
+                device_sampling and name in ("sample", "sample_argmax")
+            )
+            or (device_embeddings and name == "forward_from_embeddings"),
         )
         for name in programs
     }
@@ -395,6 +460,82 @@ def export(
     print(f"Wrote {output_dir}/model.pte, aoti_cuda_blob.ptd, expected.txt")
 
 
+# Rewrites of embeddings_device's program, each breaking one of the placements
+# CudaExecutor::create() checks for a device-input forward_from_embeddings.
+REFUSED = (
+    "host_and_device_inputs",
+    "planned_input",
+    "inputs_on_two_devices",
+    "no_embed_text",
+    "embed_text_float_rows",
+    "embed_text_host_rows",
+    "embed_text_device_tokens",
+    "embed_text_narrow_tokens",
+    "embed_text_wrong_hidden",
+    "embed_text_rows_on_another_device",
+)
+
+
+def _tensor(plan, index: int, output: bool = False):
+    return plan.values[(plan.outputs if output else plan.inputs)[index]].val
+
+
+def _break_device_inputs(name: str, plans) -> None:
+    from executorch.exir.schema import (
+        AllocationDetails,
+        DeviceType,
+        ExtraTensorInfo,
+        ScalarType,
+    )
+
+    forward = plans["forward_from_embeddings"]
+    embed = plans["embed_text"]
+    if name == "host_and_device_inputs":
+        _tensor(forward, 1).extra_tensor_info.device_type = DeviceType.CPU
+    elif name == "planned_input":
+        _tensor(forward, 2).allocation_info = AllocationDetails(
+            memory_id=1, memory_offset_low=0, memory_offset_high=0
+        )
+    elif name == "inputs_on_two_devices":
+        _tensor(forward, 1).extra_tensor_info.device_index = 1
+    elif name == "no_embed_text":
+        embed.name = "embed_text_renamed"
+    elif name == "embed_text_float_rows":
+        _tensor(embed, 0, output=True).scalar_type = ScalarType.FLOAT
+    elif name == "embed_text_host_rows":
+        _tensor(embed, 0, output=True).extra_tensor_info.device_type = DeviceType.CPU
+    elif name == "embed_text_device_tokens":
+        _tensor(embed, 0).extra_tensor_info = ExtraTensorInfo(
+            device_type=DeviceType.CUDA
+        )
+    elif name == "embed_text_narrow_tokens":
+        _tensor(embed, 0).sizes[1] = _tensor(forward, 0).sizes[1] - 1
+    elif name == "embed_text_wrong_hidden":
+        _tensor(embed, 0, output=True).sizes[2] //= 2
+    elif name == "embed_text_rows_on_another_device":
+        _tensor(embed, 0, output=True).extra_tensor_info.device_index = 1
+
+
+def write_refused(output_dir: str) -> None:
+    from executorch.exir._serialize._program import (
+        deserialize_pte_binary,
+        serialize_pte_binary,
+    )
+
+    with open(os.path.join(output_dir, "embeddings_device", "model.pte"), "rb") as f:
+        source = f.read()
+    os.makedirs(os.path.join(output_dir, "embeddings_refused"), exist_ok=True)
+    for name in ("unchanged",) + REFUSED:
+        pte = deserialize_pte_binary(source)
+        _break_device_inputs(
+            name, {plan.name: plan for plan in pte.program.execution_plan}
+        )
+        with open(
+            os.path.join(output_dir, "embeddings_refused", f"{name}.pte"), "wb"
+        ) as f:
+            f.write(bytes(serialize_pte_binary(pte, extract_delegate_segments=True)))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", required=True)
@@ -412,7 +553,9 @@ def main() -> None:
             artifact.get("kv_dtype", "bf16"),
             artifact.get("head_dim", HEAD_DIM),
             artifact.get("max_seqs", 0),
+            embeddings=artifact.get("embeddings"),
         )
+    write_refused(output_dir)
 
 
 if __name__ == "__main__":

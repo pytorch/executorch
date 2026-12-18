@@ -17,8 +17,8 @@
 #include <nlohmann/json_fwd.hpp>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
-#include <variant>
 #include <vector>
 
 namespace executorch::extension::llm {
@@ -85,8 +85,12 @@ class MuseGlimmerPreparedInput final : public batching::PreparedInput {
     MuseGlimmerImageGrid grid;
     MuseGlimmerImageSpan span;
     batching::ContentKey key;
-    // Only the bound executor's engine thread replaces RGB with encoded rows.
-    mutable std::variant<MuseGlimmerRGBImage, std::vector<uint16_t>> data;
+    // Only the bound executor's engine thread encodes the image. Host rows
+    // replace the RGB. Device rows sit beside it until a plan reaches the
+    // image's last row; the plan keeps them until its step is done, and a
+    // later slice that needs the image again encodes the RGB again.
+    mutable std::optional<MuseGlimmerRGBImage> rgb;
+    mutable TensorPtr rows;
   };
   struct Backing {
     Backing(

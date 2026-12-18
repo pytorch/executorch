@@ -101,7 +101,16 @@ inline constexpr char kArgmaxMethod[] = "sample_argmax";
 // Optional dynamic forward over the same cache that takes decoder inputs
 // rather than tokens: (embeddings [1, T, hidden], Long[T] positions, Long[R]
 // selector). It runs only the steps carrying prepared inputs, e.g. images.
+// Exported with its inputs on the device, it takes them there: the executor
+// assembles each step's rows in device memory from kTextEmbeddingsMethod and
+// the embedder's device rows. Exported with host inputs, it takes the
+// embedder's host rows.
 inline constexpr char kEmbeddingsMethod[] = "forward_from_embeddings";
+// Required by a device-input kEmbeddingsMethod: (host Long[1, T] tokens) ->
+// [1, T, hidden] rows in the decoder's dtype, on the device kEmbeddingsMethod
+// takes its inputs on, hidden being its width. It embeds a chunk's text tokens
+// unpadded, so T ranges from 1 to at least kEmbeddingsMethod's widest step.
+inline constexpr char kTextEmbeddingsMethod[] = "embed_text";
 
 // Process-wide CUDA backend options create() sets before the methods load.
 struct CudaExecutorOptions {
@@ -153,6 +162,32 @@ struct ForwardMethodCalls {
   std::uint64_t calls;
 };
 
+// Rows of a step that come from device memory rather than from its tokens:
+// rows [row, row + count) of the step are rows [source_row, source_row +
+// count) of `source`, a dense tensor on the executor's CUDA device whose last
+// dimension is the decoder width, in the decoder's dtype. The executor reads
+// `source` on its stream (the caller's stream, else cudaStreamPerThread) and is
+// done reading it when the step returns. The provider must ensure that
+// - whatever writes `source` has completed, or is ordered before the
+//   executor's stream, by the time the plan reaches the executor; and
+// - `source` does not alias memory a method call can overwrite, such as a
+//   method's planned output, since the executor runs methods while it reads
+//   the spans.
+struct EmbeddingSpan {
+  std::size_t row;
+  std::size_t count;
+  ::executorch::extension::TensorPtr source;
+  std::size_t source_row;
+};
+
+// A step's decoder inputs as an embedder describes them: one token per row,
+// any in-vocabulary placeholder under a span, and spans that ascend and do not
+// overlap.
+struct EmbeddingPlan {
+  std::vector<std::int64_t> tokens;
+  std::vector<EmbeddingSpan> spans;
+};
+
 // A raw packed target step. The caller owns the cache sequence IDs and performs
 // any rewind before calling. Do not mix caller-owned IDs with session APIs.
 struct RawTargetStep {
@@ -165,19 +200,32 @@ struct RawTargetStep {
   // Host [1, tokens, hidden] decoder inputs. When set, the step runs through
   // kEmbeddingsMethod and `tokens` is not read.
   ::executorch::extension::TensorPtr embeddings;
+  // The device counterpart of `embeddings`, for a program whose
+  // kEmbeddingsMethod takes device inputs: the step runs through it from
+  // `tokens` embedded by kTextEmbeddingsMethod, these rows spliced over them.
+  // That runs per kEmbeddingsMethod step, so a failure can leave earlier
+  // steps' KV written, as a failed forward can.
+  std::optional<std::vector<EmbeddingSpan>> embedding_spans;
 };
 
 // Turns a batch holding prepared inputs into its decoder inputs, for a model
 // whose prompts carry more than tokens. Runs on the engine thread.
 struct InputEmbedder {
-  // Loads what materialize needs; called from initialize().
+  // Loads what materialize or plan needs; called from initialize().
   std::function<::executorch::runtime::Error()> initialize;
   std::function<bool(const llm_batching::PreparedInput&)> accepts;
-  // Host [1, rows, hidden] embeddings for every row of `inputs`, in order.
+  // Host [1, rows, hidden] embeddings for every row of `inputs`, in order,
+  // for a program whose kEmbeddingsMethod takes host inputs.
   std::function<
       ::executorch::runtime::Result<::executorch::extension::TensorPtr>(
           const std::vector<llm_batching::Input>&)>
       materialize;
+  // The plan for every row of `inputs`, in order, for a program whose
+  // kEmbeddingsMethod takes device inputs. Runs with the executor's device
+  // current.
+  std::function<::executorch::runtime::Result<EmbeddingPlan>(
+      const std::vector<llm_batching::Input>&)>
+      plan;
 };
 
 struct RawTargetOutput {
@@ -252,11 +300,16 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool accepts(const llm_batching::PreparedInput& input) const override;
 
   // Installs the embedder for prepared inputs, before initialize(). The program
-  // must export kEmbeddingsMethod.
+  // must export kEmbeddingsMethod; the embedder needs `plan` when it takes
+  // device inputs and `materialize` otherwise.
   ::executorch::runtime::Error set_input_embedder(InputEmbedder embedder);
   // The decoder input width kEmbeddingsMethod takes, or 0 without it.
   std::int64_t embeddings_hidden_size() const {
     return embeddings_method_ ? embeddings_method_->hidden : 0;
+  }
+  // Whether kEmbeddingsMethod takes device inputs, assembled from plans.
+  bool embeds_on_device() const {
+    return embeddings_method_ && embeddings_method_->device_inputs;
   }
 
   // Engine-thread-only raw access for model adapters. Output storage is
@@ -350,6 +403,14 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   bool execute_embeddings(
       const RawTargetStep& step,
       const std::function<bool(const RawTargetOutput&)>& consume);
+  // Writes rows [offset, offset + count) of `step` to the first rows of the
+  // device embeddings buffer and zeroes the rest of `width`, on `stream`.
+  ::executorch::runtime::Error assemble_rows(
+      const RawTargetStep& step,
+      int offset,
+      int count,
+      int width,
+      cudaStream_t stream);
 
   // Ordered so the module dies first, releasing the delegates that resolved
   // the cache before the registry entry naming it goes.
@@ -368,6 +429,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
     int min_tokens;
     std::int64_t hidden;
     ::executorch::aten::ScalarType dtype;
+    bool device_inputs = false;
     std::uint64_t calls = 0;
   };
   std::optional<EmbeddingsMethod> embeddings_method_;
@@ -381,6 +443,12 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   // Device staging for the sampler's params, grown to the widest row count.
   void* device_params_ = nullptr;
   std::size_t device_params_rows_ = 0;
+  // A device-input kEmbeddingsMethod's inputs, in one allocation made in
+  // initialize() on the device the methods loaded on: [max_tokens, hidden]
+  // rows, then room for max_tokens positions and as many selector rows.
+  int embeddings_device_ = -1;
+  void* device_rows_ = nullptr;
+  std::int64_t* device_indices_ = nullptr;
   // Where the first forward's logits lived. Host and device sampling advance
   // separate generators, so every forward must agree.
   std::optional<bool> device_logits_;

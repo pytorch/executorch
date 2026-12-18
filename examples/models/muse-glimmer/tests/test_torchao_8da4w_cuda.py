@@ -676,6 +676,29 @@ def _export_dense_mask_vision(vision, table, out):
     common.save_pte(program, out, table)
 
 
+def assert_embedding_residency(test, program, *, device):
+    """Where the vision methods keep their rows: on the device, assembled there
+    for ``forward_from_embeddings``, or on the host."""
+    from executorch.exir.schema import DeviceType
+
+    plans = {plan.name: plan for plan in program.executorch_program.execution_plan}
+
+    def placement(name, values):
+        plan = plans[name]
+        infos = [plan.values[i].val.extra_tensor_info for i in values(plan)]
+        return [info.device_type if info else DeviceType.CPU for info in infos]
+
+    rows = DeviceType.CUDA if device else DeviceType.CPU
+    test.assertEqual(
+        placement("forward_from_embeddings", lambda plan: plan.inputs), [rows] * 3
+    )
+    test.assertEqual(
+        placement("embed_text", lambda plan: plan.inputs), [DeviceType.CPU]
+    )
+    for name in ("embed_text", "vision_encoder"):
+        test.assertEqual(placement(name, lambda plan: plan.outputs), [rows], name)
+
+
 @requires_cuda_and_triton
 class Cuda8da4wVisionTest(unittest.TestCase):
     def test_vision_export_shares_decoder_weights_and_cache(self):
@@ -791,6 +814,15 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 self._assert_shared_decoder_weights(token, prefill, embed, draft)
                 self.assertTrue(os.path.isfile(os.path.join(out, "aoti_cuda_blob.ptd")))
                 self._assert_decoder_outputs(program, with_draft)
+                # DFlash keeps host embeddings; Solo assembles them on the device.
+                assert_embedding_residency(self, program, device=not with_draft)
+        if native_dir:
+            # The host-embedding ABI of the same Solo model, for the native
+            # comparison and as an older program.
+            out = os.path.join(native_dir, "solo_host")
+            os.makedirs(out, exist_ok=True)
+            program = self._export(out, False, serving=True, device_embeddings=False)
+            assert_embedding_residency(self, program, device=False)
 
     @staticmethod
     def _delegate(program, method):
@@ -835,7 +867,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 self.assertEqual(taps.scalar_type, ScalarType.BFLOAT16)
 
     @staticmethod
-    def _export(out, with_draft, *, serving=False):
+    def _export(out, with_draft, *, serving=False, device_embeddings=True):
         from executorch.examples.models.gemma4_31b.cuda_packers import (
             convert_quantized_tensors_for_cuda,
         )
@@ -950,7 +982,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                         ("pixel_perm", inputs.pixel_perm),
                     ):
                         tensor.numpy().tofile(os.path.join(out, f"{name}_{field}.bin"))
-                if not with_draft:
+                if not with_draft and device_embeddings:
                     _export_dense_mask_vision(
                         vision, table, os.path.join(out, "vision_masks")
                     )
@@ -992,6 +1024,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
             kv_layout="sequence",
             max_kv_seqs=1,
             kv_cache_dtype="bf16" if with_draft else "q4_gs32_zpf16",
+            device_embeddings=device_embeddings,
         )
 
 
@@ -1032,6 +1065,58 @@ class Cuda8da4wValidationTest(unittest.TestCase):
         from executorch.examples.models.muse_glimmer.loaders import checkpoint_loader
 
         target, vision, table = torch.nn.Identity(), object(), object()
+        for host_embeddings in (False, True):
+            with self.subTest(host_embeddings=host_embeddings):
+                argv = [
+                    "export_solo",
+                    "--torchao",
+                    "target",
+                    "--backend",
+                    "cuda",
+                    "--use-offgraph-kv-cache",
+                    "--mmproj",
+                    "vision.gguf",
+                    "--max-vision-patches",
+                    "64",
+                    "--kv-layout",
+                    "sequence",
+                    "--kv-cache-dtype",
+                    "q4_gs32_zpf16",
+                ] + (["--host-embeddings"] if host_embeddings else [])
+                with (
+                    patch("sys.argv", argv),
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch.object(
+                        checkpoint_loader,
+                        "load_torchao_model",
+                        return_value=(target, CONFIG),
+                    ),
+                    patch.object(
+                        checkpoint_loader,
+                        "load_mmproj_vision_model",
+                        return_value=(vision, table, None),
+                    ) as load_vision,
+                    patch.object(
+                        common, "has_torchao_8da4w_weights", return_value=True
+                    ),
+                    patch.object(export_solo, "apply_nvfp4_attn_act"),
+                    patch.object(export_solo, "export_cuda_batching") as export,
+                ):
+                    main()
+                load_vision.assert_called_once_with(
+                    "vision.gguf", backend="cuda", activation_dtype=torch.bfloat16
+                )
+                export.assert_called_once()
+                self.assertEqual(export.call_args.args[:2], (target, CONFIG))
+                kwargs = export.call_args.kwargs
+                self.assertIs(kwargs["vision_model"], vision)
+                self.assertIs(kwargs["pos_embed_table"], table)
+                self.assertEqual(kwargs["max_vision_patches"], 64)
+                self.assertEqual(kwargs["kv_layout"], "sequence")
+                self.assertEqual(kwargs["kv_cache_dtype"], "q4_gs32_zpf16")
+                self.assertEqual(kwargs["device_embeddings"], not host_embeddings)
+
+    def test_host_embeddings_needs_a_cuda_batching_vision_export(self):
         argv = [
             "export_solo",
             "--torchao",
@@ -1039,42 +1124,17 @@ class Cuda8da4wValidationTest(unittest.TestCase):
             "--backend",
             "cuda",
             "--use-offgraph-kv-cache",
-            "--mmproj",
-            "vision.gguf",
-            "--max-vision-patches",
-            "64",
-            "--kv-layout",
-            "sequence",
-            "--kv-cache-dtype",
-            "q4_gs32_zpf16",
+            "--host-embeddings",
         ]
+        stderr = io.StringIO()
         with (
             patch("sys.argv", argv),
             patch("torch.cuda.is_available", return_value=True),
-            patch.object(
-                checkpoint_loader, "load_torchao_model", return_value=(target, CONFIG)
-            ),
-            patch.object(
-                checkpoint_loader,
-                "load_mmproj_vision_model",
-                return_value=(vision, table, None),
-            ) as load_vision,
-            patch.object(common, "has_torchao_8da4w_weights", return_value=True),
-            patch.object(export_solo, "apply_nvfp4_attn_act"),
-            patch.object(export_solo, "export_cuda_batching") as export,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit),
         ):
             main()
-        load_vision.assert_called_once_with(
-            "vision.gguf", backend="cuda", activation_dtype=torch.bfloat16
-        )
-        export.assert_called_once()
-        self.assertEqual(export.call_args.args[:2], (target, CONFIG))
-        kwargs = export.call_args.kwargs
-        self.assertIs(kwargs["vision_model"], vision)
-        self.assertIs(kwargs["pos_embed_table"], table)
-        self.assertEqual(kwargs["max_vision_patches"], 64)
-        self.assertEqual(kwargs["kv_layout"], "sequence")
-        self.assertEqual(kwargs["kv_cache_dtype"], "q4_gs32_zpf16")
+        self.assertIn("--host-embeddings needs", stderr.getvalue())
 
     def test_dflash_cli_routes_vision_to_cuda_batching(self):
         from executorch.examples.models.muse_glimmer.export import (

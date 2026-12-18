@@ -19,16 +19,15 @@ bool MuseGlimmerMaterializer::accepts(
       static_cast<const MuseGlimmerPreparedInput&>(input).compatible(*spec_);
 }
 
-runtime::Result<TensorPtr> MuseGlimmerMaterializer::materialize(
+runtime::Result<MuseGlimmerMaterializer::Rows> MuseGlimmerMaterializer::plan(
     const std::vector<batching::Input>& inputs,
-    const EncodeImage& encode_image,
-    const EmbedText& embed_text) const {
+    const EncodeImage& encode_image) const {
   if (!spec_ || spec_->hidden_dim <= 0 || spec_->max_forward_tokens <= 0 ||
       (spec_->activation_dtype != aten::ScalarType::Half &&
        spec_->activation_dtype != aten::ScalarType::BFloat16)) {
     return Error::InvalidArgument;
   }
-  size_t rows = 0;
+  size_t total_rows = 0;
   for (const auto& input : inputs) {
     size_t total = 0;
     if (const auto* raw =
@@ -45,7 +44,8 @@ runtime::Result<TensorPtr> MuseGlimmerMaterializer::materialize(
     }
     if (input.offset > total || input.size == 0 ||
         input.size > total - input.offset ||
-        input.size > static_cast<size_t>(spec_->max_forward_tokens) - rows) {
+        input.size >
+            static_cast<size_t>(spec_->max_forward_tokens) - total_rows) {
       return Error::InvalidArgument;
     }
     if (const auto* raw =
@@ -56,18 +56,16 @@ runtime::Result<TensorPtr> MuseGlimmerMaterializer::materialize(
         }
       }
     }
-    rows += input.size;
+    total_rows += input.size;
   }
-  if (rows == 0)
+  if (total_rows == 0)
     return Error::InvalidArgument;
-  auto output = zeros(
-      {1, static_cast<aten::SizesType>(rows), spec_->hidden_dim},
-      spec_->activation_dtype);
-  auto* destination = static_cast<uint16_t*>(output->mutable_data_ptr());
   const size_t hidden = spec_->hidden_dim;
-  std::vector<int64_t> text_tokens;
-  std::vector<size_t> text_rows;
-  size_t row = 0;
+  Rows rows;
+  rows.tokens.reserve(total_rows);
+  // Images planned to their last row; their device rows go once every input
+  // is planned, so a later input of the same step reuses them.
+  std::vector<const MuseGlimmerPreparedInput::ImageSlot*> finished;
   for (const auto& input : inputs) {
     const auto* raw = std::get_if<batching::TokenInputPtr>(&input.payload);
     const auto* prepared = raw
@@ -75,6 +73,7 @@ runtime::Result<TensorPtr> MuseGlimmerMaterializer::materialize(
         : static_cast<const MuseGlimmerPreparedInput*>(
               std::get<batching::PreparedInputPtr>(input.payload).get());
     const auto* backing = prepared ? prepared->backing_.get() : nullptr;
+    const auto& tokens = raw ? **raw : *backing->tokens_;
     size_t index = input.offset + (prepared ? prepared->start_ : 0);
     const size_t end = index + input.size;
     size_t image_index = 0;
@@ -88,32 +87,87 @@ runtime::Result<TensorPtr> MuseGlimmerMaterializer::materialize(
       const auto* slot = backing && image_index < backing->images_.size()
           ? &backing->images_[image_index]
           : nullptr;
+      size_t count = 1;
       if (slot && index >= slot->span.offset) {
-        if (auto* rgb = std::get_if<MuseGlimmerRGBImage>(&slot->data)) {
-          ET_ASSIGN_OR_RETURN(image, encode_image(*rgb));
+        if (!slot->rows) {
+          ET_ASSIGN_OR_RETURN(image, encode_image(*slot->rgb));
+          const auto& device = image.device_embeddings;
           if (image.hidden_dim != spec_->hidden_dim ||
               image.num_soft_tokens != slot->grid.soft_tokens ||
-              image.embeddings.size() != slot->span.size * hidden) {
+              (device ? !image.embeddings.empty() ||
+                       static_cast<size_t>(device->numel()) !=
+                           slot->span.size * hidden
+                      : image.embeddings.size() != slot->span.size * hidden)) {
             return Error::InvalidProgram;
           }
-          slot->data = std::move(image.embeddings);
+          if (device) {
+            slot->rows = device;
+          } else {
+            auto host = std::make_shared<std::vector<uint16_t>>(
+                std::move(image.embeddings));
+            slot->rows = make_tensor_ptr(
+                {1,
+                 static_cast<aten::SizesType>(slot->span.size),
+                 static_cast<aten::SizesType>(hidden)},
+                host->data(),
+                spec_->activation_dtype,
+                aten::Device(aten::DeviceType::CPU),
+                aten::TensorShapeDynamism::STATIC,
+                [host](void*) {});
+            slot->rgb.reset();
+          }
         }
-        const auto& embeddings = std::get<std::vector<uint16_t>>(slot->data);
         const size_t source_row = index - slot->span.offset;
-        const size_t count =
-            std::min(end - index, slot->span.size - source_row);
-        std::memcpy(
-            destination + row * hidden,
-            embeddings.data() + source_row * hidden,
-            count * hidden * sizeof(uint16_t));
-        index += count;
-        row += count;
-      } else {
-        const auto token = raw ? (**raw)[index] : (*backing->tokens_)[index];
-        text_tokens.push_back(static_cast<int64_t>(token));
-        text_rows.push_back(row++);
-        ++index;
+        count = std::min(end - index, slot->span.size - source_row);
+        rows.images.push_back(
+            {rows.tokens.size(), count, slot->rows, source_row});
+        // Device rows are released once planned to the image's end: the plan
+        // holds them until its step is done.
+        if (source_row + count == slot->span.size &&
+            !slot->rows->device().is_cpu()) {
+          finished.push_back(slot);
+        }
       }
+      for (size_t i = index; i < index + count; ++i) {
+        rows.tokens.push_back(static_cast<int64_t>(tokens[i]));
+      }
+      index += count;
+    }
+  }
+  for (const auto* slot : finished) {
+    slot->rows.reset();
+  }
+  return rows;
+}
+
+runtime::Result<TensorPtr> MuseGlimmerMaterializer::materialize(
+    const std::vector<batching::Input>& inputs,
+    const EncodeImage& encode_image,
+    const EmbedText& embed_text) const {
+  ET_ASSIGN_OR_RETURN(rows, plan(inputs, encode_image));
+  auto output = zeros(
+      {1, static_cast<aten::SizesType>(rows.tokens.size()), spec_->hidden_dim},
+      spec_->activation_dtype);
+  auto* destination = static_cast<uint16_t*>(output->mutable_data_ptr());
+  const size_t hidden = spec_->hidden_dim;
+  std::vector<int64_t> text_tokens;
+  std::vector<size_t> text_rows;
+  size_t image = 0;
+  for (size_t row = 0; row < rows.tokens.size();) {
+    if (image < rows.images.size() && rows.images[image].row == row) {
+      const auto& run = rows.images[image++];
+      if (!run.embeddings->device().is_cpu()) {
+        return Error::InvalidProgram;
+      }
+      std::memcpy(
+          destination + row * hidden,
+          static_cast<const uint16_t*>(run.embeddings->const_data_ptr()) +
+              run.source_row * hidden,
+          run.count * hidden * sizeof(uint16_t));
+      row += run.count;
+    } else {
+      text_tokens.push_back(rows.tokens[row]);
+      text_rows.push_back(row++);
     }
   }
   // All vision outputs are copied to host before embed_text can reuse arenas.

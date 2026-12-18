@@ -82,6 +82,8 @@ fbcode_target(
     visibility = ["PUBLIC"],
     deps = [
         "//executorch/examples/models/muse-glimmer/vision:preprocess",
+        "//executorch/extension/cuda:caller_stream",
+        "//executorch/extension/cuda:cuda_allocator",
         "//executorch/runtime/platform:platform",
         "//pytorch/tokenizers:headers",
     ],

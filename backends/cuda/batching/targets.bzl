@@ -78,6 +78,8 @@ def define_common_targets(is_fbcode = False):
             "//executorch/backends/cuda:cuda_partitioner",
             "//executorch/backends/cuda:cuda_passes",
             "//executorch/exir:lib",
+            "//executorch/exir:schema",
+            "//executorch/exir/_serialize:lib",
             "//executorch/exir/backend:compile_spec_schema",
             "//executorch/exir/passes:lib",
             "//executorch/extension/llm/batching:sampler",
