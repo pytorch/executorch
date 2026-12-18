@@ -7,6 +7,9 @@
 import operator
 
 import torch
+from executorch.backends.transforms.fuse_batch_norm_with_conv import (
+    FuseBatchNormWithConvPass,
+)
 from executorch.backends.transforms.utils import (
     create_constant_placeholder,
     delete_constant_placeholder,
@@ -22,7 +25,7 @@ from executorch.exir.backend.utils import WhyNoPartition
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import PassResult
 from torch.export.graph_signature import InputKind
-from torch.nn.utils.fusion import fuse_conv_bn_weights, fuse_linear_bn_weights
+from torch.nn.utils.fusion import fuse_linear_bn_weights
 
 
 class FuseBatchNormPass(XNNPACKPass):
@@ -232,8 +235,10 @@ class FuseBatchNormPass(XNNPACKPass):
         )
 
         if is_conv:
-            is_transpose = input_node.args[6]
-            fused_weight, fused_bias = fuse_conv_bn_weights(*fuse_args, is_transpose)
+            is_transpose, groups = input_node.args[6], input_node.args[8]
+            fused_weight, fused_bias = FuseBatchNormWithConvPass.fuse_conv_bn_weights(
+                *fuse_args, is_transpose, groups
+            )
         else:
             # Otherwise, this is a linear node.
             fused_weight, fused_bias = fuse_linear_bn_weights(*fuse_args)
