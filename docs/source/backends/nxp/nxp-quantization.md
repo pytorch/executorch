@@ -230,7 +230,7 @@ for epoch in range(num_epochs):
     # It is recommended to disable quantization params
     # updates after few epochs of training.
     if epoch >= num_epochs / 3:
-        model.apply(disable_observer)
+        prepared_model.apply(disable_observer)
 # --------------- End of training phase ---------------
 
 prepared_model = move_exported_model_to_eval(prepared_model) # (6)

@@ -11,7 +11,7 @@ The NXP ExecuTorch backend supports two different dimension orders (memory forma
 
 ## Why Use Channels Last?
 
-The Neutron NPU computes on channels last data (NHWC), while ExecuTorch uses channels the first format (NCHW) by
+The Neutron NPU computes on channels last data (NHWC), while ExecuTorch uses the channels first format (NCHW) by
 default. This mismatch requires extra transpositions during runtime, which can significantly impact performance.
 
 **Benefits of using channels last:**
