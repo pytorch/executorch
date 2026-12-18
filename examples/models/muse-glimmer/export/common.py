@@ -358,9 +358,10 @@ def sample_vision_inputs(
 ):
     """Build valid sample inputs for tracing ``vision_encoder``.
 
-    Uses a zeros image of ``grid_side*patch`` px so the 9 host-precomputed
-    tensors have realistic shapes/values (valid permutations and masks) for a
-    strict-export trace. ``grid_side=32`` -> 1024 patches -> 256 soft tokens.
+    Uses a zeros image of ``grid_side*patch`` px so the host-precomputed
+    tensors have realistic shapes/values (valid permutations, masks and key
+    ranges) for a strict-export trace. ``grid_side=32`` -> 1024 patches -> 256
+    soft tokens.
     """
     from executorch.examples.models.muse_glimmer.vision.precompute import (
         precompute_vision_inputs,
@@ -368,8 +369,7 @@ def sample_vision_inputs(
 
     px = grid_side * vision_config.patch_size
     image = torch.zeros(3, px, px, dtype=torch.float32)
-    inputs = precompute_vision_inputs(image, pos_embed_table, vision_config)
-    return inputs.as_args()
+    return precompute_vision_inputs(image, pos_embed_table, vision_config)
 
 
 def vision_sample_grid_side(max_patches: int, downsample_factor: int) -> int:
@@ -386,11 +386,13 @@ def export_vision_encoder(
     vision_model: nn.Module,
     pos_embed_table: torch.Tensor,
     max_vision_patches: int,
+    key_ranges: bool = False,
 ):
-    """Export ``vision_encoder`` with num_patches dynamic across all 9 inputs.
+    """Export ``vision_encoder`` with num_patches dynamic across all inputs.
 
-    The dynamic-shape spec is positional, so it must stay in step with the
-    tensor order ``sample_vision_inputs`` produces.
+    ``key_ranges``: the model takes ``VisionEncoderInputs.as_key_range_args``
+    rather than ``as_args``. The dynamic-shape spec is positional, so it must
+    stay in step with that tensor order.
     """
     from torch.export import Dim, export
 
@@ -400,7 +402,7 @@ def export_vision_encoder(
     num_patches = ds2 * Dim("vis_groups", min=1, max=max_groups)
 
     print(f"Exporting vision_encoder (P in [{ds2}, {ds2 * max_groups}])...")
-    vis_args = sample_vision_inputs(
+    inputs = sample_vision_inputs(
         pos_embed_table,
         vis_cfg,
         grid_side=vision_sample_grid_side(
@@ -416,10 +418,17 @@ def export_vision_encoder(
         {0: num_patches},  # sin_2d [P,48]
         {0: num_patches},  # sparse_perm [P]
         {0: num_patches},  # inv_perm [P]
-        {2: num_patches, 3: num_patches},  # global_mask [1,1,P,P]
-        {2: num_patches, 3: num_patches},  # sparse_mask [1,1,P,P]
-        {0: num_patches},  # pixel_perm [P]
     )
+    if key_ranges:
+        vis_args = inputs.as_key_range_args()
+        vis_dynamic += ({0: num_patches},)  # key_ranges [P,2]
+    else:
+        vis_args = inputs.as_args()
+        vis_dynamic += (
+            {2: num_patches, 3: num_patches},  # global_mask [1,1,P,P]
+            {2: num_patches, 3: num_patches},  # sparse_mask [1,1,P,P]
+        )
+    vis_dynamic += ({0: num_patches},)  # pixel_perm [P]
     with torch.no_grad():
         return export(
             vision_model,

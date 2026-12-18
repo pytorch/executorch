@@ -925,7 +925,7 @@ void serving_reuse(bool change_second_image) {
       "mixed snapshot did not reuse image identity and execute MG suffix");
 }
 
-void unsafe_inputs() {
+void unsafe_inputs(const std::string& vision_signatures) {
   auto identity = spec();
   batch::PreparedInputPtr backing = image_input(identity);
   llm::MuseGlimmerMaterializer materializer(identity);
@@ -1034,33 +1034,79 @@ void unsafe_inputs() {
     require(rejected, "malformed positional-table byte length accepted");
   }
   file.resize(bytes);
-  // Invalid dimensions must fail before executing this non-program file.
-  ext::Module module(file.path());
   std::mutex execution_mutex;
   llm::MuseGlimmerVisionRuntimeConfig config;
-  config.module = &module;
   config.execution_mutex = &execution_mutex;
   config.pos_embed_path = file.path();
   config.expected_hidden_dim = 2;
   config.max_image_dimension = 2;
   config.max_image_pixels = 2;
-  llm::MuseGlimmerVisionRuntime runtime(config);
+  const auto builds = [&](const std::string& path) {
+    ext::Module module(path);
+    config.module = &module;
+    try {
+      llm::MuseGlimmerVisionRuntime runtime(config);
+    } catch (const std::invalid_argument&) {
+      return false;
+    }
+    return true;
+  };
   require(
-      runtime.prepare_decoded_image(nullptr, 1, 1).error() ==
-          Error::InvalidArgument,
-      "null decoded image accepted");
-  const uint8_t rgb[12] = {};
-  for (const auto& dimensions :
-       std::vector<std::pair<int32_t, int32_t>>{{0, 1}, {3, 1}, {2, 2}}) {
+      !builds(file.path()),
+      "a vision runtime without a vision_encoder was built");
+  for (const char* name :
+       {"vision_masks_8_inputs",
+        "vision_key_ranges_9_inputs",
+        "vision_7_inputs"}) {
+    const std::string path = vision_signatures + "/" + name + ".pte";
+    ext::Module module(path);
+    const auto encoder = module.method_meta("vision_encoder");
+    require(encoder.ok(), "vision-only program has no vision_encoder");
     require(
-        runtime.prepare_decoded_image(rgb, dimensions.first, dimensions.second)
-                .error() == Error::InvalidArgument,
-        "invalid decoded dimensions reached preprocessing");
+        llm::muse_glimmer_vision_mask_layout(*encoder).error() ==
+            Error::InvalidProgram,
+        "mismatched vision_encoder inputs accepted");
+    require(
+        !builds(path),
+        "a vision runtime over mismatched vision_encoder inputs was built");
+  }
+  // Invalid dimensions must fail before executing either encoder.
+  for (const auto& [name, layout] :
+       std::vector<std::pair<std::string, llm::MuseGlimmerVisionMaskLayout>>{
+           {"vision_masks", llm::MuseGlimmerVisionMaskLayout::kDenseMasks},
+           {"vision_key_ranges",
+            llm::MuseGlimmerVisionMaskLayout::kKeyRanges}}) {
+    ext::Module module(vision_signatures + "/" + name + ".pte");
+    const auto encoder = module.method_meta("vision_encoder");
+    require(encoder.ok(), "vision-only program has no vision_encoder");
+    const auto mask_layout = llm::muse_glimmer_vision_mask_layout(*encoder);
+    require(
+        mask_layout.ok() && *mask_layout == layout,
+        "vision_encoder inputs misread");
+    config.module = &module;
+    llm::MuseGlimmerVisionRuntime runtime(config);
+    require(
+        runtime.prepare_decoded_image(nullptr, 1, 1).error() ==
+            Error::InvalidArgument,
+        "null decoded image accepted");
+    const uint8_t rgb[12] = {};
+    for (const auto& dimensions :
+         std::vector<std::pair<int32_t, int32_t>>{{0, 1}, {3, 1}, {2, 2}}) {
+      require(
+          runtime.prepare_decoded_image(
+                     rgb, dimensions.first, dimensions.second)
+                  .error() == Error::InvalidArgument,
+          "invalid decoded dimensions reached preprocessing");
+    }
   }
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc != 2) {
+    std::cerr << "usage: " << argv[0] << " VISION_SIGNATURES_DIR\n";
+    return 1;
+  }
   try {
     materialization();
     multi_image_slices();
@@ -1070,7 +1116,7 @@ int main() {
     source_and_model_preparation();
     serving_reuse(false);
     serving_reuse(true);
-    unsafe_inputs();
+    unsafe_inputs(argv[1]);
     std::cout
         << "Muse Glimmer batching preparation/materialization tests passed\n";
     return 0;

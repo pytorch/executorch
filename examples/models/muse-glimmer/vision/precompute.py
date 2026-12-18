@@ -175,6 +175,17 @@ def block_diag_mask(slens: list[int]) -> torch.Tensor:
     return mask
 
 
+def window_key_ranges(slens: list[int]) -> torch.Tensor:
+    """Int32 ``[total, 2]``: each token's block ``[start, end)`` in the
+    block-diagonal layout ``block_diag_mask`` describes."""
+    ranges = []
+    offset = 0
+    for s in slens:
+        ranges += [(offset, offset + s)] * s
+        offset += s
+    return torch.tensor(ranges, dtype=torch.int32).view(-1, 2)
+
+
 def pixel_shuffle_perm(
     grid_h: int,
     grid_w: int,
@@ -193,7 +204,9 @@ def pixel_shuffle_perm(
 
 @dataclass
 class VisionEncoderInputs:
-    """The 9 tensor inputs to the exported ``vision_encoder`` graph."""
+    """The tensor inputs to the exported ``vision_encoder`` graph: the 9 of
+    ``as_args`` or, for an encoder that takes key ranges instead of masks, the 8
+    of ``as_key_range_args``."""
 
     patches: torch.Tensor  # [1, P, patch_dim] f32
     pos_emb: torch.Tensor  # [1, P, latent] bf16
@@ -204,6 +217,7 @@ class VisionEncoderInputs:
     global_mask: torch.Tensor  # [1, 1, P, P] bool
     sparse_mask: torch.Tensor  # [1, 1, P, P] bool
     pixel_perm: torch.Tensor  # [P] i64
+    key_ranges: torch.Tensor  # [P, 2] i32, sparse block [start, end) per token
 
     def as_args(self) -> tuple[torch.Tensor, ...]:
         return (
@@ -215,6 +229,18 @@ class VisionEncoderInputs:
             self.inv_perm,
             self.global_mask,
             self.sparse_mask,
+            self.pixel_perm,
+        )
+
+    def as_key_range_args(self) -> tuple[torch.Tensor, ...]:
+        return (
+            self.patches,
+            self.pos_emb,
+            self.cos_2d,
+            self.sin_2d,
+            self.sparse_perm,
+            self.inv_perm,
+            self.key_ranges,
             self.pixel_perm,
         )
 
@@ -261,6 +287,7 @@ def precompute_vision_inputs(
         global_mask=global_mask,
         sparse_mask=sparse_mask,
         pixel_perm=pixel_perm,
+        key_ranges=window_key_ranges(sp_slens),
     )
 
 

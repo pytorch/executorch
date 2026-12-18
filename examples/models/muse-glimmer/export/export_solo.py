@@ -575,6 +575,7 @@ def export_cuda_batching(  # noqa: C901
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
+        KeyRangeVisionEncoder,
         nvfp4_kv_layer_dtypes,
         offgraph_kv_cache_geometry,
         q4_gs32_zpf16_kv_layer_dtypes,
@@ -810,7 +811,10 @@ def export_cuda_batching(  # noqa: C901
                 strict=True,
             )
         programs["vision_encoder"] = common.export_vision_encoder(
-            vision_model, pos_embed_table, max_vision_patches
+            KeyRangeVisionEncoder(vision_model),
+            pos_embed_table,
+            max_vision_patches,
+            key_ranges=True,
         )
         del vision_model
     del model

@@ -95,12 +95,15 @@ runtime::Result<int64_t> check_vision_abi(
   // the original limit (which need not be divisible by four).
   const int64_t patches = (published_patches / 4) * 4;
   ET_ASSIGN_OR_RETURN(meta, module.method_meta("vision_encoder"));
-  if (meta.num_inputs() != 9 || meta.num_outputs() != 1) {
+  ET_ASSIGN_OR_RETURN(mask_layout, muse_glimmer_vision_mask_layout(meta));
+  if (meta.num_outputs() != 1) {
     return Error::InvalidProgram;
   }
   ET_CHECK_OK_OR_RETURN_ERROR(check_backends(meta, backend));
-  // Host preprocessing's nine-input ABI; inspect it without loading vision.
-  for (size_t i = 0; i < 9; ++i) {
+  // Host preprocessing's ABI; inspect it without loading vision.
+  const bool key_ranges =
+      mask_layout == MuseGlimmerVisionMaskLayout::kKeyRanges;
+  for (size_t i = 0; i < meta.num_inputs(); ++i) {
     ET_ASSIGN_OR_RETURN(input, meta.input_tensor_meta(i));
     bool valid = false;
     if (i == 0) {
@@ -110,7 +113,9 @@ runtime::Result<int64_t> check_vision_abi(
       valid = tensor_abi(input, aten::ScalarType::BFloat16, {1, patches, 1536});
     } else if (i == 2 || i == 3) {
       valid = tensor_abi(input, aten::ScalarType::Float, {patches, 48});
-    } else if (i == 6 || i == 7) {
+    } else if (i == 6 && key_ranges) {
+      valid = tensor_abi(input, aten::ScalarType::Int, {patches, 2});
+    } else if ((i == 6 || i == 7) && !key_ranges) {
       valid =
           tensor_abi(input, aten::ScalarType::Bool, {1, 1, patches, patches});
     } else {
