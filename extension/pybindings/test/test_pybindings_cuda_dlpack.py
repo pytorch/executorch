@@ -45,6 +45,7 @@ class CudaDLPackOnly:
 class CudaDLPackTest(unittest.TestCase):
     _RESERVED_MEM_CURRENT = 5  # CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT
     _USED_MEM_CURRENT = 7  # CU_MEMPOOL_ATTR_USED_MEM_CURRENT
+    _CAPTURE_MODE_RELAXED = 2  # CU_STREAM_CAPTURE_MODE_RELAXED
 
     @classmethod
     def setUpClass(cls):
@@ -80,6 +81,17 @@ class CudaDLPackTest(unittest.TestCase):
             ctypes.c_uint64,
         ]
         cls.driver.cuPointerGetAttribute.restype = ctypes.c_int
+        cls.driver.cuStreamCreate.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint,
+        ]
+        cls.driver.cuStreamDestroy_v2.argtypes = [ctypes.c_void_p]
+        cls.driver.cuStreamBeginCapture_v2.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        cls.driver.cuStreamEndCapture.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        cls.driver.cuGraphDestroy.argtypes = [ctypes.c_void_p]
         cls.program_path, cls.data_path = cls._export_delegate("cuda_dlpack")
         cls.host_input_program = cls._export_delegate(
             "host_inputs", inputs_on_device=False
@@ -2232,11 +2244,6 @@ print("Input on a non-current device was read")
 
         # A blocking stream, such as a CuPy stream with default flags, waits for
         # the legacy default stream, so work queued there would end its capture.
-        self.driver.cuStreamCreate.argtypes = [
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_uint,
-        ]
-        self.driver.cuStreamDestroy_v2.argtypes = [ctypes.c_void_p]
         handle = ctypes.c_void_p()
         self.assertEqual(self.driver.cuStreamCreate(ctypes.byref(handle), 0), 0)
         self.addCleanup(self.driver.cuStreamDestroy_v2, handle)
@@ -2257,6 +2264,78 @@ print("Input on a non-current device was read")
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(doubled, torch.full_like(value, 6.0))
+
+    def test_shared_results_freed_by_a_wait_leave_a_blocking_capture_intact(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        from executorch.runtime import cuda
+
+        # The pool's used bytes show when the wait has begun to free the drops.
+        if not self._memory_pools_supported():
+            self.skipTest("the device has no memory pools")
+        # A blocking stream, like the cudaStreamPerThread that the CUDA delegate
+        # captures on, waits for the legacy default stream.
+        handle = ctypes.c_void_p()
+        self.assertEqual(self.driver.cuStreamCreate(ctypes.byref(handle), 0), 0)
+        self.addCleanup(self.driver.cuStreamDestroy_v2, handle)
+        host = memoryview(bytearray(16))
+        pool = self._pool_of(
+            self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+        )
+
+        def capture(before, queued, waited):
+            # Begins once the wait has freed a drop, so after its device
+            # synchronization, and ends once the wait has returned.
+            while self._pool_bytes(pool, self._USED_MEM_CURRENT) >= queued:
+                if waited.is_set():
+                    return False, []
+            # Relaxed, as the CUDA delegate captures. The pool trim in
+            # empty_cache() would end a capture in global mode.
+            begun = self.driver.cuStreamBeginCapture_v2(
+                handle, self._CAPTURE_MODE_RELAXED
+            )
+            # The used bytes drop as each free is issued, so drops not yet freed
+            # now are freed, and waited for, during the capture.
+            overlapped = self._pool_bytes(pool, self._USED_MEM_CURRENT) > before
+            waited.wait()
+            graph = ctypes.c_void_p()
+            ended = self.driver.cuStreamEndCapture(handle, ctypes.byref(graph))
+            destroyed = self.driver.cuGraphDestroy(graph) if graph.value else 0
+            return overlapped, [begun, ended, destroyed]
+
+        # The wait can issue its last free before the capture begins, so the
+        # test tries again, and fails only if no capture ever overlaps the frees.
+        for _ in range(3):
+            # A collection during the wait could free memory, and so begin the
+            # capture before the device synchronization.
+            gc.collect()
+            # Frees what is already queued, such as the upload that found the
+            # pool, so the wait below frees only these drops.
+            cuda.empty_cache()
+            before = self._pool_bytes(pool, self._USED_MEM_CURRENT)
+            for _ in range(20_000):
+                self._share(
+                    self.bindings.ExecuTorchResult.from_host(host, self.device.index)
+                )
+            queued = self._pool_bytes(pool, self._USED_MEM_CURRENT)
+            waited = threading.Event()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                capturer = executor.submit(capture, before, queued, waited)
+                try:
+                    # Waits without the GIL, so the capture can begin during the
+                    # frees.
+                    cuda.empty_cache()
+                finally:
+                    waited.set()
+            overlapped, statuses = capturer.result()
+            if overlapped:
+                self.assertEqual(statuses, [0, 0, 0])
+                # A free that failed would be queued again, and the wait would
+                # still return.
+                self.assertEqual(self._pool_bytes(pool, self._USED_MEM_CURRENT), before)
+                return
+        self.fail("no capture began while the wait was freeing")
 
     def test_results_dropped_during_a_per_thread_stream_capture_leave_it_intact(self):
         count = torch.Size(self.shape).numel()
