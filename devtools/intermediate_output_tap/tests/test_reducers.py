@@ -66,6 +66,12 @@ class ReducersTest(unittest.TestCase):
         self.assertEqual(out.shape, t.shape)
         torch.testing.assert_close(out, t.detach())
 
+    def test_full_tensor_eager_keeps_value_after_in_place_op(self):
+        t = torch.tensor([-1.0, 2.0])
+        out = FULL_TENSOR.eager(t)
+        t.relu_()
+        self.assertEqual(out.tolist(), [-1.0, 2.0])
+
     def test_stats_eager_correctness(self):
         torch.manual_seed(0)
         t = torch.randn(64)

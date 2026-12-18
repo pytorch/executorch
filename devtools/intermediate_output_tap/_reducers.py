@@ -137,7 +137,8 @@ def _emit_full_tensor(_graph: "fx.Graph", src: "fx.Node") -> "fx.Node":
 
 
 def _eager_full_tensor(t: torch.Tensor) -> torch.Tensor:
-    return t.detach()
+    # A later in-place op would change the captured value through an alias.
+    return t.detach().clone()
 
 
 FULL_TENSOR: StatReducer = StatReducer(

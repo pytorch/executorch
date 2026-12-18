@@ -51,6 +51,7 @@ from executorch.devtools.intermediate_output_tap import (
     compare_aot_runtime_dataframe,
     FULL_TENSOR,
     select_all,
+    select_all_call_function,
     select_by_module_class,
     select_by_module_path,
     select_by_op_type,
@@ -278,6 +279,21 @@ class XnnpackEndToEndTest(unittest.TestCase):
         _assert_df_shape(df, specs)
         _assert_df_quality(self, df)
         _print_df(df, f"[tap_compare] {len(specs)} tap(s) — AOT vs XNNPACK runtime:")
+
+    def test_tap_compare_full_tensor_before_in_place_op(self):
+        torch.manual_seed(0)
+        model = torch.nn.Sequential(
+            torch.nn.Conv2d(1, 2, 3), torch.nn.ReLU(inplace=True)
+        ).eval()
+        df, specs = tap_compare(
+            model,
+            (torch.randn(1, 1, 8, 8),),
+            partitioner=[XnnpackPartitioner()],
+            rules=(select_all_call_function(), FULL_TENSOR),
+        )
+        self.assertEqual(len(specs), 2)
+        for sqnr in df["sqnr_db"]:
+            self.assertGreater(sqnr, 60)
 
     # ------------------------------------------------------------------
     # Path 2: Low-level pipeline (manual steps)
