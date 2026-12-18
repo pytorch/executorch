@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -36,7 +37,6 @@ from . import (  # noqa
     op_max_dim,
     op_max_pool2d,
     op_maximum,
-    op_mean_dim,
     op_minimum,
     op_multiply,
     op_negate,
@@ -55,6 +55,7 @@ from . import (  # noqa
     op_square_root,
     op_squeeze,
     op_static_constant_pad,
+    op_static_reduce,
     op_static_resize_bilinear_2d,
     op_sub,
     op_tanh,

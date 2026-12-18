@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -398,7 +399,16 @@ Error defineTensor(
   if (qtensor_value == nullptr) {
     // FP32 tensor
     if (!isQuantizedDataType(dq_datatype)) {
-      // Define non-quantied tensor
+      uint32_t flags = tensor_value->flags();
+      // Older XNNPACK headers keep this flag private. Sum delegation works
+      // with those versions. Setting the flag tells XNNPACK this input's shape
+      // is fixed, so it can fuse eligible cat -> mul -> sum chains.
+#ifdef XNN_VALUE_FLAG_SHAPE_IS_STATIC
+      if ((flags & XNN_VALUE_FLAG_EXTERNAL_INPUT) &&
+          tensor_value->has_static_shape()) {
+        flags |= XNN_VALUE_FLAG_SHAPE_IS_STATIC;
+      }
+#endif
       status = xnn_define_tensor_value(
           /*subgraph=*/subgraph_ptr,
           /*datatype=*/getDataType(tensor_value->datatype()),
@@ -406,7 +416,7 @@ Error defineTensor(
           /*dims=*/dims_data.data(),
           /*data=*/buffer_ptr,
           /*external_id=*/tensor_value->external_id(),
-          /*flags=*/tensor_value->flags(),
+          /*flags=*/flags,
           /*id_out=*/&id);
     } else if (dq_datatype != xnn_datatype::xnn_datatype_invalid) {
       ET_CHECK_OR_RETURN_ERROR(
@@ -2227,6 +2237,7 @@ _DEFINE_BINARY_NODE_NO_PARAMS(Maximum, xnn_binary_maximum)
 
 // Reduce Ops
 _DEFINE_REDUCE_NODE(StaticMean, xnn_reduce_mean)
+_DEFINE_REDUCE_NODE(StaticSum, xnn_reduce_sum)
 
 DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
   switch (nodeType) {
@@ -2274,6 +2285,7 @@ DefineNodeFunc getDefineNodeFunc(fb_xnnpack::XNodeUnion nodeType) {
     _DEFINE(Convert)
     _DEFINE(GlobalAvgPooling2d)
     _DEFINE(StaticMean)
+    _DEFINE(StaticSum)
     _DEFINE(StaticReshape)
     _DEFINE(DepthToSpace2d)
     _DEFINE(ArgMaxPooling2d)
@@ -2309,7 +2321,7 @@ another node also reads (a bias reused by a subtract, for example).
 std::unordered_set<uint32_t> getPackedValueIds(GraphPtr flatbuffer_graph) {
   using fb_xnnpack::XNodeUnion;
   static_assert(
-      XNodeUnion::MAX == XNodeUnion::XNNStaticMean,
+      XNodeUnion::MAX == XNodeUnion::XNNStaticSum,
       "Handle the new XNodeUnion member in the switch below");
   std::unordered_set<uint32_t> packed_ids;
   std::vector<uint32_t> read_ids;
@@ -2468,6 +2480,9 @@ std::unordered_set<uint32_t> getPackedValueIds(GraphPtr flatbuffer_graph) {
           continue;
         case XNodeUnion::XNNStaticMean:
           unary(node->xnode_union_as_XNNStaticMean());
+          continue;
+        case XNodeUnion::XNNStaticSum:
+          unary(node->xnode_union_as_XNNStaticSum());
           continue;
         case XNodeUnion::XNNConcatenate2:
           concat(node->xnode_union_as_XNNConcatenate2());

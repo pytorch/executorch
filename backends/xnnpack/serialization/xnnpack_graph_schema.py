@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -220,6 +221,11 @@ class XNNStaticReduce:
 
 @dataclass
 class XNNStaticMean(XNNStaticReduce):
+    pass
+
+
+@dataclass
+class XNNStaticSum(XNNStaticReduce):
     pass
 
 
@@ -450,6 +456,7 @@ XNodeUnion = Union[
     XNNApproxGelu,
     XNNDepthToSpace2d,
     XNNStaticMean,
+    XNNStaticSum,
 ]
 
 
@@ -532,6 +539,9 @@ class XNNTensorValue:
     external_id: int
     flags: int
     id_out: int
+    # The external input's shape is fixed at export time.
+    # XNNPACK can use this to decide whether it can fuse cat -> mul -> sum.
+    has_static_shape: bool = False
 
 
 @dataclass
