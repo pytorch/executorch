@@ -1,0 +1,50 @@
+--- a/hardware_init.c
++++ b/hardware_init.c
+@@ -9,6 +9,8 @@
+ /*${header:start}*/
+ #include "pin_mux.h"
+ #include "board.h"
++#include "fsl_inputmux.h"
++#include <xtensa/xos.h>
+ /*${header:end}*/
+ 
+ /*${macro:start}*/
+@@ -16,13 +18,38 @@
+ 
+ /*${function:start}*/
+ #include "fsl_debug_console.h"
++
++extern void Neutron_IRQHandler(void *arg);
++
+ void BOARD_Init(void)
+ {
++    int32_t status;
++
++    /* Start XOS before enabling the timer and Neutron completion interrupt. */
++    xos_start_main("main", 7, 0);
+ 
+     CLOCK_SetXtalFreq(BOARD_XTAL_SYS_CLK_HZ); /* Note: need tell clock driver the frequency of OSC. */
+ 
+     BOARD_InitBootPins();
+     BOARD_InitDebugConsole();
++
++    INPUTMUX_Init(INPUTMUX0);
++    INPUTMUX_AttachSignal(INPUTMUX0, 17U, kINPUTMUX_Neutron64IrqToDspInterrupt);
++
++    status = xos_register_interrupt_handler(DSP_INT0_SEL17_IRQn, Neutron_IRQHandler, NULL);
++    if (status != XOS_OK)
++    {
++        PRINTF("Failed to register Neutron interrupt handler: %d\r\n", status);
++        xos_fatal_error(status, "Neutron IRQ registration failed");
++    }
++
++    status = xos_interrupt_enable(DSP_INT0_SEL17_IRQn);
++    if (status != XOS_OK)
++    {
++        PRINTF("Failed to enable Neutron interrupt: %d\r\n", status);
++        xos_fatal_error(status, "Neutron IRQ enable failed");
++    }
++
+     PRINTF("DSP Init Susccessfully\r\n");
+ }
+ /*${function:end}*/
