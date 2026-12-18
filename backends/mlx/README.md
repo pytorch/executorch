@@ -375,7 +375,7 @@ python -m executorch.backends.mlx.test.run_all_tests --rebuild addmm
 Run all tests in parallel:
 
 ```bash
-python -m executorch.backends.mlx.test.run_all_tests --rebuild -j4 --clean-after
+python -m executorch.backends.mlx.test.run_all_tests --rebuild -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 )) --clean-after
 ```
 
 Other useful flags:

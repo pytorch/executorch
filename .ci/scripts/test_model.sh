@@ -62,7 +62,7 @@ build_cmake_executor_runner() {
         -DEXECUTORCH_BUILD_XNNPACK=ON \
         ${COMMON} \
         -B${CMAKE_OUTPUT_DIR} .
-    cmake --build ${CMAKE_OUTPUT_DIR} -j4
+    cmake --build ${CMAKE_OUTPUT_DIR} -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 ))
   elif [[ "$backend_string_select" == "CUDA" ]]; then
     echo "Backend $backend_string_select selected"
     cmake -DCMAKE_BUILD_TYPE=Release \
@@ -70,13 +70,13 @@ build_cmake_executor_runner() {
         -DEXECUTORCH_BUILD_EXTENSION_TENSOR=ON \
         ${COMMON} \
         -B${CMAKE_OUTPUT_DIR} .
-    cmake --build ${CMAKE_OUTPUT_DIR} -j4
+    cmake --build ${CMAKE_OUTPUT_DIR} -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 ))
   else
     cmake -DCMAKE_BUILD_TYPE=Debug \
         -DEXECUTORCH_BUILD_KERNELS_OPTIMIZED=ON \
         ${COMMON} \
         -B${CMAKE_OUTPUT_DIR} .
-    cmake --build ${CMAKE_OUTPUT_DIR} -j4 --config Debug
+    cmake --build ${CMAKE_OUTPUT_DIR} -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 )) --config Debug
   fi
 }
 

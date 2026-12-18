@@ -21,7 +21,7 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-cmake --build . -j8 --config $buildMode --verbose
+cmake --build . -j $env:NUMBER_OF_PROCESSORS --config $buildMode --verbose
 if ($LASTEXITCODE -ne 0) {
     Write-Host "CMake build was unsuccessful. Exit code: $LASTEXITCODE."
     exit $LASTEXITCODE

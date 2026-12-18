@@ -146,7 +146,7 @@ cmake_build_demo() {
         -DUSE_XNNPACK_BACKEND="$XNNPACK" \
         -Bcmake-out/${DIR} \
         ${DIR}
-    cmake --build cmake-out/${DIR} -j9 --config "$CMAKE_BUILD_TYPE"
+    cmake --build cmake-out/${DIR} -j$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) + 1 )) --config "$CMAKE_BUILD_TYPE"
 
 }
 
