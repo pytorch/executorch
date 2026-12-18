@@ -18,6 +18,7 @@ fbcode_target(_kind = runtime.python_library,
 fbcode_target(_kind = runtime.python_library,
     name = "program",
     srcs = [
+        "_consume.py",
         "_program.py",
     ],
     deps = [
