@@ -103,6 +103,7 @@ class TestInstallDependencies(unittest.TestCase):
                     self.assertFalse(any("==" in arg for arg in local))
                     self.assertFalse(any("==" in arg for arg in examples))
 
+    @patch.dict(os.environ, {"CMAKE_ARGS": ""})
     def test_cuda_13_0_falls_back_to_cpu_with_a_warning(self):
         self.assertNotIn((13, 0), self.utils.SUPPORTED_CUDA_VERSIONS)
         nvcc = subprocess.CompletedProcess(
