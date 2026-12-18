@@ -1183,6 +1183,7 @@ class TestReinplacePass(unittest.TestCase):
             "gelu": lambda x: torch.neg(F.gelu(torch.exp(x))),
             "relu": lambda x: torch.neg(torch.relu(torch.exp(x))),
             "leaky_relu": lambda x: torch.neg(F.leaky_relu(torch.exp(x), 0.1)),
+            "elu": lambda x: torch.neg(F.elu(torch.exp(x), 0.5)),
             "hardtanh": lambda x: torch.neg(F.hardtanh(torch.exp(x))),
         }
         for name, fn in cases.items():
