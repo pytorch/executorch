@@ -118,7 +118,7 @@ def _cpu_ops(program) -> set:
 
 
 def _cast_targets(program) -> list:
-    """The scalar_type of every AsTypeNode in the program, in order."""
+    """The scalar_type of every AsTypeNode in the first MLX delegate, in order."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "model.pte"
         path.write_bytes(program.buffer)
