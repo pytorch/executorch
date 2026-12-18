@@ -46,6 +46,74 @@ def _quantize(model, inputs):
     return interpreter
 
 
+@pytest.mark.parametrize("bias", [False, True])
+def test_transform_folds_eval_batch_norm_with_shared_conv_weights(bias):
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(4, 4, 3, groups=4, bias=bias)
+            self.bn = torch.nn.BatchNorm2d(4, eps=0.03)
+            self.bn.running_mean.copy_(torch.tensor([-2.0, 1.0, 0.0, 3.0]))
+            self.bn.running_var.copy_(torch.tensor([0.5, 2.0, 4.0, 1.0]))
+
+        def forward(self, x):
+            return self.bn(self.conv(x)), self.conv(x + 1)
+
+    model = Model().eval()
+    inputs = (torch.randn(1, 4, 8, 8),)
+    expected = model(*inputs)
+    gm = torch.export.export(model, inputs).run_decompositions().module()
+    target = torch.ops.aten._native_batch_norm_legit_no_training.default
+    assert len(gm.graph.find_nodes(op="call_function", target=target)) == 1
+    gm = get_esp_fused_quant_quantizer().transform_for_annotation(gm)
+    assert not gm.graph.find_nodes(op="call_function", target=target)
+    torch.testing.assert_close(gm(*inputs), expected)
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_transform_keeps_batch_norm_for_shared_output_or_transposed_conv(transposed):
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            conv = torch.nn.ConvTranspose2d if transposed else torch.nn.Conv2d
+            self.conv = conv(2, 4, 3)
+            self.bn = torch.nn.BatchNorm2d(4)
+
+        def forward(self, x):
+            y = self.conv(x)
+            return self.bn(y) if transposed else (self.bn(y), y)
+
+    model = Model().eval()
+    inputs = (torch.randn(1, 2, 8, 8),)
+    gm = torch.export.export(model, inputs).run_decompositions().module()
+    gm = get_esp_fused_quant_quantizer().transform_for_annotation(gm)
+    target = torch.ops.aten._native_batch_norm_legit_no_training.default
+    assert len(gm.graph.find_nodes(op="call_function", target=target)) == 1
+    torch.testing.assert_close(gm(*inputs), model(*inputs))
+
+
+def test_transform_keeps_batch_norm_with_mutable_running_mean():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(2, 4, 3)
+            self.bn = torch.nn.BatchNorm2d(4)
+
+        def forward(self, x):
+            y = self.bn(self.conv(x))
+            self.bn.running_mean.add_(1)
+            return y
+
+    model = Model().eval()
+    inputs = (torch.randn(1, 2, 8, 8),)
+    gm = torch.export.export(copy.deepcopy(model), inputs).run_decompositions().module()
+    gm = get_esp_fused_quant_quantizer().transform_for_annotation(gm)
+    target = torch.ops.aten._native_batch_norm_legit_no_training.default
+    assert len(gm.graph.find_nodes(op="call_function", target=target)) == 1
+    for _ in range(2):
+        torch.testing.assert_close(gm(*inputs), model(*inputs))
+
+
 @pytest.mark.parametrize(
     "owner", [torch.ops.aten.constant_pad_nd.default, torch.ops.aten.relu.default]
 )
