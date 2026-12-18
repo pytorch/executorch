@@ -231,9 +231,16 @@ struct ServingRuntime::Impl {
     SessionPhase phase = SessionPhase::Opening;
     std::optional<batching::Session> session;
     std::uint64_t incarnation = 0;
+    std::uint64_t session_id = 0;
+    bool prompt_end_captured = false;
     RequestId active_request = 0;
     batching::PrefixIdentityPtr logical_history;
     bool dirty = false;
+  };
+
+  struct PromptEndMetadata {
+    std::uint64_t session_id = 0;
+    bool initial = false;
   };
 
   using Completion = std::function<void(LifecycleResult, bool)>;
@@ -264,17 +271,22 @@ struct ServingRuntime::Impl {
             config.max_tokens_per_request > 0 &&
             !(config.prefix_checkpoint_prompt_end == PromptEndCapture::Every &&
               uses_checkpoint_observer(config)) &&
+            !(config.prefix_prompt_end_retention != PromptEndRetention::All &&
+              (uses_checkpoint_observer(config) ||
+               config.prefix_cache_retention)) &&
             config.prefix_checkpoint_interval <=
                 static_cast<std::size_t>(
                     std::numeric_limits<batching::Position>::max()) &&
             ((!uses_checkpoint_observer(config) &&
-              config.prefix_checkpoint_prompt_end != PromptEndCapture::Every) ||
+              config.prefix_checkpoint_prompt_end != PromptEndCapture::Every &&
+              config.prefix_prompt_end_retention == PromptEndRetention::All) ||
              config.prefix_cache_capacity)),
         tokenizer_(tokenizer),
         model_preparer_(std::move(model_preparer)),
         prefix_cache_(
             config.prefix_cache_capacity,
-            config.prefix_cache_retention) {
+            config.prefix_cache_retention,
+            make_replacement_policy(config.prefix_prompt_end_retention)) {
     if (valid_config_) {
       runner_ =
           std::make_unique<batching::Runner>(executor, std::move(scheduler));
@@ -418,6 +430,8 @@ struct ServingRuntime::Impl {
       }
       it = sessions_.try_emplace(command.key).first;
       it->second.incarnation = next_incarnation_++;
+      it->second.session_id = next_session_id_++;
+      it->second.prompt_end_captured = false;
     } else {
       if (it == sessions_.end()) {
         return ServingError{
@@ -429,6 +443,8 @@ struct ServingRuntime::Impl {
       }
       it->second.active_request = 0;
       it->second.incarnation = next_incarnation_++;
+      it->second.session_id = next_session_id_++;
+      it->second.prompt_end_captured = false;
       retired_history = std::move(it->second.logical_history);
       it->second.dirty = false;
       retired = std::move(it->second.session);
@@ -1237,6 +1253,7 @@ struct ServingRuntime::Impl {
       }
       it = sessions_.try_emplace(key).first;
       it->second.incarnation = next_incarnation_++;
+      it->second.session_id = next_session_id_++;
     }
     it->second.active_request = request->id;
     request->completion.incarnation = it->second.incarnation;
@@ -1294,6 +1311,15 @@ struct ServingRuntime::Impl {
       it->second.phase = SessionPhase::Open;
     }
     auto& session = *it->second.session;
+    const std::uint64_t session_id = it->second.session_id;
+    const bool initial_prompt_end = !it->second.prompt_end_captured;
+    if ((opening ||
+         config_.prefix_checkpoint_prompt_end == PromptEndCapture::Every) &&
+        request->text && request->text->prompt &&
+        config_.prefix_cache_capacity != 0 &&
+        !uses_checkpoint_observer(config_)) {
+      it->second.prompt_end_captured = true;
+    }
     if (!request->text) {
       it->second.dirty = true;
     }
@@ -1393,8 +1419,13 @@ struct ServingRuntime::Impl {
 #if ET_HAS_EXCEPTIONS
         try {
 #endif
-          request->text->prefix_capture =
-              prefix_cache_.capture_identity(session, *request->text->prompt);
+          batching::CheckpointMetadata metadata;
+          if (config_.prefix_prompt_end_retention != PromptEndRetention::All) {
+            metadata = std::make_shared<PromptEndMetadata>(
+                PromptEndMetadata{session_id, initial_prompt_end});
+          }
+          request->text->prefix_capture = prefix_cache_.capture_identity(
+              session, *request->text->prompt, std::move(metadata));
           callback = request->text->prefix_capture->wrap(
               callback, [this, request] { enqueue_capture(request); });
 #if ET_HAS_EXCEPTIONS
@@ -1671,6 +1702,40 @@ struct ServingRuntime::Impl {
     return config.prefix_checkpoint_interval || config.prefix_checkpoint_policy;
   }
 
+  static batching::PrefixCache::ReplacementPolicy make_replacement_policy(
+      PromptEndRetention mode) {
+    if (mode == PromptEndRetention::All) {
+      return {};
+    }
+    const bool keep_initial = mode == PromptEndRetention::InitialAndNewest;
+    return [keep_initial](
+               const batching::PrefixCacheEntryView& incoming,
+               const batching::PrefixCacheEntries& entries)
+               -> std::optional<std::size_t> {
+      const auto* incoming_meta =
+          static_cast<const PromptEndMetadata*>(incoming.metadata.get());
+      if (!incoming_meta) {
+        return std::nullopt;
+      }
+      std::optional<std::size_t> oldest_any;
+      for (std::size_t i = entries.size(); i-- > 0;) {
+        const auto* entry_meta =
+            static_cast<const PromptEndMetadata*>(entries[i].metadata.get());
+        if (!entry_meta ||
+            entry_meta->session_id != incoming_meta->session_id) {
+          continue;
+        }
+        if (!oldest_any) {
+          oldest_any = i;
+        }
+        if (keep_initial && !entry_meta->initial) {
+          return i;
+        }
+      }
+      return keep_initial ? std::nullopt : oldest_any;
+    };
+  }
+
   static bool is_fence(const Command& command) {
     return command.operation == Operation::Close ||
         command.operation == Operation::Reset;
@@ -1907,6 +1972,7 @@ struct ServingRuntime::Impl {
   std::deque<Command> inbox_;
   std::unordered_map<SessionKey, Slot> sessions_;
   std::uint64_t next_incarnation_ = 1;
+  std::uint64_t next_session_id_ = 1;
   RequestId next_request_id_ = 1;
   std::unordered_map<RequestId, Request> requests_;
   Request retiring_;

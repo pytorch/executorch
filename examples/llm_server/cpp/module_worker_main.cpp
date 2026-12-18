@@ -43,6 +43,10 @@ DEFINE_string(
     prefix_checkpoint_prompt_end,
     "initial",
     "Prompt ends to capture, best effort: initial (requests that create a session) or every (every request)");
+DEFINE_string(
+    prefix_prompt_end_retention,
+    "all",
+    "Per-session prompt-end retention: all (global LRU), newest, or initial-and-newest");
 DEFINE_int32(max_session_tokens, 2048, "Maximum retained tokens per session");
 DEFINE_int32(max_decode_sequences, 2, "Decode slots in one packed forward");
 DEFINE_int32(
@@ -62,19 +66,39 @@ int main(int argc, char** argv) {
                  "--prefix_checkpoint_interval\n";
     return 1;
   }
+  namespace serving = executorch::extension::llm::serving;
+  serving::PromptEndRetention prompt_end_retention =
+      serving::PromptEndRetention::All;
+  if (FLAGS_prefix_prompt_end_retention == "newest") {
+    prompt_end_retention = serving::PromptEndRetention::Newest;
+  } else if (FLAGS_prefix_prompt_end_retention == "initial-and-newest") {
+    prompt_end_retention = serving::PromptEndRetention::InitialAndNewest;
+  } else if (FLAGS_prefix_prompt_end_retention != "all") {
+    std::cerr << "--prefix_prompt_end_retention must be all, newest, or "
+                 "initial-and-newest\n";
+    return 1;
+  }
+  const bool bounded_prompt_end_retention =
+      prompt_end_retention != serving::PromptEndRetention::All;
+  if (bounded_prompt_end_retention && FLAGS_prefix_checkpoint_interval) {
+    std::cerr << "--prefix_prompt_end_retention cannot be combined with "
+                 "--prefix_checkpoint_interval\n";
+    return 1;
+  }
   if (FLAGS_pte.empty() || FLAGS_tokenizer.empty() || FLAGS_max_sessions <= 0 ||
       FLAGS_max_session_tokens <= 0 || FLAGS_max_decode_sequences <= 0 ||
       FLAGS_max_inflight_requests <= 0 || FLAGS_prefix_cache_entries < 0 ||
       FLAGS_prefix_capture_slots < 0 || FLAGS_prefix_checkpoint_interval < 0 ||
-      ((FLAGS_prefix_checkpoint_interval > 0 || every_prompt_end) &&
+      ((FLAGS_prefix_checkpoint_interval > 0 || every_prompt_end ||
+        bounded_prompt_end_retention) &&
        FLAGS_prefix_cache_entries == 0)) {
     std::cerr
         << "--pte and --tokenizer are required; capacity limits must be positive"
            "; prefix-cache limits must be nonnegative; "
-           "--prefix_checkpoint_interval and --prefix_checkpoint_prompt_end=every require --prefix_cache_entries > 0\n";
+           "--prefix_checkpoint_interval, --prefix_checkpoint_prompt_end=every, "
+           "and --prefix_prompt_end_retention require --prefix_cache_entries > 0\n";
     return 1;
   }
-  namespace serving = executorch::extension::llm::serving;
   serving::ServingRuntimeConfig config;
   config.max_sessions = FLAGS_max_sessions;
   config.prefix_cache_capacity = FLAGS_prefix_cache_entries;
@@ -83,6 +107,7 @@ int main(int argc, char** argv) {
   config.prefix_checkpoint_prompt_end = every_prompt_end
       ? serving::PromptEndCapture::Every
       : serving::PromptEndCapture::Initial;
+  config.prefix_prompt_end_retention = prompt_end_retention;
   config.max_context_length = FLAGS_max_session_tokens;
   config.max_requests = FLAGS_max_inflight_requests;
   config.max_pending_operations = FLAGS_max_inflight_requests;

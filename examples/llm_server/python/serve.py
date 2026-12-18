@@ -45,7 +45,12 @@ def _parse_preflight_timeout(value):
 
 
 def _validate_limits(
-    parser, args, *, prefix_capture_slots=0, prefix_checkpoint_prompt_end="initial"
+    parser,
+    args,
+    *,
+    prefix_capture_slots=0,
+    prefix_checkpoint_prompt_end="initial",
+    prefix_prompt_end_retention="all",
 ) -> int:
     for flag, value, minimum in (
         ("--max-context", args.max_context, 1),
@@ -59,19 +64,26 @@ def _validate_limits(
         if not minimum <= value <= _MAX_INT32:
             parser.error(f"{flag} must be between {minimum} and {_MAX_INT32}")
     every_prompt_end = prefix_checkpoint_prompt_end == "every"
+    bounded_retention = prefix_prompt_end_retention != "all"
     if every_prompt_end and args.prefix_checkpoint_interval:
         parser.error(
             "--prefix-checkpoint-prompt-end every cannot be combined with "
             "--prefix-checkpoint-interval"
         )
-    if (
-        args.prefix_checkpoint_interval or every_prompt_end
-    ) and not args.prefix_cache_entries:
-        flag = (
-            "--prefix-checkpoint-prompt-end every"
-            if every_prompt_end
-            else "--prefix-checkpoint-interval"
+    if bounded_retention and args.prefix_checkpoint_interval:
+        parser.error(
+            f"--prefix-prompt-end-retention {prefix_prompt_end_retention} cannot "
+            "be combined with --prefix-checkpoint-interval"
         )
+    if (
+        args.prefix_checkpoint_interval or every_prompt_end or bounded_retention
+    ) and not args.prefix_cache_entries:
+        if every_prompt_end:
+            flag = "--prefix-checkpoint-prompt-end every"
+        elif bounded_retention:
+            flag = f"--prefix-prompt-end-retention {prefix_prompt_end_retention}"
+        else:
+            flag = "--prefix-checkpoint-interval"
         parser.error(f"{flag} requires --prefix-cache-entries > 0")
     # Mirrors ServingRuntimeConfig::resolved_prefix_captures for row validation.
     if prefix_capture_slots == 0:
@@ -129,6 +141,12 @@ def _parse_args(argv=None):
         help="Prompt ends to capture, best effort: initial (requests that create a session) or every (every request)",
     )
     parser.add_argument(
+        "--prefix-prompt-end-retention",
+        choices=("all", "newest", "initial-and-newest"),
+        default="all",
+        help="Per-session prompt-end retention: all (global LRU), newest, or initial-and-newest",
+    )
+    parser.add_argument(
         "--prefix-capture-slots",
         type=int,
         default=0,
@@ -158,6 +176,7 @@ def _parse_args(argv=None):
         args,
         prefix_capture_slots=args.prefix_capture_slots,
         prefix_checkpoint_prompt_end=args.prefix_checkpoint_prompt_end,
+        prefix_prompt_end_retention=args.prefix_prompt_end_retention,
     )
 
     args.worker_bin = os.path.expanduser(args.worker_bin)
@@ -238,6 +257,14 @@ def main(argv=None) -> None:
                 + (
                     ["--prefix_checkpoint_prompt_end", "every"]
                     if args.prefix_checkpoint_prompt_end == "every"
+                    else []
+                )
+                + (
+                    [
+                        "--prefix_prompt_end_retention",
+                        args.prefix_prompt_end_retention,
+                    ]
+                    if args.prefix_prompt_end_retention != "all"
                     else []
                 ),
                 stderr=stderr,

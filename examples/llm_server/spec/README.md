@@ -411,8 +411,13 @@ overlap. A positive value overrides automatic sizing; values above two add unuse
 row capacity in periodic mode. Disabled prefix caching reserves no capture rows.
 Capture is best effort. `--prefix_checkpoint_prompt_end=every` cannot be combined
 with a nonzero checkpoint interval or a custom checkpoint policy; invalid
-combinations are rejected. A C++ `prefix_checkpoint_policy` overrides the
-interval and prompt-end capture.
+combinations are rejected. `--prefix_prompt_end_retention` (`all`, `newest`, or
+`initial-and-newest`) bounds per-session prompt-end retention within the shared
+`--prefix_cache_entries` capacity without private caches; `newest` and
+`initial-and-newest` require nonzero cache capacity and cannot be combined with
+periodic checkpoints or custom retention. Retaining fewer historical prompt ends
+reduces reuse when returning to older turns. A C++ `prefix_checkpoint_policy`
+overrides the interval and prompt-end capture.
 Periodic/custom checkpoints share a serialized lane; a pending clone can skip
 another boundary. See the [batching-backed serving guide](batching.md) for what
 `every` reuses in practice and its MLX memory cost.
