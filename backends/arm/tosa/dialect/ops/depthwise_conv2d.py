@@ -19,6 +19,7 @@ from executorch.backends.arm.tosa.specification import (
 @register_tosa_op(
     "DEPTHWISE_CONV2D(Tensor input, Tensor weight, Tensor bias, SymInt[4] pad, int[2] stride, int[2] dilation, Scalar input_zp, Scalar weight_zp, *, bool local_bound=False, str acc_type) -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
+    constant_operands={"input_zp": "input", "weight_zp": "weight"},
 )
 def DEPTHWISE_CONV2D(
     x: torch.Tensor,
