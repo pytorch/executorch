@@ -10,7 +10,10 @@ from dataclasses import dataclass
 import pytest
 import torch
 from executorch.backends.espressif.scratch import get_scratch_queries
-from executorch.backends.espressif.test.models.utils import check_model_coverage
+from executorch.backends.espressif.test.models.utils import (
+    check_model_coverage,
+    TORCHAO_018,
+)
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.examples.models.mlperf_tiny.deep_autoencoder import DeepAutoEncoderModel
 from executorch.examples.models.mlperf_tiny.ds_cnn import DSCNNKWSModel
@@ -112,6 +115,36 @@ test_cases = {
         },
     ),
 }
+
+
+if TORCHAO_018:
+    test_cases["ds_cnn"].ops_after_transforms.update(
+        {
+            _ATEN._native_batch_norm_legit_no_training.default: 9,
+            _ATEN.permute_copy.default: 18,
+            _QD.quantize_per_tensor.default: 10,
+            _QD.dequantize_per_tensor.default: 10,
+            _ESP.quantized_lut_int8.default: 9,
+        }
+    )
+    test_cases["resnet8"].ops_after_transforms.update(
+        {
+            _ATEN._native_batch_norm_legit_no_training.default: 7,
+            _ATEN.permute_copy.default: 19,
+            _QD.quantize_per_tensor.default: 8,
+            _QD.dequantize_per_tensor.default: 8,
+            _ESP.quantized_lut_int8.default: 4,
+        }
+    )
+    test_cases["mobilenet_v1_025"].ops_after_transforms.update(
+        {
+            _ATEN._native_batch_norm_legit_no_training.default: 27,
+            _ATEN.permute_copy.default: 55,
+            _QD.quantize_per_tensor.default: 28,
+            _QD.dequantize_per_tensor.default: 28,
+            _ESP.quantized_lut_int8.default: 27,
+        }
+    )
 
 
 @pytest.fixture(params=test_cases)

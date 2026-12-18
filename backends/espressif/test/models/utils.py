@@ -6,11 +6,16 @@
 
 import json
 from collections import Counter
+from importlib.metadata import version
 
 from executorch.backends.espressif.lowering import get_operator_library_report
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.exir._serialize._program import deserialize_pte_binary
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
+
+
+# TorchAO 0.18 leaves batch norm unfused after decomposition to aten.convolution.
+TORCHAO_018 = version("torchao").partition("+")[0] == "0.18.0"
 
 
 def check_model_coverage(

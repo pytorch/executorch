@@ -38,6 +38,7 @@ if(EXECUTORCH_SELECT_OPS_MODEL)
 else()
   # Boundary operations and portable fallbacks for the ESP operator library.
   set(_default_ops
+      aten::_native_batch_norm_legit_no_training.out
       aten::_softmax.out
       aten::_to_copy.out
       aten::add.out

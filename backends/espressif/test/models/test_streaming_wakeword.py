@@ -8,6 +8,7 @@ import copy
 
 import pytest
 import torch
+from executorch.backends.espressif.test.models.utils import TORCHAO_018
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.examples.models.mlperf_tiny.streaming_wakeword import StreamingWakeWord
 from executorch.exir import ExecutorchBackendConfig
@@ -41,6 +42,17 @@ ops_after_transforms = {
     _QD.quantize_per_tensor.default: 4,
     _QD.dequantize_per_tensor.default: 4,
 }
+
+
+if TORCHAO_018:
+    ops_after_transforms.update(
+        {
+            _ATEN._native_batch_norm_legit_no_training.default: 4,
+            _QD.quantize_per_tensor.default: 8,
+            _QD.dequantize_per_tensor.default: 8,
+            _ESP.quantized_lut_int8.default: 4,
+        }
+    )
 
 
 class StreamingWakeWordWithState(torch.nn.Module):

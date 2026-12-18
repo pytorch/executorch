@@ -7,7 +7,10 @@
 import pytest
 import torch
 from executorch.backends.espressif.scratch import get_scratch_queries
-from executorch.backends.espressif.test.models.utils import check_model_coverage
+from executorch.backends.espressif.test.models.utils import (
+    check_model_coverage,
+    TORCHAO_018,
+)
 from executorch.backends.espressif.test.tester import EspTester
 from executorch.exir.dialects._ops import ops as exir_ops
 from torchvision import models
@@ -41,6 +44,21 @@ ops_after_transforms = {
     _QD.quantize_per_tensor.default: 1,
     _QD.dequantize_per_tensor.default: 1,
 }
+
+
+if TORCHAO_018:
+    ops_after_transforms.update(
+        {
+            _ATEN._native_batch_norm_legit_no_training.default: 34,
+            _ATEN.permute_copy.default: 78,
+            _QD.quantize_per_tensor.default: 44,
+            _QD.dequantize_per_tensor.default: 53,
+            _ESP.quantized_lut_int8.default: 33,
+            _ATEN.view_copy.default: 29,
+            _ATEN.mul.Tensor: 9,
+            _ESP.quantized_mul_broadcast_int8.default: 0,
+        }
+    )
 
 
 @pytest.fixture
