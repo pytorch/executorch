@@ -282,16 +282,19 @@ MLX and in-graph CUDA exports take 9. This runtime serves both. A runtime that
 accepts only the 9-input layout refuses an 8-input program at load, so it serves
 none of its requests, text-only requests included.
 
-CUDA off-graph Solo exports also assemble image prompts on the GPU, which
-shows as `forward_from_embeddings` taking device inputs: the runtime splices
-the vision encoder's rows and the text embeddings in device memory. CUDA
-off-graph DFlash exports and exports made with `--host-embeddings` take host
-inputs, and the runtime assembles those prompts on the host; it picks the path
-from the export. A runtime that takes the 8-input encoder but assembles prompts
-only on the host loads a device-input export, but fails every step that
-prefills an image prompt, together with the text requests batched into that
-step. It fully serves a `--host-embeddings` export, which does not help a
-runtime that accepts only the 9-input encoder.
+CUDA off-graph Solo and DFlash exports also assemble image prompts on the GPU,
+which shows as `forward_from_embeddings` taking device inputs: the runtime
+splices the vision encoder's rows and the text embeddings in device memory.
+Exports made with `--host-embeddings` take host inputs, and the runtime
+assembles those prompts on the host; it picks the path from the export. A
+runtime that takes the 8-input encoder but assembles every prompt on the host
+loads a device-input Solo or DFlash export, but fails every step that prefills
+an image prompt, together with the text requests batched into that step. A
+runtime that assembles Solo prompts on the device but DFlash prompts only on
+the host refuses to serve a device-input DFlash export with DFlash
+(`--dflash`), text-only requests included; without `--dflash` it serves the
+export's target as a Solo export. Both fully serve a `--host-embeddings`
+export, which does not help a runtime that accepts only the 9-input encoder.
 
 On CUDA, a TorchAO 8da4w or NVFP4 checkpoint can also be used with `--mmproj`:
 use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`

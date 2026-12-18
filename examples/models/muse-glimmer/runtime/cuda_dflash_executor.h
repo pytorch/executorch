@@ -19,17 +19,13 @@
 
 namespace executorch::extension::llm {
 
-class MuseGlimmerModelEmbeddings;
-
 // The preparation spec for prompts to `target`. When the program has
-// vision_encoder, also installs an image embedder on it; `embeddings` then
-// receives it, for adapters that build their own target steps.
+// vision_encoder, also installs an image embedder on it.
 runtime::Result<std::shared_ptr<const MuseGlimmerPreparationSpec>>
 make_cuda_preparation(
     ::executorch::backends::cuda::batching::CudaExecutor& target,
     const MuseGlimmerBackendConfig& config,
-    std::int32_t max_context,
-    std::shared_ptr<MuseGlimmerModelEmbeddings>* embeddings = nullptr);
+    std::int32_t max_context);
 
 // Exact packed-export metadata contract. Geometry tensors use the ordinary
 // get_n_caches/get_kv_heads/get_head_dims/get_windows names with get_draft_.
@@ -295,6 +291,9 @@ struct CudaDFlashStats {
   std::uint64_t hidden_rows_d2h = 0, hidden_bytes_d2h = 0;
   std::uint64_t hidden_rows_d2d = 0, hidden_bytes_d2d = 0;
   std::uint64_t hidden_rows_h2d = 0, hidden_bytes_h2d = 0;
+  // Rows of prepared target steps in batches that completed, assembled in
+  // device or host memory.
+  std::uint64_t embedded_rows_device = 0, embedded_rows_host = 0;
   std::uint64_t cycles = 0; // per-owner verification cycles
   std::uint64_t proposed = 0;
   std::uint64_t accepted = 0;
@@ -448,8 +447,6 @@ class MuseGlimmerCudaDFlashExecutor final : public batching::Executor {
   std::size_t row_bytes_;
   batching::SessionId next_session_ = 1;
   std::unordered_map<batching::SessionId, State> sessions_;
-  // Null for a text-only program.
-  std::shared_ptr<MuseGlimmerModelEmbeddings> embeddings_;
   CudaDFlashStats stats_;
   // Each public call runs after the previous one's device work (CallOrder), so
   // the buffers below may free memory in the order of the current stream.
