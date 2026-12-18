@@ -30,6 +30,7 @@ from typing import TypeGuard
 
 import torch
 from executorch.backends.arm._passes.arm_pass_utils import (
+    copy_helper_metadata,
     get_param_tensor,
     is_mutable_buffer,
     is_param_node,
@@ -39,10 +40,7 @@ from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import
     get_output_qparams,
 )
 from executorch.backends.arm._passes.quant_args import QuantArgs
-from executorch.backends.arm.common.source_handles import (
-    merge_source_handles,
-    SOURCE_HANDLES,
-)
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.backends.arm.constants import NHWC_INVERSE_ORDER, NHWC_ORDER
 from executorch.backends.arm.tosa.dialect.ops.custom import register_fake_tosa
 from executorch.backends.arm.vgf._passes.rewrite_grid_sampler_to_tosa_custom import (
@@ -608,7 +606,7 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
     _passes_required_after = set()
 
     def call(self, graph_module: GraphModule) -> PassResult:
-        """Fuse supported flow-offset grid samplers into VGF custom shaders."""
+        """Replace matched grid samplers and remove dead grid computations."""
         modified = False
         for node in list(graph_module.graph.nodes):
             if node.op != "call_function":
@@ -708,8 +706,7 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
                 exir_ops.edge.aten.permute_copy.default,
                 args=(custom_input, list(NHWC_ORDER)),
             )
-            nhwc_input.meta = dict(custom_input.meta)
-            nhwc_input.meta.pop(SOURCE_HANDLES, None)
+            nhwc_input.meta = copy_helper_metadata(custom_input)
             _set_fake_tensor_meta(
                 nhwc_input,
                 exir_ops.edge.aten.permute_copy.default(
@@ -740,16 +737,14 @@ class FuseGridSamplerFlowOffsetPass(RewriteGridSamplerToTosaCustomPass):
             getitem = graph.call_function(operator.getitem, args=(custom_node, 0))
             custom_output = torch.empty_like(nhwc_input.meta["val"])
             _set_fake_tensor_meta(custom_node, [custom_output])
-            getitem.meta = dict(node.meta)
-            getitem.meta.pop(SOURCE_HANDLES, None)
+            getitem.meta = copy_helper_metadata(node)
             _set_fake_tensor_meta(getitem, custom_output)
         with graph.inserting_after(getitem):
             output = graph.call_function(
                 exir_ops.edge.aten.permute_copy.default,
                 args=(getitem, list(NHWC_INVERSE_ORDER)),
             )
-            output.meta = dict(node.meta)
-            output.meta.pop(SOURCE_HANDLES, None)
+            output.meta = copy_helper_metadata(node)
             _set_fake_tensor_meta(
                 output,
                 exir_ops.edge.aten.permute_copy.default(

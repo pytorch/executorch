@@ -5,6 +5,7 @@
 
 
 import copy
+
 from typing import cast, ClassVar, Optional, Set, Type
 
 import torch
@@ -18,6 +19,7 @@ from executorch.backends.arm._passes.fuse_constant_ops_pass import (
     ComputeConstantOpsAOTPass,
 )
 from executorch.backends.arm._passes.insert_table_ops import InsertTableOpsPass
+
 from executorch.backends.arm._passes.quant_args import QuantArgs
 from executorch.backends.arm._passes.remove_noop_pass import RemoveNoopPass
 from executorch.backends.arm.common.annotation_meta import ArmAnnotationInfo
@@ -28,7 +30,9 @@ from executorch.backends.arm.common.source_handles import (
 from executorch.backends.arm.constants import DQ_OPS, Q_OPS
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.exir import ExportedProgram
+
 from executorch.exir.dialects._ops import ops as exir_ops
+
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
 
@@ -201,8 +205,9 @@ class FoldAndAnnotateQParamsPass(ArmPass):
         index: int,
         input_qparams: QuantArgs,
         nodes_to_remove: set[Node],
+        *,
+        folded_inputs: dict[Node, list[Node]],
         remove_qdq: bool = True,
-        folded_inputs: dict[Node, list[Node]] | None = None,
     ) -> None:
         node.meta["input_qparams"][index] = input_qparams
 
@@ -216,8 +221,6 @@ class FoldAndAnnotateQParamsPass(ArmPass):
             # A shared DQ can survive on a non-folded branch. Only transfer
             # its origins once all consumers have folded it.
             if SOURCE_HANDLES in dq.meta:
-                if folded_inputs is None:
-                    folded_inputs = {}
                 folded_inputs.setdefault(dq, []).append(node)
                 if not dq.users:
                     for consumer in folded_inputs.pop(dq):
@@ -230,13 +233,24 @@ class FoldAndAnnotateQParamsPass(ArmPass):
             node.all_input_nodes[index].meta[TosaSpecialDtype.meta_key()] = special
 
     def fold_and_annotate_arg(
-        self, graph_module: GraphModule, node: Node, arg_list: list[Node], i: int
+        self,
+        graph_module: GraphModule,
+        node: Node,
+        arg_list: list[Node],
+        i: int,
+        *,
+        folded_inputs: dict[Node, list[Node]],
     ) -> None:
         input_qparams, nodes_to_remove = self._extract_input_params(arg_list)
         if input_qparams is None:
             return
         self._annotate_input_params(
-            graph_module, node, i, input_qparams, nodes_to_remove
+            graph_module,
+            node,
+            i,
+            input_qparams,
+            nodes_to_remove,
+            folded_inputs=folded_inputs,
         )
 
     def _extract_arg_input_params(

@@ -67,12 +67,22 @@ to the originating Edge debug handles. These static identifiers are local to
 the compiled delegate and may differ from runtime profiling IDs.
 
 The zero-based sequence index distinguishes segments that reuse SPIR-V IDs.
-A graph ID identifies an operation result. Model Converter 0.11.0, pinned
-by the VGF extra, must copy the versioned TOSA location JSON into the
-`NonSemantic.Graph.DebugInfo.1` DebugOperation name. For an embedded SPIR-V
-compute shader, a debug-only OpString records the entry-point function ID.
-The mapping covers the dispatch as a whole. A fused operation may have
-several handles, and several operations can share a handle.
+A graph ID identifies an operation result. Model Converter must copy the
+versioned TOSA location JSON into the `NonSemantic.Graph.DebugInfo.1`
+DebugOperation name. For an embedded SPIR-V compute shader, a debug-only
+OpString records the entry-point function ID.
+
+The map uses existing Edge handles, including those inside delegated
+`cond` branches and `while_loop` bodies. A fused operation can represent
+multiple source operations. Several lowered operations can share a handle
+when they implement one Edge operation, including its layout conversions.
+For a custom grid sampler, the dispatch represents the operation. Its
+padding, layout and output extraction helpers carry no separate attribution.
+
+A shared operation that survives a rewrite keeps its own handle. An operation
+eliminated entirely, such as a no-op, a constant folded at export, or a
+slice that returns a partition input directly, may have no compiled operation
+to identify.
 
 Provenance is best effort. Compiler-generated helpers without known origins,
 external shaders and source-text shaders may have no entry. If tagging fails,

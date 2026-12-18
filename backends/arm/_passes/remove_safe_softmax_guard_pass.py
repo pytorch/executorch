@@ -10,6 +10,7 @@ from typing import Set, Type
 from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import get_first_fake_tensor
 from executorch.backends.arm._passes.decompose_softmax_pass import DecomposeSoftmaxPass
+from executorch.backends.arm.common.source_handles import merge_source_handles
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule, Node
@@ -49,24 +50,29 @@ class RemoveSafeSoftmaxGuardPass(ArmOpTargetedPass):
     target_ops = _where_ops
 
     def call(self, graph_module: GraphModule) -> PassResult:
-        removed = 0
+        matches: list[tuple[Node, tuple[Node, ...]]] = []
         for node in graph_module.graph.nodes:
-            softmax = self._match_safe_softmax_guard(node)
-            if softmax is None:
+            match = self._match_safe_softmax_guard(node)
+            if match is None:
                 continue
 
-            node.replace_all_uses_with(softmax)
-            removed += 1
+            matches.append(match)
+            node.replace_all_uses_with(match[0])
 
-        if removed:
+        if matches:
             graph_module.graph.eliminate_dead_code()
+            # Shared predicates can outlive the guard. Only claim dead nodes.
+            for softmax, guard in matches:
+                merge_source_handles(softmax, *(n for n in guard if not n.users))
             graph_module.recompile()
-            logger.info("Removed %d expanded SDPA safe-softmax guard(s).", removed)
+            logger.info("Removed %d expanded SDPA safe-softmax guard(s).", len(matches))
 
-        return PassResult(graph_module, removed > 0)
+        return PassResult(graph_module, bool(matches))
 
-    def _match_safe_softmax_guard(self, where: Node) -> Node | None:
-        """Return the softmax node when ``where`` matches the guard pattern."""
+    def _match_safe_softmax_guard(
+        self, where: Node
+    ) -> tuple[Node, tuple[Node, ...]] | None:
+        """Return the softmax and the matched guard operations."""
         branches = self._match_where_branches(where)
         if branches is None:
             return None
@@ -75,7 +81,7 @@ class RemoveSafeSoftmaxGuardPass(ArmOpTargetedPass):
         predicate = self._match_guard_predicate(pred)
         if predicate is None:
             return None
-        any_dim, eq = predicate
+        any_dim, logical_not, eq = predicate
 
         scores, neg_inf = eq.args
         if not isinstance(scores, Node):
@@ -89,7 +95,7 @@ class RemoveSafeSoftmaxGuardPass(ArmOpTargetedPass):
         if not self._same_dim(softmax, any_dim):
             return None
 
-        return softmax
+        return softmax, (where, zero_branch, pred, any_dim, logical_not, eq)
 
     def _match_where_branches(self, where: Node) -> tuple[Node, Node, Node] | None:
         """Match ``where(pred, zeros, softmax)`` guard output branches."""
@@ -115,7 +121,7 @@ class RemoveSafeSoftmaxGuardPass(ArmOpTargetedPass):
         return pred, zero_branch, softmax
 
     @staticmethod
-    def _match_guard_predicate(pred: Node) -> tuple[Node, Node] | None:
+    def _match_guard_predicate(pred: Node) -> tuple[Node, Node, Node] | None:
         """Match the predicate for rows containing only ``-inf`` values."""
         if not _is_call_function_target(pred, _logical_not_ops):
             return None
@@ -140,7 +146,7 @@ class RemoveSafeSoftmaxGuardPass(ArmOpTargetedPass):
         if not (isinstance(eq, Node) and _is_call_function_target(eq, _eq_ops)):
             return None
 
-        return any_dim, eq
+        return any_dim, logical_not, eq
 
     @staticmethod
     def _is_zero_full_like_of_softmax(full_like: Node, softmax: Node) -> bool:

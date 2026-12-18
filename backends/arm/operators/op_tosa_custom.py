@@ -167,7 +167,7 @@ class CustomVisitor(NodeVisitor):
         ):
             try:
                 impl_list = tag_shader_dispatch(impl_list, node.meta[SOURCE_HANDLES])
-            except (ImportError, ValueError) as exc:
+            except ValueError as exc:
                 logger.warning("Keeping untagged shader %s: %s", operator_name, exc)
 
         attr = ts.TosaSerializerAttribute()

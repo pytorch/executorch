@@ -6,6 +6,7 @@
 from typing import Tuple
 
 import executorch.backends.arm.tosa.dialect  # noqa: F401
+import pytest
 import torch
 from executorch.backends.arm._passes import FuseConsecutiveSlicesPass, RewriteSlicePass
 from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
@@ -112,3 +113,25 @@ def test_fuse_consecutive_slices_tosa_FP_pipeline() -> None:
     pipeline.pop_stage(-1)
 
     pipeline.run()
+
+
+@pytest.mark.parametrize("keep_first", [False, True])
+def test_shared_slice_source_handles(keep_first: bool) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.ones(8)
+    first = _slice(graph, x, [1], [6], (6,))
+    left = _slice(graph, first, [0], [2], (2,))
+    right = _slice(graph, first, [2], [3], (3,))
+    first.meta[SOURCE_HANDLES] = (1,)
+    left.meta[SOURCE_HANDLES] = (2,)
+    right.meta[SOURCE_HANDLES] = (3,)
+    graph.output((first, left, right) if keep_first else (left, right))
+    gm = torch.fx.GraphModule({}, graph)
+
+    with TosaLoweringContext(TOSA_FP_SPEC):
+        result = FuseConsecutiveSlicesPass().call(gm)
+    assert result.modified
+    assert [n.meta[SOURCE_HANDLES] for n in _slice_nodes(gm)] == (
+        [(1,), (2,), (3,)] if keep_first else [(1, 2), (1, 3)]
+    )

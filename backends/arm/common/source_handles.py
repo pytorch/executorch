@@ -10,6 +10,7 @@ from executorch.exir.debug_handle_utils import (
     SOURCE_HANDLES,
     UNSET_DEBUG_HANDLE,
 )
+from executorch.exir.graph_module import get_cond_while_submodules
 from torch.fx import GraphModule
 
 __all__ = [
@@ -21,7 +22,7 @@ __all__ = [
     "SOURCE_VERSION_KEY",
 ]
 
-# Model Converter 0.11.0 (the pinned SDK) must preserve the TOSA location
+# Model Converter must preserve the versioned TOSA location
 # JSON verbatim as the NonSemantic.Graph.DebugInfo.1 DebugOperation Name.
 SOURCE_VERSION_KEY = "executorch_edge_debug_handles_version"
 SOURCE_VERSION = 1
@@ -39,11 +40,15 @@ def annotate_partition(graph_module: GraphModule) -> bool:
         ):
             node.meta[SOURCE_HANDLES] = (handle,)
             seeded = True
+    # Match TOSABackend's recursive lowering, including while_loop bodies.
+    for _, submodule, _ in get_cond_while_submodules(graph_module):
+        if annotate_partition(submodule):
+            seeded = True
     return seeded
 
 
 def decode_source_handles(handles: object) -> tuple[int, ...]:
-    """Validate both graph location records and custom shader records."""
+    """Validate positive integer handles and return sorted unique origins."""
     if not isinstance(handles, list) or any(
         type(h) is not int or h <= UNSET_DEBUG_HANDLE for h in handles
     ):

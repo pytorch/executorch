@@ -397,3 +397,31 @@ def test_etrecord_conv_mul_source_handles(tmp_path):
     ]
     assert partition.backend_id == "VgfBackend"
     assert partition.delegate_debug_map[compiled[conv2d]] == expected
+
+
+@pytest.mark.parametrize("use_loop", [False, True])
+def test_annotate_partition_control_flow(use_loop: bool) -> None:
+    class ControlFlow(torch.nn.Module):
+        def forward(self, x):
+            if use_loop:
+                return torch.while_loop(lambda t: t < 3, lambda t: (t + 1,), (x,))[0]
+            return torch.cond(x > 0, lambda t: t + 1, lambda t: t - 1, (x,))
+
+    module = torch.export.export(ControlFlow(), (torch.tensor(1),)).graph_module
+    # Only nested operations have handles. Either body must enable decoding.
+    branches = [
+        child for child in module.children() if isinstance(child, torch.fx.GraphModule)
+    ]
+    assert len(branches) == 2
+    for handle, branch in enumerate(branches, 7):
+        for node in branch.graph.nodes:
+            if node.op == "call_function":
+                node.meta["debug_handle"] = handle
+    assert annotate_partition(module)
+    for handle, branch in enumerate(branches, 7):
+        origins = [
+            node.meta[SOURCE_HANDLES]
+            for node in branch.graph.nodes
+            if node.op == "call_function"
+        ]
+        assert origins and all(value == (handle,) for value in origins)

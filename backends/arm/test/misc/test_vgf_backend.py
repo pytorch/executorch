@@ -14,12 +14,14 @@ import executorch.backends.arm.tosa.dialect  # noqa: F401
 import pytest
 import torch
 import tosa_serializer as ts
+
 from executorch.backends.arm._passes import EnsureUniqueOutputNodesPass, RewriteConvPass
 from executorch.backends.arm._passes.arm_pass_manager import (
     _registered_pass_insertions,
     clear_registered_pass_insertions,
     PassInsertions,
 )
+
 from executorch.backends.arm.operator_support.tosa_supported_operators import (
     CheckResolvedTensorShapes,
 )
@@ -371,7 +373,13 @@ def test_provenance_failure_keeps_compiled_binary(monkeypatch, caplog, use_flag,
     reader.assert_called_once_with(b"vgf")
     assert result.processed_bytes == b"vgf"
     assert result.debug_handle_map is None
-    assert "VGF provenance" in caplog.text
+    if error is None:
+        assert "No VGF provenance for" in caplog.text
+        assert "Could not read VGF provenance" not in caplog.text
+    else:
+        assert "Could not read VGF provenance" in caplog.text
+        assert str(error) in caplog.text
+        assert "No VGF provenance for" not in caplog.text
 
 
 def test_compile_tosa_flatbuffer_does_not_emit_debug_info_by_default(
@@ -821,3 +829,34 @@ def test_vgf_dynamic_shape_support(target, args, dynamic) -> None:
 
     default_checker = CheckResolvedTensorShapes(WhyNoPartitionReporter())
     assert default_checker.is_node_supported({}, node) is (not dynamic)
+
+
+@pytest.mark.parametrize(
+    "enabled, has_handle", [(False, True), (True, False), (True, True)]
+)
+def test_provenance_reader_gating(monkeypatch, caplog, enabled, has_handle):
+    _set_up_fake_vgf_preprocess(monkeypatch)
+    program = _fake_exported_program_with_tosa_custom("com.arm.VulkanCustomShader")
+    if has_handle:
+        for node in program.graph_module.graph.nodes:
+            if node.op == "call_function":
+                node.meta["debug_handle"] = 11
+    monkeypatch.setattr(
+        vgf_backend.TOSABackend,
+        "_preprocess",
+        mock.Mock(return_value=PreprocessResult(processed_bytes=b"tosa")),
+    )
+    mapping = {"vgf/segment/0/spirv/7": (11,)}
+    reader = mock.Mock(return_value=mapping)
+    monkeypatch.setattr(vgf_backend, "read_vgf_debug_handle_map", reader)
+    result = vgf_backend.VgfBackend.preprocess(
+        program, VgfCompileSpec(emit_debug_info=enabled)._to_list()
+    )
+    assert result.processed_bytes == b"vgf"
+    assert "VGF provenance" not in caplog.text
+    if enabled and has_handle:
+        reader.assert_called_once_with(b"vgf")
+        assert result.debug_handle_map == mapping
+    else:
+        reader.assert_not_called()
+        assert result.debug_handle_map is None

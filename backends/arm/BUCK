@@ -58,6 +58,7 @@ fbcode_target(
         "fbsource//third-party/tosa_tools:serializer",
         "//caffe2:torch",
         "//executorch/exir:debug_handle_utils",
+        "//executorch/exir:graph_module",
         "//executorch/exir:lib",
     ],
 )
@@ -140,7 +141,6 @@ fbcode_target(
         "vgf/shaders/grid_sampler_sampler_int8_align_corners.spirv.b64",
     ],
     deps = [
-        "fbsource//third-party/pypi/ai-ml-sdk-vgf-library:ai-ml-sdk-vgf-library",
         ":arm_compile_spec",
         ":common",
         "//caffe2:torch",
