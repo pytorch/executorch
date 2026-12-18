@@ -238,6 +238,22 @@ add_dependencies(memory_manager_test generated_pte_files)
 set_property(TEST memory_manager_test PROPERTY ENVIRONMENT ${test_env})
 
 et_cxx_test(
+  method_tensor_data_validation_test
+  SOURCES
+  method_tensor_data_validation_test.cpp
+  EXTRA_LIBS
+  portable_ops_lib
+  portable_kernels
+  extension_data_loader
+  program_schema
+)
+target_include_directories(
+  method_tensor_data_validation_test
+  PRIVATE "${CMAKE_INSTALL_PREFIX}/schema/include"
+          "${EXECUTORCH_ROOT}/third-party/flatbuffers/include"
+)
+
+et_cxx_test(
   tensor_parser_test
   SOURCES
   tensor_parser_test.cpp

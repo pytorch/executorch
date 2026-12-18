@@ -199,6 +199,27 @@ def define_common_targets(is_fbcode = False):
             )
 
         runtime.cxx_test(
+            name = "method_tensor_data_validation_test",
+            srcs = [
+                "method_tensor_data_validation_test.cpp",
+            ],
+            deps = [
+                ":managed_memory_manager",
+                "//executorch/extension/data_loader:buffer_data_loader",
+                "//executorch/kernels/portable:generated_lib",
+                "//executorch/runtime/backend:interface",
+                "//executorch/runtime/core:core",
+                "//executorch/runtime/core/exec_aten:lib",
+                "//executorch/runtime/core/exec_aten/util:tensor_util",
+                "//executorch/runtime/executor:program",
+                "//executorch/runtime/kernel:kernel_runtime_context",
+                "//executorch/runtime/kernel:operator_registry",
+                "//executorch/runtime/platform:platform",
+                "//executorch/schema:program",
+            ],
+        )
+
+        runtime.cxx_test(
             name = "method_meta_test",
             srcs = [
                 "method_meta_test.cpp",
