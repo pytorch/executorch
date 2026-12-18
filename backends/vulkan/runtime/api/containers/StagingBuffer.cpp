@@ -194,6 +194,21 @@ void StagingBuffer::cast_half_to_float_and_copy_from(
       VK_WHOLE_SIZE);
 }
 
+void StagingBuffer::cast_float_to_half_and_copy_from(
+    const float* src,
+    const size_t numel) {
+  VK_CHECK_COND(numel <= this->numel());
+  uint16_t* dst = reinterpret_cast<uint16_t*>(data());
+  for (size_t i = 0; i < numel; ++i) {
+    dst[i] = float_to_half(src[i]);
+  }
+  vmaFlushAllocation(
+      vulkan_buffer_.vma_allocator(),
+      vulkan_buffer_.allocation(),
+      0u,
+      VK_WHOLE_SIZE);
+}
+
 void StagingBuffer::cast_float_to_half_and_copy_to(
     uint16_t* dst,
     const size_t numel) {
