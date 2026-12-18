@@ -61,10 +61,12 @@ def get_int32_bounds(
     unknown = (limits.min, limits.max)
     aten = exir_ops.edge.aten
 
+    def bounds(arg: object) -> tuple[int, int]:
+        # FX arguments can be unhashable, and @cache hashes them before the call.
+        return bounds_for_node(arg) if isinstance(arg, Node) else unknown
+
     @cache
-    def bounds(node: object) -> tuple[int, int]:
-        if not isinstance(node, Node):
-            return unknown
+    def bounds_for_node(node: Node) -> tuple[int, int]:
         value = node.meta.get("val")
         if not isinstance(value, torch.Tensor) or value.dtype != torch.int32:
             return unknown
