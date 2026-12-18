@@ -42,8 +42,13 @@ Tensor& masked_scatter_out(
       InvalidArgument,
       out);
 
-  int64_t idx = 0;
-  int64_t src_numel = src.numel();
+  // src is read in logical order, whatever its dim order.
+  const BroadcastIndexesShapeRange<
+      1,
+      /*support_noncontiguous_input_tensors=*/true>
+      src_range(src.sizes(), src);
+  auto src_it = src_range.begin();
+  const auto src_end = src_range.end();
   bool src_numel_check = true;
 
   static constexpr auto name = "masked_scatter.out";
@@ -60,11 +65,12 @@ Tensor& masked_scatter_out(
              /*support_noncontiguous_input_tensors=*/true>(
              out.sizes(), in, mask, out)) {
       if (mask_data[mask_index]) {
-        if (idx >= src_numel) {
+        if (src_it == src_end) {
           src_numel_check = false;
           out_data[out_index] = in_data[in_index];
         } else {
-          out_data[out_index] = src_data[idx++];
+          out_data[out_index] = src_data[(*src_it)[1]];
+          ++src_it;
         }
       } else {
         out_data[out_index] = in_data[in_index];
