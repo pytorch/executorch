@@ -2094,6 +2094,31 @@ model accuracy.</p>
 Vulkan backend, and FP16 outputs will be automatically be converted to FP32 as
 they are returned.</p>
 </section>
+<section id="skip-decode-activation-qparams">
+<h3><code class="docutils literal notranslate"><span class="pre">skip_decode_activation_qparams</span></code><a class="headerlink" href="#skip-decode-activation-qparams" title="Link to this heading">#</a></h3>
+<p>This option is <strong>off by default</strong>. To enable it for dynamically quantized int4
+linear layers, pass it in the partitioner’s compile options:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">partitioner</span> <span class="o">=</span> <span class="n">VulkanPartitioner</span><span class="p">(</span>
+    <span class="n">compile_options</span><span class="o">=</span><span class="p">{</span><span class="s2">"skip_decode_activation_qparams"</span><span class="p">:</span> <span class="kc">True</span><span class="p">}</span>
+<span class="p">)</span>
+</pre></div>
+</div>
+<p>The partitioner encodes the option as
+<code class="docutils literal notranslate"><span class="pre">CompileSpec(&quot;skip_decode_activation_qparams&quot;,</span> <span class="pre">b&quot;\x01&quot;)</span></code>. Callers that invoke
+<code class="docutils literal notranslate"><span class="pre">VulkanBackend.preprocess</span></code> directly can pass that compile spec themselves.
+Omitting it or using <code class="docutils literal notranslate"><span class="pre">b&quot;\x00&quot;</span></code> preserves normal activation-qparams computation.</p>
+<p>With the option enabled, preprocessing marks a qparams producer only when all
+live consumers are <code class="docutils literal notranslate"><span class="pre">et_vk.linear_dq8ca_q4gsw</span></code> using the same activation and the
+corresponding scale and zero-point outputs. Other uses, including graph outputs,
+prevent the optimization. The runtime skips the marked producer only for a
+2D <code class="docutils literal notranslate"><span class="pre">[1,</span> <span class="pre">K]</span></code> activation: cooperative GEMV reads the floating-point activation,
+not its qparams. Resizing to prefill <code class="docutils literal notranslate"><span class="pre">[M,</span> <span class="pre">K]</span></code> with <code class="docutils literal notranslate"><span class="pre">M</span> <span class="pre">&gt;</span> <span class="pre">1</span></code> restores qparams
+computation. A 3D <code class="docutils literal notranslate"><span class="pre">[1,</span> <span class="pre">1,</span> <span class="pre">K]</span></code> input retains normal qparams computation.</p>
+<p>This option can be combined with <code class="docutils literal notranslate"><span class="pre">skip_fusion_patterns</span></code> and does not change
+which fusion patterns are excluded. Programs exported with it contain
+<code class="docutils literal notranslate"><span class="pre">et_vk.choose_qparams_affine_for_linear</span></code> and require a runtime that registers
+that operator; older runtimes cannot load them.</p>
+</section>
 </section>
 </section>
 
@@ -2218,6 +2243,7 @@ they are returned.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#common-config-options">Common Config Options</a><ul class="visible nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#require-dynamic-shapes"><code class="docutils literal notranslate"><span class="pre">require_dynamic_shapes</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#force-fp16"><code class="docutils literal notranslate"><span class="pre">force_fp16</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#skip-decode-activation-qparams"><code class="docutils literal notranslate"><span class="pre">skip_decode_activation_qparams</span></code></a></li>
 </ul>
 </li>
 </ul>
@@ -2445,7 +2471,7 @@ they are returned.</p>
        "headline": "Partitioner API",
        "description": "PyTorch Documentation. Explore PyTorch, an open-source machine learning library that accelerates the path from research prototyping to production deployment.",
        "url": "/backends/vulkan/vulkan-partitioner.html",
-       "articleBody": "Partitioner API# VulkanPartitioner is a Python class that controls what operators in a model can or should be delegated to the Vulkan backend. It is the primary entrypoint to the Vulkan backend and is also used to configure the behaviour of the Vulkan backend. Usage# For most use-cases, constructing VulkanPartitioner() with no arguments is sufficient. In this case, the partitioner will lower as much of the model to the Vulkan backend as possible. etvk_program = to_edge_transform_and_lower( exported_program, partitioner=[VulkanPartitioner()], ).to_executorch() Common Config Options# Generally, the Vulkan backend is configured by passing a compile_options dictionary to VulkanPartitioner(), i.e. compile_options = { \"require_dynamic_shapes\": True, \"force_fp16\": True, } etvk_program = to_edge_transform_and_lower( exported_program, partitioner=[VulkanPartitioner(compile_options)], ).to_executorch() require_dynamic_shapes# If a model is expected to use dynamic shapes, then it is recommended to set the \"require_dynamic_shapes\" key in compile_options. Not all operators in Vulkan support dynamic shapes at the moment, although the majority do. This flag will prevent operators that don\u2019t support dynamic shapes from being lowered to Vulkan. force_fp16# This option causes the Vulkan backend to internally convert all FP32 tensors to FP16. This can improve inference latency and memory footprint at the cost of model accuracy. FP32 input tensors will be automatically converted to FP16 upon entering the Vulkan backend, and FP16 outputs will be automatically be converted to FP32 as they are returned.",
+       "articleBody": "Partitioner API# VulkanPartitioner is a Python class that controls what operators in a model can or should be delegated to the Vulkan backend. It is the primary entrypoint to the Vulkan backend and is also used to configure the behaviour of the Vulkan backend. Usage# For most use-cases, constructing VulkanPartitioner() with no arguments is sufficient. In this case, the partitioner will lower as much of the model to the Vulkan backend as possible. etvk_program = to_edge_transform_and_lower( exported_program, partitioner=[VulkanPartitioner()], ).to_executorch() Common Config Options# Generally, the Vulkan backend is configured by passing a compile_options dictionary to VulkanPartitioner(), i.e. compile_options = { \"require_dynamic_shapes\": True, \"force_fp16\": True, } etvk_program = to_edge_transform_and_lower( exported_program, partitioner=[VulkanPartitioner(compile_options)], ).to_executorch() require_dynamic_shapes# If a model is expected to use dynamic shapes, then it is recommended to set the \"require_dynamic_shapes\" key in compile_options. Not all operators in Vulkan support dynamic shapes at the moment, although the majority do. This flag will prevent operators that don\u2019t support dynamic shapes from being lowered to Vulkan. force_fp16# This option causes the Vulkan backend to internally convert all FP32 tensors to FP16. This can improve inference latency and memory footprint at the cost of model accuracy. FP32 input tensors will be automatically converted to FP16 upon entering the Vulkan backend, and FP16 outputs will be automatically be converted to FP32 as they are returned. skip_decode_activation_qparams# This option is off by default. To enable it for dynamically quantized int4 linear layers, pass it in the partitioner\u2019s compile options: partitioner = VulkanPartitioner( compile_options={\"skip_decode_activation_qparams\": True} ) The partitioner encodes the option as CompileSpec(\"skip_decode_activation_qparams\", b\"\\x01\"). Callers that invoke VulkanBackend.preprocess directly can pass that compile spec themselves. Omitting it or using b\"\\x00\" preserves normal activation-qparams computation. With the option enabled, preprocessing marks a qparams producer only when all live consumers are et_vk.linear_dq8ca_q4gsw using the same activation and the corresponding scale and zero-point outputs. Other uses, including graph outputs, prevent the optimization. The runtime skips the marked producer only for a 2D [1, K] activation: cooperative GEMV reads the floating-point activation, not its qparams. Resizing to prefill [M, K] with M \u003e 1 restores qparams computation. A 3D [1, 1, K] input retains normal qparams computation. This option can be combined with skip_fusion_patterns and does not change which fusion patterns are excluded. Programs exported with it contain et_vk.choose_qparams_affine_for_linear and require a runtime that registers that operator; older runtimes cannot load them.",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",
