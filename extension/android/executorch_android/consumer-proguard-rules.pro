@@ -42,3 +42,11 @@
 
 # Keep AsrCallback interface methods (invoked from native code).
 -keep interface org.pytorch.executorch.extension.asr.AsrCallback { *; }
+
+# fbjni 0.7.0 ships no consumer rules. Keep its small JNI runtime so R8 does
+# not remove classes and members registered or accessed from native code.
+-keep class com.facebook.jni.** { *; }
+
+# fbjni references this optional annotation, which Android consumers may not
+# include in their compile classpath.
+-dontwarn javax.annotation.Nullable

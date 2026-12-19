@@ -406,7 +406,7 @@ class ExecuTorchJni : public facebook::jni::HybridClass<ExecuTorchJni> {
 #else
     int thread_count = numThreads;
     if (thread_count == 0) {
-      // A backend-free desktop build reaches this before backend registration.
+      // No backend has initialized cpuinfo yet in this desktop build.
       if (cpuinfo_initialize()) {
         thread_count = cpuinfo_get_processors_count() / 2;
       } else {

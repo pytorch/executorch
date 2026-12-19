@@ -9,10 +9,10 @@
 # libraries, and the runtime classpath declared by the Gradle module.
 #
 # Prerequisites (run once, in order):
-#   extension/jvm/scripts/build_desktop_native.sh
-#   extension/jvm/scripts/package_desktop_natives.sh
+#   extension/jvm/scripts/build_desktop_native.sh [build-dir]
+#   extension/jvm/scripts/package_desktop_natives.sh [build-dir]
 #
-# Usage: extension/jvm/smoke/run_smoke.sh
+# Usage: extension/jvm/smoke/run_smoke.sh [build-dir]
 
 set -euo pipefail
 
@@ -20,9 +20,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 JVM_ROOT="${REPO_ROOT}/extension/jvm"
 JVM_MODULE="${JVM_ROOT}/executorch_jvm"
-BUILD_DIR="${REPO_ROOT}/cmake-out-desktop-jni"
+BUILD_DIR="${1:-${REPO_ROOT}/cmake-out-desktop-jni}"
 NATIVES_DIR="${BUILD_DIR}/natives-out"
-PTE="${SCRIPT_DIR}/resources/ModuleAdd.pte"
+PTE_DIR="${BUILD_DIR}/smoke-resources"
+PTE="${PTE_DIR}/ModuleAdd.pte"
+PYTHON_EXECUTABLE="${PYTHON_EXECUTABLE:-python3}"
 
 if [ -z "${JAVA_HOME:-}" ] && command -v /usr/libexec/java_home >/dev/null 2>&1; then
   JAVA_HOME="$(/usr/libexec/java_home)"
@@ -32,11 +34,17 @@ JAVAC="${JAVA_HOME:+$JAVA_HOME/bin/}javac"
 JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 JAR="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 
-[ -f "${PTE}" ] || { echo "ModuleAdd.pte not found at ${PTE}" >&2; exit 1; }
 [ -d "${NATIVES_DIR}/natives" ] || {
   echo "natives not staged at ${NATIVES_DIR}; run package_desktop_natives.sh first" >&2
   exit 1
 }
+
+# Generate the same ModuleAdd model used by the Android smoke tests instead of
+# checking a binary model into the repository.
+mkdir -p "${PTE_DIR}"
+(cd "${REPO_ROOT}" && "${PYTHON_EXECUTABLE}" -m test.models.export_program \
+  --modules ModuleAdd --outdir "${PTE_DIR}")
+[ -f "${PTE}" ] || { echo "ModuleAdd.pte was not generated at ${PTE}" >&2; exit 1; }
 
 # Build the real artifacts and export the dependencies a consumer would get.
 (cd "${JVM_ROOT}" && ./gradlew :executorch_jvm:jar :executorch_jvm:exportRuntimeClasspath -q)
@@ -54,33 +62,40 @@ LOG="${BUILD_DIR}/smoke-output.log"
 mkdir -p "${OUT}"
 "${JAVAC}" --release 17 -cp "${CP}" -d "${OUT}" "${SCRIPT_DIR}/DesktopSmoke.java"
 
-if [ "$(uname -s)" = "Darwin" ]; then
-  if ! (cd "${OUT}" && DYLD_PRINT_LIBRARIES=1 "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}" >"${LOG}" 2>&1); then
-    cat "${LOG}"
-    exit 1
-  fi
-
-  for library in libfbjni.dylib libexecutorch.dylib; do
-    if ! grep -E "executorch-jvm-[0-9]+-[^/]*/${library}" "${LOG}" >/dev/null; then
-      echo "ERROR: ${library} was not loaded from the staged artifact extraction directory" >&2
+case "$(uname -s)" in
+  Darwin)
+    if ! (cd "${OUT}" && DYLD_PRINT_LIBRARIES=1 "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}" >"${LOG}" 2>&1); then
       cat "${LOG}"
       exit 1
     fi
-  done
-  if grep -E 'cmake-out-desktop-jni.*lib(fbjni|executorch)\.dylib' "${LOG}" >/dev/null; then
-    echo "ERROR: a native library was loaded from the CMake build tree" >&2
+    LIBRARIES=(libfbjni.dylib libexecutorch.dylib)
+    ;;
+  Linux)
+    if ! (cd "${OUT}" && LD_DEBUG=files "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}" >"${LOG}" 2>&1); then
+      cat "${LOG}"
+      exit 1
+    fi
+    LIBRARIES=(libfbjni.so libexecutorch.so)
+    ;;
+  *)
+    echo "Unsupported smoke-test host: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+
+for library in "${LIBRARIES[@]}"; do
+  if ! grep -E "executorch-jvm-[0-9]+-[^/]*/${library}" "${LOG}" >/dev/null; then
+    echo "ERROR: ${library} was not loaded from the staged artifact extraction directory" >&2
     cat "${LOG}"
     exit 1
   fi
-else
-  if ! (cd "${OUT}" && "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}" >"${LOG}" 2>&1); then
-    cat "${LOG}"
-    exit 1
-  fi
+done
+if grep -F "${BUILD_DIR}" "${LOG}" | grep -E 'lib(fbjni|executorch)\.(dylib|so)' >/dev/null; then
+  echo "ERROR: a native library was loaded from the CMake build tree" >&2
+  cat "${LOG}"
+  exit 1
 fi
 
 grep '^SMOKE OK:' "${LOG}"
-if [ "$(uname -s)" = "Darwin" ]; then
-  echo "Native load proof:"
-  grep -E 'executorch-jvm-[0-9]+-[^/]*/lib(fbjni|executorch)\.dylib' "${LOG}"
-fi
+echo "Native load proof:"
+grep -E 'executorch-jvm-[0-9]+-[^/]*/lib(fbjni|executorch)\.(dylib|so)' "${LOG}"

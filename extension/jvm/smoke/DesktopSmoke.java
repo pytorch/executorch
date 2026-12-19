@@ -24,8 +24,6 @@ public final class DesktopSmoke {
   public static void main(String[] args) {
     try {
       run(args);
-      // fbjni's HybridData destructor thread is non-daemon by design.
-      System.exit(0);
     } catch (Throwable t) {
       t.printStackTrace();
       System.exit(1);

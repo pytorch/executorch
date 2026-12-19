@@ -12,8 +12,9 @@ referencing this directory as an additional source root:
 
 - **Android** (`extension/android/executorch_android`) adds
   `../../java/src/main/java` via `java.srcDirs`, so the shipping AAR embeds
-  the same classes it always has — no new transitive dependency, unchanged
-  bytecode target (Java 11), unchanged manifest.
+  the shared classes directly with no new transitive dependency, an unchanged
+  bytecode target (Java 11), and an unchanged manifest. Android-only facades
+  are compiled from the Android module.
 - **Desktop JVM** (`extension/jvm/executorch_jvm`) compiles the core sources
   into its own jar. LLM, training, and ASR sources are excluded until the
   desktop native build registers their JNI methods.
@@ -36,27 +37,31 @@ referencing this directory as an additional source root:
 3. **Native library loading.** The shared core call sites
    (`ExecuTorchRuntime` and `Module`) use the internal
    `org.pytorch.executorch.NativeLoaderFacade`. Each platform artifact
-   compiles exactly one implementation, following the same pattern as `Log`.
-   Android initializes soloader's `NativeLoader` with `SystemDelegate` when
-   needed. Desktop installs its delegate when needed, loads `fbjni` before
-   `executorch`, and requires no application setup for `Module.load`.
+   compiles exactly one implementation with the shape
+   `internal object NativeLoaderFacade { @JvmStatic fun loadExecuTorch() }`,
+   following the same pattern as `Log`. Android initializes soloader's
+   `NativeLoader` with `SystemDelegate` when needed and passes the constant
+   `"executorch"` directly to `NativeLoader.loadLibrary`. Desktop handles
+   application-owned delegates, loads `fbjni` before `executorch`, and requires
+   no application setup for `Module.load`.
    `TrainingModule` and `SGD` retain their existing Android loading path;
    `AsrModule` retains its direct `System.loadLibrary` call. These APIs are
    not included in the initial desktop jar.
 
 ## Adding a source here
 
-Files added to the directories already covered — the root package,
-`annotations/`, `training/`, and `extension/llm/` — are picked up
-automatically by both consumers: Gradle via `java.srcDirs` in
-`extension/android/executorch_android/build.gradle`, and Buck via the
-per-file `export_file` targets in `extension/java/BUCK` (one target per
-file, named by its path, referenced directly in the Android targets'
-`srcs`). The Buck globs are **not** recursive: a source added to any
-*new* subpackage must also be added to a glob in `extension/java/BUCK`
-and to the consuming target's `srcs` in `extension/android/BUCK`,
-otherwise it ships in the AAR but is silently left out of the internal
-Buck build.
+Android Gradle picks up files in the existing source directories through
+`java.srcDirs` in `extension/android/executorch_android/build.gradle`. The
+desktop jar uses an allowlist in `extension/jvm/executorch_jvm/build.gradle`:
+only files in the root package and `annotations/` are included. New shared
+subpackages stay out of desktop until their JNI registrations are available.
+
+Buck uses the per-file `export_file` targets in `extension/java/BUCK` (one
+target per file, named by its path, referenced directly in the Android targets'
+`srcs`). The Buck globs are **not** recursive: a source added to any *new*
+subpackage must also be added to a glob in `extension/java/BUCK` and to the
+consuming target's `srcs` in `extension/android/BUCK`, otherwise it ships in
+the AAR but is silently left out of the internal Buck build.
 
 Keep every file ktfmt-formatted. The Android module's Spotless cannot
 target this directory (Spotless requires all target files to live under

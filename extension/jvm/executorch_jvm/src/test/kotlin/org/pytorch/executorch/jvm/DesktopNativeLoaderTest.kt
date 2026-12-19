@@ -47,10 +47,11 @@ class DesktopNativeLoaderTest {
       osArch: String = "aarch64",
       resources: Map<String, ByteArray> = emptyMap(),
       dependencies: Map<String, List<String>> = emptyMap(),
+      root: Path = extractionRoot,
   ) =
       DesktopNativeLoader(
           resourceProvider = { path -> resources[path]?.inputStream() },
-          extractionRoot = extractionRoot,
+          extractionRoot = root,
           osName = osName,
           osArch = osArch,
           systemLoad = { loadedPaths.add(it) },
@@ -174,7 +175,6 @@ class DesktopNativeLoaderTest {
             ("Linux" to "aarch64") to "linux-aarch64",
             ("Mac OS X" to "x86_64") to "macos-x86_64",
             ("Mac OS X" to "aarch64") to "macos-aarch64",
-            ("Windows 11" to "amd64") to "windows-x86_64",
         )
     for ((platform, expected) in cases) {
       val (os, arch) = platform
@@ -201,14 +201,40 @@ class DesktopNativeLoaderTest {
   }
 
   @Test
-  fun `windows libraries use the dll naming convention`() {
-    val libBytes = byteArrayOf(42)
-    val resources =
-        mapOf(
-            "natives/windows-x86_64/executorch.dll" to libBytes,
-            "natives/windows-x86_64/executorch.dll.sha256" to sha256Hex(libBytes).toByteArray(),
+  fun `extraction IO failures use the documented exception`() {
+    val invalidRoot = Files.createFile(extractionRoot.resolve("not-a-directory"))
+    val e =
+        assertFailsWith<NativeLibraryLoadException> {
+          fakeLoader(resources = macArmResources(byteArrayOf(1)), root = invalidRoot)
+              .load("executorch")
+        }
+    assertTrue(e.message!!.contains(invalidRoot.toString()), e.message)
+  }
+
+  @Test
+  fun `extraction root creation wraps IO failures`() {
+    val invalidRoot = Files.createFile(extractionRoot.resolve("not-a-directory"))
+    val e =
+        assertFailsWith<NativeLibraryLoadException> {
+          DesktopNativeLoader.createExtractionRoot(invalidRoot.toString(), extractionRoot)
+        }
+    assertTrue(e.message!!.contains(invalidRoot.toString()), e.message)
+  }
+
+  @Test
+  fun `stale extraction directories are removed but live ones are kept`() {
+    val stale = Files.createDirectories(extractionRoot.resolve("executorch-jvm-999999999-stale"))
+    Files.writeString(stale.resolve("libstale.so"), "stale")
+    val live =
+        Files.createDirectories(
+            extractionRoot.resolve("executorch-jvm-${ProcessHandle.current().pid()}-live")
         )
-    fakeLoader(osName = "Windows 11", osArch = "amd64", resources = resources).load("executorch")
-    assertTrue(loadedPaths[0].endsWith("executorch.dll"), loadedPaths[0])
+
+    val created = DesktopNativeLoader.createExtractionRoot(null, extractionRoot)
+
+    assertTrue(!Files.exists(stale))
+    assertTrue(Files.isDirectory(live))
+    assertTrue(Files.isDirectory(created))
+    assertTrue(created.parent == extractionRoot)
   }
 }

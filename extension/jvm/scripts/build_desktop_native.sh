@@ -94,4 +94,4 @@ fi
   2>&1 | tee "${BUILD_DIR}.build.log"
 
 echo "==> Built:"
-find "${BUILD_DIR}" -maxdepth 3 \( -name 'libexecutorch.*' -o -name 'libfbjni.*' -o -name 'executorch.dll' -o -name 'fbjni.dll' \) -print
+find "${BUILD_DIR}" -maxdepth 3 \( -name 'libexecutorch.*' -o -name 'libfbjni.*' \) -print

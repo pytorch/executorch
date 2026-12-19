@@ -32,7 +32,6 @@ ARCH="$(uname -m)"
 case "${OS}" in
   Linux) OS_PART=linux ;;
   Darwin) OS_PART=macos ;;
-  MINGW*|MSYS*|CYGWIN*) OS_PART=windows ;;
   *) echo "Unsupported OS: ${OS}" >&2; exit 1 ;;
 esac
 case "${ARCH}" in
@@ -44,8 +43,7 @@ CLASSIFIER="${OS_PART}-${ARCH_PART}"
 
 case "${OS_PART}" in
   macos) LIBEXEC="libexecutorch.dylib"; LIBFBJNI="libfbjni.dylib" ;;
-  windows) LIBEXEC="executorch.dll"; LIBFBJNI="fbjni.dll" ;;
-  *) LIBEXEC="libexecutorch.so"; LIBFBJNI="libfbjni.so" ;;
+  linux) LIBEXEC="libexecutorch.so"; LIBFBJNI="libfbjni.so" ;;
 esac
 
 DEST="${OUT_DIR}/natives/${CLASSIFIER}"
@@ -68,7 +66,7 @@ copy_lib "${LIBEXEC}"
 copy_lib "${LIBFBJNI}"
 
 # On macOS make libexecutorch find libfbjni next to itself wherever the
-# loader extracted them (both live in the same per-process temp dir).
+# loader extracted them (both live in the same per-classloader temp dir).
 if [ "${OS_PART}" = "macos" ]; then
   FBJNI_ID="$(otool -D "${DEST}/${LIBFBJNI}" | tail -n1)"
   if [ "${FBJNI_ID}" != "@rpath/${LIBFBJNI}" ]; then

@@ -10,7 +10,8 @@ oncall("executorch")
 # names, ownership, and attributes (required_for_source_only_abi,
 # pure_kotlin, deps). Log.kt and NativeLoaderFacade.kt are the Android-backed
 # facades that the shared sources reference, so :executorch compiles one
-# implementation of each facade.
+# implementation of each facade. These are the two additional classes compared
+# with the target before the shared-source move.
 
 non_fbcode_target(_kind = fb_android_library,
     name = "executorch",
