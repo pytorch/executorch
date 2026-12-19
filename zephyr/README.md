@@ -1,41 +1,58 @@
-# Executorch
+# ExecuTorch on Zephyr
 
-**ExecuTorch** is PyTorch's unified solution for deploying AI models on-device—from smartphones to microcontrollers—built for privacy, performance, and portability. It powers Meta's on-device AI across **Instagram, WhatsApp, Quest 3, Ray-Ban Meta Smart Glasses**, and [more](https://docs.pytorch.org/executorch/main/success-stories.html).
+**ExecuTorch** is PyTorch's unified solution for deploying AI models on-device—from smartphones to microcontrollers—built for privacy, performance, and portability. It powers Meta's on-device AI across **Instagram, WhatsApp, Ray-Ban Meta Smart Glasses, Messenger**, and [more](https://docs.pytorch.org/executorch/main/success-stories.html).
 
-This folder adds ExecuTorch so it can be build and run in the Zephyr project as a external module. This includes an example under zephyr/samples/hello-executorch of running executor runners with Arm&reg; Ethos&trade;-U backend on a Corstone&trade; FVP, targeting the Zephyr RTOS.
+This directory integrates ExecuTorch as a Zephyr module. The
+[Hello ExecuTorch sample](samples/hello-executorch/README.md) runs ExecuTorch
+with the Arm Ethos-U backend on a simulated Corstone board. The
+[BundleIO sample](samples/bundleio/README.md) demonstrates repeatable model
+execution and output verification on Corstone-300 and Corstone-320 FVP, and
+on hardware such as the Ensemble E8 DevKit (DK-E8).
 
-# Requirements
+If you already have an ExecuTorch checkout and need a Zephyr workspace, see
+the [development workspace guide](DEVELOPMENT.md).
 
-Setup a venv (or conda)
-```
-mkdir <zephyr_build_root>
-cd <zephyr_build_root>
+## Set up a Zephyr workspace
+
+Install the [Zephyr host dependencies](https://docs.zephyrproject.org/latest/develop/getting_started/index.html),
+then create a workspace and activate a Python virtual environment.
+
+```sh
+mkdir zephyr-workspace
+cd zephyr-workspace
 python3 -m venv .zephyr_venv
-source .zephyr_venv/bin/activate
+. .zephyr_venv/bin/activate
 ```
 
-Install requirements
 <!-- RUN install_reqs -->
-```
-pip install west "cmake>=3.28,<4.0.0" pyelftools ninja jsonschema
+```sh
+python -m pip install west 'cmake>=3.28,<4' pyelftools ninja jsonschema
 ```
 
-Setup zephyr repo
+Initialize Zephyr.
+
 <!-- RUN west_init -->
-```
+```sh
 west init --manifest-rev v4.5.0
+west config manifest.project-filter -- '-.*,+zephyr,+executorch,+cmsis,+cmsis_6,+cmsis-nn,+hal_ethos_u'
 ```
 
-# Usage with Zephyr
+Select the projects needed for the Arm samples. If you use this workspace
+for other builds, add the listed projects to your existing filter.
 
-To pull in ExecuTorch as a Zephyr module, either add it as a West project in the west.yaml file or pull it in by adding a submanifest (e.g. zephyr/submanifests/executorch.yaml)
+## Add ExecuTorch to the workspace
 
-# Create executorch.yaml under zephyr/submanifests
+If you already have a checkout, you can [use it as an extra Zephyr
+module](DEVELOPMENT.md#use-an-existing-workspace). CI uses this option to
+build the revision under test. Skip the submanifest step and keep `ET` set
+to your checkout.
 
-There is an example executorch.yaml in this folder you can copy or just create a new file <zephyr_build_root>/zephyr/submanifests/executorch.yaml with the following content:
+Add ExecuTorch as a project in `west.yml` or use the supplied submanifest.
+For the submanifest, copy
+[`executorch.yaml`](executorch.yaml) into `zephyr/submanifests/`:
 
 <zephyr_build_root>/zephyr/submanifests/executorch.yaml
-```
+```yaml
 manifest:
   projects:
     - name: executorch
@@ -44,66 +61,64 @@ manifest:
       path: modules/lib/executorch
 ```
 
-## Run west config and update:
+From the workspace root, update the repositories and install the Zephyr
+Python dependencies:
 
-Add ExecuTorch and Ethos-U driver to Zephyr
-<!-- RUN west_config -->
-```
-west config manifest.project-filter -- -.*,+zephyr,+executorch,+cmsis,+cmsis_6,+cmsis-nn,+hal_ethos_u
+<!-- RUN west_update -->
+```sh
 west update
-```
-
-## Install Zephyr Python packages
-
-<!-- RUN west_packages_install -->
-```
 west packages pip --install
 ```
 
-## Install Zephyr SDK
+Install the Arm toolchain if the workspace does not already have it:
 
 <!-- RUN west_sdk_install -->
-```
+```sh
 west sdk install --gnu-toolchains arm-zephyr-eabi
 ```
 
-Or install Zephyr SDK according to Zephyr's guides for other targets.
+For other targets, follow the [Zephyr SDK setup guide](https://docs.zephyrproject.org/latest/develop/getting_started/index.html#install-the-zephyr-sdk).
 
-## Setup and install ExecuTorch
+For a west-managed checkout, set `ET` from the workspace root and initialize
+the checkout's submodules before building a sample:
 
-Setup ExecuTorch
-<!-- RUN install_executorch -->
-```
-cd modules/lib/executorch/
-git submodule sync
-git submodule update --init --recursive
-./install_executorch.sh
-cd ../../..
-```
-
-## Prepare Ethos-U tools like Vela compiler and Corstone 300/320 FVP
-
-This is needed to convert python models to PTE files for Ethos-Ux5 and also installs Corstone 300/320 FVP so you can run and test.
-
-Make sure to read and agree to the Corstone eula
-
-Install TOSA, vela and FVPs
-<!-- RUN install_arm_tools -->
-```
-modules/lib/executorch/examples/arm/setup.sh --i-agree-to-the-contained-eula
-. modules/lib/executorch/examples/arm/arm-scratch/setup_path.sh
+```sh
+export ET="$PWD/modules/lib/executorch"
+git -C "$ET" submodule update --init --recursive
 ```
 
 ## Model export
 
-Use an ExecuTorch Python environment with the selected backend's export tools.
-See the [source installation guide](../docs/source/using-executorch-building-from-source.md)
-and [Arm setup](../examples/arm/README.md) for ExecuTorch, Vela, and FVP.
+If you need to export a model, use an ExecuTorch Python environment with the
+selected backend's tools. To install ExecuTorch from source, see the
+[source installation guide](../docs/source/using-executorch-building-from-source.md).
+With `ET` set to the absolute path to your checkout and the environment active:
+
+<!-- RUN install_executorch -->
+```sh
+cd "${ET}"
+git submodule sync
+git submodule update --init --recursive
+./install_executorch.sh --editable
+```
+
+### Arm Ethos-U export and FVP tools
+
+Install the Arm tools to export Ethos-U models or run the Corstone samples
+on FVP. The setup script installs the TOSA tools, Vela, and the Corstone-300
+and Corstone-320 FVPs. See the [Arm setup guide](../examples/arm/README.md)
+for details and review the license terms before running it.
+
+<!-- RUN install_arm_tools -->
+```sh
+"${ET}/examples/arm/setup.sh" --i-agree-to-the-contained-eula
+. "${ET}/examples/arm/arm-scratch/setup_path.sh"
+```
 
 ## Alif Ensemble E8 workspace
 
-The `ensemble_e8_dk` board uses upstream Zephyr
-4.4.0, so it can share the workspace used for FVP. See the
+The Ensemble E8 DevKit uses upstream Zephyr and can share the workspace used
+for FVP. See the
 [BundleIO board instructions](samples/bundleio/README.md#board-preparation)
 for probe, boot configuration, and UART setup.
 

@@ -27,6 +27,10 @@ FLOW_TEST_CASE_TIMEOUTS = {
 }
 
 
+def pytest_addoption(parser, pluginmanager):
+    pluginmanager.import_plugin("executorch.backends.test.zephyr_bundleio")
+
+
 def pytest_collection_modifyitems(config, items):
     for item in items:
         callspec = getattr(item, "callspec", None)
@@ -53,9 +57,27 @@ def pytest_collection_modifyitems(config, items):
 
 
 def pytest_configure(config):
+    from executorch.backends.test import zephyr_bundleio
+
+    flows = all_flows()
+    runner = zephyr_bundleio.runner
+    if runner is not None:
+        # Backend integrations opt in by declaring a target on their flows.
+        flows = {
+            name: flow
+            for name, flow in flows.items()
+            if flow.zephyr_target
+            and runner.session.default_target(flow.zephyr_target) is not None
+        }
+        if not flows:
+            raise pytest.UsageError(
+                f"No test flow supports Zephyr BundleIO on {runner.session.board}."
+            )
+    config._test_flows = flows
+
     backends = set()
 
-    for flow in all_flows().values():
+    for flow in config._test_flows.values():
         config.addinivalue_line(
             "markers",
             f"flow_{flow.name}: mark a test as testing the {flow.name} flow",
@@ -117,19 +139,26 @@ class TestRunner:
                 )
 
 
-@pytest.fixture(
-    params=[
-        pytest.param(
-            f,
-            marks=[
-                getattr(pytest.mark, f"flow_{f.name}"),
-                getattr(pytest.mark, f"backend_{f.backend}"),
+def pytest_generate_tests(metafunc):
+    if "test_runner" in metafunc.fixturenames:
+        metafunc.parametrize(
+            "test_runner",
+            [
+                pytest.param(
+                    flow,
+                    marks=[
+                        getattr(pytest.mark, f"flow_{flow.name}"),
+                        getattr(pytest.mark, f"backend_{flow.backend}"),
+                    ],
+                )
+                for flow in metafunc.config._test_flows.values()
             ],
+            indirect=True,
+            ids=str,
         )
-        for f in all_flows().values()
-    ],
-    ids=str,
-)
+
+
+@pytest.fixture
 def test_runner(request):
     flow = request.param
     return TestRunner(flow, request.node.name, request.node.originalname)

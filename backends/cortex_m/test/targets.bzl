@@ -53,7 +53,7 @@ def define_common_targets(is_fbcode = False):
             srcs = ["tester.py"],
             deps = [
                 "//caffe2:torch",
-                "//executorch/backends/arm/test:arm_tester",
+                "//executorch/backends/arm/test:arm_tester_serialize",
                 "//executorch/backends/arm/test:common",
                 "//executorch/backends/cortex_m:edge_compile_config",
                 "//executorch/backends/cortex_m:target_config",
@@ -151,7 +151,22 @@ def define_common_targets(is_fbcode = False):
                 "//caffe2:torch",
                 "//executorch/backends/arm/test:common",
                 "//executorch/backends/cortex_m:target_config",
+                "//executorch/backends/test:zephyr_bundleio",
                 ":tester",
+                "fbsource//third-party/pypi/pytest:pytest",
+            ],
+        )
+
+        python_pytest(
+            name = "test_cortex_m_zephyr_bundleio",
+            srcs = ["test_cortex_m_zephyr_bundleio.py"],
+            compile = "with-source",
+            typing = False,
+            deps = [
+                ":tester",
+                "//executorch/backends/arm/test:arm_tester_serialize",
+                "//executorch/backends/cortex_m:target_config",
+                "//executorch/backends/test:zephyr_bundleio",
                 "fbsource//third-party/pypi/pytest:pytest",
             ],
         )

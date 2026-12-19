@@ -28,12 +28,16 @@ from .arm_quantizer_utils import is_annotated  # noqa
 
 logger = logging.getLogger(__name__)
 
-# Load quantized ops library.
+# Export registration must not depend on the optional host runtime.
 try:
-    import executorch.extension.pybindings.portable_lib
     import executorch.kernels.quantized  # noqa
-except:
+except Exception:
     logger.warning(
-        "Failed to load portable_lib and quantized_aot_lib. To run quantized kernels AOT, either build "
+        "Failed to load quantized_aot_lib. To run quantized kernels AOT, either build "
         "Executorch with pybindings, or load your own custom built op library using torch.ops.load_library."
     )
+
+try:
+    import executorch.extension.pybindings.portable_lib  # noqa: F401
+except Exception:
+    logger.debug("Failed to load optional portable_lib host runtime.")
