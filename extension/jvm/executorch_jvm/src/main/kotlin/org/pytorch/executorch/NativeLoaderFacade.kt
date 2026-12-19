@@ -42,7 +42,7 @@ internal class DesktopNativeLoaderFacade(
     private val loader: DesktopNativeLoader,
     private val isNativeLoaderInitialized: () -> Boolean,
     private val initializeNativeLoader: (NativeLoaderDelegate) -> Unit,
-    private val nativeLoaderLoad: (String) -> Boolean,
+    private val nativeLoaderLoad: () -> Unit,
     private val initializeDestructorThread: () -> Unit,
 ) {
   private val delegate = DesktopNativeLoaderDelegate(loader)
@@ -53,25 +53,33 @@ internal class DesktopNativeLoaderFacade(
     if (!nativeLoaderPrepared) {
       initializeDestructorThread()
       if (isNativeLoaderInitialized()) {
-        // NativeLoader returns false when an earlier call already loaded the library.
-        try {
-          nativeLoaderLoad("fbjni")
-        } catch (e: UnsatisfiedLinkError) {
-          throw existingLoaderConflict(e)
-        }
-        loader.markLoaded("fbjni")
+        loadFbjniThroughNativeLoader()
       } else {
-        initializeNativeLoader(delegate)
+        try {
+          initializeNativeLoader(delegate)
+        } catch (e: IllegalStateException) {
+          if (!isNativeLoaderInitialized()) throw e
+          loadFbjniThroughNativeLoader()
+        }
       }
       nativeLoaderPrepared = true
     }
     loader.load("executorch")
   }
 
+  private fun loadFbjniThroughNativeLoader() {
+    try {
+      nativeLoaderLoad()
+    } catch (e: UnsatisfiedLinkError) {
+      throw existingLoaderConflict(e)
+    }
+    loader.markLoaded("fbjni")
+  }
+
   private fun existingLoaderConflict(cause: Throwable? = null) =
       NativeLibraryLoadException(
           "NativeLoader was initialized before ExecuTorch, but its delegate could not load" +
-              " 'fbjni'. Configure that delegate to route 'fbjni' and 'executorch' to" +
+              " 'fbjni'. Configure that delegate to route 'fbjni' to" +
               " DesktopNativeLoader.loadLibrary(), or initialize ExecuTorch before other" +
               " NativeLoader users.",
           cause,
@@ -92,13 +100,17 @@ internal fun initializeFbjniDestructorThread() {
           "executorch-jvm-fbjni-init",
       )
   thread.isDaemon = true
-  try {
-    thread.start()
-    thread.join()
-  } catch (e: InterruptedException) {
-    Thread.currentThread().interrupt()
-    throw NativeLibraryLoadException("Interrupted while initializing fbjni", e)
+  var interrupted = false
+  thread.start()
+  while (true) {
+    try {
+      thread.join()
+      break
+    } catch (_: InterruptedException) {
+      interrupted = true
+    }
   }
+  if (interrupted) Thread.currentThread().interrupt()
   failure.get()?.let {
     throw NativeLibraryLoadException("Failed to initialize fbjni's destructor thread", it)
   }
@@ -111,7 +123,7 @@ internal object NativeLoaderFacade {
           loader = DesktopNativeLoader.get(),
           isNativeLoaderInitialized = { NativeLoader.isInitialized() },
           initializeNativeLoader = { NativeLoader.init(it) },
-          nativeLoaderLoad = { NativeLoader.loadLibrary(it) },
+          nativeLoaderLoad = { NativeLoader.loadLibrary("fbjni") },
           initializeDestructorThread = ::initializeFbjniDestructorThread,
       )
 

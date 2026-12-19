@@ -59,8 +59,8 @@ add_library(
 
 # The shared sources load "executorch" (see ExecuTorchRuntime.kt / Module.kt),
 # so the desktop library keeps the same base name as the Android one. Do not
-# embed absolute build-tree RPATHs. The packaged smoke test verifies sibling
-# lookup after both libraries are extracted into the same directory.
+# embed absolute build-tree RPATHs. Packaging checks the install RPATH
+# statically, and the packaged smoke test verifies loading from staged artifacts.
 set_target_properties(
   executorch_jni PROPERTIES OUTPUT_NAME executorch BUILD_WITH_INSTALL_RPATH ON
 )

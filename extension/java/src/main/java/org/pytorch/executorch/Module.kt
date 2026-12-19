@@ -249,10 +249,6 @@ private constructor(
   }
 
   companion object {
-    init {
-      NativeLoaderFacade.loadExecuTorch()
-    }
-
     /** Load mode for the module. Load the whole file as a buffer. */
     const val LOAD_MODE_FILE = 0
 
@@ -277,6 +273,7 @@ private constructor(
     @JvmStatic
     @JvmOverloads
     fun load(modelPath: String?, loadMode: Int = LOAD_MODE_FILE, numThreads: Int = 0): Module {
+      NativeLoaderFacade.loadExecuTorch()
       ExecuTorchRuntime.validateFilePath(modelPath, "model path")
       return Module(modelPath!!, loadMode, numThreads, null)
     }
@@ -302,6 +299,7 @@ private constructor(
         loadMode: Int = LOAD_MODE_FILE,
         numThreads: Int = 0,
     ): Module {
+      NativeLoaderFacade.loadExecuTorch()
       ExecuTorchRuntime.validateFilePath(modelPath, "model path")
       // Non-null already guaranteed by validateFilePath above.
       return Module(checkNotNull(modelPath), loadMode, numThreads, options)

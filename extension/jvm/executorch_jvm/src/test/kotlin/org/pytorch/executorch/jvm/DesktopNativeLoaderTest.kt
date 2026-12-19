@@ -74,10 +74,9 @@ class DesktopNativeLoaderTest {
 
     assertEquals(1, loadedPaths.size)
     val loadedPath = Path.of(loadedPaths[0])
-    assertTrue(Files.exists(loadedPath))
+    assertTrue(!Files.exists(loadedPath))
     assertTrue(loadedPath.startsWith(extractionRoot))
     assertEquals("libexecutorch.dylib", loadedPath.fileName.toString())
-    assertTrue(libBytes.contentEquals(Files.readAllBytes(loadedPath)))
   }
 
   @Test
@@ -219,39 +218,5 @@ class DesktopNativeLoaderTest {
           DesktopNativeLoader.createExtractionRoot(invalidRoot.toString(), extractionRoot)
         }
     assertTrue(e.message!!.contains(invalidRoot.toString()), e.message)
-  }
-
-  @Test
-  fun `unreadable stale directory does not block fresh extraction`() {
-    val stale = Files.createDirectories(extractionRoot.resolve("executorch-jvm-999999999-stale"))
-    Files.writeString(stale.resolve("libstale.so"), "stale")
-    val permissions = Files.getPosixFilePermissions(stale)
-    Files.setPosixFilePermissions(stale, emptySet())
-
-    try {
-      val created = DesktopNativeLoader.createExtractionRoot(null, extractionRoot)
-
-      assertTrue(Files.isDirectory(created))
-      assertTrue(created.parent == extractionRoot)
-    } finally {
-      Files.setPosixFilePermissions(stale, permissions)
-    }
-  }
-
-  @Test
-  fun `stale extraction directories are removed but live ones are kept`() {
-    val stale = Files.createDirectories(extractionRoot.resolve("executorch-jvm-999999999-stale"))
-    Files.writeString(stale.resolve("libstale.so"), "stale")
-    val live =
-        Files.createDirectories(
-            extractionRoot.resolve("executorch-jvm-${ProcessHandle.current().pid()}-live")
-        )
-
-    val created = DesktopNativeLoader.createExtractionRoot(null, extractionRoot)
-
-    assertTrue(!Files.exists(stale))
-    assertTrue(Files.isDirectory(live))
-    assertTrue(Files.isDirectory(created))
-    assertTrue(created.parent == extractionRoot)
   }
 }

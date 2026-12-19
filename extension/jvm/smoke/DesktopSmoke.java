@@ -6,7 +6,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
 import org.pytorch.executorch.EValue;
+import org.pytorch.executorch.ExecuTorchRuntime;
 import org.pytorch.executorch.Module;
 import org.pytorch.executorch.Tensor;
 
@@ -30,12 +33,13 @@ public final class DesktopSmoke {
     }
   }
 
-  private static void run(String[] args) {
+  private static void run(String[] args) throws Exception {
     if (args.length != 1) {
       System.err.println("usage: DesktopSmoke <path-to-ModuleAdd.pte>");
       System.exit(2);
     }
 
+    verifyConcurrentFirstUse(args[0]);
     Module module = Module.load(args[0]);
     try {
       Tensor x = Tensor.fromBlob(new float[] {1f, 2f, 3f, 4f}, new long[] {2, 2});
@@ -59,5 +63,55 @@ public final class DesktopSmoke {
     } finally {
       module.destroy();
     }
+  }
+
+  private static void verifyConcurrentFirstUse(String modelPath) throws Exception {
+    CyclicBarrier barrier = new CyclicBarrier(2);
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    Thread moduleThread =
+        new Thread(
+            () -> {
+              try {
+                barrier.await();
+                Module module = Module.load(modelPath);
+                module.destroy();
+              } catch (Throwable t) {
+                failure.compareAndSet(null, t);
+              }
+            },
+            "executorch-module-first-use");
+    Thread runtimeThread =
+        new Thread(
+            () -> {
+              try {
+                barrier.await();
+                ExecuTorchRuntime.getRegisteredBackends();
+              } catch (Throwable t) {
+                failure.compareAndSet(null, t);
+              }
+            },
+            "executorch-runtime-first-use");
+
+    moduleThread.start();
+    runtimeThread.start();
+    moduleThread.join(30_000);
+    runtimeThread.join(30_000);
+    if (moduleThread.isAlive() || runtimeThread.isAlive()) {
+      Thread.getAllStackTraces()
+          .forEach(
+              (thread, frames) -> {
+                if (thread.getName().startsWith("executorch-")) {
+                  System.err.println(thread.getName() + " is " + thread.getState());
+                  for (StackTraceElement frame : frames) {
+                    System.err.println("  at " + frame);
+                  }
+                }
+              });
+      throw new AssertionError("concurrent Module/ExecuTorchRuntime first use deadlocked");
+    }
+    if (failure.get() != null) {
+      throw new AssertionError("concurrent first use failed", failure.get());
+    }
+    System.out.println("SMOKE OK: concurrent Module/ExecuTorchRuntime first use");
   }
 }

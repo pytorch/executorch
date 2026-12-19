@@ -32,9 +32,10 @@ class NativeLibraryLoadException(message: String, cause: Throwable? = null) :
  * Native binaries are packaged in per-platform classifier jars under `natives/<classifier>/`, each
  * accompanied by a `<library>.sha256` sidecar. [load] extracts the requested library into a
  * per-classloader temporary directory, verifies its SHA-256 against the sidecar, atomically moves
- * it into place, and loads it by absolute path. Extraction per library (rather than per jar) keeps
- * this usable for optional per-backend native artifacts later. Set `executorch.jvm.extractionRoot`
- * to choose the parent directory for the extraction directory.
+ * it into place, and loads it by absolute path. On the supported POSIX platforms, each extracted
+ * file is unlinked immediately after loading; `deleteOnExit` remains as a fallback. Extraction per
+ * library (rather than per jar) keeps this usable for optional per-backend native artifacts later.
+ * Set `executorch.jvm.extractionRoot` to choose the parent directory for the extraction directory.
  *
  * This is the desktop counterpart of the Android loading path (soloader); see
  * extension/java/README.md rule 3.
@@ -132,6 +133,13 @@ internal constructor(
             e,
         )
       }
+      try {
+        Files.deleteIfExists(target)
+      } catch (_: IOException) {
+        // deleteOnExit remains as a fallback. POSIX keeps the loaded image mapped.
+      } catch (_: SecurityException) {
+        // deleteOnExit remains as a fallback. POSIX keeps the loaded image mapped.
+      }
       loaded.add(libName)
     }
   }
@@ -207,7 +215,14 @@ internal constructor(
     /** Loader instance scoped to this classloader. */
     @JvmStatic internal fun get(): DesktopNativeLoader = instance
 
-    /** Loads [libName] using this classloader's instance. See [DesktopNativeLoader.load]. */
+    /**
+     * Loads [libName] and its dependencies from the current platform's native artifact. This method
+     * is thread-safe and idempotent. Extracted libraries are unlinked after loading on the
+     * supported POSIX platforms, with `deleteOnExit` as a fallback.
+     *
+     * @throws NativeLibraryLoadException if the platform is unsupported, the artifact or its
+     *   checksum is missing, extraction or verification fails, or the library cannot be loaded.
+     */
     @JvmStatic fun loadLibrary(libName: String) = instance.load(libName)
 
     @JvmStatic
@@ -219,11 +234,6 @@ internal constructor(
       val prefix = "executorch-jvm-${ProcessHandle.current().pid()}-"
       try {
         Files.createDirectories(parent)
-        try {
-          removeStaleExtractionDirectories(parent)
-        } catch (_: Exception) {
-          // Stale cleanup must not prevent this classloader from creating a fresh directory.
-        }
         val dir = Files.createTempDirectory(parent, prefix)
         dir.toFile().deleteOnExit()
         return dir
@@ -232,24 +242,6 @@ internal constructor(
             "Failed to create the native extraction directory under $parent: ${e.message}",
             e,
         )
-      }
-    }
-
-    private fun removeStaleExtractionDirectories(parent: Path) {
-      Files.list(parent).use { paths ->
-        paths.forEach { path ->
-          val match = Regex("^executorch-jvm-(\\d+)-").find(path.fileName.toString())
-          val pid = match?.groupValues?.get(1)?.toLongOrNull()
-          if (
-              pid != null &&
-                  Files.isDirectory(path) &&
-                  ProcessHandle.of(pid).map { !it.isAlive }.orElse(true)
-          ) {
-            Files.walk(path).use { contents ->
-              contents.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists)
-            }
-          }
-        }
       }
     }
   }

@@ -63,13 +63,13 @@ class NativeLoaderFacadeTest {
 
   private fun facade(
       loader: DesktopNativeLoader,
-      initialized: Boolean,
+      initialized: () -> Boolean,
       initialize: (NativeLoaderDelegate) -> Unit,
-      nativeLoad: (String) -> Boolean,
+      nativeLoad: () -> Unit,
   ) =
       DesktopNativeLoaderFacade(
           loader = loader,
-          isNativeLoaderInitialized = { initialized },
+          isNativeLoaderInitialized = initialized,
           initializeNativeLoader = initialize,
           nativeLoaderLoad = nativeLoad,
           initializeDestructorThread = {},
@@ -81,7 +81,7 @@ class NativeLoaderFacadeTest {
     val facade =
         facade(
             loader = fakeLoader(),
-            initialized = false,
+            initialized = { false },
             initialize = { installed = it },
             nativeLoad = { error("The existing delegate must not be used") },
         )
@@ -95,17 +95,36 @@ class NativeLoaderFacadeTest {
   }
 
   @Test
+  fun `concurrent NativeLoader initialization uses the winning delegate`() {
+    var initialized = false
+    val nativeLoads = mutableListOf<String>()
+    val facade =
+        facade(
+            loader = fakeLoader(),
+            initialized = { initialized },
+            initialize = {
+              initialized = true
+              throw IllegalStateException("Cannot re-initialize NativeLoader")
+            },
+            nativeLoad = { nativeLoads.add("fbjni") },
+        )
+
+    facade.loadExecuTorch()
+
+    assertEquals(listOf("fbjni"), nativeLoads)
+    assertEquals(1, loadedPaths.size)
+    assertTrue(loadedPaths[0].endsWith("libexecutorch.dylib"))
+  }
+
+  @Test
   fun `existing NativeLoader loads fbjni without loading a second copy`() {
     val nativeLoads = mutableListOf<String>()
     val facade =
         facade(
             loader = fakeLoader(),
-            initialized = true,
+            initialized = { true },
             initialize = { error("NativeLoader must not be initialized again") },
-            nativeLoad = {
-              nativeLoads.add(it)
-              true
-            },
+            nativeLoad = { nativeLoads.add("fbjni") },
         )
 
     facade.loadExecuTorch()
@@ -121,12 +140,9 @@ class NativeLoaderFacadeTest {
     val facade =
         facade(
             loader = fakeLoader(),
-            initialized = true,
+            initialized = { true },
             initialize = { error("NativeLoader must not be initialized again") },
-            nativeLoad = {
-              nativeLoads.add(it)
-              false
-            },
+            nativeLoad = { nativeLoads.add("fbjni") },
         )
 
     facade.loadExecuTorch()
@@ -141,7 +157,7 @@ class NativeLoaderFacadeTest {
     val facade =
         facade(
             loader = fakeLoader(),
-            initialized = true,
+            initialized = { true },
             initialize = {},
             nativeLoad = { throw UnsatisfiedLinkError("no fbjni in java.library.path") },
         )
@@ -163,6 +179,17 @@ class NativeLoaderFacadeTest {
     assertEquals(listOf("another-library"), systemLoads)
     assertEquals(1, loadedPaths.size)
     assertTrue(loadedPaths[0].endsWith("libfbjni.dylib"))
+  }
+
+  @Test
+  fun `interrupted caller completes fbjni initialization and stays interrupted`() {
+    Thread.currentThread().interrupt()
+    try {
+      initializeFbjniDestructorThread()
+      assertTrue(Thread.interrupted())
+    } finally {
+      Thread.interrupted()
+    }
   }
 
   @Test

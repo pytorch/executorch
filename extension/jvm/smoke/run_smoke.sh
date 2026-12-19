@@ -21,10 +21,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 JVM_ROOT="${REPO_ROOT}/extension/jvm"
 JVM_MODULE="${JVM_ROOT}/executorch_jvm"
 BUILD_DIR="${1:-${REPO_ROOT}/cmake-out-desktop-jni}"
+mkdir -p "${BUILD_DIR}"
+BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 NATIVES_DIR="${BUILD_DIR}/natives-out"
 PTE_DIR="${BUILD_DIR}/smoke-resources"
 PTE="${PTE_DIR}/ModuleAdd.pte"
 PYTHON_EXECUTABLE="${PYTHON_EXECUTABLE:-python3}"
+SMOKE_TIMEOUT_SECONDS="${SMOKE_TIMEOUT_SECONDS:-120}"
 
 if [ -z "${JAVA_HOME:-}" ] && command -v /usr/libexec/java_home >/dev/null 2>&1; then
   JAVA_HOME="$(/usr/libexec/java_home)"
@@ -62,19 +65,34 @@ LOG="${BUILD_DIR}/smoke-output.log"
 mkdir -p "${OUT}"
 "${JAVAC}" --release 17 -cp "${CP}" -d "${OUT}" "${SCRIPT_DIR}/DesktopSmoke.java"
 
+run_java_with_timeout() {
+  (cd "${OUT}" && exec env "$@" "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}") >"${LOG}" 2>&1 &
+  local java_pid=$!
+  (
+    sleep "${SMOKE_TIMEOUT_SECONDS}"
+    echo "ERROR: desktop smoke exceeded ${SMOKE_TIMEOUT_SECONDS} seconds" >>"${LOG}"
+    kill -TERM "${java_pid}" 2>/dev/null || true
+  ) &
+  local watchdog_pid=$!
+  set +e
+  wait "${java_pid}"
+  local status=$?
+  set -e
+  kill "${watchdog_pid}" 2>/dev/null || true
+  wait "${watchdog_pid}" 2>/dev/null || true
+  if [ "${status}" -ne 0 ]; then
+    cat "${LOG}"
+    exit "${status}"
+  fi
+}
+
 case "$(uname -s)" in
   Darwin)
-    if ! (cd "${OUT}" && DYLD_PRINT_LIBRARIES=1 "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}" >"${LOG}" 2>&1); then
-      cat "${LOG}"
-      exit 1
-    fi
+    run_java_with_timeout DYLD_PRINT_LIBRARIES=1
     LIBRARIES=(libfbjni.dylib libexecutorch.dylib)
     ;;
   Linux)
-    if ! (cd "${OUT}" && LD_DEBUG=files "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}" >"${LOG}" 2>&1); then
-      cat "${LOG}"
-      exit 1
-    fi
+    run_java_with_timeout LD_DEBUG=files
     LIBRARIES=(libfbjni.so libexecutorch.so)
     ;;
   *)

@@ -15,18 +15,19 @@ log buffer is Android-only.
 ## Native loading
 
 Applications can call `Module.load` directly. No `System.loadLibrary` or
-`NativeLoader` setup is required. The desktop facade initializes fbjni's
-destructor thread as a daemon, so command-line applications can exit normally
-when `main` returns.
+`NativeLoader` setup is required. When ExecuTorch initializes fbjni's
+destructor thread, it starts that thread as a daemon so command-line
+applications can exit normally when `main` returns. If another fbjni user
+initialized the thread first, that owner's thread-lifecycle behavior applies.
 
 `DesktopNativeLoader` finds `natives/<classifier>/` entries on the classpath,
 verifies each library against its SHA-256 sidecar, extracts `fbjni` and
 `executorch` under their original file names, and loads them in dependency
-order. Both libraries use the same per-classloader directory, allowing their
-sibling RPATH entries to resolve without absolute build paths. Set
-`executorch.jvm.extractionRoot` to override the parent of that directory. On
-startup, stale extraction directories belonging to processes that are no longer
-running are removed.
+order. Both libraries use the same per-classloader directory while loading.
+On the supported POSIX platforms, each file is unlinked immediately after
+`System.load` returns, with `deleteOnExit` as a fallback. The loader never
+sweeps or recursively deletes shared temporary directories. Set
+`executorch.jvm.extractionRoot` to override the parent of that directory.
 
 When ExecuTorch initializes `NativeLoader`, its delegate loads packaged
 ExecuTorch libraries from the native artifact and falls back to
@@ -34,16 +35,16 @@ ExecuTorch libraries from the native artifact and falls back to
 fbjni-based library already owns `NativeLoader`, ExecuTorch asks that delegate
 to load `fbjni`. A failure produces a `NativeLibraryLoadException` explaining
 the conflict. Application-owned delegates can interoperate by routing `fbjni`
-and `executorch` to `DesktopNativeLoader.loadLibrary` and routing their other
-libraries normally. `DesktopNativeLoader` and `NativeLibraryLoadException` are
+to `DesktopNativeLoader.loadLibrary` and routing their other libraries
+normally. `DesktopNativeLoader` and `NativeLibraryLoadException` are
 marked `@Experimental` because this coexistence API may evolve.
 
 ## Build and test
 
 Prerequisites: JDK 17 or newer, CMake 3.24 or newer, Ninja or Make, and a
-Python environment with PyTorch installed for kernel code generation and model
-export. A host `flatc` can be supplied through `FLATC_EXECUTABLE`; otherwise
-CMake builds it.
+Python environment with PyTorch and the ExecuTorch Python package installed
+for kernel code generation and model export. A host `flatc` can be supplied
+through `FLATC_EXECUTABLE`; otherwise CMake builds it.
 
 From the repository root:
 
@@ -61,9 +62,12 @@ The packaging script stages the native classifier layout under
 `$BUILD_DIR/natives-out`. The smoke script generates `ModuleAdd.pte`, builds the
 real API jar, packages those natives into a temporary jar, resolves the declared
 runtime dependencies through Gradle, and runs without an application loader
-setup or a forced `System.exit`. On macOS and Linux it also checks that both
-native libraries load from the extraction directory and none load from the
-CMake build tree.
+setup or a forced `System.exit`. A watchdog fails the run after 120 seconds by
+default; set `SMOKE_TIMEOUT_SECONDS` to change that limit. The smoke also races
+first use of `Module` and `ExecuTorchRuntime` on two threads. On macOS and Linux
+it checks that both native libraries load from the extraction directory and
+none load from the CMake build tree. Packaging statically checks the install
+RPATH with `otool` on macOS or `readelf` on Linux.
 
 Run the JVM unit tests and formatting check with:
 

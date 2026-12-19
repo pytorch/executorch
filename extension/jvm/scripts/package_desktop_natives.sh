@@ -49,6 +49,18 @@ esac
 DEST="${OUT_DIR}/natives/${CLASSIFIER}"
 mkdir -p "${DEST}"
 
+write_sha256() {
+  local name="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${DEST}/${name}" | awk '{print $1}' > "${DEST}/${name}.sha256"
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${DEST}/${name}" | awk '{print $1}' > "${DEST}/${name}.sha256"
+  else
+    echo "ERROR: sha256sum or shasum is required to package native artifacts" >&2
+    exit 1
+  fi
+}
+
 copy_lib() {
   local name="$1"
   local src
@@ -58,7 +70,7 @@ copy_lib() {
     exit 1
   fi
   cp "${src}" "${DEST}/${name}"
-  (cd "${DEST}" && shasum -a 256 "${name}" | awk '{print $1}' > "${name}.sha256")
+  write_sha256 "${name}"
   echo "packaged ${name} <- ${src}"
 }
 
@@ -77,8 +89,17 @@ if [ "${OS_PART}" = "macos" ]; then
     install_name_tool -change "${DEP}" "@rpath/${LIBFBJNI}" "${DEST}/${LIBEXEC}"
   fi
   # Refresh sidecar after install_name_tool rewrote the binary.
-  (cd "${DEST}" && shasum -a 256 "${LIBFBJNI}" | awk '{print $1}' > "${LIBFBJNI}.sha256")
-  (cd "${DEST}" && shasum -a 256 "${LIBEXEC}" | awk '{print $1}' > "${LIBEXEC}.sha256")
+  write_sha256 "${LIBFBJNI}"
+  write_sha256 "${LIBEXEC}"
+  if ! otool -l "${DEST}/${LIBEXEC}" | awk '/cmd LC_RPATH/{getline; getline; print $2}' | grep -Fx '@loader_path' >/dev/null; then
+    echo "ERROR: ${LIBEXEC} does not contain the @loader_path install RPATH" >&2
+    exit 1
+  fi
+elif [ "${OS_PART}" = "linux" ]; then
+  if ! readelf -d "${DEST}/${LIBEXEC}" | grep -E '(RPATH|RUNPATH).*\$ORIGIN' >/dev/null; then
+    echo "ERROR: ${LIBEXEC} does not contain the \$ORIGIN install RPATH" >&2
+    exit 1
+  fi
 fi
 
 echo "==> natives staged at ${DEST}"
