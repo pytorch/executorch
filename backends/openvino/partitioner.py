@@ -206,6 +206,12 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
             inputs = node.all_input_nodes
             return bool(inputs) and self.is_node_supported(submodules, inputs[0])
 
+        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
+            print(
+                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
+            )
+            return False
+
         if node.name in self._enabled_ops_by_name:
             return True
 
@@ -220,12 +226,6 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
             return True
         else:
             print("Op not supported: ", "torch.ops." + str(op_type))
-
-        if op_type in self._op_types_to_skip or node.name in self._op_names_to_skip:
-            print(
-                f"[OpenVINO Backend] The {op_type} operator with name '{node.name}' is skipped."
-            )
-            return False
 
         return False
 
