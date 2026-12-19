@@ -64,5 +64,20 @@ bool check_select_scatter_args(
     int64_t index,
     Tensor& output);
 
+/**
+ * For gather and scatter, which visit the elements of `index` with
+ * incrementCoordinate: writes the steps, see memoizeOffsetSteps, of the
+ * offset in the data of `tensor` of the element at the coordinate of the
+ * current element of index. `tensor` may be index itself. When `skipped_dim`
+ * is not negative, that dim does not move the offset, and its stride in
+ * tensor is returned, for the caller to scale the coordinate that it reads
+ * from index. Returns 0 otherwise.
+ */
+ssize_t memoize_index_walk_steps(
+    const Tensor& tensor,
+    const Tensor& index,
+    ssize_t skipped_dim,
+    ssize_t steps[kTensorDimensionLimit]);
+
 } // namespace executor
 } // namespace torch

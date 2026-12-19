@@ -22,86 +22,6 @@ namespace native {
 using Tensor = executorch::aten::Tensor;
 using ScalarType = executorch::aten::ScalarType;
 
-namespace {
-
-template <typename CTYPE>
-void scatter_src_helper(
-    const Tensor& in,
-    int64_t dim,
-    const Tensor& index,
-    const Tensor& src,
-    Tensor& out) {
-  const int64_t* index_data = index.const_data_ptr<int64_t>();
-  const CTYPE* src_data = src.const_data_ptr<CTYPE>();
-  CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
-
-  copy_across_dim_orders(in, out);
-
-  if (dim < 0) {
-    dim += nonzero_dim(in);
-  }
-
-  // Must start as zeros: a 0-dim index has no coordinate and uses src[0].
-  // @lint-ignore CLANGTIDY facebook-hte-CArray
-  size_t ix_coord[kTensorDimensionLimit] = {};
-  for (const auto ix : c10::irange(index.numel())) {
-    indexToCoordinate(index, ix, ix_coord);
-
-    size_t src_ix = coordinateToIndex(src, ix_coord);
-
-    // @lint-ignore CLANGTIDY facebook-hte-CArray
-    size_t out_coord[kTensorDimensionLimit];
-    for (const auto i : c10::irange(out.dim())) {
-      if (i == dim) {
-        out_coord[i] = index_data[coordinateToIndex(index, ix_coord)];
-      } else {
-        out_coord[i] = ix_coord[i];
-      }
-    }
-    size_t out_ix = coordinateToIndex(out, out_coord);
-
-    out_data[out_ix] = src_data[src_ix];
-  }
-}
-
-template <typename CTYPE, typename CTYPE_VAL>
-void scatter_value_helper(
-    const Tensor& in,
-    int64_t dim,
-    const Tensor& index,
-    CTYPE_VAL val,
-    Tensor& out) {
-  const int64_t* index_data = index.const_data_ptr<int64_t>();
-  CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
-
-  copy_across_dim_orders(in, out);
-
-  if (dim < 0) {
-    dim += nonzero_dim(in);
-  }
-
-  for (const auto ix : c10::irange(index.numel())) {
-    // @lint-ignore CLANGTIDY facebook-hte-CArray
-    size_t ix_coord[kTensorDimensionLimit];
-    indexToCoordinate(index, ix, ix_coord);
-
-    // @lint-ignore CLANGTIDY facebook-hte-CArray
-    size_t out_coord[kTensorDimensionLimit];
-    for (const auto i : c10::irange(out.dim())) {
-      if (i == dim) {
-        out_coord[i] = index_data[coordinateToIndex(index, ix_coord)];
-      } else {
-        out_coord[i] = ix_coord[i];
-      }
-    }
-    size_t out_ix = coordinateToIndex(out, out_coord);
-
-    out_data[out_ix] = static_cast<CTYPE>(val);
-  }
-}
-
-} // namespace
-
 Tensor& scatter_src_out(
     KernelRuntimeContext& ctx,
     const Tensor& in,
@@ -118,10 +38,50 @@ Tensor& scatter_src_out(
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, in.sizes()) == Error::Ok, InvalidArgument, out);
 
+  if (dim < 0) {
+    dim += nonzero_dim(in);
+  }
+
   static constexpr auto name = "scatter.src_out";
 
+  // Visit the elements of index in the default dim order. Each offset follows
+  // the element at the same coordinate: in index, in src, and in out with dim
+  // left at zero, which is where the value read from index goes. A 0-dim
+  // index has the one element, which uses src[0].
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
+  ssize_t index_steps[kTensorDimensionLimit];
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
+  ssize_t src_steps[kTensorDimensionLimit];
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
+  ssize_t out_steps[kTensorDimensionLimit];
+  memoize_index_walk_steps(index, index, -1, index_steps);
+  memoize_index_walk_steps(src, index, -1, src_steps);
+  const ssize_t out_dim_stride =
+      memoize_index_walk_steps(out, index, dim, out_steps);
+  const int64_t* index_data = index.const_data_ptr<int64_t>();
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
+  size_t coordinate[kTensorDimensionLimit] = {};
+
   ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, name, CTYPE, [&]() {
-    scatter_src_helper<CTYPE>(in, dim, index, src, out);
+    const CTYPE* src_data = src.const_data_ptr<CTYPE>();
+    CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
+
+    copy_across_dim_orders(in, out);
+
+    ssize_t index_offset = 0;
+    ssize_t src_offset = 0;
+    ssize_t out_offset = 0;
+    for ([[maybe_unused]] const auto ix : c10::irange(index.numel())) {
+      out_data[out_offset + index_data[index_offset] * out_dim_stride] =
+          src_data[src_offset];
+
+      const ssize_t d = incrementCoordinate(index.sizes(), coordinate);
+      if (d >= 0) {
+        index_offset += index_steps[d];
+        src_offset += src_steps[d];
+        out_offset += out_steps[d];
+      }
+    }
   });
 
   return out;
@@ -145,13 +105,44 @@ Tensor& scatter_value_out(
   ET_KERNEL_CHECK(
       ctx, resize_tensor(out, in.sizes()) == Error::Ok, InvalidArgument, out);
 
+  if (dim < 0) {
+    dim += nonzero_dim(in);
+  }
+
   static constexpr auto name = "scatter.value_out";
+  // Visit the elements of index in the default dim order. Each offset follows
+  // the element at the same coordinate: in index, and in out with dim left at
+  // zero, which is where the value read from index goes.
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
+  ssize_t index_steps[kTensorDimensionLimit];
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
+  ssize_t out_steps[kTensorDimensionLimit];
+  memoize_index_walk_steps(index, index, -1, index_steps);
+  const ssize_t out_dim_stride =
+      memoize_index_walk_steps(out, index, dim, out_steps);
+  const int64_t* index_data = index.const_data_ptr<int64_t>();
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
+  size_t coordinate[kTensorDimensionLimit] = {};
 
   ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, name, CTYPE, [&]() {
     auto opt_val = utils::internal::check_overflow_scalar_cast<CTYPE>(value);
     ET_KERNEL_CHECK(ctx, opt_val.has_value(), InvalidArgument, );
-    auto val = opt_val.value();
-    scatter_value_helper<CTYPE>(in, dim, index, val, out);
+    const CTYPE val = opt_val.value();
+    CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
+
+    copy_across_dim_orders(in, out);
+
+    ssize_t index_offset = 0;
+    ssize_t out_offset = 0;
+    for ([[maybe_unused]] const auto ix : c10::irange(index.numel())) {
+      out_data[out_offset + index_data[index_offset] * out_dim_stride] = val;
+
+      const ssize_t d = incrementCoordinate(index.sizes(), coordinate);
+      if (d >= 0) {
+        index_offset += index_steps[d];
+        out_offset += out_steps[d];
+      }
+    }
   });
 
   return out;
