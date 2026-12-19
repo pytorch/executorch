@@ -22,7 +22,7 @@ from executorch.exir.error import ExportError, ExportErrorType
 
 from executorch.exir.schema import Buffer, Program, SubsegmentOffsets
 from executorch.exir.tensor import dim_order_from_stride, placeholder_constant
-from executorch.exir.version import EXECUTORCH_SCHEMA_VERSION
+from executorch.exir.version import SHARED_DEVICE_BUFFERS_VERSION
 from torch.export.exported_program import ExportedProgram, OutputKind
 from torch.utils import _pytree as pytree
 
@@ -61,6 +61,16 @@ class EmitterOutput:
     # Each constant_tag groups a set of constants together.
     # {constant_tag: {fqn: index into external_constant_buffer}}
     external_constant_map: Optional[Dict[str, Dict[str, int]]]
+
+
+def _program_version(methods: Dict[str, ExportedProgram]) -> int:
+    """The lowest program version that runs these methods correctly."""
+    if any(
+        program.graph_module.meta.get("shares_device_buffers")
+        for program in methods.values()
+    ):
+        return SHARED_DEVICE_BUFFERS_VERSION
+    return 0
 
 
 def _remove_non_user_outputs(exported_program: ExportedProgram) -> torch.fx.GraphModule:
@@ -282,7 +292,7 @@ def emit_program(
         method_to_delegate_debug_id_map=method_to_delegate_debug_id_map,
         instruction_id_to_num_outs_map=instruction_id_to_num_outs_map,
         program=Program(
-            version=EXECUTORCH_SCHEMA_VERSION,
+            version=_program_version(methods),
             execution_plan=plans,
             constant_buffer=program_state.constant_buffer,
             backend_delegate_data=program_state.backend_delegate_data,

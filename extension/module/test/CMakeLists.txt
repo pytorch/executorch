@@ -34,6 +34,8 @@ add_custom_command(
          "${CMAKE_CURRENT_BINARY_DIR}/ModuleLinearProgram.ptd"
          "${CMAKE_CURRENT_BINARY_DIR}/ModuleSharedState.pte"
          "${CMAKE_CURRENT_BINARY_DIR}/ModuleAddWithDevice.pte"
+         "${CMAKE_CURRENT_BINARY_DIR}/ModuleSharedStateWithDevice.pte"
+         "${CMAKE_CURRENT_BINARY_DIR}/ModuleAddOnTwoDevices.pte"
   COMMAND ${PYTHON_EXECUTABLE} -m test.models.export_program --modules
           "ModuleAdd,ModuleSharedState" --outdir "${CMAKE_CURRENT_BINARY_DIR}"
   COMMAND
@@ -54,6 +56,8 @@ add_custom_target(
           "${CMAKE_CURRENT_BINARY_DIR}/ModuleLinearProgram.ptd"
           "${CMAKE_CURRENT_BINARY_DIR}/ModuleSharedState.pte"
           "${CMAKE_CURRENT_BINARY_DIR}/ModuleAddWithDevice.pte"
+          "${CMAKE_CURRENT_BINARY_DIR}/ModuleSharedStateWithDevice.pte"
+          "${CMAKE_CURRENT_BINARY_DIR}/ModuleAddOnTwoDevices.pte"
 )
 
 set(test_env
@@ -64,6 +68,8 @@ set(test_env
     "ET_MODULE_LINEAR_DATA_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModuleLinearProgram.ptd"
     "ET_MODULE_SHARED_STATE=${CMAKE_CURRENT_BINARY_DIR}/ModuleSharedState.pte"
     "ET_MODULE_ADD_WITH_DEVICE_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModuleAddWithDevice.pte"
+    "ET_MODULE_SHARED_STATE_WITH_DEVICE_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModuleSharedStateWithDevice.pte"
+    "ET_MODULE_ADD_ON_TWO_DEVICES_PATH=${CMAKE_CURRENT_BINARY_DIR}/ModuleAddOnTwoDevices.pte"
 )
 
 et_cxx_test(
