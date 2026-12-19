@@ -302,13 +302,15 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
                 self.assertTrue(torch.equal(out, ref))
 
     def test_big_fill_with_a_dynamic_size(self):
-        # A FullNode holds its fill as a double, which rounds 2^53 + 1 to 2^53.
-        # Eager rounds a float fill of it the same way, but not an int fill. A
-        # full left on the CPU would not lower here, with a dynamic size. A
-        # broadcast instead of the FullNode would skip its 4 GB size check.
+        # A FullNode holds its fill as a double, which rounds 2^53 + 2^29 + 1
+        # to 2^53 + 2^29. Eager fills int64 with the exact int and float32
+        # with the int rounded once, to 2^53 + 2^30. A full left on the CPU
+        # would not lower here, with a dynamic size. A broadcast instead of the
+        # FullNode would skip its 4 GB size check.
         class BigFill(nn.Module):
             def forward(self, x):
-                return x + torch.full((x.shape[0],), 2**53 + 1, dtype=x.dtype)
+                big = 2**53 + 2**29 + 1
+                return x + torch.full((x.shape[0],), big, dtype=x.dtype)
 
         model = BigFill()
         for dtype in (torch.int64, torch.float32):
@@ -336,32 +338,60 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
                     x = torch.arange(size, dtype=dtype) - 1
                     self.assertTrue(torch.equal(method.execute([x])[0], model(x)))
 
-    def test_int_fill_a_double_cannot_hold_runs_on_the_cpu(self):
-        # full_like and scalar_tensor hold their fill as a double, which cannot
-        # hold 2^53 + 1. Eager rounds a float fill of it the same way, so those
-        # stay on MLX. The output dtype decides, not the input's.
+    def test_int_fill_a_double_cannot_hold_stays_on_mlx(self):
+        # FullLikeNode and FullNode hold the fill as a double, which cannot
+        # hold 2^53 + 2^29 + 1. As in full, an int64 fill like that fills
+        # zeros and adds the int as an int64 constant, and a float32 fill
+        # takes the int converted as in eager, also at 2^63 and above. The
+        # output dtype decides, not the input's.
         class BigFill(nn.Module):
             def forward(self, x, i):
-                big = 2**53 + 1
+                big = 2**53 + 2**29 + 1
                 ints = torch.full_like(x, -big, dtype=i.dtype)
                 floats = torch.full_like(i, big, dtype=x.dtype)
                 big_i = torch.scalar_tensor(big, dtype=i.dtype)
-                return x + floats + torch.scalar_tensor(big), i + ints + big_i
+                above = torch.full_like(x, 2**63 + 2**39 + 1)
+                return x + floats + torch.scalar_tensor(big), i + ints, big_i, above
 
         model, inputs = BigFill(), (torch.zeros(4), torch.arange(4))
         program = _lower(model, inputs)
-        self.assertEqual(
-            _cpu_ops(program), {"aten.full_like.out", "aten.scalar_tensor.out"}
-        )
+        self.assertEqual(_cpu_ops(program), set())
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "model.pte"
             path.write_bytes(program.buffer)
             counts = get_mlx_node_counts(path)
-        self.assertEqual(counts.get("FullLikeNode", 0), 1)
-        self.assertEqual(counts.get("FullNode", 0), 1)
+        self.assertEqual(counts.get("FullLikeNode", 0), 3)
+        self.assertEqual(counts.get("FullNode", 0), 2)
         method = Runtime.get().load_program(program.buffer).load_method("forward")
         for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
             self.assertTrue(torch.equal(out, ref))
+
+        # masked_fill and where with an int64 fill call scalar_tensor. A
+        # full_like on the CPU between MLX ops would split the delegate.
+        class Fill(nn.Module):
+            def __init__(self, fill):
+                super().__init__()
+                self.fill = fill
+
+            def forward(self, i):
+                return self.fill(i)
+
+        big = torch.iinfo(torch.int64).max
+        i = torch.arange(4)
+        for name, fill in (
+            ("masked_fill", lambda i: (i * 2).masked_fill(i > 1, big)),
+            ("where", lambda i: torch.where(i > 1, i * 2, big)),
+            ("full_like", lambda i: torch.full_like(i * 2, big) - i),
+        ):
+            with self.subTest(op=name):
+                model = Fill(fill)
+                program = _lower(model, (i,))
+                self.assertEqual(_cpu_ops(program), set())
+                self.assertEqual(_delegate_count(program), 1)
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                self.assertTrue(torch.equal(method.execute([i])[0], model(i)))
 
     def test_bool_fill_of_a_big_int_stays_on_mlx(self):
         # A bool fill needs only v != 0, which a double keeps, so torch.full
@@ -390,28 +420,56 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
     def test_int_fill_that_does_not_fit_int64_raises(self):
         # Eager raises for these. Casting them to int64 is undefined in C++.
         class Fill(nn.Module):
-            def __init__(self, v):
+            def __init__(self, v, like=False):
                 super().__init__()
-                self.v = v
+                self.v, self.like = v, like
 
             def forward(self, i):
+                if self.like:
+                    return i + torch.full_like(i, self.v)
                 return i + torch.full((2,), self.v, dtype=i.dtype)
 
         for v in (float("nan"), float("inf"), -float("inf"), 2.0**63):
-            with self.subTest(v=v):
-                program = _lower(Fill(v), (torch.arange(2),))
+            for like in (False, True):
+                with self.subTest(v=v, like=like):
+                    program = _lower(Fill(v, like), (torch.arange(2),))
+                    self.assertEqual(_cpu_ops(program), set())
+                    method = (
+                        Runtime.get()
+                        .load_program(program.buffer)
+                        .load_method("forward")
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "does not fit int64"):
+                        method.execute([torch.arange(2)])
+        # -2^63 is the smallest int64, so it fits.
+        i = torch.arange(2)
+        for like in (False, True):
+            with self.subTest(v=-(2.0**63), like=like):
+                model = Fill(-(2.0**63), like)
+                program = _lower(model, (i,))
                 self.assertEqual(_cpu_ops(program), set())
                 method = (
                     Runtime.get().load_program(program.buffer).load_method("forward")
                 )
-                with self.assertRaises(RuntimeError):
-                    method.execute([torch.arange(2)])
-        # -2^63 is the smallest int64, so it fits.
-        model, i = Fill(-(2.0**63)), torch.arange(2)
-        method = Runtime.get().load_program(_lower(model, (i,)).buffer)
-        self.assertTrue(
-            torch.equal(method.load_method("forward").execute([i])[0], model(i))
-        )
+                self.assertTrue(torch.equal(method.execute([i])[0], model(i)))
+        # 2^53 + 1 is out of range for int32, and a double cannot hold it, so the
+        # fill stays on the CPU, which raises. A double holds every int32, so a
+        # valid int32 fill stays on MLX.
+        i = torch.zeros(2, dtype=torch.int32)
+        program = _lower(Fill(2**53 + 1), (i,))
+        self.assertEqual(_cpu_ops(program), {"aten.full.out"})
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        with self.assertRaises(RuntimeError):
+            method.execute([i])
+        for v in (-(2**31), 0, 2**31 - 1):
+            with self.subTest(v=v, dtype=i.dtype):
+                model = Fill(v)
+                program = _lower(model, (i,))
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                self.assertTrue(torch.equal(method.execute([i])[0], model(i)))
 
     def test_fills_take_the_default_dtype(self):
         # Eager makes both float32, which holds them as the same number.
@@ -447,7 +505,8 @@ class TestMLXPartitionerIntFill(unittest.TestCase):
             torch.set_default_dtype(default)
         self.assertEqual((delegates, err), (1, 0))
 
-        # Under a float64 default they are float64, which MLX cannot hold.
+        # Under a float64 default they are float64, which this delegate cannot
+        # hold.
         class Add(nn.Module):
             def forward(self, i):
                 return i + torch.scalar_tensor(1.5) + torch.full((4,), 1.5)
@@ -543,23 +602,175 @@ class TestMLXPartitionerLiftedScalars(unittest.TestCase):
         for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
             self.assertTrue(torch.equal(out, ref))
 
-    def test_float64_default_dtype_keeps_int_compare_on_the_cpu(self):
-        # Eager compares in float64 here, which MLX cannot hold. An int lift
-        # of 0.5 would give True at 0.
+    def test_int_tensor_and_scalar_under_a_half_default(self):
+        # Eager rounds the int input to the default dtype first: 257 is 256 in
+        # bfloat16, so 257 * 0.1 gives 25.625, and 65536 is inf in float16.
+        # Dividing by the int 3 gives a float too. The IR checks reject this
+        # graph, so turn them off, as the MLX export scripts do.
+        class MulDiv(nn.Module):
+            def forward(self, i):
+                return (
+                    torch.ops.aten.mul.Scalar(i, 0.1),
+                    torch.ops.aten.div.Scalar(i, 0.1),
+                    torch.ops.aten.div.Scalar(i, 3),
+                )
+
+        model = MulDiv()
+        default = torch.get_default_dtype()
+        for dtype, i in (
+            (torch.bfloat16, torch.tensor([257, 70001, -3])),
+            (torch.float16, torch.tensor([65536, 2049, -3])),
+        ):
+            with self.subTest(dtype=dtype):
+                torch.set_default_dtype(dtype)
+                try:
+                    program = to_edge_transform_and_lower(
+                        export(model, (i,), strict=False),
+                        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+                        partitioner=[MLXPartitioner()],
+                    ).to_executorch()
+                    refs = model(i)
+                finally:
+                    torch.set_default_dtype(default)
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for out, ref in zip(method.execute([i]), refs, strict=True):
+                    self.assertTrue(torch.equal(out, ref))
+
+    def test_bool_and_int_tensors_take_the_promoted_dtype(self):
+        # Eager promotes before it compares or multiplies. A bool tensor and 2
+        # meet as int64, so True == 2 is False and True * 2 is 2. True == 0.5
+        # compares in float32 and is False. Under the float32 default, an int
+        # tensor and 16777217.0 compare in float32, which holds 16777217 as
+        # 16777216.
+        class Ops(nn.Module):
+            def forward(self, mask, i):
+                return (
+                    torch.ops.aten.eq.Scalar(mask, 2),
+                    torch.ops.aten.mul.Scalar(mask, 2),
+                    torch.ops.aten.eq.Scalar(mask, 0.5),
+                    torch.ops.aten.eq.Scalar(i, 16777217.0),
+                )
+
+        model = Ops()
+        inputs = (
+            torch.tensor([True, False, True]),
+            torch.tensor([16777216, 16777217, 16777218]),
+        )
+        program = _lower(model, inputs)
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
+            self.assertTrue(torch.equal(out, ref))
+
+    def test_half_scaled_add_and_sub(self):
+        # Like eager's vectorized x86 kernel, the delegate rounds alpha to
+        # float16, computes a + alpha * b in float32 and rounds once. Eager's
+        # Arm kernel computes this in float16, so the expected values are
+        # computed here. In float16, 2 * 40000 alone is inf, but
+        # -65504 + 2 * 40000 = 14496. Adding 5 to 14496 gives 14504 in float16,
+        # so a sum left in float32 would show. bfloat16 has float32's range,
+        # so it rounds alpha * b to bfloat16 and then adds, as eager on Arm
+        # does. The export scripts' passes turn the sub into an in-place sub_,
+        # which must compute the same.
+        class ScaledAdd(nn.Module):
+            def forward(self, h, g, k, b):
+                return (
+                    torch.add(h, g, alpha=2) + 5 - 14496,
+                    torch.sub(-h, g, alpha=2),
+                    torch.add(k, k, alpha=0.1),
+                    torch.add(b, b, alpha=0.1),
+                )
+
+        def scaled(a, b, alpha):
+            alpha = torch.tensor(alpha, dtype=a.dtype).float()
+            return (a.float() + alpha * b.float()).to(a.dtype)
+
+        h = torch.full((64,), -65504.0, dtype=torch.float16)
+        g = torch.full((64,), 40000.0, dtype=torch.float16)
+        k = torch.linspace(-100, 100, 64, dtype=torch.float16)
+        b = torch.linspace(-100, 100, 64, dtype=torch.bfloat16)
+        expected = (
+            scaled(h, g, 2) + 5 - 14496,
+            scaled(-h, g, -2),
+            scaled(k, k, 0.1),
+            b + torch.tensor(0.1, dtype=torch.bfloat16) * b,
+        )
+        for passes in (None, get_default_passes()):
+            with self.subTest(default_passes=passes is not None):
+                program = to_edge_transform_and_lower(
+                    export(ScaledAdd(), (h, g, k, b), strict=False),
+                    transform_passes=passes,
+                    partitioner=[MLXPartitioner()],
+                    compile_config=EdgeCompileConfig(
+                        _check_ir_validity=False, _skip_dim_order=True
+                    ),
+                ).to_executorch()
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for out, ref in zip(
+                    method.execute([h, g, k, b]), expected, strict=True
+                ):
+                    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+        # A symbolic alpha stays on MLX, lifted in float16 as before, which
+        # rounds 2049 to 2048. 1 + 2048 rounds to 2048 too.
+        class SymAlpha(nn.Module):
+            def forward(self, h, x):
+                return torch.add(h, h, alpha=x.shape[0])
+
+        model, h = SymAlpha(), torch.ones(4, dtype=torch.float16)
+        ep = export(
+            model,
+            (h, torch.zeros(3)),
+            dynamic_shapes={"h": None, "x": {0: Dim("n", min=2, max=4096)}},
+            strict=False,
+        )
+        program = to_edge_transform_and_lower(
+            ep, partitioner=[MLXPartitioner()]
+        ).to_executorch()
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        x = torch.zeros(2049)
+        expected = torch.full_like(h, 2048)
+        self.assertTrue(torch.equal(method.execute([h, x])[0], expected))
+
+    def test_float64_default_dtype_compares_a_fractional_scalar_exactly(self):
+        # Eager compares in float64 here. The CPU kernel compares in float32,
+        # which rounds 0.99999999 to 1 and 16777216.25 to 16777216. A negative
+        # b needs floor, not truncation: 0 > -0.5 is True.
         class Compare(nn.Module):
             def forward(self, i):
-                return i >= 0.5
+                return (
+                    i > 0.99999999,
+                    i <= 0.99999999,
+                    i > -0.5,
+                    i <= -0.5,
+                    i < 1.00000001,
+                    i >= 1.00000001,
+                    i > 16777216.25,
+                    i >= 0.5,
+                    i == 0.99999999,
+                    i != 16777216.25,
+                )
 
-        model, inputs = Compare(), (torch.arange(-2, 6),)
+        model = Compare()
+        inputs = (torch.tensor([-1, 0, 1, 2, 16777216, 16777217]),)
         default = torch.get_default_dtype()
         torch.set_default_dtype(torch.float64)
         try:
             program = _lower(model, inputs)
+            refs = model(*inputs)
         finally:
             torch.set_default_dtype(default)
+        self.assertEqual(_cpu_ops(program), set())
         method = Runtime.get().load_program(program.buffer).load_method("forward")
-        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
-        self.assertEqual(_delegate_count(program), 0)
+        for out, ref in zip(method.execute(list(inputs)), refs, strict=True):
+            self.assertTrue(torch.equal(out, ref))
 
     def test_float64_default_dtype_compares_a_whole_scalar_exactly(self):
         # Eager compares in float64, where 16777217 and 16777216 differ. A

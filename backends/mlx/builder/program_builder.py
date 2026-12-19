@@ -366,8 +366,13 @@ class MLXProgramBuilder:
     ) -> FloatOrVid:
         if isinstance(v, Slot):
             return FloatOrVid.from_vid(self.slot_to_vid(v))
-        # For an int dtype, raise to keep the op on the CPU, so the int is not
-        # rounded. A bool fill needs only v != 0, which a double keeps.
+        # A double holds every value of an int dtype narrower than int64, so an
+        # int it cannot hold is out of range there. Raise to keep such a fill on
+        # the CPU, which refuses it like eager. Only these ints are caught: an
+        # out of range int that a double holds, such as 2^31 for int32, still
+        # wraps. An int64 fill never gets here with such an int, because
+        # _emit_fill lifts it as a constant. A bool fill needs only v != 0,
+        # which a double keeps.
         if dtype not in (None, torch.bool) and not dtype.is_floating_point:
             if isinstance(v, int) and float(v) != v:
                 raise ValueError(f"{v} does not fit a double exactly")
