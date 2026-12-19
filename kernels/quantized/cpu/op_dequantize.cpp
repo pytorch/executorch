@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -136,7 +137,15 @@ void dequantize_optimized(
   int8x8_t zero_point_vec = vdup_n_s8(zero_point);
   float32x4_t scales = vdupq_n_f32(static_cast<float>(scale));
   constexpr int32_t kVecSize = 16;
-  const size_t num_vecs = numel / kVecSize;
+  // The vector loop multiplies in float and holds the zero point in int8. That
+  // equals the scalar loop below, which multiplies in double, only for a scale
+  // that float represents exactly and a zero point that fits in int8; anything
+  // else goes through the scalar loop.
+  const bool use_vector_loop =
+      static_cast<double>(static_cast<float>(scale)) == scale &&
+      zero_point >= std::numeric_limits<int8_t>::min() &&
+      zero_point <= std::numeric_limits<int8_t>::max();
+  const size_t num_vecs = use_vector_loop ? numel / kVecSize : 0;
   const int8_t* in_copy = in;
   float* out_copy = out;
   for (; i < num_vecs; i++) {
@@ -166,17 +175,75 @@ void dequantize_optimized(
   }
 }
 
-float get_scale(const Tensor& scale, size_t channel_ix) {
+double get_scale(const Tensor& scale, size_t channel_ix) {
   ET_CHECK_MSG(
       (scale.scalar_type() == ScalarType::Double) ||
           (scale.scalar_type() == ScalarType::Float),
       "scale.scalar_type() %" PRId8 " is not double or float type",
       static_cast<int8_t>(scale.scalar_type()));
   if (scale.scalar_type() == ScalarType::Double) {
-    return static_cast<float>(scale.const_data_ptr<double>()[channel_ix]);
+    return scale.const_data_ptr<double>()[channel_ix];
   } else {
     return scale.const_data_ptr<float>()[channel_ix];
   }
+}
+
+/**
+ * BFloat16 and Double outputs follow the eager op, (input.to(out_dtype) -
+ * zero_point) * scale, where a bfloat16 subtraction also rounds the zero point
+ * to bfloat16. Float and Half keep the integer subtraction they had: in eager
+ * order, Half overflows for a large zero point. They subtract in the output
+ * type, as eager does, only when the difference does not fit in int64.
+ */
+template <typename CTYPE_OUT, typename CTYPE_IN>
+CTYPE_OUT
+dequantize_per_tensor_val(CTYPE_IN value, int64_t zero_point, double scale) {
+  if constexpr (std::is_same_v<CTYPE_OUT, executorch::aten::BFloat16>) {
+    const CTYPE_OUT shifted =
+        static_cast<float>(static_cast<CTYPE_OUT>(value)) -
+        static_cast<float>(static_cast<CTYPE_OUT>(zero_point));
+    return static_cast<float>(shifted) * static_cast<float>(scale);
+  } else if constexpr (std::is_same_v<CTYPE_OUT, double>) {
+    return (static_cast<double>(value) - zero_point) * scale;
+  } else {
+    const bool overflows = zero_point < 0
+        ? value > std::numeric_limits<int64_t>::max() + zero_point
+        : value < std::numeric_limits<int64_t>::min() + zero_point;
+    if (overflows) {
+      const CTYPE_OUT shifted = static_cast<CTYPE_OUT>(
+          static_cast<float>(static_cast<CTYPE_OUT>(value)) -
+          static_cast<float>(static_cast<CTYPE_OUT>(zero_point)));
+      return static_cast<CTYPE_OUT>(
+          static_cast<float>(shifted) * static_cast<float>(scale));
+    }
+    return static_cast<CTYPE_OUT>(
+        (static_cast<int64_t>(value) - zero_point) * static_cast<float>(scale));
+  }
+}
+
+/**
+ * Computes (input - zero_point) * scale as the eager op does. The subtraction
+ * is done in the type promoted from the input and the zero point tensor, int32
+ * for an Int zero point and int64 for a Long one, and wraps on overflow. The
+ * product is taken in the precision of the scale tensor and rounded once.
+ */
+template <typename CTYPE_OUT, typename CTYPE_IN>
+CTYPE_OUT dequantize_per_channel_val(
+    CTYPE_IN value,
+    int64_t zero_point,
+    bool long_zero_point,
+    double scale,
+    bool double_scale) {
+  const uint64_t wrapped = static_cast<uint64_t>(static_cast<int64_t>(value)) -
+      static_cast<uint64_t>(zero_point);
+  const int64_t shifted = long_zero_point
+      ? static_cast<int64_t>(wrapped)
+      : static_cast<int32_t>(static_cast<uint32_t>(wrapped));
+  if (double_scale) {
+    return static_cast<CTYPE_OUT>(static_cast<double>(shifted) * scale);
+  }
+  return static_cast<CTYPE_OUT>(
+      static_cast<float>(shifted) * static_cast<float>(scale));
 }
 
 /**
@@ -198,19 +265,23 @@ int64_t get_zero_point(const Tensor& zero_points, size_t channel_ix) {
   return zero_points.const_data_ptr<int64_t>()[channel_ix];
 }
 
+bool is_contiguous(const Tensor& in) {
+#ifdef USE_ATEN_LIB
+  return in.is_contiguous();
+#else
+  // A tensor built without a dim order is contiguous.
+  return in.dim_order().empty() ||
+      executorch::runtime::is_contiguous_dim_order(
+             in.dim_order().data(), in.dim());
+#endif
+}
+
 bool can_use_optimized_dequantize_per_channel(
     const Tensor& in,
     const ScalarType in_dtype,
     const Tensor& out) {
-  bool is_contiguous = false;
-#ifdef USE_ATEN_LIB
-  is_contiguous = in.is_contiguous();
-#else
-  is_contiguous = executorch::runtime::is_contiguous_dim_order(
-      in.dim_order().data(), in.dim());
-#endif
   // The optimized path writes float.
-  if (!is_contiguous || (in_dtype != ScalarType::Char) ||
+  if (!is_contiguous(in) || (in_dtype != ScalarType::Char) ||
       (out.scalar_type() != ScalarType::Float)) {
     return false;
   }
@@ -273,6 +344,42 @@ void dequantize_per_channel_optimized(
       axis);
 }
 
+/**
+ * Dequantizes each token, the values along the last dimension, with its own
+ * scale and zero point. The plan finds a token through the strides, so this
+ * works for any dim order.
+ */
+template <typename CTYPE_IN, typename CTYPE_OUT>
+void dequantize_tokens(
+    const Tensor& input,
+    const Tensor& scale,
+    const Tensor& zero_points,
+    Tensor& out) {
+  const int64_t last_dim = input.dim() - 1;
+  const std::optional<executorch::aten::ArrayRef<int64_t>> dim_list{
+      executorch::aten::ArrayRef<int64_t>{&last_dim, 1}};
+  const ApplyOverDimListPlan plan(input, dim_list);
+  const auto* input_data_ptr = input.const_data_ptr<CTYPE_IN>();
+  auto* out_data_ptr = out.mutable_data_ptr<CTYPE_OUT>();
+  const bool long_zero_point = zero_points.scalar_type() == ScalarType::Long;
+  const bool double_scale = scale.scalar_type() == ScalarType::Double;
+  const size_t num_tokens = scale.numel();
+  for (size_t token = 0; token < num_tokens; ++token) {
+    const double token_scale = get_scale(scale, token);
+    const int64_t zero_point = get_zero_point(zero_points, token);
+    plan.execute(
+        [=](size_t in_ix) {
+          out_data_ptr[in_ix] = dequantize_per_channel_val<CTYPE_OUT>(
+              input_data_ptr[in_ix],
+              zero_point,
+              long_zero_point,
+              token_scale,
+              double_scale);
+        },
+        token);
+  }
+}
+
 } // namespace
 
 /**
@@ -302,7 +409,7 @@ Tensor& dequantize_per_tensor_out(
       input, quant_min, quant_max, dtype, out_dtype, out);
 
   // calculate the dequantized output, cast scale to float to match fbgemm
-  // behavior
+  // behavior (except for a Double output, see dequantize_per_tensor_val)
 #define DEQUANTIZE_IMPL(IN_CTYPE, OUT_CTYPE, out_dtype)                        \
   case ScalarType::out_dtype: {                                                \
     /* Hoist these function calls out of our inner loop because they might not \
@@ -311,16 +418,8 @@ Tensor& dequantize_per_tensor_out(
     const auto* input_data_ptr = input.const_data_ptr<IN_CTYPE>();             \
     const auto input_numel = input.numel();                                    \
     for (decltype(input.numel()) i = 0; i < input_numel; i++) {                \
-      if constexpr (std::is_same_v<OUT_CTYPE, BFloat16>) {                     \
-        /* PyTorch subtracts in BF16 and multiplies by the FP32 scale. */      \
-        out_data_ptr[i] =                                                      \
-            (BFloat16(input_data_ptr[i]) - BFloat16(zero_point)) *             \
-            static_cast<float>(scale);                                         \
-      } else {                                                                 \
-        out_data_ptr[i] = static_cast<OUT_CTYPE>(                              \
-            (input_data_ptr[i] - static_cast<int32_t>(zero_point)) *           \
-            static_cast<float>(scale));                                        \
-      }                                                                        \
+      out_data_ptr[i] = dequantize_per_tensor_val<OUT_CTYPE>(                  \
+          input_data_ptr[i], zero_point, scale);                               \
     }                                                                          \
   } break;
 #define CALCULATE_INT_TYPE(IN_CTYPE, in_dtype)                \
@@ -463,6 +562,9 @@ Tensor& dequantize_per_channel_out(
 
   std::optional<executorch::aten::ArrayRef<int64_t>> optional_dim_list{
       executorch::aten::ArrayRef<int64_t>{dims, size_t(input.dim() - 1)}};
+  const bool double_scale = scale.scalar_type() == ScalarType::Double;
+  const bool long_zero_point = zero_point_tensor == nullptr ||
+      zero_point_tensor->scalar_type() == ScalarType::Long;
 
   // Share the strided traversal across dtype pairs to limit kernel code size.
   const ApplyOverDimListPlan plan(input, optional_dim_list);
@@ -475,58 +577,67 @@ Tensor& dequantize_per_channel_out(
   //   will be 0, 1, 2, ... C-1
   // in_ix is the flat index of the element you are dequantizing.
   //   in other words you are dequantizing in_data[in_ix]
-#define DEQUANTIZE_IMPL(CTYPE_IN, CTYPE_OUT, out_dtype)                        \
-  case ScalarType::out_dtype:                                                  \
-    if (input.dim() == 1) {                                                    \
-      auto* out_data_ptr = out.mutable_data_ptr<CTYPE_OUT>();                  \
-      const auto* input_data_ptr = input.const_data_ptr<CTYPE_IN>();           \
-      ET_CHECK_MSG(                                                            \
-          axis == 0, "Axis must be 0 for a single dimensional tensors");       \
-      const std::optional<int64_t> dim;                                        \
-      apply_over_dim(                                                          \
-          [input_data_ptr, out_data_ptr, zero_point_tensor, &scale](           \
-              size_t numel, size_t stride, size_t base_ix) {                   \
-            for (size_t i = 0; i < numel; i++) {                               \
-              size_t current_ix = base_ix * stride + i;                        \
-              using ScaleType = std::conditional_t<                            \
-                  std::is_same_v<CTYPE_OUT, double>,                           \
-                  double,                                                      \
-                  float>;                                                      \
-              const auto _scale =                                              \
-                  static_cast<ScaleType>(get_scale(scale, current_ix));        \
-              int64_t zero_point = 0;                                          \
-              if (zero_point_tensor != nullptr) {                              \
-                zero_point = get_zero_point(*zero_point_tensor, current_ix);   \
-              }                                                                \
-              out_data_ptr[current_ix] = static_cast<CTYPE_OUT>(               \
-                  (input_data_ptr[current_ix] -                                \
-                   static_cast<int32_t>(zero_point)) *                         \
-                  _scale);                                                     \
-            }                                                                  \
-          },                                                                   \
-          input,                                                               \
-          dim);                                                                \
-      break;                                                                   \
-    }                                                                          \
-    for (size_t channel_ix = 0;                                                \
-         channel_ix < static_cast<size_t>(input.size(axis));                   \
-         ++channel_ix) {                                                       \
-      float _scale = get_scale(scale, channel_ix);                             \
-      int64_t _zero_point = 0;                                                 \
-      if (zero_point_tensor != nullptr) {                                      \
-        _zero_point = get_zero_point(*zero_point_tensor, channel_ix);          \
-      }                                                                        \
-      auto* out_data_ptr = out.mutable_data_ptr<CTYPE_OUT>();                  \
-      const auto* input_data_ptr = input.const_data_ptr<CTYPE_IN>();           \
-      plan.execute(                                                            \
-          DequantizeElementVisitor{                                            \
-              [input_data_ptr, out_data_ptr, _scale, _zero_point](size_t ix) { \
-                out_data_ptr[ix] = static_cast<CTYPE_OUT>(                     \
-                    (input_data_ptr[ix] - static_cast<int32_t>(_zero_point)) * \
-                    _scale);                                                   \
-              }},                                                              \
-          channel_ix);                                                         \
-    }                                                                          \
+#define DEQUANTIZE_IMPL(CTYPE_IN, CTYPE_OUT, out_dtype)                      \
+  case ScalarType::out_dtype:                                                \
+    if (input.dim() == 1) {                                                  \
+      auto* out_data_ptr = out.mutable_data_ptr<CTYPE_OUT>();                \
+      const auto* input_data_ptr = input.const_data_ptr<CTYPE_IN>();         \
+      ET_CHECK_MSG(                                                          \
+          axis == 0, "Axis must be 0 for a single dimensional tensors");     \
+      const std::optional<int64_t> dim;                                      \
+      apply_over_dim(                                                        \
+          [input_data_ptr,                                                   \
+           out_data_ptr,                                                     \
+           zero_point_tensor,                                                \
+           long_zero_point,                                                  \
+           &scale,                                                           \
+           double_scale](size_t numel, size_t stride, size_t base_ix) {      \
+            for (size_t i = 0; i < numel; i++) {                             \
+              size_t current_ix = base_ix * stride + i;                      \
+              const double _scale = get_scale(scale, current_ix);            \
+              int64_t zero_point = 0;                                        \
+              if (zero_point_tensor != nullptr) {                            \
+                zero_point = get_zero_point(*zero_point_tensor, current_ix); \
+              }                                                              \
+              out_data_ptr[current_ix] =                                     \
+                  dequantize_per_channel_val<CTYPE_OUT>(                     \
+                      input_data_ptr[current_ix],                            \
+                      zero_point,                                            \
+                      long_zero_point,                                       \
+                      _scale,                                                \
+                      double_scale);                                         \
+            }                                                                \
+          },                                                                 \
+          input,                                                             \
+          dim);                                                              \
+      break;                                                                 \
+    }                                                                        \
+    for (size_t channel_ix = 0;                                              \
+         channel_ix < static_cast<size_t>(input.size(axis));                 \
+         ++channel_ix) {                                                     \
+      const double _scale = get_scale(scale, channel_ix);                    \
+      int64_t _zero_point = 0;                                               \
+      if (zero_point_tensor != nullptr) {                                    \
+        _zero_point = get_zero_point(*zero_point_tensor, channel_ix);        \
+      }                                                                      \
+      auto* out_data_ptr = out.mutable_data_ptr<CTYPE_OUT>();                \
+      const auto* input_data_ptr = input.const_data_ptr<CTYPE_IN>();         \
+      plan.execute(                                                          \
+          DequantizeElementVisitor{[input_data_ptr,                          \
+                                    out_data_ptr,                            \
+                                    _scale,                                  \
+                                    _zero_point,                             \
+                                    long_zero_point,                         \
+                                    double_scale](size_t in_ix) {            \
+            out_data_ptr[in_ix] = dequantize_per_channel_val<CTYPE_OUT>(     \
+                input_data_ptr[in_ix],                                       \
+                _zero_point,                                                 \
+                long_zero_point,                                             \
+                _scale,                                                      \
+                double_scale);                                               \
+          }},                                                                \
+          channel_ix);                                                       \
+    }                                                                        \
     break;
 #define CALCULATE_FLOAT_TYPE(CTYPE_IN, in_dtype)              \
   case ScalarType::in_dtype:                                  \
@@ -665,6 +776,60 @@ Tensor& dequantize_per_token_out(
       err == torch::executor::Error::Ok,
       "Failed to resize out Tensor in dequantize_per_channel_out");
 #endif
+
+  if (!is_contiguous(input)) {
+    // reshaped_input reads the buffer as contiguous, which mixes tokens for any
+    // other dim order.
+#ifdef USE_ATEN_LIB
+    // The strides of the input also index `out`.
+    ET_CHECK_MSG(
+        input.is_non_overlapping_and_dense(), "input must be a dense tensor");
+#endif
+    ET_CHECK_MSG(
+        static_cast<size_t>(scale.numel()) == num_channels,
+        "scale.numel() %zd != number of tokens %zu",
+        ssize_t(scale.numel()),
+        num_channels);
+    ET_CHECK_MSG(
+        static_cast<size_t>(zero_points.numel()) == num_channels,
+        "zero_points.numel() %zd != number of tokens %zu",
+        ssize_t(zero_points.numel()),
+        num_channels);
+    std::optional<ScalarType> opt_out_dtype(out_dtype);
+    check_dequantize_per_tensor_args(
+        input, quant_min, quant_max, dtype, opt_out_dtype, out);
+
+#define DEQUANTIZE_TOKENS(CTYPE_IN, CTYPE_OUT, out_dtype)                   \
+  case ScalarType::out_dtype:                                               \
+    dequantize_tokens<CTYPE_IN, CTYPE_OUT>(input, scale, zero_points, out); \
+    break;
+#define DEQUANTIZE_TOKENS_FROM(CTYPE_IN, in_dtype)                        \
+  case ScalarType::in_dtype:                                              \
+    switch (out.scalar_type()) {                                          \
+      ET_FORALL_FLOATH_TYPES_WITH(CTYPE_IN, DEQUANTIZE_TOKENS);           \
+      DEQUANTIZE_TOKENS(CTYPE_IN, ::executorch::aten::BFloat16, BFloat16) \
+      default:                                                            \
+        ET_CHECK_MSG(                                                     \
+            false,                                                        \
+            "Unhandled output dtype %" PRId8,                             \
+            static_cast<int8_t>(out.scalar_type()));                      \
+    }                                                                     \
+    break;
+
+    switch (input.scalar_type()) {
+      ET_FORALL_INT_TYPES(DEQUANTIZE_TOKENS_FROM);
+      DEQUANTIZE_TOKENS_FROM(uint16_t, Bits16);
+      DEQUANTIZE_TOKENS_FROM(uint16_t, UInt16);
+      default:
+        ET_CHECK_MSG(
+            false,
+            "Unhandled input dtype %" PRId8,
+            static_cast<int8_t>(input.scalar_type()));
+    }
+#undef DEQUANTIZE_TOKENS_FROM
+#undef DEQUANTIZE_TOKENS
+    return out;
+  }
 
   return dequantize_per_channel_out(
       reshaped_input,
