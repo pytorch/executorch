@@ -1134,6 +1134,44 @@ class TestDelegateScratch(unittest.TestCase):
             (spec.mem_id, spec.mem_offset),
         )
 
+    def test_scratch_over_shared_state_is_refused(self):
+        class Stateful(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.zeros(4))
+
+            def forward(self, x):
+                self.state.add_(1)
+                return x * 2
+
+        def plan(scratch_pool):
+            x = torch.ones(2)
+            edge = exir.to_edge(
+                {
+                    "forward": torch.export.export(Stateful(), (x,)),
+                    "helper": torch.export.export(SingleDelegateModule(), (x, x)),
+                },
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+            ).to_backend(
+                {"helper": OneDelegatePerAddPartitioner("DelegateScratchTestBackend")}
+            )
+            edge.to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass={
+                        "forward": MemoryPlanningPass(share_mutable_buffers=True),
+                        "helper": LabelledPoolPlanner({"": scratch_pool}),
+                    }
+                )
+            )
+
+        # Every method gets one memory id 2, so the helper's scratch there
+        # would overwrite the state.
+        with self.assertRaisesRegex(
+            ValueError, "Method helper plans 256 bytes of its own in memory id 2"
+        ):
+            plan(2)
+        plan(1)
+
 
 if __name__ == "__main__":
     unittest.main()
