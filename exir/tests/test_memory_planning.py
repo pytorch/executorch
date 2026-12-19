@@ -9,7 +9,7 @@
 
 import itertools
 import unittest
-from typing import Any, Callable, cast, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, cast, Dict, List, Optional, Tuple, Type, Union
 
 import executorch.exir as exir
 
@@ -60,7 +60,7 @@ from executorch.exir.passes import (  # noqa
 from executorch.exir.passes.reinplace import DEFAULT_INPLACEABLE_OPS, reinplace_pass
 from executorch.exir.passes.replace_view_copy_with_view_pass import _ViewSpec
 from executorch.exir.passes.sym_shape_eval_pass import ConstraintBasedSymShapeEvalPass
-from executorch.exir.schema import DeviceType
+from executorch.exir.schema import DeviceType, Program
 from executorch.exir.sym_util import EnumerationBudget, eval_upper_bound
 from executorch.exir.tensor import TensorSpec
 from executorch.extension.pybindings.portable_lib import (  # @manual=//executorch/extension/pybindings:portable_lib
@@ -85,7 +85,7 @@ from torch.ao.quantization.quantize_fx import (
     _convert_to_reference_decomposed_fx,
     prepare_fx,
 )
-from torch.export import export
+from torch.export import export, ExportedProgram
 from torch.export.experimental import _export_forward_backward
 from torch.export.exported_program import ExportGraphSignature
 from torch.fx import Graph, GraphModule, Node
@@ -1220,6 +1220,37 @@ class MultiMapModel(torch.nn.Module):
         return self.map_model.get_random_inputs()
 
 
+class SharedBuffers(torch.nn.Module):
+    """forward changes state and bump changes offset; the others only read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.zeros(2))
+        self.register_buffer("offset", torch.ones(2))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return x * 2
+
+    def read(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.state
+
+    def bump(self, x: torch.Tensor) -> torch.Tensor:
+        self.offset.add_(x)
+        return x * 2
+
+    def read_offset(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.offset
+
+
+def export_methods(model: torch.nn.Module, *names: str) -> Dict[str, ExportedProgram]:
+    methods = {}
+    for name in names:
+        with patch_forward(model, getattr(model, name)):
+            methods[name] = export(model, (torch.ones(2),))
+    return methods
+
+
 class TestMap(unittest.TestCase):
 
     def test_map(self) -> None:
@@ -1391,6 +1422,66 @@ class TestMap(unittest.TestCase):
                         value.val.extra_tensor_info.fully_qualified_name, "state"
                     )
         self.assertEqual(count, 3)
+
+    def _plan_shared(
+        self,
+        planning_pass: Union[MemoryPlanningPass, Dict[str, MemoryPlanningPass]],
+        *methods: str,
+        **config: Any,
+    ) -> Program:
+        edge = to_edge(export_methods(SharedBuffers(), *methods))
+        return edge.to_executorch(
+            ExecutorchBackendConfig(memory_planning_pass=planning_pass, **config)
+        ).executorch_program
+
+    def test_sharing_pass_plans_after_a_failed_export(self) -> None:
+        class FailOnSecondMethod(MemoryPlanningPass):
+            def __init__(self) -> None:
+                super().__init__(share_mutable_buffers=True)
+                self.methods = 0
+
+            def run(
+                self,
+                graph_module: GraphModule,
+                graph_signature: Optional[ExportGraphSignature] = None,
+            ) -> PassResult:
+                self.methods += 1
+                if self.methods == 2:
+                    raise RuntimeError("second method refused")
+                return super().run(graph_module, graph_signature)
+
+        planning_pass = FailOnSecondMethod()
+        # The next program never uses offset, so a leftover would add to its arena.
+        with self.assertRaisesRegex(RuntimeError, "second method refused"):
+            self._plan_shared(planning_pass, "bump", "read_offset")
+        self.assertEqual(
+            self._plan_shared(planning_pass, "forward", "read"),
+            self._plan_shared(
+                MemoryPlanningPass(share_mutable_buffers=True), "forward", "read"
+            ),
+        )
+
+    def test_sharing_pass_plans_each_program_once(self) -> None:
+        class CountingPass(MemoryPlanningPass):
+            def __init__(self) -> None:
+                super().__init__(share_mutable_buffers=True)
+                self.cross_method_steps = 0
+
+            def run_multimethod(self) -> None:
+                self.cross_method_steps += 1
+                super().run_multimethod()
+
+        expected = self._plan_shared(
+            MemoryPlanningPass(share_mutable_buffers=True), "forward", "read"
+        )
+        planning_pass = CountingPass()
+        for passes in (
+            planning_pass,
+            planning_pass,
+            {"forward": planning_pass, "read": planning_pass},
+        ):
+            self.assertEqual(self._plan_shared(passes, "forward", "read"), expected)
+        self.assertEqual(planning_pass.cross_method_steps, 3)
 
     def test_custom_kv_cache_shared_buffers(self) -> None:
         from executorch.examples.models.llama.source_transformation.custom_kv_cache import (
