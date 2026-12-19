@@ -165,6 +165,11 @@ print(_return.allowed_types)
 
 These constraints are helpful for someone who wants to write a custom kernel for this operator. Also inside EXIR, we offer a validator to check if the graph is still complying with these dtype constraints, after custom transformations.
 
+The edge `nonzero` operator lays out its result row by row, in the default dim
+order, while ATen gives the result the strides `(1, N)`, where `N` is the number
+of nonzero elements. Delegates that retrace the edge operator get this layout
+from it. Other kernels and delegates that compute `nonzero` must write rows.
+
 ### Op Set (WIP)
 
 Check out

@@ -448,10 +448,14 @@ class ReplaceViewCopyWithViewPass(PassBase):
             for node in reversed(module.graph.nodes):
                 # Note: We only replace view_copy nodes that are not output, since
                 # the output pointer could be modified at runtime (T187925929)
+                #
+                # In ATen mode, ATen's nonzero.out can restride its result to
+                # columns when it resizes it, so a view must not alias it.
                 if (
                     _is_view_copy(node)
                     and all(u.op != "output" for u in node.users)
                     and node.args[0].meta["val"].is_contiguous()
+                    and node.args[0].target != ops.edge.aten.nonzero.default
                     and is_copy_to_view_safe(node)
                 ):
                     base, _ = node.args
@@ -499,6 +503,7 @@ class ReplaceViewCopyWithViewPass(PassBase):
                     _is_view_copy(node)
                     and all(u.op != "output" for u in node.users)
                     and node.args[0].meta["val"].is_contiguous()
+                    and node.args[0].target != ops.edge.aten.nonzero.default
                     and is_copy_to_view_safe(node)
                 )
                 if node.op == "call_function" and node.target == _VIEW_OP:

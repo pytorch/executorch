@@ -334,6 +334,18 @@ class TestRemoveViewCopy(unittest.TestCase):
         op_names = [op.name for op in plan.operators]
         self.assertTrue("executorch_prim::et_view" in op_names)
 
+    def test_view_of_nonzero_result_is_not_replaced(self) -> None:
+        class TestModel(nn.Module):
+            def forward(self, x):
+                indices = torch.nonzero(x)
+                torch._check(indices.shape[0] >= 2)
+                return indices.view(indices.shape[0], 2, 1) + 1
+
+        x = torch.tensor([[0.0, 1.0, 2.0], [3.0, 0.0, 0.0]])
+        program = to_edge(torch.export.export(TestModel(), (x,))).to_executorch()
+        graph = program.exported_program().graph
+        self.assertFalse(any(n.target == memory.view for n in graph.nodes))
+
     def test_mutated_view_with_live_base_is_not_replaced(self) -> None:
         class TestModel(nn.Module):
             def forward(self, x, indices, values):
