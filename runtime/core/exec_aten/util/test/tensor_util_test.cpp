@@ -20,6 +20,7 @@ using executorch::aten::ScalarType;
 using executorch::aten::Tensor;
 using executorch::ET_RUNTIME_NAMESPACE::extract_scalar_tensor;
 using executorch::runtime::Error;
+using executorch::runtime::kTensorDimensionLimit;
 using executorch::runtime::testing::TensorFactory;
 
 class TensorUtilTest : public ::testing::Test {

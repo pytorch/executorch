@@ -432,3 +432,104 @@ TEST_F(OpGatherOutTest, ChannelsLastAndMixedDimOrders) {
     }
   }
 }
+
+TEST_F(OpGatherOutTest, ChannelsLastWithSmallerIndex) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  // Each index is smaller than self in dims other than the one it gathers
+  // along, so going through index skips over elements of self.
+  const int64_t dims[4] = {3, 1, 0, 2};
+  const std::vector<int32_t> sizes[4] = {
+      {1, 2, 1, 2}, {2, 1, 2, 2}, {2, 1, 1, 3}, {1, 2, 2, 1}};
+  const Tensor indices[4] = {
+      tf_index.make(sizes[0], {1, 2, 0, 2}),
+      tf_index.make(sizes[1], {1, 1, 1, 1, 1, 0, 0, 1}),
+      tf_index.make(sizes[2], {0, 1, 1, 0, 0, 1}),
+      tf_index.make(sizes[3], {0, 0, 0, 1})};
+  const Tensor expected[4] = {
+      tf_data.make(sizes[0], {1, 2, 6, 8}),
+      tf_data.make(sizes[1], {6, 7, 9, 10, 18, 13, 15, 22}),
+      tf_data.make(sizes[2], {0, 13, 14, 0, 1, 14}),
+      tf_data.make(sizes[3], {0, 0, 6, 9})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 4; ++i) {
+    for (int layout = 0; layout < 8; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool out_cl = layout & 4;
+      Tensor out = out_cl ? tf_data.zeros_channels_last(sizes[i])
+                          : tf_data.zeros(sizes[i]);
+      op_gather_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          false,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpGatherOutTest, TensorsWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  // A tensor without strides is read and written through its dim order:
+  // here a channels-last input and index into a default-dim-order output, all
+  // without strides, and strided ones into a channels-last output without
+  // strides.
+  TensorImpl::SizesType sizes[4] = {2, 2, 2, 3};
+  TensorImpl::DimOrderType channels_last[4] = {0, 2, 3, 1};
+  Tensor input = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor index = tf_index.make(
+      {2, 2, 2, 3},
+      {2, 0, 1, 1, 1, 0, 0, 2, 2, 2, 1, 0, 1, 0, 0, 0, 1, 2, 2, 2, 1, 0, 0, 1});
+  Tensor expected = tf_data.make(
+      {2, 2, 2, 3}, {2,  0,  1,  4,  4,  3,  6,  8,  8,  11, 10, 9,
+                     13, 12, 12, 15, 16, 17, 20, 20, 19, 21, 21, 22});
+
+  Tensor cl_input = tf_data.channels_last_like(input);
+  std::vector<float> in_data(
+      cl_input.const_data_ptr<float>(), cl_input.const_data_ptr<float>() + 24);
+  TensorImpl in_impl(
+      ScalarType::Float, 4, sizes, in_data.data(), channels_last);
+  Tensor cl_index = tf_index.channels_last_like(index);
+  std::vector<int64_t> index_data(
+      cl_index.const_data_ptr<int64_t>(),
+      cl_index.const_data_ptr<int64_t>() + 24);
+  TensorImpl index_impl(
+      ScalarType::Long, 4, sizes, index_data.data(), channels_last);
+  std::vector<float> out_data(24);
+  TensorImpl out_impl(ScalarType::Float, 4, sizes, out_data.data());
+  Tensor in_without_strides(&in_impl);
+  Tensor index_without_strides(&index_impl);
+  Tensor out_without_strides(&out_impl);
+  op_gather_out(
+      in_without_strides, 3, index_without_strides, false, out_without_strides);
+  EXPECT_EQ(
+      out_data,
+      std::vector<float>(
+          expected.const_data_ptr<float>(),
+          expected.const_data_ptr<float>() + 24));
+
+  std::vector<float> cl_out_data(24);
+  TensorImpl cl_out_impl(
+      ScalarType::Float, 4, sizes, cl_out_data.data(), channels_last);
+  Tensor cl_out_without_strides(&cl_out_impl);
+  op_gather_out(input, 3, index, false, cl_out_without_strides);
+  Tensor cl_expected = tf_data.channels_last_like(expected);
+  EXPECT_EQ(
+      cl_out_data,
+      std::vector<float>(
+          cl_expected.const_data_ptr<float>(),
+          cl_expected.const_data_ptr<float>() + 24));
+}
+#endif

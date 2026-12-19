@@ -477,19 +477,55 @@ TEST_F(OpPermuteCopyTest, DynamicShapeUnbound) {
 }
 
 TEST_F(OpPermuteCopyTest, ChannelsLastAndMixedDimOrders) {
-  TensorFactory<ScalarType::Float> tf;
-  Tensor input =
-      tf.make({2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
-                             12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
-  Tensor expected =
-      tf.make({2, 2, 3, 2}, {0,  6,  1,  7,  2,  8,  3,  9,  4,  10, 5,  11,
-                             12, 18, 13, 19, 14, 20, 15, 21, 16, 22, 17, 23});
+  // Permutes a [2, 2, 2, 3] tensor in every combination of a contiguous and a
+  // channels-last input and output.
+  const auto test_dtype = [this](auto& tf) {
+    Tensor input =
+        tf.make({2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                               12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+    Tensor expected =
+        tf.make({2, 2, 3, 2}, {0,  6,  1,  7,  2,  8,  3,  9,  4,  10, 5,  11,
+                               12, 18, 13, 19, 14, 20, 15, 21, 16, 22, 17, 23});
+    const std::vector<int64_t> dims = {0, 2, 3, 1};
+
+    for (const bool in_cl : {false, true}) {
+      for (const bool out_cl : {false, true}) {
+        Tensor out = out_cl ? tf.zeros_channels_last({2, 2, 3, 2})
+                            : tf.zeros({2, 2, 3, 2});
+        op_permute_copy_out(
+            in_cl ? tf.channels_last_like(input) : input,
+            IntArrayRef(dims.data(), dims.size()),
+            out);
+        EXPECT_TENSOR_EQ(
+            out, out_cl ? tf.channels_last_like(expected) : expected);
+      }
+    }
+  };
+  // An out in another dim order is written as bytes, with a loop for each
+  // element size of 1, 2, 4 and 8 bytes.
+  TensorFactory<ScalarType::Byte> tf_byte;
+  TensorFactory<ScalarType::Short> tf_short;
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Double> tf_double;
+  test_dtype(tf_byte);
+  test_dtype(tf_short);
+  test_dtype(tf_float);
+  test_dtype(tf_double);
+}
+
+TEST_F(OpPermuteCopyTest, ChannelsLastComplexDouble) {
+  // An element of 16 bytes goes through the loop for any other element size.
+  using Complex = executorch::aten::complex<double>;
+  TensorFactory<ScalarType::ComplexDouble> tf;
+  const Complex a(1, -1), b(2, -2), c(3, -3), d(4, -4);
+  Tensor input = tf.make({1, 2, 2, 1}, {a, b, c, d});
+  Tensor expected = tf.make({1, 2, 1, 2}, {a, c, b, d});
   const std::vector<int64_t> dims = {0, 2, 3, 1};
 
   for (const bool in_cl : {false, true}) {
     for (const bool out_cl : {false, true}) {
-      Tensor out = out_cl ? tf.zeros_channels_last({2, 2, 3, 2})
-                          : tf.zeros({2, 2, 3, 2});
+      Tensor out = out_cl ? tf.zeros_channels_last({1, 2, 1, 2})
+                          : tf.zeros({1, 2, 1, 2});
       op_permute_copy_out(
           in_cl ? tf.channels_last_like(input) : input,
           IntArrayRef(dims.data(), dims.size()),
@@ -499,3 +535,55 @@ TEST_F(OpPermuteCopyTest, ChannelsLastAndMixedDimOrders) {
     }
   }
 }
+
+#ifndef USE_ATEN_LIB
+TEST_F(OpPermuteCopyTest, TensorsWithoutStrides) {
+  using executorch::runtime::etensor::TensorImpl;
+  TensorFactory<ScalarType::Float> tf;
+  // A tensor without strides is read and written through its dim order:
+  // here a channels-last input into a default-dim-order output, both without
+  // strides, and a strided input into a channels-last output without strides.
+  TensorImpl::SizesType in_sizes[4] = {2, 2, 2, 3};
+  TensorImpl::SizesType out_sizes[4] = {2, 2, 3, 2};
+  TensorImpl::DimOrderType channels_last[4] = {0, 2, 3, 1};
+  Tensor input =
+      tf.make({2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                             12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor expected =
+      tf.make({2, 2, 3, 2}, {0,  6,  1,  7,  2,  8,  3,  9,  4,  10, 5,  11,
+                             12, 18, 13, 19, 14, 20, 15, 21, 16, 22, 17, 23});
+  const std::vector<int64_t> dims = {0, 2, 3, 1};
+
+  Tensor cl_input = tf.channels_last_like(input);
+  std::vector<float> in_data(
+      cl_input.const_data_ptr<float>(), cl_input.const_data_ptr<float>() + 24);
+  TensorImpl in_impl(
+      ScalarType::Float, 4, in_sizes, in_data.data(), channels_last);
+  std::vector<float> out_data(24);
+  TensorImpl out_impl(ScalarType::Float, 4, out_sizes, out_data.data());
+  Tensor in_without_strides(&in_impl);
+  Tensor out_without_strides(&out_impl);
+  op_permute_copy_out(
+      in_without_strides,
+      IntArrayRef(dims.data(), dims.size()),
+      out_without_strides);
+  EXPECT_EQ(
+      out_data,
+      std::vector<float>(
+          expected.const_data_ptr<float>(),
+          expected.const_data_ptr<float>() + 24));
+
+  std::vector<float> cl_out_data(24);
+  TensorImpl cl_out_impl(
+      ScalarType::Float, 4, out_sizes, cl_out_data.data(), channels_last);
+  Tensor cl_out_without_strides(&cl_out_impl);
+  op_permute_copy_out(
+      input, IntArrayRef(dims.data(), dims.size()), cl_out_without_strides);
+  Tensor cl_expected = tf.channels_last_like(expected);
+  EXPECT_EQ(
+      cl_out_data,
+      std::vector<float>(
+          cl_expected.const_data_ptr<float>(),
+          cl_expected.const_data_ptr<float>() + 24));
+}
+#endif

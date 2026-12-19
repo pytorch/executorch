@@ -69,8 +69,11 @@ TEST_F(OpFlipOutTest, SmokeTest2Dims) {
   EXPECT_TENSOR_CLOSE(out, out_expected);
 }
 
-TEST_F(OpFlipOutTest, ChannelsLastAndMixedDimOrders) {
-  TensorFactory<ScalarType::Float> tf;
+// Flips a [2, 2, 2, 3] tensor in every combination of a contiguous and a
+// channels-last input and output.
+template <ScalarType DTYPE>
+void test_flip_across_dim_orders() {
+  TensorFactory<DTYPE> tf;
   Tensor input =
       tf.make({2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
                              12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
@@ -89,6 +92,14 @@ TEST_F(OpFlipOutTest, ChannelsLastAndMixedDimOrders) {
           out, out_cl ? tf.channels_last_like(expected) : expected);
     }
   }
+}
+
+TEST_F(OpFlipOutTest, ChannelsLastAndMixedDimOrders) {
+  // An out in another dim order is written as bytes, so cover each size.
+  test_flip_across_dim_orders<ScalarType::Byte>();
+  test_flip_across_dim_orders<ScalarType::Short>();
+  test_flip_across_dim_orders<ScalarType::Float>();
+  test_flip_across_dim_orders<ScalarType::Double>();
 }
 
 #ifndef USE_ATEN_LIB

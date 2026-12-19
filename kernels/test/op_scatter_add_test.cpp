@@ -566,3 +566,52 @@ TEST_F(OpScatterAddOutTest, TensorsWithoutStrides) {
           cl_expected.const_data_ptr<float>() + 24));
 }
 #endif
+
+TEST_F(OpScatterAddOutTest, ChannelsLastWithSmallerIndex) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+  Tensor self = tf_data.make(
+      {2, 2, 2, 3}, {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23});
+  Tensor src = tf_data.make(
+      {2, 2, 2, 3}, {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+                     62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73});
+  // Each index is smaller than self and src in dims other than the one it
+  // scatters along, so going through index skips over elements of both. The
+  // last one adds two elements of src to the same element of out.
+  const int64_t dims[3] = {3, 1, 3};
+  const Tensor indices[3] = {
+      tf_index.make({1, 2, 1, 2}, {2, 1, 0, 1}),
+      tf_index.make({2, 1, 2, 2}, {0, 0, 1, 0, 0, 0, 1, 1}),
+      tf_index.make({1, 2, 1, 2}, {0, 0, 2, 2})};
+  const Tensor expected[3] = {
+      tf_data.make(
+          {2, 2, 2, 3}, {0,  52, 52, 3,  4,  5,  62, 64, 8,  9,  10, 11,
+                         12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}),
+      tf_data.make(
+          {2, 2, 2, 3}, {50, 52, 2,  3,  58, 5,  6,  7,  8,  62, 10, 11,
+                         74, 76, 14, 15, 16, 17, 18, 19, 20, 86, 88, 23}),
+      tf_data.make(
+          {2, 2, 2, 3}, {101, 1,  2,  3,  4,  5,  6,  7,  121, 9,  10, 11,
+                         12,  13, 14, 15, 16, 17, 18, 19, 20,  21, 22, 23})};
+
+  // Each operand takes either dim order, independently of the others.
+  for (int i = 0; i < 3; ++i) {
+    for (int layout = 0; layout < 16; ++layout) {
+      const bool self_cl = layout & 1;
+      const bool index_cl = layout & 2;
+      const bool src_cl = layout & 4;
+      const bool out_cl = layout & 8;
+      Tensor out = out_cl ? tf_data.zeros_channels_last({2, 2, 2, 3})
+                          : tf_data.zeros({2, 2, 2, 3});
+      op_scatter_add_out(
+          self_cl ? tf_data.channels_last_like(self) : self,
+          dims[i],
+          index_cl ? tf_index.channels_last_like(indices[i]) : indices[i],
+          src_cl ? tf_data.channels_last_like(src) : src,
+          out);
+      EXPECT_TENSOR_EQ(
+          out, out_cl ? tf_data.channels_last_like(expected[i]) : expected[i]);
+    }
+  }
+}
