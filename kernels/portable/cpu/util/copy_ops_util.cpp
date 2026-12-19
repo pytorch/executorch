@@ -9,7 +9,6 @@
 
 #include <c10/util/irange.h>
 #include <c10/util/safe_numerics.h>
-#include <algorithm>
 #include <cstring>
 #include <limits>
 
@@ -56,24 +55,38 @@ void copy_across_dim_orders(const Tensor& from, Tensor& to) {
   executorch::runtime::memoizeTrailingDims(to, to_strides);
   const char* from_data = static_cast<const char*>(from.const_data_ptr());
   char* to_data = static_cast<char*>(to.mutable_data_ptr());
-  if (std::equal(from_strides, from_strides + from.dim(), to_strides)) {
+  // The two hold every element at the same offset when their strides match. A
+  // dim of size 1 moves no element, whatever its stride.
+  bool same_offsets = true;
+  for (const auto d : c10::irange(from.dim())) {
+    if (from.size(d) != 1 && from_strides[d] != to_strides[d]) {
+      same_offsets = false;
+    }
+  }
+  if (same_offsets) {
     std::memcpy(to_data, from_data, from.nbytes());
     return;
   }
+  // Visit the elements in the default dim order, following the offset of each
+  // one in both tensors.
+  ssize_t from_steps[kTensorDimensionLimit];
+  ssize_t to_steps[kTensorDimensionLimit];
+  memoizeOffsetSteps(from, from_steps);
+  memoizeOffsetSteps(to, to_steps);
   const size_t element_size = from.element_size();
-  size_t coordinate[kTensorDimensionLimit];
-  for (const auto i : c10::irange(from.numel())) {
-    indexToCoordinate(from, i, coordinate);
+  size_t coordinate[kTensorDimensionLimit] = {};
+  ssize_t from_offset = 0;
+  ssize_t to_offset = 0;
+  for ([[maybe_unused]] const auto i : c10::irange(from.numel())) {
     std::memcpy(
-        to_data +
-            executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
-                to, coordinate, to_strides) *
-                element_size,
-        from_data +
-            executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
-                from, coordinate, from_strides) *
-                element_size,
+        to_data + to_offset * element_size,
+        from_data + from_offset * element_size,
         element_size);
+    const ssize_t d = incrementCoordinate(from.sizes(), coordinate);
+    if (d >= 0) {
+      from_offset += from_steps[d];
+      to_offset += to_steps[d];
+    }
   }
 }
 
