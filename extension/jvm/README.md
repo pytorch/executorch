@@ -15,7 +15,11 @@ log buffer is Android-only.
 ## Native loading
 
 Applications can call `Module.load` directly. No `System.loadLibrary` or
-`NativeLoader` setup is required. When ExecuTorch initializes fbjni's
+`NativeLoader` setup is required. The desktop `ExecuTorchRuntime` implementation
+loads natives from its static entry points rather than class initializers,
+avoiding the HotSpot class-initialization lock cycle during concurrent first
+use. Android keeps its original runtime class and JNI method names. When
+ExecuTorch initializes fbjni's
 destructor thread, it starts that thread as a daemon so command-line
 applications can exit normally when `main` returns. If another fbjni user
 initialized the thread first, that owner's thread-lifecycle behavior applies.

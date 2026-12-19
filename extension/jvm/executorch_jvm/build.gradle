@@ -45,6 +45,9 @@ sourceSets {
         // allowlist so new shared subpackages do not silently enter the jar.
         java.include 'org/pytorch/executorch/*'
         java.include 'org/pytorch/executorch/annotations/**'
+        // Android keeps the original runtime JNI contract. Desktop uses its
+        // lazy-loading implementation from src/main/kotlin instead.
+        java.exclude 'org/pytorch/executorch/ExecuTorchRuntime.kt'
         kotlin.include 'org/pytorch/executorch/*'
         kotlin.include 'org/pytorch/executorch/annotations/**'
         kotlin.include 'org/pytorch/executorch/jvm/**'

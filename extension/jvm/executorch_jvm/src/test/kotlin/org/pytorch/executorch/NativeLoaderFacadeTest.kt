@@ -65,7 +65,7 @@ class NativeLoaderFacadeTest {
       loader: DesktopNativeLoader,
       initialized: () -> Boolean,
       initialize: (NativeLoaderDelegate) -> Unit,
-      nativeLoad: () -> Unit,
+      nativeLoad: () -> Boolean,
   ) =
       DesktopNativeLoaderFacade(
           loader = loader,
@@ -142,7 +142,10 @@ class NativeLoaderFacadeTest {
             loader = fakeLoader(),
             initialized = { true },
             initialize = { error("NativeLoader must not be initialized again") },
-            nativeLoad = { nativeLoads.add("fbjni") },
+            nativeLoad = {
+              nativeLoads.add("fbjni")
+              false
+            },
         )
 
     facade.loadExecuTorch()

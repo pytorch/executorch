@@ -15,14 +15,14 @@ import java.io.File
 class ExecuTorchRuntime private constructor() {
 
   companion object {
+    init {
+      NativeLoaderFacade.loadExecuTorch()
+    }
+
     private val sInstance = ExecuTorchRuntime()
 
     /** Get the runtime instance. */
-    @JvmStatic
-    fun getRuntime(): ExecuTorchRuntime {
-      NativeLoaderFacade.loadExecuTorch()
-      return sInstance
-    }
+    @JvmStatic fun getRuntime(): ExecuTorchRuntime = sInstance
 
     /**
      * Validates that the given path points to a readable file.
@@ -48,23 +48,9 @@ class ExecuTorchRuntime private constructor() {
     }
 
     /** Get all registered ops. */
-    @DoNotStrip
-    @JvmStatic
-    fun getRegisteredOps(): Array<String> {
-      NativeLoaderFacade.loadExecuTorch()
-      return getRegisteredOpsNative()
-    }
-
-    @DoNotStrip @JvmStatic private external fun getRegisteredOpsNative(): Array<String>
+    @DoNotStrip @JvmStatic external fun getRegisteredOps(): Array<String>
 
     /** Get all registered backends. */
-    @DoNotStrip
-    @JvmStatic
-    fun getRegisteredBackends(): Array<String> {
-      NativeLoaderFacade.loadExecuTorch()
-      return getRegisteredBackendsNative()
-    }
-
-    @DoNotStrip @JvmStatic private external fun getRegisteredBackendsNative(): Array<String>
+    @DoNotStrip @JvmStatic external fun getRegisteredBackends(): Array<String>
   }
 }

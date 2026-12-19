@@ -42,7 +42,7 @@ internal class DesktopNativeLoaderFacade(
     private val loader: DesktopNativeLoader,
     private val isNativeLoaderInitialized: () -> Boolean,
     private val initializeNativeLoader: (NativeLoaderDelegate) -> Unit,
-    private val nativeLoaderLoad: () -> Unit,
+    private val nativeLoaderLoad: () -> Boolean,
     private val initializeDestructorThread: () -> Unit,
 ) {
   private val delegate = DesktopNativeLoaderDelegate(loader)
@@ -69,6 +69,7 @@ internal class DesktopNativeLoaderFacade(
 
   private fun loadFbjniThroughNativeLoader() {
     try {
+      // A false result means an earlier call already loaded fbjni.
       nativeLoaderLoad()
     } catch (e: UnsatisfiedLinkError) {
       throw existingLoaderConflict(e)

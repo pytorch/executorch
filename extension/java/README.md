@@ -16,8 +16,10 @@ referencing this directory as an additional source root:
   bytecode target (Java 11), and an unchanged manifest. Android-only facades
   are compiled from the Android module.
 - **Desktop JVM** (`extension/jvm/executorch_jvm`) compiles the core sources
-  into its own jar. LLM, training, and ASR sources are excluded until the
-  desktop native build registers their JNI methods.
+  into its own jar. It substitutes a desktop `ExecuTorchRuntime` implementation
+  that loads natives lazily while Android retains the original JNI contract.
+  LLM, training, and ASR sources are excluded until the desktop native build
+  registers their JNI methods.
 
 ## Contract for sources in this directory
 

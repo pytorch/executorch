@@ -337,7 +337,12 @@ private constructor(
         optionStringValues: Array<String>,
     ): HybridData
 
-    @DoNotStrip @JvmStatic fun readLogBufferStatic(): Array<String>? = readLogBufferStaticNative()
+    @DoNotStrip
+    @JvmStatic
+    fun readLogBufferStatic(): Array<String>? {
+      NativeLoaderFacade.loadExecuTorch()
+      return readLogBufferStaticNative()
+    }
 
     @DoNotStrip @JvmStatic private external fun readLogBufferStaticNative(): Array<String>?
   }
