@@ -66,6 +66,26 @@ class I64toI32(ExportPass):
         return isinstance(node_val, FakeTensor) and node_val.dtype == dtype
 
     def call_operator(self, op, args, kwargs, meta):
+        if (
+            op == exir_ops.edge.aten.sum.dim_IntList
+            and self._is_tensor_of_dtype(meta["val"], torch.int64)
+            and not (
+                args[0].to_tensor().is_floating_point()
+                or args[0].to_tensor().is_complex()
+            )
+        ):
+            # PyTorch sums bools and integers to int64. Sum them in int32, as
+            # DecomposeAny does, so the graph has the dtype QNN computes. As
+            # with cumsum, a total past int32 wraps, and the HTP sum is exact
+            # only up to 2**24.
+            x = args[0]
+            if x.to_tensor().dtype != torch.int32:
+                x = super().call_operator(
+                    self.copy_op, (x,), {"dtype": torch.int32}, meta
+                )
+            return super().call_operator(
+                op, (x, *args[1:]), {**kwargs, "dtype": torch.int32}, meta
+            )
         if op in self.I64_OPS and self._is_tensor_of_dtype(meta["val"], torch.int64):
             res = super().call_operator(op, args, kwargs, meta)
             return super().call_operator(
@@ -88,29 +108,14 @@ class I64toI32(ExportPass):
     def _record_original_output_dtype(self, graph_module: torch.fx.GraphModule):
         for n in graph_module.graph.nodes:
             # Keep track of original output dtype so we ensure the dtype of the graph is consistent with nn.Module
-            if is_graph_output(n):
-                if isinstance(n.meta["val"], (tuple, list)):
-                    dtype_list = [
-                        tensor.dtype if tensor is not None else None
-                        for tensor in n.meta["val"]
-                    ]
-                    n.meta[QCOM_ORIG_DTYPE] = dtype_list
-                else:
-                    n.meta[QCOM_ORIG_DTYPE] = n.meta["val"].dtype
+            # A multi-output node reaches the output through getitems, which are recorded and cast back themselves.
+            if is_graph_output(n) and not isinstance(n.meta["val"], (tuple, list)):
+                n.meta[QCOM_ORIG_DTYPE] = n.meta["val"].dtype
 
     def _preserve_output_dtype(self, graph_module: torch.fx.GraphModule):
         for n in graph_module.graph.nodes:
             if is_graph_output(n) and QCOM_ORIG_DTYPE in n.meta:
-                if isinstance(n.meta["val"], (tuple, list)):
-                    for i, dtype in enumerate(n.meta[QCOM_ORIG_DTYPE]):
-                        # TODO: cast other multi-output results back at their getitems, as call_getitem does for topk/sort indices
-                        if n.meta["val"][i] is None or dtype is None:
-                            continue
-                        if n.meta["val"][i].dtype != dtype:
-                            raise AssertionError(
-                                "Multi output nodes currently don't support casting dtype back."
-                            )
-                elif n.meta["val"].dtype != n.meta[QCOM_ORIG_DTYPE]:
+                if n.meta["val"].dtype != n.meta[QCOM_ORIG_DTYPE]:
                     if n.meta[QCOM_ORIG_DTYPE] != torch.int64:
                         logging.warning(
                             "This pass is intended to maintain output as int64 when nn.Module outputs int64. Other dtype modification is detected. Please ensure this is desired."

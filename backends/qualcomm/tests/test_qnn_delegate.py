@@ -2932,6 +2932,51 @@ class TestQNNFloatingPointOperator(TestQNN):
         sample_input = (torch.randn([1, 4, 8, 8]),)
         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_sum_int_list_integer(self):
+        # PyTorch sums bools and integers to int64, which QNN computes in int32.
+        x = torch.tensor([[0.1, 0.9, 0.2], [0.7, 1.6, 0.3]])
+        ids = torch.tensor([[3, 0, 5], [4, 2, 0]])
+        test_comb = [
+            (
+                SumIntList(),  # noqa: F405
+                (torch.randint(-100000, 100000, (1, 4, 8, 8)),),
+                1,
+            ),
+            (
+                SumIntList(dim=(0, 1, 2, 3), keepdim=False),  # noqa: F405
+                (torch.randint(-50, 50, (1, 4, 8, 8)),),
+                1,
+            ),
+            (
+                SumIntList(dim=-1, keepdim=False),  # noqa: F405
+                (torch.tensor([-7, 2, -9, 4, -2]),),
+                1,
+            ),
+            (
+                SumIntList(dim=-1),  # noqa: F405
+                (torch.randint(-50, 50, (1, 2, 2, 2, 8)),),
+                1,
+            ),
+            (
+                SumIntList(),  # noqa: F405
+                (torch.randint(0, 255, (1, 4, 8, 8), dtype=torch.uint8),),
+                1,
+            ),
+            (
+                SumIntList(),  # noqa: F405
+                (torch.randint(-128, 127, (1, 4, 8, 8), dtype=torch.int8),),
+                1,
+            ),
+            (SumBoolMul(), (x, ids), 1),  # noqa: F405
+            # masked_scatter runs on the CPU.
+            (SumBoolMaskedScatter(), (x, ids), 2),  # noqa: F405
+        ]
+        for i, (module, sample_input, partitions) in enumerate(test_comb):
+            with self.subTest(i=i):
+                self.lower_module_and_test_output(
+                    module, sample_input, expected_partitions=partitions
+                )
+
     def test_qnn_backend_swapaxes(self):
         module = SwapAxes(0, 1)  # noqa: F405
         sample_input = (torch.randn([1, 2, 3, 4]),)
@@ -6706,6 +6751,25 @@ class TestQNNQuantizedOperator(TestQNN):
         sample_input = (torch.randn([1, 4, 8, 8]),)
         module = self.get_qdq_module(module, sample_input)
         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_sum_int_list_integer(self):
+        # PyTorch sums bools to int64, which QNN computes in int32. Only the
+        # float input is quantized, so integer-only models do not apply here.
+        sample_input = (
+            torch.tensor([[0.1, 0.9, 0.2], [0.7, 1.6, 0.3]]),
+            torch.tensor([[3, 0, 5], [4, 2, 0]]),
+        )
+        test_comb = [
+            (SumBoolMul(), 1),  # noqa: F405
+            # masked_scatter runs on the CPU.
+            (SumBoolMaskedScatter(), 2),  # noqa: F405
+        ]
+        for i, (module, partitions) in enumerate(test_comb):
+            with self.subTest(i=i):
+                module = self.get_qdq_module(module, sample_input)
+                self.lower_module_and_test_output(
+                    module, sample_input, expected_partitions=partitions
+                )
 
     def test_qnn_backend_swapaxes(self):
         module = SwapAxes(0, 1)  # noqa: F405

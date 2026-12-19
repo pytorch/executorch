@@ -3,6 +3,7 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
+import warnings
 from typing import cast, Dict, List
 
 import executorch.backends.qualcomm.python.PyQnnManagerAdaptor as PyQnnManager
@@ -29,6 +30,16 @@ class Sum(NodeVisitor):
         nodes_to_wrappers: Dict[torch.fx.Node, PyQnnManager.TensorWrapper],
     ) -> PyQnnManager.PyQnnOpWrapper:
 
+        # The permute back from channels-last can reach the output as int32
+        # where the program expects int64, so such an integer sum stays on the CPU.
+        if QCOM_AXIS_ORDER in node.meta and not node.meta["val"].is_floating_point():
+            warnings.warn(
+                f"[QNN Delegate Op Builder]: {node.name} sums integers in a "
+                "transposed layout, fallback op",
+                stacklevel=1,
+            )
+            return None
+
         input_node = self.get_node(node.args[0])
         input_tensor = self.get_tensor(input_node, node)
         input_tensor_wrapper = self.define_tensor(
@@ -41,7 +52,10 @@ class Sum(NodeVisitor):
         sum_input_tensors = [input_tensor_wrapper]
 
         # sum dims
-        sum_dims = cast(List[int], node.args[1])
+        # An empty dim list, as from x.sum(), reduces over every dim.
+        sum_dims = cast(List[int], node.args[1]) or list(
+            range(len(input_node.meta["val"].shape))
+        )
         sum_dims = [sum_dim % len(input_node.meta["val"].shape) for sum_dim in sum_dims]
         if QCOM_AXIS_ORDER in node.meta:
             sum_dims = [
