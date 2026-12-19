@@ -616,11 +616,13 @@ TEST_F(ProtocolTest, StrictFieldsAndUnsupportedModalitiesAreIsolated) {
     request["max_new_tokens"] = value;
     invalid.push_back(request);
   }
-  for (const auto& value :
-       {Json(), Json(0), Json(1), Json("true"), Json::array()}) {
-    auto request = generate(id++);
-    request["ignore_eos"] = value;
-    invalid.push_back(request);
+  for (auto field : {"ignore_eos", "max_new_tokens_is_default"}) {
+    for (const auto& value :
+         {Json(), Json(0), Json(1), Json("true"), Json::array()}) {
+      auto request = generate(id++);
+      request[field] = value;
+      invalid.push_back(request);
+    }
   }
   auto image = generate(id++);
   image["image"] = "ignored?";
@@ -1404,6 +1406,32 @@ TEST_F(ProtocolTest, OperationCapacityReservesCancellationResponses) {
   EXPECT_TRUE(done.value("cancelled", false));
   EXPECT_EQ(finish(), 0);
 }
+TEST_F(ProtocolTest, SessionControlsPassAFullRequestBudget) {
+  MultiplexedWorkerConfig config;
+  config.max_inflight_requests = 1;
+  start(config);
+  executor_.hold();
+  send(generate(1, 100));
+  ASSERT_TRUE(wait_execute());
+  send(generate(2));
+  EXPECT_EQ(receive().at("code"), "capacity_exhausted");
+  send({{"op", "close"}, {"request_id", 3}, {"session_id", "idle"}});
+  auto closed = receive();
+  EXPECT_TRUE(closed.contains("closed")) << closed;
+  send({{"op", "reset"}, {"request_id", 4}, {"session_id", "idle"}});
+  auto reset = receive();
+  EXPECT_NE(reset.value("code", ""), "capacity_exhausted") << reset;
+  send({{"op", "cancel"}, {"request_id", 5}, {"target_request_id", 1}});
+  EXPECT_TRUE(receive().value("cancelled", false));
+  executor_.release();
+  Json done;
+  do {
+    done = receive();
+  } while (done.contains("token"));
+  EXPECT_TRUE(done.value("cancelled", false));
+  EXPECT_EQ(finish(), 0);
+}
+
 TEST_F(ProtocolTest, AcceptsBothIgnoreEosValues) {
   executor_.stop_token = 999;
   executor_.emit_before_stop = 1;
@@ -1420,6 +1448,22 @@ TEST_F(ProtocolTest, AcceptsBothIgnoreEosValues) {
     EXPECT_TRUE(done.value("done", false));
     EXPECT_EQ(done.at("completion_tokens"), id == 1 ? 1 : 4);
     EXPECT_EQ(done.at("finish_reason"), id == 1 ? "stop" : "length");
+  }
+  EXPECT_EQ(finish(), 0);
+}
+
+TEST_F(ProtocolTest, AcceptsBothDefaultBudgetMarks) {
+  start();
+  for (uint64_t id = 1; id <= 2; ++id) {
+    auto request = generate(id, 2);
+    request["max_new_tokens_is_default"] = id == 2;
+    send(request);
+    Json done;
+    do {
+      done = receive();
+      ASSERT_FALSE(done.contains("error")) << done;
+    } while (done.contains("token"));
+    EXPECT_TRUE(done.value("done", false));
   }
   EXPECT_EQ(finish(), 0);
 }

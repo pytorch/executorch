@@ -13,6 +13,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace executorch::extension::llm {
 namespace {
@@ -70,7 +71,11 @@ void make_patches(
   }
 }
 
-void make_geometry(int32_t h, int32_t w, NativeVisionInputs& out) {
+void make_geometry(
+    int32_t h,
+    int32_t w,
+    PositionOrder order,
+    NativeVisionInputs& out) {
   const size_t p = out.count;
   std::vector<int32_t> windows;
   vision::detail::sparse_perm_and_slens(h, w, out.window_index, windows);
@@ -96,6 +101,12 @@ void make_geometry(int32_t h, int32_t w, NativeVisionInputs& out) {
   for (size_t f = 0; f < quarter; ++f) {
     inv[f] = 1.f / std::pow(10000.f, static_cast<float>(f) / quarter);
   }
+  // Patch i taps the position table as the i-th cell of an outer-by-inner
+  // raster: width by height for kWidthHeight, as the PTE grid_sample
+  // reference does, or height by width for kHeightWidth. Patch, window and
+  // RoPE coordinates stay in image order.
+  const auto [outer, inner] =
+      order == PositionOrder::kWidthHeight ? std::pair{w, h} : std::pair{h, w};
   ET_DCHECK_MSG(out.window_index.size() == p, "one index per vision patch");
   for (size_t i = 0; i < p; ++i) {
     // sparse_perm_and_slens emits one index per patch in the h-by-w grid.
@@ -109,24 +120,35 @@ void make_geometry(int32_t h, int32_t w, NativeVisionInputs& out) {
       out.rope_cos[i * kRopeWidth + f] = std::cos(angle);
       out.rope_sin[i * kRopeWidth + f] = std::sin(angle);
     }
-    // The PTE grid_sample reference traverses the position table with h
-    // fastest, but patch, window and RoPE coordinates stay in image order.
-    const auto y = axis_taps(static_cast<int32_t>(i / h), w);
-    const auto x = axis_taps(static_cast<int32_t>(i % h), h);
+    const auto outer_taps = axis_taps(static_cast<int32_t>(i / inner), outer);
+    const auto inner_taps = axis_taps(static_cast<int32_t>(i % inner), inner);
     for (size_t t = 0; t < kTapCount; ++t) {
       out.interp_indices[i * kTapCount + t] =
-          y.index[t / 2] * kWindow + x.index[t % 2];
-      out.interp_weights[i * kTapCount + t] = y.weight[t / 2] * x.weight[t % 2];
+          outer_taps.index[t / 2] * kWindow + inner_taps.index[t % 2];
+      out.interp_weights[i * kTapCount + t] =
+          outer_taps.weight[t / 2] * inner_taps.weight[t % 2];
     }
   }
 }
 } // namespace
 
+PositionOrder parse_position_order(const std::string& value) {
+  if (value == "wh") {
+    return PositionOrder::kWidthHeight;
+  }
+  if (value == "hw") {
+    return PositionOrder::kHeightWidth;
+  }
+  throw std::invalid_argument(
+      "vision.position_order must be \"wh\" or \"hw\", not \"" + value + "\"");
+}
+
 NativeVisionInputs make_native_vision_inputs(
     const MuseGlimmerRGBImage& image,
     const MuseGlimmerImageGrid& grid,
     size_t max_patches,
-    int64_t merge) {
+    int64_t merge,
+    PositionOrder order) {
   constexpr int32_t max_dimension = 32768;
   // The pixel order below merges 2 x 2 blocks.
   if (merge != vision::kDownsample) {
@@ -152,7 +174,7 @@ NativeVisionInputs make_native_vision_inputs(
   NativeVisionInputs out;
   out.count = p;
   make_patches(image, grid.height, grid.width, out);
-  make_geometry(h, w, out);
+  make_geometry(h, w, order, out);
   return out;
 }
 

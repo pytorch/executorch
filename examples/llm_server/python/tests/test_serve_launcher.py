@@ -337,6 +337,7 @@ def test_default_launch_requires_multiplexing_and_shares_context(argv, launch):
         launch.template,
         "executorch",
         max_context=1024,
+        default_max_tokens=None,
         tool_detector_cls=HermesDetector,
         api_dialect="openai",
         streaming_preflight_timeout=None,
