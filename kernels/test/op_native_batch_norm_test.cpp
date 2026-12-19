@@ -155,6 +155,37 @@ class OpNativeBatchNormLegitNoTrainingOutTest : public OperatorTest {
       EXPECT_TENSOR_CLOSE(out2, out2_expected);
     }
   }
+
+  // A Half or BFloat16 input with Float parameters, which ATen accepts.
+  template <executorch::aten::ScalarType DTYPE>
+  void test_float_params() {
+    torch::executor::testing::TensorFactory<DTYPE> tf;
+    torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+        tfFloat;
+
+    executorch::aten::Tensor input = tf.make({2, 2}, {1, 2, 3, 4});
+    executorch::aten::Tensor weight = tfFloat.make({2}, {2, 3});
+    executorch::aten::Tensor bias = tfFloat.make({2}, {1, -1});
+    executorch::aten::Tensor running_mean = tfFloat.make({2}, {1, 2});
+    executorch::aten::Tensor running_var = tfFloat.make({2}, {4, 1});
+    double momentum = 0.1;
+    double eps = 0;
+    executorch::aten::Tensor out0 = tf.zeros({2, 2});
+    executorch::aten::Tensor out1 = tfFloat.zeros({0});
+    executorch::aten::Tensor out2 = tfFloat.zeros({0});
+    op_native_batch_norm_legit_no_training_out(
+        input,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        momentum,
+        eps,
+        out0,
+        out1,
+        out2);
+    EXPECT_TENSOR_CLOSE(out0, tf.make({2, 2}, {1, -1, 3, 5}));
+  }
 };
 
 class OpNativeBatchNormLegitOutTest : public OperatorTest {
@@ -354,6 +385,30 @@ class OpNativeBatchNormLegitNoStatsOutTest : public OperatorTest {
       EXPECT_TENSOR_CLOSE(out2, out2_expected);
     }
   }
+
+  // A Half or BFloat16 input with Float parameters, which ATen accepts. The
+  // mean and invstd outputs are then Float too.
+  template <executorch::aten::ScalarType DTYPE>
+  void test_float_params() {
+    torch::executor::testing::TensorFactory<DTYPE> tf;
+    torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+        tfFloat;
+
+    executorch::aten::Tensor input = tf.make({2, 2}, {1, 2, 3, 6});
+    executorch::aten::Tensor weight = tfFloat.make({2}, {1, 2});
+    executorch::aten::Tensor bias = tfFloat.make({2}, {0, 1});
+    bool training = true;
+    double momentum = 0.1;
+    double eps = 0;
+    executorch::aten::Tensor out0 = tf.zeros({2, 2});
+    executorch::aten::Tensor out1 = tfFloat.zeros({2});
+    executorch::aten::Tensor out2 = tfFloat.zeros({2});
+    op_native_batch_norm_legit_no_stats_out(
+        input, weight, bias, training, momentum, eps, out0, out1, out2);
+    EXPECT_TENSOR_CLOSE(out0, tf.make({2, 2}, {-1, -1, 1, 3}));
+    EXPECT_TENSOR_CLOSE(out1, tfFloat.make({2}, {2, 4}));
+    EXPECT_TENSOR_CLOSE(out2, tfFloat.make({2}, {1, 0.5}));
+  }
 };
 
 TEST_F(OpNativeBatchNormLegitNoTrainingOutTest, SampleAtomicTest2D) {
@@ -361,6 +416,67 @@ TEST_F(OpNativeBatchNormLegitNoTrainingOutTest, SampleAtomicTest2D) {
   test_2d_dtype<executorch::aten::ScalarType::dtype>();
   ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY)
 #undef TEST_ENTRY
+}
+
+TEST_F(OpNativeBatchNormLegitNoTrainingOutTest, HalfInputFloatParams) {
+  test_float_params<executorch::aten::ScalarType::Half>();
+}
+
+TEST_F(OpNativeBatchNormLegitNoTrainingOutTest, BFloat16InputFloatParams) {
+  test_float_params<executorch::aten::ScalarType::BFloat16>();
+}
+
+TEST_F(OpNativeBatchNormLegitNoTrainingOutTest, MismatchedParamDtypesDies) {
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Half>
+      tfHalf;
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tfFloat;
+
+  // Parameters may not mix Float and Half.
+  executorch::aten::Tensor input = tfHalf.ones({2, 2});
+  executorch::aten::Tensor weight = tfFloat.ones({2});
+  executorch::aten::Tensor bias = tfHalf.zeros({2});
+  executorch::aten::Tensor running_mean = tfFloat.zeros({2});
+  executorch::aten::Tensor running_var = tfFloat.ones({2});
+  executorch::aten::Tensor out0 = tfHalf.zeros({2, 2});
+  executorch::aten::Tensor out1 = tfFloat.zeros({0});
+  executorch::aten::Tensor out2 = tfFloat.zeros({0});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_native_batch_norm_legit_no_training_out(
+          input,
+          weight,
+          bias,
+          running_mean,
+          running_var,
+          0.1,
+          1e-5,
+          out0,
+          out1,
+          out2));
+
+  // Only a Half or BFloat16 input may take parameters of another dtype.
+  executorch::aten::Tensor float_input = tfFloat.ones({2, 2});
+  executorch::aten::Tensor half_weight = tfHalf.ones({2});
+  executorch::aten::Tensor half_bias = tfHalf.zeros({2});
+  executorch::aten::Tensor half_mean = tfHalf.zeros({2});
+  executorch::aten::Tensor half_var = tfHalf.ones({2});
+  executorch::aten::Tensor float_out0 = tfFloat.zeros({2, 2});
+  executorch::aten::Tensor half_out1 = tfHalf.zeros({0});
+  executorch::aten::Tensor half_out2 = tfHalf.zeros({0});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_native_batch_norm_legit_no_training_out(
+          float_input,
+          half_weight,
+          half_bias,
+          half_mean,
+          half_var,
+          0.1,
+          1e-5,
+          float_out0,
+          half_out1,
+          half_out2));
 }
 
 TEST_F(OpNativeBatchNormLegitNoTrainingOutTest, SampleAtomicTest3D) {
@@ -1150,6 +1266,14 @@ TEST_F(OpNativeBatchNormLegitNoStatsOutTest, SampleAtomicTest2D) {
   test_2d_dtype<executorch::aten::ScalarType::dtype>();
   ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY)
 #undef TEST_ENTRY
+}
+
+TEST_F(OpNativeBatchNormLegitNoStatsOutTest, HalfInputFloatParams) {
+  test_float_params<executorch::aten::ScalarType::Half>();
+}
+
+TEST_F(OpNativeBatchNormLegitNoStatsOutTest, BFloat16InputFloatParams) {
+  test_float_params<executorch::aten::ScalarType::BFloat16>();
 }
 
 TEST_F(OpNativeBatchNormLegitNoStatsOutTest, SampleAtomicTest3D) {

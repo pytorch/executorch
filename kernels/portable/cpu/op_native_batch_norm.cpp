@@ -24,6 +24,7 @@ namespace torch {
 namespace executor {
 namespace native {
 
+using ScalarType = executorch::aten::ScalarType;
 using Tensor = executorch::aten::Tensor;
 using SizesType = executorch::aten::SizesType;
 
@@ -85,6 +86,95 @@ auto channel_moments(
   const COMPUTE_T variance =
       std::max((sq_sum - d_sum * correction) / count, COMPUTE_T{0});
   return std::pair{mean + correction, variance};
+}
+
+// CTYPE_PARAM is the dtype of the parameters and statistics: CTYPE, or float
+// for a Half or BFloat16 input.
+template <typename CTYPE, typename CTYPE_PARAM>
+void batch_norm_no_training(
+    const Tensor& in,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    const Tensor& running_mean,
+    const Tensor& running_var,
+    double eps,
+    size_t outer,
+    size_t C,
+    size_t inner,
+    Tensor& out) {
+  const CTYPE* in_data = in.const_data_ptr<CTYPE>();
+  CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
+
+  const CTYPE_PARAM* const mean_data =
+      running_mean.const_data_ptr<CTYPE_PARAM>();
+  const CTYPE_PARAM* const var_data = running_var.const_data_ptr<CTYPE_PARAM>();
+
+  for (size_t i = 0; i < outer; ++i) {
+    for (size_t c = 0; c < C; ++c) {
+      CTYPE_PARAM mean = mean_data[c];
+      CTYPE_PARAM var = var_data[c];
+      CTYPE_PARAM invstd = 1.0 / std::sqrt(static_cast<double>(var) + eps);
+      CTYPE_PARAM weight_val = 1;
+      if (weight.has_value()) {
+        weight_val = weight.value().const_data_ptr<CTYPE_PARAM>()[c];
+      }
+      CTYPE_PARAM bias_val = 0;
+      if (bias.has_value()) {
+        bias_val = bias.value().const_data_ptr<CTYPE_PARAM>()[c];
+      }
+      for (size_t j = 0; j < inner; ++j) {
+        *out_data = static_cast<CTYPE>(
+            (static_cast<CTYPE_PARAM>(*in_data) - mean) * invstd * weight_val +
+            bias_val);
+        out_data++;
+        in_data++;
+      }
+    }
+  }
+}
+
+template <typename CTYPE, typename CTYPE_PARAM>
+void batch_norm_no_stats(
+    const Tensor& in,
+    const std::optional<Tensor>& weight,
+    const std::optional<Tensor>& bias,
+    double eps,
+    size_t N,
+    size_t C,
+    size_t inner,
+    Tensor& out,
+    Tensor& mean_out,
+    Tensor& invstd_out) {
+  const CTYPE* in_data = in.const_data_ptr<CTYPE>();
+  CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
+  CTYPE_PARAM* mean_data = mean_out.mutable_data_ptr<CTYPE_PARAM>();
+  CTYPE_PARAM* invstd_data = invstd_out.mutable_data_ptr<CTYPE_PARAM>();
+
+  using COMPUTE_T =
+      typename executorch::runtime::promote_types<CTYPE, CTYPE, true>::type;
+  for (size_t c = 0; c < C; ++c) {
+    const auto [mean, var] = channel_moments(in_data + c * inner, N, C, inner);
+    const COMPUTE_T invstd =
+        COMPUTE_T{1} / std::sqrt(var + static_cast<COMPUTE_T>(eps));
+    mean_data[c] = mean;
+    invstd_data[c] = invstd;
+    const COMPUTE_T weight_val = weight.has_value()
+        ? static_cast<COMPUTE_T>(
+              weight.value().const_data_ptr<CTYPE_PARAM>()[c])
+        : 1;
+    const COMPUTE_T bias_val = bias.has_value()
+        ? static_cast<COMPUTE_T>(bias.value().const_data_ptr<CTYPE_PARAM>()[c])
+        : 0;
+    for (size_t b = 0; b < N; ++b) {
+      const size_t offset = (b * C + c) * inner;
+      for (size_t j = 0; j < inner; ++j) {
+        out_data[offset + j] =
+            (static_cast<COMPUTE_T>(in_data[offset + j]) - mean) * invstd *
+                weight_val +
+            bias_val;
+      }
+    }
+  }
 }
 
 } // namespace
@@ -173,32 +263,24 @@ std::tuple<Tensor&, Tensor&, Tensor&> _native_batch_norm_legit_no_training_out(
   static constexpr auto name = "native_batch_norm_legit_no_training.out";
 
   ET_SWITCH_FLOATHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE, [&] {
-    const CTYPE* in_data = in.const_data_ptr<CTYPE>();
-    CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
-
-    const CTYPE* const mean_data = running_mean.const_data_ptr<CTYPE>();
-    const CTYPE* const var_data = running_var.const_data_ptr<CTYPE>();
-
-    for (size_t i = 0; i < outer; ++i) {
-      for (size_t c = 0; c < C; ++c) {
-        CTYPE mean = mean_data[c];
-        CTYPE var = var_data[c];
-        CTYPE invstd = 1.0 / std::sqrt(static_cast<double>(var) + eps);
-        CTYPE weight_val = 1;
-        if (weight.has_value()) {
-          weight_val = weight.value().const_data_ptr<CTYPE>()[c];
-        }
-        CTYPE bias_val = 0;
-        if (bias.has_value()) {
-          bias_val = bias.value().const_data_ptr<CTYPE>()[c];
-        }
-        for (size_t j = 0; j < inner; ++j) {
-          *out_data = (*in_data - mean) * invstd * weight_val + bias_val;
-          out_data++;
-          in_data++;
-        }
+    if constexpr (c10::is_reduced_floating_point_v<CTYPE>) {
+      if (running_mean.scalar_type() == ScalarType::Float) {
+        batch_norm_no_training<CTYPE, float>(
+            in,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            eps,
+            outer,
+            C,
+            inner,
+            out);
+        return;
       }
     }
+    batch_norm_no_training<CTYPE, CTYPE>(
+        in, weight, bias, running_mean, running_var, eps, outer, C, inner, out);
   });
 
   return ret_val;
@@ -329,36 +411,15 @@ std::tuple<Tensor&, Tensor&, Tensor&> _native_batch_norm_legit_no_stats_out(
   static constexpr auto name = "_native_batch_norm_legit.no_stats_out";
 
   ET_SWITCH_FLOATHBF16_TYPES(in.scalar_type(), ctx, name, CTYPE, [&] {
-    const CTYPE* in_data = in.const_data_ptr<CTYPE>();
-    CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
-    CTYPE* mean_data = mean_out.mutable_data_ptr<CTYPE>();
-    CTYPE* invstd_data = invstd_out.mutable_data_ptr<CTYPE>();
-
-    using COMPUTE_T =
-        typename executorch::runtime::promote_types<CTYPE, CTYPE, true>::type;
-    for (size_t c = 0; c < C; ++c) {
-      const auto [mean, var] =
-          channel_moments(in_data + c * inner, N, C, inner);
-      const COMPUTE_T invstd =
-          COMPUTE_T{1} / std::sqrt(var + static_cast<COMPUTE_T>(eps));
-      mean_data[c] = mean;
-      invstd_data[c] = invstd;
-      const COMPUTE_T weight_val = weight.has_value()
-          ? static_cast<COMPUTE_T>(weight.value().const_data_ptr<CTYPE>()[c])
-          : 1;
-      const COMPUTE_T bias_val = bias.has_value()
-          ? static_cast<COMPUTE_T>(bias.value().const_data_ptr<CTYPE>()[c])
-          : 0;
-      for (size_t b = 0; b < N; ++b) {
-        const size_t offset = (b * C + c) * inner;
-        for (size_t j = 0; j < inner; ++j) {
-          out_data[offset + j] =
-              (static_cast<COMPUTE_T>(in_data[offset + j]) - mean) * invstd *
-                  weight_val +
-              bias_val;
-        }
+    if constexpr (c10::is_reduced_floating_point_v<CTYPE>) {
+      if (mean_out.scalar_type() == ScalarType::Float) {
+        batch_norm_no_stats<CTYPE, float>(
+            in, weight, bias, eps, N, C, inner, out, mean_out, invstd_out);
+        return;
       }
     }
+    batch_norm_no_stats<CTYPE, CTYPE>(
+        in, weight, bias, eps, N, C, inner, out, mean_out, invstd_out);
   });
 
   return ret_val;
