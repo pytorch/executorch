@@ -22,20 +22,29 @@ bool check_flip_args(const Tensor& in, IntArrayRef dims, const Tensor& out) {
   return check_dim_list_is_valid(in, dims);
 }
 
-size_t unflip_flat_ix(size_t ix, const Tensor& in, ArrayRef<bool> flip_dim) {
-  size_t ix_coord[kTensorDimensionLimit];
-  indexToCoordinate(in, ix, ix_coord);
-
-  size_t unflip_coord[kTensorDimensionLimit];
+// flip_out visits the elements of out in the default dim order, following in
+// `in` the offset of the element that each one takes. Writes the steps of that
+// offset, see memoizeOffsetSteps, and returns where it starts. A flipped dim
+// is walked backwards from its last element.
+ssize_t memoize_flipped_steps(
+    const Tensor& in,
+    ArrayRef<bool> flip_dim,
+    ssize_t in_steps[kTensorDimensionLimit]) {
+  size_t strides[kTensorDimensionLimit];
+  executorch::runtime::memoizeTrailingDims(in, strides);
+  ssize_t walk_strides[kTensorDimensionLimit];
+  ssize_t start = 0;
   for (const auto d : c10::irange(in.dim())) {
+    const auto stride = static_cast<ssize_t>(strides[d]);
     if (flip_dim[d]) {
-      unflip_coord[d] = in.size(d) - ix_coord[d] - 1;
+      walk_strides[d] = -stride;
+      start += stride * (in.size(d) - 1);
     } else {
-      unflip_coord[d] = ix_coord[d];
+      walk_strides[d] = stride;
     }
   }
-
-  return coordinateToIndex(in, unflip_coord);
+  memoizeOffsetSteps(in.sizes(), walk_strides, in_steps);
+  return start;
 }
 
 // The loop of flip_out for an out that is not in the default dim order, where
@@ -43,29 +52,27 @@ size_t unflip_flat_ix(size_t ix, const Tensor& in, ArrayRef<bool> flip_dim) {
 // does not depend on the dtype.
 void flip_into_strided_out(
     const Tensor& in,
-    ArrayRef<bool> flip_dim,
+    const ssize_t* in_steps,
+    ssize_t in_offset,
     Tensor& out) {
-  size_t out_strides[kTensorDimensionLimit];
-  executorch::runtime::memoizeTrailingDims(out, out_strides);
+  ssize_t out_steps[kTensorDimensionLimit];
+  memoizeOffsetSteps(out, out_steps);
   const char* in_data = static_cast<const char*>(in.const_data_ptr());
   char* out_data = static_cast<char*>(out.mutable_data_ptr());
   const size_t element_size = in.element_size();
 
-  for (const auto ix : c10::irange(in.numel())) {
-    size_t coord[kTensorDimensionLimit];
-    indexToCoordinate(in, ix, coord);
-    const size_t out_ix =
-        executorch::runtime::coordinateToIndexWithTrailingDimsMemo(
-            out, coord, out_strides);
-    for (const auto d : c10::irange(in.dim())) {
-      if (flip_dim[d]) {
-        coord[d] = in.size(d) - coord[d] - 1;
-      }
-    }
+  size_t coordinate[kTensorDimensionLimit] = {};
+  ssize_t out_offset = 0;
+  for ([[maybe_unused]] const auto ix : c10::irange(in.numel())) {
     std::memcpy(
-        out_data + out_ix * element_size,
-        in_data + coordinateToIndex(in, coord) * element_size,
+        out_data + out_offset * element_size,
+        in_data + in_offset * element_size,
         element_size);
+    const ssize_t d = incrementCoordinate(in.sizes(), coordinate);
+    if (d >= 0) {
+      in_offset += in_steps[d];
+      out_offset += out_steps[d];
+    }
   }
 }
 
@@ -99,17 +106,25 @@ Tensor& flip_out(
 
   const bool out_is_default =
       executorch::runtime::tensor_data_is_in_default_dim_order(out);
+  ssize_t in_steps[kTensorDimensionLimit];
+  const ssize_t in_start = memoize_flipped_steps(in, flip_dim, in_steps);
+  size_t coordinate[kTensorDimensionLimit] = {};
 
   ET_SWITCH_REALHBBF16_TYPES(in.scalar_type(), ctx, op_name, CTYPE, [&] {
     if (!out_is_default) {
-      flip_into_strided_out(in, flip_dim, out);
+      flip_into_strided_out(in, in_steps, in_start, out);
       return;
     }
     const CTYPE* in_data = in.const_data_ptr<CTYPE>();
     CTYPE* out_data = out.mutable_data_ptr<CTYPE>();
 
+    ssize_t in_offset = in_start;
     for (const auto ix : c10::irange(in.numel())) {
-      out_data[ix] = in_data[unflip_flat_ix(ix, in, flip_dim)];
+      out_data[ix] = in_data[in_offset];
+      const ssize_t d = incrementCoordinate(in.sizes(), coordinate);
+      if (d >= 0) {
+        in_offset += in_steps[d];
+      }
     }
   });
 
