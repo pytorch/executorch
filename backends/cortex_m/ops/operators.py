@@ -16,6 +16,7 @@ from executorch.backends.cortex_m.quantizer.quantization_configs import (
     CMSIS_SOFTMAX_ZERO_POINT,
 )
 from executorch.backends.cortex_m.utils import (
+    arithmetic_meta_kernel,
     dequantize_per_tensor_cmsis,
     is_channel_broadcast,
     is_channels_last,
@@ -161,15 +162,12 @@ def quantized_add_meta(
     activation_min: int,
     activation_max: int,
 ) -> torch.Tensor:
-    assert self.shape == other.shape or is_channel_broadcast(self, other), (
-        "Cortex-M quantized_add: broadcasting is not yet supported except for channel dim — "
-        f"got self.shape={self.shape}, other.shape={other.shape}"
+    out = arithmetic_meta_kernel(self, other, allow_channel_broadcast=True)
+    assert out is not None, (
+        "Cortex-M quantized_add: unsupported input storage orders or shapes "
+        f"for self.shape={self.shape} and other.shape={other.shape}"
     )
-    if self.numel() > other.numel():
-        output_tensor = self
-    else:
-        output_tensor = other
-    return torch.empty_like(output_tensor)
+    return out
 
 
 @impl(lib, "quantized_add", "CompositeExplicitAutograd")  # type: ignore[misc]
@@ -234,16 +232,12 @@ def quantized_mul_meta(
     output_multiplier: int,
     output_shift: int,
 ) -> torch.Tensor:
-    # Broadcast to output shape
-    assert self.shape == other.shape or is_channel_broadcast(self, other), (
-        "Cortex-M quantized_mul: broadcasting is not yet supported except for channel dim — "
-        f"got self.shape={self.shape}, other.shape={other.shape}"
+    out = arithmetic_meta_kernel(self, other, allow_channel_broadcast=True)
+    assert out is not None, (
+        "Cortex-M quantized_mul: unsupported input storage orders or shapes "
+        f"for self.shape={self.shape} and other.shape={other.shape}"
     )
-    if self.numel() > other.numel():
-        output_tensor = self
-    else:
-        output_tensor = other
-    return torch.empty_like(output_tensor)
+    return out
 
 
 @impl(lib, "quantized_mul", "CompositeExplicitAutograd")  # type: ignore[misc]
@@ -298,13 +292,12 @@ def quantized_div_meta(
     output_zero_point: int,
     output_scale: float,
 ) -> torch.Tensor:
-    # Division is not commutative, so broadcasting (handled via operand swaps in
-    # quantized_mul) is not supported: require identical shapes.
-    assert self.shape == other.shape, (
-        "Cortex-M quantized_div: broadcasting is not supported — "
-        f"got self.shape={self.shape}, other.shape={other.shape}"
+    out = arithmetic_meta_kernel(self, other, allow_channel_broadcast=False)
+    assert out is not None, (
+        "Cortex-M quantized_div: unsupported input storage orders or shapes "
+        f"for self.shape={self.shape} and other.shape={other.shape}"
     )
-    return torch.empty_like(self)
+    return out
 
 
 @impl(lib, "quantized_div", "CompositeExplicitAutograd")  # type: ignore[misc]
