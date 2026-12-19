@@ -9,27 +9,20 @@
 package org.pytorch.executorch
 
 import com.facebook.jni.annotations.DoNotStrip
-import com.facebook.soloader.nativeloader.NativeLoader
-import com.facebook.soloader.nativeloader.SystemDelegate
 import java.io.File
 
 /** Class for entire ExecuTorch Runtime related functions. */
 class ExecuTorchRuntime private constructor() {
 
   companion object {
-    init {
-      if (!NativeLoader.isInitialized()) {
-        NativeLoader.init(SystemDelegate())
-      }
-      // Loads the ExecuTorch native library through the configured
-      // NativeLoader delegate (see extension/java/README.md, rule 3).
-      NativeLoader.loadLibrary("executorch")
-    }
-
     private val sInstance = ExecuTorchRuntime()
 
     /** Get the runtime instance. */
-    @JvmStatic fun getRuntime(): ExecuTorchRuntime = sInstance
+    @JvmStatic
+    fun getRuntime(): ExecuTorchRuntime {
+      NativeLoaderFacade.loadExecuTorch()
+      return sInstance
+    }
 
     /**
      * Validates that the given path points to a readable file.
@@ -55,9 +48,23 @@ class ExecuTorchRuntime private constructor() {
     }
 
     /** Get all registered ops. */
-    @DoNotStrip @JvmStatic external fun getRegisteredOps(): Array<String>
+    @DoNotStrip
+    @JvmStatic
+    fun getRegisteredOps(): Array<String> {
+      NativeLoaderFacade.loadExecuTorch()
+      return getRegisteredOpsNative()
+    }
+
+    @DoNotStrip @JvmStatic private external fun getRegisteredOpsNative(): Array<String>
 
     /** Get all registered backends. */
-    @DoNotStrip @JvmStatic external fun getRegisteredBackends(): Array<String>
+    @DoNotStrip
+    @JvmStatic
+    fun getRegisteredBackends(): Array<String> {
+      NativeLoaderFacade.loadExecuTorch()
+      return getRegisteredBackendsNative()
+    }
+
+    @DoNotStrip @JvmStatic private external fun getRegisteredBackendsNative(): Array<String>
   }
 }

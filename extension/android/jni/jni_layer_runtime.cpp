@@ -23,9 +23,9 @@ class AndroidRuntimeJni : public facebook::jni::JavaClass<AndroidRuntimeJni> {
   static void registerNatives() {
     javaClassStatic()->registerNatives({
         makeNativeMethod(
-            "getRegisteredOps", AndroidRuntimeJni::getRegisteredOps),
+            "getRegisteredOpsNative", AndroidRuntimeJni::getRegisteredOps),
         makeNativeMethod(
-            "getRegisteredBackends", AndroidRuntimeJni::getRegisteredBackends),
+            "getRegisteredBackendsNative", AndroidRuntimeJni::getRegisteredBackends),
     });
   }
 
