@@ -152,3 +152,32 @@ TEST(MLXMetalKernelReuse, KeyCoversEveryKernelField) {
   launch.output_shape_lengths = {2};
   EXPECT_EQ(ops::metal_kernel_key(launch), ops::metal_kernel_key(base));
 }
+
+TEST(MLXMetalKernelReuse, HalfFragmentMmaHeader) {
+  const std::string header =
+      "inline void _helion_w4a8_fragq2_body() {\n"
+      "simdgroup_float8x8 _frag_a[1];\n"
+      "simdgroup_float8x8 _frag_b0[1];\n"
+      "auto v_12 = static_cast<float>(load_1);\n"
+      "auto _mask_to_1 = (m ? v_17 : static_cast<float>(0));\n"
+      "auto _frag_a = static_cast<float>(_mpp_fv_0);\n"
+      "auto v_20 = static_cast<bfloat>(static_cast<float>(v_19));\n"
+      "}\n";
+  const std::string rewritten = ops::half_fragment_mma_header(header);
+  EXPECT_NE(rewritten.find("simdgroup_half8x8 _frag_a[1]"), std::string::npos);
+  EXPECT_NE(rewritten.find("simdgroup_half8x8 _frag_b0[1]"), std::string::npos);
+  EXPECT_EQ(rewritten.find("simdgroup_float8x8 _frag_"), std::string::npos);
+  EXPECT_NE(
+      rewritten.find("auto v_12 = static_cast<half>(load_1);"),
+      std::string::npos);
+  EXPECT_NE(
+      rewritten.find("(m ? v_17 : static_cast<half>(0))"),
+      std::string::npos);
+  EXPECT_NE(
+      rewritten.find(
+          "static_cast<bfloat>(static_cast<float>(v_19))"),
+      std::string::npos);
+  EXPECT_EQ(
+      ops::half_fragment_mma_header("inline void other() {}"),
+      "inline void other() {}");
+}

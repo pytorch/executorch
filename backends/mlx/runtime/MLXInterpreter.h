@@ -1373,6 +1373,32 @@ inline std::string metal_kernel_key(const MetalKernelNode& n) {
   return key;
 }
 
+inline void replace_all_text(
+    std::string& text,
+    const std::string& from,
+    const std::string& to) {
+  for (size_t pos = 0; (pos = text.find(from, pos)) != std::string::npos;
+       pos += to.size()) {
+    text.replace(pos, from.size(), to);
+  }
+}
+
+inline std::string half_fragment_mma_header(std::string header) {
+  if (header.find("_helion_w4a8_fragq2_body") == std::string::npos ||
+      header.find("simdgroup_float8x8 _frag_") == std::string::npos) {
+    return header;
+  }
+  replace_all_text(
+      header, "simdgroup_float8x8 _frag_a", "simdgroup_half8x8 _frag_a");
+  replace_all_text(
+      header, "simdgroup_float8x8 _frag_b", "simdgroup_half8x8 _frag_b");
+  replace_all_text(
+      header, " = static_cast<float>(", " = static_cast<half>(");
+  replace_all_text(
+      header, " : static_cast<float>(0)", " : static_cast<half>(0)");
+  return header;
+}
+
 inline void exec_metal_kernel(
     const MetalKernelNode& n,
     ExecutionState& st,
@@ -1460,7 +1486,8 @@ inline void exec_metal_kernel(
                        n.input_names,
                        n.output_names,
                        n.source ? *n.source : std::string{},
-                       n.header ? *n.header : std::string{},
+                       half_fragment_mma_header(
+                           n.header ? *n.header : std::string{}),
                        n.ensure_row_contiguous,
                        n.atomic_outputs))
                .first;
