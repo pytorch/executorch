@@ -26,7 +26,7 @@ import torch
 
 # Registers torch_attn._varlen_attn, which the decomposition table names.
 import torch.nn.attention.varlen  # noqa: F401
-from executorch.backends.aoti.aoti_backend import AotiBackend
+from executorch.backends.aoti.aoti_backend import AotiBackend, move_exported_program
 from executorch.backends.cuda.autotune.cuda_graph_timing import cuda_graph_timing
 from executorch.backends.cuda.autotune.inputs import autotune_input_scenarios
 from executorch.backends.cuda.autotune.launch_params import autotune_launch_params
@@ -105,7 +105,7 @@ logger = logging.getLogger(__name__)
 #
 # Inductor's `_unlift_graph` clones every mutated buffer that gets lifted into
 # the AOTI graph. By default it clones on whatever device the original tensor
-# lives on — which after `move_to_device_pass` is CUDA. For Large models like
+# lives on — which after the device move is CUDA. For Large models like
 # Qwen3.5-MoE that means an extra ~18 GB GPU clone during compile, blowing past
 # the 24 GB cap we want to honor for consumer GPUs (RTX 4090 and similar).
 #
@@ -1115,7 +1115,7 @@ def _bounded_offgraph_kv_autotune_storage():
 def _is_kv_buffer(name, v) -> bool:
     """True only for an actual KV-cache *content* buffer that is safe to free.
 
-    The low-memory path (``_move_to_device_resize_kv``) frees every buffer this
+    The low-memory device move frees every buffer this
     matches and re-synthesizes it as ZEROS in both the lifted graph and the
     serialized ``.ptd`` (see ``_full_zeros_preserving_strides`` /
     ``_get_const_synthesize_zeros``). That is only valid for genuine KV *content*,
@@ -1143,72 +1143,6 @@ def _empty_strided_on_device(v, location):
     t = torch.empty_strided(v.shape, v.stride(), dtype=v.dtype, device=location)
     t.untyped_storage().resize_(0)  # free bytes, keep device + shape/stride
     return t
-
-
-def _move_graph_nodes_to_device(graph_module, location):
-    """Point node device kwargs / aten.to.device targets / meta vals at location."""
-    import torch.utils._pytree as pytree
-
-    def _to_loc(v):
-        return v.to(location) if isinstance(v, torch.Tensor) else v
-
-    for m in graph_module.modules():
-        if not isinstance(m, torch.fx.GraphModule):
-            continue
-        for node in m.graph.nodes:
-            if "device" in node.kwargs:
-                node.kwargs = {**node.kwargs, "device": location}
-            if node.op == "call_function" and node.target is torch.ops.aten.to.device:
-                args = list(node.args)
-                args[1] = location
-                node.args = tuple(args)
-            node.meta["val"] = pytree.tree_map(_to_loc, node.meta.get("val"))
-
-
-def _move_to_device_resize_kv(ep, location):
-    """``move_to_device_pass`` variant that frees KV-cache storage on-device.
-
-    Mirrors ``torch.export.passes.move_to_device_pass`` exactly, except KV-cache
-    buffers (FQN contains ``kv_cache``) are placed on ``location`` but with their
-    storage immediately freed via ``resize_(0)``. This keeps ``device ==
-    location`` — so the fake-tensor device check on the ``index_copy`` cache
-    update passes (``self`` and ``values`` both on cuda) — while no real KV bytes
-    occupy the device during the AOTI compile. KV content is all zeros, so the
-    emptied tensors are re-synthesized as zeros at the ``_unlift_graph`` clone
-    (see ``_compile_time_cpu_clones``), which is reused as both the lifted initial
-    value and the serialized ``.ptd`` constant. The empty/free is interleaved per
-    tensor so the transient device peak is a single KV buffer, not the whole cache.
-    Only ``kv_cache`` tensors are emptied (they are the lone large zero-buffers);
-    every other tensor is moved normally so non-zero content is never lost.
-    """
-    import torch.utils._pytree as pytree
-
-    for k, v in ep.state_dict.items():
-        if isinstance(v, torch.nn.Parameter):
-            ep._state_dict[k] = torch.nn.Parameter(v.to(location), v.requires_grad)
-        elif _is_kv_buffer(k, v):
-            ep._state_dict[k] = _empty_strided_on_device(v, location)
-        else:
-            ep._state_dict[k] = v.to(location)
-
-    for k, v in ep.constants.items():
-        if isinstance(v, torch.Tensor):
-            ep._constants[k] = (
-                _empty_strided_on_device(v, location)
-                if _is_kv_buffer(k, v)
-                else v.to(location)
-            )
-
-    if ep.example_inputs is not None:
-        args, kwargs = ep.example_inputs
-        ep._example_inputs = (
-            pytree.tree_map_only(torch.Tensor, lambda t: t.to(location), args),
-            pytree.tree_map_only(torch.Tensor, lambda t: t.to(location), kwargs),
-        )
-
-    _move_graph_nodes_to_device(ep.graph_module, location)
-    ep.validate()
-    return ep
 
 
 def _target_platform(compile_specs: List[CompileSpec]) -> str:
@@ -2362,7 +2296,9 @@ class CudaBackend(AotiBackend, BackendDetails):
         the autotune / cpp_wrapper compile while still satisfying the device-match
         check on the cache update. They are re-synthesized as zeros for the lifted
         graph and the serialized blob. This activates automatically with low-memory
-        mode. Other (non-low-memory) exports use the stock pass. When the
+        mode; other exports move every tensor. Either way the nodes move
+        without guarding the program's dynamic sizes (``move_exported_program``).
+        When the
         program shares its tensors with the caller, only the CUDA tensors the
         move creates are tracked for parking and release, and without
         compile-time autotune a shared GPU tensor that the graph writes gets
@@ -2374,15 +2310,13 @@ class CudaBackend(AotiBackend, BackendDetails):
         source view. The moved storages must keep their source's bytes until
         ``materialize`` runs.
         """
-        from torch.export.passes import move_to_device_pass
-
         shared = (
             _tensor_storages(edge_program)
             if cls._shares_weights(compile_specs)
             else set()
         )
         if not cls._is_low_memory_mode(compile_specs):
-            moved = move_to_device_pass(edge_program, device)
+            moved = move_exported_program(edge_program, device)
         else:
             # Only parameters are recorded: low-memory compilation can hand AOTI
             # CPU clones of buffers (_compile_time_cpu_clones).
@@ -2390,7 +2324,15 @@ class CudaBackend(AotiBackend, BackendDetails):
                 name: edge_program.state_dict[name]
                 for name in edge_program.graph_signature.parameters
             }
-            moved = _move_to_device_resize_kv(edge_program, device)
+            moved = move_exported_program(
+                edge_program,
+                device,
+                lambda name, tensor: (
+                    _empty_strided_on_device(tensor, device)
+                    if _is_kv_buffer(name, tensor)
+                    else tensor.to(device)
+                ),
+            )
             CudaWeightCollector.current_capture().record_moved_sources(
                 sources, dict(moved.state_dict)
             )
@@ -2424,7 +2366,7 @@ class CudaBackend(AotiBackend, BackendDetails):
         compile_specs: List[CompileSpec],
     ) -> None:
         """
-        Free GPU memory held by tensors that ``move_to_device_pass`` placed
+        Free GPU memory held by tensors that ``move_program_to_device`` placed
         on CUDA (params, buffers, and constants of ``device_edge_program``).
         When the program shares its tensors with the caller, only the tensors
         ``move_program_to_device`` created are freed, so the caller's GPU
