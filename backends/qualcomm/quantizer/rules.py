@@ -19,6 +19,7 @@ from torch._ops import OpOverload
 from torch._subclasses import FakeTensor
 from torch.fx import Node
 from torchao.quantization.pt2e.quantizer import (
+    DerivedQuantizationSpec,
     QuantizationAnnotation,
     SharedQuantizationSpec,
 )
@@ -114,6 +115,79 @@ def annotate_single_in_share_out(
             output_qspec=output_act_qspec,
             _annotated=True,
         )
+
+
+def annotate_copy(node: Node, quantization_config: QuantizationConfig) -> None:
+    # copy(dst, src) only reads src's values; dst supplies the shape.
+    if _is_annotated([node]):
+        return
+
+    src = node.args[1]
+    input_act_qspec = quantization_config.input_activation
+    if input_act_qspec is None or not _is_float_tensor(src):
+        return
+
+    node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+        input_qspec_map={src: input_act_qspec},
+        output_qspec=(
+            SharedQuantizationSpec((src, node)) if _is_float_tensor(node) else None
+        ),
+        _annotated=True,
+    )
+
+
+_ZERO_FILLS = (
+    torch.ops.aten.new_zeros.default,
+    torch.ops.aten.zeros.default,
+    torch.ops.aten.zeros_like.default,
+)
+# Position of fill_value for ops that fill a new tensor with a scalar.
+_FILL_VALUE_ARG = {
+    torch.ops.aten.full.default: 1,
+    torch.ops.aten.full_like.default: 1,
+    torch.ops.aten.new_full.default: 2,
+}
+
+
+def _is_zero_filled(node) -> bool:
+    if not isinstance(node, Node):
+        return False
+    if node.target in _ZERO_FILLS:
+        return True
+    fill_arg = _FILL_VALUE_ARG.get(node.target)
+    return fill_arg is not None and node.args[fill_arg] == 0
+
+
+def annotate_slice_scatter(node: Node, quantization_config: QuantizationConfig) -> None:
+    if _is_annotated([node]):
+        return
+
+    input_act_qspec = quantization_config.input_activation
+    if input_act_qspec is None:
+        return
+
+    base = node.args[0]
+    value = node.args[1]
+    shared_qspec = SharedQuantizationSpec((value, node))
+    base_qspec = shared_qspec
+    if _is_zero_filled(base):
+        # Zero is exact at any scale, so a zero-filled base takes the value's
+        # qparams without being observed: a moving-average observer that sees
+        # the zeros first would pull the range toward 0.
+        base_qspec = DerivedQuantizationSpec(
+            derived_from=[(value, node)],
+            derive_qparams_fn=lambda obs_or_fqs: obs_or_fqs[0].calculate_qparams(),
+            dtype=input_act_qspec.dtype,
+            quant_min=input_act_qspec.quant_min,
+            quant_max=input_act_qspec.quant_max,
+            qscheme=input_act_qspec.qscheme,
+        )
+
+    node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
+        input_qspec_map={value: input_act_qspec, base: base_qspec},
+        output_qspec=shared_qspec,
+        _annotated=True,
+    )
 
 
 def annotate_single_in(node: Node, quantization_config: QuantizationConfig) -> None:

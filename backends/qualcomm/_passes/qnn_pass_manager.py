@@ -89,6 +89,7 @@ from executorch.backends.qualcomm.utils.constants import (
 from executorch.backends.transforms.decompose_sdpa import (
     DecomposeScaledDotProductAttention,
 )
+from executorch.backends.transforms.replace_inplace_ops import ReplaceInplaceOpsPass
 from executorch.backends.transforms.utils import reserve_node_names
 from executorch.exir import ExportedProgram
 from executorch.exir.pass_manager import PassManager
@@ -180,6 +181,8 @@ class QnnPassManager(PassManager):
             FoldParameterSplits,
             # Retraced autocast regions may emit ops that the passes below decompose.
             DecomposeWrapWithAutocast,
+            # Must run before DecomposeDiagonal and DecomposeSelectScatter.
+            ReplaceInplaceOpsPass,
             RecomposePixelUnshuffle,
             RecomposeRmsNorm,
             ReplaceArangeArgs,
