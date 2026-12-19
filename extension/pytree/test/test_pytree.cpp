@@ -9,10 +9,12 @@
 #include <executorch/extension/pytree/pytree.h>
 
 #include <gtest/gtest.h>
+#include <limits>
 #include <string>
 
 using ::executorch::extension::pytree::arr;
 using ::executorch::extension::pytree::ContainerHandle;
+using ::executorch::extension::pytree::from_str;
 using ::executorch::extension::pytree::Key;
 using ::executorch::extension::pytree::Kind;
 using ::executorch::extension::pytree::unflatten;
@@ -216,4 +218,82 @@ TEST(pytree, BoundsCheckDictLayout) {
   std::string spec = "D1#1('key0':$,'key1':$)";
   Leaf items[2] = {11, 12};
   EXPECT_THROW(unflatten(spec, items), std::out_of_range);
+}
+
+TEST(pytree, RejectsInvalidStructure) {
+  const auto expect_error = [](const char* spec, const char* message) {
+    try {
+      from_str(spec);
+      FAIL() << "Expected std::invalid_argument for " << spec;
+    } catch (const std::invalid_argument& e) {
+      EXPECT_STREQ(e.what(), message) << spec;
+    }
+  };
+  expect_error("T1#-1($)", "expected a number at pytree offset 3");
+  expect_error("D1#1(-:$)", "expected a number at pytree offset 6");
+  expect_error("T1#1()", "expected a node at pytree offset 5");
+  expect_error("X0()", "expected a node at pytree offset 0");
+
+  for (const auto* spec : {
+           "T0()junk",
+           "$$",
+           "T1#0()",
+           "T1($)",
+           "T2#1#1($;$)",
+           "L1#1#1($)",
+           "T0($)",
+           "D1#1('key'=$)",
+       }) {
+    EXPECT_THROW(from_str(spec), std::invalid_argument) << spec;
+  }
+  EXPECT_THROW(from_str("C(Point)1#1($)"), std::invalid_argument);
+}
+
+TEST(pytree, RejectsTruncatedInput) {
+  for (const auto* spec :
+       {"T", "T1#", "T2()", "D1#1('key':$", "D1#1('key:$)"}) {
+    EXPECT_THROW(from_str(spec), std::out_of_range) << spec;
+  }
+}
+
+TEST(pytree, ChecksEachChildLeafCount) {
+  EXPECT_THROW(from_str("T1#2($)"), std::invalid_argument);
+  EXPECT_THROW(from_str("D2#0#2('a':$,'b':$)"), std::invalid_argument);
+  // Trusting the inner list's count would make 'b' reuse the first leaf.
+  EXPECT_THROW(from_str("D2#1#1('a':L1#0($),'b':$)"), std::invalid_argument);
+  EXPECT_THROW(from_str("T1#1(L0())"), std::invalid_argument);
+}
+
+TEST(pytree, RejectsImpossibleLayoutBeforeAllocation) {
+  const auto count = std::to_string(std::numeric_limits<size_t>::max());
+  EXPECT_THROW(from_str("T" + count + "()"), std::out_of_range);
+}
+
+TEST(pytree, ChecksNumberBounds) {
+  const std::string spec = "D2#1#1(-2147483648:$,2147483647:$)";
+  EXPECT_EQ(to_str(from_str(spec)), spec);
+  EXPECT_THROW(from_str("T18446744073709551616()"), std::out_of_range);
+  EXPECT_THROW(from_str("D1#1(2147483648:$)"), std::out_of_range);
+  EXPECT_THROW(from_str("D1#1(-2147483649:$)"), std::out_of_range);
+}
+
+TEST(pytree, NestedContainersPreserveLeafOffsets) {
+  const std::string spec = "T3#0#2#1(L0(),D2#1#1('a,(b)':N1#1($),-1:$),$)";
+  const auto tree = from_str(spec);
+  EXPECT_EQ(tree.leaves_num(), 3);
+  EXPECT_EQ(to_str(tree), spec);
+  Leaf items[] = {11, 22, 33};
+  const auto result = unflatten(tree, items);
+  EXPECT_EQ(result[1].at("a,(b)")[0].leaf(), 11);
+  EXPECT_EQ(result[1].at(-1).leaf(), 22);
+  EXPECT_EQ(result[2].leaf(), 33);
+}
+
+TEST(pytree, DeepNesting) {
+  std::string spec = "$";
+  for (int i = 0; i < 64; ++i) {
+    spec = "T1#1(" + spec + ")";
+  }
+  EXPECT_EQ(to_str(from_str(spec)), spec);
+  EXPECT_THROW(from_str("T1#1(" + spec + ")"), std::invalid_argument);
 }
