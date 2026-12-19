@@ -211,11 +211,13 @@ def define_common_targets(is_fbcode = False):
         deps = [
             "fbsource//third-party/pypi/parameterized:parameterized",
             "//caffe2:torch",
+            "//executorch/exir:banked_memory_planning",
             "//executorch/exir:inplace_aliasing",
             "//executorch/exir:lib",
             "//executorch/exir:memory_planning",
             "//executorch/exir:pass_base",
             "//executorch/exir:pass_manager",
+            "//executorch/exir/backend/test:op_partitioner_demo",
             "//executorch/exir/passes:lib",
             "//executorch/exir/passes:sym_shape_eval_pass",
             "//executorch/examples/models/llama:custom_kv_cache",
