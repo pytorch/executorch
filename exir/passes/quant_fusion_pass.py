@@ -4,6 +4,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from typing import Collection
+
 import torch
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass
@@ -106,16 +108,20 @@ def _remove_dtype_getattr_nodes(model: GraphModule) -> None:
     model.recompile()
 
 
-def _get_node_value_dict(program):
+def _get_node_value_dict(program, *, mutable_buffers: Collection[str] = ()):
     """
-    Returns a dict of real tensor values for buffers/parameters in the program
+    Returns a dict of real tensor values for buffers/parameters in the program,
+    except for buffers that the program changes or that are in mutable_buffers.
     """
     node_value_dict = {}
+    mutated = set(program.graph_signature.buffers_to_mutate.values())
     for input_ in program.graph_signature.input_specs:
         if (
             input_.kind in (InputKind.BUFFER, InputKind.PARAMETER)
             and isinstance(input_.arg, TensorArgument)
             and input_.target in program.state_dict
+            and input_.target not in mutable_buffers
+            and input_.target not in mutated
         ):
             node_value_dict[input_.arg.name] = program.state_dict[input_.target]
     return node_value_dict
@@ -161,14 +167,31 @@ class QuantFusionPass(ExportPass):
         return PassResult(graph_module, True)
 
 
-def quant_fusion_and_const_prop_pass(program: ExportedProgram) -> ExportedProgram:
+def quant_fusion_and_const_prop_pass(
+    program: ExportedProgram, *, mutable_buffers: Collection[str] = ()
+) -> ExportedProgram:
+    """
+    Fuses quantized patterns, then runs constant propagation. Neither reads the
+    value of a buffer in mutable_buffers, so a quantized embedding whose zero
+    point is one of them reads it when the method runs.
+    """
     gm = program.graph_module
-    node_value_dict = _get_node_value_dict(program)
+    node_value_dict = _get_node_value_dict(program, mutable_buffers=mutable_buffers)
     gm_res = QuantFusionPass(_fix_node_meta_val=True, node_value_dict=node_value_dict)(
         gm
     )
     gm = gm_res.graph_module
 
     # Do const prop pass to remove packing/dtype conversion ops
-    program = constant_prop_pass(program)
+    program = constant_prop_pass(program, mutable_buffers=mutable_buffers)
+    # Packing has no kernel, so it is left only when its weights are not constant.
+    for node in program.graph.find_nodes(
+        op="call_function",
+        target=exir_ops.edge.quant_fusion._pack_embedding_weight.default,
+    ):
+        weights = program.graph_signature.inputs_to_buffers.get(node.args[0].name)
+        raise ValueError(
+            f"The weights {weights or node.args[0].name!r} of a 2 or 4 bit "
+            "quantized embedding are packed at export time, so they must be constant."
+        )
     return program

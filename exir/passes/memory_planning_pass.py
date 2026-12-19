@@ -206,6 +206,12 @@ class MemoryPlanningPass(PassBase):
         to control if the memory planning algorithm need allocate memory for
         the graph input/output. The default behavior is the algorithm will allocate
         memory for both graph input and output.
+
+        share_mutable_buffers gives each mutable buffer one place in memory id 2,
+        which holds nothing else. to_executorch refuses methods that disagree on its
+        place, layout or initial data, or use it elsewhere. Load every method before
+        running any; the C++ Module shares this memory only when created with
+        share_memory_arenas=true.
         """
         if memory_planning_algo is None:
             memory_planning_algo = MemoryPlanningAlgorithmSuite()
@@ -342,6 +348,15 @@ class MemoryPlanningPass(PassBase):
             # I dont know if that is a valid thing but if it is we should adjust verify_storage_reuse function
             verifier.verify_storage_reuse()
         return PassResult(graph_module, True)
+
+    def reset(self) -> None:
+        """Forgets the methods planned so far for share_mutable_buffers.
+
+        to_executorch calls this on every MemoryPlanningPass before it plans
+        any method, so a pass can be reused for another program, also after an
+        export that failed part way. An override must call super().reset().
+        """
+        self.state = _MemoryPlanningState()
 
     def run_multimethod(self):
         """Resolve any memory planning done across entry points, called after run is called on all entry points."""
