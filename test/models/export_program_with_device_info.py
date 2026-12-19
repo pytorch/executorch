@@ -13,6 +13,9 @@ so that delegate output tensors are annotated with CUDA device in the .pte.
 ModuleAddConstantWithDevice is exported with skip_h2d_for_constants and
 target_device=cuda:1, so its constant is planned in cuda:1 memory with its data
 as the initial state, once in the program and once in a separate .ptd file.
+ModuleSharedStateWithDevice shares its mutable state between methods in cuda:0
+memory. ModuleAddOnTwoDevices plans memory id 2 on cuda:0 in one method and on
+cuda:1 in the other, so the two methods cannot share it.
 """
 
 import argparse
@@ -20,7 +23,11 @@ import os
 
 import torch
 from executorch.exir import EdgeCompileConfig, ExecutorchBackendConfig, to_edge
-from executorch.exir.backend.test.device_util import DeviceAwarePartitioner
+from executorch.exir.backend.test.device_util import (
+    BuffersOnDevicePlanningPass,
+    DeviceAwarePartitioner,
+)
+from executorch.exir.capture._capture import patch_forward
 from executorch.exir.passes import MemoryPlanningPass
 from executorch.exir.passes.propagate_device_config import PropagateDeviceConfig
 from torch import nn
@@ -80,6 +87,77 @@ def export_constant_on_device(outdir: str, external_constants: bool) -> None:
         et_prog.write_tensor_data_to_file(outdir)
 
 
+class ModuleSharedStateWithDevice(nn.Module):
+    """Methods that share a mutable buffer kept in cuda:0 memory. Their ops run
+    on the host and reach it through copies across the device boundary."""
+
+    state: torch.Tensor
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.ones(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.state.add_(1) + x
+
+    def get_state(self, x: torch.Tensor) -> torch.Tensor:
+        return self.state + x
+
+    def set_state(self, x: torch.Tensor) -> None:
+        self.state.copy_(x)
+
+
+def export_shared_state_on_device(outdir: str) -> None:
+    model, methods = ModuleSharedStateWithDevice(), {}
+    for name in ("forward", "get_state", "set_state"):
+        with patch_forward(model, getattr(model, name)):
+            methods[name] = export(model, (torch.zeros(1),))
+    et_prog = to_edge(
+        methods, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+    ).to_executorch(
+        ExecutorchBackendConfig(  # type: ignore[call-arg]
+            emit_stacktrace=False,
+            memory_planning_pass=BuffersOnDevicePlanningPass(
+                {"state"}, share_mutable_buffers=True
+            ),
+        )
+    )
+    with open(os.path.join(outdir, "ModuleSharedStateWithDevice.pte"), "wb") as fp:
+        fp.write(et_prog.buffer)
+
+
+class ModuleAddOnTwoDevices(nn.Module):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.add(a, b)
+
+    def other(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.add(a, b)
+
+
+def export_add_on_two_devices(outdir: str) -> None:
+    model, methods = ModuleAddOnTwoDevices(), {}
+    for name in ("forward", "other"):
+        with patch_forward(model, getattr(model, name)):
+            methods[name] = export(model, (torch.ones(2, 2), torch.ones(2, 2)))
+    et_prog = (
+        to_edge(methods, compile_config=EdgeCompileConfig(_check_ir_validity=False))
+        .to_backend(
+            {
+                "forward": DeviceAwarePartitioner("cuda:0"),
+                "other": DeviceAwarePartitioner("cuda:1"),
+            }
+        )
+        .to_executorch(
+            ExecutorchBackendConfig(  # type: ignore[call-arg]
+                emit_stacktrace=False,
+                enable_non_cpu_memory_planning=True,
+            )
+        )
+    )
+    with open(os.path.join(outdir, "ModuleAddOnTwoDevices.pte"), "wb") as fp:
+        fp.write(et_prog.buffer)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--outdir", type=str, required=True)
@@ -110,6 +188,8 @@ def main() -> None:
 
     for external_constants in (False, True):
         export_constant_on_device(args.outdir, external_constants)
+    export_shared_state_on_device(args.outdir)
+    export_add_on_two_devices(args.outdir)
 
 
 if __name__ == "__main__":
