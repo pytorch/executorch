@@ -97,7 +97,52 @@ class OpPdistForwardOutTest : public ::testing::Test {
     op_pdist_forward_out(in, INFINITY, out);
     EXPECT_TENSOR_CLOSE(out, linf);
   }
+
+  template <ScalarType DTYPE>
+  void test_nan() {
+    TensorFactory<DTYPE> tf;
+
+    if ((DTYPE == ScalarType::Half || DTYPE == ScalarType::BFloat16) &&
+        torch::executor::testing::SupportedFeatures::get()->is_aten) {
+      // ATen doesn't support Half/BFloat for this op.
+      return;
+    }
+
+    // As in eager on CPU, a NaN anywhere in a pair of rows makes their
+    // distance NaN.
+    Tensor in = tf.make({3, 2}, {0, NAN, 1, 2, 3, 0});
+    Tensor out = tf.zeros({3});
+    op_pdist_forward_out(in, 0.0, out);
+    EXPECT_TENSOR_EQ(out, tf.make({3}, {NAN, NAN, 2}));
+
+    op_pdist_forward_out(in, INFINITY, out);
+    EXPECT_TENSOR_EQ(out, tf.make({3}, {NAN, NAN, 2}));
+
+    out = tf.zeros({1});
+    op_pdist_forward_out(tf.make({2, 2}, {NAN, 0, 1, 2}), INFINITY, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1}, {NAN}));
+
+    op_pdist_forward_out(tf.make({2, 3}, {0, NAN, 0, 0, 0, 9}), INFINITY, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1}, {NAN}));
+
+    op_pdist_forward_out(tf.make({2, 2}, {INFINITY, NAN, 0, 0}), INFINITY, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1}, {NAN}));
+
+    // inf - inf is NaN.
+    in = tf.make({2, 2}, {INFINITY, 0, INFINITY, 1});
+    op_pdist_forward_out(in, 0.0, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1}, {NAN}));
+
+    op_pdist_forward_out(in, INFINITY, out);
+    EXPECT_TENSOR_EQ(out, tf.make({1}, {NAN}));
+  }
 };
+
+TEST_F(OpPdistForwardOutTest, NanFollowsEager) {
+#define TEST_ENTRY(ctype, dtype) test_nan<ScalarType::dtype>();
+  ET_FORALL_FLOATHBF16_TYPES(TEST_ENTRY);
+#undef TEST_ENTRY
+}
 
 TEST_F(OpPdistForwardOutTest, SmokeTest) {
 #define TEST_ENTRY(ctype, dtype) test_dtype<ScalarType::dtype>();
