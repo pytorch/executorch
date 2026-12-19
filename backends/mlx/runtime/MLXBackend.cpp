@@ -736,6 +736,9 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       mutable_state_forget_handle(handle);
       auto* mlx_handle = static_cast<MLXHandle*>(handle);
       mlx_handle->~MLXHandle();
+      // MLX keeps freed buffers in its cache, so without this the model's
+      // memory stays allocated after it is destroyed.
+      ::mlx::core::clear_cache();
     }
   }
 };
