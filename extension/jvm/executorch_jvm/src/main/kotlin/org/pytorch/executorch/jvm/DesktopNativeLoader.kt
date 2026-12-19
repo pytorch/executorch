@@ -219,14 +219,17 @@ internal constructor(
       val prefix = "executorch-jvm-${ProcessHandle.current().pid()}-"
       try {
         Files.createDirectories(parent)
-        removeStaleExtractionDirectories(parent)
+        try {
+          removeStaleExtractionDirectories(parent)
+        } catch (_: Exception) {
+          // Stale cleanup must not prevent this classloader from creating a fresh directory.
+        }
         val dir = Files.createTempDirectory(parent, prefix)
         dir.toFile().deleteOnExit()
         return dir
       } catch (e: IOException) {
         throw NativeLibraryLoadException(
-            "Failed to create or clean the native extraction directory under $parent:" +
-                " ${e.message}",
+            "Failed to create the native extraction directory under $parent: ${e.message}",
             e,
         )
       }

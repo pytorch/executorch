@@ -116,6 +116,27 @@ class NativeLoaderFacadeTest {
   }
 
   @Test
+  fun `existing NativeLoader accepts fbjni loaded by an earlier call`() {
+    val nativeLoads = mutableListOf<String>()
+    val facade =
+        facade(
+            loader = fakeLoader(),
+            initialized = true,
+            initialize = { error("NativeLoader must not be initialized again") },
+            nativeLoad = {
+              nativeLoads.add(it)
+              false
+            },
+        )
+
+    facade.loadExecuTorch()
+
+    assertEquals(listOf("fbjni"), nativeLoads)
+    assertEquals(1, loadedPaths.size)
+    assertTrue(loadedPaths[0].endsWith("libexecutorch.dylib"))
+  }
+
+  @Test
   fun `existing NativeLoader failure explains the delegate conflict`() {
     val facade =
         facade(

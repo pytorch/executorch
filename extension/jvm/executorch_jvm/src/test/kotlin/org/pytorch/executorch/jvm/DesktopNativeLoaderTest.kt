@@ -222,6 +222,23 @@ class DesktopNativeLoaderTest {
   }
 
   @Test
+  fun `unreadable stale directory does not block fresh extraction`() {
+    val stale = Files.createDirectories(extractionRoot.resolve("executorch-jvm-999999999-stale"))
+    Files.writeString(stale.resolve("libstale.so"), "stale")
+    val permissions = Files.getPosixFilePermissions(stale)
+    Files.setPosixFilePermissions(stale, emptySet())
+
+    try {
+      val created = DesktopNativeLoader.createExtractionRoot(null, extractionRoot)
+
+      assertTrue(Files.isDirectory(created))
+      assertTrue(created.parent == extractionRoot)
+    } finally {
+      Files.setPosixFilePermissions(stale, permissions)
+    }
+  }
+
+  @Test
   fun `stale extraction directories are removed but live ones are kept`() {
     val stale = Files.createDirectories(extractionRoot.resolve("executorch-jvm-999999999-stale"))
     Files.writeString(stale.resolve("libstale.so"), "stale")

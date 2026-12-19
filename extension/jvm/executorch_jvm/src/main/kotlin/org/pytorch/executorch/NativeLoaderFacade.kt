@@ -53,13 +53,12 @@ internal class DesktopNativeLoaderFacade(
     if (!nativeLoaderPrepared) {
       initializeDestructorThread()
       if (isNativeLoaderInitialized()) {
-        val loaded =
-            try {
-              nativeLoaderLoad("fbjni")
-            } catch (e: UnsatisfiedLinkError) {
-              throw existingLoaderConflict(e)
-            }
-        if (!loaded) throw existingLoaderConflict()
+        // NativeLoader returns false when an earlier call already loaded the library.
+        try {
+          nativeLoaderLoad("fbjni")
+        } catch (e: UnsatisfiedLinkError) {
+          throw existingLoaderConflict(e)
+        }
         loader.markLoaded("fbjni")
       } else {
         initializeNativeLoader(delegate)
