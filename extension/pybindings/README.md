@@ -402,6 +402,6 @@ logged outside a call go to the process's stderr while it has room. Lines for
 the process's stderr are left out instead if the bindings' thread is still
 writing to it then.
 
-On Linux with Python before 3.13.8, a daemon thread never writes through Python,
-because at exit Python can stop such a thread in the middle of that write, which
-crashes the process. The bindings' thread writes its lines instead.
+On Linux, a daemon thread never writes through Python, because at exit Python
+can stop such a thread in the middle of that write, which crashes the process.
+The bindings' thread writes its lines instead.
