@@ -3,8 +3,13 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from typing import TYPE_CHECKING
+
 from executorch.backends.arm.common.arm_compile_spec import ArmCompileSpec
 from executorch.backends.arm.tosa import TosaSpecification
+
+if TYPE_CHECKING:
+    from executorch.backends.arm.common.debug import TosaDebugArtifact
 
 
 class TosaCompileSpec(ArmCompileSpec):
@@ -15,6 +20,9 @@ class TosaCompileSpec(ArmCompileSpec):
             string supported by ``TosaSpecification.create_from_string``.
 
     """
+
+    # Set on the parsed spec for one preprocess call only. Never serialized.
+    _debug_artifact: "TosaDebugArtifact | None" = None
 
     def __init__(self, tosa_spec: TosaSpecification | str):
         if isinstance(tosa_spec, str):
@@ -28,17 +36,8 @@ class TosaCompileSpec(ArmCompileSpec):
             raise ValueError(
                 f"TosaCompileSpec can't have compiler flags, got {self.compiler_flags}"
             )
-        pass
 
     @classmethod
     def _get_output_format(cls) -> str:
         """Return the artifact format emitted by this compile spec."""
         return "tosa"
-
-    @classmethod
-    def _from_list_hook(cls, compile_spec, specs: dict[str, str]):
-        super()._from_list_hook(compile_spec, specs)
-
-    def _create_default_pipeline_config(self):
-        config = super()._create_default_pipeline_config()
-        return config

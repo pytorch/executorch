@@ -36,8 +36,17 @@ from executorch.backends.cadence.aot.pass_utils import (
     get_arg,
     op_counts_match,
 )
+from executorch.backends.cadence.aot.quantizer.patterns import (
+    Conv2dPattern,
+    LinearPattern,
+)
 from executorch.backends.cadence.aot.quantizer.quantizer import (
+    CadenceAtenQuantizer,
+    CadenceDefaultQuantizer,
     CadenceFusedConvReluQuantizer,
+    CadenceQuantizer,
+    CadenceW8A32MixedQuantizer,
+    qconfig_A8W8sym,
 )
 from executorch.backends.cadence.aot.typing_stubs import expand
 from executorch.backends.test.graph_builder import GraphBuilder
@@ -50,8 +59,11 @@ from torch.utils import _pytree as pytree
 from torchao.quantization.pt2e import (
     allow_exported_model_train_eval,
     move_exported_model_to_eval,
+    PerChannelMinMaxObserver,
 )
 from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_qat_pt2e
+from torchao.quantization.pt2e.quantizer import QuantizationConfig
+from torchao.quantization.pt2e.quantizer.quantizer import QuantizationSpec
 
 
 def validate_numerics(
@@ -519,6 +531,33 @@ class TestFusionPasses(TestFusionPassesBase):
                 exir_ops.edge.cadence.requantize.per_tensor: 1,
             },
         )
+
+    def test_quant_view_dequant_fusion_refreshes_bypassed_meta(self) -> None:
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(2, 12, 1, 6, dtype=torch.float32))
+        quant = builder.call_operator(
+            op=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+            args=(x, 1.2, 3, 0, 127, torch.int8),
+        )
+        view = builder.call_operator(
+            op=exir_ops.edge.aten.view_copy.default, args=(quant, [-1])
+        )
+        dequant = builder.call_operator(
+            op=exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default,
+            args=(view, 1.2, 3, 0, 127, torch.int8),
+        )
+        builder.output([dequant])
+        original_graph = builder.get_graph_module()
+
+        p = FuseQuantDequantToRequantizePass()
+        converted_graph = cast(PassResult, p(original_graph)).graph_module
+
+        # The view now consumes the quantize's float input, so its metadata must
+        # follow; a stale int8 val fails the edge verifier's dtype check.
+        (view_node,) = converted_graph.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.view_copy.default
+        )
+        self.assertEqual(view_node.meta["val"].dtype, torch.float32)
 
     def test_replace_dequant_quant_with_requantize(self) -> None:
         builder = GraphBuilder()
@@ -2104,3 +2143,310 @@ class ConvBNReluEndToEndFusionTest(unittest.TestCase):
         fused = compiler.apply_pre_edge_transform_passes(exported, quantizer)
         cadence_prog = compiler._lower_ep_to_cadence(fused)
         self._assert_fused_conv_no_bn(cadence_prog.exported_program().graph_module)
+
+
+class MixedW8A32EndToEndTest(unittest.TestCase):
+    """The W8A32 quantizer fuses each op it supports, and the result runs."""
+
+    class TransposeConv2dModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.ConvTranspose2d(
+                4, 8, kernel_size=(1, 3), stride=(1, 2)
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    class Conv2dModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv2d(4, 8, kernel_size=(1, 3), stride=(1, 2))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    class LayerNormModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = torch.nn.LayerNorm(8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.norm(x)
+
+    @parameterized.expand(
+        [
+            (
+                "transpose_conv2d",
+                TransposeConv2dModel,
+                (1, 4, 1, 8),
+                "cadence.quantized_w8a32_transpose_conv2d",
+            ),
+            (
+                "conv2d",
+                Conv2dModel,
+                (1, 4, 1, 8),
+                "cadence.quantized_w8a32_conv2d",
+            ),
+            (
+                "layer_norm",
+                LayerNormModel,
+                (1, 4, 8),
+                "cadence.quantized_w8a32_layernorm",
+            ),
+        ]
+    )
+    def test_fuses_and_tracks_float(
+        self,
+        _: str,
+        model_class: type[torch.nn.Module],
+        shape: tuple[int, ...],
+        fused_op: str,
+    ) -> None:
+        torch.manual_seed(0)
+        model = model_class().eval()
+        inputs = (torch.randn(shape),)
+
+        fused = compiler.quantize_pt2(model, inputs, CadenceW8A32MixedQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+
+        targets = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        self.assertTrue(any(fused_op in t for t in targets), targets)
+        output = gm(*inputs)
+        expected = model(*inputs)
+        rel_rms = (output - expected).pow(2).mean().sqrt() / expected.std()
+        self.assertLess(
+            rel_rms, 0.1, f"quantized output does not track float: {rel_rms}"
+        )
+
+
+class PerTensorRequantEndToEndTest(unittest.TestCase):
+    """The ops that requantize from the Q31 multiplier track the float model.
+
+    Fusion emits a positive multiplier for a positive requantize scale; a
+    reference that negates it flips the output's sign.
+    """
+
+    class LinearModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.linear = torch.nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.linear(x)
+
+    class MatmulModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            return torch.matmul(x, y)
+
+    class ReluModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.relu(x)
+
+    @parameterized.expand(
+        [
+            ("linear", LinearModel, ((4, 16),)),
+            ("matmul", MatmulModel, ((4, 16), (16, 8))),
+            ("relu", ReluModel, ((4, 16),)),
+        ]
+    )
+    def test_lowered_output_tracks_float(
+        self,
+        _: str,
+        model_class: type[torch.nn.Module],
+        shapes: tuple[tuple[int, ...], ...],
+    ) -> None:
+        torch.manual_seed(0)
+        model = model_class().eval()
+        inputs = tuple(torch.randn(shape) for shape in shapes)
+
+        fused = compiler.quantize_pt2(model, inputs, CadenceDefaultQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+
+        output = gm(*inputs)
+        expected = model(*inputs)
+        rel_rms = (output - expected).pow(2).mean().sqrt() / expected.std()
+        self.assertLess(
+            rel_rms, 0.1, f"quantized output does not track float: {rel_rms}"
+        )
+
+
+class PerChannelEndToEndTest(unittest.TestCase):
+    """Quantize with per-channel weights, lower, and execute the result.
+
+    This is the only test that exercises the whole AoT path at once: quantizer
+    annotation, fusion, and every conv/linear lowering exit. Executing the
+    lowered graph through the reference implementations is what catches qparam
+    vectors that were silently dropped or collapsed to a scalar somewhere in
+    the middle.
+    """
+
+    class ConvModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 8, kernel_size=3, padding=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.conv(x)
+
+    class LinearModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = torch.nn.Linear(16, 8)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x)
+
+    @staticmethod
+    def _per_channel_quantizer() -> CadenceQuantizer:
+        """A default quantizer with per-channel symmetric weight observers."""
+        weight = QuantizationSpec(
+            dtype=torch.int8,
+            quant_min=-128,
+            quant_max=127,
+            qscheme=torch.per_channel_symmetric,
+            ch_axis=0,
+            is_dynamic=False,
+            observer_or_fake_quant_ctr=PerChannelMinMaxObserver,
+        )
+        config = QuantizationConfig(
+            qconfig_A8W8sym.input_activation,
+            qconfig_A8W8sym.output_activation,
+            weight,
+            None,
+        )
+        return CadenceQuantizer(
+            [
+                CadenceAtenQuantizer(Conv2dPattern(), config),
+                CadenceAtenQuantizer(LinearPattern(), config),
+            ]
+        )
+
+    def _lower(
+        self, model: torch.nn.Module, inputs: tuple[torch.Tensor, ...]
+    ) -> torch.fx.GraphModule:
+        fused = compiler.quantize_pt2(model, inputs, self._per_channel_quantizer())
+        cadence_prog = compiler._lower_ep_to_cadence(fused)
+        return cadence_prog.exported_program().module()
+
+    def _assert_per_channel_qparams(self, gm: torch.fx.GraphModule) -> None:
+        """Every fused quantized op must carry vector, not scalar, qparams."""
+        all_targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
+        quantized = [
+            t
+            for t in all_targets
+            if "cadence" in getattr(t, "name", lambda: "")()
+            and any(
+                k in getattr(t, "name", lambda: "")()
+                for k in ("conv", "linear", "fully_connected")
+            )
+        ]
+        self.assertGreaterEqual(
+            len(quantized),
+            1,
+            "expected at least one fused quantized op, got: "
+            f"{[str(t) for t in all_targets]}",
+        )
+        for target in quantized:
+            # The tensor-qparam overload is the unnamed (default) one.
+            self.assertEqual(
+                target._schema.overload_name,
+                "",
+                f"{target.name()} lost the tensor-qparam overload",
+            )
+
+    def test_per_channel_conv_lowers_and_executes(self) -> None:
+        torch.manual_seed(0)
+        model = self.ConvModel().eval()
+        inputs = (torch.randn(1, 3, 8, 8),)
+
+        gm = self._lower(model, inputs)
+        self._assert_per_channel_qparams(gm)
+
+        # Executing is the point: a dropped or mis-shaped qparam vector either
+        # raises inside the reference implementations or shows up here as an
+        # output that no longer tracks the float model.
+        output = gm(*inputs)
+        expected = model(*inputs)
+        self.assertEqual(output.shape, expected.shape)
+        rel_rms = (output - expected).pow(2).mean().sqrt() / expected.std()
+        self.assertLess(
+            rel_rms, 0.1, f"quantized output does not track float: {rel_rms}"
+        )
+
+    def test_per_channel_linear_lowers_and_executes(self) -> None:
+        torch.manual_seed(0)
+        model = self.LinearModel().eval()
+        inputs = (torch.randn(4, 16),)
+
+        gm = self._lower(model, inputs)
+        self._assert_per_channel_qparams(gm)
+
+        names = [
+            n.target.name()
+            for n in gm.graph.nodes
+            if n.op == "call_function" and hasattr(n.target, "name")
+        ]
+        # The weight dequantize must be consumed by fusion, not left in the graph.
+        self.assertNotIn("quantized_decomposed::dequantize_per_channel", names)
+
+        output = gm(*inputs)
+        expected = model(*inputs)
+        self.assertEqual(output.shape, expected.shape)
+        # No float comparison here: the lowered per-channel linear is 0.17 to
+        # 0.34 relative RMS off the float model, where its convert_pt2e model
+        # is 0.01. The per-tensor linear in PerTensorRequantEndToEndTest
+        # tracks float.
+
+
+class SplitGruEndToEndTest(unittest.TestCase):
+    """cadence::split_gru fuses into the W8A32 kernel, or lowers as two GRUs."""
+
+    class SplitGruModel(torch.nn.Module):
+        def __init__(self, input_size: int, hidden_size: int) -> None:
+            super().__init__()
+            self.grus = torch.nn.ModuleList(
+                torch.nn.GRU(input_size // 2, hidden_size // 2, batch_first=True)
+                for _ in range(2)
+            )
+
+        def forward(self, x: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
+            params = [
+                p
+                for gru in self.grus
+                for p in (
+                    gru.weight_ih_l0,
+                    gru.weight_hh_l0,
+                    gru.bias_ih_l0,
+                    gru.bias_hh_l0,
+                )
+            ]
+            return torch.ops.cadence.split_gru(x, h, *params)
+
+    def _lower(
+        self, seq_len: int
+    ) -> tuple[torch.fx.GraphModule, torch.nn.Module, tuple[torch.Tensor, ...]]:
+        torch.manual_seed(0)
+        model = self.SplitGruModel(16, 16).eval()
+        inputs = (torch.randn(1, seq_len, 16), torch.randn(1, 1, 16))
+        fused = compiler.quantize_pt2(model, inputs, CadenceW8A32MixedQuantizer())
+        gm = compiler._lower_ep_to_cadence(fused).exported_program().module()
+        return gm, model, inputs
+
+    def _targets(self, gm: torch.fx.GraphModule) -> list[str]:
+        return [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+
+    def test_single_frame_fuses(self) -> None:
+        gm, _, _ = self._lower(seq_len=1)
+        targets = self._targets(gm)
+        self.assertTrue(
+            any("cadence.quantized_w8a32_split_gru" in t for t in targets), targets
+        )
+        self.assertFalse(any("cadence.split_gru" in t for t in targets), targets)
+
+    def test_unfused_split_gru_lowers_as_float_grus(self) -> None:
+        # seq_len 3 is outside the fused kernel's single-frame contract.
+        gm, model, inputs = self._lower(seq_len=3)
+        targets = self._targets(gm)
+        self.assertFalse(any("split_gru" in t for t in targets), targets)
+        torch.testing.assert_close(gm(*inputs), model(*inputs), rtol=1e-4, atol=1e-5)

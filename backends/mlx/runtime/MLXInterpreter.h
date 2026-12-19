@@ -12,12 +12,22 @@
 #include "MLXExecutor.h"
 
 #include <algorithm>
+#include <limits>
+#include <string_view>
 #include <vector>
 
 #include <mlx/array.h>
+#include <mlx/backend/metal/metal.h>
 #include <mlx/fast.h>
 #include <mlx/mlx.h>
 #include <mlx/ops.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 
 namespace executorch {
 namespace backends {
@@ -176,14 +186,29 @@ inline void exec_tile(const TileNode& n, ExecutionState& st, StreamOrDevice s) {
   st.set_tensor(n.out, tile(x, reps, s));
 }
 
+// Bounds match int64 indices, the torch default, so MLX does not cast them.
+// Other dtypes keep int32 bounds, since -size or size - 1 may not fit them.
+inline array clamp_indices(const array& indices, int size, StreamOrDevice s) {
+  const Dtype t = indices.dtype() == int64 ? int64 : int32;
+  return clip(indices, array(-size, t), array(size - 1, t), s);
+}
+
 inline void exec_take_along_axis(
     const TakeAlongAxisNode& n,
     ExecutionState& st,
     StreamOrDevice s) {
-  st.set_tensor(
-      n.out,
-      take_along_axis(
-          st.const_tensor_ref(n.x), st.const_tensor_ref(n.indices), n.axis, s));
+  const auto& x = st.const_tensor_ref(n.x);
+  const int axis =
+      normalize_axis(n.axis, static_cast<int>(x.ndim()), "TakeAlongAxis");
+  const int size = x.shape(axis);
+  const auto& indices = st.const_tensor_ref(n.indices);
+  // An empty axis has no position to clamp to.
+  if (size == 0 && indices.size() != 0) {
+    throw std::runtime_error("TakeAlongAxis: cannot take from an empty axis");
+  }
+  // Clamped like ScatterNode: mlx::take_along_axis would read out of range.
+  const auto clamped = clamp_indices(indices, size, s);
+  st.set_tensor(n.out, take_along_axis(x, clamped, axis, s));
 }
 
 inline void exec_take(const TakeNode& n, ExecutionState& st, StreamOrDevice s) {
@@ -203,8 +228,12 @@ inline void exec_take(const TakeNode& n, ExecutionState& st, StreamOrDevice s) {
       break;
     }
     case 2: { // Tid (tensor of indices)
+      const int size = x.shape(axis);
       const auto& indices = st.const_tensor_ref(n.index.tid);
-      st.set_tensor(n.out, take(x, indices, axis, s));
+      // Clamped like ScatterNode: mlx::take would read out of range. On an
+      // empty axis, mlx::take itself rejects a non-empty index.
+      const auto clamped = clamp_indices(indices, size, s);
+      st.set_tensor(n.out, take(x, clamped, axis, s));
       break;
     }
     default:
@@ -297,12 +326,245 @@ inline void exec_sdpa(const SdpaNode& n, ExecutionState& st, StreamOrDevice s) {
       K,
       V,
       static_cast<float>(n.scale),
+      -1,
       mask_mode,
       mask_arr,
       sinks,
       false,
       s);
+  if (n.mask) {
+    const auto& M = st.const_tensor_ref(*n.mask);
+    array allowed = M.dtype() == bool_
+        ? M
+        : not_equal(
+              M, array(-std::numeric_limits<float>::infinity(), M.dtype()), s);
+    array has_key = M.ndim() == 0 ? allowed : any(allowed, -1, true, s);
+    // MLX can return nonzero values or NaNs for empty rows. Select, rather
+    // than multiply, to preserve PyTorch's zero-row semantics in both cases.
+    out = where(has_key, out, array(0, out.dtype()), s);
+  }
   st.set_tensor(n.out, std::move(out));
+}
+
+// Reads a 1-D int32/int64 tensor on the host. Free for a materialized input;
+// only indices computed in the graph, which can be a strided view, cost a sync.
+inline std::vector<int64_t>
+read_host_indices(array a, const char* op, StreamOrDevice s) {
+  eval(a);
+  if (!a.flags().row_contiguous) {
+    a = contiguous(a, false, s);
+    eval(a);
+  }
+  const size_t size = a.size();
+  std::vector<int64_t> values(size);
+  switch (a.dtype()) {
+    case ::mlx::core::int32:
+      std::copy(a.data<int32_t>(), a.data<int32_t>() + size, values.begin());
+      break;
+    case ::mlx::core::int64:
+      std::copy(a.data<int64_t>(), a.data<int64_t>() + size, values.begin());
+      break;
+    default:
+      throw std::invalid_argument(
+          std::string(op) + ": indices must be int32 or int64, got " +
+          ExecutionState::dtype_str(a.dtype()));
+  }
+  return values;
+}
+
+// The built-in chains for a GPU named `chip`: those of the sets pinned for
+// it or that also run on it. Binds them, and the cache's staging face
+// `staging` they need: none without the face.
+inline void bind_cache_kernels(
+    ExecutionState& st,
+    MLXCacheStaging* staging,
+    const std::vector<CacheKernelSet>& sets,
+    const std::string& chip) {
+  st.staging = staging;
+  st.cache_kernels.clear();
+  if (!staging || chip.empty()) {
+    return;
+  }
+  for (const auto& set : sets) {
+    if (set.chip == chip ||
+        std::find(set.also_runs_on.begin(), set.also_runs_on.end(), chip) !=
+            set.also_runs_on.end()) {
+      for (const auto& k : set.chains) {
+        st.cache_kernels.push_back(&k);
+      }
+    }
+  }
+}
+
+// The chain of `kernels` that serves a staged call of q at `scale`, or null.
+inline const CacheAttentionKernel* match_cache_kernel(
+    const std::vector<const CacheAttentionKernel*>& kernels,
+    const StagedView& view,
+    const array& q,
+    float scale) {
+  if (q.ndim() != 4 || q.shape(0) != 1 || view.k.ndim() != 4 ||
+      view.k.shape(0) != 1 || view.v.shape() != view.k.shape()) {
+    return nullptr;
+  }
+  // Compressed storage holds codes, two to a byte. A chain over them
+  // decodes K/V to q's dtype (cache_attention_compressed's reference) where
+  // the cache's own attention decodes them to the cache's, so it serves only
+  // a cache of q's dtype.
+  const bool compressed = view.storage != 0;
+  const int64_t head_dim = view.k.shape(3) * (compressed ? 2 : 1);
+  for (const auto* k : kernels) {
+    if (k->heads == q.shape(1) && q.shape(2) >= k->rows_lo &&
+        q.shape(2) <= k->rows_hi && k->head_dim == q.shape(3) &&
+        q.dtype() == resolve_dtype(k->q_dtype) && k->scale == scale &&
+        k->groups == view.k.shape(1) && k->head_dim == head_dim &&
+        k->window == view.window && view.k.shape(2) >= k->slots_lo &&
+        view.k.shape(2) <= k->slots_hi && view.start >= k->start_lo &&
+        view.start <= k->start_hi && k->kv_storage == view.storage &&
+        (compressed ? view.rows_dtype == q.dtype()
+                    : view.k.dtype() == resolve_dtype(k->kv_dtype)) &&
+        view.v.dtype() == view.k.dtype()) {
+      return k;
+    }
+  }
+  return nullptr;
+}
+
+// The op log's line for a staged call: the call as a target's variant pins
+// it, which is what the pin tool selects variants for, and the chain of
+// `kernels` that serves it, if any.
+inline void log_staged_call(
+    const StagedView& view,
+    const array& q,
+    const CacheAttentionKernel* chain,
+    const std::vector<const CacheAttentionKernel*>& kernels) {
+  auto dims = [](const ::mlx::core::Shape& shape) {
+    std::string out;
+    for (size_t i = 0; i < shape.size(); ++i) {
+      out += (i ? "x" : "") + std::to_string(shape[i]);
+    }
+    return out;
+  };
+  std::cout << "  cache call: q " << dims(q.shape()) << " "
+            << ExecutionState::dtype_str(q.dtype()) << ", kv "
+            << dims(view.k.shape()) << " "
+            << ExecutionState::dtype_str(view.k.dtype()) << ", window "
+            << view.window << ", start " << view.start;
+  if (chain) {
+    std::cout << " -> chain "
+              << (std::find(kernels.begin(), kernels.end(), chain) -
+                  kernels.begin())
+              << " (rows " << chain->rows_lo << "-" << chain->rows_hi
+              << ", slots " << chain->slots_lo << "-" << chain->slots_hi
+              << ", start " << chain->start_lo << "-" << chain->start_hi
+              << ")\n";
+  } else {
+    std::cout << " -> no chain matches; the cache's own attention\n";
+  }
+}
+
+// Runs a built-in attention chain over a staged layer; the result viewed as q.
+inline array run_cache_kernel(
+    const CacheAttentionKernel& chain,
+    const StagedView& view,
+    const array& q,
+    ExecutionState& st,
+    StreamOrDevice s) {
+  const int64_t rows = q.shape(2);
+  const int64_t slots = view.k.shape(2);
+  auto as = [rows, slots](const CacheKernelShape& shape) {
+    const std::vector<int32_t> dims = shape(rows, slots);
+    return ::mlx::core::Shape(dims.begin(), dims.end());
+  };
+  std::vector<std::vector<array>> outputs;
+  outputs.reserve(chain.launches.size());
+  for (const auto& l : chain.launches) {
+    auto fn = st.cache_kernel_functions.find(&l);
+    if (fn == st.cache_kernel_functions.end()) {
+      std::string header;
+      for (size_t i = 0; i < l.header.size(); ++i) {
+        header += i ? "\n\n" : "";
+        header += l.header[i];
+      }
+      fn = st.cache_kernel_functions
+               .emplace(
+                   &l,
+                   ::mlx::core::fast::metal_kernel(
+                       std::string(l.name),
+                       l.input_names,
+                       l.output_names,
+                       std::string(l.source),
+                       header,
+                       /*ensure_row_contiguous=*/true,
+                       /*atomic_outputs=*/false))
+               .first;
+    }
+    std::vector<array> inputs;
+    for (const auto& in : l.inputs) {
+      const auto stored = [&](const array& a) {
+        return reshape(
+            in.view_dtype < 0
+                ? a
+                : ::mlx::core::view(a, resolve_dtype(in.view_dtype), s),
+            as(in.shape),
+            s);
+      };
+      switch (in.source) {
+        case CacheKernelSource::Q:
+          inputs.push_back(reshape(q, as(in.shape), s));
+          break;
+        case CacheKernelSource::K:
+          inputs.push_back(stored(view.k));
+          break;
+        case CacheKernelSource::V:
+          inputs.push_back(stored(view.v));
+          break;
+        case CacheKernelSource::KParams:
+          inputs.push_back(stored(view.k_params.value()));
+          break;
+        case CacheKernelSource::VParams:
+          inputs.push_back(stored(view.v_params.value()));
+          break;
+        case CacheKernelSource::Positions:
+          inputs.push_back(reshape(
+              arange(
+                  view.start, view.start + q.shape(2), ::mlx::core::int64, s),
+              as(in.shape),
+              s));
+          break;
+        case CacheKernelSource::Output:
+          inputs.push_back(reshape(
+              outputs.at(static_cast<size_t>(in.launch))
+                  .at(static_cast<size_t>(in.index)),
+              as(in.shape),
+              s));
+          break;
+      }
+    }
+    std::vector<::mlx::core::Shape> out_shapes;
+    for (const auto& shape : l.output_shapes) {
+      out_shapes.push_back(as(shape));
+    }
+    std::vector<::mlx::core::Dtype> out_dtypes;
+    for (int8_t d : l.output_dtypes) {
+      out_dtypes.push_back(resolve_dtype(d));
+    }
+    const std::array<int32_t, 3> grid = l.grid(rows, slots);
+    outputs.push_back(fn->second(
+        inputs,
+        out_shapes,
+        out_dtypes,
+        {grid[0], grid[1], grid[2]},
+        {l.threadgroup[0], l.threadgroup[1], l.threadgroup[2]},
+        {},
+        std::nullopt,
+        /*verbose=*/false,
+        s));
+  }
+  return reshape(
+      outputs.at(static_cast<size_t>(chain.result_launch))
+          .at(static_cast<size_t>(chain.result_index)),
+      q.shape(),
+      s);
 }
 
 inline void exec_update_and_attend(
@@ -321,48 +583,50 @@ inline void exec_update_and_attend(
   // The cache places the step and attends over whatever storage its layout
   // uses; the handler reads the query side off the graph.
   const array& q = st.const_tensor_ref(n.q);
-  // One position per query token, read host-side so the cache stays pure graph
-  // + integer bookkeeping. Every layer of a step reads the same position
+  // Read positions host-side so the cache stays pure graph + integer
+  // bookkeeping. Every layer of a step reads the same position
   // tensor, so evaluating it in place costs one sync for the first layer and
   // nothing for the rest.
-  auto pos = st.const_tensor_ref(n.position);
-  eval(pos);
-  // The entries are read in order off the buffer, which a strided view would
-  // walk with the wrong stride.
-  if (!pos.flags().row_contiguous) {
-    throw std::runtime_error("update_and_attend: position must be contiguous");
-  }
-  const int length = static_cast<int>(pos.size());
-  if (length != static_cast<int>(q.shape(2))) {
-    throw std::runtime_error(
-        "update_and_attend: position must hold one entry per query token");
-  }
-  std::vector<int32_t> positions(static_cast<size_t>(length));
-  switch (pos.dtype()) {
-    case ::mlx::core::int32:
-      std::copy(
-          pos.data<int32_t>(), pos.data<int32_t>() + length, positions.begin());
-      break;
-    case ::mlx::core::int64:
-      std::transform(
-          pos.data<int64_t>(),
-          pos.data<int64_t>() + length,
-          positions.begin(),
-          [](int64_t p) { return static_cast<int32_t>(p); });
-      break;
-    default:
-      throw std::runtime_error(
-          std::string("update_and_attend: position must be int32 or int64, ") +
-          "got " + ExecutionState::dtype_str(pos.dtype()));
-  }
-  array out = st.cache->attend(
-      *n.layer_id,
-      positions,
-      q,
-      st.const_tensor_ref(n.k),
-      st.const_tensor_ref(n.v),
-      static_cast<float>(*n.scale),
-      s);
+  const std::vector<int64_t> host_positions = read_host_indices(
+      st.const_tensor_ref(n.position), "update_and_attend", s);
+  std::vector<int32_t> positions(host_positions.size());
+  std::transform(
+      host_positions.begin(),
+      host_positions.end(),
+      positions.begin(),
+      [](int64_t p) { return static_cast<int32_t>(p); });
+  const array& k = st.const_tensor_ref(n.k);
+  const array& v = st.const_tensor_ref(n.v);
+  const float scale = static_cast<float>(*n.scale);
+  array out = [&] {
+    // With built-in chains, the cache stages the write, the chain matching
+    // the staged call runs over its storage (else the cache's own attention
+    // over it), and the cache publishes the write, or nothing if the chain
+    // throws. A cache that cannot stage the call attends as without chains.
+    if (!st.cache_kernels.empty() && st.staging) {
+      auto chain_attention = [&](const StagedView& view,
+                                 const array& q) -> std::optional<array> {
+        const CacheAttentionKernel* chain =
+            match_cache_kernel(st.cache_kernels, view, q, scale);
+        if (isOpLoggingEnabled()) {
+          log_staged_call(view, q, chain, st.cache_kernels);
+        }
+        if (!chain) {
+          return std::nullopt;
+        }
+        return run_cache_kernel(*chain, view, q, st, s);
+      };
+      if (auto out = st.staging->attend_staged(
+              *n.layer_id, positions, q, k, v, scale, s, chain_attention)) {
+        return *out;
+      }
+      if (isOpLoggingEnabled()) {
+        std::cout << "  cache call: the cache cannot stage it; its own "
+                     "attention\n";
+      }
+    }
+    return st.cache->attend(*n.layer_id, positions, q, k, v, scale, s);
+  }();
   // Honor the op's output-dtype contract (unset -> SDPA's native output).
   if (n.out_dtype) {
     out = astype(out, resolve_dtype(*n.out_dtype), s);
@@ -613,6 +877,13 @@ exec_arange(const ARangeNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void exec_silu(const SiluNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
+  if (x.dtype() == float16 || x.dtype() == bfloat16) {
+    // Match eager SiLU: compute in FP32 and round once at the output.
+    const auto xf = astype(x, float32, s);
+    const auto denominator = add(array(1.0f), exp(negative(xf, s), s), s);
+    st.set_tensor(n.out, astype(divide(xf, denominator, s), x.dtype(), s));
+    return;
+  }
   st.set_tensor(n.out, multiply(x, sigmoid(x, s), s));
 }
 
@@ -860,15 +1131,27 @@ exec_gather(const GatherNode& n, ExecutionState& st, StreamOrDevice s) {
           "GatherNode: axis " + std::to_string(axis) +
           " out of range for input with ndim " + std::to_string(rank));
     }
+    // The clamp below only keeps the start of a slice inside x, so a slice on
+    // an indexed axis must have size 1, which the handler always emits.
+    if (n.slice_sizes[static_cast<size_t>(axis)] != 1) {
+      throw std::runtime_error(
+          "GatherNode: slice size must be 1 on indexed axis " +
+          std::to_string(axis));
+    }
   }
 
   Shape slice_sizes(n.slice_sizes.begin(), n.slice_sizes.end());
   check_allocation_bounded(slice_sizes, x.dtype(), "gather");
 
+  // Clamped like ScatterNode: mlx::gather checks each slice size against its
+  // axis, but not the index values, so a bad index would read outside x. On an
+  // empty indexed axis, mlx::gather itself rejects a non-empty read.
   std::vector<array> indices;
   indices.reserve(n.indices.size());
-  for (auto tid : n.indices) {
-    indices.push_back(st.const_tensor_ref(tid));
+  for (size_t i = 0; i < n.indices.size(); ++i) {
+    const int size = x.shape(n.axes[i]);
+    indices.push_back(
+        clamp_indices(st.const_tensor_ref(n.indices[i]), size, s));
   }
 
   st.set_tensor(n.out, gather(x, indices, n.axes, slice_sizes, s));
@@ -879,9 +1162,74 @@ inline void exec_scatter_add(
     ExecutionState& st,
     StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  const auto& indices = st.const_tensor_ref(n.indices);
+  const int axis =
+      normalize_axis(n.axis, static_cast<int>(x.ndim()), "ScatterAdd");
+  const int size = x.shape(axis);
+  // Clamped like ScatterNode: mlx::scatter_add_axis would write out of range.
+  // It writes nothing into an empty x, so an empty axis needs no check.
+  const auto indices = clamp_indices(st.const_tensor_ref(n.indices), size, s);
   const auto& updates = st.const_tensor_ref(n.updates);
-  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, n.axis, s));
+  st.set_tensor(n.out, scatter_add_axis(x, indices, updates, axis, s));
+}
+
+inline void
+exec_scatter(const ScatterNode& n, ExecutionState& st, StreamOrDevice s) {
+  const auto& x = st.const_tensor_ref(n.x);
+  const int rank = static_cast<int>(x.ndim());
+
+  if (n.indices.size() != n.axes.size()) {
+    throw std::runtime_error(
+        "ScatterNode: indices count (" + std::to_string(n.indices.size()) +
+        ") must match axes count (" + std::to_string(n.axes.size()) + ")");
+  }
+
+  for (auto axis : n.axes) {
+    if (axis < 0 || axis >= rank) {
+      throw std::runtime_error(
+          "ScatterNode: axis " + std::to_string(axis) +
+          " out of range for input with ndim " + std::to_string(rank));
+    }
+  }
+
+  std::vector<array> indices;
+  indices.reserve(n.indices.size());
+  size_t index_ndim = 0;
+  for (auto tid : n.indices) {
+    indices.push_back(st.const_tensor_ref(tid));
+    index_ndim = std::max(index_ndim, indices.back().ndim());
+  }
+
+  // mlx::scatter checks neither the index values nor where a slice ends, and
+  // either one out of range would write outside x. The handler always emits
+  // a slice of size 1 on each indexed axis.
+  const auto& updates = st.const_tensor_ref(n.updates);
+  for (auto axis : n.axes) {
+    const auto dim = index_ndim + static_cast<size_t>(axis);
+    if (updates.ndim() <= dim || updates.shape()[dim] != 1) {
+      throw std::runtime_error(
+          "ScatterNode: updates must have size 1 on indexed axis " +
+          std::to_string(axis));
+    }
+  }
+  // Clamped on the device: a host range check has to wait for indices that
+  // are computed on the device, which made a MoE block several times slower.
+  for (size_t i = 0; i < indices.size(); ++i) {
+    const int size = x.shape(n.axes[i]);
+    if (size == 0) {
+      // x is empty, so there is nowhere to write.
+      st.set_tensor(n.out, x);
+      return;
+    }
+    indices[i] = clamp_indices(indices[i], size, s);
+  }
+
+  if (n.reduce == "none") {
+    st.set_tensor(n.out, scatter(x, indices, updates, n.axes, s));
+  } else if (n.reduce == "sum") {
+    st.set_tensor(n.out, scatter_add(x, indices, updates, n.axes, s));
+  } else {
+    throw std::runtime_error("ScatterNode: unsupported reduce: " + n.reduce);
+  }
 }
 
 inline void
@@ -994,9 +1342,35 @@ exec_gather_qmm(const GatherQmmNode& n, ExecutionState& st, StreamOrDevice s) {
       n.group_size,
       n.bits,
       n.mode,
+      std::nullopt,
       sorted,
       s);
   st.set_tensor(n.out, std::move(Y));
+}
+
+// What metal_kernel() reads from a node, plus the ordered template argument
+// names.
+inline std::string metal_kernel_key(const MetalKernelNode& n) {
+  std::string key;
+  auto add = [&key](std::string_view s) {
+    key += std::to_string(s.size());
+    key += ':';
+    key += s;
+  };
+  add(n.name);
+  for (const auto* names :
+       {&n.input_names, &n.output_names, &n.template_arg_names}) {
+    key += std::to_string(names->size());
+    key += ';';
+    for (const auto& name : *names) {
+      add(name);
+    }
+  }
+  add(n.source ? std::string_view(*n.source) : std::string_view());
+  add(n.header ? std::string_view(*n.header) : std::string_view());
+  key += n.ensure_row_contiguous ? '1' : '0';
+  key += n.atomic_outputs ? '1' : '0';
+  return key;
 }
 
 inline void exec_metal_kernel(
@@ -1073,15 +1447,27 @@ inline void exec_metal_kernel(
         std::to_string(n.template_arg_values.size()) + ")");
   }
 
-  // Build the kernel function (cached internally by MLX based on name+source)
-  auto kernel_fn = ::mlx::core::fast::metal_kernel(
-      n.name,
-      n.input_names,
-      n.output_names,
-      n.source ? *n.source : std::string{},
-      n.header ? *n.header : std::string{},
-      n.ensure_row_contiguous,
-      n.atomic_outputs);
+  auto node_it = st.metal_kernel_of_node.find(&n);
+  if (node_it == st.metal_kernel_of_node.end()) {
+    auto key = metal_kernel_key(n);
+    auto it = st.metal_kernels.find(key);
+    if (it == st.metal_kernels.end()) {
+      it = st.metal_kernels
+               .emplace(
+                   std::move(key),
+                   ::mlx::core::fast::metal_kernel(
+                       n.name,
+                       n.input_names,
+                       n.output_names,
+                       n.source ? *n.source : std::string{},
+                       n.header ? *n.header : std::string{},
+                       n.ensure_row_contiguous,
+                       n.atomic_outputs))
+               .first;
+    }
+    node_it = st.metal_kernel_of_node.emplace(&n, &it->second).first;
+  }
+  const auto& kernel_fn = *node_it->second;
 
   // Resolve inputs
   std::vector<array> inputs;
@@ -1177,7 +1563,7 @@ inline void exec_full(const FullNode& n, ExecutionState& st, StreamOrDevice s) {
   auto shape = to_shape(n.shape, st);
   auto dtype = resolve_dtype(n.scalar_type);
   check_allocation_bounded(shape, dtype, "full");
-  st.set_tensor(n.out, full(shape, resolve_float(n.v, st), dtype, s));
+  st.set_tensor(n.out, full(shape, resolve_fill(n.v, dtype, st), dtype, s));
 }
 
 inline void
@@ -1186,7 +1572,7 @@ exec_full_like(const FullLikeNode& n, ExecutionState& st, StreamOrDevice s) {
   // Use input dtype if not specified
   auto dtype = n.scalar_type.has_value() ? resolve_dtype(n.scalar_type.value())
                                          : x.dtype();
-  st.set_tensor(n.out, full_like(x, resolve_float(n.v, st), dtype, s));
+  st.set_tensor(n.out, full_like(x, resolve_fill(n.v, dtype, st), dtype, s));
 }
 
 inline void exec_slice_update(
@@ -1198,7 +1584,8 @@ inline void exec_slice_update(
   // st.set_tensor does a std::move. Keeping for now, but should investigate and
   // possibly remove in future.
   const bool in_place = (n.out.idx == n.dst.idx);
-  array& dst = st.tensor_ref(n.dst);
+  // Only the in-place form writes dst. Otherwise dst may be a constant.
+  const array& dst = st.const_tensor_ref(n.dst);
   const array& upd = st.const_tensor_ref(n.update);
 
   const int rank = static_cast<int>(dst.ndim());
@@ -1239,9 +1626,10 @@ inline void exec_slice_update(
       return;
     }
     if (n.step == 1) {
-      dst = slice_update(dst, upd, to_shape(vstart), to_shape(vstop), s);
+      st.tensor_ref(n.dst) =
+          slice_update(dst, upd, to_shape(vstart), to_shape(vstop), s);
     } else {
-      dst = slice_update(
+      st.tensor_ref(n.dst) = slice_update(
           dst, upd, to_shape(vstart), to_shape(vstop), to_shape(vstrides), s);
     }
 
@@ -1293,7 +1681,11 @@ inline std::tuple<int, int, int, int> next_contiguous_run(
 // Optimizes into slice_update calls for contiguous runs
 inline void
 exec_index_copy(const IndexCopyNode& n, ExecutionState& st, StreamOrDevice s) {
-  array& dst = st.tensor_ref(n.dst);
+  // When out == dst, use direct assignment to preserve MLX buffer donation.
+  // Only then is dst written, so a functional update may read a constant.
+  const bool in_place = (n.out.idx == n.dst.idx);
+  const array& dst =
+      in_place ? st.tensor_ref(n.dst) : st.const_tensor_ref(n.dst);
   const array& upd = st.const_tensor_ref(n.update);
   const array& indices = st.const_tensor_ref(n.indices);
   if (indices.ndim() != 1) {
@@ -1304,26 +1696,18 @@ exec_index_copy(const IndexCopyNode& n, ExecutionState& st, StreamOrDevice s) {
   const size_t uaxis = static_cast<size_t>(axis);
   const int dst_dim = static_cast<int>(dst.shape()[uaxis]);
 
-  // Get indices as a vector of ints, handling negative indices
-  // Note: PyTorch uses int64 for indices, so we read as int64_t
-  eval(indices); // Ensure indices are materialized before accessing data
-  if (indices.dtype() != ::mlx::core::int64) {
-    throw std::invalid_argument(
-        std::string("IndexCopyNode: expected int64 indices, got ") +
-        ExecutionState::dtype_str(indices.dtype()));
-  }
-  std::vector<int32_t> idx_vec(indices.size());
-  auto idx_data = indices.data<int64_t>();
-  for (size_t i = 0; i < indices.size(); ++i) {
-    int64_t idx = idx_data[i];
-    if (idx < 0) {
-      idx += dst_dim;
-    }
+  // Like ATen, negative indices are rejected rather than wrapped. Export
+  // accepts int32 indices too.
+  const std::vector<int64_t> host_indices =
+      read_host_indices(indices, "IndexCopyNode", s);
+  std::vector<int32_t> idx_vec(host_indices.size());
+  for (size_t i = 0; i < host_indices.size(); ++i) {
+    const int64_t idx = host_indices[i];
     if (idx < 0 || idx >= dst_dim) {
       throw std::out_of_range(
-          "IndexCopyNode: index " + std::to_string(idx_data[i]) +
-          " out of range for axis " + std::to_string(axis) + " with size " +
-          std::to_string(dst_dim));
+          "index_copy: index " + std::to_string(idx) +
+          " is out of bounds for dimension " + std::to_string(axis) +
+          " with size " + std::to_string(dst_dim));
     }
     if (idx > std::numeric_limits<int32_t>::max()) {
       throw std::out_of_range(
@@ -1333,11 +1717,9 @@ exec_index_copy(const IndexCopyNode& n, ExecutionState& st, StreamOrDevice s) {
     idx_vec[i] = static_cast<int>(idx);
   }
 
-  // When out == dst, use direct assignment to preserve MLX buffer donation.
-  // TODO: I'm not sure if this is needed as a special case since the standard
-  // st.set_tensor does a std::move. Keeping for now, but should investigate and
-  // possibly remove in future.
-  const bool in_place = (n.out.idx == n.dst.idx);
+  // TODO: I'm not sure the in-place case is needed as a special case since the
+  // standard st.set_tensor does a std::move. Keeping for now, but should
+  // investigate and possibly remove in future.
 
   if (idx_vec.empty()) {
     if (!in_place) {
@@ -1387,8 +1769,9 @@ exec_index_copy(const IndexCopyNode& n, ExecutionState& st, StreamOrDevice s) {
         : slice(upd, to_shape(upd_vstart), to_shape(upd_vstop), s);
 
     if (in_place) {
-      dst = slice_update(
-          dst, upd_slice, to_shape(dst_vstart), to_shape(dst_vstop), s);
+      array& target = st.tensor_ref(n.dst);
+      target = slice_update(
+          target, upd_slice, to_shape(dst_vstart), to_shape(dst_vstop), s);
     } else {
       result = slice_update(
           result, upd_slice, to_shape(dst_vstart), to_shape(dst_vstop), s);
@@ -1724,6 +2107,16 @@ inline void exec_sum(const SumNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void exec_mean(const MeanNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
+  if (n.axes.size() == 1 &&
+      (x.dtype() == float16 || x.dtype() == bfloat16 || x.dtype() == float32)) {
+    const int axis =
+        normalize_axis(n.axes.front(), static_cast<int>(x.ndim()), "mean");
+    if (x.shape(axis) == 1) {
+      // A floating-point singleton mean can use the input storage directly.
+      st.set_tensor(n.out, n.keepdims ? x : squeeze(x, axis, s));
+      return;
+    }
+  }
   std::vector<int> axes(n.axes.begin(), n.axes.end());
   if (axes.empty()) {
     st.set_tensor(n.out, mean(x, n.keepdims, s));
@@ -1782,10 +2175,35 @@ inline void exec_min(const MinNode& n, ExecutionState& st, StreamOrDevice s) {
   }
 }
 
+// MLX's argmax and argmin reject any empty input, but eager returns an empty
+// result unless the reduced axis itself is empty.
+inline std::optional<array> empty_arg_reduce(
+    const array& x,
+    int axis,
+    bool keepdims,
+    const char* op_name,
+    StreamOrDevice s) {
+  if (x.size() != 0) {
+    return std::nullopt;
+  }
+  axis = normalize_axis(axis, static_cast<int>(x.ndim()), op_name);
+  if (x.shape(axis) == 0) {
+    return std::nullopt;
+  }
+  auto shape = x.shape();
+  if (keepdims) {
+    shape[static_cast<size_t>(axis)] = 1;
+  } else {
+    shape.erase(shape.begin() + axis);
+  }
+  return zeros(shape, uint32, s);
+}
+
 inline void
 exec_argmax(const ArgmaxNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  st.set_tensor(n.out, argmax(x, n.axis, n.keepdims, s));
+  auto empty = empty_arg_reduce(x, n.axis, n.keepdims, "Argmax", s);
+  st.set_tensor(n.out, empty ? *empty : argmax(x, n.axis, n.keepdims, s));
 }
 
 inline void exec_random_bits(
@@ -1811,7 +2229,8 @@ inline void exec_random_bits(
 inline void
 exec_argmin(const ArgminNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
-  st.set_tensor(n.out, argmin(x, n.axis, n.keepdims, s));
+  auto empty = empty_arg_reduce(x, n.axis, n.keepdims, "Argmin", s);
+  st.set_tensor(n.out, empty ? *empty : argmin(x, n.axis, n.keepdims, s));
 }
 
 inline void
@@ -1840,6 +2259,13 @@ inline void
 exec_cumsum(const CumsumNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
   st.set_tensor(n.out, cumsum(x, n.axis, n.reverse, n.inclusive, s));
+}
+
+inline void
+exec_cummax(const CummaxNode& n, ExecutionState& st, StreamOrDevice s) {
+  const auto& x = st.const_tensor_ref(n.x);
+  st.set_tensor(
+      n.out, cummax(x, n.axis, /*reverse=*/false, /*inclusive=*/true, s));
 }
 
 inline void
@@ -1926,6 +2352,29 @@ inline void exec_argpartition(
 
 class Interpreter {
  public:
+  // Threshold in bytes of pending intermediates before the live per-execution
+  // tensors are evaluated. 0 (the default) disables the mechanism entirely:
+  // no traversal, no nbytes() queries, no accumulation, no root collection.
+  // Set from the kEvalThresholdBytesKey runtime spec, before init() runs the
+  // init chain. See backend_options.h for why this is a threshold and not a
+  // hard limit.
+  void set_eval_threshold_bytes(size_t bytes) {
+    eval_threshold_bytes_ = bytes;
+  }
+  size_t eval_threshold_bytes() const {
+    return eval_threshold_bytes_;
+  }
+
+  // Test-only instrumentation: counts calls to accumulate_instruction_bytes.
+  // Only ever incremented on the enabled path, so the disabled path can be
+  // asserted to be free of the accounting work.
+  static uint64_t accounting_calls() {
+    return accounting_calls_.load(std::memory_order_relaxed);
+  }
+  static void reset_accounting_calls() {
+    accounting_calls_.store(0, std::memory_order_relaxed);
+  }
+
   void run(
       const MLXProgram& prog,
       ExecutionState& st,
@@ -1933,11 +2382,39 @@ class Interpreter {
     run_chain(prog, prog.main_chain_idx, st, stream);
   }
 
+  // Entry point: owns the pending-bytes counter for this execution.
   void run_chain(
       const MLXProgram& prog,
       uint32_t chain_idx,
       ExecutionState& st,
       StreamOrDevice stream = {}) const {
+    size_t pending_bytes = 0;
+    run_chain(
+        prog,
+        chain_idx,
+        st,
+        stream,
+        pending_bytes,
+        /*accumulate_only=*/false);
+  }
+
+  // Nested chains (IF branches, SCAN bodies) share the caller's counter and
+  // pass accumulate_only=true: they add their instructions' estimates but must
+  // not trigger a threshold evaluation themselves. Deferring the check until
+  // control returns to the enclosing chain means a SCAN's collected outputs
+  // have been stacked into state and are reachable from the evaluation roots;
+  // evaluating inside the body could otherwise reset the shared counter while
+  // earlier outputs were still retained only in `collected`.
+  //
+  // accumulate_only suppresses only the threshold-triggered evaluation here.
+  // Op-internal evaluations are unaffected.
+  void run_chain(
+      const MLXProgram& prog,
+      uint32_t chain_idx,
+      ExecutionState& st,
+      StreamOrDevice stream,
+      size_t& pending_bytes,
+      bool accumulate_only) const {
     if (chain_idx >= prog.instruction_chains.size()) {
       throw std::runtime_error(
           "run_chain: chain_idx " + std::to_string(chain_idx) +
@@ -1945,41 +2422,147 @@ class Interpreter {
           std::to_string(prog.instruction_chains.size()) + ")");
     }
     const auto& chain = prog.instruction_chains[chain_idx];
+    const size_t threshold = eval_threshold_bytes_;
+
+    // Drop a temp as soon as this chain is done with it: ExecutionState holds
+    // every value a chain produces, and an AOT plan that assigns one slot per
+    // instruction leaves a long chain holding all of them. The table is built
+    // once at load; an empty one means this chain opts out.
+    const std::vector<uint32_t>* last_use = nullptr;
+    if (chain_idx < st.temp_last_use.size() &&
+        !st.temp_last_use[chain_idx].empty()) {
+      last_use = &st.temp_last_use[chain_idx];
+    }
+
     size_t idx = 0;
     for (const auto& instr : chain) {
       st.begin_op(idx, op_name(instr.op));
       if (instr.op == OpCode::SCAN) {
-        exec_scan(prog, std::get<ScanNode>(instr.node), st, stream);
+        exec_scan(
+            prog, std::get<ScanNode>(instr.node), st, stream, pending_bytes);
       } else if (instr.op == OpCode::IF) {
-        exec_if(prog, std::get<IfNode>(instr.node), st, stream);
+        exec_if(prog, std::get<IfNode>(instr.node), st, stream, pending_bytes);
       } else {
         dispatch(instr, st, stream);
       }
       st.end_op();
+
+      // Account before releasing: a shrinking op's widest tensor is often an
+      // input it was the last to read. SCAN and IF already accumulated their
+      // own child instructions through the shared counter; charging the parent
+      // for them again would double count.
+      if (threshold != 0 && instr.op != OpCode::SCAN &&
+          instr.op != OpCode::IF) {
+        accumulate_instruction_bytes(instr, st, pending_bytes);
+      }
+
+      // Release before evaluating, so the barrier skips dead temps.
+      if (last_use != nullptr) {
+        release_temp_slots(instr, st, *last_use, static_cast<uint32_t>(idx));
+      }
+
       ++idx;
+
+      if (threshold != 0 && !accumulate_only && pending_bytes >= threshold) {
+        evaluate_state_tensors(st);
+        pending_bytes = 0;
+      }
     }
   }
 
  private:
+  // Drop every temp whose last use in this chain is the instruction just run.
+  // Ids run Constant -> Input -> Output -> MutableBuffer -> Temp, so
+  // `>= mutable_buffer_end` is neither a method output nor a caller-visible
+  // buffer and dropping one cannot be observed from outside the chain.
+  static void release_temp_slots(
+      const Instruction& instr,
+      ExecutionState& st,
+      const std::vector<uint32_t>& last_use,
+      uint32_t idx) {
+    for_each_tid(instr, [&](Tid id) {
+      if (id.idx >= st.mutable_buffer_end) {
+        const uint32_t slot = st.tensor_index(id);
+        if (last_use[slot] == idx) {
+          st.tensors[slot].reset();
+        }
+      }
+    });
+  }
+
+  // Charge `pending_bytes` for one instruction. The estimate is the largest
+  // per-execution tensor the instruction touches, which tracks the size of what
+  // it just produced without needing to know which tid is its output.
+  // Constants and mutable buffers are excluded: they are not intermediates and
+  // evaluating does not release them.
+  //
+  // Only ever called when the mechanism is enabled.
+  static void accumulate_instruction_bytes(
+      const Instruction& instr,
+      const ExecutionState& st,
+      size_t& pending_bytes) {
+    accounting_calls_.fetch_add(1, std::memory_order_relaxed);
+    size_t widest = 0;
+    for_each_tid(instr, [&](Tid id) {
+      if (id.idx >= st.num_constants && !st.is_mutable_buffer(id)) {
+        uint32_t slot = st.tensor_index(id);
+        if (slot < st.tensors.size() && st.tensors[slot].has_value()) {
+          widest = std::max(widest, st.tensors[slot]->nbytes());
+        }
+      }
+    });
+    add_saturating(pending_bytes, widest);
+  }
+
+  // Saturating add: a pathological program must not wrap the counter back
+  // under the threshold and silently disable the mechanism.
+  static void add_saturating(size_t& acc, size_t add) {
+    if (add > std::numeric_limits<size_t>::max() - acc) {
+      acc = std::numeric_limits<size_t>::max();
+    } else {
+      acc += add;
+    }
+  }
+
+  // Materialize every live per-execution tensor, releasing the graph that
+  // produced them. Results are unchanged by evaluating early.
+  static void evaluate_state_tensors(ExecutionState& st) {
+    std::vector<::mlx::core::array> live;
+    live.reserve(st.tensors.size());
+    for (auto& t : st.tensors) {
+      if (t.has_value()) {
+        live.push_back(*t);
+      }
+    }
+    if (!live.empty()) {
+      ::mlx::core::eval(live);
+    }
+  }
+
+  size_t eval_threshold_bytes_{0};
+  inline static std::atomic<uint64_t> accounting_calls_{0};
+
   void exec_if(
       const MLXProgram& prog,
       const IfNode& n,
       ExecutionState& st,
-      StreamOrDevice s) const {
+      StreamOrDevice s,
+      size_t& pending_bytes) const {
     // Select one branch at runtime based on the integer condition.
     // Nonzero -> then_chain, zero -> else_chain. The selected chain's
     // instructions write the output slot(s) directly.
     const int64_t cond = resolve_int(n.cond, st);
     const uint32_t chain_idx =
         (cond != 0) ? n.then_chain_idx : n.else_chain_idx;
-    run_chain(prog, chain_idx, st, s);
+    run_chain(prog, chain_idx, st, s, pending_bytes, /*accumulate_only=*/true);
   }
 
   void exec_scan(
       const MLXProgram& prog,
       const ScanNode& n,
       ExecutionState& st,
-      StreamOrDevice s) const {
+      StreamOrDevice s,
+      size_t& pending_bytes) const {
     int axis = n.scan_axis;
     int T_int = st.const_tensor_ref(n.originals[0]).shape(axis);
     size_t T = static_cast<size_t>(T_int);
@@ -2001,7 +2584,13 @@ class Interpreter {
                 s));
       }
 
-      run_chain(prog, static_cast<uint32_t>(n.body_chain_idx), st, s);
+      run_chain(
+          prog,
+          static_cast<uint32_t>(n.body_chain_idx),
+          st,
+          s,
+          pending_bytes,
+          /*accumulate_only=*/true);
 
       for (size_t i = 0; i < num_outputs; ++i) {
         collected[i].push_back(st.const_tensor_ref(n.outputs[i]));
@@ -2010,6 +2599,21 @@ class Interpreter {
 
     for (size_t i = 0; i < num_outputs; ++i) {
       st.set_tensor(n.outputs[i], ::mlx::core::stack(collected[i], axis, s));
+    }
+
+    // The stacked outputs are new allocations the body's per-instruction
+    // estimates never saw, so charge for them here. Guarded like every other
+    // piece of the accounting.
+    if (eval_threshold_bytes_ != 0) {
+      for (size_t i = 0; i < num_outputs; ++i) {
+        const Tid id = n.outputs[i];
+        if (id.idx >= st.num_constants && !st.is_mutable_buffer(id)) {
+          uint32_t slot = st.tensor_index(id);
+          if (slot < st.tensors.size() && st.tensors[slot].has_value()) {
+            add_saturating(pending_bytes, st.tensors[slot]->nbytes());
+          }
+        }
+      }
     }
   }
   void dispatch(const Instruction& instr, ExecutionState& st, StreamOrDevice s)
@@ -2024,6 +2628,22 @@ class Interpreter {
       case OpCode::ADDMM:
         ops::exec_addmm(std::get<AddmmNode>(instr.node), st, s);
         break;
+      case OpCode::DEVICE_HAS_NAX: {
+        // Resolve against the executing GPU once. This is a host scalar.
+        static const int32_t has_nax = ::mlx::core::metal::is_nax_available();
+        st.set_value(std::get<DeviceHasNaxNode>(instr.node).out, has_nax);
+        break;
+      }
+      case OpCode::HELION_LINEAR_KERNELS_ENABLED: {
+        // Read once per process; only "0" turns the kernels off.
+        static const int32_t enabled = [] {
+          const char* v = std::getenv("ET_MLX_ENABLE_HELION_LINEAR_KERNELS");
+          return v == nullptr || std::strcmp(v, "0") != 0 ? 1 : 0;
+        }();
+        st.set_value(
+            std::get<HelionLinearKernelsEnabledNode>(instr.node).out, enabled);
+        break;
+      }
       case OpCode::ITEM_INT:
         ops::exec_item_int(std::get<ItemIntNode>(instr.node), st, s);
         break;
@@ -2382,6 +3002,9 @@ class Interpreter {
       case OpCode::CUMSUM:
         ops::exec_cumsum(std::get<CumsumNode>(instr.node), st, s);
         break;
+      case OpCode::CUMMAX:
+        ops::exec_cummax(std::get<CummaxNode>(instr.node), st, s);
+        break;
       case OpCode::STACK:
         ops::exec_stack(std::get<StackNode>(instr.node), st, s);
         break;
@@ -2418,6 +3041,9 @@ class Interpreter {
         break;
       case OpCode::SCATTER_ADD:
         ops::exec_scatter_add(std::get<ScatterAddNode>(instr.node), st, s);
+        break;
+      case OpCode::SCATTER:
+        ops::exec_scatter(std::get<ScatterNode>(instr.node), st, s);
         break;
       case OpCode::GATHER_MM:
         ops::exec_gather_mm(std::get<GatherMmNode>(instr.node), st, s);

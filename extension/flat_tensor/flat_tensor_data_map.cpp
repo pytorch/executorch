@@ -54,10 +54,13 @@ Result<const flat_tensor_flatbuffer::NamedData*> get_named_data(
         flatbuffers::Offset<flat_tensor_flatbuffer::NamedData>>* named_data,
     const flatbuffers::Vector<
         flatbuffers::Offset<flat_tensor_flatbuffer::DataSegment>>* segments,
-    uint64_t segment_end_offset) {
+    uint64_t segment_data_size) {
   // Linear search by name.
   if (named_data == nullptr) {
     return Error::NotFound;
+  }
+  if (segments == nullptr) {
+    return Error::InvalidExternalData;
   }
   for (flatbuffers::uoffset_t i = 0; i < named_data->size(); ++i) {
     if (key.size() == named_data->Get(i)->key()->size() &&
@@ -67,12 +70,13 @@ Result<const flat_tensor_flatbuffer::NamedData*> get_named_data(
             named_data->Get(i)->key()->size()) == 0) {
       const auto* found = named_data->Get(i);
       // Validate the named_data.
-      size_t segment_index = found->segment_index();
+      const flatbuffers::uoffset_t segment_index = found->segment_index();
       ET_CHECK_OR_RETURN_ERROR(
-          segment_index >= 0 && segment_index < segments->size(),
+          segment_index < segments->size(),
           InvalidExternalData,
-          "Segment index %zu for key %.*s is out of bounds for segment size %d. Malformed PTD file.",
-          segment_index,
+          "Segment index %zu for key %.*s is out of bounds for segment size %" PRIu32
+          ". Malformed PTD file.",
+          static_cast<size_t>(segment_index),
           static_cast<int>(key.size()),
           key.data(),
           segments->size());
@@ -83,13 +87,13 @@ Result<const flat_tensor_flatbuffer::NamedData*> get_named_data(
               static_cast<uint64_t>(segments->Get(segment_index)->offset()),
               static_cast<uint64_t>(segments->Get(segment_index)->size()),
               &seg_end) &&
-              seg_end <= segment_end_offset,
+              seg_end <= segment_data_size,
           InvalidExternalData,
-          "Invalid segment offset %" PRIu64
-          " is larger than the segment_base_offset + segment_data_size %" PRIu64
-          "; malformed PTD file.",
+          "Segment offset %" PRIu64 " + size %" PRIu64
+          " exceeds segment_data_size %" PRIu64 "; malformed PTD file.",
           segments->Get(segment_index)->offset(),
-          segment_end_offset);
+          segments->Get(segment_index)->size(),
+          segment_data_size);
       return found;
     }
   }
@@ -109,6 +113,21 @@ Result<uint64_t> get_segment_end_offset(const FlatTensorHeader& header) {
       header.segment_base_offset,
       header.segment_data_size);
   return segment_end_offset;
+}
+
+Result<uint64_t> get_absolute_segment_offset(
+    const FlatTensorHeader& header,
+    uint64_t segment_offset) {
+  uint64_t absolute_offset = 0;
+  ET_CHECK_OR_RETURN_ERROR(
+      !c10::add_overflows(
+          header.segment_base_offset, segment_offset, &absolute_offset),
+      InvalidExternalData,
+      "segment_base_offset %" PRIu64 " + segment offset %" PRIu64
+      " overflows uint64_t; malformed PTD file.",
+      header.segment_base_offset,
+      segment_offset);
+  return absolute_offset;
 }
 
 Result<const TensorLayout> create_tensor_layout(
@@ -136,7 +155,7 @@ ET_NODISCARD Result<const TensorLayout> FlatTensorDataMap::get_tensor_layout(
       key,
       flat_tensor_->named_data(),
       flat_tensor_->segments(),
-      segment_end_offset.get());
+      header_.segment_data_size);
   if (!named_data.ok()) {
     return named_data.error();
   }
@@ -153,7 +172,7 @@ ET_NODISCARD Result<FreeableBuffer> FlatTensorDataMap::get_data(
       key,
       flat_tensor_->named_data(),
       flat_tensor_->segments(),
-      segment_end_offset.get());
+      header_.segment_data_size);
   if (!named_data.ok()) {
     return named_data.error();
   }
@@ -163,8 +182,13 @@ ET_NODISCARD Result<FreeableBuffer> FlatTensorDataMap::get_data(
       flat_tensor_->segments()->Get(segment_index)->offset();
   uint64_t segment_size = flat_tensor_->segments()->Get(segment_index)->size();
 
-  return loader_->load(
-      /*offset=*/header_.segment_base_offset + segment_offset,
+  Result<uint64_t> absolute_offset =
+      get_absolute_segment_offset(header_, segment_offset);
+  if (!absolute_offset.ok()) {
+    return absolute_offset.error();
+  }
+  return loader_->load_at_offset(
+      absolute_offset.get(),
       segment_size,
       DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Constant));
 }
@@ -181,7 +205,7 @@ ET_NODISCARD Error FlatTensorDataMap::load_data_into(
       key,
       flat_tensor_->named_data(),
       flat_tensor_->segments(),
-      segment_end_offset.get());
+      header_.segment_data_size);
   if (!named_data.ok()) {
     return named_data.error();
   }
@@ -189,6 +213,13 @@ ET_NODISCARD Error FlatTensorDataMap::load_data_into(
   uint32_t segment_index = named_data.get()->segment_index();
   uint64_t segment_offset =
       flat_tensor_->segments()->Get(segment_index)->offset();
+  uint64_t segment_size = flat_tensor_->segments()->Get(segment_index)->size();
+
+  Result<uint64_t> absolute_offset =
+      get_absolute_segment_offset(header_, segment_offset);
+  if (!absolute_offset.ok()) {
+    return absolute_offset.error();
+  }
 
   Result<const TensorLayout> tensor_layout =
       create_tensor_layout(named_data.get()->tensor_layout());
@@ -200,18 +231,21 @@ ET_NODISCARD Error FlatTensorDataMap::load_data_into(
   ET_CHECK_OR_RETURN_ERROR(
       size <= tensor_layout.get().nbytes(),
       InvalidArgument,
-      "Buffer size %zu is smaller than tensor size %zu",
+      "Requested size %zu exceeds tensor size %zu",
       size,
       tensor_layout.get().nbytes());
+  ET_CHECK_OR_RETURN_ERROR(
+      static_cast<uint64_t>(size) <= segment_size,
+      InvalidExternalData,
+      "Requested size %zu exceeds segment size %" PRIu64,
+      size,
+      segment_size);
 
   // Load mutable data.
   DataLoader::SegmentInfo info = DataLoader::SegmentInfo(
       DataLoader::SegmentInfo::Type::Mutable, 0, nullptr);
-  return loader_->load_into(
-      header_.segment_base_offset + segment_offset,
-      tensor_layout.get().nbytes(),
-      info,
-      buffer);
+  return loader_->load_into_at_offset(
+      absolute_offset.get(), size, info, buffer);
 }
 
 ET_NODISCARD Result<uint32_t> FlatTensorDataMap::get_num_keys() const {
@@ -222,9 +256,9 @@ ET_NODISCARD Result<const char*> FlatTensorDataMap::get_key(
     uint32_t index) const {
   uint32_t num_keys = get_num_keys().get();
   ET_CHECK_OR_RETURN_ERROR(
-      index >= 0 && index < num_keys,
+      index < num_keys,
       InvalidArgument,
-      "Index %u out of range of size %u",
+      "Index %" PRIu32 " out of range of size %" PRIu32,
       index,
       num_keys);
   return flat_tensor_->named_data()->Get(index)->key()->c_str();
@@ -233,11 +267,23 @@ ET_NODISCARD Result<const char*> FlatTensorDataMap::get_key(
 /* static */ Result<FlatTensorDataMap> FlatTensorDataMap::load(
     DataLoader* loader) {
   // Check header.
-  Result<FreeableBuffer> header = loader->load(
+  Result<FreeableBuffer> header = loader->load_at_offset(
       /*offset=*/0,
       FlatTensorHeader::kNumHeadBytes,
       DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
   if (!header.ok()) {
+    // Asked only after a failed read, since some loaders learn their size on
+    // their first read.
+    const Result<uint64_t> size = loader->source_size();
+    if (size.ok() && size.get() < FlatTensorHeader::kNumHeadBytes) {
+      ET_LOG(
+          Error,
+          "FlatTensor data of %" PRIu64
+          " bytes is shorter than the %zu bytes read for its header",
+          size.get(),
+          FlatTensorHeader::kNumHeadBytes);
+      return Error::InvalidExternalData;
+    }
     ET_LOG(Error, "Failed to load header.");
     return header.error();
   }
@@ -247,27 +293,62 @@ ET_NODISCARD Result<const char*> FlatTensorDataMap::get_key(
   ET_CHECK_OR_RETURN_ERROR(
       fh.ok(),
       InvalidExternalData,
-      "Failed to parse FlatTensor header with error code %u. File may be corrupt.",
+      "Failed to parse FlatTensor header with error code %" PRIu32
+      ". File may be corrupt.",
       static_cast<uint32_t>(fh.error()));
 
-  size_t expected_size = fh->segment_base_offset + fh->segment_data_size;
-  size_t actual_size = loader->size().get();
+  Result<uint64_t> expected_size = get_segment_end_offset(fh.get());
+  if (!expected_size.ok()) {
+    return expected_size.error();
+  }
+  Result<uint64_t> actual_size = loader->source_size();
+  if (!actual_size.ok()) {
+    return actual_size.error();
+  }
   ET_CHECK_OR_RETURN_ERROR(
-      expected_size <= actual_size,
+      expected_size.get() <= actual_size.get(),
       InvalidExternalData,
-      "File size is too small; file may be corrupted or truncated. Expected %zu from flat_tensor header, received %zu from data loader",
-      expected_size,
-      actual_size);
+      "File size is too small; file may be corrupted or truncated. Expected %" PRIu64
+      " from flat_tensor header, received %" PRIu64 " from data loader",
+      expected_size.get(),
+      actual_size.get());
 
+  uint64_t flat_tensor_data_size = 0;
+  ET_CHECK_OR_RETURN_ERROR(
+      !c10::add_overflows(
+          fh->flatbuffer_offset, fh->flatbuffer_size, &flat_tensor_data_size),
+      InvalidExternalData,
+      "flatbuffer_offset %" PRIu64 " + flatbuffer_size %" PRIu64
+      " overflows uint64_t; malformed PTD file.",
+      fh->flatbuffer_offset,
+      fh->flatbuffer_size);
+  ET_CHECK_OR_RETURN_ERROR(
+      flat_tensor_data_size <= actual_size.get(),
+      InvalidExternalData,
+      "FlatTensor flatbuffer ends at %" PRIu64 ", past the %" PRIu64
+      " bytes of data",
+      flat_tensor_data_size,
+      actual_size.get());
   // Load flatbuffer data as a segment.
-  Result<FreeableBuffer> flat_tensor_data = loader->load(
+  Result<FreeableBuffer> flat_tensor_data = loader->load_at_offset(
       /*offset=*/0,
-      fh->flatbuffer_offset + fh->flatbuffer_size,
+      flat_tensor_data_size,
       DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
   if (!flat_tensor_data.ok()) {
     ET_LOG(Error, "Failed to load flat_tensor data.");
     return flat_tensor_data.error();
   }
+
+  // Minimum size: root offset + file identifier, i.e. the flatbuffer header
+  // before the FlatTensor header begins. Checked before the identifier is
+  // read, and it keeps the root offset bound below from underflowing.
+  constexpr size_t kMinBufferSize = FlatTensorHeader::kHeaderOffset;
+  ET_CHECK_OR_RETURN_ERROR(
+      flat_tensor_data->size() >= kMinBufferSize,
+      InvalidExternalData,
+      "FlatTensor data size %zu is too small (minimum %zu)",
+      flat_tensor_data->size(),
+      kMinBufferSize);
 
   // Make sure magic matches.
   if (!flat_tensor_flatbuffer::FlatTensorBufferHasIdentifier(
@@ -295,18 +376,6 @@ ET_NODISCARD Result<const char*> FlatTensorDataMap::get_key(
   // walks that table's vtable. Nothing here runs full flatbuffer verification,
   // so a corrupt offset would otherwise let version()/named_data()/segments()
   // dereference memory outside the buffer.
-  //
-  // Minimum size: root offset + file identifier, i.e. the flatbuffer header
-  // before the FlatTensor header begins. The identifier check above already
-  // implies at least this many bytes, but check explicitly so the bound below
-  // cannot underflow.
-  constexpr size_t kMinBufferSize = FlatTensorHeader::kHeaderOffset;
-  ET_CHECK_OR_RETURN_ERROR(
-      flat_tensor_data->size() >= kMinBufferSize,
-      InvalidExternalData,
-      "FlatTensor data size %zu is too small (minimum %zu)",
-      flat_tensor_data->size(),
-      kMinBufferSize);
   uint32_t root_offset =
       flatbuffers::ReadScalar<flatbuffers::uoffset_t>(flat_tensor_data->data());
   // The root table is at buf + root_offset. It must not point into the header
@@ -317,7 +386,7 @@ ET_NODISCARD Result<const char*> FlatTensorDataMap::get_key(
           root_offset <=
               flat_tensor_data->size() - sizeof(flatbuffers::soffset_t),
       InvalidExternalData,
-      "FlatTensor root table offset %u is invalid for data size %zu",
+      "FlatTensor root table offset %" PRIu32 " is invalid for data size %zu",
       root_offset,
       flat_tensor_data->size());
 
@@ -334,9 +403,9 @@ ET_NODISCARD Result<const char*> FlatTensorDataMap::get_key(
   ET_CHECK_OR_RETURN_ERROR(
       flat_tensor->version() <= kMaxSupportedSchemaVersion,
       InvalidExternalData,
-      "FlatTensor schema version %u is newer than the highest this runtime "
-      "supports (%u). Export the data with an older ExecuTorch, or update the "
-      "runtime.",
+      "FlatTensor schema version %" PRIu32
+      " is newer than the highest this runtime supports (%" PRIu32
+      "). Export the data with an older ExecuTorch, or update the runtime.",
       flat_tensor->version(),
       kMaxSupportedSchemaVersion);
 

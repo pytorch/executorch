@@ -70,7 +70,12 @@ struct ET_EXPERIMENTAL GenerationMetrics {
   MetricsTime t_first_token{};
   MetricsTime t_end{};
 
+  // Input counts are decoder positions, which may include expanded image rows.
   std::int64_t n_prompt_tokens = 0;
+  // Successfully executed initial-input tokens, including a carried pending
+  // token, excluding reused context and later generated-token inputs. Counts
+  // physical work even when cancellation or shutdown discards its result.
+  std::int64_t n_prefilled_tokens = 0;
   std::int64_t n_generated_tokens = 0;
   std::int32_t n_prefill_steps = 0;
   std::int32_t n_decode_steps = 0;
@@ -101,7 +106,8 @@ struct ET_EXPERIMENTAL GenerationMetrics {
   }
 
   // The compute share of ttft_us(). Includes other sessions' work in the steps
-  // this one's prefill was spread across, so read it with n_prefill_steps.
+  // this one's prefill was spread across, so read it with n_prefill_steps. It
+  // can also include destroying the inputs of those steps.
   std::int64_t prefill_span_us() const {
     return stamped(t_first_step) && stamped(t_first_token)
         ? us_between(t_first_step, t_first_token)
@@ -243,6 +249,9 @@ struct ET_EXPERIMENTAL EngineMetrics {
   // no two points to measure between. Outside wall_us(), which starts at the
   // first step -- folding it in would hide one-time setup inside the run.
   std::int64_t init_us = 0;
+  // One count per idle-hook invocation reporting failure, even if more than
+  // one component failed within that invocation.
+  std::uint64_t idle_maintenance_failures = 0;
 
   double wall_us() const {
     return stamped(t_first_step) && stamped(t_last_step)

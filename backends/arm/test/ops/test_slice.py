@@ -5,19 +5,28 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import os
+import sys
 from typing import Tuple
 
+import numpy as np
 import torch
+
 from executorch.backends.arm.quantizer.arm_quantizer import (
     get_symmetric_a16w8_quantization_config,
 )
 from executorch.backends.arm.test import common
+from executorch.backends.arm.test.tester.arm_tester import ArmTester
 from executorch.backends.arm.test.tester.test_pipeline import (
     EthosU55PipelineINT,
     EthosU85PipelineINT,
     TosaPipelineFP,
     TosaPipelineINT,
     VgfPipeline,
+)
+from executorch.backends.test.harness.stages import StageType
+from executorch.extension.pybindings.portable_lib import (
+    _load_for_executorch_from_buffer,
 )
 
 aten_op = "torch.ops.aten.slice.Tensor"
@@ -139,6 +148,23 @@ def test_slice_tensor_u85_INT(test_data: torch.Tensor):
         test_data(),
         aten_ops=[],
         exir_ops=[],
+    )
+    pipeline.run()
+
+
+@common.parametrize("test_data", test_data_suite_fp8)
+@common.SkipIfNoModelConverter
+def test_slice_tensor_vgf_no_quant_fp8(test_data):
+    input_data, slices, _ = test_data()
+    pipeline = VgfPipeline[input_t1](
+        Slice(),
+        (input_data, slices),
+        aten_op,
+        exir_op,
+        tosa_extensions=["fp8e4m3", "fp8e5m2"],
+        quantize=False,
+        atol=0,
+        rtol=0,
     )
     pipeline.run()
 
@@ -314,12 +340,18 @@ test_data_step_int = {
     ),
     # x[:, 0:12:4]
     "bool_2d_step4": lambda: (
-        (torch.rand((2, 12)) < 0.5),  # [2,12], dtype=bool
+        torch.arange(24).reshape(2, 12) % 5 == 0,
         1,
         0,
         12,
         4,
     ),
+}
+
+test_data_step_u55 = {
+    name: data
+    for name, data in (test_data_step_int | test_data_step_fp).items()
+    if name != "bool_2d_step4"
 }
 
 
@@ -353,13 +385,7 @@ def test_slice_tensor_tosa_INT_step(test_data: Tuple):
     pipeline.run()
 
 
-@common.parametrize(
-    "test_data",
-    test_data_step_int | test_data_step_fp,
-    xfails={
-        "bool_2d_step4": "MLETORCH-1744: bool test fails",
-    },
-)
+@common.parametrize("test_data", test_data_step_u55)
 @common.XfailIfNoCorstone300
 def test_slice_tensor_u55_INT_step(test_data: Tuple):
     pipeline = EthosU55PipelineINT[input_t1](
@@ -369,6 +395,32 @@ def test_slice_tensor_u55_INT_step(test_data: Tuple):
         exir_ops=exir_op,
     )
     pipeline.run()
+
+
+def test_slice_tensor_u55_BOOL_step_fallback():
+    inputs = test_data_step_int["bool_2d_step4"]()
+    tester = ArmTester(SliceWithStep(), inputs, common.get_u55_compile_spec())
+    tester.quantize().export().to_edge_transform_and_lower().check_count(
+        {
+            exir_op: 1,
+            "torch.ops.higher_order.executorch_call_delegate": 0,
+        }
+    ).to_executorch()
+
+    program = tester.get_artifact(StageType.TO_EXECUTORCH)
+    module = _load_for_executorch_from_buffer(program.buffer)
+    actual = module.run_method("forward", inputs)[0]
+    np.testing.assert_array_equal(np.asarray(actual), SliceWithStep()(*inputs).numpy())
+
+
+@common.XfailIfNoCorstone300
+def test_slice_tensor_u55_BOOL_step_portable():
+    inputs = test_data_step_int["bool_2d_step4"]()
+    tester = ArmTester(
+        SliceWithStep(), inputs, common.get_u55_compile_spec(), use_portable_ops=True
+    )
+    tester.quantize().export().to_edge_transform_and_lower().to_executorch().serialize()
+    tester.run_method_and_compare_outputs(inputs=inputs, atol=0, rtol=0, qtol=0)
 
 
 @common.parametrize("test_data", test_data_step_int | test_data_step_fp)
@@ -386,15 +438,22 @@ def test_slice_tensor_u85_INT_step(test_data: Tuple):
 @common.parametrize(
     "test_data",
     test_data_step_int | test_data_step_fp,
-    xfails={
-        "arange_fp32_2d_step4": common.xfail_if_model_converter_version(
-            ">=0.10.0",
-            reason=(
-                "MLCE-1969: Emlayer 0.10 Interval memory planner corrupts "
-                "multi-input CONCAT output"
+    xfails=(
+        {
+            "arange_fp32_2d_step4": common.xfail_if_dependency_version(
+                "ai-ml-emulation-layer-for-vulkan",
+                "==0.10.0",
+                reason=(
+                    "MLCE-1969: Emlayer 0.10.0 Interval memory planner corrupts "
+                    "multi-input CONCAT output"
+                ),
+                raises=AssertionError,
             ),
-        ),
-    },
+        }
+        if sys.platform == "linux"
+        and os.environ.get("VMEL_MEMORY_PLANNER") not in ("BestFit", "Linear")
+        else {}
+    ),
 )
 @common.SkipIfNoModelConverter
 def test_slice_tensor_vgf_no_quant_step(test_data: Tuple):

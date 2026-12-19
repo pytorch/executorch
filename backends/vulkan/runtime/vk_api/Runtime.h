@@ -64,6 +64,8 @@ class Runtime final {
  private:
   RuntimeConfig config_;
 
+  // The version actually requested when creating the canonical instance.
+  uint32_t instance_api_version_;
   VkInstance instance_;
 
   std::vector<DeviceMapping> device_mappings_;
@@ -77,9 +79,13 @@ class Runtime final {
     return instance_;
   }
 
+  inline uint32_t instance_api_version() const {
+    return instance_api_version_;
+  }
+
   inline Adapter* get_adapter_p() {
     VK_CHECK_COND(
-        default_adapter_i_ >= 0 && default_adapter_i_ < adapters_.size(),
+        default_adapter_i_ < adapters_.size(),
         "Pytorch Vulkan Runtime: Default device adapter is not set correctly!");
     return adapters_[default_adapter_i_].get();
   }
@@ -106,6 +112,10 @@ std::string& set_and_get_pipeline_cache_data_path(const std::string& file_path);
 
 // The global runtime is retrieved using this function, where it is declared as
 // a static local variable.
+// Retain the instance owner while a backend-created shared device exists.
+// Destroy devices before releasing the last owner of their VkInstance.
+std::shared_ptr<Runtime> runtime_owner();
+
 Runtime* runtime();
 
 // Used to share instance + devices between client code and ETVK

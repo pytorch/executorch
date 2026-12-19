@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 def define_common_targets():
@@ -63,10 +68,12 @@ def define_common_targets():
         "ModuleAddHalf",
         "ModuleAddMul",
         "ModuleBasic",
+        "ModuleChannelsLast",
         "ModuleKVCacheCachePos",
         "ModuleKVCacheInputPos",
         "ModuleMultipleEntry",
         "ModuleNoKVCache",
+        "ModuleStaticNoKVCache",
         "ModuleIndex",
         "ModuleIntBool",
         "ModuleDynamicCatUnallocatedIO",
@@ -205,11 +212,14 @@ def define_common_targets():
             # Create files with a large alignment as well as the default.
             # This alignment should be so large that it's extremely unlikely for
             # the data to accidentally be aligned to it in the default case.
-              " && $(exe :export_delegated_program) --modules ModuleAddMul --backend_id " + BACKEND_ID + " --inline_delegate_segments --delegate_alignment 1024 --outdir $OUT",
+              " && $(exe :export_delegated_program) --modules ModuleAddMul --backend_id " + BACKEND_ID + " --inline_delegate_segments --delegate_alignment 1024 --outdir $OUT" +
+            # A program whose delegate declares memory-planned scratch.
+              " && $(exe :export_delegated_program) --modules ModuleAddMul --backend_id " + BACKEND_ID + " --scratch_bytes 1024 --outdir $OUT",
         outs = {
             "ModuleAddMul.pte": ["ModuleAddMul.pte"],
             "ModuleAddMul-nosegments.pte": ["ModuleAddMul-nosegments.pte"],
             "ModuleAddMul-nosegments-da1024.pte": ["ModuleAddMul-nosegments-da1024.pte"],
+            "ModuleAddMul-scratch.pte": ["ModuleAddMul-scratch.pte"],
         },
         default_outs = ["."],
         visibility = [
@@ -223,6 +233,9 @@ def define_common_targets():
         cmd = "$(exe :export_program_with_device_info) --outdir $OUT",
         outs = {
             "ModuleAddWithDevice.pte": ["ModuleAddWithDevice.pte"],
+            "ModuleAddConstantWithDevice.pte": ["ModuleAddConstantWithDevice.pte"],
+            "ModuleAddConstantWithDeviceProgram.pte": ["ModuleAddConstantWithDeviceProgram.pte"],
+            "ModuleAddConstantWithDeviceProgram.ptd": ["ModuleAddConstantWithDeviceProgram.ptd"],
         },
         default_outs = ["."],
         visibility = [

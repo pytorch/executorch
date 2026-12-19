@@ -29,7 +29,7 @@ endif()
 
 target_link_libraries(
   op_test_runner PRIVATE extension_module extension_tensor executorch
-                         mlxdelegate extension_llm_cache
+                         mlxdelegate mlx extension_llm_cache
 )
 
 # --------------------------------------------------------------------------
@@ -52,6 +52,57 @@ add_dependencies(op_test_runner strict_compile_test)
 
 # Multi-threaded inference test
 include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
+
+et_cxx_test(
+  mlx_speculative_ops_test
+  SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_speculative_ops_test.cpp
+  EXTRA_LIBS
+  mlxdelegate
+  mlx_schema
+  mlx
+)
+target_include_directories(
+  mlx_speculative_ops_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+)
+set_tests_properties(
+  mlx_speculative_ops_test PROPERTIES ENVIRONMENT "MLX_ENABLE_TF32=1"
+)
+add_test(NAME mlx_speculative_ops_fp32_test COMMAND mlx_speculative_ops_test
+                                                    "--gtest_filter=*/Float32"
+)
+set_tests_properties(
+  mlx_speculative_ops_fp32_test PROPERTIES ENVIRONMENT "MLX_ENABLE_TF32=0"
+)
+if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
+  target_compile_options(
+    mlx_speculative_ops_test PRIVATE -fsanitize=address,undefined
+                                     -fno-omit-frame-pointer
+  )
+  target_link_options(
+    mlx_speculative_ops_test PRIVATE ${_mlx_sanitizer_link_options}
+  )
+endif()
+
+et_cxx_test(
+  mlx_index_ops_test
+  SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_index_ops_test.cpp
+  EXTRA_LIBS
+  mlxdelegate
+  mlx_schema
+  mlx
+)
+target_include_directories(
+  mlx_index_ops_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+)
+if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
+  target_compile_options(
+    mlx_index_ops_test PRIVATE -fsanitize=address,undefined
+                               -fno-omit-frame-pointer
+  )
+  target_link_options(mlx_index_ops_test PRIVATE ${_mlx_sanitizer_link_options})
+endif()
 
 if(APPLE)
   et_cxx_test(
@@ -115,35 +166,89 @@ if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
 endif()
 add_test(NAME mlx_mutable_state COMMAND mlx_mutable_state_test)
 
-# Off-graph KV cache op-level test (no model/tokenizer needed). et_cxx_test
-# links GTest + executorch_core and registers the ctest target.
+# Lazy-graph evaluation threshold (kEvalThresholdBytesKey). Drives the
+# interpreter over hand-built programs; no model/tokenizer needed.
 et_cxx_test(
-  mlx_sequence_cache_test
+  mlx_eval_threshold_test
   SOURCES
-  ${CMAKE_CURRENT_LIST_DIR}/mlx_sequence_cache_test.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_eval_threshold_test.cpp
   EXTRA_LIBS
   mlxdelegate
   mlx_schema
   mlx
 )
 target_include_directories(
-  mlx_sequence_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+  mlx_eval_threshold_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
 )
 if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
   target_compile_options(
-    mlx_sequence_cache_test PRIVATE -fsanitize=address,undefined
+    mlx_eval_threshold_test PRIVATE -fsanitize=address,undefined
                                     -fno-omit-frame-pointer
   )
   target_link_options(
-    mlx_sequence_cache_test PRIVATE ${_mlx_sanitizer_link_options}
+    mlx_eval_threshold_test PRIVATE ${_mlx_sanitizer_link_options}
   )
 endif()
 
+# Temp-slot release. Drives the interpreter over hand-built programs; no
+# model/tokenizer needed.
 et_cxx_test(
-  mlx_batched_sequence_cache_test
+  mlx_temp_release_test
   SOURCES
-  ${CMAKE_CURRENT_LIST_DIR}/mlx_batched_sequence_cache_test.cpp
-  ${CMAKE_CURRENT_LIST_DIR}/mlx_sequence_clone_test.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_temp_release_test.cpp
+  EXTRA_LIBS
+  mlxdelegate
+  mlx_schema
+  mlx
+)
+target_include_directories(
+  mlx_temp_release_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+)
+if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
+  target_compile_options(
+    mlx_temp_release_test PRIVATE -fsanitize=address,undefined
+                                  -fno-omit-frame-pointer
+  )
+  target_link_options(
+    mlx_temp_release_test PRIVATE ${_mlx_sanitizer_link_options}
+  )
+endif()
+
+# MetalKernelNode kernel-function reuse across nodes and executions. Drives the
+# interpreter over hand-built programs; no model/tokenizer needed.
+et_cxx_test(
+  mlx_metal_kernel_reuse_test
+  SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_metal_kernel_reuse_test.cpp
+  EXTRA_LIBS
+  mlxdelegate
+  mlx_schema
+  mlx
+)
+target_include_directories(
+  mlx_metal_kernel_reuse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+)
+if(ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION)
+  target_compile_definitions(
+    mlx_metal_kernel_reuse_test PRIVATE ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION
+  )
+endif()
+if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
+  target_compile_options(
+    mlx_metal_kernel_reuse_test PRIVATE -fsanitize=address,undefined
+                                        -fno-omit-frame-pointer
+  )
+  target_link_options(
+    mlx_metal_kernel_reuse_test PRIVATE ${_mlx_sanitizer_link_options}
+  )
+endif()
+
+# Built-in cache kernel chains: registration and binding, matching, and a chain
+# run over a staged write by the interpreter.
+et_cxx_test(
+  mlx_cache_kernel_test
+  SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_cache_kernel_test.cpp
   EXTRA_LIBS
   mlxdelegate
   mlx_schema
@@ -151,23 +256,64 @@ et_cxx_test(
   extension_llm_cache
 )
 target_include_directories(
-  mlx_batched_sequence_cache_test
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+  mlx_cache_kernel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
 )
 if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
   target_compile_options(
-    mlx_batched_sequence_cache_test PRIVATE -fsanitize=address,undefined
-                                            -fno-omit-frame-pointer
+    mlx_cache_kernel_test PRIVATE -fsanitize=address,undefined
+                                  -fno-omit-frame-pointer
   )
   target_link_options(
-    mlx_batched_sequence_cache_test PRIVATE ${_mlx_sanitizer_link_options}
+    mlx_cache_kernel_test PRIVATE ${_mlx_sanitizer_link_options}
+  )
+endif()
+
+# Generated cache kernel sources to compile into a test of their own, relative
+# to the ExecuTorch root: each must build and register its chains. CI names the
+# checked-in ones, which the backend does not build in.
+set(ET_MLX_TEST_CACHE_KERNEL_SOURCES
+    ""
+    CACHE
+      STRING
+      "Generated cache kernel sources to build into mlx_cache_kernel_sources_test"
+)
+if(ET_MLX_TEST_CACHE_KERNEL_SOURCES)
+  set(_mlx_test_cache_kernel_sources)
+  foreach(_src IN LISTS ET_MLX_TEST_CACHE_KERNEL_SOURCES)
+    get_filename_component(
+      _src "${_src}" ABSOLUTE BASE_DIR "${EXECUTORCH_ROOT}"
+    )
+    list(APPEND _mlx_test_cache_kernel_sources "${_src}")
+  endforeach()
+  list(LENGTH _mlx_test_cache_kernel_sources
+       _mlx_test_cache_kernel_source_count
+  )
+  et_cxx_test(
+    mlx_cache_kernel_sources_test
+    SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/mlx_cache_kernel_sources_test.cpp
+    ${_mlx_test_cache_kernel_sources}
+    EXTRA_LIBS
+    mlxdelegate
+    mlx_schema
+    mlx
+    extension_llm_cache
+  )
+  target_include_directories(
+    mlx_cache_kernel_sources_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+  )
+  target_compile_definitions(
+    mlx_cache_kernel_sources_test
+    PRIVATE
+      ET_MLX_TEST_CACHE_KERNEL_SOURCE_COUNT=${_mlx_test_cache_kernel_source_count}
   )
 endif()
 
 et_cxx_test(
-  mlx_cell_cache_test
+  mlx_batch_control_test
   SOURCES
-  ${CMAKE_CURRENT_LIST_DIR}/mlx_cell_cache_test.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_batch_control_test.cpp
   EXTRA_LIBS
   mlxdelegate
   mlx_schema
@@ -175,14 +321,42 @@ et_cxx_test(
   extension_llm_cache
 )
 target_include_directories(
-  mlx_cell_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+  mlx_batch_control_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
 )
 if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
   target_compile_options(
-    mlx_cell_cache_test PRIVATE -fsanitize=address,undefined
-                                -fno-omit-frame-pointer
+    mlx_batch_control_test PRIVATE -fsanitize=address,undefined
+                                   -fno-omit-frame-pointer
   )
   target_link_options(
-    mlx_cell_cache_test PRIVATE ${_mlx_sanitizer_link_options}
+    mlx_batch_control_test PRIVATE ${_mlx_sanitizer_link_options}
+  )
+endif()
+
+et_cxx_test(
+  mlx_sequence_control_test
+  SOURCES
+  ${CMAKE_CURRENT_LIST_DIR}/mlx_sequence_control_test.cpp
+  EXTRA_LIBS
+  mlxdelegate
+  mlx_schema
+  mlx
+  extension_llm_cache
+)
+# Cache lifecycle tests use strict FP32 oracles; primitive tests cover TF32.
+set_tests_properties(
+  mlx_batch_control_test mlx_sequence_control_test
+  PROPERTIES ENVIRONMENT "MLX_ENABLE_TF32=0"
+)
+target_include_directories(
+  mlx_sequence_control_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runtime
+)
+if(EXECUTORCH_MLX_ENABLE_SANITIZERS)
+  target_compile_options(
+    mlx_sequence_control_test PRIVATE -fsanitize=address,undefined
+                                      -fno-omit-frame-pointer
+  )
+  target_link_options(
+    mlx_sequence_control_test PRIVATE ${_mlx_sanitizer_link_options}
   )
 endif()

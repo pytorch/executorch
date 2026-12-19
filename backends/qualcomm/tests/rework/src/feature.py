@@ -7,8 +7,10 @@
 import inspect
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial, reduce
 from operator import mul
+from unittest.mock import Mock
 
 import pytest
 
@@ -21,12 +23,12 @@ from executorch.backends.qualcomm.debugger.qnn_intermediate_debugger import (
     QNNIntermediateDebugger,
 )
 from executorch.backends.qualcomm.export_utils import (
+    Device,
     make_quantizer,
     QcomChipset,
     QnnConfig,
     QnnExecuTorchBackendType,
     QnnExecuTorchHtpPerformanceMode,
-    SimpleADB,
     to_edge_transform_and_lower_to_qnn,
 )
 from executorch.backends.qualcomm.serialization.qc_schema import (
@@ -34,14 +36,31 @@ from executorch.backends.qualcomm.serialization.qc_schema import (
     QnnExecuTorchLpaiClientPerf,
     QnnExecuTorchProfileLevel,
 )
+
+from executorch.backends.qualcomm.serialization.qc_schema_serialize import (
+    flatbuffer_to_option,
+)
 from executorch.backends.qualcomm.tests.rework.conftest import (
     calibrate,
     export_and_verify,
     invoke_remote,
+    read_raw_outputs,
     temp_attribute,
     verify_output_remote,
 )
-from executorch.backends.qualcomm.utils.utils import update_spill_fill_size
+
+from executorch.backends.qualcomm.tests.rework.src.fcb_utils import (
+    fcb_target_socs,
+    lower_fcb_weight_sharing_model,
+    make_fcb_weight_sharing_model,
+)
+
+from executorch.backends.qualcomm.utils import qnn_manager_lifecycle
+from executorch.backends.qualcomm.utils.utils import (
+    dump_context_from_pte,
+    PyQnnManagerAdaptor,
+    update_spill_fill_size,
+)
 from executorch.devtools import Inspector
 from executorch.devtools.inspector._inspector_utils import TimeScale
 
@@ -71,6 +90,193 @@ def get_quantizer(qnn_config: QnnConfig):
     )
 
 
+class Concurrency:
+    # high and low; one session each
+    LPAI_PRIORITIES = (200, 0)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(3, 8, 3, padding=1)
+
+        def example_inputs(self):
+            return (torch.randn(1, 3, 32, 32),)
+
+        def forward(self, x):
+            return torch.relu(self.conv(x))
+
+    @staticmethod
+    def _export_model(qnn_config, compile_specs):
+        soc_model = getattr(QcomChipset, qnn_config.soc_model)
+        module = __class__.Model()
+        inputs = module.example_inputs()
+        with calibrate(module, [inputs], get_quantizer(qnn_config)) as exported_module:
+            executorch_prog = to_edge_transform_and_lower_to_qnn(
+                module=exported_module,
+                inputs=inputs,
+                compiler_specs=compile_specs((("soc_model", soc_model),)),
+            ).to_executorch()
+
+        ref_outputs = [module(*inputs).detach()]
+        return executorch_prog, inputs, ref_outputs
+
+    @staticmethod
+    def _run_session(device, pte_fname, name, priority=None):
+        output_folder = device.bridge.join_path(device.workspace, f"outputs_{name}")
+        etdump_path = device.bridge.join_path(device.workspace, f"etdump_{name}.etdp")
+        device.bridge.mkdir(output_folder)
+        args = [
+            f"--model_path {os.path.basename(pte_fname)}",
+            f"--output_folder_path {output_folder}",
+            f"--input_list_path {device.input_list_filename}",
+            f"--etdump_path {etdump_path}",
+            "--method_index 0",
+            # Long enough that the sessions' executions overlap.
+            "--iteration 100",
+        ]
+
+        def verify(log):
+            assert (
+                f"Setting runtime LPAI priority: {priority}" in log
+            ), f"session {name} did not set LPAI priority {priority}"
+
+        if priority is not None:
+            args.append(f"--lpai_priority {priority}")
+        device.bridge.run_executor(
+            device.workspace,
+            device.runner,
+            " ".join(args),
+            output_callback=None if priority is None else verify,
+        )
+        return output_folder
+
+    @staticmethod
+    @unpack_fixtures
+    def test_concurrent_sessions(qnn_config, compile_specs):
+        executorch_prog, inputs, ref_outputs = __class__._export_model(
+            qnn_config, compile_specs
+        )
+        device_workspace = (
+            f"{getattr(qnn_config, 'device_workspace', '')}_{qnn_config.backend}"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pte_fname = os.path.join(tmp_dir, "qnn_executorch_test.pte")
+            with open(pte_fname, "wb") as file:
+                executorch_prog.write_to_file(file)
+
+            device = Device(
+                qnn_config=qnn_config,
+                pte_path=[pte_fname],
+                workspace=f"/data/local/tmp/{device_workspace}",
+            )
+            device.push(inputs=[inputs])
+
+            def pull_outputs(output_folder):
+                device.bridge.pull_file(output_folder, tmp_dir, recursive=True)
+                local = os.path.join(tmp_dir, os.path.basename(output_folder))
+                outputs = read_raw_outputs(local, ref_outputs)
+                assert len(outputs) == len(ref_outputs)
+                return outputs
+
+            # A run on its own is the reference: the same quantized model on the
+            # same input must give bit-identical outputs in concurrent sessions.
+            baseline = pull_outputs(
+                __class__._run_session(device, pte_fname, "baseline")
+            )
+
+            priorities = __class__.LPAI_PRIORITIES
+            with ThreadPoolExecutor(max_workers=len(priorities)) as pool:
+                sessions = list(
+                    pool.map(
+                        partial(__class__._run_session, device, pte_fname),
+                        range(len(priorities)),
+                        priorities,
+                    )
+                )
+
+            for index, output_folder in enumerate(sessions):
+                for actual, reference in zip(pull_outputs(output_folder), baseline):
+                    assert torch.equal(
+                        actual, reference
+                    ), f"session {index} outputs differ from the single-session run"
+
+
+class GraphSplit:
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+
+        def example_inputs(self):
+            return (torch.randn(1, 2, 3, 4),)
+
+        def forward(self, x):
+            return torch.nn.ReLU()(x)
+
+    @staticmethod
+    def _test(qnn_config, compile_specs, expected):
+        def callback(device: Device, pattern):
+            def verify(log):
+                msg = log
+                assert pattern in msg, f"{pattern} in log"
+
+            # QnnExecuTorchLogLevel.kLogLevelVerbose
+            device.extra_cmds += " --log_level 4"
+            device.execute(output_callback=verify)
+
+        with expected:
+            # model declaration
+            model = __class__.Model()
+            inputs = model.example_inputs()
+            # perform ptq
+            with calibrate(
+                model, [inputs], make_quantizer(soc_model=qnn_config.soc_model)
+            ) as model:
+                executorch_prog_mgr = to_edge_transform_and_lower_to_qnn(
+                    module=model,
+                    inputs=inputs,
+                    compiler_specs=compile_specs,
+                ).to_executorch()
+                # file for subgraph 0
+                # delete artifact before assertion to avoid leak
+                file_name = "forward_schematic.bin_sg_0.py"
+                file_exist = os.path.isfile(file_name)
+                if file_exist:
+                    os.remove(file_name)
+                assert (
+                    file_exist
+                ), f"{file_name} not produced; graph splitting did not run"
+                # remote testing
+                invoke_remote(
+                    qnn_config=qnn_config,
+                    executorch_prog=executorch_prog_mgr,
+                    callback=partial(callback, pattern="Found blob with gpe enabled"),
+                )
+
+    @staticmethod
+    @unpack_fixtures
+    def test_graph_splitting(qnn_config, compile_specs, expected):
+        # extend this for other backends
+        backend_compile_specs = {
+            QnnExecuTorchBackendType.kHtpBackend: compile_specs(
+                tuple(
+                    {
+                        "soc_model": getattr(QcomChipset, qnn_config.soc_model),
+                        "use_graph_splitting": True,
+                        "use_fp16": False,
+                        "profile_level": 3,
+                    }.items()
+                )
+            ),
+        }
+
+        __class__._test(
+            qnn_config=qnn_config,
+            compile_specs=backend_compile_specs[qnn_config.backend],
+            expected=expected,
+        )
+
+
 class Logging:
     class Model(torch.nn.Module):
         def __init__(self):
@@ -93,14 +299,14 @@ class Logging:
 
     @staticmethod
     def _test(qnn_config, compile_specs, expected, aot):
-        def callback(adb: SimpleADB, pattern):
+        def callback(device: Device, pattern):
             def verify(log):
-                msg = log.stdout
+                msg = log
                 assert pattern in msg, f"{pattern} in log"
 
             # QnnExecuTorchLogLevel.kLogLevelVerbose
-            adb.extra_cmds += "" if aot else " --log_level 4"
-            adb.execute(output_callback=verify)
+            device.extra_cmds += "" if aot else " --log_level 4"
+            device.execute(output_callback=verify)
 
         with expected:
             # model declaration
@@ -153,6 +359,41 @@ class Logging:
                     expected=expected,
                     aot=config == "compile_time_option",
                 )
+
+
+class RuntimePriority:
+    @staticmethod
+    @unpack_fixtures
+    def test(qnn_config, compile_specs, priority, valid):
+        model = Logging.Model()
+        inputs = model.example_inputs()
+        soc_model = getattr(QcomChipset, qnn_config.soc_model)
+        with calibrate(model, [inputs], get_quantizer(qnn_config)) as model:
+            executorch_prog = to_edge_transform_and_lower_to_qnn(
+                module=model,
+                inputs=inputs,
+                compiler_specs=compile_specs((("soc_model", soc_model),)),
+            ).to_executorch()
+
+        def callback(device):
+            def verify(log):
+                assert (
+                    f"Setting runtime LPAI priority: {priority}" in log
+                ), "runner did not set the LPAI priority"
+
+            device.extra_cmds += f" --lpai_priority {priority}"
+            if valid:
+                device.execute(output_callback=verify)
+            else:
+                with pytest.raises(RuntimeError):
+                    device.execute()
+
+        invoke_remote(
+            qnn_config=qnn_config,
+            executorch_prog=executorch_prog,
+            inputs=inputs,
+            callback=callback,
+        )
 
 
 class MultiGraph:
@@ -326,23 +567,23 @@ class Performance:
     @staticmethod
     def _test(qnn_config, compile_specs, expected, aot):
         # extend this for other backends
-        def callback_htp(adb: SimpleADB, voltage):
+        def callback_htp(device: Device, voltage):
             def verify(log):
-                msg = log.stdout
+                msg = log
                 # refer to HtpDevice.cpp for the following values
                 min_voltage = f"coreVoltageCornerMin {voltage}"
                 assert min_voltage in msg, f"expecting '{min_voltage}' in log"
 
             # high power saver mode
-            adb.extra_cmds += "" if aot else " --htp_performance_mode 6"
-            adb.execute(output_callback=verify)
+            device.extra_cmds += "" if aot else " --htp_performance_mode 6"
+            device.execute(output_callback=verify)
 
         # TODO: extend performance check for following backends
-        def callback_gpu(adb: SimpleADB):
-            adb.execute()
+        def callback_gpu(device: Device):
+            device.execute()
 
-        def callback_lpai(adb: SimpleADB):
-            adb.execute()
+        def callback_lpai(device: Device):
+            device.execute()
 
         with expected:
             # model declaration
@@ -447,14 +688,14 @@ class Profile:
 
     @staticmethod
     def _test(qnn_config, compile_specs, expected, aot):
-        def callback(adb: SimpleADB, executorch_prog_mgr, expected_profile_events):
+        def callback(device: Device, executorch_prog_mgr, expected_profile_events):
             with tempfile.TemporaryDirectory() as tmp_dir:
                 etdump_path = f"{tmp_dir}/etdump.etdp"
                 etrecord_path = f"{tmp_dir}/etrecord.bin"
 
-                adb.extra_cmds += "" if aot else " --profile_level 2"
-                adb.execute()
-                adb.pull_etdump(output_path=etdump_path)
+                device.extra_cmds += "" if aot else " --profile_level 2"
+                device.execute()
+                device.pull_etdump(output_path=etdump_path)
 
                 executorch_prog_mgr.get_etrecord().save(etrecord_path)
                 inspector = Inspector(
@@ -643,6 +884,10 @@ class SharedBuffer:
 
         module = __class__.Model()
         qnn_config.shared_buffer = True
+
+        def verify(log):
+            assert "Shared buffer initialized via libcdsprpc" in log
+
         export_and_verify(
             module=module,
             inputs=module.example_inputs(),
@@ -652,6 +897,7 @@ class SharedBuffer:
                 tuple(backend_compile_specs[qnn_config.backend].items())
             ),
             metrics=expected,
+            output_callback=verify,
         )
 
 
@@ -726,12 +972,12 @@ class TensorDump:
     @staticmethod
     @unpack_fixtures
     def test(qnn_config, compile_specs, expected):
-        def callback(adb: SimpleADB, debugger, expected_compared_events):
+        def callback(device: Device, debugger, expected_compared_events):
             with tempfile.TemporaryDirectory() as tmp_dir:
                 etdump_path = f"{tmp_dir}/etdump.etdp"
                 debug_output_path = f"{tmp_dir}/debug_output.bin"
-                adb.execute()
-                adb.pull_debug_output(
+                device.execute()
+                device.pull_debug_output(
                     etdump_path=etdump_path, debug_buffer_path=debug_output_path
                 )
                 debugger.setup_inspector(
@@ -813,3 +1059,144 @@ class TensorDump:
                             expected_compared_events=2,
                         ),
                     )
+
+
+class Fcb:
+    @staticmethod
+    def compiler_spec_preserves_targets(fcb_compile_specs):
+        soc_models = (QcomChipset.SM8650, QcomChipset.SM8750)
+        option = flatbuffer_to_option(fcb_compile_specs(soc_models)[0].value)
+
+        assert [
+            target.soc_info.soc_model for target in option.target_options.targets
+        ] == list(soc_models)
+
+    @staticmethod
+    def manager_cache_is_keyed_by_soc(monkeypatch):
+        managers = [Mock(), Mock(), Mock()]
+        for manager in managers:
+            manager.InitBackend.return_value = Mock(value=0)
+
+        monkeypatch.setattr(qnn_manager_lifecycle, "setup_qnn_sdk", lambda: None)
+        monkeypatch.setattr(
+            qnn_manager_lifecycle, "disable_mkldnn_on_amd", lambda: None
+        )
+        create = Mock(side_effect=managers)
+        monkeypatch.setattr(qnn_manager_lifecycle.PyQnnManager, "QnnManager", create)
+        registry = qnn_manager_lifecycle.QnnManagerRegistry()
+        first = registry.get_or_create_qnn_manager(
+            QnnExecuTorchBackendType.kHtpBackend, b"first", QcomChipset.SM8650
+        )
+        second = registry.get_or_create_qnn_manager(
+            QnnExecuTorchBackendType.kHtpBackend, b"second", QcomChipset.SM8750
+        )
+        third = registry.get_or_create_qnn_manager(
+            QnnExecuTorchBackendType.kHtpBackend, b"third", QcomChipset.SM8650
+        )
+
+        assert create.call_count == 2
+        assert len(registry._registry) == 2
+        assert first is not second
+        assert first is third
+
+    @staticmethod
+    def dlc_handle_enforces_lifetime_and_owner(fcb_compile_specs):
+        soc_models = (QcomChipset.SM8650, QcomChipset.SM8750)
+        compile_specs = fcb_compile_specs(soc_models)
+
+        with qnn_manager_lifecycle.QnnManagerContext({"forward": compile_specs}):
+            owner = qnn_manager_lifecycle.get_current_qnn_manager(
+                compile_specs, QcomChipset.SM8650
+            )
+            other = qnn_manager_lifecycle.get_current_qnn_manager(
+                compile_specs, QcomChipset.SM8750
+            )
+            assert not hasattr(owner, "FreeDlc")
+            with pytest.raises(TypeError):
+                owner.GetDlcBinary(0)
+
+            handle = owner.CreateDlc()
+            with pytest.raises(RuntimeError, match="test exception"):
+                with handle:
+                    with pytest.raises(RuntimeError, match="creating manager"):
+                        other.GetDlcBinary(handle)
+                    raise RuntimeError("test exception")
+
+            with pytest.raises(RuntimeError, match="already been freed"):
+                owner.GetDlcBinary(handle)
+
+    @staticmethod
+    def dump_context_writes_stripped_dlc(fcb_compile_specs):
+        compile_specs = fcb_compile_specs((QcomChipset.SM8650, QcomChipset.SM8750))
+        exec_prog = to_edge_transform_and_lower_to_qnn(
+            torch.nn.ReLU(), (torch.randn(1, 3, 4, 4),), compile_specs
+        ).to_executorch()
+        delegate = exec_prog.executorch_program.execution_plan[0].delegates[0]
+        wrapped_dlc = exec_prog.executorch_program.backend_delegate_data[
+            delegate.processed.index
+        ].data
+        dlc = bytes(PyQnnManagerAdaptor.StripProtocol(wrapped_dlc))
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            pte_path = f"{tmp_dir}/model.pte"
+            with open(pte_path, "wb") as f:
+                exec_prog.write_to_file(f)
+            [dlc_path] = dump_context_from_pte(pte_path)
+            assert dlc_path.endswith(".dlc")
+            with open(dlc_path, "rb") as f:
+                assert f.read() == dlc
+
+    @staticmethod
+    @unpack_fixtures
+    def e2e(qnn_config, fcb_compile_specs, expected):
+        if qnn_config.build_folder == "build-x86":
+            pytest.skip("FCB execution requires an Android HTP target")
+
+        selected_soc = getattr(QcomChipset, qnn_config.soc_model)
+        soc_models = tuple(fcb_target_socs(selected_soc))
+        module = torch.nn.ReLU()
+        inputs = (torch.randn(1, 3, 4, 4),)
+        with expected as metrics:
+            export_and_verify(
+                module=module,
+                inputs=inputs,
+                qnn_config=qnn_config,
+                quantizer=None,
+                compile_specs=fcb_compile_specs(soc_models),
+                metrics=metrics,
+            )
+
+    @staticmethod
+    @unpack_fixtures
+    def reference_weight_sharing_reduces_pte_size(qnn_config, fcb_compile_specs):
+        if qnn_config.build_folder == "build-x86":
+            pytest.skip("FCB reference-weight sharing requires an Android HTP target")
+
+        module, inputs = make_fcb_weight_sharing_model()
+        soc_models = tuple(fcb_target_socs(getattr(QcomChipset, qnn_config.soc_model)))
+        shared = lower_fcb_weight_sharing_model(
+            module, inputs, fcb_compile_specs(soc_models, True)
+        )
+        unshared = lower_fcb_weight_sharing_model(
+            module, inputs, fcb_compile_specs(soc_models, False)
+        )
+
+        assert len(shared.buffer) < len(unshared.buffer)
+
+    @staticmethod
+    @unpack_fixtures
+    def reference_weight_sharing_e2e(qnn_config, fcb_compile_specs, expected):
+        if qnn_config.build_folder == "build-x86":
+            pytest.skip("FCB reference-weight sharing requires an Android HTP target")
+
+        module, inputs = make_fcb_weight_sharing_model()
+        soc_models = tuple(fcb_target_socs(getattr(QcomChipset, qnn_config.soc_model)))
+        with expected as metrics:
+            export_and_verify(
+                module=module,
+                inputs=inputs,
+                qnn_config=qnn_config,
+                quantizer=None,
+                compile_specs=fcb_compile_specs(soc_models, True),
+                metrics=metrics,
+            )

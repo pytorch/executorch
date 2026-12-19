@@ -5,7 +5,11 @@
 
 from typing import cast, Dict, Protocol, Tuple
 
+import pytest
 import torch
+from executorch.backends.arm._passes.decompose_maxpool2d_with_dilation_pass import (
+    DecomposeMaxPool2dPass,
+)
 from executorch.backends.arm._passes.remove_getitem_pass import RemoveGetItemPass
 from executorch.backends.arm._passes.rewrite_max_pool2d_pass import RewriteMaxPool2dPass
 from executorch.backends.arm.test import common
@@ -77,6 +81,7 @@ modules: Dict[str, ModuleWithInputs] = {
     "max_pool2d_with_stride": MaxPool2dWithStride(),
     "max_pool2d_without_stride": MaxPool2dWithoutStride(),
     "max_pool2d_list_kernel": MaxPool2dListKernel(),
+    "max_pool2d_empty_stride": MaxPool2dWithEmptyStride(),
 }
 
 
@@ -92,7 +97,7 @@ def test_rewrite_max_pool2d_tosa(module: ModuleWithInputs) -> None:
         ops_after_pass={
             "executorch_exir_dialects_backend__ops_tosa_MAX_POOL2D_default": 1,
         },
-        pass_list=[RemoveGetItemPass, RewriteMaxPool2dPass],
+        pass_list=[RemoveGetItemPass, DecomposeMaxPool2dPass, RewriteMaxPool2dPass],
     )
     pipeline.run()
 
@@ -191,8 +196,29 @@ def test_rewrite_max_pool2d_tosa_dynamic_shape_adjusts_adaptive_trailing_pad() -
     assert not any(n.target == exir_ops.backend.tosa.MAX_POOL2D.default for n in nodes)
 
     pad_node = adaptive_nodes[0].args[3]
-    if isinstance(pad_node, torch.fx.Node):
-        assert pad_node.target == exir_ops.backend.tosa.CONST_SHAPE.default
-        assert pad_node.args == ([1, 0, 1, 0],)
-    else:
-        assert list(pad_node) == [1, 0, 1, 0]
+    assert isinstance(pad_node, torch.fx.Node)
+    assert pad_node.target == exir_ops.backend.tosa.CONST_SHAPE.default
+    assert pad_node.args == ([1, 0, 1, 0],)
+
+
+def test_rewrite_max_pool2d_rejects_variable_nonadaptive_padding() -> None:
+    ep = export(
+        MaxPool2dDynamicAdaptive(),
+        (torch.rand(1, 3, 8, 8),),
+        dynamic_shapes={
+            "x": {
+                2: Dim("height", min=4, max=16),
+                3: Dim("width", min=4, max=16),
+            }
+        },
+    )
+    edge_model = to_edge(ep)
+    shape_env = _get_shape_env_from_gm(edge_model.exported_program().graph_module)
+
+    with TosaLoweringContext(
+        TosaSpecification.create_from_string("TOSA-1.1+FP+shape"), shape_env
+    ):
+        result = RemoveGetItemPass()(edge_model.exported_program().graph_module)
+        assert result is not None
+        with pytest.raises(NotImplementedError, match="variable padding"):
+            RewriteMaxPool2dPass()(result.graph_module)

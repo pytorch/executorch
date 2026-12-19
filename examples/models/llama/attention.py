@@ -31,6 +31,9 @@ class ForwardOptions(TypedDict, total=False):
     # When provided, the attention layer skips its own K/V projection
     # and reuses the donor's K/V instead.
     shared_kv: Optional[Tuple[torch.Tensor, torch.Tensor]]
+    # Ring-buffer write indices and attention mask from
+    # `compute_shared_ring_buffer_states`, keyed by `ring_buffer_state_key`.
+    ring_buffer_states: Optional[Dict[Any, Tuple[torch.Tensor, torch.Tensor]]]
 
 
 class Attention(nn.Module, ABC):
@@ -190,6 +193,36 @@ def _create_causal_mask_for_ring_buffer(
     return attn_mask
 
 
+def ring_buffer_state_key(kv_cache: nn.Module) -> Tuple[str, int]:
+    return (type(kv_cache).__name__, kv_cache.window_size)
+
+
+def compute_shared_ring_buffer_states(
+    layers: nn.ModuleList, input_pos: torch.Tensor, seq_len: int
+) -> Dict[Any, Tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Every ring-buffer cache with the same type and window receives the same
+    writes, so its cache positions, write indices and mask are identical
+    across layers. Compute them once per forward, on the first such layer,
+    instead of once per layer; pass the result as
+    `ForwardOptions["ring_buffer_states"]`. Only caches whose `update` takes
+    precomputed `indices` (`supports_shared_ring_state`) take part.
+    """
+    states = {}
+    for layer in layers:
+        kv_cache = getattr(getattr(layer, "attention", None), "kv_cache", None)
+        if not getattr(kv_cache, "supports_shared_ring_state", False):
+            continue
+        key = ring_buffer_state_key(kv_cache)
+        if key in states:
+            continue
+        positions = kv_cache.cache_positions_manager
+        indices = positions.calculate_positions_and_update_indices(input_pos, seq_len)
+        mask = kv_cache.create_causal_mask_for_ring_buffer(input_pos[0].item(), seq_len)
+        states[key] = (indices, mask)
+    return states
+
+
 class CacheUpdateStrategy(Enum):
     RING_BUFFER = "RingBuffer"
     INVALID = "Invalid"
@@ -328,6 +361,7 @@ class RingKVCache(KVCache):
         )
         self.cache_positions_manager = CachePositionsManager(self.max_context_length)
         self.is_ring_buffer = True
+        self.supports_shared_ring_state = True
 
     def create_causal_mask_for_ring_buffer(self, start_pos, seq_len):
         cache_positions = self.cache_positions_manager.cache_positions
@@ -336,16 +370,23 @@ class RingKVCache(KVCache):
         )
 
     def update(
-        self, input_pos: torch.Tensor, k_val: torch.Tensor, v_val: torch.Tensor
+        self,
+        input_pos: torch.Tensor,
+        k_val: torch.Tensor,
+        v_val: torch.Tensor,
+        indices: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # input_pos: [S], k_val: [B, H, S, D]
         seq_len = k_val.size(2)
         assert seq_len <= self.k_cache.size(
             2
         ), f"Update sequence length({seq_len}) for kv cache must be smaller than the cache size({self.k_cache.size(2)})"
-        indices = self.cache_positions_manager.calculate_positions_and_update_indices(
-            input_pos, seq_len
-        )
+        if indices is None:
+            indices = (
+                self.cache_positions_manager.calculate_positions_and_update_indices(
+                    input_pos, seq_len
+                )
+            )
         if self.enable_dynamic_shape:
             start_pos = input_pos[0].item()
             torch._check_is_size(start_pos)
@@ -418,7 +459,17 @@ class AttentionMHA(Attention):
         self.enable_dynamic_shape = args.enable_dynamic_shape
         self.scale_query_by = args.scale_query_by
         self.use_attn_o_gate = args.use_attn_o_gate
+        self.headwise_attn_output_gate = args.headwise_attn_output_gate
+        if self.use_attn_o_gate and self.headwise_attn_output_gate:
+            raise ValueError(
+                "use_attn_o_gate and headwise_attn_output_gate are mutually exclusive"
+            )
         self.use_attn_o_norm = args.use_attn_o_norm
+        self.is_sliding = (
+            args.layer_types is not None
+            and layer_id < len(args.layer_types)
+            and args.layer_types[layer_id] == "sliding_attention"
+        )
         q_out_dim = self.n_heads * self.head_dim * (2 if self.use_q_gate else 1)
 
         # YOCO: Determine if this is a KV shared layer (receives shared KV from donor).
@@ -447,6 +498,10 @@ class AttentionMHA(Attention):
                 device="cpu",
             )
         )
+        # Sliding-window layers: additionally mask out positions outside the window.
+        if self.is_sliding and args.sliding_window:
+            window = args.sliding_window
+            causal_mask = causal_mask.triu(diagonal=1 - window)
         self.register_buffer("mask", causal_mask, persistent=False)
 
         if self.use_kv_cache:
@@ -480,7 +535,13 @@ class AttentionMHA(Attention):
         if self.use_attn_o_norm:
             self.o_norm = ScalelessRMSNorm(self.head_dim, eps=args.norm_eps)
         if self.use_attn_o_gate:
-            self.og = nn.Linear(args.dim, self.n_heads * self.head_dim, bias=False)
+            self.og = _create_projection(
+                args, args.dim, self.n_heads * self.head_dim, ("og_proj",)
+            )
+        if self.headwise_attn_output_gate:
+            self.og = _create_projection(
+                args, args.dim, self.n_local_heads, ("og_proj",)
+            )
 
     def _init_projections(self, args: ModelArgs, q_out_dim: int) -> None:
         """Initialize Q/K/V/O projection layers."""
@@ -509,13 +570,22 @@ class AttentionMHA(Attention):
     def _init_kv_cache(self, args: ModelArgs) -> None:
         """Initialize KV cache (only for non-shared layers)."""
         if self.has_kv_weights:
-            self.kv_cache = KVCache(
-                args.max_batch_size,
-                args.max_context_len,
-                self.n_kv_heads,
-                self.head_dim,
-                args.enable_dynamic_shape,
-            )
+            if self.is_sliding and args.sliding_window:
+                self.kv_cache = RingKVCache(
+                    args.max_batch_size,
+                    args.sliding_window,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    args.enable_dynamic_shape,
+                )
+            else:
+                self.kv_cache = KVCache(
+                    args.max_batch_size,
+                    args.max_context_len,
+                    self.n_kv_heads,
+                    self.head_dim,
+                    args.enable_dynamic_shape,
+                )
         else:
             self.kv_cache = None
 
@@ -612,6 +682,14 @@ class AttentionMHA(Attention):
         if self.use_kv_cache:
             assert input_pos is not None
             is_ring_buffer = getattr(self.kv_cache, "is_ring_buffer", False)
+            ring_state = None
+            if (
+                is_ring_buffer
+                and shared_kv is None
+                and getattr(self.kv_cache, "supports_shared_ring_state", False)
+            ):
+                ring_states = kwargs.get("ring_buffer_states") or {}
+                ring_state = ring_states.get(ring_buffer_state_key(self.kv_cache))
 
             if is_ring_buffer:
                 # Ring buffer models compute their own mask after KV cache
@@ -635,9 +713,14 @@ class AttentionMHA(Attention):
                     "kv_cache is required when shared_kv is not provided. "
                     "This layer may be a YOCO shared layer that requires shared_kv from a donor."
                 )
-                k, v = self.kv_cache.update(input_pos, k, v)
+                if ring_state is not None:
+                    k, v = self.kv_cache.update(input_pos, k, v, indices=ring_state[0])
+                else:
+                    k, v = self.kv_cache.update(input_pos, k, v)
 
-            if is_ring_buffer:
+            if ring_state is not None:
+                attn_mask = ring_state[1]
+            elif is_ring_buffer:
                 attn_mask = self.kv_cache.create_causal_mask_for_ring_buffer(
                     input_pos[0].item(), seqlen
                 )
@@ -678,6 +761,11 @@ class AttentionMHA(Attention):
             if self.use_attn_o_gate:
                 og = self.og(x).view(bsz, seqlen, self.n_local_heads, self.head_dim)
                 output_4d = torch.sigmoid(og) * output_4d
+            output = output_4d.reshape(bsz, seqlen, -1)
+        if self.headwise_attn_output_gate:
+            output_4d = output.view(bsz, seqlen, self.n_local_heads, self.head_dim)
+            og = self.og(x).unsqueeze(-1).to(output_4d.dtype)
+            output_4d = torch.sigmoid(og) * output_4d
             output = output_4d.reshape(bsz, seqlen, -1)
         if gate is not None:
             output = output * torch.sigmoid(gate)

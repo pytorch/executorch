@@ -9,7 +9,7 @@ from math import prod
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.decompose_index_select_to_gather_pass import (
     DecomposeIndexSelectToGatherPass,
 )
@@ -24,7 +24,7 @@ from .arm_pass_utils import create_node, get_first_fake_tensor
 logger = logging.getLogger(__name__)
 
 
-class DecomposeEmbeddingPass(ArmPass):
+class DecomposeEmbeddingPass(ArmOpTargetedPass):
     """This pass decomposes embedding into index_select.
 
     Example:
@@ -45,6 +45,7 @@ class DecomposeEmbeddingPass(ArmPass):
 
     aten_ops = (torch.ops.aten.embedding.default,)
     edge_ops = (exir_ops.edge.aten.embedding.default,)
+    target_ops = aten_ops + edge_ops
 
     def get_decomposition(self, op):
         if op in self.aten_ops:
@@ -69,7 +70,7 @@ class DecomposeEmbeddingPass(ArmPass):
         for node in graph.nodes:
             if node.op != "call_function":
                 continue
-            if node.target not in self.aten_ops + self.edge_ops:
+            if node.target not in self.target_ops:
                 continue
             if not self.allowed_to_transform(node.meta):
                 continue
@@ -97,6 +98,7 @@ class DecomposeEmbeddingPass(ArmPass):
                     graph=graph,
                     op_target=view_copy_op,
                     args=(indices, reshaped_indices),
+                    from_node=node,
                 )
                 node.replace_input_with(indices, flattened_indices)
 
@@ -104,6 +106,7 @@ class DecomposeEmbeddingPass(ArmPass):
                     graph=graph,
                     op_target=index_select_op,
                     args=(weights, 0, flattened_indices),
+                    from_node=node,
                 )
                 node.replace_all_uses_with(index_select)
                 graph.erase_node(node)
@@ -112,6 +115,7 @@ class DecomposeEmbeddingPass(ArmPass):
                 restored_output = create_node(
                     graph,
                     view_copy_op,
+                    from_node=node,
                 )
                 restored_output.args = (
                     index_select,

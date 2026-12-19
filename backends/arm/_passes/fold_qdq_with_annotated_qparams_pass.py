@@ -9,7 +9,7 @@ import copy
 from typing import cast, ClassVar, Optional, Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass, ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     get_param_tensor,
     is_param_node,
@@ -366,7 +366,9 @@ class FoldAndAnnotateQParamsPass(ArmPass):
     def _correct_output_dtype(node: torch.fx.Node):
         if node.target not in {
             exir_ops.edge.aten.sum.dim_IntList,
+            exir_ops.edge.aten.full_like.default,
             exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
+            *ComputeConstantOpsAOTPass.targeted_ops,
         }:
             return
         if len(node.meta["output_qparams"]) == 0:
@@ -437,6 +439,10 @@ class FoldAndAnnotateQParamsPass(ArmPass):
             for i, user in enumerate(users_copy):
                 if user.target not in Q_OPS:
                     continue
+                # A Q node may consume ``n`` as scale or zero point. It is an
+                # output quantizer only when ``n`` is its data input.
+                if not user.args or user.args[0] is not n:
+                    continue
 
                 # quantization node found here, store the quantization parameters in meta value
                 n.meta["output_qparams"][i] = QuantArgs.from_operator(
@@ -464,7 +470,7 @@ class FoldAndAnnotateQParamsPass(ArmPass):
         return PassResult(graph_module, metadata_modified or graph_modified)
 
 
-class QuantizeClampArgumentsPass(ArmPass):
+class QuantizeClampArgumentsPass(ArmOpTargetedPass):
     """This pass makes sure that the arguments to clamp.default are quantized
     correctly.
 
@@ -473,6 +479,7 @@ class QuantizeClampArgumentsPass(ArmPass):
 
     """
 
+    target_ops = (exir_ops.edge.aten.clamp.default,)
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def call(self, graph_module: GraphModule) -> PassResult:
@@ -480,9 +487,7 @@ class QuantizeClampArgumentsPass(ArmPass):
         # Loop over the graph nodes and find full.default nodes.
         for n in graph_module.graph.nodes:
             n = cast(Node, n)
-            if n.target not in {
-                exir_ops.edge.aten.clamp.default,
-            }:
+            if n.target not in self.target_ops:
                 continue
 
             try:

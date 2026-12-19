@@ -23,7 +23,7 @@ include(FetchContent)
 
 # CMSIS-NN configuration with dynamic path detection
 set(CMSIS_NN_VERSION
-    "v8.0.0"
+    "v8.1.0"
     CACHE STRING "CMSIS-NN version to download"
 )
 set(CMSIS_NN_LOCAL_PATH
@@ -33,6 +33,9 @@ set(CMSIS_NN_LOCAL_PATH
 option(CORTEX_M_ENABLE_RUNTIME_CHECKS
        "Enable additional Cortex-M runtime assertions and validation checks"
        OFF
+)
+option(ARM_NN_ENABLE_AOT "Enable CMSIS-NN AOT support such as weight packing"
+       ON
 )
 
 set(CMSISNN_BUILD_PYBIND
@@ -89,6 +92,14 @@ if(EXECUTORCH_BUILD_CMSIS_NN_PYBINDS)
     message(
       FATAL_ERROR
         "EXECUTORCH_BUILD_CMSIS_NN_PYBINDS is ON, but CMSIS-NN did not define the cmsis_nn pybind target."
+    )
+  endif()
+  # CMSIS-NN's test-only shared library takes the static library's name, so on
+  # Windows its import library is cmsis-nn.lib as well: two rules for one file,
+  # which Ninja refuses. Only the import library needs another name.
+  if(WIN32 AND TARGET cmsis-nn-shared)
+    set_target_properties(
+      cmsis-nn-shared PROPERTIES ARCHIVE_OUTPUT_NAME cmsis-nn-shared
     )
   endif()
 endif()
@@ -154,4 +165,8 @@ if(EXECUTORCH_BUILD_CORTEX_M)
     PUBLIC_HEADER
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/cortex_m/ops/
   )
+
+  if(EXECUTORCH_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(tests/kernels)
+  endif()
 endif()

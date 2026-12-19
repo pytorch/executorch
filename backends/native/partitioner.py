@@ -13,11 +13,15 @@ cleanup (CSE, reinplace) runs before lowering via transform_passes, since
 ExecuTorch forbids a partitioner from mutating the graph module.
 """
 
+import operator
 from typing import Callable, final, List, Mapping, Optional, Tuple
 
-# Registers torch.ops.torchao.dequantize_gguf, referenced in _SUPPORTED_NON_CORE_OPS.
+# Register torch.ops.kvcache.update_and_attend and torch.ops.torchao.dequantize_gguf,
+# referenced in _SUPPORTED_NON_CORE_OPS.
+import executorch.extension.llm.cache.update_and_attend  # noqa: F401
 import executorch.extension.llm.export.gguf  # noqa: F401
 import torch
+from executorch.backends.native.custom_ops import gated_delta_rule_op, rope_op
 from executorch.backends.native.passes import backend_inplace_aten_variants
 
 from executorch.exir.backend.compile_spec_schema import CompileSpec
@@ -34,7 +38,13 @@ from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupportBase
 
-# Non-core ops the native backend supports. Also preserved (not decomposed).
+_REFLECTION_PAD_OPS = {
+    2: torch.ops.aten.reflection_pad1d.default,
+    4: torch.ops.aten.reflection_pad2d.default,
+    6: torch.ops.aten.reflection_pad3d.default,
+}
+
+# Ops kept intact for native fusion or direct lowering.
 _SUPPORTED_NON_CORE_OPS = [
     torch.ops.aten.matmul.default,
     torch.ops.aten.linear.default,
@@ -43,8 +53,32 @@ _SUPPORTED_NON_CORE_OPS = [
     # GGUF weight dequantize stays in the delegate; the serializer folds it into a
     # PackedQuant weight on the consuming op.
     torch.ops.torchao.dequantize_gguf.default,
+    torch.ops.torchao.choose_qparams_affine.default,
+    torch.ops.torchao.quantize_affine.default,
+    torch.ops.torchao.dequantize_affine.default,
+    rope_op,
+    gated_delta_rule_op,
     torch.ops.aten.rms_norm.default,
+    # Attention over a runtime-owned KV cache; engines bind the cache at load.
+    torch.ops.kvcache.update_and_attend.default,
+    torch.ops.aten.softplus.default,
+    torch.ops.aten.silu.default,
+    torch.ops.aten.glu.default,
+    *_REFLECTION_PAD_OPS.values(),
+    torch.ops.aten.log10.default,
+    torch.ops.aten.max.default,
 ]
+
+# A SymInt, and any op arg that references one, is an execution-time value. An
+# engine must use its current value on every execute, not the one seen at load,
+# or reject the graph at load.
+_SUPPORTED_SYMBOLIC_OPS = {
+    operator.add,
+    operator.floordiv,
+    operator.mul,
+    operator.neg,
+    operator.sub,
+}
 
 # Maps a control-flow higher-order op to the arg indices of its branch submodule
 # get_attr nodes (cond's true and false fns).
@@ -71,6 +105,10 @@ class NativeSupportedOperators(OperatorSupportBase):
             return False
         if isinstance(node.target, torch._ops.HigherOrderOperator):
             return False
+        if node.target is operator.getitem:
+            return self._is_getitem_supported(submodules, node)
+        if node.target in _SUPPORTED_SYMBOLIC_OPS:
+            return True
 
         from executorch.exir.dialects.edge._ops import EdgeOpOverload
 
@@ -82,6 +120,35 @@ class NativeSupportedOperators(OperatorSupportBase):
                 return True
             return torch.Tag.core in target.tags or torch.Tag.view_copy in target.tags
         return False
+
+    def _is_getitem_supported(
+        self, submodules: Mapping[str, torch.nn.Module], node: Node
+    ) -> bool:
+        # Tuple projections are folded into their producer during serialization.
+        if len(node.args) < 2:
+            return False
+        producer, index = node.args[:2]
+        if (
+            not isinstance(producer, Node)
+            or not isinstance(index, int)
+            or isinstance(index, bool)
+            or index < 0
+        ):
+            return False
+        values = producer.meta.get("val")
+        if not isinstance(values, (tuple, list)) or index >= len(values):
+            return False
+        if not self.is_node_supported(submodules, producer):
+            return False
+        return (
+            sum(
+                user.target is operator.getitem
+                and len(user.args) >= 2
+                and user.args[1] == index
+                for user in producer.users
+            )
+            == 1
+        )
 
 
 def _branch_graph_module(gm: GraphModule, node: Node) -> Optional[GraphModule]:
@@ -185,9 +252,15 @@ class NativePartitioner(Partitioner):
                 continue
             if not isinstance(node.target, torch._ops.OpOverload):
                 continue
-            if node.target in _SUPPORTED_NON_CORE_OPS and node.target not in seen:
-                present.append(node.target)
-                seen.add(node.target)
+            target = node.target
+            if target is torch.ops.aten.pad.default:
+                padding = node.args[1] if len(node.args) > 1 else node.kwargs.get("pad")
+                mode = node.args[2] if len(node.args) > 2 else node.kwargs.get("mode")
+                if mode == "reflect" and isinstance(padding, (list, tuple)):
+                    target = _REFLECTION_PAD_OPS.get(len(padding), target)
+            if target in _SUPPORTED_NON_CORE_OPS and target not in seen:
+                present.append(target)
+                seen.add(target)
 
         return (present, None)
 

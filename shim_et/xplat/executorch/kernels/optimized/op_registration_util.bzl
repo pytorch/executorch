@@ -1,4 +1,5 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under both the MIT license found in the
 # LICENSE-MIT file in the root directory of this source tree and the Apache
@@ -191,7 +192,6 @@ OPTIMIZED_ATEN_OPS = (
             "ovr_config//os:android": select({
                 "DEFAULT": [],
                 "ovr_config//toolchain/clang/constraints:17": ["-O3"],
-                "ovr_config//toolchain/clang/constraints:19": ["-O3"],
             }),
         }),
         deps = [
@@ -208,6 +208,15 @@ OPTIMIZED_ATEN_OPS = (
         deps = [
             "//executorch/extension/threadpool:threadpool",
             "//executorch/kernels/portable/cpu:scalar_utils",
+            "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
+        ],
+    ),
+    op_target(
+        name = "op_embedding_bag",
+        deps = [
+            "//executorch/extension/threadpool:threadpool",
+            "//executorch/kernels/portable/cpu:op_embedding_bag",
+            "//executorch/kernels/portable/cpu/util:embedding_bag_util",
             "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
         ],
     ),
@@ -244,15 +253,8 @@ OPTIMIZED_ATEN_OPS = (
         name = "op_grid_sampler_2d",
         deps = [
             "//executorch/kernels/portable/cpu:op_grid_sampler_2d",
-            # Hardware fp16 path lives in a separate translation unit so the
-            # ARMv8.2-a+fp16 compile flag can be scoped locally. A runtime
-            # cpuinfo_has_arm_neon_fp16() check in op_grid_sampler_2d.cpp
-            # picks between it and the software-convert fp16 path. Named
-            # without the "op_" prefix so _enforce_deps doesn't reject it
-            # as an op_target-to-op_target edge.
-            ":grid_sampler_2d_fp16_hw_impl",
-            "fbsource//third-party/cpuinfo:cpuinfo",
-            "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
+            "//executorch/kernels/portable/cpu/util:grid_sampler_2d_util",
+            "//executorch/extension/threadpool:threadpool",
         ],
     ),
     op_target(
@@ -304,9 +306,14 @@ OPTIMIZED_ATEN_OPS = (
         name = "op_native_layer_norm",
         deps = [
             ":moments_utils",
+            "//executorch/extension/threadpool:threadpool",
             "//executorch/kernels/portable/cpu/util:normalization_ops_util",
             "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
         ],
+    ),
+    op_target(
+        name = "op_sort",
+        deps = ["//executorch/kernels/portable/cpu/util:sort_util"],
     ),
     op_target(
         name = "op_sub",

@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from collections.abc import Iterable
+from typing import cast
 
 import torch
 
@@ -14,6 +15,7 @@ from executorch.backends.arm.tosa.specification import (
     get_context_spec,
     TosaSpecification,
 )
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor
 
 
 def _supported_data_layout_dtypes(
@@ -54,6 +56,11 @@ def _validate_data_layout_dtype(
 def _validate_data_layout_tensor(
     x: torch.Tensor, op: str, allow_int16_without_extension: bool = True
 ) -> None:
+    if isinstance(x, TosaMxTensor):
+        if op not in ("RESHAPE", "TRANSPOSE", "SLICE", "CONCAT"):
+            raise TosaValueError(f"MXFP {op} is not implemented", op=op)
+        x.mx_type.validate_spec(get_context_spec())
+        return
     _validate_data_layout_dtype(x.dtype, op, allow_int16_without_extension)
 
 
@@ -121,15 +128,35 @@ def CONCAT(inputs: list[torch.Tensor], *, axis: int) -> torch.Tensor:
         axis_sum = axis_sum + tensor.shape[axis]
 
     output_shape[axis] = axis_sum
+    if isinstance(reference, TosaMxTensor):
+        if any(
+            not isinstance(x, TosaMxTensor) or x.mx_type != reference.mx_type
+            for x in inputs
+        ):
+            raise ValueError("Composite CONCAT requires matching complete types")
+        mx_inputs = cast(list[TosaMxTensor], inputs)
+        return TosaMxTensor(
+            torch.cat([x.payload for x in mx_inputs], dim=axis).contiguous(),
+            torch.cat([x.scales for x in mx_inputs], dim=axis).contiguous(),
+            reference.mx_type,
+        )
+    if any(isinstance(x, TosaMxTensor) for x in inputs):
+        raise ValueError("CONCAT cannot mix scalar and composite inputs")
     return torch.empty(size=output_shape, dtype=reference.dtype)
 
 
 @register_fake_tosa_op(
-    "PAD(Tensor input1, SymInt[] padding, *, Scalar value) -> Tensor",
+    "PAD(Tensor input1, SymInt[] padding, Tensor value) -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
 )
-def PAD(x: torch.Tensor, padding: list[int | torch.SymInt], *, value) -> torch.Tensor:
+def PAD(
+    x: torch.Tensor, padding: list[int | torch.SymInt], value: torch.Tensor
+) -> torch.Tensor:
     _validate_data_layout_dtype(x.dtype, "PAD")
+    if value.dtype != x.dtype or value.numel() != 1:
+        raise TosaValueError(
+            "PAD value must be a scalar tensor with the input dtype", op="PAD"
+        )
 
     if len(padding) != 2 * len(x.shape):
         raise TosaValueError(
@@ -162,6 +189,15 @@ def RESHAPE(x: torch.Tensor, shape: list[int | torch.SymInt]) -> torch.Tensor:
             "RESHAPE requires the same number of elements, got "
             f"{tuple(x.shape)} -> {tuple(shape)}",
             op="RESHAPE",
+        )
+    if isinstance(x, TosaMxTensor):
+        if not shape or shape[-1] <= 0 or shape[-1] % 32:
+            raise ValueError("Composite RESHAPE requires complete final-axis blocks")
+        packing = 2 if x.payload.shape[-1] * 2 == x.shape[-1] else 1
+        return TosaMxTensor(
+            x.payload.reshape(*shape[:-1], shape[-1] // packing).contiguous(),
+            x.scales.reshape(*shape[:-1], shape[-1] // 32).contiguous(),
+            x.mx_type,
         )
     return torch.empty(size=shape, dtype=x.dtype)
 
@@ -202,19 +238,44 @@ def SLICE(
         )
 
     for i, dim_start in enumerate(start):
-        if dim_start < 0 or dim_start > x.shape[i]:
+        if not isinstance(dim_start, int):
+            continue
+        if dim_start < 0 or (isinstance(dim_start, int) and dim_start > x.shape[i]):
             raise TosaValueError(
                 f"Expected start values between [0, {x.shape[i]}] but got {dim_start}",
                 op="SLICE",
             )
-        dim_size = size[i]
-        if dim_size <= 0 or dim_start + dim_size > x.shape[i]:
+    for i, dim_size in enumerate(size):
+        if not isinstance(dim_size, int):
+            continue
+        dim_start = start[i]
+        if dim_size <= 0 or (
+            isinstance(dim_start, int)
+            and isinstance(x.shape[i], int)
+            and dim_start + dim_size > x.shape[i]
+        ):
             raise TosaValueError(
-                f"Expected start + size values between [0, {x.shape[i]}] but got {dim_start + dim_size}",
+                f"Expected start + size values between [0, {x.shape[i]}] but got "
+                f"{dim_start + dim_size}",
                 op="SLICE",
             )
 
-    _validate_data_layout_dtype(x.dtype, "SLICE")
+    _validate_data_layout_tensor(x, "SLICE")
+    if isinstance(x, TosaMxTensor):
+        if start[-1] % 32 or size[-1] % 32:
+            raise ValueError("Composite SLICE requires block-aligned start and size")
+        packing = 2 if x.payload.shape[-1] * 2 == x.shape[-1] else 1
+        payload_slice = [slice(a, a + b) for a, b in zip(start, size)]
+        scale_slice = list(payload_slice)
+        payload_slice[-1] = slice(
+            start[-1] // packing, (start[-1] + size[-1]) // packing
+        )
+        scale_slice[-1] = slice(start[-1] // 32, (start[-1] + size[-1]) // 32)
+        return TosaMxTensor(
+            x.payload[tuple(payload_slice)].contiguous(),
+            x.scales[tuple(scale_slice)].contiguous(),
+            x.mx_type,
+        )
 
     return torch.empty(size=size, dtype=x.dtype)
 
@@ -270,5 +331,33 @@ def TRANSPOSE(x: torch.Tensor, perms: list[int]) -> torch.Tensor:
             )
         seen_dims.add(dim)
 
+    if isinstance(x, TosaMxTensor):
+        if perms[-1] != input_rank - 1:
+            raise ValueError("Composite TRANSPOSE must keep the final axis final")
+        return TosaMxTensor(
+            x.payload.permute(perms).contiguous(),
+            x.scales.permute(perms).contiguous(),
+            x.mx_type,
+        )
     output_shape = [x.shape[dim] for dim in perms]
     return torch.empty(size=output_shape, dtype=x.dtype)
+
+
+@TosaMxTensor.implements(torch.ops.tosa.RESHAPE.default)
+def _mx_reshape_dispatch(func, types, args, kwargs):
+    return RESHAPE(*args, **kwargs)
+
+
+@TosaMxTensor.implements(torch.ops.tosa.TRANSPOSE.default)
+def _mx_transpose_dispatch(func, types, args, kwargs):
+    return TRANSPOSE(*args, **kwargs)
+
+
+@TosaMxTensor.implements(torch.ops.tosa.SLICE.default)
+def _mx_slice_dispatch(func, types, args, kwargs):
+    return SLICE(*args, **kwargs)
+
+
+@TosaMxTensor.implements(torch.ops.tosa.CONCAT.default)
+def _mx_concat_dispatch(func, types, args, kwargs):
+    return CONCAT(*args, **kwargs)

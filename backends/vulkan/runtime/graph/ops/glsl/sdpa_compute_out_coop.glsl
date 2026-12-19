@@ -61,13 +61,18 @@ layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
 ${layout_declare_spec_const(C, "float", "inv_scale", "1.0")}
 $if GQA:
   ${layout_declare_spec_const(C, "int", "group_size", "1")}
+${layout_declare_spec_const(5, "int", "is_causal", "1")}
 
 #include "sdpa_fp_attn_weight_tile_load.glslh"
 #include "sdpa_fp_v_cache_tile_load.glslh"
-#include "linear_fp_output_tile_fp_compute.glslh"
+#include "gemm/tile_utils/linear_fp_output_tile_fp_compute.glslh"
 #include "sdpa_fp_out_tile_store.glslh"
 
+#ifdef GQA
+shared FPOutTile grouped_sums[group_size][NUM_WORKERS_PER_OUT];
+#else
 shared FPOutTile partial_sums[NUM_WORKERS_PER_OUT];
+#endif
 
 #ifdef GQA
 
@@ -119,7 +124,7 @@ void main() {
   const int q_h_base = kv_h * G;
 
   // current context length
-  const int context_len = input_pos + S;
+  const int context_len = is_causal != 0 ? input_pos + S : C;
   const int context_texel_len = div_up_4(context_len);
 
   // bounds check
@@ -207,31 +212,33 @@ void main() {
     }
   }
 
-  // Combine the per-worker partial sums for each group with a shared-memory tree
-  // reduction. partial_sums is reused across groups; no trailing barrier is
-  // needed because each worker only writes its own slot and the next group's
-  // leading barrier orders those writes after this group's reduction reads
-  // (worker 0's store reads only slot 0, which only worker 0 writes).
   [[unroll]] for (int g = 0; g < MAX_GROUP_SIZE; ++g) {
     if (g >= G) {
       break;
     }
-    partial_sums[worker_id] = out_tile[g];
-
+    grouped_sums[g][worker_id] = out_tile[g];
+  }
+  memoryBarrierShared();
+  barrier();
+  for (int i = NUM_WORKERS_PER_OUT / 2; i > 0; i /= 2) {
+    if (worker_id < i) {
+      [[unroll]] for (int g = 0; g < MAX_GROUP_SIZE; ++g) {
+        if (g >= G) {
+          break;
+        }
+        accumulate_out_tile_with_out_tile(
+            grouped_sums[g][worker_id], grouped_sums[g][worker_id + i]);
+      }
+    }
     memoryBarrierShared();
     barrier();
-
-    for (int i = NUM_WORKERS_PER_OUT / 2; i > 0; i /= 2) {
-      if (worker_id < i) {
-        accumulate_out_tile_with_out_tile(
-            partial_sums[worker_id], partial_sums[worker_id + i]);
+  }
+  if (worker_id == 0) {
+    [[unroll]] for (int g = 0; g < MAX_GROUP_SIZE; ++g) {
+      if (g >= G) {
+        break;
       }
-      memoryBarrierShared();
-      barrier();
-    }
-
-    if (worker_id == 0) {
-      out_tile[g] = partial_sums[0];
+      out_tile[g] = grouped_sums[g][0];
       store_sdpa_out_tile_with_checks(
           out_tile[g], d4, s, q_h_base + g, D4, S, Q_H);
     }
@@ -283,7 +290,7 @@ void main() {
   }
 
   // current context length
-  const int context_len = input_pos + S;
+  const int context_len = is_causal != 0 ? input_pos + S : C;
   const int context_texel_len = div_up_4(context_len);
 
   // bounds check

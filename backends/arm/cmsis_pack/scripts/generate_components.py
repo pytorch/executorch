@@ -24,8 +24,13 @@ from typing import Optional
 
 import yaml
 
+from generate_release_history import (  # type: ignore[import-not-found]
+    is_prerelease,
+    pack_version,
+)
 from op_guards import (  # type: ignore[import-not-found]
     category_to_id,
+    component_csub,
     discover_components,
 )
 
@@ -103,7 +108,7 @@ def generate_operator_component(
 
     define_name = op.guard
 
-    component_xml = f"""    <component Cclass="Machine Learning" Cgroup="ExecuTorch Operators" Csub="{op.category} {op.name}" Cversion="{version_placeholder}" condition="{op.condition_id}">
+    component_xml = f"""    <component Cclass="Machine Learning" Cgroup="ExecuTorch Operators" Csub="{component_csub(op.category, op.name)}" Cversion="{version_placeholder}" condition="{op.condition_id}">
       <description>ExecuTorch {op.category} Operator: {op.name}</description>
       <RTE_Components_h>
         #define {define_name}     /* ExecuTorch op_{op.name} */
@@ -191,7 +196,7 @@ def generate_runtime_files(source_dir: Path) -> str:
         dir_path = source_dir / runtime_dir
         if dir_path.exists():
             for cpp_file in sorted(dir_path.rglob("*.cpp")):
-                path_str = str(cpp_file)
+                path_str = cpp_file.as_posix()
                 # Exclude test files and testing utilities
                 if "/test/" in path_str or "_test.cpp" in path_str:
                     continue
@@ -214,13 +219,13 @@ def generate_runtime_files(source_dir: Path) -> str:
                     # arm_zephyr.cpp — ARM Zephyr only
                     if filename not in ["minimal.cpp"]:
                         continue
-                rel_path = cpp_file.relative_to(source_dir)
+                rel_path = cpp_file.relative_to(source_dir).as_posix()
                 files.append(f'        <file category="sourceCpp" name="{rel_path}"/>')
 
     # Add schema files
     if schema_dir.exists():
         for cpp_file in sorted(schema_dir.rglob("*.cpp")):
-            rel_path = cpp_file.relative_to(source_dir)
+            rel_path = cpp_file.relative_to(source_dir).as_posix()
             files.append(f'        <file category="sourceCpp" name="{rel_path}"/>')
 
     return "\n".join(files)
@@ -255,7 +260,7 @@ def generate_shared_kernel_files(source_dir: Path) -> str:
         for cpp_file in sorted(cpu_dir.glob("*.cpp")):
             if cpp_file.name.startswith("op_") or "_test.cpp" in cpp_file.name:
                 continue
-            rel_path = cpp_file.relative_to(source_dir)
+            rel_path = cpp_file.relative_to(source_dir).as_posix()
             files.append(f'        <file category="sourceCpp" name="{rel_path}"/>')
 
     return "\n".join(files)
@@ -291,7 +296,7 @@ def generate_kernel_utils_files(source_dir: Path) -> str:
         for cpp_file in sorted(subdir.glob("*.cpp")):
             if "_test.cpp" in cpp_file.name:
                 continue
-            rel_path = cpp_file.relative_to(source_dir)
+            rel_path = cpp_file.relative_to(source_dir).as_posix()
             files.append(f'        <file category="sourceCpp" name="{rel_path}"/>')
 
     return "\n".join(files)
@@ -337,7 +342,7 @@ def generate_backend_files(
             # Skip excluded patterns
             if any(pattern in cpp_file.name for pattern in exclude_patterns):
                 continue
-            rel_path = cpp_file.relative_to(source_dir)
+            rel_path = cpp_file.relative_to(source_dir).as_posix()
             files.append(f'        <file category="sourceCpp" name="{rel_path}"/>')
 
     return "\n".join(files)
@@ -360,10 +365,10 @@ def generate_extension_tensor_files(source_dir: Path) -> str:
     files = []
     if tensor_dir.exists():
         for cpp_file in sorted(tensor_dir.rglob("*.cpp")):
-            path_str = str(cpp_file)
+            path_str = cpp_file.as_posix()
             if "/test/" in path_str or "_test.cpp" in cpp_file.name:
                 continue
-            rel_path = cpp_file.relative_to(source_dir)
+            rel_path = cpp_file.relative_to(source_dir).as_posix()
             files.append(f'        <file category="sourceCpp" name="{rel_path}"/>')
 
     return "\n".join(files)
@@ -390,8 +395,15 @@ def main():
         "--template", "-t", help="Path to PDSC template file to populate"
     )
     parser.add_argument("--pdsc-output", help="Output path for populated PDSC file")
-    parser.add_argument("--version", default="0.6.0", help="Pack version")
+    parser.add_argument(
+        "--version", type=pack_version, default="0.6.0", help="Pack version"
+    )
     parser.add_argument("--date", help="Release date (YYYY-MM-DD)")
+    parser.add_argument(
+        "--release-history",
+        help="file with pre-rendered <release> entries for %%{HISTORY}%% "
+        "(see generate_release_history.py); omitted -> empty history",
+    )
 
     args = parser.parse_args()
     source_dir = Path(args.source_dir)
@@ -418,11 +430,10 @@ def main():
     kernel_utils_files = generate_kernel_utils_files(source_dir)
 
     # Generate backend files.
-    # Cortex-M host only. EthosUBackend_Cortex_A.cpp is filtered out
-    # because the Cortex-A/Linux host variant is intentionally not
-    # exposed in this pack.
-    ethos_u_cortex_m_files = generate_backend_files(
-        source_dir, "ethos_u", extra_exclude=["Cortex_A"]
+    # Core driver only. EthosUBackend_LinuxDriver.cpp is filtered out because
+    # the Linux driver variant is intentionally not exposed in this pack.
+    ethos_u_core_driver_files = generate_backend_files(
+        source_dir, "ethos_u", extra_exclude=["LinuxDriver"]
     )
 
     # Generate extension files (opt-in components that only need the Runtime).
@@ -456,11 +467,31 @@ def main():
 
         release_date = args.date or datetime.date.today().strftime("%Y-%m-%d")
 
+        history = ""
+        if args.release_history:
+            with open(args.release_history) as f:
+                # The placeholder sits on an indented line of its own; strip
+                # the rendered block's edges so substitution stays tidy.
+                history = f.read().strip()
+
+        # Release versions get the tag and absolute download url of the
+        # GitHub release they will be published under. Prerelease builds
+        # (-rc/-dev/-nightly) exist for local validation only and are never
+        # published, so stamping a release location would be wrong.
+        release_attrs = ""
+        if not is_prerelease(args.version):
+            release_attrs = (
+                f' tag="v{args.version}"'
+                f' url="https://github.com/pytorch/executorch/releases/'
+                f'download/v{args.version}/PyTorch.ExecuTorch.{args.version}.pack"'
+            )
+
         # Replace placeholders
         pdsc = template
+        pdsc = pdsc.replace("%{RELEASE_ATTRS}%", release_attrs)
         pdsc = pdsc.replace("%{RELEASE_VERSION}%", args.version)
         pdsc = pdsc.replace("%{RELEASE_DATE}%", release_date)
-        pdsc = pdsc.replace("%{HISTORY}%", "")
+        pdsc = pdsc.replace("%{HISTORY}%", history)
         pdsc = pdsc.replace("%{OPERATOR_CONDITIONS}%", result["conditions"])
         pdsc = pdsc.replace("%{RUNTIME_FILES}%", runtime_files)
         pdsc = pdsc.replace("%{KERNEL_UTILS_FILES}%", kernel_utils_files)
@@ -474,7 +505,7 @@ def main():
             "%{CORTEX_M_OPERATOR_COMPONENTS}%", result["cortex_m_components"]
         )
         pdsc = pdsc.replace(
-            "%{ETHOS_U_BACKEND_CORTEX_M_FILES}%", ethos_u_cortex_m_files
+            "%{ETHOS_U_BACKEND_CORE_DRIVER_FILES}%", ethos_u_core_driver_files
         )
         pdsc = pdsc.replace("%{TENSOR_EXTENSION_FILES}%", tensor_extension_files)
 

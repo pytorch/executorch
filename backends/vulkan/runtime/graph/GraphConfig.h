@@ -10,6 +10,8 @@
 
 #include <executorch/backends/vulkan/runtime/api/api.h>
 
+#include <optional>
+
 namespace vkcompute {
 
 struct GraphConfig final {
@@ -39,6 +41,17 @@ struct GraphConfig final {
   // function even if none of the inputs have been updated.
   bool force_resize = false;
 
+  // Used for testing/debugging only. Selects the narrow (2-row) int4 linear
+  // output tile that is otherwise chosen only on Mali, so the variant can be
+  // exercised on any GPU.
+  bool force_narrow_int4_tile = false;
+
+  // Testing/debugging only: force the Adreno (true) or legacy (false) GEMV
+  // shader, bypassing device generation and width but not workgroup limits.
+  // Without int8 dot product, either override forces DQA only for M=1;
+  // resizing that test graph to more rows is unsupported.
+  std::optional<bool> adreno_q4gsw_gemv_override = std::nullopt;
+
   // Execution properties that determine specifics re: how command buffer
   // submission is handled, etc. 0 means this field is not set.
 
@@ -67,10 +80,6 @@ struct GraphConfig final {
   // If this number is greater than 0 then, during execute create at most this
   // many command buffers.
   size_t execute_max_cmds = 0;
-
-  // If true, then the graph will be executed once immediately after it is
-  // compiled.
-  bool warmup_execute_after_compile = false;
 
   vkapi::Adapter* external_adapter;
 

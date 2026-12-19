@@ -19,6 +19,7 @@ from . import (  # noqa
     op_clone,
     op_conv2d,
     op_cos,
+    op_depth_to_space,
     op_div,
     op_dynamic_dequantize_ops,
     op_dynamic_quantize_ops,
@@ -49,6 +50,7 @@ from . import (  # noqa
     op_skip_ops,
     op_slice_copy,
     op_softmax,
+    op_split_with_sizes_copy,
     op_square,
     op_square_root,
     op_squeeze,
@@ -57,5 +59,6 @@ from . import (  # noqa
     op_sub,
     op_tanh,
     op_to_copy,
+    op_upsample_nearest2d,
     op_view_copy,
 )

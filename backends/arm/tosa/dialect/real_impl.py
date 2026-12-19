@@ -10,6 +10,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 from executorch.backends.arm.tosa.mapping import TosaArg
+from executorch.backends.arm.tosa.reference_model import run_tosa_reference_model
 from executorch.backends.arm.tosa.specification import get_context_spec
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -54,10 +55,6 @@ def make_tosa_reference_model_impl(
     op_name = op_schema.split("(")[0]
 
     def real_impl(*args, **kwargs) -> torch.Tensor:
-        # Import lazily: the reference model is only needed to execute an op,
-        # not to import the dialect. Linking the native extension into every
-        # dialect consumer overflows the ELF relocation limit in large builds.
-        import tosa_reference_model as reference_model  # type: ignore[import-not-found, import-untyped]
         import tosa_serializer as ts
 
         bound = signature.bind(*args, **kwargs)
@@ -139,18 +136,13 @@ def make_tosa_reference_model_impl(
             tosa_graph.currRegion.currBasicBlock.tensors[output_arg.name]
         )
 
-        outputs_np, status = reference_model.run(
+        outputs_np = run_tosa_reference_model(
             tosa_graph.serialize(),
             [_torch_tensor_to_numpy(arg) for arg in tensor_args],
             verbosity=_tosa_refmodel_loglevel(logger.getEffectiveLevel()),
             initialize_variable_tensor_from_numpy=True,
             debug_mode="ALL" if logger.isEnabledFor(logging.DEBUG) else None,
         )
-        if status != reference_model.GraphStatus.TOSA_VALID:
-            raise RuntimeError(
-                f"TOSA reference model rejected tosa.{op_name} graph: {status}"
-            )
-
         return _numpy_to_torch_tensor(
             outputs_np[0], fake_output.dtype, fake_output.shape
         ).to(device=tensor_args[0].device)

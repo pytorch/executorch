@@ -8,10 +8,13 @@
 
 #include <executorch/extension/module/module.h>
 
+#include <functional>
+
 #include <executorch/extension/data_loader/file_data_loader.h>
 #include <executorch/extension/data_loader/mmap_data_loader.h>
 #include <executorch/extension/flat_tensor/flat_tensor_data_map.h>
 #include <executorch/extension/memory_allocator/malloc_memory_allocator.h>
+#include <executorch/extension/module/ptn_module.h>
 #include <executorch/extension/named_data_map/merged_data_map.h>
 #include <executorch/runtime/core/device_memory_buffer.h>
 #include <executorch/runtime/platform/runtime.h>
@@ -26,6 +29,37 @@ using ET_RUNTIME_NAMESPACE::MethodMeta;
 using ET_RUNTIME_NAMESPACE::Program;
 
 namespace {
+runtime::Result<bool> is_ptn_source(runtime::DataLoader& loader) {
+  auto size = loader.size();
+  if (!size.ok()) {
+    return size.error();
+  }
+  if (*size < 2) {
+    return false;
+  }
+  // DataLoader requires a segment kind; this prefix belongs to the top-level
+  // program artifact.
+  auto head = loader.load(
+      /*offset=*/0,
+      /*size=*/2,
+      runtime::DataLoader::SegmentInfo(
+          runtime::DataLoader::SegmentInfo::Type::Program));
+  if (!head.ok()) {
+    return head.error();
+  }
+  auto data = head->data_safe();
+  if (!data.ok()) {
+    return data.error();
+  }
+  if (head->size() < 2 || *data == nullptr) {
+    return runtime::Error::InvalidProgram;
+  }
+  const auto* bytes = static_cast<const uint8_t*>(*data);
+  // PTN packages are ZIP archives, whose signatures begin with "PK". The PTN
+  // provider performs full package validation after this routing check.
+  return bytes[0] == 'P' && bytes[1] == 'K';
+}
+
 runtime::Result<std::unique_ptr<runtime::DataLoader>> make_data_loader(
     const std::string& file_path,
     Module::LoadMode mode) {
@@ -205,10 +239,14 @@ runtime::Error Module::load(const Program::Verification verification) {
 runtime::Error Module::load(
     const LoadBackendOptionsMap& backend_options,
     const Program::Verification verification) {
+  if (ptn_ && backend_options.size() != 0) {
+    return runtime::Error::NotSupported;
+  }
   // load_internal does not read backend options, so run it first; on
   // failure we skip the deep-copy work entirely and leave the prior
   // installed options (if any) in place.
-  ET_CHECK_OK_OR_RETURN_ERROR(load_internal(verification));
+  ET_CHECK_OK_OR_RETURN_ERROR(
+      load_internal(verification, backend_options.size() != 0));
 
   // Deep-copy the input into local storage so the Module owns the
   // BackendOption arrays for the lifetime of any methods loaded with
@@ -250,74 +288,139 @@ runtime::Error Module::load(
   return runtime::Error::Ok;
 }
 
-runtime::Error Module::load_internal(const Program::Verification verification) {
-  if (!is_loaded()) {
+runtime::Error Module::load_internal(
+    const Program::Verification verification,
+    bool has_backend_options) {
+  // Not is_loaded(), which a subclass can override: a second load would
+  // either find no loader or replace the program that loaded methods use.
+  if (!program_ && !ptn_) {
+    // Open the file on every attempt, so a failed attempt leaves it closed and
+    // a retry reads it as it is now.
+    std::unique_ptr<runtime::DataLoader> file_loader;
     if (!data_loader_) {
       auto data_loader_result = make_data_loader(file_path_, load_mode_);
       if (!data_loader_result.ok()) {
         return data_loader_result.error();
       }
-      data_loader_ = std::move(*data_loader_result);
+      file_loader = std::move(*data_loader_result);
     }
-    if (data_files_.size() > 0) {
-      for (const auto& data_file : data_files_) {
-        auto data_map_loader_result = make_data_loader(data_file, load_mode_);
-        if (!data_map_loader_result.ok()) {
-          return data_map_loader_result.error();
-        }
-        data_map_loaders_.push_back(std::move(*data_map_loader_result));
-      }
+    runtime::DataLoader& loader = file_loader ? *file_loader : *data_loader_;
+    auto ptn_detection_result = is_ptn_source(loader);
+    if (!ptn_detection_result.ok()) {
+      return ptn_detection_result.error();
     }
-
-    if (data_map_loaders_.size() > 0) {
-      for (auto i = 0; i < data_map_loaders_.size(); ++i) {
-        auto res_flat_tensor =
-            FlatTensorDataMap::load(data_map_loaders_[i].get());
-        if (!res_flat_tensor.ok()) {
-          return res_flat_tensor.error();
-        }
-        named_data_maps_.push_back(
-            std::make_unique<
-                std::remove_reference_t<decltype(*res_flat_tensor)>>(
-                std::move(*res_flat_tensor)));
+    if (*ptn_detection_result) {
+      if (load_mode_ != LoadMode::File && load_mode_ != LoadMode::Mmap) {
+        return runtime::Error::NotSupported;
       }
-
-      // Extract raw pointers from unique_ptrs to pass to MergedDataMap::load()
-      std::vector<const NamedDataMap*> raw_data_maps;
-      raw_data_maps.reserve(named_data_maps_.size());
-      for (const auto& data_map : named_data_maps_) {
-        raw_data_maps.push_back(data_map.get());
+      if (has_backend_options) {
+        return runtime::Error::NotSupported;
       }
-      auto res_merged = MergedDataMap::load(runtime::Span<const NamedDataMap*>(
-          raw_data_maps.data(), raw_data_maps.size()));
-      if (!res_merged.ok()) {
-        return res_merged.error();
+      if (!data_files_.empty() || !data_map_loaders_.empty()) {
+        return runtime::Error::InvalidArgument;
       }
-      merged_data_map_ =
-          std::make_unique<std::remove_reference_t<decltype(*res_merged)>>(
-              std::move(*res_merged));
+      const ET_PTN_MODULE_NAMESPACE::internal::PtnSource source =
+          file_path_.empty()
+          ? ET_PTN_MODULE_NAMESPACE::internal::PtnSource(
+                std::ref(*data_loader_))
+          : ET_PTN_MODULE_NAMESPACE::internal::PtnSource(
+                ET_PTN_MODULE_NAMESPACE::internal::PtnFileSource{
+                    file_path_,
+                    load_mode_ == LoadMode::Mmap
+                        ? ET_PTN_MODULE_NAMESPACE::internal::PtnFileSource::
+                              Mode::Mmap
+                        : ET_PTN_MODULE_NAMESPACE::internal::PtnFileSource::
+                              Mode::Read});
+      auto ptn_load_result =
+          ET_PTN_MODULE_NAMESPACE::load_ptn(source, verification);
+      if (!ptn_load_result.ok()) {
+        return ptn_load_result.error();
+      }
+      ptn_ = std::move(*ptn_load_result);
+      return runtime::Error::Ok;
     }
-
-    auto res_program = Program::load(data_loader_.get(), verification);
+    auto res_program = Program::load(&loader, verification);
     if (!res_program.ok()) {
       return res_program.error();
     }
-    auto program =
-        std::make_unique<std::remove_reference_t<decltype(*res_program)>>(
-            std::move(*res_program));
+    // The program reads from its loader, so it owns the loader. A pair deletes
+    // the program first. It is allocated before it takes the loader, so a
+    // failed allocation leaves the loader for a retry.
+    auto program_and_loader = std::make_shared<
+        std::pair<std::unique_ptr<runtime::DataLoader>, Program>>(
+        nullptr, std::move(*res_program));
+    // Only after the program loads, so a failed attempt keeps no data maps
+    // that a retry would reuse after the files change.
+    ET_CHECK_OK_OR_RETURN_ERROR(load_data_maps());
+    program_and_loader->first =
+        std::move(file_loader ? file_loader : data_loader_);
     program_ = std::shared_ptr<Program>(
-        program.release(), [](Program* pointer) { delete pointer; });
+        program_and_loader, &program_and_loader->second);
   }
+  // A Module made from a shared program starts with its program set, so its
+  // data maps load here.
+  return load_data_maps();
+}
+
+runtime::Error Module::load_data_maps() {
+  if (merged_data_map_ || (data_files_.empty() && data_map_loaders_.empty())) {
+    return runtime::Error::Ok;
+  }
+  std::vector<std::unique_ptr<runtime::DataLoader>> file_loaders;
+  file_loaders.reserve(data_files_.size());
+  for (const auto& data_file : data_files_) {
+    auto data_map_loader_result = make_data_loader(data_file, load_mode_);
+    if (!data_map_loader_result.ok()) {
+      return data_map_loader_result.error();
+    }
+    file_loaders.push_back(std::move(*data_map_loader_result));
+  }
+  std::vector<std::unique_ptr<NamedDataMap>> named_data_maps;
+  std::vector<const NamedDataMap*> raw_data_maps;
+  for (const auto* loaders : {&data_map_loaders_, &file_loaders}) {
+    for (const auto& loader : *loaders) {
+      auto res_flat_tensor = FlatTensorDataMap::load(loader.get());
+      if (!res_flat_tensor.ok()) {
+        return res_flat_tensor.error();
+      }
+      named_data_maps.push_back(
+          std::make_unique<std::remove_reference_t<decltype(*res_flat_tensor)>>(
+              std::move(*res_flat_tensor)));
+      raw_data_maps.push_back(named_data_maps.back().get());
+    }
+  }
+  auto res_merged = MergedDataMap::load(runtime::Span<const NamedDataMap*>(
+      raw_data_maps.data(), raw_data_maps.size()));
+  if (!res_merged.ok()) {
+    return res_merged.error();
+  }
+  // Allocate everything first, so the members change only when nothing can
+  // throw.
+  auto merged_data_map =
+      std::make_unique<std::remove_reference_t<decltype(*res_merged)>>(
+          std::move(*res_merged));
+  data_map_loaders_.reserve(data_map_loaders_.size() + file_loaders.size());
+  for (auto& file_loader : file_loaders) {
+    data_map_loaders_.push_back(std::move(file_loader));
+  }
+  named_data_maps_ = std::move(named_data_maps);
+  merged_data_map_ = std::move(merged_data_map);
   return runtime::Error::Ok;
 }
 
 runtime::Result<size_t> Module::num_methods() {
   ET_CHECK_OK_OR_RETURN_ERROR(load());
+  if (ptn_) {
+    return ptn_->num_methods();
+  }
   return program_->num_methods();
 }
 
 runtime::Result<std::unordered_set<std::string>> Module::method_names() {
   ET_CHECK_OK_OR_RETURN_ERROR(load());
+  if (ptn_) {
+    return ptn_->method_names();
+  }
   const auto method_count = program_->num_methods();
   std::unordered_set<std::string> result;
   result.reserve(method_count);
@@ -422,6 +525,10 @@ Module::make_planned_memory_with_devices(
 
 runtime::Result<std::vector<size_t>> Module::get_mem_planned_buffer_sizes(
     const std::string& method_name) {
+  ET_CHECK_OK_OR_RETURN_ERROR(load());
+  if (ptn_) {
+    return runtime::Error::NotSupported;
+  }
   auto meta_res = program_->method_meta(method_name.c_str());
   ET_CHECK_OK_OR_RETURN_ERROR(meta_res.error());
   auto meta = meta_res.get();
@@ -464,6 +571,14 @@ runtime::Error Module::load_method(
     std::vector<Kernel> kernel_registry) {
   if (!is_method_loaded(method_name)) {
     ET_CHECK_OK_OR_RETURN_ERROR(load());
+    if (ptn_) {
+      if (planned_memory != nullptr || event_tracer != nullptr ||
+          (backend_options != nullptr && backend_options->size() != 0) ||
+          !kernel_registry.empty()) {
+        return runtime::Error::NotSupported;
+      }
+      return ptn_->load_method(method_name);
+    }
 
     // Use passed backend_options, or fall back to stored ones from load().
     // An empty stored map behaves identically to nullptr downstream, so we
@@ -560,6 +675,10 @@ runtime::Error Module::load_method(
 
 ET_NODISCARD runtime::Result<Method*> Module::method(
     const std::string& method_name) {
+  ET_CHECK_OK_OR_RETURN_ERROR(load());
+  if (ptn_) {
+    return runtime::Error::NotSupported;
+  }
   ET_CHECK_OK_OR_RETURN_ERROR(load_method(method_name));
   return methods_[method_name].method.get();
 }
@@ -567,6 +686,9 @@ ET_NODISCARD runtime::Result<Method*> Module::method(
 runtime::Result<MethodMeta> Module::method_meta(
     const std::string& method_name) {
   ET_CHECK_OK_OR_RETURN_ERROR(load());
+  if (ptn_) {
+    return ptn_->method_meta(method_name);
+  }
   return program_->method_meta(method_name.c_str());
 }
 
@@ -574,6 +696,9 @@ runtime::Result<std::vector<runtime::EValue>> Module::execute(
     const std::string& method_name,
     const std::vector<runtime::EValue>& input_values) {
   ET_CHECK_OK_OR_RETURN_ERROR(load_method(method_name));
+  if (ptn_) {
+    return ptn_->execute(method_name, input_values);
+  }
   auto& method = methods_.at(method_name).method;
   for (auto index = 0; index < input_values.size(); ++index) {
     ET_CHECK_OK_OR_RETURN_ERROR(method->set_input(input_values[index], index));
@@ -592,6 +717,9 @@ runtime::Error Module::set_input(
     const runtime::EValue& input_value,
     size_t input_index) {
   ET_CHECK_OK_OR_RETURN_ERROR(load_method(method_name));
+  if (ptn_) {
+    return ptn_->set_input(method_name, input_value, input_index);
+  }
   auto& method = methods_.at(method_name).method;
   return method->set_input(input_value, input_index);
 }
@@ -600,6 +728,9 @@ runtime::Error Module::set_inputs(
     const std::string& method_name,
     const std::vector<runtime::EValue>& input_values) {
   ET_CHECK_OK_OR_RETURN_ERROR(load_method(method_name));
+  if (ptn_) {
+    return ptn_->set_inputs(method_name, input_values);
+  }
   auto& method = methods_.at(method_name).method;
   return method->set_inputs(executorch::aten::ArrayRef<runtime::EValue>(
       input_values.data(), input_values.size()));
@@ -610,6 +741,9 @@ runtime::Error Module::set_output(
     runtime::EValue output_value,
     size_t output_index) {
   ET_CHECK_OK_OR_RETURN_ERROR(load_method(method_name));
+  if (ptn_) {
+    return ptn_->set_output(method_name, std::move(output_value), output_index);
+  }
   auto& method = methods_.at(method_name).method;
   ET_CHECK_OR_RETURN_ERROR(
       output_value.isTensor(),
@@ -625,6 +759,9 @@ runtime::Error Module::set_outputs(
     const std::string& method_name,
     const std::vector<runtime::EValue>& output_values) {
   ET_CHECK_OK_OR_RETURN_ERROR(load_method(method_name));
+  if (ptn_) {
+    return ptn_->set_outputs(method_name, output_values);
+  }
   auto& method = methods_.at(method_name).method;
   const auto outputs_size = method->outputs_size();
   ET_CHECK_OR_RETURN_ERROR(
@@ -643,6 +780,9 @@ runtime::Error Module::set_outputs(
 runtime::Result<std::vector<runtime::EValue>> Module::get_outputs(
     const std::string& method_name) {
   ET_CHECK_OK_OR_RETURN_ERROR(load_method(method_name));
+  if (ptn_) {
+    return ptn_->get_outputs(method_name);
+  }
   auto& method = methods_.at(method_name).method;
   const auto outputs_size = method->outputs_size();
   std::vector<runtime::EValue> outputs(outputs_size);
@@ -655,6 +795,9 @@ runtime::Result<runtime::EValue> Module::get_output(
     const std::string& method_name,
     size_t output_index) {
   ET_CHECK_OK_OR_RETURN_ERROR(load_method(method_name));
+  if (ptn_) {
+    return ptn_->get_output(method_name, output_index);
+  }
   auto& method = methods_.at(method_name).method;
   ET_CHECK_OR_RETURN_ERROR(
       output_index < method->outputs_size(),
@@ -662,6 +805,20 @@ runtime::Result<runtime::EValue> Module::get_output(
       "output index: %zu is out of range",
       output_index);
   return method->get_output(output_index);
+}
+
+runtime::Result<Module::Format> Module::format() {
+  ET_CHECK_OK_OR_RETURN_ERROR(load());
+  return ptn_ ? Format::Ptn : Format::Pte;
+}
+
+bool Module::unload_method(const std::string& method_name) {
+  return ptn_ ? ptn_->unload_method(method_name) : methods_.erase(method_name);
+}
+
+bool Module::is_method_loaded(const std::string& method_name) const {
+  return ptn_ ? ptn_->is_method_loaded(method_name)
+              : methods_.count(method_name) != 0;
 }
 
 } // namespace ET_MODULE_NAMESPACE

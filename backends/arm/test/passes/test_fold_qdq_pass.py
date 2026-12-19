@@ -14,9 +14,47 @@ from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import PassResult
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 
 input_t = Tuple[torch.Tensor, torch.Tensor]  # Input x, y
+
+
+@pytest.mark.parametrize("dtype", (torch.int8, torch.int16))
+def test_fold_qdq_corrects_full_like_factory_dtype(dtype):
+    graph = torch.fx.Graph()
+    source = graph.placeholder("source")
+    full_like = graph.call_function(
+        exir_ops.edge.aten.full_like.default,
+        (source, 3.2),
+        {"dtype": torch.float32},
+    )
+    limits = torch.iinfo(dtype)
+    quantize = graph.call_function(
+        exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+        (full_like, 0.1, 0, limits.min, limits.max, dtype),
+    )
+    graph.output(quantize)
+    with FakeTensorMode():
+        source.meta["val"] = torch.empty(2, 3)
+        full_like.meta["val"] = torch.empty(2, 3)
+        quantize.meta["val"] = torch.empty(2, 3, dtype=dtype)
+
+    result = FoldAndAnnotateQParamsPass()(torch.fx.GraphModule({}, graph))
+
+    assert result is not None
+    result.graph_module.graph.lint()
+    factory = result.graph_module.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.full_like.default
+    )[0]
+    assert factory.kwargs["dtype"] == dtype
+    assert factory.meta["val"].dtype == dtype
+    assert factory.meta["output_qparams"][0].dtype == dtype
+    assert not result.graph_module.graph.find_nodes(
+        op="call_function",
+        target=exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,
+    )
+
 
 _MIXED_PROFILE_PARTIAL_BINARY_TENSOR_TARGETS = (
     exir_ops.edge.aten.add.Tensor,
@@ -166,6 +204,44 @@ def test_fold_qdq_does_not_treat_index_as_binary_operand(
     )._has_partial_binary_tensor_qdq_inputs(  # noqa: SLF001
         node, {0: object()}  # type: ignore[dict-item]
     )
+
+
+def test_fold_qdq_does_not_fold_a_qparam_tensor_as_quantized_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dynamic zero point is a Q argument, not the value being quantized."""
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    scale = graph.placeholder("scale")
+    zero_point = graph.call_function(
+        exir_ops.edge.aten.full.default,
+        ((1,), 0),
+        {"dtype": torch.int32},
+    )
+    q = graph.call_function(
+        exir_ops.edge.quantized_decomposed.quantize_per_tensor.tensor,
+        (x, scale, zero_point, -127, 127, torch.int8),
+    )
+    output = graph.call_function(
+        exir_ops.edge.aten.view_copy.default,
+        (q, (1,)),
+    )
+    graph.output(output)
+    graph_module = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    # This unit test checks rewiring only; avoid requiring fake metadata for the
+    # handcrafted graph when FoldAndAnnotateQParamsPass refreshes metadata.
+    monkeypatch.setattr(
+        ArmPass,
+        "call",
+        lambda self, module: PassResult(module, True),
+    )
+
+    FoldAndAnnotateQParamsPass()(graph_module)
+
+    assert q in graph_module.graph.nodes
+    assert output.args[0] is q
+    assert zero_point.args == ((1,), 0)
 
 
 def _check_fold_qdq_preserves_partial_binary_qdq(

@@ -4,23 +4,31 @@
 # LICENSE file in the root directory of this source tree.
 
 
+import math
 from itertools import chain
 from typing import Callable, cast, Dict, Iterator, Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmPass
-from executorch.backends.arm._passes.arm_pass_utils import create_node
+from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
+    create_node,
+    POW_LOG_POSITIVE_LOWER_BOUND_META,
+)
 from executorch.backends.arm._passes.quant_args import QuantArgs
-from executorch.backends.transforms.utils import create_constant_placeholder
+from executorch.backends.arm._passes.tosa_lowering_utils import set_rescale_args
+from executorch.backends.transforms.fuse_elementwise_to_lut import (
+    FusionRegion,
+    QuantizedElementwiseToLUTPass,
+)
 
 from executorch.exir import ExportedProgram
 
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import ExportPass
 from torch.export.graph_signature import InputKind
-from torch.fx import GraphModule
 from torch.fx.node import Node
 
 
@@ -58,11 +66,13 @@ class TableOps:
         exir_ops.edge.aten.acos.default: torch.acos,
         exir_ops.edge.aten.tan.default: torch.tan,
         exir_ops.edge.aten.silu.default: torch.nn.functional.silu,
+        exir_ops.edge.aten.mish.default: torch.nn.functional.mish,
         exir_ops.edge.aten.round.default: torch.round,
     }
 
     # Targets that must be treated explicitly
     special_table_ops: Set[EdgeOpOverload] = {
+        exir_ops.edge.aten.softplus.default,
         exir_ops.edge.aten.pow.Tensor_Scalar,
         exir_ops.edge.aten.gelu.default,
         exir_ops.edge.aten.elu.default,
@@ -84,6 +94,26 @@ class TableOps:
             return self.unary_table_ops[target]
         elif target in self.special_table_ops:
             match target:
+                case exir_ops.edge.aten.softplus.default:
+                    beta = cast(
+                        float,
+                        (
+                            node.args[1]
+                            if len(node.args) > 1
+                            else node.kwargs.get("beta", 1)
+                        ),
+                    )
+                    threshold = cast(
+                        float,
+                        (
+                            node.args[2]
+                            if len(node.args) > 2
+                            else node.kwargs.get("threshold", 20)
+                        ),
+                    )
+                    return lambda x: torch.nn.functional.softplus(
+                        x, beta=beta, threshold=threshold
+                    ).flatten()
                 case exir_ops.edge.aten.pow.Tensor_Scalar:
                     # Exponent is a constant. Embed it into a lambda.
                     exp = cast(int, node.args[1])
@@ -127,33 +157,199 @@ class TableOps:
                     # Op must be handled if it's inside self.special_ops
                     raise AssertionError("Unhandled table operation")
         else:
-            raise KeyError("Table op for {target} does not exist")
+            raise KeyError(f"Table op for {target} does not exist")
 
     @staticmethod
     def included_ops() -> Iterator[EdgeOpOverload]:
         return chain(TableOps.unary_table_ops, TableOps.special_table_ops)
 
 
-class InsertTableOpsPass(ArmPass):
-    """For ops in self.table_ops they need to be serialized as a TOSA TABLE.
+def _range_end_code(
+    value: float, out_quantargs: QuantArgs, scale: float
+) -> float | None:
+    """Unrounded shifted output code at a range end, clamped to [qmin, qmax].
 
-    This pass replaces these edge ops with a tosa._table(input: Tensor,
-    target_str: str) where target_str == str(node.target). When lowering the
-    _table node target_str will be used to find the corresponding torch operator
-    which will be used to produce the table values in operators/op_table.py.
+    The clamp also maps an infinite op value to the end of the output range, so
+    only NaN leaves the end undefined.
+
+    """
+    if math.isnan(value):
+        return None
+    y_code = (
+        value / out_quantargs.get_scale_per_tensor() + out_quantargs.get_zp_per_tensor()
+    )
+    return min(max(y_code, out_quantargs.qmin), out_quantargs.qmax) / scale
+
+
+def _line_at(code: int, x0: int, v0: float, x1: int, v1: float) -> float:
+    """The line through (x0, v0) and (x1, v1), evaluated at `code`."""
+    if x0 == x1:
+        return v1
+    return v1 + (v1 - v0) * (code - x1) / (x1 - x0)
+
+
+def _extend_edge_segments(
+    in_quantargs: QuantArgs,
+    out_quantargs: QuantArgs,
+    codes: torch.Tensor,
+    y: torch.Tensor,
+    lut_values: torch.Tensor,
+    rshift: int,
+) -> None:
+    """Set the entries at the knots just outside [qmin, qmax], in place.
+
+    Valid inputs interpolate toward these entries, but the entries are not
+    outputs themselves. After the in-range entries are shifted to int16, each
+    outer entry is placed on the edge segment's line through the op's value at
+    qmin or qmax, then clamped to int16 and TOSA's int16 step limit.
+
+    """
+    qmin, qmax = in_quantargs.qmin, in_quantargs.qmax
+    lowest_knot = int(codes[0])
+    highest_knot = int(codes[-1])
+    shift_scale = float(1 << rshift)
+    qmin_code = _range_end_code(float(y[0]), out_quantargs, shift_scale)
+    qmax_code = _range_end_code(float(y[-1]), out_quantargs, shift_scale)
+    if lowest_knot < qmin and qmax < lowest_knot + 128:
+        # The whole range sits inside one segment, so both entries must lie on
+        # the line through the op's values at qmin and qmax.
+        v_min = qmin_code if qmin_code is not None else qmax_code
+        v_max = qmax_code if qmax_code is not None else qmin_code
+        if v_min is None or v_max is None:
+            return
+        raw_lo = _line_at(lowest_knot, qmax, v_max, qmin, v_min)
+        raw_hi = _line_at(highest_knot, qmin, v_min, qmax, v_max)
+        lo = min(max(round(raw_lo), -32768), 32767)
+        hi = min(max(round(raw_hi), -32768), 32767)
+        delta = min(max(hi - lo, -32768), 32767)
+        lo = (lo + hi - delta) // 2
+        lut_values[codes == lowest_knot] = lo
+        lut_values[codes == highest_knot] = lo + delta
+        return
+    for knot, end, end_code, inner_step, min_delta, max_delta in (
+        (lowest_knot, qmin, qmin_code, 128, -32767, 32768),
+        (highest_knot, qmax, qmax_code, -128, -32768, 32767),
+    ):
+        if knot == end:
+            continue
+        inner = knot + inner_step
+        neighbor = int(lut_values[(inner + 32768) // 128])
+        raw = (
+            float(neighbor)
+            if end_code is None
+            else _line_at(knot, inner, float(neighbor), end, end_code)
+        )
+        lo_bound = max(-32768, neighbor + min_delta)
+        hi_bound = min(32767, neighbor + max_delta)
+        lut_values[codes == knot] = min(max(round(raw), lo_bound), hi_bound)
+
+
+class InsertTableOpsPass(QuantizedElementwiseToLUTPass, ArmPass):
+    """Lower quantized pointwise regions to INT8 or INT16 TOSA TABLE.
+
+    The late Arm pipeline exposes unary/clamp chains here; arithmetic and
+    explicit Q/DQ have already been decomposed. The shared evaluator also
+    supports those operators for earlier graphs such as the Cortex-M pipeline.
 
     """
 
     _passes_required_after: Set[Type[ExportPass]] = set()
+    quantize_op = exir_ops.edge.quantized_decomposed.quantize_per_tensor.default
+    dequantize_op = exir_ops.edge.quantized_decomposed.dequantize_per_tensor.default
+
+    arithmetic_ops = {
+        exir_ops.edge.aten.add.Tensor,
+        exir_ops.edge.aten.sub.Tensor,
+        exir_ops.edge.aten.mul.Tensor,
+        exir_ops.edge.aten.div.Tensor,
+        exir_ops.edge.aten.clamp.default,
+        exir_ops.edge.aten.minimum.default,
+        exir_ops.edge.aten.maximum.default,
+    }
 
     def __init__(self, exported_program: ExportedProgram) -> None:
-        super().__init__()
-        self.exported_program = exported_program
+        super().__init__(
+            exported_program,
+            exir_ops.backend.tosa.TABLE.default,
+            set(TableOps.included_ops()),
+            self.arithmetic_ops,
+            quantize_op=self.quantize_op,
+            dequantize_op=self.dequantize_op,
+            clamp_op=exir_ops.edge.aten.clamp.default,
+            qparams_from_node=lambda node: QuantArgs.from_operator(
+                node.target, node.args
+            ),
+            supported_dtypes=(
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.float32,
+                torch.float64,
+            ),
+            quantized_dtypes=(
+                (torch.int8, torch.int8),
+                (torch.int16, torch.int16),
+                (torch.int16, torch.int32),
+            ),
+        )
         self.table_ops = TableOps(exported_program)
 
-    def register_buffer(self, buffer_name: str, buffer: torch.Tensor) -> None:
-        """Add buffer to self.exported_program.state_dict."""
-        self.exported_program.state_dict[buffer_name] = buffer
+    def _evaluate_node(self, node: Node, args: list, kwargs: dict) -> torch.Tensor:
+        if node in self.table_ops:
+            if node.meta.get("input_qparams"):
+                self._validate_pow_log_positive_lower_bound(
+                    node, node.meta["input_qparams"][0]
+                )
+            return self.table_ops[node](args[0])
+        return super()._evaluate_node(node, args, kwargs)
+
+    @staticmethod
+    def _validate_pow_log_positive_lower_bound(
+        node: Node, input_qargs: QuantArgs
+    ) -> None:
+        """Reject POW-generated LOG when quantization destroys positivity.
+
+        The POW decomposition proves positivity in the source floating-point
+        graph before observers run. Once the LOG input qparams are available,
+        verify that the proven lower bound is still strictly positive after the
+        exact QDQ mapping used by the backend.
+
+        """
+        custom_meta = node.meta.get("custom", {})
+        lower_bound = custom_meta.get(
+            POW_LOG_POSITIVE_LOWER_BOUND_META,
+            node.meta.get(POW_LOG_POSITIVE_LOWER_BOUND_META),
+        )
+        if lower_bound is None:
+            return
+
+        if isinstance(lower_bound, bool) or not isinstance(lower_bound, (int, float)):
+            raise RuntimeError(
+                "Invalid POW LOG positive lower-bound metadata: " f"{lower_bound!r}"
+            )
+
+        if input_qargs.per_channel:
+            raise RuntimeError(
+                "Tensor/Tensor POW LOG positivity validation requires "
+                "per-tensor activation quantization."
+            )
+
+        lower_bound_tensor = torch.tensor([float(lower_bound)], dtype=torch.float32)
+        quantized = input_qargs.quantize_value(lower_bound_tensor)
+        dequantized = input_qargs.dequantize_value(quantized)
+
+        if bool(torch.all(torch.isfinite(dequantized) & (dequantized > 0)).item()):
+            return
+
+        dequantized_lower_bound = float(dequantized.reshape(-1)[0].item())
+        raise RuntimeError(
+            "Unsafe Tensor/Tensor POW INT decomposition: the structurally "
+            f"proven positive base lower bound {float(lower_bound)} becomes "
+            f"{dequantized_lower_bound} after LOG input quantization "
+            f"(scale={input_qargs.get_scale_per_tensor()}, "
+            f"zero_point={input_qargs.get_zp_per_tensor()}). "
+            "LOG requires a strictly positive input."
+        )
 
     @staticmethod
     def _get_8bit_table_domain() -> torch.Tensor:
@@ -195,72 +391,49 @@ class InsertTableOpsPass(ArmPass):
         in_quantargs: QuantArgs,
         out_quantargs: QuantArgs,
     ) -> tuple[torch.Tensor, int]:
-        """Compute LUT values for a INT16 TOSA.TABLE with 32 bit output.
-        In practice the output is 23 bits that should be interpreted as 16 'whole' bits and 7 fractional bits, see
-        the specification: https://github.com/arm/tosa-specification/blob/main/chapters/ewise_binary.adoc#table. This means that the output
-        will interpreted as 2**7=128 times too large unless accounted for by rescaling down the table output.
+        """Compute INT16 TOSA.TABLE entries and the post-table RESCALE shift.
 
-        Quantization can be either int16 or int32 which means that the op output could be larger than the 23 bits from
-        the TOSA.TABLE output. In that case, we need to rescale up the output.
+        TOSA interpolates input code c between table[(c >> 7) + 256] and the
+        next entry, returning a 23-bit (16.7) value; see
+        https://github.com/arm/tosa-specification/blob/main/chapters/ewise_binary.adoc#table.
+        Entry k is sampled at knot code 128 * k - 32768, shifted from the
+        in-range int16 or int32 outputs to fit in int16, fitted at any outer
+        knots to the edge segments through qmin and qmax, and step-limited so
+        every adjacent difference fits in int16. Returns (lut_values,
+        rescale_lshift), where rescale_lshift can be negative.
 
-        To handle this we need to:
-        1) Make sure that our table values fit within 16 bits.
-        2) Insert a rescale after the table to handle the x128 from the fractional bits and match the quantization.
-
-        The function returns rescale_lshift which says how much to rescale after the table. This value can negative.
         """
-
-        def f(x: torch.Tensor) -> torch.Tensor:
-            int16_max = torch.iinfo(torch.int16).max
-            has_full_int16_upper_range = (
-                in_quantargs.dtype == torch.int16 and in_quantargs.qmax == int16_max
-            )
-            x = x.clamp(in_quantargs.qmin, in_quantargs.qmax).to(
-                dtype=in_quantargs.dtype
-            )
-            # Dont use the 7 LSBs.
-            x = in_quantargs.dequantize_value((x & ~0x7F))
-            if has_full_int16_upper_range:
-                # TOSA uses table[512] as the virtual right endpoint when
-                # interpolating raw INT16 input codes [32640, 32767]. Evaluate
-                # its real value at affine code 32768 without casting to int16.
-                x[-1] = (
-                    int16_max + 1 - in_quantargs.get_zp_per_tensor()
-                ) * in_quantargs.get_scale_per_tensor()
-            x = torch_op(x)
-            return out_quantargs.quantize_value(x)
-
-        lut_values = f(
-            torch.linspace(
-                start=in_quantargs.qmin,
-                end=in_quantargs.qmax + 1,
-                steps=513,
-                # use torch.int32 to avoid overflow for end=in_quantargs.qmax + 1.
-                dtype=torch.int32,
-            )
+        knots = torch.arange(-32768, 32769, 128, dtype=torch.int32)
+        qmin, qmax = in_quantargs.qmin, in_quantargs.qmax
+        lowest_knot = (qmin // 128) * 128
+        highest_knot = ((qmax + 127) // 128) * 128
+        codes = knots.clamp(lowest_knot, highest_knot)
+        x = in_quantargs.dequantize_value(
+            codes.clamp(qmin, qmax).to(dtype=in_quantargs.dtype)
         )
-        # Calculate how much we need to shift table values to fit in 16 signed bits
-        # ceil(log2(max absolute table value)) + 1 bit for signedness - 16
-        # Example:
-        #       Max value in the table is 70 000. We want to fit it in 16 signed bits.
-        #       70 000=0b10001000101110000 (17 digits) has ceil(log2(70 000)) = ceil(16.095) = 17 bits.
-        #       If we shift it 17-16=1 bit, we do get 16 bits (0b1000100010111000),
-        #       but due to signedness this is a negative number! So we need to shift it one more bit.
-        # Note: for out_quantargs.dtype=torch.int16, rshift == 0 and rescale_lshift = -7.
-        rshift = int(torch.ceil(torch.log2(lut_values.abs().max()))) + 1 - 16
-        # When the table values use fewer than 16 bits (e.g. a sigmoid output
-        # quantized with a small scale, so the max table value is well below
-        # 2**15), the formula above yields a negative rshift. The values already
-        # fit in signed int16, and a negative right-shift is undefined (on host it
-        # masks the shift count and zeroes the table, giving a degenerate
-        # step-function LUT on device). Clamp to 0 so no shift is applied; this is
-        # the documented int16 case (rshift == 0, rescale_lshift == -7) and keeps
-        # rescale_lshift consistent with the shift actually performed below.
-        rshift = max(rshift, 0)
+        y = torch_op(x)
+        valid = ~torch.isnan(y)
+        if bool(valid.all()):
+            clean_y = y
+        elif bool(valid.any()):
+            valid_idx = torch.where(valid)[0]
+            nearest = (torch.arange(len(y))[:, None] - valid_idx).abs().argmin(dim=1)
+            clean_y = y[valid_idx[nearest]]
+        else:
+            clean_y = torch.zeros_like(y)
+        lut_values = out_quantargs.quantize_value(clean_y)
+        # Python extrema avoid INT32_MIN overflow; -32768 needs only 15 value bits.
+        magnitude = max(int(lut_values.max()), -int(lut_values.min()) - 1, 0)
+        rshift = max(magnitude.bit_length() - 15, 0)
         # The 7 fractional bits are equivalent to a lshift of 7, so subtract 7 from the lshift we do.
         rescale_lshift = rshift - 7
-        lut_values = lut_values >> rshift
-        return lut_values.to(dtype=torch.int16), rescale_lshift
+        lut_values = (lut_values >> rshift).to(dtype=torch.int16)
+        _extend_edge_segments(in_quantargs, out_quantargs, codes, y, lut_values, rshift)
+        steps = lut_values.to(torch.int32).diff()
+        if int(steps.min()) < -32768 or int(steps.max()) > 32767:
+            lut_values = lut_values >> 1
+            rescale_lshift += 1
+        return lut_values, rescale_lshift
 
     def generate_table_values(
         self,
@@ -282,75 +455,36 @@ class InsertTableOpsPass(ArmPass):
                     f"Unsupported output dtype for table: {out_quantargs.dtype}"
                 )
 
-    def call(self, graph_module: GraphModule) -> PassResult:
-        modified = False
-        for node in graph_module.graph.nodes:
-            if node.op != "call_function" or node not in self.table_ops:
-                continue
-            input_qparams = node.meta.get("input_qparams", {})
-            output_qparams = node.meta.get("output_qparams", {})
-            if len(input_qparams) == 0 or len(output_qparams) == 0:
-                # We only want to replace the node if it's quantized
-                continue
-            # Create table node
-            insert_pos = list(node.graph.nodes)[0]
-            with graph_module.graph.inserting_before(insert_pos):
-                # Expect exactly one quantization parameter for input and output
-                if len(input_qparams) != 1:
-                    raise ValueError(
-                        f"InsertTableOpsPass expected exactly one input quantization parameter, "
-                        f"got {len(input_qparams)} for node {node.name}"
-                    )
-                if len(output_qparams) != 1:
-                    raise ValueError(
-                        f"InsertTableOpsPass expected exactly one output quantization parameter, "
-                        f"got {len(output_qparams)} for node {node.name}"
-                    )
+    def _create_table_constant(
+        self, sink: Node, name: str, table: torch.Tensor
+    ) -> Node:
+        return create_constant_placeholder_from_node(
+            self.exported_program,
+            sink.graph,
+            name,
+            InputKind.BUFFER,
+            table,
+            persistent_buffer=True,
+            from_node=sink,
+        )
 
-                # Generate table buffer and how much to lshift the table output.
-                buffer, lshift = self.generate_table_values(
-                    torch_op=self.table_ops[node],
-                    in_quantargs=input_qparams[0],
-                    out_quantargs=output_qparams[0],
-                )
-                # Register buffer in self.exported_program.state_dict
-                # b_ prefix is important to be recognized as a constant in RemovePermutesAroundElementwiseOps
-                const_table_node = create_constant_placeholder(
-                    exp_program=self.exported_program,
-                    graph=node.graph,
-                    kind=InputKind.BUFFER,
-                    name="b_" + node.name + "_table_constant",
-                    data=buffer,
-                    persistent_buffer=True,
-                )
-
-            # Create table node
-            with graph_module.graph.inserting_before(node):
-                table_op_node = create_node(
-                    graph=graph_module.graph,
-                    op_target=exir_ops.backend.tosa.TABLE.default,
-                    args=(node.args[0], const_table_node),
-                )
-                output_node = table_op_node
-
-                if lshift != 0:
-                    scale = 2.0**lshift
-                    rescale_node = create_node(
-                        graph=graph_module.graph,
-                        op_target=exir_ops.backend.tosa.RESCALE.default,
-                        args=(table_op_node, output_qparams[0].dtype, [scale], 0, 0),
-                    )
-                    output_node = rescale_node
-
-                node.replace_all_uses_with(output_node)
-            graph_module.graph.erase_node(node)
-            table_op_node.meta["input_qparams"] = input_qparams
-            table_op_node.meta["output_qparams"] = output_qparams
-            modified = True
-
-        if modified:
-            # retrace the graph to update the fake tensor types
-            graph_module = super().call(graph_module).graph_module
-
-            graph_module.recompile()
-        return PassResult(graph_module, modified)
+    def _rescale_table(self, region: FusionRegion, sink: Node, lshift: int) -> None:
+        input_qparams = sink.meta["input_qparams"]
+        output_qparams = sink.meta["output_qparams"]
+        with sink.graph.inserting_before(sink):
+            table_op = create_node(
+                sink.graph,
+                cast(EdgeOpOverload, self.table_op),
+                args=sink.args,
+                from_node=sink,
+                inherit_qparams=True,
+            )
+        table_op.meta["input_qparams"] = input_qparams
+        table_op.meta["output_qparams"] = output_qparams
+        table_op.meta["val"] = torch.empty_like(
+            region.input_node.meta["val"], dtype=torch.int32
+        )
+        sink.target = exir_ops.backend.tosa.RESCALE.default
+        set_rescale_args(sink, table_op, output_qparams[0].dtype, [2.0**lshift], 0, 0)
+        sink.meta.pop("input_qparams")
+        sink.meta.pop("output_qparams")

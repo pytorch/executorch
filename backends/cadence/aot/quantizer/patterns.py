@@ -11,6 +11,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Union
 
+# Registers torch.ops.cadence.split_gru, used in a partition_types.
+import executorch.backends.cadence.aot.ops_registrations  # noqa: F401
+
 import torch
 from executorch.backends.cadence.aot.compiler_utils import get_shape
 from executorch.backends.cadence.aot.pass_utils import get_arg, replace_with_op
@@ -21,6 +24,7 @@ from executorch.backends.cadence.aot.quantizer.pattern_utils import (
     fuse_linear,
     fuse_matmul,
     insert_node_with_meta,
+    is_weight_dq,
 )
 from executorch.backends.cadence.aot.quantizer.utils import (
     check_out_zero_point_is_min_range,
@@ -492,7 +496,7 @@ class Conv1dPattern(QuantizationPattern):
         if not isinstance(dq_input, fx.Node) or dq_input.target != DQ_PER_TENSOR:
             return None
         dq_weight = anchor_node.args[1]
-        if not isinstance(dq_weight, fx.Node) or dq_weight.target != DQ_PER_TENSOR:
+        if not is_weight_dq(dq_weight):
             return None
         quant_node = find_quant_user(anchor_node)
         if quant_node is None:
@@ -546,7 +550,7 @@ class Conv2dPattern(QuantizationPattern):
         if not isinstance(dq_input, fx.Node) or dq_input.target != DQ_PER_TENSOR:
             return None
         dq_weight = anchor_node.args[1]
-        if not isinstance(dq_weight, fx.Node) or dq_weight.target != DQ_PER_TENSOR:
+        if not is_weight_dq(dq_weight):
             return None
         quant_node = find_quant_user(anchor_node)
         if quant_node is None:
@@ -693,7 +697,7 @@ class LinearPattern(QuantizationPattern):
         if not isinstance(dq_input, fx.Node) or dq_input.target != DQ_PER_TENSOR:
             return None
         dq_weight = anchor_node.args[1]
-        if not isinstance(dq_weight, fx.Node) or dq_weight.target != DQ_PER_TENSOR:
+        if not is_weight_dq(dq_weight):
             return None
         quant_node = find_quant_user(anchor_node)
         if quant_node is None:
@@ -1008,11 +1012,7 @@ class ConvReluBasePattern(QuantizationPattern):
             else None
         )
         _arg1 = anchor_node.args[1]
-        dq_weight = (
-            _arg1
-            if isinstance(_arg1, fx.Node) and _arg1.target == DQ_PER_TENSOR
-            else None
-        )
+        dq_weight = _arg1 if is_weight_dq(_arg1) else None
         if dq_input is None or dq_weight is None:
             return None
         quant_node = find_quant_user(relu_node)
@@ -1550,6 +1550,362 @@ class MixedW8A32GruPattern(QuantizationPattern):
             get_arg(dq_b_ih, "scale", float),
             get_arg(dq_b_hh, "input", fx.Node),
         )
+        return replace_with_op(
+            gm, anchor_node, self.replacement_op(), args, {}, anchor_node
+        )
+
+
+class MixedW8A32TransposeConv2dPattern(QuantizationPattern):
+    # [IC, OC, 1, kW] -> [OC, 1, kW, IC].
+    weight_perm: List[int] = [1, 2, 3, 0]
+
+    def partition_types(self) -> List[OpOverload]:
+        return [torch.ops.aten.conv_transpose2d.input]
+
+    def get_anchors(
+        self, gm: fx.GraphModule, fused_partition: List[fx.GraphModule]
+    ) -> Tuple[PartitionAnchors, fx.Node]:
+        conv_layer = fused_partition[0].nodes[-1]
+        if not self.is_supported(conv_layer):
+            return (PartitionAnchors(empty=True), conv_layer)
+        return (
+            PartitionAnchors(
+                inputs=[],
+                weights=[(conv_layer, 1)],
+                biases=[(conv_layer, 2)],
+                output=[],
+                others=[(conv_layer, 0)],
+            ),
+            conv_layer,
+        )
+
+    def is_supported(self, transpose_conv_layer: fx.Node) -> bool:  # noqa: C901
+        """Whether the fused kernel computes this node exactly."""
+        if (
+            len(transpose_conv_layer.args) < 3
+            or transpose_conv_layer.args[2] is None
+            or len(transpose_conv_layer.kwargs) > 0
+        ):
+            return False
+
+        if len(transpose_conv_layer.args) > 3:
+            stride = transpose_conv_layer.args[3]
+            if not isinstance(stride, (list, tuple)) or len(stride) != 2:
+                return False
+            s_h, s_w = stride[0], stride[1]
+        else:
+            s_h = s_w = 1
+        # H stride must be 1: kH=1 and H=1 by op contract, so any sH != 1
+        # would change output H, which the kernel cannot represent.
+        if s_h != 1 or not isinstance(s_w, int) or s_w < 1:
+            return False
+
+        if len(transpose_conv_layer.args) > 4:
+            padding = transpose_conv_layer.args[4]
+            if padding != [0, 0] and padding != 0:
+                return False
+        if len(transpose_conv_layer.args) > 5:
+            output_padding = transpose_conv_layer.args[5]
+            if output_padding != [0, 0] and output_padding != 0:
+                return False
+        if len(transpose_conv_layer.args) > 6:
+            groups = transpose_conv_layer.args[6]
+            if groups != 1:
+                return False
+        if len(transpose_conv_layer.args) > 7:
+            dilation = transpose_conv_layer.args[7]
+            if dilation != [1, 1] and dilation != 1:
+                return False
+
+        # Weight shape for ConvTranspose2d: [IC, OC, kH, kW].
+        tcnn_weights = transpose_conv_layer.args[1]
+        if "tensor_meta" not in tcnn_weights.meta:
+            return False
+        tcnn_weights_shape = tcnn_weights.meta["tensor_meta"].shape
+        # IC must be a multiple of 4 (SIMD).
+        if tcnn_weights_shape[0] % 4 != 0:
+            return False
+        if tcnn_weights_shape[2] != 1:
+            return False
+
+        # The kernel runs a single fp32 [1, C, 1, W] frame.
+        inputs = transpose_conv_layer.args[0]
+        if "tensor_meta" not in inputs.meta:
+            return False
+        inputs_meta = inputs.meta["tensor_meta"]
+        if inputs_meta.dtype != torch.float32:
+            return False
+        if inputs_meta.shape[0] != 1 or inputs_meta.shape[2] != 1:
+            return False
+
+        return True
+
+    def replacement_op(self) -> OpOverload:
+        return torch.ops.cadence.quantized_w8a32_transpose_conv2d.default
+
+    def fuse(self, gm: fx.GraphModule, anchor_node: fx.Node) -> fx.Node | None:
+        # QuantFusionPass calls fuse() for every anchor op, including ones that
+        # another pattern quantized.
+        if not self.is_supported(anchor_node):
+            return None
+        _arg1 = anchor_node.args[1]
+        dq_weight = (
+            _arg1
+            if isinstance(_arg1, fx.Node) and _arg1.target == DQ_PER_TENSOR
+            else None
+        )
+        _arg2 = anchor_node.args[2]
+        dq_bias = (
+            _arg2
+            if isinstance(_arg2, fx.Node) and _arg2.target == DQ_PER_TENSOR
+            else None
+        )
+        if dq_weight is None or dq_bias is None:
+            return None
+        input_node = anchor_node.args[0]
+        assert isinstance(input_node, fx.Node)
+        stride = get_arg(anchor_node, "stride", list[int])
+        weight_q = get_arg(dq_weight, "input", fx.Node)
+        # The kernel works in NHWC: [N, C, 1, W] -> [N, 1, W, C], with OHWI
+        # weights.
+        transposed_inputs = insert_node_with_meta(
+            gm,
+            torch.ops.aten.permute.default,
+            (input_node, [0, 2, 3, 1]),
+            None,
+            anchor_node,
+            input_node,
+        )
+        transposed_weights = insert_node_with_meta(
+            gm,
+            torch.ops.aten.permute.default,
+            (weight_q, self.weight_perm),
+            None,
+            anchor_node,
+            weight_q,
+        )
+        args = (
+            transposed_inputs,
+            transposed_weights,
+            get_arg(dq_weight, "scale", float),
+            get_arg(dq_bias, "input", fx.Node),
+            get_arg(dq_bias, "scale", float),
+            stride[1],
+        )
+        fused = insert_node_with_meta(
+            gm, self.replacement_op(), args, None, anchor_node, anchor_node
+        )
+        output = insert_node_with_meta(
+            gm,
+            torch.ops.aten.permute.default,
+            (fused, [0, 3, 1, 2]),
+            None,
+            anchor_node,
+            anchor_node,
+        )
+        anchor_node.replace_all_uses_with(output)
+        return output
+
+
+class MixedW8A32Conv2dPattern(MixedW8A32TransposeConv2dPattern):
+    # [OC, IC, 1, kW] -> [OC, 1, kW, IC].
+    weight_perm: List[int] = [0, 2, 3, 1]
+
+    def partition_types(self) -> List[OpOverload]:
+        return [torch.ops.aten.conv2d.default]
+
+    def is_supported(self, conv_layer: fx.Node) -> bool:  # noqa: C901
+        if (
+            len(conv_layer.args) < 3
+            or conv_layer.args[2] is None
+            or len(conv_layer.kwargs) > 0
+        ):
+            return False
+
+        # Stride defaults to [1, 1] when omitted (PyTorch conv2d default)
+        if len(conv_layer.args) > 3:
+            stride = conv_layer.args[3]
+            if not isinstance(stride, (list, tuple)) or len(stride) != 2:
+                return False
+            s_h, s_w = stride[0], stride[1]
+        else:
+            s_h = s_w = 1
+
+        if s_h != 1 or not isinstance(s_w, int) or s_w < 1:
+            return False
+
+        if len(conv_layer.args) > 4:
+            padding = conv_layer.args[4]
+            if padding != [0, 0] and padding != 0:
+                return False
+        if len(conv_layer.args) > 5:
+            dilation = conv_layer.args[5]
+            if dilation != [1, 1] and dilation != 1:
+                return False
+        if len(conv_layer.args) > 6:
+            groups = conv_layer.args[6]
+            if groups != 1:
+                return False
+
+        cnn_weights = conv_layer.args[1]
+        if "tensor_meta" not in cnn_weights.meta:
+            return False
+        cnn_weights_shape = cnn_weights.meta["tensor_meta"].shape
+        # OC must be a multiple of 4 (SIMD).
+        if cnn_weights_shape[0] % 4 != 0:
+            return False
+        # IC must be a multiple of 4 (SIMD).
+        if cnn_weights_shape[1] % 4 != 0:
+            return False
+        if cnn_weights_shape[2] != 1:
+            return False
+
+        # The kernel runs a single fp32 [1, C, 1, W] frame.
+        inputs = conv_layer.args[0]
+        if "tensor_meta" not in inputs.meta:
+            return False
+        inputs_meta = inputs.meta["tensor_meta"]
+        if inputs_meta.dtype != torch.float32:
+            return False
+        if inputs_meta.shape[0] != 1 or inputs_meta.shape[2] != 1:
+            return False
+
+        return True
+
+    def replacement_op(self) -> OpOverload:
+        return torch.ops.cadence.quantized_w8a32_conv2d.default
+
+
+class MixedW8A32LayerNormPattern(QuantizationPattern):
+    def partition_types(self) -> List[OpOverload]:
+        return [torch.ops.aten.layer_norm.default]
+
+    def get_anchors(
+        self, gm: fx.GraphModule, fused_partition: List[fx.GraphModule]
+    ) -> Tuple[PartitionAnchors, fx.Node]:
+        layer_norm_node = fused_partition[0].nodes[-1]
+        if not self.is_supported(layer_norm_node):
+            return (PartitionAnchors(empty=True), layer_norm_node)
+        return (
+            PartitionAnchors(
+                inputs=[],
+                weights=[(layer_norm_node, 2)],
+                biases=[(layer_norm_node, 3)],
+                output=[],
+                others=[(layer_norm_node, 0)],
+            ),
+            layer_norm_node,
+        )
+
+    def is_supported(self, layer_norm_node: fx.Node) -> bool:
+        """Whether the fused kernel computes this node exactly."""
+        if len(layer_norm_node.args) < 4:
+            return False
+
+        if layer_norm_node.args[2] is None or layer_norm_node.args[3] is None:
+            return False
+
+        # The kernel normalizes over a SIMD-aligned last dim with the default
+        # epsilon.
+        normalized_shape = layer_norm_node.args[1]
+        if len(normalized_shape) != 1 or normalized_shape[0] % 4 != 0:
+            return False
+        if layer_norm_node.kwargs or (
+            len(layer_norm_node.args) > 4 and layer_norm_node.args[4] != 1e-5
+        ):
+            return False
+
+        inputs = layer_norm_node.args[0]
+        if not isinstance(inputs, fx.Node) or "tensor_meta" not in inputs.meta:
+            return False
+        return inputs.meta["tensor_meta"].dtype == torch.float32
+
+    def replacement_op(self) -> OpOverload:
+        return torch.ops.cadence.quantized_w8a32_layernorm.default
+
+    def fuse(self, gm: fx.GraphModule, anchor_node: fx.Node) -> fx.Node | None:
+        if not self.is_supported(anchor_node):
+            return None
+        _arg2 = anchor_node.args[2]
+        dq_weight = (
+            _arg2
+            if isinstance(_arg2, fx.Node) and _arg2.target == DQ_PER_TENSOR
+            else None
+        )
+        _arg3 = anchor_node.args[3]
+        dq_bias = (
+            _arg3
+            if isinstance(_arg3, fx.Node) and _arg3.target == DQ_PER_TENSOR
+            else None
+        )
+        if dq_weight is None or dq_bias is None:
+            return None
+        args = (
+            anchor_node.args[0],
+            get_arg(dq_weight, "input", fx.Node),
+            get_arg(dq_weight, "scale", float),
+            get_arg(dq_bias, "input", fx.Node),
+            get_arg(dq_bias, "scale", float),
+        )
+        return replace_with_op(
+            gm, anchor_node, self.replacement_op(), args, {}, anchor_node
+        )
+
+
+class MixedW8A32SplitGruPattern(QuantizationPattern):
+    def partition_types(self) -> List[OpOverload]:
+        return [torch.ops.cadence.split_gru.default]
+
+    def get_anchors(
+        self, gm: fx.GraphModule, fused_partition: List[fx.GraphModule]
+    ) -> Tuple[PartitionAnchors, fx.Node]:
+        node = fused_partition[0].nodes[-1]
+        if not self.is_supported(node):
+            return (PartitionAnchors(empty=True), node)
+        return (
+            PartitionAnchors(
+                inputs=[],
+                weights=[(node, 2), (node, 3), (node, 6), (node, 7)],
+                biases=[(node, 4), (node, 5), (node, 8), (node, 9)],
+                output=[],
+                others=[(node, 0), (node, 1)],
+            ),
+            node,
+        )
+
+    def is_supported(self, node: fx.Node) -> bool:
+        # split_gru positional args:
+        #   0: inputs        1: hidden
+        #   2: w_i_0         3: w_h_0    4: b_i_0   5: b_h_0
+        #   6: w_i_1         7: w_h_1    8: b_i_1   9: b_h_1
+        # The kernel runs a single fp32 frame (batch 1, seq 1), and the input
+        # and hidden sizes of each of the 2 splits must be multiples of 4 (SIMD).
+        for idx in (0, 1):
+            tensor_meta = node.args[idx].meta.get("tensor_meta", None)
+            if (
+                tensor_meta is None
+                or tensor_meta.dtype != torch.float32
+                or tensor_meta.shape[-1] % 8 != 0
+            ):
+                return False
+        return all(dim == 1 for dim in node.args[0].meta["tensor_meta"].shape[:-1])
+
+    def replacement_op(self) -> OpOverload:
+        return torch.ops.cadence.quantized_w8a32_split_gru.default
+
+    def fuse(self, gm: fx.GraphModule, anchor_node: fx.Node) -> fx.Node | None:
+        if not self.is_supported(anchor_node):
+            return None
+        quantized_args = []
+        for dq in anchor_node.args[2:]:
+            if not isinstance(dq, fx.Node) or dq.target != DQ_PER_TENSOR:
+                return None
+            quantized_args += [
+                get_arg(dq, "input", fx.Node),
+                get_arg(dq, "scale", float),
+            ]
+        num_splits = 2
+        args = (*anchor_node.args[:2], *quantized_args, num_splits)
         return replace_with_op(
             gm, anchor_node, self.replacement_op(), args, {}, anchor_node
         )

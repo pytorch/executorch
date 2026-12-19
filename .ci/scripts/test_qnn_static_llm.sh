@@ -25,7 +25,7 @@ export LD_LIBRARY_PATH="${QNN_SDK_ROOT}/lib/x86_64-linux-clang"
 export PYTHONPATH=".."
 cp schema/program.fbs exir/_serialize/program.fbs
 cp schema/scalar_type.fbs exir/_serialize/scalar_type.fbs
-cp -f build-x86/backends/qualcomm/PyQnnManagerAdaptor.cpython-310-x86_64-linux-gnu.so backends/qualcomm/python
+cp -f build-x86/backends/qualcomm/PyQnnManagerAdaptor*.so backends/qualcomm/python
 
 if [[ -z "${PYTHON_EXECUTABLE:-}" ]]; then
   PYTHON_EXECUTABLE=python3
@@ -37,6 +37,11 @@ which "${PYTHON_EXECUTABLE}"
 pip install graphviz
 
 set +e
+
+$PYTHON_EXECUTABLE backends/qualcomm/tests/test_qnn_delegate.py -k StaticLLMTest --compile_only
+if [ $? -ne 0 ]; then
+    exit 1
+fi
 
 echo "Executing task: $TASK_NAME"
 EXTRA_FLAGS=""

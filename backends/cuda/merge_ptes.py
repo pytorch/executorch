@@ -23,6 +23,7 @@ from executorch.backends.cuda.cuda_weight_collector import (
     decode_cuda_aoti_metadata,
     encode_cuda_aoti_metadata,
 )
+from executorch.backends.cuda.passes.lower_offgraph_kv import OFFGRAPH_KV_FQN_PREFIX
 from executorch.exir._serialize._cord import Cord
 from executorch.exir._serialize._named_data_store import (
     NamedDataStore,
@@ -208,6 +209,20 @@ def _load_artifact(source: CudaPteInput) -> _Artifact:
     return _Artifact(source, pte, _named_data_bytes(pte.named_data), ptd, delegates)
 
 
+# Compile specs that only shape how a variant was exported, so variants that
+# differ in them still merge. The Helion swaps' modes (helion/helion_attention_swap.py,
+# helion/q4_zpf16_a8_swap.py) select the kernels a variant compiles for its GPU:
+# a method can run Helion's kernels on one GPU and the default ones on another
+# (Muse Glimmer's export_solo --helion-capability).
+_EXPORT_ONLY_SPEC_KEYS = (
+    "cuda_include_ptx",
+    "data_name",
+    "helion_attention_mode",
+    "helion_attention_strict",
+    "helion_q4_zpf16_a8_kernel_mode",
+)
+
+
 def _normalized_program(program: Program) -> Program:
     normalized = copy.deepcopy(program)
     payloads = []
@@ -219,7 +234,7 @@ def _normalized_program(program: Program) -> Program:
                 delegate.compile_specs = [
                     spec
                     for spec in delegate.compile_specs
-                    if spec.key != "cuda_include_ptx"
+                    if spec.key not in _EXPORT_ONLY_SPEC_KEYS
                 ]
             delegate.processed = BackendDelegateDataReference(
                 location=DataLocation.INLINE, index=len(payloads)
@@ -270,6 +285,10 @@ def _validate_shared_weights(
             raise ValueError(
                 f"CUDA weight metadata differs for delegate {identity}, FQN {fqn!r}"
             )
+        if fqn.startswith(OFFGRAPH_KV_FQN_PREFIX):
+            # The runtime binds off-graph KV tensors to its KV pool; the export
+            # stores no data for them.
+            continue
         if (
             reference.blob_size(reference_entry.storage_key)
             != reference_entry.storage_nbytes
@@ -534,7 +553,7 @@ def _prepare_merged_output(reference: _Artifact) -> Tuple[Program, NamedDataStor
                 delegate.compile_specs = [
                     spec
                     for spec in delegate.compile_specs
-                    if spec.key != "cuda_include_ptx"
+                    if spec.key not in _EXPORT_ONLY_SPEC_KEYS
                 ]
 
     merged_store = NamedDataStore()

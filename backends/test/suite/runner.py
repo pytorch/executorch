@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 import argparse
 import hashlib
 import importlib
@@ -24,7 +29,7 @@ UNSUPPORTED_PORTABLE_OPS = {
 }
 
 from executorch.backends.test.harness.error_statistics import ErrorStatistics
-from executorch.backends.test.harness.stages import StageType
+from executorch.backends.test.harness.stages import Quantize, StageType
 from executorch.backends.test.suite.discovery import discover_tests, TestFilter
 from executorch.backends.test.suite.flow import TestFlow
 from executorch.backends.test.suite.reporting import (
@@ -37,7 +42,6 @@ from executorch.backends.test.suite.reporting import (
     TestResult,
 )
 from executorch.exir import EdgeProgramManager
-from executorch.exir.dialects._ops import ops as exir_ops
 
 
 # A list of all runnable test suites and the corresponding python package.
@@ -45,24 +49,6 @@ NAMED_SUITES = {
     "models": "executorch.backends.test.suite.models",
     "operators": "executorch.backends.test.suite.operators",
 }
-
-
-def _graph_has_unsupported_patterns(program: torch.export.ExportedProgram) -> bool:
-    # Returns true if the model contains patterns that will fail when running on the ET
-    # portable kernel library.
-
-    # Check for 3d convolutions. All convs (1d, 2d, 3d) use the same op, so we need to look at
-    # the input meta to determine the rank.
-    for node in program.graph.nodes:
-        if (
-            node.op == "call_function"
-            and node.target == exir_ops.edge.aten.convolution.default
-        ):
-            in_rank = node.args[0].meta["val"].dim()
-            if in_rank > 4:
-                return True
-
-    return False
 
 
 def _get_test_seed(test_base_name: str) -> int:
@@ -92,13 +78,17 @@ def run_test(  # noqa: C901
     test_base_name: str,
     subtest_index: int,
     params: dict | None,
-    dynamic_shapes: Any | None = None,
+    dynamic_shapes: dict[str, Any] | tuple[Any, ...] | list[Any] | None = None,
     generate_random_test_inputs: bool = True,
     artifact_dir: str | None = None,
 ) -> TestCaseSummary:
     """
     Top-level test run function for a model, input set, and tester. Handles test execution
     and reporting.
+
+    dynamic_shapes follows torch.export: a dict keyed by forward argument name,
+    or a tuple/list ordered by input. For a tensor input, its specification maps
+    dimension indices to named Dims, derived Dims, static sizes, or export hints.
     """
 
     error_statistics: list[ErrorStatistics] = []
@@ -131,15 +121,30 @@ def run_test(  # noqa: C901
 
     try:
         tester = flow.tester_factory(model, inputs)
+        tester.dynamic_shapes = dynamic_shapes
     except Exception as e:
         return build_result(TestResult.UNKNOWN_FAIL, e)
 
     if flow.quantize:
         start_time = time.perf_counter()
         try:
-            tester.quantize(
-                flow.quantize_stage_factory() if flow.quantize_stage_factory else None
+            quantize_stage = (
+                flow.quantize_stage_factory()
+                if flow.quantize_stage_factory
+                else tester._get_default_stage(StageType.QUANTIZE)
             )
+            if dynamic_shapes is not None:
+                if (
+                    not isinstance(quantize_stage, Quantize)
+                    or not quantize_stage.supports_dynamic_shapes()
+                ):
+                    return build_result(
+                        TestResult.SKIPPED,
+                        ValueError(
+                            f"{type(quantize_stage).__name__} does not support dynamic quantization"
+                        ),
+                    )
+            tester.quantize(quantize_stage)
             elapsed = time.perf_counter() - start_time
             extra_stats["quantize_time"] = timedelta(seconds=elapsed)
         except Exception as e:
@@ -148,7 +153,6 @@ def run_test(  # noqa: C901
             return build_result(TestResult.QUANTIZE_FAIL, e)
 
     try:
-        # TODO Use Tester dynamic_shapes parameter once input generation can properly handle derived dims.
         tester.export(
             tester._get_default_stage(StageType.EXPORT, dynamic_shapes=dynamic_shapes),
         )
@@ -185,7 +189,7 @@ def run_test(  # noqa: C901
     # Check if any undelegated ops are in the unsupported ops set.
     has_unsupported_ops = any(
         op in UNSUPPORTED_PORTABLE_OPS for op in undelegated_op_counts.keys()
-    ) or _graph_has_unsupported_patterns(edge_manager._etrecord.edge_dialect_program)
+    )
 
     # Skip the test if there are unsupported portable ops remaining.
     if has_unsupported_ops:

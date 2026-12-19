@@ -31,23 +31,25 @@ class MulVisitor(NodeVisitor):
         inputs: List[TosaArg],
         output: TosaArg,
     ) -> None:
-        validate_num_inputs(self.target, inputs, 2)
-        validate_same_dtype(self.target, [*inputs, output], ts)
+        validate_num_inputs(self.target, inputs, 3)
+        validate_same_dtype(self.target, [*inputs[:2], output])
         validate_valid_dtype(
             self.target,
-            [*inputs, output],
+            [*inputs[:2], output],
             [
                 ts.DType.INT8,
                 ts.DType.INT16,
                 ts.DType.INT32,
                 ts.DType.FP32,
                 ts.DType.BF16,
+                ts.DType.INT64,
                 ts.DType.FP16,
             ],
-            self.tosa_spec,
         )
 
-        shift = tosa_graph.addConst([1], ts.DType.INT8, 0, name=f"{output.name}_shift")
+        shift = tosa_graph.addConst(
+            [1], ts.DType.INT8, [node.args[2]], name=f"{output.name}_shift"
+        )
         attr = ts.TosaSerializerAttribute()
         attr.MulAttribute()
         self._serialize_operator(

@@ -54,13 +54,41 @@ class PatchifyTest(unittest.TestCase):
 
 class PosEmbInterpTest(unittest.TestCase):
     def test_identity_grid_matches_table(self):
-        """Interpolating to the native 32x32 grid ~ returns the table itself."""
+        """Interpolating to the native 32x32 grid returns the table exactly.
+
+        Every sample lands on a texel center with weight 1, and all grid
+        coordinates are exact in bf16, so no rounding is involved.
+        """
+        torch.manual_seed(0)
         cfg = _small_config()
         gh, gw = cfg.pos_emb_grid_h, cfg.pos_emb_grid_w
         table = torch.randn(gh * gw, cfg.latent_dim, dtype=torch.bfloat16)
         pos = interpolate_pos_emb(table, gh, gw, cfg)
         self.assertEqual(pos.shape, (1, gh * gw, cfg.latent_dim))
         self.assertEqual(pos.dtype, torch.bfloat16)
+        torch.testing.assert_close(pos[0], table, rtol=0, atol=0)
+
+    def test_downscaled_matches_float32(self):
+        """The bf16 result matches a float32 reference up to bf16 rounding."""
+        torch.manual_seed(0)
+        cfg = _small_config()
+        table = torch.randn(
+            cfg.pos_emb_grid_h * cfg.pos_emb_grid_w,
+            cfg.latent_dim,
+            dtype=torch.bfloat16,
+        )
+        pos = interpolate_pos_emb(table, 8, 8, cfg).float()
+        # The 8x8 sample points are exact in bf16, so both calls use the same
+        # grid. Each output sums four texels weighted 1/4, accumulated with
+        # three bf16 roundings of at most eps/2 * sum|w * a| each; the bound
+        # allows eps per rounding as headroom.
+        ref = interpolate_pos_emb(table.float(), 8, 8, cfg)
+        weighted_abs = interpolate_pos_emb(table.float().abs(), 8, 8, cfg)
+        bound = 3 * torch.finfo(torch.bfloat16).eps * weighted_abs
+        within = (pos - ref).abs() <= bound
+        self.assertTrue(
+            within.all(), f"{(~within).sum().item()} of {within.numel()} out of bound"
+        )
 
     def test_downscaled_shape(self):
         cfg = _small_config()
@@ -71,6 +99,26 @@ class PosEmbInterpTest(unittest.TestCase):
         )
         pos = interpolate_pos_emb(table, 8, 8, cfg)
         self.assertEqual(pos.shape, (1, 64, cfg.latent_dim))
+
+    def _non_square(self, pos_emb_ij: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        # A 32x16 grid samples rows on texel centers and columns halfway
+        # between texel pairs (or the transpose, for the legacy xy grid); all
+        # coordinates are exact in float32.
+        torch.manual_seed(0)
+        cfg = MuseGlimmerVisionConfig(latent_dim=8, pos_emb_ij=pos_emb_ij)
+        table = torch.randn(cfg.pos_emb_grid_h * cfg.pos_emb_grid_w, 8)
+        pos = interpolate_pos_emb(table, 32, 16, cfg)[0]
+        return pos, table.view(cfg.pos_emb_grid_h, cfg.pos_emb_grid_w, 8)
+
+    def test_ij_grid_is_row_major_over_the_image(self):
+        pos, t = self._non_square(pos_emb_ij=True)
+        expected = 0.5 * (t[:, 0::2] + t[:, 1::2])  # [row 32, col 16]
+        torch.testing.assert_close(pos, expected.reshape(-1, 8), rtol=0, atol=1e-6)
+
+    def test_legacy_xy_grid_is_transposed(self):
+        pos, t = self._non_square(pos_emb_ij=False)
+        expected = 0.5 * (t[0::2, :] + t[1::2, :])  # [16, 32]
+        torch.testing.assert_close(pos, expected.reshape(-1, 8), rtol=0, atol=1e-6)
 
 
 class Rope2DTest(unittest.TestCase):

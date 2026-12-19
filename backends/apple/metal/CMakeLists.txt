@@ -55,6 +55,7 @@ set(_aoti_metal_sources
 )
 
 add_library(metal_backend STATIC ${_aoti_metal_sources})
+executorch_target_use_torch_headers(metal_backend)
 target_include_directories(
   metal_backend
   PUBLIC $<BUILD_INTERFACE:${EXECUTORCH_ROOT}> $<INSTALL_INTERFACE:include>
@@ -139,3 +140,12 @@ install(
   EXPORT ExecuTorchTargets
   DESTINATION lib
 )
+
+if(BUILD_TESTING)
+  include(${EXECUTORCH_ROOT}/tools/cmake/Test.cmake)
+
+  et_cxx_test(
+    test_metal_memory SOURCES runtime/test/test_memory.cpp EXTRA_LIBS
+    metal_backend
+  )
+endif()

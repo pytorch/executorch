@@ -1,4 +1,4 @@
-# Copyright 2024-2025 Arm Limited and/or its affiliates.
+# Copyright 2024-2026 Arm Limited and/or its affiliates.
 # All rights reserved.
 #
 # This source code is licensed under the BSD-style license found in the
@@ -7,7 +7,7 @@ from typing import Set, Type
 
 import torch
 import torch.fx
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     get_first_fake_tensor,
@@ -16,7 +16,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 
 
-class UnsqueezeBeforeRepeatPass(ArmPass):
+class UnsqueezeBeforeRepeatPass(ArmOpTargetedPass):
     """
     A TOSA TILE op only supports rank(in) == rank(out).
     To support Pytorch's repeat which can also add dimensions,
@@ -31,6 +31,7 @@ class UnsqueezeBeforeRepeatPass(ArmPass):
         repeat(multiples)
     """
 
+    target_ops = (exir_ops.edge.aten.repeat.default,)
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def call(self, graph_module: torch.fx.GraphModule):
@@ -38,7 +39,7 @@ class UnsqueezeBeforeRepeatPass(ArmPass):
         for node in graph_module.graph.nodes:
             if node.op != "call_function":
                 continue
-            if node.target != exir_ops.edge.aten.repeat.default:
+            if node.target not in self.target_ops:
                 continue
 
             old_shape = list(get_first_fake_tensor(node.all_input_nodes[0]).shape)
@@ -56,6 +57,7 @@ class UnsqueezeBeforeRepeatPass(ArmPass):
                     graph_module.graph,
                     exir_ops.edge.aten.view_copy.default,
                     (node.all_input_nodes[0], new_shape),
+                    from_node=node,
                 )
                 node.replace_input_with(node.all_input_nodes[0], view_node)
             modified_graph = True

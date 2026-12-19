@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -169,6 +170,12 @@ if(TARGET vulkan_backend)
   executorch_target_link_options_shared_lib(vulkan_backend)
 endif()
 
+# VGF backend
+if(TARGET vgf_backend AND "vgf_backend" IN_LIST EXECUTORCH_LIBRARIES)
+  list(APPEND link_libraries vgf_backend)
+  executorch_target_link_options_shared_lib(vgf_backend)
+endif()
+
 # Qnn backend
 if(TARGET qnn_executorch_backend)
   list(APPEND link_libraries qnn_executorch_backend)
@@ -202,6 +209,13 @@ if(TARGET coremldelegate)
     "-framework Accelerate"
   )
   executorch_target_link_options_shared_lib(coremldelegate)
+endif()
+
+# Samsung Enn backend
+if(TARGET enn_backend)
+  set(enn_backend_libs enn_backend enn_logging)
+  list(APPEND link_libraries ${enn_backend_libs})
+  executorch_target_link_options_shared_lib(enn_backend)
 endif()
 
 # This one is needed for cpuinfo where it uses android specific log lib

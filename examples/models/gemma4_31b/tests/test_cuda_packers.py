@@ -133,6 +133,36 @@ class TestPackLinearInt8(unittest.TestCase):
             pack_linear_for_cuda(module, {"weight": torch.randn(32, 64)})
 
 
+class TestPackLinearGGUF(unittest.TestCase):
+    def test_preserves_q4_1_and_q8_0_blocks(self):
+        from executorch.extension.llm.export.gguf import ExportableGGUFTensor
+
+        for ggml_type, block_bytes in (("q4_1", 20), ("q8_0", 34)):
+            with self.subTest(ggml_type=ggml_type):
+                raw = torch.arange(4 * block_bytes, dtype=torch.uint8).reshape(2, -1)
+                weight = ExportableGGUFTensor.from_raw(raw, ggml_type)
+                linear = nn.Linear(64, 2, bias=False)
+                linear.weight = nn.Parameter(weight, requires_grad=False)
+                convert_quantized_tensors_for_cuda(linear)
+                self.assertIsInstance(linear.weight, ExportableGGUFTensor)
+                self.assertEqual(linear.weight.ggml_type, ggml_type)
+                self.assertEqual(linear.weight.raw.data_ptr(), raw.data_ptr())
+
+    def test_rejects_large_q4_1_and_q8_0_weights(self):
+        from executorch.extension.llm.export.gguf import ExportableGGUFTensor
+
+        for ggml_type, block_bytes in (("q4_1", 20), ("q8_0", 34)):
+            with self.subTest(ggml_type=ggml_type):
+                raw = torch.empty(
+                    4097, 256 * block_bytes, dtype=torch.uint8, device="meta"
+                )
+                weight = ExportableGGUFTensor.from_raw(raw, ggml_type)
+                linear = nn.Linear(8192, 4097, bias=False, device="meta")
+                linear.weight = nn.Parameter(weight, requires_grad=False)
+                with self.assertRaisesRegex(ValueError, "at most 64 MiB"):
+                    convert_quantized_tensors_for_cuda(linear)
+
+
 class TestPackLinearInt6(unittest.TestCase):
     """pack_linear_for_cuda converts a native Q6_K ExportableGGUFTensor (the
     gguf_loader output) into a CudaDp4aPlanarInt6Tensor.
@@ -253,14 +283,14 @@ class TestPackLinearInt6(unittest.TestCase):
         Builds a synthetic Q6_K ExportableGGUFTensor, packs it into a
         CudaDp4aPlanarInt6Tensor, exports a decode-shaped (M=1) nn.Linear, and
         asserts:
-          * the exported graph captured ``executorch_cuda.int6_plain_mm`` (the
-            decode custom op chosen for M<=4),
+          * the exported graph captured ``triton.int6_quantized_gemm_m1`` (the
+            decode op chosen for M=1),
           * lowering through the CUDA backend produces an ``executorch_call_delegate``,
           * running the exported graph matches the Q6_K dequant reference.
 
-        The lowered .pte is not executed here (that needs the built C-shim
+        The lowered .pte is not executed here (that needs the built CUDA
         runtime); the eager exported graph already exercises the int6 decode op
-        through its registered CUDA impl.
+        through its Triton kernel.
         """
         _require_cuda(self)
         from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -285,11 +315,11 @@ class TestPackLinearInt6(unittest.TestCase):
         with torch.no_grad():
             ep = export(module, (x,), strict=True)
 
-        # The decode (M<=4) path must capture the int6 decode custom op.
+        # The decode (M<=4) path must capture the int6 decode Triton op.
         targets = [str(n.target) for n in ep.graph.nodes if n.op == "call_function"]
         self.assertTrue(
-            any("int6_plain_mm" in t for t in targets),
-            f"int6_plain_mm not found in exported graph: {targets}",
+            any("int6_quantized_gemm_m1" in t for t in targets),
+            f"int6_quantized_gemm_m1 not found in exported graph: {targets}",
         )
 
         # Run the exported graph and compare against the Q6_K dequant reference.

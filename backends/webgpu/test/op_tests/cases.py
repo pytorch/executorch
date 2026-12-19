@@ -30,6 +30,7 @@ from executorch.backends.webgpu.test.ops.test_add import (
     AddModule,
     AddSelfModule,
 )
+from executorch.backends.webgpu.test.ops.test_arange import ArangeModule
 from executorch.backends.webgpu.test.ops.test_argmax import (
     argmax_tie_gen,
     ArgmaxModule,
@@ -43,14 +44,25 @@ from executorch.backends.webgpu.test.ops.test_bitwise import (
     BitwiseNotModule,
     bw_gen_a,
 )
+from executorch.backends.webgpu.test.ops.test_bool_reduce import (
+    ANY_CONFIGS as _ANY_CONFIGS,
+    AnyDimModule,
+    bool_pattern,
+    BoolSumModule,
+    SUM_CONFIGS as _BOOL_SUM_CONFIGS,
+)
 from executorch.backends.webgpu.test.ops.test_cat import (
     CatModule,
     CONFIGS as _CAT_CONFIGS,
 )
 from executorch.backends.webgpu.test.ops.test_compare import (
+    _det_input as _compare_scalar_input,
     compare_gen_a,
     compare_gen_b,
     CompareModule,
+    int_ramp as _compare_int_ramp,
+    SCALAR_OPS as _COMPARE_SCALAR_OPS,
+    ScalarCompareModule,
 )
 from executorch.backends.webgpu.test.ops.test_conv1d_dw import Conv1dDWModule
 from executorch.backends.webgpu.test.ops.test_conv1d_pw import (
@@ -58,10 +70,34 @@ from executorch.backends.webgpu.test.ops.test_conv1d_pw import (
     Conv1dPwModule,
     GENERAL_CONFIGS as _CONV1D_CONFIGS,
 )
+from executorch.backends.webgpu.test.ops.test_conv_transpose1d import (
+    CLAMP_CONFIGS as CONV_TRANSPOSE1D_CLAMP_CONFIGS,
+    CONFIGS as CONV_TRANSPOSE1D_CONFIGS,
+    ConvTranspose1dModule,
+)
 from executorch.backends.webgpu.test.ops.test_conv_with_clamp import ConvWithClampModule
+from executorch.backends.webgpu.test.ops.test_elu_silu import (
+    ELU_CONFIGS,
+    EluModule,
+    extreme_values,
+    signed_ramp,
+    SiluModule,
+)
+from executorch.backends.webgpu.test.ops.test_erf import (
+    ErfGeluModule,
+    ErfModule,
+    signed_small,
+    wide_ramp,
+)
 from executorch.backends.webgpu.test.ops.test_expand_copy import (
     CONFIGS as _EXPAND_COPY_CONFIGS,
     ExpandCopyModule,
+    TYPED_CONFIGS as _EXPAND_COPY_TYPED_CONFIGS,
+    typed_input as _expand_typed_input,
+)
+from executorch.backends.webgpu.test.ops.test_fill import (
+    TYPED_CONFIGS as _FILL_TYPED_CONFIGS,
+    TypedFullLikeModule,
 )
 from executorch.backends.webgpu.test.ops.test_flip import FlipModule
 from executorch.backends.webgpu.test.ops.test_floor_divide import FloorDivideModule
@@ -92,6 +128,8 @@ from executorch.backends.webgpu.test.ops.test_minimum import MinimumModule
 from executorch.backends.webgpu.test.ops.test_mul import (
     CONFIGS as _MUL_CONFIGS,
     MulModule,
+    MulScalarModule,
+    SCALAR_CONFIGS as _MUL_SCALAR_CONFIGS,
 )
 from executorch.backends.webgpu.test.ops.test_permute import (
     CONFIGS as _PERMUTE_CONFIGS,
@@ -180,6 +218,8 @@ from executorch.backends.webgpu.test.ops.test_unary_activations import (
     HardtanhModule,
     POW_SCALAR_CONFIGS,
     PowScalarModule,
+    rope_angles,
+    TRIG_LARGE,
     UNARY_G1,
     UnaryModule,
 )
@@ -188,8 +228,14 @@ from executorch.backends.webgpu.test.ops.test_unsqueeze import (
     UnsqueezeModule,
 )
 from executorch.backends.webgpu.test.ops.test_view_copy import (
+    BOOL_CONFIGS as _VIEW_BOOL_CONFIGS,
+    bool_input as _view_bool_input,
     CONFIGS as _VIEW_CONFIGS,
     ViewModule,
+)
+from executorch.backends.webgpu.test.ops.test_where import (
+    _fp64_golden as _where_fp64_golden,
+    WhereModule,
 )
 
 # rms_norm coverage is exactly the 15 cases the native test covered.
@@ -307,6 +353,27 @@ def _mul_suite() -> WebGPUTestSuite:
     )
 
 
+@register_op_test("mul_scalar")
+def _mul_scalar_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=MulScalarModule,
+        cases=[
+            Case(name=name, construct={"scalar": scalar}, inputs=((4, 257),))
+            for name, scalar in _MUL_SCALAR_CONFIGS.items()
+        ]
+        + [
+            Case(name="rank4", construct={"scalar": 0.125}, inputs=((S1, S2, S2, M2),)),
+            Case(
+                name="param_input",
+                construct={"scalar": -1.5, "param_shape": (4, 257)},
+                inputs=((4, 257),),
+            ),
+        ],
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+
 def _fn_config_suite(module_cls, configs) -> WebGPUTestSuite:
     """Builder for ops whose per-case spec is a (shape, fn) pair (view/select/slice).
     The fn is a `construct` kwarg baked into the .pte module, never a serialized input.
@@ -337,6 +404,42 @@ def _minimum_suite() -> WebGPUTestSuite:
                 ),
             ),
         ],
+    )
+
+
+@register_op_test("compare_scalar")
+def _compare_scalar_suite() -> WebGPUTestSuite:
+    # aten.<op>.Scalar on fp32 and int32 inputs (int64 inputs, e.g. token ids,
+    # are downcast to int32 on device) -> byte-packed bool.
+    cases = []
+    for op in _COMPARE_SCALAR_OPS:
+        cases.append(
+            Case(
+                name=f"{op}_fp32",
+                construct={"op": op, "scalar": 0.0},
+                inputs=(InputSpec(shape=(3, 5), gen=_compare_scalar_input),),
+            )
+        )
+        for label, scalar in (("int", 3), ("token", 32), ("float", 2.5)):
+            cases.append(
+                Case(
+                    name=f"{op}_int32_{label}_scalar",
+                    construct={"op": op, "scalar": scalar},
+                    inputs=(InputSpec(shape=(2, 37), gen=_compare_int_ramp),),
+                )
+            )
+    # One output word per thread: past 64 * 65535 words the grid must fold
+    # into 2D (export-gated: ~67 MB input).
+    cases.append(
+        Case(
+            name="eq_fp32_dispatch_2d_boundary",
+            construct={"op": "eq", "scalar": 0.0},
+            inputs=(InputSpec(shape=(4 * 64 * 65535 + 4,), gen=_compare_scalar_input),),
+            heavy=True,
+        )
+    )
+    return WebGPUTestSuite(
+        module_factory=ScalarCompareModule, cases=cases, golden_dtype="float32"
     )
 
 
@@ -550,6 +653,41 @@ def _reduce_suite(module_cls, op: str) -> WebGPUTestSuite:
     )
 
 
+@register_op_test("any_dim")
+def _any_dim_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=AnyDimModule,
+        cases=[
+            Case(
+                name=name,
+                construct={"dim": dim, "keepdim": keepdim},
+                inputs=(InputSpec(shape=shape, gen=bool_pattern),),
+            )
+            for name, (shape, dim, keepdim) in _ANY_CONFIGS.items()
+        ],
+        golden_dtype="float32",
+    )
+
+
+@register_op_test("sum_bool")
+def _sum_bool_suite() -> WebGPUTestSuite:
+    # Counts are exact: int64 goldens compare exactly, the fp32 one with atol=0.
+    return WebGPUTestSuite(
+        module_factory=BoolSumModule,
+        cases=[
+            Case(
+                name=name,
+                construct={"dim": dim, "keepdim": keepdim, "dtype": dtype},
+                inputs=(InputSpec(shape=shape, gen=bool_pattern),),
+            )
+            for name, (shape, dim, keepdim, dtype) in _BOOL_SUM_CONFIGS.items()
+        ],
+        atol=0.0,
+        rtol=0.0,
+        golden_dtype="float32",
+    )
+
+
 @register_op_test("amax")
 def _amax_suite() -> WebGPUTestSuite:
     return _reduce_suite(AmaxModule, "amax")
@@ -558,6 +696,20 @@ def _amax_suite() -> WebGPUTestSuite:
 @register_op_test("amin")
 def _amin_suite() -> WebGPUTestSuite:
     return _reduce_suite(AminModule, "amin")
+
+
+@register_op_test("fill_typed")
+def _fill_typed_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=TypedFullLikeModule,
+        cases=[
+            Case(name=name, construct={"val": val, "dtype": dtype}, inputs=(shape,))
+            for name, (shape, val, dtype) in _FILL_TYPED_CONFIGS.items()
+        ],
+        atol=0.0,
+        rtol=0.0,
+        golden_dtype="float32",
+    )
 
 
 @register_op_test("flip")
@@ -878,9 +1030,29 @@ def _index_select_suite() -> WebGPUTestSuite:
 
 @register_op_test("conv_with_clamp")
 def _conv_with_clamp_suite() -> WebGPUTestSuite:
-    # nn.Conv2d + F.relu6 -> delegated et_vk.conv_with_clamp (fp32 conv + clamp
-    # [0,6]). Golden = fp32 eager. Covers k3/stride/dilation/no_bias (groups==1).
-    def case(name, shape, ic, oc, k, stride, padding, dilation, bias=True):
+    # nn.Conv2d + F.relu6 / F.relu -> delegated et_vk.conv_with_clamp (fp32 conv
+    # + clamp [0,6] / [0,inf)). Golden = fp32 eager. groups==1 convs large enough
+    # for a tiled kernel run on it with the clamp fused: pw_relu6_large (1x1,
+    # inputs scaled so both bounds clip), huge_dilation/huge_footprint (footprint
+    # too big for shared memory) and wide_grid_limit on the GEMM; wide_relu_large
+    # (no upper bound, multi-tile OC), saturate_large and asym_large on
+    # conv2d_shmem. Smaller convs (the rest, incl. oc3_large), grouped (groups=2)
+    # and outputs too large for the GEMM grid stay on the direct conv_with_clamp
+    # kernel.
+    def case(
+        name,
+        shape,
+        ic,
+        oc,
+        k,
+        stride,
+        padding,
+        dilation,
+        bias=True,
+        groups=1,
+        act="relu6",
+        heavy=False,
+    ):
         return Case(
             name=name,
             construct={
@@ -891,8 +1063,11 @@ def _conv_with_clamp_suite() -> WebGPUTestSuite:
                 "padding": padding,
                 "dilation": dilation,
                 "bias": bias,
+                "groups": groups,
+                "act": act,
             },
             inputs=(shape,),
+            heavy=heavy,
         )
 
     return WebGPUTestSuite(
@@ -905,6 +1080,97 @@ def _conv_with_clamp_suite() -> WebGPUTestSuite:
             # Fully axis-asymmetric (Kh!=Kw, H!=W, sh!=sw, ph!=pw, dh!=dw) so an
             # H<->W index swap would diverge from the golden.
             case("asym", (1, 3, 7, 9), 3, 5, (2, 3), (1, 2), (1, 0), (2, 1)),
+            case("wide_relu", (1, 16, 12, 12), 16, 40, 3, 1, 1, 1, act="relu"),
+            case(
+                "saturate",
+                InputSpec(
+                    shape=(1, 8, 10, 10),
+                    gen=lambda s: 20
+                    * torch.randn(s, generator=torch.Generator().manual_seed(0)),
+                ),
+                8,
+                8,
+                3,
+                1,
+                1,
+                1,
+            ),
+            case("pw_relu6", (1, 16, 9, 7), 16, 24, 1, 1, 0, 1),
+            case("grouped", (1, 8, 8, 8), 8, 8, 3, 1, 1, 1, groups=2),
+            # GEMM tiles would be mostly padding (OC and reduction tiny) -> direct.
+            case("tiny_relu", (1, 1, 32, 32), 1, 1, 1, 1, 0, 1, act="relu"),
+            case("wide_relu_large", (1, 16, 66, 130), 16, 40, 3, 1, 1, 1, act="relu"),
+            case(
+                "pw_relu6_large",
+                InputSpec(
+                    shape=(1, 16, 65, 127),
+                    gen=lambda s: 20
+                    * torch.randn(s, generator=torch.Generator().manual_seed(0)),
+                ),
+                16,
+                24,
+                1,
+                1,
+                0,
+                1,
+            ),
+            # Passes the GEMM fill gate but needs more tiles than one dispatch
+            # dimension allows -> direct kernel.
+            case(
+                "pw_relu_grid_limit",
+                (1, 16, 2048, 1024),
+                16,
+                8,
+                1,
+                1,
+                0,
+                1,
+                act="relu",
+                heavy=True,
+            ),
+            case(
+                "saturate_large",
+                InputSpec(
+                    shape=(1, 8, 70, 118),
+                    gen=lambda s: 20
+                    * torch.randn(s, generator=torch.Generator().manual_seed(0)),
+                ),
+                8,
+                24,
+                3,
+                1,
+                1,
+                1,
+            ),
+            case("asym_large", (1, 8, 70, 240), 8, 24, (2, 3), (1, 2), (1, 0), (2, 1)),
+            # Footprint too large for shared memory (no 32-bit wrap) -> GEMM.
+            case("huge_dilation", (1, 2, 70, 118), 2, 24, 3, 1, 16379, 16379),
+            # Each footprint side ~2^32 (no 64-bit wrap either) -> GEMM.
+            case(
+                "huge_footprint",
+                (1, 2, 70, 118),
+                2,
+                24,
+                3,
+                1,
+                (2147483646, 2147483640),
+                (2147483646, 2147483640),
+            ),
+            # Large enough for conv2d_shmem, but the small-OC decline runs first
+            # -> direct kernel.
+            case("oc3_large", (1, 8, 258, 260), 8, 3, 3, 1, 1, 1),
+            # Shared-memory grid exceeds one dispatch dimension -> GEMM.
+            case(
+                "wide_grid_limit",
+                (1, 8, 2, 16369),
+                8,
+                2017,
+                (2, 1),
+                1,
+                0,
+                1,
+                heavy=True,
+            ),
         ],
         golden_dtype="float32",
         atol=1e-3,
@@ -938,6 +1204,23 @@ def _grid_priors_suite() -> WebGPUTestSuite:
 @register_op_test("view_copy")
 def _view_copy_suite() -> WebGPUTestSuite:
     return _fn_config_suite(ViewModule, _VIEW_CONFIGS)
+
+
+@register_op_test("view_bool")
+def _view_bool_suite() -> WebGPUTestSuite:
+    # view / unsqueeze / squeeze / clone flat copies of byte-packed bool tensors.
+    return WebGPUTestSuite(
+        module_factory=lambda fn: ViewModule(fn),
+        cases=[
+            Case(
+                name=n,
+                construct={"fn": fn},
+                inputs=(InputSpec(shape=shape, gen=_view_bool_input),),
+            )
+            for n, (shape, fn) in _VIEW_BOOL_CONFIGS.items()
+        ],
+        golden_dtype="float32",
+    )
 
 
 def _to_copy_factory(variant: str) -> torch.nn.Module:
@@ -1051,7 +1334,17 @@ def _unsqueeze_suite() -> WebGPUTestSuite:
 
 @register_op_test("slice")
 def _slice_suite() -> WebGPUTestSuite:
-    return _fn_config_suite(SliceModule, _SLICE_CONFIGS)
+    suite = _fn_config_suite(SliceModule, _SLICE_CONFIGS)
+    # Output past the 65535 x 64 1D dispatch limit -> 2D-folded grid.
+    suite.cases.append(
+        Case(
+            name="grid_limit",
+            construct={"fn": lambda x: x[:, :1]},
+            inputs=((1, 2, 2100, 2100),),
+            heavy=True,
+        )
+    )
+    return suite
 
 
 @register_op_test("permute")
@@ -1075,6 +1368,15 @@ def _cat_suite() -> WebGPUTestSuite:
         cases=[
             Case(name=n, construct={"dim": dim}, inputs=tuple(shapes))
             for n, (shapes, dim) in _CAT_CONFIGS.items()
+        ]
+        + [
+            # Per-input dispatch past the 65535 x 64 1D limit -> 2D-folded grid.
+            Case(
+                name="grid_limit",
+                construct={"dim": 1},
+                inputs=((1, 1, 2100, 2100), (1, 1, 2100, 2100)),
+                heavy=True,
+            )
         ],
         golden_dtype="float32",  # concatenation copies values; fp64 bit-identical
     )
@@ -1100,6 +1402,14 @@ def _expand_copy_suite() -> WebGPUTestSuite:
     cases = [
         Case(name=name, construct={"shape": out_shape}, inputs=(in_shape,))
         for name, (in_shape, out_shape) in _EXPAND_COPY_CONFIGS.items()
+    ]
+    cases += [
+        Case(
+            name=name,
+            construct={"shape": out_shape, "as_float": dtype == torch.int32},
+            inputs=(InputSpec(shape=in_shape, gen=_expand_typed_input(dtype)),),
+        )
+        for name, (dtype, in_shape, out_shape) in _EXPAND_COPY_TYPED_CONFIGS.items()
     ]
     cases.append(
         Case(
@@ -1153,6 +1463,28 @@ from executorch.backends.webgpu.test.ops.test_layer_norm import (
     _ramp as _ln_ramp,
     make_layer_norm,
 )
+from executorch.backends.webgpu.test.ops.test_lfm3_layers import (
+    AddNormLinearModule,
+    AttentionPrepModule,
+    PREP_HEAD_DIM,
+    RmsNormAddModule,
+    RmsNormAddNormModule,
+    ShortConvModule,
+    SigmoidGateModule,
+    SwaMaskModule,
+)
+from executorch.backends.webgpu.test.ops.test_lfm3_sample import (
+    const_gen,
+    EosDoneModule,
+    hist_gen,
+    HIST_W,
+    HistPushModule,
+    int_gen,
+    logits_gen,
+    samp,
+    SampleModule,
+    StepFlagsModule,
+)
 
 
 @register_op_test("layer_norm")
@@ -1192,6 +1524,55 @@ def _layer_norm_suite() -> WebGPUTestSuite:
                 construct={"normalized_shape": 1024},
                 inputs=(InputSpec(shape=(1, 8, 1024), gen=_ln_ramp),),
             ),
+            # Built at 128 rows, run at 125.
+            Case(
+                name="dynamic_rows_128_to_125",
+                construct={"normalized_shape": 512},
+                export_inputs=(InputSpec(shape=(1, 128, 512), gen=_ln_ramp),),
+                inputs=(InputSpec(shape=(1, 125, 512), gen=_ln_ramp),),
+                dynamic_shapes=({1: torch.export.Dim("ln_rows", min=1, max=128)},),
+            ),
+        ],
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+def _where_cond(shape):
+    return (torch.arange(torch.Size(shape).numel()).reshape(shape) % 2) == 0
+
+
+def _where_a(shape):
+    return torch.linspace(-1.0, 1.0, torch.Size(shape).numel()).reshape(shape)
+
+
+def _where_b(shape):
+    return torch.linspace(1.0, -1.0, torch.Size(shape).numel()).reshape(shape)
+
+
+def _where_golden(_module, inputs):
+    return _where_fp64_golden(*inputs)
+
+
+@register_op_test("where")
+def _where_suite() -> WebGPUTestSuite:
+    def case(name, shape):
+        return Case(
+            name=name,
+            construct={},
+            inputs=(
+                InputSpec(shape=shape, gen=_where_cond),
+                InputSpec(shape=shape, gen=_where_a),
+                InputSpec(shape=shape, gen=_where_b),
+            ),
+            golden_fn=_where_golden,
+        )
+
+    return WebGPUTestSuite(
+        module_factory=WhereModule,
+        cases=[
+            case("equal", (4, 8)),
+            case("large_2d_dispatch", (16, 576, 576)),
         ],
         atol=1e-4,
         rtol=1e-3,
@@ -1206,8 +1587,10 @@ from executorch.backends.webgpu.test.ops.test_linear_fp32 import (
 
 @register_op_test("linear_fp32")
 def _linear_fp32_suite() -> WebGPUTestSuite:
-    # fp32 linear (BART + DaViT projections); bias + no-bias, and shapes whose
-    # M*N exceeds the 65535 1D ceiling to exercise the 2D-dispatch spill.
+    # fp32 linear (BART, DaViT, and vision-encoder projections); bias +
+    # no-bias, rank-2/3/4 inputs, and shapes whose M*N exceeds the 65535 1D
+    # ceiling to exercise the 2D-dispatch spill.
+    dynamic_batch = torch.export.Dim("linear_rank4_batch", min=1, max=2)
     return WebGPUTestSuite(
         module_factory=make_linear,
         cases=[
@@ -1225,6 +1608,23 @@ def _linear_fp32_suite() -> WebGPUTestSuite:
                 name="rank3",
                 construct={"in_features": 768, "out_features": 768},
                 inputs=(InputSpec(shape=(1, 16, 768), gen=_lin_ramp),),
+            ),
+            Case(
+                name="rank4_bias",
+                construct={"in_features": 64, "out_features": 96},
+                inputs=(InputSpec(shape=(2, 3, 4, 64), gen=_lin_ramp),),
+            ),
+            Case(
+                name="rank4_no_bias",
+                construct={"in_features": 64, "out_features": 96, "bias": False},
+                inputs=(InputSpec(shape=(2, 3, 4, 64), gen=_lin_ramp),),
+            ),
+            Case(
+                name="dynamic_rank4_batch_2_to_1",
+                construct={"in_features": 64, "out_features": 96},
+                export_inputs=(InputSpec(shape=(2, 3, 4, 64), gen=_lin_ramp),),
+                inputs=(InputSpec(shape=(1, 3, 4, 64), gen=_lin_ramp),),
+                dynamic_shapes=({0: dynamic_batch},),
             ),
             Case(
                 name="tall_m",
@@ -1254,9 +1654,17 @@ from executorch.backends.webgpu.test.ops.test_conv2d import _chw_ramp, make_conv
 def _conv2d_suite() -> WebGPUTestSuite:
     # DaViT patch-embed / downsample convs + conv_transpose2d (same registration,
     # folded by the `transposed` arg). NCHW fp32. Routing coverage (all vs the
-    # same fp64 golden): patch_embed/conv3x3_pad1/strided are groups==1 → im2col
-    # tiled GEMM; grouped_vec4 (groups=2, icpg=4) → direct vec4 kernel; depthwise
-    # (groups=8, icpg=1) → direct scalar; transpose2x → conv_transpose2d.
+    # same fp64 golden): groups==1 multi-tap convs with enough output for the
+    # shared-memory kernel to fill the GPU → conv2d_shmem: conv3x3_ic12 (partial
+    # last input-channel chunk, two output-channel tiles),
+    # conv3x3_oc12/conv3x3_oc6/conv5x5_oc3 (every channel tile height),
+    # conv3x3_s2 (stride); all with ragged tile edges.
+    # Smaller ones (conv3x3_pad1, strided, conv3x3_c128) and patch_embed
+    # (footprint too big for shared memory) and conv1x1 → im2col tiled GEMM;
+    # grouped_vec4 (groups=2, icpg=4) → direct vec4 kernel; depthwise (groups=8,
+    # icpg=1) → direct scalar; transpose2x_tiled/transpose3x (stride == kernel)
+    # → conv_transpose2d_gemm; transpose2x (too small for the GEMM) and
+    # transpose_overlap → conv_transpose2d gather.
     # No batched (B>1) case: check_conv_node in backends/vulkan/op_registry.py
     # refuses to delegate a 4-D convolution whose batch is not 1, so the export
     # would fall back to CPU and test nothing. Add one back once it is accepted.
@@ -1283,6 +1691,47 @@ def _conv2d_suite() -> WebGPUTestSuite:
                     "padding": 1,
                 },
                 inputs=(InputSpec(shape=(1, 3, 16, 16), gen=_chw_ramp),),
+            ),
+            Case(
+                name="conv3x3_ic12",
+                construct={"in_ch": 12, "out_ch": 40, "kernel": 3, "padding": 1},
+                inputs=(InputSpec(shape=(1, 12, 66, 118), gen=_chw_ramp),),
+            ),
+            Case(
+                name="conv3x3_oc12",
+                construct={"in_ch": 8, "out_ch": 12, "kernel": 3, "padding": 1},
+                inputs=(InputSpec(shape=(1, 8, 122, 130), gen=_chw_ramp),),
+            ),
+            Case(
+                name="conv3x3_oc6",
+                construct={"in_ch": 4, "out_ch": 6, "kernel": 3, "padding": 1},
+                inputs=(InputSpec(shape=(1, 4, 130, 260), gen=_chw_ramp),),
+            ),
+            Case(
+                name="conv5x5_oc3",
+                construct={"in_ch": 4, "out_ch": 3, "kernel": 5, "padding": 2},
+                inputs=(InputSpec(shape=(1, 4, 258, 260), gen=_chw_ramp),),
+            ),
+            Case(
+                name="conv3x3_s2",
+                construct={
+                    "in_ch": 4,
+                    "out_ch": 24,
+                    "kernel": 3,
+                    "stride": 2,
+                    "padding": 1,
+                },
+                inputs=(InputSpec(shape=(1, 4, 132, 236), gen=_chw_ramp),),
+            ),
+            Case(
+                name="conv3x3_c128",
+                construct={"in_ch": 128, "out_ch": 128, "kernel": 3, "padding": 1},
+                inputs=(InputSpec(shape=(1, 128, 28, 28), gen=_chw_ramp),),
+            ),
+            Case(
+                name="conv1x1",
+                construct={"in_ch": 16, "out_ch": 8, "kernel": 1},
+                inputs=(InputSpec(shape=(1, 16, 7, 9), gen=_chw_ramp),),
             ),
             Case(
                 name="depthwise",
@@ -1316,6 +1765,54 @@ def _conv2d_suite() -> WebGPUTestSuite:
                     "transposed": True,
                 },
                 inputs=(InputSpec(shape=(1, 4, 4, 4), gen=_chw_ramp),),
+            ),
+            Case(
+                name="transpose2x_tiled",
+                construct={
+                    "in_ch": 40,
+                    "out_ch": 12,
+                    "kernel": 2,
+                    "stride": 2,
+                    "transposed": True,
+                },
+                inputs=(InputSpec(shape=(1, 40, 63, 67), gen=_chw_ramp),),
+            ),
+            Case(
+                name="transpose3x",
+                construct={
+                    "in_ch": 16,
+                    "out_ch": 5,
+                    "kernel": 3,
+                    "stride": 3,
+                    "transposed": True,
+                },
+                inputs=(InputSpec(shape=(1, 16, 61, 71), gen=_chw_ramp),),
+            ),
+            # Large enough for the GEMM, but needs more tiles than one dispatch
+            # dimension allows -> gather.
+            Case(
+                name="transpose2x_grid_limit",
+                construct={
+                    "in_ch": 16,
+                    "out_ch": 2,
+                    "kernel": 2,
+                    "stride": 2,
+                    "transposed": True,
+                },
+                inputs=(InputSpec(shape=(1, 16, 2048, 1024), gen=_chw_ramp),),
+                heavy=True,
+            ),
+            Case(
+                name="transpose_overlap",
+                construct={
+                    "in_ch": 4,
+                    "out_ch": 4,
+                    "kernel": 3,
+                    "stride": 2,
+                    "padding": 1,
+                    "transposed": True,
+                },
+                inputs=(InputSpec(shape=(1, 4, 5, 5), gen=_chw_ramp),),
             ),
         ],
         atol=1e-4,
@@ -1787,6 +2284,40 @@ for _g1_op, (_g1_fn, _g1_gen) in UNARY_G1.items():
     register_op_test(_g1_op)(_unary_g1_factory(_g1_fn, _g1_gen))
 
 
+def _trig_large_factory(torch_fn):
+    # sin / cos far outside [-pi, pi]: rotary-embedding angles up to ~1025 rad,
+    # a +-1100 ramp, and +-inf / NaN.
+    def _suite() -> WebGPUTestSuite:
+        return WebGPUTestSuite(
+            module_factory=lambda: UnaryModule(torch_fn),
+            cases=[
+                Case(
+                    name="rope_angles",
+                    inputs=(InputSpec(shape=(1026, 12), gen=rope_angles),),
+                ),
+                Case(
+                    name="ramp",
+                    inputs=(
+                        InputSpec(shape=(8, 1000), gen=_unary_lin(-1100.0, 1100.0)),
+                    ),
+                ),
+                Case(
+                    name="extreme_values",
+                    inputs=(InputSpec(shape=(4, 10), gen=extreme_values),),
+                    equal_nan=True,
+                ),
+            ],
+            atol=2e-5,
+            rtol=1e-4,
+        )
+
+    return _suite
+
+
+for _trig_op, _trig_fn in TRIG_LARGE.items():
+    register_op_test(_trig_op)(_trig_large_factory(_trig_fn))
+
+
 @register_op_test("clamp")
 def _clamp_suite() -> WebGPUTestSuite:
     # min_none exercises the None -> -inf substitution in clamp_impl.
@@ -2196,4 +2727,436 @@ def _argmin_suite() -> WebGPUTestSuite:
             Case(name="tie", inputs=(InputSpec(shape=(3, 6), gen=argmin_tie_gen),)),
         ],
         golden_dtype="float32",
+    )
+
+
+@register_op_test("arange")
+def _arange_suite() -> WebGPUTestSuite:
+    # Numeric coverage for aten.arange.start_step. The int32 case pins the i32
+    # shader variant; the no-dtype case traces as int64 and exercises the
+    # downcast path that models actually hit.
+    return WebGPUTestSuite(
+        module_factory=ArangeModule,
+        cases=[
+            Case(
+                name="float",
+                construct={"start": 0.0, "end": 16.0, "step": 1.0},
+                inputs=((16,),),
+            ),
+            Case(
+                name="float_step",
+                construct={"start": 3.0, "end": 35.0, "step": 2.0},
+                inputs=((16,),),
+            ),
+            Case(
+                name="int32",
+                construct={"start": 0, "end": 16, "step": 1, "dtype": torch.int32},
+                inputs=((16,),),
+            ),
+            Case(
+                name="int_default",
+                construct={"start": 0, "end": 16, "step": 1},
+                inputs=((16,),),
+            ),
+            # Fractional scalars with an integer dtype follow torch, which casts
+            # start/step before iterating rather than casting each value.
+            Case(
+                name="int_fractional",
+                construct={
+                    "start": 0.5,
+                    "end": 10.0,
+                    "step": 1.5,
+                    "dtype": torch.int32,
+                },
+                inputs=((7,),),
+            ),
+            Case(
+                name="int_fractional_negative",
+                construct={
+                    "start": -2.7,
+                    "end": 3.0,
+                    "step": 1.9,
+                    "dtype": torch.int32,
+                },
+                inputs=((4,),),
+            ),
+        ],
+    )
+
+
+@register_op_test("elu")
+def _elu_suite() -> WebGPUTestSuite:
+    def construct(cfg):
+        alpha, scale, input_scale = cfg
+        return {"alpha": alpha, "scale": scale, "input_scale": input_scale}
+
+    return WebGPUTestSuite(
+        module_factory=EluModule,
+        cases=[
+            Case(
+                name=name,
+                construct=construct(cfg),
+                inputs=(InputSpec(shape=(4, 257), gen=signed_ramp),),
+            )
+            for name, cfg in ELU_CONFIGS.items()
+        ]
+        + [
+            Case(
+                name="rank4_randn",
+                construct=construct(ELU_CONFIGS["alpha_half"]),
+                inputs=((S1, S2, S2, M2),),
+            ),
+            # A parameter input reaches the kernel through a prepack node.
+            Case(
+                name="param_input",
+                construct={"param_shape": (4, 257)},
+                inputs=((4, 257),),
+            ),
+            Case(
+                name="extreme_values",
+                construct=construct(ELU_CONFIGS["alpha_scaled"]),
+                inputs=(InputSpec(shape=(4, 10), gen=extreme_values),),
+                equal_nan=True,
+            ),
+        ],
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+
+@register_op_test("silu")
+def _silu_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=SiluModule,
+        cases=[
+            Case(name="mat", inputs=((M1, M2),)),
+            Case(name="rank3", inputs=((S1, M1, M2),)),
+            Case(name="range", inputs=(InputSpec(shape=(4, 257), gen=signed_ramp),)),
+            Case(
+                name="param_input",
+                construct={"param_shape": (4, 257)},
+                inputs=((4, 257),),
+            ),
+            Case(
+                name="extreme_values",
+                inputs=(InputSpec(shape=(4, 10), gen=extreme_values),),
+                equal_nan=True,
+            ),
+        ],
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+
+@register_op_test("erf")
+def _erf_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=ErfModule,
+        cases=[
+            Case(name="wide", inputs=(InputSpec(shape=(4, 257), gen=wide_ramp),)),
+            # atol=0: near 0 only a relative-accurate kernel passes.
+            Case(
+                name="small_relative",
+                inputs=(InputSpec(shape=(2, 300), gen=signed_small),),
+                atol=0.0,
+            ),
+            Case(name="rank4_randn", inputs=((S1, S2, S2, M2),)),
+            Case(
+                name="param_input",
+                construct={"param_shape": (4, 257)},
+                inputs=((4, 257),),
+            ),
+            Case(
+                name="extreme_values",
+                inputs=(InputSpec(shape=(4, 10), gen=extreme_values),),
+                equal_nan=True,
+            ),
+        ],
+        atol=1e-6,
+        rtol=1e-5,
+    )
+
+
+@register_op_test("erf_gelu")
+def _erf_gelu_suite() -> WebGPUTestSuite:
+    # The hand-written exact GELU of HF ESM-2 / BERT: div, erf, add, mul, mul.
+    return WebGPUTestSuite(
+        module_factory=ErfGeluModule,
+        cases=[
+            Case(name="range", inputs=(InputSpec(shape=(3, 480), gen=wide_ramp),)),
+            Case(name="randn", inputs=((1, 37, 480),)),
+        ],
+        atol=1e-5,
+        rtol=1e-4,
+    )
+
+
+@register_op_test("conv_transpose1d")
+def _conv_transpose1d_suite() -> WebGPUTestSuite:
+    # 3-D transposed aten.convolution, run on the transposed 2-D kernels (H = 1).
+    # The clamp cases keep the convolution on CPU and check the model still runs.
+    configs = {**CONV_TRANSPOSE1D_CONFIGS, **CONV_TRANSPOSE1D_CLAMP_CONFIGS}
+    return WebGPUTestSuite(
+        module_factory=ConvTranspose1dModule,
+        cases=[
+            Case(name=name, construct=kwargs, inputs=(shape,))
+            for name, (kwargs, shape) in configs.items()
+        ],
+        atol=1e-4,
+        rtol=1e-3,
+    )
+
+
+def _sample_case(name, vocab, sampling, hist_ids=(), seed=0, peak=10.0):
+    return Case(
+        name=name,
+        inputs=(
+            InputSpec(shape=(1, 1, vocab), gen=logits_gen(seed=seed, peak=peak)),
+            InputSpec(shape=(1, HIST_W), gen=hist_gen(list(hist_ids))),
+            InputSpec(shape=(8,), gen=const_gen(sampling)),
+        ),
+    )
+
+
+@register_op_test("lfm3.sample")
+def _lfm3_sample_suite() -> WebGPUTestSuite:
+    # Greedy and top-k/top-p draws (u picks the draw) against the CPU reference,
+    # with and without a repetition penalty on the dominant id; 70000 ids span
+    # more than one 1024-id chunk per workgroup row.
+    return WebGPUTestSuite(
+        module_factory=SampleModule,
+        cases=[
+            _sample_case("greedy", 1000, samp(0.0)),
+            _sample_case("greedy_penalty", 1000, samp(0.0, penalty=4.0), [5, 7]),
+            _sample_case("greedy_large_vocab", 70000, samp(0.0), seed=1),
+            _sample_case("topk_u05", 1000, samp(0.7, u=0.05), peak=None),
+            _sample_case("topk_u50", 1000, samp(0.7, u=0.5), seed=2, peak=None),
+            _sample_case(
+                "topk_u95", 1000, samp(1.3, top_p=0.95, u=0.95), seed=3, peak=None
+            ),
+            _sample_case(
+                "topk_penalty",
+                70000,
+                samp(1.0, penalty=1.3, u=0.3),
+                [5, 9, 11],
+                seed=4,
+                peak=4.5,
+            ),
+        ],
+        golden_dtype="float32",
+    )
+
+
+@register_op_test("lfm3.step_flags")
+def _lfm3_step_flags_suite() -> WebGPUTestSuite:
+    def case(name, pos, done, reset):
+        return Case(
+            name=name,
+            inputs=(
+                InputSpec(shape=(1,), gen=int_gen([pos])),
+                InputSpec(shape=(1,), gen=const_gen([done])),
+                InputSpec(shape=(8,), gen=const_gen(samp(0.0, reset=reset))),
+            ),
+        )
+
+    return WebGPUTestSuite(
+        module_factory=StepFlagsModule,
+        cases=[
+            case("first", 0, 0.0, 0.0),
+            case("later_done", 9, 1.0, 0.0),
+            case("reset", 9, 1.0, 1.0),
+        ],
+        golden_dtype="float32",
+    )
+
+
+@register_op_test("lfm3.hist_push")
+def _lfm3_hist_push_suite() -> WebGPUTestSuite:
+    def case(name, tokens, flags):
+        return Case(
+            name=name,
+            inputs=(
+                InputSpec(shape=(1, HIST_W), gen=hist_gen(list(range(40)))),
+                InputSpec(shape=(1, len(tokens)), gen=int_gen(tokens)),
+                InputSpec(shape=(4,), gen=const_gen(flags)),
+            ),
+        )
+
+    return WebGPUTestSuite(
+        module_factory=HistPushModule,
+        cases=[
+            case("keep", [101, 102, 103], [1.0, 0.0, 0.0, 0.0]),
+            case("reset", [7], [0.0, 0.0, 0.0, 0.0]),
+            case("frozen", [9, 9], [1.0, 1.0, 0.0, 0.0]),
+        ],
+        golden_dtype="float32",
+    )
+
+
+@register_op_test("lfm3.eos_done")
+def _lfm3_eos_done_suite() -> WebGPUTestSuite:
+    def case(name, token, frozen):
+        return Case(
+            name=name,
+            inputs=(
+                InputSpec(shape=(1, 1), gen=int_gen([token])),
+                InputSpec(shape=(4,), gen=const_gen([1.0, frozen, 0.0, 0.0])),
+                InputSpec(shape=(4,), gen=const_gen([2.0, 7.0, -1.0, -1.0])),
+            ),
+        )
+
+    return WebGPUTestSuite(
+        module_factory=EosDoneModule,
+        cases=[case("eos", 7, 0.0), case("other", 3, 0.0), case("frozen", 3, 1.0)],
+        golden_dtype="float32",
+    )
+
+
+_SC_H = 64
+_SC_K = 3
+
+
+def _short_conv_case(variant, tokens, flags=None, name=None):
+    inputs = [(1, tokens, 3 * _SC_H), (1, _SC_H, _SC_K - 1)]
+    if flags is not None:
+        inputs.append(InputSpec(shape=flags[0], gen=const_gen(flags[1])))
+    return Case(
+        name=name or f"{variant}_t{tokens}",
+        construct={"variant": variant, "channels": _SC_H, "kernel": _SC_K},
+        inputs=tuple(inputs),
+    )
+
+
+@register_op_test("lfm3.short_conv")
+def _lfm3_short_conv_suite() -> WebGPUTestSuite:
+    # Decode (T == 1) and prefill (T > 1) shapes; keep = 0 resets the state.
+    flags_keep = ((4,), [1.0, 0.0, 0.0, 0.0])
+    flags_reset = ((4,), [0.0, 0.0, 0.0, 0.0])
+    flags_frozen = ((4,), [1.0, 1.0, 0.0, 0.0])
+    return WebGPUTestSuite(
+        module_factory=ShortConvModule,
+        cases=[
+            _short_conv_case("conv", 1),
+            _short_conv_case("conv", 7),
+            _short_conv_case("conv2", 1, ((), [1.0]), "conv2_keep_scalar"),
+            _short_conv_case("conv2", 7, flags_reset, "conv2_reset"),
+            _short_conv_case("state", 1),
+            _short_conv_case("state", 7),
+            _short_conv_case("state2", 1, flags_keep, "state2_keep"),
+            _short_conv_case("state2", 7, ((), [0.0]), "state2_reset_scalar"),
+            _short_conv_case("state3", 1, flags_keep, "state3_keep"),
+            _short_conv_case("state3", 1, flags_frozen, "state3_frozen"),
+        ],
+    )
+
+
+@register_op_test("lfm3.rms_norm_add")
+def _lfm3_rms_norm_add_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=RmsNormAddModule,
+        cases=[
+            Case(name="t1", inputs=((1, 1, 64), (1, 1, 64))),
+            Case(name="t7", inputs=((1, 7, 64), (1, 7, 64))),
+            Case(
+                name="wide",
+                construct={"width": 2048},
+                inputs=((1, 3, 2048), (1, 3, 2048)),
+            ),
+        ],
+    )
+
+
+@register_op_test("lfm3.sigmoid_gate")
+def _lfm3_sigmoid_gate_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=SigmoidGateModule,
+        cases=[
+            Case(name="t1", inputs=((1, 1, 8, 64), (1, 1, 8))),
+            Case(name="t5", inputs=((1, 5, 8, 64), (1, 5, 8))),
+        ],
+    )
+
+
+@register_op_test("lfm3.swa_mask")
+def _lfm3_swa_mask_suite() -> WebGPUTestSuite:
+    return WebGPUTestSuite(
+        module_factory=SwaMaskModule,
+        cases=[
+            Case(
+                name="prefill",
+                construct={"window": 4, "max_len": 16},
+                inputs=(InputSpec(shape=(6,), gen=int_gen(list(range(6)))),),
+            ),
+            Case(
+                name="decode",
+                construct={"window": 4, "max_len": 16},
+                inputs=(InputSpec(shape=(1,), gen=int_gen([11])),),
+            ),
+        ],
+        golden_dtype="float32",
+    )
+
+
+@register_op_test("fusion.rms_norm_add_norm")
+def _fusion_rms_norm_add_norm_suite() -> WebGPUTestSuite:
+    # lfm3.rms_norm_add + rms_norm of its result, fused into one dispatch with
+    # two outputs (the residual sum and its norm).
+    return WebGPUTestSuite(
+        module_factory=RmsNormAddNormModule,
+        cases=[
+            Case(name="t1", inputs=((1, 1, 64), (1, 1, 64))),
+            Case(name="t9", inputs=((1, 9, 64), (1, 9, 64))),
+            Case(
+                name="wide",
+                construct={"width": 2048},
+                inputs=((1, 2, 2048), (1, 2, 2048)),
+            ),
+        ],
+    )
+
+
+def _prep_case(name, tokens, n_q=4, n_kv=2):
+    width = (n_q + 2 * n_kv) * PREP_HEAD_DIM + n_q
+    return Case(
+        name=name,
+        construct={"n_q": n_q, "n_kv": n_kv},
+        inputs=(
+            (1, tokens, width),
+            (tokens, PREP_HEAD_DIM),
+            (tokens, PREP_HEAD_DIM),
+        ),
+    )
+
+
+@register_op_test("fusion.qk_norm_rope_split")
+def _fusion_qk_norm_rope_split_suite() -> WebGPUTestSuite:
+    # split(q|k|v|gate) + q/k rms_norm + HF rope, fused into one dispatch.
+    return WebGPUTestSuite(
+        module_factory=AttentionPrepModule,
+        cases=[_prep_case("t2", 2), _prep_case("t6", 6, n_q=8, n_kv=2)],
+    )
+
+
+@register_op_test("fusion.normgemv")
+def _fusion_normgemv_suite() -> WebGPUTestSuite:
+    # Add-norm folded into the next decode GEMV (plain and gate/up + SwiGLU);
+    # the 3-token cases keep the separate add-norm dispatch.
+    def case(name, tokens, swiglu):
+        return Case(
+            name=name,
+            construct={"swiglu": swiglu},
+            inputs=((1, tokens, 256), (1, tokens, 256)),
+        )
+
+    return WebGPUTestSuite(
+        module_factory=AddNormLinearModule,
+        cases=[
+            case("linear_t1", 1, False),
+            case("linear_t3", 3, False),
+            case("swiglu_t1", 1, True),
+            case("swiglu_t3", 3, True),
+        ],
+        golden_dtype="float32",
+        atol=2e-3,
+        rtol=2e-3,
     )

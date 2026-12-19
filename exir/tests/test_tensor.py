@@ -24,6 +24,7 @@ from executorch.exir.tensor import (
     scalar_type_enum,
     stride_from_dim_order,
     TensorSpec,
+    without_zero_strides,
 )
 
 
@@ -297,6 +298,27 @@ class TestTensor(unittest.TestCase):
         dim_order = dim_order_from_stride((1, u0))
         self.assertEqual((1, 0), dim_order)
 
+        # u0 < 1 should be False via divisibility (u0 % 1 == 0)
+        dim_order = dim_order_from_stride((u0, 1))
+        self.assertEqual((0, 1), dim_order)
+
+        # 2 * u0 < u0 should be False via divisibility ((2*u0) % u0 == 0)
+        dim_order = dim_order_from_stride((2 * u0, u0))
+        self.assertEqual((0, 1), dim_order)
+
+        # (3 * u0, 3, 1): 3 * u0 < 3 should be False
+        # via divisibility ((3*u0) % 3 == 0)
+        dim_order = dim_order_from_stride((3 * u0, 3, 1))
+        self.assertEqual((0, 1, 2), dim_order)
+
+        # Two unbacked factors: u0 * u1 is a multiple of u1, and u1 of 1
+        dim_order = dim_order_from_stride((u0 * u1, u1, 1))
+        self.assertEqual((0, 1, 2), dim_order)
+
+        # Permuted: mixes the new False answers with the old True ones
+        dim_order = dim_order_from_stride((u0, 2 * u0, 1))
+        self.assertEqual((1, 0, 2), dim_order)
+
         # u0 < 2 * u0 should be True via divisibility ((2*u0) % u0 == 0) and
         # provable inequality (u0 != 0 after torch._check).
         dim_order = dim_order_from_stride((u0, 2 * u0))
@@ -320,6 +342,113 @@ class TestTensor(unittest.TestCase):
         # via torch._check.
         with self.assertRaises(RuntimeError):
             dim_order_from_stride((u0, 0, 1))
+
+    def test_tensor_spec_unbacked_size(self) -> None:
+        # TensorSpec builds contiguous strides from the shape and sorts them.
+        # An unbacked size used to crash that sort.
+        from torch.fx.experimental.symbolic_shapes import (
+            ShapeEnv,
+            statically_known_true,
+        )
+
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint()
+        u1 = shape_env.create_unbacked_symint()
+        torch._check(u0 >= 0)
+        torch._check(u1 >= 0)
+
+        spec = TensorSpec(torch.float32, torch.Size([3, u0]))
+        self.assertEqual((0, 1), spec.dim_order)
+        # Strides use Max(1, u0) like core PyTorch, so u0 != 0 is not recorded.
+        self.assertTrue(statically_known_true(spec.stride[0] == torch.sym_max(u0, 1)))
+        self.assertFalse(statically_known_true(u0 != 0))
+
+        spec = TensorSpec(torch.float32, torch.Size([2, u0, 3]))
+        self.assertEqual((0, 1, 2), spec.dim_order)
+
+        # Two unbacked sizes: Max(1, u0) * Max(1, u1) vs Max(1, u1) needs divisibility.
+        spec = TensorSpec(torch.float32, torch.Size([2, u0, u1]))
+        self.assertEqual((0, 1, 2), spec.dim_order)
+
+    def test_dim_order_from_stride_with_sizes(self) -> None:
+        dim_order = dim_order_from_stride((490, 1, 10, 1), (1, 1, 49, 10))
+        self.assertEqual((0, 2, 3, 1), dim_order)
+        self.assertEqual(
+            [490, 1, 10, 1],
+            stride_from_dim_order([1, 1, 49, 10], [0, 2, 3, 1]),
+        )
+
+        self.assertEqual(
+            (0, 1, 2, 3),
+            dim_order_from_stride((490, 490, 10, 1), (1, 1, 49, 10)),
+        )
+
+        self.assertEqual(
+            (0, 1, 2, 3), dim_order_from_stride((1, 1, 1, 1), (2, 1, 1, 1))
+        )
+
+        self.assertEqual(
+            (0, 2, 3, 4, 1),
+            dim_order_from_stride((120, 1, 30, 6, 1), (1, 1, 4, 5, 6)),
+        )
+
+        self.assertEqual(
+            (3, 1, 2, 0),
+            dim_order_from_stride((1, 20, 5, 60), (2, 3, 4, 5)),
+        )
+
+        self.assertEqual((0, 2, 1, 3), dim_order_from_stride((490, 1, 10, 1)))
+
+        t = torch.empty(1, 1, 49, 10).to(memory_format=torch.channels_last)
+        spec = TensorSpec.from_tensor(t)
+        self.assertEqual((0, 2, 3, 1), spec.dim_order)
+
+    def test_dim_order_from_stride_preserves_supported_orders(self) -> None:
+        for sizes, strides in (
+            ((2, 1, 3, 1), (3, 1, 1, 1)),
+            ((2, 1, 3, 1, 1), (3, 1, 1, 1, 1)),
+            ((2, 3, 4, 5), (60, 1, 15, 3)),
+            ((2, 3, 4, 5, 6), (360, 1, 90, 18, 3)),
+        ):
+            with self.subTest(sizes=sizes):
+                self.assertEqual(
+                    dim_order_from_stride(strides),
+                    dim_order_from_stride(strides, sizes),
+                )
+
+    def test_dim_order_from_stride_with_symbolic_sizes(self) -> None:
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        height = shape_env.create_unbacked_symint()
+        torch._check_is_size(height)
+        torch._check(height >= 2)
+        self.assertEqual(
+            (0, 2, 3, 1),
+            dim_order_from_stride((10 * height, 1, 10, 1), (2, 1, height, 10)),
+        )
+        self.assertEqual(
+            (0, 2, 1, 3),
+            dim_order_from_stride((490, 1, 10, 1), (2, 1, height, 10)),
+        )
+        self.assertEqual(shape_env.guards, [])
+
+    def test_without_zero_strides(self) -> None:
+        dense = torch.arange(4.0)
+        self.assertIs(without_zero_strides(dense), dense)
+
+        for tensor, stride in [
+            (torch.tensor(2.0).expand(1), (1,)),
+            (torch.zeros(3).expand(0, 3), (3, 1)),
+            (
+                torch.randn(1, 3, 4, 4).as_strided((1, 3, 4, 4), (0, 1, 12, 3)),
+                (48, 1, 12, 3),
+            ),
+        ]:
+            self.assertIn(0, tensor.stride())
+            copy = without_zero_strides(tensor)
+            self.assertEqual(copy.stride(), stride)
+            self.assertTrue(torch.equal(copy, tensor))
 
     def test_strides_from_dim_order(self) -> None:
         sizes = []

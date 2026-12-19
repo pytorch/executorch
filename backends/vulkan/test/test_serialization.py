@@ -6,7 +6,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-import ctypes
 import random
 import unittest
 from types import SimpleNamespace
@@ -33,6 +32,14 @@ from executorch.backends.vulkan.serialization.vulkan_graph_serialize import (
     flatbuffer_to_vk_graph,
     serialize_vulkan_graph,
     VulkanDelegateHeader,
+)
+from torch.export.graph_signature import (
+    ExportGraphSignature,
+    InputKind,
+    InputSpec,
+    OutputKind,
+    OutputSpec,
+    TensorArgument,
 )
 
 
@@ -168,6 +175,224 @@ class TestSerialization(unittest.TestCase):
                     [builder.node_to_value_ids[mutation]],
                 )
 
+    def test_mutation_aliasing_user_output_gets_one_slot(self) -> None:
+        # A mutated buffer returned through a view: once the view is removed
+        # the mutation and the user output are the same node. With aliasing on
+        # the mutation is applied in place and only the user output takes a
+        # slot; without it the mutation still needs a slot to carry the new
+        # value back.
+        for prepack in (False, True):
+            for with_specs in (False, True):
+                program, _, mutation, _ = self._build_mutation_program(
+                    prepack, shared_user_output=True
+                )
+                if with_specs:
+                    program.graph_signature.output_specs = [
+                        SimpleNamespace(kind=OutputKind.BUFFER_MUTATION),
+                        SimpleNamespace(kind=OutputKind.USER_OUTPUT),
+                    ]
+                for alias, expected_slots in ((True, 1), (False, 2)):
+                    with self.subTest(
+                        prepack=prepack,
+                        output_specs=with_specs,
+                        alias_buffer_mutations=alias,
+                    ):
+                        builder = graph_builder_module.VkGraphBuilder(
+                            program,
+                            graph_builder_module.DelegateMappingBuilder(
+                                generated_identifiers=True
+                            ),
+                            alias_buffer_mutations=alias,
+                        )
+                        graph = builder.build_graph()
+                        self.assertEqual(
+                            graph.output_ids,
+                            [builder.node_to_value_ids[mutation]] * expected_slots,
+                        )
+
+    def test_in_place_buffer_mutation_keeps_its_placeholder(self) -> None:
+        # An in-place mutation (e.g. llama.update_cache) leaves the buffer
+        # placeholder itself as the mutation output; with aliasing on, the
+        # placeholder must still get its own value instead of aliasing itself.
+        for prepack in (False, True):
+            with self.subTest(prepack=prepack):
+                graph = torch.fx.Graph()
+                state = graph.placeholder("state")
+                user_input = graph.placeholder("user_input")
+                for node, value in (
+                    (state, torch.zeros(4)),
+                    (user_input, torch.ones(4)),
+                ):
+                    node.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(
+                        value
+                    )
+                state_value = state
+                if prepack:
+                    state_value = graph.call_function(
+                        graph_builder_module.exir_ops.edge.et_vk.prepack.default,
+                        (state,),
+                    )
+                    state_value.meta["spec"] = (
+                        graph_builder_module.TensorSpec.from_tensor(torch.zeros(4))
+                    )
+                user_output = graph.call_function(
+                    torch.ops.aten.add.Tensor, (state_value, user_input)
+                )
+                user_output.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(
+                    torch.ones(4)
+                )
+                graph.output((state, user_output))
+                program = SimpleNamespace(
+                    constants={},
+                    graph_module=torch.fx.GraphModule({}, graph),
+                    graph_signature=SimpleNamespace(
+                        buffers_to_mutate={state.name: "state"},
+                        inputs_to_buffers={state.name: "state"},
+                        inputs_to_lifted_tensor_constants={},
+                        inputs_to_parameters={},
+                        non_persistent_buffers=set(),
+                        user_outputs=(user_output.name,),
+                    ),
+                    state_dict={"state": torch.zeros(4)},
+                )
+                builder = graph_builder_module.VkGraphBuilder(
+                    program,
+                    graph_builder_module.DelegateMappingBuilder(
+                        generated_identifiers=True
+                    ),
+                    alias_buffer_mutations=True,
+                )
+                vk_graph = builder.build_graph()
+                self.assertIn(state, builder.node_to_value_ids)
+                self.assertEqual(
+                    vk_graph.output_ids, [builder.node_to_value_ids[user_output]]
+                )
+
+    def test_alias_buffer_mutations_in_place_mutation(self) -> None:
+        # After auto_functionalized is removed, an in-place op such as
+        # llama.update_cache mutates the buffer directly and the buffer
+        # placeholder itself is the mutation output. It must be serialized as
+        # its own value, and the mutation takes no output slot.
+        for prepack in (False, True):
+            with self.subTest(prepack=prepack):
+                graph = torch.fx.Graph()
+                state = graph.placeholder("state")
+                user_input = graph.placeholder("user_input")
+                for node in (state, user_input):
+                    node.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(
+                        torch.zeros(4)
+                    )
+                state_value = state
+                if prepack:
+                    state_value = graph.call_function(
+                        graph_builder_module.exir_ops.edge.et_vk.prepack.default,
+                        (state,),
+                    )
+                    state_value.meta["spec"] = (
+                        graph_builder_module.TensorSpec.from_tensor(torch.zeros(4))
+                    )
+                update = graph.call_function(
+                    torch.ops.aten.add_.Tensor, (state_value, user_input)
+                )
+                update.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(
+                    torch.zeros(4)
+                )
+                user_output = graph.call_function(
+                    torch.ops.aten.mul.Tensor, (state_value, 2.0)
+                )
+                user_output.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(
+                    torch.zeros(4)
+                )
+                graph.output((state, user_output))
+
+                program = SimpleNamespace(
+                    constants={},
+                    graph_module=torch.fx.GraphModule({}, graph),
+                    graph_signature=ExportGraphSignature(
+                        input_specs=[
+                            InputSpec(
+                                kind=InputKind.BUFFER,
+                                arg=TensorArgument(name=state.name),
+                                target="state",
+                                persistent=True,
+                            ),
+                            InputSpec(
+                                kind=InputKind.USER_INPUT,
+                                arg=TensorArgument(name=user_input.name),
+                                target=None,
+                            ),
+                        ],
+                        output_specs=[
+                            OutputSpec(
+                                kind=OutputKind.BUFFER_MUTATION,
+                                arg=TensorArgument(name=state.name),
+                                target="state",
+                            ),
+                            OutputSpec(
+                                kind=OutputKind.USER_OUTPUT,
+                                arg=TensorArgument(name=user_output.name),
+                                target=None,
+                            ),
+                        ],
+                    ),
+                    state_dict={"state": torch.zeros(4)},
+                )
+                builder = graph_builder_module.VkGraphBuilder(
+                    program,
+                    graph_builder_module.DelegateMappingBuilder(
+                        generated_identifiers=True
+                    ),
+                    alias_buffer_mutations=True,
+                )
+
+                vk_graph = builder.build_graph()
+
+                self.assertIn(state, builder.node_to_value_ids)
+                self.assertEqual(
+                    vk_graph.input_ids,
+                    [builder.node_to_value_ids[user_input]],
+                )
+                self.assertEqual(
+                    vk_graph.output_ids,
+                    [builder.node_to_value_ids[user_output]],
+                )
+
+    def test_duplicate_user_outputs_get_two_slots(self) -> None:
+        # `Node.all_input_nodes` de-duplicates, so a graph returning the same
+        # value twice must still serialize one output id per output, or the
+        # runtime's argument count check fails.
+        graph = torch.fx.Graph()
+        user_input = graph.placeholder("user_input")
+        user_input.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(
+            torch.ones(4)
+        )
+        output = graph.call_function(torch.ops.aten.mul.Tensor, (user_input, 2.0))
+        output.meta["spec"] = graph_builder_module.TensorSpec.from_tensor(torch.ones(4))
+        graph.output((output, output))
+
+        program = SimpleNamespace(
+            constants={},
+            graph_module=torch.fx.GraphModule({}, graph),
+            graph_signature=SimpleNamespace(
+                buffers_to_mutate={},
+                inputs_to_buffers={},
+                inputs_to_lifted_tensor_constants={},
+                inputs_to_parameters={},
+                non_persistent_buffers=set(),
+                user_outputs=(output.name, output.name),
+            ),
+            state_dict={},
+        )
+        builder = graph_builder_module.VkGraphBuilder(
+            program,
+            graph_builder_module.DelegateMappingBuilder(generated_identifiers=True),
+        )
+        vk_graph = builder.build_graph()
+        self.assertEqual(
+            vk_graph.output_ids,
+            [builder.node_to_value_ids[output]] * 2,
+        )
+
     def _generate_random_const_tensors(self, num_tensors: int) -> List[torch.Tensor]:
         """
         Helper function to generate `num_tensor` buffers of random sizes and random contents,
@@ -195,6 +420,8 @@ class TestSerialization(unittest.TestCase):
             shaders=[],
         )
         const_tensors = self._generate_random_const_tensors(5)
+        const_tensors.append(torch.randn(3, 4, 4)[1])
+        const_tensors.append(torch.randn(3, 4, 4)[1].t())
 
         serialized_binary = serialize_vulkan_graph(vk_graph, const_tensors, [])
 
@@ -233,14 +460,7 @@ class TestSerialization(unittest.TestCase):
 
             constant_data_bytes = constant_data_payload[offset : offset + length]
 
-            array_type = ctypes.c_char * tensor.untyped_storage().nbytes()
-            array = ctypes.cast(
-                tensor.untyped_storage().data_ptr(),
-                ctypes.POINTER(array_type),
-            ).contents
-
-            tensor_bytes = bytes(array)
-            self.assertEqual(constant_data_bytes, tensor_bytes)
+            self.assertEqual(constant_data_bytes, tensor.numpy().tobytes())
 
     def test_serialize_deserialize_vkgraph(self) -> None:
         in_vk_graph = VkGraph(
@@ -299,6 +519,14 @@ class TestSerialization(unittest.TestCase):
                 VkValue(value=Double(double_val=1.5)),
             ]
         )
+
+    def test_serialize_deserialize_signed_zero(self) -> None:
+        values = [
+            VkValue(Double(-0.0)),
+            VkValue(Double(0.0)),
+            VkValue(DoubleList([-0.0, 0.0])),
+        ]
+        self.assertEqual(repr(self._round_trip(values).values), repr(values))
 
     def test_serialize_deserialize_non_finite_floats_in_list(self) -> None:
         # json only emits a float as a chunk of its own inside an object; in a

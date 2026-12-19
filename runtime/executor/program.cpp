@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -8,6 +9,7 @@
 
 #include <executorch/runtime/executor/program.h>
 
+#include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 
@@ -85,32 +87,69 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
         /*offset=*/0,
         ExtendedHeader::kNumHeadBytes,
         DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+    // Asked after the first read, since some loaders learn their size on it.
+    // A loader that cannot report its size still loads a program whose header
+    // does not need it.
+    const Result<size_t> data_size = loader->size();
     if (!header.ok()) {
+      if (data_size.ok() && data_size.get() < ExtendedHeader::kNumHeadBytes) {
+        ET_LOG(
+            Error,
+            "Program data is %zu bytes, shorter than the %zu bytes read for its header",
+            data_size.get(),
+            ExtendedHeader::kNumHeadBytes);
+        return Error::InvalidProgram;
+      }
       return header.error();
     }
     Result<ExtendedHeader> eh =
         ExtendedHeader::Parse(header->data(), header->size());
     if (eh.ok()) {
+      // Compared before program_size narrows it on 32-bit platforms.
+      ET_CHECK_OR_RETURN_ERROR(
+          !data_size.ok() || eh->program_size <= data_size.get(),
+          InvalidProgram,
+          "Program size %" PRIu64
+          " from the header is larger than the %zu bytes of data",
+          eh->program_size,
+          data_size.get());
+#if SIZE_MAX < UINT64_MAX
+      // Narrowed to size_t below. Only program_size is compared with the data
+      // size above, and only when the loader reports it.
+      ET_CHECK_OR_RETURN_ERROR(
+          eh->program_size <= SIZE_MAX && eh->segment_base_offset <= SIZE_MAX &&
+              eh->segment_data_size <= SIZE_MAX,
+          InvalidProgram,
+          "Header program_size %" PRIu64 ", segment_base_offset %" PRIu64
+          " or segment_data_size %" PRIu64 " does not fit in size_t",
+          eh->program_size,
+          eh->segment_base_offset,
+          eh->segment_data_size);
+#endif
       // The header has the program size.
       program_size = eh->program_size;
       segment_base_offset = eh->segment_base_offset;
       segment_data_size = eh->segment_data_size;
 
-      // segment_data_size was added in ET 1.0 release. For BC, only check the
-      // expected file size when there are no segments or when segment_data_size
-      // is positive (0-value may indicate no segments)
-      if ((segment_data_size == 0 && segment_base_offset == 0) ||
-          segment_data_size > 0) {
+      // Headers written before segment_data_size existed read it as 0, so the
+      // end of the segments is only checked when it is set. Without segments,
+      // the program size check above covers the data when the loader reports
+      // its size.
+      if (segment_base_offset != 0 && segment_data_size > 0) {
         ET_CHECK_OR_RETURN_ERROR(
             segment_base_offset <= SIZE_MAX - segment_data_size,
             InvalidProgram,
             "segment_base_offset %zu + segment_data_size %zu overflows",
             segment_base_offset,
             segment_data_size);
-        size_t expected = segment_base_offset == 0
-            ? program_size
-            : segment_base_offset + segment_data_size;
-        size_t actual = loader->size().get();
+        size_t expected = segment_base_offset + segment_data_size;
+        if (!data_size.ok()) {
+          ET_LOG(
+              Error,
+              "Checking the end of the segments needs the data size, which the loader cannot report");
+          return data_size.error();
+        }
+        size_t actual = data_size.get();
         ET_CHECK_OR_RETURN_ERROR(
             expected <= actual,
             InvalidProgram,
@@ -121,11 +160,13 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
     } else if (eh.error() == Error::NotFound) {
       // No header; the program consumes the whole file, and there are no
       // segments.
-      auto result = loader->size();
-      if (!result.ok()) {
-        return result.error();
+      if (!data_size.ok()) {
+        ET_LOG(
+            Error,
+            "A program without a header needs the data size, which the loader cannot report");
+        return data_size.error();
       }
-      program_size = result.get();
+      program_size = data_size.get();
     } else {
       ET_LOG(Error, "Extended header may be corrupt");
       return eh.error();
@@ -218,7 +259,7 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
             root_offset <=
                 program_data->size() - sizeof(flatbuffers::soffset_t),
         InvalidProgram,
-        "Root table offset %u is invalid for program size %zu",
+        "Root table offset %" PRIu32 " is invalid for program size %zu",
         root_offset,
         program_data->size());
   }
@@ -235,8 +276,9 @@ Result<executorch_flatbuffer::ExecutionPlan*> get_execution_plan(
   ET_CHECK_OR_RETURN_ERROR(
       flatbuffer_program->version() <= kMaxSupportedSchemaVersion,
       InvalidProgram,
-      "Program schema version %u is newer than the highest this runtime "
-      "supports (%u). Export the model with an older ExecuTorch, or update "
+      "Program schema version %" PRIu32
+      " is newer than the highest this runtime supports (%" PRIu32
+      "). Export the model with an older ExecuTorch, or update "
       "the runtime.",
       flatbuffer_program->version(),
       kMaxSupportedSchemaVersion);
@@ -445,13 +487,20 @@ Result<const void*> Program::get_constant_buffer_data(
   // Constant data is either in a separate segment (constant_segment_data) and
   // loaded during Program::load, or stored inside the flatbuffer data
   // (constant_buffer).
-  if (constant_segment_data_.data() != nullptr) {
-    const auto* constant_segment = internal_program->constant_segment();
-    size_t num_elems = constant_segment == nullptr
-        ? 0
-        : (constant_segment->offsets() == nullptr
-               ? 0
-               : constant_segment->offsets()->size());
+  //
+  // Decide which one by what the program declares, not by whether the loaded
+  // segment has a non-null pointer. A constant segment holding only
+  // zero-length tensors is itself zero bytes, and loading it yields a null
+  // pointer even though the program does use the segment path. Testing the
+  // pointer sends those programs down the deprecated constant_buffer path,
+  // which fails outright when it is compiled out.
+  const auto* constant_segment = internal_program->constant_segment();
+  const bool uses_constant_segment = constant_segment != nullptr &&
+      constant_segment->offsets() != nullptr &&
+      constant_segment->offsets()->size() > 0;
+
+  if (uses_constant_segment) {
+    size_t num_elems = constant_segment->offsets()->size();
     ET_CHECK_OR_RETURN_ERROR(
         buffer_index < num_elems,
         InvalidArgument,
@@ -477,10 +526,15 @@ Result<const void*> Program::get_constant_buffer_data(
         nbytes,
         size);
 
-    // Offset is wrt the beginning of the constant segment.
-    return static_cast<const void*>(
-        static_cast<const unsigned char*>(constant_segment_data_.data()) +
-        offset);
+    // Offset is wrt the beginning of the constant segment. An empty segment
+    // has a null base; the bounds check above has already established that
+    // nbytes is 0 in that case, so there is nothing to point at.
+    const auto* base =
+        static_cast<const unsigned char*>(constant_segment_data_.data());
+    if (base == nullptr) {
+      return static_cast<const void*>(nullptr);
+    }
+    return static_cast<const void*>(base + offset);
   } else {
 #if ET_ENABLE_DEPRECATED_CONSTANT_BUFFER
     // Otherwise, the constant data is stored inside Program.constant_buffer.
@@ -622,12 +676,10 @@ Result<FreeableBuffer> Program::LoadSegment(
       static_cast<size_t>(absolute_offset), segment->size(), segment_info);
 }
 
-Error Program::load_mutable_subsegment_into(
+Result<Program::MutableSubsegment> Program::locate_mutable_subsegment(
     size_t mutable_data_segments_index,
     size_t offset_index,
-    size_t size,
-    void* buffer) const {
-  EXECUTORCH_SCOPE_PROF("Program::load_subsegment_into");
+    size_t size) const {
   // Check that the program has segments.
   if (loader_ == nullptr || segment_base_offset_ == 0) {
     ET_LOG(Error, "No segments in program");
@@ -732,7 +784,34 @@ Error Program::load_mutable_subsegment_into(
       "segment base+offset %zu + subsegment offset %zu overflows",
       base_plus_seg,
       offset);
-  return loader_->load_into(total_offset, size, info, buffer);
+  return MutableSubsegment{total_offset, info};
+}
+
+Error Program::load_mutable_subsegment_into(
+    size_t mutable_data_segments_index,
+    size_t offset_index,
+    size_t size,
+    void* buffer) const {
+  EXECUTORCH_SCOPE_PROF("Program::load_subsegment_into");
+  Result<MutableSubsegment> subsegment = locate_mutable_subsegment(
+      mutable_data_segments_index, offset_index, size);
+  if (!subsegment.ok()) {
+    return subsegment.error();
+  }
+  return loader_->load_into(subsegment->offset, size, subsegment->info, buffer);
+}
+
+Result<FreeableBuffer> Program::load_mutable_subsegment(
+    size_t mutable_data_segments_index,
+    size_t offset_index,
+    size_t size) const {
+  EXECUTORCH_SCOPE_PROF("Program::load_mutable_subsegment");
+  Result<MutableSubsegment> subsegment = locate_mutable_subsegment(
+      mutable_data_segments_index, offset_index, size);
+  if (!subsegment.ok()) {
+    return subsegment.error();
+  }
+  return loader_->load(subsegment->offset, size, subsegment->info);
 }
 
 } // namespace ET_RUNTIME_NAMESPACE

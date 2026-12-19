@@ -10,6 +10,8 @@
 
 #include <cctype>
 #include <filesystem>
+#include <fstream>
+#include <system_error>
 
 #include <cstring>
 #include <memory>
@@ -107,6 +109,15 @@ class ProgramTestFriend final {
       void* buffer) {
     return program->load_mutable_subsegment_into(
         mutable_data_segments_index, offset_index, size, buffer);
+  }
+
+  ET_NODISCARD static Result<FreeableBuffer> load_mutable_subsegment(
+      const Program* program,
+      size_t mutable_data_segments_index,
+      size_t offset_index,
+      size_t size) {
+    return program->load_mutable_subsegment(
+        mutable_data_segments_index, offset_index, size);
   }
 
   const static executorch_flatbuffer::Program* GetInternalProgram(
@@ -268,7 +279,111 @@ std::vector<uint8_t> CreateProgramWithVersion(uint32_t version) {
   return std::vector<uint8_t>(data, data + builder.GetSize());
 }
 
+// Builds a program whose constant segment exists but holds no bytes. A program
+// whose only constants are zero-length tensors looks exactly like this: the
+// offsets vector has a real entry per constant, while the segment itself is
+// empty.
+std::vector<uint8_t> CreateProgramWithEmptyConstantSegment() {
+  flatbuffers::FlatBufferBuilder builder(1024);
+
+  auto plan_name = builder.CreateString("forward");
+  auto empty_values = builder.CreateVector(
+      std::vector<flatbuffers::Offset<executorch_flatbuffer::EValue>>{});
+  auto empty_inputs = builder.CreateVector(std::vector<int32_t>{});
+  auto empty_outputs = builder.CreateVector(std::vector<int32_t>{});
+  auto empty_chains = builder.CreateVector(
+      std::vector<flatbuffers::Offset<executorch_flatbuffer::Chain>>{});
+  auto empty_operators = builder.CreateVector(
+      std::vector<flatbuffers::Offset<executorch_flatbuffer::Operator>>{});
+  auto empty_delegates = builder.CreateVector(
+      std::vector<
+          flatbuffers::Offset<executorch_flatbuffer::BackendDelegate>>{});
+  auto buffer_sizes = builder.CreateVector(std::vector<int64_t>{0});
+
+  auto execution_plan = executorch_flatbuffer::CreateExecutionPlan(
+      builder,
+      plan_name,
+      /*container_meta_type=*/0,
+      empty_values,
+      empty_inputs,
+      empty_outputs,
+      empty_chains,
+      empty_operators,
+      empty_delegates,
+      buffer_sizes);
+  auto execution_plans = builder.CreateVector(
+      std::vector<flatbuffers::Offset<executorch_flatbuffer::ExecutionPlan>>{
+          execution_plan});
+
+  // Index 0 is the usual non-constant placeholder; index 1 is a zero-length
+  // constant, which occupies no bytes in the segment.
+  auto constant_segment = executorch_flatbuffer::CreateSubsegmentOffsets(
+      builder,
+      /*segment_index=*/0,
+      builder.CreateVector(std::vector<uint64_t>{0, 0}));
+  auto segments = builder.CreateVector(
+      std::vector<flatbuffers::Offset<executorch_flatbuffer::DataSegment>>{
+          executorch_flatbuffer::CreateDataSegment(
+              builder, /*offset=*/0, /*size=*/0)});
+
+  auto program = executorch_flatbuffer::CreateProgram(
+      builder,
+      Program::kMaxSupportedSchemaVersion,
+      execution_plans,
+      /*constant_buffer=*/0,
+      /*backend_delegate_data=*/0,
+      segments,
+      constant_segment);
+  builder.Finish(program, executorch_flatbuffer::ProgramIdentifier());
+
+  const uint8_t* data = builder.GetBufferPointer();
+  return std::vector<uint8_t>(data, data + builder.GetSize());
+}
+
 } // namespace
+
+// An empty constant segment loads to a null pointer, which must not be mistaken
+// for "this program uses the deprecated inline constant_buffer". Doing so fails
+// the load outright in builds that compile that path out.
+TEST_F(ProgramTest, EmptyConstantSegmentIsStillASegment) {
+  std::vector<uint8_t> data = CreateProgramWithEmptyConstantSegment();
+
+  // Must go through a loader that returns a null pointer for a zero-length
+  // read, which is what FileDataLoader does ("don't bother allocating for
+  // empty segments") and what makes the segment indistinguishable from an
+  // absent one. BufferDataLoader hands back a pointer into its own buffer and
+  // would hide this.
+  // std::filesystem::path, not std::string: path::value_type is wchar_t on
+  // Windows, so there is no implicit conversion to std::string there.
+  const std::filesystem::path path = std::filesystem::temp_directory_path() /
+      "et_empty_constant_segment_test.pte";
+  {
+    std::ofstream out(path, std::ios::binary);
+    ASSERT_TRUE(out.good());
+    out.write(reinterpret_cast<const char*>(data.data()), data.size());
+  }
+
+  // Declared before the loader so that it runs after the loader has closed the
+  // file: Windows refuses to delete a file that still has an open handle. The
+  // non-throwing overload keeps a failed cleanup from failing the test.
+  struct RemoveOnExit {
+    const std::filesystem::path& path;
+    ~RemoveOnExit() {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  } remove_on_exit{path};
+
+  Result<FileDataLoader> loader = FileDataLoader::from(path.string().c_str());
+  ASSERT_EQ(loader.error(), Error::Ok);
+  Result<Program> program = Program::load(&loader.get(), kDefaultVerification);
+  ASSERT_EQ(program.error(), Error::Ok);
+
+  // The zero-length constant at index 1 resolves, rather than being rejected.
+  Result<const void*> constant_data =
+      program->get_constant_buffer_data(/*buffer_idx=*/1, /*nbytes=*/0);
+  EXPECT_EQ(constant_data.error(), Error::Ok);
+}
 
 TEST_F(ProgramTest, SupportedSchemaVersionLoads) {
   std::vector<uint8_t> data =
@@ -508,6 +623,170 @@ TEST_F(ProgramTest, ShortDataHeader) {
   EXPECT_EQ(
       Program::check_header(header->data(), Program::kMinHeadBytes - 1),
       Program::HeaderStatus::ShortData);
+}
+
+TEST_F(ProgramTest, LoadShortDataIsInvalidProgram) {
+  const uint8_t data[8] = {};
+  BufferDataLoader loader(data, sizeof(data));
+  EXPECT_EQ(Program::load(&loader).error(), Error::InvalidProgram);
+}
+
+namespace {
+std::vector<uint8_t> read_program(FileDataLoader& loader) {
+  const size_t size = loader.size().get();
+  Result<FreeableBuffer> bytes = loader.load(
+      0, size, DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+  EXPECT_EQ(bytes.error(), Error::Ok);
+  const auto* begin = static_cast<const uint8_t*>(bytes->data());
+  return std::vector<uint8_t>(begin, begin + size);
+}
+
+// Reads the whole program and gives its header the 24-byte length of headers
+// written before segment_data_size existed, so that field reads as 0. A loader
+// of unknown size can still load such a program.
+std::vector<uint8_t> read_with_legacy_header(FileDataLoader& loader) {
+  std::vector<uint8_t> data = read_program(loader);
+  EXPECT_EQ(std::memcmp(data.data() + 8, "eh00", 4), 0);
+  const uint32_t legacy_header_length = 24;
+  std::memcpy(
+      data.data() + 12, &legacy_header_length, sizeof(legacy_header_length));
+  return data;
+}
+
+// Inserts a header that states the program size and no segments. The
+// serializer writes no header for a program without segments, so only a
+// hand-made file has this shape.
+std::vector<uint8_t> with_header_without_segments(
+    const std::vector<uint8_t>& program) {
+  EXPECT_NE(std::memcmp(program.data() + 8, "eh00", 4), 0);
+  constexpr uint32_t kHeaderSize = 32;
+  std::vector<uint8_t> data(program.size() + kHeaderSize);
+  std::memcpy(data.data(), program.data(), 8);
+  std::memcpy(
+      data.data() + 8 + kHeaderSize, program.data() + 8, program.size() - 8);
+  // The root offset counts from the start, so it moves with the header.
+  uint32_t root_offset;
+  std::memcpy(&root_offset, data.data(), sizeof(root_offset));
+  root_offset += kHeaderSize;
+  std::memcpy(data.data(), &root_offset, sizeof(root_offset));
+  const uint64_t fields[3] = {data.size(), 0, 0};
+  std::memcpy(data.data() + 8, "eh00", 4);
+  std::memcpy(data.data() + 12, &kHeaderSize, sizeof(kHeaderSize));
+  std::memcpy(data.data() + 16, fields, sizeof(fields));
+  return data;
+}
+
+class UnknownSizeLoader final : public DataLoader {
+ public:
+  UnknownSizeLoader(const void* data, size_t size) : loader_(data, size) {}
+  Result<FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const SegmentInfo& segment_info) const override {
+    return loader_.load(offset, size, segment_info);
+  }
+  Result<size_t> size() const override {
+    return Error::NotSupported;
+  }
+
+ private:
+  BufferDataLoader loader_;
+};
+
+// Reports a size of 0 until its first read, like a loader that learns the size
+// of its source when it opens it.
+class SizeAfterFirstReadLoader final : public DataLoader {
+ public:
+  explicit SizeAfterFirstReadLoader(const DataLoader& loader)
+      : loader_(loader) {}
+  Result<FreeableBuffer> load(
+      size_t offset,
+      size_t size,
+      const SegmentInfo& segment_info) const override {
+    Result<FreeableBuffer> buffer = loader_.load(offset, size, segment_info);
+    read_ = read_ || buffer.ok();
+    return buffer;
+  }
+  Result<size_t> size() const override {
+    if (!read_) {
+      return 0;
+    }
+    return loader_.size();
+  }
+
+ private:
+  const DataLoader& loader_;
+  mutable bool read_ = false;
+};
+} // namespace
+
+TEST_F(ProgramTest, LoadLegacyHeaderWithoutDataSize) {
+  std::vector<uint8_t> data = read_with_legacy_header(*multi_loader_);
+  UnknownSizeLoader loader(data.data(), data.size());
+  EXPECT_EQ(Program::load(&loader).error(), Error::Ok);
+}
+
+TEST_F(ProgramTest, LoadFromLoaderOfUnknownSizeReturnsItsError) {
+  // The header states segment_data_size, so checking it needs the data size.
+  std::vector<uint8_t> data = read_program(*multi_loader_);
+  UnknownSizeLoader loader(data.data(), data.size());
+  EXPECT_EQ(Program::load(&loader).error(), Error::NotSupported);
+}
+
+TEST_F(ProgramTest, LoadFromLoaderThatReportsItsSizeAfterItsFirstRead) {
+  // Both need the size: ModuleAdd has no header, and ModuleMultipleEntry has
+  // segments.
+  SizeAfterFirstReadLoader add_loader(*add_loader_);
+  EXPECT_EQ(Program::load(&add_loader).error(), Error::Ok);
+  SizeAfterFirstReadLoader multi_loader(*multi_loader_);
+  EXPECT_EQ(Program::load(&multi_loader).error(), Error::Ok);
+}
+
+TEST_F(ProgramTest, LoadHeaderWithoutSegmentsFromLoaderOfUnknownSize) {
+  std::vector<uint8_t> data =
+      with_header_without_segments(read_program(*add_loader_));
+  BufferDataLoader known_size_loader(data.data(), data.size());
+  ASSERT_EQ(Program::load(&known_size_loader).error(), Error::Ok);
+  // The header states the program size and there are no segments to check.
+  UnknownSizeLoader loader(data.data(), data.size());
+  EXPECT_EQ(Program::load(&loader).error(), Error::Ok);
+}
+
+#if SIZE_MAX < UINT64_MAX
+TEST_F(ProgramTest, LoadHeaderSizeThatDoesNotFitInSizeTIsInvalidProgram) {
+  const std::vector<uint8_t> program =
+      with_header_without_segments(read_program(*add_loader_));
+  // Offsets 16, 24 and 32 hold program_size, segment_base_offset and
+  // segment_data_size. Adding SIZE_MAX + 1 leaves each field unchanged once
+  // narrowed to size_t, and a loader of unknown size skips the comparison with
+  // the data size, so only the range check can reject it.
+  for (const size_t offset : {16, 24, 32}) {
+    std::vector<uint8_t> data = program;
+    uint64_t value;
+    std::memcpy(&value, data.data() + offset, sizeof(value));
+    value += uint64_t{SIZE_MAX} + 1;
+    std::memcpy(data.data() + offset, &value, sizeof(value));
+    UnknownSizeLoader loader(data.data(), data.size());
+    EXPECT_EQ(Program::load(&loader).error(), Error::InvalidProgram) << offset;
+  }
+}
+#endif
+
+TEST_F(ProgramTest, LoadProgramShorterThanItsHeaderSaysIsInvalidProgram) {
+  std::vector<uint8_t> data = read_with_legacy_header(*multi_loader_);
+  // Keep the header, but less than the program size it states.
+  BufferDataLoader loader(data.data(), Program::kMinHeadBytes + 16);
+  EXPECT_EQ(Program::load(&loader).error(), Error::InvalidProgram);
+}
+
+TEST_F(ProgramTest, LoadProgramSizeLargerThanTheDataIsInvalidProgram) {
+  std::vector<uint8_t> data = read_program(*multi_loader_);
+  // The segments still end within the data, so only the program size check
+  // can catch this.
+  const uint64_t program_size = data.size() + 1;
+  std::memcpy(data.data() + 16, &program_size, sizeof(program_size));
+  BufferDataLoader loader(data.data(), data.size());
+  EXPECT_EQ(Program::load(&loader).error(), Error::InvalidProgram);
 }
 
 TEST_F(ProgramTest, IncompatibleHeader) {
@@ -755,6 +1034,13 @@ TEST_F(ProgramTest, LoadFromMutableSegment) {
   EXPECT_EQ(std::memcmp(buffer, buffer2, kWeightSize), 0)
       << "Loading the same segment twice should return identical data";
 
+  // Loading into a new buffer, as for device memory, returns the same data.
+  Result<FreeableBuffer> loaded = ProgramTestFriend::load_mutable_subsegment(
+      &program.get(), 0, 1, kWeightSize);
+  ASSERT_EQ(loaded.error(), Error::Ok);
+  ASSERT_EQ(loaded->size(), kWeightSize);
+  EXPECT_EQ(std::memcmp(loaded->data(), buffer, kWeightSize), 0);
+
   // Verify that the loaded data is non-trivial (not all zeros).
   bool has_nonzero = false;
   for (size_t i = 0; i < kWeightSize; ++i) {
@@ -815,6 +1101,16 @@ TEST_F(ProgramTest, LoadFromMutableSegment) {
   err = ProgramTestFriend::load_mutable_subsegment_into(
       &program.get(), 500, 1, 1, buffer);
   EXPECT_NE(err, Error::Ok);
+
+  // The new buffer variant checks the same bounds.
+  EXPECT_NE(
+      ProgramTestFriend::load_mutable_subsegment(&program.get(), 0, 1, 500)
+          .error(),
+      Error::Ok);
+  EXPECT_NE(
+      ProgramTestFriend::load_mutable_subsegment(&program.get(), 0, 500, 1)
+          .error(),
+      Error::Ok);
 }
 
 TEST_F(ProgramTest, LoadAndCheckPTESize) {
@@ -825,13 +1121,16 @@ TEST_F(ProgramTest, LoadAndCheckPTESize) {
   Result<Program> program = Program::load(&linear_loader.get());
   ASSERT_EQ(program.error(), Error::Ok);
 
-  // Create a truncated file.
+  // Cut the file 1 byte short, inside its segment data.
+  const size_t truncated_size = linear_loader->size().get() - 1;
   Result<FreeableBuffer> truncated_file = linear_loader->load(
-      0, 200, DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
+      0,
+      truncated_size,
+      DataLoader::SegmentInfo(DataLoader::SegmentInfo::Type::Program));
   ASSERT_EQ(truncated_file.error(), Error::Ok);
 
   BufferDataLoader truncated_loader =
-      BufferDataLoader(truncated_file->data(), 200);
+      BufferDataLoader(truncated_file->data(), truncated_size);
   Result<Program> truncated_program = Program::load(&truncated_loader);
   ASSERT_EQ(truncated_program.error(), Error::InvalidProgram);
 }

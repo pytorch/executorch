@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -9,6 +10,7 @@
 
 #include <executorch/extension/llm/runner/constants.h>
 #include <executorch/extension/llm/runner/text_decoder_runner.h>
+#include <executorch/extension/llm/runner/util.h>
 
 namespace executorch::extension::llm {
 
@@ -19,25 +21,41 @@ class ET_EXPERIMENTAL MultimodalDecoderRunner
       Module* module,
       IOManager* io_manager,
       std::string method_name = "forward",
-      std::unique_ptr<Sampler> sampler = nullptr)
+      std::unique_ptr<Sampler> sampler = nullptr,
+      bool use_model_token_dtype = false)
       : TextDecoderRunner(
             module,
             io_manager,
             std::move(method_name),
-            std::move(sampler)) {}
+            std::move(sampler),
+            /*stats=*/nullptr,
+            /*enable_dynamic_shape=*/true,
+            use_model_token_dtype) {}
+
+  inline executorch::runtime::Result<executorch::aten::ScalarType>
+  model_token_input_scalar_type() const override {
+    return get_model_token_input_scalar_type(kTokenEmbeddingMethod);
+  }
 
   /**
    * Step the LLM Decoder with the given tokens and start position.
    * @param tokens The tokens to the LLM.
    * @param start_pos The start position of the tokens.
    * @return The logits tensor.
+   * @note Calls must be serialized; borrowed INT32 positions are reused by
+   * the next step or decode call. Scalar and vector positions are supported.
    */
   inline executorch::runtime::Result<executorch::aten::Tensor> step(
       executorch::extension::TensorPtr& tokens,
       int64_t start_pos) override {
     // run token embedding
+    auto input_type =
+        get_first_input_scalar_type(module_, kTokenEmbeddingMethod);
+    ET_CHECK_OK_OR_RETURN_ERROR(input_type.error());
+    auto model_tokens = prepare_token_input(tokens, *input_type);
+    ET_CHECK_OK_OR_RETURN_ERROR(model_tokens.error());
     auto token_embedding_result =
-        module_->execute(kTokenEmbeddingMethod, tokens);
+        module_->execute(kTokenEmbeddingMethod, *model_tokens);
     if (!token_embedding_result.ok()) {
       return token_embedding_result.error();
     }
@@ -56,11 +74,23 @@ class ET_EXPERIMENTAL MultimodalDecoderRunner
   inline executorch::runtime::Result<executorch::aten::Tensor> decode(
       const runtime::EValue& embeddings,
       int64_t start_pos) {
-    auto start_pos_tensor = ::executorch::extension::from_blob(
-        &start_pos, {1}, executorch::aten::ScalarType::Long);
+    ET_CHECK_OR_RETURN_ERROR(
+        embeddings.isTensor() && embeddings.toTensor().dim() >= 2 &&
+            embeddings.toTensor().size(1) > 0,
+        InvalidArgument,
+        "Embeddings must be a tensor with a nonempty sequence dimension");
+    std::vector<int64_t> cache_positions;
+    auto start_pos_result = populate_start_pos_or_cache_position(
+        module_,
+        start_pos,
+        cache_positions,
+        embeddings.toTensor().size(1),
+        kTextModelMethod,
+        &cache_positions_int32_);
+    ET_CHECK_OK_OR_RETURN_ERROR(start_pos_result.error());
     // run text model
     auto outputs_result =
-        module_->execute(kTextModelMethod, {embeddings, start_pos_tensor});
+        module_->execute(kTextModelMethod, {embeddings, *start_pos_result});
     if (!outputs_result.ok()) {
       return outputs_result.error();
     }

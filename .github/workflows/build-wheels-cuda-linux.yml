@@ -12,6 +12,7 @@ on:
       - examples/**/*
       - extension/cuda/**/*
       - install_requirements.py
+      - torch_pin.py
       - install_utils.py
       - pyproject.toml
       - setup.py
@@ -49,7 +50,7 @@ jobs:
       with-cuda: enable
       with-cpu: disable
       with-rocm: disable
-      python-versions: '["3.10", "3.11", "3.12", "3.13", "3.14"]'
+      python-versions: '["3.11", "3.12", "3.13", "3.14", "3.15"]'
 
   # The generator emits every CUDA version it knows about. Publishing all of them would ship
   # wheels for combinations nothing can verify, so this keeps only the rows with a GPU to run
@@ -78,6 +79,20 @@ jobs:
             --matrix "${MATRIX_BLOB}" --limit-pr-builds "${LIMIT_PR}")"
           echo "${MATRIX_BLOB}"
           echo "matrix=${MATRIX_BLOB}" >> "${GITHUB_OUTPUT}"
+
+  save-build-matrix:
+    needs: filter-matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Save the build matrix
+        env:
+          MATRIX: ${{ needs.filter-matrix.outputs.matrix }}
+        run: printf '%s' "${MATRIX}" > build-matrix.json
+      - name: Upload the build matrix
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-matrix
+          path: build-matrix.json
 
   build:
     needs: filter-matrix

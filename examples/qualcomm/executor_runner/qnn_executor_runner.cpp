@@ -33,7 +33,9 @@
 #include <flatcc/flatcc_builder.h>
 #include <gflags/gflags.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -50,6 +52,10 @@ DEFINE_string(
 DEFINE_string(input_list_path, "input_list.txt", "Model input list path.");
 DEFINE_int32(iteration, 1, "Iterations of inference.");
 DEFINE_int32(warm_up, 0, "Pre-run before inference.");
+DEFINE_int32(
+    state_feedback_start,
+    -1,
+    "Feed outputs to matching input indices from this index onward. Requires iteration=1.");
 DEFINE_bool(
     shared_buffer,
     false,
@@ -137,6 +143,13 @@ DEFINE_int32(
     "This is a runtime option and will override the core selection set during AOT. "
     "Refer to QnnExecuTorchLpaiBackendOptions under qc_compiler_spec.fbs for more info.");
 DEFINE_int32(
+    lpai_priority,
+    0,
+    "LPAI client priority of this process, as a Qnn_Priority_t value: "
+    "0 low, 100 normal, 150 normal high, 200 high. "
+    "This is a runtime option and only takes effect when passed explicitly; "
+    "when unset, LPAI uses its default, low (0).");
+DEFINE_int32(
     profile_level,
     0,
     "Profile level between 0-2. "
@@ -206,12 +219,59 @@ class CustomMemory {
   std::vector<char> input_data_;
 };
 
+void feed_back_state(
+    Method& method,
+    std::vector<std::unique_ptr<CustomMemory>>& inputs,
+    size_t start) {
+  ET_CHECK_MSG(
+      method.inputs_size() == method.outputs_size(),
+      "State feedback requires matching input/output counts");
+  ET_CHECK_MSG(
+      start < method.inputs_size(), "State feedback index out of range");
+  ET_CHECK_MSG(
+      inputs.size() == method.inputs_size(),
+      "State feedback needs one buffer per input");
+  for (size_t i = start, end = method.inputs_size(); i < end; ++i) {
+    const auto meta = method.method_meta().input_tensor_meta(i);
+    const auto& output = method.get_output(i).toTensor();
+    ET_CHECK_MSG(
+        meta.ok() && meta->nbytes() == output.nbytes() &&
+            meta->scalar_type() == output.scalar_type() &&
+            meta->sizes().size() == output.dim() &&
+            std::equal(
+                meta->sizes().begin(),
+                meta->sizes().end(),
+                output.sizes().begin()) &&
+            std::equal(
+                meta->dim_order().begin(),
+                meta->dim_order().end(),
+                output.dim_order().begin()),
+        "State feedback tensor mismatch at index %zu",
+        i);
+    // Copy every output before rebinding inputs that may share planned memory.
+    std::memcpy(inputs[i]->GetPtr(), output.const_data_ptr(), output.nbytes());
+  }
+  for (size_t i = start, end = method.inputs_size(); i < end; ++i) {
+    const auto meta = method.method_meta().input_tensor_meta(i).get();
+    TensorImpl impl(
+        meta.scalar_type(),
+        meta.sizes().size(),
+        const_cast<TensorImpl::SizesType*>(meta.sizes().data()),
+        inputs[i]->GetPtr(),
+        const_cast<TensorImpl::DimOrderType*>(meta.dim_order().data()));
+    ET_CHECK(method.set_input(Tensor(&impl), i) == Error::Ok);
+  }
+}
+
 int main(int argc, char** argv) {
   executorch::runtime::runtime_init();
   QnnExecuTorchBackendRegister(
       reinterpret_cast<void*>(executorch::runtime::register_backend));
 
   gflags::ParseCommandLineFlags(&argc, &argv, true);
+  ET_CHECK_MSG(
+      FLAGS_state_feedback_start < 0 || FLAGS_iteration == 1,
+      "State feedback requires --iteration=1");
   if (argc != 1) {
     std::string msg = "Extra commandline args:";
     for (int i = 1 /* skip argv[0] (program name) */; i < argc; i++) {
@@ -222,7 +282,7 @@ int main(int argc, char** argv) {
   }
 
   // Set runtime options
-  executorch::runtime::BackendOptions<9> backend_options;
+  executorch::runtime::BackendOptions<10> backend_options;
   if (!gflags::GetCommandLineFlagInfoOrDie("log_level").is_default) {
     ET_LOG(Info, "Setting runtime log level: %d", FLAGS_log_level);
     ET_CHECK_MSG(
@@ -299,6 +359,14 @@ int main(int argc, char** argv) {
             Error::Ok,
         "Failed to set backend options: %s",
         QNN_RUNTIME_LPAI_CORE_SELECTION);
+  }
+  if (!gflags::GetCommandLineFlagInfoOrDie("lpai_priority").is_default) {
+    ET_LOG(Info, "Setting runtime LPAI priority: %d", FLAGS_lpai_priority);
+    ET_CHECK_MSG(
+        backend_options.set_option(
+            QNN_RUNTIME_LPAI_PRIORITY, FLAGS_lpai_priority) == Error::Ok,
+        "Failed to set backend options: %s",
+        QNN_RUNTIME_LPAI_PRIORITY);
   }
   if (!gflags::GetCommandLineFlagInfoOrDie("heap_profiling_path").is_default) {
     ET_LOG(
@@ -553,6 +621,10 @@ int main(int argc, char** argv) {
       }
 
       for (int input_index = 0; input_index < num_inputs; ++input_index) {
+        if (FLAGS_state_feedback_start >= 0 && inference_index > 0 &&
+            input_index >= FLAGS_state_feedback_start) {
+          continue;
+        }
         MethodMeta method_meta = method->method_meta();
         Result<TensorInfo> tensor_meta =
             method_meta.input_tensor_meta(input_index);
@@ -596,8 +668,11 @@ int main(int argc, char** argv) {
 
       Error status = Error::Ok;
       // Warm up
-      ET_LOG(Info, "Perform %d inference for warming up", FLAGS_warm_up);
-      for (int i = 0; i < FLAGS_warm_up; ++i) {
+      const int warm_up = FLAGS_state_feedback_start < 0 || inference_index == 0
+          ? FLAGS_warm_up
+          : 0;
+      ET_LOG(Info, "Perform %d inference for warming up", warm_up);
+      for (int i = 0; i < warm_up; ++i) {
         status = method->execute();
       }
 
@@ -655,6 +730,10 @@ int main(int argc, char** argv) {
         std::ofstream fout(output_file_name.c_str(), std::ios::binary);
         fout.write(output_tensor.const_data_ptr<char>(), nbytes);
         fout.close();
+      }
+
+      if (FLAGS_state_feedback_start >= 0) {
+        feed_back_state(*method, in_custom_mem, FLAGS_state_feedback_start);
       }
 
       ++inference_index;

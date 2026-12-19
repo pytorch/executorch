@@ -1,3 +1,8 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "get_default_executorch_platforms", "is_xplat", "runtime", "struct_to_json")
 load("@fbsource//xplat/executorch/build:selects.bzl", "selects")
 load(
@@ -176,9 +181,11 @@ def et_operator_library(
         ops_schema_yaml_target = None,
         server_generated_yaml_target = None,
         **kwargs):
-    # Check if we should extract prim ops from the operator lists
-    # Note that selective build for prim ops doesnt support model or ops_schema_yaml_target or server_generated_yaml_target
-    # TODO: Add support for selective build for prim ops with model or ops_schema_yaml_target or server_generated_yaml_target
+    # An explicit ops list is split here, so that the prim ops go to
+    # gen_selected_prim_ops and the rest to gen_oplist. Every other source of a
+    # selection -- a model, a schema yaml, a server-generated yaml -- keeps its
+    # operators whole and reports them through the selected_operators.yaml
+    # below, which the prim ops genrule also reads.
     should_extract_prim_ops = (ops or ops_dict) and not (model or ops_schema_yaml_target or server_generated_yaml_target or include_all_operators)
 
     if should_extract_prim_ops:
@@ -234,9 +241,17 @@ def et_operator_library(
                 "--include_all_operators",
             )
 
+    # The explicit ops list is only one of the ways a selection arrives: a model,
+    # a schema yaml or a server-generated yaml names its operators in the
+    # selected_operators.yaml this genrule just wrote, and never in prim_ops.
+    # Read both, so that a selection carrying a prim op reports it whichever way
+    # it was expressed. The yaml names every selected operator, not only the
+    # primitive ones; register_prim_ops.cpp consults the primitive macros alone,
+    # and over-approximating here can never drop one.
     prim_ops_genrule_cmd = [
         "$(exe //executorch/codegen/tools:gen_selected_prim_ops)",
         "--prim_op_names=" + ",".join(prim_ops),
+        "--op_selection_yaml_path=${OUT}/" + selected_operator_yaml_filename,
         "--output_dir=${OUT}",
     ]
 
@@ -558,14 +573,13 @@ def get_optimized_lib_deps():
         "//executorch/kernels/optimized/cpu:add_sub_impl",
         "//executorch/kernels/optimized/cpu:binary_ops",
         "//executorch/kernels/optimized/cpu:fft_utils",
-        "//executorch/kernels/optimized/cpu:grid_sampler_2d_fp16_hw_impl",
         "//executorch/kernels/optimized/cpu:moments_utils",
         "//executorch/kernels/optimized:libblas",
         "//executorch/kernels/optimized:libutils",
         "//executorch/kernels/optimized:libvec",
         "//executorch/runtime/core/portable_type/c10/c10:aten_headers_for_executorch",
         "//executorch/runtime/kernel:kernel_includes",
-        "fbsource//third-party/cpuinfo:cpuinfo",
+        "//executorch/extension/threadpool:threadpool",
     ] + get_vec_deps()
 
 def build_portable_header_lib(name, oplist_header_name, feature = None, **kwargs):
@@ -592,7 +606,8 @@ def build_portable_lib(
         feature = None,
         expose_operator_symbols = False,
         visibility = ["PUBLIC"],
-        platforms = get_default_executorch_platforms()):
+        platforms = get_default_executorch_platforms(),
+        compiler_flags = []):
     """
     WARNING: Before using this, please consider using executorch_generated_lib instead. This
     function is only for special cases where you need to build a portable kernel library with
@@ -618,6 +633,7 @@ def build_portable_lib(
         feature: feature to use for the new portable kernel library.
         expose_operator_symbols: expose operator symbols to library users. This only works in xplat.
         visibility: visibility of the new portable kernel library.
+        compiler_flags: additional compiler flags passed to the portable kernel library.
     """
 
     if not portable_header_lib:
@@ -649,14 +665,15 @@ def build_portable_lib(
     # library, and it blocks users like unit tests to use kernel
     # implementation directly. So we enable this for xplat only.
     # GCC's C++ frontend rejects this C-only flag under -Werror.
-    compiler_flags = select({
+    lib_compiler_flags = select({
         "DEFAULT": ["-Wno-missing-prototypes"],
         "ovr_config//compiler:gcc": [],
     }) if not runtime.is_oss else ["-Wno-missing-prototypes"]
     if not expose_operator_symbols and is_xplat():
         # Removing '-fvisibility=hidden' exposes operator symbols.
         # This allows operators to be called outside of the kernel registry.
-        compiler_flags += ["-fvisibility=hidden"]
+        lib_compiler_flags += ["-fvisibility=hidden"]
+    lib_compiler_flags += compiler_flags
 
     # Build portable lib.
     runtime.cxx_library(
@@ -664,7 +681,7 @@ def build_portable_lib(
         srcs = portable_source_files,
         exported_preprocessor_flags = ["-DEXECUTORCH_SELECTIVE_BUILD_DTYPE"],
         deps = get_portable_lib_deps() + [":" + portable_header_lib],
-        compiler_flags = compiler_flags,
+        compiler_flags = lib_compiler_flags,
         # WARNING: using a deprecated API to avoid being built into a shared
         # library. In the case of dynamically loading so library we don't want
         # it to depend on other so libraries because that way we have to
@@ -678,7 +695,7 @@ def build_portable_lib(
         platforms = platforms,
     )
 
-def build_optimized_lib(name, oplist_header_name, portable_header_lib, feature = None, expose_operator_symbols = False, platforms = get_default_executorch_platforms()):
+def build_optimized_lib(name, oplist_header_name, portable_header_lib, feature = None, expose_operator_symbols = False, platforms = get_default_executorch_platforms(), compiler_flags = []):
     """Build optimized lib from source. We build from source so that the generated header file,
     selected_op_variants.h, can be used to selectively build the lib for different dtypes.
     """
@@ -700,21 +717,22 @@ def build_optimized_lib(name, oplist_header_name, portable_header_lib, feature =
     # implementation directly. So we enable this for xplat only.
     # Drop the Clang-only flags for GCC: its C++ frontend rejects
     # -Wno-missing-prototypes under -Werror.
-    compiler_flags = select({
+    lib_compiler_flags = select({
         "DEFAULT": ["-Wno-missing-prototypes", "-Wno-pass-failed", "-Wno-global-constructors", "-Wno-shadow"],
         "ovr_config//compiler:gcc": ["-Wno-pass-failed", "-Wno-shadow"],
     }) if not runtime.is_oss else ["-Wno-missing-prototypes", "-Wno-pass-failed", "-Wno-global-constructors", "-Wno-shadow"]
     if not expose_operator_symbols and is_xplat():
         # Removing '-fvisibility=hidden' exposes operator symbols.
         # This allows operators to be called outside of the kernel registry.
-        compiler_flags += ["-fvisibility=hidden"]
+        lib_compiler_flags += ["-fvisibility=hidden"]
+    lib_compiler_flags += compiler_flags
 
     # Build optimized lib.
     runtime.cxx_library(
         name = name,
         srcs = optimized_source_files,
         exported_preprocessor_flags = ["-DEXECUTORCH_SELECTIVE_BUILD_DTYPE"],
-        compiler_flags = compiler_flags,
+        compiler_flags = lib_compiler_flags,
         platforms = platforms,
         preprocessor_flags = get_vec_preprocessor_flags(),
         # sleef needs to be added as a direct dependency of the operator target when building for Android,
@@ -844,6 +862,7 @@ def executorch_generated_lib(
         fbcode_deps = [],
         platforms = get_default_executorch_platforms(),
         compiler_flags = [],
+        kernel_compiler_flags = [],
         kernel_deps = [],
         dtype_selective_build = False,
         feature = None,
@@ -904,6 +923,11 @@ def executorch_generated_lib(
             a nonempty C++ identifier other than the reserved name `all`.
             If omitted, manual registration keeps using
             `register_all_kernels`.
+        kernel_compiler_flags: Additional compiler flags forwarded to both the
+            portable and optimized kernel libraries rebuilt from source when
+            `dtype_selective_build = True` (e.g. `-Oz` or `-include` flags; not
+            applied to prebuilt `get_portable_lib_deps()` utility libraries).
+            Fails if set when `dtype_selective_build` is False.
         dtype_selective_build: In additional to operator selection, dtype selective build
             further selects the dtypes for each operator. Can be used with model or dict
             selective build APIs, where dtypes can be specified.
@@ -922,9 +946,13 @@ def executorch_generated_lib(
             applied to the compiled registration library (`<name>`) but NOT to
             the header-only library (`<name>_headers`), so that host-side
             consumers such as unit tests can still depend on the headers.
-        include_all_prim_ops: If true, include all prim ops in the generated library. This option
-            allows for selecting only some prim ops to reduce code size for extremely constrained
-            environments. For selecting only some prim ops, see examples in //executorch/examples/selective_build
+        include_all_prim_ops: If true, register every prim op. If false, register exactly
+            the prim ops the deps' selected operator sets name, which may be none of them,
+            to reduce code size for extremely constrained environments. A dep that reports
+            no selection at all is an error rather than a fallback to registering them all.
+            For selecting only some prim ops, dependencies must enumerate exact operator
+            overloads; include_all_overloads selections require the full registry instead.
+            See examples in //executorch/examples/selective_build
     """
     _compat_kwargs = {}
     if compatible_with != None:
@@ -941,6 +969,9 @@ def executorch_generated_lib(
             fail("""
             expose_operator_symbols is only available in dtype selective build mode.
             See: https://www.internalfb.com/wiki/PyTorch/Teams/Edge/PyTorch_Edge_Core_Team/Dtype_Selective_Build/""")
+
+    if kernel_compiler_flags != [] and not dtype_selective_build:
+        fail("kernel_compiler_flags is only available when dtype_selective_build is True.")
 
     if dtype_selective_build:
         if not expose_operator_symbols and not (is_xplat() or runtime.is_oss):
@@ -1056,7 +1087,7 @@ def executorch_generated_lib(
 
             # Build portable lib.
             portable_lib_name = name + "_portable_lib"
-            build_portable_lib(name = portable_lib_name, portable_header_lib = portable_header_lib, feature = feature, expose_operator_symbols = expose_operator_symbols, platforms = platforms)
+            build_portable_lib(name = portable_lib_name, portable_header_lib = portable_header_lib, feature = feature, expose_operator_symbols = expose_operator_symbols, platforms = platforms, compiler_flags = kernel_compiler_flags)
             kernel_deps.append(":{}".format(portable_lib_name))
 
         if "//executorch/kernels/optimized:optimized_operators" in kernel_deps:
@@ -1065,7 +1096,7 @@ def executorch_generated_lib(
 
             # Build optimized lib.
             optimized_lib_name = name + "_optimized_lib"
-            build_optimized_lib(optimized_lib_name, oplist_header_name, portable_header_lib, feature, expose_operator_symbols, platforms = platforms)
+            build_optimized_lib(optimized_lib_name, oplist_header_name, portable_header_lib, feature, expose_operator_symbols, platforms = platforms, compiler_flags = kernel_compiler_flags)
             kernel_deps.append(":{}".format(optimized_lib_name))
 
     # Exports headers that declare the function signatures of the C++ functions
@@ -1206,7 +1237,7 @@ def check_recursive_dependencies(
     runtime.genrule(
         name = name,
         macros_only = False,
-        cmd = 'mkdir -p $OUT;paths="$(query_targets allpaths({}, {}))"; echo "$paths" > $OUT/dep.txt; if [ -z "$paths" ]; then echo "Dependencies look good"; else echo {}. This will cause duplicate symbol errors when building with dtype selective build. The dependency path is: "$paths"; fail; fi'.format(parent, child, message),
+        cmd = 'mkdir -p $OUT;paths="$(query_targets allpaths({}, {}))"; echo "$paths" > $OUT/dep.txt; if [ -z "$paths" ]; then echo "Dependencies look good"; else echo {}. This will cause duplicate symbol errors when building with dtype selective build. The dependency path is: "$paths"; exit 1; fi'.format(parent, child, message),
         define_static_target = False,
         # The path is saved to $OUT/dep.txt and can be accessed via genrule_name[result].
         outs = {"result": ["dep.txt"]},

@@ -6,12 +6,12 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <executorch/kernels/portable/cpu/util/elementwise_util.h>
 #include <executorch/kernels/test/FunctionHeaderWrapper.h> // Declares the operator
 #include <executorch/kernels/test/TestUtil.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
+#include <executorch/runtime/core/exec_aten/util/scalar_type_util.h>
 #include <gtest/gtest.h>
 #include <limits>
 
@@ -53,6 +53,24 @@ class OpBucketizeScalarTest : public OperatorTest {
 #define RUN_TEST(ctype, dtype) test_bucketize_types<ScalarType::dtype>();
     ET_FORALL_REALHBF16_TYPES(RUN_TEST)
 #undef RUN_TEST
+  }
+
+  template <ScalarType BOUND_DTYPE>
+  void test_bucketize_nan_input() {
+    TensorFactory<ScalarType::Long> tf_out;
+    TensorFactory<BOUND_DTYPE> tf_bound;
+
+    Scalar value = std::numeric_limits<float>::quiet_NaN();
+    Tensor boundaries = tf_bound.make({4}, {1, 3, 5, 7});
+    Tensor expected = tf_out.make({}, {4});
+    for (const bool right : {false, true}) {
+      Tensor out = tf_out.zeros({});
+
+      Tensor ret = op_bucketize_out(value, boundaries, false, right, out);
+
+      EXPECT_TENSOR_EQ(ret, expected);
+      EXPECT_TENSOR_EQ(out, expected);
+    }
   }
 };
 
@@ -103,6 +121,12 @@ TEST_F(OpBucketizeScalarTest, ScalarInfInput) {
 
 TEST_F(OpBucketizeScalarTest, ScalarBoundaryTypes) {
   test_bucketize_bound_types();
+}
+
+TEST_F(OpBucketizeScalarTest, ScalarNanInput){
+#define RUN_TEST(ctype, dtype) test_bucketize_nan_input<ScalarType::dtype>();
+    ET_FORALL_REALHBF16_TYPES(RUN_TEST)
+#undef RUN_TEST
 }
 
 TEST_F(OpBucketizeScalarTest, ScalarOut1DFails) {
@@ -198,6 +222,64 @@ class OpBucketizeTest : public OperatorTest {
 #define RUN_TEST(ctype, dtype) test_bucketize_bound_types<ScalarType::dtype>();
     ET_FORALL_REALHBF16_TYPES(RUN_TEST)
 #undef RUN_TEST
+  }
+
+  template <
+      ScalarType IN_DTYPE,
+      ScalarType BOUND_DTYPE,
+      ScalarType OUT_DTYPE = ScalarType::Long>
+  void test_bucketize_nan_input() {
+    TensorFactory<OUT_DTYPE> tf_out;
+    TensorFactory<IN_DTYPE> tf_in;
+    TensorFactory<BOUND_DTYPE> tf_bound;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    for (const bool right : {false, true}) {
+      Tensor values = tf_in.make({2}, {nan, 2});
+      Tensor boundaries = tf_bound.make({4}, {1, 3, 5, 7});
+      Tensor expected = tf_out.make({2}, {4, 1});
+      Tensor out = tf_out.zeros({2});
+
+      Tensor ret = op_bucketize_out(
+          values, boundaries, OUT_DTYPE == ScalarType::Int, right, out);
+
+      EXPECT_TENSOR_EQ(ret, expected);
+      EXPECT_TENSOR_EQ(out, expected);
+    }
+  }
+
+  template <ScalarType IN_DTYPE>
+  void test_bucketize_nan_input_bound_types() {
+#define RUN_TEST(ctype, dtype) \
+  test_bucketize_nan_input<IN_DTYPE, ScalarType::dtype>();
+    ET_FORALL_REALHBF16_TYPES(RUN_TEST)
+#undef RUN_TEST
+  }
+
+  void test_bucketize_nan_input_types() {
+#define RUN_TEST(ctype, dtype) \
+  test_bucketize_nan_input_bound_types<ScalarType::dtype>();
+    ET_FORALL_FLOATHBF16_TYPES(RUN_TEST)
+#undef RUN_TEST
+  }
+
+  template <ScalarType DTYPE>
+  void test_bucketize_nan_boundary() {
+    TensorFactory<ScalarType::Long> tf_out;
+    TensorFactory<DTYPE> tf;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    for (const bool right : {false, true}) {
+      Tensor values = tf.make({3}, {0, 4, 100});
+      Tensor boundaries = tf.make({3}, {1, 3, nan});
+      Tensor expected = tf_out.make({3}, {0, 3, 3});
+      Tensor out = tf_out.zeros({3});
+
+      Tensor ret = op_bucketize_out(values, boundaries, false, right, out);
+
+      EXPECT_TENSOR_EQ(ret, expected);
+      EXPECT_TENSOR_EQ(out, expected);
+    }
   }
 };
 
@@ -445,5 +527,22 @@ TEST_F(OpBucketizeTest, ComplexInputTypesFails) {
 #define RUN_TEST(ctype, dtype) \
   test_bucketize_complex_input<ctype, ScalarType::dtype>();
   ET_FORALL_COMPLEXH_TYPES(RUN_TEST)
+#undef RUN_TEST
+}
+
+TEST_F(OpBucketizeTest, NanInput) {
+  test_bucketize_nan_input_types();
+}
+
+TEST_F(OpBucketizeTest, NanInputInt32Out) {
+  test_bucketize_nan_input<
+      ScalarType::Float,
+      ScalarType::Float,
+      ScalarType::Int>();
+}
+
+TEST_F(OpBucketizeTest, NanBoundary) {
+#define RUN_TEST(ctype, dtype) test_bucketize_nan_boundary<ScalarType::dtype>();
+  ET_FORALL_FLOATHBF16_TYPES(RUN_TEST)
 #undef RUN_TEST
 }

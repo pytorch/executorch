@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "MLXCacheKernels.h"
 #include "MLXLoader.h"
 
 #include <mlx/array.h>
@@ -149,12 +150,18 @@ struct MutableBufferData {
 };
 
 class MLXCache; // off-graph KV cache op face (MLXCache.h)
+class MLXCacheStaging; // its staging face (MLXCache.h)
 
 struct ExecutionState {
   const MLXProgram* program{nullptr};
   const ConstantData* constants{nullptr}; // Shared, read-only
   MutableBufferData* mutable_buffers{nullptr}; // Per-handle, persistent
   MLXCache* cache{nullptr}; // Per-session off-graph KV cache; survives reset()
+  // The cache's staging face, which pinned cache kernels need; null when it
+  // has none.
+  MLXCacheStaging* staging{nullptr};
+  // The built-in cache kernel chains for this GPU (MLXCacheKernels.h).
+  std::vector<const CacheAttentionKernel*> cache_kernels;
 
   // Per-execution tensors: inputs, outputs, temps (NOT constants or mutable
   // buffers)
@@ -176,6 +183,29 @@ struct ExecutionState {
   uint32_t output_end{0};
   uint32_t mutable_buffer_end{0};
 
+  // Per chain, the index of the last instruction naming each temp slot, or
+  // kNoTempLastUse. An empty table opts that chain out of release. Computed
+  // once here rather than per run_chain, which would cost a walk of every
+  // chain on each execute() and each scan iteration.
+  static constexpr uint32_t kNoTempLastUse = 0xFFFFFFFFu;
+  std::vector<std::vector<uint32_t>> temp_last_use;
+
+  // Kernel functions for MetalKernelNodes, one per distinct kernel (keyed by
+  // metal_kernel_key()), and each node's entry. A function caches its kernel's
+  // generated source and the source's hash, which MLX needs on every call to
+  // find the compiled library.
+  std::unordered_map<std::string, ::mlx::core::fast::CustomKernelFunction>
+      metal_kernels;
+  std::unordered_map<
+      const MetalKernelNode*,
+      const ::mlx::core::fast::CustomKernelFunction*>
+      metal_kernel_of_node;
+  // The kernel function of each built-in cache kernel launch that has run.
+  std::unordered_map<
+      const CacheKernelLaunch*,
+      ::mlx::core::fast::CustomKernelFunction>
+      cache_kernel_functions;
+
   void bind(
       const MLXProgram& prog,
       const ConstantData& const_data,
@@ -183,6 +213,8 @@ struct ExecutionState {
     program = &prog;
     constants = &const_data;
     mutable_buffers = &mut_bufs;
+    metal_kernels.clear();
+    metal_kernel_of_node.clear();
 
     // Allocate space for inputs, outputs, and temps only (not constants or
     // mutable buffers)
@@ -215,6 +247,66 @@ struct ExecutionState {
     input_end = static_cast<uint32_t>(ie);
     output_end = static_cast<uint32_t>(oe);
     mutable_buffer_end = static_cast<uint32_t>(me);
+
+    compute_temp_last_use(prog);
+  }
+
+  // A temp any OTHER chain names is never dropped: a branch or scan body is run
+  // through run_chain of its own, so a temp it writes for its caller, or a
+  // carry it only reads, would otherwise die at its last use inside the body.
+  // A chain holding a SCAN or IF opts out entirely, since for_each_tid does not
+  // walk nested chains.
+  void compute_temp_last_use(const MLXProgram& prog) {
+    const size_t num_chains = prog.instruction_chains.size();
+    temp_last_use.assign(num_chains, {});
+
+    // The one chain naming each temp slot, or kNoOwner / kShared.
+    constexpr uint32_t kNoOwner = 0xFFFFFFFFu;
+    constexpr uint32_t kShared = 0xFFFFFFFEu;
+    std::vector<uint32_t> owner(tensors.size(), kNoOwner);
+    for (size_t c = 0; c < num_chains; ++c) {
+      for (const auto& instr : prog.instruction_chains[c]) {
+        for_each_tid(instr, [&](Tid id) {
+          if (id.idx >= mutable_buffer_end) {
+            uint32_t& o = owner[tensor_index(id)];
+            if (o == kNoOwner) {
+              o = static_cast<uint32_t>(c);
+            } else if (o != c) {
+              o = kShared;
+            }
+          }
+        });
+      }
+    }
+
+    for (size_t c = 0; c < num_chains; ++c) {
+      const auto& chain = prog.instruction_chains[c];
+      bool nested = false;
+      for (const auto& instr : chain) {
+        if (instr.op == OpCode::SCAN || instr.op == OpCode::IF) {
+          nested = true;
+          break;
+        }
+      }
+      if (nested) {
+        continue;
+      }
+
+      std::vector<uint32_t> last_use(tensors.size(), kNoTempLastUse);
+      uint32_t idx = 0;
+      for (const auto& instr : chain) {
+        for_each_tid(instr, [&](Tid id) {
+          if (id.idx >= mutable_buffer_end) {
+            const uint32_t slot = tensor_index(id);
+            if (owner[slot] == c) {
+              last_use[slot] = idx;
+            }
+          }
+        });
+        ++idx;
+      }
+      temp_last_use[c] = std::move(last_use);
+    }
   }
 
   // Check if a tensor ID is a mutable buffer
@@ -678,16 +770,27 @@ inline std::vector<int32_t> resolve_ints(
   return out;
 }
 
-inline float resolve_float(
+/// Ints fill through int64, which MLX wraps to the dtype: casting a double to a
+/// narrow int is undefined when it does not fit. Eager raises for fills that
+/// do not fit, except a small negative int into an unsigned dtype.
+inline Tensor resolve_fill(
     const std::variant<double, Vid>& v,
+    ::mlx::core::Dtype dtype,
     const ExecutionState& st) {
-  if (std::holds_alternative<double>(v)) {
-    return static_cast<float>(std::get<double>(v));
-  }
-  // The value may be stored as int32_t (from SymInt computations) or float.
-  const auto& val = st.const_value(std::get<Vid>(v));
-  return std::visit(
-      [](auto&& arg) -> float { return static_cast<float>(arg); }, val);
+  const bool is_float = ::mlx::core::issubdtype(dtype, ::mlx::core::inexact);
+  auto fill = [&](auto x) {
+    if (is_float) {
+      return Tensor(static_cast<float>(x), dtype);
+    }
+    if (dtype != ::mlx::core::bool_ && !(x >= -0x1p63 && x < 0x1p63)) {
+      throw std::runtime_error("resolve_fill: value does not fit int64");
+    }
+    return dtype == ::mlx::core::bool_ ? Tensor(x, dtype)
+                                       : Tensor(static_cast<int64_t>(x), dtype);
+  };
+  return std::holds_alternative<double>(v)
+      ? fill(std::get<double>(v))
+      : std::visit(fill, st.const_value(std::get<Vid>(v)));
 }
 
 inline ::mlx::core::Shape to_shape(

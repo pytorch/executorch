@@ -9,6 +9,12 @@ from torch import nn
 
 
 class ShortConv(nn.Module):
+    """Causal depthwise convolution with a (batch, time, channel) history.
+
+    Position-based sequence reset assumes finite cached activations: multiplying
+    by zero does not clear NaN/Inf. Use reset_cache() to recover nonfinite state.
+    """
+
     def __init__(
         self,
         dim: int,
@@ -35,8 +41,8 @@ class ShortConv(nn.Module):
 
         conv_state = torch.zeros(
             1,  ## batch size is assumed to be 1 for now
-            dim,
             L_cache - 1,
+            dim,
             device="cpu",
         )
         self.register_buffer("conv_state", conv_state)
@@ -48,64 +54,76 @@ class ShortConv(nn.Module):
 
         self.out_proj = nn.Linear(dim, dim, bias=bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, input_pos: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         batch_size, seqlen, dim = x.size()
         assert batch_size == 1, "batch_size must be 1"
 
-        B = self.B_proj(x).transpose(-1, -2)  # (batch_size, dim, seq_len)
-        C = self.C_proj(x).transpose(-1, -2)  # (batch_size, dim, seq_len)
-        x = self.x_proj(x).transpose(-1, -2)  # (batch_size, dim, seq_len)
+        self._maybe_reset_state(input_pos)
 
-        Bx = B * x  # (batch_size, dim, seq_len)
+        B = self.B_proj(x)  # (batch_size, seq_len, dim)
+        C = self.C_proj(x)
+        x = self.x_proj(x)
 
-        ## This is where we handle padding
-        ## By default, the conv_state is initialized to 0.
-        #  So, assuming prefill is done on an empty cache, concatenating conv_state to the beginning of the sequence acts similary to
-        ## using nn.Conv1d(padding=L_cache-1) (for prefill) without no manual padding.
-        ## However, the manual padding has the added benefit of being correct during decode, when the cache is not initialized to 0.
-        Bx = torch.cat(
-            [self.conv_state, Bx], dim=-1
-        )  # (batch_size, dim, seq_len + L_cache - 1)
-
-        ## Update the conv_state
-        new_conv_state = Bx[
-            ..., -(self.L_cache - 1) :
-        ]  # (batch_size, dim, L_cache - 1)
+        # The history supplies causal left padding and survives chunk boundaries.
+        Bx = torch.cat([self.conv_state, B * x], dim=1)
+        new_conv_state = Bx[:, seqlen:, :]  # (batch_size, L_cache - 1, dim)
         with torch.no_grad():
             self.conv_state.copy_(new_conv_state)
 
-        conv_out = self.conv(Bx)[..., : x.size(-1)]  # (batch_size, dim, seq_len)
-        y = C * conv_out  # (batch_size, dim, seq_len)
+        conv_out = self.conv(Bx.transpose(-1, -2)).transpose(-1, -2)
+        return self.out_proj((C * conv_out).contiguous())
 
-        y = y.transpose(-1, -2)  # (batch_size, seq_len, dim)
-        y = y.contiguous()  # (batch_size, seq_len, dim)
-        y = self.out_proj(y)  # (batch_size, seq_len, dim)
-        return y
+    def _maybe_reset_state(self, input_pos: Optional[torch.Tensor]) -> None:
+        # Without input_pos every call is a whole sequence.
+        if input_pos is None:
+            self.conv_state.zero_()
+            return
+        keep = 1.0 - (input_pos[0] == 0).to(self.conv_state.dtype)
+        self.conv_state.mul_(keep)
 
     def reset_cache(self):
         self.conv_state.zero_()
 
 
 class ShortConvBlock(nn.Module):
-    def __init__(self, dim: int, hidden_dim: int, norm_eps: float):
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        norm_eps: float,
+        L_cache: int = 3,
+        post_norms: bool = False,
+    ):
         super().__init__()
-        self.L_cache = 3  # hardcode 3 for now
+        self.L_cache = L_cache
         self.conv = ShortConv(dim, self.L_cache, bias=False)
         self.feed_forward = FeedForward(dim, hidden_dim)
         self.ffn_norm = RMSNorm(dim, norm_eps)
         # use attention_norm norm instead of operator_norm to unify with TransformerBlock
         self.attention_norm = RMSNorm(dim, norm_eps)
+        # Sandwich norm (LFM3): normalize conv and FFN outputs before each residual.
+        if post_norms:
+            self.post_attention_norm = RMSNorm(dim, norm_eps)
+            self.post_ffn_norm = RMSNorm(dim, norm_eps)
 
     def forward(
         self,
         x,
         freqs_cos=None,
         freqs_sin=None,
-        _unused_attn_options: Optional[ForwardOptions] = None,
+        attn_options: Optional[ForwardOptions] = None,
     ):  # x: 1xN
-        h = self.conv.forward(self.attention_norm(x))
+        input_pos = attn_options.get("input_pos") if attn_options else None
+        h = self.conv.forward(self.attention_norm(x), input_pos)
+        if hasattr(self, "post_attention_norm"):
+            h = self.post_attention_norm(h)
         h = x + h
-        out = h + self.feed_forward(self.ffn_norm(h))
+        ffn_out = self.feed_forward(self.ffn_norm(h))
+        if hasattr(self, "post_ffn_norm"):
+            ffn_out = self.post_ffn_norm(ffn_out)
+        out = h + ffn_out
         return out, None
 
     def reset_cache(self):

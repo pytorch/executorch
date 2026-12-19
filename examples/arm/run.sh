@@ -46,6 +46,8 @@ toolchain="arm-none-eabi-gcc"
 select_ops_list="aten::_softmax.out"
 select_ops_list_overridden=false
 model_explorer=false
+model_explorer_dir=""
+model_explorer_pythonpath=""
 perf_overlay=false
 visualize_tosa=false
 visualize_pte=false
@@ -78,7 +80,7 @@ function help() {
     echo "  --build-dir=<DIR>                      Optional: reuse an existing arm_executor_runner build directory (configured via 'cmake -S examples/arm/executor_runner/standalone -B <DIR> ...'). If omitted, run.sh auto-configures one under ${et_build_root} for bare-metal targets."
     echo "  --build_only                           Only build, don't run"
     echo "  --extra_build_flags=\"<FLAGS>\"         Extra -D style flags to pass to cmake when run.sh auto-configures the build"
-    echo "  --toolchain=<arm-none-eabi-gcc|arm-zephyr-eabi-gcc>  Toolchain preset to use when run.sh auto-configures the build. Default: ${toolchain}"
+    echo "  --toolchain=<arm-none-eabi-gcc|arm-none-eabi-clang|arm-zephyr-eabi-gcc>  Toolchain preset to use when run.sh auto-configures the build. Default: ${toolchain}"
     echo "  --system_config=<CONFIG>               Ethos-U: System configuration to select from the Vela configuration file (see vela.ini). Default: Ethos_U55_High_End_Embedded for EthosU55 targets, Ethos_U65_High_End for EthosU65 targets, Ethos_U85_SYS_DRAM_Mid for EthosU85 targets."
     echo "                                            NOTE: If given, this option must match the given target. This option also sets timing adapter values customized for specific hardware, see ./executor_runner/CMakeLists.txt."
     echo "  --config=<FILEPATH>                    Ethos-U: System configuration file that specifies system configurations (vela.ini)"
@@ -146,6 +148,26 @@ if [ "$perf_overlay" = true ] && [ "$visualize_tosa" != true ]; then
     exit 1
 fi
 
+if [[ "$model_explorer" != true && ("$visualize_tosa" = true || "$visualize_pte" = true) ]]; then
+    echo "Error: --visualize_tosa and --visualize_pte require --model_explorer" >&2
+    exit 1
+fi
+
+if [[ "$model_explorer" = true && "$visualize_tosa" = "$visualize_pte" ]]; then
+    echo "Error: --model_explorer requires exactly one of --visualize_tosa or --visualize_pte" >&2
+    exit 1
+fi
+
+if [[ "$perf_overlay" = true && "$visualize_tosa" != true ]]; then
+    echo "Error: --perf_overlay requires --visualize_tosa" >&2
+    exit 1
+fi
+
+if [[ "$perf_overlay" = true && ${target} != ethos-u* ]]; then
+    echo "Error: --perf_overlay requires an Ethos-U target" >&2
+    exit 1
+fi
+
 # Cortex-M backend is an operator-library, not a delegate; force-disable
 # --delegate when targeting cortex-m so users don't need --no_delegate.
 if [[ ${target} == cortex-m* ]]; then
@@ -169,15 +191,22 @@ setup_path_script=${arm_scratch_dir}/setup_path.sh
 _setup_msg="please refer to ${script_dir}/setup.sh to properly install necessary tools."
 
 toolchain_cmake=""
+toolchain_compiler=""
 case "${toolchain}" in
   arm-none-eabi-gcc)
     toolchain_cmake="${et_root_dir}/examples/arm/ethos-u-setup/${toolchain}.cmake"
+    toolchain_compiler="arm-none-eabi-gcc"
+    ;;
+  arm-none-eabi-clang)
+    toolchain_cmake="${et_root_dir}/examples/arm/ethos-u-setup/${toolchain}.cmake"
+    toolchain_compiler="clang"
     ;;
   arm-zephyr-eabi-gcc)
     toolchain_cmake="${et_root_dir}/examples/zephyr/x86_64-linux-arm-zephyr-eabi-gcc.cmake"
+    toolchain_compiler="arm-zephyr-eabi-gcc"
     ;;
   *)
-    echo "Error: Invalid toolchain selection '${toolchain}'. Valid options: arm-none-eabi-gcc, arm-zephyr-eabi-gcc" >&2
+    echo "Error: Invalid toolchain selection '${toolchain}'. Valid options: arm-none-eabi-gcc, arm-none-eabi-clang, arm-zephyr-eabi-gcc" >&2
     exit 1
     ;;
 esac
@@ -239,8 +268,8 @@ function check_setup () {
         || { echo "Could not find ${preset_file} file, ${_setup_msg}"; return 1; }
 
     if [[ "${auto_configure}" == true && ${target} != *"TOSA"* ]]; then
-        if ! command -v "${toolchain}" >/dev/null 2>&1; then
-            echo "Could not find ${toolchain} toolchain on PATH, ${_setup_msg}"
+        if ! command -v "${toolchain_compiler}" >/dev/null 2>&1; then
+            echo "Could not find ${toolchain_compiler} on PATH for ${toolchain}, ${_setup_msg}"
             return 1
         fi
 
@@ -250,8 +279,8 @@ function check_setup () {
 
     if [[ ${target} == cortex-m* ]]; then
         # build_test_runner.sh handles toolchain setup; just validate it's on PATH.
-        hash arm-none-eabi-gcc \
-            || { echo "Could not find arm-none-eabi-gcc on PATH, ${_setup_msg}"; return 1; }
+        hash "${toolchain_compiler}" \
+            || { echo "Could not find ${toolchain_compiler} on PATH, ${_setup_msg}"; return 1; }
     elif [[ ${target} =~ "vgf" ]]; then
         if ! python3 -m executorch.backends.arm.vgf.check_env --aot; then
             return 1
@@ -598,8 +627,12 @@ EOF
 #######
 if ! check_setup; then
     if [ "$scratch_dir_set" = false ] ; then
+	setup_cmd=("${script_dir}/setup.sh")
+	if [[ "$model_explorer" = true ]]; then
+	    setup_cmd+=(--enable-model-explorer)
+	fi
 	# check setup failed, no scratchdir given as parameter. trying to run setup.sh
-	if ${script_dir}/setup.sh; then
+	if "${setup_cmd[@]}"; then
 	    # and recheck setup. If this fails exit.
 	    if ! check_setup; then
 		exit 1
@@ -608,6 +641,38 @@ if ! check_setup; then
 	    # setup.sh failed, it should print why
 	    exit 1
 	fi
+    fi
+fi
+
+if [[ "$model_explorer" = true ]]; then
+    model_explorer_dir="${arm_scratch_dir}/model-explorer"
+    if [[ ! -f "${model_explorer_dir}/.python-version" ]]; then
+        echo "Error: Model Explorer dependencies not found at ${model_explorer_dir}." >&2
+        echo "Rerun setup.sh with --enable-model-explorer and a matching --root-dir." >&2
+        exit 1
+    fi
+
+    IFS= read -r model_explorer_python_version < "${model_explorer_dir}/.python-version"
+    if [[ "$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" \
+          != "${model_explorer_python_version}" ]]; then
+        echo "Error: Model Explorer was installed for Python ${model_explorer_python_version}." >&2
+        echo "Activate a matching Python environment or rerun setup.sh with --enable-model-explorer." >&2
+        exit 1
+    fi
+
+    model_explorer_pythonpath="${model_explorer_dir}"
+    if [[ -n "${PYTHONPATH:-}" ]]; then
+        model_explorer_pythonpath="${model_explorer_pythonpath}:${PYTHONPATH}"
+    fi
+    model_explorer_adapter="tosa_adapter_model_explorer.main"
+    if [[ "$visualize_pte" = true ]]; then
+        model_explorer_adapter="pte_adapter_model_explorer.main"
+    fi
+    if ! PYTHONPATH="${model_explorer_pythonpath}" python3 -c \
+        'import importlib, sys; importlib.import_module(sys.argv[1])' "${model_explorer_adapter}"; then
+        echo "Error: The Model Explorer installation failed its import check." >&2
+        echo "Rerun setup.sh with --enable-model-explorer and a matching --root-dir." >&2
+        exit 1
     fi
 fi
 
@@ -674,6 +739,29 @@ configure_ethosu_scratch_if_requested() {
     cmake_cmd+=("-DET_ARM_BAREMETAL_SCRATCH_TEMP_ALLOCATOR_POOL_SIZE=${scratch_size}")
     echo "[run.sh] Updating scratch allocator size to ${scratch_size}"
     "${cmake_cmd[@]}"
+}
+
+visualize_model() {
+    if [[ "$model_explorer" != true ]]; then
+        return
+    fi
+
+    local model_explorer_args=(--model_dir "${output_folder}")
+    if [[ "$visualize_tosa" = true ]]; then
+        model_explorer_args+=(--tosa)
+    else
+        model_explorer_args+=(--pte)
+    fi
+    if [[ "$perf_overlay" = true ]]; then
+        model_explorer_args+=(
+            --trace "${output_folder}/pmu_trace.gz"
+            --tables "${output_folder}/output/out_debug.xml"
+        )
+    fi
+
+    PYTHONPATH="${model_explorer_pythonpath}" \
+        python3 "${script_dir}/visualize.py" \
+        "${model_explorer_args[@]}"
 }
 
 if [[ -z "$model_name" ]]; then
@@ -766,6 +854,7 @@ for i in "${!test_model[@]}"; do
 
     if [[ ${target} == *"TOSA"*  ]]; then
         echo "Build for ${target} skip generating a .elf and running it"
+        visualize_model
         continue
     elif [[ ${target} == cortex-m*  ]]; then
         # Cortex-M backend uses a semihosting executor_runner (built by
@@ -776,7 +865,7 @@ for i in "${!test_model[@]}"; do
             exit 1
         fi
         set -x
-        backends/cortex_m/test/build_test_runner.sh --target="${target}"
+        backends/cortex_m/test/build_test_runner.sh --target="${target}" --toolchain="${toolchain}"
         cortex_m_elf="${et_root_dir}/arm_test/arm_semihosting_executor_runner_corstone-300_${target}/arm_executor_runner"
         if [ "$build_only" = false ] ; then
             backends/arm/scripts/run_fvp.sh --elf="${cortex_m_elf}" --target="${target}" --bundle="${pte_file}"
@@ -828,23 +917,7 @@ for i in "${!test_model[@]}"; do
         fi
     fi
 
-    if [ "$model_explorer" = true ]; then
-        perf_flags=""
-        if [ "$perf_overlay" = true ]; then
-            perf_flags+=" --trace ${output_folder}/pmu_trace.gz --tables ${output_folder}/output/out_debug.xml"
-        fi
-
-        visualization_file=""
-        if [ "$visualize_tosa" = true ]; then
-            visualization_file+=" --tosa"
-        fi
-        if [ "$visualize_pte" = true ]; then
-            visualization_file+=" --pte"
-        fi
-
-        me_flags="${visualization_file} ${perf_flags}"
-        python3 ${script_dir}/visualize.py --model_dir ${output_folder} ${me_flags}
-    fi
+    visualize_model
 done
 
 exit 0

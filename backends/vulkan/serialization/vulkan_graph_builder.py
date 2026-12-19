@@ -9,7 +9,7 @@ import hashlib
 import logging
 import operator
 from types import NoneType
-from typing import cast, Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import executorch.backends.vulkan.serialization.vulkan_graph_schema as vk_graph_schema
 import torch
@@ -21,7 +21,6 @@ from executorch.backends.vulkan.utils import (
     get_vk_datatype,
     is_constant,
     is_get_attr_node,
-    is_mutable_buffer_node,
     is_param_node,
     is_symint_node,
     TensorRepr,
@@ -32,6 +31,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.tensor import TensorSpec
 from torch._export.utils import get_buffer, get_param, is_buffer, is_param
 from torch.export import ExportedProgram
+from torch.export.graph_signature import OutputKind
 from torch.fx import Node
 
 _ScalarType = Union[bool, int, float]
@@ -81,6 +81,8 @@ class VkGraphBuilder:
                 output_name: buffer_inputs_by_target[target]
                 for output_name, target in program.graph_signature.buffers_to_mutate.items()
                 if target in buffer_inputs_by_target
+                and output_name in nodes_by_name
+                and nodes_by_name[output_name].op != "placeholder"
             }
             self.buffer_mutation_user_outputs = set(
                 program.graph_signature.user_outputs
@@ -161,6 +163,10 @@ class VkGraphBuilder:
 
             # Serialize tensor data to bytes
             tensor = tensor.contiguous()
+            # The bytes are read from the start of the storage, so a view of a
+            # larger tensor needs its own copy.
+            if tensor.nbytes != tensor.untyped_storage().nbytes():
+                tensor = tensor.clone()
             size = tensor.untyped_storage().nbytes()
 
             if size > 0:
@@ -191,7 +197,9 @@ class VkGraphBuilder:
         return constant_id
 
     def create_node_value(self, node: Node) -> int:
-        if node.name in self.buffer_mutation_inputs:
+        # In-place mutations (e.g. llama.update_cache) leave the buffer
+        # placeholder itself as the mutation output; it needs its own value.
+        if node.op != "placeholder" and node.name in self.buffer_mutation_inputs:
             input_node = self.buffer_mutation_inputs[node.name]
             if input_node not in self.node_to_value_ids:
                 raise AssertionError(
@@ -230,13 +238,7 @@ class VkGraphBuilder:
         return new_id
 
     def get_or_create_scalar_value(self, scalar: _ScalarType) -> int:
-        scalar_key = scalar
-        # Since Python considers 1 and True to be "equivalent" (as well as 0 and False)
-        # to distinguish entries in the dictionary, if scalar is bool then convert it
-        # to a string representation to use as a key for the dictionary
-        if isinstance(scalar, bool):
-            scalar_key = str(scalar)
-
+        scalar_key = (type(scalar), repr(scalar))
         if scalar_key in self.const_scalar_to_value_ids:
             return self.const_scalar_to_value_ids[scalar_key]
 
@@ -327,6 +329,7 @@ class VkGraphBuilder:
             self.values.append(
                 vk_graph_schema.VkValue(vk_graph_schema.IntList(items=[]))
             )
+            return new_id
 
         all_bool = True
         all_int = True
@@ -346,19 +349,19 @@ class VkGraphBuilder:
         if all_bool:
             self.values.append(
                 vk_graph_schema.VkValue(
-                    vk_graph_schema.BoolList(items=[cast(bool, e) for e in arg])
+                    vk_graph_schema.BoolList(items=[bool(e) for e in arg])
                 )
             )
-        if all_int:
+        elif all_int:
             self.values.append(
                 vk_graph_schema.VkValue(
-                    vk_graph_schema.IntList(items=[cast(int, e) for e in arg])
+                    vk_graph_schema.IntList(items=[int(e) for e in arg])
                 )
             )
         elif all_float:
             self.values.append(
                 vk_graph_schema.VkValue(
-                    vk_graph_schema.DoubleList(items=[cast(float, e) for e in arg])
+                    vk_graph_schema.DoubleList(items=[float(e) for e in arg])
                 )
             )
         elif all_int_or_symint:
@@ -479,10 +482,13 @@ class VkGraphBuilder:
             if not self.delegate_mapping_builder
             else self.delegate_mapping_builder.insert_delegate_mapping_entry(node)
         )
+        operator_name = node.target.__name__
+        if node.target == torch.ops.aten.scalar_tensor.default:
+            operator_name = "aten.scalar_tensor.default"
         self.chain.append(
             vk_graph_schema.OperatorCall(
                 node_id=operator_node_id,  # pyre-ignore[6]: this is going to be an int
-                name=node.target.__name__,
+                name=operator_name,
                 args=operator_call_args,
             ),
         )
@@ -490,21 +496,100 @@ class VkGraphBuilder:
     def process_getattr_node(self, node: Node) -> None:
         self.create_node_value(node)
 
+    def _output_nodes_in_order(self, node: Node) -> List[Tuple[Optional[int], Node]]:
+        """
+        The graph outputs in order, duplicates included, each paired with its
+        position in the output signature.
+
+        `node.all_input_nodes` de-duplicates, so a graph that returns the same
+        value twice (`return y, y`, or `return y, y.view(...)` once a redundant
+        view is removed) would serialize one output id for two outputs and fail
+        the runtime's argument count check.
+
+        The position is what distinguishes those repeats from a buffer mutation
+        that happens to alias a user output: both reference the same node, so
+        only the signature can say which slot is which. It is None when the
+        signature does not line up with the output args, in which case the
+        caller falls back to matching by name.
+        """
+        args = node.args[0] if len(node.args) == 1 else node.args
+        if isinstance(args, Node):
+            args = (args,)
+        output_specs = getattr(self.program.graph_signature, "output_specs", None)
+        aligned = output_specs is not None and len(output_specs) == len(args)
+        out_nodes: List[Tuple[Optional[int], Node]] = []
+        for idx, arg in enumerate(args):
+            if isinstance(arg, Node):
+                out_nodes.append((idx if aligned else None, arg))
+        return out_nodes
+
+    def _is_user_output_slot(self, idx: Optional[int]) -> Optional[bool]:
+        """
+        Whether the output slot at `idx` is a user output, or None if unknown.
+        """
+        if idx is None:
+            return None
+        output_specs = getattr(self.program.graph_signature, "output_specs", None)
+        if output_specs is None:
+            return None
+        return output_specs[idx].kind == OutputKind.USER_OUTPUT
+
     def process_output_node(self, node: Node) -> None:
-        for out_node in node.all_input_nodes:
+        # Names already emitted for a buffer mutation that aliases a user
+        # output; see the fallback branch below.
+        emitted_mutation_aliases: set[str] = set()
+        for idx, out_node in self._output_nodes_in_order(node):
             if out_node not in self.node_to_value_ids:
                 raise AssertionError(
                     "Cannot find input to output node in node_to_value_ids. This means "
                     "the output node is being serialized before its corresponding "
                     "internal node which is not allowed."
                 )
-            # Mutable buffers outputs are not included as an output to the
-            # delegate call. Skip marking them as an output.
+            # A mutation whose buffer is aliased to its input is applied in
+            # place, so its slot is not an output of the delegate call. Decide
+            # per slot rather than per node: the mutation and a user output can
+            # be the same node, and matching by name alone would either keep
+            # both or drop both.
+            #
+            # Only the aliased case is filtered here. Without aliasing the
+            # mutation still needs a slot to carry the new buffer value back,
+            # so the old rule stands: dropping the slot would leave the graph
+            # accepted but never updating the buffer, which is worse than the
+            # argument-count rejection it would otherwise get.
             if out_node.name in self.buffer_mutation_inputs:
-                if out_node.name not in self.buffer_mutation_user_outputs:
+                is_user_output = self._is_user_output_slot(idx)
+                if is_user_output is not None:
+                    if not is_user_output:
+                        continue
+                else:
+                    if out_node.name not in self.buffer_mutation_user_outputs:
+                        continue
+                    # Without the signature to separate the slots, the mutation
+                    # and the user output are indistinguishable occurrences of
+                    # one node, and together they get a single slot.
+                    if out_node.name in emitted_mutation_aliases:
+                        continue
+                    emitted_mutation_aliases.add(out_node.name)
+            elif out_node.op == "placeholder":
+                if idx is not None:
+                    output_spec = self.program.graph_signature.output_specs[idx]
+                    target = (
+                        output_spec.target
+                        if output_spec.kind == OutputKind.BUFFER_MUTATION
+                        else None
+                    )
+                else:
+                    target = self.program.graph_signature.buffers_to_mutate.get(
+                        out_node.name
+                    )
+                if (
+                    target is not None
+                    and self.program.graph_signature.inputs_to_buffers.get(
+                        out_node.name
+                    )
+                    == target
+                ):
                     continue
-            elif is_mutable_buffer_node(out_node, self.program):
-                continue
 
             self.output_ids.append(self.node_to_value_ids[out_node])
 

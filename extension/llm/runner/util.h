@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -15,6 +16,7 @@
 #include <time.h>
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <string>
 #include <vector>
 #if defined(__linux__) || defined(__ANDROID__) || defined(__unix__)
@@ -170,11 +172,8 @@ ET_EXPERIMENTAL size_t inline utf8_safe_prefix_len(
 //   and
 //     sets stop_hit=true — text before it is safe; the stop and everything
 //     after are dropped (the stop is excluded from output).
-//   * Otherwise returns the length minus the longest possible partial-stop tail
-//     (max(len(stop))-1 bytes), snapped DOWN to a UTF-8 boundary so a
-//     multi-byte character is never split; stop_hit=false. Holding back that
-//     conservative tail lets a stop that straddles the next piece still be
-//     caught without suffix-prefix matching each stop.
+//   * Otherwise holds only a suffix that could complete a stop in the next
+//     piece, snapped down to a UTF-8 boundary; stop_hit=false.
 // `text` is expected to be complete-UTF-8 (e.g. the assembled output of
 // utf8_complete_prefix_len) and stops are expected to be real text, so a found
 // stop offset cannot split a UTF-8 character. Empty `stops` => emit everything,
@@ -182,33 +181,55 @@ ET_EXPERIMENTAL size_t inline utf8_safe_prefix_len(
 ET_EXPERIMENTAL size_t inline stop_safe_prefix_len(
     const std::string& text,
     const std::vector<std::string>& stops,
-    bool& stop_hit) {
+    bool& stop_hit,
+    size_t* matched_stop_index = nullptr) {
   stop_hit = false;
+  if (matched_stop_index) {
+    *matched_stop_index = std::string::npos;
+  }
   if (stops.empty()) {
     return text.size();
   }
   size_t earliest = std::string::npos;
-  size_t max_len = 0;
-  for (const auto& s : stops) {
+  for (size_t index = 0; index < stops.size(); ++index) {
+    const auto& s = stops[index];
     if (s.empty()) {
       continue;
     }
-    max_len = std::max(max_len, s.size());
     const size_t p = text.find(s);
     if (p != std::string::npos &&
         (earliest == std::string::npos || p < earliest)) {
       earliest = p;
+      if (matched_stop_index) {
+        *matched_stop_index = index;
+      }
     }
   }
   if (earliest != std::string::npos) {
     stop_hit = true;
     return earliest;
   }
-  const size_t hold = max_len > 0 ? max_len - 1 : 0;
-  if (text.size() <= hold) {
-    return 0;
+  size_t safe = text.size();
+  for (const auto& stop : stops) {
+    if (stop.empty()) {
+      continue;
+    }
+    size_t start =
+        text.size() >= stop.size() ? text.size() - stop.size() + 1 : 0;
+    while (start < safe) {
+      start = text.find(stop.front(), start);
+      if (start == std::string::npos || start >= safe) {
+        break;
+      }
+      const size_t suffix_len = text.size() - start;
+      if (text.compare(start, suffix_len, stop, 0, suffix_len) == 0) {
+        safe = start;
+        break;
+      }
+      ++start;
+    }
   }
-  return utf8_safe_prefix_len(text, text.size() - hold);
+  return utf8_safe_prefix_len(text, safe);
 }
 
 // ----------------------------------------------------------------------------
@@ -249,16 +270,92 @@ ET_EXPERIMENTAL size_t inline get_rss_bytes() {
   return 0;
 }
 
+/** Read the scalar type of a method's first input tensor. */
+inline runtime::Result<aten::ScalarType> get_first_input_scalar_type(
+    Module* model,
+    const char* method_name) {
+  ET_CHECK_OR_RETURN_ERROR(
+      model != nullptr, InvalidState, "Input metadata requires a module");
+  auto metadata = model->method_meta(method_name);
+  ET_CHECK_OK_OR_RETURN_ERROR(metadata.error());
+  auto input = metadata->input_tensor_meta(0);
+  ET_CHECK_OK_OR_RETURN_ERROR(input.error());
+  return input->scalar_type();
+}
+
+/** Return the largest nonnegative token ID supported by storage and model. */
+inline runtime::Result<uint64_t> max_token_value(
+    aten::ScalarType storage_dtype,
+    aten::ScalarType model_dtype) {
+  ET_CHECK_OR_RETURN_ERROR(
+      (storage_dtype == aten::ScalarType::Int ||
+       storage_dtype == aten::ScalarType::Long) &&
+          (model_dtype == aten::ScalarType::Int ||
+           model_dtype == aten::ScalarType::Long),
+      InvalidArgument,
+      "Token inputs must use INT32 or INT64");
+  return storage_dtype == aten::ScalarType::Int ||
+          model_dtype == aten::ScalarType::Int
+      ? static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
+      : static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+}
+
+/**
+ * Cast INT32/INT64 tensors, preserving storage for matching dtypes.
+ * Narrowing to INT32 checks the full signed range.
+ */
+inline runtime::Result<TensorPtr> cast_tensor_int32_or_int64(
+    const TensorPtr& tensor,
+    aten::ScalarType dtype) {
+  ET_CHECK_OR_RETURN_ERROR(
+      (tensor->scalar_type() == aten::ScalarType::Int ||
+       tensor->scalar_type() == aten::ScalarType::Long) &&
+          (dtype == aten::ScalarType::Int || dtype == aten::ScalarType::Long),
+      InvalidArgument,
+      "Integer cast requires INT32 or INT64; expected %s, got %s",
+      runtime::toString(dtype),
+      runtime::toString(tensor->scalar_type()));
+  if (tensor->scalar_type() == dtype) {
+    return tensor;
+  }
+  std::vector<aten::SizesType> sizes(
+      tensor->sizes().begin(), tensor->sizes().end());
+  std::vector<aten::StridesType> strides(
+      tensor->strides().begin(), tensor->strides().end());
+  if (dtype == aten::ScalarType::Int) {
+    const auto* data = tensor->const_data_ptr<int64_t>();
+    std::vector<int32_t> values(tensor->numel());
+    for (size_t i = 0; i < values.size(); ++i) {
+      ET_CHECK_OR_RETURN_ERROR(
+          data[i] >= std::numeric_limits<int32_t>::min() &&
+              data[i] <= std::numeric_limits<int32_t>::max(),
+          InvalidArgument,
+          "Value cannot be represented as int32");
+      values[i] = static_cast<int32_t>(data[i]);
+    }
+    return make_tensor_ptr(
+        std::move(sizes), std::move(values), {}, std::move(strides));
+  }
+  const auto* data = tensor->const_data_ptr<int32_t>();
+  std::vector<int64_t> values(data, data + tensor->numel());
+  return make_tensor_ptr(
+      std::move(sizes), std::move(values), {}, std::move(strides));
+}
+
 // Returns the cache position tensor, which can be either a single start_pos
 // (when the method_name [`text_decoder` or `forward`] expects a tensor with
 // size 1 because model will populate the cache position tensor underneath), or
 // a populated tensor for cache position, for the given start_pos and seq_len.
+// INT64 tensors borrow start_pos or cache_positions_vec. When provided,
+// cache_positions_int32 supplies reusable INT32 storage; otherwise it is owned
+// by the returned tensor. Borrowed storage must outlive execution.
 inline runtime::Result<TensorPtr> populate_start_pos_or_cache_position(
     Module* module,
     int64_t& start_pos,
     std::vector<int64_t>& cache_positions_vec,
     int seq_len,
-    const char* method_name = "forward") {
+    const char* method_name = "forward",
+    std::vector<int32_t>* cache_positions_int32 = nullptr) {
   // Get expected shape of cache position tensor, which should be the second
   // argument
   auto method_meta_result = module->method_meta(method_name);
@@ -273,6 +370,28 @@ inline runtime::Result<TensorPtr> populate_start_pos_or_cache_position(
   auto second_input_info = std::move(*second_input_info_result);
   auto second_input_sizes = second_input_info.sizes();
   auto numel = second_input_sizes[0];
+
+  if (second_input_info.scalar_type() == executorch::aten::ScalarType::Int) {
+    const int count = numel > 1 ? seq_len : 1;
+    ET_CHECK_OR_RETURN_ERROR(
+        count > 0 && start_pos >= 0 &&
+            start_pos <= std::numeric_limits<int32_t>::max() - (count - 1),
+        InvalidArgument,
+        "Cache positions cannot be represented as int32");
+    std::vector<int32_t> owned_positions;
+    auto& positions = cache_positions_int32 != nullptr ? *cache_positions_int32
+                                                       : owned_positions;
+    positions.resize(count);
+    for (int i = 0; i < count; ++i) {
+      positions[i] = static_cast<int32_t>(start_pos + i);
+    }
+    if (cache_positions_int32 != nullptr) {
+      return ::executorch::extension::from_blob(
+          positions.data(), {count}, aten::ScalarType::Int);
+    }
+    return ::executorch::extension::make_tensor_ptr(
+        {count}, std::move(owned_positions));
+  }
 
   TensorPtr start_pos_tensor;
   if (numel > 1) {

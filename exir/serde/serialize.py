@@ -22,10 +22,13 @@ import executorch.exir.serde.schema as schema
 import torch
 import torch.export.exported_program as ep
 from executorch.exir import delegate
+from executorch.exir._serialize._cord import FileBackedData
 from executorch.exir._serialize._named_data_store import NamedDataStoreOutput
+from executorch.exir.backend.backend_details import DelegateScratchSpec
 from executorch.exir.backend.compile_spec_schema import (
     CompileSpec as delegate_CompileSpec,
 )
+from executorch.exir.constant_inputs import EDGE_LIFTED_TENSOR_CONSTANT_META
 from executorch.exir.dialects._ops import _DialectNamespace, ops as exir_ops
 from executorch.exir.dialects.backend._ops import BackendOpOverload
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
@@ -35,6 +38,7 @@ from executorch.exir.lowered_backend_module import (
 from executorch.exir.serde.export_serialize import SerializeError
 from executorch.exir.serde.schema import (
     CompileSpec,
+    DelegateScratchSpec as SerdeDelegateScratchSpec,
     LoweredBackendModule as SerdeLoweredBackendModule,
     SCHEMA_VERSION,
     SchemaVersion,
@@ -44,6 +48,14 @@ from torch.fx.experimental import symbolic_shapes
 from torch.fx.traceback import NodeSource
 
 log: logging.Logger = logging.getLogger(__name__)
+
+
+class _NamedDataEncoder(export_serialize.EnumEncoder):
+    # Read each file only when it is encoded, so its raw bytes are freed right after.
+    def default(self, obj):
+        if isinstance(obj, FileBackedData):
+            obj = obj.to_bytes()
+        return super().default(obj)
 
 
 class GraphModuleSerializer(export_serialize.GraphModuleSerializer):
@@ -150,6 +162,11 @@ class GraphModuleSerializer(export_serialize.GraphModuleSerializer):
             # Serialize from_node as JSON since it's a complex nested structure
             meta["from_node"] = json.dumps(self._make_from_node_json_acceptable(from_node))
 
+        # Only serialized call nodes have metadata; placeholders, get_attr and
+        # getitem nodes are not serialized as nodes in the schema.
+        if "custom" in node.meta:
+            meta["custom"] = json.dumps(node.meta["custom"])
+
         return meta
 
     def _make_from_node_json_acceptable(self, from_node: Optional[List[NodeSource]]):
@@ -237,7 +254,14 @@ class GraphModuleSerializer(export_serialize.GraphModuleSerializer):
 
     def serialize_graph(self, graph_module: torch.fx.GraphModule) -> schema.Graph:
         self.original_graph_module: torch.fx.GraphModule = graph_module  # pyre-ignore
-        return super().serialize_graph(graph_module)
+        graph = super().serialize_graph(graph_module)
+        graph.edge_lifted_tensor_constant_inputs = [
+            node.name
+            for node in graph_module.graph.nodes
+            if node.op == "placeholder"
+            and node.meta.get(EDGE_LIFTED_TENSOR_CONSTANT_META)
+        ] or None
+        return graph
 
     def serialize_call_delegate_inputs(
         self, args  # pyre-ignore
@@ -289,7 +313,7 @@ class GraphModuleSerializer(export_serialize.GraphModuleSerializer):
         assert isinstance(serialized_artifact.exported_program, schema.ExportedProgram)
 
         serialized_processed_bytes = serialize_bytes(lowered_module.processed_bytes)
-        named_data_store = json.dumps(export_serialize._dataclass_to_dict(lowered_module.named_data_store_output),cls=export_serialize.EnumEncoder) if lowered_module.named_data_store_output else None
+        named_data_store = json.dumps(export_serialize._dataclass_to_dict(lowered_module.named_data_store_output),cls=_NamedDataEncoder) if lowered_module.named_data_store_output else None
 
         serialized_lowered_module = SerdeLoweredBackendModule(
             original_module=serialized_artifact.exported_program,
@@ -299,6 +323,11 @@ class GraphModuleSerializer(export_serialize.GraphModuleSerializer):
             compile_specs=serialized_compile_spec,
             backend_id=lowered_module.backend_id,
             named_data_store=named_data_store,
+            scratch_specs=[
+                SerdeDelegateScratchSpec(nbytes=spec.nbytes, label=spec.label)
+                for spec in lowered_module.scratch_specs
+            ],
+            share_handle_across_calls=lowered_module.share_handle_across_calls,
         )
 
         json_lowered_module = json.dumps(
@@ -380,6 +409,17 @@ _KNOWN_FUNCTIONS_MAP = {
 
 
 class GraphModuleDeserializer(export_serialize.GraphModuleDeserializer):
+    def deserialize_graph(self, serialized_graph: schema.Graph) -> torch.fx.Graph:
+        graph = super().deserialize_graph(serialized_graph)
+        for name in serialized_graph.edge_lifted_tensor_constant_inputs or ():
+            node = self.serialized_name_to_node.get(name)
+            if node is None or node.op != "placeholder":
+                raise SerializeError(
+                    f"Invalid Edge-lifted tensor constant input: {name!r}"
+                )
+            node.meta[EDGE_LIFTED_TENSOR_CONSTANT_META] = True
+        return graph
+
     def deserialize_operator(self, serialized_target: str) -> str:
         def find_operator(module: _DialectNamespace, serialized_target: str) -> str:
             serialized_target_names = serialized_target.split(".")[5:]
@@ -505,6 +545,9 @@ class GraphModuleDeserializer(export_serialize.GraphModuleDeserializer):
         if from_node_str := metadata.get("from_node"):
             res["from_node"] = self._deserialize_from_node(json.loads(from_node_str))
 
+        if "custom" in metadata:
+            res["custom"] = json.loads(metadata["custom"])
+
         return res
 
     def _deserialize_from_node(self, from_node_data: Optional[List[Dict[str, Any]]]) -> Optional[List[NodeSource]]:
@@ -616,7 +659,12 @@ class GraphModuleDeserializer(export_serialize.GraphModuleDeserializer):
             backend_id,
             processed_bytes,
             compile_specs,
-            named_data_store
+            named_data_store,
+            [
+                DelegateScratchSpec(nbytes=spec.nbytes, label=spec.label)
+                for spec in (serialized_lowered_module.scratch_specs or [])
+            ],
+            serialized_lowered_module.share_handle_across_calls,
         )
         self.module.register_module(serialized_lowered_module_arg.name, lowered_module)
         return self.graph.get_attr(serialized_lowered_module_arg.name)
@@ -744,6 +792,24 @@ def save(
     extra_files: Optional[Dict[str, Any]] = None,
     opset_version: Optional[Dict[str, int]] = None,
 ) -> None:
+    """Save an exported program, including custom metadata on serialized call nodes.
+
+    ``node.meta["custom"]`` should contain JSON-native values: dictionaries with
+    string keys, lists, strings, numbers, booleans and None. JSON encoding turns
+    tuples into lists, non-string dictionary keys into strings and dictionary
+    subclasses into plain dictionaries. Unsupported values raise SerializeError
+    naming the node; earlier versions silently dropped custom metadata.
+
+    Apart from Edge-lifted constant provenance, placeholder metadata is not
+    preserved. Neither is metadata on get_attr and independently annotated
+    getitem nodes. Generated getitem nodes inherit independent copies of their
+    producer's metadata. Call nodes in lowered modules' original_module are
+    included.
+
+    Archives written with Edge-lifted constant provenance require an EXIR
+    reader that supports schema 5.7 or later. Older archives can still be
+    loaded, but provenance that was not saved cannot be recovered.
+    """
     if not isinstance(ep_save, ep.ExportedProgram):
         raise TypeError(f"save() expects an ExportedProgram but got {type(ep)}")
 

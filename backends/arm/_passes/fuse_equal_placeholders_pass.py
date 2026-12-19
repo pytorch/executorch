@@ -11,15 +11,15 @@ import torch
 
 from executorch.backends.arm._passes import ArmPass
 from executorch.backends.arm._passes.arm_pass_utils import (
+    create_constant_placeholder_from_node,
     get_constant_placeholder_kind,
     get_param_tensor,
+    is_mutable_buffer,
     is_param_node,
 )
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
-from executorch.backends.transforms.utils import (
-    create_constant_placeholder,
-    delete_constant_placeholder,
-)
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor
+from executorch.backends.transforms.utils import delete_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.pass_base import ExportPass, PassResult
 
@@ -42,8 +42,19 @@ class FuseEqualPlaceholdersPass(ArmPass):
         if not is_param_node(self.exported_program, node):
             return None
 
+        # Never fuse mutable buffers. Two pieces of streaming state that happen
+        # to start from the same value (all-zero at the start of a stream, say)
+        # are still independent: each is written back separately every
+        # invocation, so aliasing them to one placeholder makes the states
+        # shadow each other. It also strands the BUFFER_MUTATION entries that
+        # still name the removed placeholders, and export fails its own
+        # verifier with "Buffer output ... does not point to a buffer that
+        # exists". Only genuinely constant data is safe to share.
+        if is_mutable_buffer(self.exported_program, node):
+            return None
+
         tensor = get_param_tensor(self.exported_program, node)
-        if tensor is None:
+        if tensor is None or isinstance(tensor, TosaMxTensor):
             return None
 
         key: tuple[object, ...] = (
@@ -96,13 +107,14 @@ class FuseEqualPlaceholdersPass(ArmPass):
             common_kind = get_constant_placeholder_kind(self.exported_program, rep_node)
             common_persistent = True
             with graph_module.graph.inserting_before(rep_node):
-                common_node = create_constant_placeholder(
+                common_node = create_constant_placeholder_from_node(
                     self.exported_program,
                     graph_module.graph,
                     common_name,
                     common_kind,
                     rep_tensor,
                     common_persistent,
+                    from_node=rep_node,
                 )
 
                 # TBD: Find a principled way to merge node.meta across all fused node

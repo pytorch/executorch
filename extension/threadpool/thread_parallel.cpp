@@ -63,7 +63,7 @@ bool parallel_for(
       end);
   ET_CHECK_OR_RETURN_FALSE(grain_size > 0, "grain_size = %" PRId64, grain_size);
   if (NoThreadPoolGuard::is_enabled()) {
-    // Querying the pool's size would lock the mutex held by the outer call.
+    // Runs f directly, so that get_thread_num() keeps the outer task's value.
     if (begin < end) {
       f(begin, end);
     }
@@ -86,6 +86,12 @@ bool parallel_for(
   // are executed, so this is synchronous.
   get_threadpool()->run(task, num_tasks);
   return true;
+}
+
+int64_t get_thread_count() {
+  return static_cast<int64_t>(
+      ::executorch::extension::threadpool::get_threadpool()
+          ->get_thread_count());
 }
 
 } // namespace extension

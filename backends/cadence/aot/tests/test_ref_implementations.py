@@ -13,13 +13,102 @@ import executorch.backends.cadence.aot.ref_implementations  # noqa
 
 import numpy as np
 import torch
+from executorch.backends.cadence.aot.quantizer.utils import quantize_tensor_multiplier
 from executorch.backends.cadence.aot.typing_stubs import expand
 from executorch.backends.cadence.aot.utils import is_depthwise_conv
 
 from executorch.exir.scalar_type import ScalarType
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 
 class TestRefImplementations(unittest.TestCase):
+    def test_sdpa_bitwise_ring_mask_matches_visible_slots(self) -> None:
+        for dtype in (torch.int32, torch.int64):
+            for capacity in (8, 16, 24, 2048, 4096):
+                positions = torch.tensor(
+                    [0, 1, 7, 8, capacity - 1, capacity, 3 * capacity + 5],
+                    dtype=dtype,
+                )
+                for window in (1, min(9, capacity), capacity):
+                    with self.subTest(dtype=dtype, capacity=capacity, window=window):
+                        expected = torch.full(
+                            (positions.numel(), capacity // 8), 255, dtype=torch.uint8
+                        )
+                        for row, position in enumerate(positions.tolist()):
+                            for key in range(
+                                max(0, position - window + 1), position + 1
+                            ):
+                                slot = key % capacity
+                                expected[row, slot // 8] &= 255 ^ (1 << (slot % 8))
+                        actual = torch.ops.cadence.sdpa_bitwise_ring_mask_gen.default(
+                            positions, window, capacity
+                        )
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                        meta = torch.ops.cadence.sdpa_bitwise_ring_mask_gen.default(
+                            positions.to("meta"), window, capacity
+                        )
+                        self.assertEqual(meta.shape, expected.shape)
+                        self.assertEqual(meta.dtype, torch.uint8)
+
+    def test_sdpa_bitwise_ring_mask_empty_and_large_positions(self) -> None:
+        empty = torch.ops.cadence.sdpa_bitwise_ring_mask_gen.default(
+            torch.empty(0, dtype=torch.int64), 4, 16
+        )
+        self.assertEqual(tuple(empty.shape), (0, 2))
+        actual = torch.ops.cadence.sdpa_bitwise_ring_mask_gen.default(
+            torch.tensor([torch.iinfo(torch.int64).max]), 4, 16
+        )
+        torch.testing.assert_close(
+            actual, torch.tensor([[255, 15]], dtype=torch.uint8), rtol=0, atol=0
+        )
+
+    def test_sdpa_bitwise_causal_mask_bounded_returns_full_mask(self) -> None:
+        # The kernel writes only the first 32 keys; the keys past them stay
+        # masked in the reference.
+        actual = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.tensor([0, 16], dtype=torch.int32), 48, 16
+        )
+        torch.testing.assert_close(
+            actual,
+            torch.tensor(
+                [[254, 255, 255, 255, 255, 255], [0, 0, 254, 255, 255, 255]],
+                dtype=torch.uint8,
+            ),
+            rtol=0,
+            atol=0,
+        )
+        large = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.tensor([torch.iinfo(torch.int64).max]), 16, 64
+        )
+        torch.testing.assert_close(
+            large, torch.tensor([[0, 0]], dtype=torch.uint8), rtol=0, atol=0
+        )
+        empty = torch.ops.cadence.sdpa_bitwise_causal_mask_gen_bounded.default(
+            torch.empty(0, dtype=torch.int64), 48, 16
+        )
+        self.assertEqual(tuple(empty.shape), (0, 6))
+
+    def test_sdpa_bitwise_ring_mask_rejects_invalid_inputs(self) -> None:
+        for device in ("cpu", "meta"):
+            cases = [
+                (torch.zeros(1, dtype=torch.float32, device=device), 4, 16),
+                (torch.zeros((1, 1), dtype=torch.int64, device=device), 4, 16),
+                (torch.zeros(1, dtype=torch.int64, device=device), 0, 16),
+                (torch.zeros(1, dtype=torch.int64, device=device), 17, 16),
+                (torch.zeros(1, dtype=torch.int64, device=device), 4, 0),
+                (torch.zeros(1, dtype=torch.int64, device=device), 4, 15),
+            ]
+            for positions, window, capacity in cases:
+                with self.subTest(device=device, window=window, capacity=capacity):
+                    with self.assertRaises((AssertionError, RuntimeError)):
+                        torch.ops.cadence.sdpa_bitwise_ring_mask_gen.default(
+                            positions, window, capacity
+                        )
+        with self.assertRaises(AssertionError):
+            torch.ops.cadence.sdpa_bitwise_ring_mask_gen.default(
+                torch.tensor([-1], dtype=torch.int64), 4, 16
+            )
+
     @expand(
         [
             ("basic_int8", 0.42, -1.0, 2.0, -7, 7, torch.int8, 0),
@@ -100,9 +189,8 @@ class TestRefImplementations(unittest.TestCase):
 
     @expand(
         [
-            # Only these types need to be tested as per ET_FORALL_JARVIS_QUANTIZED_TYPES in
-            # on_device_ai/Assistant/Jarvis/min_runtime/operators/generic/operators.h
             ("int8", 5, 0.8, 4, 5, 0.8, 4, 0.8, 4, 6, torch.int8),
+            ("int16", 5, 0.8, 4, 5, 0.8, 4, 0.8, 4, 6, torch.int16),
             ("uint8", 5, 0.8, 4, 5, 0.8, 4, 0.8, 4, 6, torch.uint8),
         ]
     )
@@ -124,11 +212,16 @@ class TestRefImplementations(unittest.TestCase):
         Y_tensor = torch.tensor([Y], dtype=dtype)
         expected_output = torch.tensor([expected_value], dtype=dtype)
 
-        quantized_add_per_tensor = (
-            torch.ops.cadence.quantized_add_asym8sxasym8s_asym8s.per_tensor
-            if dtype == torch.int8
-            else torch.ops.cadence.quantized_add_asym8uxasym8u_asym8u.per_tensor
-        )
+        if dtype == torch.int8:
+            quantized_add_per_tensor = (
+                torch.ops.cadence.quantized_add_asym8sxasym8s_asym8s.per_tensor
+            )
+        elif dtype == torch.uint8:
+            quantized_add_per_tensor = (
+                torch.ops.cadence.quantized_add_asym8uxasym8u_asym8u.per_tensor
+            )
+        else:
+            quantized_add_per_tensor = torch.ops.cadence.quantized_add.per_tensor
         output = quantized_add_per_tensor(
             X_tensor,
             X_scale,
@@ -188,7 +281,7 @@ class TestRefImplementations(unittest.TestCase):
                     ),  # out_multiplier (0.5 * 2^31)
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     0,  # out_zero_point
-                    torch.tensor([[-2, -8]], dtype=dtype),  # expected_output
+                    torch.tensor([[2, 8]], dtype=dtype),  # expected_output
                     per_tensor,
                     False,
                     False,
@@ -213,7 +306,7 @@ class TestRefImplementations(unittest.TestCase):
                     ),  # out_multiplier (0.5 * 2^31)
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     0,  # out_zero_point
-                    torch.tensor([[0, 0]], dtype=dtype),  # expected_output
+                    torch.tensor([[2, 8]], dtype=dtype),  # expected_output
                     per_tensor,
                     False,
                     False,
@@ -238,7 +331,7 @@ class TestRefImplementations(unittest.TestCase):
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     0,  # out_zero_point
                     torch.tensor(
-                        [[[0, -2, -4], [-2, -7, -12]]], dtype=dtype
+                        [[[0, 2, 4], [2, 7, 12]]], dtype=dtype
                     ),  # expected_output
                     per_tensor,
                     False,
@@ -262,7 +355,7 @@ class TestRefImplementations(unittest.TestCase):
                     torch.tensor([1, 1], dtype=dtype),  # weight_zero_point
                     torch.tensor(
                         [268435456], dtype=torch.int32
-                    ),  # out_multiplier (1.0 * 2^31)
+                    ),  # out_multiplier (0.125 * 2^31)
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     1,  # out_zero_point
                     torch.tensor([[1, 1]], dtype=dtype),  # expected_output
@@ -289,7 +382,7 @@ class TestRefImplementations(unittest.TestCase):
                     torch.tensor([1, 2], dtype=dtype),  # weight_zero_point
                     torch.tensor(
                         [268435456], dtype=torch.int32
-                    ),  # out_multiplier (1.0 * 2^31)
+                    ),  # out_multiplier (0.125 * 2^31)
                     torch.tensor([0], dtype=torch.int32),  # out_shift
                     1,  # out_zero_point
                     torch.tensor([[1, 1]], dtype=dtype),  # expected_output
@@ -318,7 +411,7 @@ class TestRefImplementations(unittest.TestCase):
                         [1], dtype=torch.int32
                     ),  # out_shift (shift=1, doubles the scale)
                     1,  # out_zero_point
-                    torch.tensor([[1, 2]], dtype=dtype),  # expected_output
+                    torch.tensor([[1, 0]], dtype=dtype),  # expected_output
                     per_tensor,
                     False,
                     False,
@@ -345,7 +438,7 @@ class TestRefImplementations(unittest.TestCase):
                         [1], dtype=torch.int32
                     ),  # out_shift (shift=1, doubles the scale)
                     1,  # out_zero_point
-                    torch.tensor([[1, 2]], dtype=dtype),  # expected_output
+                    torch.tensor([[1, 0]], dtype=dtype),  # expected_output
                     per_tensor,
                     matmul,
                     transposed_matmul,
@@ -368,7 +461,7 @@ class TestRefImplementations(unittest.TestCase):
                         [1], dtype=torch.int32
                     ),  # out_shift (shift=1, doubles the scale)
                     1,  # out_zero_point
-                    torch.tensor([[[1, 2]], [[0, -1]]], dtype=dtype),  # expected_output
+                    torch.tensor([[[1, 0]], [[2, 3]]], dtype=dtype),  # expected_output
                     per_tensor,
                     matmul,
                     transposed_matmul,
@@ -493,6 +586,473 @@ class TestRefImplementations(unittest.TestCase):
                 f"Values don't match: got {output}, expected {expected_output}",
             )
 
+    def test_quantized_linear_per_channel(self) -> None:
+        """Per-channel requant applies a distinct scale to each output row.
+
+        Two output channels are given deliberately different multipliers, so a
+        per-tensor implementation (which would apply channel 0's scale to both)
+        cannot produce this result.
+        """
+        src = torch.tensor([[4, 8]], dtype=torch.int8)
+        weight = torch.tensor([[2, 0], [0, 2]], dtype=torch.int8)
+        bias = torch.zeros(2, dtype=torch.int32)
+        # channel 0 requantizes at half the rate of channel 1
+        out_multiplier = torch.tensor([1 << 30, 1 << 30], dtype=torch.int32)
+        out_shift = torch.tensor([0, 1], dtype=torch.int32)
+        weight_zero_point = torch.zeros(2, dtype=torch.int32)
+
+        output = torch.ops.cadence.quantized_linear(
+            src,
+            weight,
+            bias,
+            0,  # in_zero_point
+            weight_zero_point,
+            out_multiplier,
+            out_shift,
+            0,  # out_zero_point
+            typing.cast(torch.Tensor, None),
+        )
+
+        # accumulators are [8, 16]; requant scale is m/2^31 * 2^shift, so
+        # channel 0 scales by 0.5 and channel 1 by 1.0
+        expected = torch.tensor([[4, 16]], dtype=torch.int8)
+        self.assertEqual(output.dtype, torch.int8)
+        self.assertTrue(
+            torch.equal(output, expected),
+            f"Values don't match: got {output}, expected {expected}",
+        )
+
+    def test_quantized_linear_per_channel_zero_point(self) -> None:
+        """A per-channel weight zero point is applied down output rows."""
+        src = torch.tensor([[1, 1]], dtype=torch.int8)
+        weight = torch.zeros((2, 2), dtype=torch.int8)
+        bias = torch.zeros(2, dtype=torch.int32)
+        # subtracting these zero points turns the zero weights into -1 and -2
+        weight_zero_point = torch.tensor([1, 2], dtype=torch.int32)
+        out_multiplier = torch.tensor([1 << 30, 1 << 30], dtype=torch.int32)
+        out_shift = torch.tensor([1, 1], dtype=torch.int32)
+
+        output = torch.ops.cadence.quantized_linear(
+            src,
+            weight,
+            bias,
+            0,
+            weight_zero_point,
+            out_multiplier,
+            out_shift,
+            0,
+            typing.cast(torch.Tensor, None),
+        )
+
+        # accumulators are [-2, -4], requant scale is 1.0 for both channels
+        expected = torch.tensor([[-2, -4]], dtype=torch.int8)
+        self.assertTrue(
+            torch.equal(output, expected),
+            f"Values don't match: got {output}, expected {expected}",
+        )
+
+    def test_quantized_conv2d_nchw_per_channel_bias_scale(self) -> None:
+        """A per-output-channel bias_scale is applied down the channel axis.
+
+        Both output channels share an accumulator but are given different bias
+        scales, so a per-tensor implementation (which would use channel 0's
+        scale for both) cannot produce this result.
+        """
+        # [N, C, H, W] = [1, 1, 1, 3]
+        input_tensor = torch.tensor([[[[1, 2, 3]]]], dtype=torch.int8)
+        # [OC, IC, KH, KW] = [2, 1, 1, 2], both channels sum two neighbours
+        weight = torch.tensor([[[[1, 1]]], [[[1, 1]]]], dtype=torch.int8)
+        bias = torch.zeros(2, dtype=torch.int32)
+        weight_zero_point = torch.zeros(2, dtype=torch.int32)
+        bias_scale = torch.tensor([1.0, 2.0])
+        out_multiplier = torch.tensor([1 << 30, 1 << 30], dtype=torch.int32)
+        out_shift = torch.zeros(2, dtype=torch.int32)
+
+        output = torch.ops.cadence.quantized_conv2d_nchw(
+            input_tensor,
+            weight,
+            bias,
+            (1, 1),
+            (0, 0),
+            (1, 1),
+            1,  # groups
+            0,  # in_zero_point
+            weight_zero_point,
+            bias_scale,
+            1.0,  # output_scale
+            0,  # output_zero_point
+            out_multiplier,
+            out_shift,
+        )
+
+        # accumulators are [3, 5] on both channels; channel 1 is scaled by 2
+        expected = torch.tensor([[[[3, 5]], [[6, 10]]]], dtype=torch.int8)
+        self.assertEqual(output.dtype, torch.int8)
+        self.assertTrue(
+            torch.equal(output, expected),
+            f"Values don't match: got {output}, expected {expected}",
+        )
+
+    def test_quantized_conv1d_ncl_per_channel_weight_zero_point(self) -> None:
+        """A per-channel weight zero point is subtracted per output channel."""
+        # [N, C, L] = [1, 1, 2]
+        input_tensor = torch.tensor([[[1, 1]]], dtype=torch.int8)
+        # [OC, IC, K] = [2, 1, 2], all-zero weights so only the zero point acts
+        weight = torch.zeros((2, 1, 2), dtype=torch.int8)
+        bias = torch.zeros(2, dtype=torch.int32)
+        weight_zero_point = torch.tensor([1, 2], dtype=torch.int32)
+        bias_scale = torch.ones(2)
+        out_multiplier = torch.tensor([1 << 30, 1 << 30], dtype=torch.int32)
+        out_shift = torch.zeros(2, dtype=torch.int32)
+
+        output = torch.ops.cadence.quantized_conv1d_ncl(
+            input_tensor,
+            weight,
+            bias,
+            (1,),
+            (0,),
+            (1,),
+            1,
+            0,
+            weight_zero_point,
+            bias_scale,
+            1.0,
+            0,
+            out_multiplier,
+            out_shift,
+        )
+
+        # weights become -1 and -2 after subtracting the zero points
+        expected = torch.tensor([[[-2], [-4]]], dtype=torch.int8)
+        self.assertTrue(
+            torch.equal(output, expected),
+            f"Values don't match: got {output}, expected {expected}",
+        )
+
+    def test_quantized_conv1d_nlc_per_channel_matches_ncl(self) -> None:
+        """The channel-last variant must agree with NCL on the same data."""
+        input_ncl = torch.randint(-8, 8, (1, 3, 5), dtype=torch.int8)
+        weight_ncl = torch.randint(-4, 4, (2, 3, 2), dtype=torch.int8)
+        bias = torch.zeros(2, dtype=torch.int32)
+        weight_zero_point = torch.tensor([1, -1], dtype=torch.int32)
+        bias_scale = torch.tensor([0.02, 0.05])
+        out_multiplier = torch.tensor([1 << 30, 1 << 30], dtype=torch.int32)
+        out_shift = torch.zeros(2, dtype=torch.int32)
+        common = (bias, (1,), (0,), (1,), 1, 0, weight_zero_point, bias_scale, 0.1, 0)
+
+        out_ncl = torch.ops.cadence.quantized_conv1d_ncl(
+            input_ncl, weight_ncl, *common, out_multiplier, out_shift
+        )
+        out_nlc = torch.ops.cadence.quantized_conv1d_nlc(
+            input_ncl.permute(0, 2, 1).contiguous(),
+            weight_ncl.permute(0, 2, 1).contiguous(),
+            *common,
+            out_multiplier,
+            out_shift,
+        )
+
+        self.assertTrue(
+            torch.equal(out_nlc.permute(0, 2, 1).contiguous(), out_ncl),
+            f"NLC and NCL disagree: {out_nlc} vs {out_ncl}",
+        )
+
+    def test_quantized_conv_per_channel_beats_flattened_qparams(self) -> None:
+        """Per-channel must actually track a channel-skewed weight distribution.
+
+        One output channel has a far larger dynamic range than the other. Reusing
+        channel 0's scale for both loses the small channel, so this fails if the
+        qparam vectors are ever collapsed to a scalar.
+        """
+        torch.manual_seed(0)
+        in_channels, out_channels, length, kernel = 3, 2, 8, 3
+        input_scale = 0.05
+        out_scale = 0.05
+
+        input_q = torch.randint(-32, 32, (1, in_channels, length), dtype=torch.int8)
+        weight_q = torch.randint(
+            -100, 100, (out_channels, in_channels, kernel), dtype=torch.int8
+        )
+        bias = torch.zeros(out_channels, dtype=torch.int32)
+        # channel 1's weights are 50x smaller in real terms than channel 0's
+        weight_scales = torch.tensor([0.5, 0.01])
+        bias_scales = weight_scales * input_scale
+        weight_zero_point = torch.zeros(out_channels, dtype=torch.int32)
+        multiplier, shift = quantize_tensor_multiplier(bias_scales / out_scale)
+
+        reference = torch.nn.functional.conv1d(
+            input_q.float() * input_scale,
+            weight_q.float() * weight_scales.view(-1, 1, 1),
+        )
+        conv_args = ((1,), (0,), (1,), 1, 0)
+
+        per_channel = torch.ops.cadence.quantized_conv1d_ncl(
+            input_q,
+            weight_q,
+            bias,
+            *conv_args,
+            weight_zero_point,
+            bias_scales,
+            out_scale,
+            0,
+            multiplier.to(torch.int32),
+            shift.to(torch.int32),
+        )
+        flattened = bias_scales[0].expand(out_channels).contiguous()
+        per_tensor = torch.ops.cadence.quantized_conv1d_ncl(
+            input_q,
+            weight_q,
+            bias,
+            *conv_args,
+            weight_zero_point,
+            flattened,
+            out_scale,
+            0,
+            multiplier.to(torch.int32),
+            shift.to(torch.int32),
+        )
+
+        pc_err = (per_channel.float() * out_scale - reference).abs().mean()
+        pt_err = (per_tensor.float() * out_scale - reference).abs().mean()
+        self.assertLess(
+            pc_err, pt_err, f"per-channel ({pc_err}) should beat flattened ({pt_err})"
+        )
+
+    def test_quantized_conv_per_channel_rejects_mismatched_length(self) -> None:
+        """A qparam vector that does not match the output channels is a bug."""
+        with self.assertRaisesRegex(ValueError, "expected 1 or 2"):
+            torch.ops.cadence.quantized_conv1d_ncl(
+                torch.zeros((1, 1, 4), dtype=torch.int8),
+                torch.zeros((2, 1, 2), dtype=torch.int8),
+                torch.zeros(2, dtype=torch.int32),
+                (1,),
+                (0,),
+                (1,),
+                1,
+                0,
+                torch.zeros(2, dtype=torch.int32),
+                torch.ones(3),  # three scales for two output channels
+                1.0,
+                0,
+                torch.tensor([1 << 30, 1 << 30], dtype=torch.int32),
+                torch.zeros(2, dtype=torch.int32),
+            )
+
+    def test_quantized_conv2d_nhwc_per_channel_bias_scale(self) -> None:
+        """Channel-last convs have to broadcast bias_scale over the channel axis.
+
+        The NHWC accumulator is [N, H, W, C], not [N, C, H, W], so a helper that
+        reshapes bias_scale for NCHW would pick the wrong axis and either raise
+        or silently apply the wrong scale to every channel. Distinct scales per
+        output channel make that visible.
+        """
+        # NHWC: [N=1, H=1, W=3, C=1]; single input channel so accumulators are
+        # trivially equal across the two output channels, and any per-channel
+        # scale difference in the result must come from bias_scale.
+        input_nhwc = torch.tensor([[[[1], [2], [3]]]], dtype=torch.int8)
+        # NHWC weight layout is [OC, KH, KW, IC] = [2, 1, 2, 1], all-ones so
+        # each output position sums two neighbouring input positions.
+        weight = torch.tensor([[[[1], [1]]], [[[1], [1]]]], dtype=torch.int8)
+        bias = torch.zeros(2, dtype=torch.int32)
+        weight_zero_point = torch.zeros(2, dtype=torch.int32)
+        bias_scale = torch.tensor([1.0, 3.0])
+        out_multiplier = torch.tensor([1 << 30, 1 << 30], dtype=torch.int32)
+        out_shift = torch.zeros(2, dtype=torch.int32)
+
+        output = torch.ops.cadence.quantized_conv2d_nhwc(
+            input_nhwc,
+            weight,
+            bias,
+            (1, 1),
+            (0, 0),
+            (1, 1),
+            1,  # groups
+            0,  # in_zero_point
+            weight_zero_point,
+            bias_scale,
+            1.0,  # output_scale
+            0,  # output_zero_point
+            out_multiplier,
+            out_shift,
+        )
+
+        # Per position accumulators are [3, 5]; channel 1 is scaled by 3.
+        # Expected NHWC layout [N=1, H=1, W=2, C=2]:
+        #   pos 0 -> [3*1, 3*3] = [3, 9]
+        #   pos 1 -> [5*1, 5*3] = [5, 15]
+        expected = torch.tensor([[[[3, 9], [5, 15]]]], dtype=torch.int8)
+        self.assertEqual(output.dtype, torch.int8)
+        self.assertTrue(
+            torch.equal(output, expected),
+            f"Values don't match: got {output}, expected {expected}",
+        )
+
+    def test_quantized_depthwise_conv1d_ncl_per_channel(self) -> None:
+        """The new ``.default`` overload for depthwise NCL takes per-channel qparams.
+
+        Depthwise means groups == channels, so each output channel has its own
+        (weight_zero_point, bias_scale). Distinct values per channel means a
+        broadcast of channel 0 would give the wrong answer for channels 1..N.
+        """
+        channels = 3
+        # NCL: [N=1, C=3, L=2]
+        input_tensor = torch.tensor([[[1, 1], [1, 1], [1, 1]]], dtype=torch.int8)
+        # Depthwise weights: [OC=3, IC/groups=1, K=2], all-zero so only the
+        # weight_zero_point drives the accumulator.
+        weight = torch.zeros((channels, 1, 2), dtype=torch.int8)
+        bias = torch.zeros(channels, dtype=torch.int32)
+        # Subtracting these zero points turns 0-valued weights into -1, -2, -3.
+        weight_zero_point = torch.tensor([1, 2, 3], dtype=torch.int32)
+        bias_scale = torch.tensor([1.0, 2.0, 3.0])
+        out_multiplier = torch.tensor([1 << 30, 1 << 30, 1 << 30], dtype=torch.int32)
+        out_shift = torch.zeros(channels, dtype=torch.int32)
+
+        output = torch.ops.cadence.quantized_depthwise_conv1d_ncl(
+            input_tensor,
+            weight,
+            bias,
+            (1,),
+            (0,),
+            (1,),
+            channels,  # groups == channels for depthwise
+            0,
+            weight_zero_point,
+            bias_scale,
+            1.0,
+            0,
+            out_multiplier,
+            out_shift,
+        )
+
+        # Each output channel c contributes acc = sum(-wzp[c] * input) = -2*wzp[c],
+        # then times bias_scale[c]. Channels: [-2*1*1, -2*2*2, -2*3*3] = [-2, -8, -18]
+        expected = torch.tensor([[[-2], [-8], [-18]]], dtype=torch.int8)
+        self.assertEqual(output.dtype, torch.int8)
+        self.assertTrue(
+            torch.equal(output, expected),
+            f"Values don't match: got {output}, expected {expected}",
+        )
+
+    def test_quantized_depthwise_conv1d_nlc_per_channel_matches_ncl(self) -> None:
+        """NLC depthwise must agree with NCL depthwise on the same data."""
+        torch.manual_seed(0)
+        channels = 3
+        length = 5
+        kernel = 2
+
+        input_ncl = torch.randint(-4, 4, (1, channels, length), dtype=torch.int8)
+        # [OC, IC/groups=1, K]
+        weight_ncl = torch.randint(-3, 3, (channels, 1, kernel), dtype=torch.int8)
+        bias = torch.zeros(channels, dtype=torch.int32)
+        weight_zero_point = torch.tensor([1, -1, 2], dtype=torch.int32)
+        bias_scale = torch.tensor([0.02, 0.05, 0.1])
+        out_multiplier = torch.tensor([1 << 30, 1 << 30, 1 << 30], dtype=torch.int32)
+        out_shift = torch.zeros(channels, dtype=torch.int32)
+        common = (
+            bias,
+            (1,),
+            (0,),
+            (1,),
+            channels,  # groups
+            0,
+            weight_zero_point,
+            bias_scale,
+            0.1,
+            0,
+        )
+
+        out_ncl = torch.ops.cadence.quantized_depthwise_conv1d_ncl(
+            input_ncl, weight_ncl, *common, out_multiplier, out_shift
+        )
+        # NLC layouts: input [N, L, C], weight [OC, K, IC/groups].
+        out_nlc = torch.ops.cadence.quantized_depthwise_conv1d_nlc(
+            input_ncl.permute(0, 2, 1).contiguous(),
+            weight_ncl.permute(0, 2, 1).contiguous(),
+            *common,
+            out_multiplier,
+            out_shift,
+        )
+
+        self.assertTrue(
+            torch.equal(out_nlc.permute(0, 2, 1).contiguous(), out_ncl),
+            f"NLC and NCL depthwise disagree: {out_nlc} vs {out_ncl}",
+        )
+
+    def test_quantized_conv2d_nhwc_per_channel_beats_flattened_qparams(self) -> None:
+        """The whole point of per-channel: a channel-skewed conv2d needs it.
+
+        Same reasoning as the per-channel-beats-flattened conv1d test, but along
+        the NHWC path so both channel-first and channel-last go through the
+        per-channel branch of _broadcast_over_channels with distinct scales.
+        """
+        torch.manual_seed(0)
+        in_channels, out_channels = 3, 2
+        input_scale = 0.05
+        out_scale = 0.05
+
+        input_nchw = torch.randint(-32, 32, (1, in_channels, 5, 5), dtype=torch.int8)
+        weight = torch.randint(
+            -100, 100, (out_channels, in_channels, 3, 3), dtype=torch.int8
+        )
+        bias = torch.zeros(out_channels, dtype=torch.int32)
+        weight_scales = torch.tensor([0.5, 0.01])
+        bias_scales = weight_scales * input_scale
+        weight_zero_point = torch.zeros(out_channels, dtype=torch.int32)
+        multiplier, shift = quantize_tensor_multiplier(bias_scales / out_scale)
+
+        reference = torch.nn.functional.conv2d(
+            input_nchw.float() * input_scale,
+            weight.float() * weight_scales.view(-1, 1, 1, 1),
+        )
+        # NHWC needs input [N, H, W, C] and weight [OC, H, W, IC].
+        input_nhwc = input_nchw.permute(0, 2, 3, 1).contiguous()
+        weight_nhwc = weight.permute(0, 2, 3, 1).contiguous()
+
+        per_channel = torch.ops.cadence.quantized_conv2d_nhwc(
+            input_nhwc,
+            weight_nhwc,
+            bias,
+            (1, 1),
+            (0, 0),
+            (1, 1),
+            1,
+            0,
+            weight_zero_point,
+            bias_scales,
+            out_scale,
+            0,
+            multiplier.to(torch.int32),
+            shift.to(torch.int32),
+        )
+        flattened = bias_scales[0].expand(out_channels).contiguous()
+        per_tensor = torch.ops.cadence.quantized_conv2d_nhwc(
+            input_nhwc,
+            weight_nhwc,
+            bias,
+            (1, 1),
+            (0, 0),
+            (1, 1),
+            1,
+            0,
+            weight_zero_point,
+            flattened,
+            out_scale,
+            0,
+            multiplier.to(torch.int32),
+            shift.to(torch.int32),
+        )
+
+        # NHWC output is [N, H, W, C]; the reference is NCHW, so bring both to
+        # NCHW before comparing.
+        per_channel_nchw = per_channel.permute(0, 3, 1, 2).contiguous()
+        per_tensor_nchw = per_tensor.permute(0, 3, 1, 2).contiguous()
+        pc_err = (per_channel_nchw.float() * out_scale - reference).abs().mean()
+        pt_err = (per_tensor_nchw.float() * out_scale - reference).abs().mean()
+        self.assertLess(
+            pc_err,
+            pt_err,
+            f"per-channel ({pc_err}) should beat flattened ({pt_err})",
+        )
+
     @expand(
         [
             # Test case 1: Simple case with int8, zero mean input
@@ -546,6 +1106,20 @@ class TestRefImplementations(unittest.TestCase):
                 0,  # output_zero_point
                 torch.int8,  # dtype
                 torch.tensor([[-19, 4]], dtype=torch.int8),  # expected_output
+            ),
+            # Test case 4: int16 input and output values outside the int8 range
+            (
+                torch.tensor([[-2, 2]], dtype=torch.int16),
+                0.1,  # X_scale
+                0,  # X_zero_point
+                [2],  # normalized_shape (last dimension)
+                torch.tensor([1.0, 1.0]),  # weight
+                torch.tensor([0.0, 0.0]),  # bias
+                1e-5,  # eps
+                0.001,  # output_scale
+                0,  # output_zero_point
+                torch.int16,  # dtype
+                torch.tensor([[-1000, 1000]], dtype=torch.int16),
             ),
         ]
     )
@@ -1359,7 +1933,52 @@ class TestRefImplementations(unittest.TestCase):
 
     @expand(
         [
-            # Test case 1: Basic int8 case with negative scale
+            ("stride2", 1, 2, 4),
+            ("stride1", 1, 1, 4),
+            ("batch2", 2, 2, 4),
+            ("out_channels1", 1, 2, 1),
+        ]
+    )
+    def test_quantized_w8a32_transpose_conv2d_matches_float(
+        self, name: str, batch: int, stride_w: int, out_channels: int
+    ) -> None:
+        # NHWC input and OHWI weights against aten conv_transpose2d on the
+        # dequantized weights in NCHW.
+        torch.manual_seed(0)
+        in_channels, kernel_w = 8, 3
+        x = torch.randn(batch, 1, 5, in_channels)
+        weight = torch.randint(
+            -127, 128, (out_channels, 1, kernel_w, in_channels), dtype=torch.int8
+        )
+        bias = torch.randint(-127, 128, (out_channels,), dtype=torch.int8)
+        w_scale, b_scale = 0.01, 0.005
+
+        output = torch.ops.cadence.quantized_w8a32_transpose_conv2d(
+            x, weight, w_scale, bias, b_scale, stride_w
+        )
+
+        expected = torch.nn.functional.conv_transpose2d(
+            x.permute(0, 3, 1, 2),
+            weight.float().permute(3, 0, 1, 2) * w_scale,
+            bias.float() * b_scale,
+            stride=(1, stride_w),
+        ).permute(0, 2, 3, 1)
+        torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
+
+    def test_quantized_w8a32_transpose_conv2d_invalid_in_channels(self) -> None:
+        input_tensor = torch.zeros((1, 1, 4, 3), dtype=torch.float32)
+        weight = torch.zeros((4, 1, 2, 3), dtype=torch.int8)
+        bias = torch.zeros(4, dtype=torch.int8)
+        with self.assertRaisesRegex(
+            AssertionError, "in_channels must be multiple of 4"
+        ):
+            torch.ops.cadence.quantized_w8a32_transpose_conv2d(
+                input_tensor, weight, 1.0, bias, 1.0, 2
+            )
+
+    @expand(
+        [
+            # Test case 1: Basic int8 case
             *[
                 (
                     "basic_int8",
@@ -1370,8 +1989,8 @@ class TestRefImplementations(unittest.TestCase):
                     0,  # out_shift
                     dtype,  # dtype
                     torch.tensor(
-                        [0, 0, 0, -2], dtype=dtype
-                    ),  # expected: relu(-1,0,1,3) = (0,0,1,3) * (-0.5) + 0 = (0,0,-0.5,-1.5) -> (0,0,0,-2)
+                        [0, 0, 0, 2], dtype=dtype
+                    ),  # expected: relu(-1,0,1,3) = (0,0,1,3) * 0.5 + 0 = (0,0,0.5,1.5) -> (0,0,0,2)
                 )
                 for dtype in [torch.int8]
             ],
@@ -1386,8 +2005,8 @@ class TestRefImplementations(unittest.TestCase):
                     0,  # out_shift
                     dtype,  # dtype
                     torch.tensor(
-                        [64, 64, 64, 63], dtype=dtype
-                    ),  # expected: relu(-2,0,2,4) = (0,0,2,4) * (-0.25) + 64 = (64,64,63.5,63) -> (64,64,64,63)
+                        [64, 64, 64, 65], dtype=dtype
+                    ),  # expected: relu(-2,0,2,4) = (0,0,2,4) * 0.25 + 64 = (64,64,64.5,65) -> (64,64,64,65)
                 )
                 for dtype in [torch.uint8]
             ],
@@ -1403,11 +2022,11 @@ class TestRefImplementations(unittest.TestCase):
                     dtype,  # dtype
                     torch.tensor(
                         [10, 10, 10], dtype=dtype
-                    ),  # expected: relu(-5,-3,-1) = (0,0,0) * (-0.5) + 10 = (10,10,10)
+                    ),  # expected: relu(-5,-3,-1) = (0,0,0) * 0.5 + 10 = (10,10,10)
                 )
                 for dtype in [torch.int8]
             ],
-            # Test case 4: All positive values with shift (scale becomes -0.25)
+            # Test case 4: All positive values with shift (scale becomes 1.0)
             *[
                 (
                     "positive_with_shift",
@@ -1418,8 +2037,8 @@ class TestRefImplementations(unittest.TestCase):
                     1,  # out_shift (multiply by 2^1 = 2)
                     dtype,  # dtype
                     torch.tensor(
-                        [4, 2, 0, -2], dtype=dtype
-                    ),  # expected: relu(1,3,5,7) = (1,3,5,7) * (-1.0) + 5 = (4,2,0,-2)
+                        [6, 8, 10, 12], dtype=dtype
+                    ),  # expected: relu(1,3,5,7) = (1,3,5,7) * 1.0 + 5 = (6,8,10,12)
                 )
                 for dtype in [torch.int8]
             ],
@@ -1432,7 +2051,7 @@ class TestRefImplementations(unittest.TestCase):
                     1073741824,  # out_multiplier (0.5 * 2^31)
                     1,  # out_shift (multiply by 2^1 = 2)
                     dtype,  # dtype
-                    torch.tensor([4, 2, 0, 0], dtype=dtype),
+                    torch.tensor([6, 8, 10, 12], dtype=dtype),
                 )
                 for dtype in [torch.uint8]
             ],
@@ -1447,9 +2066,7 @@ class TestRefImplementations(unittest.TestCase):
                     1073741824,  # out_multiplier (0.5 * 2^31)
                     0,  # out_shift
                     dtype,  # dtype
-                    torch.tensor(
-                        [-70], dtype=dtype
-                    ),  # shifted = 140; 140 * (-0.5) = -70
+                    torch.tensor([70], dtype=dtype),  # shifted = 140; 140 * 0.5 = 70
                 )
                 for dtype in [torch.int8]
             ],
@@ -2804,6 +3421,7 @@ class TestRefImplementations(unittest.TestCase):
             # X=5, zp=4 → dequant=0.8*(5-4)=0.8; Y=5, zp=4 → dequant=0.8
             # mul=0.64; quantize: round(0.64/0.8)+4=1+4=5
             ("int8", 5, 0.8, 4, 5, 0.8, 4, 0.8, 4, 5, torch.int8),
+            ("int16", 5, 0.8, 4, 5, 0.8, 4, 0.8, 4, 5, torch.int16),
             ("uint8", 5, 0.8, 4, 5, 0.8, 4, 0.8, 4, 5, torch.uint8),
         ]
     )
@@ -3119,6 +3737,54 @@ class TestRefImplementations(unittest.TestCase):
             f"Output values should be in [-1.1, 1.1] in {name}. Got min={output.min():.4f}, max={output.max():.4f}",
         )
 
+    def test_quantized_w8a32_gru_single_step_matches_float_gru(self) -> None:
+        # One [batch, seq_len=1, input] step with a [1, 1, hidden] hidden, the
+        # layout the fake kernel and the HiFi kernel use, against nn.GRU on the
+        # dequantized weights.
+        torch.manual_seed(0)
+        input_size, hidden_size = 6, 8
+        w_ih = torch.randint(-127, 128, (3 * hidden_size, input_size), dtype=torch.int8)
+        w_hh = torch.randint(
+            -127, 128, (3 * hidden_size, hidden_size), dtype=torch.int8
+        )
+        b_ih = torch.randint(-127, 128, (3 * hidden_size,), dtype=torch.int8)
+        b_hh = torch.randint(-127, 128, (3 * hidden_size,), dtype=torch.int8)
+        w_scale, h_scale, b_scale = 0.01, 0.02, 0.005
+        x = torch.randn(1, 1, input_size)
+        h = torch.randn(1, 1, hidden_size) * 0.5
+
+        output = torch.ops.cadence.quantized_w8a32_gru(
+            x, h, w_ih, w_scale, w_hh, h_scale, b_ih, b_scale, b_hh
+        )
+
+        gru = torch.nn.GRU(input_size, hidden_size, batch_first=True)
+        with torch.no_grad():
+            gru.weight_ih_l0.copy_(w_ih.float() * w_scale)
+            gru.weight_hh_l0.copy_(w_hh.float() * h_scale)
+            gru.bias_ih_l0.copy_(b_ih.float() * b_scale)
+            gru.bias_hh_l0.copy_(b_hh.float() * b_scale)
+            _, expected = gru(x, h)
+        self.assertEqual(tuple(output.shape), (2, 1, 1, hidden_size))
+        torch.testing.assert_close(output[0], expected, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(output[1], expected, rtol=1e-5, atol=1e-6)
+
+    def test_quantized_w8a32_gru_single_step_rejects_batch_2(self) -> None:
+        w_ih = torch.ones((12, 2), dtype=torch.int8)
+        w_hh = torch.ones((12, 4), dtype=torch.int8)
+        bias = torch.zeros(12, dtype=torch.int8)
+        with self.assertRaisesRegex(ValueError, "Leading dimension of hidden"):
+            torch.ops.cadence.quantized_w8a32_gru(
+                torch.ones(2, 1, 2),
+                torch.zeros(1, 1, 4),
+                w_ih,
+                0.1,
+                w_hh,
+                0.1,
+                bias,
+                0.1,
+                bias,
+            )
+
     def test_quantized_w8a32_gru_invalid_hidden_dim(self) -> None:
         # Test that non-multiple of 4 hidden dimension raises error
         inputs = torch.tensor([[1.0, 2.0]], dtype=torch.float32)  # 1x2
@@ -3282,6 +3948,174 @@ class TestRefImplementations(unittest.TestCase):
             input_tensor.shape,
             "Output shape should match input shape",
         )
+
+    @expand(
+        [
+            (
+                "stride2_with_bias",
+                # input: [1, 1, 4, 4] NHWC, all ones
+                torch.ones((1, 1, 4, 4), dtype=torch.float32),
+                # weight: [4, 1, 2, 4] OHWI, all ones int8
+                torch.ones((4, 1, 2, 4), dtype=torch.int8),
+                0.5,  # w_scale
+                torch.tensor([1, 2, 3, 4], dtype=torch.int8),  # bias
+                0.5,  # b_scale
+                2,  # stride_w
+                # output_length = (4 - 2) / 2 + 1 = 2
+                # conv sum per position = 8 * 1.0 * 0.5 = 4.0
+                # + dequant bias = [0.5, 1.0, 1.5, 2.0]
+                torch.tensor(
+                    [[[[4.5, 5.0, 5.5, 6.0], [4.5, 5.0, 5.5, 6.0]]]],
+                    dtype=torch.float32,
+                ),
+            ),
+            (
+                "stride2_batch_size_2",
+                # input: [2, 1, 4, 4] NHWC, batch 0 = 1.0, batch 1 = 2.0
+                torch.cat(
+                    [
+                        torch.ones((1, 1, 4, 4), dtype=torch.float32),
+                        torch.full((1, 1, 4, 4), 2.0, dtype=torch.float32),
+                    ]
+                ),
+                torch.ones((4, 1, 2, 4), dtype=torch.int8),
+                1.0,  # w_scale
+                torch.zeros(4, dtype=torch.int8),
+                1.0,  # b_scale
+                2,  # stride_w
+                # batch 0: 8 * 1.0 = 8.0; batch 1: 8 * 2.0 = 16.0
+                torch.tensor(
+                    [
+                        [[[8.0, 8.0, 8.0, 8.0], [8.0, 8.0, 8.0, 8.0]]],
+                        [[[16.0, 16.0, 16.0, 16.0], [16.0, 16.0, 16.0, 16.0]]],
+                    ],
+                    dtype=torch.float32,
+                ),
+            ),
+            (
+                "stride2_negative_weights",
+                torch.ones((1, 1, 4, 4), dtype=torch.float32),
+                # weight all -1 int8
+                -torch.ones((4, 1, 2, 4), dtype=torch.int8),
+                0.5,  # w_scale
+                torch.tensor([2, 2, 2, 2], dtype=torch.int8),  # bias
+                1.0,  # b_scale
+                2,  # stride_w
+                # conv sum per position = 8 * 1.0 * (-0.5) = -4.0; + bias 2.0 = -2.0
+                torch.full((1, 1, 2, 4), -2.0, dtype=torch.float32),
+            ),
+            (
+                "stride1_with_bias",
+                # input: [1, 1, 4, 4] NHWC, all ones
+                torch.ones((1, 1, 4, 4), dtype=torch.float32),
+                # weight: [4, 1, 2, 4] OHWI, all ones int8
+                torch.ones((4, 1, 2, 4), dtype=torch.int8),
+                0.5,  # w_scale
+                torch.tensor([1, 2, 3, 4], dtype=torch.int8),  # bias
+                0.5,  # b_scale
+                1,  # stride_w
+                # output_length = (4 - 2) / 1 + 1 = 3
+                # conv sum per position = 8 * 1.0 * 0.5 = 4.0
+                # + dequant bias = [0.5, 1.0, 1.5, 2.0]
+                torch.tensor(
+                    [
+                        [
+                            [
+                                [4.5, 5.0, 5.5, 6.0],
+                                [4.5, 5.0, 5.5, 6.0],
+                                [4.5, 5.0, 5.5, 6.0],
+                            ]
+                        ]
+                    ],
+                    dtype=torch.float32,
+                ),
+            ),
+        ]
+    )
+    def test_quantized_w8a32_conv2d(
+        self,
+        name: str,
+        input_tensor: torch.Tensor,
+        weight: torch.Tensor,
+        w_scale: float,
+        bias: torch.Tensor,
+        b_scale: float,
+        stride_w: int,
+        expected_output: torch.Tensor,
+    ) -> None:
+        output = torch.ops.cadence.quantized_w8a32_conv2d(
+            input_tensor, weight, w_scale, bias, b_scale, stride_w
+        )
+
+        self.assertEqual(
+            output.dtype,
+            torch.float32,
+            f"Output dtype should be float32 in {name}",
+        )
+        self.assertEqual(
+            output.shape,
+            expected_output.shape,
+            f"Output shape should match expected shape in {name}",
+        )
+        self.assertTrue(
+            torch.allclose(output, expected_output, rtol=1e-4, atol=1e-4),
+            f"Output values don't match expected in {name}. Got {output}, expected {expected_output}",
+        )
+
+    def test_quantized_w8a32_conv2d_matches_float(self) -> None:
+        # NHWC input and OHWI weights against aten conv2d on the dequantized
+        # weights in NCHW.
+        torch.manual_seed(0)
+        in_channels, out_channels, kernel_w, stride_w = 8, 4, 3, 2
+        x = torch.randn(1, 1, 9, in_channels)
+        weight = torch.randint(
+            -127, 128, (out_channels, 1, kernel_w, in_channels), dtype=torch.int8
+        )
+        bias = torch.randint(-127, 128, (out_channels,), dtype=torch.int8)
+        w_scale, b_scale = 0.01, 0.005
+
+        output = torch.ops.cadence.quantized_w8a32_conv2d(
+            x, weight, w_scale, bias, b_scale, stride_w
+        )
+
+        expected = torch.nn.functional.conv2d(
+            x.permute(0, 3, 1, 2),
+            weight.float().permute(0, 3, 1, 2) * w_scale,
+            bias.float() * b_scale,
+            stride=(1, stride_w),
+        ).permute(0, 2, 3, 1)
+        torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
+
+    @expand(
+        [
+            # IC = 3 -> weight.shape[3] = 3 trips the in_channels assert.
+            (
+                "invalid_in_channels",
+                torch.zeros((1, 1, 4, 3), dtype=torch.float32),
+                torch.zeros((4, 1, 2, 3), dtype=torch.int8),
+                "in_channels must be multiple of 4",
+            ),
+            # OC = 3 -> weight.shape[0] = 3 trips the out_channels assert.
+            (
+                "invalid_out_channels",
+                torch.zeros((1, 1, 4, 4), dtype=torch.float32),
+                torch.zeros((3, 1, 2, 4), dtype=torch.int8),
+                "out_channels must be multiple of 4",
+            ),
+        ]
+    )
+    def test_quantized_w8a32_conv2d_invalid_alignment(
+        self,
+        name: str,
+        input_tensor: torch.Tensor,
+        weight: torch.Tensor,
+        expected_msg: str,
+    ) -> None:
+        bias = torch.zeros(weight.shape[0], dtype=torch.int8)
+        with self.assertRaisesRegex(AssertionError, expected_msg):
+            torch.ops.cadence.quantized_w8a32_conv2d(
+                input_tensor, weight, 1.0, bias, 1.0, 2
+            )
 
     @expand(
         [
@@ -3631,3 +4465,305 @@ class TestRefImplementations(unittest.TestCase):
         # With padding=1, output length = (3 + 2*1 - 3) / 1 + 1 = 3
         self.assertEqual(output.shape, (batch_size, length, out_channels))
         self.assertEqual(output.dtype, torch.int8)
+
+    @expand(
+        [
+            (
+                "basic_3d",
+                # input [1, 4, 8] deterministic
+                torch.arange(32, dtype=torch.float32).reshape(1, 4, 8),
+                torch.ones(8, dtype=torch.int8),
+                0.5,  # w_scale
+                torch.zeros(8, dtype=torch.int8),
+                0.1,  # b_scale
+            ),
+            (
+                "basic_2d",
+                torch.arange(32, dtype=torch.float32).reshape(4, 8),
+                torch.ones(8, dtype=torch.int8),
+                0.5,  # w_scale
+                torch.zeros(8, dtype=torch.int8),
+                0.1,  # b_scale
+            ),
+            (
+                "basic_4d",
+                # input [1, 2, 3, 8] deterministic — exercises 4D path
+                torch.arange(48, dtype=torch.float32).reshape(1, 2, 3, 8),
+                torch.ones(8, dtype=torch.int8),
+                1.0,  # w_scale
+                torch.zeros(8, dtype=torch.int8),
+                1.0,  # b_scale
+            ),
+            (
+                "non_uniform_weight_bias",
+                # input [1, 4, 8] deterministic, non-uniform weight and bias
+                torch.arange(32, dtype=torch.float32).reshape(1, 4, 8),
+                # weight varies in sign and magnitude
+                torch.arange(-4, 4, dtype=torch.int8),
+                0.25,  # w_scale
+                torch.arange(8, dtype=torch.int8),  # bias varies per channel
+                0.5,  # b_scale
+            ),
+        ]
+    )
+    def test_quantized_w8a32_layernorm(
+        self,
+        name: str,
+        input_tensor: torch.Tensor,
+        weight: torch.Tensor,
+        w_scale: float,
+        bias: torch.Tensor,
+        b_scale: float,
+    ) -> None:
+        output = torch.ops.cadence.quantized_w8a32_layernorm(
+            input_tensor, weight, w_scale, bias, b_scale
+        )
+
+        self.assertEqual(
+            output.dtype,
+            torch.float32,
+            f"Output dtype should be float32 in {name}",
+        )
+        self.assertEqual(
+            output.shape,
+            input_tensor.shape,
+            f"Output shape should match input shape in {name}",
+        )
+
+        mean = input_tensor.mean(dim=-1, keepdim=True)
+        var = input_tensor.var(dim=-1, unbiased=False, keepdim=True)
+        expected = (input_tensor - mean) / torch.sqrt(var + 1e-5) * (
+            weight.float() * w_scale
+        ) + bias.float() * b_scale
+        self.assertTrue(
+            torch.allclose(output, expected, rtol=1e-4, atol=1e-4),
+            f"Output values don't match expected in {name}",
+        )
+
+    @expand(
+        [
+            # weight size must match input channels.
+            (
+                "channel_mismatch",
+                torch.ones(1, 4, 8, dtype=torch.float32),
+                torch.ones(4, dtype=torch.int8),
+                torch.zeros(8, dtype=torch.int8),
+            ),
+        ]
+    )
+    def test_quantized_w8a32_layernorm_invalid_inputs(
+        self,
+        name: str,
+        input_tensor: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor,
+    ) -> None:
+        with self.assertRaises(AssertionError):
+            torch.ops.cadence.quantized_w8a32_layernorm(
+                input_tensor, weight, 1.0, bias, 1.0
+            )
+
+    @expand(
+        [
+            # uniform: same weights/scales for both splits
+            (
+                "uniform_weights",
+                torch.arange(8, dtype=torch.float32).reshape(1, 1, 8) * 0.1,
+                torch.arange(8, dtype=torch.float32).reshape(1, 1, 8) * 0.05,
+                # split 0
+                torch.ones((12, 4), dtype=torch.int8),
+                0.1,
+                torch.ones((12, 4), dtype=torch.int8),
+                0.1,
+                torch.ones(12, dtype=torch.int8),
+                0.1,
+                torch.ones(12, dtype=torch.int8),
+                0.1,
+                # split 1: same as split 0
+                torch.ones((12, 4), dtype=torch.int8),
+                0.1,
+                torch.ones((12, 4), dtype=torch.int8),
+                0.1,
+                torch.ones(12, dtype=torch.int8),
+                0.1,
+                torch.ones(12, dtype=torch.int8),
+                0.1,
+            ),
+            # non-uniform: different weights & scales per split — exercises
+            # per-split routing (split 0 must not leak into split 1's output).
+            (
+                "non_uniform_per_split",
+                torch.arange(8, dtype=torch.float32).reshape(1, 1, 8) * 0.1,
+                torch.arange(8, dtype=torch.float32).reshape(1, 1, 8) * 0.05,
+                # split 0: positive weights
+                torch.full((12, 4), 2, dtype=torch.int8),
+                0.25,
+                torch.full((12, 4), 1, dtype=torch.int8),
+                0.5,
+                torch.full((12,), 1, dtype=torch.int8),
+                0.1,
+                torch.full((12,), 2, dtype=torch.int8),
+                0.1,
+                # split 1: negative weights, different scales
+                torch.full((12, 4), -1, dtype=torch.int8),
+                0.5,
+                torch.full((12, 4), -2, dtype=torch.int8),
+                0.25,
+                torch.full((12,), -1, dtype=torch.int8),
+                0.2,
+                torch.full((12,), 0, dtype=torch.int8),
+                0.1,
+            ),
+        ]
+    )
+    def test_quantized_w8a32_split_gru(
+        self,
+        name: str,
+        inputs: torch.Tensor,
+        hidden: torch.Tensor,
+        w_i_0: torch.Tensor,
+        w_i_0_scale: float,
+        w_h_0: torch.Tensor,
+        w_h_0_scale: float,
+        b_i_0: torch.Tensor,
+        b_i_0_scale: float,
+        b_h_0: torch.Tensor,
+        b_h_0_scale: float,
+        w_i_1: torch.Tensor,
+        w_i_1_scale: float,
+        w_h_1: torch.Tensor,
+        w_h_1_scale: float,
+        b_i_1: torch.Tensor,
+        b_i_1_scale: float,
+        b_h_1: torch.Tensor,
+        b_h_1_scale: float,
+    ) -> None:
+        num_splits = 2
+        hidden_dim_per_split = hidden.shape[-1] // num_splits
+
+        output = torch.ops.cadence.quantized_w8a32_split_gru(
+            inputs,
+            hidden,
+            w_i_0,
+            w_i_0_scale,
+            w_h_0,
+            w_h_0_scale,
+            b_i_0,
+            b_i_0_scale,
+            b_h_0,
+            b_h_0_scale,
+            w_i_1,
+            w_i_1_scale,
+            w_h_1,
+            w_h_1_scale,
+            b_i_1,
+            b_i_1_scale,
+            b_h_1,
+            b_h_1_scale,
+            num_splits,
+        )
+
+        # Oracle: one nn.GRU per split on the dequantized weights, fed the
+        # strided input features and its contiguous slice of the hidden state.
+        splits = [
+            (w_i_0, w_i_0_scale, w_h_0, w_h_0_scale),
+            (w_i_1, w_i_1_scale, w_h_1, w_h_1_scale),
+        ]
+        biases = [
+            (b_i_0, b_i_0_scale, b_h_0, b_h_0_scale),
+            (b_i_1, b_i_1_scale, b_h_1, b_h_1_scale),
+        ]
+        new_hiddens = []
+        for split in range(num_splits):
+            w_i, w_i_scale, w_h, w_h_scale = splits[split]
+            b_i, b_i_scale, b_h, b_h_scale = biases[split]
+            gru = torch.nn.GRU(w_i.shape[1], w_h.shape[1], batch_first=True)
+            start = split * hidden_dim_per_split
+            h0 = hidden[..., start : start + hidden_dim_per_split]
+            with torch.no_grad():
+                gru.weight_ih_l0.copy_(w_i.float() * w_i_scale)
+                gru.weight_hh_l0.copy_(w_h.float() * w_h_scale)
+                gru.bias_ih_l0.copy_(b_i.float() * b_i_scale)
+                gru.bias_hh_l0.copy_(b_h.float() * b_h_scale)
+                _, new_hidden = gru(inputs[..., split::num_splits], h0)
+            new_hiddens.append(new_hidden)
+        # One frame (batch 1, seq 1): the op returns the new hidden state.
+        expected = torch.cat(new_hiddens, dim=-1)
+
+        self.assertEqual(
+            output.dtype,
+            torch.float32,
+            f"Output dtype should be float32 in {name}",
+        )
+        self.assertEqual(
+            output.shape,
+            expected.shape,
+            f"Output shape mismatch in {name}",
+        )
+        self.assertTrue(
+            torch.allclose(output, expected, rtol=1e-4, atol=1e-4),
+            f"Output values don't match expected in {name}",
+        )
+
+    @expand(
+        [
+            ("single_frame", 1, 1, 16, 16),
+            ("batch_and_sequence", 2, 3, 16, 16),
+            ("unaligned_split_sizes", 2, 3, 6, 10),
+        ]
+    )
+    def test_split_gru_matches_two_grus(
+        self, name: str, batch: int, seq: int, input_size: int, hidden_size: int
+    ) -> None:
+        torch.manual_seed(0)
+        half = hidden_size // 2
+        grus = [torch.nn.GRU(input_size // 2, half, batch_first=True) for _ in range(2)]
+        inputs = torch.randn(batch, seq, input_size)
+        hidden = torch.randn(1, batch, hidden_size)
+        params = [
+            p
+            for gru in grus
+            for p in (
+                gru.weight_ih_l0,
+                gru.weight_hh_l0,
+                gru.bias_ih_l0,
+                gru.bias_hh_l0,
+            )
+        ]
+
+        with torch.no_grad():
+            output = torch.ops.cadence.split_gru(inputs, hidden, *params)
+            new_hidden = torch.cat(
+                [
+                    gru(
+                        inputs[..., i::2],
+                        hidden[..., i * half : (i + 1) * half].contiguous(),
+                    )[1]
+                    for i, gru in enumerate(grus)
+                ],
+                dim=-1,
+            )
+
+        torch.testing.assert_close(
+            output, new_hidden[0].unsqueeze(1).expand(batch, seq, hidden_size)
+        )
+
+    def test_quantized_w8a32_split_gru_num_splits_assertion(self) -> None:
+        # Op signature only carries weights/biases for 2 splits.
+        inputs = torch.zeros((1, 1, 8), dtype=torch.float32)
+        hidden = torch.zeros((1, 1, 8), dtype=torch.float32)
+        w_i = torch.ones((12, 4), dtype=torch.int8)
+        w_h = torch.ones((12, 4), dtype=torch.int8)
+        b_i = torch.ones(12, dtype=torch.int8)
+        b_h = torch.ones(12, dtype=torch.int8)
+        split_weights = (w_i, 0.1, w_h, 0.1, b_i, 0.1, b_h, 0.1)
+        args = (inputs, hidden, *split_weights, *split_weights, 3)
+        with self.assertRaises(AssertionError):
+            torch.ops.cadence.quantized_w8a32_split_gru(*args)
+
+        fake_mode = FakeTensorMode()
+        fake_args = [
+            fake_mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args
+        ]
+        with fake_mode, self.assertRaises(AssertionError):
+            torch.ops.cadence.quantized_w8a32_split_gru(*fake_args)

@@ -17,6 +17,7 @@
 #include <cerrno>
 #endif
 #include <xnnpack.h>
+#include <algorithm>
 #include <exception>
 #include <memory>
 #include <new>
@@ -45,6 +46,8 @@ XNNWeightsCache::XNNWeightsCache() {
       (void* (*)(void*, size_t))XNNWeightsCache::offset_to_addr;
   weights_cache_.delete_cache =
       (enum xnn_status(*)(void*))XNNWeightsCache::delete_cache;
+  weights_cache_.alias_data =
+      (enum xnn_status(*)(void*, void*, void*))XNNWeightsCache::alias_data;
 }
 
 XNNWeightsCache::~XNNWeightsCache() {
@@ -106,6 +109,24 @@ static int open_locked(const std::string& path, int flags, int* out_errno) {
     return -1;
   }
   return fd;
+}
+
+// Extends the file to cover [offset, offset + size) and returns 0 or the
+// errno. On Linux and Android this also allocates the range's disk blocks:
+// XNNPACK writes packed weights through a shared mapping of the file, and a
+// write fault on a page with no block left to back it (a full disk) raises
+// SIGBUS instead of returning an error.
+static int grow_file(int fd, size_t offset, size_t size) {
+#if defined(__linux__)
+  int err = 0;
+  do {
+    err = posix_fallocate(
+        fd, static_cast<off_t>(offset), static_cast<off_t>(size));
+  } while (err == EINTR);
+  return err;
+#else
+  return ftruncate(fd, static_cast<off_t>(offset + size)) == 0 ? 0 : errno;
+#endif
 }
 
 // Drop in-memory state that referenced a now-truncated cache file.
@@ -215,6 +236,18 @@ Error XNNWeightsCache::initialize_for_runtime(
   named_data_map_ = named_data_map;
   is_finalized_ = false;
 
+  // An earlier compile can bail out between its first load_unpacked_data and
+  // its finalize_for_runtime, leaving its constants here. A successful compile
+  // frees whatever is left in finalize_for_runtime, but a failed one never
+  // reaches it, so back to back failures would pile up on an instance that
+  // lives as long as the process. The model that loaded them is gone, so free
+  // them here.
+  for (FreeableBuffer& buffer : unpacked_data_) {
+    buffer.Free();
+  }
+  unpacked_data_.clear();
+  unpacked_data_to_name_.clear();
+
 #ifndef _WIN32
   if (packed_cache_path_.empty() || packed_file_fd_ >= 0) {
     return Error::Ok;
@@ -296,11 +329,35 @@ Error XNNWeightsCache::initialize_for_runtime(
   return Error::Ok;
 }
 
+void XNNWeightsCache::take_unpacked_data_from(
+    size_t first_index,
+    std::vector<FreeableBuffer>& out) {
+  // No bounds check: the loop below is empty when first_index is at or past
+  // the end, and the list only grows during a compile so that cannot happen
+  // anyway. An index that is too small cannot be detected here, and would hand
+  // the executor buffers of values XNNPACK did pack; callers must pass the
+  // get_num_unpacked_data() taken immediately before the value was defined.
+  for (size_t i = first_index; i < unpacked_data_.size(); i++) {
+    // The name map is keyed on the data pointer, which a move preserves, so
+    // look_up_or_insert keeps naming packed entries correctly after this.
+    out.push_back(std::move(unpacked_data_[i]));
+  }
+  // The moved-from entries stay in the list rather than being erased:
+  // FreeableBuffer deletes move assignment, so vector::erase does not compile,
+  // and a moved-from buffer holds a null pointer, which makes the Free() in
+  // finalize_for_runtime a no-op. Leaving them also keeps the indices handed
+  // out by get_num_unpacked_data() stable across calls.
+}
+
 Result<std::vector<std::string>> XNNWeightsCache::finalize_for_runtime() {
   is_finalized_ = true;
 
-  // All data has been packed by create_runtime
-  // so we clear the unpacked data as it is no longer needed
+  // Everything still here belongs to a value XNNPACK packed, so create_runtime
+  // has copied it into the packed region and the unpacked copy can go. Buffers
+  // for values XNNPACK does not pack (PReLU slopes, for example) were handed to
+  // the executor by take_unpacked_data_from while the graph was being built;
+  // the subgraph keeps pointers into those, so freeing them here would leave
+  // the runtime reading freed memory.
   for (FreeableBuffer& buffer : unpacked_data_) {
     buffer.Free();
   }
@@ -433,7 +490,13 @@ Error XNNWeightsCache::delete_packed_data(
   // so the next process can load_packed_cache and skip re-packing. If
   // reserve_space after the last save corrupted the trailer, load will
   // fall through to fresh-write — same outcome as truncating here.
-  if (name_to_packed_data_metadata_.empty()) {
+  // Unnamed entries are never released, so their slots must keep their
+  // offsets for as long as this instance lives.
+  if (name_to_packed_data_metadata_.empty() &&
+      std::all_of(
+          packed_data_ptrs_.begin(), packed_data_ptrs_.end(), [](void* ptr) {
+            return ptr == nullptr;
+          })) {
     full_unload();
   }
   return Error::Ok;
@@ -512,11 +575,12 @@ void* XNNWeightsCache::reserve_space(XNNWeightsCache* context, size_t n) {
         (context->packed_file_used_ + page_size - 1) & ~(page_size - 1);
     size_t map_size = (n + page_size - 1) & ~(page_size - 1);
 
-    if (ftruncate(context->packed_file_fd_, file_offset + map_size) != 0) {
-      const int err = errno;
+    if (const int err =
+            grow_file(context->packed_file_fd_, file_offset, map_size);
+        err != 0) {
       ET_LOG(
           Error,
-          "reserve_space ftruncate to %zu failed (errno=%d)",
+          "reserve_space growing the file to %zu bytes failed (errno=%d)",
           file_offset + map_size,
           err);
       context->record_cache_failure(PackedCacheFailure::GrowFailed, err);
@@ -658,6 +722,21 @@ void* XNNWeightsCache::offset_to_addr(XNNWeightsCache* context, size_t offset) {
 }
 
 enum xnn_status XNNWeightsCache::delete_cache(XNNWeightsCache* context) {
+  return xnn_status_success;
+}
+
+enum xnn_status XNNWeightsCache::alias_data(
+    XNNWeightsCache* context,
+    void* alias,
+    void* original) {
+  // XNNPACK packs a converted copy of a named constant (for example the fp32
+  // version of a bf16 weight it has no bf16 kernel for). Name the copy after
+  // the original so the packed result is shared and ref counted like any
+  // named entry. The suffix keeps it apart from a packing of the original.
+  auto entry = context->unpacked_data_to_name_.find(original);
+  if (entry != context->unpacked_data_to_name_.end()) {
+    context->unpacked_data_to_name_[alias] = entry->second + ".fp32";
+  }
   return xnn_status_success;
 }
 

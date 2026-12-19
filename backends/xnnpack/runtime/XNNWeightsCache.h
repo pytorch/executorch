@@ -91,6 +91,26 @@ class XNNWeightsCache {
    */
   Result<std::vector<std::string>> finalize_for_runtime();
 
+  /**
+   * Transfers ownership of the unpacked buffers loaded since `first_index`
+   * out of this cache. finalize_for_runtime() will not free them.
+   *
+   * For values XNNPACK does not pack (PReLU slopes, for example) the subgraph
+   * keeps a pointer into the unpacked memory for the life of the runtime, so
+   * something has to keep those buffers alive past finalize_for_runtime().
+   * Callers pair this with get_num_unpacked_data() taken before the value was
+   * defined, which is how the non-weights-cache path in XNNCompiler decides
+   * what to retain.
+   *
+   * @param[in] first_index Index into the unpacked buffer list, from
+   *     get_num_unpacked_data() before the value was defined.
+   * @param[out] out Receives the buffers. The caller owns them and must keep
+   *     them alive for at least as long as the runtime.
+   */
+  void take_unpacked_data_from(
+      size_t first_index,
+      std::vector<FreeableBuffer>& out);
+
   // Taken from XNN_ALLOCATION_ALIGNMENT in xnnpack/common.h
   static const size_t kPackedAllocationAlignment = 64;
 
@@ -228,10 +248,10 @@ class XNNWeightsCache {
   void release_entry(void* packed_data_ptr);
   void full_unload();
   // Runtime Allocator used to reserve memory for packed weights
-  MemoryAllocator* runtime_allocator_;
+  MemoryAllocator* runtime_allocator_{nullptr};
 
   // Named Data Map used to load named data
-  const NamedDataMap* named_data_map_;
+  const NamedDataMap* named_data_map_{nullptr};
 
   // Map of unpacked pointers to the data name
   std::unordered_map<const void*, std::string> unpacked_data_to_name_;
@@ -246,10 +266,11 @@ class XNNWeightsCache {
       packed_pointer_to_container_;
   // Vector hodling list of unpacked freeable buffers
   std::vector<FreeableBuffer> unpacked_data_;
-  // xnnpack's weight cache provider
-  xnn_weights_cache_provider weights_cache_;
+  // xnnpack's weight cache provider. Value-initialized so that a callback
+  // added to it in a newer XNNPACK stays null until this class sets it.
+  xnn_weights_cache_provider weights_cache_{};
   // whether or not the weight cache is finalized
-  bool is_finalized_;
+  bool is_finalized_{false};
 
   // File-backed mmap for packed weights. When packed_cache_path_ is set,
   // reserve_space() allocates from this mmap'd file instead of heap.
@@ -330,6 +351,9 @@ class XNNWeightsCache {
   static void* offset_to_addr(XNNWeightsCache* context, size_t offset);
 
   static enum xnn_status delete_cache(XNNWeightsCache* context);
+
+  static enum xnn_status
+  alias_data(XNNWeightsCache* context, void* alias, void* original);
 };
 
 } // namespace delegate

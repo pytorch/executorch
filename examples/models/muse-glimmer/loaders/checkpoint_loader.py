@@ -8,13 +8,16 @@
 
 Input projections remain unfused until loading so mixed-precision GGUF,
 prequantized safetensors, MLX-affine, and consolidated BF16 inputs share the
-same backend-packing path.
+same backend-packing path; only fused CUDA NVFP4 groups are packed during
+fusion.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import warnings
 
 import torch
 
@@ -324,6 +327,22 @@ _FUSION_GROUPS: dict[str, dict[str, list[str]]] = {
 }
 
 
+def _fuse_cuda_nvfp4(shards: list):
+    """Fuse NVFP4 shards as a ``CudaNVFP4Tensor`` (per-row global scales where
+    the shards differ); None when no shard is NVFP4."""
+    from executorch.backends.cuda.nvfp4_tensor import CudaNVFP4Tensor
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    nvfp4 = [isinstance(w, ExportableNVFP4Tensor) for w in shards]
+    if not any(nvfp4):
+        return None
+    if not all(nvfp4):
+        raise ValueError("CUDA NVFP4 fusion requires every shard to be NVFP4")
+    return CudaNVFP4Tensor.fuse_along_output(
+        [CudaNVFP4Tensor.from_exportable(w) for w in shards]
+    )
+
+
 def _fuse_state_dict(
     atomic_sd: dict, backend: str, n_layers: int
 ) -> tuple[dict, set[str]]:
@@ -331,8 +350,9 @@ def _fuse_state_dict(
 
     Returns a state dict keyed by the fused model's FQNs, plus the group templates
     that fused successfully. Fused entries use ``fuse_along_output``
-    (subclass-aware output-channel concat). A group stays atomic across every
-    layer if any layer contains incompatible quantization types.
+    (subclass-aware output-channel concat), except CUDA NVFP4 shards, which
+    are packed here (``_fuse_cuda_nvfp4``). A group stays atomic across
+    every layer if any layer contains incompatible quantization types.
     """
     from executorch.extension.llm.export.quant import fuse_along_output
 
@@ -351,8 +371,10 @@ def _fuse_state_dict(
                     group_sd[fused_fqn] = atomic_sd[fused_fqn]
                     group_consumed.add(fused_fqn)
                     continue
-                group_sd[fused_fqn] = fuse_along_output(
-                    [atomic_sd[f] for f in shard_fqns]
+                shards = [atomic_sd[f] for f in shard_fqns]
+                fused = _fuse_cuda_nvfp4(shards) if backend == "cuda" else None
+                group_sd[fused_fqn] = (
+                    fuse_along_output(shards) if fused is None else fused
                 )
                 group_consumed.update(shard_fqns)
         except ValueError as exc:
@@ -370,33 +392,77 @@ def _fuse_state_dict(
 # Source heads: produce an atomic (unfused) quantized state dict.
 
 
-def _atomic_sd_from_gguf(gguf_path: str, activation_dtype: torch.dtype) -> dict:
-    from executorch.extension.llm.export.load import iter_checkpoint
+def _convert_rounding_norm_gains(fqn: str, w: torch.Tensor) -> torch.Tensor:
+    """``to_default``, rounding each absolute norm gain as the reference forms it.
+
+    GGUF and safetensors norm gains are stored as ``w + center`` (center 0 for
+    ``output_norm``); the reference applies ``bf16(bf16(w) + center)``. This
+    runs before any cast, on the stored precision, and returns the BF16 gain
+    for the loader to cast to its storage dtype.
+    """
+    from executorch.examples.models.muse_glimmer.model.model import bf16_norm_gain
     from executorch.extension.llm.export.quant import to_default
 
+    w = to_default(fqn, w)
+    if fqn.endswith("norm.weight"):
+        w = bf16_norm_gain(w, 0.0 if fqn == "output_norm.weight" else 1.0)
+    return w
+
+
+def cast_keeping_fp32_norms(pairs, dtype: torch.dtype, keep_norms: bool):
+    """Cast each weight to ``dtype``; with ``keep_norms``, norm gains to FP32.
+
+    A checkpoint with FP32 norm gains holds them, BF16 values, in FP32 so that
+    its norms, whose input is BF16, normalize in FP32. Norm gains beyond
+    ``dtype``'s finite range (the BF16 gain 65536 in FP16) saturate to it
+    instead of becoming infinite.
+    """
+    from executorch.extension.llm.export.quant.convert import maybe_cast
+
+    for fqn, value in pairs:
+        if not fqn.endswith("norm.weight"):
+            yield fqn, maybe_cast(value, dtype)
+        elif keep_norms:
+            yield fqn, value.float()
+        else:
+            limit = torch.finfo(dtype).max
+            yield fqn, value.float().clamp(-limit, limit).to(dtype)
+
+
+def _atomic_sd_from_gguf(
+    gguf_path: str, activation_dtype: torch.dtype, keep_norms: bool
+) -> dict:
+    from executorch.extension.llm.export.load import iter_checkpoint
+
     return dict(
-        iter_checkpoint(
-            gguf_path,
-            key_map=gguf_to_model_key,
-            convert=to_default,
-            dtype=activation_dtype,
+        cast_keeping_fp32_norms(
+            iter_checkpoint(
+                gguf_path,
+                key_map=gguf_to_model_key,
+                convert=_convert_rounding_norm_gains,
+            ),
+            activation_dtype,
+            keep_norms,
         )
     )
 
 
 def _atomic_sd_from_safetensors(
-    safetensors_path: str, activation_dtype: torch.dtype
+    safetensors_path: str, activation_dtype: torch.dtype, keep_norms: bool
 ) -> dict:
     from executorch.extension.llm.export.load import iter_checkpoint
-    from executorch.extension.llm.export.quant import to_default
 
     return dict(
-        iter_checkpoint(safetensors_path, convert=to_default, dtype=activation_dtype)
+        cast_keeping_fp32_norms(
+            iter_checkpoint(safetensors_path, convert=_convert_rounding_norm_gains),
+            activation_dtype,
+            keep_norms,
+        )
     )
 
 
 def _atomic_sd_from_bf16(
-    checkpoint_dir: str, recipe, max_seq_len: int, activation_dtype: torch.dtype
+    checkpoint_dir: str, recipe, max_seq_len: int | None, activation_dtype: torch.dtype
 ) -> tuple[dict, object]:
     from executorch.examples.models.muse_glimmer.model.model import (
         load_unfused_bf16_state_dict,
@@ -407,10 +473,11 @@ def _atomic_sd_from_bf16(
     # Quantize on the fly, then normalize to the portable form (Int4Tensor ->
     # ExportableInt4Tensor) so the downstream fuse/backend pass matches the
     # safetensors/GGUF paths exactly.
+    quantized = quantize_stream(bf16_sd.items(), recipe, dtype=None)
     atomic_sd = {
         fqn: to_default(fqn, value)
-        for fqn, value in quantize_stream(
-            bf16_sd.items(), recipe, dtype=activation_dtype
+        for fqn, value in cast_keeping_fp32_norms(
+            quantized, activation_dtype, config.fp32_norm_gains
         )
     }
     return atomic_sd, config
@@ -419,7 +486,14 @@ def _atomic_sd_from_bf16(
 # Shared tail: fuse -> build fused model -> assign -> backend pass.
 
 
-def _finalize(atomic_sd: dict, backend: str, config, activation_dtype: torch.dtype):
+def _finalize(
+    atomic_sd: dict,
+    backend: str,
+    config,
+    activation_dtype: torch.dtype,
+    *,
+    defer_runtime_buffers: bool = False,
+):
     from executorch.examples.models.muse_glimmer.model.model import (
         materialize_runtime_buffers,
         MuseGlimmerModel,
@@ -477,7 +551,8 @@ def _finalize(atomic_sd: dict, backend: str, config, activation_dtype: torch.dty
     with torch.device("meta"):
         model = MuseGlimmerModel(config)
 
-    # Weights are already in portable form; assign directly (convert=identity).
+    # Weights are already in portable form, or CUDA NVFP4 tensors for fused
+    # groups; assign directly (convert=identity).
     assign_state_dict(model, fused_sd, convert=identity)
 
     if backend == "cuda":
@@ -486,9 +561,13 @@ def _finalize(atomic_sd: dict, backend: str, config, activation_dtype: torch.dty
         )
 
         print("Converting quantized tensors for CUDA...")
-        convert_quantized_tensors_for_cuda(model)
+        # NVFP4 activations, as the fused groups' from_exportable gives them.
+        convert_quantized_tensors_for_cuda(model, nvfp4_act_dtype="nvfp4")
 
-    materialize_runtime_buffers(model, dtype=activation_dtype)
+    # The off-graph MLX export replaces attention before materialization, so
+    # the original meta KV buffers must not allocate their full context here.
+    if not defer_runtime_buffers:
+        materialize_runtime_buffers(model, dtype=activation_dtype)
     model.eval()
     print(f"Model: {config.n_layers} layers, dim={config.dim}")
     return model
@@ -529,6 +608,47 @@ _VISION_TOP_MAP: dict[str, str] = {
 
 _VISION_POS_EMBD_KEY = "v.position_embd.weight"
 _VISION_LAYER_RE = re.compile(r"^v\.blk\.(\d+)\.(.+)\.(weight|bias)$")
+# llama.cpp's dual-conv patch embedding: the second temporal plane.
+_VISION_PATCH_PLANE_1_KEY = "v.patch_embd.weight.1"
+
+
+def _patch_embedding(planes, config):
+    """The ``[latent, patch_dim]`` kernel over a ``(t, c, h, w)`` flattened patch
+    from a flat kernel, two temporal planes, or one folded plane ``W0 + W1``,
+    which loads as ``[W0 + W1, 0]``: image patches fill both temporal slots."""
+    if 0 not in planes:
+        raise RuntimeError(
+            "mmproj has a second patch embedding plane but no float first plane"
+        )
+    weight = planes[0]
+    if 1 in planes:
+        if (
+            weight.ndim != 4
+            or type(planes[1]) is not type(weight)
+            or planes[1].shape != weight.shape
+        ):
+            raise RuntimeError(
+                f"mmproj patch embedding planes {tuple(weight.shape)} and "
+                f"{tuple(planes[1].shape)} must be equal [latent, 3, ps, ps] kernels"
+            )
+        weight = torch.cat([weight.flatten(1), planes[1].flatten(1)], dim=1)
+    elif weight.ndim == 4:
+        if config.enable_video:
+            raise ValueError("Video requires unfolded temporal patch weights")
+        folded = weight.flatten(1)
+        temporal_padding = config.patch_dim - folded.shape[1]
+        if temporal_padding < 0:
+            raise RuntimeError(
+                f"mmproj patch embedding has {folded.shape[1]} input "
+                f"features, expected at most {config.patch_dim}"
+            )
+        weight = torch.nn.functional.pad(folded, (0, temporal_padding))
+    if tuple(weight.shape) != (config.latent_dim, config.patch_dim):
+        raise RuntimeError(
+            f"mmproj patch embedding shape {tuple(weight.shape)} does not "
+            f"match ({config.latent_dim}, {config.patch_dim})"
+        )
+    return weight.contiguous()
 
 
 def load_mmproj_vision_model(  # noqa: C901
@@ -561,9 +681,24 @@ def load_mmproj_vision_model(  # noqa: C901
     with torch.device("meta"):
         model = MuseGlimmerVisionEncoder(config)
 
+    def to_weight_dtype(fqn, value):
+        weight_dtype = activation_dtype
+        if (
+            config.enable_video
+            and activation_dtype == torch.float16
+            and fqn == f"blocks.{config.n_layers - 1}.mlp.c_proj.weight"
+        ):
+            weight_dtype = torch.float32
+        if isinstance(value, ExportableGGUFTensor):
+            if backend == "mlx" and value.orig_dtype != weight_dtype:
+                value = ExportableGGUFTensor(value.raw, value.ggml_type, weight_dtype)
+        elif value.dtype.is_floating_point:
+            value = value.to(activation_dtype).to(weight_dtype)
+        return value
+
     pos_embed_table = None
     state_dict = {}
-
+    patch_planes = {}
     print(f"Streaming mmproj GGUF from {mmproj_path}...")
     for name, value in iter_gguf(mmproj_path):
         if name == _VISION_POS_EMBD_KEY:
@@ -582,6 +717,9 @@ def load_mmproj_vision_model(  # noqa: C901
             if fqn_base is None:
                 continue
             fqn = f"{fqn_base.format(layer)}.{kind}"
+        elif name == _VISION_PATCH_PLANE_1_KEY:
+            patch_planes[1] = value
+            continue
         else:
             fqn = _VISION_TOP_MAP.get(name)
             if fqn is None:
@@ -590,39 +728,16 @@ def load_mmproj_vision_model(  # noqa: C901
         if name == "v.patch_embd.weight" and not isinstance(
             value, ExportableGGUFTensor
         ):
-            if value.ndim == 4:
-                # The 30B GGUF folds the image-only temporal axis into a
-                # Conv2d weight: W_folded = sum_t W_t. The runner supplies the
-                # same image patch for every temporal slot, so [W_folded, 0]
-                # is exactly equivalent while retaining the shared flattened
-                # patch contract used by both CUDA and MLX.
-                folded = value.flatten(1)
-                temporal_padding = config.patch_dim - folded.shape[1]
-                if temporal_padding < 0:
-                    raise RuntimeError(
-                        f"mmproj patch embedding has {folded.shape[1]} input "
-                        f"features, expected at most {config.patch_dim}"
-                    )
-                value = torch.nn.functional.pad(
-                    folded, (0, temporal_padding)
-                ).contiguous()
-            if tuple(value.shape) != (config.latent_dim, config.patch_dim):
-                raise RuntimeError(
-                    f"mmproj patch embedding shape {tuple(value.shape)} does not "
-                    f"match ({config.latent_dim}, {config.patch_dim})"
-                )
+            patch_planes[0] = value
+            continue
 
-        if isinstance(value, ExportableGGUFTensor):
-            if backend == "mlx" and value.orig_dtype != activation_dtype:
-                value = ExportableGGUFTensor(
-                    value.raw, value.ggml_type, activation_dtype
-                )
-        elif value.dtype.is_floating_point:
-            value = value.to(activation_dtype)
-        state_dict[fqn] = value
+        state_dict[fqn] = to_weight_dtype(fqn, value)
 
     if pos_embed_table is None:
         raise RuntimeError(f"mmproj {mmproj_path} missing {_VISION_POS_EMBD_KEY!r}")
+    if patch_planes:
+        fqn = "conv1_linear.weight"
+        state_dict[fqn] = to_weight_dtype(fqn, _patch_embedding(patch_planes, config))
 
     assign_state_dict(model, state_dict, convert=identity)
     if backend == "cuda":
@@ -637,51 +752,248 @@ def load_mmproj_vision_model(  # noqa: C901
     return model, pos_embed_table, config
 
 
-# Public entry points (stable signatures shared with export.py / callers).
+def _gguf_native_context(gguf_path: str) -> int:
+    """Read the context field qualified by the GGUF's declared architecture."""
+    from gguf import GGUFReader, GGUFValueType
+
+    reader = GGUFReader(gguf_path)
+
+    def read_scalar(key):
+        field = reader.get_field(key)
+        if field is None or field.types[0] == GGUFValueType.ARRAY:
+            return None
+        data = field.parts[field.data[0]]
+        if field.types[0] == GGUFValueType.STRING:
+            return data.tobytes().decode("utf-8")
+        return data.item()
+
+    architecture = read_scalar("general.architecture")
+    if not isinstance(architecture, str) or not architecture.strip():
+        raise ValueError(
+            f"Native context requires a nonempty 'general.architecture' in {gguf_path}"
+        )
+    key = f"{architecture}.context_length"
+    value = read_scalar(key)
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(
+            f"Native context requires a positive non-boolean integer "
+            f"{key!r} in {gguf_path}; got {value!r}"
+        )
+    return value
+
+
+def _mlx_native_context(mlx_dir: str) -> int:
+    """Read HF text context, preferring the nested text configuration."""
+    import json
+
+    path = os.path.join(mlx_dir, "config.json")
+    with open(path) as f:
+        config = json.load(f)
+    if not isinstance(config, dict):
+        raise ValueError(f"Native context requires a JSON object in {path}")
+    text_config = config.get("text_config", {})
+    if not isinstance(text_config, dict):
+        raise ValueError(
+            f"Native context requires 'text_config' to be an object in {path}"
+        )
+    value = text_config.get(
+        "max_position_embeddings", config.get("max_position_embeddings")
+    )
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(
+            f"Native context requires a positive non-boolean integer "
+            f"'max_position_embeddings' in {path}; got {value!r}"
+        )
+    return value
+
+
+def _warn_context_override(
+    max_seq_len: int, declared, source: str, stacklevel: int
+) -> None:
+    if declared is not None and declared != max_seq_len:
+        warnings.warn(
+            f"using max_seq_len={max_seq_len} instead of the context {declared} "
+            f"that {source} declares",
+            stacklevel=stacklevel + 1,
+        )
+
+
+# Public entry points: max_seq_len=None requires checkpoint-native context.
 
 
 def load_gguf_model(
     gguf_path: str,
     backend: str = "cuda",
-    max_seq_len: int = 131072,
+    max_seq_len: int | None = 131072,
     config=None,
     activation_dtype: torch.dtype = torch.bfloat16,
+    *,
+    defer_runtime_buffers: bool = False,
 ) -> tuple:
     """Load a GGUF checkpoint into a Muse Glimmer model packed for ``backend``."""
     _validate_backend(backend)
     from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
 
+    if config is None and max_seq_len is not None:
+        try:
+            declared = _gguf_native_context(gguf_path)
+        except ValueError:
+            declared = None
+        _warn_context_override(max_seq_len, declared, gguf_path, stacklevel=2)
     if config is None:
-        config = MuseGlimmerConfig(max_seq_len=max_seq_len)
+        config = MuseGlimmerConfig(
+            max_seq_len=(
+                _gguf_native_context(gguf_path) if max_seq_len is None else max_seq_len
+            )
+        )
     print(f"Loading GGUF from {gguf_path}...")
-    atomic_sd = _atomic_sd_from_gguf(gguf_path, activation_dtype)
-    return _finalize(atomic_sd, backend, config, activation_dtype), config
+    atomic_sd = _atomic_sd_from_gguf(
+        gguf_path, activation_dtype, config.fp32_norm_gains
+    )
+    return (
+        _finalize(
+            atomic_sd,
+            backend,
+            config,
+            activation_dtype,
+            defer_runtime_buffers=defer_runtime_buffers,
+        ),
+        config,
+    )
+
+
+def _prequantized_config(directory, max_seq_len):
+    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
+
+    params = os.path.join(directory, "params.json")
+    config = MuseGlimmerConfig.from_json(
+        params, require_native_context=max_seq_len is None
+    )
+    if max_seq_len is not None:
+        with open(params) as f:
+            declared = json.load(f).get("max_seq_len")
+        # Points at the caller of the public loader.
+        _warn_context_override(max_seq_len, declared, params, stacklevel=3)
+        config.max_seq_len = max_seq_len
+    return config
 
 
 def load_prequantized_model(
     prequantized_dir: str,
-    max_seq_len: int = 16384,
+    max_seq_len: int | None = 16384,
     backend: str = "cuda",
     activation_dtype: torch.dtype = torch.bfloat16,
+    *,
+    defer_runtime_buffers: bool = False,
 ) -> tuple:
     """Load an atomic quantized safetensors checkpoint, packed for ``backend``."""
     _validate_backend(backend)
-    from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerConfig
-
-    config = MuseGlimmerConfig.from_json(os.path.join(prequantized_dir, "params.json"))
-    config.max_seq_len = max_seq_len
+    config = _prequantized_config(prequantized_dir, max_seq_len)
     safetensors_path = os.path.join(prequantized_dir, "model.safetensors")
+    if not os.path.isfile(safetensors_path) and os.path.isfile(
+        os.path.join(prequantized_dir, "model.pt")
+    ):
+        raise FileNotFoundError(
+            "--prequantized expects model.safetensors; use --torchao for model.pt"
+        )
     print(f"Loading quantized checkpoint from {safetensors_path}...")
-    atomic_sd = _atomic_sd_from_safetensors(safetensors_path, activation_dtype)
-    return _finalize(atomic_sd, backend, config, activation_dtype), config
+    atomic_sd = _atomic_sd_from_safetensors(
+        safetensors_path, activation_dtype, config.fp32_norm_gains
+    )
+    return (
+        _finalize(
+            atomic_sd,
+            backend,
+            config,
+            activation_dtype,
+            defer_runtime_buffers=defer_runtime_buffers,
+        ),
+        config,
+    )
+
+
+def load_torchao_model(
+    checkpoint_dir: str,
+    max_seq_len: int | None = None,
+    activation_dtype: torch.dtype = torch.bfloat16,
+    *,
+    backend: str | None = None,
+    defer_runtime_buffers: bool = False,
+) -> tuple:
+    """Load model.pt and params.json produced by the Muse Glimmer PTQ converter.
+
+    8da4w checkpoints load as written, except that ``round_norm_gains_to_bf16``
+    rounds their norm gains (gains already holding the BF16 sums stay
+    unchanged; FP32 sums are rounded). NVFP4 checkpoints require
+    ``backend="cuda"`` and take the quantized-checkpoint tail: the CUDA
+    projection groups are fused and every weight is packed for the backend.
+    """
+    if activation_dtype != torch.bfloat16:
+        raise ValueError("PTQ checkpoints require BF16 activations")
+    from executorch.examples.models.muse_glimmer.model.model import (
+        materialize_runtime_buffers,
+        MuseGlimmerModel,
+        round_norm_gains_to_bf16,
+    )
+    from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+        Int4WeightInt8ActTensor,
+    )
+    from executorch.extension.llm.export.nvfp4 import ExportableNVFP4Tensor
+
+    config = _prequantized_config(checkpoint_dir, max_seq_len)
+    pt_path = os.path.join(checkpoint_dir, "model.pt")
+    # Already in the decoder's native layout; never re-quantize these weights.
+    with torch.serialization.safe_globals(
+        [Int4WeightInt8ActTensor, ExportableNVFP4Tensor]
+    ):
+        state = torch.load(pt_path, map_location="cpu", weights_only=True, mmap=True)
+    if not isinstance(state, dict):
+        raise ValueError("Expected a tensor-subclass state dict in model.pt")
+    with torch.device("meta"):
+        model = MuseGlimmerModel(config)
+    keys = [
+        f"{name}.weight"
+        for name, module in model.named_modules()
+        if isinstance(module, (torch.nn.Linear, torch.nn.Embedding))
+    ]
+    weight_type = type(state.get(keys[0]))
+    for key in keys:
+        if type(state.get(key)) is not weight_type or weight_type not in (
+            Int4WeightInt8ActTensor,
+            ExportableNVFP4Tensor,
+        ):
+            raise ValueError(
+                f"Expected an 8da4w or NVFP4 tensor-subclass weight for {key}, "
+                "the same for every linear and embedding"
+            )
+    if weight_type is ExportableNVFP4Tensor:
+        if backend != "cuda":
+            raise ValueError("NVFP4 PTQ checkpoints require the CUDA backend")
+        return (
+            _finalize(
+                state,
+                backend,
+                config,
+                activation_dtype,
+                defer_runtime_buffers=defer_runtime_buffers,
+            ),
+            config,
+        )
+    model.load_state_dict(state, strict=True, assign=True)
+    round_norm_gains_to_bf16(model)
+    if not defer_runtime_buffers:
+        materialize_runtime_buffers(model, dtype=activation_dtype)
+    return model.eval(), config
 
 
 def load_and_quantize(
     checkpoint_dir: str,
     recipe,
-    max_seq_len: int = 16384,
+    max_seq_len: int | None = 16384,
     backend: str = "cuda",
     activation_dtype: torch.dtype = torch.bfloat16,
+    *,
+    defer_runtime_buffers: bool = False,
 ) -> tuple:
     """Load a bf16 consolidated checkpoint, quantize, and pack for ``backend``."""
     _validate_backend(backend)
@@ -689,13 +1001,22 @@ def load_and_quantize(
     atomic_sd, config = _atomic_sd_from_bf16(
         checkpoint_dir, recipe, max_seq_len, activation_dtype
     )
-    return _finalize(atomic_sd, backend, config, activation_dtype), config
+    return (
+        _finalize(
+            atomic_sd,
+            backend,
+            config,
+            activation_dtype,
+            defer_runtime_buffers=defer_runtime_buffers,
+        ),
+        config,
+    )
 
 
 # Muse Glimmer ET ``RMSNorm`` applies its weight as an absolute gain, but the HF
 # ``MuseGlimmerRMSNorm`` stores these norms as a delta from 1.0 (``rms_norm(x) * (1 +
 # weight)``). Fold the delta by adding 1.0 on load -- same suffixes/offset as the
-# consolidated ``.pt`` loader. ``output_norm`` is a direct-gain norm (excluded).
+# consolidated ``.pt`` loader. ``output_norm`` is a direct-gain norm (center 0).
 _MLX_DELTA_NORM_SUFFIXES = (
     ".qkv_proj_norm.weight",
     ".mlp.norm.weight",
@@ -712,22 +1033,26 @@ def _mlx_target_convert(fqn: str, w: torch.Tensor) -> torch.Tensor:
     weights as ``gain - 1`` (forward does ``rms_norm(x) * (1 + weight)``) while ET
     applies the weight as an absolute gain, so add 1.0 -- the same suffixes and
     offset the consolidated ``.pt`` loader uses (``model._load_and_remap_checkpoint``).
-    The final ``output_norm`` is a direct-gain norm and is intentionally excluded.
+    The final ``output_norm`` is a direct-gain norm (center 0). Like the reference,
+    each gain is the BF16 weight plus its center in BF16, ``bf16(bf16(w) + center)``,
+    formed from the stored weight before any cast and returned in BF16.
     """
     from executorch.extension.llm.export.quant import to_default
 
     w = to_default(fqn, w)
-    if fqn.endswith(_MLX_DELTA_NORM_SUFFIXES):
-        w = w + 1.0
+    if fqn.endswith("norm.weight"):
+        w = w.bfloat16() + (1.0 if fqn.endswith(_MLX_DELTA_NORM_SUFFIXES) else 0.0)
     return w
 
 
 def load_mlx_model(
     mlx_dir: str,
     backend: str = "mlx",
-    max_seq_len: int = 131072,
+    max_seq_len: int | None = 131072,
     config=None,
     activation_dtype: torch.dtype = torch.bfloat16,
+    *,
+    defer_runtime_buffers: bool = False,
 ) -> tuple:
     """Load an MLX-quantized safetensors checkpoint (e.g. mlx_lm output).
 
@@ -745,15 +1070,31 @@ def load_mlx_model(
     from executorch.extension.llm.export.load import iter_checkpoint
 
     if config is None:
-        config = MuseGlimmerConfig(max_seq_len=max_seq_len)
+        config = MuseGlimmerConfig(
+            max_seq_len=(
+                _mlx_native_context(mlx_dir) if max_seq_len is None else max_seq_len
+            )
+        )
     print(f"Loading MLX checkpoint from {mlx_dir}...")
     atomic_sd = dict(
-        iter_checkpoint(
-            mlx_dir,
-            raw_iter=_iter_mlx,
-            key_map=mlx_hf_to_model_key,
-            convert=_mlx_target_convert,
-            dtype=activation_dtype,
+        cast_keeping_fp32_norms(
+            iter_checkpoint(
+                mlx_dir,
+                raw_iter=_iter_mlx,
+                key_map=mlx_hf_to_model_key,
+                convert=_mlx_target_convert,
+            ),
+            activation_dtype,
+            config.fp32_norm_gains,
         )
     )
-    return _finalize(atomic_sd, backend, config, activation_dtype), config
+    return (
+        _finalize(
+            atomic_sd,
+            backend,
+            config,
+            activation_dtype,
+            defer_runtime_buffers=defer_runtime_buffers,
+        ),
+        config,
+    )

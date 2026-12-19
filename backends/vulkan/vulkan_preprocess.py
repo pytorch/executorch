@@ -18,6 +18,7 @@ from executorch.backends.transforms.view_copy_to_squeeze_unsqueeze import (
 )
 from executorch.backends.vulkan._passes import (
     Conv1dAsConv2dPass,
+    FoldForceFp16CastsPass,
     FoldQDQPass,
     FuseQuantizedOpsTransform,
     insert_prepack_nodes,
@@ -28,6 +29,10 @@ from executorch.backends.vulkan._passes import (
 )
 from executorch.backends.vulkan._passes.fuse_patterns import FusePatternsPass
 from executorch.backends.vulkan._passes.remove_asserts import RemoveAssertsTransform
+from executorch.backends.vulkan._passes.replace_instance_norm import (
+    ReplaceInstanceNormPass,
+)
+from executorch.backends.vulkan.op_registry import check_llm_sdpa_inputs
 from executorch.backends.vulkan.serialization.vulkan_graph_builder import VkGraphBuilder
 from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     VkMemoryLayout,
@@ -102,7 +107,9 @@ def _parse_external_constants_max_data_bytes(value_bytes: bytes) -> int:
     return value
 
 
-def parse_compile_spec(compile_specs: List[CompileSpec]) -> Dict[str, Any]:
+def parse_compile_spec(  # noqa: C901
+    compile_specs: List[CompileSpec],
+) -> Dict[str, Any]:
     options = {}
     for spec in compile_specs:
         if spec.key == "storage_type_override":
@@ -131,11 +138,17 @@ def parse_compile_spec(compile_specs: List[CompileSpec]) -> Dict[str, Any]:
         if spec.key == "skip_memory_planning":
             options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
 
+        if spec.key == "skip_decode_activation_qparams":
+            options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
+
         if spec.key == "alias_buffer_mutations":
             options[spec.key] = bool.from_bytes(spec.value, byteorder="little")
 
         if spec.key == "external_constants_max_data_bytes":
             options[spec.key] = _parse_external_constants_max_data_bytes(spec.value)
+
+        if spec.key == "skip_fusion_patterns":
+            options[spec.key] = set(filter(None, spec.value.decode().split(",")))
 
         # Unhandled options are ignored
 
@@ -179,6 +192,16 @@ class VulkanBackend(BackendDetails):
         alias_buffer_mutations = compile_options.get("alias_buffer_mutations", False)
 
         program = unsafe_remove_auto_functionalized_pass(program)
+        for node in program.graph_module.graph.nodes:
+            if (
+                utils.node_has_target(node, "llama::custom_sdpa")
+                or utils.node_has_target(node, "llama::sdpa_with_kv_cache")
+            ) and not check_llm_sdpa_inputs(node):
+                raise ValueError(
+                    "Vulkan LLM SDPA requires dropout_p=0 and either is_causal=True "
+                    "without a mask or is_causal=False with a contiguous 2D mask "
+                    "matching the query dtype"
+                )
 
         # First, apply passes that fuse/remove operators to consolidate the graph
         # structure but still preserve an "ATen-compliant" graph structure (i.e. all
@@ -190,15 +213,29 @@ class VulkanBackend(BackendDetails):
                 FuseBatchNormPass(program),
                 AddmmToLinearTransform(),
                 InsertDtypePromotionPass(),
-                FusePatternsPass(),
+                FusePatternsPass(
+                    skip_patterns=compile_options.get("skip_fusion_patterns", ()),
+                    skip_decode_activation_qparams=compile_options.get(
+                        "skip_decode_activation_qparams", False
+                    ),
+                ),
                 Conv1dAsConv2dPass(),
+                # Fuses activations into the convolutions FusePatternsPass left
+                # unfused, such as conv1d.
                 FuseClampPass(),
                 RemoveRedundantOpsTransform(),
+                ReplaceInstanceNormPass(),
                 FuseQuantizedOpsTransform(),
                 FoldQDQPass(),
                 SqueezeUnsqueezeInputs(),
                 FuseViewCopyTransform(),
                 ViewCopyToSqueezeUnsqueezePass(),
+                # Again: the three passes above rewrite views, and collapsing a
+                # chain of them can leave a view onto the shape it started from.
+                # Those reach the runtime as a shader that reads every texel and
+                # writes it back, and the earlier run happened before they were
+                # created.
+                RemoveRedundantOpsTransform(),
             ],
         )
 
@@ -215,7 +252,8 @@ class VulkanBackend(BackendDetails):
             [
                 RemoveAssertsTransform(),
                 insert_prepack_nodes,
-            ],
+            ]
+            + ([FoldForceFp16CastsPass()] if force_fp16 else []),
         )
 
         # Optionally apply the memory metadata tagging pass, which will insert storage

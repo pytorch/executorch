@@ -19,14 +19,17 @@ from executorch.backends.arm._passes.aten_to_tosa_reduction import (
     rewrite_reduction_operator,
 )
 from executorch.backends.arm._passes.aten_to_tosa_tensor_operators import (
-    rewrite_argmax,
     rewrite_binary_operator,
+    rewrite_mul,
+    rewrite_negate,
     rewrite_rfft2,
     rewrite_unary_operator,
 )
 from executorch.backends.arm._passes.aten_to_tosa_ternary import (
     rewrite_ternary_operator,
 )
+from executorch.backends.arm.tosa.cast_support import supported_tosa_casts
+from executorch.backends.arm.tosa.specification import get_context_spec
 from executorch.backends.transforms.aten_to_dialect_pass import (
     AtenToDialectPass,
     DialectNodeSpec,
@@ -58,21 +61,41 @@ def register_dialect_substitutions(
 
 
 @register_dialect_substitutions(
-    exir_ops.edge.aten.argmax.default,
-)
-def _get_tensor_operators_replacement(
-    node: Node, pass_: AtenToDialectPass
-) -> DialectNodeSpec | None:
-    return rewrite_argmax(node, pass_)
-
-
-@register_dialect_substitutions(
     exir_ops.edge.aten.fft_rfft2.default,
 )
 def _get_fft_replacement(
     node: Node, pass_: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     return rewrite_rfft2(node, pass_)
+
+
+@register_dialect_substitutions(exir_ops.edge.aten.mul.Tensor)
+def _get_mul_replacement(node: Node, pass_: AtenToDialectPass) -> DialectNodeSpec:
+    return rewrite_mul(node, pass_)
+
+
+@register_dialect_substitutions(exir_ops.edge.aten.neg.default)
+def _get_negate_replacement(node: Node, pass_: AtenToDialectPass) -> DialectNodeSpec:
+    return rewrite_negate(node, pass_)
+
+
+@register_dialect_substitutions(exir_ops.edge.dim_order_ops._to_dim_order_copy.default)
+def _get_cast_replacement(
+    node: Node, pass_: AtenToDialectPass
+) -> DialectNodeSpec | None:
+    input_node = node.args[0]
+    if not isinstance(input_node, Node):
+        return None
+    if (
+        input_node.meta["val"].dtype,
+        node.meta["val"].dtype,
+    ) not in supported_tosa_casts(get_context_spec()):
+        return None
+    return DialectNodeSpec(
+        exir_ops.backend.tosa.CAST.default,
+        (node.args[0], node.meta["val"].dtype),
+        {},
+    )
 
 
 @register_dialect_substitutions(
@@ -87,7 +110,6 @@ def _get_fft_replacement(
     exir_ops.edge.aten.logical_xor.default,
     exir_ops.edge.aten.maximum.default,
     exir_ops.edge.aten.minimum.default,
-    exir_ops.edge.aten.mul.Tensor,
     exir_ops.edge.aten.pow.Tensor_Tensor,
     exir_ops.edge.aten.sub.Tensor,
 )
@@ -117,7 +139,6 @@ def _get_comparison_operator_replacement(
     exir_ops.edge.aten.floor.default,
     exir_ops.edge.aten.log.default,
     exir_ops.edge.aten.logical_not.default,
-    exir_ops.edge.aten.neg.default,
     exir_ops.edge.aten.reciprocal.default,
     exir_ops.edge.aten.rsqrt.default,
     exir_ops.edge.aten.sin.default,

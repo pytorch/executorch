@@ -6,21 +6,16 @@
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     get_first_fake_tensor,
 )
-from executorch.exir.dialects._ops import (  # type: ignore[import-not-found]
-    ops as exir_ops,
-)
-from executorch.exir.pass_base import (  # type: ignore[import-not-found]
-    ExportPass,
-    PassResult,
-)
+from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.pass_base import ExportPass, PassResult
 
 
-class DecomposeAnyPass(ArmPass):
+class DecomposeAnyPass(ArmOpTargetedPass):
     """Converts any.default, any.dim and any.dims to a sequence of any.dim by
     unrolling multi-dimensional reductions with keepdim=True. If keepdim=False
     was requested, the final shape adjustment is implemented with a
@@ -53,6 +48,11 @@ class DecomposeAnyPass(ArmPass):
 
     """
 
+    target_ops = (
+        exir_ops.edge.aten.any.default,
+        exir_ops.edge.aten.any.dim,
+        exir_ops.edge.aten.any.dims,
+    )
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def call(self, graph_module: torch.fx.GraphModule):
@@ -60,11 +60,7 @@ class DecomposeAnyPass(ArmPass):
         for node in graph_module.graph.nodes:
             if node.op != "call_function":
                 continue
-            if node.target not in [
-                exir_ops.edge.aten.any.default,
-                exir_ops.edge.aten.any.dim,
-                exir_ops.edge.aten.any.dims,
-            ]:
+            if node.target not in self.target_ops:
                 continue
 
             if len(node.args) == 1:

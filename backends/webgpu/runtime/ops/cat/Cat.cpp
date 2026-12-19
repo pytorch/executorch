@@ -71,7 +71,7 @@ void cat_impl(WebGPUGraph& graph, const std::vector<int>& args) {
 
   // Validate + cache input meta/wgc BEFORE any GPU alloc (no leak on throw).
   std::vector<TensorMeta> in_metas(ids.size());
-  std::vector<uint32_t> wg_counts(ids.size());
+  std::vector<utils::WgCount> wg_counts(ids.size());
   int64_t concat_sum = 0;
   for (size_t k = 0; k < ids.size(); k++) {
     const int id = ids[k];
@@ -92,7 +92,7 @@ void cat_impl(WebGPUGraph& graph, const std::vector<int>& args) {
         static_cast<size_t>(in_metas[k].numel) * sizeof(float)) {
       throw std::runtime_error("cat: non-fp32 input (nbytes != numel * 4)");
     }
-    wg_counts[k] = utils::compute_1d_workgroup_count(
+    wg_counts[k] = utils::compute_2d_workgroup_count(
         device, in_metas[k].numel, wg_size, "cat");
     concat_sum += in_tensor.dims[dim];
   }
@@ -158,8 +158,12 @@ void cat_impl(WebGPUGraph& graph, const std::vector<int>& args) {
 
     in_meta_bufs[k] = in_meta_buf;
     params_bufs[k] = params_buf;
-    dispatch_idxs[k] =
-        graph.add_dispatch({bundle.pipeline, bundle.bind_group, wg_counts[k]});
+    dispatch_idxs[k] = graph.add_dispatch(
+        {bundle.pipeline,
+         bundle.bind_group,
+         wg_counts[k].x,
+         "cat",
+         wg_counts[k].y});
     if (!shared_resources.has_value()) {
       shared_resources.emplace(std::move(bundle));
     }
@@ -194,8 +198,7 @@ void cat_impl(WebGPUGraph& graph, const std::vector<int>& args) {
     to.dims = out_d;
     TensorMeta out_meta;
     fill_tensor_meta(to, &out_meta);
-    wgpuQueueWriteBuffer(
-        g.queue(), out_meta_buf, 0, &out_meta, sizeof(out_meta));
+    g.write_params(out_meta_buf, 0, &out_meta, sizeof(out_meta));
 
     uint32_t off = 0;
     for (size_t k = 0; k < ids.size(); k++) {
@@ -204,16 +207,15 @@ void cat_impl(WebGPUGraph& graph, const std::vector<int>& args) {
       ti.dims = in_dims;
       TensorMeta in_meta;
       fill_tensor_meta(ti, &in_meta);
-      wgpuQueueWriteBuffer(
-          g.queue(), in_meta_bufs[k], 0, &in_meta, sizeof(in_meta));
+      g.write_params(in_meta_bufs[k], 0, &in_meta, sizeof(in_meta));
       CatParams params = {};
       params.concat_dim = static_cast<uint32_t>(dim);
       params.off_k = off;
-      wgpuQueueWriteBuffer(
-          g.queue(), params_bufs[k], 0, &params, sizeof(params));
-      g.dispatch_at(dispatch_idxs[k]).workgroup_count_x =
-          utils::compute_1d_workgroup_count(
-              g.device(), in_meta.numel, wg_size, "cat(resize)");
+      g.write_params(params_bufs[k], 0, &params, sizeof(params));
+      const utils::WgCount wg = utils::compute_2d_workgroup_count(
+          g.device(), in_meta.numel, wg_size, "cat(resize)");
+      g.dispatch_at(dispatch_idxs[k]).workgroup_count_x = wg.x;
+      g.dispatch_at(dispatch_idxs[k]).workgroup_count_y = wg.y;
       off += static_cast<uint32_t>(in_dims[cdim]);
     }
   };

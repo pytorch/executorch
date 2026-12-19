@@ -5,14 +5,22 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# pyre-strict
+from __future__ import annotations
 
+import gc
 import unittest
+import weakref
 from unittest.mock import call, Mock, patch
 
 import torch
 from executorch.exir.program import EdgeProgramManager, ExecutorchProgramManager
-from executorch.export import AOQuantizationConfig, QuantizationRecipe, StageType
+from executorch.export import (
+    AOQuantizationConfig,
+    ExportRecipe,
+    ExportSession,
+    QuantizationRecipe,
+    StageType,
+)
 from executorch.export.stages import (
     EdgeProgramManagerTransformStage,
     EdgeTransformAndLowerStage,
@@ -25,7 +33,14 @@ from executorch.export.stages import (
     TorchExportStage,
 )
 from torch.export import ExportedProgram
-from torchao.quantization.pt2e.quantizer import Quantizer as TorchAOPT2EQuantizer
+from torchao.core.config import AOBaseConfig
+from torchao.quantization.pt2e import MinMaxObserver
+from torchao.quantization.pt2e.quantizer import (
+    QuantizationAnnotation,
+    QuantizationSpec,
+    Quantizer as TorchAOPT2EQuantizer,
+    SharedQuantizationSpec,
+)
 
 
 class SimpleTestModel(torch.nn.Module):
@@ -35,6 +50,20 @@ class SimpleTestModel(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.linear(x)
+
+
+class MethodConfigTestModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.tensor(2.0))
+        self.register_buffer("bias", torch.tensor(3.0))
+        self.constant = torch.tensor(4.0)
+        self.use_prefill = False
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_prefill:
+            return x * self.weight + self.bias + self.constant
+        return x * self.weight - self.bias - self.constant
 
 
 class TestPipelineArtifact(unittest.TestCase):
@@ -102,6 +131,21 @@ class TestTorchExportStage(unittest.TestCase):
         self.assertIn("Stage: TorchExportStage not executed", str(cm.exception))
 
     @patch("torch.export.export")
+    def test_run_after_artifact_release(self, mock_torch_export: Mock) -> None:
+        first_program = Mock(spec=ExportedProgram)
+        second_program = Mock(spec=ExportedProgram)
+        mock_torch_export.side_effect = [first_program, second_program]
+        stage = TorchExportStage()
+        artifact = PipelineArtifact(data=self.models_dict, context=self.context)
+
+        stage.run(artifact)
+        stage.release_artifact()
+        stage.run(artifact)
+
+        self.assertIs(stage.get_artifacts().data["forward"], second_program)
+        self.assertEqual(mock_torch_export.call_count, 2)
+
+    @patch("torch.export.export")
     def test_export_stage_with_aten_transform_passes(
         self, mock_torch_export: Mock
     ) -> None:
@@ -160,6 +204,28 @@ class TestTorchExportStage(unittest.TestCase):
             "Aten transform passes must be a callable that can transform and return an exported program",
             str(cm.exception),
         )
+
+    def test_pre_trace_hooks_fire_per_method(self) -> None:
+        """Hooks fire once per method, immediately before that method's trace."""
+        calls = []
+        stage = TorchExportStage(
+            pre_trace_hooks=[lambda name, model: calls.append((name, model))]
+        )
+        artifact = PipelineArtifact(
+            data={"decode": self.model, "prefill": self.model},
+            context={
+                "example_inputs": {
+                    "decode": self.example_inputs,
+                    "prefill": self.example_inputs,
+                }
+            },
+        )
+        stage.run(artifact)
+
+        # Both methods share one model object, so a hook that ran in an earlier
+        # batch stage could only have left the last method's state in place.
+        self.assertEqual([name for name, _ in calls], ["decode", "prefill"])
+        self.assertTrue(all(model is self.model for _, model in calls))
 
 
 class TestEdgeTransformAndLowerStage(unittest.TestCase):
@@ -304,8 +370,22 @@ class TestSourceTransformStage(unittest.TestCase):
         self.model = SimpleTestModel()
         self.models_dict = {"forward": self.model}
 
+    def test_in_place_positional_argument(self) -> None:
+        for in_place in (False, True):
+            with self.subTest(in_place=in_place):
+                stage = SourceTransformStage(
+                    None, in_place, source_transform_passes=[lambda model: model]
+                )
+                stage.run(PipelineArtifact(data=self.models_dict, context={}))
+
+                model = stage.get_artifacts().data["forward"]
+                if in_place:
+                    self.assertIs(model, self.model)
+                else:
+                    self.assertIsNot(model, self.model)
+
     def test_source_transform_stage_no_quantization(self) -> None:
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.ao_quantization_configs = None
         stage = SourceTransformStage(mock_recipe)
         artifact = PipelineArtifact(data=self.models_dict, context={})
@@ -320,14 +400,12 @@ class TestSourceTransformStage(unittest.TestCase):
     def test_run_with_ao_quantization_configs(
         self, mock_unwrap: Mock, mock_quantize: Mock
     ) -> None:
-        from torchao.core.config import AOBaseConfig
-
         mock_config = Mock(spec=AOBaseConfig)
         mock_filter_fn = Mock()
         mock_ao_config: AOQuantizationConfig = AOQuantizationConfig(
             ao_base_config=mock_config, filter_fn=mock_filter_fn
         )
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.ao_quantization_configs = [mock_ao_config]
 
         stage = SourceTransformStage(mock_recipe)
@@ -362,19 +440,180 @@ class TestSourceTransformStage(unittest.TestCase):
     def test_run_in_place_does_not_copy_the_model(
         self, mock_unwrap: Mock, mock_quantize: Mock
     ) -> None:
-        from torchao.core.config import AOBaseConfig
-
-        mock_recipe = Mock(spec=QuantizationRecipe)
-        mock_recipe.ao_quantization_configs = [
-            AOQuantizationConfig(ao_base_config=Mock(spec=AOBaseConfig))
-        ]
-
-        stage = SourceTransformStage(mock_recipe, in_place=True)
+        ao_config = AOQuantizationConfig(ao_base_config=Mock(spec=AOBaseConfig))
+        recipe = QuantizationRecipe(ao_quantization_configs=[ao_config])
+        stage = SourceTransformStage(recipe, in_place=True)
         stage.run(PipelineArtifact(data=self.models_dict, context={}))
 
-        # The caller's own model is quantized rather than a copy of it.
-        self.assertIs(mock_quantize.call_args[0][0], self.model)
+        mock_quantize.assert_called_once_with(
+            self.model, ao_config.ao_base_config, None
+        )
+        mock_unwrap.assert_called_once_with(self.model)
         self.assertIs(stage.get_artifacts().data["forward"], self.model)
+
+    @patch("executorch.export.stages.quantize_")
+    @patch("executorch.export.stages.unwrap_tensor_subclass")
+    def test_source_transform_runs_before_ao_quantization(
+        self, mock_unwrap: Mock, mock_quantize: Mock
+    ) -> None:
+        replacement = SimpleTestModel()
+        transform = Mock(return_value=replacement)
+        ao_config = AOQuantizationConfig(ao_base_config=Mock(spec=AOBaseConfig))
+        recipe = QuantizationRecipe(ao_quantization_configs=[ao_config])
+        stage = SourceTransformStage(
+            recipe, source_transform_passes=[transform], in_place=True
+        )
+        stage.run(
+            PipelineArtifact(
+                data={"decode": self.model, "prefill": self.model}, context={}
+            )
+        )
+
+        transform.assert_called_once_with(self.model)
+        mock_quantize.assert_called_once_with(
+            replacement, ao_config.ao_base_config, None
+        )
+        mock_unwrap.assert_called_once_with(replacement)
+        self.assertIs(stage.get_artifacts().data["decode"], replacement)
+        self.assertIs(stage.get_artifacts().data["prefill"], replacement)
+
+    @patch("executorch.export.stages.quantize_")
+    def test_source_transform_rejects_invalid_return(self, mock_quantize: Mock) -> None:
+        recipe = QuantizationRecipe(
+            ao_quantization_configs=[
+                AOQuantizationConfig(ao_base_config=Mock(spec=AOBaseConfig))
+            ]
+        )
+        for result in (None, "not a module"):
+            with self.subTest(result=result):
+                stage = SourceTransformStage(
+                    recipe, source_transform_passes=[Mock(return_value=result)]
+                )
+                with self.assertRaisesRegex(TypeError, "must return an nn.Module"):
+                    stage.run(PipelineArtifact(data=self.models_dict, context={}))
+
+        mock_quantize.assert_not_called()
+
+    @patch("executorch.export.stages.unwrap_tensor_subclass")
+    @patch("executorch.export.stages.quantize_")
+    def test_method_scope_isolates_shared_layers(self, quantize, unwrap):
+        shared = torch.nn.Linear(4, 4)
+        config = AOQuantizationConfig(
+            Mock(spec=AOBaseConfig), method_names=frozenset({"decode"})
+        )
+        stage = SourceTransformStage(
+            QuantizationRecipe(ao_quantization_configs=[config])
+        )
+        stage.run(PipelineArtifact({"decode": shared, "prefill": shared}, {}))
+        modules = stage.get_artifacts().data
+        self.assertIsNot(modules["decode"], modules["prefill"])
+        quantize.assert_called_once_with(modules["decode"], config.ao_base_config, None)
+
+    def _no_quant_recipe(self) -> Mock:
+        recipe = QuantizationRecipe()
+        recipe.ao_quantization_configs = None
+        return recipe
+
+    def test_source_transform_passes_run_without_quantization(self) -> None:
+        seen = []
+
+        def record(model: torch.nn.Module) -> torch.nn.Module:
+            seen.append(model)
+            return model
+
+        stage = SourceTransformStage(
+            self._no_quant_recipe(), source_transform_passes=[record], in_place=True
+        )
+        stage.run(PipelineArtifact(data=self.models_dict, context={}))
+
+        self.assertEqual(seen, [self.model])
+        # in_place mutates the caller's own module rather than a copy
+        self.assertIs(stage.get_artifacts().data["forward"], self.model)
+
+    def test_source_transform_passes_copy_by_default(self) -> None:
+        stage = SourceTransformStage(
+            self._no_quant_recipe(), source_transform_passes=[lambda m: m]
+        )
+        stage.run(PipelineArtifact(data=self.models_dict, context={}))
+
+        self.assertIsNot(stage.get_artifacts().data["forward"], self.model)
+
+    def test_source_transform_pass_applied_once_for_shared_model(self) -> None:
+        """Methods sharing one model object must not be transformed twice."""
+        calls = []
+
+        def record(model: torch.nn.Module) -> torch.nn.Module:
+            calls.append(model)
+            return model
+
+        stage = SourceTransformStage(
+            self._no_quant_recipe(), source_transform_passes=[record], in_place=True
+        )
+        stage.run(
+            PipelineArtifact(
+                data={"decode": self.model, "prefill": self.model}, context={}
+            )
+        )
+
+        self.assertEqual(len(calls), 1)
+        data = stage.get_artifacts().data
+        self.assertIs(data["decode"], data["prefill"])
+
+    def test_source_transform_pass_return_value_is_rebound(self) -> None:
+        replacement = SimpleTestModel()
+        stage = SourceTransformStage(
+            self._no_quant_recipe(),
+            source_transform_passes=[lambda m: replacement],
+            in_place=True,
+        )
+        stage.run(PipelineArtifact(data=self.models_dict, context={}))
+
+        self.assertIs(stage.get_artifacts().data["forward"], replacement)
+
+
+class TestStageArtifactRelease(unittest.TestCase):
+    def test_release_makes_the_output_collectable(self) -> None:
+        """A released stage must not be what keeps its own output alive."""
+        stage = TorchExportStage()
+        payload = SimpleTestModel()
+        stage._artifact = PipelineArtifact(data=payload, context={})
+        ref = weakref.ref(payload)
+        del payload
+
+        gc.collect()
+        self.assertIsNotNone(ref())
+
+        stage.release_artifact()
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_get_artifacts_after_release_explains_why(self) -> None:
+        stage = TorchExportStage()
+        stage._artifact = PipelineArtifact(data=Mock(), context={})
+        stage.release_artifact()
+
+        with self.assertRaises(RuntimeError) as cm:
+            stage.get_artifacts()
+        self.assertIn("released to free memory", str(cm.exception))
+
+    def test_source_transform_release_drops_transformed_models(self) -> None:
+        """SourceTransformStage holds a second reference that must go too."""
+        recipe = QuantizationRecipe()
+        recipe.ao_quantization_configs = None
+        stage = SourceTransformStage(
+            recipe, source_transform_passes=[lambda m: m], in_place=True
+        )
+        model = SimpleTestModel()
+        stage.run(PipelineArtifact(data={"forward": model}, context={}))
+        ref = weakref.ref(model)
+        del model
+
+        gc.collect()
+        self.assertIsNotNone(ref())
+
+        stage.release_artifact()
+        gc.collect()
+        self.assertIsNone(ref())
 
 
 class TestQuantizeStage(unittest.TestCase):
@@ -399,9 +638,106 @@ class TestQuantizeStage(unittest.TestCase):
 
         return DummyQuantizer()
 
+    def test_pt2e_capture_uses_recipe_strict(self) -> None:
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                recipe = ExportRecipe(
+                    strict=strict,
+                    quantization_recipe=QuantizationRecipe(
+                        quantizers=[self.create_dummy_quantizer()]
+                    ),
+                    pipeline_stages=[StageType.QUANTIZE],
+                )
+                session = ExportSession(self.model, self.example_inputs, recipe)
+                with patch.object(
+                    torch.export, "export", wraps=torch.export.export
+                ) as capture:
+                    session.export()
+                capture.assert_called_once_with(
+                    self.model,
+                    self.example_inputs[0],
+                    dynamic_shapes=None,
+                    strict=strict,
+                )
+
+    def test_pt2e_capture_preserves_per_method_dynamic_shapes(self) -> None:
+        class NormalizeBySize(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x / x.numel()
+
+        model = NormalizeBySize()
+        inputs = [(torch.ones(2, 3),)]
+        session = ExportSession(
+            model={"rows": model, "columns": model},
+            example_inputs={"rows": inputs, "columns": inputs},
+            dynamic_shapes={
+                "rows": ({0: torch.export.Dim("rows", max=8)},),
+                "columns": ({1: torch.export.Dim("columns", max=8)},),
+            },
+            export_recipe=ExportRecipe(
+                quantization_recipe=QuantizationRecipe(
+                    quantizers=[self.create_dummy_quantizer()]
+                ),
+                pipeline_stages=[StageType.QUANTIZE],
+            ),
+        )
+        session.export()
+        quantized = session.get_stage_artifacts()[StageType.QUANTIZE].data
+        for method, shape in (("rows", (4, 3)), ("columns", (2, 5))):
+            with self.subTest(method=method):
+                x = torch.ones(shape)
+                torch.testing.assert_close(quantized[method](x), model(x))
+
+    def test_pre_trace_hooks_configure_methods_without_copying_tensors(self) -> None:
+        calls = []
+
+        def hook(name: str, model: MethodConfigTestModel) -> None:
+            calls.append((name, model))
+            model.use_prefill = name == "prefill"
+
+        for quantize, is_qat in ((False, False), (True, False), (True, True)):
+            with self.subTest(quantize=quantize, is_qat=is_qat):
+                model = MethodConfigTestModel()
+                calls.clear()
+
+                recipe = ExportRecipe(
+                    pre_trace_hooks=[hook],
+                    quantization_recipe=QuantizationRecipe(
+                        quantizers=(
+                            [self.create_dummy_quantizer()] if quantize else None
+                        ),
+                        is_qat=is_qat,
+                        train_fn=lambda prepared: None,
+                    ),
+                    pipeline_stages=[StageType.QUANTIZE, StageType.TORCH_EXPORT],
+                )
+                inputs = (torch.ones(2, 10),)
+                session = ExportSession(
+                    model={"decode": model, "prefill": model},
+                    example_inputs={"decode": [inputs], "prefill": [inputs]},
+                    export_recipe=recipe,
+                )
+                session.export()
+
+                self.assertEqual(calls, [("decode", model), ("prefill", model)])
+                programs = session.get_stage_artifacts()[StageType.TORCH_EXPORT].data
+                for name, value in (("decode", -5.0), ("prefill", 9.0)):
+                    torch.testing.assert_close(
+                        programs[name].module()(*inputs),
+                        torch.full_like(inputs[0], value),
+                    )
+                    self.assertEqual(
+                        programs[name].state_dict["weight"].data_ptr(),
+                        model.weight.data_ptr(),
+                    )
+                    self.assertEqual(
+                        programs[name].state_dict["bias"].data_ptr(),
+                        model.bias.data_ptr(),
+                    )
+
     def test_run_no_quantizers(self) -> None:
         """Test execution with no quantizers."""
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = None
         stage = QuantizeStage(mock_recipe)
         artifact = PipelineArtifact(data=self.models_dict, context=self.context)
@@ -409,6 +745,86 @@ class TestQuantizeStage(unittest.TestCase):
 
         result_artifact = stage.get_artifacts()
         self.assertEqual(result_artifact, artifact)
+
+    @torch.no_grad()
+    def test_mutable_buffer_storage_folding(self) -> None:
+        class State(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.tensor([-0.5, 0.25, 0.5]))
+
+            def forward(self, x):
+                updated = self.state + x
+                self.state.copy_(updated)
+                return updated
+
+        class StateQuantizer(TorchAOPT2EQuantizer):
+            def annotate(self, model):
+                qspec = QuantizationSpec(
+                    dtype=torch.int8,
+                    observer_or_fake_quant_ctr=MinMaxObserver,
+                    quant_min=-128,
+                    quant_max=127,
+                    qscheme=torch.per_tensor_affine,
+                )
+                for node in model.graph.find_nodes(
+                    op="call_function", target=torch.ops.aten.add.Tensor
+                ):
+                    shared = SharedQuantizationSpec((node.args[0], node))
+                    node.meta["quantization_annotation"] = QuantizationAnnotation(
+                        input_qspec_map={node.args[0]: qspec, node.args[1]: shared},
+                        output_qspec=shared,
+                        _annotated=True,
+                    )
+                return model
+
+            def validate(self, model):
+                pass
+
+        inputs = (torch.tensor([0.25, -0.25, 0.125]),)
+        initial_state = State().state.clone()
+
+        def restore_state(model):
+            model.state.copy_(initial_state)
+            return model
+
+        models = []
+        for enabled in (False, True):
+            recipe = QuantizationRecipe(
+                quantizers=[StateQuantizer()],
+                pre_convert_passes=[restore_state],
+                convert_kwargs=(
+                    {"fold_quantize_into_mutable_buffers": True} if enabled else {}
+                ),
+            )
+            stage = QuantizeStage(recipe)
+            stage.run(
+                PipelineArtifact(
+                    data={"forward": State()},
+                    context={"example_inputs": {"forward": [inputs]}},
+                )
+            )
+            models.append(stage.get_artifacts().data["forward"])
+
+        float_state_model, int8_state_model = models
+        torch.testing.assert_close(float_state_model.state, initial_state)
+        self.assertEqual(int8_state_model.state.dtype, torch.int8)
+        quantize = torch.ops.quantized_decomposed.quantize_per_tensor.default
+        (state_quantize,) = [
+            node
+            for node in float_state_model.graph.find_nodes(
+                op="call_function", target=quantize
+            )
+            if node.args[0].op == "get_attr" and node.args[0].target == "state"
+        ]
+        torch.testing.assert_close(
+            int8_state_model.state,
+            quantize(initial_state, *state_quantize.args[1:]),
+        )
+        for sample in (inputs, (-inputs[0],), inputs):
+            torch.testing.assert_close(
+                int8_state_model(*sample), float_state_model(*sample), atol=0, rtol=0
+            )
 
     @patch("executorch.export.stages.move_exported_model_to_eval")
     @patch("executorch.export.stages.convert_pt2e")
@@ -425,10 +841,15 @@ class TestQuantizeStage(unittest.TestCase):
     ) -> None:
         """Test execution with quantizers"""
         mock_quantizer = self.create_dummy_quantizer()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {
+            "fold_quantize": False,
+            "use_reference_representation": True,
+        }
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -470,7 +891,11 @@ class TestQuantizeStage(unittest.TestCase):
         mock_prepared_model.assert_called_once_with(*self.example_inputs[0])
 
         # Verify convert_pt2e was called
-        mock_convert_pt2e.assert_called_once_with(mock_prepared_model)
+        mock_convert_pt2e.assert_called_once_with(
+            mock_prepared_model,
+            fold_quantize=False,
+            use_reference_representation=True,
+        )
 
         # Verify artifacts are returned correctly
         result_artifact = stage.get_artifacts()
@@ -480,6 +905,78 @@ class TestQuantizeStage(unittest.TestCase):
         # Verify that the original model in the input artifact is unchanged
         self.assertEqual(artifact.data["forward"], self.model)
         self.assertIsNot(result_artifact.data["forward"], self.model)
+
+    @patch("executorch.export.stages.convert_pt2e")
+    @patch("executorch.export.stages.prepare_pt2e")
+    @patch("executorch.export.stages.ComposableQuantizer")
+    @patch("torch.export.export")
+    def test_run_with_preserve_ops(
+        self,
+        mock_torch_export: Mock,
+        mock_composable_quantizer: Mock,
+        mock_prepare_pt2e: Mock,
+        mock_convert_pt2e: Mock,
+    ) -> None:
+        """preserve_ops decomposes the capture, keeping those ops, before prepare."""
+        mock_recipe = QuantizationRecipe()
+        mock_recipe.quantizers = [self.create_dummy_quantizer()]
+        mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
+        mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = [torch.ops.aten.linear.default]
+        mock_recipe.calibration_inputs_fn = None
+        mock_recipe.pre_prepare_passes = None
+        mock_recipe.post_prepare_passes = None
+        mock_recipe.pre_convert_passes = None
+        mock_recipe.post_convert_passes = None
+        run_decompositions = mock_torch_export.return_value.run_decompositions
+
+        QuantizeStage(mock_recipe).run(
+            PipelineArtifact(data=self.models_dict, context=self.context)
+        )
+
+        (decomp_table,), _ = run_decompositions.call_args
+        self.assertNotIn(torch.ops.aten.linear.default, decomp_table)
+        self.assertIn(torch.ops.aten.conv2d.default, decomp_table)
+        mock_prepare_pt2e.assert_called_once_with(
+            run_decompositions.return_value.module.return_value,
+            mock_composable_quantizer.return_value,
+        )
+
+    def test_quantizer_sees_core_aten_except_preserve_ops(self) -> None:
+        """The quantizer sees core ATen plus preserve_ops, or plain export without."""
+
+        def annotated_targets(preserve_ops: list | None) -> list:
+            seen = []
+
+            class RecordingQuantizer(TorchAOPT2EQuantizer):
+                def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
+                    seen.extend(
+                        node.target
+                        for node in model.graph.nodes
+                        if node.op == "call_function"
+                    )
+                    return model
+
+                def validate(self, model: torch.fx.GraphModule) -> None:
+                    pass
+
+            recipe = QuantizationRecipe(
+                quantizers=[RecordingQuantizer()], preserve_ops=preserve_ops
+            )
+            QuantizeStage(recipe).run(
+                PipelineArtifact(data=self.models_dict, context=self.context)
+            )
+            return seen
+
+        linear = torch.ops.aten.linear.default
+        self.assertIn(linear, annotated_targets(None))
+        decomposed = annotated_targets([])
+        self.assertIn(torch.ops.aten.addmm.default, decomposed)
+        self.assertNotIn(linear, decomposed)
+        kept = annotated_targets([linear])
+        self.assertIn(linear, kept)
+        self.assertNotIn(torch.ops.aten.addmm.default, kept)
 
     @patch("executorch.export.stages.allow_exported_model_train_eval")
     @patch("executorch.export.stages.move_exported_model_to_eval")
@@ -511,10 +1008,12 @@ class TestQuantizeStage(unittest.TestCase):
         mock_move_to_eval.side_effect = lambda m: call_order.append("to_eval")
 
         train_fn = Mock(side_effect=lambda m: call_order.append("train_fn"))
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {"fold_quantize": False}
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.train_fn = train_fn
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -551,7 +1050,9 @@ class TestQuantizeStage(unittest.TestCase):
         # train_fn must be called with the prepared model
         train_fn.assert_called_once_with(mock_prepared_model)
         # convert_pt2e must still be called after training
-        mock_convert_pt2e.assert_called_once_with(mock_prepared_model)
+        mock_convert_pt2e.assert_called_once_with(
+            mock_prepared_model, fold_quantize=False
+        )
 
         result_artifact = stage.get_artifacts()
         self.assertEqual(result_artifact.data["forward"], mock_quantized_model)
@@ -560,10 +1061,12 @@ class TestQuantizeStage(unittest.TestCase):
     def test_run_qat_missing_train_fn_raises(self, mock_torch_export: Mock) -> None:
         """QAT flow with train_fn=None must raise ValueError."""
         mock_quantizer = self.create_dummy_quantizer()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.train_fn = None
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -598,13 +1101,17 @@ class TestQuantizeStage(unittest.TestCase):
         mock_move_to_eval: Mock,
         mock_allow_train_eval: Mock,
     ) -> None:
-        """QAT: model.train() must be called before torch.export.export so that
-        batch_norm and dropout decompose with training-mode semantics."""
+        """QAT default (qat_export_in_eval_mode=False): model.train() is called before
+        torch.export.export so that batch_norm and dropout decompose with
+        training-mode semantics at capture time."""
         mock_quantizer = self.create_dummy_quantizer()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {}
+        mock_recipe.qat_export_in_eval_mode = False
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.train_fn = Mock()
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -634,6 +1141,63 @@ class TestQuantizeStage(unittest.TestCase):
         # The model must have been in training mode when export was called.
         self.assertEqual(training_at_export_time, [True])
 
+    @patch("executorch.export.stages.allow_exported_model_train_eval")
+    @patch("executorch.export.stages.move_exported_model_to_eval")
+    @patch("executorch.export.stages.move_exported_model_to_train")
+    @patch("executorch.export.stages.convert_pt2e")
+    @patch("executorch.export.stages.prepare_qat_pt2e")
+    @patch("executorch.export.stages.ComposableQuantizer")
+    @patch("torch.export.export")
+    def test_run_qat_model_put_in_eval_mode_before_export(
+        self,
+        mock_torch_export: Mock,
+        mock_composable_quantizer: Mock,
+        mock_prepare_qat_pt2e: Mock,
+        mock_convert_pt2e: Mock,
+        mock_move_to_train: Mock,
+        mock_move_to_eval: Mock,
+        mock_allow_train_eval: Mock,
+    ) -> None:
+        """QAT with qat_export_in_eval_mode=True: model.eval() is called before
+        torch.export.export, following the torchao-recommended QAT workflow.
+        model.train() is called only inside train_fn, after prepare_qat_pt2e."""
+        mock_quantizer = self.create_dummy_quantizer()
+        mock_recipe = QuantizationRecipe()
+        mock_recipe.quantizers = [mock_quantizer]
+        mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {}
+        mock_recipe.qat_export_in_eval_mode = True
+        mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
+        mock_recipe.train_fn = Mock()
+        mock_recipe.pre_prepare_passes = None
+        mock_recipe.post_prepare_passes = None
+        mock_recipe.pre_convert_passes = None
+        mock_recipe.post_convert_passes = None
+
+        # Start model in train mode; the stage must switch it to eval.
+        self.model.train()
+        self.assertTrue(self.model.training)
+
+        training_at_export_time = []
+
+        mock_exported_program = Mock(spec=ExportedProgram)
+        mock_exported_program.module.return_value = Mock()
+
+        def capture_training_flag(model, *args, **kwargs):
+            training_at_export_time.append(model.training)
+            return mock_exported_program
+
+        mock_torch_export.side_effect = capture_training_flag
+        mock_prepare_qat_pt2e.return_value = Mock()
+        mock_convert_pt2e.return_value = Mock()
+
+        stage = QuantizeStage(mock_recipe)
+        stage.run(PipelineArtifact(data=self.models_dict, context=self.context))
+
+        # The model must have been in eval mode when export was called.
+        self.assertEqual(training_at_export_time, [False])
+
     @patch("executorch.export.stages.move_exported_model_to_eval")
     @patch("executorch.export.stages.convert_pt2e")
     @patch("executorch.export.stages.prepare_pt2e")
@@ -651,10 +1215,12 @@ class TestQuantizeStage(unittest.TestCase):
     ) -> None:
         """PTQ flow must not call prepare_qat_pt2e (regression guard)."""
         mock_quantizer = self.create_dummy_quantizer()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -674,6 +1240,46 @@ class TestQuantizeStage(unittest.TestCase):
 
         mock_prepare_pt2e.assert_called_once()
         mock_prepare_qat_pt2e.assert_not_called()
+
+    @patch("executorch.export.stages.convert_pt2e")
+    @patch("executorch.export.stages.prepare_pt2e")
+    @patch("executorch.export.stages.ComposableQuantizer")
+    @patch("torch.export.export")
+    def test_run_ptq_model_put_in_eval_mode_before_export(
+        self,
+        mock_torch_export: Mock,
+        mock_composable_quantizer: Mock,
+        mock_prepare_pt2e: Mock,
+        mock_convert_pt2e: Mock,
+    ) -> None:
+        """PTQ: model.eval() must be called before torch.export.export so that
+        calibration runs batch_norm and dropout as the deployed model does."""
+        mock_recipe = QuantizationRecipe()
+        mock_recipe.quantizers = [self.create_dummy_quantizer()]
+        mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
+        mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
+        mock_recipe.calibration_inputs_fn = None
+        mock_recipe.pre_prepare_passes = None
+        mock_recipe.post_prepare_passes = None
+        mock_recipe.pre_convert_passes = None
+        mock_recipe.post_convert_passes = None
+
+        self.model.train()
+        training_at_export_time = []
+
+        def capture_training_flag(model, *args, **kwargs):
+            training_at_export_time.append(model.training)
+            return Mock(spec=ExportedProgram)
+
+        mock_torch_export.side_effect = capture_training_flag
+
+        QuantizeStage(mock_recipe).run(
+            PipelineArtifact(data=self.models_dict, context=self.context)
+        )
+
+        self.assertEqual(training_at_export_time, [False])
 
     @patch("executorch.export.stages.move_exported_model_to_eval")
     @patch("executorch.export.stages.convert_pt2e")
@@ -699,10 +1305,12 @@ class TestQuantizeStage(unittest.TestCase):
             return pass_fn
 
         mock_quantizer = self.create_dummy_quantizer()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
         mock_recipe.pre_prepare_passes = [make_pass("pre_prepare")]
         mock_recipe.post_prepare_passes = [make_pass("post_prepare")]
@@ -754,10 +1362,12 @@ class TestQuantizeStage(unittest.TestCase):
             return pass_fn
 
         mock_quantizer = self.create_dummy_quantizer()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = True
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.train_fn = Mock()
         mock_recipe.pre_prepare_passes = [make_pass("pre_prepare")]
         mock_recipe.post_prepare_passes = [make_pass("post_prepare")]
@@ -798,10 +1408,12 @@ class TestQuantizeStage(unittest.TestCase):
         calibration_inputs_fn = Mock(return_value=[custom_input])
 
         mock_quantizer = self.create_dummy_quantizer()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = calibration_inputs_fn
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -840,10 +1452,12 @@ class TestQuantizeStage(unittest.TestCase):
     ) -> None:
         """When calibration_inputs_fn is None, example inputs are used for calibration."""
         mock_quantizer = self.create_dummy_quantizer()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = False
+        mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -868,9 +1482,10 @@ class TestQuantizeStage(unittest.TestCase):
     def test_run_empty_example_inputs(self) -> None:
         """Test error when example inputs list is empty."""
         mock_quantizer = Mock()
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [mock_quantizer]
         mock_recipe.is_qat = False
+        mock_recipe.convert_kwargs = {}
         mock_recipe.calibration_inputs_fn = None
         mock_recipe.pre_prepare_passes = None
         mock_recipe.post_prepare_passes = None
@@ -891,7 +1506,7 @@ class TestQuantizeStage(unittest.TestCase):
         self, mock_composable_quantizer: Mock
     ) -> None:
         """Test _get_quantizer_for_prepare_pt2e method with different quantizer scenarios."""
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         stage = QuantizeStage(mock_recipe)
 
         # Test empty quantizers list - should raise ValueError
@@ -996,7 +1611,8 @@ class TestToBackendStage(unittest.TestCase):
         mock_get_delegation_info.side_effect = delegation_by_graph_module.__getitem__
 
         stage = ToBackendStage()
-        stage.run(PipelineArtifact(data=self.mock_edge_manager, context=self.context))
+        artifact = PipelineArtifact(data=self.mock_edge_manager, context=self.context)
+        stage.run(artifact)
 
         self.assertEqual(
             stage.delegation_info_by_method,
@@ -1061,10 +1677,12 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
 
     @staticmethod
     def _make_recipe(is_qat: bool, dynamic_batch_size: bool) -> Mock:
-        mock_recipe = Mock(spec=QuantizationRecipe)
+        mock_recipe = QuantizationRecipe()
         mock_recipe.quantizers = [Mock(spec=TorchAOPT2EQuantizer)]
         mock_recipe.is_qat = is_qat
+        mock_recipe.convert_kwargs = {}
         mock_recipe.dynamic_batch_size = dynamic_batch_size
+        mock_recipe.preserve_ops = None
         mock_recipe.calibration_inputs_fn = None
         mock_recipe.train_fn = Mock() if is_qat else None
         mock_recipe.pre_prepare_passes = None
@@ -1153,7 +1771,7 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
     @patch("executorch.export.stages.prepare_pt2e")
     @patch("executorch.export.stages.ComposableQuantizer")
     @patch("torch.export.export")
-    def test_dynamic_batch_size_true_ptq_exports_with_dynamic_shapes(
+    def test_dynamic_batch_size_overrides_method_shapes_for_ptq(
         self,
         mock_torch_export: Mock,
         mock_composable_quantizer: Mock,
@@ -1161,7 +1779,6 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
         mock_convert_pt2e: Mock,
         mock_move_to_eval: Mock,
     ) -> None:
-        """When dynamic_batch_size=True and is_qat=False, export is called with dynamic shapes."""
         mock_ep = Mock(spec=ExportedProgram)
         mock_ep.module.return_value = Mock()
         mock_torch_export.return_value = mock_ep
@@ -1171,7 +1788,11 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
 
         recipe = self._make_recipe(is_qat=False, dynamic_batch_size=True)
         stage = QuantizeStage(recipe)
-        stage.run(PipelineArtifact(data=self.models_dict, context=self.context))
+        context = {
+            **self.context,
+            "dynamic_shapes": {"forward": ({1: torch.export.Dim("width")},)},
+        }
+        stage.run(PipelineArtifact(data=self.models_dict, context=context))
 
         call_kwargs = mock_torch_export.call_args
         dynamic_shapes_arg = call_kwargs.kwargs.get(
@@ -1182,7 +1803,7 @@ class TestQuantizeStageExportDynamicShapes(unittest.TestCase):
         self.assertEqual(len(dynamic_shapes_arg), len(self.example_inputs[0]))
         first_entry = dynamic_shapes_arg[0]
         self.assertIsInstance(first_entry, dict)
-        self.assertIn(0, first_entry)
+        self.assertEqual(set(first_entry), {0})
 
     def test_dynamic_batch_size_true_ptq_calibration_with_variable_batch_sizes(
         self,

@@ -9,13 +9,19 @@
 
 plugins {
     id "com.android.library" version "8.9.0"
-    id "com.vanniktech.maven.publish" version "0.31.0"
+    // 0.33+ routes publishToMavenCentral() through the Central Portal instead
+    // of the retired legacy OSSRH service.
+    id "com.vanniktech.maven.publish" version "0.34.0"
     id 'com.diffplug.spotless' version '8.0.0'
     alias(libs.plugins.jetbrains.kotlin.android)
 }
 
 spotless {
     kotlin {
+        // Scoped to this module's sources only: Spotless refuses targets
+        // outside the project directory ("All target files must be within
+        // the project dir"), so the shared sources in extension/java cannot
+        // be listed here. They are kept ktfmt-clean per extension/java/README.md.
         target '**/*.kt'
         ktfmt()
     }
@@ -44,6 +50,9 @@ android {
     sourceSets {
         main {
             jniLibs.srcDirs = ['../../../cmake-out-android-so/']
+            // Platform-neutral API sources (extension/java), compiled
+            // directly into this AAR to keep it self-contained.
+            java.srcDirs += ['../../java/src/main/java']
         }
         androidTest {
             resources.srcDirs += ['src/androidTest/resources']

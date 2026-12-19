@@ -1138,9 +1138,8 @@ def _export_cuda(model, config, args):
         "enable_dynamic_shape": True,
         "get_mutable_buffer_metadata": _mutable_buffer_metadata_json(model),
     }
-    # Avoid PyTorch 2.13's fused cast/reduction compile-time autotune path. Keep
-    # max autotuning enabled so prefill GEMMs use the CUDA backend's Triton-only
-    # GEMM lowering instead of emitting libtorch fallback kernels.
+    # Keep max autotuning enabled so prefill GEMMs use the CUDA backend's
+    # Triton-only GEMM lowering instead of emitting libtorch fallback kernels.
     et_prog = to_edge_transform_and_lower(
         {"decode": decode_ep, "prefill": prefill_ep},
         partitioner={
@@ -1151,7 +1150,6 @@ def _export_cuda(model, config, args):
                         CompileSpec("low_memory_mode", b"ON"),
                         CompileSpec("emulate_precision_casts", b"OFF"),
                         CompileSpec("max_autotune", b"ON"),
-                        CompileSpec("autotune_at_compile_time", b"OFF"),
                     ]
                 )
             ],
@@ -1162,7 +1160,6 @@ def _export_cuda(model, config, args):
                         CompileSpec("low_memory_mode", b"ON"),
                         CompileSpec("emulate_precision_casts", b"OFF"),
                         CompileSpec("max_autotune", b"ON"),
-                        CompileSpec("autotune_at_compile_time", b"OFF"),
                     ]
                 )
             ],
@@ -1318,8 +1315,9 @@ def main():  # noqa: C901
         parser.error("--hqq requires --qlinear")
 
     if args.backend == "cuda":
-        # Register FLA Triton kernel (CUDA only)
-        import executorch.backends.cuda.triton.kernels  # noqa: F401
+        # Register FLA Triton kernel (CUDA only). Import the submodule, not the package:
+        # the package's __init__ silently skips it when fla-core is missing or not 0.6.x.
+        import executorch.backends.cuda.triton.kernels.chunk_gated_delta_rule  # noqa: F401
 
         # Reset peak GPU memory stats so we can report the actual peak
         # consumed during the export pipeline (load + quantize + lowering)

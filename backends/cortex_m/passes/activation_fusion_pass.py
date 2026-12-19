@@ -8,7 +8,7 @@ import logging
 
 import executorch.backends.cortex_m.ops.operators  # noqa: F401
 from executorch.backends.arm._passes.quant_args import QuantArgs
-from executorch.backends.cortex_m.passes.passes_utils import (
+from executorch.backends.cortex_m.utils import (
     get_activation_bounds,
     quantize_val,
     skips_quantized_max_pool2d,
@@ -21,6 +21,8 @@ from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_manager import PassResult
 
 logger = logging.getLogger(__name__)
+
+FUSED_ACTIVATION_META = "cortex_m_fused_activation"
 
 
 class ActivationFusionPass(ExportPass):
@@ -196,6 +198,7 @@ class ActivationFusionPass(ExportPass):
                 self._update_qparams_hardsigmoid(qparams_dict)
 
             input_node.meta["output_qparams"][0] = QuantArgs(**qparams_dict)
+            input_node.meta[FUSED_ACTIVATION_META] = True
 
             node.replace_all_uses_with(input_node)
             nodes_to_erase.append(node)

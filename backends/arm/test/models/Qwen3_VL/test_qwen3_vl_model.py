@@ -334,7 +334,7 @@ def _test_qwen3_vl_text_model_tosa_mxfp8_bf16(
             cosine_threshold=cosine_threshold,
             mxfp_config=mxfp_config,
             tosa_version="1.1",
-            tosa_extensions=["bf16", "mxfp"],
+            tosa_extensions=["bf16", "mx_common", "mx_fp8e4m3fn", "matmul_t"],
         )
         # Check all linear layers are converted to MXFP
         linear_count = sum(
@@ -382,6 +382,7 @@ def test_qwen3_vl_text_model_tosa_mxfp8_bf16():
 
 @pytest.mark.slow
 @pytest.mark.xlarge
+@pytest.mark.timeout(3600)
 @common.parametrize("test_case", TOSA_FP_TEST_CASES)
 def test_qwen3_vl_2b_instruct_full_models_tosa_FP_bf16(
     test_case: Qwen3VLModelTestCase,
@@ -407,6 +408,7 @@ def test_qwen3_vl_2b_instruct_full_models_vgf_no_quant_bf16(
 
 @pytest.mark.slow
 @pytest.mark.xlarge
+@pytest.mark.timeout(3600)
 def test_qwen3_vl_2b_instruct_text_model_tosa_mxfp8_bf16():
     _test_qwen3_vl_text_model_tosa_mxfp8_bf16(
         _make_qwen3_vl_2b_instruct_layer_config,

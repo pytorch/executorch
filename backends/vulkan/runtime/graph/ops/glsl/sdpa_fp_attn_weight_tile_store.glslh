@@ -32,7 +32,7 @@
 
 #extension GL_EXT_control_flow_attributes : require
 
-#include "linear_fp_output_tile.glslh"
+#include "gemm/tile_utils/linear_fp_output_tile.glslh"
 
 // ============================================================
 // Shared store helpers (buffer or texture; fp32 or input-dtype)
@@ -132,7 +132,7 @@ void apply_bias(
         const int bias_bh = bias_batch * bias_H + bias_head;
         const int bias_s = (s_start + s) < bias_S ? (s_start + s) : 0;
         const int bias_c4 = c4_start + c4;
-        if (bias_c4 < bias_C4) {
+        if (bias_S > 0 && bias_c4 < bias_C4) {
 #ifdef INPUT_BUFFER
           const LINEAR_FP_OUTPUT_TILE_VEC4_T bias_val =
               LINEAR_FP_OUTPUT_TILE_VEC4_T(VEC4_T(

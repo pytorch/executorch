@@ -10,6 +10,9 @@ import executorch.backends.arm.tosa.dialect  # noqa: F401
 import pytest
 import sympy  # type: ignore[import-untyped]
 import torch
+from executorch.backends.arm._passes.convert_squeezes_to_view import (
+    ConvertSqueezesToViewPass,
+)
 from executorch.backends.arm._passes.resolve_view_copy_inferred_dim_pass import (
     ResolveViewCopyInferredDimPass,
 )
@@ -413,6 +416,8 @@ def test_symbolic_to_tosa_shapes_runs_for_shape_marked_list_without_sym_size() -
         (operator.mul, exir_ops.backend.tosa.MUL_SHAPE.default),
         (operator.mod, exir_ops.backend.tosa.MOD_SHAPE.default),
         (operator.floordiv, exir_ops.backend.tosa.DIV_FLOOR_SHAPE.default),
+        (max, exir_ops.backend.tosa.MAX_SHAPE.default),
+        (min, exir_ops.backend.tosa.MIN_SHAPE.default),
     ],
 )
 def test_symbolic_to_tosa_shapes_maps_symbolic_arithmetic_ops(
@@ -431,6 +436,21 @@ def test_symbolic_to_tosa_shapes_maps_symbolic_arithmetic_ops(
 
     assert result == tosa_op
     assert materializer.calls == [(tosa_op, (lhs, rhs), {}, meta)]
+
+
+def test_symbolic_to_tosa_shapes_lowers_symbolic_square() -> None:
+    shape_pass = SymbolicToTosaShapesPass()
+    materializer = _RecordingMaterializer()
+    shape_pass.materializer = materializer
+    builder = GraphBuilder()
+    value = _shape_proxy(builder, 4)
+    meta = NodeMetadata({"val": [16]})
+
+    result = shape_pass.call_sym(operator.pow, (value, 2), meta)
+
+    tosa_op = exir_ops.backend.tosa.MUL_SHAPE.default
+    assert result == tosa_op
+    assert materializer.calls == [(tosa_op, (value, value), {}, meta)]
 
 
 def test_symbolic_to_tosa_shapes_rejects_unsupported_symbolic_op() -> None:
@@ -613,3 +633,69 @@ def test_symbolic_to_tosa_shapes_rewrites_nested_symbolic_expression() -> None:
         == exir_ops.backend.tosa.DIV_FLOOR_SHAPE.default
     )
     graph_module.graph.lint()
+
+
+def test_convert_squeezes_to_view_normalizes_negative_squeeze_dim() -> None:
+    class SqueezeLastDim(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.squeeze(x, (-1,))
+
+    edge_model = to_edge(
+        export(
+            SqueezeLastDim(),
+            (torch.randn(2, 1),),
+            dynamic_shapes={"x": {0: Dim("width", min=1, max=5)}},
+        )
+    )
+    result = ConvertSqueezesToViewPass()(edge_model.exported_program().graph_module)
+    assert result is not None
+    view_node = _single_node_with_target(
+        result.graph_module, exir_ops.edge.aten.view_copy.default
+    )
+
+    view_shape = cast(list[Any], view_node.args[1])
+    assert len(view_shape) == 1
+
+
+def test_convert_squeezes_to_view_preserves_non_singleton_dims() -> None:
+    class SqueezeNonSingletonDim(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.squeeze(x, (1,))
+
+    edge_model = to_edge(
+        export(
+            SqueezeNonSingletonDim(),
+            (torch.randn(2, 3),),
+            dynamic_shapes={"x": {0: Dim("width", min=1, max=5)}},
+        )
+    )
+    result = ConvertSqueezesToViewPass()(edge_model.exported_program().graph_module)
+    assert result is not None
+    view_node = _single_node_with_target(
+        result.graph_module, exir_ops.edge.aten.view_copy.default
+    )
+
+    view_shape = cast(list[Any], view_node.args[1])
+    assert len(view_shape) == 2
+
+
+def test_convert_squeezes_to_view_normalizes_negative_unsqueeze_dim() -> None:
+    class UnsqueezeLastDim(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.unsqueeze(x, -1)
+
+    edge_model = to_edge(
+        export(
+            UnsqueezeLastDim(),
+            (torch.randn(2, 3),),
+            dynamic_shapes={"x": {0: Dim("width", min=1, max=5)}},
+        )
+    )
+    result = ConvertSqueezesToViewPass()(edge_model.exported_program().graph_module)
+    assert result is not None
+    view_node = _single_node_with_target(
+        result.graph_module, exir_ops.edge.aten.view_copy.default
+    )
+
+    view_shape = cast(list[Any], view_node.args[1])
+    assert view_shape[-1] == 1

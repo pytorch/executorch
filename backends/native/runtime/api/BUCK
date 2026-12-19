@@ -1,0 +1,8 @@
+load(":targets.bzl", "define_common_targets")
+
+oncall("executorch")
+
+# Define shared targets in targets.bzl. This file contains repository-specific
+# targets only.
+
+define_common_targets()

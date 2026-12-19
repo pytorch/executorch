@@ -71,6 +71,10 @@ DEFINE_bool(
     false,
     "Capture CUDA graphs for supported methods. Disables CUDA multi-session "
     "state rebinding.");
+DEFINE_int64(
+    offgraph_initial_capacity,
+    512,
+    "Initial token capacity for growable flat off-graph KV caches.");
 
 namespace {
 namespace llm = ::executorch::extension::llm;
@@ -134,8 +138,14 @@ void replace_image_segment_with_ids(
     Json& request,
     const ImageAttachment& attachment,
     int64_t num_soft_tokens) {
-  const std::vector<uint64_t> image_ids(
-      static_cast<size_t>(num_soft_tokens), llm::kMuseGlimmerImagePatchTokenId);
+  std::vector<uint64_t> image_ids;
+  image_ids.reserve(static_cast<size_t>(num_soft_tokens) + 2);
+  image_ids.push_back(llm::kMuseGlimmerImageStartTokenId);
+  image_ids.insert(
+      image_ids.end(),
+      static_cast<size_t>(num_soft_tokens),
+      llm::kMuseGlimmerImagePatchTokenId);
+  image_ids.push_back(llm::kMuseGlimmerImageEndTokenId);
   request["prompt_segments"][attachment.segment_index] = {{"ids", image_ids}};
 }
 
@@ -319,6 +329,7 @@ int main(int argc, char** argv) {
   config.dflash_n_draft = FLAGS_dflash_n_draft;
   config.dflash_draft_argmax = FLAGS_dflash_draft_argmax;
   config.enable_cuda_graph = FLAGS_cuda_graph;
+  config.offgraph_initial_capacity = FLAGS_offgraph_initial_capacity;
 
   auto engine_result = llm::MuseGlimmerEngine::create(config);
   if (engine_result.error() != Error::Ok) {

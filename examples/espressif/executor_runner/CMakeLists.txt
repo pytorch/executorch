@@ -24,17 +24,20 @@ if(ESP_PLATFORM)
   # ═══════════════════════════════════════════════════════════════
   # ESP-IDF Component Build
   # ═══════════════════════════════════════════════════════════════
+  # Keep the PAL overrides even though the runtime supplies weak defaults.
   idf_component_register(
     SRCS
     "esp_executor_runner.cpp"
-    "esp_pal.cpp"
+    "../platform/esp_pal.cpp"
     "esp_perf_monitor.cpp"
     INCLUDE_DIRS
     "."
     REQUIRES
     esp_timer
     esp_system
+    log
     spiffs
+    WHOLE_ARCHIVE
   )
 
   # ExecuTorch pre-built library paths
@@ -62,6 +65,11 @@ if(ESP_PLATFORM)
   option(ET_LOG_DUMP_INPUT "Dump input in log" OFF)
   option(ET_LOG_DUMP_OUTPUT "Dump output in log" ON)
   option(ET_BUNDLE_IO "Set to compile in BundleIO support" OFF)
+  option(
+    ET_BUNDLE_SEQUENCE
+    "Run and verify consecutive bundled inputs instead of benchmarking one case"
+    OFF
+  )
   set(ET_ATOL
       "0.01"
       CACHE STRING "Absolute tolerance for BundleIO testing"
@@ -70,10 +78,8 @@ if(ESP_PLATFORM)
       "0.01"
       CACHE STRING "Relative tolerance for BundleIO testing"
   )
-  option(ET_DUMP_OUTPUTS "Collect and print outputs as base64 in log" OFF)
-  option(ET_DUMP_INTERMEDIATE_OUTPUTS "Collect and print intermediate outputs"
-         OFF
-  )
+  option(ET_DUMP_OUTPUTS "Capture the latest inference's outputs" OFF)
+  option(ET_DUMP_INTERMEDIATE_OUTPUTS "Capture its intermediate outputs" OFF)
   set(ET_DEBUG_BUFFER_SIZE
       "65536"
       CACHE STRING "Size of ETDump debug buffer"
@@ -139,9 +145,14 @@ if(ESP_PLATFORM)
 
   # Link ExecuTorch libraries
   set(esp_runner_libs)
-  list(APPEND esp_runner_libs extension_runner_util executorch
-       executorch_selected_kernels
-  )
+  list(APPEND esp_runner_libs extension_runner_util executorch)
+  if(NOT ET_ESPRESSIF_OPS)
+    list(APPEND esp_runner_libs executorch_selected_kernels)
+    # quantize/dequantize kernels for quantized models with CPU regions
+    if(TARGET quantized_ops_lib)
+      list(APPEND esp_runner_libs quantized_ops_lib)
+    endif()
+  endif()
 
   if(TARGET xnnpack_backend)
     list(APPEND esp_runner_libs xnnpack_backend)
@@ -180,14 +191,16 @@ if(ESP_PLATFORM)
   if(ET_BUNDLE_IO)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_BUNDLE_IO)
   endif()
-
-  if(ET_ATOL)
-    target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_ATOL=${ET_ATOL})
+  if(ET_BUNDLE_SEQUENCE)
+    if(NOT ET_BUNDLE_IO)
+      message(FATAL_ERROR "ET_BUNDLE_SEQUENCE requires ET_BUNDLE_IO")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_BUNDLE_SEQUENCE)
   endif()
 
-  if(ET_RTOL)
-    target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_RTOL=${ET_RTOL})
-  endif()
+  target_compile_definitions(
+    ${COMPONENT_LIB} PUBLIC ET_ATOL=${ET_ATOL} ET_RTOL=${ET_RTOL}
+  )
 
   if(ET_DUMP_OUTPUTS)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC ET_DUMP_OUTPUTS)
@@ -281,7 +294,7 @@ else()
 
   add_executable(esp_executor_runner)
   target_sources(
-    esp_executor_runner PRIVATE esp_executor_runner.cpp esp_pal.cpp
+    esp_executor_runner PRIVATE esp_executor_runner.cpp ../platform/esp_pal.cpp
                                 esp_perf_monitor.cpp
   )
 

@@ -15,6 +15,7 @@ from executorch.backends.arm._passes import (
     RemoveNoopPass,
 )
 from executorch.backends.arm._passes.arm_pass_manager import ArmPassManager
+from executorch.backends.arm._passes.tosa_lowering_utils import create_rescale_node
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
@@ -94,11 +95,11 @@ def _graph_with_duplicate_rescale_users() -> GraphModule:
     x = _set_val(graph.placeholder("x"), torch.ones(1, dtype=torch.int8))
     rescale_args = (x, torch.int32, [1.0], 16, 0)
     first_rescale = _set_val(
-        graph.call_function(exir_ops.backend.tosa.RESCALE.default, rescale_args),
+        create_rescale_node(graph, rescale_args),
         torch.ones(1, dtype=torch.int32),
     )
     second_rescale = _set_val(
-        graph.call_function(exir_ops.backend.tosa.RESCALE.default, rescale_args),
+        create_rescale_node(graph, rescale_args),
         torch.ones(1, dtype=torch.int32),
     )
     output = graph.output((first_rescale, second_rescale))
@@ -133,11 +134,35 @@ def _graph_with_users_not_in_node_order() -> GraphModule:
     return GraphModule(torch.nn.Module(), graph)
 
 
+def _graph_with_erased_node_still_queued() -> GraphModule:
+    graph = Graph()
+    x = _set_val(graph.placeholder("x"), torch.ones(1))
+    first_neg = _set_val(
+        graph.call_function(torch.ops.aten.neg.default, (x,)), torch.ones(1)
+    )
+    second_neg = _set_val(
+        graph.call_function(torch.ops.aten.neg.default, (x,)), torch.ones(1)
+    )
+    first_relu = _set_val(
+        graph.call_function(torch.ops.aten.relu.default, (first_neg,)), torch.ones(1)
+    )
+    second_relu = _set_val(
+        graph.call_function(torch.ops.aten.relu.default, (second_neg,)), torch.ones(1)
+    )
+    output = graph.output((first_relu, second_relu))
+    output.meta["val"] = (torch.ones(1), torch.ones(1))
+    graph.lint()
+    return GraphModule(torch.nn.Module(), graph)
+
+
+def _nodes_with_target(graph_module, target):
+    return [node for node in graph_module.graph.nodes if node.target == target]
+
+
 def _add_node_names(graph_module):
     return [
         node.name
-        for node in graph_module.graph.nodes
-        if node.target == torch.ops.aten.add.Tensor
+        for node in _nodes_with_target(graph_module, torch.ops.aten.add.Tensor)
     ]
 
 
@@ -181,6 +206,23 @@ def test_fuse_duplicate_users_honors_do_not_fuse_marker():
     result.graph_module.graph.lint()
     assert not result.modified
     assert len(_add_node_names(result.graph_module)) == 2
+
+
+def test_fuse_duplicate_users_skips_erased_queued_nodes():
+    result = FuseDuplicateUsersPass()(_graph_with_erased_node_still_queued())
+
+    neg_nodes = _nodes_with_target(result.graph_module, torch.ops.aten.neg.default)
+    relu_nodes = _nodes_with_target(result.graph_module, torch.ops.aten.relu.default)
+    output = next(
+        node for node in result.graph_module.graph.nodes if node.op == "output"
+    )
+
+    result.graph_module.graph.lint()
+    assert result.modified
+    assert len(neg_nodes) == 1
+    assert len(relu_nodes) == 1
+    assert relu_nodes[0].args[0] is neg_nodes[0]
+    assert output.args[0] == (relu_nodes[0], relu_nodes[0])
 
 
 def test_fuse_duplicate_users_keeps_identical_rescale_users():

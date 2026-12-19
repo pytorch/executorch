@@ -7,17 +7,23 @@
 
 # pyre-unsafe
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import cast
 
 import torch
 import torch.fx
+from executorch.backends.transforms.canonicalize_view_copy_permute_pass import (
+    CanonicalizeViewCopyPermutePass,
+)
 from executorch.backends.transforms.channels_last_layout import (
     is_permute_copy,
     PERMUTE_COPY_TARGETS,
 )
 from executorch.backends.transforms.permute_pass_utils import get_arg, set_arg
 from executorch.exir.dialects._ops import ops as exir_ops
+from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_base import ExportPass, PassResult
 
 
@@ -70,8 +76,25 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         sink_edges_in: set[tuple[torch.fx.Node, torch.fx.Node]] = field(
             default_factory=set
         )
+        # Incoming edges from a non-region producer that already has a permute
+        # user matching end_permute: (producer, existing_perm, consumer).
+        reused_permute_edges_in: set[
+            tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node]
+        ] = field(default_factory=set)
+        # Layout-bound (producer, consumer) edges and the permutation that
+        # restores the producer's original output layout.
+        compensated_edges_out: dict[tuple[torch.fx.Node, torch.fx.Node], list[int]] = (
+            field(default_factory=dict)
+        )
 
-    def __init__(self, extra_permutable_ops: set | None = None) -> None:
+    def __init__(
+        self,
+        extra_permutable_ops: set | None = None,
+        target_filters: (
+            dict[EdgeOpOverload, Callable[[torch.fx.Node], bool]] | None
+        ) = None,
+        extra_pad_ops: set | None = None,
+    ) -> None:
         super().__init__()
         self._permutable_ops = {
             exir_ops.edge.aten.add.Tensor,
@@ -87,6 +110,7 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
             exir_ops.edge.aten.pad.default,
             exir_ops.edge.aten.sum.dim_IntList,
             exir_ops.edge.aten.slice_copy.Tensor,
+            exir_ops.edge.aten.expand_copy.default,
         }
         try:
             self._permutable_ops.add(
@@ -99,11 +123,23 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
             pass
         if extra_permutable_ops:
             self._permutable_ops |= extra_permutable_ops
+        # Ops with constant_pad_nd's ``pad`` argument, which a permutation remaps.
+        self._pad_ops = {*self._PAD_OPS, *(extra_pad_ops or ())}
+        self._permutable_ops |= self._pad_ops
+        # Per-op predicates gating permutability. The pass only reasons about
+        # per-tensor quantization: a numel-1 qparam broadcasts identically under
+        # any permutation, while a per-channel one is tied to an axis this pass
+        # does not remap. Callers adding quantized ops supply a filter here.
+        self._target_filters: dict[EdgeOpOverload, Callable[[torch.fx.Node], bool]] = (
+            target_filters or {}
+        )
         self._sq_unsq_cache: dict[torch.fx.Node, bool] = {}
         self._interleave_cache: dict[
             torch.fx.Node,
             tuple[int, int, torch.fx.Node, torch.fx.Node] | None,
         ] = {}
+        self._pending_visits = None
+        self._bypassed_permutes: set[torch.fx.Node] = set()
 
     _VIEW_OPS = (
         exir_ops.edge.aten.view_copy.default,
@@ -401,6 +437,7 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
     def call(self, graph_module: torch.fx.GraphModule) -> PassResult:  # noqa: C901
         self._sq_unsq_cache.clear()
         self._interleave_cache.clear()
+        self._bypassed_permutes.clear()
         subgraphs_found: list[RemovePermutesAroundElementwiseOps.Subgraph] = []
         processed_nodes: set[torch.fx.Node] = set()
         for node in graph_module.graph.nodes:
@@ -436,7 +473,43 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
 
         return PassResult(graph_module, False)
 
-    def visit(  # noqa: C901
+    def visit(
+        self,
+        node: torch.fx.Node,
+        subgraph: Subgraph,
+        processed_nodes: set[torch.fx.Node],
+        current_end_permute: list[int] | None = None,
+        current_start_permute: list[int] | None = None,
+    ) -> bool:
+        visit = (
+            node,
+            subgraph,
+            processed_nodes,
+            current_end_permute,
+            current_start_permute,
+        )
+        if self._pending_visits is not None:
+            self._pending_visits.append(visit)
+            return True
+
+        pending = [visit]
+        try:
+            while pending:
+                self._pending_visits = []
+                if not self._visit(*pending.pop()):
+                    return False
+                pending.extend(reversed(self._pending_visits))
+        finally:
+            self._pending_visits = None
+        # A consumer first seen from one input can join through another.
+        subgraph.compensated_edges_out = {
+            edge: dims
+            for edge, dims in subgraph.compensated_edges_out.items()
+            if edge[1] not in subgraph.nodes
+        }
+        return True
+
+    def _visit(  # noqa: C901
         self,
         node: torch.fx.Node,
         subgraph: Subgraph,
@@ -546,6 +619,16 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                     )
             elif user.op == "output":
                 return False
+            elif (
+                user not in subgraph.nodes
+                and self._interleave_triple(user) is None
+                and not self._is_permutation_sink_view(user)
+                and (
+                    not self.is_node_permutable(user)
+                    or self._has_layout_bound_operand(user, subgraph, downstream_start)
+                )
+            ):
+                subgraph.compensated_edges_out[users_source, user] = downstream_start
             elif self._is_permutation_sink_view(user):
                 # A sink with no other path into this region can terminate it:
                 # its single non-unit run has layout-invariant element order.
@@ -564,7 +647,11 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 if self.get_permutation(inp) != current_start_permute:
                     return False
                 subgraph.edges_in.add((inp, node))
-            elif (inp_val := inp.meta.get("val")) is not None and inp_val.numel() == 1:
+            elif not isinstance(inp_val := inp.meta.get("val"), torch.Tensor | None):
+                # A symbolic scalar such as sym_size may read a dim of a region
+                # tensor, which removing the permutes would change.
+                return False
+            elif inp_val is not None and inp_val.numel() == 1:
                 # A numel-1 input (per-tensor quant scale / zero_point, scalar
                 # constant, ...) is layout-invariant: it broadcasts identically
                 # under any permutation, so it needs no compensating permute and
@@ -590,6 +677,28 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 if const_rank < permute_rank and inp.meta.get("val") is None:
                     return False
                 subgraph.constant_edges_in.add((inp, node))
+            elif (
+                inp not in subgraph.nodes
+                and (
+                    inp in processed_nodes
+                    or (
+                        (
+                            not self.is_node_permutable(inp)
+                            or not self._upstream_reaches_permutes(
+                                inp, current_start_permute
+                            )
+                        )
+                        and self._interleave_triple(inp) is None
+                    )
+                )
+                and (
+                    existing_perm := self._find_existing_end_permute(
+                        inp, current_end_permute
+                    )
+                )
+                is not None
+            ):
+                subgraph.reused_permute_edges_in.add((inp, existing_perm, node))
             elif not self.visit(
                 inp,
                 subgraph,
@@ -600,6 +709,92 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 return False
 
         return True
+
+    def _upstream_reaches_permutes(
+        self, node: torch.fx.Node, start_permute: list[int]
+    ) -> bool:
+        """Check for an upstream layout barrier before reusing an end permute.
+
+        A matched repeat_interleave is one rank-preserving unit, even though
+        its merging view is not permutable on its own.
+        """
+        seen: set[torch.fx.Node] = set()
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            if current.target in PERMUTE_COPY_TARGETS:
+                if self.get_permutation(current) != start_permute:
+                    return False
+                continue
+            val = current.meta.get("val")
+            if isinstance(val, torch.Tensor) and val.numel() == 1:
+                continue
+            if self._is_constant(current):
+                continue
+            if (head := self._interleave_head_for_tail(current)) is not None:
+                stack.extend(head.all_input_nodes)
+                continue
+            if not self.is_node_permutable(current):
+                return False
+            stack.extend(current.all_input_nodes)
+        return True
+
+    def _interleave_head_for_tail(self, tail: torch.fx.Node) -> torch.fx.Node | None:
+        if tail.target not in self._VIEW_OPS or len(tail.all_input_nodes) != 1:
+            return None
+        expand = tail.all_input_nodes[0]
+        if (
+            expand.target != exir_ops.edge.aten.expand_copy.default
+            or len(expand.all_input_nodes) != 1
+        ):
+            return None
+        head = expand.all_input_nodes[0]
+        triple = self._interleave_triple(head) if head.args else None
+        if triple is None:
+            return None
+        _, _, _, view = triple
+        return head if view is tail else None
+
+    def _has_layout_bound_operand(
+        self, node: torch.fx.Node, subgraph: Subgraph, start_permute: list[int]
+    ) -> bool:
+        """Whether a permutable ``node`` reached from the region also reads an
+        operand that cannot follow the region's layout (e.g. a concat whose
+        other input comes from an NCHW-only op)."""
+        end_permute = [start_permute.index(i) for i in range(len(start_permute))]
+        for inp in node.all_input_nodes:
+            if inp in subgraph.nodes or self._is_constant(inp):
+                continue
+            val = inp.meta.get("val")
+            if isinstance(val, torch.Tensor) and val.numel() == 1:
+                continue
+            if self._find_existing_end_permute(inp, end_permute) is not None:
+                continue
+            if (
+                self._is_permutation_sink_view(inp)
+                and len(inp.users) == 1
+                and self._remapped_sink_shape(inp, start_permute) is not None
+            ):
+                continue
+            if not self._upstream_reaches_permutes(inp, start_permute):
+                return True
+        return False
+
+    def _find_existing_end_permute(
+        self, producer: torch.fx.Node, end_permute: list[int]
+    ) -> torch.fx.Node | None:
+        """Find an existing permute_copy user of ``producer`` with ``end_permute``."""
+        for user in producer.users:
+            if (
+                user.target in PERMUTE_COPY_TARGETS
+                and user not in self._bypassed_permutes
+                and self.get_permutation(user) == end_permute
+            ):
+                return user
+        return None
 
     def _absorb_interleave(
         self,
@@ -655,7 +850,10 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         return False
 
     def is_node_permutable(self, node: torch.fx.Node) -> bool:
-        if node.target in self._PAD_OPS and not self._is_constant_pad(node):
+        if node.target in self._pad_ops and not self._is_constant_pad(node):
+            return False
+        target_filter = self._target_filters.get(node.target)
+        if target_filter is not None and not target_filter(node):
             return False
         if node.target in self._permutable_ops:
             if node.target in (
@@ -672,10 +870,7 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         return self._is_pointwise(node.target)
 
     def _is_constant_pad(self, node: torch.fx.Node) -> bool:
-        if len(node.args) < 2:
-            return False
-
-        pad = node.args[1]
+        pad = get_arg(node, "pad")
         if not isinstance(pad, (list, tuple)):
             return False
 
@@ -683,14 +878,40 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
             return False
 
         if node.target == exir_ops.edge.aten.pad.default:
-            mode = node.args[2] if len(node.args) > 2 else node.kwargs.get("mode")
-            if mode not in (None, "constant"):
+            if get_arg(node, "mode") not in (None, "constant"):
                 return False
 
         return True
 
+    def _net_permutes_removed(self, subgraph: Subgraph) -> int:
+        """Count data-moving permutes removed, minus compensating permutes."""
+        removed = {out for _, out in subgraph.edges_out}
+        removed.update(
+            permute
+            for permute in {inp for inp, _ in subgraph.edges_in}
+            if all((permute, user) in subgraph.edges_in for user in permute.users)
+        )
+        # A reshape-only permute on either side of a region cannot pay for
+        # a restoring transpose, even when a slice made the exit singleton.
+        savings = 0
+        for permute in removed:
+            input_val = permute.all_input_nodes[0].meta.get("val")
+            dims = self.get_permutation(permute)
+            if (
+                isinstance(input_val, torch.Tensor)
+                and dims is not None
+                and CanonicalizeViewCopyPermutePass._is_singleton_permutation(
+                    input_val.shape, dims
+                )
+            ):
+                continue
+            savings += 1
+        return savings - len({inp for inp, _ in subgraph.compensated_edges_out})
+
     def _removes_a_permute(self, subgraph: Subgraph) -> bool:
         """Whether rewriting this region reduces the number of permutes."""
+        if subgraph.compensated_edges_out:
+            return self._net_permutes_removed(subgraph) > 0
         if subgraph.edges_out:
             return True
         rewired = set(subgraph.edges_in)
@@ -707,7 +928,9 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         # Folding an end permute only pays for itself if some permute goes away.
         # Otherwise the region is rewritten for nothing, and the composed
         # permutation is a worse fusion candidate for the passes downstream.
-        if subgraph.edges_out_to_update and not self._removes_a_permute(subgraph):
+        if (
+            subgraph.edges_out_to_update or subgraph.compensated_edges_out
+        ) and not self._removes_a_permute(subgraph):
             return False
 
         # Nodes belonging to a repeat_interleave triple are rewritten as a unit
@@ -740,6 +963,39 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                     if len(perm) != len(inp.meta["val"].shape):
                         return False
 
+        # Validate: no node in the region may broadcast operands of different
+        # rank. Broadcasting right-aligns shapes, so once the boundary permutes
+        # are removed a lower-rank operand lines up against different axes of
+        # the others and the region silently computes a differently shaped
+        # result -- a [216, 1] that met a [1, 1, 216, 1] now meets a
+        # [1, 216, 1, 1] and yields 216 * 216 elements. The mismatch only
+        # surfaces later, as a downstream view whose recorded shape no longer
+        # fits its input. Same-rank broadcasting is safe: every operand carries
+        # the region's permutation, and broadcasting commutes with applying one
+        # permutation to all operands. numel-1 operands broadcast identically
+        # under any permutation, and cat never broadcasts. Constant operands
+        # are exempt: they are reshaped or permuted into the region's layout
+        # below.
+        for node in subgraph.nodes:
+            if (
+                node in interleave_nodes
+                or node.target in self._VIEW_OPS
+                or node.target == exir_ops.edge.aten.cat.default
+            ):
+                continue
+            operand_ranks = {
+                len(shape)
+                for shape in (
+                    self._concrete_shape(inp)
+                    for inp in node.all_input_nodes
+                    if isinstance(inp.meta.get("val"), torch.Tensor)
+                    and (inp, node) not in subgraph.constant_edges_in
+                )
+                if shape is not None and math.prod(shape) > 1
+            }
+            if len(operand_ranks) > 1:
+                return False
+
         # Handle dimension related node arguments FIRST, before
         # bypassing permutes (which changes node inputs/metadata).
         for node in subgraph.nodes:
@@ -759,7 +1015,9 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 self.update_reduction_dim(node, node_start_perm)
             elif node.target == exir_ops.edge.aten.slice_copy.Tensor:
                 self.update_slice_copy(node, node_start_perm)
-            elif node.target in self._PAD_OPS:
+            elif node.target == exir_ops.edge.aten.expand_copy.default:
+                self.update_expand_copy(node, node_start_perm)
+            elif node.target in self._pad_ops:
                 self.update_pad(node, node_start_perm)
             elif node.target in self._VIEW_OPS:
                 if node in subgraph.view_shape_overrides:
@@ -780,10 +1038,16 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         # Skip incoming permutes.
         for inp, out in subgraph.edges_in:
             assert inp.target in PERMUTE_COPY_TARGETS
+            self._bypassed_permutes.add(inp)
             if len(inp.args) >= 1:
                 out.replace_input_with(inp, cast(torch.fx.Node, inp.args[0]))
             else:
                 out.replace_input_with(inp, cast(torch.fx.Node, inp.kwargs["input"]))
+
+        # Rewire inputs that reuse an existing end_permute on their producer.
+        for inp, existing_perm, user_node in subgraph.reused_permute_edges_in:
+            inp.append(existing_perm)
+            user_node.replace_input_with(inp, existing_perm)
 
         # Insert compensating permute on constant inputs.
         for const_node, user_node in subgraph.constant_edges_in:
@@ -809,18 +1073,40 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
                 ):
                     original_shape = list(const_node.meta["val"].shape)
                     padded = [1] * (permute_rank - const_rank) + original_shape
-                    target_shape = [padded[d] for d in node_end_perm]
-                    target_shape = target_shape[permute_rank - const_rank :]
-                    new_node = graph.create_node(
-                        "call_function",
-                        exir_ops.edge.aten.view_copy.default,
-                        args=(const_node, target_shape),
-                    )
+                    moved = [d for d in node_end_perm if padded[d] != 1]
+                    view = exir_ops.edge.aten.view_copy.default
+                    if moved == sorted(moved):
+                        # Only unit dims move, so a reshape is exact.
+                        permuted = [padded[d] for d in node_end_perm]
+                        while len(permuted) > const_rank and permuted[0] == 1:
+                            permuted.pop(0)
+                        new_node = graph.call_function(view, (const_node, permuted))
+                    else:
+                        new_node = graph.call_function(view, (const_node, padded))
+                        with graph.inserting_after(new_node):
+                            new_node = graph.call_function(
+                                exir_ops.edge.aten.permute_copy.default,
+                                (new_node, node_end_perm),
+                            )
                 else:
                     continue
             user_node.replace_input_with(const_node, new_node)
 
-        # Skip outgoing permutes.
+        # Restore only the original inputs before bypassing outgoing permutes:
+        # a consumer can read both the producer and its outgoing permute.
+        restored: dict[torch.fx.Node, torch.fx.Node] = {}
+        for inp, user in sorted(subgraph.compensated_edges_out, key=lambda e: e[0]):
+            if inp not in restored:
+                with inp.graph.inserting_after(inp):
+                    restored[inp] = inp.graph.call_function(
+                        exir_ops.edge.aten.permute_copy.default,
+                        (inp, subgraph.compensated_edges_out[inp, user]),
+                    )
+                    # The restoring permute produces the value recorded for inp
+                    # before the layout rewrite; retracing happens after all regions.
+                    restored[inp].meta["val"] = inp.meta["val"]
+            user.replace_input_with(inp, restored[inp])
+
         for inp, out in subgraph.edges_out:
             assert out.target in PERMUTE_COPY_TARGETS
             out.replace_all_uses_with(inp)
@@ -848,16 +1134,28 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
             (inp, out) for inp, out, _ in subgraph.edges_out_to_update
         ]
         for inp, out in outgoing:
-            if out.target not in PERMUTE_COPY_TARGETS or out not in inp.users:
+            # A bypassed permute stays wired to its producer, but an earlier
+            # region now reads that producer directly and relies on its layout.
+            if (
+                out.target not in PERMUTE_COPY_TARGETS
+                or out not in inp.users
+                or out in self._bypassed_permutes
+            ):
                 return False
 
-        for const_node, user_node in subgraph.constant_edges_in:
-            if const_node not in user_node.all_input_nodes:
+        for inp, user_node in (
+            subgraph.constant_edges_in | subgraph.compensated_edges_out.keys()
+        ):
+            if inp not in user_node.all_input_nodes:
                 return False
 
         for sink, user_node in subgraph.sink_edges_in:
             if sink not in user_node.all_input_nodes or len(sink.users) != 1:
                 return False
+
+        outgoing_permutes = {out for _, out in outgoing}
+        if not self._reused_permute_edges_are_current(subgraph, outgoing_permutes):
+            return False
 
         for head, (_, _, expand_node, view_node) in subgraph.interleaves.items():
             if (
@@ -868,6 +1166,20 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
             ):
                 return False
 
+        return True
+
+    def _reused_permute_edges_are_current(
+        self, subgraph: Subgraph, outgoing_permutes: set[torch.fx.Node]
+    ) -> bool:
+        for inp, existing_perm, user_node in subgraph.reused_permute_edges_in:
+            if (
+                inp in subgraph.nodes
+                or inp not in user_node.all_input_nodes
+                or existing_perm not in inp.users
+                or existing_perm in self._bypassed_permutes
+                or existing_perm in outgoing_permutes
+            ):
+                return False
         return True
 
     def update_interleave(
@@ -926,8 +1238,19 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         dim = get_arg(node, "dim", int)
         set_arg(node, "dim", start_permute[dim])
 
+    def update_expand_copy(self, node: torch.fx.Node, start_permute: list[int]) -> None:
+        size = cast(list[int], get_arg(node, "size"))
+        # Reordering can move a -1 onto a dim a rank-growing expand adds, where
+        # -1 is invalid, so spell out every concrete size.
+        out_shape = node.meta["val"].shape
+        size = [
+            out if d == -1 and isinstance(out, int) else d
+            for d, out in zip(size, out_shape)
+        ]
+        set_arg(node, "size", [size[start_permute.index(i)] for i in range(len(size))])
+
     def update_pad(self, node: torch.fx.Node, start_permute: list[int]) -> None:
-        pad = list(cast(list[int], node.args[1]))
+        pad = list(cast(list[int], get_arg(node, "pad")))
         rank = len(start_permute)
         pad_pairs = [[0, 0] for _ in range(rank)]
         for pair_idx, pair_start in enumerate(range(0, len(pad), 2)):
@@ -942,7 +1265,7 @@ class RemovePermutesAroundElementwiseOps(ExportPass):
         while len(remapped_pad) > 2 and remapped_pad[-2:] == [0, 0]:
             remapped_pad = remapped_pad[:-2]
 
-        node.update_arg(1, remapped_pad)
+        set_arg(node, "pad", remapped_pad)
 
     def update_view_copy(self, node: torch.fx.Node, start_permute: list[int]) -> None:
         """Adjust view_copy shape arg after permute removal.

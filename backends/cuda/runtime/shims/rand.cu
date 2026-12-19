@@ -11,6 +11,7 @@
 #include <executorch/backends/aoti/slim/cuda/guard.h>
 #include <executorch/backends/aoti/slim/factory/empty.h>
 #include <executorch/backends/aoti/slim/util/size_util.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
 #include <executorch/runtime/platform/assert.h>
 #include <executorch/runtime/platform/log.h>
 
@@ -18,8 +19,11 @@
 #include <curand_kernel.h>
 
 #include <cstdint>
-#include <ctime>
 #include <mutex>
+#include <new>
+#include <random>
+#include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace executorch::backends::cuda {
@@ -36,8 +40,8 @@ using executorch::backends::aoti::slim::makeArrayRef;
 namespace {
 
 // ---- GPU-resident RNG state ----
-// Seed and counter live in device memory allocated during the first call
-// (warmup phase, before CUDA graph capture). The counter is atomically
+// Seed and counter live in device memory allocated by the first call on each
+// device (warmup, before a CUDA graph capture there). The counter is atomically
 // advanced by each kernel invocation on-device, so it automatically
 // produces different random sequences on every CUDA graph replay.
 
@@ -50,27 +54,78 @@ struct RngState {
   unsigned long long base_scratch;
 };
 
-static RngState* d_rng = nullptr;
-// std::call_once guarantees one-shot initialization even when shims are
-// invoked from multiple host threads (e.g. concurrent models / streams).
-static std::once_flag g_rng_init_flag;
+// The RNG state of one device. One per device, since a kernel that reads the
+// state of another device can fault.
+struct DeviceRng {
+  // std::call_once guarantees one-shot initialization even when shims are
+  // invoked from multiple host threads (e.g. concurrent models / streams).
+  std::once_flag init;
+  RngState* state = nullptr;
+};
 
-// Initialize RNG state on the given stream.
-// Must be called during warmup (before graph capture). Subsequent calls
-// from any thread are no-ops thanks to std::call_once.
-void ensure_rng_init(cudaStream_t stream) {
-  std::call_once(g_rng_init_flag, [&]() {
-    cudaMallocAsync(&d_rng, sizeof(RngState), stream);
-    RngState h;
-    h.seed = static_cast<unsigned long long>(time(nullptr));
-    h.counter = 0;
-    h.base_scratch = 0;
-    cudaMemcpyAsync(
-        d_rng, &h, sizeof(RngState), cudaMemcpyHostToDevice, stream);
-    // Synchronize to ensure the copy completes before we return
-    // (the host-side RngState `h` is on the stack).
-    cudaStreamSynchronize(stream);
-  });
+// Initialize the RNG state of the current device on the given stream, and
+// return it. The first call on a device must come before a graph capture there.
+// Later calls on it, from any thread, are no-ops thanks to std::call_once. A
+// failure throws out of the call_once and leaves it not done, so the next call
+// tries again. A failing call returns nullptr, so no launch uses a null state.
+RngState* ensure_rng_init(cudaStream_t stream) {
+  // The kernels below run on the current device.
+  int device = -1;
+  if (const cudaError_t err = cudaGetDevice(&device); err != cudaSuccess) {
+    (void)cudaGetLastError();
+    ET_LOG(Error, "rand: cudaGetDevice failed: %s", cudaGetErrorString(err));
+    return nullptr;
+  }
+  try {
+    // Never destroyed, so a call while the process exits still finds them.
+    static auto* mutex = new std::mutex();
+    static auto* devices = new std::unordered_map<int, DeviceRng>();
+    DeviceRng* rng_of_device = nullptr;
+    {
+      // Not held while a state is set up, so a call on a device that has its
+      // state does not wait for another device. A reference stays valid while
+      // the map grows.
+      const std::lock_guard<std::mutex> lock(*mutex);
+      rng_of_device = &(*devices)[device];
+    }
+    std::call_once(rng_of_device->init, [&]() {
+      RngState h;
+      // From std::random_device: a seed from the clock repeats for every
+      // process started in the same second. Drawn before allocating, so a
+      // throw here leaves nothing allocated.
+      std::random_device entropy;
+      h.seed = (static_cast<unsigned long long>(entropy()) << 32) | entropy();
+      h.counter = 0;
+      h.base_scratch = 0;
+      // The current device: a stream handle such as cudaStreamPerThread, which
+      // getCurrentCUDAStream returns when none is selected, names a stream of
+      // the current device whatever index was looked up, and the cudaMalloc
+      // fallback on a device without memory pools follows this index rather
+      // than the stream.
+      auto rng =
+          CudaAllocator::allocate_stream_ordered(sizeof(RngState), -1, stream);
+      if (!rng.ok()) {
+        throw std::bad_alloc();
+      }
+      // Synchronize to ensure the copy completes before we return
+      // (the host-side RngState `h` is on the stack).
+      cudaError_t err = cudaMemcpyAsync(
+          rng.get(), &h, sizeof(RngState), cudaMemcpyHostToDevice, stream);
+      if (err == cudaSuccess) {
+        err = cudaStreamSynchronize(stream);
+      }
+      if (err != cudaSuccess) {
+        (void)CudaAllocator::deallocate_stream_ordered(rng.get(), -1, stream);
+        throw std::runtime_error(cudaGetErrorString(err));
+      }
+      rng_of_device->state = static_cast<RngState*>(rng.get());
+    });
+    return rng_of_device->state;
+  } catch (const std::exception& e) {
+    // std::random_device throws an implementation-defined std::exception.
+    ET_LOG(Error, "rand: initializing the RNG state failed: %s", e.what());
+    return nullptr;
+  }
 }
 
 // Philox-based randint kernel. Reads its base offset from `rng->base_scratch`
@@ -204,14 +259,18 @@ AOTITorchError aoti_torch_cuda_rand(
   }
 
   // Get the current CUDA stream.
-  auto stream_result = getCurrentCUDAStream(0);
+  auto stream_result = getCurrentCUDAStream(device_index_);
   ET_CHECK_OR_RETURN_ERROR(
       stream_result.ok(),
       Internal,
       "aoti_torch_cuda_rand: failed to get CUDA stream");
   cudaStream_t stream = stream_result.get();
 
-  ensure_rng_init(stream);
+  RngState* rng = ensure_rng_init(stream);
+  ET_CHECK_OR_RETURN_ERROR(
+      rng != nullptr,
+      MemoryAllocationFailed,
+      "aoti_torch_cuda_rand: failed to set up the RNG state");
 
   constexpr int kThreads = 256;
   int blocks = static_cast<int>((numel + kThreads - 1) / kThreads);
@@ -220,14 +279,14 @@ AOTITorchError aoti_torch_cuda_rand(
   // for the kernel below, eliminating per-element contention on the GPU
   // counter.
   advance_counter_kernel<<<1, 1, 0, stream>>>(
-      d_rng, static_cast<unsigned long long>(numel));
+      rng, static_cast<unsigned long long>(numel));
 
   if (scalar_type == ScalarType::Float) {
     philox_rand_float_graph_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<float*>((*ret0)->data_ptr()), numel, d_rng);
+        static_cast<float*>((*ret0)->data_ptr()), numel, rng);
   } else if (scalar_type == ScalarType::BFloat16) {
     philox_rand_bf16_graph_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<uint16_t*>((*ret0)->data_ptr()), numel, d_rng);
+        static_cast<uint16_t*>((*ret0)->data_ptr()), numel, rng);
   } else {
     ET_LOG(
         Error,
@@ -264,14 +323,18 @@ AOTITorchError aoti_torch_cuda_randint_low_out(
   }
 
   // Get the current CUDA stream.
-  auto stream_result = getCurrentCUDAStream(0);
+  auto stream_result = getCurrentCUDAStream(out->device_index());
   ET_CHECK_OR_RETURN_ERROR(
       stream_result.ok(),
       Internal,
       "aoti_torch_cuda_randint_low_out: failed to get CUDA stream");
   cudaStream_t stream = stream_result.get();
 
-  ensure_rng_init(stream);
+  RngState* rng = ensure_rng_init(stream);
+  ET_CHECK_OR_RETURN_ERROR(
+      rng != nullptr,
+      MemoryAllocationFailed,
+      "aoti_torch_cuda_randint_low_out: failed to set up the RNG state");
 
   int64_t range = high - low;
   int64_t* out_data = static_cast<int64_t*>(out->data_ptr());
@@ -280,9 +343,9 @@ AOTITorchError aoti_torch_cuda_randint_low_out(
   int blocks = static_cast<int>((numel + kThreads - 1) / kThreads);
   // One atomicAdd per launch; subsequent kernel reads `rng->base_scratch`.
   advance_counter_kernel<<<1, 1, 0, stream>>>(
-      d_rng, static_cast<unsigned long long>(numel));
+      rng, static_cast<unsigned long long>(numel));
   philox_randint_graph_kernel<<<blocks, kThreads, 0, stream>>>(
-      out_data, numel, low, range, d_rng);
+      out_data, numel, low, range, rng);
 
   return Error::Ok;
 }

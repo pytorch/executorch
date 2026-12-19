@@ -157,13 +157,15 @@ def emit_stop_position(
 def emit_lifted_constant(P: "MLXProgramBuilder", value, dtype: torch.dtype) -> Slot:
     """Lift a scalar to a 0-D tensor.
 
-    Concrete scalars (int/float/bool) become deduplicated constants.
-    Dynamic values (SymInt Slots) emit a FullNode at runtime.
+    Concrete scalars (int/float/bool) become constants, deduplicated by value
+    and dtype. Dynamic values (SymInt Slots) emit a FullNode at runtime.
     """
 
+    # Fail in the support check, not at build, for a dtype MLX cannot hold.
+    scalar_type = torch_dtype_to_scalar_type(dtype)
     if isinstance(value, (int, float, bool)):
         return P.make_or_get_constant(
-            f"_scalar_{value}",
+            f"_scalar_{value}_{dtype}",
             torch.tensor(value, dtype=dtype),  # 0-D
         )
 
@@ -174,7 +176,7 @@ def emit_lifted_constant(P: "MLXProgramBuilder", value, dtype: torch.dtype) -> S
         FullNode(
             shape=[],
             v=P.to_float_or_vid(value),
-            scalar_type=torch_dtype_to_scalar_type(dtype),
+            scalar_type=scalar_type,
             out=P.slot_to_tid(slot),
         )
     )
@@ -187,6 +189,7 @@ def emit_shape(
     slot: Slot,
     *,
     end_dim: "Optional[int]" = None,
+    dim_offset: int = 0,
 ) -> "list[IntOrVid]":
     """Return the shape of ``node`` as a list of ``IntOrVid``.
 
@@ -197,11 +200,13 @@ def emit_shape(
     Args:
         P: program builder.
         node: FX node whose shape to walk (must have ``meta['val']``).
-        slot: slot corresponding to ``node`` (used as the
-            ``SymSize`` source for any dynamic dim).
+        slot: tensor slot used as the ``SymSize`` source for dynamic dims.
         end_dim: stop index (exclusive). ``None`` means the full ndim.
             Negative values index from the end (e.g. ``-1`` is "all
             leading dims, drop the last").
+        dim_offset: offset added to dynamic dimension indices when reading
+            ``slot``. Use when its runtime axes differ from the metadata axes;
+            static dimensions still use the metadata values.
 
     Returns:
         ``list[IntOrVid]`` of length ``end_dim`` (after normalization).
@@ -228,7 +233,7 @@ def emit_shape(
             P.emit(
                 SymSizeNode(
                     a=P.slot_to_tid(slot),
-                    dim=dim_idx,
+                    dim=dim_idx + dim_offset,
                     out=P.slot_to_vid(d_val),
                 )
             )
@@ -866,6 +871,7 @@ _TORCH_DTYPE_TO_SCALAR_TYPE: Dict[torch.dtype, int] = {
     torch.float16: ScalarType.HALF,
     torch.float32: ScalarType.FLOAT,
     torch.bfloat16: ScalarType.BFLOAT16,
+    torch.int16: ScalarType.SHORT,
     torch.int32: ScalarType.INT,
     torch.int64: ScalarType.LONG,
     torch.uint32: ScalarType.UINT32,

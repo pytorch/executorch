@@ -7,7 +7,6 @@
 from typing import Any, List
 
 import torch
-
 import tosa_serializer as ts
 
 from executorch.backends.arm.operators.node_visitor import (
@@ -34,15 +33,16 @@ class PermuteVisitor(NodeVisitor):
         inputs: List[TosaArg],
         output: TosaArg,
     ) -> None:
-        supported_dtypes = supported_data_layout_dtypes(self.tosa_spec)
+        supported_dtypes = supported_data_layout_dtypes(
+            self.tosa_spec, include_mxfp=True
+        )
 
         validate_num_inputs(self.target, inputs, 2)
-        validate_same_dtype(self.target, [inputs[0], output], ts)
+        validate_same_dtype(self.target, [inputs[0], output])
         validate_valid_dtype(
             self.target,
             [inputs[0], output],
             supported_dtypes,
-            self.tosa_spec,
         )
 
         permutation_vector = inputs[1].special
