@@ -86,6 +86,35 @@ Calls on a shared method or module are serialized. A sequence of separate
 held by the caller around the whole sequence: `set_inputs` hides the outputs
 until the next `execute`, so another thread's call can land in between.
 
+On Linux with Python before 3.13.8, a daemon thread that is still inside an
+ExecuTorch call when Python exits can crash the process with
+`terminate called without an active exception`. On Python 3.13.8 and later,
+the process can also crash if `sys.stderr` is a file opened in Python and the
+thread's calls write log lines. To avoid this, stop and join such threads in an
+`atexit` handler. For example, with a loop `run(stop)` that calls ExecuTorch
+until `stop` is set:
+
+```python
+import atexit
+import threading
+
+stop = threading.Event()
+worker = threading.Thread(target=run, args=(stop,), daemon=True)
+worker.start()
+
+
+@atexit.register
+def stop_worker():
+    stop.set()
+    worker.join()
+```
+
+`run` must return soon after `stop` is set, because `stop_worker` waits for it.
+A `run` that waits for work on a queue does not see `stop` while it waits, so
+have `stop_worker` also put an item on the queue that tells `run` to return. If
+the queue has a size limit, use `put_nowait()` and catch and ignore
+`queue.Full`, since a full queue means `run` is not waiting.
+
 A run may reuse the memory of inputs that export planned, or write an input in
 place. So each `execute` installs such inputs again from what the caller
 passed, or from the copy the bindings made when an input needed converting. A
