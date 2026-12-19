@@ -155,6 +155,8 @@ described in the rest of this guide but with a concrete end-to-end sample.
 
 **→{doc}`/backends/arm-vgf/tutorials/vgf-getting-started` — Getting started tutorial.**
 
+**→{doc}`/backends/arm-vgf/tutorials/vgf-vulkan-shared-android` — Share a Vulkan device on Android.**
+
 **→{doc}`/backends/arm-vgf/VGF_op_support` — VGF supported operators.**
 
 **→{doc}`/backends/arm-vgf/tutorials/vgf-dynamic-w8a8-quantization` — Dynamic W8A8 quantization tutorial.**
@@ -168,6 +170,7 @@ arm-vgf-partitioner
 arm-vgf-quantization
 arm-vgf-troubleshooting
 tutorials/vgf-getting-started
+tutorials/vgf-vulkan-shared-android
 VGF_op_support
 tutorials/vgf-dynamic-w8a8-quantization
 ```
