@@ -383,6 +383,7 @@ def export_dflash(
     kv_cache_dtype: str = "bf16",
     helion_attention: bool = False,
     helion_q4_gemm: bool = False,
+    helion_capability: tuple[int, int] | None = None,
     nvfp4_attn_act: str | None = None,
     vision_pos_emb_ij: bool = False,
     vision_video: bool = False,
@@ -403,8 +404,11 @@ def export_dflash(
     ``helion_attention`` also exports the target's prefill method with the CUDA
     backend's Helion attention swap on (``export_cuda_batching``), and with
     ``helion_q4_gemm`` that method's q4_zpf16_a8 prefill GEMMs on Helion's kernels.
+    ``helion_capability`` names the GPU those kernels are for; exported on
+    another, that method compiles the default kernels (``export_cuda_batching``).
     """
     from executorch.examples.models.muse_glimmer.export.export_solo import (
+        _HELION_CAPABILITY_ERROR,
         apply_nvfp4_attn_act,
         check_nvfp4_attn_act,
     )
@@ -412,6 +416,8 @@ def export_dflash(
     validate_dflash_export_options(backend, use_offgraph_kv_cache)
     if helion_attention and not (backend == "cuda" and use_offgraph_kv_cache):
         raise ValueError("helion_attention requires the CUDA off-graph KV cache")
+    if helion_capability is not None and not helion_attention:
+        raise ValueError(_HELION_CAPABILITY_ERROR)
     check_nvfp4_attn_act(backend, nvfp4_attn_act)
     if vision_video:
         if not mmproj:
@@ -527,6 +533,7 @@ def export_dflash(
             kv_cache_dtype=kv_cache_dtype,
             helion_attention=helion_attention,
             helion_q4_gemm=helion_q4_gemm,
+            helion_capability=helion_capability,
         )
         return
 
@@ -1540,6 +1547,15 @@ def main() -> None:
         "prefill GEMMs on Helion's kernels, as export_solo.py --helion-q4-gemm "
         "does; implies --helion-attention",
     )
+    parser.add_argument(
+        "--helion-capability",
+        type=lambda value: tuple(int(part) for part in value.split(".")),
+        help="With --helion-attention: the compute capability (MAJOR.MINOR, such as "
+        "12.0) that prefill method's Helion kernels are for, as export_solo.py "
+        "--helion-capability does. On an export GPU of another capability the "
+        "method compiles the default kernels, so exports on two GPUs merge into one "
+        ".pte (backends/cuda/merge_ptes.py).",
+    )
     common.add_torchao_helion_argument(parser, "--target-torchao")
     args = parser.parse_args()
     logging.basicConfig()
@@ -1609,6 +1625,7 @@ def main() -> None:
         kv_cache_dtype=args.kv_cache_dtype,
         helion_attention=args.helion_attention or args.helion_q4_gemm,
         helion_q4_gemm=args.helion_q4_gemm,
+        helion_capability=args.helion_capability,
         nvfp4_attn_act=args.nvfp4_attn_act,
     )
 
