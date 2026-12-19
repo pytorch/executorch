@@ -196,6 +196,49 @@ scheduling and peak footprint can exceed the value:
 
 Tune it against measurements rather than expecting the value to bound RSS.
 
+### `cache_limit_bytes` (int)
+
+MLX keeps freed buffers in a cache keyed by size, and only starts reclaiming
+them near its memory limit, which defaults to a multiple of the device's
+recommended working set. Buffer sizes follow input shapes, so a model with a
+dynamic input leaves a new set of cached buffers behind for every new shape and
+reuses almost none of them. An LLM prefilled with prompts of different lengths
+grows by a few hundred MB per new length while its active memory does not move.
+
+Unlike the keys above, this one is not a runtime spec. The cache is a
+process-global singleton, so the limit is a backend option, set with
+`executorch::runtime::set_option` at any time, with or without a model loaded:
+
+```cpp
+executorch::runtime::BackendOptions<1> opts;
+opts.set_option(executorch::backends::mlx::kCacheLimitBytesKey,
+                256 * 1024 * 1024);
+executorch::runtime::set_option(executorch::backends::mlx::kMLXBackendId,
+                                opts.view());
+```
+
+Value N calls `mlx::core::set_cache_limit(N)`, which caps the cache at N bytes
+for every MLX handle in the process until the option is set again. `0` keeps no
+freed buffer cached. The value is an `int`, so the largest limit that can be set
+is `INT_MAX` bytes, just under 2 GiB. `executorch::runtime::get_option` returns
+the last value set, or `-1` if none was, in which case MLX's own limit is in
+place.
+
+Measured on macOS with Qwen3 1.7B int4, one process, each step a prefill of a
+new length (60 to 450 tokens) followed by 8 single-token decodes. Active memory
+is 2413 MB in every row:
+
+| setting | cache after 8 lengths | cache after 14 lengths | footprint after 14 lengths |
+| --- | --- | --- | --- |
+| unset | 3038 MB | 5153 MB | 6213 MB |
+| `256 MB` | 255 MB | 254 MB | 1312 MB |
+| `0` | 0 MB | 0 MB | 1058 MB |
+
+A limit too small for the model's steady-state buffers costs reallocations on
+every `execute()`, so tune it against measurements. `clear_cache_interval`
+empties the same cache every N calls instead, which lets it grow to MLX's
+default ceiling between flushes.
+
 ## Reference
 
 **→{doc}`/backends/mlx/mlx-troubleshooting` — Debug common issues.**
