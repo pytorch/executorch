@@ -548,7 +548,7 @@ class ConvolutionConfig(GEMMConfig):
         # broadcasts over every spatial dim.
         conv_dim = len(kernel_shape) - 2
         if conv_dim > 3:
-            why(node, "Only 1D, 2D and full-volume 3D convolutions are supported")
+            why(node, "Only 1D, 2D and 3D convolutions are supported")
             return None
 
         # Conv1d lowering inserts reshapes with at most one inferred dimension.
