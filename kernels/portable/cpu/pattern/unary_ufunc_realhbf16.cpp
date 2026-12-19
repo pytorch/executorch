@@ -38,7 +38,12 @@ Tensor& unary_ufunc_realhbf16(
   ET_SWITCH_REALHBF16_TYPES(in.scalar_type(), ctx, __func__, CTYPE, [&] {
     apply_unary_map_fn(
         [fn_double, fn_float](const CTYPE val_in) {
-          if constexpr (std::is_same_v<CTYPE, double>) {
+          // Going through float would round values above 2^24.
+          if constexpr (std::is_integral_v<CTYPE>) {
+            (void)fn_double;
+            (void)fn_float;
+            return val_in;
+          } else if constexpr (std::is_same_v<CTYPE, double>) {
             (void)fn_float;
             double xi = static_cast<double>(val_in);
             return fn_double(xi);
