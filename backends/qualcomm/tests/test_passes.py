@@ -2075,6 +2075,49 @@ class TestPasses(unittest.TestCase):
                 skip_without_qnn_sdk(self, e)
             raise
 
+    def test_integer_sums_lower_to_qnn(self):
+        class Sum(torch.nn.Module):
+            def __init__(self, reduce):
+                super().__init__()
+                self.reduce = reduce
+
+            def forward(self, x, ids):
+                return self.reduce(x, ids)
+
+        cases = {
+            "int": (lambda x, ids: ids.sum(-1), 1, True),
+            "full": (lambda x, ids: ids.sum(), 1, True),
+            "masked_scatter": (
+                lambda x, ids: (x > 0.5)
+                .sum(-1)
+                .masked_scatter(ids[:, 0] > 3, ids[:, 1]),
+                2,
+                True,
+            ),
+            # ne on integers stays on the CPU, between the cast and the sum.
+            "count_nonzero": (lambda x, ids: torch.count_nonzero(ids, dim=-1), 2, True),
+            # The pass keeps the int64 output of a float sum, and QNN has no int64.
+            "float_as_int64": (lambda x, ids: x.sum(-1, dtype=torch.int64), 0, False),
+            "topk_values": (lambda x, ids: ids.sum(-1).topk(1).values, 1, True),
+        }
+        sample_input = (torch.randn(2, 4), torch.randint(0, 9, (2, 4)))
+        for name, (reduce, partitions, on_qnn) in cases.items():
+            with self.subTest(name):
+                try:
+                    edge = to_edge_transform_and_lower_to_qnn(
+                        Sum(reduce).eval(), sample_input, self._htp_compiler_specs(True)
+                    )
+                except RuntimeError as e:
+                    skip_if_qnn_sdk_is_missing(self, e)
+                    raise
+                graph_module = edge.exported_program().graph_module
+                self.assertEqual(
+                    len(get_lowered_backend_modules(graph_module)), partitions
+                )
+                self.assertEqual(
+                    exir_ops.edge.aten.sum.dim_IntList in delegated_ops(edge), on_qnn
+                )
+
     def test_cast_to_float_adds_int32_step_and_quantize(self):
         quant_attrs = {
             QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,

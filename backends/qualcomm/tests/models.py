@@ -3224,12 +3224,30 @@ class SimpleSubModules(torch.nn.Module):
         return torch.mul(lhs, rhs)
 
 
-class SumIntList(torch.nn.Module):
+class SumBoolMaskedScatter(torch.nn.Module):
     def __init__(self):
         super().__init__()
 
+    def forward(self, x, ids):
+        return (x > 0.5).sum(-1).masked_scatter(ids[:, 0] > 3, ids[:, 1])
+
+
+class SumBoolMul(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x, ids):
+        return (x > 0.5).sum(-1) * ids[:, 0]
+
+
+class SumIntList(torch.nn.Module):
+    def __init__(self, dim=(2, 3), keepdim=True):
+        super().__init__()
+        self.dim = dim
+        self.keepdim = keepdim
+
     def forward(self, x):
-        return torch.sum(x, dim=(2, 3), keepdim=True)
+        return torch.sum(x, dim=self.dim, keepdim=self.keepdim)
 
 
 class SwapAxes(torch.nn.Module):
