@@ -5,6 +5,7 @@
 
 from collections import Counter
 
+import pytest
 import torch
 from executorch.backends.arm._passes.remove_safe_softmax_guard_pass import (
     RemoveSafeSoftmaxGuardPass,
@@ -13,6 +14,7 @@ from executorch.backends.arm.common.pipeline_config import (  # type: ignore[att
     ArmPassPipelineConfig,
     SDPASafeSoftmaxGuardPolicy,
 )
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.arm_tester import (
     _get_tosa_operator_distribution,
@@ -383,3 +385,35 @@ def test_remove_safe_softmax_guard_pipeline() -> None:
         ops_not_after_pass=[where],
         pass_list=[RemoveSafeSoftmaxGuardPass],
     ).run()
+
+
+@pytest.mark.parametrize("keep_eq", [False, True])
+def test_guard_source_handles_follow_only_removed_nodes(keep_eq: bool) -> None:
+    module = _to_edge_graph(SDPA(), _sdpa_inputs())
+    aten = exir_ops.edge.aten
+    softmax = _get_op_node(module, aten._softmax.default)
+    eq = _get_op_node(module, aten.eq.Scalar)
+    if keep_eq:
+        out = module.graph.output_node()
+        out.args = (out.args[0], eq)
+    guard_targets = {
+        aten.eq.Scalar,
+        aten.any.dim,
+        aten.logical_not.default,
+        aten.full_like.default,
+        aten.where.self,
+    }
+    expected = [1]
+    softmax.meta[SOURCE_HANDLES] = (1,)
+    for index, node in enumerate(module.graph.nodes, 2):
+        if node.target in guard_targets:
+            node.meta[SOURCE_HANDLES] = (index,)
+            if not (keep_eq and node is eq):
+                expected.append(index)
+    assert len(expected) == (6 if keep_eq else 7)
+
+    result = RemoveSafeSoftmaxGuardPass().call(module)
+    assert result.modified
+    module.graph.lint()
+    assert softmax.meta[SOURCE_HANDLES] == tuple(expected)
+    assert (eq in module.graph.nodes) == keep_eq

@@ -8,11 +8,11 @@ from typing import cast
 
 import torch
 from executorch.backends.arm._passes import FuseConsecutiveConcatsPass
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.test.graph_builder import GraphBuilder
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import NodeMetadata
 from torch.fx import GraphModule, Node
-
 
 _CAT = exir_ops.edge.aten.cat.default
 
@@ -68,6 +68,8 @@ def test_fuse_consecutive_concats_flattens_single_use_concat() -> None:
     )
     inner.meta["input_qparams"] = {0: "qparams"}
     inner.meta["output_qparams"] = {0: "qparams"}
+    inner.meta[SOURCE_HANDLES] = (4,)
+    outer.meta[SOURCE_HANDLES] = (5,)
     outer.meta["output_qparams"] = {0: "qparams"}
 
     original = copy.deepcopy(graph_module)
@@ -76,6 +78,7 @@ def test_fuse_consecutive_concats_flattens_single_use_concat() -> None:
     assert result.modified
     assert _cat_nodes(graph_module) == [outer]
     assert list(cast(list[Node], outer.args[0])) == [a, b, c]
+    assert outer.meta[SOURCE_HANDLES] == (4, 5)
     assert outer.meta["input_qparams"] == {0: "qparams"}
     assert outer.meta["output_qparams"] == {0: "qparams"}
     _validate_numerics(

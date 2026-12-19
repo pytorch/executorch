@@ -6,8 +6,10 @@
 from typing import Tuple
 
 import executorch.backends.arm.tosa.dialect  # noqa: F401
+import pytest
 import torch
 from executorch.backends.arm._passes import FuseConsecutiveSlicesPass, RewriteSlicePass
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.backends.arm.tosa.specification import (
@@ -77,6 +79,8 @@ def test_fuse_consecutive_slices_combines_static_starts() -> None:
     x.meta["val"] = torch.ones((1, 8, 10))
     first_slice = _slice(graph, x, [0, 1, 0], [1, 6, 10], (1, 6, 10))
     second_slice = _slice(graph, first_slice, [0, 2, 3], [1, 2, 4], (1, 2, 4))
+    first_slice.meta[SOURCE_HANDLES] = (3,)
+    second_slice.meta[SOURCE_HANDLES] = (7,)
     graph.output(second_slice)
     graph_module = torch.fx.GraphModule({}, graph)
 
@@ -88,6 +92,7 @@ def test_fuse_consecutive_slices_combines_static_starts() -> None:
     assert result.modified
     assert len(slice_nodes) == 1
     assert slice_nodes[0].args[0] is x
+    assert slice_nodes[0].meta[SOURCE_HANDLES] == (3, 7)
     assert _shape_arg_value(slice_nodes[0], 1) == [0, 3, 3]
     assert _shape_arg_value(slice_nodes[0], 2) == [1, 2, 4]
 
@@ -108,3 +113,26 @@ def test_fuse_consecutive_slices_tosa_FP_pipeline() -> None:
     pipeline.pop_stage(-1)
 
     pipeline.run()
+
+
+@pytest.mark.parametrize("keep_first", [False, True])
+def test_shared_slice_source_handles(keep_first: bool) -> None:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    x.meta["val"] = torch.ones(8)
+    first = _slice(graph, x, [1], [6], (6,))
+    left = _slice(graph, first, [0], [2], (2,))
+    right = _slice(graph, first, [2], [3], (3,))
+    first.meta[SOURCE_HANDLES] = (1,)
+    left.meta[SOURCE_HANDLES] = (2,)
+    right.meta[SOURCE_HANDLES] = (3,)
+    graph.output((first, left, right) if keep_first else (left, right))
+    gm = torch.fx.GraphModule({}, graph)
+
+    with TosaLoweringContext(TOSA_FP_SPEC):
+        result = FuseConsecutiveSlicesPass().call(gm)
+    assert result.modified
+    expected: list[tuple[int, ...]] = (
+        [(1,), (2,), (3,)] if keep_first else [(1, 2), (1, 3)]
+    )
+    assert [n.meta[SOURCE_HANDLES] for n in _slice_nodes(gm)] == expected

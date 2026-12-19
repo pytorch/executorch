@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from executorch.backends.arm._passes.quant_args import QuantArgs
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.quantizer.arm_quantizer import (
     get_symmetric_a16w8_quantization_config,
     get_symmetric_quantization_config,
@@ -583,6 +584,13 @@ def test_fuse_flow_offset_grid_sampler_rewrites_image_paths(
         image_channels=image_channels,
         flow_channel_offset=flow_channel_offset,
     )
+    sampler = _find_grid_sampler(graph_module.graph)
+    image = sampler.all_input_nodes[0]
+    image.meta[SOURCE_HANDLES] = (101,)
+    flow.meta[SOURCE_HANDLES] = (102,)
+    sources = [n for n in graph_module.graph.nodes if n.op == "call_function"]
+    for handle, source in enumerate(sources, 1):
+        source.meta[SOURCE_HANDLES] = (handle,)
     monkeypatch.setattr(
         fuse_grid_sampler_flow_offset,
         "build_flow_offset_grid_sampler_payload",
@@ -600,6 +608,12 @@ def test_fuse_flow_offset_grid_sampler_rewrites_image_paths(
         node for node in nodes if node.target == exir_ops.backend.tosa.CUSTOM.default
     )
     assert custom_node.args[0][1] is flow
+    assert custom_node.meta[SOURCE_HANDLES] == tuple(range(1, len(sources) + 1))
+    assert image.meta[SOURCE_HANDLES] == (101,)
+    assert flow.meta[SOURCE_HANDLES] == (102,)
+    for helper in nodes:
+        if helper.op == "call_function" and helper is not custom_node:
+            assert SOURCE_HANDLES not in helper.meta
     payload = decode_payload(custom_node.kwargs["implementation_attrs"])
     assert payload["input_scale"] == image_qparams.get_scale_per_tensor()
     assert payload["input_zero_point"] == image_qparams.get_zp_per_tensor()
@@ -818,7 +832,7 @@ def test_build_flow_offset_grid_sampler_payload_rejects_invalid_contract(
         _build_payload(**overrides)
 
 
-@pytest.mark.parametrize("mismatch", [None, "input", "output"])
+@pytest.mark.parametrize("mismatch", [None, "input", "output", "shared_dq"])
 def test_fuse_flow_offset_grid_sampler_preserves_explicit_io_qparams(
     monkeypatch, mismatch
 ):
@@ -853,24 +867,37 @@ def test_fuse_flow_offset_grid_sampler_preserves_explicit_io_qparams(
             ),
         )
     quantize.meta["val"] = torch.empty(1, 4, 8, 12, dtype=torch.int8)
-    module.graph.output_node().args = (quantize,)
+    sampler.meta[SOURCE_HANDLES] = (3,)
+    dequantize.meta[SOURCE_HANDLES] = (5,)
+    quantize.meta[SOURCE_HANDLES] = (7,)
+    sampler.all_input_nodes[1].meta[SOURCE_HANDLES] = (9,)
+    shared = mismatch == "shared_dq"
+    module.graph.output_node().args = (
+        ((quantize, dequantize),) if shared else (quantize,)
+    )
     monkeypatch.setattr(
         fuse_grid_sampler_flow_offset,
         "build_flow_offset_grid_sampler_payload",
         lambda **kwargs: kwargs,
     )
     result = FuseGridSamplerFlowOffsetPass()(module)
-    assert result.modified == (mismatch is None)
-    if mismatch is None:
+    assert result.modified == (mismatch is None or shared)
+    if result.modified:
         custom = next(
             n
             for n in module.graph.nodes
             if n.target == exir_ops.backend.tosa.CUSTOM.default
         )
         assert custom.args[0][0].args[0] is image
-        assert not any(
-            "quantized_decomposed" in str(n.target) for n in module.graph.nodes
-        )
+        assert custom.meta[SOURCE_HANDLES] == ((3, 7, 9) if shared else (3, 5, 7, 9))
+        assert quantize not in module.graph.nodes
+        assert (dequantize in module.graph.nodes) == shared
+        if shared:
+            assert dequantize.meta[SOURCE_HANDLES] == (5,)
+        else:
+            assert not any(
+                "quantized_decomposed" in str(n.target) for n in module.graph.nodes
+            )
     else:
         assert quantize in module.graph.nodes and dequantize in module.graph.nodes
 

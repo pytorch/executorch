@@ -61,7 +61,9 @@ Args:
         Defaults to ``"TOSA-1.0+FP+INT+int4+int16+bf16"``.
 - **compiler_flags (list[str] | None)**: Optional converter-backend flags.
 - **emit_debug_info (bool)**: Preserve Model Converter debug information in
-        the generated VGF. Defaults to ``False``.
+        the generated VGF and request best-effort provenance for ETRecord.
+        Passing ``--emit-debug-info`` in ``compiler_flags`` also enables both.
+        Defaults to ``False``.
 - **alias_buffer_mutations (bool)**: Whether eligible mutable buffers should
         be delegated as persistent VGF state. Defaults to ``False``.
 
@@ -115,6 +117,41 @@ Raises:
 ### Partitioner API
 
 See [Partitioner API](arm-vgf-partitioner.md) for more information of the Partitioner API. <!-- @lint-ignore -->
+
+### Source handles for compiled VGF operations
+
+Generate an ETRecord and enable `VgfCompileSpec(emit_debug_info=True)` or
+pass `--emit-debug-info` in `compiler_flags`. After loading the ETRecord,
+call `get_delegate_partition_provenance(record)` from `executorch.devtools.etrecord`.
+Use the method name and the partition's `instruction_id` to select a delegate.
+Its `delegate_debug_map` maps `vgf/segment/<sequence index>/spirv/<result ID>`
+to the originating Edge debug handles. These static identifiers are local to
+the compiled delegate and may differ from runtime profiling IDs.
+
+The zero-based sequence index distinguishes segments that reuse SPIR-V IDs.
+A graph ID identifies an operation result. Model Converter must copy the
+versioned TOSA location JSON into the `NonSemantic.Graph.DebugInfo.1`
+DebugOperation name. For an embedded SPIR-V compute shader, a debug-only
+OpString records the entry-point function ID.
+
+The map uses existing Edge handles, including those inside delegated
+`cond` branches and `while_loop` bodies. A fused operation can represent
+multiple source operations. Several lowered operations can share a handle
+when they implement one Edge operation, including its layout conversions.
+For a custom grid sampler, the dispatch represents the operation. Its
+padding, layout and output extraction helpers carry no separate attribution.
+
+A shared operation that survives a rewrite keeps its own handle. An operation
+eliminated entirely, such as a no-op, a constant folded at export, or a
+slice that returns a partition input directly, may have no compiled operation
+to identify.
+
+Provenance is best effort. Compiler-generated helpers without known origins,
+external shaders and source-text shaders may have no entry. If tagging fails,
+export keeps the original shader. A missing `vgfpy` decoder or unreadable
+debug records can leave the map empty. Export logs a warning and keeps the
+compiled binary. Reading the map requires no intermediate files, so you can
+omit `dump_intermediate_artifacts_to()`.
 
 ## Quantization
 

@@ -23,6 +23,10 @@ from executorch.backends.arm._passes.insert_table_ops import InsertTableOpsPass
 from executorch.backends.arm._passes.quant_args import QuantArgs
 from executorch.backends.arm._passes.remove_noop_pass import RemoveNoopPass
 from executorch.backends.arm.common.annotation_meta import ArmAnnotationInfo
+from executorch.backends.arm.common.source_handles import (
+    merge_source_handles,
+    SOURCE_HANDLES,
+)
 from executorch.backends.arm.constants import DQ_OPS, Q_OPS
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
 from executorch.exir import ExportedProgram
@@ -201,6 +205,8 @@ class FoldAndAnnotateQParamsPass(ArmPass):
         index: int,
         input_qparams: QuantArgs,
         nodes_to_remove: set[Node],
+        *,
+        folded_inputs: dict[Node, list[Node]],
         remove_qdq: bool = True,
     ) -> None:
         node.meta["input_qparams"][index] = input_qparams
@@ -212,6 +218,13 @@ class FoldAndAnnotateQParamsPass(ArmPass):
             if dq.target not in DQ_OPS:
                 raise RuntimeError(f"Expected one of {DQ_OPS} dq_op, got {dq.target}")
             node.replace_input_with(dq, cast(Node, dq.args[0]))
+            # A shared DQ can survive on a non-folded branch. Only transfer
+            # its origins once all consumers have folded it.
+            if SOURCE_HANDLES in dq.meta:
+                folded_inputs.setdefault(dq, []).append(node)
+                if not dq.users:
+                    for consumer in folded_inputs.pop(dq):
+                        merge_source_handles(consumer, dq)
             if not dq.users:
                 graph_module.graph.erase_node(dq)
 
@@ -220,13 +233,24 @@ class FoldAndAnnotateQParamsPass(ArmPass):
             node.all_input_nodes[index].meta[TosaSpecialDtype.meta_key()] = special
 
     def fold_and_annotate_arg(
-        self, graph_module: GraphModule, node: Node, arg_list: list[Node], i: int
+        self,
+        graph_module: GraphModule,
+        node: Node,
+        arg_list: list[Node],
+        i: int,
+        *,
+        folded_inputs: dict[Node, list[Node]],
     ) -> None:
         input_qparams, nodes_to_remove = self._extract_input_params(arg_list)
         if input_qparams is None:
             return
         self._annotate_input_params(
-            graph_module, node, i, input_qparams, nodes_to_remove
+            graph_module,
+            node,
+            i,
+            input_qparams,
+            nodes_to_remove,
+            folded_inputs=folded_inputs,
         )
 
     def _extract_arg_input_params(
@@ -388,6 +412,7 @@ class FoldAndAnnotateQParamsPass(ArmPass):
         # Loop over the graph nodes and find any node in the 'targeted_ops' list.
         graph_modified = False
         metadata_modified = False
+        folded_inputs: dict[Node, list[Node]] = {}
         for n in graph_module.graph.nodes:
             n = cast(Node, n)
             if not FoldAndAnnotateQParamsPass.is_foldable(n):
@@ -432,6 +457,7 @@ class FoldAndAnnotateQParamsPass(ArmPass):
                     qparams,
                     input_nodes_to_remove[i],
                     remove_qdq=not preserve_qdq,
+                    folded_inputs=folded_inputs,
                 )
 
             # Copy the users, since we are modifying it.
@@ -450,6 +476,7 @@ class FoldAndAnnotateQParamsPass(ArmPass):
                 )
 
                 if not preserve_qdq:
+                    merge_source_handles(n, user)
                     user.replace_all_uses_with(n)
                     graph_module.graph.erase_node(user)
 

@@ -7,6 +7,7 @@ from typing import cast, ClassVar, Dict, Protocol, Tuple
 
 import torch
 from executorch.backends.arm._passes.fuse_batch_norm2d_pass import FuseBatchNorm2dPass
+from executorch.backends.arm.common.source_handles import SOURCE_HANDLES
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.test_pipeline import (
     PassPipeline,
@@ -343,3 +344,23 @@ def test_batch_norm_replacement_conv_preserves_provenance(shared_conv: bool) -> 
     assert replacement.all_input_nodes[0].meta.get("debug_handle") == 987654322
     assert isinstance(replacement.meta.get("val"), torch.Tensor)
     assert tuple(replacement.meta["val"].shape) == (1, 3, 8, 8)
+
+
+def test_fused_batch_norm_merges_conv_and_batch_norm_handles() -> None:
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(3, 4, 1), torch.nn.BatchNorm2d(4)
+    ).eval()
+    ep = to_edge(
+        torch.export.export(model, (torch.randn(1, 3, 8, 8),)),
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    ).exported_program()
+    conv_op = exir_ops.edge.aten.convolution.default
+    bn_op = exir_ops.edge.aten._native_batch_norm_legit_no_training.default
+    (conv,) = ep.graph.find_nodes(op="call_function", target=conv_op)
+    (bn,) = ep.graph.find_nodes(op="call_function", target=bn_op)
+    conv.meta[SOURCE_HANDLES] = (2,)
+    bn.meta[SOURCE_HANDLES] = (5,)
+    result = FuseBatchNorm2dPass(ep).call(ep.graph_module)
+    assert result.modified
+    (fused,) = result.graph_module.graph.find_nodes(op="call_function", target=conv_op)
+    assert fused.meta[SOURCE_HANDLES] == (2, 5)
