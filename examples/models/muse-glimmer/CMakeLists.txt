@@ -36,8 +36,10 @@ executorch_target_link_options_shared_lib(executorch)
 set(link_libraries executorch gflags)
 
 # CPU ops (for host-side helpers not delegated to CUDA)
-list(APPEND link_libraries optimized_native_cpu_ops_lib cpublas eigen_blas)
-executorch_target_link_options_shared_lib(optimized_native_cpu_ops_lib)
+if(TARGET optimized_native_cpu_ops_lib)
+  list(APPEND link_libraries optimized_native_cpu_ops_lib cpublas eigen_blas)
+  executorch_target_link_options_shared_lib(optimized_native_cpu_ops_lib)
+endif()
 
 # Extensions
 list(
