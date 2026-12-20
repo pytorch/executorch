@@ -7,15 +7,14 @@
 """Pinned Helion chains for Apple M4 Max with BF16 Q/K/V: target
 ``apple-m4-max-offgraph-bf16``.
 
-Chains for the Muse Glimmer 8da4w build's BF16 cache, for 1-row decode from
-2048 live keys only, where Helion's attention measured faster than MLX's on an
-M4 Max: over a full layer's buffer of any size in 16, 32 and 128 chunks per
-range of live keys, and over the 2559-slot ring in 16 chunks. Each is a
-flash-decoding partial of ``m4_max_attention_kernels`` (BF16 Q, K, V and P
-operands, FP32 accumulation, the online softmax in FP32) and its combine, at
-the kernel config an M4 Max sweep picked (compiled without fast math). Shorter
-decodes and every call of more rows (prefill, DFlash verify) run the cache's
-own attention.
+Chains for the Muse Glimmer 8da4w build's BF16 cache on Apple M4 / M4 Pro /
+M4 Max: 1-row decode from 2048 live keys using ``m4_max_attention_kernels``
+(over a full layer's buffer of any size in 16, 32 and 128 chunks, and over
+bounded sliding-window rings up to 2624 slots in 16 chunks, covering solo
+2559-slot and DFlash 2567/2575-slot rings), plus multi-row sliding-window
+ring chains for DFlash verify and batched decode using
+``cache_ring_attention_partial`` over rings of any valid size. Shorter calls
+and unchained full-attention multi-row calls run the cache's own attention.
 
 ``m4_max_offgraph_bf16_kernels.cpp`` is generated from it on an Apple M4 Max:
 Helion writes a matrix product's register operands in the layout of the GPU it
@@ -42,12 +41,13 @@ from executorch.backends.mlx.helion.registry import (
     View,
 )
 from executorch.examples.models.muse_glimmer.helion_kernels.m5_max_offgraph_bf16 import (
+    chain,
     GROUPS,
     HEAD_DIM,
     HEADS,
     HPG,
     MAX_SLOTS,
-    RING,
+    RING_MAX_START,
     SCALE,
     WINDOW,
 )
@@ -91,13 +91,32 @@ CHAINS = (
 )
 
 
+#: Multi-row sliding-window ring chains (DFlash verify and batched decode),
+#: sharing the shape-generic ring partial and combine of ``m5_max_offgraph_bf16``
+#: captured on an M4 Max.
+#: Upper slot bound for the 1-row ``gqa_ring_window_attention_partial`` ring:
+#: that kernel scans every occupied physical slot, so cap it to validated ring
+#: sizes (covers solo 2559, DFlash1 2567, and DFlash2 2575).
+GQA_RING_MAX_SLOTS = WINDOW + 512 + 64
+
+RING_VERIFY_CHAINS = (
+    (WINDOW, (2, 9), (2040, RING_MAX_START), "D", 12, "c2"),
+    (WINDOW, (10, 31), (724, RING_MAX_START), "G", 8, "c2"),
+    (WINDOW, (32, 64), (724, RING_MAX_START), "G", 4, "c2"),
+)
+
+
 def gqa_chain(window, rows, start, kernel, partial, chunks, combine) -> Variant:
     """The chain for ``rows`` rows at starts in ``start`` (inclusive): over a
-    full layer's buffer of any size (``window`` 0) or the ring, ``kernel`` at
-    config ``partial`` in ``chunks`` chunks, then the combine at config
-    ``combine``."""
+    full layer's buffer of any size (``window`` 0) or a ring of any valid size,
+    ``kernel`` at config ``partial`` in ``chunks`` chunks, then the combine at
+    config ``combine``."""
     bf, f32 = "bfloat16", "float32"
-    slots = RING if window else Dim("slots", 2, MAX_SLOTS)
+    slots = (
+        Dim("slots", window + rows - 1, GQA_RING_MAX_SLOTS)
+        if window
+        else Dim("slots", 2, MAX_SLOTS)
+    )
     q_view = (GROUPS, HPG * rows, HEAD_DIM)
     kv_view = (GROUPS, slots, HEAD_DIM)
     partials = PinnedLaunch(
@@ -151,7 +170,8 @@ TARGET = HelionTarget(
             tuple(
                 gqa_chain(w, t, start, kernel, PARTIALS[p], chunks, COMBINES[c])
                 for w, t, start, kernel, p, chunks, c in CHAINS
-            ),
+            )
+            + tuple(chain(*c) for c in RING_VERIFY_CHAINS),
         ),
     ),
 )

@@ -6,8 +6,7 @@
 
 """Muse Glimmer's pinned Helion targets and the kernels built from them.
 
-The M5 Max BF16 and compressed 4-bit targets and the M4 Max compressed 4-bit
-target register, and each
+The M5 Max and M4 Max BF16 and compressed 4-bit targets register, and each
 checked-in source records the current digest of every input it was generated
 from (needing neither Helion nor a GPU). With the Helion commit a source records
 and an MPS device, it is what the generator writes. Where MLX can compile
@@ -164,28 +163,90 @@ def cases(c):
     slots short of its end."""
     for rows in sorted({c.rows_lo, c.rows_hi}):
         if c.window:
-            n = c.slots_lo
-            starts = {c.start_lo, min(c.start_hi, c.start_lo + 2500)}
-            starts.add(n * (c.start_lo // n + 1) - rows // 2)
-            last = c.start_hi
-        else:
-            last = min(
-                c.start_hi, c.slots_hi - rows, max(c.start_lo, NUMERIC_SLOTS - rows)
+            solo_ring, dflash2_ring, large_ring = 2559, 2575, 3071
+            slot_sizes = sorted(
+                {
+                    c.slots_lo,
+                    *(
+                        s
+                        for s in (solo_ring, dflash2_ring, large_ring)
+                        if c.slots_lo <= s <= c.slots_hi
+                    ),
+                }
             )
-            starts = {c.start_lo, min(last, c.start_lo + 2500), last}
-            if c.slots_lo == c.slots_hi:
-                starts.add(last - 3)
+            for ring_slots in slot_sizes:
+                high_start = min(c.start_hi, (2**31 - 1) - rows)
+                starts = {
+                    c.start_lo,
+                    min(high_start, c.start_lo + 2500),
+                    ring_slots * (c.start_lo // ring_slots + 1) - rows // 2,
+                    high_start,
+                }
+                for start in sorted(s for s in starts if c.start_lo <= s <= high_start):
+                    yield rows, ring_slots, start
+            continue
+        last = min(c.start_hi, c.slots_hi - rows, max(c.start_lo, NUMERIC_SLOTS - rows))
+        starts = {c.start_lo, min(last, c.start_lo + 2500), last}
+        if c.slots_lo == c.slots_hi:
+            starts.add(last - 3)
         for start in sorted(s for s in starts if c.start_lo <= s <= last):
-            slots = c.slots_lo
-            if not c.window:
-                slots = max(512, c.slots_lo)
-                while slots < start + rows:
-                    slots *= 2
-                slots = min(slots, c.slots_hi)
+            slots = max(512, c.slots_lo)
+            while slots < start + rows:
+                slots *= 2
+            slots = min(slots, c.slots_hi)
             yield rows, slots, start
 
 
 class TestTargets(unittest.TestCase):
+    def test_ring_dispatch_contract(self) -> None:
+        """Sliding-window ring chains match solo (2559), DFlash1 (2567), and
+        DFlash2 (2575) rings at key boundaries, reject undersized rings, keep
+        M5 solo R=1 unchained below 2896, and bound M4 GQA R=1 rings."""
+        from executorch.backends.mlx.helion.registry import Dim, IntRange
+
+        def matches(module, rows, slots, start):
+            hits = 0
+            for v in module.TARGET.ops[0].variants:
+                call = dict(v.call)
+                if call["window"] != m5_max_offgraph_bf16.WINDOW:
+                    continue
+                r = call["q"].shape[2]
+                s = call["k"].shape[2]
+                st = call["start"]
+                r_lo, r_hi = (r.lo, r.hi) if isinstance(r, Dim) else (r, r)
+                s_lo, s_hi = (s.lo, s.hi) if isinstance(s, Dim) else (s, s)
+                st_lo, st_hi = (st.lo, st.hi) if isinstance(st, IntRange) else (st, st)
+                if (
+                    r_lo <= rows <= r_hi
+                    and s_lo <= slots <= s_hi
+                    and st_lo <= start <= st_hi
+                ):
+                    hits += 1
+            return hits
+
+        for mod in (m5_max_offgraph_bf16, m4_max_offgraph_bf16):
+            for slots in (2559, 2567, 2575):
+                for rows, start in (
+                    (4, 2040),
+                    (8, 2040),
+                    (16, 724),
+                    (32, 724),
+                    (64, 724),
+                ):
+                    self.assertEqual(matches(mod, rows, slots, start), 1)
+                self.assertEqual(matches(mod, 1, slots, 2896), 1)
+            # Undersized rings (< window + rows - 1) must miss.
+            self.assertEqual(matches(mod, 8, 2048, 2048), 0)
+            self.assertEqual(matches(mod, 16, 2060, 2048), 0)
+        # M5 solo R=1 stays unchained below 2896 (avoids 2K regression).
+        self.assertEqual(matches(m5_max_offgraph_bf16, 1, 2559, 2048), 0)
+        self.assertEqual(matches(m5_max_offgraph_bf16, 1, 2559, 2895), 0)
+        # M4 GQA R=1 ring caps slots to prevent scanning oversized rings.
+        self.assertEqual(matches(m4_max_offgraph_bf16, 1, 4095, 2896), 0)
+        # Multi-row cache_ring_attention_partial handles larger rings (3071).
+        self.assertEqual(matches(m5_max_offgraph_bf16, 8, 3071, 2048), 1)
+        self.assertEqual(matches(m4_max_offgraph_bf16, 8, 3071, 2048), 1)
+
     def test_targets_register(self) -> None:
         for module, _, _, chip in TARGETS:
             with self.subTest(module=module.__name__):
