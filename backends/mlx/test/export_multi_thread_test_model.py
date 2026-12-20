@@ -17,6 +17,7 @@ Model behavior (accumulation via KV cache):
         input_pos: [1]      (cache write position, always 0)
 
         z = relu(x * 2 + 1)                        # always 3.0 with ones input
+        z = z + silu(fp16(x * 20)) - 20             # FP16 SiLU, exactly 0 with ones
         old_k = cache.k_cache[:, :, :1, :]          # read old cache at pos 0
         new_val = z + old_k                          # accumulate: 3 + old
         k_cache, v_cache = cache.update(input_pos, new_val, new_val)
@@ -50,6 +51,7 @@ class MultiOpCacheModel(nn.Module):
 
     Each forward() call:
       1. Computes z = relu(x * 2 + 1)          — mul, add, relu (= 3.0 with ones)
+         and adds silu(fp16(x * 20)) - 20, an FP16 SiLU that is 0 with ones
       2. Reads old cache value at pos 0         — old_k
       3. Accumulates: new_val = z + old_k       — add
       4. Writes new_val to both k and v caches  — mutable buffer via kv_cache_update
@@ -70,6 +72,8 @@ class MultiOpCacheModel(nn.Module):
 
     def forward(self, x: torch.Tensor, input_pos: torch.Tensor) -> torch.Tensor:
         z = torch.relu(x * 2.0 + 1.0)
+        # silu(20) rounds to exactly 20 in FP16, so the expected outputs hold.
+        z = z + torch.nn.functional.silu(x.half() * 20.0).float() - 20.0
         old_k = self.cache.k_cache[:, :, :1, :]
         new_val = z + old_k
         k_cache, v_cache = self.cache.update(input_pos, new_val, new_val)

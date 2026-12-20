@@ -668,6 +668,42 @@ class SiluRoundingTest(OpTestCase):
         )
 
 
+class SiluShapesModel(nn.Module):
+    def forward(
+        self, a: torch.Tensor, b: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return torch.nn.functional.silu(a), torch.nn.functional.silu(b.transpose(1, 2))
+
+
+@register_test
+class SiluShapesTest(OpTestCase):
+    """Two SiLUs of the same rank and different shapes in one program, the
+    second on a transposed input, so the runtime reuses one SiLU for both."""
+
+    name = "silu_shapes"
+    expected_node_counts = {"SiluNode": 2}
+
+    def __init__(self, dtype: torch.dtype):
+        self.dtype = dtype
+        self.name = f"silu_shapes_{str(dtype).removeprefix('torch.')}"
+        if dtype == torch.float16:
+            # At x = -0.7138671875, FP16 SiLU is one ULP off eager.
+            self.rtol = self.atol = 1e-3
+
+    @classmethod
+    def get_test_configs(cls) -> List["SiluShapesTest"]:
+        return [cls(torch.float16), cls(torch.bfloat16)]
+
+    def create_model(self) -> nn.Module:
+        return SiluShapesModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        return (
+            torch.randn(2, 16, 64, dtype=self.dtype),
+            torch.randn(4, 8, 32, dtype=self.dtype),
+        )
+
+
 class GELUModel(nn.Module):
     """Simple model using GELU activation."""
 
@@ -5725,7 +5761,7 @@ _UNARY_OP_TESTS = [
     {"op_name": "relu",    "op_fn": torch.relu,    "shapes": [(2, 3, 4), (10,), (4, 8), (2, 8, 16), (1, 128, 64)], "dtypes": [torch.float32], "input_fn": _input_fn(scale=2, offset=-1)},
     {"op_name": "sigmoid", "op_fn": torch.sigmoid, "shapes": [(2, 3, 4), (10,), (4, 8), (2, 8, 16), (1, 1, 128)],  "dtypes": [torch.float32], "input_fn": _input_fn(scale=2)},
     {"op_name": "tanh",    "op_fn": torch.tanh,    "shapes": [(2, 3, 4), (10,), (4, 8), (2, 8, 16), (1, 1, 128)],  "dtypes": [torch.float32], "input_fn": _input_fn(scale=3)},
-    {"op_name": "silu",    "op_fn": nn.SiLU(),     "shapes": [(2, 16, 64), (4, 32, 128)], "dtypes": [torch.float32]},
+    {"op_name": "silu",    "op_fn": nn.SiLU(),     "shapes": [(2, 16, 64), (4, 32, 128)], "dtypes": [torch.float32, torch.bfloat16]},
     # math
     {"op_name": "rsqrt",   "op_fn": torch.rsqrt,   "shapes": [(2, 3, 4), (10,), (4, 8), (2, 8, 16), (1, 64)],     "dtypes": [torch.float32], "input_fn": _input_fn(uniform=True, offset=0.1)},
     {"op_name": "clone",   "op_fn": torch.clone,   "shapes": [(2, 3, 4), (8, 8), (16,)], "dtypes": [torch.float32]},

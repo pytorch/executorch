@@ -878,10 +878,22 @@ exec_arange(const ARangeNode& n, ExecutionState& st, StreamOrDevice s) {
 inline void exec_silu(const SiluNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
   if (x.dtype() == float16 || x.dtype() == bfloat16) {
-    // Match eager SiLU: compute in FP32 and round once at the output.
-    const auto xf = astype(x, float32, s);
-    const auto denominator = add(array(1.0f), exp(negative(xf, s), s), s);
-    st.set_tensor(n.out, astype(divide(xf, denominator, s), x.dtype(), s));
+    // Match eager SiLU: compute in FP32 and round once at the output. Compiled
+    // so the FP32 steps fuse into one kernel instead of six full-size passes.
+    static const auto silu_via_fp32 = compile(
+        [](const std::vector<array>& in) {
+          const auto xf = astype(in[0], float32);
+          const auto denominator = add(array(1.0f), exp(negative(xf)));
+          return std::vector<array>{
+              astype(divide(xf, denominator), in[0].dtype())};
+        },
+        /*shapeless=*/true);
+    // The compiled function cannot take `s`, so `s` becomes the default stream
+    // for this call: MLX keys compiled traces by it and runs the uncompiled
+    // fallback on it. The default stream is per thread, but the default device
+    // it also sets is process-wide, which is safe under mlx_global_mutex().
+    StreamContext ctx(to_stream(s));
+    st.set_tensor(n.out, silu_via_fp32({x})[0]);
     return;
   }
   st.set_tensor(n.out, multiply(x, sigmoid(x, s), s));
