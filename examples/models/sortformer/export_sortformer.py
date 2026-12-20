@@ -10,7 +10,9 @@ Usage:
 
 import argparse
 import os
+from contextlib import nullcontext
 from typing import Optional
+from unittest.mock import patch
 
 import torch
 
@@ -130,18 +132,26 @@ class EncodeWrapper(torch.nn.Module):
 
 def load_model(nemo_path: Optional[str] = None, hf_model: Optional[str] = None):
     """Load SortformerEncLabelModel from .nemo file or HuggingFace."""
-    from nemo.collections.asr.models import SortformerEncLabelModel
+    # NeMo 2.7.3 uses jit.script during ASR import and Sortformer construction.
+    with (
+        nullcontext()
+        if hasattr(torch.jit, "script")
+        else patch.object(torch.jit, "script", torch.jit.script_if_tracing, create=True)
+    ):
+        from nemo.collections.asr.models import SortformerEncLabelModel
 
-    if nemo_path:
-        model = SortformerEncLabelModel.restore_from(
-            nemo_path, map_location="cpu", strict=False
-        )
-    elif hf_model:
-        model = SortformerEncLabelModel.from_pretrained(hf_model, map_location="cpu")
-    else:
-        model = SortformerEncLabelModel.from_pretrained(
-            "nvidia/diar_streaming_sortformer_4spk-v2", map_location="cpu"
-        )
+        if nemo_path:
+            model = SortformerEncLabelModel.restore_from(
+                nemo_path, map_location="cpu", strict=False
+            )
+        elif hf_model:
+            model = SortformerEncLabelModel.from_pretrained(
+                hf_model, map_location="cpu"
+            )
+        else:
+            model = SortformerEncLabelModel.from_pretrained(
+                "nvidia/diar_streaming_sortformer_4spk-v2", map_location="cpu"
+            )
 
     model.eval()
     model.cpu()

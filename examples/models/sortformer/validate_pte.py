@@ -15,6 +15,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
+from executorch.examples.models.sortformer.export_sortformer import load_model
 from executorch.runtime import Runtime
 
 
@@ -49,17 +50,10 @@ def main():
 
     # --- Run NeMo reference ---
     print("Loading NeMo model...")
-    from nemo.collections.asr.models import SortformerEncLabelModel
-
     if args.nemo_path.endswith(".nemo"):
-        model = SortformerEncLabelModel.restore_from(
-            args.nemo_path, map_location="cpu", strict=False
-        )
+        model = load_model(nemo_path=args.nemo_path)
     else:
-        model = SortformerEncLabelModel.from_pretrained(
-            args.nemo_path, map_location="cpu"
-        )
-    model.eval()
+        model = load_model(hf_model=args.nemo_path)
 
     # Very high latency config — single chunk for ≤27s audio
     model.sortformer_modules.chunk_len = 340
