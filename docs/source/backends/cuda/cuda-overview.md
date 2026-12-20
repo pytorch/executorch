@@ -116,17 +116,17 @@ For a complete working example, see the [CUDA export script](https://github.com/
 
 ### Models with Helion Kernels
 
-A model can call [Helion](https://github.com/pytorch/helion) kernels in its `forward` and use the
-same `CudaPartitioner` flow as any other model. The CUDA backend imports Helion only when a
-model calls Helion kernels.
-
-Export requires Helion 1.6.5 or newer. Version 1.6.5 fixes CuTe prefill attention export when a
-large KV cache requires 64-bit offsets. Install the version tested by CUDA CI with
-`pip install helion==1.6.5`. The pass rejects earlier versions, including prereleases such as
-`1.6.5.devN`, and warns about newer versions. Helion and its CuTe DSL (`nvidia-cutlass-dsl`)
-require Python 3.10 or newer. CUDA CI tests Helion on Python 3.11.
-
-Give each kernel one config that you selected and validated offline for the target GPU:
+A model can call [Helion](https://github.com/pytorch/helion) kernels in its `forward`, and export
+it with the same `CudaPartitioner` flow as any other model. Export needs Helion 1.6.5 or newer, the release the
+CUDA CI tests: the first with its ahead-of-time C export for CuTe kernels (`helion.experimental.cute_export`, with
+export by ranges of one runtime size, strides in it and `write_c_launcher`) and the BF16-KV attention plan's varlen
+spelling. Install it with `pip install helion==1.6.5` (the CUDA CI installs it `--no-deps`, keeping its pinned torch
+nightly, then Helion's own requirements). The pass compares the whole version: a development build of 1.6.5
+(`1.6.5.devN+g...`, Helion main before the release) is older than 1.6.5 and refused, and a newer Helion warns.
+Helion and its CuTe DSL (`nvidia-cutlass-dsl`) take Python 3.10 or newer; the CUDA CI installs and imports it on
+Python 3.11.The CUDA
+backend imports Helion only when a model calls Helion kernels. Give each
+kernel one config that you selected and validated offline for the target GPU:
 
 ```python
 import helion
