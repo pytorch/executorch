@@ -343,6 +343,11 @@ class MemoryPlanningPass(PassBase):
             verifier.verify_storage_reuse()
         return PassResult(graph_module, True)
 
+    def _reset_shared_state(self) -> None:
+        # to_executorch calls this before planning, so a sharing pass can be
+        # reused for another program, also after an export that failed part way.
+        self.state = _MemoryPlanningState()
+
     def run_multimethod(self):
         """Resolve any memory planning done across entry points, called after run is called on all entry points."""
         if self.share_mutable_buffers:
