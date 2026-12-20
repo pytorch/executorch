@@ -15,6 +15,7 @@ import re
 from collections.abc import Iterable
 
 from executorch.examples.llm_server.python.protocol import DeltaMessage
+from executorch.examples.llm_server.python.serving_chat import ToolStreamingParser
 
 from .framing import (
     ASSISTANT_HEADER,
@@ -320,29 +321,28 @@ class MuseGlimmerStreamParser:
         return control.end(), result
 
 
-class MuseGlimmerToolReasoningParser:
-    """Stream only reasoning before the first ATEM block; never parse its values."""
+class MuseGlimmerToolReasoningParser(ToolStreamingParser):
+    """Stream safe content and reasoning before the first possible ATEM block."""
+
+    _markers = ("<atem:", "</atem:")
 
     def __init__(self):
         self._parser = MuseGlimmerStreamParser()
         self._pending = ""
         self._finished = False
-        self._marker = "<atem:"
 
     def feed(self, text):
         if self._finished:
             return []
-        self._pending += text
-        cut = self._pending.find(self._marker)
-        if cut >= 0:
-            result = list(self._parser.feed(self._pending[:cut]))
+        text = self._pending + text
+        self._pending = ""
+        marker = re.search(r"</?atem:", text)
+        if marker is not None:
             self._finished = True
-            self._pending = ""
-            return result
-        hold = len(self._marker) - 1
-        if len(self._pending) <= hold:
-            return []
-        text, self._pending = self._pending[:-hold], self._pending[-hold:]
+            return self._parser.feed(text[: marker.start()])
+        cut = text.rfind("<", 1 - len("</atem:"))
+        if cut >= 0 and any(m.startswith(text[cut:]) for m in self._markers):
+            text, self._pending = text[:cut], text[cut:]
         return self._parser.feed(text)
 
     def finish(self):

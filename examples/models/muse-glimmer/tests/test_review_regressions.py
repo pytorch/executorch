@@ -210,6 +210,28 @@ def test_detector_subclass_receives_cutoff_context():
     assert response.json()["choices"][0]["finish_reason"] == "length"
 
 
+def test_streamed_content_disagreement_is_not_replayed(caplog):
+    from executorch.examples.llm_server.python.protocol import DeltaMessage
+    from executorch.examples.llm_server.python.serving_chat import ToolStreamingParser
+
+    class Parser(ToolStreamingParser):
+        def feed(self, text):
+            return [DeltaMessage(content="different")]
+
+        def finish(self):
+            return []
+
+    client, serving = client_for("answer", split=20)
+    serving._tool_reasoning_parser_factory = Parser
+    serving._runtime._outputs[0]["gen_ids"] = [1, 2, 3]
+    body = request({}, True)
+    body["session_id"] = "disagreement"
+    message, _ = response_message(client.post("/v1/chat/completions", json=body), True)
+    assert message["content"] == "different"
+    assert "Streamed content differs" in caplog.text
+    assert serving._transcript._turns["disagreement"][0]["ids"] is None
+
+
 def test_streamed_reasoning_disagreement_is_logged(caplog):
     from executorch.examples.llm_server.python.protocol import DeltaMessage
     from executorch.examples.models.muse_glimmer.tests.test_serve import (

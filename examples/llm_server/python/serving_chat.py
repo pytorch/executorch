@@ -174,6 +174,14 @@ class StreamingResponseParser(Protocol):
     def finish(self) -> Iterable[DeltaMessage]: ...
 
 
+class ToolStreamingParser(StreamingResponseParser):
+    """A parser whose content deltas are safe before buffered tool validation.
+
+    Reasoning-only parsers need not isolate tool markup in their content field.
+    Only opt in when both fields stop before a possible tool call.
+    """
+
+
 def _session_capacity_exhausted(error):
     return (
         isinstance(error, WorkerError)
@@ -255,6 +263,16 @@ class _ToolResponse:
     reasoning: Optional[str] = None
     content: Optional[str] = None
     remaining_reasoning: Optional[str] = None
+    remaining_content: Optional[str] = None
+
+
+def _reconcile_streamed_text(field, buffered, parts):
+    """Return the client-visible text for history and the suffix still to send."""
+    emitted = "".join(parts)
+    if (buffered or "").startswith(emitted):
+        return buffered, (buffered or "")[len(emitted) :] or None
+    logger.warning("Streamed %s differs from buffered extraction", field)
+    return emitted, None
 
 
 def _positive_int(value: str) -> int:
@@ -1686,34 +1704,26 @@ class ServingChat:
         self,
         req: ChatCompletionRequest,
         stats: GenStats,
-        use_tools: bool,
-        tool_calls,
-        reasoning: Optional[str],
-        content: Optional[str],
+        response: Optional[_ToolResponse],
         stopped: bool,
         chunk,
     ) -> AsyncIterator[str]:
-        if use_tools:
-            if reasoning:
-                yield chunk(DeltaMessage(reasoning_content=reasoning))
-            if content:
-                yield chunk(DeltaMessage(content=content))
-            for tool_call in tool_calls or []:
+        if response is not None:
+            if response.remaining_reasoning:
+                yield chunk(
+                    DeltaMessage(reasoning_content=response.remaining_reasoning)
+                )
+            if response.remaining_content:
+                yield chunk(DeltaMessage(content=response.remaining_content))
+            for tool_call in response.tool_calls or []:
                 yield chunk(DeltaMessage(tool_calls=[tool_call]))
-            finish = self._finish_reason(
-                req,
-                stats.completion_tokens,
-                tool_calls,
-                stopped,
-                stats.finish_reason,
-            )
-        else:
-            finish = self._finish_reason(
-                req,
-                stats.completion_tokens,
-                stopped=stopped,
-                worker_finish=stats.finish_reason,
-            )
+        finish = self._finish_reason(
+            req,
+            stats.completion_tokens,
+            tool_calls=response.tool_calls if response is not None else None,
+            stopped=stopped,
+            worker_finish=stats.finish_reason,
+        )
 
         self._log_generation_stats(req.session_id, stats, finish)
         yield chunk(DeltaMessage(), finish=finish)
@@ -1751,7 +1761,9 @@ class ServingChat:
             for delta in parser.feed(part):
                 yield delta
         for delta in parser.finish():
-            yield delta
+            # EOF content can wait for the authoritative extraction below.
+            if delta.reasoning_content:
+                yield DeltaMessage(reasoning_content=delta.reasoning_content)
 
     async def _stream_tool_response(
         self,
@@ -1764,12 +1776,23 @@ class ServingChat:
         tool_context,
         preamble: Optional[str] = None,
     ):
-        parts, reasoning_parts = [], []
+        parts, reasoning_parts, content_parts = [], [], []
+        return_reasoning = self._return_reasoning(req)
         parser = (
             self._tool_reasoning_parser_factory()
-            if self._tool_reasoning_parser_factory and self._return_reasoning(req)
+            if self._tool_reasoning_parser_factory
             else None
         )
+        if isinstance(parser, ToolStreamingParser) and (
+            req.ignore_eos or self._request_stops(req)
+        ):
+            # These stop boundaries depend on buffered raw/visible spans.
+            parser = None
+        stream_content = (
+            isinstance(parser, ToolStreamingParser) and self._content_filter is None
+        )
+        if not return_reasoning and not stream_content:
+            parser = None
         if parser is not None:
             prefix = self._preamble_for_parser(preamble)
             if prefix:
@@ -1783,9 +1806,22 @@ class ServingChat:
             parser,
             self._content_stop_watch(req, preamble),
         ):
-            if delta.reasoning_content:
+            if return_reasoning and delta.reasoning_content:
                 reasoning_parts.append(delta.reasoning_content)
                 yield DeltaMessage(reasoning_content=delta.reasoning_content)
+            if stream_content and delta.content:
+                # A special (even one split across deltas) can truncate content
+                # without ending generation. Leave this delta and the rest to extraction.
+                if _earliest_stop(
+                    delta.content, self._content_specials
+                ) is not None or (
+                    _safe_emit_end(delta.content, self._content_specials)
+                    < len(delta.content)
+                ):
+                    stream_content = False
+                else:
+                    content_parts.append(delta.content)
+                    yield DeltaMessage(content=delta.content)
         response.tool_calls, response.reasoning, response.content = (
             self._extract_response(
                 req,
@@ -1802,17 +1838,15 @@ class ServingChat:
                 preamble=preamble,
             )
         )
-        response.remaining_reasoning = response.reasoning
-        if parser is not None:
-            emitted = "".join(reasoning_parts)
-            response.remaining_reasoning = None
-            if response.reasoning and response.reasoning.startswith(emitted):
-                response.remaining_reasoning = (
-                    response.reasoning[len(emitted) :] or None
-                )
-            if emitted and not (response.reasoning or "").startswith(emitted):
-                logger.warning("Streamed reasoning differs from buffered extraction")
-                response.reasoning = emitted
+        response.reasoning, response.remaining_reasoning = _reconcile_streamed_text(
+            "reasoning", response.reasoning, reasoning_parts
+        )
+        buffered = response.content
+        response.content, response.remaining_content = _reconcile_streamed_text(
+            "content", buffered, content_parts
+        )
+        if response.content != buffered:
+            tool_context.skip_replay = True
 
     async def _stream(  # noqa: C901 - response paths share one cancellation boundary
         self,
@@ -1844,19 +1878,18 @@ class ServingChat:
 
         yield chunk(DeltaMessage(role="assistant"))
         error: Optional[Exception] = None
-        use_tools = self._tools_active(req)
         tool_calls = None
         reasoning = None
         content = None
-        remaining_tool_reasoning = None
+        response = None
 
         stop_hit = [False]  # set when a stop boundary is reached (forces finish="stop")
         # Per-path stop set from create(): for plain chat this includes the broad
         # content specials, so _clean cuts a leaked special out of the stream (and
         # the worker, given the same set, halts + omits ids -> non-resumable turn).
         try:
-            if use_tools:
-                # Stream safe reasoning, then validate complete tool calls.
+            if self._tools_active(req):
+                # Stream only safe prefixes, then validate complete tool calls.
                 response = _ToolResponse()
                 async for delta in self._stream_tool_response(
                     req,
@@ -1872,7 +1905,6 @@ class ServingChat:
                 tool_calls = response.tool_calls
                 reasoning = response.reasoning
                 content = response.content
-                remaining_tool_reasoning = response.remaining_reasoning
             elif (
                 self._reasoning_extractor is not None
                 and self._streaming_parser_factory is None
@@ -1939,14 +1971,7 @@ class ServingChat:
         )
 
         async for final_chunk in self._stream_final_chunks(
-            req,
-            stats,
-            use_tools,
-            tool_calls,
-            remaining_tool_reasoning if use_tools else reasoning,
-            content,
-            stop_hit[0],
-            chunk,
+            req, stats, response, stop_hit[0], chunk
         ):
             yield final_chunk
         if (

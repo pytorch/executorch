@@ -5,6 +5,7 @@
 
 """Cross-client regressions derived from SGLang and vLLM Muse-Glimmer contracts."""
 
+import asyncio
 import json
 
 import pytest
@@ -389,6 +390,113 @@ def test_fenced_end_markers_never_execute_examples(dialect, stream, split, prefi
     assert not message.get("tool_calls")
     assert not message.get("reasoning_content")
     assert message["content"] == example
+
+
+async def _timed_tool_stream(serving, parts, **options):
+    from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
+
+    step = 0
+
+    async def generate(*args, **kwargs):
+        nonlocal step
+        for step, text in enumerate(parts, 1):
+            yield text
+        step += 1  # EOF, not just the last generated token.
+
+    serving._runtime.generate_stream = generate
+    body = request({"properties": {"q": {"type": "string"}}}, stream=True)
+    stream = await serving.create(ChatCompletionRequest(**body, **options))
+    events = []
+    async for event in stream:
+        if event == "data: [DONE]\n\n":
+            break
+        events.append((step, json.loads(event.removeprefix("data: "))))
+    await stream.aclose()
+    return events
+
+
+@pytest.mark.parametrize("return_reasoning", [True, False])
+def test_tool_enabled_final_answer_streams_before_eof(return_reasoning):
+    _, serving = client_for("")
+    parts = [
+        " to=self<|message|>private<|eom|> to=user<|message|>One",
+        " two",
+        " three",
+    ]
+    events = asyncio.run(
+        _timed_tool_stream(
+            serving, parts, chat_template_kwargs={"return_reasoning": return_reasoning}
+        )
+    )
+    choices = [(step, e["choices"][0]) for step, e in events]
+    assert [
+        (step, c["delta"]["content"]) for step, c in choices if "content" in c["delta"]
+    ] == [(1, "One"), (2, " two"), (3, " three")]
+    assert "".join(c["delta"].get("reasoning_content", "") for _, c in choices) == (
+        "private" if return_reasoning else ""
+    )
+    assert choices[-1][1]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_tool_stream_buffers_split_invocation_until_validation(valid):
+    _, serving = client_for("")
+    value = "<|eom|> to=self<|message|>secret"
+    call = _atem("edit.edit" if valid else "unknown", [("q", value)])
+    parts = [
+        "Intro",
+        "<|eom|> to=edit.edit<|message|><at",
+        "em:",
+        call.removeprefix("<atem:"),
+    ]
+    parts.append("<|eom|> to=user<|message|>Tail")
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+    eof = len(parts) + 1
+    choices = [(step, e["choices"][0]) for step, e in events if "choices" in e]
+    content = [
+        (step, c["delta"]["content"]) for step, c in choices if "content" in c["delta"]
+    ]
+    assert content == ([(1, "Intro"), (eof, "\n\nTail")] if valid else [(1, "Intro")])
+    calls = [
+        (step, tc) for step, c in choices for tc in c["delta"].get("tool_calls", [])
+    ]
+    assert all("reasoning_content" not in c["delta"] for _, c in choices)
+    if valid:
+        [(step, tc)] = calls
+        assert step == eof and json.loads(tc["function"]["arguments"]) == {"q": value}
+        assert choices[-1][1]["finish_reason"] == "tool_calls"
+    else:
+        assert not calls
+        assert events[-1][1]["error"]["code"] == "invalid_tool_output"
+        assert not any("finish_reason" in c for _, c in choices)
+
+
+@pytest.mark.parametrize("ignore_eos", [False, True])
+def test_tool_stream_does_not_expose_output_past_a_stop(ignore_eos):
+    client, serving = client_for(
+        " to=user<|message|>answerSTOPdiscard<|eom|> to=self<|message|>private"
+    )
+    body = request({}, stream=True)
+    if ignore_eos:
+        serving._runtime.supports_ignore_eos = True
+        serving._native_stops = ["STOP"]
+        body["ignore_eos"] = True
+    else:
+        body["stop"] = "STOP"
+    message, _ = response_message(client.post("/v1/chat/completions", json=body), True)
+    assert message["content"] == "answer"
+    assert not message["reasoning_content"]
+
+
+@pytest.mark.parametrize("tool_parser", [None, MuseGlimmerStreamParser])
+def test_only_tool_aware_parsers_can_stream_content(tool_parser):
+    client, serving = client_for(_atem("edit.edit", []))
+    serving._streaming_parser_factory = MuseGlimmerStreamParser
+    serving._tool_reasoning_parser_factory = tool_parser
+    response = client.post("/v1/chat/completions", json=request({}, stream=True))
+    message, finish = response_message(response, True)
+    assert not message["content"]
+    assert finish == "tool_calls"
 
 
 @pytest.mark.parametrize("stream", [False, True])
