@@ -187,6 +187,7 @@ def is_constant(
 def deduce_dtype(
     tensor: Optional[torch.Tensor], quant_infos: Optional[Dict] = None
 ) -> torch.dtype:
+    # Please be extra careful when modifying the logic here as HF Repo uses it too.
     if quant_infos:
         quant_min = quant_infos[QCOM_QUANT_MIN]
         quant_max = quant_infos[QCOM_QUANT_MAX]
