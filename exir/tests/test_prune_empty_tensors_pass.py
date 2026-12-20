@@ -36,7 +36,44 @@ class UnbackedCatModel(nn.Module):
         return torch.cat([x[:0], selected], dim=0)
 
 
+class DirectCat(nn.Module):
+    def forward(self, x, y):
+        return torch.cat([x, y], dim=0)
+
+
 class TestPruneEmptyTensors(unittest.TestCase):
+    def test_all_empty_aten_cat_preserves_dialect_and_device(self) -> None:
+        for device in ("cpu", "meta"):
+            with self.subTest(device=device):
+                inputs = (
+                    torch.empty((0, 6), dtype=torch.float16, device=device),
+                    torch.empty((0, 6), dtype=torch.float16, device=device),
+                )
+                ep = torch.export.export(DirectCat(), inputs, strict=True)
+                result = PruneEmptyTensorsPass()(ep.graph_module)
+                self.assertTrue(result.modified)
+                full = next(
+                    node
+                    for node in result.graph_module.graph.nodes
+                    if node.op == "call_function"
+                )
+                self.assertEqual(full.target, torch.ops.aten.full.default)
+                self.assertEqual(full.kwargs["device"], inputs[0].device)
+                self.assertEqual(full.kwargs["dtype"], inputs[0].dtype)
+                result.graph_module.recompile()
+                output = result.graph_module(*inputs)[0]
+                self.assertEqual(output.shape, (0, 6))
+                self.assertEqual(output.dtype, inputs[0].dtype)
+                self.assertEqual(output.device, inputs[0].device)
+
+    def test_nonempty_aten_cat_is_unchanged(self) -> None:
+        inputs = (torch.rand(2, 6), torch.rand(3, 6))
+        ep = torch.export.export(DirectCat(), inputs, strict=True)
+        before = str(ep.graph_module.graph)
+        result = PruneEmptyTensorsPass()(ep.graph_module)
+        self.assertFalse(result.modified)
+        self.assertEqual(str(result.graph_module.graph), before)
+
     def test_empty_tensor_removed_from_cat(self) -> None:
         model = TestCat()
         model.eval()
