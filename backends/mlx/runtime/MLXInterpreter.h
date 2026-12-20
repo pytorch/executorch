@@ -1383,8 +1383,24 @@ inline void replace_all_text(
   }
 }
 
+// Rewrites an 8da4w fragq2 header so its fragment MMAs run on half operands:
+// the float8x8 fragments holding the dequantized weights (frag_a) and the
+// activation codes (frag_b) become half8x8 while the accumulator and the row
+// scale epilogue stay FP32, and the per-element dequantization itself (the
+// sc/off loads, the bias product, and the fma) also stays FP32. Only the
+// completed operand is narrowed, so each weight keeps FP32 dequantization and
+// carries at most one half rounding (relative 2^-11) into the MMA, whose
+// products then accumulate exactly in FP32.
+//
+// The rounding is what the 2x fragment-MMA rate costs: a compensated second
+// MMA per fragment was measured slower than the original FP32 path, so it is
+// traded knowingly. ET_MLX_FP16_FRAGQ2_MMA=0 restores the captured FP32
+// fragments for operators who need the kernel bit-exact.
 inline std::string half_fragment_mma_header(std::string header) {
-  if (header.find("_helion_w4a8_fragq2_body") == std::string::npos ||
+  // Only "0" turns the rewrite off; read per kernel creation, which is rare.
+  const char* fp16_fragq2 = std::getenv("ET_MLX_FP16_FRAGQ2_MMA");
+  if ((fp16_fragq2 != nullptr && std::strcmp(fp16_fragq2, "0") == 0) ||
+      header.find("_helion_w4a8_fragq2_body") == std::string::npos ||
       header.find("simdgroup_float8x8 _frag_") == std::string::npos) {
     return header;
   }

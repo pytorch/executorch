@@ -20,6 +20,8 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <set>
 #include <string>
@@ -208,6 +210,9 @@ TEST(MLXMetalKernelReuse, KeyCoversEveryKernelField) {
 }
 
 TEST(MLXMetalKernelReuse, HalfFragmentMmaHeader) {
+  // The test controls the switch explicitly so the runner's environment
+  // cannot flip it between the rewritten and the as-captured expectations.
+  ASSERT_EQ(::setenv("ET_MLX_FP16_FRAGQ2_MMA", "1", 1), 0);
   const std::string header =
       "inline void _helion_w4a8_fragq2_body() {\n"
       "simdgroup_float8x8 acc[1];\n"
@@ -255,6 +260,10 @@ TEST(MLXMetalKernelReuse, HalfFragmentMmaHeader) {
   EXPECT_EQ(
       ops::half_fragment_mma_header("inline void other() {}"),
       "inline void other() {}");
+  // ET_MLX_FP16_FRAGQ2_MMA=0 keeps the header exactly as captured.
+  ASSERT_EQ(::setenv("ET_MLX_FP16_FRAGQ2_MMA", "0", 1), 0);
+  EXPECT_EQ(ops::half_fragment_mma_header(header), header);
+  ASSERT_EQ(::unsetenv("ET_MLX_FP16_FRAGQ2_MMA"), 0);
 }
 
 TEST(MLXMetalKernelReuse, HalfFragmentMmaZeroGroup) {
@@ -300,6 +309,131 @@ TEST(MLXMetalKernelReuse, HalfFragmentMmaFp32AccumulationAndEpilogue) {
           out[row * static_cast<size_t>(kFragq2Cols) + col],
           expected[row],
           1e-4f);
+    }
+  }
+#endif
+}
+
+// Inexact weights with cancellation. FP16(0.1) scales make q=15 dequantize to
+// 0.6998291015625, which half rounds to 0.69970703125, while q=0 and q=8 stay
+// exact; with codes eight 15s, seven 0s, and 49 8s the groups cancel the bias
+// exactly, so the FP32 reference is 0 and only the narrowing can drift. The
+// drift stays within the worst case of one 2^-11 relative rounding per weight
+// and two orders below the model's own code granularity (one code flip moves
+// the output by xq * sc * s).
+TEST(MLXMetalKernelReuse, HalfFragmentMmaInexactWeightRounding) {
+#ifndef ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION
+  GTEST_SKIP() << "custom kernel execution is disabled";
+#else
+  const double sc = 0.0999755859375; // FP16(0.1), the narrow fp16 value
+  const double off = -8.0;
+  std::vector<int16_t> words(8 * 16, 0);
+  for (size_t n = 0; n < 8; ++n) {
+    for (size_t k = 0; k < 64; ++k) {
+      const int q = k < 8 ? 15 : k < 15 ? 0 : 8;
+      words[n * 16 + k / 4] |= static_cast<int16_t>(q << (4 * (k % 4)));
+    }
+  }
+  const auto w16 = ::mlx::core::array(words.data(), {8, 16});
+  const auto sc16 = ::mlx::core::full({2, 8}, 0.1f, ::mlx::core::float16);
+  const auto off16 = ::mlx::core::full({2, 8}, -8.0f, ::mlx::core::float16);
+  const auto xq = ::mlx::core::full({5, 64}, 127.0f, ::mlx::core::float16);
+  const auto s = ::mlx::core::full({5}, 1.0f / 32.0f, ::mlx::core::float32);
+  const auto out = run_fragq2(w16, sc16, off16, xq, s);
+  // Worst-case drift: |xq| * sum_k |deq_k| * 2^-11 * s, with deq(q) = (q+off)*sc.
+  double worst = 0.0;
+  for (size_t k = 0; k < 64; ++k) {
+    const int q = k < 8 ? 15 : k < 15 ? 0 : 8;
+    worst += 127.0 * std::fabs((q + off) * sc);
+  }
+  worst *= std::pow(2.0, -11) / 32.0;
+  // One code flip of the w4 weights moves the reference output this far.
+  const double code_step = 127.0 * sc / 32.0;
+  ASSERT_EQ(
+      out.size(),
+      static_cast<size_t>(kFragq2Rows) * static_cast<size_t>(kFragq2Cols));
+  for (float value : out) {
+    EXPECT_LE(std::fabs(value), worst);
+    EXPECT_LT(std::fabs(value), code_step);
+  }
+#endif
+}
+
+// Random inexact weights without cancellation: the drift of the narrowed
+// kernel from the FP32 reference stays within one half rounding of the
+// product magnitudes (plus the kernel's own bfloat16 output rounding).
+TEST(MLXMetalKernelReuse, HalfFragmentMmaRandomWeightsWithinRoundingBound) {
+#ifndef ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION
+  GTEST_SKIP() << "custom kernel execution is disabled";
+#else
+  uint32_t state = 0x12345678u;
+  auto next = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+  };
+  std::vector<int16_t> words(8 * 16);
+  std::vector<float> sc_flat(2 * 8), off_flat(2 * 8);
+  for (size_t n = 0; n < 8; ++n) {
+    for (size_t w = 0; w < 16; ++w) {
+      int16_t word = 0;
+      for (size_t nibble = 0; nibble < 4; ++nibble) {
+        word |= static_cast<int16_t>(next() % 16 << (4 * nibble));
+      }
+      words[n * 16 + w] = word;
+    }
+  }
+  for (size_t g = 0; g < 2; ++g) {
+    for (size_t n = 0; n < 8; ++n) {
+      // Scales that are inexact in FP16, like real per-group amax scales.
+      sc_flat[g * 8 + n] = 0.05f + (next() % 1000) / 1000.0f * 0.15f;
+      off_flat[g * 8 + n] = -8.0f;
+    }
+  }
+  std::vector<float> xq_flat(5 * 64), s_flat(5);
+  for (size_t m = 0; m < 5; ++m) {
+    for (size_t k = 0; k < 64; ++k) {
+      xq_flat[m * 64 + k] = static_cast<float>(next() % 256);
+    }
+    s_flat[m] = 0.01f + (next() % 100) / 100.0f * 0.04f;
+  }
+  const auto w16 = ::mlx::core::array(words.data(), {8, 16});
+  const auto sc16 = ::mlx::core::astype(
+      ::mlx::core::array(sc_flat.data(), {2, 8}), ::mlx::core::float16);
+  const auto off16 = ::mlx::core::astype(
+      ::mlx::core::array(off_flat.data(), {2, 8}), ::mlx::core::float16);
+  const auto xq16 = ::mlx::core::astype(
+      ::mlx::core::array(xq_flat.data(), {5, 64}), ::mlx::core::float16);
+  const auto s = ::mlx::core::array(s_flat.data(), {5});
+  const auto out = run_fragq2(w16, sc16, off16, xq16, s);
+  // FP32 reference and the L1 scale of the products per row.
+  std::vector<double> reference(kFragq2Rows * kFragq2Cols, 0.0);
+  std::vector<double> product_scale(kFragq2Rows, 0.0);
+  // fp16 -> fp32 is exact, so the host sees the same scales the kernel loads.
+  auto sc32 = ::mlx::core::astype(sc16, ::mlx::core::float32);
+  ::mlx::core::eval(sc32);
+  const auto* sc_host = sc32.data<float>();
+  for (size_t m = 0; m < kFragq2Rows; ++m) {
+    for (size_t n = 0; n < kFragq2Cols; ++n) {
+      double acc = 0.0;
+      for (size_t k = 0; k < 64; ++k) {
+        const int q = (words[n * 16 + k / 4] >> (4 * (k % 4))) & 0xF;
+        const double deq = (q - 8.0) * sc_host[(k / 32) * 8 + n];
+        acc += xq_flat[m * 64 + k] * deq;
+        product_scale[m] += std::fabs(xq_flat[m * 64 + k] * deq);
+      }
+      reference[m * kFragq2Cols + n] = acc * s_flat[m];
+    }
+  }
+  ASSERT_EQ(
+      out.size(),
+      static_cast<size_t>(kFragq2Rows) * static_cast<size_t>(kFragq2Cols));
+  for (size_t m = 0; m < kFragq2Rows; ++m) {
+    for (size_t n = 0; n < kFragq2Cols; ++n) {
+      const double drift = std::fabs(
+          out[m * kFragq2Cols + n] - reference[m * kFragq2Cols + n]);
+      // 2^-8 of the product L1 scale covers the 2^-11 per-weight rounding
+      // with margin, plus the kernel's own bfloat16 output rounding.
+      EXPECT_LE(drift, std::pow(2.0, -8) * product_scale[m]);
     }
   }
 #endif
