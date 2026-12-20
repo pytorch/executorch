@@ -14,6 +14,7 @@ oncall("executorch")
 
 non_fbcode_target(_kind = fb_android_library,
     name = "executorch",
+    abi_generation_mode = "source_only",
     warnings_as_errors = False,
     required_for_source_only_abi = True,
     srcs = [
@@ -58,6 +59,7 @@ non_fbcode_target(_kind = fb_android_library,
 
 non_fbcode_target(_kind = fb_android_library,
     name = "executorch_llama",
+    abi_generation_mode = "source_only",
     warnings_as_errors = False,
     srcs = [
         "//xplat/executorch/extension/java:src/main/java/org/pytorch/executorch/extension/llm/LlmCallback.kt",
