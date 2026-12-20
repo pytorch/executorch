@@ -1383,26 +1383,8 @@ inline void replace_all_text(
   }
 }
 
-// Rewrites an 8da4w fragq2 header so its fragment MMAs run on half operands:
-// the float8x8 fragments holding the dequantized weights (frag_a) and the
-// activation codes (frag_b) become half8x8 while the accumulator and the row
-// scale epilogue stay FP32, and the per-element dequantization itself (the
-// sc/off loads, the bias product, and the fma) also stays FP32. Only the
-// completed operand is narrowed, so each weight keeps FP32 dequantization and
-// carries one half rounding into the MMA - at most half an fp16 ulp at the
-// weight's magnitude, relative 2^-11 within fp16's normal range and absolute
-// 2^-25 in its subnormal range - whose products then accumulate exactly in
-// FP32. Exported models hold this contract on both ends:
-// custom_kernel_ops/packed_int4_linear.py's _validate_weight_range accepts
-// only weights whose peaks fit fp16 and whose nearest nonzero weight is zero
-// or at least the smallest subnormal, so no accepted weight narrows by more.
-//
-// The rounding is what the 2x fragment-MMA rate costs: a compensated second
-// MMA per fragment was measured slower than the original FP32 path, so it is
-// traded knowingly. ET_MLX_FP16_FRAGQ2_MMA=0 restores the captured FP32
-// fragments for operators who need the kernel bit-exact.
+// Narrows fragq2 fragment operands to half (FP32 dequant/accum/epilogue kept); ET_MLX_FP16_FRAGQ2_MMA=0 keeps the captured FP32 fragments.
 inline std::string half_fragment_mma_header(std::string header) {
-  // Only "0" turns the rewrite off; read per kernel creation, which is rare.
   const char* fp16_fragq2 = std::getenv("ET_MLX_FP16_FRAGQ2_MMA");
   if ((fp16_fragq2 != nullptr && std::strcmp(fp16_fragq2, "0") == 0) ||
       header.find("_helion_w4a8_fragq2_body") == std::string::npos ||
