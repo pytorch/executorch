@@ -549,7 +549,7 @@ class HelionLaunchContractTest(unittest.TestCase):
         self.assertIn("return max_propagate_nan(x, 0)", bound)
 
     def test_rejects_old_helion_version(self) -> None:
-        requirement = "Helion 1.6.4 or newer; found Helion 1.5.2"
+        requirement = "Helion 1.6.5 or newer; found Helion 1.5.2"
         with mock.patch.object(
             lower_helion.importlib.metadata,
             "version",
@@ -567,21 +567,19 @@ class HelionLaunchContractTest(unittest.TestCase):
                 lower_helion._helion_capture_modules.cache_clear()
 
     def test_helion_version_by_its_whole_version(self) -> None:
-        # The release is the oldest taken and the one tested, by the whole
-        # version: a development build or release candidate of 1.6.4 (Helion
-        # main before the release) is refused, a newer Helion warns, and so
-        # does a build of 1.6.4 with a local version.
+        # Only the published minimum is accepted without a warning.
         for version, outcome in (
-            ("1.6.4", None),
-            ("1.6.4.dev99+g02864129c", "refused"),
-            ("1.6.4.dev99", "refused"),
-            ("1.6.4rc1", "refused"),
+            ("1.6.5", None),
+            ("1.6.5.dev99+g02864129c", "refused"),
+            ("1.6.5.dev99", "refused"),
+            ("1.6.5rc1", "refused"),
+            ("1.6.4", "refused"),
             ("1.6.3", "refused"),
             ("1.5.2", "refused"),
             ("not a version", "refused"),
-            ("1.6.4+g0123abcde", "warns"),
-            ("1.6.5.dev3+g0123abcde", "warns"),
-            ("1.6.5", "warns"),
+            ("1.6.5+g0123abcde", "warns"),
+            ("1.6.6.dev3+g0123abcde", "warns"),
+            ("1.6.6", "warns"),
             ("1.7.0", "warns"),
         ):
             with self.subTest(version=version), mock.patch.object(
