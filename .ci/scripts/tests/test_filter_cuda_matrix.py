@@ -310,6 +310,7 @@ class TestPublishedSets(unittest.TestCase):
         }
         self.assertLessEqual(set(FILTER.SUPPORTED_CUDA_VERSIONS), supported)
 
+    @mock.patch.dict(os.environ, {"CMAKE_ARGS": ""})
     def test_supported_toolkits_select_the_matching_torch_index(self):
         base_url = "https://download.pytorch.org/whl/nightly"
         self.addCleanup(INSTALL_UTILS._get_cuda_version.cache_clear)

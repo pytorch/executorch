@@ -157,17 +157,8 @@ print(module_vars["TORCH_VERSION"])
 PY
 )
 
-#   NIGHTLY_VERSION=$(
-#   "$PYBIN" - <<'PY'
-# import runpy
-# module_vars = runpy.run_path("torch_pin.py")
-# print(module_vars["NIGHTLY_VERSION"])
-# PY
-# )
   echo "=== [$LABEL] Install torch==${TORCH_VERSION} ==="
-
-  # Install torch based on the pinned PyTorch version, preferring the PyTorch test index
-  "$PIPBIN" install torch=="${TORCH_VERSION}" --extra-index-url "https://download.pytorch.org/whl/test"
+  "$PIPBIN" install "torch==${TORCH_VERSION}+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
   "$PIPBIN" install wheel
 
   # Install torchao based on the pinned commit from third-party/ao submodule
@@ -176,7 +167,6 @@ PY
   "$PIPBIN" install . --no-build-isolation
   popd > /dev/null
 
-  # Install pinned dependencies first: the wheel may require unreleased torchao.
   "$PIPBIN" install "$WHEEL_FILE"
 
   # Install qualcomm backend dependencies  
