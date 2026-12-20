@@ -292,7 +292,8 @@ class RingBufferKVCache(nn.Module):
     ``max_write_len`` bounds the largest single ``update`` write and sets the
     buffer slack beyond the window (buffer_size = window_size + max_write_len -
     1). It defaults to the full context length, i.e. ``2 * window_size - 1``; pass the chunk size when doing
-    chunked prefill to shrink it further.
+    chunked prefill to shrink it further. On the tensor ``input_pos`` path, a
+    single ``update`` writing more than ``max_write_len`` tokens raises.
 
     Example:
         >>> cache = RingBufferKVCache(

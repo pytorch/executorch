@@ -37,6 +37,7 @@ class Llama2Model(EagerModelBase):
         lora_config = self.llm_config.base.lora_config
 
         self.use_kv_cache = self.llm_config.model.use_kv_cache
+        self.use_ring_kv_cache = self.llm_config.model.use_ring_kv_cache
         self.use_sdpa_with_kv_cache_op = self.llm_config.model.use_sdpa_with_kv_cache
         self.generate_full_logits = self.llm_config.debug.generate_full_logits
         self.enable_dynamic_shape = self.llm_config.model.enable_dynamic_shape
@@ -118,6 +119,7 @@ class Llama2Model(EagerModelBase):
             max_context_len=self.max_context_len,
             max_batch_size=1,
             use_kv_cache=self.use_kv_cache,
+            use_ring_kv_cache=self.use_ring_kv_cache,
             use_sdpa_with_kv_cache_op=self.use_sdpa_with_kv_cache_op,
             generate_full_logits=self.generate_full_logits,
             input_prune_map=input_prune_map,
