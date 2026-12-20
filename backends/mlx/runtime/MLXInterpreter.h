@@ -1392,10 +1392,27 @@ inline std::string half_fragment_mma_header(std::string header) {
       header, "simdgroup_float8x8 _frag_a", "simdgroup_half8x8 _frag_a");
   replace_all_text(
       header, "simdgroup_float8x8 _frag_b", "simdgroup_half8x8 _frag_b");
-  replace_all_text(
-      header, " = static_cast<float>(", " = static_cast<half>(");
-  replace_all_text(
-      header, " : static_cast<float>(0)", " : static_cast<half>(0)");
+  const std::string float_cast = "static_cast<float>";
+  const std::string half_cast = "static_cast<half>";
+  for (size_t line_start = 0; line_start < header.size();) {
+    size_t line_end = header.find('\n', line_start);
+    if (line_end == std::string::npos) {
+      line_end = header.size();
+    }
+    const size_t line_begin = header.find_first_not_of(" \t", line_start);
+    if (line_begin < line_end &&
+        (header.compare(line_begin, 7, "_frag_a") == 0 ||
+         header.compare(line_begin, 7, "_frag_b") == 0) &&
+        header.find(".thread_elements()[", line_begin) < line_end) {
+      for (size_t pos = line_begin;
+           (pos = header.find(float_cast, pos)) < line_end;) {
+        header.replace(pos, float_cast.size(), half_cast);
+        line_end -= float_cast.size() - half_cast.size();
+        pos += half_cast.size();
+      }
+    }
+    line_start = line_end + 1;
+  }
   return header;
 }
 
