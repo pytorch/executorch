@@ -1389,8 +1389,13 @@ inline void replace_all_text(
 // scale epilogue stay FP32, and the per-element dequantization itself (the
 // sc/off loads, the bias product, and the fma) also stays FP32. Only the
 // completed operand is narrowed, so each weight keeps FP32 dequantization and
-// carries at most one half rounding (relative 2^-11) into the MMA, whose
-// products then accumulate exactly in FP32.
+// carries one half rounding into the MMA - at most half an fp16 ulp at the
+// weight's magnitude, relative 2^-11 within fp16's normal range and absolute
+// 2^-25 in its subnormal range - whose products then accumulate exactly in
+// FP32. Exported models hold this contract on both ends:
+// custom_kernel_ops/packed_int4_linear.py's _validate_weight_range accepts
+// only weights whose peaks fit fp16 and whose nearest nonzero weight is zero
+// or at least the smallest subnormal, so no accepted weight narrows by more.
 //
 // The rounding is what the 2x fragment-MMA rate costs: a compensated second
 // MMA per fragment was measured slower than the original FP32 path, so it is

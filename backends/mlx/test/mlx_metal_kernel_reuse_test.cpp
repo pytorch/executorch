@@ -27,6 +27,36 @@
 #include <string>
 #include <vector>
 
+namespace {
+
+// Restores an environment variable on scope exit, so a test that flips a
+// switch cannot clobber the runner's own configuration or leak its setting
+// into the tests that follow. The destructor runs on early returns from
+// failed ASSERTs as well.
+class EnvRestore {
+ public:
+  explicit EnvRestore(std::string name) : name_(std::move(name)) {
+    if (const char* v = std::getenv(name_.c_str())) {
+      value_ = v;
+      had_value_ = true;
+    }
+  }
+  ~EnvRestore() {
+    if (had_value_) {
+      ::setenv(name_.c_str(), value_.c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  std::string name_;
+  std::string value_;
+  bool had_value_ = false;
+};
+
+} // namespace
+
 using namespace ::executorch::backends::mlx;
 
 namespace {
@@ -211,7 +241,9 @@ TEST(MLXMetalKernelReuse, KeyCoversEveryKernelField) {
 
 TEST(MLXMetalKernelReuse, HalfFragmentMmaHeader) {
   // The test controls the switch explicitly so the runner's environment
-  // cannot flip it between the rewritten and the as-captured expectations.
+  // cannot flip it between the rewritten and the as-captured expectations,
+  // and restores whatever the runner set once it is done.
+  EnvRestore env("ET_MLX_FP16_FRAGQ2_MMA");
   ASSERT_EQ(::setenv("ET_MLX_FP16_FRAGQ2_MMA", "1", 1), 0);
   const std::string header =
       "inline void _helion_w4a8_fragq2_body() {\n"
@@ -263,7 +295,6 @@ TEST(MLXMetalKernelReuse, HalfFragmentMmaHeader) {
   // ET_MLX_FP16_FRAGQ2_MMA=0 keeps the header exactly as captured.
   ASSERT_EQ(::setenv("ET_MLX_FP16_FRAGQ2_MMA", "0", 1), 0);
   EXPECT_EQ(ops::half_fragment_mma_header(header), header);
-  ASSERT_EQ(::unsetenv("ET_MLX_FP16_FRAGQ2_MMA"), 0);
 }
 
 TEST(MLXMetalKernelReuse, HalfFragmentMmaZeroGroup) {
@@ -405,9 +436,9 @@ TEST(MLXMetalKernelReuse, HalfFragmentMmaRandomWeightsWithinRoundingBound) {
       ::mlx::core::array(xq_flat.data(), {5, 64}), ::mlx::core::float16);
   const auto s = ::mlx::core::array(s_flat.data(), {5});
   const auto out = run_fragq2(w16, sc16, off16, xq16, s);
-  // FP32 reference and the L1 scale of the products per row.
+  // FP32 reference and the L1 scale of the products per output element.
   std::vector<double> reference(kFragq2Rows * kFragq2Cols, 0.0);
-  std::vector<double> product_scale(kFragq2Rows, 0.0);
+  std::vector<double> product_scale(kFragq2Rows * kFragq2Cols, 0.0);
   // fp16 -> fp32 is exact, so the host sees the same scales the kernel loads.
   auto sc32 = ::mlx::core::astype(sc16, ::mlx::core::float32);
   ::mlx::core::eval(sc32);
@@ -419,7 +450,8 @@ TEST(MLXMetalKernelReuse, HalfFragmentMmaRandomWeightsWithinRoundingBound) {
         const int q = (words[n * 16 + k / 4] >> (4 * (k % 4))) & 0xF;
         const double deq = (q - 8.0) * sc_host[(k / 32) * 8 + n];
         acc += xq_flat[m * 64 + k] * deq;
-        product_scale[m] += std::fabs(xq_flat[m * 64 + k] * deq);
+        product_scale[m * kFragq2Cols + n] +=
+            std::fabs(xq_flat[m * 64 + k] * deq);
       }
       reference[m * kFragq2Cols + n] = acc * s_flat[m];
     }
@@ -431,10 +463,50 @@ TEST(MLXMetalKernelReuse, HalfFragmentMmaRandomWeightsWithinRoundingBound) {
     for (size_t n = 0; n < kFragq2Cols; ++n) {
       const double drift = std::fabs(
           out[m * kFragq2Cols + n] - reference[m * kFragq2Cols + n]);
-      // 2^-8 of the product L1 scale covers the 2^-11 per-weight rounding
-      // with margin, plus the kernel's own bfloat16 output rounding.
-      EXPECT_LE(drift, std::pow(2.0, -8) * product_scale[m]);
+      // 2^-8 of this element's product L1 after the row scale covers the
+      // 2^-11 per-weight rounding with margin, plus the kernel's own
+      // bfloat16 output rounding.
+      EXPECT_LE(
+          drift,
+          std::pow(2.0, -8) *
+              (product_scale[m * kFragq2Cols + n] * std::fabs(s_flat[m])));
     }
+  }
+#endif
+}
+
+// Fractional zero-points can dequantize an accepted code into fp16's
+// subnormal range, where a narrowed weight keeps only the absolute 2^-25
+// half-ulp of the subnormal grid instead of the 2^-11 relative bound of the
+// normal range. With q=8, off=-7.99609375, and sc=3*2^-17 every term
+// dequantizes to 3*2^-25, which half stores as 2*2^-24; 64 identical terms
+// with xq=1 and row scale 1 then move the BF16 output from 5.7e-6 to 7.6e-6,
+// the 33% relative drift the rewrite's contract predicts for this range (an
+// exporter rejects these coefficients - packed_int4_linear.py requires the
+// nearest nonzero weight to be zero or at least 2^-24 - but the runtime
+// itself has no validator, so the behavior is pinned here).
+TEST(MLXMetalKernelReuse, HalfFragmentMmaSubnormalWeightRounding) {
+#ifndef ET_MLX_ALLOW_CUSTOM_KERNEL_EXECUTION
+  GTEST_SKIP() << "custom kernel execution is disabled";
+#else
+  std::vector<int16_t> words(8 * 16, static_cast<int16_t>(0x8888));
+  const auto w16 = ::mlx::core::array(words.data(), {8, 16});
+  const auto sc = ::mlx::core::full(
+      {2, 8}, 3.0 * std::pow(2.0, -17), ::mlx::core::float16);
+  const auto off = ::mlx::core::full({2, 8}, -7.99609375, ::mlx::core::float16);
+  const auto xq = ::mlx::core::full({5, 64}, 1.0f, ::mlx::core::float16);
+  const auto s = ::mlx::core::full({5}, 1.0f, ::mlx::core::float32);
+  const auto out = run_fragq2(w16, sc, off, xq, s);
+  // FP32 reference per term: 3*2^-25, so 64 terms sum to 5.7220458984375e-6.
+  const double reference = 64.0 * 3.0 * std::pow(2.0, -25);
+  // Each narrowed term may round within half a subnormal ulp, plus the
+  // kernel's own bfloat16 output rounding on both sides of the comparison.
+  const double bound = 64.0 * std::pow(2.0, -25) + std::pow(2.0, -24);
+  ASSERT_EQ(
+      out.size(),
+      static_cast<size_t>(kFragq2Rows) * static_cast<size_t>(kFragq2Cols));
+  for (float value : out) {
+    EXPECT_LE(std::fabs(value - reference), bound);
   }
 #endif
 }
