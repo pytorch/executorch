@@ -54,7 +54,11 @@ android {
             // directly into this AAR to keep it self-contained.
             java.srcDirs += ['../../java/src/main/java']
         }
+        test {
+            java.srcDirs += ['src/sharedTest/java']
+        }
         androidTest {
+            java.srcDirs += ['src/sharedTest/java']
             resources.srcDirs += ['src/androidTest/resources']
         }
     }
