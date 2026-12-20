@@ -21,20 +21,20 @@ class AndroidRuntimeJni : public facebook::jni::JavaClass<AndroidRuntimeJni> {
       "Lorg/pytorch/executorch/ExecuTorchRuntime;";
 
   static void registerNatives() {
-#ifdef __ANDROID__
-    javaClassStatic()->registerNatives({
-        makeNativeMethod(
-            "getRegisteredOps", AndroidRuntimeJni::getRegisteredOps),
-        makeNativeMethod(
-            "getRegisteredBackends", AndroidRuntimeJni::getRegisteredBackends),
-    });
-#else
+#ifdef EXECUTORCH_JVM_DESKTOP
     javaClassStatic()->registerNatives({
         makeNativeMethod(
             "getRegisteredOpsNative", AndroidRuntimeJni::getRegisteredOps),
         makeNativeMethod(
             "getRegisteredBackendsNative",
             AndroidRuntimeJni::getRegisteredBackends),
+    });
+#else
+    javaClassStatic()->registerNatives({
+        makeNativeMethod(
+            "getRegisteredOps", AndroidRuntimeJni::getRegisteredOps),
+        makeNativeMethod(
+            "getRegisteredBackends", AndroidRuntimeJni::getRegisteredBackends),
     });
 #endif
   }

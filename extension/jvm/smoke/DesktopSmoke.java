@@ -18,7 +18,8 @@ import org.pytorch.executorch.Tensor;
  * ModuleAdd.pte using only the built jars, and checks the output.
  *
  * <p>Usage: java -cp &lt;executorch-jar:natives-jar:runtime-jars&gt; DesktopSmoke
- * /path/to/ModuleAdd.pte
+ * /path/to/ModuleAdd.pte. Use the single argument --read-log to test readLogBufferStatic as the
+ * first ExecuTorch call in a fresh JVM.
  *
  * <p>Mirrors testAdd in extension/android's ModuleE2ETest.
  */
@@ -34,8 +35,16 @@ public final class DesktopSmoke {
   }
 
   private static void run(String[] args) throws Exception {
+    if (args.length == 1 && args[0].equals("--read-log")) {
+      String[] entries = Module.readLogBufferStatic();
+      if (entries == null) {
+        throw new AssertionError("readLogBufferStatic returned null");
+      }
+      System.out.println("SMOKE OK: direct readLogBufferStatic first use; entries=" + entries.length);
+      return;
+    }
     if (args.length != 1) {
-      System.err.println("usage: DesktopSmoke <path-to-ModuleAdd.pte>");
+      System.err.println("usage: DesktopSmoke <path-to-ModuleAdd.pte> | --read-log");
       System.exit(2);
     }
 

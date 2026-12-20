@@ -71,6 +71,8 @@ internal class DesktopNativeLoaderFacade(
     try {
       // A false result means an earlier call already loaded fbjni.
       nativeLoaderLoad()
+    } catch (e: NativeLibraryLoadException) {
+      throw e
     } catch (e: UnsatisfiedLinkError) {
       throw existingLoaderConflict(e)
     }
@@ -119,14 +121,15 @@ internal fun initializeFbjniDestructorThread() {
 
 /** Desktop native loading used by the shared core sources. */
 internal object NativeLoaderFacade {
-  private val facade =
-      DesktopNativeLoaderFacade(
-          loader = DesktopNativeLoader.get(),
-          isNativeLoaderInitialized = { NativeLoader.isInitialized() },
-          initializeNativeLoader = { NativeLoader.init(it) },
-          nativeLoaderLoad = { NativeLoader.loadLibrary("fbjni") },
-          initializeDestructorThread = ::initializeFbjniDestructorThread,
-      )
+  private val facade by lazy {
+    DesktopNativeLoaderFacade(
+        loader = DesktopNativeLoader.get(),
+        isNativeLoaderInitialized = { NativeLoader.isInitialized() },
+        initializeNativeLoader = { NativeLoader.init(it) },
+        nativeLoaderLoad = { NativeLoader.loadLibrary("fbjni") },
+        initializeDestructorThread = ::initializeFbjniDestructorThread,
+    )
+  }
 
   @JvmStatic fun loadExecuTorch() = facade.loadExecuTorch()
 }

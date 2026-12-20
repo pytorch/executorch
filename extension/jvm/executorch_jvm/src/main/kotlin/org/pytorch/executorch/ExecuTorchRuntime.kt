@@ -11,6 +11,8 @@ package org.pytorch.executorch
 import com.facebook.jni.annotations.DoNotStrip
 import java.io.File
 
+// The Android variant lives in extension/java/src/main/java.
+// Keep shared validation changes in sync with that file.
 /** Class for entire ExecuTorch Runtime related functions. */
 class ExecuTorchRuntime private constructor() {
 

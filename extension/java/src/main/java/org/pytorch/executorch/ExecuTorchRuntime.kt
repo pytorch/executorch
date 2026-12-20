@@ -11,6 +11,8 @@ package org.pytorch.executorch
 import com.facebook.jni.annotations.DoNotStrip
 import java.io.File
 
+// The desktop variant lives in extension/jvm/executorch_jvm/src/main/kotlin.
+// Keep shared validation changes in sync with that file.
 /** Class for entire ExecuTorch Runtime related functions. */
 class ExecuTorchRuntime private constructor() {
 

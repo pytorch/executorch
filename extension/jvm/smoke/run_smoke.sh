@@ -62,17 +62,21 @@ NATIVE_JAR="${BUILD_DIR}/executorch-jvm-natives-smoke.jar"
 CP="${JVM_JAR}:${NATIVE_JAR}:$(cat "${RUNTIME_CP_FILE}")"
 OUT="${BUILD_DIR}/smoke-classes"
 LOG="${BUILD_DIR}/smoke-output.log"
+READ_LOG_LOG="${BUILD_DIR}/smoke-read-log-output.log"
 mkdir -p "${OUT}"
 "${JAVAC}" --release 17 -cp "${CP}" -d "${OUT}" "${SCRIPT_DIR}/DesktopSmoke.java"
 
 run_java_with_timeout() {
-  (cd "${OUT}" && exec env "$@" "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${PTE}") >"${LOG}" 2>&1 &
+  local log="$1"
+  local smoke_arg="$2"
+  shift 2
+  (cd "${OUT}" && exec env "$@" "${JAVA}" -cp "${OUT}:${CP}" DesktopSmoke "${smoke_arg}") >"${log}" 2>&1 &
   local java_pid=$!
   (
     sleep "${SMOKE_TIMEOUT_SECONDS}"
-    echo "ERROR: desktop smoke exceeded ${SMOKE_TIMEOUT_SECONDS} seconds" >>"${LOG}"
+    echo "ERROR: desktop smoke exceeded ${SMOKE_TIMEOUT_SECONDS} seconds" >>"${log}"
     kill -TERM "${java_pid}" 2>/dev/null || true
-  ) &
+  ) >/dev/null 2>&1 &
   local watchdog_pid=$!
   set +e
   wait "${java_pid}"
@@ -81,18 +85,20 @@ run_java_with_timeout() {
   kill "${watchdog_pid}" 2>/dev/null || true
   wait "${watchdog_pid}" 2>/dev/null || true
   if [ "${status}" -ne 0 ]; then
-    cat "${LOG}"
+    cat "${log}"
     exit "${status}"
   fi
 }
 
 case "$(uname -s)" in
   Darwin)
-    run_java_with_timeout DYLD_PRINT_LIBRARIES=1
+    run_java_with_timeout "${LOG}" "${PTE}" DYLD_PRINT_LIBRARIES=1
+    run_java_with_timeout "${READ_LOG_LOG}" --read-log DYLD_PRINT_LIBRARIES=1
     LIBRARIES=(libfbjni.dylib libexecutorch.dylib)
     ;;
   Linux)
-    run_java_with_timeout LD_DEBUG=files
+    run_java_with_timeout "${LOG}" "${PTE}" LD_DEBUG=files
+    run_java_with_timeout "${READ_LOG_LOG}" --read-log LD_DEBUG=files
     LIBRARIES=(libfbjni.so libexecutorch.so)
     ;;
   *)
@@ -115,5 +121,6 @@ if grep -F "${BUILD_DIR}" "${LOG}" | grep -E 'lib(fbjni|executorch)\.(dylib|so)'
 fi
 
 grep '^SMOKE OK:' "${LOG}"
+grep '^SMOKE OK:' "${READ_LOG_LOG}"
 echo "Native load proof:"
 grep -E 'executorch-jvm-[0-9]+-[^/]*/lib(fbjni|executorch)\.(dylib|so)' "${LOG}"

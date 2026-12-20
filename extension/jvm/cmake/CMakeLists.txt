@@ -56,14 +56,20 @@ add_library(
   ${EXECUTORCH_ROOT}/extension/android/jni/jni_layer_runtime.cpp
   ${EXECUTORCH_ROOT}/extension/android/jni/jni_helper.cpp
 )
+target_compile_definitions(executorch_jni PRIVATE EXECUTORCH_JVM_DESKTOP)
 
-# The shared sources load "executorch" (see ExecuTorchRuntime.kt / Module.kt),
-# so the desktop library keeps the same base name as the Android one. Do not
-# embed absolute build-tree RPATHs. Packaging checks the install RPATH
-# statically, and the packaged smoke test verifies loading from staged
-# artifacts.
+# The platform facades load "executorch" (see NativeLoaderFacade.kt), so the
+# desktop library keeps the same base name as the Android one. Do not embed
+# absolute build-tree RPATHs. Packaging checks the install RPATH statically, and
+# the packaged smoke test verifies loading from staged artifacts.
 set_target_properties(
-  executorch_jni PROPERTIES OUTPUT_NAME executorch BUILD_WITH_INSTALL_RPATH ON
+  executorch_jni
+  PROPERTIES OUTPUT_NAME executorch
+             BUILD_WITH_INSTALL_RPATH ON
+             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+)
+set_target_properties(
+  fbjni PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
 )
 if(APPLE)
   set_target_properties(executorch_jni PROPERTIES INSTALL_RPATH "@loader_path")

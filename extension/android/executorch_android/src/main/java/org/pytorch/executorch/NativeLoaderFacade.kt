@@ -16,7 +16,11 @@ internal object NativeLoaderFacade {
   @JvmStatic
   fun loadExecuTorch() {
     if (!NativeLoader.isInitialized()) {
-      NativeLoader.init(SystemDelegate())
+      try {
+        NativeLoader.init(SystemDelegate())
+      } catch (e: IllegalStateException) {
+        if (!NativeLoader.isInitialized()) throw e
+      }
     }
     NativeLoader.loadLibrary("executorch")
   }

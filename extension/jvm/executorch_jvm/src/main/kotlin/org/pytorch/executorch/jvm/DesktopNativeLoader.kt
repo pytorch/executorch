@@ -78,8 +78,9 @@ internal constructor(
               readResource(resourcePath)
                   ?: throw NativeLibraryLoadException(
                       "Native library '$libName' for platform '$classifier' is not on the" +
-                          " classpath ($resourcePath). Add executorch-jvm-native-$classifier" +
-                          " to your dependencies."
+                          " classpath ($resourcePath). Run" +
+                          " extension/jvm/scripts/package_desktop_natives.sh and add the" +
+                          " staged natives for $classifier to the classpath."
                   )
           val expectedSha256 =
               readResource("$resourcePath.sha256")
@@ -90,9 +91,9 @@ internal constructor(
                   ?.takeIf { it.isNotEmpty() }
                   ?: throw NativeLibraryLoadException(
                       "Checksum manifest for '$libName' is missing or empty" +
-                          " ($resourcePath.sha256). The native artifact" +
-                          " executorch-jvm-native-$classifier is incomplete or was repackaged;" +
-                          " refusing to load an unverified library."
+                          " ($resourcePath.sha256). Repackage the native libraries with" +
+                          " extension/jvm/scripts/package_desktop_natives.sh; refusing to load" +
+                          " because the checksum is unavailable."
                   )
 
           val tmp = Files.createTempFile(extractionRoot, "$fileName.", ".tmp")
@@ -107,9 +108,8 @@ internal constructor(
             ) {
               throw NativeLibraryLoadException(
                   "Checksum mismatch for '$libName' ($resourcePath): expected" +
-                      " sha256=$expectedSha256 but extracted sha256=$actualSha256. The native" +
-                      " artifact executorch-jvm-native-$classifier may be corrupted; refusing" +
-                      " to load."
+                      " sha256=$expectedSha256 but extracted sha256=$actualSha256. The packaged" +
+                      " library may be corrupted; refusing to load."
               )
             }
             Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE)
@@ -167,7 +167,7 @@ internal constructor(
               throw NativeLibraryLoadException(
                   "Unsupported operating system '$osName'. This build supports classifiers" +
                       " linux-x86_64, linux-aarch64, macos-x86_64, and macos-aarch64." +
-                      " Add the executorch-jvm-native artifact matching the host platform."
+                      " Build and package the natives on a supported host."
               )
         }
     val arch =
@@ -180,8 +180,8 @@ internal constructor(
           else ->
               throw NativeLibraryLoadException(
                   "Unsupported CPU architecture '$osArch' for platform '$osPart'." +
-                      " Supported architectures: x86_64, aarch64. Add the" +
-                      " executorch-jvm-native artifact matching the host architecture."
+                      " Supported architectures: x86_64, aarch64. Build and package the natives" +
+                      " on a supported host architecture."
               )
         }
     return "$osPart-$arch"

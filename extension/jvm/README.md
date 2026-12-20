@@ -9,8 +9,10 @@ for their host platform.
 The initial desktop native build supports portable-kernel inference through
 `Module` on macOS and Linux. LLM, training, and ASR sources are excluded until
 their native JNI registrations are included in the desktop build.
-`Module.readLogBuffer` returns an empty array on desktop because the in-memory
-log buffer is Android-only.
+`Module.readLogBuffer` and `Module.readLogBufferStatic` return empty arrays on
+desktop because the in-memory log buffer is Android-only. `Module.etdump()`
+currently writes to the Android path `/data/local/tmp/result.etdump` and is not
+supported on desktop.
 
 ## Native loading
 
@@ -32,6 +34,11 @@ On the supported POSIX platforms, each file is unlinked immediately after
 `System.load` returns, with `deleteOnExit` as a fallback. The loader never
 sweeps or recursively deletes shared temporary directories. Set
 `executorch.jvm.extractionRoot` to override the parent of that directory.
+
+Use one ExecuTorch classloader per JVM. Native libraries are process-global, so
+additional classloaders do not create independent native stacks. If an
+application-owned `NativeLoader` supplies fbjni, it must provide fbjni 0.7.0 to
+match this module.
 
 When ExecuTorch initializes `NativeLoader`, its delegate loads packaged
 ExecuTorch libraries from the native artifact and falls back to

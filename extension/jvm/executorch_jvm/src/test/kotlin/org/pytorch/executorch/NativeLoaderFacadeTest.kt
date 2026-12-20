@@ -15,6 +15,7 @@ import java.security.MessageDigest
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import org.junit.After
 import org.junit.Before
@@ -169,6 +170,21 @@ class NativeLoaderFacadeTest {
     assertTrue(error.message!!.contains("initialized before ExecuTorch"))
     assertTrue(error.message!!.contains("DesktopNativeLoader.loadLibrary"))
     assertTrue(loadedPaths.isEmpty())
+  }
+
+  @Test
+  fun `existing NativeLoader preserves packaged loader failures`() {
+    val failure = NativeLibraryLoadException("checksum mismatch")
+    val facade =
+        facade(
+            loader = fakeLoader(),
+            initialized = { true },
+            initialize = {},
+            nativeLoad = { throw failure },
+        )
+
+    val error = assertFailsWith<NativeLibraryLoadException> { facade.loadExecuTorch() }
+    assertSame(failure, error)
   }
 
   @Test
