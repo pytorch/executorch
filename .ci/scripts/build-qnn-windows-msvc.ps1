@@ -54,7 +54,11 @@ if ($env:QNN_SDK_ROOT -and (Test-Path -Path $env:QNN_SDK_ROOT)) {
     $ProgressPreference = "SilentlyContinue"
     Invoke-WebRequest -Uri $qnnZipUrl -OutFile $qnnZip
     Write-Host "Extracting QNN SDK ..."
-    Expand-Archive -Path $qnnZip -DestinationPath $qnnInstallDir -Force
+    # Windows PowerShell's ZIP reader rejects the current SDK archive.
+    python -m zipfile -e $qnnZip $qnnInstallDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to extract QNN SDK archive: $qnnZip"
+    }
     Remove-Item -Path $qnnZip -Force
 
     $env:QNN_SDK_ROOT = Join-Path $qnnInstallDir "qairt\$qnnVersion"
