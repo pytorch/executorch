@@ -176,6 +176,7 @@ set(all_test_sources
     "op_atan_test.cpp"
     "op_atan2_test.cpp"
     "op_atanh_test.cpp"
+    "op_adaptive_avg_pool1d_test.cpp"
     "op_avg_pool1d_test.cpp"
     "op_avg_pool2d_test.cpp"
     "op_avg_pool3d_test.cpp"
