@@ -7,8 +7,6 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include <cmath>
-
 #include <executorch/kernels/portable/cpu/util/kernel_ops_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
@@ -22,16 +20,17 @@ using IntArrayRef = executorch::aten::ArrayRef<int64_t>;
 
 namespace {
 
+// Integer arithmetic throughout, as ATen does it. In float, a size past
+// 2^24 rounds far enough to push a window past the end of the input. The
+// products fit int64 because both sizes fit SizesType.
 inline int64_t
 adaptive_start_index(int64_t out_idx, int64_t out_size, int64_t in_size) {
-  return static_cast<int64_t>(
-      std::floor(static_cast<float>(out_idx * in_size) / out_size));
+  return out_idx * in_size / out_size;
 }
 
 inline int64_t
 adaptive_end_index(int64_t out_idx, int64_t out_size, int64_t in_size) {
-  return static_cast<int64_t>(
-      std::ceil(static_cast<float>((out_idx + 1) * in_size) / out_size));
+  return ((out_idx + 1) * in_size + out_size - 1) / out_size;
 }
 
 } // namespace
