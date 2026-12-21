@@ -11,6 +11,10 @@ import unittest
 
 import torch
 from executorch import exir
+from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import XNNPACKQuantizer
+from executorch.backends.xnnpack.quantizer.xnnpack_quantizer_utils import (
+    QuantizationConfig,
+)
 from executorch.exir import EdgeCompileConfig, to_edge
 from executorch.exir.passes.constant_prop_pass import constant_prop_pass
 from executorch.exir.passes.quant_fusion_pass import (
@@ -20,26 +24,44 @@ from executorch.exir.passes.quant_fusion_pass import (
 )
 from executorch.exir.tests.common import register_additional_test_aten_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
-from torch.ao.quantization import (  # @manual
-    float_qparams_weight_only_qconfig,
-    get_default_qconfig_mapping,
-)
-from torch.ao.quantization.backend_config.executorch import (
-    get_executorch_backend_config,
-)
-
-from torch.ao.quantization.qconfig_mapping import QConfigMapping
-from torch.ao.quantization.quantize_fx import (
-    _convert_to_reference_decomposed_fx,
-    prepare_fx,
-)
 from torch.export import export
 from torch.nn import functional as F
 
 from torch.testing import FileCheck
 from torchao.quantization.granularity import PerAxis, PerGroup
+from torchao.quantization.pt2e import MinMaxObserver
+from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
+from torchao.quantization.pt2e.quantizer import QuantizationSpec, Quantizer
+from torchao.quantization.pt2e.quantizer.embedding_quantizer import EmbeddingQuantizer
 from torchao.quantization.quant_api import IntxWeightOnlyConfig, MappingType, quantize_
 from torchao.quantization.utils import compute_error
+
+
+def _quantize(
+    m: torch.nn.Module,
+    example_inputs: tuple[torch.Tensor, ...],
+    quantizer: Quantizer,
+    fold_quantize: bool = True,
+) -> torch.fx.GraphModule:
+    m = export(m, example_inputs, strict=True).module()
+    m = prepare_pt2e(m, quantizer)  # pyre-fixme[6]
+    m(*example_inputs)
+    return convert_pt2e(m, fold_quantize=fold_quantize)
+
+
+def _uint8_per_tensor_quantizer() -> XNNPACKQuantizer:
+    # The quantized op fusion patterns match uint8 activations.
+    act = QuantizationSpec(
+        dtype=torch.uint8,
+        quant_min=0,
+        quant_max=255,
+        qscheme=torch.per_tensor_affine,
+        is_dynamic=False,
+        observer_or_fake_quant_ctr=MinMaxObserver,
+    )
+    return XNNPACKQuantizer().set_global(
+        QuantizationConfig(act, act, weight=None, bias=None, is_qat=False)
+    )
 
 
 class TestQuantFusionPass(unittest.TestCase):
@@ -56,16 +78,7 @@ class TestQuantFusionPass(unittest.TestCase):
                 return x + y
 
         example_inputs = (torch.randn(1, 5), torch.randn(1, 5))
-        m = M().eval()
-        # TODO: define qconfig_mapping specifically for executorch
-        qconfig_mapping = get_default_qconfig_mapping("qnnpack")
-        m = prepare_fx(
-            m,
-            qconfig_mapping,
-            example_inputs,
-            backend_config=get_executorch_backend_config(),
-        )
-        m = _convert_to_reference_decomposed_fx(m)
+        m = _quantize(M().eval(), example_inputs, _uint8_per_tensor_quantizer())
         config = EdgeCompileConfig(_check_ir_validity=False)
         m = to_edge(export(m, example_inputs, strict=True), compile_config=config)
         # QuantFusionPass should be part of to_executorch() config, separating it out so that we can check the graph.
@@ -94,24 +107,15 @@ class TestQuantFusionPass(unittest.TestCase):
                 return x
 
         example_inputs = (torch.randn(3, 5), torch.randn(3, 5))
-        m = M().eval()
-        # TODO: define qconfig_mapping specifically for executorch
-        qconfig_mapping = get_default_qconfig_mapping("qnnpack")
-        m = prepare_fx(
-            m,
-            qconfig_mapping,
-            example_inputs,
-            backend_config=get_executorch_backend_config(),
-        )
-        m(*example_inputs)
-        m = _convert_to_reference_decomposed_fx(m)
+        m = _quantize(M().eval(), example_inputs, _uint8_per_tensor_quantizer())
         config = EdgeCompileConfig(_check_ir_validity=False)
         m = to_edge(export(m, example_inputs, strict=True), compile_config=config)
         # QuantFusionPass should be part of to_executorch() config, separating it out so that we can check the graph.
         m = m.transform([QuantFusionPass(_fix_node_meta_val=True)])
-        # check that we are using functional variant of q/dq/add/reshape
-        # make sure we only have two quant and one dequant since the q/dq around reshape
-        # should be fused
+        # check that the q/dq around add is fused into the functional quantized add
+        # (only the two input quants come before it), followed by view_copy and a
+        # single dequant after it. The reshape keeps its own dq/q: QuantFusionPass
+        # has no view_copy pattern.
         FileCheck().check_count(
             "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default",
             2,
@@ -150,16 +154,7 @@ class TestQuantFusionPass(unittest.TestCase):
                 return x
 
         example_inputs = (torch.randn(3, 5), torch.randn(3, 5))
-        m = M().eval()
-        # TODO: define qconfig_mapping specifically for executorch
-        qconfig_mapping = get_default_qconfig_mapping("qnnpack")
-        m = prepare_fx(
-            m,
-            qconfig_mapping,
-            example_inputs,
-            backend_config=get_executorch_backend_config(),
-        )
-        m = _convert_to_reference_decomposed_fx(m)
+        m = _quantize(M().eval(), example_inputs, _uint8_per_tensor_quantizer())
         config = EdgeCompileConfig(_check_ir_validity=False)
         m = to_edge(export(m, example_inputs, strict=True), compile_config=config)
         # QuantFusionPass should be part of to_executorch() config, separating it out so that we can check the graph.
@@ -196,17 +191,7 @@ class TestQuantFusionPass(unittest.TestCase):
                 return x
 
         example_inputs = (torch.randn(3, 5), torch.randn(3, 5))
-        m = M().eval()
-        # TODO: define qconfig_mapping specifically for executorch
-        qconfig_mapping = get_default_qconfig_mapping("qnnpack")
-        m = prepare_fx(
-            m,
-            qconfig_mapping,
-            example_inputs,
-            backend_config=get_executorch_backend_config(),
-        )
-        m(*example_inputs)
-        m = _convert_to_reference_decomposed_fx(m)
+        m = _quantize(M().eval(), example_inputs, _uint8_per_tensor_quantizer())
         config = EdgeCompileConfig(_check_ir_validity=False)
         m = to_edge(export(m, example_inputs, strict=True), compile_config=config)
         # QuantFusionPass should be part of to_executorch() config, separating it out so that we can check the graph.
@@ -247,83 +232,70 @@ class TestQuantFusionPass(unittest.TestCase):
             def forward(self, indices):
                 return self.emb(indices)
 
-        for qconfig in [float_qparams_weight_only_qconfig]:
-            m = M().eval()
-            indices = torch.tensor(
-                [
-                    9,
-                    6,
-                    5,
-                    7,
-                    8,
-                    8,
-                    9,
-                    2,
-                    8,
-                    6,
-                    6,
-                    9,
-                    1,
-                    6,
-                    8,
-                    8,
-                    3,
-                    2,
-                    3,
-                    6,
-                    3,
-                    6,
-                    5,
-                    7,
-                    0,
-                    8,
-                    4,
-                    6,
-                    5,
-                    8,
-                    2,
-                    3,
-                ]
-            )
-            example_inputs = (indices,)
-            # TODO: define qconfig_mapping specifically for executorch
-            qconfig_mapping = get_default_qconfig_mapping("qnnpack")
-            qconfig_mapping = qconfig_mapping.set_object_type(
-                torch.nn.Embedding, qconfig
-            )
-            m = prepare_fx(
-                m,
-                qconfig_mapping,
-                example_inputs,
-                backend_config=get_executorch_backend_config(),
-            )
-            m(*example_inputs)
-            m = _convert_to_reference_decomposed_fx(m)
-            compile_config = EdgeCompileConfig(
-                _check_ir_validity=False,
-            )
-            m = to_edge(
-                export(m, example_inputs, strict=True), compile_config=compile_config
-            )
-            # QuantFusionPass should be part of to_executorch() config, separating it out so that we can check the graph.
-            m = m.transform([QuantFusionPass(_fix_node_meta_val=True)])
-            # check that we are using functional variant of q/dq/cat
-            FileCheck().check(
-                "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_channel_default",
-            ).check(
-                "executorch_exir_dialects_edge__ops_quantized_decomposed_embedding_byte_default"
-            ).run(
-                m.exported_program().graph_module.code
-            )
+        m = M().eval()
+        indices = torch.tensor(
+            [
+                9,
+                6,
+                5,
+                7,
+                8,
+                8,
+                9,
+                2,
+                8,
+                6,
+                6,
+                9,
+                1,
+                6,
+                8,
+                8,
+                3,
+                2,
+                3,
+                6,
+                3,
+                6,
+                5,
+                7,
+                0,
+                8,
+                4,
+                6,
+                5,
+                8,
+                2,
+                3,
+            ]
+        )
+        example_inputs = (indices,)
+        m = _quantize(m, example_inputs, EmbeddingQuantizer(), fold_quantize=False)
+        compile_config = EdgeCompileConfig(
+            _check_ir_validity=False,
+        )
+        m = to_edge(
+            export(m, example_inputs, strict=True), compile_config=compile_config
+        )
+        # QuantFusionPass should be part of to_executorch() config, separating it out so that we can check the graph.
+        m = m.transform([QuantFusionPass(_fix_node_meta_val=True)])
+        # check that we are using functional variant of q/dq/cat
+        FileCheck().check(
+            "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_channel_default",
+        ).check(
+            "executorch_exir_dialects_edge__ops_quantized_decomposed_embedding_byte_default"
+        ).run(
+            m.exported_program().graph_module.code
+        )
 
-            # TODO: enable after the out variants of quantize_per_channel is supported
-            # m = m.to_executorch()
-            # FileCheck().check(
-            #     "executorch_exir_dialects_edge__ops_quantized_decomposed.quantize_per_channel.out",
-            # ).check("executorch_exir_dialects_edge__ops_quantized_decomposed.embedding_byte.out"
-            # ).run(
-            #     m.dump_graph_module().code
-            # )
+        # TODO: enable after the out variants of quantize_per_channel is supported
+        # m = m.to_executorch()
+        # FileCheck().check(
+        #     "executorch_exir_dialects_edge__ops_quantized_decomposed.quantize_per_channel.out",
+        # ).check("executorch_exir_dialects_edge__ops_quantized_decomposed.embedding_byte.out"
+        # ).run(
+        #     m.dump_graph_module().code
+        # )
 
     def test_embedding_byte_functional(self) -> None:
         class M(torch.nn.Module):
@@ -334,53 +306,39 @@ class TestQuantFusionPass(unittest.TestCase):
             def forward(self, indices):
                 return F.embedding(indices, self.weight)
 
-        for qconfig in [float_qparams_weight_only_qconfig]:
-            m = M().eval()
-            indices = torch.tensor(
-                [
-                    0,
-                ]
-            )
-            example_inputs = (indices,)
+        m = M().eval()
+        indices = torch.tensor(
+            [
+                0,
+            ]
+        )
+        example_inputs = (indices,)
+        m = _quantize(m, example_inputs, EmbeddingQuantizer(), fold_quantize=False)
+        compile_config = EdgeCompileConfig(
+            _check_ir_validity=False,
+        )
+        m = to_edge(
+            export(m, example_inputs, strict=True), compile_config=compile_config
+        )
+        # QuantFusionPass should be part of to_executorch() config, separating it out so that we can check the graph.
+        m = m.transform([QuantFusionPass(_fix_node_meta_val=True)])
+        # check that we are using functional variant of q/dq/cat
+        FileCheck().check(
+            "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_channel_default",
+        ).check(
+            "executorch_exir_dialects_edge__ops_quantized_decomposed_embedding_byte_default"
+        ).run(
+            m.exported_program().graph_module.code
+        )
 
-            qconfig_mapping = QConfigMapping().set_object_type(
-                F.embedding,
-                qconfig,
-            )
-
-            m = prepare_fx(
-                m,
-                qconfig_mapping,
-                example_inputs,
-                backend_config=get_executorch_backend_config(),
-            )
-            m(*example_inputs)
-            m = _convert_to_reference_decomposed_fx(m)
-            compile_config = EdgeCompileConfig(
-                _check_ir_validity=False,
-            )
-            m = to_edge(
-                export(m, example_inputs, strict=True), compile_config=compile_config
-            )
-            # QuantFusionPass should be part of to_executorch() config, separating it out so that we can check the graph.
-            m = m.transform([QuantFusionPass(_fix_node_meta_val=True)])
-            # check that we are using functional variant of q/dq/cat
-            FileCheck().check(
-                "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_channel_default",
-            ).check(
-                "executorch_exir_dialects_edge__ops_quantized_decomposed_embedding_byte_default"
-            ).run(
-                m.exported_program().graph_module.code
-            )
-
-            # TODO: enable after the out variants of quantize_per_channel is supported
-            # m = m.to_executorch()
-            # FileCheck().check(
-            #     "executorch_exir_dialects_edge__ops_quantized_decomposed.quantize_per_channel.out",
-            # ).check("executorch_exir_dialects_edge__ops_quantized_decomposed.embedding_byte.out"
-            # ).run(
-            #     m.dump_graph_module().code
-            # )
+        # TODO: enable after the out variants of quantize_per_channel is supported
+        # m = m.to_executorch()
+        # FileCheck().check(
+        #     "executorch_exir_dialects_edge__ops_quantized_decomposed.quantize_per_channel.out",
+        # ).check("executorch_exir_dialects_edge__ops_quantized_decomposed.embedding_byte.out"
+        # ).run(
+        #     m.dump_graph_module().code
+        # )
 
     def test_embedding_xbit_fake_dtype(self) -> None:
         # The variants without a dtype argument return the scales' dtype; their

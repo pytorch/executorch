@@ -38,7 +38,11 @@ from executorch.backends.qualcomm.quantizer.validators import ConstraintCache
 from executorch.backends.qualcomm.utils.constants import QCOM_BLOCK_SIZE
 from torch._ops import OpOverload
 from torch.fx import Node
-from torchao.quantization.pt2e import FixedQParamsFakeQuantize, FixedQParamsObserver
+from torchao.quantization.pt2e import (
+    FakeQuantizeBase,
+    FixedQParamsFakeQuantize,
+    FixedQParamsObserver,
+)
 from torchao.quantization.pt2e.quantizer import (
     annotate_input_qspec_map,
     annotate_output_qspec,
@@ -1024,7 +1028,7 @@ class Tanh(GeneralOpDef):
             )
             if isinstance(
                 quantization_config.output_activation.observer_or_fake_quant_ctr,
-                torch.ao.quantization.fake_quantize.FakeQuantizeBase,
+                FakeQuantizeBase,
             ):
                 output_obs_ctr = FixedQParamsFakeQuantize.with_args(
                     observer=observer,

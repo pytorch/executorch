@@ -9,7 +9,6 @@ import torch
 
 from executorch.examples.models.mobilenet_v2 import MV2Model
 from executorch.examples.nxp.models.nxp_test_base_model import NXPTestBaseModel
-from torch.ao.nn.intrinsic.qat import freeze_bn_stats
 from torchao.quantization.pt2e import disable_observer
 from tqdm import tqdm
 
@@ -95,9 +94,5 @@ class MobileNetV2(NXPTestBaseModel):
 
             if nepoch >= 15:
                 model.apply(disable_observer)
-
-            # freeze BN stats
-            if nepoch >= 18:
-                model.apply(freeze_bn_stats)
 
         return model

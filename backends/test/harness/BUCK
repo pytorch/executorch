@@ -10,5 +10,6 @@ fbcode_target(_kind = runtime.python_library,
     deps = [
         "//executorch/backends/transforms:duplicate_dynamic_quant_chain",
         "//executorch/exir:graph_module",
+        "//pytorch/ao:torchao",
     ],
 )

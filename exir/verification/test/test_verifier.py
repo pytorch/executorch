@@ -10,13 +10,13 @@ import unittest
 from contextlib import contextmanager
 from typing import Any
 
+import executorch.exir._quantized_decomposed  # noqa: F401
 import torch
 from executorch.exir import EdgeCompileConfig, to_edge
 
 from executorch.exir.dialects._ops import ops
 from torch import nn
 from torch._export.verifier import SpecViolationError
-from torch.ao.quantization.fx._decomposed import quantized_decomposed_lib  # noqa: F401
 from torch.export import export
 from torch.export.experimental import _export_forward_backward
 
