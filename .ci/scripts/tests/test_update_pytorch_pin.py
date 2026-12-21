@@ -21,6 +21,11 @@ def load_updater():
 
 
 class TestUpdatePytorchPin(unittest.TestCase):
+    def test_cu135_reuses_the_cpu_torchao_channel(self):
+        channels = load_updater().get_supported_torchao_channels()
+        self.assertNotIn("cu135", channels)
+        self.assertEqual(channels.count("cpu"), 1)
+
     def test_torchao_pin_covers_supported_nightly_channels(self):
         updater = load_updater()
         older = "0.19.0.dev20261031"

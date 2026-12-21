@@ -448,6 +448,7 @@ python -m pip install executorch==1.7.0+cu132 torch==2.16.0+cu132 --extra-index-
 CUDA wheels are built for Python 3.11 through 3.15, which is every Python this project supports.
 
 For CUDA 13.4, use `cu134` in both package versions and the index URL.
+For CUDA 13.5, [build from the 1.7 release branch](using-executorch-building-from-source.md#environment-setup).
 
 Everything above stays the same. Add the CUDA backend to both CMake lines:
 

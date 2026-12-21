@@ -117,8 +117,14 @@ def update_pytorch_pin(commit_hash):
 
 
 def get_supported_torchao_channels():
-    cuda_versions = runpy.run_path("install_utils.py")["SUPPORTED_CUDA_VERSIONS"]
-    return ["cpu", *(f"cu{major}{minor}" for major, minor in cuda_versions)]
+    utils = runpy.run_path("install_utils.py")
+    channels = ["cpu"]
+    for major, minor in utils["SUPPORTED_CUDA_VERSIONS"]:
+        variant = f"cu{major}{minor}"
+        channel = utils["TORCHAO_CHANNEL_OVERRIDES"].get(variant, variant)
+        if channel not in channels:
+            channels.append(channel)
+    return channels
 
 
 def get_torchao_versions(channel):

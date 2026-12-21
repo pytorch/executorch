@@ -66,14 +66,17 @@ class TestInstallDependencies(unittest.TestCase):
             self.installer.install_optional_example_requirements(release_wheels)
         return [call.args[0] for call in run.call_args_list]
 
-    def assert_pins(self, core, domains, suffix="+cpu", release_wheels=True):
-        for name, version, command in (
-            ("torch", self.installer.TORCH_VERSION, core),
-            ("torchvision", self.installer.TORCHVISION_VERSION, domains),
-            ("torchaudio", self.installer.TORCHAUDIO_VERSION, domains),
+    def assert_pins(
+        self, core, domains, suffix="+cpu", release_wheels=True, domain_suffix=None
+    ):
+        domain_suffix = domain_suffix or suffix
+        for name, version, command, wheel_suffix in (
+            ("torch", self.installer.TORCH_VERSION, core, suffix),
+            ("torchvision", self.installer.TORCHVISION_VERSION, domains, domain_suffix),
+            ("torchaudio", self.installer.TORCHAUDIO_VERSION, domains, domain_suffix),
         ):
             if release_wheels:
-                self.assertIn(f"{name}=={version}{suffix}", command)
+                self.assertIn(f"{name}=={version}{wheel_suffix}", command)
             else:
                 self.assertIn(name, command)
                 self.assertFalse(any(arg.startswith(f"{name}==") for arg in command))
@@ -86,12 +89,24 @@ class TestInstallDependencies(unittest.TestCase):
                         cuda, machine
                     )
                     train = f"cu{cuda[0]}{cuda[1]}"
-                    self.assert_pins(core, domains, suffix=f"+{train}")
+                    self.assert_pins(
+                        core,
+                        domains,
+                        suffix=f"+{train}",
+                        domain_suffix="+cu134" if train == "cu135" else None,
+                    )
+                    if train == "cu135":
+                        self.assertIn(
+                            f"torch=={self.installer.TORCH_VERSION}+cu135", domains
+                        )
+                        self.assertIn("https://download.pytorch.org/whl/cu134", domains)
                     for command in (core, domains):
                         self.assertIn(
                             f"https://download.pytorch.org/whl/{train}", command
                         )
-                    ao_train = "cpu" if machine == "aarch64" else train
+                    ao_train = (
+                        "cpu" if machine == "aarch64" or train == "cu135" else train
+                    )
                     if ao_train == "cu134":
                         version = self.installer.TORCHAO_NIGHTLY_VERSION
                         index = "https://download.pytorch.org/whl/nightly"

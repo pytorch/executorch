@@ -21,7 +21,11 @@ from typing import List, Optional, Tuple
 SUPPORTED_CUDA_VERSIONS = (
     (13, 2),
     (13, 4),
+    (13, 5),
 )
+
+# TorchAO does not publish CUDA 13.5 wheels.
+TORCHAO_CHANNEL_OVERRIDES = {"cu135": "cpu"}
 
 
 def ensure_pip() -> None:
