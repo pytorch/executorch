@@ -14,16 +14,22 @@ Checks (CPU):
   * ``torch.export(strict=True)`` traces the encoder with a dynamic num_patches.
 """
 
+import copy
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from executorch.examples.models.muse_glimmer.export.common import export_vision_encoder
 from executorch.examples.models.muse_glimmer.model.vision_tower import (
     MuseGlimmerVisionEncoder,
 )
 
 from executorch.examples.models.muse_glimmer.vision.precompute import (
     MuseGlimmerVisionConfig,
+    precompute_video_inputs,
     precompute_vision_inputs,
 )
 
@@ -72,7 +78,10 @@ def _rotate_interleaved_complex(x, cos, sin):
 
 
 def _eager_reference(
-    model: MuseGlimmerVisionEncoder, inputs, cfg: MuseGlimmerVisionConfig
+    model: MuseGlimmerVisionEncoder,
+    inputs,
+    cfg: MuseGlimmerVisionConfig,
+    video_grid: tuple[int, int] | None = None,
 ):
     """Recompute the encoder output in float32 straight from the module weights.
 
@@ -137,10 +146,13 @@ def _eager_reference(
 
     f = cfg.downsample_factor
     d = cfg.latent_dim
-    x_flat = x[0].index_select(0, pixel_perm)
-    x_ds = (
-        x_flat.view(-1, f * f, d).permute(0, 2, 1).contiguous().view(1, -1, d * f * f)
-    )
+    if video_grid is None:
+        x_flat = x[0].index_select(0, pixel_perm)
+        x_ds = x_flat.view(-1, f * f, d).permute(0, 2, 1).reshape(1, -1, d * f * f)
+    else:
+        x_grid = x.reshape(1, *video_grid, d).permute(0, 3, 1, 2)
+        pooled = F.avg_pool2d(x_grid, kernel_size=2)
+        x_ds = F.pixel_unshuffle(pooled, f).flatten(2).transpose(1, 2)
 
     x_ds = F.gelu(F.linear(x_ds, model.adapter_fc.weight.float()))
     x_ds = F.gelu(F.linear(x_ds, model.adapter_proj.weight.float()))
@@ -192,6 +204,107 @@ class VisionTowerParityTest(unittest.TestCase):
 
 
 class VisionTowerExportTest(unittest.TestCase):
+    def test_shared_export_matches_image_and_video_references_at_same_patch_count(self):
+        cfg = _tiny_config()
+        cfg.pos_emb_ij = True
+        cfg.enable_video = True
+        model = MuseGlimmerVisionEncoder(cfg).eval()
+        _init_random(model)
+        table = torch.randn(cfg.pos_emb_grid_h * cfg.pos_emb_grid_w, cfg.latent_dim)
+        shared = export_vision_encoder(model, table, max_vision_patches=256).module()
+
+        for height, width in ((4, 4), (8, 12)):
+            with self.subTest(grid=(height, width)), torch.no_grad():
+                p = cfg.patch_size
+                frames = torch.randn(2, 3, height * p, width * p)
+                image = precompute_vision_inputs(frames[0], table, cfg).as_args()
+                legacy_image = (*image[:-1], image[-1].flatten())
+                torch.testing.assert_close(shared(*image), model(*legacy_image))
+
+                video = precompute_video_inputs(frames, table, cfg)
+                actual = shared(*video.as_args())
+                expected = _eager_reference(model, video, cfg, (height, width))
+                self.assertEqual(
+                    actual.shape, (1, height * width // 16, cfg.hidden_size)
+                )
+                torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+    def test_fp16_final_projection_preserves_finite_rows_and_recovers_overflow(self):
+        cfg = _tiny_config()
+        cfg.pos_emb_ij = True
+        cfg.enable_video = True
+        model = MuseGlimmerVisionEncoder(cfg).eval().half()
+        _init_random(model)
+        pixels = torch.randn(2, 3, 56, 56)
+        table = torch.randn(cfg.pos_emb_grid_h * cfg.pos_emb_grid_w, cfg.latent_dim)
+        args = precompute_video_inputs(pixels, table, cfg).as_args()
+        with torch.no_grad():
+            expected = model(*args)
+            final = model.blocks[-1].mlp
+            exported = export_vision_encoder(model, table, 64).module()
+            self.assertEqual(final.c_proj.weight.dtype, torch.float32)
+            torch.testing.assert_close(exported(*args), expected, atol=0, rtol=0)
+            torch.testing.assert_close(model(*args), expected, atol=0, rtol=0)
+            # Finite weights can still overflow the FP16 dot product.
+            final.c_fc.weight.zero_()
+            final.c_fc.bias.fill_(1)
+            final.c_proj.weight[0].fill_(8192)
+            reference = copy.deepcopy(model)
+            self.assertFalse(torch.isfinite(reference.half()(*args)).all())
+            expected = reference.float()(*args)
+            exported = export_vision_encoder(model, table, 64).module()
+            torch.testing.assert_close(
+                exported(*args).float(), expected, atol=0.003, rtol=0.003
+            )
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the MLX backend")
+    def test_mlx_pte_alternates_image_video_image(self):
+        try:
+            from executorch.backends.mlx.partitioner import MLXPartitioner
+            from executorch.backends.mlx.passes import get_default_passes
+            from executorch.runtime import Runtime
+        except ImportError as exc:
+            self.skipTest(str(exc))
+        from executorch.exir import EdgeCompileConfig, to_edge_transform_and_lower
+
+        runtime = Runtime.get()
+        if not runtime.backend_registry.is_available("MLXBackend"):
+            self.skipTest("the installed runtime has no MLX backend")
+        cfg = _tiny_config()
+        cfg.pos_emb_ij = True
+        cfg.enable_video = True
+        model = MuseGlimmerVisionEncoder(cfg).eval().to(torch.bfloat16)
+        _init_random(model)
+        table = torch.randn(
+            cfg.pos_emb_grid_h * cfg.pos_emb_grid_w,
+            cfg.latent_dim,
+            dtype=torch.bfloat16,
+        )
+        frames = torch.rand(2, 3, 112, 112) * 2 - 1
+        image = precompute_vision_inputs(frames[0], table, cfg).as_args()
+        video = precompute_video_inputs(frames, table, cfg).as_args()
+        edge = to_edge_transform_and_lower(
+            {"vision_encoder": export_vision_encoder(model, table, 256)},
+            compile_config=EdgeCompileConfig(
+                _check_ir_validity=False, _skip_dim_order=True
+            ),
+            transform_passes=get_default_passes(),
+            partitioner=[MLXPartitioner()],
+        )
+        with tempfile.TemporaryDirectory() as directory, torch.no_grad():
+            path = Path(directory) / "model.pte"
+            with path.open("wb") as output:
+                edge.to_executorch().write_to_file(output)
+            program = runtime.load_program(path)
+            method = program.load_method("vision_encoder")
+            outputs = []
+            for inputs, tokens in ((image, 16), (video, 4), (image, 16)):
+                (result,) = method.execute(inputs)
+                self.assertEqual(result.shape, (1, tokens, cfg.hidden_size))
+                torch.testing.assert_close(result, model(*inputs), atol=0.02, rtol=0.02)
+                outputs.append(result.clone())
+            torch.testing.assert_close(outputs[0], outputs[2], atol=0, rtol=0)
+
     def test_strict_export_dynamic_patches(self):
         from torch.export import Dim, export
 

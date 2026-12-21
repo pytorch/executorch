@@ -88,12 +88,14 @@ class _Norm(nn.Module):
         weight = norm.weight.detach()
         self.register_buffer("weight", weight.clone() if copy else weight)
         self.eps = norm.eps
+        self.out_dtype = norm.out_dtype
 
     def forward(self, x):
-        # Accumulate and apply the gain in FP32, then round to the input dtype.
+        # Accumulate and apply the gain in FP32, then round to the norm's output
+        # dtype (the input dtype unless the residual stream is FP32).
         return torch.nn.functional.rms_norm(
             x.float(), (self.weight.shape[0],), self.weight.float(), self.eps
-        ).to(x.dtype)
+        ).to(self.out_dtype or x.dtype)
 
 
 class _Embedding(_PackedWeight):

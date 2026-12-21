@@ -12,6 +12,7 @@ import copy
 import logging
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Iterable
 from itertools import zip_longest
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -519,6 +520,7 @@ class SourceTransformStage(Stage):
             groups[id(configs[0]) if configs else None][name] = model
         for key, group in groups.items():
             if copy_by_scope or (key is not None and len(groups) > 1):
+                # This also duplicates untouched weights shared across groups.
                 group = copy.deepcopy(group)
             if key is None:
                 models.update(group)
@@ -608,6 +610,19 @@ class QuantizeStage(Stage):
                 ) from exc
         return model
 
+    @staticmethod
+    def _calibrate(
+        prepared_model: torch.fx.GraphModule,
+        method_name: str,
+        calibration_inputs: Iterable[tuple],
+    ) -> None:
+        calibrated = False
+        for inputs in calibration_inputs:
+            prepared_model(*inputs)
+            calibrated = True
+        if not calibrated:
+            raise ValueError(f"Empty calibration inputs for method {method_name!r}")
+
     def run(self, artifact: PipelineArtifact) -> None:
         if not self._quantization_recipe or not self._quantization_recipe.quantizers:
             logging.info(
@@ -679,6 +694,9 @@ class QuantizeStage(Stage):
 
             quantizer = self._get_quantizer_for_prepare_pt2e(recipe.quantizers)
 
+            if recipe.quantizer_transform is not None:
+                quantizer = recipe.quantizer_transform(method_name, quantizer)
+
             if recipe.is_qat:
                 if recipe.train_fn is None:
                     raise ValueError("train_fn must be provided when is_qat=True")
@@ -701,14 +719,12 @@ class QuantizeStage(Stage):
                     prepared_model, recipe.post_prepare_passes
                 )
 
-                # Use custom calibration inputs when provided; fall back to example inputs.
-                if recipe.calibration_inputs_fn is not None:
-                    calibration_inputs = recipe.calibration_inputs_fn()
-                else:
-                    calibration_inputs = example_inputs[method_name]
-
-                for calibration_input in calibration_inputs:
-                    prepared_model(*calibration_input)
+                factory = recipe.calibration_factory_for(method_name)
+                self._calibrate(
+                    prepared_model,
+                    method_name,
+                    factory() if factory is not None else example_inputs[method_name],
+                )
 
             # Pass 3: pre-convert passes.
             prepared_model = self._apply_passes(

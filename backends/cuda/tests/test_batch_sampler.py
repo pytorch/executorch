@@ -19,21 +19,37 @@ from executorch.exir import (
 )
 from executorch.exir.passes import MemoryPlanningPass
 from executorch.exir.passes.propagate_device_pass import PropagateDeviceConfig
-from executorch.extension.llm.batching.sampler import BatchSampler
+from executorch.extension.llm.batching.sampler import (
+    _argmax_tile,
+    BatchArgmax,
+    BatchSampler,
+    sample_rows,
+)
 
 
-def export_sampler(directory: Path, vocab: int):
-    rows = torch.export.Dim("rows", min=1, max=64)
+def export_sampler(directory: Path, vocab: int, method: str = "sample", rows: int = 2):
+    """Exports ``method`` (``sample`` or ``sample_argmax``), traced at ``rows``."""
+    dim = torch.export.Dim("rows", min=1, max=64)
+    if method == "sample":
+        module = BatchSampler()
+        inputs = (
+            torch.zeros(rows, vocab),
+            torch.zeros(rows, 4),
+            torch.zeros(rows, 2, dtype=torch.long),
+        )
+    else:
+        module = BatchArgmax()
+        inputs = (torch.zeros(rows, vocab),)
     program = torch.export.export(
-        BatchSampler(),
-        (torch.zeros(64, vocab), torch.zeros(64, 4)),
-        dynamic_shapes=({0: rows}, {0: rows}),
+        module,
+        inputs,
+        dynamic_shapes=tuple({0: dim} for _ in inputs),
         strict=True,
     )
-    specs = [CudaBackend.generate_method_name_compile_spec("sample")]
+    specs = [CudaBackend.generate_method_name_compile_spec(method)]
     edge = to_edge_transform_and_lower(
-        {"sample": program},
-        partitioner={"sample": [CudaPartitioner(specs)]},
+        {method: program},
+        partitioner={method: [CudaPartitioner(specs)]},
         compile_config=EdgeCompileConfig(
             _check_ir_validity=False, _skip_dim_order=True
         ),
@@ -44,7 +60,7 @@ def export_sampler(directory: Path, vocab: int):
             do_quant_fusion_and_const_prop=True,
             memory_planning_pass=MemoryPlanningPass(alloc_graph_input=False),
             propagate_device_config={
-                "sample": PropagateDeviceConfig(skip_h2d_for_method_inputs=True)
+                method: PropagateDeviceConfig(skip_h2d_for_method_inputs=True)
             },
         )
     )
@@ -90,5 +106,68 @@ class CudaBatchSamplerTest(unittest.TestCase):
                             if cumulative > threshold:
                                 expected.append(token)
                                 break
-                    actual = method.execute([logits.cuda(), params.cuda()])[0]
+                    keys = torch.zeros(count, 2, dtype=torch.long)
+                    actual = method.execute(
+                        [logits.cuda(), params.cuda(), keys.cuda()]
+                    )[0]
                     self.assertEqual(actual.cpu().tolist(), expected)
+
+    def test_untruncated_rows_match_eager_and_mixed_steps_keep_top_k(self):
+        from executorch.runtime import Runtime
+
+        vocab = 202048
+        torch.manual_seed(0)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = export_sampler(Path(temporary), vocab)
+            method = Runtime.get().load_program(path).load_method("sample")
+            untruncated = [(1.0, 1.0, 0.0), (0.6, 0.0, -1.0), (1.4, 1.0, vocab)]
+            mixed = untruncated + [(0.7, 0.8, 4.0), (0.0, 0.5, 2.0)]
+            for settings in (untruncated, mixed):
+                for count in (1, 5, 64):
+                    with self.subTest(rows=count, mixed=settings is mixed):
+                        logits = torch.randn(count, vocab) * 3
+                        # A top-k row keeps one of tokens 0..3.
+                        logits[:, :4] += 40
+                        rows = [settings[i % len(settings)] for i in range(count)]
+                        params = torch.tensor([row + (0.37,) for row in rows])
+                        keys = torch.stack(
+                            [torch.arange(count) * 1000003, torch.arange(count) + 9],
+                            dim=1,
+                        )
+                        inputs = [logits.cuda(), params.cuda(), keys.cuda()]
+                        self.assertEqual(
+                            method.execute(inputs)[0].cpu().tolist(),
+                            sample_rows(*inputs).cpu().tolist(),
+                        )
+
+    def test_argmax_traced_at_decode_width_matches_torch_at_every_row_count(self):
+        from executorch.runtime import Runtime
+
+        vocab = 202048
+        tile = _argmax_tile(vocab)
+        torch.manual_seed(0)
+        logits = torch.randn(64, vocab) * 4
+        logits[0, [3, 5]] = 50.0
+        logits[1, [tile + 1, 2 * tile + 1, vocab - 1]] = 50.0
+        logits[2] = 0.0
+        logits[3] = float("-inf")
+        logits[4, [tile, vocab - 1]] = float("inf")
+        logits[5, [vocab - 1, tile + 2]] = float("nan")
+        logits[6, vocab - 1] = 50.0
+        logits[7, [1, tile + 3]] = float("inf")
+        logits[7, 2 * tile] = float("nan")
+        logits[8, [tile + 1, tile + 4]] = torch.tensor([float("inf"), float("nan")])
+        with tempfile.TemporaryDirectory() as temporary:
+            path = export_sampler(Path(temporary), vocab, "sample_argmax")
+            method = Runtime.get().load_program(path).load_method("sample_argmax")
+            cases = [logits[i : i + 1] for i in range(9)] + [
+                logits[:2],
+                logits[:9],
+                logits,
+            ]
+            for rows in cases:
+                with self.subTest(rows=rows.shape[0]):
+                    actual = method.execute([rows.cuda()])[0]
+                    self.assertEqual(
+                        actual.cpu().tolist(), torch.argmax(rows, dim=-1).tolist()
+                    )

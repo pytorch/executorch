@@ -16,6 +16,10 @@ signature = "EthosUBackend()"
 kind = "function"
 signature = "EthosUBackend.preprocess(edge_program: torch.export.exported_program.ExportedProgram, compile_specs: List[executorch.exir.backend.compile_spec_schema.CompileSpec]) -> executorch.exir.backend.backend_details.PreprocessResult"
 
+[python.EthosUBackend.preprocess_multimethod]
+kind = "function"
+signature = "EthosUBackend.preprocess_multimethod(edge_programs: dict[str, list[torch.export.exported_program.ExportedProgram]], compile_specs: dict[str, list[list[executorch.exir.backend.compile_spec_schema.CompileSpec]]]) -> dict[str, list[executorch.exir.backend.backend_details.PreprocessResult]]"
+
 [python.EthosUCompileSpec]
 kind = "class"
 signature = "EthosUCompileSpec(target: str, system_config: str | None = None, memory_mode: str | None = None, extra_flags: list[str] | None = None, config_ini: str | None = 'Arm/vela.ini', external_block_placements: executorch.backends.arm.ethosu.compile_spec.VelaExternalBlockPlacements | None = None, max_scratch_size: int | None = None, plan_delegate_scratch: bool = False)"
@@ -135,6 +139,10 @@ signature = "VgfBackend()"
 [python.VgfBackend.preprocess]
 kind = "function"
 signature = "VgfBackend.preprocess(edge_program: torch.export.exported_program.ExportedProgram, compile_specs: List[executorch.exir.backend.compile_spec_schema.CompileSpec]) -> executorch.exir.backend.backend_details.PreprocessResult"
+
+[python.VgfBackend.preprocess_multimethod]
+kind = "function"
+signature = "VgfBackend.preprocess_multimethod(edge_programs: dict[str, list[torch.export.exported_program.ExportedProgram]], compile_specs: dict[str, list[list[executorch.exir.backend.compile_spec_schema.CompileSpec]]]) -> dict[str, list[executorch.exir.backend.backend_details.PreprocessResult]]"
 
 [python.VgfCompileSpec]
 kind = "class"

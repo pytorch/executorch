@@ -20,7 +20,6 @@ from torchao.prototype.mx_formats.mx_tensor import (
     DTYPE_FP6_E2M3,
     DTYPE_FP6_E3M2,
     to_dtype,
-    to_mx,
 )
 from torchao.quantization import quantize_
 
@@ -73,7 +72,10 @@ def mxfp_str_to_dtype(dtype: str) -> MXFPDType:
 
 def _match_supported_modules(module: torch.nn.Module, _name: str) -> bool:
     """Default filter function that matches supported modules."""
-    return isinstance(module, (torch.nn.Linear, torch.nn.Conv2d))
+    # Import here to avoid a cycle: mxfp_linear_op imports MXFPOpConfig.
+    from executorch.backends.arm.ao_ext.ops.mxfp_linear_op import Matmul
+
+    return isinstance(module, (torch.nn.Linear, torch.nn.Conv2d, Matmul))
 
 
 # Upper rounding boundaries used by TOSA 1.1 calc_block_scale. The E4M3
@@ -164,29 +166,26 @@ def _cast_to_block_scaled_cpu_ref(
     output_dtype: MXFPDType,
     block_size: int,
 ) -> torch.Tensor:
-    """Emulate legacy TOSA activation conversion using TorchAO RCEIL."""
-    input_scale, input_qdata = to_mx(
-        input.to(torch.float32).contiguous(),
-        elem_dtype=output_dtype,
-        block_size=block_size,
-        scaling_mode=ScaleCalculationMode.RCEIL,
-    )
-    return to_dtype(
-        input_qdata,
-        input_scale,
-        output_dtype,
-        block_size,
-        torch.float32,
-    )
+    """Emulate composite TOSA activation conversion on CPU."""
+    payload, scales = _quantize_tosa_reference(input, output_dtype, block_size)
+    return to_dtype(payload, scales, output_dtype, block_size, torch.float32)
 
 
 @experimental("This API is experimental and may change without notice.")
 @dataclass
 class MXFPOpConfig(AOBaseConfig):
-    """Configuration for Arm MXFP source transforms."""
+    """Configuration for Arm MXFP source transforms.
+
+    Activations use TOSA reference scaling. Precomputed weights use
+    ``weight_scaling_mode``. Matmul operands default to ``weight_dtype``
+    unless overridden by ``lhs_dtype`` or ``rhs_dtype``.
+
+    """
 
     weight_dtype: MXFPDType = torch.float8_e4m3fn
     weight_scaling_mode: ScaleCalculationMode = ScaleCalculationMode.RCEIL
+    lhs_dtype: MXFPDType | None = None
+    rhs_dtype: MXFPDType | None = None
 
     # Only block size of 32 is currently supported for now, so we hardcode it here.
     @property
@@ -196,6 +195,9 @@ class MXFPOpConfig(AOBaseConfig):
     def __post_init__(self) -> None:
         if self.weight_dtype not in SUPPORTED_MXFP_DTYPES:
             raise ValueError(f"Unsupported weight_dtype: {self.weight_dtype}")
+        for dtype in (self.lhs_dtype, self.rhs_dtype):
+            if dtype is not None and dtype not in SUPPORTED_MXFP_DTYPES:
+                raise ValueError(f"Unsupported matmul operand dtype: {dtype}")
         if not isinstance(self.weight_scaling_mode, ScaleCalculationMode):
             raise ValueError(
                 f"Unsupported weight_scaling_mode: {self.weight_scaling_mode}"

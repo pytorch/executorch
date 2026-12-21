@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cinttypes>
+#include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <set>
@@ -51,6 +53,12 @@ using llm_batching::Token;
 namespace metadata = ::executorch::extension::llm;
 
 namespace {
+
+// The compute capabilities forward_others_helion's attention kernels are built
+// for in a program that does not record its own
+// (get_helion_attention_capability): one exported before the record, when SM120
+// was the only plan device. An SM89 export records its capability.
+constexpr std::pair<int, int> kHelionAttentionCapabilities[] = {{12, 0}};
 
 const char* storage_name(llm_cache::KVStorage storage) {
   const auto traits = llm_cache::kv_storage_traits(storage);
@@ -192,35 +200,40 @@ bool is_long_vector(const MethodMeta& meta, std::size_t output) {
       tensor->sizes().size() == 1;
 }
 
-// Validates an optional device sampler; false when the program lacks it.
-Result<bool> check_sampler(
+// Validates an optional device sampler: its input count, or 0 when the program
+// lacks it. A sampler with params may also take Long [R, 2] keys.
+Result<std::size_t> check_sampler(
     Module& module,
     const std::unordered_set<std::string>& names,
     const char* method,
     std::size_t num_inputs,
     std::int64_t vocab_size) {
   if (names.count(method) == 0) {
-    return false;
+    return 0;
   }
+  using ::executorch::aten::ScalarType;
   ET_ASSIGN_OR_RETURN(meta, module.method_meta(method));
-  bool valid = meta.num_inputs() == num_inputs && meta.num_outputs() == 1 &&
-      is_long_vector(meta, 0);
-  for (std::size_t i = 0; valid && i < num_inputs; ++i) {
+  const std::size_t inputs = meta.num_inputs();
+  bool valid = (inputs == num_inputs || (num_inputs == 2 && inputs == 3)) &&
+      meta.num_outputs() == 1 && is_long_vector(meta, 0);
+  for (std::size_t i = 0; valid && i < inputs; ++i) {
     const auto input = meta.input_tensor_meta(i);
     valid = input.ok() && input->sizes().size() == 2 &&
-        (i == 0
-             ? is_supported_logits_type(input->scalar_type()) &&
+        (i == 0 ? is_supported_logits_type(input->scalar_type()) &&
                  input->sizes()[1] == vocab_size
-             : input->scalar_type() == ::executorch::aten::ScalarType::Float &&
-                 input->sizes()[1] == 4);
+             : i == 1 ? input->scalar_type() == ScalarType::Float &&
+                 input->sizes()[1] == 4
+                      : input->scalar_type() == ScalarType::Long &&
+                 input->sizes()[1] == 2);
   }
   ET_CHECK_OR_RETURN_ERROR(
       valid,
       InvalidProgram,
       "CudaExecutor: %s must map [R, vocab] logits%s to Long [R] tokens",
       method,
-      num_inputs == 2 ? " and Float [R, 4] params" : "");
-  return true;
+      num_inputs == 2 ? ", Float [R, 4] params and optional Long [R, 2] keys"
+                      : "");
+  return inputs;
 }
 
 Error set_backend_options(
@@ -263,6 +276,59 @@ bool is_dense(const ::executorch::aten::Tensor& tensor) {
 }
 
 } // namespace
+
+std::optional<bool> helion_attention_enabled(const char* setting) {
+  if (setting == nullptr || *setting == '\0') {
+    return true;
+  }
+  std::string value(setting);
+  for (char& c : value) {
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  }
+  if (value == "0" || value == "false" || value == "off" || value == "no") {
+    return false;
+  }
+  if (value == "1" || value == "true" || value == "on" || value == "yes") {
+    return true;
+  }
+  return std::nullopt;
+}
+
+bool helion_attention_capability_matches(
+    std::optional<std::int64_t> exported,
+    int major,
+    int minor) {
+  if (exported.has_value()) {
+    return *exported == major * 10 + minor;
+  }
+  return std::any_of(
+      std::begin(kHelionAttentionCapabilities),
+      std::end(kHelionAttentionCapabilities),
+      [&](const std::pair<int, int>& capability) {
+        return capability.first == major && capability.second == minor;
+      });
+}
+
+bool helion_attention_device(std::optional<std::int64_t> exported, int device) {
+  int major = 0;
+  int minor = 0;
+  if (cudaDeviceGetAttribute(
+          &major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(
+          &minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+    return false;
+  }
+  return helion_attention_capability_matches(exported, major, minor);
+}
+
+std::string_view dynamic_method(
+    bool exports_helion_method,
+    bool helion_enabled,
+    bool helion_device) {
+  return exports_helion_method && helion_device && helion_enabled
+      ? kHelionAttentionDynamicMethod
+      : kDynamicMethod;
+}
 
 CudaExecutor::CudaExecutor(
     std::unique_ptr<Module> module,
@@ -416,13 +482,46 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
 
   // Every forward_{N} and forward_others the program exports, narrowest first.
   ET_ASSIGN_OR_RETURN(names, module->method_names());
+  // The dynamic method: forward_others_helion where the program has it and the
+  // device runs it, unless the environment turns Helion's attention off.
+  const char* helion_setting = std::getenv(kHelionAttentionEnv);
+  const bool exports_helion = names.count(kHelionAttentionDynamicMethod) > 0;
+  const std::optional<bool> helion_enabled =
+      helion_attention_enabled(helion_setting);
+  ET_CHECK_OR_RETURN_ERROR(
+      !exports_helion || helion_enabled.has_value(),
+      InvalidArgument,
+      "CudaExecutor: %s=%s: expected 0, false, off or no (Helion's attention "
+      "off) or 1, true, on or yes",
+      kHelionAttentionEnv,
+      helion_setting);
+  // forward_others_helion takes forward_others' place only on a device of the
+  // capability it was compiled for, which initialize() checks on the worker's
+  // device; here forward_others stands for both.
+  const bool helion_wanted = exports_helion && helion_enabled.value_or(false);
+  std::optional<std::int64_t> helion_capability;
+  if (helion_wanted) {
+    ET_ASSIGN_OR_RETURN(
+        capability,
+        metadata::detail::read_int_method(
+            *module, kHelionAttentionCapabilityMethod));
+    helion_capability = capability;
+  } else if (exports_helion) {
+    ET_LOG(
+        Info,
+        "CudaExecutor: prefill runs %s (%s=%s)",
+        kDynamicMethod,
+        kHelionAttentionEnv,
+        helion_setting);
+  }
+  const std::string_view prefill_method = kDynamicMethod;
   std::vector<ForwardMethod> methods;
   std::string backend_id;
   std::int64_t method_vocab = 0;
   std::set<int> static_widths;
   for (const std::string& name : names) {
     const std::optional<int> declared = static_method_width(name);
-    const bool dynamic = name == kDynamicMethod;
+    const bool dynamic = name == prefill_method;
     if (!declared && !dynamic) {
       continue;
     }
@@ -503,9 +602,13 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
   ET_ASSIGN_OR_RETURN(
       vocab_size, metadata::check_vocab_size(published_vocab, method_vocab));
   ET_ASSIGN_OR_RETURN(
-      has_sampler, check_sampler(*module, names, kSampleMethod, 2, vocab_size));
+      sampler_inputs,
+      check_sampler(*module, names, kSampleMethod, 2, vocab_size));
   ET_ASSIGN_OR_RETURN(
-      has_argmax, check_sampler(*module, names, kArgmaxMethod, 1, vocab_size));
+      argmax_inputs,
+      check_sampler(*module, names, kArgmaxMethod, 1, vocab_size));
+  const bool has_sampler = sampler_inputs != 0;
+  const bool has_argmax = argmax_inputs != 0;
   ET_CHECK_OR_RETURN_ERROR(
       has_sampler || !has_argmax,
       InvalidProgram,
@@ -614,6 +717,18 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
         EmbeddingsMethod{width.first, min_selected_rows, width.second, dtype};
   }
 
+  if (helion_wanted) {
+    ET_ASSIGN_OR_RETURN(
+        helion_meta, module->method_meta(kHelionAttentionDynamicMethod));
+    ET_ASSIGN_OR_RETURN(
+        helion_vocab, logits_width(helion_meta, kHelionAttentionDynamicMethod));
+    ET_CHECK_OR_RETURN_ERROR(
+        helion_vocab == method_vocab,
+        InvalidProgram,
+        "CudaExecutor: %s disagrees with %s",
+        kHelionAttentionDynamicMethod,
+        kDynamicMethod);
+  }
   ET_CHECK_OK_OR_RETURN_ERROR(set_backend_options(options, methods));
   auto executor = std::unique_ptr<CudaExecutor>(new CudaExecutor(
       std::move(module),
@@ -628,10 +743,34 @@ Result<std::unique_ptr<CudaExecutor>> CudaExecutor::create(
       has_argmax,
       config.kv_column_compaction_delay));
   executor->embeddings_method_ = embeddings_method;
+  executor->sampler_keys_ = sampler_inputs == 3;
+  executor->helion_wanted_ = helion_wanted;
+  executor->helion_capability_ = helion_capability;
   return executor;
 }
 
 bool CudaExecutor::initialize() {
+  if (helion_wanted_) {
+    // The worker's device: forward_others_helion's kernels run only on the
+    // capability they were compiled for.
+    int device = 0;
+    const bool helion = cudaGetDevice(&device) == cudaSuccess &&
+        helion_attention_device(helion_capability_, device);
+    const std::string_view chosen = dynamic_method(true, true, helion);
+    ET_LOG(
+        Info,
+        "CudaExecutor: prefill runs %s on device %d (%s)",
+        std::string(chosen).c_str(),
+        device,
+        helion ? "the compute capability its attention kernels were built for"
+               : "not the compute capability its attention kernels were built "
+                 "for");
+    for (ForwardMethod& method : methods_) {
+      if (method.name == kDynamicMethod) {
+        method.name = std::string(chosen);
+      }
+    }
+  }
   // The delegate resolves the cache from this key while each method loads.
   ::executorch::runtime::BackendOptions<1> options;
   ::executorch::runtime::LoadBackendOptionsMap options_map;
@@ -943,9 +1082,16 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
       return true;
     }
     std::vector<SessionId> row_sessions;
+    std::vector<std::int64_t> row_positions;
     row_sessions.reserve(inputs.size());
+    row_positions.reserve(inputs.size());
     for (const std::size_t input_index : inputs) {
-      row_sessions.push_back(batch.inputs[input_index].sid);
+      const auto& input = batch.inputs[input_index];
+      row_sessions.push_back(input.sid);
+      // The position of the token this row samples.
+      row_positions.push_back(
+          static_cast<std::int64_t>(input.position) + input.offset +
+          input.size);
     }
     std::vector<Token> tokens_out;
     const bool device_logits =
@@ -966,7 +1112,7 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
             kSampleMethod);
         return false;
       }
-      auto sampled = sample_on_device(logits, row_sessions);
+      auto sampled = sample_on_device(logits, row_sessions, row_positions);
       if (!sampled) {
         return false;
       }
@@ -991,8 +1137,9 @@ bool CudaExecutor::execute(const BatchInput& batch, BatchOutput& out) {
 std::optional<std::vector<Token>> CudaExecutor::sample_rows(
     const ::executorch::aten::Tensor& logits,
     std::size_t rows,
-    const std::vector<float>& params) {
-  if (params.size() != rows * 4) {
+    const std::vector<float>& params,
+    const std::vector<std::int64_t>& keys) {
+  if (params.size() != rows * 4 || keys.size() != rows * 2) {
     return std::nullopt;
   }
   bool all_greedy = true;
@@ -1016,34 +1163,42 @@ std::optional<std::vector<Token>> CudaExecutor::sample_rows(
       rows > static_cast<std::size_t>(logits.numel() / vocab_size_)) {
     return std::nullopt;
   }
-  return run_device_sampler(logits, rows, params, false);
+  return run_device_sampler(logits, rows, params, keys, false);
 }
 
 std::optional<std::vector<Token>> CudaExecutor::sample_on_device(
     const ::executorch::aten::Tensor& logits,
-    const std::vector<SessionId>& sessions) {
+    const std::vector<SessionId>& sessions,
+    const std::vector<std::int64_t>& positions) {
   const bool all_greedy =
       std::all_of(sessions.begin(), sessions.end(), [this](SessionId session) {
         return sessions_.greedy(session);
       });
   // Every row's generator advances whichever method runs, as on the host.
   std::vector<float> params;
+  std::vector<std::int64_t> keys;
   params.reserve(sessions.size() * 4);
-  for (const SessionId session : sessions) {
-    const auto row = sessions_.device_sampling(session);
+  keys.reserve(sessions.size() * 2);
+  for (std::size_t i = 0; i < sessions.size(); ++i) {
+    const auto row = sessions_.device_sampling(sessions[i]);
     if (!row) {
       return std::nullopt;
     }
     params.insert(
         params.end(), {row->temperature, row->top_p, row->top_k, row->coin});
+    keys.insert(
+        keys.end(),
+        {static_cast<std::int64_t>(sessions_.seed(sessions[i]).value_or(0)),
+         positions[i]});
   }
-  return run_device_sampler(logits, sessions.size(), params, all_greedy);
+  return run_device_sampler(logits, sessions.size(), params, keys, all_greedy);
 }
 
 std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
     const ::executorch::aten::Tensor& logits,
     std::size_t row_count,
     const std::vector<float>& params,
+    const std::vector<std::int64_t>& keys,
     bool all_greedy) {
   using ::executorch::aten::ScalarType;
   using ::executorch::aten::SizesType;
@@ -1067,6 +1222,9 @@ std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
           kArgmaxMethod,
           std::vector<::executorch::runtime::EValue>{row_logits});
     }
+    // Params, then keys, each 16 bytes per row.
+    constexpr std::size_t kRowBytes = 4 * sizeof(float);
+    static_assert(kRowBytes == 2 * sizeof(std::int64_t));
     if (row_count > device_params_rows_) {
       if (device_params_ != nullptr) {
         (void)cudaFree(device_params_);
@@ -1074,12 +1232,13 @@ std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
         device_params_rows_ = 0;
       }
       ET_CHECK_OR_RETURN_ERROR(
-          cudaMalloc(&device_params_, row_count * 4 * sizeof(float)) ==
-              cudaSuccess,
+          cudaMalloc(&device_params_, row_count * 2 * kRowBytes) == cudaSuccess,
           MemoryAllocationFailed,
           "CudaExecutor: could not stage the sampler's params");
       device_params_rows_ = row_count;
     }
+    auto* device_keys = static_cast<std::uint8_t*>(device_params_) +
+        device_params_rows_ * kRowBytes;
     // The backend runs every method on the caller's stream if one is set,
     // else the per-thread stream; ordering the upload there puts it ahead of
     // the sampler.
@@ -1089,12 +1248,26 @@ std::optional<std::vector<Token>> CudaExecutor::run_device_sampler(
             params.data(),
             params.size() * sizeof(float),
             cudaMemcpyHostToDevice,
-            stream) == cudaSuccess,
+            stream) == cudaSuccess &&
+            (!sampler_keys_ ||
+             cudaMemcpyAsync(
+                 device_keys,
+                 keys.data(),
+                 keys.size() * sizeof(std::int64_t),
+                 cudaMemcpyHostToDevice,
+                 stream) == cudaSuccess),
         Internal,
         "CudaExecutor: could not upload the sampler's params");
     auto device_params =
         make_tensor_ptr({rows, 4}, device_params_, ScalarType::Float, cuda);
-    return module_->execute(kSampleMethod, {row_logits, device_params});
+    if (!sampler_keys_) {
+      return module_->execute(kSampleMethod, {row_logits, device_params});
+    }
+    return module_->execute(
+        kSampleMethod,
+        {row_logits,
+         device_params,
+         make_tensor_ptr({rows, 2}, device_keys, ScalarType::Long, cuda)});
   };
   const auto result = run_sampler();
   if (!result.ok() || result->empty() || !result->at(0).isTensor()) {

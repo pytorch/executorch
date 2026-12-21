@@ -85,21 +85,30 @@ struct TerminalOutcome {
   FinishReason reason;
   std::vector<Token> tokens;
   std::string error_message;
+  bool resource_exhausted = false;
 
   static TerminalOutcome stopped(std::vector<Token> tokens = {}) {
-    return {FinishReason::StopToken, std::move(tokens), {}};
+    return {FinishReason::StopToken, std::move(tokens), {}, false};
   }
 
   static TerminalOutcome limit_reached(std::vector<Token> tokens = {}) {
-    return {FinishReason::NewTokenLimit, std::move(tokens), {}};
+    return {FinishReason::NewTokenLimit, std::move(tokens), {}, false};
   }
 
   static TerminalOutcome cancelled() {
-    return {FinishReason::Cancelled, {}, {}};
+    return {FinishReason::Cancelled, {}, {}, false};
   }
 
   static TerminalOutcome failed(std::string error_message) {
-    return {FinishReason::Failed, {}, std::move(error_message)};
+    return {FinishReason::Failed, {}, std::move(error_message), false};
+  }
+
+  static TerminalOutcome refused(std::string error_message) {
+    return {FinishReason::Failed, {}, std::move(error_message), true};
+  }
+
+  GenerationUpdate update() {
+    return {std::move(tokens), reason, error_message, resource_exhausted};
   }
 };
 
@@ -199,10 +208,7 @@ void finalize_terminal(
   if (!completion) {
     return;
   }
-  auto callback_result = invoke_callback(
-      on_update,
-      GenerationUpdate{
-          std::move(outcome.tokens), outcome.reason, outcome.error_message});
+  auto callback_result = invoke_callback(on_update, outcome.update());
   if (!callback_result.succeeded) {
     outcome = TerminalOutcome::failed(std::move(callback_result.error_message));
   }
@@ -647,6 +653,8 @@ GenerationHandle Session::generate_async(
     std::function<void()> on_settled,
     std::function<void(Position)> on_prefill) const {
   if (!state_) {
+    // The outcome is published inline here, so release the input first.
+    delta = {};
     auto handle_state = std::make_shared<GenerationHandleState>();
     handle_state->on_settled = std::move(on_settled);
     GenerationHandle handle(handle_state);
@@ -657,6 +665,7 @@ GenerationHandle Session::generate_async(
     return handle;
   }
   if (!state_->status->open.load(std::memory_order_acquire)) {
+    delta = {};
     auto handle_state = std::make_shared<GenerationHandleState>();
     handle_state->on_settled = std::move(on_settled);
     GenerationHandle handle(handle_state);
@@ -1185,6 +1194,12 @@ bool RunnerImpl::execute_one_batch_() {
   BatchOutput out;
   const bool ok = executor_.execute(batch, out);
   const MetricsTime step_end = MetricsClock::now();
+  // A completion below can publish its outcome before this function returns,
+  // so drop the batch's backing now. A slow backing destructor then delays
+  // every output of this step, first tokens included.
+  for (Input& input : batch.inputs) {
+    std::visit([](auto& owner) { owner.reset(); }, input.payload);
+  }
 
   const std::int64_t latency = us_between(exec_start, step_end);
   ++metrics_.steps;
@@ -1253,6 +1268,19 @@ bool RunnerImpl::execute_one_batch_() {
 
   if (!is_running_()) {
     return true; // discard an in-flight result after the stop boundary
+  }
+  if (!ok && out.refused) {
+    // Nothing ran, so the sessions keep their committed state.
+    std::unordered_set<SessionId> refused_sessions;
+    for (const Input& in : batch.inputs) {
+      if (refused_sessions.insert(in.sid).second) {
+        complete_active_generation_(
+            in.sid,
+            TerminalOutcome::refused(
+                "not enough device memory to run this step"));
+      }
+    }
+    return true;
   }
   const bool answered = batch_answered(ok, batch, out);
   // Succeeding without answering every input is a broken executor rather than
@@ -1747,9 +1775,12 @@ void RunnerImpl::submit_(SessionId session, std::vector<Task> tasks) {
     std::lock_guard<std::mutex> lock(control_mutex_);
     running = lifecycle_.load(std::memory_order_relaxed) == Lifecycle::Running;
     if (running && !tasks.empty()) {
-      accepted = scheduler_->submit(std::move(tasks));
+      // A rejecting scheduler destroys its argument under this lock, so pass a
+      // copy and release ours after unlocking.
+      accepted = scheduler_->submit(tasks);
     }
   }
+  tasks.clear();
   if (!accepted) {
     auto outcome = running
         ? TerminalOutcome::failed("scheduler rejected generation tasks")
@@ -1971,10 +2002,7 @@ FinishReason RunnerImpl::deliver_claimed_terminal_(
     const Generation& generation,
     TerminalCompletion completion,
     TerminalOutcome outcome) {
-  auto callback_result = dispatch_update_(
-      generation,
-      GenerationUpdate{
-          std::move(outcome.tokens), outcome.reason, outcome.error_message});
+  auto callback_result = dispatch_update_(generation, outcome.update());
   if (!callback_result.succeeded) {
     outcome = TerminalOutcome::failed(std::move(callback_result.error_message));
   }
@@ -1987,6 +2015,9 @@ void RunnerImpl::complete_generation_(
     Generation generation,
     TerminalOutcome outcome,
     bool on_engine_thread) {
+  // Staged input must not outlive publication of the outcome. Backing
+  // destruction may reenter the runner, so this precedes the lock.
+  generation.prefill_segments.clear();
   generation.m.t_end = MetricsClock::now();
   std::optional<TerminalCompletion> completion;
   {
@@ -2054,6 +2085,8 @@ void RunnerImpl::complete_request_(
     GenerationRequest request,
     TerminalOutcome outcome,
     bool on_engine_thread) {
+  // A start that ends before submission still owns the delta.
+  std::visit([](auto& owner) { owner.reset(); }, request.delta);
   complete_generation_(
       std::move(request.generation), std::move(outcome), on_engine_thread);
 }
@@ -2096,6 +2129,9 @@ void RunnerImpl::fail_active_generation_after_callback_(
   if (!active) {
     return;
   }
+  // Output arrives only after the last segment is submitted, so nothing is
+  // staged that would outlive publication.
+  assert(active->prefill_segments.empty());
   active->m.t_end = MetricsClock::now();
   auto completion = TerminalCompletion::try_claim(active->state);
   if (!completion) {
