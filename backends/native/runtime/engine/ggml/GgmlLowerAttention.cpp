@@ -96,11 +96,6 @@ bool custom_sdpa_shapes_compatible(
       query[2] % key[2] == 0;
 }
 
-// Query rows from which ggml's CPU flash attention runs its tiled kernel
-// (GGML_FA_TILE_Q), which takes only floating K/V. Below it the kernel reads
-// packed blocks faster than converting them.
-constexpr int64_t kCpuTiledAttentionRows = 64;
-
 ggml_tensor* GraphBuilder::attend(
     ggml_tensor* q,
     ggml_tensor* k,
@@ -653,7 +648,8 @@ void GraphBuilder::lower_sdpa(const Node& node) {
 
 // Writes this step's K/V into the cache rows the executor uploads, then
 // attends the layer's rows under the uploaded mask: a prefix, or all of a
-// ring layer. Q/K/V are [B,H,T,D].
+// ring layer. Q/K/V are [B,H,T,D]; with a DFlash cell cache q holds only the
+// step's query rows, so its T may be smaller than K/V's.
 void GraphBuilder::lower_update_and_attend(const Node& node) {
   if (offgraph_cache_ == nullptr) {
     throw std::runtime_error(
@@ -678,10 +674,11 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
     throw std::runtime_error(
         "ggml: update_and_attend expects batch-1 [B,H,T,D] q/k/v");
   }
-  const int64_t tokens = query.sizes[2];
-  if (key.sizes != val.sizes || key.sizes[2] != tokens ||
-      key.sizes[3] != query.sizes[3] || key.sizes[1] <= 0 ||
-      query.sizes[1] % key.sizes[1] != 0) {
+  const int64_t tokens = key.sizes[2];
+  const int64_t queries = query.sizes[2];
+  if (key.sizes != val.sizes || key.sizes[3] != query.sizes[3] ||
+      key.sizes[1] <= 0 || query.sizes[1] % key.sizes[1] != 0 ||
+      (offgraph_cache_->block_queries ? queries > tokens : queries != tokens)) {
     throw std::runtime_error(
         "ggml: update_and_attend q/k/v shapes are incompatible");
   }
@@ -693,10 +690,13 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   const int64_t keys = ring ? k_cache->ne[1] : offgraph_cache_->keys;
   ggml_context* ctx = instance_.context.get();
   if (!instance_.offgraph) {
-    instance_.offgraph = OffGraphUploads{.tokens = tokens};
-  } else if (instance_.offgraph->tokens != tokens) {
+    instance_.offgraph = OffGraphUploads{.tokens = tokens, .queries = queries};
+  } else if (
+      instance_.offgraph->tokens != tokens ||
+      instance_.offgraph->queries != queries) {
     throw std::runtime_error(
-        "ggml: every update_and_attend in a method must see the same tokens");
+        "ggml: every update_and_attend in a method must see the same tokens "
+        "and query rows");
   }
   std::vector<OffGraphUploads::Group>& groups = instance_.offgraph->groups;
   auto group =
@@ -705,7 +705,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
     ggml_tensor* rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tokens);
     ggml_format_name(rows, "kv_cache.rows.w%d", window);
     ggml_set_input(rows);
-    ggml_tensor* mask = new_tensor(ctx, GGML_TYPE_F16, {1, 1, tokens, keys});
+    ggml_tensor* mask = new_tensor(ctx, GGML_TYPE_F16, {1, 1, queries, keys});
     ggml_format_name(mask, "kv_cache.mask.w%d", window);
     ggml_set_input(mask);
     groups.push_back(OffGraphUploads::Group{
@@ -765,8 +765,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   // CPU below its tiled kernel's rows. Otherwise, and for attention that
   // cannot take blocks, they are converted to F32 first.
   if (ggml_is_quantized(k_cache->type) &&
-      !(flash_attention_ && !f32_attention_kv_ &&
-        (gpu_ || tokens < kCpuTiledAttentionRows))) {
+      converts_packed_kv(gpu_, flash_attention_, f32_attention_kv_, queries)) {
     k = ggml_cast(ctx, k, GGML_TYPE_F32);
     v = ggml_cast(ctx, v, GGML_TYPE_F32);
   }
@@ -780,7 +779,7 @@ void GraphBuilder::lower_update_and_attend(const Node& node) {
   // attend returns [Dv, H, T, B]; torch order is [B, H, T, Dv].
   TensorRef out{
       ggml_permute(ctx, result, 0, 2, 1, 3),
-      {query.sizes[0], query.sizes[1], tokens, val.sizes[3]}};
+      {query.sizes[0], query.sizes[1], queries, val.sizes[3]}};
   const std::vector<ValueId> ids = output_ids(node);
   const ggml_type out_type = ids.empty()
       ? GGML_TYPE_F32

@@ -1,6 +1,7 @@
 /*
  * Copyright (c) Meta Platforms, Inc. and affiliates.
  * All rights reserved.
+ * Copyright 2026 Arm Limited and/or its affiliates.
  *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
@@ -14,6 +15,8 @@
 #include <executorch/extension/llm/runner/multimodal_prefiller.h>
 #include <executorch/extension/llm/runner/util.h>
 #include <executorch/extension/tensor/tensor.h>
+
+#include <algorithm>
 
 namespace executorch::extension::llm {
 
@@ -191,14 +194,38 @@ Result<uint64_t> MultimodalPrefiller::prefill(
       tokens = input.get_tokens();
     }
 
-    auto text_tensor = executorch::extension::from_blob(
-        tokens.data(),
-        {1, static_cast<aten::SizesType>(tokens.size())},
-        ::executorch::aten::ScalarType::Long);
+    ET_CHECK_OR_RETURN_ERROR(
+        !tokens.empty(), InvalidArgument, "Prompt cannot be empty");
+    auto input_type = text_decoder_runner_->token_input_scalar_type();
+    ET_CHECK_OK_OR_RETURN_ERROR(input_type.error());
+    auto max_token = max_token_value(*input_type, *input_type);
+    ET_CHECK_OK_OR_RETURN_ERROR(max_token.error());
+    ET_CHECK_OR_RETURN_ERROR(
+        std::all_of(
+            tokens.begin(),
+            tokens.end(),
+            [limit = *max_token](uint64_t token) { return token <= limit; }),
+        InvalidArgument,
+        "Token ID does not fit the model's token input type");
+    const auto length = static_cast<aten::SizesType>(tokens.size());
+    TensorPtr model_tokens;
+    if (*input_type == aten::ScalarType::Int) {
+      std::vector<int32_t> values(tokens.begin(), tokens.end());
+      model_tokens = make_tensor_ptr({1, length}, std::move(values));
+    } else {
+      model_tokens =
+          from_blob(tokens.data(), {1, length}, aten::ScalarType::Long);
+    }
+    auto model_type =
+        get_first_input_scalar_type(module_, kTokenEmbeddingMethod);
+    ET_CHECK_OK_OR_RETURN_ERROR(model_type.error());
+    auto prepared_tokens =
+        cast_tensor_int32_or_int64(model_tokens, *model_type);
+    ET_CHECK_OK_OR_RETURN_ERROR(prepared_tokens.error());
 
     // Run text encoder (token embeddings)
     auto token_embedding_result =
-        module_->execute(kTokenEmbeddingMethod, text_tensor);
+        module_->execute(kTokenEmbeddingMethod, *prepared_tokens);
     ET_CHECK_OK_OR_RETURN_ERROR(token_embedding_result.error());
     auto token_embedding_outputs = token_embedding_result.get();
 
@@ -222,7 +249,12 @@ Result<uint64_t> MultimodalPrefiller::prefill(
   std::vector<int64_t> cache_positions;
 
   auto cache_position_result = populate_start_pos_or_cache_position(
-      module_, start_pos, cache_positions, seq_len, kTextModelMethod);
+      module_,
+      start_pos,
+      cache_positions,
+      seq_len,
+      kTextModelMethod,
+      &cache_positions_int32_);
   ET_CHECK_OK_OR_RETURN_ERROR(cache_position_result.error());
   auto cache_position_tensor = cache_position_result.get();
 

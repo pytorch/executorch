@@ -23,7 +23,7 @@ from functools import partial
 from importlib import resources as _resources
 from json import JSONDecodeError
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, cast, Dict, List, Optional, Union
 
 import torch
 from executorch.devtools.backend_debug import print_delegation_info
@@ -458,7 +458,7 @@ def build_args_parser() -> argparse.ArgumentParser:
         "--max_seq_length",
         type=int,
         default=128,
-        help="maximum length sequence to evaluate",
+        help="maximum number of tokens in one call",
     )
 
     parser.add_argument(
@@ -911,6 +911,60 @@ def _calibrate_static_kv_cache(
     )
 
 
+def _check_ring_kv_cache_tokens_per_call(
+    model: torch.nn.Module, max_seq_length: int, max_context_length: int
+) -> None:
+    """Refuse a max_seq_length that would make a ring KV cache overwrite context.
+
+    A ring cache of window w holds 2 * w entries (plus the sink, with attention
+    sink), so one call can take at most w + 1 tokens without overwriting tokens
+    still in the window. Longer calls are still safe when max_context_length is
+    at most 2 * w and the model also has a full-attention cache: the C++
+    runner's generate() then keeps every position below max_context_length, so
+    each position has its own slot. A ring-only model gets no exemption,
+    because the runner does not check its positions.
+    """
+    windows = [
+        cast(int, module.window_size)
+        for module in model.modules()
+        if getattr(module, "is_ring_buffer", False)
+    ]
+    if not windows:
+        return
+    window = min(windows)
+    if max_seq_length <= window + 1:
+        return
+    ring_only = _is_ring_only(model)
+    if not ring_only and max_context_length <= 2 * window:
+        return
+    exemption = (
+        ""
+        if ring_only
+        else f", or both it and export.max_context_length ({max_context_length}) "
+        f"must be at most {2 * window}"
+    )
+    raise ValueError(
+        f"export.max_seq_length ({max_seq_length}) must be at most the smallest "
+        f"sliding window + 1 ({window + 1}){exemption}. The runner sends up to "
+        "max_seq_length tokens per call, and a longer call would overwrite "
+        "context the window still attends to."
+    )
+
+
+def _check_export_tokens_per_call(
+    manager: LLMEdgeManager, llm_config: LlmConfig
+) -> None:
+    # Exports only. The lm-eval wrapper calls the model once from position 0,
+    # which is safe for up to 2 * window tokens. The eager runner prefills each
+    # prompt and chat turn in one call, and this check does not cover it.
+    if llm_config.model.use_kv_cache and llm_config.model.enable_dynamic_shape:
+        _check_ring_kv_cache_tokens_per_call(
+            manager.model,
+            llm_config.export.max_seq_length,
+            llm_config.export.max_context_length,
+        )
+
+
 def _prepare_for_llama_export(llm_config: LlmConfig) -> LLMEdgeManager:
     """
     Helper function for export_llama. Loads the model from checkpoint and params,
@@ -1131,8 +1185,16 @@ def _qmode_type(value):
     )
 
 
-def _validate_static_kv_cache_args(llm_config):
+def _validate_kv_cache_args(llm_config):
+    if (
+        llm_config.model.quantize_kv_cache or llm_config.model.static_quantize_kv_cache
+    ) and llm_config.model_identity.family == ModelFamily.gemma4:
+        raise ValueError("KV-cache quantization is not supported for Gemma 4 export.")
+
     # from_args mutates ModelConfig after __post_init__, so validate again here.
+    sink = llm_config.model.use_attention_sink
+    if llm_config.model.quantize_kv_cache and sink and int(sink.split(",")[0]) > 0:
+        raise ValueError("quantize_kv_cache needs an attention sink size of 0")
     if not llm_config.model.static_quantize_kv_cache:
         return
     if not llm_config.model.use_kv_cache:
@@ -1209,11 +1271,18 @@ def _validate_cuda_args(llm_config: LlmConfig) -> None:
 def _validate_args(llm_config):
     if llm_config.backend.cuda.enabled:
         _validate_cuda_args(llm_config)
-    _validate_static_kv_cache_args(llm_config)
+
+    _validate_kv_cache_args(llm_config)
+
+    if (
+        llm_config.quantization.pt2e_quantize is not None
+        and llm_config.model_identity.family == ModelFamily.gemma4
+    ):
+        raise ValueError("PT2E quantization is not supported for Gemma 4 export.")
 
     if llm_config.export.max_context_length < llm_config.export.max_seq_length:
         raise ValueError(
-            f"max_context_length {llm_config.export.max_context_length} must be >= max_seq_len {llm_config.export.max_seq_length}. max_context_length impacts kv cache size that is used to remember history, while max_seq_length refers to user prompt length. Please use --max_context_length to specify context length."
+            f"max_context_length {llm_config.export.max_context_length} must be >= max_seq_len {llm_config.export.max_seq_length}. max_context_length impacts kv cache size that is used to remember history, while max_seq_length bounds the tokens in one call. Please use --max_context_length to specify context length."
         )
     if llm_config.model.enable_dynamic_shape and (
         llm_config.backend.coreml.enabled or llm_config.backend.qnn.enabled
@@ -1728,6 +1797,7 @@ def _to_edge_and_lower_llama(  # noqa: C901
         # pyre-ignore: Undefined import [21]: Could not find a module corresponding to import `executorch.backends.qualcomm._passes.qnn_pass_manager`
         from executorch.backends.qualcomm._passes.qnn_pass_manager import (
             get_qnn_pass_manager_cls,
+            LiftConstantTensors,
         )
 
         # pyre-ignore
@@ -1774,14 +1844,17 @@ def _to_edge_and_lower_llama(  # noqa: C901
             passes_job[SplitGraph] = setting
             dep_table[SplitGraph] = [FoldQDQ]
             dep_table[TagQuantIO] = [SplitGraph]
-        pass_manager_cls().transform_for_to_edge_pipeline(
-            builder_exported_to_edge.edge_manager.exported_program(),
+        edge_manager = builder_exported_to_edge.edge_manager
+        edge_passes = pass_manager_cls().get_to_edge_transform_passes(
+            edge_manager.exported_program(),
             dep_table=dep_table,
             passes_job=passes_job,
             compiler_specs=qnn_partitioner.compiler_specs_snapshot,
             skip_node_id_set=qnn_partitioner.skip_node_id_set,
             skip_node_op_set=qnn_partitioner.skip_node_op_set,
         )
+        edge_passes.append(LiftConstantTensors())
+        builder_exported_to_edge.edge_manager = edge_manager.transform(edge_passes)
 
     logging.info("Lowering model using following partitioner(s): ")
     for partitioner in partitioners:
@@ -1908,6 +1981,7 @@ def _export_llama_multimethod(llm_config: LlmConfig) -> LLMEdgeManager:
 
         # Load and prepare model for this method
         builder = _prepare_for_llama_export(method_config)
+        _check_export_tokens_per_call(builder, method_config)
         builder = builder.export()
         builder.run_canonical_optimizations()
 
@@ -1985,6 +2059,7 @@ def _export_llama(llm_config: LlmConfig) -> LLMEdgeManager:  # noqa: C901
 
     # export_to_edge
     builder_manager = _prepare_for_llama_export(llm_config)
+    _check_export_tokens_per_call(builder_manager, llm_config)
     if llm_config.model.static_quantize_kv_cache:
         _calibrate_static_kv_cache(builder_manager, llm_config)
     if (
@@ -2197,6 +2272,16 @@ def _load_llama_model_metadata(
     return metadata
 
 
+def _get_eager_model_class(model_family: ModelFamily) -> tuple[str, str]:
+    if model_family in EXECUTORCH_DEFINED_MODEL_FAMILIES:
+        return "llama", "Llama2Model"
+    if model_family == ModelFamily.gemma4:
+        return "gemma4", "Gemma4Model"
+    if model_family == ModelFamily.llama3_2_vision:
+        return "llama3_2_vision", "Llama3_2Decoder"
+    raise ValueError(f"{model_family.value} is not a valid Llama model.")
+
+
 def _load_llama_model(llm_config: LlmConfig) -> "LLMEdgeManager":
     """
     A helper util that builds a Llama2 model. It returns a LLMEdgeManager that
@@ -2208,17 +2293,7 @@ def _load_llama_model(llm_config: LlmConfig) -> "LLMEdgeManager":
     model_identity = llm_config.model_identity
     model_family = model_identity.family
     modelname = model_identity.model_id or model_family.value
-    if model_family in EXECUTORCH_DEFINED_MODEL_FAMILIES:
-        module_name = "llama"
-        model_class_name = "Llama2Model"  # TODO: Change to "LlamaModel" in examples/models/llama/model.py.
-    elif model_family in TORCHTUNE_DEFINED_MODEL_FAMILIES:
-        if model_family == ModelFamily.llama3_2_vision:
-            module_name = "llama3_2_vision"
-            model_class_name = "Llama3_2Decoder"
-        else:
-            raise ValueError(f"{model_family.value} is not a valid Llama model.")
-    else:
-        raise ValueError(f"{model_family.value} is not a valid Llama model.")
+    module_name, model_class_name = _get_eager_model_class(model_family)
 
     (
         model,

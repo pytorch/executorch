@@ -10,7 +10,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
 from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     AccumulateIndexPutPass,
@@ -149,6 +149,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     InsertSymSizeIntForInputDimsPass,
     InsertTableOpsPass,
     LowerDynamicW8A8LinearPass,
+    LowerInt16ReciprocalPass,
     LowerInt16RsqrtPass,
     MatchArgDtypePass,
     MatchArgRanksPass,
@@ -163,6 +164,7 @@ from executorch.backends.arm._passes import (  # type: ignore[attr-defined]
     PrepareGatherIndicesPass,
     PrepareIntegerClampPass,
     PromoteBoolOperandsPass,
+    PropagateMXFPCastsPass,
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,
     QuantizeClampArgumentsPass,
@@ -212,8 +214,10 @@ from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
 )
+from executorch.backends.transforms.exported_program_graph_pass import (
+    ExportedProgramGraphPassAdapter,
+)
 from executorch.exir import ExportedProgram
-from executorch.exir._program_utils import _get_updated_graph_signature
 from executorch.exir.pass_base import (
     ExportedProgramPassBase,
     ExportedProgramPassResult,
@@ -238,52 +242,6 @@ class PassInsertions:
 
 
 _registered_pass_insertions: dict[type, PassInsertions] = {}
-
-
-def _graph_pass_name(graph_pass: Callable[[GraphModule], PassResult | None]) -> str:
-    if isinstance(graph_pass, ExportPass):
-        return ArmPass.get_name(graph_pass)
-    if hasattr(graph_pass, "__name__"):
-        return graph_pass.__name__
-    return type(graph_pass).__name__
-
-
-class _ExportedProgramGraphPassAdapter(ExportedProgramPassBase):
-    def __init__(self, graph_pass: Callable[[GraphModule], PassResult | None]) -> None:
-        self.graph_pass = graph_pass
-        self.__name__ = _graph_pass_name(graph_pass)
-
-    def call(self, exported_program: ExportedProgram) -> ExportedProgramPassResult:
-        graph_pass = cast(Any, self.graph_pass)
-        has_exported_program_attr = hasattr(graph_pass, "exported_program")
-        pass_exported_program = getattr(graph_pass, "exported_program", None)
-        if has_exported_program_attr:
-            # ExportedProgramPassManager works on a shallow copy; Arm graph
-            # passes that store an ExportedProgram must update that copy.
-            graph_pass.exported_program = exported_program
-
-        try:
-            result = self.graph_pass(exported_program.graph_module)
-        finally:
-            if has_exported_program_attr:
-                graph_pass.exported_program = pass_exported_program
-
-        if result is None:
-            raise TypeError(
-                f"The result of pass {_graph_pass_name(self.graph_pass)} should be type PassResult."
-            )
-
-        if result.modified:
-            result.graph_module.recompile()
-            exported_program._graph_module = result.graph_module
-            exported_program._graph_signature = _get_updated_graph_signature(
-                exported_program.graph_signature,
-                result.graph_module,
-            )
-            # Arm graph passes do not change symbolic shape constraints, and
-            # metadata-only fake modes may differ after propagation.
-
-        return ExportedProgramPassResult(exported_program, result.modified)
 
 
 def register_pass_insertions_before(
@@ -550,7 +508,7 @@ class ArmPassManager(ExportedProgramPassManager):
         if graph_module is exported_program.graph_module:
             passes: list[
                 ExportedProgramPassBase | Callable[[GraphModule], PassResult | None]
-            ] = [_ExportedProgramGraphPassAdapter(p) for p in self.passes]
+            ] = [ExportedProgramGraphPassAdapter(p) for p in self.passes]
             transformed_program = ExportedProgramPassManager(passes)(
                 exported_program
             ).exported_program
@@ -717,7 +675,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 RewriteIndexPutPass(),
                 RewriteBoolBitwiseToLogicalPass(),
                 DecomposeRemainderPass(),
-                DecomposeDivTensorModePass(),
+                DecomposeDivTensorModePass(exported_program=exported_program),
                 ConvertMmToBmmPass(),
                 DecomposeGluPass(),
                 DecomposeDivPass(),
@@ -757,7 +715,10 @@ class ArmPassManager(ExportedProgramPassManager):
         if self.tosa_spec.support_extension("int16"):
             self.insert_passes_before(
                 InsertTableOpsPass,
-                [LowerInt16RsqrtPass(exported_program)],
+                [
+                    LowerInt16ReciprocalPass(exported_program),
+                    LowerInt16RsqrtPass(exported_program),
+                ],
             )
 
         # Aten -> TOSA transformation passes
@@ -831,6 +792,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 *narrow_elementwise_passes,
                 DeduplicateConstShapesPass(),
                 EnsureUniqueOutputNodesPass(),
+                PropagateMXFPCastsPass(),
             ]
         )
 

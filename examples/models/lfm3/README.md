@@ -68,6 +68,41 @@ dynamic token input is 255. The runner reads the actual method bound and chunks
 longer prompts accordingly. Keep the full prompt plus requested generation within
 `export.max_context_length` (768 in this recipe).
 
+## Export to MLX (4-bit weights)
+
+Run these commands from an ExecuTorch source checkout in the export environment,
+not from the runtime-only MLX wheel environment.
+
+Prepare a prequantized checkpoint with `prepare_mlx_checkpoint.py`, then use
+the generic exporter with `config/lfm3_mlx_q4w.yaml`. Preparation uses
+`quantize_model_` with 4-bit linears and embeddings, group size 64, and bf16
+weights. The generic exporter loads those TorchAO tensor subclasses directly;
+do not request a second quantization pass.
+
+Neither the legacy `'4,64'` nor the prototype `'torchao:4,64'` embedding
+setting is suitable here: both leave a CPU embedding operator that the MLX
+backend does not delegate. The prequantized checkpoint uses the
+`dequantize_affine` plus embedding form supported by MLX.
+
+```bash
+python -m executorch.examples.models.lfm3.prepare_mlx_checkpoint \
+  /path/to/hf/checkpoint lfm3_mlx_int4.pth
+python -m executorch.extension.llm.export.export_llm \
+  --config examples/models/lfm3/config/lfm3_mlx_q4w.yaml \
+  +base.model_class=lfm3_1_7b \
+  +base.checkpoint=lfm3_mlx_int4.pth \
+  +base.params=examples/models/lfm3/config/1_7b_config.json \
+  +export.max_seq_length=256 \
+  +export.max_context_length=1024 \
+  +export.output_name=lfm3_mlx_4w.pte
+```
+
+Require zero non-delegated operators before running with the stock MLX
+runtime. Keep the prefill bound at or below 256 and prompt plus requested
+output within the 1024-token context. Quantized logits are not expected to
+match the unquantized model exactly; validate generation quality on prompts
+longer than the sliding window.
+
 ## Export to XNNPACK (8da4w)
 ```
 python -m extension.llm.export.export_llm \
@@ -78,9 +113,9 @@ python -m extension.llm.export.export_llm \
   +export.max_context_length=1024 \
   +export.output_name="lfm3_1_7b_8da4w.pte"
 ```
-`max_seq_length` (the largest prefill chunk) must not exceed the sliding window (256): the
-sliding layers keep a ring buffer of `2 * sliding_window` positions, and a longer chunk would
-overwrite keys that its own first positions still attend to.
+With `max_context_length` above 512, `max_seq_length` (the largest prefill chunk) must not
+exceed the sliding window + 1 (257): the sliding layers keep a ring buffer of `2 * sliding_window`
+positions, and a longer chunk would overwrite keys that its own first positions still attend to.
 
 The full-attention layers have a fixed context limit: use one conversation per runner invocation and keep prompt tokens plus requested new tokens at or below `max_context_length` (1024 in this recipe). The sliding layers do not make the full-attention cache unlimited. The runner caps prefill chunks to the exported token-input bound without changing the metadata used for context-capacity checks.
 

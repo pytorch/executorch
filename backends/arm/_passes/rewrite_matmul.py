@@ -6,7 +6,7 @@
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     get_first_fake_tensor,
@@ -25,11 +25,12 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 
 
-class RewriteMatmulPass(ArmPass):
+class RewriteMatmulPass(ArmOpTargetedPass):
     """Rewrites aten.bmm to tosa.MATMUL and inserts a tosa.RESCALE or cast op if
     needed.
     """
 
+    target_ops = (exir_ops.edge.aten.bmm.default,)
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     # TOSA MATMUL widens these floating-point input types, so outputs may need
@@ -69,10 +70,7 @@ class RewriteMatmulPass(ArmPass):
     def call(self, graph_module):
         modified = False
         for node in graph_module.graph.nodes:
-            if (
-                node.op != "call_function"
-                or node.target != exir_ops.edge.aten.bmm.default
-            ):
+            if node.op != "call_function" or node.target not in self.target_ops:
                 continue
             modified = True
 

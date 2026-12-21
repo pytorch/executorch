@@ -7,15 +7,32 @@
 """Exportable DFlash sampling.
 
 The CUDA methods sample draft proposals and verify them against the target.
-Target sampling uses the filtering and inverse-CDF rules in
-``runtime/engine/sampling.h``. The DFlash2 sampler walks conditional scores
-in predecessor order, as in ``runtime/engine/dflash2_sampling.h``.
+For sampled requests without top-k or top-p, DFlash2 drafts, verification and
+target rows share Gumbel noise keyed by seed, position and token, and a
+proposal is accepted when it equals the target's Gumbel-max sample. Requests with top-k
+or top-p are verified by rejection sampling, which uses the filtering rules in
+``runtime/engine/sampling.h``. ``categorical_sample`` keeps an inclusive
+inverse-CDF draw on the unscaled coin, so it can differ from the C++ draw when
+the coin is 0, lands on a CDF step or exceeds the kept mass. The DFlash2
+sampler walks conditional scores in predecessor order, as in
+``runtime/engine/dflash2_sampling.h``.
 """
 
 from __future__ import annotations
 
 import torch
+from executorch.extension.llm.batching.sampler import (
+    argmax_last_dim,
+    gumbel_noise,
+    gumbel_scores,
+    sampling_probabilities as batch_sampling_probabilities,
+)
 from torch import nn
+
+# The cut policy of the batching target's ``sample`` method. The DFlash draft
+# verifier shares it, so it checks proposals against the tokens the target can
+# sample.
+TOP_K_THEN_TOP_P = True
 
 
 def sampling_probabilities(
@@ -23,57 +40,28 @@ def sampling_probabilities(
     temperature: torch.Tensor,
     top_k: torch.Tensor,
     top_p: torch.Tensor,
-    *,
-    batching_policy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Returns ``[R, V]`` filtered probabilities and ``[R]`` argmax tokens."""
-    vocab_size = logits.shape[-1]
-    logits = logits.float()
-    greedy_tokens = torch.argmax(logits, dim=-1)
+    """Returns ``[R, V]`` filtered probabilities and ``[R]`` argmax tokens:
+    temperature, top-k, then top-p over the top-k distribution, the
+    batching target's ``TOP_K_THEN_TOP_P`` policy."""
+    rows = logits.shape[0]
+    greedy_tokens = argmax_last_dim(logits.float()).squeeze(-1)
 
-    safe_temperature = torch.where(
-        temperature > 0.0, temperature, torch.ones_like(temperature)
-    )
-    sorted_logits, sorted_indices = torch.sort(
-        logits / safe_temperature, dim=-1, descending=True, stable=True
-    )
-    ranks = torch.arange(vocab_size, device=logits.device)
-    effective_top_k = torch.where(
-        (top_k > 0) & (top_k < vocab_size), top_k, torch.full_like(top_k, vocab_size)
-    )
-    sorted_logits = torch.where(
-        ranks < effective_top_k,
-        sorted_logits,
-        torch.full_like(sorted_logits, float("-inf")),
-    )
-    sorted_probabilities = torch.softmax(sorted_logits, dim=-1)
+    def per_row(value: torch.Tensor) -> torch.Tensor:
+        return value.to(torch.float32).reshape(-1, 1).expand(rows, 1)
 
-    mass_before_token = (
-        torch.cumsum(sorted_probabilities, dim=-1) - sorted_probabilities
+    params = torch.cat(
+        [
+            per_row(temperature),
+            per_row(top_p),
+            per_row(top_k),
+            torch.zeros_like(per_row(temperature)),
+        ],
+        dim=1,
     )
-    top_p_enabled = (top_p > 0.0) & (top_p < 1.0)
-    if batching_policy:
-        # Match BatchSampler's top-k precedence and inclusive nucleus cutoff.
-        top_p_enabled = top_p_enabled & ~((top_k > 0) & (top_k < vocab_size))
-        nucleus = mass_before_token <= top_p
-    else:
-        nucleus = mass_before_token < top_p
-    sorted_probabilities = torch.where(
-        ~top_p_enabled | nucleus,
-        sorted_probabilities,
-        torch.zeros_like(sorted_probabilities),
+    probabilities = batch_sampling_probabilities(
+        logits, params, top_k_then_top_p=True, greedy=greedy_tokens
     )
-    sorted_probabilities = sorted_probabilities / sorted_probabilities.sum(
-        dim=-1, keepdim=True
-    )
-    probabilities = torch.zeros_like(sorted_probabilities).scatter(
-        -1, sorted_indices, sorted_probabilities
-    )
-
-    greedy_probabilities = torch.nn.functional.one_hot(
-        greedy_tokens, num_classes=vocab_size
-    ).to(probabilities.dtype)
-    probabilities = torch.where(temperature > 0.0, probabilities, greedy_probabilities)
     return probabilities, greedy_tokens
 
 
@@ -211,6 +199,8 @@ def verify_owners(
     ``target_logits`` is ``[O, W, V]`` and ``candidates`` ``[O, W]``: the anchor
     then ``W - 1`` proposals. ``params`` is float32 ``[O, W + 3]``: temperature,
     top_k, top_p, ``W - 1`` acceptance uniforms, then one correction uniform.
+    Target rows use the batching target's distribution (``TOP_K_THEN_TOP_P``),
+    so verification keeps exactly the tokens the batching target can sample.
     Greedy proposals have q = 1, so a proposal is accepted with its target
     probability and a rejection resamples the target without that token.
     Returns int64 ``[O, 2]``: accepted proposals and the correction or bonus.
@@ -218,18 +208,25 @@ def verify_owners(
     owners, width, vocab_size = target_logits.shape
     rows = owners * width
 
-    def per_row(column: int) -> torch.Tensor:
-        return params[:, column : column + 1].expand(owners, width).reshape(rows, 1)
-
-    probabilities, greedy = sampling_probabilities(
-        target_logits.reshape(rows, vocab_size),
-        per_row(0),
-        per_row(1),
-        per_row(2),
-        batching_policy=True,
+    # BatchSampler's [temperature, top_p, top_k, coin] row; the coin is unused.
+    policy = torch.cat(
+        [
+            params[:, 0:1],
+            params[:, 2:3],
+            params[:, 1:2],
+            torch.zeros_like(params[:, :1]),
+        ],
+        dim=1,
     )
-    probabilities = probabilities.view(owners, width, vocab_size)
-    greedy = greedy.view(owners, width)
+    flat_logits = target_logits.reshape(rows, vocab_size)
+    flat_greedy = argmax_last_dim(flat_logits.float()).squeeze(-1)
+    probabilities = batch_sampling_probabilities(
+        flat_logits,
+        policy.unsqueeze(1).expand(owners, width, 4).reshape(rows, 4),
+        top_k_then_top_p=TOP_K_THEN_TOP_P,
+        greedy=flat_greedy,
+    ).view(owners, width, vocab_size)
+    greedy = flat_greedy.view(owners, width)
     proposals = candidates[:, 1:]
     stochastic = params[:, 0] > 0.0
     proposal_probability = (
@@ -265,20 +262,92 @@ def verify_owners_greedy(
     target_logits: torch.Tensor, candidates: torch.Tensor
 ) -> torch.Tensor:
     """``verify_owners`` at temperature 0, without sorting the vocabulary."""
-    greedy = torch.argmax(target_logits.float(), dim=-1)
+    greedy = argmax_last_dim(target_logits.float()).squeeze(-1)
     accepted = greedy[:, :-1] == candidates[:, 1:]
     count = torch.cumprod(accepted.to(torch.int64), dim=1).sum(dim=1)
     return torch.stack([count, greedy.gather(1, count.unsqueeze(1)).squeeze(1)], 1)
 
 
-class DFlash2ArgmaxSampler(nn.Module):
-    """Greedy proposal sampling from a DFlash2 conditional candidate table."""
+def sample_rows_gumbel(
+    logits: torch.Tensor, temperature: torch.Tensor, keys: torch.Tensor
+) -> torch.Tensor:
+    """Gumbel-max tokens for ``[R, V]`` logits.
+
+    ``keys`` is int64 ``[R, 2]``: each row's seed and the position it samples.
+    """
+    tokens = torch.arange(logits.shape[-1], device=logits.device)
+    noise = gumbel_noise(keys[:, :1], keys[:, 1:], tokens)
+    scores = gumbel_scores(logits, temperature.unsqueeze(-1), noise)
+    return argmax_last_dim(scores).squeeze(-1)
+
+
+def verify_owners_gumbel(
+    target_logits: torch.Tensor,
+    candidates: torch.Tensor,
+    temperature: torch.Tensor,
+    keys: torch.Tensor,
+) -> torch.Tensor:
+    """Accepts each proposal that equals the target's Gumbel-max sample.
+
+    Row ``i`` takes the target's Gumbel-max sample at position
+    ``keys[:, 1] + i``, accepts the proposal equal to it, and emits it at the
+    first mismatch or the bonus row. The noise for a position does not depend
+    on whether earlier rows were emitted, so discarded rows reuse theirs next
+    round and committed tokens follow softmax(logits / T). Returns int64
+    ``[O, 2]`` like :func:`verify_owners`.
+    """
+    owners, width, vocab_size = target_logits.shape
+    positions = keys[:, 1:] + torch.arange(width, device=keys.device)
+    tokens = torch.arange(vocab_size, device=keys.device)
+    noise = gumbel_noise(keys[:, :1, None], positions.unsqueeze(-1), tokens)
+    scores = gumbel_scores(target_logits, temperature.view(owners, 1, 1), noise)
+    return verify_owners_greedy(scores, candidates)
+
+
+def dflash2_gumbel_scores(
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    temperature: torch.Tensor,
+    keys: torch.Tensor,
+) -> torch.Tensor:
+    """Couples DFlash2 conditional scores to :func:`verify_owners_gumbel`.
+
+    ``candidate_ids`` is ``[O, N, K]`` and ``scores`` ``[O, N, K, K]``; step
+    ``n`` proposes the token at position ``keys[:, 1] + n``.
+    """
+    owners, steps, _ = candidate_ids.shape
+    positions = keys[:, 1:] + torch.arange(steps, device=keys.device)
+    noise = gumbel_noise(keys[:, :1, None], positions.unsqueeze(-1), candidate_ids)
+    return gumbel_scores(scores, temperature.view(owners, 1, 1, 1), noise.unsqueeze(2))
+
+
+class DFlash2Sampler(nn.Module):
+    """DFlash2 proposals; see :func:`dflash2_gumbel_scores`. T = 0 is greedy."""
 
     def forward(
-        self, candidate_ids: torch.Tensor, scores: torch.Tensor
+        self,
+        candidate_ids: torch.Tensor,
+        scores: torch.Tensor,
+        temperature: torch.Tensor,
+        keys: torch.Tensor,
     ) -> torch.Tensor:
         """Return one token per owner and proposal, starting from the anchor."""
-        return torch.ops.triton.dflash2_sample_argmax(candidate_ids, scores)
+        return torch.ops.triton.dflash2_sample_argmax(
+            candidate_ids,
+            dflash2_gumbel_scores(candidate_ids, scores, temperature, keys),
+        )
+
+
+class DFlashTargetSampler(nn.Module):
+    """Row sampler; see :func:`sample_rows_gumbel`. T = 0 is greedy.
+
+    Samples coupled sessions' target rows outside verification.
+    """
+
+    def forward(
+        self, logits: torch.Tensor, temperature: torch.Tensor, keys: torch.Tensor
+    ) -> torch.Tensor:
+        return sample_rows_gumbel(logits, temperature, keys)
 
 
 class DFlashOwnerVerifier(nn.Module):
@@ -300,6 +369,19 @@ class DFlashOwnerArgmaxVerifier(nn.Module):
         self, target_logits: torch.Tensor, candidates: torch.Tensor
     ) -> torch.Tensor:
         return verify_owners_greedy(target_logits, candidates)
+
+
+class DFlashOwnerGumbelVerifier(nn.Module):
+    """Coupled batched draft verification; see :func:`verify_owners_gumbel`."""
+
+    def forward(
+        self,
+        target_logits: torch.Tensor,
+        candidates: torch.Tensor,
+        temperature: torch.Tensor,
+        keys: torch.Tensor,
+    ) -> torch.Tensor:
+        return verify_owners_gumbel(target_logits, candidates, temperature, keys)
 
 
 class DFlashTokenSampler(nn.Module):

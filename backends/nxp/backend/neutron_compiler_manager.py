@@ -40,7 +40,11 @@ def _build_compilation_context(compilation_opts):
     cctx.targetOpts = neutron_compiler.getNeutronTarget(compilation_opts["target"])
     cctx.compilationOpts.minNumOpsPerGraph = compilation_opts["minNumOpsPerGraph"]
     cctx.compilationOpts.excludeGraphPasses = compilation_opts["excludeGraphPasses"]
-    cctx.compilationOpts.fetchConstantsToSRAM = compilation_opts["fetchConstantsToSRAM"]
+    # Weight prefetch works only on Neutron-C, so it is not set for Neutron-S targets.
+    npu = getattr(cctx.targetOpts, "npu", cctx.targetOpts)
+    cctx.compilationOpts.fetchConstantsToSRAM = (
+        compilation_opts["fetchConstantsToSRAM"] and not npu.subsystem
+    )
     cctx.compilationOpts.useSequencer = compilation_opts["useSequencer"]
     cctx.compilationOpts.dumpKernelSelectionCode = compilation_opts[
         "dumpKernelSelectionCode"

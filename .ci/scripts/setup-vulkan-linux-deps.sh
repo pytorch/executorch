@@ -1,11 +1,14 @@
 #!/bin/bash
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
 set -ex
+
+source "$(dirname "${BASH_SOURCE[0]}")/utils.sh"
 
 install_swiftshader() {
   _https_amazon_aws=https://ossci-android.s3.amazonaws.com
@@ -15,8 +18,7 @@ install_swiftshader() {
 
   _tmp_archive="/tmp/${_swiftshader_archive}"
 
-  curl --silent --show-error --location --fail --retry 3 --retry-all-errors \
-    --output "${_tmp_archive}" "$_https_amazon_aws/${_swiftshader_archive}"
+  download_url "$_https_amazon_aws/${_swiftshader_archive}" "${_tmp_archive}"
 
   tar -C "${_swiftshader_dir}" -xzf "${_tmp_archive}"
 
@@ -34,8 +36,7 @@ install_vulkan_sdk() {
 
   _tmp_archive="/tmp/vulkansdk.tar.gz"
 
-  curl --silent --show-error --location --fail --retry 3 --retry-all-errors \
-    --output "${_tmp_archive}" "${_vulkan_sdk_url}"
+  download_url "${_vulkan_sdk_url}" "${_tmp_archive}"
 
   tar -C "${_vulkan_sdk_dir}" -xJf "${_tmp_archive}"
 

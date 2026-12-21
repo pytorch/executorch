@@ -9,6 +9,7 @@ pyyaml  # Imported by the kernel codegen tools.
 # SentencePiece builds from source on 3.15 with build isolation disabled.
 pybind11>=3.1.0; python_version >= "3.15"
 setuptools>=77.0.3  # For building the pip package contents.
+sentencepiece==0.2.2; platform_system == "Linux" and (platform_machine == "aarch64" or platform_machine == "arm64")
 wheel  # For building the pip package archive.
 zstd  # Imported by resolve_buck.py.
 certifi  # Imported by resolve_buck.py.

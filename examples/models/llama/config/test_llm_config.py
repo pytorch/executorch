@@ -51,6 +51,15 @@ class TestValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             ModelConfig(quantize_kv_cache=True)
 
+    def test_quantize_kv_rejects_a_sink_size_above_0(self):
+        with self.assertRaises(ValueError):
+            ModelConfig(
+                use_kv_cache=True, quantize_kv_cache=True, use_attention_sink="4,2048"
+            )
+        ModelConfig(
+            use_kv_cache=True, quantize_kv_cache=True, use_attention_sink="0,2048"
+        )
+
     def test_static_quantize_kv_without_kv(self):
         with self.assertRaises(ValueError):
             ModelConfig(static_quantize_kv_cache=True)
@@ -291,7 +300,12 @@ class TestValidConstruction(unittest.TestCase):
                 for model_id, spec in MODEL_SPECS.items()
                 if spec.hf_repo_id is None
             },
-            {"stories110m", "llama3_2_1b_instruct", "llama3_2_3b_instruct"},
+            {
+                "stories110m",
+                "llama3_2_1b_instruct",
+                "llama3_2_3b_instruct",
+                "gemma4_e2b_it",
+            },
         )
 
     def test_valid_llm_config(self):

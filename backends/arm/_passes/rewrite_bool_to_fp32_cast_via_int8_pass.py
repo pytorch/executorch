@@ -7,7 +7,7 @@ from typing import Set, Type
 
 import torch
 
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     get_first_fake_tensor,
@@ -18,7 +18,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 
 
-class RewriteBoolToFp32CastViaInt8Pass(ArmPass):
+class RewriteBoolToFp32CastViaInt8Pass(ArmOpTargetedPass):
     """Legalizes unsupported bool->fp32 to_dim_order_copy casts for the Arm TOSA
     backend when both integer and float TOSA profiles are enabled.
 
@@ -31,7 +31,7 @@ class RewriteBoolToFp32CastViaInt8Pass(ArmPass):
 
     _passes_required_after: Set[Type[ExportPass]] = set()
 
-    targeted_ops = {exir_ops.edge.dim_order_ops._to_dim_order_copy.default}
+    target_ops = {exir_ops.edge.dim_order_ops._to_dim_order_copy.default}
 
     def call(self, graph_module: torch.fx.GraphModule):
         modified = False
@@ -42,7 +42,7 @@ class RewriteBoolToFp32CastViaInt8Pass(ArmPass):
 
         graph = graph_module.graph
         for node in graph.nodes:
-            if node.op != "call_function" or node.target not in self.targeted_ops:
+            if node.op != "call_function" or node.target not in self.target_ops:
                 continue
 
             input_node = node.all_input_nodes[0]
@@ -65,6 +65,7 @@ class RewriteBoolToFp32CastViaInt8Pass(ArmPass):
                     kwargs={
                         "dtype": torch.float32,
                     },
+                    from_node=node,
                 )
                 for user in users:
                     user.replace_input_with(node, cast_after)
