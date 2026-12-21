@@ -12,7 +12,8 @@ MPS device the generator captures pipelines of both (the M5 Max target's only on
 an M5 Max, as its pipelines need more threadgroup memory than earlier GPUs
 have), and where MLX can compile Metal each captured pipeline matches the 8da4w
 formula on the operator's activation codes and unsigned INT4 codes in float64
-to the BF16 rounding of its output: M5 Max pipelines of o, qkv and down, and M4
+to the BF16 rounding of its output: M5 Max pipelines of o, qkv, down, gate_up
+and lm_head, and M4
 Max pipelines of o, down and gate_up that together launch every kernel of the
 M4 Max target. Every M5 Max pipeline of o, and every M4 Max pipeline, keeps a
 weight offset too small to survive being added to 1024 in FP32, as the TorchAO
@@ -185,9 +186,11 @@ class M5Max8da4wTargetTest(unittest.TestCase):
             self.skipTest(f"pinned for an Apple M5 Max, not {capture_gpu()}")
         for (n, k), rows_checked in (
             ((6656, 4096), None),
-            # 16 rows reach the split and whole-K pipelines of the larger shapes.
-            ((8704, 6656), (2, 8, 16)),
-            ((6656, 19968), (2, 16)),
+            # Reach split-K, whole-K (M=16), and centered INT8 NAX pipelines across all five shapes.
+            ((8704, 6656), (2, 8, 12, 16, 24, 32, 48)),
+            ((6656, 19968), (2, 12, 16, 24, 32, 48)),
+            ((39936, 6656), (12, 16, 24, 32, 48)),
+            ((202048, 6656), (12, 16, 24, 32, 48)),
         ):
             calls = [
                 (gen.pipeline_spec(f"probe_n{n}_m{rows}", pipeline), rows)
