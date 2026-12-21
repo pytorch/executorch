@@ -303,18 +303,46 @@ class MLXBatchedCache : public cache::Cache,
     int group_at;
   };
 
-  // One query row per sequence, sliced from [1, heads, rows, head_dim], is not
-  // row-contiguous, and MLX's attention and the chains' kernels copy it; sliced
-  // from a token-major copy of the step's queries, it is.
+  // MLX attention and cache-kernel chains copy single-token [1, heads, 1,
+  // head_dim] slices that are not row-contiguous. Evaluated queries check
+  // strides directly and stay copy-free whenever each slice is already
+  // row-contiguous; unscheduled queries flatten (heads, head_dim) via reshape
+  // on the token-major transpose so padded token-major views stay zero-copy
+  // without forcing evaluation while head-major queries make one shared copy.
+  // Lazy exceptions: head_dim == 1 always uses contiguous() (so padded
+  // head_dim == 1 views still copy when lazy), and a lazy non-unit feature
+  // stride stays a view and relies on downstream per-sequence copies.
   Tensor splittable_queries(const Tensor& q, StreamOrDevice s) const {
-    if (groups_.size() < 2 || q.shape(2) != static_cast<int>(groups_.size())) {
+    if (groups_.size() < 2 || q.shape(0) != 1 ||
+        q.shape(2) != static_cast<int>(groups_.size())) {
+      return q;
+    }
+    const int heads = q.shape(1);
+    const int head_dim = q.shape(3);
+    if (heads <= 0 || head_dim <= 0 || (heads == 1 && head_dim == 1)) {
       return q;
     }
     const std::vector<int> swap{0, 2, 1, 3};
-    return ::mlx::core::transpose(
-        ::mlx::core::contiguous(::mlx::core::transpose(q, swap, s), false, s),
-        swap,
+    if (q.status() != ::mlx::core::array::Status::unscheduled) {
+      const auto& st = q.strides();
+      if ((head_dim == 1 || st[3] == 1) && (heads == 1 || st[1] == head_dim)) {
+        return q;
+      }
+      return ::mlx::core::transpose(
+          ::mlx::core::contiguous(::mlx::core::transpose(q, swap, s), false, s),
+          swap,
+          s);
+    }
+    const Tensor t = ::mlx::core::transpose(q, swap, s);
+    if (head_dim == 1 || heads > std::numeric_limits<int>::max() / head_dim) {
+      return ::mlx::core::transpose(
+          ::mlx::core::contiguous(t, false, s), swap, s);
+    }
+    const Tensor packed = ::mlx::core::reshape(
+        ::mlx::core::reshape(t, {1, q.shape(2), heads * head_dim}, s),
+        t.shape(),
         s);
+    return ::mlx::core::transpose(packed, swap, s);
   }
 
   static Tensor tokens(const Tensor& t, int off, int len, StreamOrDevice s) {

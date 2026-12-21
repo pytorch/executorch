@@ -1484,12 +1484,16 @@ TEST(MLXBatchedCacheStagingTest, StagedStepsMatchAttend) {
   EXPECT_EQ(staged.pos(b[0]), 3);
 }
 
-// A step of one row per sequence hands each sequence a row-contiguous query,
-// which MLX's attention and the chains' kernels read without a copy, and each
-// sequence attends as it would alone, bit for bit.
+// A step of one row per sequence hands each sequence a row-contiguous query
+// from one shared token-major buffer, which MLX's attention and the chains'
+// kernels read without per-sequence copies, and each sequence attends as it
+// would alone, bit for bit.
 TEST(MLXBatchedCacheStagingTest, DecodeRowsReachEachSequenceRowContiguous) {
   using namespace ::mlx::core;
-  auto args = flat_config(16, 1, 2, 8, static_cast<int>(ScalarType::Float), 4);
+  constexpr int kHeads = 2;
+  constexpr int kHeadDim = 8;
+  auto args = flat_config(
+      16, 1, kHeads, kHeadDim, static_cast<int>(ScalarType::Float), 4);
   args.config.max_write = 4;
   MLXBatchedCache staged(args.geometry, args.config),
       plain(args.geometry, args.config);
@@ -1502,16 +1506,29 @@ TEST(MLXBatchedCacheStagingTest, DecodeRowsReachEachSequenceRowContiguous) {
         std::make_unique<MLXSequenceCache>(args.geometry, args.config));
   }
   uint32_t seed = 1;
-  for (int32_t position : {0, 1}) {
+  // Positions 0 and 1 exercise the lazy reshape path (position 1 attends over
+  // two keys so output depends on Q); position 2 exercises the evaluated path.
+  for (int32_t position : {0, 1, 2}) {
+    const uint32_t q_seed = seed++;
+    const auto make_q = [&] {
+      return random::normal(
+          {1, kHeads, 3, kHeadDim}, float32, 0.0f, 1.0f, random::key(q_seed));
+    };
     const auto rows = [&] {
       return random::normal(
-          {1, 2, 3, 8}, float32, 0.0f, 1.0f, random::key(seed++));
+          {1, kHeads, 3, kHeadDim}, float32, 0.0f, 1.0f, random::key(seed++));
     };
-    const array q = rows(), k = rows(), v = rows();
+    array q = make_q();
+    array q_plain = make_q();
+    if (position == 2) {
+      eval(q);
+      eval(q_plain);
+    }
+    const array k = rows(), v = rows();
     const std::vector<int32_t> positions(3, position);
     ASSERT_TRUE(staged.declare_step(staged_ids));
     ASSERT_TRUE(plain.declare_step(plain_ids));
-    std::vector<bool> row_contiguous;
+    std::vector<array> seen_rows;
     const auto got = staged.attend_staged(
         0,
         positions,
@@ -1522,18 +1539,368 @@ TEST(MLXBatchedCacheStagingTest, DecodeRowsReachEachSequenceRowContiguous) {
         {},
         [&](const StagedView&, const array& row) -> std::optional<array> {
           eval(row);
-          row_contiguous.push_back(row.flags().row_contiguous);
+          seen_rows.push_back(row);
           return std::nullopt;
         });
-    const array attended = plain.attend(0, positions, q, k, v, 0.5f, {});
+    if (position < 2) {
+      EXPECT_EQ(q_plain.status(), array::Status::unscheduled);
+    }
+    const array attended = plain.attend(0, positions, q_plain, k, v, 0.5f, {});
     ASSERT_TRUE(got);
-    EXPECT_EQ(row_contiguous, std::vector<bool>(3, true));
+    ASSERT_EQ(seen_rows.size(), 3u);
+    const int64_t row_bytes = static_cast<int64_t>(kHeads) * kHeadDim *
+        static_cast<int64_t>(seen_rows[0].itemsize());
     for (int i = 0; i < 3; ++i) {
+      const array& seen = seen_rows[static_cast<size_t>(i)];
+      EXPECT_TRUE(seen.flags().row_contiguous);
+      EXPECT_EQ(seen.data_shared_ptr(), seen_rows[0].data_shared_ptr());
+      EXPECT_EQ(
+          seen.offset() - seen_rows[0].offset(),
+          static_cast<int64_t>(i) * row_bytes);
       const auto row = [i](const array& t) {
-        return contiguous(slice(t, {0, 0, i, 0}, {1, 2, i + 1, 8}));
+        return contiguous(slice(t, {0, 0, i, 0}, {1, kHeads, i + 1, kHeadDim}));
       };
       const array want = alone[static_cast<size_t>(i)]->attend(
           0, {position}, row(q), row(k), row(v), 0.5f, {});
+      EXPECT_TRUE(array_equal(row(*got), want).item<bool>());
+      EXPECT_TRUE(array_equal(row(attended), want).item<bool>());
+    }
+  }
+}
+
+// When padding sits only between tokens (head stride == head_dim, feature
+// stride == 1), each sequence's query is already contiguous and stays a
+// zero-copy view of the input buffer for both evaluated and lazy graphs.
+TEST(MLXBatchedCacheStagingTest, PaddedTokenMajorDecodeRowsStayCopyFree) {
+  using namespace ::mlx::core;
+  constexpr int kHeads = 2;
+  constexpr int kSeqs = 3;
+  constexpr int kHeadDim = 64;
+  constexpr int kTokenStride = 192;
+
+  enum class Mode { kEvaluatedStrided, kLazyStrided, kLazyFusedQkv };
+  for (Mode mode :
+       {Mode::kEvaluatedStrided, Mode::kLazyStrided, Mode::kLazyFusedQkv}) {
+    auto args = flat_config(
+        16, 1, kHeads, kHeadDim, static_cast<int>(ScalarType::Float), 4);
+    args.config.max_write = 4;
+    MLXBatchedCache staged(args.geometry, args.config),
+        plain(args.geometry, args.config);
+    std::vector<int32_t> staged_ids, plain_ids;
+    std::vector<std::unique_ptr<MLXSequenceCache>> alone;
+    for (int i = 0; i < kSeqs; ++i) {
+      staged_ids.push_back(staged.seq_new().value());
+      plain_ids.push_back(plain.seq_new().value());
+      alone.push_back(
+          std::make_unique<MLXSequenceCache>(args.geometry, args.config));
+    }
+
+    // Seed each cache at position 0 with distinct K/V so the decode step at
+    // position 1 attends over two keys and is sensitive to Q.
+    const array seed_q = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(7));
+    const array seed_k = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(8));
+    const array seed_v = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(9));
+    ASSERT_TRUE(staged.declare_step(staged_ids));
+    ASSERT_TRUE(plain.declare_step(plain_ids));
+    ASSERT_TRUE(staged.attend_staged(
+        0,
+        std::vector<int32_t>(kSeqs, 0),
+        seed_q,
+        seed_k,
+        seed_v,
+        0.125f,
+        {},
+        own_attention));
+    (void)plain.attend(
+        0, std::vector<int32_t>(kSeqs, 0), seed_q, seed_k, seed_v, 0.125f, {});
+    for (int i = 0; i < kSeqs; ++i) {
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, kHeads, i + 1, kHeadDim}));
+      };
+      (void)alone[static_cast<size_t>(i)]->attend(
+          0, {0}, row(seed_q), row(seed_k), row(seed_v), 0.125f, {});
+    }
+
+    const array backing = random::normal(
+        {1, kSeqs, kTokenStride}, float32, 0.0f, 1.0f, random::key(10));
+    eval(backing);
+    const auto make_q = [&] {
+      if (mode == Mode::kLazyFusedQkv) {
+        return transpose(
+            reshape(
+                slice(backing, {0, 0, 0}, {1, kSeqs, kHeads * kHeadDim}),
+                {1, kSeqs, kHeads, kHeadDim}),
+            {0, 2, 1, 3});
+      }
+      array strided = as_strided(
+          backing,
+          {1, kHeads, kSeqs, kHeadDim},
+          {kSeqs * kTokenStride, kHeadDim, kTokenStride, 1},
+          0);
+      if (mode == Mode::kEvaluatedStrided) {
+        eval(strided);
+      }
+      return strided;
+    };
+    array q = make_q();
+    array q_plain = make_q();
+    const array k = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(11));
+    const array v = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(12));
+    const std::vector<int32_t> positions(kSeqs, 1);
+
+    ASSERT_TRUE(staged.declare_step(staged_ids));
+    ASSERT_TRUE(plain.declare_step(plain_ids));
+    std::vector<array> seen_rows;
+    bool q_unscheduled_at_first_row = false;
+    const auto got = staged.attend_staged(
+        0,
+        positions,
+        q,
+        k,
+        v,
+        0.125f,
+        {},
+        [&](const StagedView&, const array& row) -> std::optional<array> {
+          if (seen_rows.empty()) {
+            q_unscheduled_at_first_row =
+                (q.status() == array::Status::unscheduled);
+          }
+          eval(row);
+          seen_rows.push_back(row);
+          return std::nullopt;
+        });
+    if (mode != Mode::kEvaluatedStrided) {
+      EXPECT_EQ(q_plain.status(), array::Status::unscheduled);
+    }
+    const array attended =
+        plain.attend(0, positions, q_plain, k, v, 0.125f, {});
+    ASSERT_TRUE(got);
+    if (mode != Mode::kEvaluatedStrided) {
+      EXPECT_TRUE(q_unscheduled_at_first_row);
+    }
+    ASSERT_EQ(seen_rows.size(), static_cast<size_t>(kSeqs));
+    const int64_t token_bytes = static_cast<int64_t>(kTokenStride) *
+        static_cast<int64_t>(backing.itemsize());
+    for (int i = 0; i < kSeqs; ++i) {
+      const array& seen = seen_rows[static_cast<size_t>(i)];
+      EXPECT_TRUE(seen.flags().row_contiguous);
+      EXPECT_EQ(seen.data_shared_ptr(), backing.data_shared_ptr());
+      EXPECT_EQ(
+          seen.offset() - backing.offset(),
+          static_cast<int64_t>(i) * token_bytes);
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, kHeads, i + 1, kHeadDim}));
+      };
+      const array want = alone[static_cast<size_t>(i)]->attend(
+          0, {1}, row(q), row(k), row(v), 0.125f, {});
+      EXPECT_FALSE(array_equal(row(*got), row(v)).item<bool>());
+      EXPECT_TRUE(array_equal(row(*got), want).item<bool>());
+      EXPECT_TRUE(array_equal(row(attended), want).item<bool>());
+    }
+  }
+}
+
+// Edge cases: head_dim == 1 copies for both lazy and evaluated head-major
+// queries; non-unit feature stride copies when evaluated and still computes
+// bit-exact outputs when lazy (where reshape assumes unit feature stride).
+TEST(MLXBatchedCacheStagingTest, DecodeRowsHandleHeadDimOneAndStridedFeature) {
+  using namespace ::mlx::core;
+  for (bool eval_q : {false, true}) {
+    constexpr int kHeads = 2;
+    constexpr int kSeqs = 3;
+    constexpr int kHeadDim = 1;
+    auto args = flat_config(
+        16, 1, kHeads, kHeadDim, static_cast<int>(ScalarType::Float), 4);
+    args.config.max_write = 4;
+    MLXBatchedCache staged(args.geometry, args.config),
+        plain(args.geometry, args.config);
+    std::vector<int32_t> staged_ids, plain_ids;
+    std::vector<std::unique_ptr<MLXSequenceCache>> alone;
+    for (int i = 0; i < kSeqs; ++i) {
+      staged_ids.push_back(staged.seq_new().value());
+      plain_ids.push_back(plain.seq_new().value());
+      alone.push_back(
+          std::make_unique<MLXSequenceCache>(args.geometry, args.config));
+    }
+    // Seed position 0 so position 1 attends over two keys.
+    const array seed_q = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(17));
+    const array seed_k = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(18));
+    const array seed_v = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(19));
+    ASSERT_TRUE(staged.declare_step(staged_ids));
+    ASSERT_TRUE(plain.declare_step(plain_ids));
+    ASSERT_TRUE(staged.attend_staged(
+        0, {0, 0, 0}, seed_q, seed_k, seed_v, 1.0f, {}, own_attention));
+    (void)plain.attend(0, {0, 0, 0}, seed_q, seed_k, seed_v, 1.0f, {});
+    for (int i = 0; i < kSeqs; ++i) {
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, kHeads, i + 1, kHeadDim}));
+      };
+      (void)alone[static_cast<size_t>(i)]->attend(
+          0, {0}, row(seed_q), row(seed_k), row(seed_v), 1.0f, {});
+    }
+
+    const auto make_q = [&] {
+      array t = random::normal(
+          {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(20));
+      if (eval_q) {
+        eval(t);
+      }
+      return t;
+    };
+    array q = make_q();
+    array q_plain = make_q();
+    const array k = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(21));
+    const array v = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(22));
+    ASSERT_TRUE(staged.declare_step(staged_ids));
+    ASSERT_TRUE(plain.declare_step(plain_ids));
+    std::vector<array> seen_rows;
+    const auto got = staged.attend_staged(
+        0,
+        {1, 1, 1},
+        q,
+        k,
+        v,
+        1.0f,
+        {},
+        [&](const StagedView&, const array& row) -> std::optional<array> {
+          eval(row);
+          seen_rows.push_back(row);
+          return std::nullopt;
+        });
+    if (!eval_q) {
+      EXPECT_EQ(q_plain.status(), array::Status::unscheduled);
+    }
+    const array attended = plain.attend(0, {1, 1, 1}, q_plain, k, v, 1.0f, {});
+    ASSERT_TRUE(got);
+    ASSERT_EQ(seen_rows.size(), static_cast<size_t>(kSeqs));
+    const int64_t row_bytes = static_cast<int64_t>(kHeads) * kHeadDim *
+        static_cast<int64_t>(seen_rows[0].itemsize());
+    for (int i = 0; i < kSeqs; ++i) {
+      const array& seen = seen_rows[static_cast<size_t>(i)];
+      EXPECT_TRUE(seen.flags().row_contiguous);
+      EXPECT_EQ(seen.data_shared_ptr(), seen_rows[0].data_shared_ptr());
+      EXPECT_EQ(
+          seen.offset() - seen_rows[0].offset(),
+          static_cast<int64_t>(i) * row_bytes);
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, kHeads, i + 1, kHeadDim}));
+      };
+      const array want = alone[static_cast<size_t>(i)]->attend(
+          0, {1}, row(q), row(k), row(v), 1.0f, {});
+      EXPECT_TRUE(array_equal(row(*got), want).item<bool>());
+      EXPECT_TRUE(array_equal(row(attended), want).item<bool>());
+    }
+  }
+  for (bool eval_q : {true, false}) {
+    constexpr int kHeads = 2;
+    constexpr int kSeqs = 3;
+    constexpr int kHeadDim = 8;
+    constexpr int kFeatStride = 2;
+    constexpr int kHeadStride = kHeadDim * kFeatStride;
+    constexpr int kTokStride = kHeads * kHeadStride;
+    auto args = flat_config(
+        16, 1, kHeads, kHeadDim, static_cast<int>(ScalarType::Float), 4);
+    args.config.max_write = 4;
+    MLXBatchedCache staged(args.geometry, args.config),
+        plain(args.geometry, args.config);
+    std::vector<int32_t> staged_ids, plain_ids;
+    std::vector<std::unique_ptr<MLXSequenceCache>> alone;
+    for (int i = 0; i < kSeqs; ++i) {
+      staged_ids.push_back(staged.seq_new().value());
+      plain_ids.push_back(plain.seq_new().value());
+      alone.push_back(
+          std::make_unique<MLXSequenceCache>(args.geometry, args.config));
+    }
+    // Seed position 0 so position 1 attends over two keys and depends on Q.
+    const array seed_q = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(26));
+    const array seed_k = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(27));
+    const array seed_v = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(28));
+    ASSERT_TRUE(staged.declare_step(staged_ids));
+    ASSERT_TRUE(plain.declare_step(plain_ids));
+    ASSERT_TRUE(staged.attend_staged(
+        0, {0, 0, 0}, seed_q, seed_k, seed_v, 0.5f, {}, own_attention));
+    (void)plain.attend(0, {0, 0, 0}, seed_q, seed_k, seed_v, 0.5f, {});
+    for (int i = 0; i < kSeqs; ++i) {
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, kHeads, i + 1, kHeadDim}));
+      };
+      (void)alone[static_cast<size_t>(i)]->attend(
+          0, {0}, row(seed_q), row(seed_k), row(seed_v), 0.5f, {});
+    }
+
+    const array backing = random::normal(
+        {kSeqs * kTokStride}, float32, 0.0f, 1.0f, random::key(23));
+    eval(backing);
+    const auto make_q = [&] {
+      array t = as_strided(
+          backing,
+          {1, kHeads, kSeqs, kHeadDim},
+          {kSeqs * kTokStride, kHeadStride, kTokStride, kFeatStride},
+          0);
+      if (eval_q) {
+        eval(t);
+      }
+      return t;
+    };
+    array q = make_q();
+    array q_plain = make_q();
+    const array k = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(24));
+    const array v = random::normal(
+        {1, kHeads, kSeqs, kHeadDim}, float32, 0.0f, 1.0f, random::key(25));
+    ASSERT_TRUE(staged.declare_step(staged_ids));
+    ASSERT_TRUE(plain.declare_step(plain_ids));
+    std::vector<array> seen_rows;
+    const auto got = staged.attend_staged(
+        0,
+        {1, 1, 1},
+        q,
+        k,
+        v,
+        0.5f,
+        {},
+        [&](const StagedView&, const array& row) -> std::optional<array> {
+          eval(row);
+          seen_rows.push_back(row);
+          return std::nullopt;
+        });
+    if (!eval_q) {
+      EXPECT_EQ(q_plain.status(), array::Status::unscheduled);
+    }
+    const array attended = plain.attend(0, {1, 1, 1}, q_plain, k, v, 0.5f, {});
+    ASSERT_TRUE(got);
+    ASSERT_EQ(seen_rows.size(), static_cast<size_t>(kSeqs));
+    const int64_t row_bytes = static_cast<int64_t>(kHeads) * kHeadDim *
+        static_cast<int64_t>(seen_rows[0].itemsize());
+    for (int i = 0; i < kSeqs; ++i) {
+      const array& seen = seen_rows[static_cast<size_t>(i)];
+      if (eval_q) {
+        EXPECT_TRUE(seen.flags().row_contiguous);
+        EXPECT_EQ(seen.data_shared_ptr(), seen_rows[0].data_shared_ptr());
+        EXPECT_NE(seen.data_shared_ptr(), backing.data_shared_ptr());
+        EXPECT_EQ(
+            seen.offset() - seen_rows[0].offset(),
+            static_cast<int64_t>(i) * row_bytes);
+      }
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, kHeads, i + 1, kHeadDim}));
+      };
+      const array want = alone[static_cast<size_t>(i)]->attend(
+          0, {1}, row(q), row(k), row(v), 0.5f, {});
+      EXPECT_FALSE(array_equal(row(*got), row(v)).item<bool>());
       EXPECT_TRUE(array_equal(row(*got), want).item<bool>());
       EXPECT_TRUE(array_equal(row(attended), want).item<bool>());
     }
