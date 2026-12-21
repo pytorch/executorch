@@ -57,7 +57,9 @@ class MaxPool2dVisitor(NodeVisitor):
             kernel=kernel.special,
             stride=stride.special,
             pad=pad.special,
-            nan_mode=ts.NanPropagationMode.PROPAGATE,
+            nan_mode=ts.NanPropagationMode.__members__[
+                str(node.kwargs.get("nan_mode", "PROPAGATE"))
+            ],
         )
 
         self._serialize_operator(

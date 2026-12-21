@@ -392,28 +392,72 @@ def _fuse_state_dict(
 # Source heads: produce an atomic (unfused) quantized state dict.
 
 
-def _atomic_sd_from_gguf(gguf_path: str, activation_dtype: torch.dtype) -> dict:
-    from executorch.extension.llm.export.load import iter_checkpoint
+def _convert_rounding_norm_gains(fqn: str, w: torch.Tensor) -> torch.Tensor:
+    """``to_default``, rounding each absolute norm gain as the reference forms it.
+
+    GGUF and safetensors norm gains are stored as ``w + center`` (center 0 for
+    ``output_norm``); the reference applies ``bf16(bf16(w) + center)``. This
+    runs before any cast, on the stored precision, and returns the BF16 gain
+    for the loader to cast to its storage dtype.
+    """
+    from executorch.examples.models.muse_glimmer.model.model import bf16_norm_gain
     from executorch.extension.llm.export.quant import to_default
 
+    w = to_default(fqn, w)
+    if fqn.endswith("norm.weight"):
+        w = bf16_norm_gain(w, 0.0 if fqn == "output_norm.weight" else 1.0)
+    return w
+
+
+def cast_keeping_fp32_norms(pairs, dtype: torch.dtype, keep_norms: bool):
+    """Cast each weight to ``dtype``; with ``keep_norms``, norm gains to FP32.
+
+    A checkpoint with FP32 norm gains holds them, BF16 values, in FP32 so that
+    its norms, whose input is BF16, normalize in FP32. Norm gains beyond
+    ``dtype``'s finite range (the BF16 gain 65536 in FP16) saturate to it
+    instead of becoming infinite.
+    """
+    from executorch.extension.llm.export.quant.convert import maybe_cast
+
+    for fqn, value in pairs:
+        if not fqn.endswith("norm.weight"):
+            yield fqn, maybe_cast(value, dtype)
+        elif keep_norms:
+            yield fqn, value.float()
+        else:
+            limit = torch.finfo(dtype).max
+            yield fqn, value.float().clamp(-limit, limit).to(dtype)
+
+
+def _atomic_sd_from_gguf(
+    gguf_path: str, activation_dtype: torch.dtype, keep_norms: bool
+) -> dict:
+    from executorch.extension.llm.export.load import iter_checkpoint
+
     return dict(
-        iter_checkpoint(
-            gguf_path,
-            key_map=gguf_to_model_key,
-            convert=to_default,
-            dtype=activation_dtype,
+        cast_keeping_fp32_norms(
+            iter_checkpoint(
+                gguf_path,
+                key_map=gguf_to_model_key,
+                convert=_convert_rounding_norm_gains,
+            ),
+            activation_dtype,
+            keep_norms,
         )
     )
 
 
 def _atomic_sd_from_safetensors(
-    safetensors_path: str, activation_dtype: torch.dtype
+    safetensors_path: str, activation_dtype: torch.dtype, keep_norms: bool
 ) -> dict:
     from executorch.extension.llm.export.load import iter_checkpoint
-    from executorch.extension.llm.export.quant import to_default
 
     return dict(
-        iter_checkpoint(safetensors_path, convert=to_default, dtype=activation_dtype)
+        cast_keeping_fp32_norms(
+            iter_checkpoint(safetensors_path, convert=_convert_rounding_norm_gains),
+            activation_dtype,
+            keep_norms,
+        )
     )
 
 
@@ -429,10 +473,11 @@ def _atomic_sd_from_bf16(
     # Quantize on the fly, then normalize to the portable form (Int4Tensor ->
     # ExportableInt4Tensor) so the downstream fuse/backend pass matches the
     # safetensors/GGUF paths exactly.
+    quantized = quantize_stream(bf16_sd.items(), recipe, dtype=None)
     atomic_sd = {
         fqn: to_default(fqn, value)
-        for fqn, value in quantize_stream(
-            bf16_sd.items(), recipe, dtype=activation_dtype
+        for fqn, value in cast_keeping_fp32_norms(
+            quantized, activation_dtype, config.fp32_norm_gains
         )
     }
     return atomic_sd, config
@@ -563,6 +608,47 @@ _VISION_TOP_MAP: dict[str, str] = {
 
 _VISION_POS_EMBD_KEY = "v.position_embd.weight"
 _VISION_LAYER_RE = re.compile(r"^v\.blk\.(\d+)\.(.+)\.(weight|bias)$")
+# llama.cpp's dual-conv patch embedding: the second temporal plane.
+_VISION_PATCH_PLANE_1_KEY = "v.patch_embd.weight.1"
+
+
+def _patch_embedding(planes, config):
+    """The ``[latent, patch_dim]`` kernel over a ``(t, c, h, w)`` flattened patch
+    from a flat kernel, two temporal planes, or one folded plane ``W0 + W1``,
+    which loads as ``[W0 + W1, 0]``: image patches fill both temporal slots."""
+    if 0 not in planes:
+        raise RuntimeError(
+            "mmproj has a second patch embedding plane but no float first plane"
+        )
+    weight = planes[0]
+    if 1 in planes:
+        if (
+            weight.ndim != 4
+            or type(planes[1]) is not type(weight)
+            or planes[1].shape != weight.shape
+        ):
+            raise RuntimeError(
+                f"mmproj patch embedding planes {tuple(weight.shape)} and "
+                f"{tuple(planes[1].shape)} must be equal [latent, 3, ps, ps] kernels"
+            )
+        weight = torch.cat([weight.flatten(1), planes[1].flatten(1)], dim=1)
+    elif weight.ndim == 4:
+        if config.enable_video:
+            raise ValueError("Video requires unfolded temporal patch weights")
+        folded = weight.flatten(1)
+        temporal_padding = config.patch_dim - folded.shape[1]
+        if temporal_padding < 0:
+            raise RuntimeError(
+                f"mmproj patch embedding has {folded.shape[1]} input "
+                f"features, expected at most {config.patch_dim}"
+            )
+        weight = torch.nn.functional.pad(folded, (0, temporal_padding))
+    if tuple(weight.shape) != (config.latent_dim, config.patch_dim):
+        raise RuntimeError(
+            f"mmproj patch embedding shape {tuple(weight.shape)} does not "
+            f"match ({config.latent_dim}, {config.patch_dim})"
+        )
+    return weight.contiguous()
 
 
 def load_mmproj_vision_model(  # noqa: C901
@@ -595,9 +681,24 @@ def load_mmproj_vision_model(  # noqa: C901
     with torch.device("meta"):
         model = MuseGlimmerVisionEncoder(config)
 
+    def to_weight_dtype(fqn, value):
+        weight_dtype = activation_dtype
+        if (
+            config.enable_video
+            and activation_dtype == torch.float16
+            and fqn == f"blocks.{config.n_layers - 1}.mlp.c_proj.weight"
+        ):
+            weight_dtype = torch.float32
+        if isinstance(value, ExportableGGUFTensor):
+            if backend == "mlx" and value.orig_dtype != weight_dtype:
+                value = ExportableGGUFTensor(value.raw, value.ggml_type, weight_dtype)
+        elif value.dtype.is_floating_point:
+            value = value.to(activation_dtype).to(weight_dtype)
+        return value
+
     pos_embed_table = None
     state_dict = {}
-
+    patch_planes = {}
     print(f"Streaming mmproj GGUF from {mmproj_path}...")
     for name, value in iter_gguf(mmproj_path):
         if name == _VISION_POS_EMBD_KEY:
@@ -616,6 +717,9 @@ def load_mmproj_vision_model(  # noqa: C901
             if fqn_base is None:
                 continue
             fqn = f"{fqn_base.format(layer)}.{kind}"
+        elif name == _VISION_PATCH_PLANE_1_KEY:
+            patch_planes[1] = value
+            continue
         else:
             fqn = _VISION_TOP_MAP.get(name)
             if fqn is None:
@@ -624,39 +728,16 @@ def load_mmproj_vision_model(  # noqa: C901
         if name == "v.patch_embd.weight" and not isinstance(
             value, ExportableGGUFTensor
         ):
-            if value.ndim == 4:
-                # The 30B GGUF folds the image-only temporal axis into a
-                # Conv2d weight: W_folded = sum_t W_t. The runner supplies the
-                # same image patch for every temporal slot, so [W_folded, 0]
-                # is exactly equivalent while retaining the shared flattened
-                # patch contract used by both CUDA and MLX.
-                folded = value.flatten(1)
-                temporal_padding = config.patch_dim - folded.shape[1]
-                if temporal_padding < 0:
-                    raise RuntimeError(
-                        f"mmproj patch embedding has {folded.shape[1]} input "
-                        f"features, expected at most {config.patch_dim}"
-                    )
-                value = torch.nn.functional.pad(
-                    folded, (0, temporal_padding)
-                ).contiguous()
-            if tuple(value.shape) != (config.latent_dim, config.patch_dim):
-                raise RuntimeError(
-                    f"mmproj patch embedding shape {tuple(value.shape)} does not "
-                    f"match ({config.latent_dim}, {config.patch_dim})"
-                )
+            patch_planes[0] = value
+            continue
 
-        if isinstance(value, ExportableGGUFTensor):
-            if backend == "mlx" and value.orig_dtype != activation_dtype:
-                value = ExportableGGUFTensor(
-                    value.raw, value.ggml_type, activation_dtype
-                )
-        elif value.dtype.is_floating_point:
-            value = value.to(activation_dtype)
-        state_dict[fqn] = value
+        state_dict[fqn] = to_weight_dtype(fqn, value)
 
     if pos_embed_table is None:
         raise RuntimeError(f"mmproj {mmproj_path} missing {_VISION_POS_EMBD_KEY!r}")
+    if patch_planes:
+        fqn = "conv1_linear.weight"
+        state_dict[fqn] = to_weight_dtype(fqn, _patch_embedding(patch_planes, config))
 
     assign_state_dict(model, state_dict, convert=identity)
     if backend == "cuda":
@@ -766,7 +847,9 @@ def load_gguf_model(
             )
         )
     print(f"Loading GGUF from {gguf_path}...")
-    atomic_sd = _atomic_sd_from_gguf(gguf_path, activation_dtype)
+    atomic_sd = _atomic_sd_from_gguf(
+        gguf_path, activation_dtype, config.fp32_norm_gains
+    )
     return (
         _finalize(
             atomic_sd,
@@ -814,7 +897,9 @@ def load_prequantized_model(
             "--prequantized expects model.safetensors; use --torchao for model.pt"
         )
     print(f"Loading quantized checkpoint from {safetensors_path}...")
-    atomic_sd = _atomic_sd_from_safetensors(safetensors_path, activation_dtype)
+    atomic_sd = _atomic_sd_from_safetensors(
+        safetensors_path, activation_dtype, config.fp32_norm_gains
+    )
     return (
         _finalize(
             atomic_sd,
@@ -837,7 +922,9 @@ def load_torchao_model(
 ) -> tuple:
     """Load model.pt and params.json produced by the Muse Glimmer PTQ converter.
 
-    8da4w checkpoints load as written. NVFP4 checkpoints require
+    8da4w checkpoints load as written, except that ``round_norm_gains_to_bf16``
+    rounds their norm gains (gains already holding the BF16 sums stay
+    unchanged; FP32 sums are rounded). NVFP4 checkpoints require
     ``backend="cuda"`` and take the quantized-checkpoint tail: the CUDA
     projection groups are fused and every weight is packed for the backend.
     """
@@ -846,6 +933,7 @@ def load_torchao_model(
     from executorch.examples.models.muse_glimmer.model.model import (
         materialize_runtime_buffers,
         MuseGlimmerModel,
+        round_norm_gains_to_bf16,
     )
     from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
         Int4WeightInt8ActTensor,
@@ -892,6 +980,7 @@ def load_torchao_model(
             config,
         )
     model.load_state_dict(state, strict=True, assign=True)
+    round_norm_gains_to_bf16(model)
     if not defer_runtime_buffers:
         materialize_runtime_buffers(model, dtype=activation_dtype)
     return model.eval(), config
@@ -927,7 +1016,7 @@ def load_and_quantize(
 # Muse Glimmer ET ``RMSNorm`` applies its weight as an absolute gain, but the HF
 # ``MuseGlimmerRMSNorm`` stores these norms as a delta from 1.0 (``rms_norm(x) * (1 +
 # weight)``). Fold the delta by adding 1.0 on load -- same suffixes/offset as the
-# consolidated ``.pt`` loader. ``output_norm`` is a direct-gain norm (excluded).
+# consolidated ``.pt`` loader. ``output_norm`` is a direct-gain norm (center 0).
 _MLX_DELTA_NORM_SUFFIXES = (
     ".qkv_proj_norm.weight",
     ".mlp.norm.weight",
@@ -944,13 +1033,15 @@ def _mlx_target_convert(fqn: str, w: torch.Tensor) -> torch.Tensor:
     weights as ``gain - 1`` (forward does ``rms_norm(x) * (1 + weight)``) while ET
     applies the weight as an absolute gain, so add 1.0 -- the same suffixes and
     offset the consolidated ``.pt`` loader uses (``model._load_and_remap_checkpoint``).
-    The final ``output_norm`` is a direct-gain norm and is intentionally excluded.
+    The final ``output_norm`` is a direct-gain norm (center 0). Like the reference,
+    each gain is the BF16 weight plus its center in BF16, ``bf16(bf16(w) + center)``,
+    formed from the stored weight before any cast and returned in BF16.
     """
     from executorch.extension.llm.export.quant import to_default
 
     w = to_default(fqn, w)
-    if fqn.endswith(_MLX_DELTA_NORM_SUFFIXES):
-        w = w + 1.0
+    if fqn.endswith("norm.weight"):
+        w = w.bfloat16() + (1.0 if fqn.endswith(_MLX_DELTA_NORM_SUFFIXES) else 0.0)
     return w
 
 
@@ -986,12 +1077,15 @@ def load_mlx_model(
         )
     print(f"Loading MLX checkpoint from {mlx_dir}...")
     atomic_sd = dict(
-        iter_checkpoint(
-            mlx_dir,
-            raw_iter=_iter_mlx,
-            key_map=mlx_hf_to_model_key,
-            convert=_mlx_target_convert,
-            dtype=activation_dtype,
+        cast_keeping_fp32_norms(
+            iter_checkpoint(
+                mlx_dir,
+                raw_iter=_iter_mlx,
+                key_map=mlx_hf_to_model_key,
+                convert=_mlx_target_convert,
+            ),
+            activation_dtype,
+            config.fp32_norm_gains,
         )
     )
     return (

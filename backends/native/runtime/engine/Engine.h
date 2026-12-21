@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,14 @@ class RowsBuffer {
 
  private:
   const void* host_;
+};
+
+// Thrown by EngineExecutable::execute when the device lacks memory to start
+// the call. Nothing ran and no state moved, so the same call may succeed once
+// memory is freed.
+class ResourceExhausted : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
 };
 
 // Rows `first_row` to `first_row + rows` of a RowsBuffer, where `rows` is a
