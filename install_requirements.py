@@ -17,6 +17,7 @@ from install_utils import (
     ensure_pip,
     is_intel_mac_os,
     python_is_compatible,
+    TORCHAO_CHANNEL_OVERRIDES,
 )
 
 # Loaded by path because setup.py executes this file without the project directory on sys.path.
@@ -74,7 +75,9 @@ def install_requirements(use_release_wheels):
     if not torchao_from_source():
         # Use the CPU channel on Arm to keep its compiled TorchAO kernels.
         ao_variant = (
-            "cpu" if platform.machine().lower() in ("aarch64", "arm64") else variant
+            "cpu"
+            if platform.machine().lower() in ("aarch64", "arm64")
+            else TORCHAO_CHANNEL_OVERRIDES.get(variant, variant)
         )
         if ao_variant == "cu134":
             # The 0.18.0 release has no cu134 build.
@@ -167,14 +170,24 @@ def install_optional_example_requirements(use_release_wheels):
     variant = torch_url.rsplit("/", 1)[-1]
 
     print("Installing torch domain libraries")
+    # The 2.16 release reuses the CUDA 13.4 domain wheels for CUDA 13.5.
+    domain_variant = "cu134" if variant == "cu135" else variant
     DOMAIN_LIBRARIES = [
         torch_requirement(
-            "torchvision", TORCHVISION_VERSION, variant, use_release_wheels
+            "torchvision", TORCHVISION_VERSION, domain_variant, use_release_wheels
         ),
         torch_requirement(
-            "torchaudio", TORCHAUDIO_VERSION, variant, use_release_wheels
+            "torchaudio", TORCHAUDIO_VERSION, domain_variant, use_release_wheels
         ),
     ]
+    domain_indexes = ["--extra-index-url", torch_url]
+    if use_release_wheels and domain_variant != variant:
+        DOMAIN_LIBRARIES.append(
+            torch_requirement("torch", TORCH_VERSION, variant, True)
+        )
+        domain_indexes.extend(
+            ["--extra-index-url", f"{TORCH_URL_BASE}/{domain_variant}"]
+        )
     # Then install domain libraries
     subprocess.run(
         [
@@ -183,8 +196,7 @@ def install_optional_example_requirements(use_release_wheels):
             "pip",
             "install",
             *DOMAIN_LIBRARIES,
-            "--extra-index-url",
-            torch_url,
+            *domain_indexes,
         ],
         check=True,
     )

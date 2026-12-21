@@ -40,6 +40,10 @@ variant for your toolkit. Pip uses PyPI for the remaining dependencies.
 | NVIDIA GPU, CUDA 13.2 | `cu132` |
 | NVIDIA GPU, CUDA 13.4 | `cu134` |
 
+For CUDA 13.5, [build from the 1.7 release branch](using-executorch-building-from-source.md#environment-setup).
+On Linux the source installer pairs PyTorch 2.16.0+cu135 with the CPU build of TorchAO.
+Compiled TorchAO CUDA kernels are unavailable in that combination.
+
 The CUDA packages are built for Linux, on x86_64 and ARM64, and for Windows on
 x86_64. On Windows they run CUDA programs from C++, and programs for the CUDA
 backend are exported on Linux (see [CUDA on Windows](using-executorch-cpp.md#cuda-on-windows)).
