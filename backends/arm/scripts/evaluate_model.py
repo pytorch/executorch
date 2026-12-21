@@ -77,10 +77,8 @@ def _get_args():
         "-m",
         "--model_name",
         required=True,
-        help=(
-            "Model file .py or a model from examples/models. Available models from "
-            f"examples/models: {', '.join(MODEL_NAME_TO_MODEL.keys())}"
-        ),
+        help="Model file .py/.pth/.pt or a model from examples/models."
+        f" Available models from examples/models: {', '.join(MODEL_NAME_TO_MODEL.keys())}",
     )
     parser.add_argument(
         "-t",
@@ -309,8 +307,7 @@ def main() -> None:
 
     # Get the model and its example inputs
     original_model, example_inputs = get_model_and_inputs_from_name(
-        args.model_name,
-        None,
+        args.model_name, None
     )
 
     # Use original model as reference to compare against
