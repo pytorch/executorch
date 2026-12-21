@@ -3,6 +3,26 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+# The test registers a stand-in delegate. Keep the Vulkan backend out of it.
+add_executable(
+  vgf_gpu_io_contract_test
+  vgf_gpu_io_contract_test.cpp
+  ${EXECUTORCH_ROOT}/backends/arm/runtime/VGFGpuIOLoader.h
+)
+target_include_directories(
+  vgf_gpu_io_contract_test PRIVATE ${_common_include_directories}
+                                   ${VULKAN_HEADERS_PATH} ${VOLK_HEADERS_PATH}
+)
+target_compile_features(vgf_gpu_io_contract_test PRIVATE cxx_std_17)
+target_compile_definitions(
+  vgf_gpu_io_contract_test
+  PRIVATE EXECUTORCH_VGF_ZERO_COPY_IO=$<BOOL:${EXECUTORCH_VGF_ZERO_COPY_IO}>
+)
+target_link_libraries(
+  vgf_gpu_io_contract_test PRIVATE executorch_core program_schema
+)
+add_test(NAME vgf_gpu_io_contract_test COMMAND vgf_gpu_io_contract_test)
+
 find_package(Threads REQUIRED)
 foreach(_stats_mode IN ITEMS enabled disabled)
   set(_stats_target vgf_execution_stats_${_stats_mode}_test)
