@@ -154,13 +154,15 @@ def _find_infer_shapes_binary() -> str:
 
     purelib_path = sysconfig.get_path("purelib")
     if purelib_path is not None:
-        package_bin = Path(purelib_path) / "bin"
-        if package_binary := shutil.which(INFER_SHAPES_PATH, path=str(package_bin)):
-            return package_binary
+        for relative_bin in ("bin", "tosa_tools/bin"):
+            package_bin = Path(purelib_path) / relative_bin
+            if package_binary := shutil.which(INFER_SHAPES_PATH, path=str(package_bin)):
+                return package_binary
 
     raise FileNotFoundError(
         "Could not find infer_shapes. Install tosa-tools and ensure its binary is "
-        "on PATH or in the active Python environment site-packages/bin."
+        "on PATH or in the active Python environment's site-packages/bin or "
+        "site-packages/tosa_tools/bin."
     )
 
 
