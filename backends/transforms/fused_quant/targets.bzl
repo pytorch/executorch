@@ -51,6 +51,7 @@ def define_common_targets():
             ":constant_fold",
             ":fold_scalar_mul",
             ":fuse_add_into_linear",
+            ":fuse_cascaded_upsample_nearest",
             ":fuse_mul_into_linear",
             ":graph_utils",
             ":hoist_activations",
@@ -151,6 +152,21 @@ def define_common_targets():
             ":graph_utils",
             "//executorch/exir/dialects/fused_quant:ops",
             "//caffe2:torch",
+            "//executorch/exir:pass_base",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_library(
+        name = "fuse_cascaded_upsample_nearest",
+        srcs = ["optimization_passes/fuse_cascaded_upsample_nearest.py"],
+        visibility = _VISIBILITY,
+        deps = [
+            ":graph_utils",
+            "//executorch/exir/dialects/fused_quant:ops",
+            "//caffe2:torch",
+            "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/backends/transforms:utils",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
         ],

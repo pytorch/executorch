@@ -8,6 +8,7 @@ import torch
 
 from executorch.backends.arm._passes import DecomposeRollPass
 from executorch.backends.arm._passes.decompose_roll_pass import can_decompose_roll
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
 from executorch.backends.arm.util._factory import create_partitioner
 from executorch.backends.arm.vgf.compile_spec import VgfCompileSpec
@@ -179,3 +180,22 @@ def test_partitioner_does_not_preserve_unsupported_dtype_roll(
     )
 
     assert filter_fn is not None and not filter_fn(roll_node)
+
+
+def test_decompose_roll_pipeline() -> None:
+    roll = "executorch_exir_dialects_edge__ops_aten_roll_default"
+    pipeline = PassPipeline(
+        Roll((1,), (0,)),
+        (torch.arange(2, dtype=torch.float32),),
+        ops_before_pass={roll: 1},
+        ops_not_after_pass=[roll],
+        pass_list=[DecomposeRollPass],
+    )
+    pipeline.change_args(
+        "to_edge",
+        config=EdgeCompileConfig(
+            _check_ir_validity=False,
+            preserve_ops=[torch.ops.aten.roll.default],
+        ),
+    )
+    pipeline.run()

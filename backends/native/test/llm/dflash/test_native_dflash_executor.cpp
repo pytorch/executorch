@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include <executorch/backends/native/llm/batching/native_embedding_prefill.h>
 #include <executorch/backends/native/runtime/deserialize/Package.h>
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
 #include <executorch/runtime/platform/log.h>
@@ -174,12 +175,14 @@ batching::Input input(
 
 // Runs `sessions[i]` through generations[i] concurrently: one batch of all
 // prompts, then batches of every unfinished session's next token, until each
-// has `steps` tokens past its first.
+// has `steps` tokens past its first. A prompt with a `prepared[i]` is sent as
+// that prepared input instead of its tokens.
 Generated generate(
     batching::Executor& executor,
     const std::vector<batching::SessionId>& sessions,
     const std::vector<Generation>& generations,
-    const std::vector<batching::Position>& starts = {}) {
+    const std::vector<batching::Position>& starts = {},
+    const std::vector<batching::PreparedInputPtr>& prepared = {}) {
   Generated out;
   out.tokens.resize(generations.size());
   out.bursts.assign(generations.size(), 0);
@@ -197,6 +200,9 @@ Generated generate(
       if (first) {
         batch.inputs.push_back(
             input(sessions[i], generations[i].prompt, start(i)));
+        if (i < prepared.size() && prepared[i]) {
+          batch.inputs.back().payload = prepared[i];
+        }
       } else if (
           generated.size() <= static_cast<size_t>(generations[i].steps)) {
         batch.inputs.push_back(input(
@@ -365,6 +371,106 @@ TEST_P(NativeDFlashExecutorTest, MatchesTheTargetAloneAtConcurrency1And4) {
   }
   // A draft call for each prompt, and one after each decode's verify.
   EXPECT_GE(spec->drafter()->draft_calls(), 2 * kSteps);
+}
+
+// A prompt sent as a prepared input, whose rows the base's token_embedding
+// returns as an image request's text rows are, speculates as its tokens do:
+// alone, it drafts and accepts exactly as its tokens do and decodes the
+// target's greedy tokens; beside raw prompts too. The deep pair's draft taps
+// layers 1 and 2, which text_decoder computes. The base exists only once the
+// executor initializes, so the rows are read through the executor then; a fill
+// bound to the base before that has no base and is refused.
+TEST_P(NativeDFlashExecutorTest, PreparedPromptsSpeculateLikeTheirTokens) {
+  namespace spec = batching::speculative;
+  constexpr int kSteps = 8;
+  const auto generations = mixed_prompts(kSteps);
+  const auto want =
+      alone_and_together(*target_only("target_deep"), generations);
+
+  // The width of a decoder embedding row, from the base's decoder.in tap.
+  auto tap_config = base("target_deep");
+  tap_config.tap_names = {"decoder.in"};
+  tap_config.taps_on_host = true;
+  auto tapped = ptn::NativeExecutor::create(tap_config);
+  ASSERT_TRUE(tapped.ok());
+  ASSERT_TRUE((*tapped)->initialize());
+  const auto tap_sid = (*tapped)->open_session();
+  ASSERT_TRUE(tap_sid);
+  (*tapped)->set_sampling(*tap_sid, {}, 0);
+  batching::BatchOutput tap_out;
+  spec::TapLease lease;
+  ASSERT_TRUE((*tapped)->run({{input(*tap_sid, {3}, 0)}}, tap_out, lease));
+  ASSERT_TRUE(lease.taps);
+  const size_t width =
+      static_cast<const ptn::NativeTapRows&>(*lease.taps).row_elements();
+  ASSERT_GT(width, 0u);
+
+  const ptn::NativeEmbeddingPrefill adapter(width);
+  auto cfg = config(GetParam() + "_deep", "target_deep");
+  cfg.target.prepared_prefill = adapter.provider();
+  cfg.target.prepare_decoder_embeddings = true;
+  auto created = ptn::create_native_dflash_executor(std::move(cfg));
+  ptn::NativeExecutor* const before = created->target();
+  EXPECT_EQ(before, nullptr);
+  ASSERT_TRUE(created->initialize());
+  ASSERT_NE(created->target(), nullptr);
+  ptn::NativeDFlashExecutor* const executor = created.get();
+  const auto prepare = [&](const std::vector<Token>& prompt, bool late) {
+    return adapter.make_input(
+        prompt,
+        prompt.back(),
+        [executor, before, late, prompt](
+            size_t first, size_t rows, executorch::runtime::Span<float> dst) {
+          ptn::NativeExecutor* decoder = late ? executor->target() : before;
+          return decoder &&
+              decoder->read_decoder_embeddings(
+                  {prompt.data() + first, rows}, dst);
+        });
+  };
+
+  // Control: a fill bound before initialization, when there was no base.
+  {
+    const auto sessions = open(*created, 1);
+    batching::Input early = input(sessions[0], generations[0].prompt, 0);
+    early.payload = prepare(generations[0].prompt, false);
+    batching::BatchOutput out;
+    EXPECT_FALSE(created->execute({{early}}, out));
+    created->close_session(sessions[0]);
+  }
+
+  // Alone, each prompt as tokens and then prepared: the draft reads only the
+  // base's taps, so both make the same draft calls and accept the same bursts.
+  const auto alone = [&](const Generation& generation,
+                         batching::PreparedInputPtr prepared) {
+    const auto sessions = open(*created, 1);
+    const auto calls = created->drafter()->draft_calls();
+    Generated got =
+        generate(*created, sessions, {generation}, {}, {std::move(prepared)});
+    created->close_session(sessions[0]);
+    return std::pair{std::move(got), created->drafter()->draft_calls() - calls};
+  };
+  for (size_t i = 0; i < generations.size(); ++i) {
+    SCOPED_TRACE("prompt " + std::to_string(i) + " alone");
+    const auto [raw, raw_calls] = alone(generations[i], nullptr);
+    const auto [got, calls] =
+        alone(generations[i], prepare(generations[i].prompt, true));
+    EXPECT_EQ(got.tokens.at(0), want[0].tokens.at(i));
+    EXPECT_GE(calls, static_cast<size_t>(kSteps));
+    EXPECT_EQ(calls, raw_calls);
+    EXPECT_EQ(got.bursts, raw.bursts);
+  }
+  // Two prepared prompts beside two raw ones, in the same steps.
+  const auto sessions = open(*created, generations.size());
+  const Generated together = generate(
+      *created,
+      sessions,
+      generations,
+      {},
+      {prepare(generations[0].prompt, true),
+       nullptr,
+       prepare(generations[2].prompt, true),
+       nullptr});
+  EXPECT_EQ(together.tokens, want[1].tokens);
 }
 
 // Sampled sessions speculating on Native produce the target's own tokens for
