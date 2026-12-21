@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -578,28 +579,8 @@ def export_cuda_batching(  # noqa: C901
 
     Returns the ExecutorchProgramManager so callers can inspect it.
     """
-    import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
-    import torch._inductor.config as inductor_config
-    from executorch.backends.cuda.cuda_backend import CudaBackend
-    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
-    from executorch.backends.cuda.passes.lower_offgraph_kv import (
-        OFFGRAPH_KV_COMPILE_SPEC,
-        offgraph_kv_layer_dtypes,
-        OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
-        parse_offgraph_kv_manifest,
-    )
     from executorch.examples.models.muse_glimmer.model.vision_tower import (
         MuseGlimmerVisionEncoder,
-    )
-    from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
-        enable_offgraph_kv_cache,
-        nvfp4_kv_layer_dtypes,
-        offgraph_kv_cache_geometry,
-        q4_gs32_zpf16_kv_layer_dtypes,
-        replace_8da4w_weights_for_cuda,
-    )
-    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
-        install_nvfp4_gate_up_epilogues,
     )
     from executorch.exir import (
         EdgeCompileConfig,
@@ -624,49 +605,26 @@ def export_cuda_batching(  # noqa: C901
         raise ValueError(_HELION_Q4_GEMM_ERROR)
     if helion_capability is not None and not helion_attention:
         raise ValueError(_HELION_CAPABILITY_ERROR)
-    # The Helion method's swaps: on, unless helion_capability names another GPU
-    # than the export GPU.
-    helion_swaps = helion_attention
-    if helion_capability is not None:
-        from executorch.backends.cuda.helion import helion_attention_swap
-
-        export_gpu = helion_attention_swap.plan_capability()
-        helion_swaps = export_gpu == tuple(helion_capability)
-        if not helion_swaps:
-            print(
-                f"{HELION_ATTENTION_METHOD}: the default kernels (Helion's are for "
-                f"compute capability {helion_capability[0]}.{helion_capability[1]}, "
-                f"the export GPU's plan capability is {export_gpu})"
-            )
     if sequence_layout and max_kv_seqs <= 0:
         raise ValueError("the sequence layout needs max_kv_seqs > 0")
     if kv_cache_dtype not in common.KV_CACHE_DTYPES:
         raise ValueError(
             f"kv_cache_dtype must be one of {common.KV_CACHE_DTYPES}, got {kv_cache_dtype!r}"
         )
-    layer_kv_dtypes = None
-    if kv_cache_dtype == "q4_gs32_zpf16":
-        if not sequence_layout:
+    if not sequence_layout:
+        if kv_cache_dtype == "q4_gs32_zpf16":
             # The cell layout gives every layer the whole pool, so the BF16
             # sliding-window layers would keep every token too.
             raise ValueError(
                 "the q4_gs32_zpf16 KV cache needs kv_layout='sequence': the cell "
                 "layout keeps the full history of the BF16 sliding-window layers too"
             )
-        layer_kv_dtypes = q4_gs32_zpf16_kv_layer_dtypes(model)
-    if kv_cache_dtype == "nvfp4":
-        if not sequence_layout:
+        if kv_cache_dtype == "nvfp4":
             raise NotImplementedError(
                 "NVFP4 off-graph KV is implemented only for kv_layout='sequence' "
                 f"(batched-sequence), not {kv_layout!r}"
             )
-        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
-            check_nvfp4_kv_cache_supported,
-        )
 
-        check_nvfp4_kv_cache_supported(model)
-        common.check_nvfp4_kv_columns(model)
-        layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
@@ -680,6 +638,10 @@ def export_cuda_batching(  # noqa: C901
                 f"decoder's dim is {config.dim}"
             )
     vision_pos_emb_ij = has_vision and vision_model.config.pos_emb_ij
+
+    if kv_cache_dtype == "nvfp4":
+        common.check_nvfp4_kv_columns(model)
+
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
@@ -702,6 +664,54 @@ def export_cuda_batching(  # noqa: C901
         )
     if max_step_tokens >= config.max_seq_len:
         raise ValueError("max_step_tokens must be below the model's context")
+
+    # Validate inputs before importing GPU modules that require Triton.
+    import executorch.backends.cuda.quantize_op_dispatch  # noqa: F401
+    import torch._inductor.config as inductor_config
+    from executorch.backends.cuda.cuda_backend import CudaBackend
+    from executorch.backends.cuda.cuda_partitioner import CudaPartitioner
+    from executorch.backends.cuda.passes.lower_offgraph_kv import (
+        OFFGRAPH_KV_COMPILE_SPEC,
+        offgraph_kv_layer_dtypes,
+        OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC,
+        parse_offgraph_kv_manifest,
+    )
+    from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
+        enable_offgraph_kv_cache,
+        nvfp4_kv_layer_dtypes,
+        offgraph_kv_cache_geometry,
+        q4_gs32_zpf16_kv_layer_dtypes,
+        replace_8da4w_weights_for_cuda,
+    )
+    from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
+        install_nvfp4_gate_up_epilogues,
+    )
+
+    # The Helion method's swaps: on, unless helion_capability names another GPU
+    # than the export GPU.
+    helion_swaps = helion_attention
+    if helion_capability is not None:
+        from executorch.backends.cuda.helion import helion_attention_swap
+
+        export_gpu = helion_attention_swap.plan_capability()
+        helion_swaps = export_gpu == tuple(helion_capability)
+        if not helion_swaps:
+            print(
+                f"{HELION_ATTENTION_METHOD}: the default kernels (Helion's are for "
+                f"compute capability {helion_capability[0]}.{helion_capability[1]}, "
+                f"the export GPU's plan capability is {export_gpu})"
+            )
+
+    layer_kv_dtypes = None
+    if kv_cache_dtype == "q4_gs32_zpf16":
+        layer_kv_dtypes = q4_gs32_zpf16_kv_layer_dtypes(model)
+    elif kv_cache_dtype == "nvfp4":
+        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
+            check_nvfp4_kv_cache_supported,
+        )
+
+        check_nvfp4_kv_cache_supported(model)
+        layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
 
     inductor_config.coordinate_descent_tuning = False
     inductor_config.aot_inductor.compile_wrapper_opt_level = "O0"

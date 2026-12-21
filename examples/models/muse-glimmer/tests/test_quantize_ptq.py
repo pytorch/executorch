@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -734,7 +735,7 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
             (self.ckpt, "bf16", KV_HEADS),
             (kv2, "nvfp4", 2),
         ):
-            vision, table = object(), torch.zeros(1)
+            vision, table = mock.Mock(config=_tiny_mmproj_config()), torch.zeros(1)
             with self.subTest(kv_cache_dtype=kv_cache_dtype), mock.patch.object(
                 checkpoint_loader,
                 "load_mmproj_vision_model",
@@ -765,9 +766,8 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
             MuseGlimmerVisionEncoder,
         )
 
-        model, config = load_torchao_model(
-            str(self.ckpt), backend="cuda", max_seq_len=64
-        )
+        kv2 = _nvfp4_checkpoint(Path(self.tmp.name) / "kv2", kv_heads=2)
+        model, config = load_torchao_model(str(kv2), backend="cuda", max_seq_len=64)
         vision_config = _tiny_mmproj_config()
         with torch.device("meta"):
             vision = MuseGlimmerVisionEncoder(vision_config)
@@ -775,20 +775,33 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
                 torch.empty(2 * D, vision_config.adapter_dim), requires_grad=False
             )
         self.assertEqual(vision.vision_proj.out_features, D)
-        export = functools.partial(
-            export_cuda_batching,
-            model,
-            config,
-            str(self.output_dir),
-            max_step_tokens=16,
-            max_cells=17,
-            pos_embed_table=torch.zeros(1),
-        )
-        with self.assertRaisesRegex(ValueError, f"outputs {2 * D} features.*{D}"):
-            export(vision_model=vision, forward_sizes=(1, 4))
-        # The next check, on forward_sizes, is the first to refuse it.
-        with self.assertRaisesRegex(ValueError, "forward_sizes must include 1"):
-            export(vision_model=torch.nn.Identity(), forward_sizes=(2, 4))
+        for layout, dtype in (
+            ("cell", "bf16"),
+            ("sequence", "q4_gs32_zpf16"),
+            ("sequence", "nvfp4"),
+        ):
+            export = functools.partial(
+                export_cuda_batching,
+                model,
+                config,
+                str(self.output_dir),
+                max_step_tokens=16,
+                max_cells=17,
+                pos_embed_table=torch.zeros(1),
+                kv_layout=layout,
+                kv_cache_dtype=dtype,
+            )
+            with self.subTest(kv_cache_dtype=dtype):
+                with self.assertRaisesRegex(
+                    ValueError, f"outputs {2 * D} features.*{D}"
+                ):
+                    export(vision_model=vision, forward_sizes=(1, 4))
+                # A different vision module passes the projection check.
+                with self.assertRaisesRegex(ValueError, "forward_sizes must include 1"):
+                    export(
+                        vision_model=mock.Mock(config=vision_config),
+                        forward_sizes=(2, 4),
+                    )
 
     def test_vision_needs_the_offgraph_cache(self):
         """The CLI refuses --mmproj with the in-graph cache before it loads
@@ -861,7 +874,7 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
         (root / "hf8").mkdir()
         _write_checkpoint(root / "hf8", snap=False)
         quantize_checkpoint(root / "hf8", root / "8da4w", group_size=32)
-        vision, table = object(), object()
+        vision, table = mock.Mock(config=_tiny_mmproj_config()), object()
         with mock.patch.object(
             checkpoint_loader,
             "load_mmproj_vision_model",
