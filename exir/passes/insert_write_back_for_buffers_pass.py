@@ -20,7 +20,6 @@ from torch.export.exported_program import (
 )
 from torch.export.graph_signature import TensorArgument
 from torch.utils import _pytree as pytree
-from torchgen.model import SchemaKind
 
 
 def _fx_nodes_in(value: object) -> List[torch.fx.Node]:
@@ -396,32 +395,15 @@ def _is_inplace_node(node: torch.fx.Node) -> bool:
     )
 
 
-def _inplace_lineage(
-    output_arg: torch.fx.Node,
-    gs: ExportGraphSignature,
-    kind: SchemaKind,
-    target: str,
-) -> bool:
-    """
-    Walk the graph backwards to see if output_arg is ultimately the same as the
-    buffer or user input that target names.
-    """
-    if kind != OutputKind.BUFFER_MUTATION and kind != OutputKind.USER_INPUT_MUTATION:
-        return False
-
+def _inplace_lineage(output_arg: torch.fx.Node, mutated_input: torch.fx.Node) -> bool:
+    """Whether an in-place chain already updates this mutation's destination."""
     while output_arg.op != "placeholder":
         if _is_inplace_node(output_arg):
-            # From looking at native_functions.yaml, inplace ops always have self as the first arg
+            # In-place ops always have self as the first arg.
             output_arg = output_arg.args[0]  # pyre-ignore
         else:
             return False
-
-    # Reaching the placeholder of another buffer or input is not enough: its
-    # value still has to be copied into the target.
-    if kind == OutputKind.BUFFER_MUTATION:
-        return gs.inputs_to_buffers.get(output_arg.target) == target
-    assert kind == OutputKind.USER_INPUT_MUTATION
-    return output_arg.target == target
+    return output_arg is mutated_input
 
 
 def insert_write_back_for_buffers_pass(
@@ -469,10 +451,7 @@ def insert_write_back_for_buffers_pass(
             and
             # if the arg and target are not the same, we add a copy_ node.
             not _inplace_lineage(
-                output_node.args[0][i],
-                ep.graph_signature,
-                out_spec.kind,
-                out_spec.target,
+                output_node.args[0][i], input_name_to_node[out_spec.target]
             )
         ):
             mutated_outputs.append(out_spec.target)

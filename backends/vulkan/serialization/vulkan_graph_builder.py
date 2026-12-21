@@ -21,7 +21,6 @@ from executorch.backends.vulkan.utils import (
     get_vk_datatype,
     is_constant,
     is_get_attr_node,
-    is_mutable_buffer_node,
     is_param_node,
     is_symint_node,
     TensorRepr,
@@ -82,6 +81,8 @@ class VkGraphBuilder:
                 output_name: buffer_inputs_by_target[target]
                 for output_name, target in program.graph_signature.buffers_to_mutate.items()
                 if target in buffer_inputs_by_target
+                and output_name in nodes_by_name
+                and nodes_by_name[output_name].op != "placeholder"
             }
             self.buffer_mutation_user_outputs = set(
                 program.graph_signature.user_outputs
@@ -569,8 +570,26 @@ class VkGraphBuilder:
                     if out_node.name in emitted_mutation_aliases:
                         continue
                     emitted_mutation_aliases.add(out_node.name)
-            elif is_mutable_buffer_node(out_node, self.program):
-                continue
+            elif out_node.op == "placeholder":
+                if idx is not None:
+                    output_spec = self.program.graph_signature.output_specs[idx]
+                    target = (
+                        output_spec.target
+                        if output_spec.kind == OutputKind.BUFFER_MUTATION
+                        else None
+                    )
+                else:
+                    target = self.program.graph_signature.buffers_to_mutate.get(
+                        out_node.name
+                    )
+                if (
+                    target is not None
+                    and self.program.graph_signature.inputs_to_buffers.get(
+                        out_node.name
+                    )
+                    == target
+                ):
+                    continue
 
             self.output_ids.append(self.node_to_value_ids[out_node])
 

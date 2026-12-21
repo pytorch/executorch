@@ -69,6 +69,7 @@ def define_common_targets():
         qnn_build_suffix = ("" if include_aot_qnn_lib else "_android_build")
         runtime.cxx_library(
             name = "runtime" + qnn_build_suffix,
+            # @oss-disable[end= ]: compiler_flags = ["-DET_QNN_REJECT_MODEL_LIBRARY_PATHS"],
             srcs = glob(
                 [
                     "*.cpp",
