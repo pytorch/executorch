@@ -48,7 +48,6 @@ class TestDataclassSerialization(unittest.TestCase):
             self.assertEqual(encoded, {"val": value, "val_type": tag})
             self.assertEqual(_json_to_dataclass(encoded, Value), original)
 
-
     def test_union_float_accepts_json_int(self):
         @dataclass
         class Value:
