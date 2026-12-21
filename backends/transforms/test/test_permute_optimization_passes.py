@@ -3225,6 +3225,197 @@ class LayoutPermuteVisibilityTest(unittest.TestCase):
             "RemovePermutesAroundElementwiseOps",
         )
 
+    def _layout_bound_consumer_graph(
+        self, rank_change: bool = False
+    ) -> torch.fx.GraphModule:
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, 3, 4, 2))
+        y = builder.placeholder("y", torch.randn(1, 3, 4, 2))
+        x_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(x, [0, 3, 1, 2])
+        )
+        y_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(y, [0, 3, 1, 2])
+        )
+        added = builder.call_operator(
+            op=exir_ops.edge.aten.add.Tensor, args=(x_nchw, y_nchw)
+        )
+        end_permute = [0, 2, 3, 1]
+        if rank_change:
+            added = builder.call_operator(
+                op=exir_ops.edge.aten.view_copy.default, args=(added, [1, 2, 3, 4, 1])
+            )
+            end_permute.append(4)
+        added_nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(added, end_permute)
+        )
+        summed = builder.call_operator(
+            op=exir_ops.edge.aten.cumsum.default, args=(added, 1)
+        )
+        builder.output([added_nhwc, summed])
+        return builder.get_graph_module()
+
+    @parameterized.expand([("same_rank", False), ("rank_change", True)])
+    def test_compensates_layout_bound_consumer(self, _name, rank_change) -> None:
+        original = self._layout_bound_consumer_graph(rank_change)
+        gm_before = copy.deepcopy(original)
+        result = cast(
+            PassResult,
+            RemovePermutesAroundElementwiseOps()(original),
+        )
+        self.assertTrue(result.modified)
+        gm = result.graph_module
+        # Three permutes removed, one restoring NCHW for cumsum inserted.
+        self.assertEqual(count_node(gm, exir_ops.edge.aten.permute_copy.default), 1)
+        validate_numerics(
+            gm_before,
+            gm,
+            (torch.randn(1, 3, 4, 2), torch.randn(1, 3, 4, 2)),
+            "RemovePermutesAroundElementwiseOps",
+        )
+
+    def test_restoring_permute_has_metadata_before_retrace(self) -> None:
+        gm = self._layout_bound_consumer_graph()
+        rewrite = RemovePermutesAroundElementwiseOps()
+        added = next(
+            n for n in gm.graph.nodes if n.target == exir_ops.edge.aten.add.Tensor
+        )
+        summed = next(
+            n for n in gm.graph.nodes if n.target == exir_ops.edge.aten.cumsum.default
+        )
+        subgraph = rewrite.Subgraph([0, 3, 1, 2], [0, 2, 3, 1])
+        self.assertTrue(rewrite.visit(added, subgraph, set()))
+        self.assertTrue(rewrite.permute_subgraph(subgraph))
+
+        restored = summed.all_input_nodes[0]
+        self.assertEqual(restored.target, exir_ops.edge.aten.permute_copy.default)
+        self.assertEqual(restored.meta["val"].shape, (1, 2, 3, 4))
+        self.assertEqual(restored.meta["val"].dtype, torch.float32)
+
+    def test_compensates_at_concat_with_nchw_only_operand(self) -> None:
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, 3, 4, 2))
+        y = builder.placeholder("y", torch.randn(1, 3, 4, 2))
+        z = builder.placeholder("z", torch.randn(1, 2, 3, 4))
+        x_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(x, [0, 3, 1, 2])
+        )
+        y_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(y, [0, 3, 1, 2])
+        )
+        added = builder.call_operator(
+            op=exir_ops.edge.aten.add.Tensor, args=(x_nchw, y_nchw)
+        )
+        added_nhwc = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(added, [0, 2, 3, 1])
+        )
+        summed = builder.call_operator(
+            op=exir_ops.edge.aten.cumsum.default, args=(z, 1)
+        )
+        cat = builder.call_operator(
+            op=exir_ops.edge.aten.cat.default, args=([added, summed], 1)
+        )
+        builder.output([added_nhwc, cat])
+        original = builder.get_graph_module()
+        gm_before = copy.deepcopy(original)
+        result = cast(
+            PassResult,
+            RemovePermutesAroundElementwiseOps()(original),
+        )
+        self.assertTrue(result.modified)
+        self.assertEqual(
+            count_node(result.graph_module, exir_ops.edge.aten.permute_copy.default), 1
+        )
+        validate_numerics(
+            gm_before,
+            result.graph_module,
+            (torch.randn(1, 3, 4, 2), torch.randn(1, 3, 4, 2), torch.randn(1, 2, 3, 4)),
+            "RemovePermutesAroundElementwiseOps",
+        )
+
+    def test_preserves_consumer_inputs_in_both_layouts(self) -> None:
+        builder = GraphBuilder()
+        x_data, y_data = (torch.randn(1, 2, 2, 2) for _ in range(2))
+        x = builder.placeholder("x", x_data)
+        y = builder.placeholder("y", y_data)
+        permute = exir_ops.edge.aten.permute_copy.default
+        x_nchw = builder.call_operator(op=permute, args=(x, [0, 3, 1, 2]))
+        y_nchw = builder.call_operator(op=permute, args=(y, [0, 3, 1, 2]))
+        added = builder.call_operator(
+            op=exir_ops.edge.aten.add.Tensor, args=(x_nchw, y_nchw)
+        )
+        added_nhwc = builder.call_operator(op=permute, args=(added, [0, 2, 3, 1]))
+        cat = builder.call_operator(
+            op=exir_ops.edge.aten.cat.default, args=([added, added_nhwc], 1)
+        )
+        builder.output([cat])
+        original = builder.get_graph_module()
+        result = cast(
+            PassResult, RemovePermutesAroundElementwiseOps()(copy.deepcopy(original))
+        )
+        self.assertTrue(result.modified)
+        self.assertEqual(count_node(result.graph_module, permute), 1)
+        validate_numerics(
+            original, result.graph_module, (x_data, y_data), "MixedLayoutConsumer"
+        )
+
+    @parameterized.expand([("static", False), ("dynamic", True)])
+    def test_cat_singleton_permutes_do_not_pay_for_output_transpose(
+        self, _name, dynamic
+    ) -> None:
+        class Cat(torch.nn.Module):
+            def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                inputs = (x.transpose(0, 1), y.transpose(0, 1))
+                return torch.cat(inputs, dim=1).cumsum(1)
+
+        batch = torch.export.Dim("batch", min=2, max=8)
+        gm = _export_to_edge(
+            Cat(),
+            (torch.randn(1, 2, 8), torch.randn(1, 2, 8)),
+            {"x": {1: batch}, "y": {1: batch}} if dynamic else None,
+        )
+        self.assertEqual(count_node(gm, exir_ops.edge.aten.permute_copy.default), 2)
+        result = cast(PassResult, RemovePermutesAroundElementwiseOps()(gm))
+        self.assertFalse(result.modified)
+
+    @parameterized.expand([("singleton", 1, False), ("transpose", 2, True)])
+    def test_compensation_counts_only_data_moving_exit_permutes(
+        self, _name: str, length: int, should_rewrite: bool
+    ) -> None:
+        class StatefulCat(torch.nn.Module):
+            def forward(
+                self, state: torch.Tensor, frames: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                joined = torch.cat((state.transpose(1, 2), frames.transpose(1, 2)), 2)
+                return joined.cumsum(2), joined[..., -length:].transpose(1, 2)
+
+        # The frames transpose pays for restoring the cumsum input. Only a
+        # non-singleton state slice saves another data-moving transpose.
+        inputs = (torch.randn(1, 1, 40), torch.randn(1, 4, 40))
+        model = StatefulCat()
+        gm = _export_to_edge(model, inputs, None)
+        self.assertEqual(count_node(gm, exir_ops.edge.aten.permute_copy.default), 3)
+        result = cast(PassResult, RemovePermutesAroundElementwiseOps()(gm))
+        self.assertEqual(result.modified, should_rewrite)
+        torch.testing.assert_close(result.graph_module(*inputs), model(*inputs))
+
+    def test_compensation_not_applied_without_net_gain(self) -> None:
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, 3, 4, 2))
+        x_nchw = builder.call_operator(
+            op=exir_ops.edge.aten.permute_copy.default, args=(x, [0, 3, 1, 2])
+        )
+        relu = builder.call_operator(op=exir_ops.edge.aten.relu.default, args=(x_nchw,))
+        summed = builder.call_operator(
+            op=exir_ops.edge.aten.cumsum.default, args=(relu, 1)
+        )
+        builder.output([summed])
+        result = cast(
+            PassResult,
+            RemovePermutesAroundElementwiseOps()(builder.get_graph_module()),
+        )
+        self.assertFalse(result.modified)
+
     def test_region_node_with_outgoing_end_permute_not_treated_as_reused(self) -> None:
         builder = GraphBuilder()
         x = builder.placeholder("x", torch.randn(1, 3, 4, 2))

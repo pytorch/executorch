@@ -17,8 +17,10 @@
 #include <executorch/extension/llm/sampler/sampler.h>
 #include <executorch/runtime/platform/assert.h>
 #include <executorch/runtime/platform/log.h>
+#include <executorch/runtime/platform/platform.h>
 #include <executorch/runtime/platform/runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -142,6 +144,51 @@ class ToyTaps : public speculative::TapRows {
   const std::vector<speculative::TapRow> map;
 };
 
+// A prepared prompt whose rows the toy target reads as these tokens, where a
+// real one would carry embedding rows and no token ids.
+class ToyPrepared : public batching::PreparedInput {
+ public:
+  explicit ToyPrepared(std::vector<batching::Token> rows)
+      : rows(std::move(rows)) {}
+
+  static const void* toy_kind() {
+    static char kKind;
+    return &kKind;
+  }
+
+  const void* kind() const override {
+    return toy_kind();
+  }
+
+  size_t size() const override {
+    return rows.size();
+  }
+
+  std::shared_ptr<const batching::PreparedInput> suffix(
+      size_t start) const override {
+    if (start >= rows.size()) {
+      return nullptr;
+    }
+    return std::make_shared<const ToyPrepared>(
+        std::vector<batching::Token>(rows.begin() + start, rows.end()));
+  }
+
+  const std::vector<batching::Token> rows;
+};
+
+// The tokens the toy target reads for an input's backing, token ids and
+// prepared rows alike; null for any other backing.
+const std::vector<batching::Token>* backing(const batching::Input& input) {
+  if (const auto* ids = std::get_if<batching::TokenInputPtr>(&input.payload)) {
+    return ids->get();
+  }
+  const auto& prepared = std::get<batching::PreparedInputPtr>(input.payload);
+  if (!prepared || prepared->kind() != ToyPrepared::toy_kind()) {
+    return nullptr;
+  }
+  return &static_cast<const ToyPrepared&>(*prepared).rows;
+}
+
 class ToyTarget : public speculative::SpeculativeTarget {
  public:
   struct Sequence {
@@ -167,9 +214,8 @@ class ToyTarget : public speculative::SpeculativeTarget {
       if (it == sequences.end() || stuck.count(input.sid)) {
         return false;
       }
-      const auto* tokens = std::get_if<batching::TokenInputPtr>(&input.payload);
-      if (tokens == nullptr || *tokens == nullptr ||
-          input.offset + input.size > (*tokens)->size()) {
+      const std::vector<batching::Token>* tokens = backing(input);
+      if (tokens == nullptr || input.offset + input.size > tokens->size()) {
         return false;
       }
       const batching::Position start =
@@ -210,6 +256,11 @@ class ToyTarget : public speculative::SpeculativeTarget {
       batching::BatchOutput& out,
       speculative::TapLease& lease) override {
     ++*clock_;
+    if (out_of_memory) {
+      out.refused = true;
+      return false;
+    }
+    const bool untapped = untapped_run == ++runs;
     std::vector<batching::Token> rows;
     std::vector<speculative::TapRow> map;
     out.outputs.clear();
@@ -225,9 +276,13 @@ class ToyTarget : public speculative::SpeculativeTarget {
         return false;
       }
       sequence.history.resize(start);
-      const auto& payload = *std::get<batching::TokenInputPtr>(input.payload);
+      const auto& payload = *backing(input);
+      const bool tapped = !untapped && (!tapped_inputs || j < *tapped_inputs);
       for (size_t k = 0; k < input.size; ++k) {
         sequence.history.push_back(payload[input.offset + k]);
+        if (!tapped) {
+          continue;
+        }
         rows.push_back(sequence.history.back());
         map.push_back(
             {j, input.sid, start + static_cast<batching::Position>(k)});
@@ -236,6 +291,12 @@ class ToyTarget : public speculative::SpeculativeTarget {
       if (input.produce_output) {
         out.outputs.back() = batching::Output{input.sid, {produce(sequence)}};
       }
+    }
+    if (untapped || tapped_inputs == size_t{0}) {
+      return true;
+    }
+    if (swap_tap_positions && map.size() >= 2) {
+      std::swap(map[0].position, map[1].position);
     }
     lease.map = map;
     lease.taps =
@@ -247,6 +308,10 @@ class ToyTarget : public speculative::SpeculativeTarget {
       const std::vector<speculative::VerifyOwner>& owners,
       speculative::VerifyResult& out) override {
     ++*clock_;
+    if (out_of_memory) {
+      out.refused = true;
+      return false;
+    }
     if (refuse_verify) {
       ++refused_verifies;
       return false;
@@ -446,10 +511,19 @@ class ToyTarget : public speculative::SpeculativeTarget {
   std::set<batching::SessionId> stuck;
   // Refuses every verify before writing anything.
   bool refuse_verify = false;
+  // Refuses every run and verify before writing anything, reporting it
+  // refused, as a target short of device memory does.
+  bool out_of_memory = false;
   // Refuses every verify after filling its result, lease included.
   bool fail_after_writing = false;
   // Leases one map entry fewer than the verify's tap rows.
   bool short_lease = false;
+  // Taps only the first this many inputs of each run; 0 leases nothing.
+  std::optional<size_t> tapped_inputs;
+  // Swaps the positions of each run's first two tap rows.
+  bool swap_tap_positions = false;
+  // Leases nothing on this run, counting runs from 1.
+  std::optional<int> untapped_run;
   // Reports the first owner's rows at an offset whose logits would wrap.
   bool wrapping_first_row = false;
   // kVocab logits by distance from next_token(prefix), largest first; set,
@@ -471,6 +545,7 @@ class ToyTarget : public speculative::SpeculativeTarget {
   std::vector<std::pair<batching::SessionId, std::vector<int32_t>>> commits;
   int refused_commits = 0;
   int refused_verifies = 0;
+  int runs = 0;
 
  private:
   std::map<std::pair<batching::SessionId, batching::Position>, batching::Token>
@@ -567,7 +642,7 @@ class ToyTarget : public speculative::SpeculativeTarget {
 class ToyDrafter : public speculative::Drafter {
  public:
   speculative::DrafterRequirements requirements() const override {
-    return {taps, true};
+    return {taps, reads_tokens};
   }
 
   std::optional<speculative::DraftHandle> open() override {
@@ -581,6 +656,7 @@ class ToyDrafter : public speculative::Drafter {
   void close(speculative::DraftHandle draft) override {
     if (valid(draft, "close")) {
       sequences_.erase(draft.id);
+      ++closes;
     }
   }
 
@@ -712,10 +788,15 @@ class ToyDrafter : public speculative::Drafter {
   bool empty = false;
   // Throws from every propose.
   bool throw_on_propose = false;
+  // Reads token ids; without, drafts from the tokens its tap rows hold.
+  bool reads_tokens = true;
 
   std::vector<std::string> errors;
   std::vector<size_t> accepts;
+  // Every span's tokens, in the order spans were handed over.
+  std::vector<batching::Token> handed;
   int clones = 0;
+  int closes = 0;
   int observe_calls = 0;
   // Each request's max_n, in order.
   std::vector<int> requested;
@@ -763,7 +844,8 @@ class ToyDrafter : public speculative::Drafter {
       }
       for (size_t i = 0; i < span.tokens.size(); ++i) {
         const size_t r = span.taps.first + i;
-        if (r >= rows->rows() || rows->tokens[r] != span.tokens[i] ||
+        if (r >= rows->rows() ||
+            (reads_tokens && rows->tokens[r] != span.tokens[i]) ||
             rows->map[r].position !=
                 span.start + static_cast<batching::Position>(i)) {
           errors.emplace_back("span: wrong tap row");
@@ -771,7 +853,13 @@ class ToyDrafter : public speculative::Drafter {
         }
       }
     }
-    held.insert(held.end(), span.tokens.begin(), span.tokens.end());
+    handed.insert(handed.end(), span.tokens.begin(), span.tokens.end());
+    const auto* rows = static_cast<const ToyTaps*>(span.taps.taps.get());
+    for (size_t i = 0; i < span.tokens.size(); ++i) {
+      held.push_back(
+          reads_tokens || !rows ? span.tokens[i]
+                                : rows->tokens[span.taps.first + i]);
+    }
     return true;
   }
 
@@ -1220,6 +1308,53 @@ TEST(SpeculativeExecutorTest, RefusedVerifyDecodesTheGroupPlain) {
   EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
 }
 
+// A target short of device memory refuses before running anything. When
+// that is the batch's first call on the target, a prefill or a verify and its
+// plain retry, execute reports the batch refused; the sessions then continue
+// as if it had not been sent.
+TEST(SpeculativeExecutorTest, TargetOutOfMemoryRefusesTheBatch) {
+  Spec spec;
+  ToyTarget baseline;
+  Stream a = open(*spec.executor);
+  Stream b = open(*spec.executor);
+  Stream ba = open(baseline.executor());
+  Stream bb = open(baseline.executor());
+  ASSERT_TRUE(turn(*spec.executor, {&a}, {tokens(4)}, 1));
+  ASSERT_TRUE(turn(baseline.executor(), {&ba}, {tokens(4)}, 1));
+
+  spec.target->out_of_memory = true;
+  batching::BatchOutput decode;
+  EXPECT_FALSE(spec.executor->execute({{input_for(a, {*a.pending})}}, decode));
+  EXPECT_TRUE(decode.refused);
+  batching::BatchOutput prefill;
+  EXPECT_FALSE(
+      spec.executor->execute({{input_for(b, tokens(5, 20))}}, prefill));
+  EXPECT_TRUE(prefill.refused);
+  spec.target->out_of_memory = false;
+
+  ASSERT_TRUE(turn(*spec.executor, {&a, &b}, {{}, tokens(5, 20)}, 4));
+  ASSERT_TRUE(turn(baseline.executor(), {&ba, &bb}, {{}, tokens(5, 20)}, 4));
+  EXPECT_EQ(a.out, ba.out);
+  EXPECT_EQ(b.out, bb.out);
+}
+
+// A batch that rewinds a session truncates it before the target runs, so a
+// target refusal then fails the batch without reporting it refused.
+TEST(SpeculativeExecutorTest, TargetOutOfMemoryAfterARewindIsNotRefused) {
+  Spec spec;
+  Stream a = open(*spec.executor);
+  ASSERT_TRUE(turn(*spec.executor, {&a}, {tokens(4)}, 1));
+  ASSERT_EQ(spec.target->frontier(a.sid), 4);
+
+  spec.target->out_of_memory = true;
+  Stream rewound = a;
+  rewound.position = 2;
+  batching::BatchOutput out;
+  EXPECT_FALSE(
+      spec.executor->execute({{input_for(rewound, tokens(3, 9))}}, out));
+  EXPECT_FALSE(out.refused);
+}
+
 TEST(SpeculativeExecutorTest, DrafterWithoutTapsGetsNoTapRows) {
   Spec spec([](ToyTarget&, ToyDrafter& d) { d.taps.clear(); });
   Stream g = open(*spec.executor), t = open(*spec.executor, 0.8f);
@@ -1530,9 +1665,59 @@ TEST(SpeculativeExecutorTest, AThrowingDrafterIsLoggedAndDecodesPlain) {
 }
 #endif
 
+// The messages ET_LOG emits while alive, through a registered PAL log hook.
+class LogCapture {
+ public:
+  LogCapture() : saved_(*executorch::runtime::get_pal_impl()) {
+    executorch::runtime::runtime_init();
+    sink_ = &lines_;
+    executorch::runtime::register_pal(
+        executorch::runtime::PalImpl::create(&LogCapture::emit, __FILE__));
+  }
+
+  ~LogCapture() {
+    executorch::runtime::register_pal(saved_);
+    sink_ = nullptr;
+  }
+
+  LogCapture(const LogCapture&) = delete;
+  LogCapture& operator=(const LogCapture&) = delete;
+
+  // Where ET_LOG is compiled out, skips the rest of the test instead, so it
+  // follows a test's behavior checks.
+  void expect_logged(const std::string& line) const {
+#if ET_LOG_ENABLED
+    EXPECT_NE(std::find(lines_.begin(), lines_.end(), line), lines_.end())
+        << "logged: " << ::testing::PrintToString(lines_);
+#else
+    (void)line;
+    GTEST_SKIP() << "ET_LOG is compiled out, so no refusal reason is logged";
+#endif
+  }
+
+ private:
+  static void emit(
+      et_timestamp_t /*timestamp*/,
+      et_pal_log_level_t /*level*/,
+      const char* /*filename*/,
+      const char* /*function*/,
+      size_t /*line*/,
+      const char* message,
+      size_t length) {
+    if (sink_ != nullptr) {
+      sink_->emplace_back(message, length);
+    }
+  }
+
+  static inline std::vector<std::string>* sink_ = nullptr;
+  const executorch::runtime::PalImpl saved_;
+  std::vector<std::string> lines_;
+};
+
 // A verify whose lease lacks the committed rows drops the session's drafter
 // instead of handing it rows it cannot read, and the tokens stay the target's.
 TEST(SpeculativeExecutorTest, AShortVerifyLeaseDropsTheDrafter) {
+  const LogCapture log;
   Spec spec([](ToyTarget& t, ToyDrafter&) { t.short_lease = true; });
   Stream s = open(*spec.executor);
   ASSERT_TRUE(turn(*spec.executor, {&s}, {tokens(4)}, 12));
@@ -1541,6 +1726,196 @@ TEST(SpeculativeExecutorTest, AShortVerifyLeaseDropsTheDrafter) {
   EXPECT_EQ(spec.target->verify_calls(), 1);
   EXPECT_EQ(spec.drafter->open_count(), 0);
   EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+  // The verify accepted all four drafts, so the session committed five rows,
+  // and the shortened lease names none of them.
+  log.expect_logged(
+      "speculative: session 1 decodes plain: its 5 packed rows got 0 tap rows");
+}
+
+// Prefills tokens 10..15 in two chunks of one batch, the second producing the
+// first token, then decodes until the stream has emitted `n`.
+Stream two_chunk_prefill(Spec& spec, size_t n) {
+  Stream s = open(*spec.executor);
+  batching::Input first = input_for(s, tokens(3));
+  first.produce_output = false;
+  s.position = 3;
+  batching::BatchInput batch;
+  batch.inputs = {std::move(first), input_for(s, tokens(3, 13))};
+  batching::BatchOutput out;
+  EXPECT_TRUE(spec.executor->execute(batch, out));
+  if (out.outputs.size() == 2 && out.outputs[1]) {
+    s.out = out.outputs[1]->tokens;
+    s.pending = s.out.back();
+    s.position = 6;
+    EXPECT_TRUE(turn(
+        *spec.executor,
+        {&s},
+        std::vector<std::vector<batching::Token>>(1),
+        n - 1));
+  }
+  return s;
+}
+
+TEST(SpeculativeExecutorTest, FullyTappedChunksKeepTheDrafter) {
+  Spec spec;
+  const Stream s = two_chunk_prefill(spec, 12);
+
+  EXPECT_EQ(s.out, greedy(concat(tokens(3), tokens(3, 13)), 12));
+  EXPECT_GT(spec.target->verify_calls(), 0);
+  EXPECT_EQ(spec.drafter->open_count(), 1);
+  EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+}
+
+// A chunk whose rows got no taps leaves the drafter without their context, so
+// the session decodes plain from then on.
+TEST(SpeculativeExecutorTest, AnUntappedChunkRefusesTheDrafter) {
+  const LogCapture log;
+  Spec spec([](ToyTarget& t, ToyDrafter&) { t.tapped_inputs = 1; });
+  const Stream s = two_chunk_prefill(spec, 12);
+
+  EXPECT_EQ(s.out, greedy(concat(tokens(3), tokens(3, 13)), 12));
+  EXPECT_EQ(spec.target->verify_calls(), 0);
+  EXPECT_EQ(spec.drafter->open_count(), 0);
+  EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+  log.expect_logged(
+      "speculative: session 1 decodes plain: its 6 packed rows got 3 tap rows");
+}
+
+TEST(SpeculativeExecutorTest, AStepWithoutTapsRefusesTheDrafter) {
+  const LogCapture log;
+  Spec spec([](ToyTarget& t, ToyDrafter&) { t.tapped_inputs = 0; });
+  const Stream s = two_chunk_prefill(spec, 12);
+
+  EXPECT_EQ(s.out, greedy(concat(tokens(3), tokens(3, 13)), 12));
+  EXPECT_EQ(spec.target->verify_calls(), 0);
+  EXPECT_EQ(spec.drafter->open_count(), 0);
+  EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+  log.expect_logged(
+      "speculative: session 1 decodes plain: its 6 packed rows got 0 tap rows");
+}
+
+// As many tap rows as packed rows, but not at their positions.
+TEST(SpeculativeExecutorTest, OutOfOrderTapRowsRefuseTheDrafter) {
+  const LogCapture log;
+  Spec spec([](ToyTarget& t, ToyDrafter&) { t.swap_tap_positions = true; });
+  const Stream s = two_chunk_prefill(spec, 12);
+
+  EXPECT_EQ(s.out, greedy(concat(tokens(3), tokens(3, 13)), 12));
+  EXPECT_EQ(spec.target->verify_calls(), 0);
+  EXPECT_EQ(spec.drafter->open_count(), 0);
+  EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+  log.expect_logged(
+      "speculative: session 1 decodes plain: its 6 packed rows got 6 tap rows, "
+      "out of order");
+}
+
+// Prefills tokens 10..15 in two steps of three, the second producing the first
+// token, then decodes until the stream has emitted `n`.
+Stream stepped_prefill(batching::Executor& executor, size_t n) {
+  Stream s = open(executor);
+  batching::BatchInput batch;
+  batch.inputs = {input_for(s, tokens(3))};
+  batch.inputs.front().produce_output = false;
+  batching::BatchOutput out;
+  EXPECT_TRUE(executor.execute(batch, out));
+  s.position = 3;
+  EXPECT_TRUE(turn(executor, {&s}, {tokens(3, 13)}, n));
+  return s;
+}
+
+// A drafter that already observed a tapped step is closed once when the next
+// step comes untapped, and is not called again though later steps are tapped.
+TEST(SpeculativeExecutorTest, AnUntappedStepMidSessionDropsTheLiveDrafter) {
+  const LogCapture log;
+  Spec spec([](ToyTarget& t, ToyDrafter&) { t.untapped_run = 2; });
+  ToyTarget control;
+  const Stream s = stepped_prefill(*spec.executor, 12);
+  const Stream plain = stepped_prefill(control.executor(), 12);
+
+  EXPECT_EQ(s.out, plain.out);
+  EXPECT_GT(spec.target->runs, 2);
+  EXPECT_EQ(spec.target->verify_calls(), 0);
+  EXPECT_EQ(spec.drafter->observe_calls, 1);
+  EXPECT_EQ(spec.drafter->closes, 1);
+  EXPECT_EQ(spec.drafter->open_count(), 0);
+  EXPECT_TRUE(spec.drafter->events.empty());
+  EXPECT_EQ(spec.drafter->handed, tokens(3));
+  EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+  log.expect_logged(
+      "speculative: session 1 decodes plain: its 3 packed rows got 0 tap rows");
+}
+
+// Prefills tokens 10..15 as one prepared input, then decodes until the stream
+// has emitted `n`.
+Stream prepared_prefill(batching::Executor& executor, size_t n) {
+  Stream s = open(executor);
+  batching::BatchInput batch;
+  batch.inputs = {batching::Input{
+      s.sid, true, 0, 6, std::make_shared<const ToyPrepared>(tokens(6)), 0}};
+  batching::BatchOutput out;
+  EXPECT_TRUE(executor.execute(batch, out));
+  if (out.outputs.size() == 1 && out.outputs[0]) {
+    s.out = out.outputs[0]->tokens;
+    s.pending = s.out.back();
+    s.position = 6;
+    EXPECT_TRUE(turn(
+        executor, {&s}, std::vector<std::vector<batching::Token>>(1), n - 1));
+  }
+  return s;
+}
+
+// Prepared rows carry no token ids, so their span holds placeholder zeros: a
+// drafter that reads none drafts from the rows' taps instead, and accepts.
+TEST(SpeculativeExecutorTest, ATappedPreparedPrefillKeepsADrafterReadingNoIds) {
+  Spec spec([](ToyTarget&, ToyDrafter& d) { d.reads_tokens = false; });
+  const Stream s = prepared_prefill(*spec.executor, 12);
+
+  EXPECT_EQ(s.out, greedy(tokens(6), 12));
+  EXPECT_GT(spec.target->verify_calls(), 0);
+  EXPECT_EQ(spec.drafter->open_count(), 1);
+  ASSERT_GE(spec.drafter->handed.size(), 6u);
+  EXPECT_EQ(
+      std::vector<batching::Token>(
+          spec.drafter->handed.begin(), spec.drafter->handed.begin() + 6),
+      std::vector<batching::Token>(6, 0));
+  ASSERT_FALSE(spec.drafter->accepts.empty());
+  EXPECT_EQ(spec.drafter->accepts.front(), 4u);
+  EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+}
+
+// A drafter that reads token ids is dropped instead of handed placeholders.
+TEST(SpeculativeExecutorTest, APreparedPrefillDropsADrafterReadingIds) {
+  const LogCapture log;
+  Spec spec;
+  const Stream s = prepared_prefill(*spec.executor, 12);
+
+  EXPECT_EQ(s.out, greedy(tokens(6), 12));
+  EXPECT_EQ(spec.target->verify_calls(), 0);
+  EXPECT_EQ(spec.drafter->open_count(), 0);
+  EXPECT_EQ(spec.drafter->closes, 1);
+  EXPECT_TRUE(spec.drafter->handed.empty());
+  EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+  log.expect_logged(
+      "speculative: session 1 decodes plain: its drafter reads token ids and "
+      "6 of its 6 packed rows are prepared");
+}
+
+TEST(SpeculativeExecutorTest, AnUntappedPreparedPrefillRefusesTheDrafter) {
+  const LogCapture log;
+  Spec spec([](ToyTarget& t, ToyDrafter& d) {
+    t.tapped_inputs = 0;
+    d.reads_tokens = false;
+  });
+  const Stream s = prepared_prefill(*spec.executor, 12);
+
+  EXPECT_EQ(s.out, greedy(tokens(6), 12));
+  EXPECT_EQ(spec.target->verify_calls(), 0);
+  EXPECT_EQ(spec.drafter->open_count(), 0);
+  EXPECT_EQ(spec.drafter->closes, 1);
+  EXPECT_TRUE(spec.drafter->handed.empty());
+  EXPECT_TRUE(spec.drafter->errors.empty()) << spec.drafter->errors.front();
+  log.expect_logged(
+      "speculative: session 1 decodes plain: its 6 packed rows got 0 tap rows");
 }
 
 // -- Sampled sessions ------------------------------------------------------

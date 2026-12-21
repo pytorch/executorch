@@ -4,32 +4,34 @@
 # LICENSE file in the root directory of this source tree.
 
 
-from typing import Callable, Iterable, List, ParamSpec, TypeVar
+from typing import Callable, Iterable, ParamSpec, TypeVar
 
 from executorch.backends.arm.tosa.dialect.lib import register_tosa_dialect_op
 from executorch.backends.arm.tosa.dialect.real_impl import (
     make_tosa_reference_model_impl,
 )
 
-from executorch.backends.arm.tosa.specification import (
-    get_context_spec,
-    TosaSpecification,
+from executorch.backends.arm.tosa.op_metadata import (
+    ConstantDtype,
+    get_registered_tosa_ops as get_registered_tosa_ops,
+    register_tosa_op_metadata,
 )
+from executorch.backends.arm.tosa.specification import TosaSpecification
+
 
 P = ParamSpec("P")
 R = TypeVar("R")
 
-# The list of registered ops are not yet used, except for registration
-_tosa_registered_ops: dict[TosaSpecification, list[Callable]] = {
-    spec: [] for spec in TosaSpecification.all_versions_and_profiles()
-}
-
-# Mapping to ensure we only register a given function once.
 _registered_tosa_ops_by_func: dict[Callable, Callable] = {}
+
+__all__ = ["get_registered_tosa_ops", "register_fake_tosa_op", "register_tosa_op"]
 
 
 def register_fake_tosa_op(
-    op_schema: str, tosa_specs: Iterable[TosaSpecification]
+    op_schema: str,
+    tosa_specs: Iterable[TosaSpecification],
+    *,
+    constant_operands: dict[str, ConstantDtype] | None = None,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator for registering a TOSA operation.
 
@@ -44,13 +46,20 @@ def register_fake_tosa_op(
 
     """
 
-    return register_tosa_op(op_schema, tosa_specs, include_real_impl=False)
+    return register_tosa_op(
+        op_schema,
+        tosa_specs,
+        include_real_impl=False,
+        constant_operands=constant_operands,
+    )
 
 
 def register_tosa_op(
     op_schema: str,
     tosa_specs: Iterable[TosaSpecification],
     include_real_impl: bool = True,
+    *,
+    constant_operands: dict[str, ConstantDtype] | None = None,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Register a TOSA op with fake/meta and optional real eager execution."""
 
@@ -74,19 +83,9 @@ def register_tosa_op(
         else:
             op_callable = _registered_tosa_ops_by_func[func]
 
-        # For each TOSA spec, ensure the operation is added only once.
-        for spec in tosa_specs:
-            if spec not in _tosa_registered_ops:
-                raise ValueError(f"TOSA spec {spec} not listed for registrations")
-            if op_callable not in _tosa_registered_ops[spec]:
-                _tosa_registered_ops[spec].append(op_callable)
+        register_tosa_op_metadata(op_callable, tosa_specs, constant_operands)
 
         # return the original function
         return func
 
     return decorator
-
-
-def get_registered_tosa_ops() -> List[Callable]:
-    tosa_spec = get_context_spec()
-    return _tosa_registered_ops[tosa_spec]
