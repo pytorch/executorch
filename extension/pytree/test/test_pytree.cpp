@@ -13,6 +13,7 @@
 
 using ::executorch::extension::pytree::arr;
 using ::executorch::extension::pytree::ContainerHandle;
+using ::executorch::extension::pytree::from_str;
 using ::executorch::extension::pytree::Key;
 using ::executorch::extension::pytree::Kind;
 using ::executorch::extension::pytree::unflatten;
@@ -216,4 +217,20 @@ TEST(pytree, BoundsCheckDictLayout) {
   std::string spec = "D1#1('key0':$,'key1':$)";
   Leaf items[2] = {11, 12};
   EXPECT_THROW(unflatten(spec, items), std::out_of_range);
+}
+
+TEST(pytree, RejectsTrailingDataAndIncorrectLeafCounts) {
+  EXPECT_THROW(from_str<>("T0()junk"), std::runtime_error);
+  EXPECT_THROW(from_str<>("T1#2($)"), std::runtime_error);
+}
+
+TEST(pytree, SupportsMoreThanEightNestedNodes) {
+  std::string spec = "$";
+  for (int i = 0; i < 9; ++i) {
+    spec = "T1#1(" + spec + ")";
+  }
+
+  const auto tree = from_str<>(spec);
+  ASSERT_TRUE(tree.isTuple());
+  EXPECT_EQ(tree.leaves_num(), 1);
 }

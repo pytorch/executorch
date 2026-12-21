@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <variant>
+#include <vector>
 
 // NB: This is a local, pytree FunctionRef and not from the ExecuTorch runtime.
 #include <executorch/extension/pytree/function_ref.h>
@@ -483,9 +484,18 @@ inline arr<size_t> read_node_layout(const StrTreeSpec& spec, size_t& read_idx) {
   arr<size_t> ret(child_num);
 
   size_t child_idx = 0;
-  while (spec.at(read_idx) == Config::kChildrenDataSep) {
+  while (read_idx < spec.size() &&
+         spec[read_idx] == Config::kChildrenDataSep) {
+    if (child_idx >= child_num) {
+      throw std::out_of_range(
+          "too many child leaf counts while decoding pytree");
+    }
     ++read_idx;
     ret.at(child_idx++) = read_number(spec, read_idx);
+  }
+  if (child_idx != child_num) {
+    throw std::out_of_range(
+        "too few child leaf counts while decoding pytree");
   }
   return ret;
 }
@@ -543,7 +553,13 @@ TreeSpec<Aux> from_str_internal(
           c->items[child_idx] =
               from_str_internal<Aux>(spec, read_idx, spec_data);
           read_idx = next_delim_idx;
-          leaves_offset += layout[child_idx++];
+          const size_t child_leaves = c->items[child_idx].leaves_num();
+          if (child_leaves != layout[child_idx]) {
+            throw std::runtime_error(
+                "child leaf count does not match pytree layout");
+          }
+          leaves_offset += child_leaves;
+          ++child_idx;
         }
       } else {
         read_idx++;
@@ -587,7 +603,13 @@ TreeSpec<Aux> from_str_internal(
           c->items[child_idx] =
               from_str_internal<Aux>(spec, read_idx, spec_data);
           read_idx = next_delim_idx;
-          leaves_offset += layout.at(child_idx++);
+          const size_t child_leaves = c->items[child_idx].leaves_num();
+          if (child_leaves != layout[child_idx]) {
+            throw std::runtime_error(
+                "child leaf count does not match pytree layout");
+          }
+          leaves_offset += child_leaves;
+          ++child_idx;
         }
       } else {
         read_idx++;
@@ -602,37 +624,10 @@ TreeSpec<Aux> from_str_internal(
   return new TreeSpecContainer<Aux>(Kind::None);
 }
 
-template <typename T>
-struct stack final {
-  constexpr static const size_t SIZE = 8;
-
-  size_t size_ = 0;
-  T data[SIZE];
-
-  void push(T&& item) {
-    pytree_check(size_ < SIZE);
-    data[size_++] = std::move(item);
-  }
-
-  T pop() {
-    pytree_check(size_ > 0);
-    return data[--size_];
-  }
-
-  T& top() {
-    pytree_check(size_ > 0);
-    return data[size_ - 1];
-  }
-
-  size_t size() {
-    return size_;
-  }
-};
-
 // We guarantee indicies in the result are in bounds.
 inline arr<size_t> pre_parse(const StrTreeSpec& spec) {
   // Invariant: indices in stack are in bounds.
-  stack<std::pair<size_t, size_t>> stack;
+  std::vector<std::pair<size_t, size_t>> stack;
   size_t i = 0;
   const size_t size = spec.size();
   arr<size_t> ret(size);
@@ -640,14 +635,17 @@ inline arr<size_t> pre_parse(const StrTreeSpec& spec) {
     const auto c = spec[i];
     switch (c) {
       case Config::kNodeDataBegin: {
-        stack.push({i, i});
+        stack.emplace_back(i, i);
         break;
       }
       case Config::kNodeDataEnd: {
-        auto& item = stack.top();
+        if (stack.empty()) {
+          throw std::runtime_error("unmatched ')' while parsing pytree");
+        }
+        auto& item = stack.back();
         size_t last_sep_idx = item.second;
         ret[last_sep_idx] = i;
-        stack.pop();
+        stack.pop_back();
         break;
       }
       case Config::kDictStrKeyQuote: {
@@ -666,7 +664,10 @@ inline arr<size_t> pre_parse(const StrTreeSpec& spec) {
         break;
       }
       case Config::kChildrenSep: {
-        auto& item = stack.top();
+        if (stack.empty()) {
+          throw std::runtime_error("separator outside pytree node");
+        }
+        auto& item = stack.back();
         size_t last_sep_idx = item.second;
         ret[last_sep_idx] = i;
         item.second = i;
@@ -675,12 +676,23 @@ inline arr<size_t> pre_parse(const StrTreeSpec& spec) {
     }
     i++;
   }
+  if (!stack.empty()) {
+    throw std::runtime_error("unmatched '(' while parsing pytree");
+  }
   return ret;
 }
 
 template <typename Aux = Empty>
 TreeSpec<Aux> from_str(const StrTreeSpec& spec) {
-  return from_str_internal<Aux>(spec, 0u, pre_parse(spec));
+  if (spec.empty()) {
+    throw std::out_of_range("cannot decode an empty pytree specification");
+  }
+  auto spec_data = pre_parse(spec);
+  if (spec[0] != Config::kLeaf &&
+      spec.back() != Config::kNodeDataEnd) {
+    throw std::runtime_error("trailing data while decoding pytree");
+  }
+  return from_str_internal<Aux>(spec, 0u, spec_data);
 }
 
 template <typename Aux>
