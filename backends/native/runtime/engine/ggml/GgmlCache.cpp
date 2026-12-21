@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include <executorch/backends/native/runtime/engine/ggml/GgmlEngine.h>
+#include <executorch/backends/native/runtime/engine/ggml/GgmlTypes.h>
 #include <executorch/backends/native/runtime/graph/ScalarType.h>
 #include <executorch/extension/llm/cache/cache_registry.h>
 #include <executorch/runtime/platform/assert.h>
@@ -161,6 +164,38 @@ GgmlSequenceCache::GgmlSequenceCache(
           cfg.capacity,
           ring_rows(geometry, cfg)) {}
 
+void GgmlKvPool::check_packed_conversions(
+    bool gpu,
+    bool flash_attention,
+    bool f32_attention_kv) const {
+  if (!ggml_detail::converts_packed_kv(
+          gpu,
+          flash_attention,
+          f32_attention_kv,
+          std::numeric_limits<int64_t>::max())) {
+    return;
+  }
+  for (size_t i = 0; i < types_.size(); ++i) {
+    if (!ggml_is_quantized(types_[i].storage)) {
+      continue;
+    }
+    const cache::LayerGeometry& layer = geometry_.layers[i];
+    const int64_t rows = ring_rows_[i] > 0 ? ring_rows_[i] : capacity_;
+    const int64_t elements =
+        rows * layer.n_kv_heads * static_cast<int64_t>(layer.head_dim);
+    if (elements > ggml_detail::kMaxQuantizedConversionElements) {
+      throw std::invalid_argument(
+          "ggml cache: layer " + std::to_string(i) + " holds " +
+          std::to_string(elements) + " packed " +
+          ggml_type_name(types_[i].storage) +
+          " K/V elements (rows x KV heads x head dim), which attention would "
+          "convert to floats in one op, more than ggml's conversion indexes (" +
+          std::to_string(ggml_detail::kMaxQuantizedConversionElements) +
+          "); lower the capacity");
+    }
+  }
+}
+
 bool GgmlKvPool::stores_f32() const {
   return std::all_of(types_.begin(), types_.end(), [](const LayerType& layer) {
     return layer.storage == GGML_TYPE_F32;
@@ -261,31 +296,65 @@ void copy_host_rows(
   }
 }
 
+// Bytes `context`'s tensors take in `buffer_type`, as one allocation.
+size_t allocation_bytes(
+    ggml_context* context,
+    ggml_backend_buffer_type_t buffer_type) {
+  const size_t alignment = ggml_backend_buft_get_alignment(buffer_type);
+  size_t bytes = 0;
+  for (ggml_tensor* tensor = ggml_get_first_tensor(context); tensor != nullptr;
+       tensor = ggml_get_next_tensor(context, tensor)) {
+    bytes += GGML_PAD(
+        ggml_backend_buft_get_alloc_size(buffer_type, tensor), alignment);
+  }
+  return bytes;
+}
+
+// A growth that cannot double takes a multiple of this many rows.
+constexpr int kGrowthRowStep = 64;
+
+// The free bytes of a GPU behind `backend`; nullopt for other devices or an
+// unknown total.
+std::optional<size_t> gpu_free_bytes(ggml_backend_t backend) {
+  ggml_backend_dev_t device = ggml_backend_get_device(backend);
+  if (device == nullptr) {
+    return std::nullopt;
+  }
+  const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+  if (type != GGML_BACKEND_DEVICE_TYPE_GPU &&
+      type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+    return std::nullopt;
+  }
+  size_t free = 0;
+  size_t total = 0;
+  ggml_backend_dev_memory(device, &free, &total);
+  if (total == 0) {
+    return std::nullopt;
+  }
+  return free;
+}
+
 } // namespace
 
-void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
-  ggml_backend_buffer_type_t buffer_type =
-      ggml_backend_get_default_buffer_type(backend);
-  if (storage_ && buffer_type != buffer_type_) {
-    throw std::runtime_error(
-        std::string("ggml cache: storage lives in ") +
-        ggml_backend_buft_name(buffer_type_) + ", not " +
-        ggml_backend_buft_name(buffer_type));
+GgmlKvPool::~GgmlKvPool() {
+  ET_DCHECK_MSG(bindings_.empty(), "a KV pool must outlive its bindings");
+}
+
+GgmlKvPool::Binding::~Binding() {
+  if (pool_ != nullptr) {
+    std::erase(pool_->bindings_, this);
   }
-  if (rows > capacity_) {
-    throw std::out_of_range(
-        "ggml cache: " + std::to_string(rows) +
-        " rows exceed the capacity of " + std::to_string(capacity_));
-  }
-  if (storage_ && rows <= storage_->rows) {
-    return;
-  }
-  int64_t target = storage_ ? storage_->rows : initial_rows_;
-  while (target < rows) {
-    target *= 2;
-  }
+}
+
+void GgmlKvPool::Binding::observe_pool(GgmlKvPool& pool) {
+  ET_DCHECK_MSG(pool_ == nullptr, "a KV binding observes one pool");
+  pool.bindings_.push_back(this);
+  pool_ = &pool;
+}
+
+std::shared_ptr<GgmlKvPool::Storage> GgmlKvPool::describe(int rows) const {
   auto next = std::make_shared<Storage>();
-  next->rows = static_cast<int>(std::min<int64_t>(target, capacity_));
+  next->rows = rows;
 
   ggml_init_params params{
       .mem_size = ggml_tensor_overhead() * (2 * geometry_.layers.size() + 1),
@@ -313,10 +382,109 @@ void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
     }
     next->layers.push_back(out);
   }
+  return next;
+}
+
+std::optional<int> fit_kv_growth_rows(
+    int least,
+    int most,
+    int step,
+    size_t room,
+    const std::function<size_t(int)>& bytes) {
+  if (bytes(most) <= room) {
+    return most;
+  }
+  // Multiples of `step` from `least` up to below `most`, searched by bisection.
+  int low = (least + step - 1) / step;
+  int high = (most - 1) / step;
+  std::optional<int> fitted;
+  while (low <= high) {
+    const int middle = low + (high - low) / 2;
+    if (bytes(middle * step) <= room) {
+      fitted = middle * step;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  if (!fitted && bytes(least) <= room) {
+    fitted = least;
+  }
+  return fitted;
+}
+
+std::shared_ptr<GgmlKvPool::Storage> GgmlKvPool::fit_growth(
+    ggml_backend_t backend,
+    ggml_backend_buffer_type_t buffer_type,
+    int rows,
+    std::shared_ptr<Storage> next,
+    const GgmlKvGrowthLimit& limit) const {
+  const std::optional<size_t> free = gpu_free_bytes(backend);
+  if (!free) {
+    return next;
+  }
+  const size_t room =
+      *free > limit.headroom_bytes ? *free - limit.headroom_bytes : 0;
+  const auto bytes = [&](int n) {
+    const std::shared_ptr<Storage> storage =
+        n == next->rows ? next : describe(n);
+    return allocation_bytes(storage->context.get(), buffer_type);
+  };
+  const std::optional<int> fitted =
+      fit_kv_growth_rows(rows, next->rows, kGrowthRowStep, room, bytes);
+  if (!fitted) {
+    throw ResourceExhausted(
+        "ggml cache: growing K/V storage to " + std::to_string(rows) +
+        " rows takes " + std::to_string(bytes(rows)) + " of the device's " +
+        std::to_string(*free) + " free bytes, leaving less than the " +
+        std::to_string(limit.headroom_bytes) + " bytes it must keep");
+  }
+  if (*fitted == next->rows) {
+    return next;
+  }
+  ET_LOG(
+      Info,
+      "ggml cache: growing K/V storage to %d rows instead of %d, to keep "
+      "%zu bytes free",
+      *fitted,
+      next->rows,
+      limit.headroom_bytes);
+  return describe(*fitted);
+}
+
+void GgmlKvPool::reserve(
+    ggml_backend_t backend,
+    int rows,
+    const GgmlKvGrowthLimit& limit) {
+  ggml_backend_buffer_type_t buffer_type =
+      ggml_backend_get_default_buffer_type(backend);
+  if (storage_ && buffer_type != buffer_type_) {
+    throw std::runtime_error(
+        std::string("ggml cache: storage lives in ") +
+        ggml_backend_buft_name(buffer_type_) + ", not " +
+        ggml_backend_buft_name(buffer_type));
+  }
+  if (rows > capacity_) {
+    throw std::out_of_range(
+        "ggml cache: " + std::to_string(rows) +
+        " rows exceed the capacity of " + std::to_string(capacity_));
+  }
+  if (storage_ && rows <= storage_->rows) {
+    return;
+  }
+  int64_t target = storage_ ? storage_->rows : initial_rows_;
+  while (target < rows) {
+    target *= 2;
+  }
+  std::shared_ptr<Storage> next =
+      describe(static_cast<int>(std::min<int64_t>(target, capacity_)));
+  if (storage_) {
+    next = fit_growth(backend, buffer_type, rows, std::move(next), limit);
+  }
   next->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(
       next->context.get(), buffer_type));
   if (!next->buffer) {
-    throw std::runtime_error(
+    throw ResourceExhausted(
         "ggml cache: failed to allocate K/V storage of " +
         std::to_string(next->rows) + " rows");
   }
@@ -331,6 +499,9 @@ void GgmlKvPool::reserve(ggml_backend_t backend, int rows) {
       copy_device_rows(*storage_, *next);
     } else {
       copy_host_rows(*storage_, *next);
+    }
+    for (Binding* binding : bindings_) {
+      binding->invalidate_kv_storage();
     }
   }
 

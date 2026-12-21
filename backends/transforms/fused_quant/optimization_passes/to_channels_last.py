@@ -219,6 +219,33 @@ def _convert_avg_pool2d_to_channels_last(node: fx.Node) -> None:
     graph.erase_node(node)
 
 
+def _convert_upsample_nearest2d_to_channels_last(node: fx.Node) -> None:
+    graph = node.graph
+    inp = get_arg(node, "inp", fx.Node)
+    nchw_to_nhwc = [0, 2, 3, 1]
+    nhwc_to_nchw = [0, 3, 1, 2]
+
+    with graph.inserting_before(node):
+        inp_nhwc = insert_permute_copy(node, inp, nchw_to_nhwc)
+        new_args: tuple[fx.node.Argument, ...] = (
+            inp_nhwc,
+            *_permute_qparams(node, "inp", nchw_to_nhwc),
+            *_permute_qparams(node, "out", nchw_to_nhwc),
+            get_arg(node, "output_size", Optional[list[int]]),
+            get_arg(node, "scale_factors", Optional[list[float]]),
+        )
+        upsample_channels_last = insert_op_with_source_meta(
+            node,
+            exir_ops.edge.fused_quant.upsample_nearest2d_channels_last.default,
+            new_args,
+            inherit_source_identity=True,
+        )
+        output_nchw = insert_permute_copy(node, upsample_channels_last, nhwc_to_nchw)
+
+    node.replace_all_uses_with(output_nchw)
+    graph.erase_node(node)
+
+
 class ToChannelsLast(ExportPass):
     """
     Convert fused quant convolution and pool ops to channels-last layout.
@@ -227,12 +254,15 @@ class ToChannelsLast(ExportPass):
         fused_quant.convolution (NCHW layout)
         fused_quant.max_pool2d_with_indices (NCHW layout)
         fused_quant.avg_pool2d (NCHW layout)
+        fused_quant.upsample_nearest2d (NCHW layout)
 
     and replaces it with:
         permute (NCHW->NHWC) -> fused_quant.convolution_channels_last -> permute (NHWC->NCHW)
         permute (NCHW->NHWC) -> fused_quant.max_pool2d_with_indices_channels_last
             -> getitem per live output -> permute (NHWC->NCHW)
         permute (NCHW->NHWC) -> fused_quant.avg_pool2d_channels_last
+            -> permute (NHWC->NCHW)
+        permute (NCHW->NHWC) -> fused_quant.upsample_nearest2d_channels_last
             -> permute (NHWC->NCHW)
 
     Unbatched pool inputs are viewed as a batch of 1 so the channels-last ops
@@ -252,35 +282,33 @@ class ToChannelsLast(ExportPass):
         Returns:
             PassResult with the transformed graph module and modification status.
         """
-        modified = False
         graph = graph_module.graph
+        conversions = (
+            (
+                exir_ops.edge.fused_quant.convolution.default,
+                _convert_convolution_to_channels_last,
+            ),
+            (
+                exir_ops.edge.fused_quant.max_pool2d_with_indices.default,
+                _convert_max_pool2d_with_indices_to_channels_last,
+            ),
+            (
+                exir_ops.edge.fused_quant.avg_pool2d.default,
+                _convert_avg_pool2d_to_channels_last,
+            ),
+            (
+                exir_ops.edge.fused_quant.upsample_nearest2d.default,
+                _convert_upsample_nearest2d_to_channels_last,
+            ),
+        )
 
-        for node in graph.find_nodes(
-            op="call_function",
-            target=exir_ops.edge.fused_quant.convolution.default,
-        ):
-            if is_colored(node):
-                continue
-            _convert_convolution_to_channels_last(node)
-            modified = True
-
-        for node in graph.find_nodes(
-            op="call_function",
-            target=exir_ops.edge.fused_quant.max_pool2d_with_indices.default,
-        ):
-            if is_colored(node):
-                continue
-            _convert_max_pool2d_with_indices_to_channels_last(node)
-            modified = True
-
-        for node in graph.find_nodes(
-            op="call_function",
-            target=exir_ops.edge.fused_quant.avg_pool2d.default,
-        ):
-            if is_colored(node):
-                continue
-            _convert_avg_pool2d_to_channels_last(node)
-            modified = True
+        modified = False
+        for target, convert in conversions:
+            for node in graph.find_nodes(op="call_function", target=target):
+                if is_colored(node):
+                    continue
+                convert(node)
+                modified = True
 
         if modified:
             graph_module.recompile()

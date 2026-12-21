@@ -10,6 +10,7 @@ from executorch.backends.arm._passes import (
     FuseConsecutiveConcatsPass,
     RewriteCatSlicePass,
 )
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.test.graph_builder import GraphBuilder
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import NodeMetadata
@@ -210,3 +211,18 @@ def test_rewrite_cat_slice_preserves_source_input_qparams() -> None:
     )
     assert fused_cat.meta["input_qparams"] == {0: "cat_qparams"}
     assert fused_cat.meta["output_qparams"] == {0: "slice_qparams"}
+
+
+def test_rewrite_cat_slice_pipeline() -> None:
+    class Model(torch.nn.Module):
+        def forward(self, x, y):
+            return torch.cat((x, y), dim=-1)[:1]
+
+    slice_copy = "executorch_exir_dialects_edge__ops_aten_slice_copy_Tensor"
+    PassPipeline(
+        Model(),
+        (torch.randn(1), torch.randn(1)),
+        ops_before_pass={slice_copy: 1},
+        ops_not_after_pass=[slice_copy],
+        pass_list=[RewriteCatSlicePass],
+    ).run()

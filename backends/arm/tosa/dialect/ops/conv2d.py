@@ -11,6 +11,7 @@ from executorch.backends.arm.tosa.dialect.ops._common import validate_mx_operand
 from executorch.backends.arm.tosa.dialect.ops_registration import register_tosa_op
 from executorch.backends.arm.tosa.specification import (
     get_context_spec,
+    Tosa_1_1,
     TosaSpecification,
 )
 from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor
@@ -22,6 +23,8 @@ def validate_conv2d_args_dtypes(  # noqa: C901
     weight: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     op: str = "CONV2D",
+    *,
+    acc_type: str = "FP32",
 ) -> torch.dtype:
     if isinstance(bias, TosaMxTensor):
         raise TosaValueError(f"{op} requires an ordinary bias tensor", op=op)
@@ -34,9 +37,10 @@ def validate_conv2d_args_dtypes(  # noqa: C901
         validate_mx_operand(weight, op)
         if bias is not None and bias.dtype != torch.float32:
             raise TosaValueError("Composite CONV2D requires FP32 bias", op=op)
+        if acc_type != "FP32":
+            raise TosaValueError("Composite CONV2D requires FP32 accumulation", op=op)
         return torch.float32
 
-    output_dtype = None
     supported_int_types = (torch.int8, torch.int16)
     supported_float_types = [
         torch.float16,
@@ -78,17 +82,24 @@ def validate_conv2d_args_dtypes(  # noqa: C901
                 op=op,
             )
         if x.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            output_dtype = torch.float16
+            allowed = {("FP16", torch.float16)}
+            if isinstance(tosa_spec, Tosa_1_1):
+                allowed.add(("FP32", torch.float32))
+            output_dtype = torch.float16 if acc_type == "FP16" else torch.float32
         else:
+            allowed = {("FP32", x.dtype)}
+            if x.dtype == torch.float16:
+                allowed.add(("FP16", torch.float16))
+            if isinstance(tosa_spec, Tosa_1_1) and op != "DEPTHWISE_CONV2D":
+                allowed.add(("FP32", torch.float32))
             output_dtype = x.dtype
-        if bias is not None and bias.dtype != output_dtype:
-            if output_dtype != x.dtype:
-                raise TosaValueError(
-                    f"TOSA spec {tosa_spec} requires bias {bias.dtype} to be of the same type as output {output_dtype}",
-                    op=op,
-                )
+
+        if bias is not None:
+            output_dtype = bias.dtype
+        if (acc_type, output_dtype) not in allowed:
             raise TosaValueError(
-                f"TOSA spec {tosa_spec} requires bias {bias.dtype} to be of the same type as input {x.dtype}",
+                f"{tosa_spec} does not support {x.dtype} input with "
+                f"{acc_type} accumulation and {output_dtype} output",
                 op=op,
             )
     else:
@@ -123,6 +134,7 @@ def conv_output_dim(
 @register_tosa_op(
     "CONV2D(Tensor input, Tensor weight, Tensor? bias, SymInt[4] pad, int[2] stride, int[2] dilation, Scalar input_zp, Scalar weight_zp, *, bool local_bound=False, str acc_type) -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
+    constant_operands={"input_zp": "input", "weight_zp": "weight"},
 )
 def CONV2D(
     x: torch.Tensor,
@@ -139,7 +151,14 @@ def CONV2D(
 ) -> torch.Tensor:
     tosa_spec = get_context_spec()
 
-    output_dtype = validate_conv2d_args_dtypes(tosa_spec, x, weight, bias, op="CONV2D")
+    output_dtype = validate_conv2d_args_dtypes(
+        tosa_spec,
+        x,
+        weight,
+        bias,
+        op="CONV2D",
+        acc_type=acc_type,
+    )
 
     if isinstance(x, TosaMxTensor):
         if x.ndim != 4 or weight.ndim != 4 or x.shape[-1] != weight.shape[-1]:
