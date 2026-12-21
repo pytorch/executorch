@@ -8,7 +8,6 @@
  */
 
 #include <c10/util/irange.h>
-#include <c10/util/safe_numerics.h>
 #include <cstring>
 #include <limits>
 
@@ -877,83 +876,6 @@ bool check_unsqueeze_copy_args(
           dim);
     }
   }
-
-  return true;
-}
-
-bool get_view_copy_target_size(
-    const Tensor input,
-    executorch::aten::ArrayRef<int64_t> size_int64_t,
-    int64_t dim,
-    executorch::aten::SizesType* out_sizes) {
-  using SizesType = executorch::aten::SizesType;
-  constexpr auto max_dim_size = std::numeric_limits<SizesType>::max();
-  constexpr uint64_t max_numel = std::numeric_limits<int64_t>::max();
-  uint64_t known_numel = 1;
-  int64_t inferred_dim = -1;
-
-  ET_CHECK_OR_RETURN_FALSE(
-      dim >= 0 && static_cast<size_t>(dim) == size_int64_t.size() &&
-          size_int64_t.size() <= kTensorDimensionLimit,
-      "Requested view rank %zu does not match output rank %" PRId64
-      " or exceeds the rank limit %zu.",
-      size_int64_t.size(),
-      dim,
-      kTensorDimensionLimit);
-
-  for (const auto i : c10::irange(dim)) {
-    const auto size = size_int64_t[i];
-    if (size == -1) {
-      ET_CHECK_OR_RETURN_FALSE(
-          inferred_dim == -1, "At most one view dimension can be inferred.");
-      inferred_dim = i;
-      continue;
-    }
-    ET_CHECK_OR_RETURN_FALSE(
-        size >= 0 && size <= max_dim_size,
-        "Invalid view dimension %" PRId64 " with size %" PRId64 ".",
-        i,
-        size);
-    uint64_t next_numel;
-    ET_CHECK_OR_RETURN_FALSE(
-        !c10::mul_overflows(
-            known_numel, static_cast<uint64_t>(size), &next_numel) &&
-            next_numel <= max_numel,
-        "View element count overflow at dimension %" PRId64
-        ": multiplying %" PRIu64 " by size %" PRId64 ".",
-        i,
-        known_numel,
-        size);
-    known_numel = next_numel;
-    out_sizes[i] = static_cast<SizesType>(size);
-  }
-
-  const auto input_numel = static_cast<uint64_t>(input.numel());
-  if (inferred_dim < 0) {
-    ET_CHECK_OR_RETURN_FALSE(
-        known_numel == input_numel,
-        "Requested view has %" PRIu64 " elements, but input has %" PRIu64 ".",
-        known_numel,
-        input_numel);
-    return true;
-  }
-
-  ET_CHECK_OR_RETURN_FALSE(
-      known_numel != 0, "Cannot infer dimension size if there is a zero dim.");
-  ET_CHECK_OR_RETURN_FALSE(
-      input_numel % known_numel == 0,
-      "Cannot infer view dimension %" PRId64 ": input element count %" PRIu64
-      " is not divisible by the known dimension product %" PRIu64 ".",
-      inferred_dim,
-      input_numel,
-      known_numel);
-  const auto inferred_size = input_numel / known_numel;
-  ET_CHECK_OR_RETURN_FALSE(
-      inferred_size <= static_cast<uint64_t>(max_dim_size),
-      "Invalid inferred view dimension %" PRId64 " with size %" PRIu64 ".",
-      inferred_dim,
-      inferred_size);
-  out_sizes[inferred_dim] = static_cast<SizesType>(inferred_size);
 
   return true;
 }

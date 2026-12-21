@@ -11,7 +11,6 @@
 #include <cstring>
 
 #include <executorch/kernels/portable/cpu/util/broadcast_indexes_range.h>
-#include <executorch/kernels/portable/cpu/util/copy_ops_util.h>
 #include <executorch/runtime/kernel/kernel_includes.h>
 
 namespace torch {
@@ -33,8 +32,8 @@ Tensor& view_copy_out(
       expected_output_size[executorch::runtime::kTensorDimensionLimit];
   ET_KERNEL_CHECK(
       ctx,
-      get_view_copy_target_size(
-          self, size_int64_t, out.dim(), expected_output_size),
+      executorch::ET_RUNTIME_NAMESPACE::infer_view_shape(
+          self.numel(), size_int64_t, out.dim(), expected_output_size),
       InvalidArgument,
       out);
 
