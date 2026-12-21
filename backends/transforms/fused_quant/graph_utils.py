@@ -49,7 +49,7 @@ def insert_op_with_source_meta(
     node = source.graph.call_function(target, args)
     keys = _SOURCE_META
     if inherit_source_identity:
-        keys += ("debug_handle", "delegation_tag", CLAIM_KEY)
+        keys += ("debug_handle", "delegation_tag", "custom", CLAIM_KEY)
     node.meta.update({key: source.meta[key] for key in keys if key in source.meta})
     value = target(*fx.map_arg(args, lambda arg: arg.meta["val"]))
     node.meta["val"] = value

@@ -6,7 +6,7 @@
 from typing import cast, Set, Type
 
 import torch
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     create_node,
     get_first_fake_tensor,
@@ -18,7 +18,7 @@ from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
 
 
-class ConvertMinMaxPass(ArmPass):
+class ConvertMinMaxPass(ArmOpTargetedPass):
     """Converts min/max to amin/amax and unrolls multi-dimensional reduction and
     keep-dims arg to be TOSA compliant.
 
@@ -41,7 +41,7 @@ class ConvertMinMaxPass(ArmPass):
 
     _passes_required_after: Set[Type[ExportPass]] = {ConvertSqueezesToViewPass}
 
-    _TARGET_OPS = {
+    target_ops = {
         exir_ops.edge.aten.amax.default,
         exir_ops.edge.aten.amin.default,
         exir_ops.edge.aten.max.dim,
@@ -99,7 +99,7 @@ class ConvertMinMaxPass(ArmPass):
         for node in graph_module.graph.nodes:
             if (
                 node.op != "call_function"
-                or node.target not in ConvertMinMaxPass._TARGET_OPS
+                or node.target not in ConvertMinMaxPass.target_ops
                 or not self.allowed_to_transform(node.meta)
             ):
                 continue
@@ -135,7 +135,6 @@ class ConvertMinMaxPass(ArmPass):
 
             # Unroll multi-dimensional reduction and keep-dims arg
             with graph_module.graph.inserting_before(node):
-
                 for dim in dims:
                     args = (input_node, dim, True)
                     input_node = create_node(

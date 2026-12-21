@@ -75,7 +75,9 @@ For the C++ CLI, select the same bundle with `--decoder_model_version lfm3_omni`
 when that modality is absent. To enable speech output, also pass `--depth_path depth.pte`,
 `--embed_frame_path embed_frame.pte`, `--codec_path codec.pte`, and `--speech_output_path answer.wav`.
 `--generation_mode audio` opens the answer with speech (text to speech); otherwise the model
-picks text, speech, or interleaved text and speech.
+picks text, speech, or interleaved text and speech. If an older export aborts with
+`Depth logits contain non-finite values` on HTP, re-export only `depth.pte`.
+The other `.pte` files stay the same.
 Speech text slots, including the first prefill slot, use the policy exported in `depth.pte` from
 `generation_config.json`: `do_sample`, `temperature`, `top_k`, `top_p`, `min_p`,
 `repetition_penalty`, and `text_repetition_window`. An explicit

@@ -22,6 +22,7 @@ from executorch.backends.cortex_m.quantizer.quantization_configs import (
 from executorch.backends.cortex_m.target_config import CortexMTargetConfig
 
 from executorch.backends.cortex_m.utils import (
+    has_qparams,
     is_foldable_alpha,
     minimum_maximum_meta_kernel,
     quantize_multiplier_aot,
@@ -282,13 +283,6 @@ def _get_batch_size_from_conv(conv_node: torch.fx.Node):
     return None
 
 
-def _has_qparams(node: Node) -> bool:
-    return (
-        node.meta.get("input_qparams", {}) != {}
-        and node.meta.get("output_qparams", {}) != {}
-    )
-
-
 @AtenToCortexMPass.register_dialect_substitution(exir_ops.edge.aten.linear.default)
 def _get_linear_replacement(
     node: Node, dialect_pass: AtenToDialectPass
@@ -310,7 +304,7 @@ def _get_linear_replacement(
 
     where kernel_sum is precomputed aot.
     """
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     assert isinstance(dialect_pass, AtenToCortexMPass)
@@ -463,7 +457,7 @@ def _prepare_convolution_weights(
 def _get_convolution_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     explicit_nhwc = node.target == exir_ops.edge.channels_last.convolution.default
@@ -690,7 +684,7 @@ def _get_transpose_conv2d_replacement(
     """
     Transform aten.convolution with transposed=True to cortex_m.quantized_transpose_conv2d.
     """
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     explicit_nhwc = node.target == exir_ops.edge.channels_last.convolution.default
@@ -819,7 +813,7 @@ def _get_transpose_conv2d_replacement(
 def _get_bmm_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     exported_program = dialect_pass.exported_program
@@ -885,7 +879,7 @@ def _get_bmm_replacement(
 def _get_avg_pool2d_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     explicit_nhwc = node.target == exir_ops.edge.channels_last.avg_pool2d.default
@@ -1008,7 +1002,7 @@ def _get_add_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     del dialect_pass
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     # CortexMAddMulCheck declines an alpha the kernel cannot express, so reaching
@@ -1097,7 +1091,7 @@ def _get_mul_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     del dialect_pass
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     scale1 = node.meta["input_qparams"][0].scale
@@ -1127,7 +1121,7 @@ def _get_div_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     del dialect_pass
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     scale1 = node.meta["input_qparams"][0].scale
@@ -1157,7 +1151,7 @@ def _get_softmax_replacement(
     node: Node, dialect_pass: AtenToDialectPass
 ) -> DialectNodeSpec | None:
     del dialect_pass
-    if not _has_qparams(node):
+    if not has_qparams(node):
         return None
 
     half_to_float = node.args[2] if len(node.args) > 2 else False

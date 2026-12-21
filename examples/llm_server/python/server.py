@@ -46,7 +46,7 @@ from .errors import APIError
 from .hud import install as install_hud
 from .hud.metrics import record_error, Turn
 from .protocol import ChatCompletionRequest, ModelCard, ModelList
-from .serving_chat import ServingChat
+from .serving_chat import add_default_max_tokens_argument, ServingChat
 from .session_runtime import SessionRuntime
 from .tool_parsers import HermesDetector
 from .worker_client import spawn_worker
@@ -86,6 +86,14 @@ def _resolve_session_id(
     return x_executorch_session_id or session_id_header or x_session_affinity
 
 
+def _error_response(serving: ServingChat, error: APIError) -> JSONResponse:
+    # A capacity refusal clears as in-flight work finishes: say when to retry.
+    headers = {"Retry-After": "1"} if error.status == 429 else None
+    return JSONResponse(
+        serving.error_body(error), status_code=error.status, headers=headers
+    )
+
+
 async def _session_op(
     op: Callable[[str], Awaitable[None]],
     session_id: str,
@@ -97,7 +105,7 @@ async def _session_op(
     try:
         await op(session_id)
     except APIError as e:
-        return JSONResponse(serving.error_body(e), status_code=e.status)
+        return _error_response(serving, e)
     return JSONResponse(ok)
 
 
@@ -269,9 +277,7 @@ async def _chat_response(app, request, req):
         if req.session_id is not None:
             ServingChat._validate_session_id(req.session_id)
     except APIError as error:
-        return JSONResponse(
-            _current_serving(app).error_body(error), status_code=error.status
-        )
+        return _error_response(_current_serving(app), error)
     metrics = app.state.telemetry
     turn = metrics.begin(req.session_id) if metrics is not None else None
     transferred = False
@@ -286,7 +292,10 @@ async def _chat_response(app, request, req):
             )
             transferred = True
             return response
-        return JSONResponse(result.model_dump(exclude_none=True))
+        body = result.model_dump(exclude_none=True)
+        for choice in body["choices"]:
+            choice["message"].setdefault("content", None)
+        return JSONResponse(body)
     except ClientDisconnect:
         state = "cancelled"
         return Response(status_code=499)
@@ -295,7 +304,7 @@ async def _chat_response(app, request, req):
         raise
     except APIError as e:
         record_error(turn, e.code or e.err_type)
-        return JSONResponse(_current_serving(app).error_body(e), status_code=e.status)
+        return _error_response(_current_serving(app), e)
     except Exception as error:
         record_error(turn, type(error).__name__)
         raise
@@ -469,6 +478,7 @@ def main() -> None:
         "exceed it are rejected with 400 context_length_exceeded instead of failing mid-generation. "
         "Set this to match the value used at export.",
     )
+    add_default_max_tokens_argument(p)
     p.add_argument(
         "--num-runners",
         type=int,
@@ -510,6 +520,7 @@ def main() -> None:
         template,
         args.model_id,
         max_context=args.max_context,
+        default_max_tokens=args.default_max_tokens,
         # Hermes JSON is the generic default; a model-specific server (e.g. a
         # Qwen launcher) selects the Qwen XML detector instead.
         tool_detector_cls=HermesDetector,

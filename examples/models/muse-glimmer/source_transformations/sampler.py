@@ -10,11 +10,10 @@ A single-output sampler that lets one exported program be re-driven with
 different temperatures without re-export.
 """
 
-import math
 from typing import Optional
 
 import torch
-import torch.nn.functional as F
+from executorch.extension.llm.batching.sampler import argmax_last_dim
 
 
 def sample(
@@ -53,35 +52,3 @@ def sample_token(logits: torch.Tensor, temperature: torch.Tensor) -> torch.Tenso
     noise = torch.rand_like(logits)
     gumbel = -torch.log(-torch.log(noise + 1e-20) + 1e-20)
     return argmax_last_dim(torch.where(temperature > 0, scaled + gumbel, logits))
-
-
-def argmax_last_dim(values: torch.Tensor) -> torch.Tensor:
-    """``values.argmax(dim=-1, keepdim=True)`` as two reductions.
-
-    Ties and NaN resolve as in ``torch.argmax``: the first index of the maximum
-    wins within each tile, and the first such tile wins across tiles.
-    """
-    vocab = values.shape[-1]
-    tile = _argmax_tile(vocab)
-    tiles = -(-vocab // tile)
-    padded = F.pad(values, (0, tiles * tile - vocab), value=float("-inf"))
-    # Not reshape(-1, vocab).view(-1, tiles, tile): Inductor's pointless-view-pair
-    # check guards a dynamic leading size to `tiles` when their example sizes match.
-    tile_max, tile_arg = padded.unflatten(-1, (tiles, tile)).max(dim=-1)
-    best_tile = tile_max.argmax(dim=-1, keepdim=True)
-    # A masked sum, not `gather`: Inductor guards an indirect load with a
-    # device-side assert, whose first launch stalls the first prefill.
-    tile_ids = torch.arange(tiles, device=values.device)
-    offset = torch.where(tile_ids == best_tile, tile_arg, 0).sum(dim=-1, keepdim=True)
-    return best_tile * tile + offset
-
-
-def _argmax_tile(vocab: int) -> int:
-    """The power of two at or above sqrt(vocab).
-
-    A single [B, V] argmax runs on one thread block per row. About sqrt(V)
-    tiles of about sqrt(V) entries give the first reduction enough thread blocks
-    and leave the second one short, for any vocabulary; the split depends on V
-    alone, and Inductor picks each reduction's launch configuration for the GPU.
-    """
-    return 1 << math.isqrt(max(vocab - 1, 0)).bit_length()

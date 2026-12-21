@@ -14,6 +14,7 @@ from typing import Tuple
 from unittest.mock import patch
 
 import torch
+from executorch.backends.cuda.autotune.cuda_graph_timing import cuda_graph_timing
 from executorch.backends.cuda.cuda_backend import (
     _aoti_device_type_for_weight,
     _moved_program_tensors,
@@ -771,6 +772,36 @@ class TestCudaLowMemoryExport(unittest.TestCase):
             module.linear.weight.untyped_storage().nbytes(),
         )
         self.assertTrue(torch.equal(expected, module.linear.weight))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_release_frees_storage_cached_for_another_stream(self) -> None:
+        program = export(_LinearModule(), (torch.randn(2, 256),), strict=True)
+        compile_specs = [CompileSpec("share_weights", b"ON")]
+        copied = CudaBackend.copy_exported_program_for_preprocess(
+            program, compile_specs
+        )
+        moved = CudaBackend.move_program_to_device(copied, "cuda", compile_specs)
+        # As Inductor does when it restores constants after its autotune
+        # offload, reallocate the moved storages during the compile.
+        with cuda_graph_timing():
+            compile_stream = torch.cuda.current_stream().cuda_stream
+            for tensor in _moved_program_tensors():
+                storage = tensor.untyped_storage()
+                nbytes = storage.nbytes()
+                storage.resize_(0)
+                storage.resize_(nbytes)
+
+        CudaBackend.release_moved_tensors(moved, compile_specs)
+
+        self.assertEqual(
+            [],
+            [
+                segment
+                for segment in torch.cuda.memory_snapshot()
+                if segment["stream"] == compile_stream
+                and segment["allocated_size"] == 0
+            ],
+        )
 
 
 class TestCudaPartitioner(unittest.TestCase):

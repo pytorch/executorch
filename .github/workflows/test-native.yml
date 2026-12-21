@@ -19,8 +19,19 @@ on:
       - examples/models/muse-glimmer/model/model.py
       - examples/models/muse-glimmer/tests/__init__.py
       - examples/models/muse-glimmer/tests/generate_dflash_gguf_fixture.py
+      - examples/models/muse-glimmer/CMakeLists.txt
+      - examples/models/muse-glimmer/CMakePresets.json
+      - examples/models/muse-glimmer/runtime/**
+      - examples/models/muse-glimmer/tests/native_vision_bridge_test.cpp
+      - examples/models/muse-glimmer/tests/native_vision_encoder_test.cpp
+      - examples/models/muse-glimmer/tests/native_vision_test_fixture.h
+      - examples/models/muse-glimmer/tests/test_native_vision_inputs.cpp
+      - examples/models/muse-glimmer/vision/preprocess.h
+      - examples/llm_server/cpp/multiplexed_worker.cpp
+      - examples/llm_server/cpp/multiplexed_worker.h
       - .gitmodules
       - CMakeLists.txt
+      - CMakePresets.json
       - install_requirements.py
       - torch_pin.py
       - install_requirements.sh
@@ -58,6 +69,7 @@ on:
       - extension/llm/export/**
       - extension/llm/runner/**
       - extension/llm/batching/**
+      - extension/llm/serving/**
       - extension/llm/cache/**
       - extension/llm/sampler/**
       - extension/tensor/**
@@ -100,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        component: [runtime, cpu, ggml-cpu, vulkan]
+        component: [runtime, cpu, ggml-cpu, ggml-dl, vulkan]
     defaults:
       run:
         shell: bash
@@ -135,7 +147,7 @@ jobs:
           export CMAKE_PREFIX_PATH="/tmp/native-deps:${CMAKE_PREFIX_PATH:-}"
           export PATH="/tmp/native-deps/bin:${PATH}"
 
-          if [[ "${NATIVE_COMPONENT}" == "ggml-cpu" || "${NATIVE_COMPONENT}" == "cpu" ]]; then
+          if [[ "${NATIVE_COMPONENT}" == ggml* || "${NATIVE_COMPONENT}" == "cpu" ]]; then
             ./install_requirements.sh --use-pt-pinned-commit
             # The LLM runner test and the op sample generator import executorch from
             # src/ without installing the wheel, so install their export-time

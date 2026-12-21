@@ -53,7 +53,8 @@ jobs:
           examples/models/muse-glimmer/tests/test_migration_contracts.py \
           examples/models/muse-glimmer/tests/test_atem_tool_parser.py \
           examples/models/muse-glimmer/tests/test_*regressions.py \
-          examples/models/muse-glimmer/tests/test_client_contracts.py
+          examples/models/muse-glimmer/tests/test_client_contracts.py \
+          examples/models/muse-glimmer/tests/test_tokenizer_requirement.py
 
         cmake -S . -B cmake-out \
           -DCMAKE_BUILD_TYPE=Release \

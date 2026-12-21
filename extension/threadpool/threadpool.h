@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -125,19 +126,26 @@ class ThreadPool final {
   friend std::shared_ptr<pthreadpool> get_shared_pthreadpool();
 
  private:
-  // Guards threadpool_ and thread_count_. run() holds it for the whole
+  // Held to change threadpool_ and thread_count_. run() holds it for the whole
   // parallel call, so that a reset or destroy cannot free the pool mid-run.
-  mutable std::mutex mutex_;
+  std::mutex mutex_;
   // Held with mutex_ to change threadpool_, and alone to read it in the
   // getters, so that they do not wait for run().
   std::mutex threadpool_mutex_;
   std::shared_ptr<pthreadpool> threadpool_;
-  // The number of threads in the threadpool.
-  size_t thread_count_;
+  // Changed under both locks and read without either, since a forked child
+  // reads it to replace its threadpool, and a thread that held one at fork()
+  // is gone.
+  std::atomic<size_t> thread_count_;
 };
 
 /**
  * Returns the singleton instance of ThreadPool for ATen/TH multithreading.
+ * If get_threadpool() returned in the parent before fork(), the child replaces
+ * the inherited threadpool on its first call. A child fork handler registered
+ * before the parent's first call can still get the inherited one. In a child of
+ * a forked child, it can also hang if another thread was replacing the
+ * threadpool at fork().
  */
 ThreadPool* get_threadpool();
 
