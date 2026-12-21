@@ -113,12 +113,15 @@ void launch_permute(
 
 // Stream-ordered scratch for thrust. With par_nosync this keeps each slice sort
 // from blocking on cudaMalloc/cudaFree and synchronizing the stream. Falls back
-// to those on a device without memory pools.
+// to those on a device without memory pools. From the allocator's retaining
+// pool, because every slice allocates and frees it: the device default pool
+// returns that memory at each synchronization and maps it again on the next
+// allocation, which takes up to hundreds of milliseconds on WSL.
 struct StreamOrderedAllocator {
   using value_type = char;
 
   char* allocate(std::ptrdiff_t bytes) {
-    auto ptr = CudaAllocator::allocate_stream_ordered(
+    auto ptr = CudaAllocator::allocate_async(
         static_cast<size_t>(bytes), device, stream);
     if (!ptr.ok()) {
       throw std::bad_alloc();
@@ -127,7 +130,7 @@ struct StreamOrderedAllocator {
   }
 
   void deallocate(char* ptr, size_t) {
-    (void)CudaAllocator::deallocate_stream_ordered(ptr, device, stream);
+    CudaAllocator::deallocate_async(ptr, device, stream);
   }
 
   int32_t device;

@@ -12,7 +12,7 @@
 //   kernel gqa_causal_attention_partial 07e89a1e5f25f12b
 //   kernel gqa_ring_window_attention_partial f31997a8e4398ba4
 //   registry 6a3e84c8eb002739
-//   target c76eb38b27c05848
+//   target e8c0c17646e7a3c9
 
 #include "MLXCacheKernels.h"
 
@@ -145,7 +145,7 @@ constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_gqa_causal_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[2048], threadgroup float (&_mpp_lx)[512], const int k_size_0, const int k_size_1, const int v_size_0, const int v_size_1, const int k_stride_0, const int v_stride_0) {
     const long chunks = 16;
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 128;
     constexpr uint _TG_SIZE_X = 16;
@@ -1638,7 +1638,7 @@ constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_gqa_causal_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[2048], threadgroup float (&_mpp_lx)[512], const int k_size_0, const int k_size_1, const int v_size_0, const int v_size_1, const int k_stride_0, const int v_stride_0) {
     const long chunks = 32;
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 128;
     constexpr uint _TG_SIZE_X = 16;
@@ -3125,7 +3125,7 @@ constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_gqa_causal_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[2048], threadgroup float (&_mpp_lx)[512], const int k_size_0, const int k_size_1, const int v_size_0, const int v_size_1, const int k_stride_0, const int v_stride_0) {
     const long chunks = 128;
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 128;
     constexpr uint _TG_SIZE_X = 16;
@@ -4617,7 +4617,7 @@ constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[2048], threadgroup float (&_mpp_lx)[512]) {
     const long chunks = 16;
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     const long window = 2048;
     constexpr int _NUM_SM = 40;
     constexpr int _BLOCK_SIZE_2 = 16;
@@ -6135,10 +6135,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
     "apple-m4-max-offgraph-bf16",
     "Apple M4 Max",
     {
-      // gqa_causal_attention_partial(bfloat16[2, 16, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[1], 0.3420629053992187, 16) + gqa_attention_combine(float32[16, 2, 16, 128], float32[16, 2, 16], bfloat16[2, 16, 128]); start in [2047, 8190], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/2047, /*start_hi=*/8190,
+      // gqa_causal_attention_partial(bfloat16[2, 16, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[1], 0.08838834764831843, 16) + gqa_attention_combine(float32[16, 2, 16, 128], float32[16, 2, 16], bfloat16[2, 16, 128]); start in [2047, 8190], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/2047, /*start_hi=*/8190,
        {
-          {"_helion_gqa_causal_attention_partial_f2bbdcf808ed54b9", kText0,
+          {"_helion_gqa_causal_attention_partial_5731d837da5dcb65", kText0,
            {kText1, kText2, kText3, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, exact_shape({1}), 0, 0},
@@ -6158,10 +6158,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            exact_grid({2048, 1, 1}), {128, 1, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // gqa_causal_attention_partial(bfloat16[2, 16, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[1], 0.3420629053992187, 32) + gqa_attention_combine(float32[32, 2, 16, 128], float32[32, 2, 16], bfloat16[2, 16, 128]); start in [8191, 65534], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/8191, /*start_hi=*/65534,
+      // gqa_causal_attention_partial(bfloat16[2, 16, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[1], 0.08838834764831843, 32) + gqa_attention_combine(float32[32, 2, 16, 128], float32[32, 2, 16], bfloat16[2, 16, 128]); start in [8191, 65534], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/8191, /*start_hi=*/65534,
        {
-          {"_helion_gqa_causal_attention_partial_01381f4bb92beb5e", kText0,
+          {"_helion_gqa_causal_attention_partial_38c599254dae5460", kText0,
            {kText1, kText2, kText3, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText20},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, exact_shape({1}), 0, 0},
@@ -6181,10 +6181,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            exact_grid({2048, 1, 1}), {128, 1, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // gqa_causal_attention_partial(bfloat16[2, 16, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[1], 0.3420629053992187, 128) + gqa_attention_combine(float32[128, 2, 16, 128], float32[128, 2, 16], bfloat16[2, 16, 128]); start in [65535, 262142], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/65535, /*start_hi=*/262142,
+      // gqa_causal_attention_partial(bfloat16[2, 16, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[1], 0.08838834764831843, 128) + gqa_attention_combine(float32[128, 2, 16, 128], float32[128, 2, 16], bfloat16[2, 16, 128]); start in [65535, 262142], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/65535, /*start_hi=*/262142,
        {
-          {"_helion_gqa_causal_attention_partial_580d052cbffa4634", kText0,
+          {"_helion_gqa_causal_attention_partial_cef6a9ad521e2dd9", kText0,
            {kText1, kText2, kText3, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText22},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, exact_shape({1}), 0, 0},
@@ -6204,10 +6204,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            exact_grid({2048, 1, 1}), {128, 1, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // gqa_ring_window_attention_partial(bfloat16[2, 16, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[1], 0.3420629053992187, 16, 2048) + gqa_attention_combine(float32[16, 2, 16, 128], float32[16, 2, 16], bfloat16[2, 16, 128]); start in [2047, 262142]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/2047, /*start_hi=*/262142,
+      // gqa_ring_window_attention_partial(bfloat16[2, 16, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[1], 0.08838834764831843, 16, 2048) + gqa_attention_combine(float32[16, 2, 16, 128], float32[16, 2, 16], bfloat16[2, 16, 128]); start in [2047, 262142]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/2047, /*start_hi=*/262142,
        {
-          {"_helion_gqa_ring_window_attention_partial_94181eb1536a7e56", kText24,
+          {"_helion_gqa_ring_window_attention_partial_d078e7372e19aa15", kText24,
            {kText1, kText2, kText3, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText25},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, exact_shape({1}), 0, 0},

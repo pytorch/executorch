@@ -939,6 +939,11 @@ bool NativeExecutor::run_impl(
     spec::TapLease* lease) {
   out.outputs.clear();
   out.outputs.resize(batch.inputs.size());
+  out.refused = false;
+  // Whether a forward of this batch has run, or its rewinds have truncated a
+  // session, after either of which a failure has moved the cache.
+  bool ran = false;
+  bool truncated = false;
   try {
     for (const auto& input : batch.inputs) {
       const auto* prepared =
@@ -1064,8 +1069,11 @@ bool NativeExecutor::run_impl(
         return false;
       }
       // Rewinds commit only once the first slice is bound.
-      if (off == 0 && !state_->sessions->apply(plan)) {
-        return false;
+      if (off == 0) {
+        if (!state_->sessions->apply(plan)) {
+          return false;
+        }
+        truncated = !plan.rewinds.empty();
       }
       const batching::util::SliceRows rows =
           batching::util::select_rows(*step, off, n);
@@ -1074,6 +1082,7 @@ bool NativeExecutor::run_impl(
               executable, slots, *step, off, n, rows.selector, taps.get())) {
         return false;
       }
+      ran = true;
       if (rows.inputs.empty()) {
         continue;
       }
@@ -1102,6 +1111,10 @@ bool NativeExecutor::run_impl(
       *lease = {std::move(taps), std::move(map)};
     }
     return true;
+  } catch (const ResourceExhausted& error) {
+    ET_LOG(Error, "NativeExecutor: execution refused: %s", error.what());
+    out.refused = !ran && !truncated;
+    return false;
   } catch (const std::exception& error) {
     ET_LOG(Error, "NativeExecutor: execution failed: %s", error.what());
     return false;
@@ -1115,10 +1128,12 @@ bool NativeExecutor::verify(
   // shows no stale rows: exactly this verify's on success, none on failure.
   std::vector<float> logits = std::move(out.logits);
   out = {};
-  const bool verified = verify_impl(owners, logits, out);
+  bool refused = false;
+  const bool verified = verify_impl(owners, logits, out, refused);
   if (!verified) {
     logits.clear();
     out = {};
+    out.refused = refused;
   }
   out.logits = std::move(logits);
   return verified;
@@ -1127,7 +1142,8 @@ bool NativeExecutor::verify(
 bool NativeExecutor::verify_impl(
     const std::vector<spec::VerifyOwner>& owners,
     std::vector<float>& logits,
-    spec::VerifyResult& out) {
+    spec::VerifyResult& out,
+    bool& refused) {
   try {
     std::vector<batching::util::VerifySequence> sequences;
     sequences.reserve(owners.size());
@@ -1178,7 +1194,9 @@ bool NativeExecutor::verify_impl(
     if (!state_->sessions->begin_verify(*step)) {
       return false;
     }
+    // Returns whether every owner rolled back.
     const auto rollback = [&] {
+      bool all = true;
       for (const auto& range : step->ranges) {
         try {
           if (state_->sessions->abandon_verify(range.sid)) {
@@ -1193,7 +1211,9 @@ bool NativeExecutor::verify_impl(
         // Keep it pending to prevent access to unverifiable cache state.
         ET_LOG(
             Error, "NativeExecutor: verify left a session pending; close it");
+        all = false;
       }
+      return all;
     };
     try {
       if (state_->forward(
@@ -1212,6 +1232,9 @@ bool NativeExecutor::verify_impl(
           return true;
         }
       }
+    } catch (const ResourceExhausted&) {
+      refused = rollback();
+      throw;
     } catch (...) {
       rollback();
       throw;

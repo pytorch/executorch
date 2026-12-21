@@ -26,6 +26,8 @@ dtype.
         examples/models/muse-glimmer/helion_kernels/m5_max_offgraph_bf16_kernels.cpp
 """
 
+import math
+
 import executorch.backends.mlx.helion.interfaces  # noqa: F401
 import torch
 from executorch.backends.mlx.helion.registry import (
@@ -46,7 +48,10 @@ from executorch.backends.mlx.helion.registry import (
 KERNELS = "executorch.backends.mlx.helion.codegen.kernels"
 HEADS, GROUPS, HEAD_DIM = 32, 2, 128
 HPG = HEADS // GROUPS
-SCALE = 0.3420629053992187
+#: The attention scale the export passes, which a chain matches exactly: with
+#: QK norm the model scales the query before RoPE and attends at SDPA's
+#: default 1/sqrt(head_dim).
+SCALE = 1.0 / math.sqrt(HEAD_DIM)
 WINDOW, RING = 2048, 2559  # a ring of window + 512 - 1 slots
 INT32_MAX = 2**31 - 1
 # MLX sizes arrays in 32 bits: a full layer's K holds GROUPS * slots * HEAD_DIM.

@@ -144,10 +144,12 @@ def write_mmproj(
     packed=False,
     dtypes=None,
     arch="clip",
+    quant_types=None,
 ):
     """Writes an mmproj as the converter does. ``packed`` packs every 2-D
-    linear as Q8_0, or only the names it lists; ``dtypes`` stores the tensors
-    it names in other numpy dtypes."""
+    linear as Q8_0, or only the names it lists, and ``quant_types`` packs the
+    names it maps in another block type; ``dtypes`` stores the tensors it
+    names in other numpy dtypes."""
     tensors = mmproj_tensors(reference) if tensors is None else tensors
     metadata = mmproj_metadata(reference) if metadata is None else metadata
     dtypes = dtypes or {}
@@ -171,8 +173,9 @@ def write_mmproj(
         else:
             pack = bool(packed) and name in packed
         if pack:
-            data = gguf.quants.quantize(data, gguf.GGMLQuantizationType.Q8_0)
-            writer.add_tensor(name, data, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+            qtype = (quant_types or {}).get(name, gguf.GGMLQuantizationType.Q8_0)
+            data = gguf.quants.quantize(data, qtype)
+            writer.add_tensor(name, data, raw_dtype=qtype)
             raw[name] = data.copy()
         else:
             writer.add_tensor(name, data)
@@ -183,7 +186,7 @@ def write_mmproj(
     return raw
 
 
-def dequantized_reference(reference, raw):
+def dequantized_reference(reference, raw, quant_types=None):
     result = copy.deepcopy(reference)
     vc = reference.config.vision_config
     heads = vc.num_attention_heads
@@ -195,9 +198,8 @@ def dequantized_reference(reference, raw):
     }
     with torch.no_grad():
         for name, data in raw.items():
-            value = torch.from_numpy(
-                gguf.quants.dequantize(data, gguf.GGMLQuantizationType.Q8_0)
-            )
+            qtype = (quant_types or {}).get(name, gguf.GGMLQuantizationType.Q8_0)
+            value = torch.from_numpy(gguf.quants.dequantize(data, qtype))
             if name in projector:
                 fqn = projector[name]
             else:
@@ -221,9 +223,9 @@ def image(reference, hw, seed):
     return patch.repeat(1, vc.patch_temporal), torch.tensor([[1, *hw]])
 
 
-def load_encoder(path, reference):
+def load_encoder(path, reference, accept_projector_types=()):
     encoder = build_image_encoder(reference.config)
-    load_mmproj(encoder, str(path))
+    load_mmproj(encoder, str(path), accept_projector_types)
     return encoder
 
 
