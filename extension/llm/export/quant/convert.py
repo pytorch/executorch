@@ -26,8 +26,12 @@ These only convert a weight's *representation*; assigning it into a model
 
 :func:`fuse_along_output` is the multi-weight companion: it concatenates several
 weights (e.g. ``gate_proj|up_proj`` or ``q|k|v``) along the output-channel dim,
-subclass-aware, so fusion happens once on the portable form before backend
-packing. It handles the same tensor types as :func:`maybe_cast`.
+subclass-aware, on the portable form before backend packing. It handles the
+same tensor types as :func:`maybe_cast`. The exception is NVFP4: weights
+quantized with per-tensor scales usually have different global scales, which
+one ``ExportableNVFP4Tensor`` cannot hold, so they are rejected here and a CUDA
+loader fuses them after packing with ``CudaNVFP4Tensor.fuse_along_output``
+(one global scale per output row).
 """
 
 from collections.abc import Sequence
@@ -92,8 +96,9 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
     """Concatenate weights along the output-channel (``N``) dim, subclass-aware.
 
     Fuses e.g. ``gate_proj|up_proj`` or ``q|k|v`` into one weight *before*
-    backend packing, so both the MLX and CUDA packers consume a single fused
-    weight (no backend-specific concat needed). ``N`` is dim 0 of the logical
+    backend packing, so the MLX and CUDA packers consume a single fused weight.
+    NVFP4 weights with different global scales raise ``ValueError`` (see the
+    module docstring for the CUDA alternative). ``N`` is dim 0 of the logical
     ``(N, K)`` weight. Handles the same types as :func:`maybe_cast`:
 
     * a plain (unquantized) tensor -> ``torch.cat(dim=0)``.
@@ -101,6 +106,10 @@ def fuse_along_output(tensors: Sequence[torch.Tensor]) -> torch.Tensor:
       dim 1 (they are stored transposed as ``(K // group_size, N)``).
     * ``IntxUnpackedToInt8Tensor`` / ``ExportableGGUFTensor`` -> every packed
       field on dim 0 (all are ``N``-major).
+    * ``ExportableNVFP4Tensor`` / ``ExportableMXTensor`` -> ``qdata``/``scale`` on
+      dim 0; NVFP4's scalar ``per_tensor_scale`` and its optional
+      ``global_scale`` and ``act_per_tensor_scale`` must match and are kept
+      (see the module docstring for CUDA's per-row alternative).
 
     Exact: ``scale``/``zero_point`` are per-(group, output-channel) and each
     packed row is an independent group / GGUF super-block, so concatenating
@@ -166,16 +175,25 @@ def _fuse_subclass(
     """Rebuild a TorchAO subclass from its data fields concatenated per axis.
 
     Relies on the ``(*tensor_data_names, *tensor_attribute_names)`` constructor
-    convention shared by these subclasses; attributes must match across inputs.
+    convention shared by these subclasses, with any
+    ``optional_tensor_attribute_names`` passed by keyword; attributes, optional
+    ones included, must match across inputs.
     """
     first = tensors[0]
     attrs = [getattr(first, name) for name in first.tensor_attribute_names]
+    optional = {
+        name: getattr(first, name, None)
+        for name in getattr(first, "optional_tensor_attribute_names", ())
+    }
     for t in tensors[1:]:
-        for name, ref in zip(first.tensor_attribute_names, attrs):
-            if getattr(t, name) != ref:
+        for name, ref in (
+            *zip(first.tensor_attribute_names, attrs),
+            *optional.items(),
+        ):
+            if getattr(t, name, None) != ref:
                 raise ValueError(
                     "fuse_along_output: cannot fuse tensors with different "
-                    f"'{name}' ({getattr(t, name)!r} != {ref!r})"
+                    f"'{name}' ({getattr(t, name, None)!r} != {ref!r})"
                 )
     fused_data = []
     for name in first.tensor_data_names:
@@ -193,7 +211,7 @@ def _fuse_subclass(
             fused_data.append(ref)
         else:
             fused_data.append(torch.cat([getattr(t, name) for t in tensors], dim=axis))
-    return type(first)(*fused_data, *attrs)
+    return type(first)(*fused_data, *attrs, **optional)
 
 
 def _to_exportable_int4(w: torch.Tensor, *, repack_intx: bool) -> torch.Tensor:

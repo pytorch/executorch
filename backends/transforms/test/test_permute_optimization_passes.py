@@ -3359,6 +3359,46 @@ class LayoutPermuteVisibilityTest(unittest.TestCase):
             original, result.graph_module, (x_data, y_data), "MixedLayoutConsumer"
         )
 
+    @parameterized.expand([("static", False), ("dynamic", True)])
+    def test_cat_singleton_permutes_do_not_pay_for_output_transpose(
+        self, _name, dynamic
+    ) -> None:
+        class Cat(torch.nn.Module):
+            def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                inputs = (x.transpose(0, 1), y.transpose(0, 1))
+                return torch.cat(inputs, dim=1).cumsum(1)
+
+        batch = torch.export.Dim("batch", min=2, max=8)
+        gm = _export_to_edge(
+            Cat(),
+            (torch.randn(1, 2, 8), torch.randn(1, 2, 8)),
+            {"x": {1: batch}, "y": {1: batch}} if dynamic else None,
+        )
+        self.assertEqual(count_node(gm, exir_ops.edge.aten.permute_copy.default), 2)
+        result = cast(PassResult, RemovePermutesAroundElementwiseOps()(gm))
+        self.assertFalse(result.modified)
+
+    @parameterized.expand([("singleton", 1, False), ("transpose", 2, True)])
+    def test_compensation_counts_only_data_moving_exit_permutes(
+        self, _name: str, length: int, should_rewrite: bool
+    ) -> None:
+        class StatefulCat(torch.nn.Module):
+            def forward(
+                self, state: torch.Tensor, frames: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                joined = torch.cat((state.transpose(1, 2), frames.transpose(1, 2)), 2)
+                return joined.cumsum(2), joined[..., -length:].transpose(1, 2)
+
+        # The frames transpose pays for restoring the cumsum input. Only a
+        # non-singleton state slice saves another data-moving transpose.
+        inputs = (torch.randn(1, 1, 40), torch.randn(1, 4, 40))
+        model = StatefulCat()
+        gm = _export_to_edge(model, inputs, None)
+        self.assertEqual(count_node(gm, exir_ops.edge.aten.permute_copy.default), 3)
+        result = cast(PassResult, RemovePermutesAroundElementwiseOps()(gm))
+        self.assertEqual(result.modified, should_rewrite)
+        torch.testing.assert_close(result.graph_module(*inputs), model(*inputs))
+
     def test_compensation_not_applied_without_net_gain(self) -> None:
         builder = GraphBuilder()
         x = builder.placeholder("x", torch.randn(1, 3, 4, 2))

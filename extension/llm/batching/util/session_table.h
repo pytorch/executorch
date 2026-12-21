@@ -200,14 +200,17 @@ class ET_EXPERIMENTAL SessionTable {
       std::optional<Position> position = std::nullopt);
 
   // The session's next row for a device sampler. Draws the coin from the same
-  // seeded generator, in the same order, as the host sampler would, so a seed
-  // reproduces a generation either way; a greedy row draws none, as on host.
+  // seeded generator, in the same order, as the host sampler would; the device
+  // sampler uses it only for top-k and top-p rows. A greedy row draws none.
   // Refused under kTopKThenTopP, whose cuts a device sampler does not make.
   std::optional<DeviceSamplingRow> device_sampling(
       SessionId session,
       std::optional<Position> position = std::nullopt);
   // Whether the session samples greedily (temperature 0).
   bool greedy(SessionId session) const;
+  // The seed of the session's sampling policy, which keys a device sampler's
+  // noise.
+  std::optional<std::uint64_t> seed(SessionId session) const;
 
   std::size_t size() const {
     return sessions_.size();
