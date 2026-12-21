@@ -49,6 +49,61 @@ bool validate_linear_tensors(
   return valid;
 }
 
+bool validate_packed_linear_tensors(
+    KernelRuntimeContext& context,
+    const Tensor& input,
+    const Tensor& weights,
+    const std::optional<Tensor>& bias,
+    const Int64ArrayRef& weight_shape,
+    const Tensor& out) {
+  bool valid = input.dim() >= 1 && out.dim() == input.dim() &&
+      weight_shape.size() == 2 && weights.scalar_type() == ScalarType::Char &&
+      weights.dim() == 1 && input.scalar_type() == ScalarType::Char &&
+      out.scalar_type() == ScalarType::Char;
+  if (valid) {
+    const int64_t out_features = weight_shape[0];
+    const int64_t in_features = weight_shape[1];
+    valid = in_features > 0 && out_features > 0 &&
+        in_features <= std::numeric_limits<int32_t>::max() &&
+        out_features <= std::numeric_limits<int32_t>::max() &&
+        input.size(input.dim() - 1) == in_features &&
+        out.size(out.dim() - 1) == out_features;
+    for (size_t i = 0; valid && i + 1 < input.dim(); ++i) {
+      valid = input.size(i) == out.size(i);
+    }
+    int64_t batches = 1;
+    for (size_t i = 0; valid && i + 1 < input.dim(); ++i) {
+      if (input.size(i) != 0 &&
+          batches > std::numeric_limits<int32_t>::max() / input.size(i)) {
+        valid = false;
+      } else {
+        batches *= input.size(i);
+      }
+    }
+    valid = valid && batches <= std::numeric_limits<int32_t>::max() &&
+        (!bias ||
+         (bias->scalar_type() == ScalarType::Int && bias->dim() == 1 &&
+          bias->numel() == out_features));
+    if (valid) {
+      const auto weight_count = in_features * out_features;
+      const auto expected_bytes = weight_count / 2 + weight_count % 2;
+      valid = weights.numel() == expected_bytes;
+      if (valid && weight_count % 2 != 0) {
+        const auto last_byte = static_cast<uint8_t>(
+            weights.const_data_ptr<int8_t>()[expected_bytes - 1]);
+        valid = (last_byte & 0xF0) == 0;
+      }
+    }
+  }
+  if (!valid) {
+    ET_LOG(
+        Error,
+        "quantized_linear_s4_out: packed weights must be a 1-D int8 buffer with exactly two signed int4 values per byte for logical shape [out_features, in_features], and input/output/bias shapes must match");
+    context.fail(Error::InvalidArgument);
+  }
+  return valid;
+}
+
 template <typename QuantParams, typename FullyConnectedFn>
 Tensor& quantized_linear_impl(
     FullyConnectedFn fully_connected,
@@ -166,6 +221,57 @@ Tensor& quantized_linear_out(
       kernel_sum,
       input_offset,
       filter_offset,
+      output_offset,
+      activation_max,
+      activation_min,
+      quant_params,
+      out);
+}
+
+// cppcheck-suppress unusedFunction
+Tensor& quantized_linear_s4_out(
+    KernelRuntimeContext& context,
+    const Tensor& input,
+    const Tensor& weights,
+    const std::optional<Tensor>& bias,
+    const Int64ArrayRef weight_shape,
+    const int64_t input_offset,
+    const int64_t output_offset,
+    const int64_t requantize_multiplier,
+    const int64_t requantize_shift,
+    const int64_t activation_max,
+    const int64_t activation_min,
+    Tensor& out) {
+  if (!validate_packed_linear_tensors(
+          context, input, weights, bias, weight_shape, out)) {
+    return out;
+  }
+  if (input_offset < -127 || input_offset > 128 || output_offset < -128 ||
+      output_offset > 127 || activation_min < -128 || activation_min > 127 ||
+      activation_max < -128 || activation_max > 127 ||
+      activation_min > activation_max ||
+      requantize_multiplier < std::numeric_limits<int32_t>::min() ||
+      requantize_multiplier > std::numeric_limits<int32_t>::max() ||
+      requantize_shift < -31 || requantize_shift > 30) {
+    ET_LOG(
+        Error,
+        "quantized_linear_s4_out: invalid CMSIS-NN quantization parameters");
+    context.fail(Error::InvalidArgument);
+    return out;
+  }
+  const cmsis_nn_per_tensor_quant_params quant_params{
+      static_cast<int32_t>(requantize_multiplier),
+      static_cast<int32_t>(requantize_shift)};
+  return quantized_linear_impl(
+      arm_fully_connected_s4,
+      "quantized_linear_s4_out",
+      context,
+      input,
+      weights,
+      bias,
+      std::nullopt,
+      input_offset,
+      0,
       output_offset,
       activation_max,
       activation_min,
