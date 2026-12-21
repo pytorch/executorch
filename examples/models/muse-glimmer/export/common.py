@@ -25,6 +25,17 @@ ACTIVATION_DTYPES: dict[str, torch.dtype] = {
 KV_CACHE_DTYPES = ("bf16", "q4_gs32_zpf16", "nvfp4")
 
 
+def validate_video_vision_export(
+    backend: str, use_offgraph_kv_cache: bool, max_vision_patches: int
+) -> None:
+    if backend not in ("mlx", "cuda") or not use_offgraph_kv_cache:
+        raise ValueError(
+            "Video vision export requires MLX or CUDA with an off-graph KV cache"
+        )
+    if max_vision_patches < 16:
+        raise ValueError("Video vision export requires at least 16 vision patches")
+
+
 def has_torchao_8da4w_weights(model: nn.Module) -> bool:
     if not isinstance(model, nn.Module):
         return False
@@ -355,19 +366,17 @@ def sample_vision_inputs(
     pos_embed_table: torch.Tensor,
     vision_config,
     grid_side: int = 32,
+    *,
+    grid_width: int | None = None,
 ):
-    """Build valid sample inputs for tracing ``vision_encoder``.
-
-    Uses a zeros image of ``grid_side*patch`` px so the 9 host-precomputed
-    tensors have realistic shapes/values (valid permutations and masks) for a
-    strict-export trace. ``grid_side=32`` -> 1024 patches -> 256 soft tokens.
-    """
+    """Build sample tensors with valid permutations and attention masks."""
     from executorch.examples.models.muse_glimmer.vision.precompute import (
         precompute_vision_inputs,
     )
 
-    px = grid_side * vision_config.patch_size
-    image = torch.zeros(3, px, px, dtype=torch.float32)
+    height = grid_side * vision_config.patch_size
+    width = (grid_side if grid_width is None else grid_width) * vision_config.patch_size
+    image = torch.zeros(3, height, width, dtype=torch.float32)
     inputs = precompute_vision_inputs(image, pos_embed_table, vision_config)
     return inputs.as_args()
 
@@ -395,20 +404,47 @@ def export_vision_encoder(
     from torch.export import Dim, export
 
     vis_cfg = vision_model.config
-    ds2 = vis_cfg.downsample_factor**2
-    max_groups = max(1, max_vision_patches // ds2)
-    num_patches = ds2 * Dim("vis_groups", min=1, max=max_groups)
+    enable_video = vis_cfg.enable_video
+    if enable_video and vision_model.conv1_linear.weight.dtype == torch.float16:
+        projection = vision_model.blocks[-1].mlp.c_proj
+        if projection.weight.dtype != torch.float32:
+            projection.weight = nn.Parameter(
+                projection.weight.to(torch.float32),
+                requires_grad=projection.weight.requires_grad,
+            )
+    group_size = vis_cfg.downsample_factor**2
+    max_groups = max_vision_patches // group_size
+    if enable_video and max_groups < 4:
+        raise ValueError("Shared vision export requires at least four patch groups")
+    sample_side = vision_sample_grid_side(max_vision_patches, vis_cfg.downsample_factor)
+    sample_width = 2 * sample_side if 1 < max_groups < 4 else sample_side
 
-    print(f"Exporting vision_encoder (P in [{ds2}, {ds2 * max_groups}])...")
+    print(
+        f"Exporting vision encoder (P in [{group_size}, {group_size * max_groups}])..."
+    )
     vis_args = sample_vision_inputs(
         pos_embed_table,
         vis_cfg,
-        grid_side=vision_sample_grid_side(
-            max_vision_patches, vis_cfg.downsample_factor
-        ),
+        grid_side=sample_side,
+        grid_width=sample_width,
+    )
+    if enable_video:
+        # Trace the four-sample axis to allow both video and singleton image plans.
+        plan = vis_args[-1].expand(-1, -1, 4).contiguous()
+        vis_args = (*vis_args[:-1], plan)
+    num_patches = (
+        group_size * Dim("vis_groups", min=1, max=max_groups)
+        if max_groups > 1
+        else None
     )
     # Shared dynamic num_patches across all vision inputs (masks use it on
     # both the query and key axes).
+    plan_shape = {0: num_patches}
+    if enable_video:
+        plan_shape = {
+            0: Dim("vision_tokens", min=1, max=max_groups),
+            2: Dim("vision_pool_samples", min=1, max=4),
+        }
     vis_dynamic = (
         {1: num_patches},  # patches [1,P,1176]
         {1: num_patches},  # pos_emb [1,P,1536]
@@ -418,13 +454,13 @@ def export_vision_encoder(
         {0: num_patches},  # inv_perm [P]
         {2: num_patches, 3: num_patches},  # global_mask [1,1,P,P]
         {2: num_patches, 3: num_patches},  # sparse_mask [1,1,P,P]
-        {0: num_patches},  # pixel_perm [P]
+        plan_shape,  # pixel_perm [P] or [N, 4, K]
     )
     with torch.no_grad():
         return export(
             vision_model,
             vis_args,
-            dynamic_shapes=vis_dynamic,
+            dynamic_shapes=vis_dynamic if num_patches is not None else None,
             strict=True,
         )
 

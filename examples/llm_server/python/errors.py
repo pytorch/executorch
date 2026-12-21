@@ -15,18 +15,26 @@ from typing import Optional
 
 class APIError(Exception):
     def __init__(
-        self, status: int, message: str, err_type: str, code: Optional[str] = None
+        self,
+        status: int,
+        message: str,
+        err_type: str,
+        code: Optional[str] = None,
+        *,
+        reason: Optional[str] = None,
     ):
         super().__init__(message)
         self.status = status
         self.message = message
         self.err_type = err_type
         self.code = code
+        self.reason = reason
 
     def body(self, *, openrouter: bool = False) -> dict:
-        return {
-            "error": {"message": self.message, "type": self.err_type, "code": self.code}
-        }
+        error = {"message": self.message, "type": self.err_type, "code": self.code}
+        if self.reason is not None:
+            error["reason"] = self.reason
+        return {"error": error}
 
 
 class ContextLengthExceeded(APIError):
@@ -106,6 +114,21 @@ class InvalidSessionId(APIError):
             message=f"Invalid session_id: {detail}",
             err_type="invalid_request_error",
             code="invalid_session_id",
+        )
+
+
+class DeviceMemoryExhausted(APIError):
+    """The worker refused a step for lack of GPU memory before running it."""
+
+    def __init__(self):
+        super().__init__(
+            status=429,
+            message=(
+                "Not enough GPU memory for this request; retry later or with "
+                "a shorter context."
+            ),
+            err_type="capacity_error",
+            code="device_memory_exhausted",
         )
 
 

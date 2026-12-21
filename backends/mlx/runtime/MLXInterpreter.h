@@ -2107,6 +2107,16 @@ inline void exec_sum(const SumNode& n, ExecutionState& st, StreamOrDevice s) {
 
 inline void exec_mean(const MeanNode& n, ExecutionState& st, StreamOrDevice s) {
   const auto& x = st.const_tensor_ref(n.x);
+  if (n.axes.size() == 1 &&
+      (x.dtype() == float16 || x.dtype() == bfloat16 || x.dtype() == float32)) {
+    const int axis =
+        normalize_axis(n.axes.front(), static_cast<int>(x.ndim()), "mean");
+    if (x.shape(axis) == 1) {
+      // A floating-point singleton mean can use the input storage directly.
+      st.set_tensor(n.out, n.keepdims ? x : squeeze(x, axis, s));
+      return;
+    }
+  }
   std::vector<int> axes(n.axes.begin(), n.axes.end());
   if (axes.empty()) {
     st.set_tensor(n.out, mean(x, n.keepdims, s));

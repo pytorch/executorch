@@ -69,8 +69,8 @@ int main(int argc, char** argv) {
     if (FLAGS_offgraph_initial_capacity > 0) {
       initial_capacity = FLAGS_offgraph_initial_capacity;
     }
-    auto batching_runtime =
-        llm::create_muse_glimmer_batching_runtime(initial_capacity);
+    auto batching_runtime = llm::create_muse_glimmer_batching_runtime(
+        initial_capacity, /*reject_truncated_completion=*/true);
     executorch::examples::llm_server::MultiplexedWorkerConfig transport;
     transport.max_inflight_requests = FLAGS_max_inflight_requests;
     // The readiness field belongs to the ET_EXPERIMENTAL worker config.
@@ -84,6 +84,7 @@ int main(int argc, char** argv) {
     // engine, takes longer than the default. A failed initialization still
     // exits at once.
     transport.startup_timeout = std::chrono::minutes(10);
+    transport.supports_video = batching_runtime->backend.preparation->has_video;
     transport.prompt_preparer =
         [spec = batching_runtime->backend.preparation](
             const nlohmann::json& request,

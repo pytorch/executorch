@@ -97,6 +97,7 @@ class Updates {
       if (update.finish_reason) {
         finish_ = *update.finish_reason;
         error_message_ = update.error_message;
+        resource_exhausted_ = update.resource_exhausted;
         terminal_calls_++;
       }
     }
@@ -128,12 +129,18 @@ class Updates {
     return terminal_calls_;
   }
 
+  bool resource_exhausted() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return resource_exhausted_;
+  }
+
  private:
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::vector<Token> tokens_;
   std::optional<FinishReason> finish_;
   std::string error_message_;
+  bool resource_exhausted_ = false;
   int terminal_calls_ = 0;
 };
 
@@ -2145,6 +2152,56 @@ TEST(FailureTest, MalformedOutputRetiresTheSession) {
   ASSERT_TRUE(second->wait());
   EXPECT_EQ(second->finish(), FinishReason::Failed)
       << "a poisoned session must not accept further generations";
+}
+
+// A refused batch ran nothing, so its generation fails as out of memory while
+// the session keeps its state and takes the next generation from the same
+// position. A batch that failed after running poisons it instead.
+TEST(FailureTest, RefusedBatchFailsWithoutPoisoningTheSession) {
+  FakeExecutor executor;
+  executor.refuse_batches = 1;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+
+  auto refused = std::make_shared<Updates>();
+  GenerationHandle handle = generate(session, tokens(2), config(2), refused);
+  ASSERT_TRUE(refused->wait());
+  handle.wait();
+  EXPECT_EQ(refused->finish(), FinishReason::Failed);
+  EXPECT_TRUE(refused->resource_exhausted());
+  EXPECT_EQ(
+      handle.error_message(), "not enough device memory to run this step");
+  EXPECT_EQ(session.position(), 0);
+
+  auto retried = std::make_shared<Updates>();
+  generate(session, tokens(2), config(2), retried);
+  ASSERT_TRUE(retried->wait());
+  EXPECT_EQ(retried->finish(), FinishReason::NewTokenLimit);
+  EXPECT_FALSE(retried->resource_exhausted());
+  EXPECT_EQ(retried->tokens().size(), 2u);
+  const auto seen = executor.seen();
+  ASSERT_GE(seen.size(), 2u);
+  EXPECT_EQ(seen[0].effective_position(), 0);
+  EXPECT_EQ(seen[1].effective_position(), 0);
+}
+
+TEST(FailureTest, FailedBatchIsNotReportedAsOutOfMemory) {
+  FakeExecutor executor;
+  executor.fail_batches_from = 0;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+
+  auto failed = std::make_shared<Updates>();
+  generate(session, tokens(2), config(2), failed);
+  ASSERT_TRUE(failed->wait());
+  EXPECT_EQ(failed->finish(), FinishReason::Failed);
+  EXPECT_FALSE(failed->resource_exhausted());
+
+  auto next = std::make_shared<Updates>();
+  generate(session, tokens(1), config(1), next);
+  ASSERT_TRUE(next->wait());
+  EXPECT_EQ(next->finish(), FinishReason::Failed)
+      << "a batch that failed after running still poisons its sessions";
 }
 
 // Stopping is the runner's decision alone. The executor has no way to end a

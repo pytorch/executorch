@@ -14,7 +14,25 @@ fbcode_target(
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:dflash_model",
         "//executorch/extension/llm/export:load",
+        "//executorch/extension/llm/export:nvfp4",
         "//executorch/extension/llm/export:quant",
         "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "convert_hf_checkpoint",
+    srcs = ["convert_hf_checkpoint.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.loaders",
+    visibility = ["PUBLIC"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/extension/llm/export:nvfp4",
+        "fbsource//third-party/pypi/safetensors:safetensors",
     ],
 )
