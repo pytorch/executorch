@@ -485,6 +485,41 @@ def test_tosa_debug_json_untagged_partitions(tmp_path):
         assert event["aten_info"]["operator_name"] == f"tosa.{opcode}.default"
 
 
+@pytest.mark.parametrize(
+    "mode_names",
+    [(), ("PASS_HTML",), ("PASS_TEXT",), ("PASS_HTML", "PASS_TEXT")],
+    ids=["disabled", "html", "text", "html_and_text"],
+)
+def test_pass_debug_artifacts_tosa_FP(tmp_path, mode_names):
+    pipeline = TosaPipelineFP[input_t2](
+        AddModel(),
+        (torch.randn(2, 3), torch.randn(2, 3)),
+        aten_op="torch.ops.aten.add.Tensor",
+        run_on_tosa_ref_model=False,
+        custom_path=str(tmp_path),
+    )
+    modes = [ArmCompileSpec.DebugMode[name] for name in mode_names]
+    pipeline.tester.compile_spec.dump_debug_info(modes)
+    pipeline.run()
+
+    debug_root = tmp_path / "pass_debug"
+    if not mode_names:
+        assert not debug_root.exists()
+        return
+
+    output_dirs = list(debug_root.iterdir())
+    assert output_dirs
+    for output_dir in output_dirs:
+        html_files = list(output_dir.glob("*.html"))
+        text_files = list(output_dir.glob("[0-9]*_*.txt"))
+        assert bool(html_files) == ("PASS_HTML" in mode_names)
+        assert bool(text_files) == ("PASS_TEXT" in mode_names)
+        assert (output_dir / "initial_graph.txt").is_file() == (
+            "PASS_TEXT" in mode_names
+        )
+        assert all(path.stat().st_size > 0 for path in html_files + text_files)
+
+
 @common.parametrize("test_data", Linear.inputs)
 @pytest.mark.parametrize(
     "debug_mode",
