@@ -6,7 +6,9 @@
 
 #include <executorch/backends/native/runtime/Annotations.h>
 
+#include <cstdint>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <variant>
 
@@ -42,6 +44,40 @@ read_names(const Json& object, std::string_view ns, const std::string& where) {
   return names;
 }
 
+[[noreturn]] void malformed_version(std::string_view text) {
+  throw std::runtime_error(
+      "annotations: version '" + std::string(text) + "' is not MAJOR.MINOR");
+}
+
+uint32_t parse_version_part(std::string_view part, std::string_view text) {
+  if (part.empty() || (part.size() > 1 && part.front() == '0')) {
+    malformed_version(text);
+  }
+  uint64_t value = 0;
+  for (const char digit : part) {
+    if (digit < '0' || digit > '9') {
+      malformed_version(text);
+    }
+    value = value * 10 + static_cast<uint64_t>(digit - '0');
+    if (value > std::numeric_limits<uint32_t>::max()) {
+      malformed_version(text);
+    }
+  }
+  return static_cast<uint32_t>(value);
+}
+
+AnnotationsVersion supported_version(
+    std::string_view ns,
+    std::string_view version) {
+  try {
+    return parse_annotations_version(version);
+  } catch (const std::runtime_error&) {
+    throw std::invalid_argument(
+        where(ns) + "the supported version '" + std::string(version) +
+        "' is not MAJOR.MINOR");
+  }
+}
+
 const Json& read_namespace(const Json& doc, std::string_view ns) {
   if (!doc.is_object()) {
     fail(ns, "annotations.json is not a JSON object");
@@ -56,6 +92,10 @@ const Json& read_namespace(const Json& doc, std::string_view ns) {
   return *found;
 }
 
+// The fields of every version so far, all there since x.0. Fields are this
+// reader's to check, whatever minor its caller reads names at, so it refuses
+// any it does not know at every minor. A minor that adds a field adds it here,
+// accepted only in a namespace at that minor or later.
 void check_fields(const Json& body, std::string_view ns) {
   for (auto field = body.begin(); field != body.end(); ++field) {
     if (field.key() != "version" && field.key() != "methods" &&
@@ -121,11 +161,22 @@ void check_weight(
 
 } // namespace
 
+AnnotationsVersion parse_annotations_version(std::string_view text) {
+  const size_t dot = text.find('.');
+  if (dot == std::string_view::npos) {
+    malformed_version(text);
+  }
+  return {
+      parse_version_part(text.substr(0, dot), text),
+      parse_version_part(text.substr(dot + 1), text)};
+}
+
 Annotations::Annotations(
     const Package& package,
     std::string_view ns,
     std::string_view version)
     : ns_(ns) {
+  const AnnotationsVersion supported = supported_version(ns, version);
   const std::string_view text = member_text(package, ns);
   Json doc;
   try {
@@ -141,10 +192,18 @@ Annotations::Annotations(
   if (found_version == body.end() || !found_version->is_string()) {
     fail(ns, "version is missing or not a string");
   }
-  if (found_version->get_ref<const std::string&>() != version) {
+  const std::string& declared = found_version->get_ref<const std::string&>();
+  AnnotationsVersion found;
+  try {
+    found = parse_annotations_version(declared);
+  } catch (const std::runtime_error&) {
+    fail(ns, "version '" + declared + "' is not MAJOR.MINOR");
+  }
+  if (found.major != supported.major || found.minor > supported.minor) {
     throw UnsupportedVersionError(
-        where(ns) + "version " + found_version->get<std::string>() +
-        " is not the supported " + std::string(version));
+        where(ns) + "version " + declared + " is not supported: this reader " +
+        "reads " + std::to_string(supported.major) + ".0 to " +
+        std::string(version));
   }
   check_fields(body, ns);
   const auto methods = body.find("methods");
@@ -199,6 +258,10 @@ AnnotatedValue Annotations::resolve(const Method& method, std::string_view name)
             "', which the method neither binds nor computes");
   }
   return {{}, found};
+}
+
+bool Annotations::has_method(std::string_view method) const {
+  return methods_.find(method) != methods_.end();
 }
 
 std::optional<std::string> Annotations::tied_to(std::string_view name) const {

@@ -6,8 +6,8 @@
 
 """Export a tiny random Llama base, DFlash and DFlash2 drafts for it, and the
 counting targets and drafts, one target whose embeddings the counting draft
-cannot import and one whose tap is not hidden rows, for the Native
-speculative decoding tests:
+cannot import and one whose tap is not hidden rows, and a model that attends
+no off-graph KV cache, for the Native speculative decoding and worker tests:
 
     python backends/native/test/llm/dflash/export_dflash_fixtures.py DIR
     ET_NATIVE_DFLASH_FIXTURES=DIR native_dflash_test
@@ -135,11 +135,22 @@ def export_rank4_tap_counting_target(root: Path) -> None:
     )
 
 
+def export_plain_forward(path: str) -> None:
+    """A forward that attends no off-graph KV cache."""
+    torch.manual_seed(6)
+    with torch.no_grad():
+        program = torch.export.export(nn.Linear(8, 8).eval(), (torch.zeros(1, 8),))
+    to_native(program).save(path)
+
+
 def main() -> None:
     root = Path(sys.argv[1])
     root.mkdir(parents=True, exist_ok=True)
     target = str(root / "target.ptn")
     export_target(target)
+    # The target with token_embedding and text_decoder, which image prompts
+    # run.
+    export_target(str(root / "target_multimodal.ptn"), embeddings_methods=True)
     with tempfile.TemporaryDirectory() as scratch:
         for name, write in (
             ("draft", write_dflash_v1_gguf),
@@ -159,12 +170,33 @@ def main() -> None:
                 str(root / f"{name}_huge_block.ptn"),
             )
 
+    # A three-layer target with token_embedding and text_decoder, and drafts
+    # tapping layers 1 and 2, values text_decoder computes for image prompts.
+    # The drafts are exported against the same target without those methods,
+    # as drafts of a published base are, and pair with this one by name.
+    deep = str(root / "target_deep.ptn")
+    export_target(deep, layers=3, embeddings_methods=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        text_only = str(Path(scratch) / "target_deep_text.ptn")
+        export_target(text_only, layers=3)
+        for name, write in (
+            ("draft_deep", write_dflash_v1_gguf),
+            ("draft2_deep", write_dflash_gguf),
+        ):
+            gguf = Path(scratch) / f"{name}.gguf"
+            write(gguf, target_layers=(1, 2))
+            method, _ = load_draft_method(str(gguf), text_only)
+            program = export_draft(method, max_context=32, max_owners=4)
+            metadata = draft_metadata(method.draft.config, 32)
+            save_draft(method, program, metadata, str(root / f"{name}.ptn"))
+
     write_draft_missing_weight(root / "draft.ptn", root / "draft_missing_weight.ptn")
     export_counting_drafts(root)
     export_mispaired_counting_drafts(root)
     export_unlendable_counting_target(root)
     export_rank4_tap_counting_target(root)
     export_pooled_tap_target(str(root / "counting_target_pooled_tap.ptn"))
+    export_plain_forward(str(root / "plain_forward.ptn"))
 
 
 if __name__ == "__main__":

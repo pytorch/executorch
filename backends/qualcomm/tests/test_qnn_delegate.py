@@ -775,6 +775,49 @@ class TestQNNFloatingPointOperator(TestQNN):
                         index += 1
                         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_conv_transpose2d_batch_norm(self):
+        torch.manual_seed(0)
+        cases = (
+            (8, 8, 1, True, 1),
+            (4, 8, 1, True, 1),
+            (8, 4, 1, False, 1),
+            (8, 12, 2, True, 1),
+            (8, 8, 8, True, 1),
+            (4, 8, 1, True, 2),
+        )
+        for in_channels, out_channels, groups, bias, dilation in cases:
+            with self.subTest(
+                in_channels=in_channels,
+                out_channels=out_channels,
+                groups=groups,
+                bias=bias,
+                dilation=dilation,
+            ):
+                module = ConvTranspose2dBatchNorm(  # noqa: F405
+                    in_channels=in_channels,
+                    out_channels=out_channels,
+                    groups=groups,
+                    bias=bias,
+                    dilation=dilation,
+                )
+                sample_input = (torch.randn(1, in_channels, 8, 8),)
+                self.lower_module_and_test_output(module, sample_input)
+                self.assert_batch_norm_folded(module, sample_input)
+
+    def test_qnn_backend_conv_transpose1d_batch_norm(self):
+        torch.manual_seed(0)
+        module = ConvTranspose1dBatchNorm()  # noqa: F405
+        sample_input = (torch.randn(1, 4, 8),)
+        self.lower_module_and_test_output(module, sample_input)
+        self.assert_batch_norm_folded(module, sample_input)
+
+    def test_qnn_backend_conv_transpose3d_batch_norm(self):
+        torch.manual_seed(0)
+        module = ConvTranspose3dBatchNorm()  # noqa: F405
+        sample_input = (torch.randn(1, 4, 6, 6, 6),)
+        self.lower_module_and_test_output(module, sample_input)
+        self.assert_batch_norm_folded(module, sample_input)
+
     def test_qnn_backend_conv_transpose3d(self):
         modules = [
             ConvTranspose3dSingle(),  # noqa: F405
@@ -3424,6 +3467,60 @@ class TestQNNQuantizedOperator(TestQNN):
                     quant_dtype=QuantDtype.use_16a2w,
                 )
                 self.lower_module_and_test_output(qdq_module, sample_input)
+
+    @staticmethod
+    def _int8_weight_ranges(graph_module):
+        # (quant_min, quant_max) of every int8 per-channel weight dequantize.
+        return {
+            (n.args[4], n.args[5])
+            for n in graph_module.graph.nodes
+            if n.target == torch.ops.quantized_decomposed.dequantize_per_channel.default
+            and n.args[6] == torch.int8
+        }
+
+    @unittest.skipIf(
+        is_qnn_sdk_version_less_than("2.41"),
+        "UT pass after QNN 2.41.",
+    )
+    def test_qnn_backend_16a2w_conv2d_qat(self):
+        modules = [Conv2dSingle(), Conv2dSingle(bias=False)]  # noqa: F405
+        torch.manual_seed(8)
+        sample_input = (torch.randn([1, 1, 3, 3]),)
+        for i, module in enumerate(modules):
+            with self.subTest(i=i):
+                prepared = self.get_prepared_qat_module(
+                    module,
+                    sample_input,
+                    is_conv_per_channel=True,
+                    quant_dtype=QuantDtype.use_16a2w,
+                )
+                converted = self.get_converted_sgd_trained_module(
+                    module, prepared, sample_input
+                )
+                self.assertEqual(self._int8_weight_ranges(converted), {(-2, 1)})
+                self.lower_module_and_test_output(converted, sample_input)
+
+    @unittest.skipIf(
+        is_qnn_sdk_version_less_than("2.41"),
+        "UT pass after QNN 2.41.",
+    )
+    def test_qnn_backend_16a2w_linear_qat(self):
+        torch.manual_seed(8)
+        sample_input = (torch.randn([3, 512]),)
+        for i, use_bias in enumerate([False, True]):
+            with self.subTest(i=i):
+                module = Linear(use_bias=use_bias)  # noqa: F405
+                prepared = self.get_prepared_qat_module(
+                    module,
+                    sample_input,
+                    is_linear_per_channel=True,
+                    quant_dtype=QuantDtype.use_16a2w,
+                )
+                converted = self.get_converted_sgd_trained_module(
+                    module, prepared, sample_input
+                )
+                self.assertEqual(self._int8_weight_ranges(converted), {(-2, 1)})
+                self.lower_module_and_test_output(converted, sample_input)
 
     def test_qnn_backend_16a4w_conv2d(self):
         modules = [Conv2dSingle(), Conv2dSingle(bias=False)]  # noqa: F405
@@ -8047,12 +8144,13 @@ class TestQNNFloatingPointUtils(TestQNN):
         This piece of code simulates the behavior of the final preprocessing step to obtain the op wrapper list.
         In practice, users need to set a breakpoint in the preprocessing step and use the DrawGraph tool to visualize the graph.
         """
-        graph_module = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
+        edge_program = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
             delegated_program.exported_program
         )
+        graph_module = edge_program.graph_module
         nodes_to_wrappers = defaultdict(dict)
         node_visitors = get_node_visitors(
-            delegated_program.exported_program,
+            edge_program,
             enable_tensor_dump=False,
             backend_type=QnnExecuTorchBackendType.kHtpBackend,
         )
@@ -9216,12 +9314,13 @@ class TestQNNQuantizedUtils(TestQNN):
         This piece of code simulates the behavior of the final preprocessing step to obtain the op wrapper list.
         In practice, users need to set a breakpoint in the preprocessing step and use the DrawGraph tool to visualize the graph.
         """
-        graph_module = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
+        edge_program = get_qnn_pass_manager_cls()().transform_for_preprocess_pipeline(
             delegated_program.exported_program
         )
+        graph_module = edge_program.graph_module
         nodes_to_wrappers = defaultdict(dict)
         node_visitors = get_node_visitors(
-            delegated_program.exported_program,
+            edge_program,
             enable_tensor_dump=False,
             backend_type=QnnExecuTorchBackendType.kHtpBackend,
         )
@@ -10317,7 +10416,6 @@ class TestExampleLLMScript(TestQNN):
                 "1024",
                 "--max_context_len",
                 "1024",
-                "--skip_user_prompt_calibration",
                 "--soc_model",
                 self.soc_model,
                 "--target",

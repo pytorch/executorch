@@ -29,8 +29,9 @@ void scatter_add_helper(
     const Tensor& index,
     Tensor& out,
     int64_t dim) {
+  // Must start as zeros: a 0-dim index has no coordinate and uses src[0].
+  size_t ix_coord[kTensorDimensionLimit] = {};
   for (const auto ix : c10::irange(index.numel())) {
-    size_t ix_coord[kTensorDimensionLimit];
     indexToCoordinate(index, ix, ix_coord);
 
     size_t src_ix = coordinateToIndex(src, ix_coord);
@@ -87,15 +88,8 @@ Tensor& scatter_add_out(
 
     memcpy(out_data, self_data, self.nbytes());
 
-    if (index.numel() != 0) {
-      if (self.dim() == 0) {
-        out_data[0] +=
-            static_cast<CTYPE>(nonempty_size(index, 0)) * src_data[0];
-      } else {
-        scatter_add_helper<CTYPE>(
-            src_data, index_data, out_data, src, index, out, dim);
-      }
-    }
+    scatter_add_helper<CTYPE>(
+        src_data, index_data, out_data, src, index, out, dim);
   });
 
   return out;

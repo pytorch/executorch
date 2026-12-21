@@ -3338,7 +3338,7 @@ setup(
                         modpath=f"executorch.backends.espressif._esp_nn_scratch_{profile}",
                         dependent_cmake_flags=["EXECUTORCH_BUILD_ESP_NN_PYBINDS"],
                     )
-                    for profile in ("esp32s3", "riscv_pie", "generic", "ansi")
+                    for profile in ("esp32s3", "riscv_pie", "esp32", "generic", "ansi")
                 ],
                 BuiltExtension(
                     src="extension/llm/runner/_llm_runner.*",  # @lint-ignore https://github.com/pytorch/executorch/blob/cb3eba0d7f630bc8cec0a9cc1df8ae2f17af3f7a/scripts/lint_xrefs.sh
