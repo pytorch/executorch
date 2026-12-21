@@ -9,12 +9,17 @@
 import unittest
 
 import torch
+from executorch.backends.samsung.builders.node_visitor import get_node_visitors
 
 from executorch.backends.samsung.serialization.compile_options import (
     gen_samsung_backend_compile_spec,
 )
+from executorch.backends.samsung.serialization.enn_graph_schema import EnnGraph
 from executorch.backends.samsung.test.tester import SamsungTester
 from executorch.backends.samsung.test.utils.utils import TestConfig
+from executorch.exir import to_edge
+from executorch.exir.dialects._ops import ops as exir_ops
+from torch.export import Dim
 
 
 class SliceCopy(torch.nn.Module):
@@ -23,6 +28,16 @@ class SliceCopy(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x[:, :8, :, :8]
+
+
+class SliceToOtherSize(torch.nn.Module):
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        return x[:, : y.size(1)]
+
+
+class SliceToOwnSizeMinusOne(torch.nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x[:, : x.size(1) - 1]
 
 
 class TestSliceCopy(unittest.TestCase):
@@ -45,3 +60,28 @@ class TestSliceCopy(unittest.TestCase):
     def test_fp32_slice_copy(self):
         inputs = (torch.randn(1, 16, 16, 16),)
         self._test(SliceCopy(), inputs)
+
+    def test_dynamic_slice_end_is_rejected(self):
+        # The end is another tensor's size or a computed size, so the visitor
+        # cannot know it is this dimension's full length.
+        cases = [
+            (
+                SliceToOtherSize(),
+                (torch.randn(2, 8), torch.randn(2, 4)),
+                ({1: Dim("a", min=2)}, {1: Dim("b", min=2)}),
+            ),
+            (
+                SliceToOwnSizeMinusOne(),
+                (torch.randn(2, 8),),
+                ({1: Dim("a", min=3)},),
+            ),
+        ]
+        for module, inputs, dynamic_shapes in cases:
+            with self.subTest(module=type(module).__name__):
+                edge_program = to_edge(
+                    torch.export.export(module, inputs, dynamic_shapes=dynamic_shapes)
+                ).exported_program()
+                visitor = get_node_visitors(edge_program)["aten.slice_copy.Tensor"]
+                for node in edge_program.graph.nodes:
+                    if node.target == exir_ops.edge.aten.slice_copy.Tensor:
+                        self.assertFalse(visitor.define_node(node, EnnGraph(), {}))
