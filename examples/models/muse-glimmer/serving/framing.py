@@ -39,8 +39,13 @@ class FenceTracker:
     def new_body(self):
         self.indent = 0
 
+    @property
+    def at_fence_indent(self):
+        """Whether a fence opener or closer is allowed at this column."""
+        return self.indent <= 3
+
     def needs_line(self, text, pos, final):
-        if final or self.indent > 3 or text[pos] not in "`~":
+        if final or text[pos] not in "`~" or not self.at_fence_indent:
             return False
         end = pos
         while end < len(text) and text[end] == text[pos]:
@@ -54,9 +59,9 @@ class FenceTracker:
             char = text[pos]
             if char == "\n":
                 self.new_body()
-            elif char in " \t" and self.indent <= 3:
+            elif char in " \t" and self.at_fence_indent:
                 self.indent += 1 if char == " " else 4 - self.indent % 4
-            elif self.indent <= 3 and char in "`~":
+            elif char in "`~" and self.at_fence_indent:
                 self._line(text, pos)
                 self.indent = 4
             else:

@@ -260,7 +260,9 @@ class MuseGlimmerStreamParser:
         result = []
         while pos < len(text):
             if self._fences.needs_line(text, pos, final):
-                self._wait_for = "line"
+                # Recheck a one- or two-marker prefix on the very next feed.
+                if len(text) - pos >= 3:
+                    self._wait_for = "line"
                 break
             atem = self._atem(text, pos, final)
             if atem is None:
@@ -354,8 +356,11 @@ class MuseGlimmerToolReasoningParser(ToolStreamingParser):
             # ATEM removal strips the remaining text before recipient parsing.
             # Losing indentation can turn a literal line into an opening fence.
             if len(first) < len(text) and first.startswith(("```", "~~~")):
-                self._finished = True
-                return []
+                fences = FenceTracker()
+                fences.scan(text, 0, len(text) - len(first))
+                if not fences.at_fence_indent:
+                    self._finished = True
+                    return []
         marker = re.search(r"</?atem:", text)
         if marker is not None:
             self._finished = True

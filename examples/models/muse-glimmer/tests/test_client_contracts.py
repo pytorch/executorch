@@ -392,7 +392,7 @@ def test_fenced_end_markers_never_execute_examples(dialect, stream, split, prefi
     assert message["content"] == example
 
 
-async def _timed_tool_stream(serving, parts, **options):
+async def _timed_tool_stream(serving, parts, *, q_type="string", **options):
     from executorch.examples.llm_server.python.protocol import ChatCompletionRequest
 
     step = 0
@@ -405,7 +405,9 @@ async def _timed_tool_stream(serving, parts, **options):
         step += 1  # EOF, not just the last generated token.
 
     serving._runtime.generate_stream = generate
-    body = request({"properties": {"q": {"type": "string"}}}, stream=True)
+    body = request(
+        {"properties": {"q": {"type": q_type}}, "required": ["q"]}, stream=True
+    )
     stream = await serving.create(ChatCompletionRequest(**body, **options))
     events = []
     async for event in stream:
@@ -414,6 +416,46 @@ async def _timed_tool_stream(serving, parts, **options):
         events.append((step, json.loads(event.removeprefix("data: "))))
     await stream.aclose()
     return events
+
+
+def _streamed_text(events, field="content", *, through=None):
+    return "".join(
+        choice["delta"].get(field, "")
+        for step, event in events
+        if through is None or step <= through
+        for choice in event.get("choices", [])
+    )
+
+
+@pytest.mark.parametrize(
+    "leading", ["", "\n", "\n   "], ids=["no-blank", "blank", "blank-and-indent"]
+)
+def test_tool_stream_releases_unambiguous_opening_fence(leading):
+    _, serving = client_for("")
+    example = "<|eom|> to=edit.edit<|message|>" + _atem("edit.edit", [("q", "sample")])
+    parts = [leading + "```text\nHel", "lo, café.\n" + example, "\n```\nDone."]
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+
+    assert _streamed_text(events, through=1) == "```text\nHel"
+    assert (
+        _streamed_text(events) == "```text\nHello, café.\n" + example + "\n```\nDone."
+    )
+    assert not any(
+        c["delta"].get("tool_calls") for _, e in events for c in e["choices"]
+    )
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("opening", [["`pip"], ["`", "pip"]], ids=["whole", "split"])
+def test_tool_stream_releases_disambiguated_inline_backtick(opening):
+    _, serving = client_for("")
+    parts = [" to=user<|message|>", *opening, " install` works."]
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+
+    # Once 'pip' arrives, neither a closing backtick nor a newline is needed.
+    assert _streamed_text(events, through=len(parts) - 1) == "`pip"
+    assert _streamed_text(events) == "`pip install` works."
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
 
 
 @pytest.mark.parametrize("return_reasoning", [True, False])
@@ -429,44 +471,56 @@ def test_tool_enabled_final_answer_streams_before_eof(return_reasoning):
             serving, parts, chat_template_kwargs={"return_reasoning": return_reasoning}
         )
     )
-    choices = [(step, e["choices"][0]) for step, e in events]
-    assert [
-        (step, c["delta"]["content"]) for step, c in choices if "content" in c["delta"]
-    ] == [(1, "One"), (2, " two"), (3, " three")]
-    assert "".join(c["delta"].get("reasoning_content", "") for _, c in choices) == (
+    assert _streamed_text(events, through=1) == "One"
+    assert _streamed_text(events, through=2) == "One two"
+    assert (
+        _streamed_text(events, through=3) == _streamed_text(events) == "One two three"
+    )
+    assert _streamed_text(events, "reasoning_content") == (
         "private" if return_reasoning else ""
     )
-    assert choices[-1][1]["finish_reason"] == "stop"
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_tool_stream_buffers_split_invocation_until_validation(valid):
+@pytest.mark.parametrize(
+    "tool,parameter,q_type",
+    [
+        ("edit.edit", "q", "string"),
+        ("unknown", "q", "string"),
+        ("edit.edit", "typo", "string"),
+        ("edit.edit", "q", "integer"),
+    ],
+    ids=["valid", "unknown-tool", "missing-required-q", "wrong-argument-type"],
+)
+def test_tool_stream_buffers_split_invocation_until_validation(tool, parameter, q_type):
     _, serving = client_for("")
     value = "<|eom|> to=self<|message|>secret"
-    call = _atem("edit.edit" if valid else "unknown", [("q", value)])
+    before_invoke, rest = _atem(tool, [(parameter, value)]).split("<atem:inv", 1)
     parts = [
         "Intro",
         "<|eom|> to=edit.edit<|message|><at",
         "em:",
-        call.removeprefix("<atem:"),
+        before_invoke.removeprefix("<atem:") + "<atem:inv",
+        rest,
     ]
     parts.append("<|eom|> to=user<|message|>Tail")
-    events = asyncio.run(_timed_tool_stream(serving, parts))
+    events = asyncio.run(_timed_tool_stream(serving, parts, q_type=q_type))
     eof = len(parts) + 1
     choices = [(step, e["choices"][0]) for step, e in events if "choices" in e]
-    content = [
-        (step, c["delta"]["content"]) for step, c in choices if "content" in c["delta"]
-    ]
-    assert content == ([(1, "Intro"), (eof, "\n\nTail")] if valid else [(1, "Intro")])
+    assert _streamed_text(events, through=1) == "Intro"
+    assert _streamed_text(events, through=len(parts)) == "Intro"
     calls = [
         (step, tc) for step, c in choices for tc in c["delta"].get("tool_calls", [])
     ]
     assert all("reasoning_content" not in c["delta"] for _, c in choices)
-    if valid:
+    if tool == "edit.edit" and parameter == "q" and q_type == "string":
+        assert _streamed_text(events) == "Intro\n\nTail"
         [(step, tc)] = calls
         assert step == eof and json.loads(tc["function"]["arguments"]) == {"q": value}
+        assert tc["function"]["name"] == "edit"
         assert choices[-1][1]["finish_reason"] == "tool_calls"
     else:
+        assert _streamed_text(events) == "Intro"
         assert not calls
         assert events[-1][1]["error"]["code"] == "invalid_tool_output"
         assert not any("finish_reason" in c for _, c in choices)
@@ -478,6 +532,16 @@ def test_tool_stream_buffers_split_invocation_until_validation(valid):
         (["x", " <", " ", "2", " is correct."], "x < 2 is correct."),
         (["<", " ", "5", " minutes."], "< 5 minutes."),
         (["Start <|spec", "ial|>", "discard"], "Start"),
+        pytest.param(
+            ["The latch is closed. \t<|special|> \n", "discard"],
+            "The latch is closed.",
+            id="sentence-with-special",
+        ),
+        pytest.param(
+            ["The latch is closed. \t", "<|special|> \n", "discard"],
+            "The latch is closed.",
+            id="sentence-then-special",
+        ),
     ],
 )
 def test_tool_stream_resolves_split_specials_before_eof(parts, expected):
@@ -485,13 +549,9 @@ def test_tool_stream_resolves_split_specials_before_eof(parts, expected):
     serving._content_specials = ["<|special|>"]
     parts = [" to=user<|message|>", *parts]
     events = asyncio.run(_timed_tool_stream(serving, parts))
-    content = [
-        (step, event["choices"][0]["delta"]["content"])
-        for step, event in events
-        if "content" in event["choices"][0]["delta"]
-    ]
-    assert "".join(text for _, text in content) == expected
-    assert all(step <= len(parts) for step, _ in content)
+    assert _streamed_text(events) == expected
+    assert _streamed_text(events, through=len(parts)) == expected
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
 
 
 @pytest.mark.parametrize("split", [1, 7, 10000])
@@ -525,6 +585,60 @@ def test_tool_stream_matches_buffered_after_indented_fence(prefix, ending, split
         assert message["content"].endswith(ending)
         contents.append(message["content"])
     assert contents[0] == contents[1]
+
+
+@pytest.mark.parametrize("return_reasoning", [True, False])
+def test_tool_stream_reasoning_before_eof_with_unused_stop(return_reasoning):
+    _, serving = client_for("")
+    parts = [
+        " to=self<|message|>Compare",
+        " the routes.",
+        "<|eom|> to=user<|message|>Take the left path.",
+    ]
+    events = asyncio.run(
+        _timed_tool_stream(
+            serving,
+            parts,
+            stop="UNUSED",
+            chat_template_kwargs={"return_reasoning": return_reasoning},
+        )
+    )
+    early = _streamed_text(events, "reasoning_content", through=len(parts))
+    assert bool(early) == return_reasoning
+    assert _streamed_text(events, "reasoning_content") == (
+        "Compare the routes." if return_reasoning else ""
+    )
+    assert _streamed_text(events) == "Take the left path."
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize("return_reasoning", [True, False])
+@pytest.mark.parametrize(
+    "stop_head,stop_tail", [("", "HALT"), ("HA", "LT")], ids=["whole", "split"]
+)
+def test_tool_stream_explicit_stop_matches_only_visible_text(
+    stop_head, stop_tail, return_reasoning
+):
+    _, serving = client_for("")
+    parts = [
+        " to=self<|message|>HALT is just a word here.",
+        "<|eom|> to=user<|message|>Ready." + stop_head,
+        stop_tail + "discard<|eom|> to=self<|message|>too late",
+        "<|eom|> to=user<|message|>later still",
+    ]
+    events = asyncio.run(
+        _timed_tool_stream(
+            serving,
+            parts,
+            stop="HALT",
+            chat_template_kwargs={"return_reasoning": return_reasoning},
+        )
+    )
+    assert _streamed_text(events, "reasoning_content") == (
+        "HALT is just a word here." if return_reasoning else ""
+    )
+    assert _streamed_text(events) == "Ready."
+    assert events[-1][1]["choices"][0]["finish_reason"] == "stop"
 
 
 @pytest.mark.parametrize("ignore_eos", [False, True])

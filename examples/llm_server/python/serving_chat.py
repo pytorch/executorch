@@ -281,8 +281,9 @@ def _tool_content_prefix(
     """Return safe text and a possible split special. None defers to extraction."""
     if initials.isdisjoint(text):
         return text, ""
-    if _earliest_stop(text, specials) is not None:
-        return "", None
+    cut = _earliest_stop(text, specials)
+    if cut is not None:
+        return text[:cut].rstrip(), None
     end = _safe_emit_end(text, specials)
     if end < len(text):
         # A confirmed special can leave this whitespace at the end of the answer.
@@ -1758,14 +1759,16 @@ class ServingChat:
             seen = ""
             async for token in generation:
                 parts.append(token)
-                new_from = len(seen)
-                seen += token
-                if (
-                    content_stop is not None
-                    and not stop_hit[0]
-                    and content_stop(seen, new_from)
-                ):
-                    stop()
+                if content_stop is not None:
+                    new_from = len(seen)
+                    seen += token
+                    if not stop_hit[0] and content_stop(seen, new_from):
+                        # Extraction handles this whole fragment, including any reasoning
+                        # before the stop. Never feed text past the boundary to the parser.
+                        stop()
+                        async for _ in generation:
+                            pass
+                        return
                 yield token
 
         def stop():
@@ -1798,13 +1801,14 @@ class ServingChat:
             if self._tool_reasoning_parser_factory
             else None
         )
-        if isinstance(parser, ToolStreamingParser) and (
-            req.ignore_eos or self._request_stops(req)
-        ):
-            # These stop boundaries depend on buffered raw/visible spans.
+        if isinstance(parser, ToolStreamingParser) and req.ignore_eos:
             parser = None
+        # User stops are resolved against visible spans during extraction. Until then
+        # keep the answer buffered, but don't delay reasoning on an unmatched stop.
         stream_content = (
-            isinstance(parser, ToolStreamingParser) and self._content_filter is None
+            isinstance(parser, ToolStreamingParser)
+            and self._content_filter is None
+            and not self._request_stops(req)
         )
         if not return_reasoning and not stream_content:
             parser = None
