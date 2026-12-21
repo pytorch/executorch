@@ -198,6 +198,49 @@ def cases(c):
 
 
 class TestTargets(unittest.TestCase):
+    def test_m4_full_verify_and_high_ring_dispatch(self) -> None:
+        """M4 BF16 multi-row full-attention chains match per-sequence row/start
+        boundaries and the M4 R=1 ring accepts starts above 262142."""
+        from executorch.backends.mlx.helion.registry import Dim, IntRange
+
+        def matches(window, rows, slots, start):
+            hits = 0
+            for v in m4_max_offgraph_bf16.TARGET.ops[0].variants:
+                call = dict(v.call)
+                if call["window"] != window:
+                    continue
+                r = call["q"].shape[2]
+                s = call["k"].shape[2]
+                st = call["start"]
+                r_lo, r_hi = (r.lo, r.hi) if isinstance(r, Dim) else (r, r)
+                s_lo, s_hi = (s.lo, s.hi) if isinstance(s, Dim) else (s, s)
+                st_lo, st_hi = (st.lo, st.hi) if isinstance(st, IntRange) else (st, st)
+                if (
+                    r_lo <= rows <= r_hi
+                    and s_lo <= slots <= s_hi
+                    and st_lo <= start <= st_hi
+                ):
+                    hits += 1
+            return hits
+
+        # R=9..24 full attention starts at 2040; R=8 stays on MLX sdpa_vector.
+        self.assertEqual(matches(0, 8, 8192, 4096), 0)
+        self.assertEqual(matches(0, 9, 8192, 2039), 0)
+        self.assertEqual(matches(0, 9, 8192, 2040), 1)
+        self.assertEqual(matches(0, 16, 32768, 16384), 1)
+        self.assertEqual(matches(0, 24, 32768, 262142), 1)
+        self.assertEqual(matches(0, 24, 32768, 262143), 0)
+        # R=25..64 full attention starts at 8192 (leaves 2K-4K on MLX).
+        self.assertEqual(matches(0, 25, 16384, 8191), 0)
+        self.assertEqual(matches(0, 25, 16384, 8192), 1)
+        self.assertEqual(matches(0, 32, 65536, 32000), 1)
+        self.assertEqual(matches(0, 64, 65536, 262142), 1)
+        # Lifted R=1 ring start cap above 262142 (2559-slot solo ring).
+        self.assertEqual(matches(m5_max_offgraph_bf16.WINDOW, 1, 2559, 262143), 1)
+        self.assertEqual(
+            matches(m5_max_offgraph_bf16.WINDOW, 1, 2559, (2**31 - 1) - 1), 1
+        )
+
     def test_ring_dispatch_contract(self) -> None:
         """Sliding-window ring chains match solo (2559), DFlash1 (2567), and
         DFlash2 (2575) rings at key boundaries, reject undersized rings, keep
