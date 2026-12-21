@@ -121,6 +121,21 @@ class WritePtnTest(unittest.TestCase):
         self.assertEqual(set(out), {"a", "b", "c"})
         self.assertTrue(torch.equal(out["b"], shared))
 
+    def test_forward_owns_the_bytes_it_shares_with_another_method(self):
+        shared = torch.tensor([1.0, 2.0, 3.0])
+        write_ptn(
+            self.path,
+            _PTG,
+            {"decode/w": shared, "forward/w": shared.clone(), "z/w": shared.clone()},
+        )
+
+        # forward/ claims first, though "decode/w" sorts before it.
+        self.assertEqual(
+            json.loads(_read_entry(self.path, ALIASES_ENTRY)),
+            {"decode/w": "forward/w", "z/w": "forward/w"},
+        )
+        self.assertEqual(set(_owners(self.path)), {"forward/w"})
+
     def test_mutable_key_does_not_dedup_with_identical_immutable_key(self):
         zeros = torch.zeros(4)
         write_ptn(

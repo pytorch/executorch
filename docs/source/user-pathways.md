@@ -156,6 +156,7 @@ You target microcontrollers, DSPs, or other resource-constrained hardware where 
 **Start here:**
 - {doc}`embedded-section` — Embedded platforms overview
 - {doc}`embedded-backends` — Available embedded backends
+- {doc}`cortex-m-deployment` — Deploy models on Arm Cortex-M with CMSIS or Zephyr
 - {doc}`portable-cpp-programming` — Portable C++ for constrained devices
 - {doc}`pico2_tutorial` — MNIST on Raspberry Pi Pico2
 :::

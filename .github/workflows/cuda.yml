@@ -662,6 +662,29 @@ jobs:
             echo "::error::a Helion lowering test skipped in the CUDA job, which means the CUDA backend, a visible GPU or a CUDA toolkit is missing"
             exit 1
           fi
+
+          # The NVFP4 plan renders SM120 source on CPU. Keep CuTe local to
+          # these tests so the A10G doesn't run native Blackwell kernel tests.
+          HELION_VERSION=$(python -c "import importlib.metadata as m; print(m.version('helion'))")
+          plan_env=$(mktemp -d)
+          python -m venv --system-site-packages "${plan_env}"
+          "${plan_env}/bin/python" -m pip install "helion[cute]==${HELION_VERSION}"
+          NVFP4_PLAN_TEST=backends/cuda/tests/helion_cute/test_nvfp4_kv_attention_source.py
+          set +e
+          "${plan_env}/bin/python" -m pytest \
+            examples/models/muse-glimmer/tests/test_cuda_helion_swap_plan.py \
+            "${NVFP4_PLAN_TEST}" -v -rs -o "addopts=" \
+            2>&1 | tee /tmp/helion_swap_plan_test.log
+          helion_swap_plan_status=${PIPESTATUS[0]}
+          set -e
+          if [ "${helion_swap_plan_status}" -ne 0 ]; then
+            echo "::error::a Helion attention swap-plan test failed"
+            exit "${helion_swap_plan_status}"
+          fi
+          if grep -qE "[0-9]+ skipped" /tmp/helion_swap_plan_test.log; then
+            echo "::error::a Helion attention swap-plan test skipped in the CUDA job. Check Helion, Triton and the CuTe DSL."
+            exit 1
+          fi
         fi
 
         # Build ExecuTorch with CUDA support
@@ -687,7 +710,7 @@ jobs:
         else
           # GGUF reference dequantization for the CUDA backend and model tests.
           pip install gguf
-          IGNORES=()
+          IGNORES=("--ignore=${NVFP4_PLAN_TEST}")
           for t in "${KERNEL_TESTS[@]}" "${QUANTIZED_GEMM_TESTS[@]}" backends/cuda/tests/test_device_placement.py backends/cuda/tests/test_lower_helion.py; do
             IGNORES+=("--ignore=${t}")
           done
@@ -736,7 +759,7 @@ jobs:
       script: |
         set -eux
         bash ./install_executorch.sh
-        conda install -y -c conda-forge 'libstdcxx-ng>=12'
+        conda install -y -c conda-forge 'libstdcxx-ng>=12' 'ffmpeg=8.0.*'
         export LD_LIBRARY_PATH=/opt/conda/lib:$LD_LIBRARY_PATH
 
         python -m unittest discover -s .ci/scripts/tests -p 'test_muse_glimmer_batching_ci.py' -v
@@ -749,6 +772,8 @@ jobs:
         cmake -S "${PWD}/examples/models/muse-glimmer" \
           -B "${BATCHING_BIN_DIR}" -DMUSE_GLIMMER_BUILD_BATCHING=ON \
           -DMUSE_GLIMMER_BUILD_BATCHING_TESTS=ON \
+          -DMUSE_GLIMMER_USE_FFMPEG=ON -DFFMPEG_INCLUDE_DIR=/opt/conda/include \
+          -DCMAKE_LIBRARY_PATH=/opt/conda/lib \
           -DMUSE_GLIMMER_BUILD_RUNTIME_KV_PROBE=ON
         bash .ci/scripts/build_muse_glimmer_batching_smoke.sh "${BATCHING_BIN_DIR}"
         cmake --build "${BATCHING_BIN_DIR}" \
@@ -766,7 +791,7 @@ jobs:
         # The batching export on a tiny model, the CLI's backend dispatch, the
         # NVFP4 MLP, loader and activation-dtype marking, and the tiny-model
         # CUDA pipeline (inference, chunked prefill, export).
-        pip install gguf
+        pip install gguf safetensors
         export ET_KV_COLUMNS_TINY_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/muse_glimmer_runtime_kv_columns.XXXXXX")"
         for kv_dtype in bf16 q4_gs32_zpf16 nvfp4; do
           python examples/models/muse-glimmer/tests/check_runtime_kv_columns.py \
@@ -786,8 +811,18 @@ jobs:
           examples/models/muse-glimmer/tests/test_checkpoint_context.py \
           examples/models/muse-glimmer/tests/test_nvfp4_mlp.py \
           examples/models/muse-glimmer/tests/test_nvfp4_loader.py \
+          examples/models/muse-glimmer/tests/test_dflash_modelopt_loader.py \
           examples/models/muse-glimmer/tests/test_nvfp4_attn_act_marking.py \
+          examples/models/muse-glimmer/tests/test_cuda_sequence_export_inputs.py \
+          examples/models/muse-glimmer/tests/test_convert_hf_checkpoint.py \
           examples/models/muse-glimmer/tests/test_cuda_pipeline.py
+
+        # The NVFP4 PTQ checks, and one real CUDA export of them: DFlash with
+        # vision over an NVFP4 target KV cache. The other CUDA exports would
+        # run past this job's timeout.
+        python -m pytest -v -o "addopts=" \
+          examples/models/muse-glimmer/tests/test_quantize_ptq.py \
+          -k "not test_cuda_export or (ExportDFlashTorchaoNVFP4Test and test_cuda_export_with_vision_nvfp4)"
 
         # The on-device sampler: eager, under torch.compile, and exported and
         # compiled with AOTInductor under the CUDA backend's compile options.

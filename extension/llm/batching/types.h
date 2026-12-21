@@ -254,6 +254,9 @@ ET_EXPERIMENTAL inline BatchInput to_batch_input(std::vector<Task>& tasks) {
 
 struct ET_EXPERIMENTAL BatchOutput {
   std::vector<std::optional<Output>> outputs;
+  // Set by an execute() that returns false having run nothing and moved no
+  // state, for lack of device memory. See Executor::execute.
+  bool refused = false;
 };
 
 } // namespace batching

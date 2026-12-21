@@ -35,6 +35,7 @@ struct MuseGlimmerBatchingRuntime {
 };
 std::unique_ptr<MuseGlimmerBatchingRuntime>
 create_muse_glimmer_batching_runtime(
-    std::optional<int> offgraph_initial_capacity = std::nullopt);
+    std::optional<int> offgraph_initial_capacity = std::nullopt,
+    bool reject_truncated_completion = false);
 
 } // namespace executorch::extension::llm

@@ -132,6 +132,9 @@ Any Vulkan-delegated .pte file will automatically run on the registered backend.
 
 ## Additional Resources
 
+See {doc}`/backends/arm-vgf/tutorials/vgf-vulkan-operator-placement` to place
+operators on the Vulkan and Arm&reg; VGF delegates in the same program.
+
 **→{doc}`/backends/vulkan/vulkan-partitioner`**
 
 **→{doc}`/backends/vulkan/vulkan-quantization`**
