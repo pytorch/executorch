@@ -10,6 +10,37 @@ oncall("executorch")
 
 fbcode_target(
     _kind = runtime.python_library,
+    name = "aot_arm_compiler_backend",
+    srcs = ["aot_arm_compiler_backend.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/arm:_factory",
+        "//executorch/backends/arm:arm_compile_spec",
+        "//executorch/backends/arm:ethosu",
+        "//executorch/backends/arm:vgf",
+        "//executorch/backends/arm/quantizer:lib",
+        "//executorch/backends/arm/tosa:compile_spec",
+        "//executorch/backends/arm/tosa:tosa",
+        "//executorch/backends/cortex_m:edge_compile_config",
+        "//executorch/backends/cortex_m:target_config",
+        "//executorch/backends/cortex_m/passes:cortex_passes",
+        "//executorch/backends/cortex_m/passes:replace_quant_nodes_pass",
+        "//executorch/backends/cortex_m/quantizer:quantizer",
+        "//executorch/devtools:lib",
+        "//executorch/devtools/backend_debug:delegation_info",
+        "//executorch/devtools/bundled_program:config",
+        "//executorch/devtools/bundled_program/serialize:lib",
+        "//executorch/examples/models:models",
+        "//executorch/exir:lib",
+        "//executorch/exir/passes:lib",
+        "//executorch/extension/export_util:export_util",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/tabulate:tabulate",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
     name = "generate_ethosu_linux_pmu_events",
     srcs = ["generate_ethosu_linux_pmu_events.py"],
 )
