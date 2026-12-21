@@ -16,11 +16,16 @@ from executorch.backends.qualcomm.utils.constants import (
     QCOM_QUANT_ATTRS,
 )
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import (
+    ExportedProgramPassBase,
+    ExportedProgramPassResult,
+    ExportPass,
+)
+from executorch.exir.program._program import _update_exported_program_graph_module
 from executorch.exir.sym_util import eval_shape
 
 
-class LayoutTransform(ExportPass):
+class LayoutTransform(ExportedProgramPassBase):
     """
     QNN delegate requires channel last layout format, this pass aims to
     help generate the correct transformation by inserting fewest amount of
@@ -158,11 +163,8 @@ class LayoutTransform(ExportPass):
             old_layout, new_layout = new_layout, old_layout
         return tuple(old_layout.find(x) for x in new_layout)
 
-    def __init__(
-        self, edge_program: torch.export.ExportedProgram, insert_permute=False
-    ):
-        super(LayoutTransform, self).__init__()
-        self.edge_program = edge_program
+    def __init__(self, insert_permute=False):
+        super().__init__()
         self.insert_permute = insert_permute
         self.transformed_tag = QCOM_AXIS_ORDER
 
@@ -206,7 +208,7 @@ class LayoutTransform(ExportPass):
                 return False
         return node.target in self.layout_agnostic_ops
 
-    def is_edge_condition(self, node):
+    def is_edge_condition(self, node, exported_program: torch.export.ExportedProgram):
         if not isinstance(node, torch.fx.Node):
             return True
 
@@ -223,7 +225,7 @@ class LayoutTransform(ExportPass):
                     and not isinstance(node.meta["val"], (tuple, list))
                     and len(node.meta["val"].shape) == 0
                 ),
-                is_parameter(node, self.edge_program),
+                is_parameter(node, exported_program),
             ]
         ):
             return True
@@ -304,7 +306,9 @@ class LayoutTransform(ExportPass):
             args=args,
         )
 
-    def traverse(self, node: torch.fx.Node, graph_module: torch.fx.GraphModule) -> None:
+    def traverse(
+        self, node: torch.fx.Node, exported_program: torch.export.ExportedProgram
+    ) -> None:
         for index, arg in enumerate(node.args):
             if (
                 node.target == exir_ops.edge.aten.convolution_backward.default
@@ -313,23 +317,28 @@ class LayoutTransform(ExportPass):
                 continue
             if isinstance(arg, list):
                 for arg_node in arg:
-                    self.annotate_layout(arg_node, graph_module, revert_layout=False)
+                    self.annotate_layout(
+                        arg_node, exported_program, revert_layout=False
+                    )
             else:
-                self.annotate_layout(arg, graph_module, revert_layout=False)
+                self.annotate_layout(arg, exported_program, revert_layout=False)
 
         node_users = set(node.users.keys())
         for user in node_users:
-            self.annotate_layout(user, graph_module, revert_layout=True)
+            self.annotate_layout(user, exported_program, revert_layout=True)
 
     def annotate_layout(
-        self, node: torch.fx.Node, graph_module: torch.fx.GraphModule, revert_layout
+        self,
+        node: torch.fx.Node,
+        exported_program: torch.export.ExportedProgram,
+        revert_layout,
     ) -> None:
-
-        if self.is_edge_condition(node):
+        graph_module = exported_program.graph_module
+        if self.is_edge_condition(node, exported_program):
             return
         elif self.is_layout_agnostic(node) or self.is_layout_sensitive(node):
             self.mark_as_transformed(node)
-            self.traverse(node, graph_module)
+            self.traverse(node, exported_program)
         else:
 
             def check_arg(arg):
@@ -361,7 +370,10 @@ class LayoutTransform(ExportPass):
                 return True
         return False
 
-    def call(self, graph_module: torch.fx.GraphModule):
+    def call(
+        self, exported_program: torch.export.ExportedProgram
+    ) -> ExportedProgramPassResult:
+        graph_module = exported_program.graph_module
         graph = graph_module.graph
         sensitive_nodes = [
             node
@@ -375,7 +387,7 @@ class LayoutTransform(ExportPass):
             for node in sensitive_nodes:
                 if not self.is_transformed_node(node):
                     self.mark_as_transformed(node)
-                    self.traverse(node, graph_module)
+                    self.traverse(node, exported_program)
             self.insert_permute, self.transformed_tag = True, QCOM_AXIS_ORDER
 
             for node in graph.nodes:
@@ -389,9 +401,11 @@ class LayoutTransform(ExportPass):
         for node in sensitive_nodes:
             if not self.is_transformed_node(node):
                 self.mark_as_transformed(node)
-                self.traverse(node, graph_module)
+                self.traverse(node, exported_program)
 
         graph_module.recompile()
         if not self.insert_permute:
-            graph_module = super().call(graph_module).graph_module
-        return PassResult(graph_module, True)
+            exported_program = _update_exported_program_graph_module(
+                exported_program, ExportPass()(graph_module).graph_module
+            )
+        return ExportedProgramPassResult(exported_program, True)

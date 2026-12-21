@@ -8,22 +8,17 @@ from executorch.backends.qualcomm.builders.node_visitor import dq_ops, q_ops
 from executorch.backends.qualcomm.builders.utils import is_parameter
 from executorch.backends.qualcomm.utils.constants import QCOM_BYPASS_NODE
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.exir.pass_base import ExportPass, PassResult
+from executorch.exir.pass_base import ExportedProgramPassBase, ExportedProgramPassResult
 from executorch.exir.passes import dead_code_elimination_pass
 
 
-class FoldQDQ(ExportPass):
+class FoldQDQ(ExportedProgramPassBase):
     """
     Erase QDQ pattern.
     """
 
-    def __init__(
-        self,
-        edge_program: torch.export.ExportedProgram,
-        force_fold=False,
-    ):
-        super(FoldQDQ, self).__init__()
-        self.edge_program = edge_program
+    def __init__(self, force_fold=False):
+        super().__init__()
         self.force_fold = force_fold
 
     def _annotate_bypass(self, node):
@@ -32,7 +27,8 @@ class FoldQDQ(ExportPass):
             if isinstance(arg, torch.fx.Node) and arg.op == "call_function":
                 self._annotate_bypass(arg)
 
-    def _fold_dq(self, graph_module: torch.fx.GraphModule) -> torch.fx.GraphModule:
+    def _fold_dq(self, exported_program: torch.export.ExportedProgram) -> None:
+        graph_module = exported_program.graph_module
         # remove dq
         for n in graph_module.graph.nodes:
             user_list = list(n.users.keys())
@@ -41,7 +37,7 @@ class FoldQDQ(ExportPass):
 
             # skip parameters & buffers & get_attr
             if not self.force_fold and (
-                is_parameter(n.args[0], self.edge_program) or n.args[0].op == "get_attr"
+                is_parameter(n.args[0], exported_program) or n.args[0].op == "get_attr"
             ):
                 self._annotate_bypass(n)
             else:
@@ -49,7 +45,7 @@ class FoldQDQ(ExportPass):
                     user_n.replace_input_with(n, n.args[0])
                 graph_module.graph.erase_node(n)
 
-    def _fold_q(self, graph_module: torch.fx.GraphModule) -> torch.fx.GraphModule:
+    def _fold_q(self, graph_module: torch.fx.GraphModule) -> None:
         # remove q
         for n in graph_module.graph.nodes:
             if n.target not in q_ops:
@@ -78,8 +74,10 @@ class FoldQDQ(ExportPass):
             for n in to_be_removed:
                 graph_module.graph.erase_node(n)
 
-    def call(self, graph_module: torch.fx.GraphModule):
-        self._fold_dq(graph_module)
-        self._fold_q(graph_module)
-        dead_code_elimination_pass(graph_module)
-        return PassResult(graph_module, True)
+    def call(
+        self, exported_program: torch.export.ExportedProgram
+    ) -> ExportedProgramPassResult:
+        self._fold_dq(exported_program)
+        self._fold_q(exported_program.graph_module)
+        dead_code_elimination_pass(exported_program.graph_module)
+        return ExportedProgramPassResult(exported_program, True)

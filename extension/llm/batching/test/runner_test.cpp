@@ -6,6 +6,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
+// Tests the experimental batching API (facebook-hte-Deprecated).
+// @lint-ignore-every CLANGTIDY facebook-hte-Deprecated
+// @lint-ignore-every CLANGTIDY clang-diagnostic-deprecated-declarations
+
 #include <executorch/extension/llm/batching/decode_first_scheduler.h>
 #include <executorch/extension/llm/batching/runner.h>
 #include <executorch/extension/llm/batching/test/fake_executor.h>
@@ -42,6 +46,7 @@ using executorch::extension::llm::batching::FinishReason;
 using executorch::extension::llm::batching::GenConfig;
 using executorch::extension::llm::batching::GenerationHandle;
 using executorch::extension::llm::batching::GenerationUpdate;
+using executorch::extension::llm::batching::IdleMaintenanceResult;
 using executorch::extension::llm::batching::InitializationState;
 using executorch::extension::llm::batching::Position;
 using executorch::extension::llm::batching::PreparedInput;
@@ -92,6 +97,7 @@ class Updates {
       if (update.finish_reason) {
         finish_ = *update.finish_reason;
         error_message_ = update.error_message;
+        resource_exhausted_ = update.resource_exhausted;
         terminal_calls_++;
       }
     }
@@ -123,12 +129,18 @@ class Updates {
     return terminal_calls_;
   }
 
+  bool resource_exhausted() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return resource_exhausted_;
+  }
+
  private:
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::vector<Token> tokens_;
   std::optional<FinishReason> finish_;
   std::string error_message_;
+  bool resource_exhausted_ = false;
   int terminal_calls_ = 0;
 };
 
@@ -378,6 +390,220 @@ TEST(GenerationHandleTest, DefaultHandleIsInvalid) {
   handle.cancel();
   handle.wait();
 }
+
+TEST(RunnerMaintenanceTest, IdleHookRunsBetweenBatchesOnTheEngineThread) {
+  class IdleExecutor : public FakeExecutor {
+   public:
+    IdleMaintenanceResult on_idle() override {
+      EXPECT_FALSE(in_execute());
+      EXPECT_NE(std::this_thread::get_id(), caller);
+      ++idle_calls;
+      return IdleMaintenanceResult::Ok;
+    }
+    bool execute(
+        const executorch::extension::llm::batching::BatchInput& batch,
+        executorch::extension::llm::batching::BatchOutput& output) override {
+      if (++execute_calls == 1) {
+        idle_before_first = idle_calls.load();
+      } else if (execute_calls == 2) {
+        EXPECT_EQ(idle_calls.load(), idle_before_first);
+      }
+      return FakeExecutor::execute(batch, output);
+    }
+    const std::thread::id caller = std::this_thread::get_id();
+    std::atomic<int> idle_calls{0};
+    int execute_calls = 0;
+    int idle_before_first = 0;
+  } executor;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+  executor.hold();
+  auto updates = std::make_shared<Updates>();
+  auto handle = generate(session, tokens(1), config(2), updates);
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (!executor.in_execute() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  EXPECT_TRUE(executor.in_execute());
+  const int idle_calls = executor.idle_calls.load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  EXPECT_EQ(executor.idle_calls.load(), idle_calls);
+  executor.release();
+  ASSERT_TRUE(updates->wait());
+  handle.wait();
+  EXPECT_EQ(executor.execute_calls, 2);
+  while (executor.idle_calls.load() == idle_calls &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  EXPECT_GT(executor.idle_calls.load(), idle_calls);
+}
+
+TEST(RunnerMaintenanceTest, QueuedOpenRunsBeforeIdleMaintenance) {
+  class IdleExecutor : public FakeExecutor {
+   public:
+    IdleMaintenanceResult on_idle() override {
+      if (expect_open.load() && open_count() < 3) {
+        ++before_open;
+      }
+      ++idle_calls;
+      return IdleMaintenanceResult::Ok;
+    }
+    std::atomic<bool> expect_open{false};
+    std::atomic<int> before_open{0};
+    std::atomic<int> idle_calls{0};
+  } executor;
+  std::promise<std::future<std::optional<Session>>> pending;
+  auto callback_future = pending.get_future();
+  Fixture fixture(executor);
+  Session first = open(fixture.runner);
+  Session cancelled = open(fixture.runner);
+  executor.hold();
+  auto updates = std::make_shared<Updates>();
+  auto running = generate(first, tokens(1), config(1), updates);
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (!executor.in_execute() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  if (!executor.in_execute()) {
+    executor.release();
+    FAIL() << "execute gate was not reached";
+  }
+  // Queue a generation while the engine is busy, then cancel it before its
+  // StartCommand is handled. Its terminal callback enqueues an open from the
+  // engine thread while process_pending_commands_ is draining its old inbox.
+  auto handle = cancelled.generate_async(
+      tokens(1), config(1), [&](const GenerationUpdate& update) {
+        if (update.finish_reason == FinishReason::Cancelled) {
+          executor.expect_open = true;
+          pending.set_value(fixture.runner.open_session_async());
+        }
+      });
+  handle.cancel();
+  executor.release();
+  ASSERT_EQ(callback_future.wait_for(kTimeout), std::future_status::ready);
+  auto future = callback_future.get();
+  ASSERT_EQ(future.wait_for(kTimeout), std::future_status::ready);
+  auto session = future.get();
+  ASSERT_TRUE(session.has_value());
+  running.wait();
+  handle.wait();
+  EXPECT_EQ(executor.before_open.load(), 0);
+}
+
+TEST(RunnerMaintenanceTest, RecordsIsolatedFailureAndStillPolls) {
+  class IdleExecutor : public FakeExecutor {
+   public:
+    IdleMaintenanceResult on_idle() override {
+      if (++calls == 1) {
+        return IdleMaintenanceResult::FailedKeepPolling;
+      }
+      later_poll.set_value();
+      return IdleMaintenanceResult::Failed;
+    }
+    int calls = 0;
+    std::promise<void> later_poll;
+  } executor;
+  auto later = executor.later_poll.get_future();
+  Fixture fixture(executor);
+  ASSERT_EQ(later.wait_for(kTimeout), std::future_status::ready);
+  fixture.runner.shutdown();
+  EXPECT_EQ(executor.calls, 2);
+  EXPECT_EQ(fixture.runner.metrics().idle_maintenance_failures, 2u);
+}
+
+TEST(RunnerMaintenanceTest, FailedIdleHookWaitsForAnotherBatchBeforeRetrying) {
+  executorch::runtime::runtime_init();
+  class IdleExecutor : public FakeExecutor {
+   public:
+    IdleMaintenanceResult on_idle() override {
+      ++idle_calls;
+      return IdleMaintenanceResult::Failed;
+    }
+    std::atomic<int> idle_calls{0};
+  } executor;
+  Fixture fixture(executor);
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (executor.idle_calls.load() == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(executor.idle_calls.load(), 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(executor.idle_calls.load(), 1);
+
+  Session session = open(fixture.runner);
+  auto updates = std::make_shared<Updates>();
+  auto handle = generate(session, tokens(1), config(1), updates);
+  ASSERT_TRUE(updates->wait());
+  handle.wait();
+  EXPECT_EQ(handle.finish_reason(), FinishReason::NewTokenLimit);
+  while (executor.idle_calls.load() < 2 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  EXPECT_EQ(executor.idle_calls.load(), 2);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(executor.idle_calls.load(), 2);
+  fixture.runner.shutdown();
+  EXPECT_EQ(fixture.runner.metrics().idle_maintenance_failures, 2u);
+}
+
+TEST(
+    RunnerMaintenanceTest,
+    OwnerClosureRearmsFailedMaintenanceWithoutAForward) {
+  class IdleExecutor : public FakeExecutor {
+   public:
+    IdleMaintenanceResult on_idle() override {
+      ++idle_calls;
+      return IdleMaintenanceResult::Failed;
+    }
+    std::atomic<int> idle_calls{0};
+  } executor;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (executor.idle_calls.load() == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(executor.idle_calls.load(), 1);
+  session = Session{};
+  while (executor.idle_calls.load() < 2 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  EXPECT_EQ(executor.idle_calls.load(), 2);
+  fixture.runner.shutdown();
+  EXPECT_EQ(fixture.runner.metrics().idle_maintenance_failures, 2u);
+}
+
+#if ET_HAS_EXCEPTIONS
+TEST(RunnerMaintenanceTest, ThrowingIdleHookIsReportedAndSuspended) {
+  executorch::runtime::runtime_init();
+  class IdleExecutor : public FakeExecutor {
+   public:
+    IdleMaintenanceResult on_idle() override {
+      ++idle_calls;
+      throw std::runtime_error("idle maintenance failed");
+    }
+    std::atomic<int> idle_calls{0};
+  } executor;
+  Fixture fixture(executor);
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (executor.idle_calls.load() == 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(executor.idle_calls.load(), 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  EXPECT_EQ(executor.idle_calls.load(), 1);
+  fixture.runner.shutdown();
+  EXPECT_EQ(fixture.runner.metrics().idle_maintenance_failures, 1u);
+}
+#endif
 
 TEST(GenerationHandleTest, MoveTransfersValidity) {
   FakeExecutor executor;
@@ -1928,6 +2154,56 @@ TEST(FailureTest, MalformedOutputRetiresTheSession) {
       << "a poisoned session must not accept further generations";
 }
 
+// A refused batch ran nothing, so its generation fails as out of memory while
+// the session keeps its state and takes the next generation from the same
+// position. A batch that failed after running poisons it instead.
+TEST(FailureTest, RefusedBatchFailsWithoutPoisoningTheSession) {
+  FakeExecutor executor;
+  executor.refuse_batches = 1;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+
+  auto refused = std::make_shared<Updates>();
+  GenerationHandle handle = generate(session, tokens(2), config(2), refused);
+  ASSERT_TRUE(refused->wait());
+  handle.wait();
+  EXPECT_EQ(refused->finish(), FinishReason::Failed);
+  EXPECT_TRUE(refused->resource_exhausted());
+  EXPECT_EQ(
+      handle.error_message(), "not enough device memory to run this step");
+  EXPECT_EQ(session.position(), 0);
+
+  auto retried = std::make_shared<Updates>();
+  generate(session, tokens(2), config(2), retried);
+  ASSERT_TRUE(retried->wait());
+  EXPECT_EQ(retried->finish(), FinishReason::NewTokenLimit);
+  EXPECT_FALSE(retried->resource_exhausted());
+  EXPECT_EQ(retried->tokens().size(), 2u);
+  const auto seen = executor.seen();
+  ASSERT_GE(seen.size(), 2u);
+  EXPECT_EQ(seen[0].effective_position(), 0);
+  EXPECT_EQ(seen[1].effective_position(), 0);
+}
+
+TEST(FailureTest, FailedBatchIsNotReportedAsOutOfMemory) {
+  FakeExecutor executor;
+  executor.fail_batches_from = 0;
+  Fixture fixture(executor);
+  Session session = open(fixture.runner);
+
+  auto failed = std::make_shared<Updates>();
+  generate(session, tokens(2), config(2), failed);
+  ASSERT_TRUE(failed->wait());
+  EXPECT_EQ(failed->finish(), FinishReason::Failed);
+  EXPECT_FALSE(failed->resource_exhausted());
+
+  auto next = std::make_shared<Updates>();
+  generate(session, tokens(1), config(1), next);
+  ASSERT_TRUE(next->wait());
+  EXPECT_EQ(next->finish(), FinishReason::Failed)
+      << "a batch that failed after running still poisons its sessions";
+}
+
 // Stopping is the runner's decision alone. The executor has no way to end a
 // generation, so all that happens is the runner schedules nothing further.
 TEST(DeltaTest, StopTokenSchedulesNothingFurther) {
@@ -2123,6 +2399,57 @@ TEST(SpeculativeTest, AcceptedRunUsesExecutorPosition) {
   EXPECT_EQ(seen[0].effective_position(), 0);
   EXPECT_EQ(seen[1].effective_position(), 2);
   EXPECT_EQ(seen[2].effective_position(), 5);
+}
+
+// An executor may leave one session's output out of a step, for example when
+// its logits cannot be sampled. Only that session fails; the others in the
+// step keep generating.
+TEST(FailureTest, MissingOutputFailsOnlyItsSession) {
+  class DroppingExecutor : public FakeExecutor {
+   public:
+    bool execute(
+        const executorch::extension::llm::batching::BatchInput& batch,
+        executorch::extension::llm::batching::BatchOutput& out) override {
+      if (!FakeExecutor::execute(batch, out)) {
+        return false;
+      }
+      for (std::size_t i = 0; i < batch.inputs.size(); ++i) {
+        if (batch.inputs.size() > 1 && batch.inputs[i].sid == dropped &&
+            batch.inputs[i].produce_output) {
+          out.outputs[i].reset();
+          dropped_in_shared_step = true;
+        }
+      }
+      return true;
+    }
+
+    std::atomic<SessionId> dropped{0};
+    std::atomic<bool> dropped_in_shared_step{false};
+  } executor;
+  Fixture fixture(executor);
+  Session failing = open(fixture.runner);
+  executor.dropped = last_opened(executor);
+  Session healthy = open(fixture.runner);
+
+  executor.hold();
+  auto failing_updates = std::make_shared<Updates>();
+  GenerationHandle failing_handle =
+      generate(failing, tokens(2), config(8), failing_updates);
+  auto healthy_updates = std::make_shared<Updates>();
+  GenerationHandle healthy_handle =
+      generate(healthy, tokens(2), config(2), healthy_updates);
+  executor.release();
+
+  ASSERT_TRUE(failing_updates->wait());
+  ASSERT_TRUE(healthy_updates->wait());
+  failing_handle.wait();
+  healthy_handle.wait();
+  EXPECT_TRUE(executor.dropped_in_shared_step.load());
+  EXPECT_EQ(failing_updates->finish(), FinishReason::Failed);
+  EXPECT_EQ(
+      failing_handle.error_message(), "executor returned an invalid output");
+  EXPECT_EQ(healthy_updates->finish(), FinishReason::NewTokenLimit);
+  EXPECT_EQ(healthy_updates->tokens().size(), 2u);
 }
 
 TEST(FailureTest, SchedulerRejectionEndsTheGeneration) {

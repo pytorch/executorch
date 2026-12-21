@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -258,6 +259,153 @@ TEST(AnnotationsTest, RefusesAQuantizedWeightWithMutableDependencies) {
     EXPECT_THROW(
         annotations.resolve(method, "token_embd.weight"), std::runtime_error);
   }
+}
+
+std::string with_version(std::string_view version) {
+  return R"({"llm": {"version": ")" + std::string(version) +
+      R"(", "methods": {"forward": {"blk.0.inp": "hidden"}}}})";
+}
+
+TEST(AnnotationsTest, ParsesVersions) {
+  EXPECT_EQ(parse_annotations_version("0.1"), (AnnotationsVersion{0, 1}));
+  EXPECT_EQ(parse_annotations_version("10.20"), (AnnotationsVersion{10, 20}));
+  EXPECT_EQ(
+      parse_annotations_version("4294967295.0"),
+      (AnnotationsVersion{4294967295u, 0}));
+}
+
+// A reader reads its major at any minor up to its own, names included.
+TEST(AnnotationsTest, ReadsAnOlderMinorOfItsMajor) {
+  const Package package = make_package(with_version("0.1"));
+  const Annotations annotations(package, "llm", "0.3");
+
+  EXPECT_EQ(annotations.resolve(make_method(), "blk.0.inp").value_id, 2);
+}
+
+// A newer minor may name what this reader does not know, and another major
+// may mean anything, older majors included. The refusal names the versions
+// the reader reads.
+TEST(AnnotationsTest, RefusesANewerMinorOrAnotherMajor) {
+  const std::vector<std::pair<std::string_view, std::string_view>> cases = {
+      {"0.2", "0.1"}, {"1.0", "0.1"}, {"0.1", "1.1"}, {"1.9", "2.9"}};
+  for (const auto& [declared, supported] : cases) {
+    const Package package = make_package(with_version(declared));
+    const std::string range = "reads " +
+        std::string(supported.substr(0, supported.find('.'))) + ".0 to " +
+        std::string(supported);
+    try {
+      Annotations(package, "llm", supported);
+      ADD_FAILURE() << declared << " was read by " << supported;
+    } catch (const UnsupportedVersionError& error) {
+      EXPECT_NE(std::string(error.what()).find(range), std::string::npos)
+          << error.what();
+    }
+  }
+}
+
+// A version that is not MAJOR.MINOR is malformed, not unsupported.
+TEST(AnnotationsTest, RefusesAMalformedVersion) {
+  const std::vector<std::string_view> versions = {
+      "0.1.0",
+      "00.1",
+      "0.01",
+      "1",
+      ".1",
+      "0.",
+      "",
+      "+0.1",
+      "-0.1",
+      " 0.1",
+      "0.1 ",
+      "0x1.0",
+      "0.1a",
+      "0,1",
+      "4294967296.0",
+      "0.4294967296"};
+  for (const std::string_view version : versions) {
+    EXPECT_THROW(parse_annotations_version(version), std::runtime_error)
+        << version;
+    const Package package = make_package(with_version(version));
+    try {
+      Annotations(package, "llm", "9.9");
+      ADD_FAILURE() << version << " was read";
+    } catch (const UnsupportedVersionError&) {
+      ADD_FAILURE() << version << " was reported as unsupported";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(
+          std::string(error.what()).find("is not MAJOR.MINOR"),
+          std::string::npos)
+          << error.what();
+    }
+  }
+  for (const std::string_view document :
+       {R"({"llm": {"version": 0.1, "methods": {}}})",
+        R"({"llm": {"version": null, "methods": {}}})"}) {
+    EXPECT_THROW(read_llm(make_package(document)), std::runtime_error)
+        << document;
+  }
+  EXPECT_THROW(
+      Annotations(make_package(with_version("0.1")), "llm", "0.1.0"),
+      std::invalid_argument);
+}
+
+// The fields there since x.0 are read at every minor.
+TEST(AnnotationsTest, ReadsTheFieldsOfAnOlderMinor) {
+  const Package package = make_package(
+      R"({"llm": {"version": "0.0", "methods": {"forward": {}},
+                  "ties": {"output.weight": "token_embd.weight"}}})");
+  const Annotations annotations = read_llm(package);
+
+  EXPECT_TRUE(annotations.has_method("forward"));
+  EXPECT_EQ(annotations.tied_to("output.weight"), "token_embd.weight");
+}
+
+// A field this reader does not know is refused as unknown at every minor it
+// reads, its own included, whatever minor its caller reads names at.
+TEST(AnnotationsTest, RefusesAnUnknownFieldAtEveryMinor) {
+  const Package package = make_package(
+      R"({"llm": {"version": "0.1", "methods": {}, "rows": "all"}})");
+  for (const std::string_view supported : {"0.1", "0.2"}) {
+    try {
+      Annotations(package, "llm", supported);
+      ADD_FAILURE() << "read by " << supported;
+    } catch (const UnsupportedVersionError& error) {
+      ADD_FAILURE() << supported << " reported a version: " << error.what();
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(
+          std::string(error.what()).find("unknown field 'rows'"),
+          std::string::npos)
+          << error.what();
+    }
+  }
+}
+
+// An entry declares its method, even one naming nothing.
+TEST(AnnotationsTest, DeclaresTheMethodsItHasEntriesFor) {
+  const Package package = make_package(
+      R"({"llm": {"version": "0.1", "methods": {
+            "forward": {"blk.0.inp": "hidden"}, "text_decoder": {}}}})");
+  const Annotations annotations = read_llm(package);
+
+  EXPECT_TRUE(annotations.has_method("forward"));
+  EXPECT_TRUE(annotations.has_method("text_decoder"));
+  EXPECT_FALSE(annotations.has_method("token_embedding"));
+  EXPECT_FALSE(annotations.has_method(""));
+}
+
+// Each namespace has its own version and methods.
+TEST(AnnotationsTest, ReadsTheVisionNamespace) {
+  const Package package = make_package(
+      R"({"llm": {"version": "0.1", "methods": {"forward": {}}},
+          "vision": {"version": "0.1", "methods": {"vision_encoder": {}}}})");
+  const Annotations vision(package, "vision", kVisionAnnotationsVersion);
+
+  EXPECT_TRUE(vision.has_method("vision_encoder"));
+  EXPECT_FALSE(vision.has_method("forward"));
+  EXPECT_FALSE(read_llm(package).has_method("vision_encoder"));
+  EXPECT_THROW(
+      Annotations(make_package(with_version("0.1")), "vision", "0.1"),
+      std::runtime_error);
 }
 // cppcheck-suppress-end syntaxError
 

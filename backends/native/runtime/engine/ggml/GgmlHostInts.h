@@ -59,7 +59,8 @@ class HostIntEvaluator {
   const HostInts* tensor(ValueId id);
   // A bound on the magnitude of every integer `id` is computed from: its
   // peak where the host computes it, else from the arguments of an arange or
-  // full, or the bounds of the operands of an add, sub, cast, view or repeat.
+  // full, or the bounds of the operands of an add, sub, cast, view, repeat or
+  // gather.
   // nullopt outside that op set.
   std::optional<int64_t> peak_bound(ValueId id);
   // peak_bound without the values of graph inputs: from constants, integer

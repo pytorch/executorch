@@ -374,6 +374,15 @@ class AddTensorPattern(QuantizationPattern):
         )
 
 
+class AddTensorInPlacePattern(AddTensorPattern):
+    """
+    Quantization pattern for the inplace version of Add Tensor (torch.Tensor.add_).
+    """
+
+    def partition_types(self) -> list[OpOverload]:
+        return [torch.ops.aten.add_.Tensor]
+
+
 class AmaxPattern(SharedSpecPattern):
     """
     Quantizer for Amax operator.
@@ -453,6 +462,15 @@ class SubTensorPattern(QuantizationPattern):
             biases=[],
             output=[(node,)],
         )
+
+
+class SubTensorInPlacePattern(SubTensorPattern):
+    """
+    Quantization pattern for the inplace version of Sub Tensor (torch.Tensor.sub_).
+    """
+
+    def partition_types(self) -> list[OpOverload]:
+        return [torch.ops.aten.sub_.Tensor]
 
 
 class AvgPool1DPattern(SharedSpecPattern):
@@ -1026,6 +1044,15 @@ class MulTensorPattern(QuantizationPattern):
                 (node,),
             ],
         )
+
+
+class MulTensorInPlacePattern(MulTensorPattern):
+    """
+    Quantization pattern for the inplace version of Mul Tensor (torch.Tensor.mul_).
+    """
+
+    def partition_types(self) -> list[OpOverload]:
+        return [torch.ops.aten.mul_.Tensor]
 
 
 class NegPattern(SharedSpecPattern):
