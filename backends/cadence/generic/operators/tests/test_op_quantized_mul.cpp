@@ -51,6 +51,18 @@ TEST_F(GenericQuantizedMulTest, PerTensorSaturatesWithZeroPoints) {
   EXPECT_TENSOR_EQ(out, tf.make({1, 3}, {127, -128, 2}));
 }
 
+// A 16-bit mul by a scalar tensor, as in a validity mask.
+TEST_F(GenericQuantizedMulTest, PerTensorInt16ByScalar) {
+  TensorFactory<ScalarType::Short> tf;
+  const Tensor x = tf.make({2, 3}, {1000, -2000, 300, 0, 7, -1});
+  const Tensor y = tf.make({}, {4});
+  Tensor out = tf.zeros({2, 3});
+
+  quantized_mul_per_tensor_out(context_, x, 0.5, 0, y, 0.5, 0, 0.25, 0, out);
+
+  EXPECT_TENSOR_EQ(out, tf.make({2, 3}, {4000, -8000, 1200, 0, 28, -4}));
+}
+
 } // namespace
 } // namespace native
 } // namespace generic

@@ -8,7 +8,7 @@ import operator
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node
 from executorch.backends.arm._passes.fold_qdq_with_annotated_qparams_pass import (
     get_input_qparams,
@@ -171,10 +171,10 @@ def _permute_to_nhwc(
     return nhwc_tensor
 
 
-class RewriteGridSamplerToTosaCustomPass(ArmPass):
+class RewriteGridSamplerToTosaCustomPass(ArmOpTargetedPass):
     """Rewrite ``aten.grid_sampler_2d`` nodes to ``tosa.CUSTOM``."""
 
-    targeted_ops = (exir_ops.edge.aten.grid_sampler_2d.default,)
+    target_ops = (exir_ops.edge.aten.grid_sampler_2d.default,)
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def __init__(

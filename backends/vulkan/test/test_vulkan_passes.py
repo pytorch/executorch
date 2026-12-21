@@ -1,3 +1,4 @@
+import operator
 import unittest
 from itertools import product
 from operator import getitem
@@ -63,6 +64,36 @@ class SingleLinearModule(torch.nn.Module):
     def get_sample_inputs(self):
         sample_inputs = (torch.rand(size=(32, self.K), dtype=torch.float32),)
         return sample_inputs
+
+
+class DynamicQparamsLinearModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("weights", torch.full((8, 16), 0x99, dtype=torch.uint8))
+        self.register_buffer("sums", torch.full((1, 8), 32, dtype=torch.int32))
+        self.register_buffer("scales", torch.ones((1, 8)))
+
+    def forward(self, x):
+        scales, zeros = torch.ops.torchao.choose_qparams_affine.default(
+            x,
+            "ASYMMETRIC",
+            [1, 32],
+            torch.int8,
+            -128,
+            127,
+            1e-5,
+            torch.float32,
+            torch.int8,
+        )
+        return torch.ops.et_vk.linear_dq8ca_q4gsw.default(
+            x,
+            scales,
+            zeros,
+            self.weights,
+            self.sums,
+            self.scales,
+            32,
+        )
 
 
 ###########
@@ -1616,6 +1647,227 @@ class TestVulkanPasses(unittest.TestCase):
         )
         self.assertEqual(out.shape, expected.shape)
         self.assertTrue(torch.allclose(out, expected, atol=1e-4, rtol=1e-4))
+
+    def test_choose_qparams_linear_consumer_gate(self):
+        from executorch.backends.vulkan.patterns.quantized_linear import (
+            mark_choose_qparams_for_linear,
+        )
+
+        for alternate_use in (
+            "none",
+            "scale_output",
+            "zero_output",
+            "quantize",
+            "other_input",
+            "wrong_slot",
+            "tuple_output",
+        ):
+            with self.subTest(alternate_use=alternate_use):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                other = graph.placeholder("other")
+                weights = graph.placeholder("weights")
+                sums = graph.placeholder("sums")
+                weight_scales = graph.placeholder("weight_scales")
+                choose = graph.call_function(
+                    exir_ops.edge.torchao.choose_qparams_affine.default,
+                    (x, "ASYMMETRIC", [1, 32], torch.int8),
+                )
+                scales = graph.call_function(operator.getitem, (choose, 0))
+                zeros = graph.call_function(operator.getitem, (choose, 1))
+                linear = graph.call_function(
+                    exir_ops.edge.et_vk.linear_dq8ca_q4gsw.default,
+                    (x, scales, zeros, weights, sums, weight_scales, 32, None),
+                )
+                outputs = [linear]
+                if alternate_use == "scale_output":
+                    outputs.append(scales)
+                elif alternate_use == "zero_output":
+                    outputs.append(zeros)
+                elif alternate_use == "quantize":
+                    outputs.append(
+                        graph.call_function(
+                            exir_ops.edge.torchao.quantize_affine.default,
+                            (x, [1, 32], scales, zeros, torch.int8, -128, 127),
+                        )
+                    )
+                elif alternate_use == "other_input":
+                    outputs.append(
+                        graph.call_function(
+                            exir_ops.edge.et_vk.linear_dq8ca_q4gsw.default,
+                            (
+                                other,
+                                scales,
+                                zeros,
+                                weights,
+                                sums,
+                                weight_scales,
+                                32,
+                                None,
+                            ),
+                        )
+                    )
+                elif alternate_use == "wrong_slot":
+                    outputs.append(
+                        graph.call_function(
+                            exir_ops.edge.et_vk.linear_dq8ca_q4gsw.default,
+                            (x, zeros, scales, weights, sums, weight_scales, 32, None),
+                        )
+                    )
+                elif alternate_use == "tuple_output":
+                    outputs.append(choose)
+                graph.output(tuple(outputs))
+                gm = torch.fx.GraphModule({}, graph)
+                self.assertEqual(
+                    mark_choose_qparams_for_linear(gm), int(alternate_use == "none")
+                )
+                self.assertEqual(
+                    choose.target,
+                    (
+                        exir_ops.edge.et_vk.choose_qparams_affine_for_linear.default
+                        if alternate_use == "none"
+                        else exir_ops.edge.torchao.choose_qparams_affine.default
+                    ),
+                )
+
+    def test_choose_qparams_linear_shared_consumers(self):
+        from executorch.backends.vulkan.patterns.quantized_linear import (
+            mark_choose_qparams_for_linear,
+        )
+
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        weights = graph.placeholder("weights")
+        sums = graph.placeholder("sums")
+        weight_scales = graph.placeholder("weight_scales")
+        choose = graph.call_function(
+            exir_ops.edge.torchao.choose_qparams_affine.default,
+            (x, "ASYMMETRIC", [1, 32], torch.int8),
+        )
+        scales = graph.call_function(operator.getitem, (choose, 0))
+        zeros = graph.call_function(operator.getitem, (choose, 1))
+        outputs = tuple(
+            graph.call_function(
+                exir_ops.edge.et_vk.linear_dq8ca_q4gsw.default,
+                (x, scales, zeros, weights, sums, weight_scales, 32, None),
+            )
+            for _ in range(2)
+        )
+        graph.output(outputs)
+        gm = torch.fx.GraphModule({}, graph)
+        self.assertEqual(mark_choose_qparams_for_linear(gm), 1)
+        self.assertEqual(mark_choose_qparams_for_linear(gm), 0)
+        graph.lint()
+
+    def test_choose_qparams_linear_pass_dynamic_export(self):
+        model = DynamicQparamsLinearModule()
+        program = torch.export.export(
+            model,
+            (torch.randn(4, 32),),
+            dynamic_shapes=({0: torch.export.Dim("rows", min=1, max=8)},),
+        )
+        ep = to_edge(
+            program, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).exported_program()
+        fuse_pass = FusePatternsPass(skip_decode_activation_qparams=True)
+        fuse_pass._exported_program = ep
+        result = fuse_pass.call(ep.graph_module)
+        self.assertTrue(result.modified)
+        self.assertEqual(
+            op_node_count(
+                result.graph_module, "choose_qparams_affine_for_linear.default"
+            ),
+            1,
+        )
+        self.assertEqual(
+            op_node_count(result.graph_module, "choose_qparams_affine.default"), 0
+        )
+        for rows in (8, 1, 4, 1, 8):
+            x = torch.randn(rows, 32)
+            torch.testing.assert_close(ep.module()(x), model(x))
+
+    def test_choose_qparams_linear_default_pass_preserves_operator(self):
+        program = torch.export.export(
+            DynamicQparamsLinearModule(), (torch.randn(1, 32),)
+        )
+        ep = to_edge(
+            program, compile_config=EdgeCompileConfig(_check_ir_validity=False)
+        ).exported_program()
+        fuse_pass = FusePatternsPass()
+        fuse_pass._exported_program = ep
+        result = fuse_pass.call(ep.graph_module)
+        self.assertFalse(result.modified)
+        self.assertEqual(
+            op_node_count(result.graph_module, "choose_qparams_affine.default"), 1
+        )
+        self.assertEqual(
+            op_node_count(
+                result.graph_module, "choose_qparams_affine_for_linear.default"
+            ),
+            0,
+        )
+
+    def test_choose_qparams_linear_preprocess_requires_opt_in(self):
+        from executorch.backends.vulkan.vulkan_preprocess import VulkanBackend
+        from executorch.exir.backend.backend_details import CompileSpec
+
+        for rows, enabled in product((1, 4), (None, False, True)):
+            with self.subTest(rows=rows, enabled=enabled):
+                program = torch.export.export(
+                    DynamicQparamsLinearModule(), (torch.randn(rows, 32),)
+                )
+                ep = to_edge(
+                    program,
+                    compile_config=EdgeCompileConfig(_check_ir_validity=False),
+                ).exported_program()
+                compile_specs = (
+                    []
+                    if enabled is None
+                    else [
+                        CompileSpec(
+                            "skip_decode_activation_qparams",
+                            int(enabled).to_bytes(1, byteorder="little"),
+                        )
+                    ]
+                )
+                result = VulkanBackend.preprocess(ep, compile_specs)
+                vk_graph = flatbuffer_to_vk_graph(
+                    extract_vk_flatbuffer(result.processed_bytes)
+                )
+                operator_names = [call.name for call in vk_graph.chain]
+                expected_choose = (
+                    "et_vk.choose_qparams_affine_for_linear.default"
+                    if enabled
+                    else "torchao.choose_qparams_affine.default"
+                )
+                self.assertIn(expected_choose, operator_names)
+                self.assertEqual(
+                    "et_vk.choose_qparams_affine_for_linear.default" in operator_names,
+                    bool(enabled),
+                )
+                self.assertIn("et_vk.linear_dq8ca_q4gsw.default", operator_names)
+
+    def test_choose_qparams_linear_reference_dynamic_rows(self):
+        for rows in (8, 1, 4, 1, 8):
+            with self.subTest(rows=rows):
+                x = torch.arange(rows * 32, dtype=torch.float32).reshape(rows, 32) / 16
+                args = (
+                    x,
+                    "ASYMMETRIC",
+                    [1, 32],
+                    torch.int8,
+                    -128,
+                    127,
+                    1e-5,
+                    torch.float32,
+                    torch.int8,
+                )
+                expected = torch.ops.torchao.choose_qparams_affine.default(*args)
+                actual = torch.ops.et_vk.choose_qparams_affine_for_linear.default(*args)
+                self.assertEqual(tuple(actual[0].shape), (rows,))
+                for output, reference in zip(actual, expected):
+                    torch.testing.assert_close(output, reference)
+                self.assertEqual(actual[1].dtype, torch.int8)
 
     def test_register_param_mutation(self):
         """utils.register_param_mutation is a storage-keyed idempotency guard:

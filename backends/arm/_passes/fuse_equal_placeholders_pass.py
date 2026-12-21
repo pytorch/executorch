@@ -18,6 +18,7 @@ from executorch.backends.arm._passes.arm_pass_utils import (
     is_param_node,
 )
 from executorch.backends.arm.tosa.mapping import TosaSpecialDtype
+from executorch.backends.arm.tosa.tosa_mx_tensor import TosaMxTensor
 from executorch.backends.transforms.utils import delete_constant_placeholder
 from executorch.exir import ExportedProgram
 from executorch.exir.pass_base import ExportPass, PassResult
@@ -53,7 +54,7 @@ class FuseEqualPlaceholdersPass(ArmPass):
             return None
 
         tensor = get_param_tensor(self.exported_program, node)
-        if tensor is None:
+        if tensor is None or isinstance(tensor, TosaMxTensor):
             return None
 
         key: tuple[object, ...] = (

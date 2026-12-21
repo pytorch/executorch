@@ -327,9 +327,10 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument(
         "--kv-cache-dtype",
-        choices=("bf16", "q4_gs32_zpf16"),
+        choices=("bf16", "q4_gs32_zpf16", "nvfp4"),
         default="bf16",
-        help="Use BF16 throughout or packed q4 with BF16 sliding-window layers.",
+        help="Use BF16 throughout, or packed q4 or NVFP4 on the full-attention "
+        "layers with BF16 sliding-window layers.",
     )
     args = parser.parse_args()
     artifact = args.output_dir.resolve() / args.kv_cache_dtype
