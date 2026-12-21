@@ -158,3 +158,9 @@ def select_tests_for_neutron_target(config, items):
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = kept
+
+
+# Buck loads this module as a pytest plugin without the NXP runner setup in conftest.py.
+pytest_addoption = add_neutron_target_option
+pytest_configure = configure_neutron_target
+pytest_collection_modifyitems = select_tests_for_neutron_target
