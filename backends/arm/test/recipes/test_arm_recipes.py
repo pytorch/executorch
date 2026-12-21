@@ -470,6 +470,31 @@ class TestTosaAOTRoundTrip(_ArmRecipeTestCase):
             kernels, [], f"Expected full delegation, got kernels {kernels}"
         )
 
+    def test_tosa_int8_linear_fusion_opt_in(self) -> None:
+        from executorch.export import export
+
+        model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.Linear(16, 4))
+        inputs = (torch.randn(2, 8),)
+        for enabled, expected in ((False, 2), (True, 1)):
+            with self.subTest(enabled=enabled):
+                recipe = ExportRecipe.get_recipe(
+                    ArmRecipeType.TOSA_INT8, fuse_consecutive_linears=enabled
+                )
+                recipe.release_intermediate_artifacts = False
+                session = export(
+                    model=model, example_inputs=[inputs], export_recipe=recipe
+                )
+                graph = session.get_exported_program().graph
+                self.assertEqual(
+                    sum(
+                        node.target == torch.ops.aten.linear.default
+                        for node in graph.nodes
+                    ),
+                    expected,
+                )
+                delegates, _ = self._instruction_kinds(session.get_executorch_program())
+                self.assertEqual(len(delegates), 1)
+
     def test_tosa_int8_export(self) -> None:
         # INT8 path: boundary quantize/dequantize remain outside the delegate
         # and ReplaceQuantNodesPass rewrites them to cortex_m::*.
