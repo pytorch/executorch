@@ -312,6 +312,43 @@ def define_common_targets(is_fbcode = False):
         ),
     )
 
+    # The q4_zpf16_a8 op tests' checks, for the Helion kernels' tests.
+    runtime.python_library(
+        name = "test_q4_zpf16_a8_gate_up_lib",
+        srcs = [
+            "test_q4_zpf16_a8_gate_up.py",
+        ],
+        visibility = [
+            "//executorch/backends/cuda/tests/...",
+        ],
+        deps = [
+            ":q4_zpf16_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:autotune",
+            "//executorch/backends/cuda:quantize_op_dispatch",
+            "//executorch/backends/cuda:triton_kernels",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+    )
+
+    runtime.python_library(
+        name = "test_q4_zpf16_a8_prefill_gemm_lib",
+        srcs = [
+            "test_q4_zpf16_a8_prefill_gemm.py",
+        ],
+        visibility = [
+            "//executorch/backends/cuda/tests/...",
+        ],
+        deps = [
+            ":q4_zpf16_test_utils",
+            ":triton_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/export:export_utils",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+    )
+
     # The same tests for Helion's CuTe backend run from helion_cute/, whose
     # PACKAGE pins the CuTe DSL version.
     runtime.python_library(
@@ -1131,12 +1168,17 @@ def define_common_targets(is_fbcode = False):
 
     python_unittest_remote_gpu(
         name = "test_nvfp4_act_numerics",
-        srcs = ["test_nvfp4_act_numerics.py"],
+        srcs = ["test_nvfp4_act_numerics.py", "test_nvfp4_static_act.py"],
         deps = [
             "//caffe2:torch",
+            "//executorch/backends/cuda:cuda_backend",
+            "//executorch/backends/cuda:cuda_partitioner",
             "//executorch/backends/cuda:nvfp4_tensor",
             "//executorch/backends/cuda:quantize_op_dispatch",
             "//executorch/backends/cuda:triton_kernels",
+            "//executorch/exir:lib",
+            "//executorch/export:export_utils",
+            "//executorch/runtime:runtime",
             "fbsource//third-party/pypi/pytest:pytest",
             ":nvfp4_test_utils",
         ],
@@ -1186,6 +1228,52 @@ def define_common_targets(is_fbcode = False):
         deps = [
             ":nvfp4_test_utils",
             "//caffe2:torch",
+            "//executorch/backends/cuda:triton_kernels",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_nvfp4_small_m_gemm",
+        srcs = [
+            "test_nvfp4_small_m_gemm.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            ":nvfp4_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:autotune",
+            "//executorch/backends/cuda:nvfp4_tensor",
+            "//executorch/backends/cuda:quantize_op_dispatch",
+            "//executorch/backends/cuda:triton_kernels",
+            "fbsource//third-party/pypi/pytest:pytest",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_nvfp4_spec_routes",
+        srcs = [
+            "test_nvfp4_spec_routes.py",
+        ],
+        deps = [
+            ":nvfp4_test_utils",
+            "//caffe2:torch",
+            "//executorch/backends/cuda:nvfp4_tensor",
+            "//executorch/backends/cuda:quantize_op_dispatch",
             "//executorch/backends/cuda:triton_kernels",
             "fbsource//third-party/pypi/pytest:pytest",
         ],
@@ -1290,6 +1378,34 @@ def define_common_targets(is_fbcode = False):
             "//executorch/runtime:runtime",
             "fbsource//third-party/pypi/pytest:pytest",
             ":nvfp4_test_utils",
+        ],
+        keep_gpu_sections = True,
+        remote_execution = re_test_utils.remote_execution(
+            platform = "gpu-remote-execution",
+            subplatform = "A100",
+        ),
+        test_rule = python_pytest,
+    )
+
+    python_unittest_remote_gpu(
+        name = "test_nvfp4_mxfp8_prefill",
+        srcs = [
+            "test_nvfp4_mxfp8_prefill.py",
+        ],
+        visibility = [
+            "//executorch/...",
+        ],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/backends/cuda:cuda_backend",
+            "//executorch/backends/cuda:cuda_partitioner",
+            "//executorch/backends/cuda:nvfp4_tensor",
+            "//executorch/backends/cuda:quantize_op_dispatch",
+            "//executorch/backends/cuda:triton_kernels",
+            "//executorch/exir:lib",
+            "//executorch/export:export_utils",
+            "//executorch/runtime:runtime",
+            "fbsource//third-party/pypi/pytest:pytest",
         ],
         keep_gpu_sections = True,
         remote_execution = re_test_utils.remote_execution(
