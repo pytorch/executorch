@@ -18,6 +18,8 @@ namespace executorch::extension::llm {
 
 class NativeVisionEncoder final {
  public:
+  // An operator_max_patches of zero leaves the PTN's bound and
+  // kNativeDenseMaskMaxPatches as the limit.
   NativeVisionEncoder(const std::string& path, size_t operator_max_patches);
   ~NativeVisionEncoder();
 
@@ -35,9 +37,14 @@ class NativeVisionEncoder final {
   size_t hidden_width() const {
     return hidden_width_;
   }
+  // The mmproj SHA-256 the vision PTN records, or empty.
+  std::string mmproj_sha256() const;
   // The side of the patch blocks that merge into one row.
   int64_t merge() const {
     return merge_;
+  }
+  PositionOrder position_order() const {
+    return position_order_;
   }
 
  private:
@@ -48,6 +55,7 @@ class NativeVisionEncoder final {
   size_t max_patches_ = 0;
   size_t hidden_width_ = 0;
   int64_t merge_ = 0;
+  PositionOrder position_order_ = PositionOrder::kWidthHeight;
 };
 
 } // namespace executorch::extension::llm

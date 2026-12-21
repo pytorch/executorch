@@ -7,6 +7,7 @@
 from . import mxfp_transform  # noqa: F401
 
 from .mxfp import MXFPOpConfig, to_mxfp
+from .ops.mxfp_linear_op import Matmul
 
 
-__all__ = ["MXFPOpConfig", "to_mxfp"]
+__all__ = ["Matmul", "MXFPOpConfig", "to_mxfp"]

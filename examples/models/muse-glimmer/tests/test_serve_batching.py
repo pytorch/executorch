@@ -84,10 +84,7 @@ def test_native_vision_takes_a_path_and_keeps_pte_out(arguments, vision_pair, ca
     argv = serve_batching._worker_command(args)
     assert f"--native_vision_ptn={vision}" in argv
     names = {flag.split("=", 1)[0] for flag in argv[1:]}
-    assert {name for name in names if "vision" in name} == {
-        "--native_vision_ptn",
-        "--max_vision_patches",
-    }
+    assert {name for name in names if "vision" in name} == {"--native_vision_ptn"}
     for backend in ("cuda", "mlx"):
         with pytest.raises(SystemExit):
             serve_batching._parse_args(arguments + ["--backend", backend] + flags)
@@ -393,6 +390,13 @@ def test_worker_forwards_mg_options(arguments):
     assert flags["--prefix_checkpoint_interval"] == "512"
 
 
+@pytest.mark.parametrize("options", [[], ["--max-vision-patches", "0"]])
+def test_worker_takes_the_model_vision_patch_limit_by_default(arguments, options):
+    args = serve_batching._parse_args(arguments + options)
+    command = serve_batching._worker_command(args)
+    assert not any(arg.startswith("--max_vision_patches") for arg in command)
+
+
 @pytest.mark.parametrize("options,enabled", [([], "false"), (["--dflash"], "true")])
 def test_dflash_is_opt_in(arguments, options, enabled):
     args = serve_batching._parse_args(arguments + options)
@@ -425,6 +429,7 @@ def test_draft_count_forwarded(arguments, n_draft):
         ("--upload-timeout", "nan"),
         ("--upload-timeout", "inf"),
         ("--max-queued-requests", str(1 << 31)),
+        ("--max-vision-patches", "-1"),
         ("--max-vision-patches", "3"),
         ("--max-vision-patches", str(1 << 31)),
         ("--prefix-checkpoint-interval", "8"),
@@ -795,6 +800,8 @@ def test_a_vision_pair_sets_one_image_a_prompt(arguments, vision_pair, monkeypat
     _, vision = vision_pair
 
     class Worker:
+        supports_video = False
+
         async def close(self):
             pass
 
@@ -825,10 +832,53 @@ def test_a_vision_pair_sets_one_image_a_prompt(arguments, vision_pair, monkeypat
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "options,expected", [([], None), (["--default-max-tokens", "16384"], 16384)]
+)
+def test_default_max_tokens_reaches_serving(arguments, monkeypatch, options, expected):
+    class Worker:
+        supports_video = False
+
+        async def close(self):
+            pass
+
+    class Runtime:
+        def __init__(self, instance):
+            pass
+
+        async def aclose_worker(self):
+            pass
+
+    async def spawn(command, **kwargs):
+        return Worker()
+
+    monkeypatch.setattr(
+        serve_batching, "ChatTemplate", lambda *args, **kwargs: _StubTemplate()
+    )
+    monkeypatch.setattr(serve_batching, "SessionRuntime", Runtime)
+    monkeypatch.setattr(serve_batching, "spawn_multiplexed_worker", spawn)
+    app = serve_batching.build_app_from_args(
+        serve_batching._parse_args(arguments + options)
+    )
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            assert app.state.serving._default_max_tokens == expected
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "many"])
+def test_default_max_tokens_must_be_positive(arguments, value):
+    with pytest.raises(SystemExit):
+        serve_batching._parse_args(arguments + ["--default-max-tokens", value])
+
+
+@pytest.mark.parametrize("supports_video", [False, True])
 @pytest.mark.parametrize("constructor_failure", [False, True])
 @pytest.mark.parametrize("bounded", [False, True])
 def test_chat_factory_closes_worker(
-    arguments, monkeypatch, constructor_failure, bounded
+    arguments, monkeypatch, constructor_failure, bounded, supports_video
 ):
     arguments = arguments + (
         ["--api-dialect", "openrouter", "--streaming-preflight-timeout", "0.25"]
@@ -844,6 +894,7 @@ def test_chat_factory_closes_worker(
             self.closed = True
 
     worker = Worker()
+    worker.supports_video = supports_video
 
     class Runtime:
         def __init__(self, instance):
@@ -882,6 +933,7 @@ def test_chat_factory_closes_worker(
         async with app.router.lifespan_context(app):
             chat = app.state.serving
             assert isinstance(chat, serve.MuseGlimmerServingChat)
+            assert chat._allow_video is worker.supports_video
             assert chat.api_dialect == ("openrouter" if bounded else "openai")
             assert chat._streaming_preflight_timeout == (0.25 if bounded else None)
             assert (

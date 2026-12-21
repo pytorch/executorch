@@ -39,6 +39,14 @@ Error check_mlx_backends(const runtime::MethodMeta& meta) {
 }
 
 using row_sampling::draw_rng;
+
+// A sampled policy without top-k or top-p. Its target draws use Gumbel noise,
+// and so do its DFlash2 proposals.
+bool uses_gumbel(const batching::SamplingParams& params, int64_t vocab_size) {
+  return std::isfinite(params.temperature) && params.temperature > 0 &&
+      !muse_glimmer::uses_top_k(params.top_k, vocab_size) &&
+      !muse_glimmer::uses_top_p(params.top_p);
+}
 } // namespace
 
 struct MuseGlimmerMLXExecutor::DFlash {
@@ -87,7 +95,8 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
         "Muse Glimmer MLX: --kv_storage must be fp32, q4_gs32_zpf16 or q4_1");
     if (config.backend != "mlx" || config.model_path.empty() ||
         config.max_sessions <= 0 || config.max_session_tokens < 0 ||
-        config.max_session_tokens == 1 || config.max_vision_patches < 4 ||
+        config.max_session_tokens == 1 ||
+        (config.max_vision_patches != 0 && config.max_vision_patches < 4) ||
         config.image_limits.max_encoded_bytes == 0 ||
         config.image_limits.max_image_pixels <= 0 ||
         config.image_limits.max_image_dimension <= 0 ||
@@ -191,13 +200,13 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
       return Error::InvalidProgram;
     }
     const bool has_vision = names.count("vision_encoder") != 0;
-    int64_t max_soft_tokens = 0;
+    muse_glimmer_abi::VisionCapabilities vision;
     if (has_vision) {
       ET_ASSIGN_OR_RETURN(
-          soft_tokens,
+          capabilities,
           muse_glimmer_abi::check_vision_abi(
               *module, hidden, dtype, config.max_vision_patches, kBackend));
-      max_soft_tokens = soft_tokens;
+      vision = capabilities;
     }
     const int session_capacity = config.max_session_tokens
         ? config.max_session_tokens
@@ -382,9 +391,13 @@ runtime::Result<MuseGlimmerBackend> MuseGlimmerMLXExecutor::create(
             static_cast<int32_t>(width),
             static_cast<int32_t>(vocab),
             has_vision,
-            max_soft_tokens,
+            vision.max_soft_tokens,
             config.image_limits,
-            config.bos_id});
+            config.bos_id,
+            kMuseGlimmerImagePatchTokenId,
+            kMuseGlimmerImageStartTokenId,
+            kMuseGlimmerImageEndTokenId,
+            vision.has_video});
     auto path = config.pos_embed_path;
     if (path.empty()) {
       const auto slash = config.model_path.find_last_of('/');
@@ -442,7 +455,7 @@ bool MuseGlimmerMLXExecutor::initialize() {
     if (dflash_) {
       ET_LOG(
           Info,
-          "Muse Glimmer %s: draft block %d, up to %d greedy proposals per round",
+          "Muse Glimmer %s: draft block %d, up to %d proposals per round",
           dflash_->selector_top_k ? "DFlash2" : "DFlash",
           dflash_->block,
           dflash_->verify_block - 1);
@@ -663,9 +676,24 @@ std::optional<batching::Token> MuseGlimmerMLXExecutor::sample_row(
       row >= logits.size(1)) {
     return std::nullopt;
   }
+  const auto& params = *it->second.sampling;
+  const auto* values = logits.const_data_ptr<float>() +
+      static_cast<size_t>(row) * spec_->vocab_size;
+  if (!draft && uses_gumbel(params, spec_->vocab_size)) {
+    if (!std::all_of(values, values + spec_->vocab_size, [](float v) {
+          return std::isfinite(v);
+        })) {
+      return std::nullopt;
+    }
+    return muse_glimmer::gumbel_argmax(
+        values,
+        spec_->vocab_size,
+        params.temperature,
+        it->second.seed,
+        prediction_position);
+  }
   return row_sampling::sample_logits_row(
-      logits.const_data_ptr<float>() +
-          static_cast<size_t>(row) * spec_->vocab_size,
+      values,
       spec_->vocab_size,
       *it->second.sampling,
       it->second.seed,
@@ -827,12 +855,30 @@ bool MuseGlimmerMLXExecutor::draft(
     if (verification) {
       auto block =
           std::make_shared<std::vector<batching::Token>>(v, anchors[i]);
-      if (k) {
+      if (!state.sampling) {
+        return false;
+      }
+      const auto& params = *state.sampling;
+      if (k && uses_gumbel(params, spec_->vocab_size)) {
+        // Step n proposes the token at position ends[i] + 1 + n.
+        if (!muse_glimmer::sample_dflash2_gumbel_path(
+                candidate_ids + i * proposals * k,
+                candidate_scores + i * proposals * k * k,
+                v - 1,
+                k,
+                spec_->vocab_size,
+                params.temperature,
+                state.seed,
+                ends[i] + 1,
+                *block)) {
+          return false;
+        }
+      } else if (k) {
         std::vector<std::vector<float>> probabilities;
         muse_glimmer::SamplingWorkspace workspace;
         auto rng = draw_rng(state.seed, ends[i], 1);
-        // Preserve the existing greedy proposal policy: verification below
-        // accepts against a point-mass draft distribution.
+        // Greedy proposals: verification below accepts against a point-mass
+        // draft distribution.
         if (!muse_glimmer::sample_dflash2_path(
                 rng,
                 candidate_ids + i * proposals * k,
@@ -931,8 +977,8 @@ bool MuseGlimmerMLXExecutor::speculate(
         }
         const auto token = prediction->tokens.front();
         const int position = input.position + j + 1;
-        // For a greedy draft, matching a target draw accepts with p(proposal).
-        // Reuse its per-position RNG so batching/chunking cannot change draws.
+        // Target draws derive from (seed, position), so batching and chunking
+        // cannot change them; a proposal is accepted when it equals the draw.
         output.push_back(token);
         if (j + 1 < b && token == block[j + 1]) {
           continue;

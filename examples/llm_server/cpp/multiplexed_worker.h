@@ -38,6 +38,7 @@ struct ET_EXPERIMENTAL MultiplexedWorkerConfig {
       const extension::llm::serving::PromptPreparationContext&)>
       prompt_preparer;
   std::optional<bool> supports_image = std::nullopt;
+  bool supports_video = false;
 };
 
 // POSIX JSONL transport. Borrows both descriptors exclusively for the call;

@@ -523,7 +523,7 @@ def to_edge_transform_and_lower_to_qnn(
         # to fail to correctly retrieve the parameter by the get_parameter.
         aten_programs[graph_name] = pass_manager.transform_for_export_pipeline(ep)
         transform_passes[graph_name] = pass_manager.get_to_edge_transform_passes(
-            ep,
+            aten_programs[graph_name],
             passes_job=passes_job[graph_name],
             dep_table=dep_table[graph_name],
             compiler_specs=compiler_specs[graph_name],

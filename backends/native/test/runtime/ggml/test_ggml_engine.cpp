@@ -5474,6 +5474,48 @@ TEST(GgmlEngineTest, PackedQ4_1CachesStopAtOneConversion) {
   EXPECT_NO_THROW(on_cpu(emulated.pool()));
 }
 
+// A device without a free-memory report, such as the CPU, grows its K/V
+// storage whatever headroom is asked for.
+TEST(GgmlEngineTest, KvGrowthWithoutADeviceMemoryReportIsNotChecked) {
+  GgmlCellCache cells(
+      kv::CacheGeometry{{kv::LayerGeometry{.n_kv_heads = 2, .head_dim = 64}}},
+      kv::CacheConfig{
+          .capacity = 64,
+          .kv_dtype = static_cast<int>(ScalarType::Float),
+          .initial_capacity = 16});
+  GgmlKvPool& pool = cells.pool();
+  ggml_backend_ptr cpu(
+      ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+  ASSERT_NE(cpu, nullptr);
+  const GgmlKvGrowthLimit limit{
+      .headroom_bytes = std::numeric_limits<size_t>::max()};
+
+  pool.reserve(cpu.get(), 16, limit);
+  pool.reserve(cpu.get(), 17, limit);
+  EXPECT_EQ(pool.storage()->rows, 32);
+}
+
+// A growth takes the doubling if it fits, else the most rows in multiples of
+// 64 that fit, else exactly the rows asked for; storage here takes 1,000
+// bytes a row, padded to 4,096.
+TEST(GgmlEngineTest, KvGrowthFitsTheLargestStepThatLeavesRoom) {
+  const auto bytes = [](int rows) {
+    return (static_cast<size_t>(rows) * 1000 + 4095) / 4096 * 4096;
+  };
+  const auto fit = [&](int least, int most, size_t room) {
+    return fit_kv_growth_rows(least, most, 64, room, bytes);
+  };
+
+  EXPECT_EQ(fit(129, 256, bytes(256)), 256);
+  EXPECT_EQ(fit(129, 256, bytes(200)), 192);
+  // The padding gives 191 rows' room to 192.
+  EXPECT_EQ(fit(129, 256, bytes(191)), 192);
+  EXPECT_EQ(fit(129, 256, bytes(192) - 1), 129);
+  EXPECT_EQ(fit(1000, 2048, bytes(1024)), 1024);
+  EXPECT_EQ(fit(1000, 2048, bytes(1024) - 1), 1000);
+  EXPECT_EQ(fit(1000, 2048, bytes(1000) - 1), std::nullopt);
+}
+
 // Only where attention converts packed K/V: GPU flash attention reads the
 // blocks, so a GPU context with it on serves any capacity; one with it off,
 // or with F32 attention K/V for testing, converts like the CPU.

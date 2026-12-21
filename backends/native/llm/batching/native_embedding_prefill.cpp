@@ -39,6 +39,7 @@ struct NativeEmbeddingPrefill::Input final : batching::PreparedInput {
     std::vector<batching::Token> tokens;
     std::optional<batching::Token> seed;
     FillRows fill_rows;
+    batching::PrefixIdentityPtr identity;
   };
 
   Input(std::shared_ptr<const Backing> backing, size_t start)
@@ -68,6 +69,29 @@ struct NativeEmbeddingPrefill::Input final : batching::PreparedInput {
     return std::make_shared<const Input>(backing, start + offset);
   }
 
+  batching::PrefixIdentityPtr prefix_identity() const override {
+    if (!backing->identity || start == 0) {
+      return backing->identity;
+    }
+    auto sliced = std::make_shared<batching::PrefixIdentity>();
+    size_t skip = start;
+    for (auto span : backing->identity->spans) {
+      const size_t left = std::visit(
+          [&](auto& s) {
+            const size_t drop = std::min(skip, s.size);
+            s.offset += drop;
+            s.size -= drop;
+            skip -= drop;
+            return s.size;
+          },
+          span);
+      if (left) {
+        sliced->spans.push_back(std::move(span));
+      }
+    }
+    return sliced;
+  }
+
   const std::shared_ptr<const Backing> backing;
   const size_t start;
 };
@@ -82,12 +106,18 @@ NativeEmbeddingPrefill::NativeEmbeddingPrefill(size_t width)
 batching::PreparedInputPtr NativeEmbeddingPrefill::make_input(
     std::vector<batching::Token> tokens,
     std::optional<batching::Token> seed,
-    FillRows fill_rows) const {
-  if (tokens.empty() || !fill_rows) {
+    FillRows fill_rows,
+    batching::PrefixIdentityPtr identity) const {
+  if (tokens.empty() || !fill_rows ||
+      (identity && identity->size() != tokens.size())) {
     return nullptr;
   }
-  auto backing = std::make_shared<const Input::Backing>(
-      Input::Backing{owner_, std::move(tokens), seed, std::move(fill_rows)});
+  auto backing = std::make_shared<const Input::Backing>(Input::Backing{
+      owner_,
+      std::move(tokens),
+      seed,
+      std::move(fill_rows),
+      std::move(identity)});
   return std::make_shared<const Input>(std::move(backing), 0);
 }
 

@@ -69,9 +69,15 @@ bool tensor_matches(
       lower == shape.lower && meta.sizes == shape.upper;
 }
 
-// The merge size of a vision PTN that declares the vision namespace's
-// vision_encoder and its strict vision.* metadata, which the host serves.
-int64_t check_vision_contract(const ptn::Package& package) {
+struct VisionContract {
+  int64_t merge;
+  PositionOrder order;
+};
+
+// The merge size and position order of a vision PTN that declares the vision
+// namespace's vision_encoder and its strict vision.* metadata, which the host
+// serves.
+VisionContract check_vision_contract(const ptn::Package& package) {
   try {
     if (!ptn::Annotations(package, "vision", ptn::kVisionAnnotationsVersion)
              .has_method(kMethod)) {
@@ -94,13 +100,7 @@ int64_t check_vision_contract(const ptn::Package& package) {
           "vision.includes_projection false: rows without the projector are "
           "unsupported in vision 0.1");
     }
-    if (*order != "hw" && *order != "wh") {
-      throw std::invalid_argument("vision.position_order must be hw or wh");
-    }
-    if (*order == "hw") {
-      throw std::invalid_argument(
-          "vision.position_order hw: unsupported until the hw tap path");
-    }
+    const auto position_order = parse_position_order(*order);
     if (*merge != vision::kDownsample) {
       throw std::invalid_argument(
           "vision.spatial_merge_size " + std::to_string(*merge) +
@@ -108,7 +108,7 @@ int64_t check_vision_contract(const ptn::Package& package) {
           std::to_string(vision::kDownsample) + " x " +
           std::to_string(vision::kDownsample) + " patches");
     }
-    return *merge;
+    return {*merge, position_order};
   } catch (const std::invalid_argument&) {
     throw;
   } catch (const std::exception& error) {
@@ -160,6 +160,10 @@ std::pair<size_t, size_t> check_vision_signature(
 }
 } // namespace
 
+std::string NativeVisionEncoder::mmproj_sha256() const {
+  return package_->metadata_string("general.source.gguf.sha256").value_or("");
+}
+
 NativeVisionEncoder::NativeVisionEncoder(
     const std::string& path,
     size_t operator_max_patches) {
@@ -167,12 +171,16 @@ NativeVisionEncoder::NativeVisionEncoder(
   const auto bytes = package_->program_bytes();
   program_ = std::make_shared<const ptn::Program>(
       ptn::Program::load(bytes.data(), bytes.size()));
-  merge_ = check_vision_contract(*package_);
+  const auto contract = check_vision_contract(*package_);
+  merge_ = contract.merge;
+  position_order_ = contract.order;
   const auto [bound, width] =
       check_vision_signature(program_->get_method(kMethod), merge_);
   const auto group = static_cast<size_t>(merge_ * merge_);
-  max_patches_ =
-      std::min({bound, operator_max_patches, kNativeDenseMaskMaxPatches});
+  max_patches_ = std::min(bound, kNativeDenseMaskMaxPatches);
+  if (operator_max_patches) {
+    max_patches_ = std::min(max_patches_, operator_max_patches);
+  }
   max_patches_ -= max_patches_ % group;
   if (max_patches_ < 2 * group) {
     throw std::invalid_argument("vision patch limit must fit two merge groups");
@@ -195,8 +203,8 @@ std::vector<float> NativeVisionEncoder::encode(
   if (!executable_) {
     throw std::logic_error("vision encoder was not initialized");
   }
-  const auto data =
-      make_native_vision_inputs(image, grid, max_patches_, merge_);
+  const auto data = make_native_vision_inputs(
+      image, grid, max_patches_, merge_, position_order_);
   const auto p = static_cast<int64_t>(data.count);
   const int64_t rows = p / (merge_ * merge_);
   const auto shapes = input_shapes(p, p);

@@ -4,11 +4,12 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Serve Muse Glimmer text/images with the batching multiplexed worker.
+"""Serve Muse Glimmer text, images and video with the batching multiplexed worker.
 
 Requires an off-graph batching export: export_solo.py --use-offgraph-kv-cache
 for MLX; add --backend cuda for CUDA. Both serve text and images when exported
-with --mmproj. --backend native serves a .ptn from backends/native's
+with --mmproj and accept MP4 with a decoder and --vision-video.
+--backend native serves a .ptn from backends/native's
 export_hf_llm.py --offgraph_cache --logits_to_keep selected on the ggml engine
 (text by default, or one image with a vision PTN exported from the same model).
 DFlash is opt-in and requires a matching export; on --backend native it pairs
@@ -41,6 +42,9 @@ from executorch.examples.llm_server.python.serve import (
     _validate_limits,
 )
 from executorch.examples.llm_server.python.server import build_app
+from executorch.examples.llm_server.python.serving_chat import (
+    add_default_max_tokens_argument,
+)
 from executorch.examples.llm_server.python.session_runtime import SessionRuntime
 from executorch.examples.models.muse_glimmer.serving import serve as legacy
 from executorch.examples.models.muse_glimmer.serving.chat_template import (
@@ -164,6 +168,7 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--model-id", default="muse_glimmer")
     parser.add_argument("--max-context", type=int, required=True)
+    add_default_max_tokens_argument(parser)
     parser.add_argument("--max-sessions", type=int, default=4)
     parser.add_argument(
         "--kv-column-compaction-delay-ms",
@@ -199,7 +204,12 @@ def _parse_args(argv=None):
         default=0,
         help="Transient capture rows; 0 (default): size from session/request limits",
     )
-    parser.add_argument("--max-vision-patches", type=int, default=4096)
+    parser.add_argument(
+        "--max-vision-patches",
+        type=int,
+        default=None,
+        help="Vision patch cap, at most the model's limit (default or 0: that limit)",
+    )
     parser.add_argument(
         "--prefix-checkpoint-prompt-end",
         choices=("initial", "every"),
@@ -267,8 +277,11 @@ def _parse_args(argv=None):
     if args.dflash_n_draft and not args.dflash:
         parser.error("--dflash-n-draft requires --dflash")
     _validate_native_dflash(parser, args)
-    if not 4 <= args.max_vision_patches <= _INT32_MAX:
-        parser.error(f"--max-vision-patches must be between 4 and {_INT32_MAX}")
+    args.max_vision_patches = args.max_vision_patches or None
+    if args.max_vision_patches is not None and not (
+        4 <= args.max_vision_patches <= _INT32_MAX
+    ):
+        parser.error(f"--max-vision-patches must be 0 or between 4 and {_INT32_MAX}")
     if args.max_context <= 1:
         parser.error("--max-context must be greater than 1")
     _validate_image_byte_limits(parser, args)
@@ -356,7 +369,10 @@ def _validate_vision_flags(parser, args):
     if args.native_vision_ptn is not None:
         if args.backend != "native":
             parser.error("Native vision options require --backend native")
-        if args.max_vision_patches < _MIN_VISION_PATCHES:
+        if (
+            args.max_vision_patches is not None
+            and args.max_vision_patches < _MIN_VISION_PATCHES
+        ):
             parser.error(f"Native vision needs at least {_MIN_VISION_PATCHES} patches")
 
 
@@ -547,11 +563,13 @@ def build_app_from_args(args):
                     template,
                     args.model_id,
                     max_context=args.max_context,
+                    default_max_tokens=args.default_max_tokens,
                     evict_idle_sessions=args.evict_idle_sessions,
                     streaming_preflight_timeout=args.streaming_preflight_timeout,
                     api_dialect=args.api_dialect,
                     max_image_bytes=args.max_image_bytes,
                     max_images=1 if getattr(args, "native_vision_ptn", None) else 8,
+                    allow_video=worker.supports_video,
                     tool_detector_cls=legacy._tool_detector(args.tool_parser),
                     prompt_token_offset=1,
                     content_filter_specials=legacy._MUSE_GLIMMER_HEADER_SPECIALS,

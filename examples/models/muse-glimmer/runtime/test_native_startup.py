@@ -212,14 +212,15 @@ def _write_tokenizer(path: Path) -> None:
     )
 
 
-def _image(width: int, height: int) -> dict:
-    """A prompt segment holding an RGB PNG of a fixed gradient."""
+def _image(width: int, height: int, shade: int = 0) -> dict:
+    """A prompt segment holding an RGB PNG of a fixed gradient, offset by
+    `shade`."""
     rows = b"".join(
         b"\0"
         + bytes(
-            value
+            (value + shade) % 256
             for x in range(width)
-            for value in (x * 9 % 256, y * 13 % 256, (x + y) * 5 % 256)
+            for value in (x * 9, y * 13, (x + y) * 5)
         )
         for y in range(height)
     )
@@ -397,7 +398,10 @@ class NativeDFlashWorkerTest(unittest.TestCase):
                 {"vision.includes_projection": False},
                 "rows without the projector are unsupported",
             ),
-            ({"vision.position_order": "hw"}, "unsupported until the hw tap path"),
+            (
+                {"vision.position_order": "yx"},
+                'vision.position_order must be "wh" or "hw", not "yx"',
+            ),
         ]
         for tower, message in cases:
             with self.subTest(message=message), tempfile.TemporaryDirectory() as tmp:
@@ -406,8 +410,12 @@ class NativeDFlashWorkerTest(unittest.TestCase):
                 )
         with tempfile.TemporaryDirectory() as tmp:
             self.refuse(
-                [*self.command(), *self.vision_pair(tmp), "--max_vision_patches=0"],
-                "Native vision requires a positive patch limit",
+                [*self.command(), *self.vision_pair(tmp), "--max_vision_patches=4"],
+                "vision patch limit must fit two merge groups",
+            )
+            self.refuse(
+                [*self.command(), *self.vision_pair(tmp), "--max_vision_patches=3"],
+                "--max_vision_patches must be 0 (the model's limit) or at least 4",
             )
 
     def test_refuses_vision_with_a_base_without_the_embeddings_methods(self):
@@ -445,6 +453,85 @@ class NativeDFlashWorkerTest(unittest.TestCase):
             if _WORKER_ET_LOG:
                 self.refuse(command, "tap blk.0.inp on text_decoder")
 
+    def test_image_prefixes_reuse_by_content(self):
+        # [BOS, 5 ids, image start, 2 image rows, image end, 1 id]: the image's
+        # rows start at 7.
+        text = {"ids": list(range(1000, 1005))}
+        tail = {"ids": [3000]}
+        first = [text, _image(56, 28), tail]
+        start = 7
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [
+                *self.command("--prefix_cache_entries=4"),
+                *self.vision_pair(tmp),
+            ]
+            finals, _ = self.exchange(
+                command,
+                [
+                    first,
+                    [*first, {"ids": [3001, 3002]}],
+                    [text, _image(56, 28, shade=1), tail],
+                    [text, tail],
+                ],
+                supports_image=True,
+            )
+        for final in finals:
+            self.assertNotIn("error", final, final)
+        prompt = finals[0]["prompt_tokens"]
+        self.assertEqual(prompt, start + 4)
+        self.assertEqual(finals[0]["reused_prompt_tokens"], 0)
+        # The same pixels reuse past the image; other pixels of the same size
+        # reuse up to the image, and a prompt without it up to where it differs.
+        self.assertEqual(finals[1]["reused_prompt_tokens"], prompt)
+        self.assertEqual(finals[2]["reused_prompt_tokens"], start)
+        self.assertEqual(finals[3]["reused_prompt_tokens"], start - 1)
+
+    def test_a_later_turn_reuses_its_image_prefix(self):
+        first = [{"ids": list(range(1000, 1005))}, _image(56, 28), {"ids": [3000]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = self.vision_pair(tmp)
+            reply, _ = self.generate(
+                [*self.command(), *pair], [first], supports_image=True
+            )
+            second = [*first, {"ids": reply[0]}, {"ids": [3001]}]
+            finals, _ = self.exchange(
+                [*self.command("--prefix_cache_entries=4"), *pair],
+                [first, second],
+                supports_image=True,
+            )
+        for final in finals:
+            self.assertNotIn("error", final, final)
+        self.assertEqual(finals[1]["reused_prompt_tokens"], finals[0]["prompt_tokens"])
+
+    def test_dflash_reuses_an_image_prefix_like_the_base(self):
+        # The deep pair's drafts tap layers 1 and 2.
+        first = [{"ids": list(range(1000, 1005))}, _image(56, 28), {"ids": [3000]}]
+        second = [*first, {"ids": [3001, 3002, 3003]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            flags = [
+                *self.vision_pair(tmp, base="target_deep.ptn"),
+                "--prefix_cache_entries=4",
+            ]
+            want, _ = self.exchange(
+                [*self.command(), *flags], [first, second], supports_image=True
+            )
+            for draft in ("draft_deep", "draft2_deep"):
+                with self.subTest(draft=draft):
+                    got, stderr = self.exchange(
+                        [*self.dflash(draft, "--dflash_on_cpu"), *flags],
+                        [first, second],
+                        supports_image=True,
+                    )
+                    self.assertEqual(
+                        [final.get("generated_token_ids") for final in got],
+                        [final.get("generated_token_ids") for final in want],
+                    )
+                    self.assertEqual(
+                        got[1]["reused_prompt_tokens"], got[0]["prompt_tokens"]
+                    )
+                    self.assertIn("drafts 15 tokens a step", stderr)
+                    self.assertNotIn("decodes plain", stderr)
+
     def test_a_paired_worker_serves_one_image_a_prompt(self):
         text = list(range(1000, 1005))
         # 28 x 56 pixels are 2 x 4 patches, two image rows; 28 x 28 are one.
@@ -466,7 +553,7 @@ class NativeDFlashWorkerTest(unittest.TestCase):
         self.assertEqual(len(finals[3].get("generated_token_ids", ())), 20, finals[3])
         self.assertIn(
             "vision encodes up to 8 patches an image, the least of the vision "
-            "PTN's bound, --max_vision_patches=4096 and 4096",
+            "PTN's bound and 4096",
             stderr,
         )
 

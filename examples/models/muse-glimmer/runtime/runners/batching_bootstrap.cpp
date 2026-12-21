@@ -15,6 +15,7 @@
 #include <chrono>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -149,12 +150,16 @@ DEFINE_uint64(
     "Maximum input JSONL frame bytes");
 DEFINE_int32(
     max_vision_patches,
-    4096,
-    "Vision patch cap, further limited by artifact");
+    0,
+    "Vision patch cap, at most the artifact's limit; 0 uses that limit");
 DEFINE_int64(
     max_image_pixels,
     16 * 1024 * 1024,
     "Maximum decoded image pixels");
+DEFINE_int64(
+    max_video_pixels,
+    executorch::extension::llm::kMaxMuseGlimmerVideoPixels,
+    "Maximum combined resized media pixels when a prompt contains video");
 DEFINE_string(native_vision_ptn, "", "Native image encoder PTN (optional).");
 DEFINE_uint64(bos_id, 200000, "BOS token ID");
 DEFINE_uint64(eos_id, 200001, "Additional EOS token ID (never eom)");
@@ -175,7 +180,8 @@ kv_column_compaction_delay_from_flags() {
 
 std::unique_ptr<MuseGlimmerBatchingRuntime>
 create_muse_glimmer_batching_runtime(
-    std::optional<int> offgraph_initial_capacity) {
+    std::optional<int> offgraph_initial_capacity,
+    bool reject_truncated_completion) {
 #ifdef EXECUTORCH_BUILD_NATIVE
   executorch::runtime::runtime_init();
 #endif
@@ -221,6 +227,10 @@ create_muse_glimmer_batching_runtime(
         "--prefix_checkpoint_prompt_end=every requires "
         "--prefix_cache_entries > 0");
   }
+  if (FLAGS_max_vision_patches != 0 && FLAGS_max_vision_patches < 4) {
+    throw std::invalid_argument(
+        "--max_vision_patches must be 0 (the model's limit) or at least 4");
+  }
   std::optional<cache::KVStorage> kv_storage;
   for (const cache::KVStorage storage :
        {cache::KVStorage::FP32,
@@ -255,13 +265,16 @@ create_muse_glimmer_batching_runtime(
       FLAGS_max_input_frame_bytes == 0 ||
       FLAGS_max_input_frame_bytes > 32 * 1024 * 1024 ||
       FLAGS_max_image_pixels <= 0 ||
-      FLAGS_max_image_pixels > 16 * 1024 * 1024) {
+      FLAGS_max_image_pixels > 16 * 1024 * 1024 ||
+      FLAGS_max_video_pixels <= 0 ||
+      FLAGS_max_video_pixels > kMaxMuseGlimmerVideoPixels) {
     throw std::invalid_argument(
         "required model/tokenizer or bounded batching limits are invalid");
   }
   serving::ServingRuntimeConfig serving;
   serving.max_sessions = FLAGS_max_sessions;
   serving.max_requests = FLAGS_max_inflight_requests;
+  serving.reject_truncated_completion = reject_truncated_completion;
   serving.max_pending_operations = FLAGS_max_inflight_requests;
   serving.prefix_cache_capacity = FLAGS_prefix_cache_entries;
   serving.max_prefix_captures = FLAGS_prefix_capture_slots;
@@ -298,6 +311,7 @@ create_muse_glimmer_batching_runtime(
   backend.max_vision_patches = FLAGS_max_vision_patches;
   backend.image_limits.max_encoded_bytes = FLAGS_max_image_bytes;
   backend.image_limits.max_image_pixels = FLAGS_max_image_pixels;
+  backend.image_limits.max_video_pixels = FLAGS_max_video_pixels;
   backend.bos_id = FLAGS_bos_id;
   backend.use_dflash = FLAGS_dflash;
   backend.dflash_n_draft = FLAGS_dflash_n_draft;
@@ -336,6 +350,21 @@ create_muse_glimmer_batching_runtime(
       check_special_token(name, expected);
     }
   }
+  if (result->backend.preparation->has_video) {
+    serving.prepare_in_background = [](const serving::PromptInput& input) {
+      return std::any_of(
+          input.segments.begin(),
+          input.segments.end(),
+          [](const auto& segment) {
+            return segment.try_get_raw_video() != nullptr;
+          });
+    };
+    check_special_token("<|vid_start|>", kMuseGlimmerVideoStartTokenId);
+    check_special_token("<|vid_end|>", kMuseGlimmerVideoEndTokenId);
+    check_special_token(
+        "<|vid_frame_separator|>", kMuseGlimmerVideoFrameSepTokenId);
+    check_special_token("<|video|>", kMuseGlimmerVideoPatchTokenId);
+  }
   const size_t width = result->backend.executor->preferred_batch_tokens();
   // A width-one artifact still works: the core physically splits the batch.
   const size_t budget =
@@ -367,10 +396,14 @@ create_muse_glimmer_batching_runtime(
       std::move(scheduler),
       *result->tokenizer,
       serving,
-      [spec = result->backend.preparation](
+      [spec = result->backend.preparation,
+       encode_mutex = serving.prepare_in_background
+           ? std::make_shared<std::mutex>()
+           : nullptr](
           const serving::PromptPreparationContext& context,
           serving::PromptInput input) {
-        return prepare_muse_glimmer_input(context, std::move(input), spec);
+        return prepare_muse_glimmer_input(
+            context, std::move(input), spec, encode_mutex.get());
       });
   return result;
 }
