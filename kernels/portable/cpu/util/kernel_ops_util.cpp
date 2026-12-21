@@ -284,9 +284,15 @@ bool check_adaptive_avg_pool2d_args(
       "output_size must have exactly 2 elements, but got %zu",
       output_size.size());
 
+  // get_adaptive_avg_pool2d_out_target_size narrows these to SizesType.
   ET_CHECK_OR_RETURN_FALSE(
-      output_size[0] > 0 && output_size[1] > 0,
-      "output_size must be positive, but got (%" PRId64 ", %" PRId64 ")",
+      output_size[0] > 0 &&
+          output_size[0] <=
+              std::numeric_limits<executorch::aten::SizesType>::max() &&
+          output_size[1] > 0 &&
+          output_size[1] <=
+              std::numeric_limits<executorch::aten::SizesType>::max(),
+      "output_size (%" PRId64 ", %" PRId64 ") is out of range",
       output_size[0],
       output_size[1]);
 
