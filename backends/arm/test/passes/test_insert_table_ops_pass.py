@@ -3,7 +3,8 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import ClassVar, Dict, Tuple
+import math
+from typing import Callable, ClassVar, Dict, Tuple
 
 import pytest
 import torch
@@ -19,7 +20,13 @@ from executorch.backends.arm.quantizer import (
 from executorch.backends.arm.test import common
 from executorch.backends.arm.test.tester.quantize import ArmQuantize
 from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
+from executorch.backends.arm.tosa.specification import (
+    TosaLoweringContext,
+    TosaSpecification,
+)
 from executorch.backends.test.harness.stages import StageType
+from executorch.backends.transforms.utils import get_constant
+from executorch.exir import to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 
 input_t = Tuple[torch.Tensor]  # Input x
@@ -142,6 +149,60 @@ def test_insert_table_ops_preserves_single_op_constant_names_and_order() -> None
     ep.validate()
 
 
+@common.parametrize("keep_divisor", {"unused": False, "still_used": True})
+def test_insert_floor_div_tables_with_shared_constant(keep_divisor: bool) -> None:
+    class SharedDivisor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("divisor", torch.tensor([3], dtype=torch.int8))
+
+        def forward(self, x, y):
+            quotients = (
+                torch.div(x, self.divisor, rounding_mode="floor"),
+                torch.div(y, self.divisor, rounding_mode="floor"),
+            )
+            if keep_divisor:
+                return (*quotients, x + y + self.divisor)
+            return quotients
+
+    model = SharedDivisor()
+    inputs = (
+        torch.arange(-4, 4, dtype=torch.int8),
+        torch.arange(-2, 6, dtype=torch.int8),
+    )
+    ep = to_edge(torch.export.export(model, inputs)).exported_program()
+    first, second = ep.graph.find_nodes(
+        op="call_function", target=exir_ops.edge.aten.div.Tensor_mode
+    )
+    divisor = first.args[1]
+    assert isinstance(divisor, torch.fx.Node)
+    assert second.args[1] is divisor
+    assert ep.graph_signature.inputs_to_buffers[divisor.name] == "divisor"
+
+    qargs = QuantArgs(scale=1.0, zp=0, qmin=-128, qmax=127, dtype=torch.int8)
+    for division in (first, second):
+        division.meta["input_qparams"] = {0: qargs}
+        division.meta["output_qparams"] = {0: qargs}
+
+    InsertTableOpsPass(ep)(ep.graph_module)
+    assert first.target == second.target == exir_ops.backend.tosa.TABLE.default
+    assert ("divisor" in ep.state_dict) == keep_divisor
+    assert ("divisor" in ep.graph_signature.inputs_to_buffers.values()) == keep_divisor
+    if keep_divisor:
+        (consumer,) = divisor.users
+        assert consumer.target == exir_ops.edge.aten.add.Tensor
+
+    codes = torch.arange(-128, 128, dtype=torch.int16).to(torch.int8)
+    expected = torch.div(codes, 3, rounding_mode="floor")
+    for division in (first, second):
+        table = division.args[1]
+        assert isinstance(table, torch.fx.Node)
+        torch.testing.assert_close(get_constant(ep, table), expected, atol=0, rtol=0)
+
+    with TosaLoweringContext(TosaSpecification.create_from_string("TOSA-1.0+INT")):
+        ep.validate()
+
+
 def test_generate_8bit_table_domain_covers_full_int8_range() -> None:
     table_domain = InsertTableOpsPass._get_8bit_table_domain()
     expected_domain = torch.arange(-128, 128, dtype=torch.int16)
@@ -195,7 +256,13 @@ def test_generate_8bit_table_values_matches_reference_for_qmin_minus_127() -> No
 
 
 def test_generate_16bit_identity_table_is_antisymmetric() -> None:
-    """Equal zero-point-zero qparams produce an antisymmetric full-range LUT."""
+    """Equal zero-point-zero qparams produce an antisymmetric full-range LUT.
+
+    The two outer entries are the exception: the one below qmin = -32767
+    continues the first segment to -32768, and the virtual endpoint at code
+    32768 is capped at the int16 maximum.
+
+    """
     qargs = QuantArgs(
         scale=1.0,
         zp=0,
@@ -211,7 +278,9 @@ def test_generate_16bit_identity_table_is_antisymmetric() -> None:
     )
 
     assert lshift == -7
-    for i in range(len(lut_values) // 2):
+    assert int(lut_values[0]) == -32768
+    assert int(lut_values[-1]) == 32767
+    for i in range(1, len(lut_values) // 2):
         neg_value = int(lut_values[i])
         pos_value = int(lut_values[~i])
         assert neg_value == -pos_value, (
@@ -252,6 +321,9 @@ def test_generate_16bit_full_range_identity_table_applies_zero_point_delta() -> 
         output_qargs.qmin,
         output_qargs.qmax,
     )
+    # The entry below qmin continues the first segment's line rather than being
+    # clamped to the output range.
+    expected_lut_values[0] = -32768
 
     assert lshift == -7
     assert torch.equal(lut_values.to(torch.int32), expected_lut_values)
@@ -316,8 +388,8 @@ def test_generate_16bit_table_preserves_signed_int32_values(
     assert expected_code * 2 ** (lshift + 7) == value
 
 
-def test_generate_16bit_table_clamps_endpoint_for_restricted_range() -> None:
-    """A restricted input qmax clamps the final LUT value."""
+def test_generate_16bit_table_repeats_endpoint_for_restricted_range() -> None:
+    """Entries past a knot-aligned restricted qmax repeat the value at qmax."""
     input_qargs = QuantArgs(
         scale=1.0,
         zp=0,
@@ -341,3 +413,474 @@ def test_generate_16bit_table_clamps_endpoint_for_restricted_range() -> None:
 
     assert lshift == -7
     assert int(lut_values[-1]) == input_qargs.qmax
+
+
+def _table_outputs(lut_values: torch.Tensor) -> torch.Tensor:
+    """Outputs of an INT16 TOSA.TABLE and the RESCALE by 2**-7 after it.
+
+    Covers every input code from -32768 to 32767, after checking TOSA's
+    requirement that each step between adjacent entries fits in int16.
+
+    """
+    lut = lut_values.to(torch.int64)
+    steps = lut[1:] - lut[:-1]
+    assert int(steps.min()) >= -32768 and int(steps.max()) <= 32767
+    offset = torch.arange(65536, dtype=torch.int64)  # input code + 32768
+    base = lut[offset >> 7]
+    wide = (base << 7) + (lut[(offset >> 7) + 1] - base) * (offset & 0x7F)
+    return (wide + 64) >> 7
+
+
+def test_generate_16bit_table_keeps_tosa_knots_for_restricted_range() -> None:
+    """A restricted input range keeps each entry at the code TOSA reads it for.
+
+    So the identity table is exact for every valid input code.
+
+    """
+    input_qargs = QuantArgs(
+        scale=1.0,
+        zp=0,
+        qmin=-32767,
+        qmax=30000,
+        dtype=torch.int16,
+    )
+    output_qargs = QuantArgs(
+        scale=1.0,
+        zp=0,
+        qmin=-32767,
+        qmax=32767,
+        dtype=torch.int16,
+    )
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.nn.Identity(),
+        input_qargs,
+        output_qargs,
+    )
+
+    codes = torch.arange(input_qargs.qmin, input_qargs.qmax + 1)
+    assert lshift == -7
+    assert torch.equal(_table_outputs(lut_values)[codes + 32768], codes)
+
+
+@pytest.mark.parametrize(
+    "qmin, qmax, zp",
+    [
+        (-32768, 30080, 0),
+        (-32767, 30000, 0),
+        (-32767, 30016, 0),
+        (-30000, 30016, 0),
+        (-1000, 1000, 0),
+        (-200, -100, 0),
+        (-30000, 30016, 37),
+        (-1000, 1000, -50),
+    ],
+)
+def test_generate_16bit_identity_table_is_exact_for_shared_restricted_range(
+    qmin: int, qmax: int, zp: int
+) -> None:
+    """Input and output sharing a restricted range keep the edges exact.
+
+    The entries just outside the range must not be clamped to the output range,
+    or the edge segments bend.
+
+    """
+    qargs = QuantArgs(scale=1.0, zp=zp, qmin=qmin, qmax=qmax, dtype=torch.int16)
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.nn.Identity(),
+        qargs,
+        qargs,
+    )
+
+    codes = torch.arange(qmin, qmax + 1)
+    assert lshift == -7
+    assert torch.equal(_table_outputs(lut_values)[codes + 32768], codes)
+
+
+def test_generate_16bit_sigmoid_table_with_scale_and_zero_point() -> None:
+    """Sigmoid with non-unit scales and zero points stays within 1 LSB.
+
+    A non-identity op with both qparams non-trivial catches a mix-up between
+    code space and real space at every valid input code.
+
+    """
+    input_qargs = QuantArgs(
+        scale=4.0 / 32767, zp=500, qmin=-20000, qmax=25000, dtype=torch.int16
+    )
+    output_qargs = QuantArgs(
+        scale=1.0 / 60000, zp=-30000, qmin=-30000, qmax=30000, dtype=torch.int16
+    )
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.sigmoid,
+        input_qargs,
+        output_qargs,
+    )
+
+    codes = torch.arange(input_qargs.qmin, input_qargs.qmax + 1)
+    real = (
+        codes.to(torch.float64) - input_qargs.get_zp_per_tensor()
+    ) * input_qargs.get_scale_per_tensor()
+    expected = (
+        torch.sigmoid(real) / output_qargs.get_scale_per_tensor()
+        + output_qargs.get_zp_per_tensor()
+    ).round()
+    error = _table_outputs(lut_values)[codes + 32768] - expected.to(torch.int64)
+    assert lshift == -7
+    assert int(error.abs().max()) <= 1
+
+
+def test_generate_16bit_table_extends_edge_past_op_domain() -> None:
+    """An entry past the op's domain continues the edge segment instead.
+
+    The knot above a restricted qmax can sit past an op's domain, here asin at
+    1.0026. The outputs at the top of the range must stay monotonic, and both
+    ends must match the quantized op.
+
+    """
+    input_qargs = QuantArgs(
+        scale=1.0 / 30001, zp=0, qmin=-30001, qmax=30001, dtype=torch.int16
+    )
+    output_qargs = QuantArgs(
+        scale=(math.pi / 2) / 16384, zp=0, qmin=-32767, qmax=32767, dtype=torch.int16
+    )
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.asin,
+        input_qargs,
+        output_qargs,
+    )
+
+    outputs = _table_outputs(lut_values)
+    top = torch.arange(29952, input_qargs.qmax + 1)
+    assert lshift == -7
+    assert bool((outputs[top[1:] + 32768] >= outputs[top[:-1] + 32768]).all())
+    ends = torch.tensor([input_qargs.qmin, input_qargs.qmax], dtype=torch.int16)
+    expected_ends = output_qargs.quantize_value(
+        torch.asin(input_qargs.dequantize_value(ends))
+    ).to(torch.int64)
+    assert torch.equal(outputs[ends.to(torch.int64) + 32768], expected_ends)
+
+
+def test_generate_16bit_table_clamps_an_infinite_range_end() -> None:
+    """An op that is infinite at a range end still gets a valid edge entry.
+
+    With the zero point at qmin, code qmin dequantizes to 0, where log is -inf,
+    and the knot below it to a negative input, where log is NaN. The edge entry
+    continues the first segment's line through the output qmin instead, so code
+    qmin outputs exactly that.
+
+    """
+    input_qargs = QuantArgs(
+        scale=1.0 / 1024, zp=-32767, qmin=-32767, qmax=32767, dtype=torch.int16
+    )
+    output_qargs = QuantArgs(
+        scale=8.0 / 32767, zp=0, qmin=-30000, qmax=30000, dtype=torch.int16
+    )
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.log,
+        input_qargs,
+        output_qargs,
+    )
+
+    outputs = _table_outputs(lut_values)
+    bottom = torch.arange(input_qargs.qmin, -32640)
+    assert lshift == -7
+    assert int(outputs[input_qargs.qmin + 32768]) == output_qargs.qmin
+    assert bool((outputs[bottom[1:] + 32768] >= outputs[bottom[:-1] + 32768]).all())
+
+
+def test_generate_16bit_table_keeps_a_single_segment_range_on_one_line() -> None:
+    """A range inside one segment puts both edge entries on one line.
+
+    x**2 on [-1.0, -0.2] has no knot inside the range, and only the entry below
+    qmin leaves the output range. Both entries must still lie on the line
+    through the op's values at qmin and qmax, so both ends come out exact and no
+    output exceeds the output qmax.
+
+    """
+    input_qargs = QuantArgs(scale=0.01, zp=0, qmin=-100, qmax=-20, dtype=torch.int16)
+    output_qargs = QuantArgs(scale=0.01, zp=0, qmin=-32767, qmax=100, dtype=torch.int16)
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.square,
+        input_qargs,
+        output_qargs,
+    )
+
+    outputs = _table_outputs(lut_values)
+    codes = torch.arange(input_qargs.qmin, input_qargs.qmax + 1)
+    assert lshift == -7
+    assert int(outputs[input_qargs.qmin + 32768]) == 100
+    assert int(outputs[input_qargs.qmax + 32768]) == 4
+    assert int(outputs[codes + 32768].max()) <= output_qargs.qmax
+
+
+@pytest.mark.parametrize(
+    "op,input_scale,output_scale,output_zp",
+    [
+        pytest.param(torch.asin, 1.0 / 32768, 1.5645 / 32767, 0, id="asin_clipped"),
+        pytest.param(
+            torch.asin, 1.0 / 32768, (math.pi / 2) / 32767, 0, id="asin_unclipped"
+        ),
+        pytest.param(torch.acos, 1.0 / 32768, 3.135 / 32767, 0, id="acos_clipped"),
+        pytest.param(torch.acos, 1.0 / 32768, math.pi / 32767, 0, id="acos_unclipped"),
+        pytest.param(
+            torch.acos, 1.0 / 32768, math.pi / 60000, -30000, id="acos_affine"
+        ),
+        pytest.param(torch.atanh, 0.99999 / 32768, 7.0 / 32767, 0, id="atanh"),
+    ],
+)
+def test_generate_16bit_table_fits_fixed_qspec_endpoints(
+    op: Callable[[torch.Tensor], torch.Tensor],
+    input_scale: float,
+    output_scale: float,
+    output_zp: int,
+) -> None:
+    """Under fixed input qspecs, both edge entries fit the range ends.
+
+    Outer knots that do not clip the output range (acos at +1 where acos(1) = 0,
+    or asin/acos/atanh when the output scale covers the outer knots) still have
+    steep slopes near +-1 and must fit codes +-32767 within 1 LSB.
+
+    """
+    input_qargs = QuantArgs(input_scale, 0, -32767, 32767, torch.int16)
+    output_qargs = QuantArgs(output_scale, output_zp, -32767, 32767, torch.int16)
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        op, input_qargs, output_qargs
+    )
+
+    ends = torch.tensor([input_qargs.qmin, input_qargs.qmax], dtype=torch.int16)
+    expected_ends = output_qargs.quantize_value(
+        op(input_qargs.dequantize_value(ends))
+    ).to(torch.int64)
+    outputs = _table_outputs(lut_values)[ends.to(torch.int64) + 32768]
+    assert lshift == -7
+    assert int((outputs - expected_ends).abs().max()) <= 1
+
+
+@pytest.mark.parametrize(
+    "op,zp,low_edge,expected_step",
+    [
+        pytest.param(lambda x: -torch.log(x), -32767, True, -32768, id="low_falling"),
+        pytest.param(torch.log, -32767, True, 32767, id="low_rising"),
+        pytest.param(lambda x: -torch.log(-x), 32767, False, 32767, id="high_rising"),
+        pytest.param(lambda x: torch.log(-x), 32767, False, -32768, id="high_falling"),
+    ],
+)
+def test_generate_16bit_table_limits_the_edge_step_to_int16(
+    op: Callable[[torch.Tensor], torch.Tensor],
+    zp: int,
+    low_edge: bool,
+    expected_step: int,
+) -> None:
+    """An extended edge entry keeps the step to its neighbor within int16."""
+    input_qargs = QuantArgs(
+        scale=0.05, zp=zp, qmin=-32767, qmax=32767, dtype=torch.int16
+    )
+    output_qargs = QuantArgs(
+        scale=4.0 / 32767, zp=0, qmin=-32767, qmax=32767, dtype=torch.int16
+    )
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        op,
+        input_qargs,
+        output_qargs,
+    )
+
+    step = (
+        int(lut_values[1]) - int(lut_values[0])
+        if low_edge
+        else int(lut_values[-1]) - int(lut_values[-2])
+    )
+    assert lshift == -7
+    assert step == expected_step
+    _table_outputs(lut_values)
+
+
+def test_generate_16bit_table_extends_edge_for_int32_output() -> None:
+    """The edge extension applies to an int32 output in the shifted domain."""
+    input_qargs = QuantArgs(scale=1.0, zp=0, qmin=-32767, qmax=30000, dtype=torch.int16)
+    output_qargs = QuantArgs(
+        scale=1.0 / 256,
+        zp=0,
+        qmin=-(2**23),
+        qmax=30000 * 256,
+        dtype=torch.int32,
+    )
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.nn.Identity(),
+        input_qargs,
+        output_qargs,
+    )
+
+    lut = lut_values.to(torch.int64)
+    steps = lut[1:] - lut[:-1]
+    assert int(steps.min()) >= -32768 and int(steps.max()) <= 32767
+    codes = torch.arange(29952, input_qargs.qmax + 1)
+    offset = codes + 32768
+    base = lut[offset >> 7]
+    wide = (base << 7) + (lut[(offset >> 7) + 1] - base) * (offset & 0x7F)
+    assert lshift == 1
+    assert torch.equal(wide << lshift, codes * 256)
+
+
+def test_generate_16bit_table_keeps_int32_rshift_at_power_of_two_boundary() -> None:
+    """An extended outer knot does not increase rshift for int32 outputs."""
+    input_qargs = QuantArgs(scale=1.0, zp=0, qmin=-32767, qmax=32767, dtype=torch.int16)
+    output_qargs = QuantArgs(
+        scale=1.0 / 256,
+        zp=0,
+        qmin=-(2**23),
+        qmax=2**23 - 1,
+        dtype=torch.int32,
+    )
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.nn.Identity(),
+        input_qargs,
+        output_qargs,
+    )
+
+    lut = lut_values.to(torch.int64)
+    steps = lut[1:] - lut[:-1]
+    assert int(steps.min()) >= -32768 and int(steps.max()) <= 32767
+    assert lshift == 1
+    assert int(lut_values[0]) == -32768
+    assert int(lut_values[-1]) == 32767
+
+
+@pytest.mark.parametrize(
+    "op,zp,low_edge,expected_step",
+    [
+        pytest.param(lambda x: -torch.log(x), -32767, True, -32768, id="low_falling"),
+        pytest.param(torch.log, -32767, True, 32767, id="low_rising"),
+        pytest.param(lambda x: -torch.log(-x), 32767, False, 32767, id="high_rising"),
+        pytest.param(lambda x: torch.log(-x), 32767, False, -32768, id="high_falling"),
+    ],
+)
+def test_generate_16bit_table_limits_int32_output_step_after_shifting(
+    op: Callable[[torch.Tensor], torch.Tensor],
+    zp: int,
+    low_edge: bool,
+    expected_step: int,
+) -> None:
+    """Shifted int32 output tables still limit extended edge steps to int16."""
+    input_qargs = QuantArgs(0.05, zp, -32767, 32767, torch.int16)
+    output_qargs = QuantArgs(4.0 / (32767 * 256), 0, -8_000_000, 8_000_000, torch.int32)
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        op, input_qargs, output_qargs
+    )
+
+    step = (
+        int(lut_values[1]) - int(lut_values[0])
+        if low_edge
+        else int(lut_values[-1]) - int(lut_values[-2])
+    )
+    assert lshift == 1
+    assert step == expected_step
+    _table_outputs(lut_values)
+
+
+def test_generate_16bit_table_shifts_when_non_extended_step_exceeds_int16() -> None:
+    """A knot-aligned or interior step exceeding int16 shifts the table by
+    1."""
+    input_qargs = QuantArgs(0.05, -32768, -32768, 32767, torch.int16)
+    output_qargs = QuantArgs(4.0 / 32767, 0, -32767, 32767, torch.int16)
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.log, input_qargs, output_qargs
+    )
+
+    assert lshift == -6
+    assert int(lut_values[0]) == -16384
+    _table_outputs(lut_values)
+
+
+@pytest.mark.parametrize(
+    "sign,expected_pair",
+    [
+        pytest.param(1.0, (-16384, 16383), id="rising"),
+        pytest.param(-1.0, (16383, -16385), id="falling"),
+    ],
+)
+def test_generate_16bit_table_limits_single_segment_step_symmetrically(
+    sign: float,
+    expected_pair: tuple[int, int],
+) -> None:
+    """A steep single-segment range limits its step symmetrically."""
+    input_qargs = QuantArgs(1.0, 0, -65, -63, torch.int16)
+    output_qargs = QuantArgs(1.0 / 1000, 0, -32767, 32767, torch.int16)
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        lambda x: sign * (x + 64.0), input_qargs, output_qargs
+    )
+
+    outputs = _table_outputs(lut_values)
+    assert lshift == -7
+    assert (int(lut_values[255]), int(lut_values[256])) == expected_pair
+    assert sign * int(outputs[-65 + 32768]) < 0 < sign * int(outputs[-63 + 32768])
+
+
+def test_generate_16bit_table_handles_single_code_input_range() -> None:
+    """A single-code qmin == qmax range inside a segment stays flat."""
+    input_qargs = QuantArgs(1.0, 0, 10, 10, torch.int16)
+    output_qargs = QuantArgs(1.0, 0, -32767, 32767, torch.int16)
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.nn.Identity(), input_qargs, output_qargs
+    )
+
+    assert lshift == -7
+    assert int(_table_outputs(lut_values)[10 + 32768]) == 10
+
+
+@pytest.mark.parametrize("qmin", [-30001, -30080], ids=["outer_knot", "knot_aligned"])
+def test_generate_16bit_table_falls_back_when_range_end_is_nan(qmin: int) -> None:
+    """A NaN range end repeats the nearest valid knot without corrupting the
+    LUT.
+    """
+    input_qargs = QuantArgs(1.0 / 30000, 0, qmin, 29900, torch.int16)
+    output_qargs = QuantArgs(math.pi / 32767, 0, -32767, 32767, torch.int16)
+
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.acos, input_qargs, output_qargs
+    )
+
+    inner_index = (-29952 + 32768) // 128
+    end = torch.tensor([input_qargs.qmax], dtype=torch.int16)
+    expected = output_qargs.quantize_value(
+        torch.acos(input_qargs.dequantize_value(end))
+    )
+    outputs = _table_outputs(lut_values)
+    assert lshift == -7
+    assert int(lut_values[0]) == int(lut_values[inner_index])
+    assert abs(int(outputs[input_qargs.qmax + 32768]) - int(expected[0])) <= 1
+
+
+def test_generate_16bit_table_falls_back_for_nan_in_single_segment() -> None:
+    """Single-segment ranges handle one or both ends returning NaN."""
+    output_qargs = QuantArgs(math.pi / 32767, -123, -32767, 32767, torch.int16)
+
+    one_nan_in = QuantArgs(0.01, 0, 50, 105, torch.int16)
+    lut_values, lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.acos, one_nan_in, output_qargs
+    )
+    end = torch.tensor([one_nan_in.qmin], dtype=torch.int16)
+    expected = output_qargs.quantize_value(torch.acos(one_nan_in.dequantize_value(end)))
+    outputs = _table_outputs(lut_values)
+    assert lshift == -7
+    assert int(outputs[one_nan_in.qmin + 32768]) == int(expected[0])
+
+    both_nan_in = QuantArgs(0.01, 0, 105, 120, torch.int16)
+    both_lut, both_lshift = InsertTableOpsPass.generate_16_bit_table_values(
+        torch.acos, both_nan_in, output_qargs
+    )
+    _table_outputs(both_lut)
+    assert both_lshift == -7
+    assert bool((both_lut == output_qargs.get_zp_per_tensor()).all())

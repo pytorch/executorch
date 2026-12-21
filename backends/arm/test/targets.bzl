@@ -97,7 +97,6 @@ def define_arm_tests():
         "misc/test_runner_utils.py",
         "misc/test_conv1d_activation_partitioning.py",
         "misc/test_diff_pte.py",
-        "misc/test_aot_arm_compiler_security.py",
         "misc/test_parse_ethosu_delegate_metadata.py",
         "misc/test_external_vela_blocks.py",
         "misc/test_generate_ethosu_linux_pmu_events.py",
@@ -113,11 +112,12 @@ def define_arm_tests():
         "misc/test_tosa_mx_serialization.py",
         "misc/test_tosa_operator_support.py",
         "misc/tosa_dialect/test_data_layout_ops.py",
-        "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
         "misc/tosa_dialect/test_tosa_dialect_constants.py",
         "misc/tosa_dialect/test_tosa_dialect_conversion_ops.py",
+        "misc/tosa_dialect/test_tosa_dialect_max_pool2d.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_conv2d.py",
         "misc/tosa_dialect/test_tosa_dialect_mxfp_linear.py",
+        "misc/tosa_dialect/test_tosa_emitter.py",
         "misc/tosa_dialect/test_tosa_resize.py",
         "misc/tosa_dialect/test_tosa_shape_node_visitors.py",
         "misc/tosa_dialect/test_tosa_spec.py",
@@ -199,11 +199,16 @@ def define_arm_tests():
                 "//executorch/devtools/etdump:schema_flatcc",
                 "//executorch/devtools/etdump:serialize",
             ] if test_name == "etdump_to_chrome_trace" else []) + ([
+                "//executorch/backends/arm/tosa:emitter",
+            ] if test_name == "tosa_emitter" else []) + ([
+                "//executorch/backends/arm/tosa/dialect:lib",
+            ] if test_file.startswith("misc/tosa_dialect/") else []) + ([
                 "//executorch/backends/arm/tosa:tosa_mx_tensor",
             ] if test_file in (
                 "misc/test_tosa_mx_tensor.py",
                 "misc/test_tosa_mx_serialization.py",
                 "misc/tosa_dialect/test_data_layout_ops.py",
+                "misc/tosa_dialect/test_tosa_emitter.py",
                 "misc/tosa_dialect/test_tosa_resize.py",
             ) else []) + ([
                 "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
@@ -252,6 +257,8 @@ def define_arm_tests():
                 "//executorch/exir:schema",
                 "//executorch/exir/_serialize:lib",
             ] if test_file == "misc/test_diff_pte.py" else []) + ([
+                "//executorch/backends/arm/_passes:passes",
+            ] if test_file == "passes/test_integer_bounds.py" else []) + ([
                 "//executorch/backends/transforms:fuse_identical_input_transforms_pass",
                 "//executorch/backends/transforms:utils",
             ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []) + ([

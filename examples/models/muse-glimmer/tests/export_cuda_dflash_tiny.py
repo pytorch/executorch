@@ -12,8 +12,8 @@
 The original fixture has vocabulary 256, 128 tapped hidden columns, a 16-token
 block, 32-token steps, and four owners. With `--dflash2`, export a quantized
 GGUF with the full vocabulary, the same model on the sequence KV layout under
-`sequence/`, the same draft over a packed 8da4w target with BF16 and
-q4_gs32_zpf16 target caches under `8da4w/`, a controlled model under
+`sequence/`, the same draft over a packed 8da4w target with BF16,
+q4_gs32_zpf16 and NVFP4 target caches under `8da4w/`, a controlled model under
 `controlled/` for testing per-owner acceptance, and one under `coupled/` whose
 draft nearly matches the target for testing coupled acceptance. The cell and
 sequence fixtures' `no_gumbel/` renames methods away so the program exposes
@@ -22,7 +22,9 @@ and, for DFlash2, `dflash2_sample_argmax`. Their `no_argmax/` exposes the
 Gumbel samplers without `dflash_verify_argmax`, as exported in between. Use
 `--dflash2 controlled` to export just `controlled/` and `coupled/`. Pass
 `--kv-layout sequence` to generate artifacts with eight declared owners for
-runtime column-resize tests.
+runtime column-resize tests. `--nvfp4-target` exports only the quantized-GGUF
+fixture, with an NVFP4 target, in the sequence layout, and marks it with an
+`nvfp4_target` file; `--kv-cache-dtype` sets its target cache.
 """
 
 import argparse
@@ -33,6 +35,7 @@ from unittest.mock import patch
 
 import torch
 from executorch.examples.models.muse_glimmer.export import export_dflash
+from executorch.examples.models.muse_glimmer.export.common import KV_CACHE_DTYPES
 from executorch.examples.models.muse_glimmer.export.export_dflash import (
     cuda_owner_verifier_programs,
 )
@@ -44,12 +47,18 @@ from executorch.examples.models.muse_glimmer.model.dflash_model import (
     DFlashDraftModel,
 )
 from executorch.examples.models.muse_glimmer.model.model import MuseGlimmerModel
+from executorch.examples.models.muse_glimmer.tests.nvfp4_dflash_fixture import (
+    nvfp4_target_kv_layout,
+    nvfp4_tiny_target,
+)
 from executorch.examples.models.muse_glimmer.tests.test_pipeline import TINY_CONFIG
 
 LEGACY_DFLASH2_SAMPLER = "dflash2_sample_argmax"
 
 
 SEQUENCE_MAX_KV_SEQS = 8
+# cuda_dflash_native_test.cpp's kNVFP4TargetMarker.
+NVFP4_TARGET_MARKER = "nvfp4_target"
 
 
 def export(output_dir: Path, kv_layout: str) -> None:
@@ -173,7 +182,12 @@ def split_legacy_methods(output_dir: Path) -> None:
             data.symlink_to(Path("..") / "aoti_cuda_blob.ptd")
 
 
-def export_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
+def export_dflash2(
+    output_dir: Path,
+    kv_layout: str = "cell",
+    nvfp4: bool = False,
+    kv_cache_dtype: str = "bf16",
+) -> None:
     """Export the quantized GGUF fixture through the CUDA batching exporter."""
     from executorch.examples.models.muse_glimmer.loaders.dflash_loader import (
         load_dflash_gguf,
@@ -203,8 +217,14 @@ def export_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
         global_attn_cfg="[16,0]",
         max_seq_len=48,
     )
-    target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
-    target.activation_dtype = torch.bfloat16
+    if nvfp4:
+        target, config = nvfp4_tiny_target(config)
+        # cuda_dflash_native_test allows its near-tie tolerance only here.
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / NVFP4_TARGET_MARKER).touch()
+    else:
+        target = MuseGlimmerModel(config).to(torch.bfloat16).eval()
+        target.activation_dtype = torch.bfloat16
     with patch.object(
         export_dflash, "cuda_owner_verifier_programs", programs_with_legacy_sampler
     ):
@@ -219,6 +239,7 @@ def export_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
             max_draft_owners=2,
             kv_layout=kv_layout,
             max_kv_seqs=SEQUENCE_MAX_KV_SEQS,
+            kv_cache_dtype=kv_cache_dtype,
         )
     # The patch only reaches export_cuda_batching's call-time import.
     if LEGACY_DFLASH2_SAMPLER not in program.methods:
@@ -228,10 +249,8 @@ def export_dflash2(output_dir: Path, kv_layout: str = "cell") -> None:
 
 def export_8da4w_dflash2(output_dir: Path) -> None:
     """Export the GGUF draft over a random 8da4w target, one fixture per
-    target KV cache format, on the sequence layout q4_gs32_zpf16 needs."""
-    from executorch.examples.models.muse_glimmer.export.common import (
-        DFLASH_KV_CACHE_DTYPES,
-    )
+    target KV cache format, on the sequence layout the quantized formats
+    need."""
     from executorch.examples.models.muse_glimmer.loaders.checkpoint_loader import (
         load_torchao_model,
     )
@@ -268,7 +287,7 @@ def export_8da4w_dflash2(output_dir: Path) -> None:
     )
     with tempfile.TemporaryDirectory() as checkpoint:
         write_8da4w_checkpoint(checkpoint, config)
-        for kv_cache_dtype in DFLASH_KV_CACHE_DTYPES:
+        for kv_cache_dtype in KV_CACHE_DTYPES:
             # Export packs and transforms both models in place.
             draft, _ = load_dflash_gguf(
                 str(draft_gguf), backend="cuda", max_seq_len=max_seq_len + 16
@@ -375,19 +394,43 @@ def main() -> None:
         help="Export every DFlash2 fixture (default for this flag), or only "
         "controlled/ and coupled/",
     )
-    parser.add_argument("--kv-layout", choices=("cell", "sequence"), default="cell")
+    parser.add_argument(
+        "--kv-layout",
+        choices=("cell", "sequence"),
+        default=None,
+        help="Default: sequence with --nvfp4-target, which requires it, else cell.",
+    )
+    parser.add_argument("--nvfp4-target", action="store_true")
+    parser.add_argument(
+        "--kv-cache-dtype",
+        choices=KV_CACHE_DTYPES,
+        default="bf16",
+        help="The --nvfp4-target fixture's target KV cache.",
+    )
     args = parser.parse_args()
-    if args.dflash2:
+    if args.kv_cache_dtype != "bf16" and not args.nvfp4_target:
+        parser.error("--kv-cache-dtype applies to --nvfp4-target")
+    kv_layout = args.kv_layout or "cell"
+    if args.nvfp4_target:
+        try:
+            kv_layout = nvfp4_target_kv_layout(args.kv_layout)
+        except ValueError as error:
+            parser.error(str(error))
+        export_dflash2(
+            args.output_dir,
+            kv_layout,
+            nvfp4=True,
+            kv_cache_dtype=args.kv_cache_dtype,
+        )
+    elif args.dflash2:
         if args.dflash2 == "all":
-            export_dflash2(args.output_dir, args.kv_layout)
+            export_dflash2(args.output_dir, kv_layout)
             export_dflash2(args.output_dir / "sequence", kv_layout="sequence")
             export_8da4w_dflash2(args.output_dir / "8da4w")
-        export_controlled_dflash2(args.output_dir / "controlled", args.kv_layout)
-        export_controlled_dflash2(
-            args.output_dir / "coupled", args.kv_layout, coupled=True
-        )
+        export_controlled_dflash2(args.output_dir / "controlled", kv_layout)
+        export_controlled_dflash2(args.output_dir / "coupled", kv_layout, coupled=True)
     else:
-        export(args.output_dir, args.kv_layout)
+        export(args.output_dir, kv_layout)
 
 
 if __name__ == "__main__":

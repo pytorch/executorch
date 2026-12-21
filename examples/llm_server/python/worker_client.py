@@ -120,11 +120,13 @@ class WorkerError(RuntimeError):
         *,
         admitted: Optional[bool] = None,
         context_overflow=None,
+        reason: Optional[str] = None,
     ):
         super().__init__(message)
         self.code = code
         self.admitted = admitted
         self.context_overflow = context_overflow
+        self.reason = reason
 
 
 def _decode_worker_json(line: str) -> dict:
@@ -211,7 +213,10 @@ class WorkerClient:
         proc: subprocess.Popen,
         max_named_sessions: int = 0,
         control_fd: Optional[int] = None,
+        supports_image: Optional[bool] = None,
     ):
+        # None when the worker's ready line omits the capability.
+        self.supports_image = supports_image
         self._proc = proc
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -684,10 +689,12 @@ def spawn_worker(
             max_named,
             supports_cancel and control_write_fd is not None,
         )
+        supports_image = msg.get("supports_image")
         client = WorkerClient(
             proc,
             max_named_sessions=max_named,
             control_fd=control_write_fd,
+            supports_image=supports_image if type(supports_image) is bool else None,
         )
         control_write_fd = None  # ownership transferred to WorkerClient
         return client

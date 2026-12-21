@@ -226,7 +226,11 @@ def _dedup(
     owners: dict[str, torch.Tensor] = {}
     aliases: dict[str, str] = {}
     owner_by_content: dict[tuple[str, tuple[int, ...], str], str] = {}
-    for key in sorted(constants):
+    # Keys claim bytes in sorted order, forward's first, so adding a method to a
+    # package never renames forward's constants.
+    for key in sorted(
+        constants, key=lambda name: (not name.startswith("forward/"), name)
+    ):
         tensor = constants[key].detach().cpu().contiguous()
         if key in mutable_keys:
             owners[key] = tensor
@@ -370,11 +374,43 @@ def _check_metadata(
 
 
 _ANNOTATIONS_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+# The C++ reader parses each version part into a uint32_t.
+_MAX_VERSION_PART = (1 << 32) - 1
 _ANNOTATIONS_FIELDS = frozenset({"version", "methods", "ties"})
 # The C++ reader's JSON limits, runtime/deserialize/Limits.h.
 _MAX_JSON_BYTES = 64 << 20
 _MAX_JSON_VALUES = 1 << 20
 _MAX_JSON_DEPTH = 64
+
+
+def _version_parts(version: object) -> tuple[int, int] | None:
+    """MAJOR.MINOR as the C++ reader parses it, or None when it refuses it."""
+    match = (
+        _ANNOTATIONS_VERSION.fullmatch(version) if isinstance(version, str) else None
+    )
+    # A uint32_t has at most 10 digits; checking the length first keeps int()
+    # off arbitrarily long digit strings.
+    if match is None or any(len(part) > 10 for part in match.groups()):
+        return None
+    major, minor = (int(part) for part in match.groups())
+    if max(major, minor) > _MAX_VERSION_PART:
+        return None
+    return major, minor
+
+
+def accepts_annotations_version(version: object, supported: str) -> bool:
+    """Whether a reader implementing version `supported` of a namespace reads
+    one at `version`: the same major and a minor at most its own, since a minor
+    only adds. A malformed `version` is never accepted.
+
+    Raises:
+        ValueError: If `supported` is not MAJOR.MINOR.
+    """
+    newest = _version_parts(supported)
+    if newest is None:
+        raise ValueError(f"supported version {supported!r} is not MAJOR.MINOR.")
+    found = _version_parts(version)
+    return found is not None and found[0] == newest[0] and found[1] <= newest[1]
 
 
 def _check_names(names: object, where: str) -> None:
@@ -396,8 +432,7 @@ def _check_annotations(annotations: object, where: str) -> None:
         unknown = sorted(set(body) - _ANNOTATIONS_FIELDS)
         if unknown:
             raise ValueError(f"{where}: namespace {ns!r} has unknown fields {unknown}.")
-        version = body.get("version")
-        if not isinstance(version, str) or not _ANNOTATIONS_VERSION.fullmatch(version):
+        if _version_parts(body.get("version")) is None:
             raise ValueError(f"{where}: namespace {ns!r} needs a MAJOR.MINOR version.")
         methods = body.get("methods")
         if not isinstance(methods, dict):
@@ -718,6 +753,7 @@ __all__ = [
     "METADATA_ENTRY",
     "PTG_ENTRY",
     "SAFETENSORS_ENTRY",
+    "accepts_annotations_version",
     "read_annotations",
     "read_imports",
     "read_metadata",

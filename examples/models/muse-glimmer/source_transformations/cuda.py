@@ -12,6 +12,7 @@ TurboQuant KV cache. Sliding-window RoPE layers retain their ring buffers.
 
 from __future__ import annotations
 
+import functools
 import json
 import types
 
@@ -34,7 +35,9 @@ from executorch.examples.models.muse_glimmer.model.dflash_model import (
 from executorch.examples.models.muse_glimmer.model.model import (
     apply_rotary_emb,
     FlatKVCache,
+    fractional_q4_qdq,
     RingKVCache,
+    scale_query,
 )
 from executorch.examples.models.muse_glimmer.source_transformations.sampler import (
     sample,
@@ -63,10 +66,13 @@ def add_dflash_hidden_tapping(model: nn.Module, target_layer_ids: list[int]) -> 
         self, x: torch.Tensor, input_pos: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         sliding_mask, global_mask = self._build_masks(input_pos)
+        if self.config.residual_fp32:
+            x = x.float()
         tapped = []
         for i, layer in enumerate(self.layers):
             if i in target_set:
-                tapped.append(x)
+                # The draft reads BF16 hidden states, also from an FP32 residual.
+                tapped.append(x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16))
             x = layer(x, input_pos, sliding_mask, global_mask)
 
         return self.output_norm(x), torch.cat(tapped, dim=-1)
@@ -642,10 +648,11 @@ def _turboquant_attention_forward(
     xk = xk.view(B, T, self.n_kv_heads, self.head_dim)
     xv = xv.view(B, T, self.n_kv_heads, self.head_dim)
 
-    # Scaleless QK-norm (query scaling absorbed into attn_scale below).
+    # Scaleless QK-norm, then the query scale.
     if self.q_norm is not None:
         xq = self.q_norm(xq)
         xk = self.k_norm(xk)
+        xq = scale_query(xq, self.q_scale)
 
     # (B, H, T, D) for the KV cache / SDPA.
     xq = xq.transpose(1, 2)
@@ -666,8 +673,8 @@ def _turboquant_attention_forward(
     # chunk: T -> chunk_end.
     kv_len = input_pos[0] + input_pos.shape[0]
 
-    # scale=self.attn_scale absorbs the muP query scaling and 1/sqrt(D),
-    # overriding tq4_sdpa's default 1/sqrt(D).
+    # scale=self.attn_scale: 1/sqrt(D) on the scaled query (the folded scale
+    # without QK norm).
     y = torch.ops.triton.tq4_sdpa(
         xq,
         k_packed,
@@ -724,10 +731,11 @@ def _lenaware_attention_forward(
     xk = xk.view(B, T, self.n_kv_heads, self.head_dim)
     xv = xv.view(B, T, self.n_kv_heads, self.head_dim)
 
-    # Scaleless QK-norm (query scaling absorbed into attn_scale below).
+    # Scaleless QK-norm, then the query scale.
     if self.q_norm is not None:
         xq = self.q_norm(xq)
         xk = self.k_norm(xk)
+        xq = scale_query(xq, self.q_scale)
 
     # (B, H, T, D) for the KV cache / SDPA.
     xq = xq.transpose(1, 2)
@@ -735,6 +743,10 @@ def _lenaware_attention_forward(
     xv = xv.transpose(1, 2)
 
     # NoPE: global layers apply no positional encoding (no RoPE here).
+
+    if self.kv_fq4_group_size:
+        xk = fractional_q4_qdq(xk, self.kv_fq4_group_size)
+        xv = fractional_q4_qdq(xv, self.kv_fq4_group_size)
 
     # Update cache and read back the full (pre-allocated) bf16 K/V buffers.
     k, v = self.kv_cache.update(input_pos, xk, xv)
@@ -744,7 +756,8 @@ def _lenaware_attention_forward(
     # as a GPU scalar so the bound is captured by the decode CUDA graph.
     kv_len = input_pos[0] + input_pos.shape[0]
 
-    # scale=self.attn_scale absorbs the muP query scaling and 1/sqrt(D).
+    # scale=self.attn_scale: 1/sqrt(D) on the scaled query (the folded scale
+    # without QK norm).
     # enable_gqa=True lets the kernel handle the 16:1 head ratio without
     # materializing expanded K/V. With kv_len, is_causal uses bottom-right
     # alignment for chunked prefill and decode.
@@ -787,6 +800,7 @@ def _offgraph_attention_forward(
     if self.q_norm is not None:
         xq = self.q_norm(xq)
         xk = self.k_norm(xk)
+        xq = scale_query(xq, self.q_scale)
 
     xq = xq.transpose(1, 2)
     xk = xk.transpose(1, 2)
@@ -900,8 +914,10 @@ def replace_8da4w_weights_for_cuda(model: nn.Module) -> None:
     and its codes packed once into the kernels' layout: ``q4_zpf16_a8_linear``
     quantizes the input per token with ``triton::int8_act_quant`` (the
     reference formula, bitwise) and routes by M. Each fused gate/up MLP runs
-    ``q4_zpf16_a8_gated_linear`` and the token embedding
-    ``triton::q4_zpf16_embedding``. Norm gains and runtime constants stay FP32.
+    ``q4_zpf16_a8_gated_linear``, with the FP32 SwiGLU epilogue when
+    ``config.swiglu_fp32`` is set, and the token embedding
+    ``triton::q4_zpf16_embedding``. Norm gains (BF16 values from the loader)
+    and runtime constants stay FP32.
     """
     from executorch.backends.cuda.q4_zpf16_a8_linear import (
         q4_zpf16_a8_gated_linear,
@@ -917,13 +933,16 @@ def replace_8da4w_weights_for_cuda(model: nn.Module) -> None:
         replace_8da4w_weights,
     )
 
+    gated_linear = q4_zpf16_a8_gated_linear
+    if model.config.swiglu_fp32:
+        gated_linear = functools.partial(gated_linear, swiglu_fp32=True)
     replace_8da4w_weights(
         model,
         packed_linear=q4_zpf16_a8_linear,
         quantize_activations=False,
         pack_codes=pack_q4_zpf16_linear,
         packed_embedding=q4_zpf16_embedding,
-        packed_gated_linear=q4_zpf16_a8_gated_linear,
+        packed_gated_linear=gated_linear,
     )
 
 
@@ -954,6 +973,8 @@ def cuda_source_transformations(
             ``NVFP4KVCache`` read by ``torch.ops.triton.nvfp4_sdpa`` (see
             ``source_transformations/nvfp4_kv.py``); excludes TurboQuant.
     """
+    if use_turboquant and model.config.kv_fq4_group_size:
+        raise ValueError("TurboQuant KV caches cannot take the K/V 4-bit round trip")
     from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
         install_nvfp4_gate_up_epilogues,
     )
