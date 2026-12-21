@@ -986,7 +986,10 @@ class ImplicitGemmLoweringTest(unittest.TestCase):
         # the template is required. to_edge_transform_and_lower keeps
         # aten.conv1d, which the backend lowers as a 2-D convolution, except
         # for the "same" overload.
-        self.lower_and_run(model, inputs, 4, 1e-4, route="required", to_backend=True)
+        with torch.backends.cudnn.flags(enabled=True, allow_tf32=False):
+            self.lower_and_run(
+                model, inputs, 4, 1e-4, route="required", to_backend=True
+            )
         output = self.lower_and_run(
             model, inputs, 1, self.fp32_tolerance(), route="required"
         )
