@@ -24,19 +24,31 @@ from executorch.backends.cuda.tests.triton_test_utils import (
 )
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     KV_FORMAT_BF16,
+    KV_FORMAT_NVFP4,
     KV_FORMAT_Q4_GS32_ZPF16,
     q4_gs32_zpf16_kv_dequantize_reference,
     q4_gs32_zpf16_kv_quantize_reference,
 )
 from executorch.backends.cuda.triton.kernels.sdpa_varlen import (
-    _DECODE_MAX_QUERY,
+    DECODE_MAX_QUERY,
     sdpa_varlen,
 )
 from executorch.examples.models.muse_glimmer.model.dflash_model import (
     build_dflash_swa_mask,
 )
 from torch._inductor.utils import run_and_get_code
+from torch._subclasses.fake_tensor import FakeTensorMode
 from triton.runtime.errors import OutOfResources
+
+
+def _info(segments, columns, device):
+    """``seq_info`` of the step: each segment widened with the storage's
+    physical columns, which sets the K/V row pitch."""
+    return torch.tensor(
+        [(*segment, columns) for segment in segments],
+        dtype=torch.int32,
+        device=device,
+    )
 
 
 def _reference(
@@ -148,12 +160,12 @@ def _dflash_inputs(
                 v[row, col] = contribution
         segments.append((col * block, block, col, context + block))
     padded = segments + [(0, 0, 0, 0)] * (4 - len(segments))
-    info = torch.tensor(padded, device="cuda", dtype=torch.int32)
+    info = _info(padded, k.shape[1], "cuda")
     return q, k, v, info, segments
 
 
-# Past _DECODE_MAX_QUERY, so a static step takes the generic kernel.
-_GENERIC_T = _DECODE_MAX_QUERY + 16
+# Past DECODE_MAX_QUERY, so a static step takes the generic kernel.
+_GENERIC_T = DECODE_MAX_QUERY + 16
 
 
 def _poisoned_storage(segments, rows, cols, ring, rows_available, head_dim=128):
@@ -239,7 +251,7 @@ class SdpaVarlenTest(unittest.TestCase):
         q = torch.randn(1, hq, t, d, device=dev, dtype=torch.bfloat16)
         k = torch.randn(rows, cols, hkv, d, device=dev, dtype=torch.bfloat16)
         v = torch.randn(rows, cols, hkv, d, device=dev, dtype=torch.bfloat16)
-        info = torch.tensor(segments, dtype=torch.int32, device=dev)
+        info = _info(segments, k.shape[1], dev)
         scale = d**-0.5
         got = sdpa_varlen(
             q,
@@ -339,10 +351,10 @@ class SdpaVarlenTest(unittest.TestCase):
         q = torch.randn(1, 4, 80, 128, device="cuda", dtype=torch.bfloat16)
 
         def attend(store, first_col):
-            info = torch.tensor(
+            info = _info(
                 [(0, 70, first_col, 32768), (70, 1, first_col + 1, 32000)],
-                device="cuda",
-                dtype=torch.int32,
+                store.shape[1],
+                "cuda",
             )
             return sdpa_varlen(q, store, store, info, 128**-0.5)
 
@@ -552,7 +564,7 @@ class SdpaVarlenTest(unittest.TestCase):
             )
         for length, end in ((1, 1), (2, 513), (8, 1030), (16, 900)):
             segments = [(0, length, 0, end)]
-            info.copy_(torch.tensor(segments + [(0, 0, 0, 0)] * 3, dtype=torch.int32))
+            info.copy_(_info(segments + [(0, 0, 0, 0)] * 3, k.shape[1], q.device))
             graph.replay()
             want = _reference(
                 q, k, v, segments, 0.125, False, window, ring, symmetric=True
@@ -596,9 +608,7 @@ class SdpaVarlenTest(unittest.TestCase):
         q = torch.randn(1, 8, 4, 64, device=dev, dtype=torch.bfloat16)
         k = torch.randn(256, 3, 2, 64, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
-        info = torch.tensor(
-            [[0, 1, 0, 10], [1, 1, 1, 20], [2, 2, 2, 30]], dtype=torch.int32, device=dev
-        )
+        info = _info([[0, 1, 0, 10], [1, 1, 1, 20], [2, 2, 2, 30]], k.shape[1], dev)
         sdpa_varlen(q, k, v, info, 0.125)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -607,7 +617,7 @@ class SdpaVarlenTest(unittest.TestCase):
             [[0, 1, 0, 200], [1, 1, 1, 3], [2, 2, 2, 256]],
             [[0, 4, 1, 100], [0, 0, 0, 0], [0, 0, 0, 0]],
         ):
-            info.copy_(torch.tensor(segments, dtype=torch.int32))
+            info.copy_(_info(segments, k.shape[1], dev))
             graph.replay()
             want = _reference(q, k, v, segments, 0.125, True, 0, 0)
             torch.testing.assert_close(out.float(), want, atol=2e-2, rtol=2e-2)
@@ -705,9 +715,7 @@ class SdpaVarlenTest(unittest.TestCase):
         for segments, causal, window, ring, context_window in cases:
             t = max(s + n for s, n, _, _ in segments)
             q = torch.randn(1, 32, 80, 128, device="cuda", dtype=torch.bfloat16)
-            info = torch.tensor(
-                segments + [(0, 0, 0, 0)] * 3, device="cuda", dtype=torch.int32
-            )
+            info = _info(segments + [(0, 0, 0, 0)] * 3, k.shape[1], "cuda")
             args = (k, v, info, 128**-0.5, causal, window, ring)
             small = sdpa_varlen(q[:, :, :t], *args, context_window=context_window)
             wide = sdpa_varlen(q, *args, context_window=context_window)
@@ -717,6 +725,41 @@ class SdpaVarlenTest(unittest.TestCase):
                 q, k, v, segments, 128**-0.5, causal, window, ring, context_window
             )
             torch.testing.assert_close(wide.float(), want, atol=2e-2, rtol=2e-2)
+
+    def test_generic_uses_reduced_runtime_pitch_across_kv_tiles(self):
+        torch.manual_seed(127)
+        rows, declared_columns, physical_columns = 128, 9, 3
+        hq, hkv, d = 8, 2, 64
+        q = torch.randn(1, hq, _GENERIC_T, d, device="cuda", dtype=torch.bfloat16)
+        # A multi-row segment longer than the decode bound goes through the
+        # generic kernel, with history that extends past the first 64 KV rows.
+        prompt_len = DECODE_MAX_QUERY + 1
+        segments = [(0, prompt_len, 1, 113), (prompt_len, 7, 0, 89)]
+        info = _info(segments, physical_columns, q.device)
+        declared = [
+            torch.full(
+                (rows, declared_columns, hkv, d),
+                float("nan"),
+                device=q.device,
+                dtype=q.dtype,
+            )
+            for _ in range(2)
+        ]
+        # Keep the exported shape and strides, but pack the live rows at the
+        # smaller physical pitch. Using declared strides reads wrong columns
+        # and eventually reads NaNs in the unbacked-at-runtime tail.
+        live = [
+            x.view(-1, hkv, d)[: rows * physical_columns].view(
+                rows, physical_columns, hkv, d
+            )
+            for x in declared
+        ]
+        for x in live:
+            x.normal_()
+        scale = d**-0.5
+        actual = sdpa_varlen(q, *declared, info, scale)
+        expected = _reference(q, *live, segments, scale, True, 0, 0)
+        torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
 
     def test_generic_split_and_unsplit_steps(self):
         # A step of few query tiles splits them along the keys; one of more
@@ -807,10 +850,10 @@ class SdpaVarlenTest(unittest.TestCase):
         q = torch.randn(1, 8, 4, 64, device=dev, dtype=torch.bfloat16)
         k = torch.randn(8192, 4, 2, 64, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
-        info = torch.tensor(
+        info = _info(
             [[0, 1, 0, 100], [1, 1, 1, 600], [2, 1, 2, 900], [3, 1, 3, 1000]],
-            dtype=torch.int32,
-            device=dev,
+            k.shape[1],
+            dev,
         )
         sdpa_varlen(q, k, v, info, 0.125)
         graph = torch.cuda.CUDAGraph()
@@ -821,7 +864,7 @@ class SdpaVarlenTest(unittest.TestCase):
             [[0, 1, 3, 4096], [1, 1, 2, 17], [2, 1, 1, 8000], [3, 1, 0, 700]],
         )
         for segments in scenarios:
-            info.copy_(torch.tensor(segments, dtype=torch.int32))
+            info.copy_(_info(segments, k.shape[1], dev))
             graph.replay()
             want = _reference(q, k, v, segments, 0.125, True, 0, 0)
             torch.testing.assert_close(out.float(), want, atol=2e-2, rtol=2e-2)
@@ -833,7 +876,7 @@ class SdpaVarlenTest(unittest.TestCase):
         q = torch.randn(1, hq, 1, d, device=dev, dtype=torch.bfloat16)
         k = torch.randn(512, 3, hkv, d, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
-        info = torch.tensor([[0, 1, 2, 300]], dtype=torch.int32, device=dev)
+        info = _info([[0, 1, 2, 300]], k.shape[1], dev)
         got = sdpa_varlen(q, k, v, info, d**-0.5, rows_available=available)
 
         keys = k[:available, 2].float().repeat_interleave(hq // hkv, dim=1)
@@ -865,7 +908,7 @@ class SdpaVarlenTest(unittest.TestCase):
                 _poisoned_storage(segments, rows, cols, ring, available)
                 for _ in range(2)
             )
-            info = torch.tensor(segments, device="cuda", dtype=torch.int32)
+            info = _info(segments, cols, "cuda")
             step = (info, 128**-0.5, causal, window, ring, available)
             got = sdpa_varlen(q, k, v, *step)
             want = _reference(
@@ -896,7 +939,7 @@ class SdpaVarlenTest(unittest.TestCase):
             )
 
     def test_graph_replay_of_wide_static_step(self):
-        # Steps wider than _DECODE_MAX_QUERY plan their tiles and key splits
+        # Steps wider than DECODE_MAX_QUERY plan their tiles and key splits
         # on the device, so each replay plans them from the new seq_info.
         torch.manual_seed(12)
         dev = "cuda"
@@ -906,21 +949,46 @@ class SdpaVarlenTest(unittest.TestCase):
         split = [[0, 70, 1, 1100], [70, 1, 0, 40], [71, 5, 2, 5], [0, 0, 0, 0]]
         unsplit = [[0, 80, 2, 100], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
         decodes = [[0, 1, 0, 900], [1, 1, 1, 30], [2, 1, 3, 2000], [0, 0, 0, 0]]
-        info = torch.tensor(split, dtype=torch.int32, device=dev)
+        info = _info(split, k.shape[1], dev)
         sdpa_varlen(q, k, v, info, 0.125)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             out = sdpa_varlen(q, k, v, info, 0.125)
         for segments in (unsplit, decodes, split):
-            info.copy_(torch.tensor(segments, dtype=torch.int32))
+            info.copy_(_info(segments, k.shape[1], dev))
             graph.replay()
             want = _reference(q, k, v, segments, 0.125, True, 0, 0)
             torch.testing.assert_close(out.float(), want, atol=2e-2, rtol=2e-2)
 
+    def test_runtime_pitch_narrower_than_declared(self):
+        # The program is compiled for the declared columns, but the storage
+        # the runtime holds is narrower: seq_info's physical columns, not
+        # key.stride(0), set the row pitch, so the step reads the rows compact
+        # storage of that pitch holds.
+        torch.manual_seed(16)
+        hq, hkv, d, rows, pitch, cols = 32, 2, 128, 512, 3, 11
+        store = torch.randn(rows, cols, hkv, d, device="cuda", dtype=torch.bfloat16)
+        compact = store.view(-1)[: rows * pitch * hkv * d].view(rows, pitch, hkv, d)
+        segments = [(0, 1, 2, 300), (1, 1, 0, 77), (2, 6, 1, 500)]
+        info = _info(segments, pitch, "cuda")
+        # The decode kernel alone, then the generic kernel beside it.
+        for t in (8, _GENERIC_T):
+            with self.subTest(t=t):
+                q = torch.randn(1, hq, t, d, device="cuda", dtype=torch.bfloat16)
+                got = sdpa_varlen(q, store, store, info, d**-0.5)
+                want = sdpa_varlen(q, compact, compact, info, d**-0.5)
+                self.assertTrue(torch.equal(got, want))
+                torch.testing.assert_close(
+                    got.float(),
+                    _reference(q, compact, compact, segments, d**-0.5, True, 0, 0),
+                    atol=2e-2,
+                    rtol=2e-2,
+                )
+
     def test_empty_step_or_segment_table(self):
         dev = "cuda"
         k = torch.randn(64, 2, 2, 64, device=dev, dtype=torch.bfloat16)
-        info = torch.tensor([[0, 1, 0, 10]], dtype=torch.int32, device=dev)
+        info = _info([[0, 1, 0, 10]], k.shape[1], dev)
         for t, table in ((0, info), (4, info[:0])):
             q = torch.randn(1, 8, t, 64, device=dev, dtype=torch.bfloat16)
             got = sdpa_varlen(q, k, k, table, 0.125)
@@ -934,7 +1002,7 @@ class SdpaVarlenTest(unittest.TestCase):
         k = torch.randn(512, 2, 2, 64, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
         segments = [(0, 1, 0, 300), (1, 3, 1, 500)]
-        info = torch.tensor(segments, dtype=torch.int32, device=dev)
+        info = _info(segments, k.shape[1], dev)
 
         def fn(q, k, v, info):
             return sdpa_varlen(q, k, v, info, 0.125, True, 256, 0)
@@ -950,7 +1018,7 @@ class SdpaVarlenTest(unittest.TestCase):
         k = torch.randn(512, 2, 2, 64, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
         segments = [(0, 72, 0, 500), (0, 0, 1, 0)]
-        info = torch.tensor(segments, dtype=torch.int32, device=dev)
+        info = _info(segments, k.shape[1], dev)
 
         def fn(q, k, v, info):
             return sdpa_varlen(q, k, v, info, 0.125, True, 256, 0)
@@ -968,7 +1036,7 @@ class SdpaVarlenTest(unittest.TestCase):
         v = torch.randn_like(k)
         q = torch.randn(1, 8, 48, 64, device=dev, dtype=torch.bfloat16)
         segments = [(0, 32, 0, 300), (32, 1, 1, 400), (33, 15, 2, 15)]
-        info = torch.tensor(segments, dtype=torch.int32, device=dev)
+        info = _info(segments, k.shape[1], dev)
 
         def fn(q, k, v, info):
             return sdpa_varlen(q * 2, k, v, info, 0.125, True)
@@ -999,7 +1067,7 @@ class SdpaVarlenTest(unittest.TestCase):
             segments = [(16 * i, 16, i % 3, 40 + 16 * i) for i in range(owners)]
             # The segment table is fixed-size in a lowered step; pad it.
             padded = segments + [(0, 0, 0, 0)] * (4 - owners)
-            info = torch.tensor(padded, dtype=torch.int32, device=dev)
+            info = _info(padded, k.shape[1], dev)
             got = compiled(q, k, v, info)
             want = _reference(q, k, v, segments, 0.125, False, 0, 0)
             torch.testing.assert_close(got.float(), want, atol=2e-2, rtol=2e-2)
@@ -1010,14 +1078,24 @@ class SdpaVarlenTest(unittest.TestCase):
         q = torch.randn(1, 8, 1, 64, device=dev, dtype=torch.bfloat16)
         k = torch.randn(128, 2, 2, 64, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
-        info = torch.zeros((1, 8), device=dev, dtype=torch.int32)[:, ::2]
+        info = torch.zeros((1, 10), device=dev, dtype=torch.int32)[:, ::2]
         with self.assertRaisesRegex(ValueError, "seq_info must be contiguous"):
             sdpa_varlen(q, k, v, info, 0.125)
+
+        narrow = torch.zeros((1, 4), device=dev, dtype=torch.int32)
+        with self.assertRaisesRegex(ValueError, r"Int32\[S, 5\]"):
+            sdpa_varlen(q, k, v, narrow, 0.125)
+
+        # The row pitch is the physical columns times the column stride, so a
+        # storage whose columns or heads are not packed has no such pitch.
+        padded = torch.randn(128, 2, 3, 64, device=dev, dtype=torch.bfloat16)[:, :, :2]
+        with self.assertRaisesRegex(ValueError, "contiguous column and head lanes"):
+            sdpa_varlen(q, padded, padded, _info([[0, 1, 0, 100]], 2, dev), 0.125)
 
         q = torch.randn(1, 8, 1, 96, device=dev, dtype=torch.bfloat16)
         k = torch.randn(128, 2, 2, 96, device=dev, dtype=torch.bfloat16)
         v = torch.randn_like(k)
-        info = torch.tensor([[0, 1, 0, 100]], dtype=torch.int32, device=dev)
+        info = _info([[0, 1, 0, 100]], k.shape[1], dev)
         with self.assertRaisesRegex(ValueError, "head dimension must be a power"):
             sdpa_varlen(q, k, v, info, 96**-0.5)
 
@@ -1076,7 +1154,7 @@ def _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows, tiles=None):
     longest = max(n for _, n, _, _ in segments)
     q_start, q_len, _, kv_end = next(s for s in segments if s[1] == longest)
     available = rows if rows_available < 0 else min(rows, rows_available)
-    scratch_rows = sdpa_varlen_module._SCRATCH_BYTES // (4 * held[0].shape[2] * d)
+    scratch_rows = sdpa_varlen_module.max_scratch_rows(held[0].shape[2], d)
     if window or ring or q_len < 2 or min(kv_end, available) > scratch_rows:
         return want
     if not tiles:
@@ -1087,16 +1165,54 @@ def _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows, tiles=None):
     return want
 
 
+def _kv_scratch_refusals(pool: torch.Tensor):
+    # Both singleton-column views report as contiguous, but the first
+    # would read the second row at byte 18432 instead of 144.
+    singleton = pool.as_strided((128, 1, 2, 72), (144, 18432, 72, 1))
+    packed = pool.as_strided((128, 1, 2, 72), (144, 144, 72, 1))
+    padded = pool.as_strided((128, 2, 2, 72), (304, 144, 72, 1))
+    columns = "runtime-pitch KV needs contiguous column and head lanes"
+    return (
+        (singleton, packed, columns),
+        (packed, singleton, columns),
+        (padded, padded, "runtime-pitch KV needs packed rows without padding"),
+    )
+
+
+class KvScratchLayoutTest(unittest.TestCase):
+    """kv_scratch's fake checks sdpa_varlen's layout, as its kernel does: on
+    fake tensors, so an export refuses a layout the kernel would misread."""
+
+    def test_the_fake_refuses_what_sdpa_varlen_refuses(self) -> None:
+        mode = FakeTensorMode()
+        seq_info = mode.from_tensor(torch.tensor([[0, 2, 0, 2, 1]], dtype=torch.int32))
+        with mode:
+            pool = torch.empty(40000, dtype=torch.uint8)
+            for key, value, message in _kv_scratch_refusals(pool):
+                with self.subTest(
+                    k=key.stride(), v=value.stride()
+                ), self.assertRaisesRegex(ValueError, message):
+                    torch.ops.triton.kv_scratch(
+                        key, value, seq_info, 128, -1, KV_FORMAT_NVFP4
+                    )
+            packed = pool[:18432].view(128, 1, 2, 72)
+            k, v, _ = torch.ops.triton.kv_scratch(
+                packed, packed, seq_info, 128, -1, KV_FORMAT_NVFP4
+            )
+            self.assertEqual(tuple(k.shape[1:]), (1, 2, 128))
+
+
 class SdpaVarlenTileRoutingTest(unittest.TestCase):
-    def test_q4_generic_tiles(self):
+    def test_packed_generic_tiles(self):
         generic_tiles = sdpa_varlen_module._generic_tiles
         wide, narrow = (256, 32, 8, 1), (64, 64, 4, 2)
         d256 = (64, 32, 4, 2)
-        for hip, q4 in ((None, (wide, narrow)), ("7.2", (narrow,))):
+        for hip, packed in ((None, (wide, narrow)), ("7.2", (narrow,))):
             with self.subTest(hip=hip), mock.patch.object(torch.version, "hip", hip):
-                for d in (32, 64, 128):
-                    self.assertEqual(generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, d), q4)
-                self.assertEqual(generic_tiles(KV_FORMAT_Q4_GS32_ZPF16, 256), (d256,))
+                for kv_format in (KV_FORMAT_Q4_GS32_ZPF16, KV_FORMAT_NVFP4):
+                    for d in (32, 64, 128):
+                        self.assertEqual(generic_tiles(kv_format, d), packed)
+                    self.assertEqual(generic_tiles(kv_format, 256), (d256,))
                 self.assertEqual(generic_tiles(KV_FORMAT_BF16, 128), (narrow,))
                 self.assertEqual(
                     generic_tiles(KV_FORMAT_BF16, 128, True), (narrow, d256)
@@ -1151,7 +1267,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             for _ in range(2)
         ]
         held = [q4_gs32_zpf16_kv_dequantize_reference(p) for p in packed]
-        info = torch.tensor(segments, device="cuda", dtype=torch.int32)
+        info = _info(segments, cols, "cuda")
         step = (info, d**-0.5, causal, window, ring, rows_available)
         with _pinned_tiles(tiles) if tiles else contextlib.nullcontext():
             got = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
@@ -1218,7 +1334,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             [[0, 60, 0, 900], [60, 30, 2, 100], [0, 0, 0, 0]],
             [[0, 1, 0, 900], [1, 1, 1, 30], [2, 1, 2, 1000]],
         )
-        info = torch.tensor(steps[0], dtype=torch.int32, device="cuda")
+        info = _info(steps[0], packed[0].shape[1], "cuda")
         step = (info, 128**-0.5, True, 0, 0, -1)
         rows_256 = 256 * 4 * 2 * 128
         with mock.patch.object(sdpa_varlen_module, "_SCRATCH_BYTES", rows_256):
@@ -1227,7 +1343,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             with torch.cuda.graph(graph):
                 out = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
             for segments in steps[1:] + steps[:1]:
-                info.copy_(torch.tensor(segments, dtype=torch.int32))
+                info.copy_(_info(segments, packed[0].shape[1], "cuda"))
                 graph.replay()
                 want = _bf16_like_q4_gs32_zpf16(q, held, step, segments, 1024)
                 self.assertTrue(torch.equal(out, want), segments)
@@ -1308,12 +1424,11 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
             q = torch.randn(
                 1, 32, max(t, _GENERIC_T) if t > 1 else t, d, device="cuda"
             ).bfloat16()
-            info = torch.tensor(
-                [(0, t, 0, end), (0, 0, 0, 0)], device="cuda", dtype=torch.int32
-            )
+            segments = [(0, t, 0, end), (0, 0, 0, 0)]
+            info = _info(segments, packed[0].shape[1], "cuda")
             step = (info, d**-0.5, True, 0, 0, -1)
             got = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
-            want = _bf16_like_q4_gs32_zpf16(q, held, step, info.tolist(), rows)
+            want = _bf16_like_q4_gs32_zpf16(q, held, step, segments, rows)
             self.assertTrue(torch.equal(got, want), (t, end))
             self.assertTrue(torch.isfinite(got).all())
 
@@ -1420,7 +1535,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         ]
         held = [q4_gs32_zpf16_kv_dequantize_reference(p) for p in packed]
         q = torch.randn(1, 32, 300, d, device="cuda", dtype=torch.bfloat16)
-        step = (torch.tensor([(0, 300, 0, 1000)], device="cuda").int(), d**-0.5)
+        step = (_info([(0, 300, 0, 1000)], packed[0].shape[1], "cuda"), d**-0.5)
         clear_launch_param_cache()
         with mock.patch.object(
             sdpa_varlen_module,
@@ -1459,7 +1574,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         mask = (True, False, False, 0, 0)
         for launch, t, rows in (
             (sdpa_varlen_module._launch_generic, 4096, 1024),
-            (sdpa_varlen_module._launch_decode, _DECODE_MAX_QUERY, 16),
+            (sdpa_varlen_module._launch_decode, DECODE_MAX_QUERY, 16),
         ):
             for fmt in (KV_FORMAT_BF16, KV_FORMAT_Q4_GS32_ZPF16):
                 if launch is sdpa_varlen_module._launch_generic:
@@ -1477,7 +1592,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                 else:
                     storage = values
                 q = torch.randn(1, hq, t, d, device="cuda", dtype=torch.bfloat16)
-                info = torch.zeros(4, 4, device="cuda", dtype=torch.int32)
+                info = torch.zeros(4, 5, device="cuda", dtype=torch.int32)
                 args, _ = launch_params._timing_arguments(
                     launch,
                     (q, *storage, q.clone(), info, d**-0.5, rows, *mask, fmt, *mode),
@@ -1501,7 +1616,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                 want = _reference(
                     q,
                     *(torch.cat([x, x.new_zeros(tail)]) for x in values),
-                    info[:1].tolist(),
+                    info[:1, :4].tolist(),
                     scale,
                     True,
                     0,
@@ -1533,7 +1648,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         ]
         held = [q4_gs32_zpf16_kv_dequantize_reference(p) for p in packed]
         q = torch.randn(1, 32, 1, d, device="cuda", dtype=torch.bfloat16)
-        step = (torch.tensor([(0, 1, 0, 1000)], device="cuda").int(), d**-0.5)
+        step = (_info([(0, 1, 0, 1000)], packed[0].shape[1], "cuda"), d**-0.5)
         clear_launch_param_cache()
         with mock.patch.object(
             sdpa_varlen_module,
@@ -1576,7 +1691,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                 for _ in range(2)
             ]
             held = [q4_gs32_zpf16_kv_dequantize_reference(p) for p in packed]
-            info = torch.tensor(segments, device="cuda", dtype=torch.int32)
+            info = _info(segments, cols, "cuda")
             step = (info, 128**-0.5, causal, window, ring, available)
             got = sdpa_varlen(q, *packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16)
             want = _reference(
@@ -1606,7 +1721,8 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         held = [q4_gs32_zpf16_kv_dequantize_reference(p) for p in packed]
         q = torch.randn(1, 32, 48, 128, device="cuda", dtype=torch.bfloat16)
         segments = [(0, 32, 0, 300), (32, 1, 1, 400), (33, 15, 2, 15)]
-        info = torch.tensor(segments, dtype=torch.int32, device="cuda")
+        # The lowered step views the storage as three columns of 512 rows.
+        info = _info(segments, 3, "cuda")
         torch._dynamo.mark_dynamic(q, 2)
 
         def fn(q, k, v, info, kv_format):
@@ -1629,6 +1745,60 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         # A copy of the storage or of the query would add buffers.
         self.assertEqual(buffers[0], ["(512, 2, 128)"] * 2 + buffers[1])
 
+    def test_runtime_pitch_narrower_than_declared(self):
+        # Packed rows take the row pitch from seq_info too: a storage declared
+        # wider than it holds reads the rows compact storage of that pitch
+        # holds, on every path: decode rows, a long row split on the device
+        # and merged by the reduce, and the generic kernel over many key and
+        # query tiles, through the BF16 scratch and past it.
+        torch.manual_seed(33)
+        rows, pitch, cols, hkv, d = 32768, 5, 11, 2, 128
+        packed = q4_gs32_zpf16_kv_quantize_reference(
+            torch.randn(rows, cols, hkv, d, device="cuda", dtype=torch.bfloat16)
+        )
+        width = packed.shape[-1]
+        compact = packed.view(-1)[: rows * pitch * hkv * width].view(
+            rows, pitch, hkv, width
+        )
+        held = q4_gs32_zpf16_kv_dequantize_reference(compact)
+        scratch_256 = 256 * 4 * hkv * d
+        for name, segments, t, scratch_bytes in (
+            ("decode", [(0, 1, 2, 300), (1, 1, 0, 77), (2, 6, 1, 500)], 8, None),
+            ("split decode", [(0, 1, 2, 30000), (1, 1, 4, 77)], 2, None),
+            (
+                "generic and scratch",
+                [(0, 64, 1, 2000), (64, 9, 3, 700), (73, 1, 0, 500)],
+                _GENERIC_T,
+                None,
+            ),
+            (
+                "generic past the scratch",
+                [(0, 64, 1, 2000), (64, 9, 3, 700), (73, 1, 0, 30000)],
+                _GENERIC_T,
+                scratch_256,
+            ),
+        ):
+            step = (_info(segments, pitch, "cuda"), d**-0.5, True, 0, 0, -1)
+            q = torch.randn(1, 32, t, d, device="cuda", dtype=torch.bfloat16)
+            with self.subTest(name), (
+                mock.patch.object(sdpa_varlen_module, "_SCRATCH_BYTES", scratch_bytes)
+                if scratch_bytes
+                else contextlib.nullcontext()
+            ):
+                got = sdpa_varlen(
+                    q, packed, packed, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16
+                )
+                want = sdpa_varlen(
+                    q, compact, compact, *step, kv_format=KV_FORMAT_Q4_GS32_ZPF16
+                )
+                self.assertTrue(torch.equal(got, want))
+                torch.testing.assert_close(
+                    got.float(),
+                    _reference(q, held, held, segments, d**-0.5, True, 0, 0),
+                    atol=2e-2,
+                    rtol=2e-2,
+                )
+
     def test_rejects_storage_not_matching_the_format(self):
         q = torch.zeros(1, 8, 1, 128, device="cuda", dtype=torch.bfloat16)
         rows = torch.zeros(8, 2, 2, 80, device="cuda", dtype=torch.uint8)
@@ -1636,7 +1806,7 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
         flat = torch.zeros(8 * 2 * 2 * 80 + 2, device="cuda", dtype=torch.uint8)
         shifted = flat[2:].view(8, 2, 2, 80)
         wide = torch.zeros(8, 2, 4, 80, device="cuda", dtype=torch.uint8)[:, :, ::2]
-        info = torch.tensor([(0, 1, 0, 1)], device="cuda", dtype=torch.int32)
+        info = _info([(0, 1, 0, 1)], 2, "cuda")
         cases = (
             (rows[..., :72], KV_FORMAT_Q4_GS32_ZPF16, "hold 80 elements per head"),
             (bf16, KV_FORMAT_Q4_GS32_ZPF16, "hold 80 elements per head"),
@@ -1707,6 +1877,100 @@ class Q4Gs32Zpf16SdpaVarlenTest(unittest.TestCase):
                 hkv=hkv,
                 d=d,
             )
+
+    def test_kv_scratch_refuses_a_row_pitch_past_its_view(self) -> None:
+        pool = torch.zeros(40000, dtype=torch.uint8, device="cuda")
+        seq_info = torch.tensor([[0, 2, 0, 2, 1]], device="cuda", dtype=torch.int32)
+        for key, value, message in _kv_scratch_refusals(pool):
+            with self.subTest(k=key.stride(), v=value.stride()), self.assertRaisesRegex(
+                ValueError, message
+            ):
+                torch.ops.triton.kv_scratch(
+                    key, value, seq_info, 128, -1, KV_FORMAT_NVFP4
+                )
+
+    def test_kv_scratch_matches_the_reference_decode(self) -> None:
+        torch.manual_seed(3)
+        heads, d = 2, 128
+        rows, columns = 700, 3
+        x = torch.randn(2, rows, columns, heads, d, device="cuda", dtype=torch.bfloat16)
+        key, value = q4_gs32_zpf16_kv_quantize_reference(x)
+        # five fields: the storage's columns in the columns field
+        seq_info = torch.tensor(
+            [[0, 300, 2, 650, columns], [0, 0, 0, 0, columns]],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        for available, end in ((-1, 650), (600, 600)):
+            k, v, info = torch.ops.triton.kv_scratch(
+                key, value, seq_info, d, available, KV_FORMAT_Q4_GS32_ZPF16
+            )
+            rows_backed = rows if available < 0 else available
+            self.assertEqual(k.shape, (rows_backed, 1, heads, d))
+            for scratch, packed in ((k, key), (v, value)):
+                expected = q4_gs32_zpf16_kv_dequantize_reference(packed[:end, 2:3])
+                self.assertTrue(torch.equal(scratch[:end], expected), available)
+            # the scratch's one column, at a row stride of 1
+            self.assertEqual(info.tolist(), [[0, 300, 0, 650, 1], [0, 0, 0, 0, 1]])
+        # A pool past the scratch's rows: the scratch keeps its rows and decodes
+        # the history up to them.
+        bound = sdpa_varlen_module.max_scratch_rows(heads, d)
+        large = q4_gs32_zpf16_kv_quantize_reference(
+            torch.randn(
+                2, bound + 100, 1, heads, d, device="cuda", dtype=torch.bfloat16
+            )
+        )
+        large_info = torch.tensor(
+            [[0, 64, 0, bound + 50, 1], [0, 0, 0, 0, 1]],
+            device="cuda",
+            dtype=torch.int32,
+        )
+        k, v, info = torch.ops.triton.kv_scratch(
+            large[0], large[1], large_info, d, -1, KV_FORMAT_Q4_GS32_ZPF16
+        )
+        self.assertEqual(k.shape, (bound, 1, heads, d))
+        # the copy keeps the history's end past the scratch's rows
+        self.assertEqual(info.tolist(), [[0, 64, 0, bound + 50, 1], [0, 0, 0, 0, 1]])
+        self.assertEqual(k.nbytes + v.nbytes, sdpa_varlen_module._SCRATCH_BYTES)
+        for scratch, packed in ((k, large[0]), (v, large[1])):
+            expected = q4_gs32_zpf16_kv_dequantize_reference(packed[:bound])
+            self.assertTrue(torch.equal(scratch, expected))
+        del info
+        # With max_rows covering the pool, the scratch takes its rows and
+        # decodes the whole history.
+        k, v, _ = torch.ops.triton.kv_scratch(
+            large[0], large[1], large_info, d, -1, KV_FORMAT_Q4_GS32_ZPF16, bound + 100
+        )
+        self.assertEqual(k.shape, (bound + 100, 1, heads, d))
+        for scratch, packed in ((k, large[0]), (v, large[1])):
+            expected = q4_gs32_zpf16_kv_dequantize_reference(packed[: bound + 50])
+            self.assertTrue(torch.equal(scratch[: bound + 50], expected))
+        del large, k, v
+        # A scratch whose offsets would pass int32 is refused.
+        with self.assertRaisesRegex(ValueError, "past int32"):
+            sdpa_varlen_module._kv_scratch_rows(1 << 24, -1, heads, d, 1 << 24)
+        # Refused: a strided seq_info, whose second element is not the first
+        # row's second column, an empty one, value storage of another dtype (same
+        # shape and strides), a head dimension that is not a power of two, and
+        # storage without kv heads.
+        strided = torch.tensor(
+            [[0, 0, 300, 650, 2, 0, 650, 0, columns, 0]],
+            device="cuda",
+            dtype=torch.int32,
+        )[:, ::2]
+        narrow = q4_gs32_zpf16_kv_quantize_reference(
+            torch.randn(2, 64, 1, heads, 96, device="cuda", dtype=torch.bfloat16)
+        )
+        headless = torch.empty(64, 1, 0, 80, device="cuda", dtype=torch.uint8)
+        for message, arguments in (
+            ("contiguous", (key, value, strided, d)),
+            ("S >= 1", (key, value, seq_info[:0], d)),
+            ("storage of one shape", (key, value.float(), seq_info, d)),
+            ("power of two", (narrow[0], narrow[1], seq_info, 96)),
+            ("at least one kv head", (headless, headless, seq_info, d)),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                torch.ops.triton.kv_scratch(*arguments, -1, KV_FORMAT_Q4_GS32_ZPF16)
 
 
 if __name__ == "__main__":

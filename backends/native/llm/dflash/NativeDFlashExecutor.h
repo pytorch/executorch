@@ -100,6 +100,9 @@ class NativeDFlashExecutor final
       std::optional<uint64_t> seed) override;
   bool accepts(const executorch::extension::llm::batching::PreparedInput& input)
       const override;
+  // The inner speculative executor's, which reaches the base's.
+  executorch::extension::llm::batching::IdleMaintenanceResult on_idle()
+      override;
   bool execute(
       const executorch::extension::llm::batching::BatchInput& batch,
       executorch::extension::llm::batching::BatchOutput& out) override;
@@ -109,7 +112,8 @@ class NativeDFlashExecutor final
   // Proposals a step: the configured count, or a block less one for zero.
   int n_draft() const;
   // The executor's parts once initialized, for statistics and tests; null
-  // before.
+  // before. target() is also serving API: a prepared prefill embeds its text
+  // rows with it.
   NativeExecutor* target() const;
   NativeDFlashDrafter* drafter() const;
   // nullopt until initialize() succeeds.

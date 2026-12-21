@@ -59,6 +59,24 @@ def test_acosh_tosa_FP(test_data: Tuple):
     pipeline.run()
 
 
+@common.parametrize(
+    "dtype", {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
+)
+def test_acosh_tosa_FP_full_range(dtype: torch.dtype):
+    """Check near-one accuracy and product overflow in the same TOSA graph."""
+    info = torch.finfo(dtype)
+    large = 256.0 if dtype == torch.float16 else 1e20
+    x = torch.tensor([1.0, 1.0 + info.eps, 2.0, large, info.max], dtype=dtype)
+    TosaPipelineFP[input_t](
+        Acosh(),
+        (x,),
+        aten_op,
+        atol=info.eps,
+        rtol=info.eps,
+        tosa_extensions=["bf16"] if dtype == torch.bfloat16 else [],
+    ).run()
+
+
 @common.parametrize("test_data", test_data_suite)
 def test_acosh_tosa_INT(test_data: Tuple):
     pipeline = TosaPipelineINT[input_t](

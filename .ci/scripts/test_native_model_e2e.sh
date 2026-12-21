@@ -128,16 +128,19 @@ fi
 prompt='<|start|>user<|message|>What is the capital of France?<|eot|><|start|>assistant'
 start="${SECONDS}"
 status=0
-output="$("${runner}" --backend=native --native_device="${native_device}" \
+# The runner prints only the generated completion on stdout, its logs on stderr.
+runner_log="$(mktemp)"
+completion="$("${runner}" --backend=native --native_device="${native_device}" \
   --pte="${model_dir}/${model_ptn}" --tokenizer="${model_dir}/tokenizer.json" \
   --prompt="${prompt}" --max_new_tokens=512 --temperature=0 \
-  --max_session_tokens=4096 2>&1)" || status=$?
-echo "${output}"
+  --max_session_tokens=4096 2>"${runner_log}")" || status=$?
+cat "${runner_log}" >&2
+echo "${completion}"
 echo "The runner took $((SECONDS - start)) s."
 # ggml_gpu_only.py's PLACEMENT_FAILURE.
 if [[ "${native_device}" == "gpu" && "${status}" -eq 3 ]]; then
   fail "ggml ran graph nodes on the CPU"
 fi
 [[ "${status}" -eq 0 ]] || fail "the runner failed with status ${status}"
-grep -qiw "paris" <<<"${output}" ||
-  fail "the word 'Paris' is not in the runner's output"
+grep -qiw "paris" <<<"${completion}" ||
+  fail "the word 'Paris' is not in the generated completion"

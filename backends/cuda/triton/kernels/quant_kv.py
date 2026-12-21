@@ -8,7 +8,8 @@
 
 A format is an id in ``KV_FORMATS``, numbered as the cache layer's
 ``KVStorage`` (extension/llm/cache/cache.h). BF16 (0, its unquantized ``FP32``
-storage) stores each token-head as its ``D`` values. q4_gs32_zpf16 (1) stores
+storage) stores each token-head as its ``D`` values; NVFP4 (3) the packed rows
+of ``nvfp4_kv.py`` (``D/2 + D/16`` bytes). q4_gs32_zpf16 (1) stores
 unsigned 4-bit codes with an fp16 scale and an fp16 zero point (``offset``, in
 units of the scale) per 32 consecutive head_dim elements, ``D`` a power of
 two >= 32, in a packed row of ``D/2 + D/8`` bytes (80 at ``D = 128``):
@@ -51,16 +52,20 @@ class KVFormat(NamedTuple):
 
 KV_FORMAT_BF16 = 0
 KV_FORMAT_Q4_GS32_ZPF16 = 1
+KV_FORMAT_NVFP4 = 3
 
 KV_FORMATS = {
     KV_FORMAT_BF16: KVFormat("bf16", torch.bfloat16, 16, lambda d: d),
     KV_FORMAT_Q4_GS32_ZPF16: KVFormat(
         "q4_gs32_zpf16", torch.uint8, 32, lambda d: d // 2 + d // 8
     ),
+    # Packed rows of nvfp4_kv.py: D/2 code bytes, then D/16 E4M3 scales.
+    KV_FORMAT_NVFP4: KVFormat("nvfp4", torch.uint8, 32, lambda d: d // 2 + d // 16),
 }
 
 _BF16 = tl.constexpr(KV_FORMAT_BF16)
 _Q4_GS32_ZPF16 = tl.constexpr(KV_FORMAT_Q4_GS32_ZPF16)
+_NVFP4 = tl.constexpr(KV_FORMAT_NVFP4)
 
 
 def kv_format_spec(kv_format: int) -> KVFormat:
@@ -213,6 +218,51 @@ def _load_q4_gs32_zpf16_tile(
 
 
 @triton.jit
+def _e2m1_bf16_bits(c):
+    """E2M1 codes (uint32, 0..15) to the BF16 bit patterns of their values."""
+    e = (c >> 1) & 3
+    m = c & 1
+    mag = tl.where(e == 0, m * 0x3F00, ((e + 126) << 7) | (m << 6))
+    return mag | ((c & 8) << 12)
+
+
+@triton.jit
+def _load_nvfp4_tile(
+    Row_ptr,
+    offs_n,
+    n_valid,
+    stride_n,
+    BLOCK_N: tl.constexpr,
+    D: tl.constexpr,
+):
+    """A [BLOCK_N, D] tile of NVFP4 rows (``nvfp4_kv.py``: D/2 code bytes,
+    element 2m in the low nibble of byte m, then D/16 E4M3 scales) decoded to
+    BF16 in natural dim order: row n at ``Row_ptr + n * stride_n``; rows
+    outside ``n_valid`` are 0. Every E2M1 x E4M3 product is exact in BF16."""
+    rows = Row_ptr + offs_n[:, None] * stride_n
+    q = tl.load(rows + tl.arange(0, D // 2)[None, :], mask=n_valid[:, None], other=0)
+    s = tl.load(
+        rows + D // 2 + tl.arange(0, D // 16)[None, :],
+        mask=n_valid[:, None],
+        other=0,
+    ).to(tl.uint32)
+    # Non-negative E4M3 bytes below 0x7F (the store clamps at 448) to fp32.
+    normal = (((s & 0x7F) << 20) + (120 << 23)).to(tl.float32, bitcast=True)
+    scale = tl.where(((s >> 3) & 15) == 0, (s & 7).to(tl.float32) * 2.0**-9, normal)
+    # [BLOCK_N, D/16] -> [BLOCK_N, D/2]: each scale spans 8 code bytes.
+    scale = tl.broadcast_to(scale[:, :, None], (BLOCK_N, D // 16, 8))
+    scale = scale.reshape((BLOCK_N, D // 2))
+    # The identity reduction keeps the MMA operand layout of a BF16 tile, as
+    # in _load_q4_gs32_zpf16_tile.
+    qi = tl.reduce(q[:, :, None], 2, _first).to(tl.uint32)
+    lo = (_e2m1_bf16_bits(qi & 15) << 16).to(tl.float32, bitcast=True)
+    hi = (_e2m1_bf16_bits(qi >> 4) << 16).to(tl.float32, bitcast=True)
+    lo = (lo * scale).to(tl.bfloat16)
+    hi = (hi * scale).to(tl.bfloat16)
+    return tl.join(lo, hi).reshape((BLOCK_N, D))
+
+
+@triton.jit
 def _load_kv_tile(
     Row_ptr,
     offs_n,
@@ -226,6 +276,8 @@ def _load_kv_tile(
     ``KV_FORMAT``; rows outside ``n_valid`` are 0."""
     if KV_FORMAT == _Q4_GS32_ZPF16:
         tile = _load_q4_gs32_zpf16_tile(Row_ptr, offs_n, n_valid, stride_n, BLOCK_N, D)
+    elif KV_FORMAT == _NVFP4:
+        tile = _load_nvfp4_tile(Row_ptr, offs_n, n_valid, stride_n, BLOCK_N, D)
     else:
         tl.static_assert(KV_FORMAT == _BF16, "unknown KV format")
         tile = tl.load(
@@ -297,6 +349,7 @@ def _q4_gs32_zpf16_kv_store_kernel(
     V_ptr,
     POS_ptr,
     COL_ptr,
+    COLUMNS_ptr,
     KS,
     VS,
     stride_kb,
@@ -310,7 +363,6 @@ def _q4_gs32_zpf16_kv_store_kernel(
     H,
     S,
     rows,
-    columns,
     eps: tl.float32,
     NORM_K: tl.constexpr,
     D: tl.constexpr,
@@ -323,6 +375,7 @@ def _q4_gs32_zpf16_kv_store_kernel(
     h = bh % H
     # torch.remainder: a non-negative row for any position.
     slot = tl.load(POS_ptr + t) % rows
+    columns = tl.load(COLUMNS_ptr)
     slot = tl.where(slot < 0, slot + rows, slot) * columns + tl.load(COL_ptr + t)
     live = (slot >= 0) & (slot < S)
     row = ((b * S + slot).to(tl.int64) * H + h) * ROW
@@ -349,7 +402,7 @@ def q4_gs32_zpf16_kv_store(
     v_storage: torch.Tensor,
     seq_cols: torch.Tensor,
     rows: int,
-    columns: int,
+    columns: torch.Tensor,
     k_norm_eps: Optional[float] = None,
 ) -> None:
     """Quantize BF16 ``k``/``v`` [B, H_kv, T, D] (any strides) to q4_gs32_zpf16 and
@@ -357,7 +410,10 @@ def q4_gs32_zpf16_kv_store(
 
     The row is ``positions[t]`` modulo ``rows`` (as ``torch.remainder``),
     times ``columns`` plus ``seq_cols[t]``: the batched-sequence layout's
-    ``[rows, columns]`` slots. Tokens at rows outside [0, S) are not written.
+    ``[rows, columns]`` slots. ``columns`` is a one-element int32 tensor on the
+    device, read by the kernel, so a compiled or captured store follows the
+    physical width the runtime sets. Tokens at rows outside [0, S) are not
+    written.
     Each ``seq_cols[t]`` must lie in [0, ``columns``), and no two tokens may
     write one row of a live column, since their bytes would mix; the last
     column is the layout's scratch, which every padding token of a static step
@@ -383,6 +439,8 @@ def q4_gs32_zpf16_kv_store(
         or k_storage.storage_offset() % 4
         or v_storage.storage_offset() % 4
         or not all(i.shape == (T,) and i.is_contiguous() for i in (positions, seq_cols))
+        or columns.shape != (1,)
+        or columns.dtype != torch.int32
         or rows <= 0
         or D < fmt.min_head_dim
         or D & (D - 1)
@@ -395,16 +453,18 @@ def q4_gs32_zpf16_kv_store(
             "q4_gs32_zpf16_kv_store: BF16 k and v [B, H_kv, T, D] (D a power of two >= "
             "32, at most 256 with k_norm_eps), contiguous uint8 storage "
             "[B, S, H_kv, D/2 + D/8] starting on a 4-byte boundary, contiguous "
-            "[T] positions and seq_cols, rows > 0 and k_norm_eps >= 0"
+            "[T] positions and seq_cols, int32 [1] columns, rows > 0 and "
+            "k_norm_eps >= 0"
         )
     if not is_fake(positions) and not torch.cuda.is_current_stream_capturing():
-        if columns <= 0 or not bool(((seq_cols >= 0) & (seq_cols < columns)).all()):
+        width = int(columns.item())
+        if width <= 0 or not bool(((seq_cols >= 0) & (seq_cols < width)).all()):
             raise ValueError(
                 "q4_gs32_zpf16_kv_store: columns must be positive and every "
                 "seq_cols in [0, columns)"
             )
-        slots = torch.remainder(positions, rows) * columns + seq_cols
-        live = (slots >= 0) & (slots < k_storage.shape[1]) & (seq_cols != columns - 1)
+        slots = torch.remainder(positions, rows) * width + seq_cols
+        live = (slots >= 0) & (slots < k_storage.shape[1]) & (seq_cols != width - 1)
         written = slots[live]
         if written.unique().numel() != written.numel():
             raise ValueError("q4_gs32_zpf16_kv_store: two tokens write one storage row")
@@ -413,6 +473,7 @@ def q4_gs32_zpf16_kv_store(
         v,
         positions,
         seq_cols,
+        columns,
         k_storage,
         v_storage,
         k.stride(0),
@@ -426,7 +487,6 @@ def q4_gs32_zpf16_kv_store(
         H,
         k_storage.shape[1],
         rows,
-        columns,
         0.0 if k_norm_eps is None else float(k_norm_eps),
         NORM_K=k_norm_eps is not None,
         D=D,
