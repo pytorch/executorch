@@ -65,7 +65,7 @@ dtype_enum_to_type = {
     "26": "Float8_e4m3fnuz",
     "27": "UInt16",
     "28": "UInt32",
-    "29": "Uint64",
+    "29": "UInt64",
 }
 
 

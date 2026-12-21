@@ -8,20 +8,32 @@ from typing import Any
 import tosa_serializer as ts
 
 
-_ConstantKey = tuple[Any, tuple[int, ...], bytes | None]
+_ConstantKey = tuple[Any, tuple[int, ...], bytes | None, bytes | None]
 
 
-def _constant_key(shape, dtype, values) -> _ConstantKey:
+def _constant_key(shape, dtype, values, scale_values=None) -> _ConstantKey:
     if dtype == ts.DType.SHAPE:
         if len(shape) > 1:
             raise ValueError(f"CONST_SHAPE expects rank metadata, got {shape}")
         rank = 0 if len(shape) == 0 else shape[0]
         constant = ts.TosaSerializerShape("", rank, values)
+    elif isinstance(dtype, ts.ScaledDType):
+        info = ts.BlockScaledToTensorTypeInfo(dtype)
+        constant = ts.TosaSerializerTensor(
+            "",
+            shape,
+            info.value_type,
+            values,
+            scale_dtype=info.scale_type,
+            scale_data=scale_values,
+            bs=info.block_shape,
+        )
     else:
         constant = ts.TosaSerializerTensor("", shape, dtype, values)
 
     data = None if constant.data is None else bytes(constant.data)
-    return constant.dtype, tuple(constant.shape), data
+    scales = bytes(constant.scale_data) if isinstance(dtype, ts.ScaledDType) else None
+    return dtype, tuple(constant.shape), data, scales
 
 
 class TosaSerializerWithConstantPool(ts.TosaSerializer):
@@ -33,13 +45,15 @@ class TosaSerializerWithConstantPool(ts.TosaSerializer):
         # an ownership cycle that Python's garbage collector cannot release.
         self._block_pools: dict[Any, dict[_ConstantKey, str]] = {}
 
-    def addConst(self, shape, dtype, vals=None, name=""):
+    def addConst(self, shape, dtype, vals=None, name="", *, scale_vals=None):
         """Return a matching constant in the current block or add a new one."""
         block = self.currRegion.currBasicBlock
         pool = self._block_pools.setdefault(block, {})
-        key = _constant_key(shape, dtype, vals)
+        key = _constant_key(shape, dtype, vals, scale_vals)
         if key not in pool:
-            constant = super().addConst(shape, dtype, vals, name)
+            constant = self.addUnpooledConst(
+                shape, dtype, vals, name, scale_vals=scale_vals
+            )
             pool[key] = constant.name
             return constant
 
@@ -52,8 +66,10 @@ class TosaSerializerWithConstantPool(ts.TosaSerializer):
             constant = block.getTensorByName(cached_name)
         return constant
 
-    def addUnpooledConst(self, shape, dtype, vals=None, name=""):
+    def addUnpooledConst(self, shape, dtype, vals=None, name="", *, scale_vals=None):
         """Add a constant without pooling so its requested name remains
         addressable.
         """
-        return super().addConst(shape, dtype, vals, name)
+        if isinstance(dtype, ts.ScaledDType):
+            return super().addConst(shape, dtype, vals, scale_vals, name=name)
+        return super().addConst(shape, dtype, vals, name=name)

@@ -59,11 +59,16 @@ fbcode_target(_kind = python_unittest,
     deps = [
         ":lfm3",
         "//caffe2:torch",
+        "//executorch/backends/qualcomm/_passes:passes",
+        "//executorch/backends/qualcomm/serialization:serialization",
+        "//executorch/backends/qualcomm/utils:utils",
         "//executorch/examples/qualcomm/oss_scripts/llama:dataset",
         "//executorch/examples/qualcomm/oss_scripts/llama:inference",
         "//executorch/examples/qualcomm/oss_scripts/llama:model_registry",
         "//executorch/examples/qualcomm/oss_scripts/llama:quantize",
         "//executorch/examples/qualcomm/oss_scripts/llama:wrappers",
+        "//executorch/exir:lib",
+        "//executorch/exir/dialects:lib",
     ],
 )
 

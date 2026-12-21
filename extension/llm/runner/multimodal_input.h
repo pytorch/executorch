@@ -21,6 +21,10 @@
 
 namespace executorch::extension::llm {
 
+struct RawVideo {
+  std::vector<uint8_t> data;
+};
+
 /**
  * A generic class to hold either image, text, or audio data for multimodal
  * inputs. This allows the generate() API to take a std::vector of these objects
@@ -35,7 +39,8 @@ class ET_EXPERIMENTAL MultimodalInput {
     IMAGE, ///< Processed image input
     AUDIO, ///< Processed audio input
     RAW_AUDIO, ///< Raw unprocessed audio input (straight from audio file)
-    UNSUPPORTED ///< Unsupported input type
+    UNSUPPORTED, ///< Unsupported input type
+    RAW_VIDEO ///< Encoded video file
   };
 
   /**
@@ -52,6 +57,8 @@ class ET_EXPERIMENTAL MultimodalInput {
         return "image";
       case Type::AUDIO:
         return "audio";
+      case Type::RAW_VIDEO:
+        return "raw_video";
       case Type::RAW_AUDIO:
         return "raw_audio";
       default:
@@ -78,6 +85,8 @@ class ET_EXPERIMENTAL MultimodalInput {
   explicit MultimodalInput(const RawAudio& raw_audio) : data_(raw_audio) {}
   explicit MultimodalInput(RawAudio&& raw_audio)
       : data_(std::move(raw_audio)) {}
+
+  explicit MultimodalInput(RawVideo video) : data_(std::move(video)) {}
 
   // Copy constructor and assignment
   MultimodalInput(const MultimodalInput& other) = default;
@@ -145,7 +154,7 @@ class ET_EXPERIMENTAL MultimodalInput {
       return Type::AUDIO;
     if (is_raw_audio())
       return Type::RAW_AUDIO;
-    return Type::UNSUPPORTED;
+    return try_get_raw_video() ? Type::RAW_VIDEO : Type::UNSUPPORTED;
   }
 
   /**
@@ -362,8 +371,18 @@ class ET_EXPERIMENTAL MultimodalInput {
     return std::get_if<RawAudio>(&data_);
   }
 
+  const RawVideo* try_get_raw_video() const noexcept {
+    return std::get_if<RawVideo>(&data_);
+  }
+
  private:
-  std::variant<std::string, std::vector<uint64_t>, Image, Audio, RawAudio>
+  std::variant<
+      std::string,
+      std::vector<uint64_t>,
+      Image,
+      Audio,
+      RawAudio,
+      RawVideo>
       data_;
 };
 

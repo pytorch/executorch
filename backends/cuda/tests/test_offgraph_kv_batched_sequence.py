@@ -33,6 +33,11 @@ from executorch.backends.cuda.tests.offgraph_kv_test_utils import (
     batched_sequence_plan,
     BATCHED_SEQUENCE_STEPS,
 )
+from executorch.backends.cuda.triton.kernels.nvfp4_kv import (
+    nvfp4_kv_dequantize_reference,
+    nvfp4_kv_packed_dim,
+    nvfp4_kv_quantize_reference,
+)
 from executorch.backends.cuda.triton.kernels.quant_kv import (
     q4_gs32_zpf16_kv_dequantize_reference,
     q4_gs32_zpf16_kv_packed_dim,
@@ -51,6 +56,7 @@ from executorch.extension.llm.cache.reference_cache import (
     LayerPolicy,
 )
 from executorch.extension.llm.cache.update_and_attend import REGISTRY
+from torch._export.verifier import _verify_exported_program_signature
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 N_KV_HEADS = 2
@@ -58,13 +64,20 @@ N_Q_HEADS = 4
 HEAD_DIM = 64
 SCALE = 0.125
 Q4 = "q4_gs32_zpf16"
+NVFP4 = "nvfp4"
 # Storage a step must not write: NaN for BF16, this byte for packed rows.
 POISON_BYTE = 0xA5
 
 
-def _held(x):
-    """K or V as q4_gs32_zpf16 storage holds it."""
-    return q4_gs32_zpf16_kv_dequantize_reference(q4_gs32_zpf16_kv_quantize_reference(x))
+def _held(x, kv_dtype):
+    """K or V as storage of ``kv_dtype`` holds it."""
+    if kv_dtype == Q4:
+        return q4_gs32_zpf16_kv_dequantize_reference(
+            q4_gs32_zpf16_kv_quantize_reference(x)
+        )
+    if kv_dtype == NVFP4:
+        return nvfp4_kv_dequantize_reference(*nvfp4_kv_quantize_reference(x))
+    return x
 
 
 def _poison(store):
@@ -146,7 +159,7 @@ class _Oracle:
         outputs = []
         with REGISTRY.active(self._key):
             for layer_id, kv_dtype in enumerate(self.layer_dtypes):
-                held = (_held(k), _held(v)) if kv_dtype == Q4 else (k, v)
+                held = (_held(k, kv_dtype), _held(v, kv_dtype))
                 outputs.append(
                     torch.ops.kvcache.update_and_attend(
                         q.float().cpu(),
@@ -288,6 +301,19 @@ class _FlatAndRing(torch.nn.Module):
         return flat + ring
 
 
+class _FlatThenRing(torch.nn.Module):
+    """Both layers' attention outputs are the program's outputs."""
+
+    def forward(self, q, k, v, position):
+        flat = torch.ops.kvcache.update_and_attend(
+            q, k, v, position, 0, SCALE, torch.bfloat16
+        )
+        ring = torch.ops.kvcache.update_and_attend(
+            q, k, v, position, 1, SCALE, torch.bfloat16
+        )
+        return flat, ring
+
+
 class _DraftRing(torch.nn.Module):
     def forward(self, q, k, v, position):
         return torch.ops.kvcache.update_and_attend(
@@ -334,11 +360,13 @@ class RuntimeColumnPitchTest(unittest.TestCase):
         rows = min(64, window + max_write - 1) if window else 64
         oracle = _Oracle(128, (window,), (kv_dtype,))
         self.addCleanup(oracle.close)
-        q4 = kv_dtype == Q4
-        width = q4_gs32_zpf16_kv_packed_dim(HEAD_DIM) if q4 else HEAD_DIM
+        width = {
+            Q4: q4_gs32_zpf16_kv_packed_dim(HEAD_DIM),
+            NVFP4: nvfp4_kv_packed_dim(HEAD_DIM),
+        }.get(kv_dtype, HEAD_DIM)
         k_store = torch.empty(
             (1, rows * declared_columns, N_KV_HEADS, width),
-            dtype=torch.uint8 if q4 else torch.bfloat16,
+            dtype=torch.bfloat16 if kv_dtype == "bf16" else torch.uint8,
             device="cuda",
         )
         v_store = torch.empty_like(k_store)
@@ -420,6 +448,14 @@ class RuntimeColumnPitchTest(unittest.TestCase):
 
     def test_q4_ring_pitch_and_sparse_survivor(self):
         self._run(window=2, kv_dtype=Q4)
+
+    @unittest.skipIf(torch.version.hip is not None, "NVFP4 KV is NVIDIA-only")
+    def test_nvfp4_flat_pitch_and_sparse_survivor(self):
+        self._run(window=0, kv_dtype=NVFP4)
+
+    @unittest.skipIf(torch.version.hip is not None, "NVFP4 KV is NVIDIA-only")
+    def test_nvfp4_ring_pitch_and_sparse_survivor(self):
+        self._run(window=2, kv_dtype=NVFP4)
 
     def test_runtime_pitch_rejects_noncontiguous_column_and_head_lanes(self):
         query, _, _, _ = _inputs(0, 1)
@@ -546,11 +582,11 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
         manifest.update(overrides)
         return json.dumps(manifest).encode()
 
-    def _lowered(self, manifest: bytes | None = None):
+    def _lowered(self, manifest: bytes | None = None, module=None):
         q, k, v, position = _inputs(0, self.MAX_WRITE)
         t = torch.export.Dim("t", min=1, max=self.MAX_WRITE)
         program = torch.export.export(
-            _FlatAndRing(),
+            module if module is not None else _FlatAndRing(),
             (q, k, v, position.reshape(-1, 1)),
             dynamic_shapes=({2: t}, {2: t}, {2: t}, {0: t}),
             strict=False,
@@ -628,6 +664,16 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
         ]
         self.assertEqual(len(calls), 2)
 
+    def test_attention_outputs_keep_the_signature_valid(self) -> None:
+        # the lowering names its sdpa_varlen calls, the program's outputs, in
+        # the output specs
+        lowered = self._lowered(module=_FlatThenRing())
+        outputs = lowered.graph_module.graph.output_node().args[0]
+        self.assertEqual(
+            [n.target for n in outputs], [torch.ops.triton.sdpa_varlen.default] * 2
+        )
+        _verify_exported_program_signature(lowered)
+
     def _check_lowered_program(
         self, smaller_physical_pitch: bool, layer_dtypes=("bf16", "bf16")
     ) -> None:
@@ -697,6 +743,16 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
         # quantizing only its full-attention layers stores them, and packed
         # storage on both layers.
         for layer_dtypes in ((Q4, "bf16"), (Q4, Q4)):
+            for smaller_physical_pitch in (False, True):
+                with self.subTest(
+                    layer_dtypes=layer_dtypes, smaller=smaller_physical_pitch
+                ):
+                    self._check_lowered_program(smaller_physical_pitch, layer_dtypes)
+
+    @unittest.skipIf(torch.version.hip is not None, "NVFP4 KV is NVIDIA-only")
+    def test_lowered_nvfp4_runtime_pitch_matches_the_neutral_op(self) -> None:
+        # The same for packed NVFP4 storage.
+        for layer_dtypes in ((NVFP4, "bf16"), (NVFP4, NVFP4)):
             for smaller_physical_pitch in (False, True):
                 with self.subTest(
                     layer_dtypes=layer_dtypes, smaller=smaller_physical_pitch
