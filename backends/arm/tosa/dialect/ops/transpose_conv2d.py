@@ -37,7 +37,12 @@ def TRANSPOSE_CONV2D(
     tosa_spec = get_context_spec()
 
     output_dtype = validate_conv2d_args_dtypes(
-        tosa_spec, x, weight, bias, op="TRANSPOSE_CONV2D"
+        tosa_spec,
+        x,
+        weight,
+        bias,
+        op="TRANSPOSE_CONV2D",
+        acc_type=acc_type,
     )
 
     if len(out_pad) != 4:
