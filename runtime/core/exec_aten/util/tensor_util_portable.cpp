@@ -156,8 +156,12 @@ Error share_tensor_data(
   // Setting data_ptr to nullptr explicitly when t_src is empty.
   void* t_src_data_ptr =
       t_src.numel() == 0 ? nullptr : t_src.mutable_data_ptr();
-  // Assign internal data_ptr as the one in forwarded tensor
-  t_dst.unsafeGetTensorImpl()->set_data(t_src_data_ptr);
+  // Assign internal data_ptr as the one in forwarded tensor. The shared
+  // storage holds exactly t_dst's current number of elements (the two
+  // tensors have equal byte sizes), so the bound must shrink to that
+  // count rather than keeping t_dst's previous bound.
+  t_dst.unsafeGetTensorImpl()->set_data_and_numel_bound(
+      t_src_data_ptr, static_cast<size_t>(t_dst.numel()));
 
   return Error::Ok;
 }
@@ -208,7 +212,17 @@ ET_NODISCARD Error set_tensor_data(
       "buffer_size %zu is smaller than smaller than tensor nbytes %zu",
       buffer_size,
       t.nbytes());
-  t.unsafeGetTensorImpl()->set_data(buffer);
+  const ssize_t element_size = t.unsafeGetTensorImpl()->element_size();
+  ET_CHECK_OR_RETURN_ERROR(
+      element_size > 0,
+      InvalidArgument,
+      "Tensor has non-positive element size %zd",
+      element_size);
+  // The new backing storage holds buffer_size bytes, so the tensor may
+  // later grow to at most that many elements. Keeping the previous bound
+  // would let a resize grow it past the end of the new buffer.
+  t.unsafeGetTensorImpl()->set_data_and_numel_bound(
+      buffer, buffer_size / static_cast<size_t>(element_size));
   return Error::Ok;
 }
 
