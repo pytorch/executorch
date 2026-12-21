@@ -15,6 +15,38 @@
 namespace torch {
 namespace executor {
 namespace native {
+namespace {
+
+// Like ATen, integer pow multiplies in the integer type and wraps on overflow,
+// instead of rounding through floating point.
+template <typename T>
+T integer_pow(T base, T exp) {
+  if constexpr (std::is_signed_v<T>) {
+    if (exp < 0) {
+      if (base == 1) {
+        return 1;
+      }
+      if (base == -1) {
+        return exp % 2 == 0 ? 1 : -1;
+      }
+      return 0;
+    }
+  }
+  // Unsigned math keeps the wraparound well defined.
+  using U = std::make_unsigned_t<decltype(base * base)>;
+  U result = 1;
+  U factor = static_cast<U>(base);
+  while (exp != 0) {
+    if (exp & 1) {
+      result *= factor;
+    }
+    exp /= 2;
+    factor *= factor;
+  }
+  return static_cast<T>(result);
+}
+
+} // namespace
 
 Tensor& pow_Tensor_Tensor_out(
     KernelRuntimeContext& ctx,
@@ -45,12 +77,28 @@ Tensor& pow_Tensor_Tensor_out(
 
   // Compute Dtype
   ScalarType compute_type = utils::get_compute_type(common_type);
-  if (compute_type != ScalarType::Float) {
-    compute_type = ScalarType::Double;
-  }
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "pow.Tensor_Tensor_out");
+
+  if (isIntegralType(compute_type, /*includeBool=*/false)) {
+    ET_SWITCH_INT_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
+      utils::apply_bitensor_elementwise_fn<
+          CTYPE_COMPUTE,
+          op_name,
+          utils::SupportedTensorDtypes::REALHBF16>(
+          [](const CTYPE_COMPUTE val_a, const CTYPE_COMPUTE val_b) {
+            return integer_pow(val_a, val_b);
+          },
+          ctx,
+          a,
+          utils::SupportedTensorDtypes::REALHBBF16,
+          b,
+          utils::SupportedTensorDtypes::REALHBBF16,
+          out);
+    });
+    return out;
+  }
 
   ET_SWITCH_FLOAT_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
     utils::apply_bitensor_elementwise_fn<
@@ -97,12 +145,35 @@ Tensor& pow_Tensor_Scalar_out(
 
   // Compute Dtype
   ScalarType compute_type = utils::get_compute_type(common_type);
-  if (compute_type != ScalarType::Float) {
-    compute_type = ScalarType::Double;
-  }
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "pow.Tensor_Scalar_out");
+
+  if (isIntegralType(compute_type, /*includeBool=*/false)) {
+    ET_SWITCH_INT_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
+      const auto opt_b =
+          utils::internal::check_overflow_scalar_cast<CTYPE_COMPUTE>(b);
+      ET_KERNEL_CHECK_MSG(
+          ctx,
+          opt_b.has_value() && utils::scalar_to<int64_t>(b) >= 0,
+          InvalidArgument,
+          ,
+          "Integer pow needs a non-negative exponent that fits the dtype");
+      const CTYPE_COMPUTE val_b = opt_b.value();
+      utils::apply_unitensor_elementwise_fn<
+          CTYPE_COMPUTE,
+          op_name,
+          utils::SupportedTensorDtypes::REALHBF16>(
+          [val_b](const CTYPE_COMPUTE val_a) {
+            return integer_pow(val_a, val_b);
+          },
+          ctx,
+          a,
+          utils::SupportedTensorDtypes::REALHBBF16,
+          out);
+    });
+    return out;
+  }
 
   ET_SWITCH_FLOAT_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
     const CTYPE_COMPUTE val_b = utils::scalar_to<CTYPE_COMPUTE>(b);
@@ -152,12 +223,27 @@ Tensor& pow_Scalar_out(
 
   // Compute Dtype
   ScalarType compute_type = utils::get_compute_type(common_type);
-  if (compute_type != ScalarType::Float) {
-    compute_type = ScalarType::Double;
-  }
 
   // @lint-ignore CLANGTIDY facebook-hte-CArray
   ET_DEFINE_OPERATOR_NAME(op_name, "pow.Scalar_out");
+
+  if (isIntegralType(compute_type, /*includeBool=*/false)) {
+    ET_SWITCH_INT_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
+      const CTYPE_COMPUTE val_a = utils::scalar_to<CTYPE_COMPUTE>(a);
+      utils::apply_unitensor_elementwise_fn<
+          CTYPE_COMPUTE,
+          op_name,
+          utils::SupportedTensorDtypes::REALHBF16>(
+          [val_a](const CTYPE_COMPUTE val_b) {
+            return integer_pow(val_a, val_b);
+          },
+          ctx,
+          b,
+          utils::SupportedTensorDtypes::REALHBBF16,
+          out);
+    });
+    return out;
+  }
 
   ET_SWITCH_FLOAT_TYPES(compute_type, ctx, op_name, CTYPE_COMPUTE, [&]() {
     const CTYPE_COMPUTE val_a = utils::scalar_to<CTYPE_COMPUTE>(a);
