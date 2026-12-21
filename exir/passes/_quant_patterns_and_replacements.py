@@ -1005,6 +1005,11 @@ def _get_embedding_ops_patterns_and_replacements_torchao(  # noqa C901
                 return val
 
             zero_point = get_val("zero_point")
+            if isinstance(zero_point, torch.fx.Node):
+                raise ValueError(
+                    f"Quant fusion reads zero point {zero_point.name} at export time, "
+                    "but it is not a known constant then"
+                )
             all_zero = (zero_point == 0).all().item()
             if has_nonzero_zero_point:
                 return not all_zero

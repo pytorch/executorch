@@ -80,6 +80,7 @@ from executorch.exir.tensor import TensorSpec
 from executorch.extension.pybindings.portable_lib import (  # @manual=//executorch/extension/pybindings:portable_lib
     _load_for_executorch_from_buffer,
 )
+from executorch.runtime import Runtime
 from functorch.experimental.control_flow import map as torch_map
 from parameterized import parameterized
 from torch import nn
@@ -1235,8 +1236,8 @@ class MultiMapModel(torch.nn.Module):
 
 
 class SharedBuffers(torch.nn.Module):
-    """forward, bump, step and reset change buffers; read, read_offset, both and
-    read_scaled read them; helper and branch use none."""
+    """forward, bump, step and reset change buffers; read, read_offset, both,
+    read_scaled and read_twice read them; helper and branch use none."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1280,6 +1281,9 @@ class SharedBuffers(torch.nn.Module):
 
     def read_scaled(self, x: torch.Tensor) -> torch.Tensor:
         return x + self.state * 2
+
+    def read_twice(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.state + self.state * 2
 
 
 def export_methods(model: torch.nn.Module, *names: str) -> Dict[str, ExportedProgram]:
@@ -1939,19 +1943,22 @@ class TestMap(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     edge.to_executorch(config)
 
-        # Uses are taken before constant propagation folds read_scaled's read, so
-        # the error names the setting, also for a reader planned with sharing.
-        folded = missing.format("'read_scaled'") + ".*turn off do_quant_fusion"
+        # Uses are taken before constant propagation folds read_scaled's read. A
+        # reader planned with sharing keeps its read.
         for reader in (plain, sharing):
             edge = to_edge(export_methods(SharedBuffers(), "forward", "read_scaled"))
             config = ExecutorchBackendConfig(
                 memory_planning_pass={"forward": sharing, "read_scaled": reader},
                 do_quant_fusion_and_const_prop=True,
             )
-            with self.subTest(shared=reader is sharing), self.assertRaisesRegex(
-                ValueError, folded
-            ):
-                edge.to_executorch(config)
+            with self.subTest(shared=reader is sharing):
+                if reader is sharing:
+                    edge.to_executorch(config)
+                    continue
+                with self.assertRaisesRegex(
+                    ValueError, missing.format("'read_scaled'")
+                ):
+                    edge.to_executorch(config)
 
     def test_shared_buffer_uses_stay_in_shared_memory(self) -> None:
         sharing = MemoryPlanningPass(share_mutable_buffers=True)
@@ -2011,6 +2018,112 @@ class TestMap(unittest.TestCase):
                 ),
             )
         )
+
+    def test_constant_propagation_keeps_buffers_other_methods_change(self) -> None:
+        def lower(passes: Any, *methods: str) -> ExecutorchProgramManager:
+            edge = to_edge(export_methods(SharedBuffers(), *methods))
+            return edge.to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=passes, do_quant_fusion_and_const_prop=True
+                )
+            )
+
+        def operators(passes: Any, reader: str, *methods: str) -> List[str]:
+            program = lower(passes, *methods).executorch_program
+            (plan,) = [p for p in program.execution_plan if p.name == reader]
+            return sorted(op.name for op in plan.operators)
+
+        # read_scaled still folds state * 2 when it is planned without sharing, or
+        # when no method changes the state.
+        plain, sharing = MemoryPlanningPass(), MemoryPlanningPass(
+            share_mutable_buffers=True
+        )
+        for passes, methods in (
+            (plain, ("forward", "read_scaled")),
+            (
+                {"forward": plain, "read_scaled": plain, "bump": sharing},
+                ("forward", "read_scaled", "bump"),
+            ),
+            (sharing, ("bump", "read_scaled")),
+        ):
+            with self.subTest(methods=methods):
+                self.assertEqual(
+                    operators(passes, "read_scaled", *methods), ["aten::add"]
+                )
+        # With sharing, forward changes the state that the reader reads. Every
+        # method's changes are known before any method is folded, so the reader
+        # can come first, and a fold of only some of its reads is caught too.
+        for methods in (
+            ("forward", "read_scaled"),
+            ("read_scaled", "forward"),
+            ("forward", "read_twice"),
+        ):
+            (reader,) = [m for m in methods if m != "forward"]
+            with self.subTest(methods=methods):
+                self.assertIn("aten::mul", operators(sharing, reader, *methods))
+        # So at run time the reader reads what forward wrote.
+        program = Runtime.get().load_program(
+            lower(sharing, "forward", "read_scaled").buffer
+        )
+        forward, read = (program.load_method(m) for m in ("forward", "read_scaled"))
+        forward.execute([torch.full((2,), 3.0)])
+        torch.testing.assert_close(
+            read.execute([torch.ones(2)])[0], torch.full((2,), 7.0)
+        )
+
+        # read_offset never uses the state, so constant propagation still
+        # removes it there.
+        program = lower(sharing, "forward", "read_offset")
+        self.assertNotIn(
+            "state", program.exported_program("read_offset").graph_signature.buffers
+        )
+
+    def test_quant_fusion_refuses_shared_zero_point(self) -> None:
+        class Embedding(torch.nn.Module):
+            def __init__(self, zero_point: int) -> None:
+                super().__init__()
+                self.register_buffer("values", torch.ones(2, 4, dtype=torch.int8))
+                self.register_buffer("scale", torch.ones(2, 1))
+                self.register_buffer(
+                    "zero_point", torch.full((2, 1), zero_point, dtype=torch.int64)
+                )
+
+            def forward(self, zero_point: torch.Tensor) -> torch.Tensor:
+                self.zero_point.copy_(zero_point)
+                return zero_point + 1
+
+            def read(self, indices: torch.Tensor) -> torch.Tensor:
+                weights = torch.ops.torchao.dequantize_affine.default(
+                    self.values,
+                    [1, 4],
+                    self.scale,
+                    self.zero_point,
+                    torch.int8,
+                    -128,
+                    127,
+                )
+                embedding = torch.ops.aten.embedding.default(weights, indices)
+                # Keeps the zero point in use after fusion, so the shared-copy check
+                # alone would let the stale fused value through.
+                return embedding + (indices.unsqueeze(1) + self.zero_point)
+
+        # Fusion would bake in the initial zero point, which forward changes.
+        for zero_point in (0, 1):
+            model = Embedding(zero_point)
+            methods = {"forward": export(model, (torch.ones(2, 1, dtype=torch.int64),))}
+            with patch_forward(model, model.read):
+                methods["read"] = export(model, (torch.tensor([1, 0]),))
+            with self.subTest(zero_point=zero_point), self.assertRaisesRegex(
+                ValueError, "reads zero point b_zero_point at export time"
+            ):
+                to_edge(methods).to_executorch(
+                    ExecutorchBackendConfig(
+                        memory_planning_pass=MemoryPlanningPass(
+                            share_mutable_buffers=True
+                        ),
+                        do_quant_fusion_and_const_prop=True,
+                    )
+                )
 
     def test_custom_kv_cache_shared_buffers(self) -> None:
         from executorch.examples.models.llama.source_transformation.custom_kv_cache import (

@@ -343,8 +343,7 @@ def _shared_buffer_problem(  # noqa: C901
             return (
                 f"Methods {users} use buffer {fqn}, which a method changes, but "
                 f"{cause}. Plan every user with one sharing pass, outside delegates "
-                "and device memory; turn off do_quant_fusion_and_const_prop if it "
-                "folded a read; rename unrelated buffers; or turn sharing off"
+                "and device memory, rename unrelated buffers, or turn sharing off"
             )
     spans = stored + [(s[0], s[0] + s[1], fqn) for fqn, (_, s) in slots.items()]
     spans = sorted(span for span in spans if span[0] < span[1])
@@ -1992,6 +1991,7 @@ class EdgeProgramManager:
         }
         # Taken before constant propagation and the passes below, which can hide a use.
         uses = {n: _buffer_uses(p) for n, p in programs.items()} if sharing else {}
+        changed = set().union(*(uses[name][1] for name in sharing))
         distinct_passes = {id(p): p for p in planning_passes.values()}
         # A reused pass still holds the methods of its last export, finished or not.
         for p in distinct_passes.values():
@@ -2004,7 +2004,12 @@ class EdgeProgramManager:
                         "Cannot run do_quant_fusion_and_const_prop on a graph with a backward signature intended for on-device training."
                         " Please set do_quant_fusion_and_const_prop to False in the ExecutorchBackendConfig."
                     )
-                program = quant_fusion_and_const_prop_pass(program)
+                # A shared buffer that any method changes is not a constant, but
+                # one the method never uses is still removed.
+                program = quant_fusion_and_const_prop_pass(
+                    program,
+                    mutable_buffers=uses[name][0] & changed if name in sharing else (),
+                )
             if config.run_reinplace_pass or config.reinplace_extra_ops:
                 extra = config.reinplace_extra_ops or frozenset()
                 program = reinplace_pass(
