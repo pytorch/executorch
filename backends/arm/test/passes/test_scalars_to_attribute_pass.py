@@ -118,3 +118,51 @@ def test_rsub_scalar_decomposition_numerical_equivalence(scalar: float) -> None:
     """Swapping the operand order must retain normal rsub semantics."""
     model, inputs, transformed, _, _ = _rewrite_rsub(scalar)
     torch.testing.assert_close(transformed(*inputs), model(*inputs))
+
+
+def test_scalar_attributes_keep_distinct_provenance_after_retrace() -> None:
+    class Model(torch.nn.Module):
+        offset: torch.Tensor
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("offset", torch.full((1, 1), 2.5))
+
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+            return torch.rsub(x, 2.5), x * 2.5, x + self.offset
+
+    model = Model().eval()
+    inputs = (torch.randn(2, 3),)
+    gm = torch.export.export(model, inputs).module()
+    for node in gm.graph.nodes:
+        if node.target == torch.ops.aten.rsub.Scalar:
+            handle = 101
+        elif node.target == torch.ops.aten.mul.Tensor:
+            handle = 102
+        else:
+            continue
+        node.meta["debug_handle"] = handle
+        node.meta["stack_trace"] = f"source-{handle}"
+        node.meta["input_qparams"] = {0: "input"}
+        node.meta["output_qparams"] = {0: "output"}
+
+    result = ScalarsToAttributePass(tfa_pass=True)(gm)
+    assert result is not None and result.modified
+    transformed = result.graph_module
+    torch.testing.assert_close(transformed(*inputs), model(*inputs))
+
+    for graph in (transformed.graph, gm.graph):
+        sub, mul, add = graph.output_node().all_input_nodes
+        for op, index, handle in ((sub, 0, 101), (mul, 1, 102)):
+            attr = op.args[index]
+            assert isinstance(attr, Node) and attr.op == "get_attr"
+            assert attr.meta.get("debug_handle") == handle
+            assert f"source-{handle}" in attr.meta["stack_trace"]
+            assert attr.meta["nn_module_stack"] == op.meta["nn_module_stack"]
+            assert attr.meta["val"].shape == (1, 1)
+            assert attr.meta["val"].dtype == inputs[0].dtype
+            assert "input_qparams" not in attr.meta
+            assert "output_qparams" not in attr.meta
+        offset = add.args[1]
+        assert isinstance(offset, Node) and offset.op == "get_attr"
+        assert "debug_handle" not in offset.meta

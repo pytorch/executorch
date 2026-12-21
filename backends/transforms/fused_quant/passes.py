@@ -36,6 +36,9 @@ from executorch.backends.transforms.fused_quant.optimization_passes.fold_scalar_
 from executorch.backends.transforms.fused_quant.optimization_passes.fuse_add_into_linear import (
     FuseAddIntoLinear,
 )
+from executorch.backends.transforms.fused_quant.optimization_passes.fuse_cascaded_upsample_nearest import (
+    FuseCascadedUpsampleNearest,
+)
 from executorch.backends.transforms.fused_quant.optimization_passes.fuse_mul_into_linear import (
     FuseMulIntoLinear,
 )
@@ -252,6 +255,7 @@ def get_optimization_passes(
                 symmetric_quant_input_ops=symmetric_quant_input_ops,
             ),
             *([ToChannelsLast()] if channels_last else []),
+            FuseCascadedUpsampleNearest(),
             HoistActivations(),
             CSEPass(banned_ops=get_CSE_banned_ops()),
             *([FuseAddIntoLinear(), FuseMulIntoLinear()] if fold_into_linear else []),

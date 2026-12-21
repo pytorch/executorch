@@ -106,7 +106,8 @@ struct ET_EXPERIMENTAL GenerationMetrics {
   }
 
   // The compute share of ttft_us(). Includes other sessions' work in the steps
-  // this one's prefill was spread across, so read it with n_prefill_steps.
+  // this one's prefill was spread across, so read it with n_prefill_steps. It
+  // can also include destroying the inputs of those steps.
   std::int64_t prefill_span_us() const {
     return stamped(t_first_step) && stamped(t_first_token)
         ? us_between(t_first_step, t_first_token)

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Optional, Set, Type
 
 import torch
-from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import (
     get_param_tensor,
     is_param_node,
@@ -47,7 +47,7 @@ class _WeightMatch:
     per_channel: bool
 
 
-class DetectDynamicW8A8LinearPass(ArmPass):
+class DetectDynamicW8A8LinearPass(ArmOpTargetedPass):
     """Detect supported FP32 dynamic-W8A8 Linear patterns for later lowering.
 
     The activation must use the dynamic per-tensor symmetric INT8 Q/DQ form:
@@ -84,6 +84,7 @@ class DetectDynamicW8A8LinearPass(ArmPass):
 
     """
 
+    target_ops = (exir_ops.edge.aten.linear.default,)
     _passes_required_after: Set[Type[ExportPass]] = set()
 
     def __init__(self, exported_program: ExportedProgram):
@@ -555,7 +556,7 @@ class DetectDynamicW8A8LinearPass(ArmPass):
         for node in graph_module.graph.nodes:
             if (
                 node.op != "call_function"
-                or node.target != exir_ops.edge.aten.linear.default
+                or node.target not in self.target_ops
                 or len(node.args) < 2
             ):
                 continue

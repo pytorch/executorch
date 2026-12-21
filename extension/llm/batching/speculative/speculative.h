@@ -88,6 +88,10 @@ struct ET_EXPERIMENTAL VerifyResult {
   std::vector<float> logits;
   std::vector<size_t> first_row;
   TapLease lease;
+  // Set by a verify() that returns false having run nothing, for lack of
+  // device memory, as BatchOutput::refused. The wrapper retries such a group
+  // plain, so only tests read it outside the wrapper.
+  bool refused = false;
 };
 
 class ET_EXPERIMENTAL SpeculativeTarget {

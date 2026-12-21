@@ -28,8 +28,7 @@ def get_ops(op):
             exir_ops.edge.aten.lt.Scalar,
             exir_ops.edge.aten.where.self,
             exir_ops.edge.aten.neg.default,
-            exir_ops.edge.aten.mul.Scalar,
-            exir_ops.edge.aten.add.Scalar,
+            exir_ops.edge.aten.full.default,
         )
     elif op == aten_sign:
         return (
@@ -37,8 +36,7 @@ def get_ops(op):
             torch.ops.aten.lt.Scalar,
             torch.ops.aten.where.self,
             torch.ops.aten.neg.default,
-            torch.ops.aten.mul.Scalar,
-            torch.ops.aten.add.Scalar,
+            torch.ops.aten.full.default,
         )
     else:
         raise ValueError(f"Unsupported operator: {op}")
@@ -56,15 +54,28 @@ class DecomposeSignPass(ArmOpTargetedPass):
         if op not in self.target_ops or not self.allowed_to_transform(meta):
             return super().call_operator(op, args, kwargs, meta)
 
-        gt_op, lt_op, where_op, neg_op, mul_op, add_op = get_ops(op)
+        gt_op, lt_op, where_op, neg_op, full_op = get_ops(op)
 
         x = args[0]
 
         gt_mask = super().call_operator(gt_op, (x, 0.0), {}, meta, updated=True)
         lt_mask = super().call_operator(lt_op, (x, 0.0), {}, meta, updated=True)
 
-        zeros = super().call_operator(mul_op, (x, 0.0), {}, meta, updated=True)
-        ones = super().call_operator(add_op, (zeros, 1.0), {}, meta, updated=True)
+        kwargs = {}
+        rank = 1
+        if "val" in meta:
+            val = meta["val"]
+            if isinstance(val, tuple):
+                val = val[0]
+            kwargs = {"device": val.device, "dtype": val.dtype}
+            rank = val.ndim
+
+        # constant shape should be broadcastable to input shape
+        shape = (1,) * rank
+
+        zeros = super().call_operator(full_op, (shape, 0.0), kwargs, meta, updated=True)
+        ones = super().call_operator(full_op, (shape, 1.0), kwargs, meta, updated=True)
+
         neg_ones = super().call_operator(neg_op, (ones,), {}, meta, updated=True)
 
         negative_tensor = super().call_operator(
