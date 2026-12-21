@@ -675,7 +675,7 @@ class ArmPassManager(ExportedProgramPassManager):
                 RewriteIndexPutPass(),
                 RewriteBoolBitwiseToLogicalPass(),
                 DecomposeRemainderPass(),
-                DecomposeDivTensorModePass(),
+                DecomposeDivTensorModePass(exported_program=exported_program),
                 ConvertMmToBmmPass(),
                 DecomposeGluPass(),
                 DecomposeDivPass(),

@@ -27,6 +27,7 @@ def _create_arm_flow(
     timeout: int = 1200,
     xfail_patterns: list[str] | None = None,
     zephyr_target: str | None = None,
+    supports_dynamic_shapes: bool = False,
 ) -> TestFlow:
 
     def _create_arm_tester(*args, **kwargs) -> ArmTester:
@@ -55,12 +56,15 @@ def _create_arm_flow(
         supports_serialize=support_serialize,
         quantize=quantize,
         quantize_stage_factory=(create_quantize_stage if quantize else False),  # type: ignore
-        param_skip_reasons={
-            "use_dynamic_shapes": {
-                True: "Dynamic-shape suite variants are not supported by the current ARM "
-                "TOSA/Ethos-U/VGF flows."
+        param_skip_reasons=(
+            {}
+            if supports_dynamic_shapes
+            else {
+                "use_dynamic_shapes": {
+                    True: "Dynamic shapes are not supported by this Arm flow."
+                }
             }
-        },
+        ),
         xfail_patterns=xfail_patterns or [],
         zephyr_target=zephyr_target,
     )
@@ -68,9 +72,11 @@ def _create_arm_flow(
 
 ARM_TOSA_FP_FLOW = _create_arm_flow(
     "arm_tosa_fp",
-    lambda: common.get_tosa_compile_spec(tosa_spec="TOSA-1.0+FP"),
+    lambda: common.get_tosa_compile_spec(tosa_spec="TOSA-1.1+FP+shape"),
     support_serialize=False,
     quantize=False,
+    supports_dynamic_shapes=True,
+    xfail_patterns=["test_swin_v2_t[arm_tosa_fp-dynamic_shapes"],
 )
 ARM_TOSA_INT_FLOW = _create_arm_flow(
     "arm_tosa_int",

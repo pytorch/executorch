@@ -63,6 +63,8 @@ class NativeVisionBridge final
 
  private:
   NativeVisionEncoder encoder_;
+  // What, besides the image, shapes its rows; part of every image's key.
+  std::string key_domain_;
   ptn::NativeEmbeddingPrefill prefill_;
   std::function<ptn::NativeExecutor*()> decoder_;
 };

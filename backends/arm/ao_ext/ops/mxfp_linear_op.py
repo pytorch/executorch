@@ -25,6 +25,7 @@ from executorch.backends.arm.ao_ext.mxfp import (
 )
 from executorch.backends.arm.ao_ext.mxfp_tosa_lib import MXFP_TOSA_LIB
 from executorch.backends.arm.constants import MAX_RANK
+from executorch.exir._warnings import experimental
 from torchao.prototype.mx_formats.config import ScaleCalculationMode
 from torchao.prototype.mx_formats.mx_tensor import to_dtype, to_mx
 
@@ -354,6 +355,10 @@ class MXFPMatmulOp(torch.nn.Module):
         rhs_weight (torch.Tensor | None): Optional floating-point right constant.
         weight_scaling_mode (ScaleCalculationMode): Offline weight scale policy.
         activation_scaling_policy (str): Runtime activation scale policy.
+        output_dtype (torch.dtype | None): Defaults to FP32. With ``None``,
+            use the dtype of the runtime operand. If both operands are
+            supplied at runtime, use the left operand's dtype. If both are
+            stored, use the left weight's dtype before quantization.
 
     """
 
@@ -371,6 +376,7 @@ class MXFPMatmulOp(torch.nn.Module):
         rhs_weight: torch.Tensor | None = None,
         weight_scaling_mode: ScaleCalculationMode = ScaleCalculationMode.RCEIL,
         activation_scaling_policy: str = "tosa_reference",
+        output_dtype: torch.dtype | None = torch.float32,
     ) -> None:
         super().__init__()
         self.lhs_format = mxfp_dtype_to_str(lhs_dtype)
@@ -378,6 +384,15 @@ class MXFPMatmulOp(torch.nn.Module):
         if activation_scaling_policy != "tosa_reference":
             raise ValueError("MXFP matmul requires TOSA-reference activation scaling")
         self.activation_scaling_policy = activation_scaling_policy
+        if output_dtype is not None and output_dtype not in _SUPPORTED_OUTPUT_DTYPES:
+            raise ValueError(f"Unsupported output_dtype: {output_dtype}")
+        self.output_dtype = (
+            lhs_weight.dtype
+            if output_dtype is None
+            and lhs_weight is not None
+            and rhs_weight is not None
+            else output_dtype
+        )
         mode = weight_scaling_mode
         if not isinstance(mode, ScaleCalculationMode):
             raise ValueError("Invalid MXFP matmul weight scaling mode")
@@ -411,6 +426,12 @@ class MXFPMatmulOp(torch.nn.Module):
     def forward(
         self, lhs: torch.Tensor | None = None, rhs: torch.Tensor | None = None
     ) -> torch.Tensor:
+        output_dtype = self.output_dtype
+        if output_dtype is None:
+            if lhs is not None:
+                output_dtype = lhs.dtype
+            elif rhs is not None:
+                output_dtype = rhs.dtype
         if self.lhs_payload is not None:
             if lhs is not None:
                 raise ValueError("Left operand is already stored as a constant")
@@ -421,7 +442,7 @@ class MXFPMatmulOp(torch.nn.Module):
             rhs = self.rhs_payload
         if lhs is None or rhs is None:
             raise ValueError("MXFP matmul requires both operands")
-        return torch.ops.tosa_mxfp.matmul.default(
+        output = torch.ops.tosa_mxfp.matmul.default(
             lhs,
             rhs,
             lhs_format=self.lhs_format,
@@ -430,3 +451,98 @@ class MXFPMatmulOp(torch.nn.Module):
             rhs_scale=self.rhs_scale,
             activation_scaling_policy=self.activation_scaling_policy,
         )
+        return output.to(dtype=output_dtype)
+
+
+@experimental(
+    "Matmul for MXFP quantization is experimental and may change without notice."
+)
+class Matmul(torch.nn.Module):
+    """Apply floating-point matmul with optional stored operands.
+
+    MXFP quantization of ``Matmul`` is experimental. The quantized module
+    supports CPU eager execution and export. TOSA delegation is not yet
+    supported.
+
+    Unlike ``nn.Linear`` and ``nn.Conv2d``, ``torch.matmul`` is a function.
+    Module-based quantization cannot select individual calls to it.
+    Replace ``x @ y`` with a call to a ``Matmul`` submodule for each product
+    you want to quantize. Other uses of ``@`` or ``torch.matmul`` stay unchanged.
+
+    ``to_mxfp`` selects these submodules by default. When calling TorchAO's
+    ``quantize_`` directly, select them with ``filter_fn``.
+
+    Args:
+        lhs_weight (torch.Tensor | None): Optional stored left operand.
+        rhs_weight (torch.Tensor | None): Optional stored right operand.
+
+    Example:
+        >>> import torch
+        >>> from executorch.backends.arm.ao_ext import Matmul, MXFPOpConfig, to_mxfp
+        >>> class Product(torch.nn.Module):
+        ...     def __init__(self):
+        ...         super().__init__()
+        ...         self.matmul = Matmul()
+        ...
+        ...     def forward(self, x, y):
+        ...         return self.matmul(x, y)
+        >>> model = Product()
+        >>> to_mxfp(model, MXFPOpConfig())
+        >>> model(torch.randn(2, 32), torch.randn(32, 8)).shape
+        torch.Size([2, 8])
+
+    """
+
+    lhs_weight: torch.nn.Parameter | None
+    rhs_weight: torch.nn.Parameter | None
+
+    def __init__(
+        self,
+        *,
+        lhs_weight: torch.Tensor | None = None,
+        rhs_weight: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        for name, weight in (("lhs_weight", lhs_weight), ("rhs_weight", rhs_weight)):
+            if weight is not None and not isinstance(weight, torch.nn.Parameter):
+                weight = torch.nn.Parameter(weight, requires_grad=weight.requires_grad)
+            self.register_parameter(name, weight)
+
+    def forward(
+        self, lhs: torch.Tensor | None = None, rhs: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if self.lhs_weight is not None:
+            if lhs is not None:
+                raise ValueError("Left operand is already stored by this module")
+            lhs = self.lhs_weight
+        if self.rhs_weight is not None:
+            if rhs is not None:
+                raise ValueError("Right operand is already stored by this module")
+            rhs = self.rhs_weight
+        if lhs is None or rhs is None:
+            raise ValueError("Matmul requires both operands")
+        return torch.matmul(lhs, rhs)
+
+
+def transform_matmul_to_mxfp(
+    module: Matmul,
+    config: MXFPOpConfig,
+) -> MXFPMatmulOp:
+    """Convert a floating-point matmul module to its MXFP source wrapper.
+
+    Args:
+        module (Matmul): Module with runtime or stored floating-point operands.
+        config (MXFPOpConfig): Operand formats and scaling policies.
+
+    Returns:
+        MXFPMatmulOp: Wrapper with offline quantization of stored operands.
+
+    """
+    return MXFPMatmulOp(
+        lhs_dtype=config.lhs_dtype or config.weight_dtype,
+        rhs_dtype=config.rhs_dtype or config.weight_dtype,
+        lhs_weight=module.lhs_weight,
+        rhs_weight=module.rhs_weight,
+        weight_scaling_mode=config.weight_scaling_mode,
+        output_dtype=None,
+    )

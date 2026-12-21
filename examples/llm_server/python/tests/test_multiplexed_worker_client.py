@@ -1866,16 +1866,18 @@ def test_client_and_generation_reject_cross_loop_use():
 
 @pytest.mark.parametrize("advertised", [None, False, True])
 @pytest.mark.parametrize("stops", [None, [], ["<|native_eos|>", "<|other_eos|>"]])
-def test_ignore_eos_capability_comes_from_native_readiness(advertised, stops):
+def test_capabilities_come_from_native_readiness(advertised, stops):
     async def scenario():
         frame = {"ready": True, "multiplexed": True}
         if advertised is not None:
             frame["supports_ignore_eos"] = advertised
+            frame["supports_video"] = advertised
             frame["default_stop_strings"] = stops
         async with _real_client(
             f"print({json.dumps(frame)!r}, flush=True)", negotiate=True
         ) as client:
             assert client.supports_ignore_eos is (advertised is True)
+            assert client.supports_video is (advertised is True)
             assert client.default_stop_strings == (
                 stops if advertised is not None else None
             )
@@ -1946,3 +1948,80 @@ def test_invalid_matched_stop_metadata(value):
         MultiplexedWorkerClient._validate_generation_terminal(
             {"matched_stop": value, "finish_reason": "stop"}
         )
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_generate_sends_the_default_budget_mark_only_when_set(marked):
+    async def scenario():
+        async with _real_client(
+            f"""
+            g = recv()
+            assert g.get('max_new_tokens_is_default') is {marked or None}
+            send(g, done=True, generated_token_ids=[], prompt_tokens=2,
+                 completion_tokens=0, finish_reason='length')
+            """
+        ) as client:
+            config = SimpleNamespace(
+                prompt_segments=[{"ids": [1, 2]}],
+                max_new_tokens=8,
+                max_new_tokens_is_default=marked,
+            )
+            stream = client.generate("ignored", config)
+            assert await _collect(stream) == []
+            assert (await stream.wait()).finish_reason == "length"
+
+    _run(scenario())
+
+
+def test_session_controls_pass_a_full_request_table():
+    async def scenario():
+        async with _real_client(
+            """
+            generations = [recv(), recv()]
+            close = recv()
+            assert close['op'] == 'close'
+            send(close, closed=True, existed=True)
+            reset = recv()
+            assert reset['op'] == 'reset'
+            send(reset, reset=True)
+            for g in generations:
+                send(g, done=True, generated_token_ids=[], prompt_tokens=1,
+                     completion_tokens=0, finish_reason='stop')
+            """,
+            max_inflight_requests=2,
+        ) as client:
+            config = SimpleNamespace(prompt_segments=[{"ids": [1]}], max_new_tokens=1)
+            streams = [client.generate("ignored", config) for _ in range(2)]
+            with pytest.raises(WorkerError) as refused:
+                client.generate("ignored", config)
+            assert refused.value.code == "capacity_exhausted"
+
+            assert await client.close_session("idle") is True
+            await client.reset_session("idle")
+
+            for stream in streams:
+                assert await _collect(stream) == []
+                await stream.wait()
+
+    _run(scenario())
+
+
+def test_session_controls_have_their_own_bounded_budget():
+    async def scenario():
+        async with _real_client(
+            """
+            import time
+            close = recv()
+            time.sleep(0.2)
+            send(close, closed=True, existed=False)
+            """,
+            max_inflight_requests=1,
+        ) as client:
+            first = asyncio.ensure_future(client.close_session("a"))
+            await asyncio.sleep(0)
+            with pytest.raises(WorkerError) as refused:
+                await client.close_session("b")
+            assert refused.value.code == "capacity_exhausted"
+            assert await first is False
+
+    _run(scenario())
