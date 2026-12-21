@@ -214,7 +214,9 @@ def define_arm_tests():
                 "//executorch/extension/llm/custom_ops:custom_ops_aot_py",
             ] if preload_custom_sdpa else []) + ([
                 "//executorch/backends/arm/scripts:generate_ethosu_linux_pmu_events",
-            ] if test_name == "generate_ethosu_linux_pmu_events" else []) + [
+            ] if test_name == "generate_ethosu_linux_pmu_events" else []) + ([
+                "//executorch/backends/arm/scripts:mlsdk_utils",
+            ] if test_name == "runner_utils_test" else []) + [
                 "//executorch/backends/arm/test:arm_tester" if runtime.is_oss else "//executorch/backends/arm/test/tester/fb:arm_tester_fb",
                 "//executorch/backends/arm/test:conftest",
                 "//executorch/backends/arm/test:mxfp_test_common",
