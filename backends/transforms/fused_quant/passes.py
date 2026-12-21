@@ -36,6 +36,9 @@ from executorch.backends.transforms.fused_quant.optimization_passes.fold_scalar_
 from executorch.backends.transforms.fused_quant.optimization_passes.fuse_add_into_linear import (
     FuseAddIntoLinear,
 )
+from executorch.backends.transforms.fused_quant.optimization_passes.fuse_cascaded_upsample_nearest import (
+    FuseCascadedUpsampleNearest,
+)
 from executorch.backends.transforms.fused_quant.optimization_passes.fuse_mul_into_linear import (
     FuseMulIntoLinear,
 )
@@ -128,9 +131,8 @@ from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from executorch.exir.pass_manager import PassType
 from torch.fx.passes.dialect.common.cse_pass import CSEPass, get_CSE_banned_ops
 
-# fused_quant elementwise ops (add / mul in both their Tensor and Scalar
-# overloads, and the unary activations) that RemovePermutesAroundElementwiseOps
-# should treat as permutable, so a permutation from ToChannelsLast propagates
+# fused_quant elementwise ops that RemovePermutesAroundElementwiseOps should treat
+# as permutable, so a permutation from ToChannelsLast propagates
 # through them and cancels at the boundary permutes -- running the whole region
 # in NHWC. See the pass for how the lifted scale / zero_point operands are
 # handled per qparam flavor.
@@ -149,6 +151,8 @@ FUSED_QUANT_ELEMENTWISE: set[EdgeOpOverload] = {
     exir_ops.edge.fused_quant.silu.default,
     exir_ops.edge.fused_quant.hardsigmoid.default,
     exir_ops.edge.fused_quant.gelu.default,
+    exir_ops.edge.fused_quant.elu.default,
+    exir_ops.edge.fused_quant.constant_pad_nd.default,
 }
 
 # Hardcoded max number of iterations for the optimization group.
@@ -251,6 +255,7 @@ def get_optimization_passes(
                 symmetric_quant_input_ops=symmetric_quant_input_ops,
             ),
             *([ToChannelsLast()] if channels_last else []),
+            FuseCascadedUpsampleNearest(),
             HoistActivations(),
             CSEPass(banned_ops=get_CSE_banned_ops()),
             *([FuseAddIntoLinear(), FuseMulIntoLinear()] if fold_into_linear else []),
@@ -258,7 +263,7 @@ def get_optimization_passes(
             # affine producer and its multiply adjacent, so FuseMulIntoLinear can
             # fold the constant into the weight scale. FoldScalarMul handles the
             # multiplies left over, leaving them as a scale ratio for absorption.
-            FoldScalarMul(),
+            FoldScalarMul(fold_with_fork=absorb_quant_with_fork),
             RemoveAliasCopyOpPass(),
             RemoveCloneOpsTransformImported(),
             RemoveNopAsStridedCopyOpPass(),
@@ -290,6 +295,7 @@ def get_optimization_passes(
                     target: has_only_per_tensor_qparams
                     for target in FUSED_QUANT_ELEMENTWISE
                 },
+                extra_pad_ops={exir_ops.edge.fused_quant.constant_pad_nd.default},
             ),
             MovePermuteAfterConcat(),
             ReplaceNopTransposeOrPermuteWithViewPass(),

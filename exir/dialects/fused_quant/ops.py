@@ -2284,6 +2284,80 @@ def _avg_pool2d_channels_last_meta(
 _avg_pool2d_channels_last_impl.register_fake(_avg_pool2d_channels_last_meta)
 
 
+@torch.library.custom_op(
+    "fused_quant::upsample_nearest2d_channels_last", mutates_args=()
+)
+def _upsample_nearest2d_channels_last_impl(
+    inp: torch.Tensor,
+    inp_scale: Optional[torch.Tensor],
+    inp_zero_point: Optional[torch.Tensor],
+    inp_dtype: torch.dtype,
+    inp_quant_min: int,
+    inp_quant_max: int,
+    out_scale: Optional[torch.Tensor],
+    out_zero_point: Optional[torch.Tensor],
+    out_dtype: torch.dtype,
+    out_quant_min: int,
+    out_quant_max: int,
+    output_size: Optional[list[int]] = None,
+    scale_factors: Optional[list[float]] = None,
+) -> torch.Tensor:
+    inp_qp = _make_qp(
+        inp_scale, inp_zero_point, inp_dtype, inp_quant_min, inp_quant_max
+    )
+    out_qp = _make_qp(
+        out_scale, out_zero_point, out_dtype, out_quant_min, out_quant_max
+    )
+    _validate_qparams(inp_qp, out_qp)
+    inp_nchw = _permute_contiguous(inp, [0, 3, 1, 2])
+    inp_qp = _permute_qparams(inp_qp, [0, 3, 1, 2])
+    output_nchw = torch.ops.aten.upsample_nearest2d.vec(
+        _maybe_dequantize(inp_nchw, inp_qp),
+        output_size,
+        scale_factors,
+    )
+    output = _permute_contiguous(output_nchw, [0, 2, 3, 1])
+    return _maybe_quantize(output, out_qp)
+
+
+def _upsample_nearest2d_channels_last_meta(
+    inp: torch.Tensor,
+    inp_scale: Optional[torch.Tensor],
+    inp_zero_point: Optional[torch.Tensor],
+    inp_dtype: torch.dtype,
+    inp_quant_min: int,
+    inp_quant_max: int,
+    out_scale: Optional[torch.Tensor],
+    out_zero_point: Optional[torch.Tensor],
+    out_dtype: torch.dtype,
+    out_quant_min: int,
+    out_quant_max: int,
+    output_size: Optional[list[int]] = None,
+    scale_factors: Optional[list[float]] = None,
+) -> torch.Tensor:
+    inp_qp = _make_qp(
+        inp_scale, inp_zero_point, inp_dtype, inp_quant_min, inp_quant_max
+    )
+    out_qp = _make_qp(
+        out_scale, out_zero_point, out_dtype, out_quant_min, out_quant_max
+    )
+    _validate_qparams(inp_qp, out_qp)
+    output_nchw = torch.ops.aten.upsample_nearest2d.vec(
+        torch.ones_like(inp, dtype=torch.float32).permute(0, 3, 1, 2),
+        output_size,
+        scale_factors,
+    )
+    output = output_nchw.permute(0, 2, 3, 1)
+    return output.new_empty(
+        output.shape, dtype=get_out_dtype(out_qp, dequantized_dtype(inp, inp_qp))
+    )
+
+
+_upsample_nearest2d_channels_last_impl.register_fake(
+    _upsample_nearest2d_channels_last_meta
+)
+
+
 @torch.library.custom_op("fused_quant::convolution_channels_last", mutates_args=())
 def _convolution_channels_last_impl(
     inp: torch.Tensor,
@@ -2807,6 +2881,12 @@ def _define_dq_op_q(
 _REDUCE_EXTRAS = "int[1]? dim, bool keepdim=False, ScalarType? dtype=None"
 
 for _name, _inputs, _extras, _aten_op in (
+    (
+        "constant_pad_nd",
+        ("inp",),
+        "SymInt[] pad, Scalar value=0",
+        torch.ops.aten.constant_pad_nd.default,
+    ),
     ("mean.dim", ("inp",), _REDUCE_EXTRAS, torch.ops.aten.mean.dim),
     ("sum.dim_IntList", ("inp",), _REDUCE_EXTRAS, torch.ops.aten.sum.dim_IntList),
     (
@@ -2848,6 +2928,18 @@ for _name, _inputs, _extras, _aten_op in (
         ("inp",),
         "Scalar negative_slope=0.01",
         torch.ops.aten.leaky_relu.default,
+    ),
+    (
+        "elu",
+        ("inp",),
+        "Scalar alpha=1, Scalar scale=1, Scalar input_scale=1",
+        torch.ops.aten.elu.default,
+    ),
+    (
+        "upsample_nearest2d",
+        ("inp",),
+        "SymInt[]? output_size=None, float[]? scale_factors=None",
+        torch.ops.aten.upsample_nearest2d.vec,
     ),
 ):
     _define_dq_op_q(_name, _inputs, _extras, _aten_op)

@@ -10,6 +10,8 @@ on:
   pull_request:
     paths:
       - .ci/docker/ci_commit_pins/pytorch.txt
+      - .ci/docker/common/install_pinned_pytorch.sh
+      - .ci/scripts/install_pinned_pytorch.sh
       - .ci/scripts/setup-macos.sh
       - .ci/scripts/utils.sh
       - .ci/scripts/setup-ios.sh

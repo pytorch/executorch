@@ -53,8 +53,8 @@ add_dependencies(native_program native_graph_schema_gen)
 set(_native_runtime_targets native_graph native_program)
 
 if(EXECUTORCH_BUILD_NATIVE)
-  add_library(native_reference_gguf_kquant utils/ReferenceGgufKQuant.cpp)
-  target_link_libraries(native_reference_gguf_kquant PRIVATE Threads::Threads)
+  add_library(native_reference_gguf_quant utils/ReferenceGgufQuant.cpp)
+  target_link_libraries(native_reference_gguf_quant PRIVATE Threads::Threads)
 
   add_library(
     native_package
@@ -68,24 +68,28 @@ if(EXECUTORCH_BUILD_NATIVE)
     PRIVATE libzip::zip nlohmann_json::nlohmann_json Threads::Threads
   )
 
-  add_library(native_runtime MethodMeta.cpp TensorInfo.cpp Validation.cpp)
+  add_library(
+    native_runtime Annotations.cpp Imports.cpp MethodMeta.cpp TensorInfo.cpp
+                   Validation.cpp
+  )
   target_link_libraries(
     native_runtime
     PUBLIC native_program native_package
-    PRIVATE $<BUILD_INTERFACE:native_graph_schema> Threads::Threads
+    PRIVATE $<BUILD_INTERFACE:native_graph_schema> nlohmann_json::nlohmann_json
+            Threads::Threads
   )
   add_dependencies(native_runtime native_graph_schema_gen)
 
   add_library(native_engine engine/Engine.cpp)
   target_link_libraries(native_engine PUBLIC native_runtime)
 
-  add_library(native_api api/Model.cpp)
+  add_library(native_api api/Model.cpp api/SafeTensors.cpp)
   target_link_libraries(native_api PUBLIC native_engine)
 
   list(
     APPEND
     _native_runtime_targets
-    native_reference_gguf_kquant
+    native_reference_gguf_quant
     native_package
     native_runtime
     native_engine

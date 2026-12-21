@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
 from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
 from executorch.backends.mlx.partitioner import MLXPartitioner
 from executorch.backends.mlx.passes import get_default_passes
@@ -32,8 +34,38 @@ from executorch.exir.lowered_backend_module import LoweredBackendModule
 from executorch.exir.passes import MemoryPlanningPass
 from executorch.exir.program import get_fake_program
 from executorch.runtime import Runtime
-from torch.export import export
+from torch.export import Dim, export
 from torch.export.graph_signature import InputKind, InputSpec, TensorArgument
+
+
+class TestPackedInt4SupportCheck(unittest.TestCase):
+    def test_check_only_does_not_repack_constant_weights(self):
+        from executorch.backends.mlx.custom_kernel_ops.packed_int4_linear import (
+            packed_8da4w_linear,
+        )
+
+        class Packed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("codes", torch.zeros(64, 128, dtype=torch.uint8))
+                self.register_buffer("scale", torch.ones(64, 1, dtype=torch.float16))
+                self.register_buffer("offset", torch.zeros_like(self.scale))
+
+            def forward(self, x):
+                return packed_8da4w_linear(x, self.codes, self.scale, self.offset)
+
+        ep = export(
+            Packed(), (torch.ones(17, 256, dtype=torch.bfloat16),), strict=False
+        )
+        op = next(
+            n
+            for n in ep.graph.nodes
+            if n.target == torch.ops.mlx.packed_8da4w_linear.default
+        )
+        builder = MLXProgramBuilder(ep)
+        builder.check_support_only()
+        self.assertTrue(builder.node_info[op].supported)
+        self.assertFalse(builder.extra_constants)
 
 
 class TestMLXPartitionerRejectsToEdge(unittest.TestCase):
@@ -59,10 +91,11 @@ class TestMLXPartitionerRejectsToEdge(unittest.TestCase):
         self.assertIn("to_edge_transform_and_lower", str(ctx.exception))
 
 
-def _lower(model, inputs, transform_passes=None):
+def _lower(model, inputs, transform_passes=None, compile_config=None):
     return to_edge_transform_and_lower(
         export(model, inputs, strict=False),
         transform_passes=transform_passes,
+        compile_config=compile_config,
         partitioner=[MLXPartitioner()],
     ).to_executorch()
 
@@ -84,7 +117,21 @@ def _cpu_ops(program) -> set:
     }
 
 
-def _run(model, inputs, transform_passes=None):
+def _cast_targets(program) -> list:
+    """The scalar_type of every AsTypeNode in the program, in order."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "model.pte"
+        path.write_bytes(program.buffer)
+        chains = inspect_pte_file(path)["graph"]["instruction_chains"]
+    return [
+        instr["scalar_type"]
+        for chain in chains
+        for instr in chain["instructions"]
+        if instr["op_name"] == "AsTypeNode"
+    ]
+
+
+def _run(model, inputs, transform_passes=None, compile_config=None):
     """Lower, execute, and return the node counts, the delegate count and the error.
 
     The delegate count is returned so a test can tell "decomposed onto this backend"
@@ -92,7 +139,7 @@ def _run(model, inputs, transform_passes=None):
     """
     with torch.no_grad():
         ref = model(*inputs)
-    program = _lower(model, inputs, transform_passes)
+    program = _lower(model, inputs, transform_passes, compile_config)
     delegates = _delegate_count(program)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "model.pte"
@@ -103,6 +150,14 @@ def _run(model, inputs, transform_passes=None):
     assert out.shape == ref.shape, (out.shape, ref.shape)
     diff = (out - ref).abs()
     return counts, delegates, diff.max().item() if diff.numel() else 0.0
+
+
+class TestMLXPoolingPartitioner(unittest.TestCase):
+    def test_unbatched_pooling_stays_on_cpu(self):
+        for pool in (nn.MaxPool2d(2), nn.AvgPool2d(2)):
+            with self.subTest(pool=pool):
+                program = _lower(pool, (torch.randn(3, 8, 10),))
+                self.assertEqual(_delegate_count(program), 0)
 
 
 class TestMLXPartitionerConstantInputs(unittest.TestCase):
@@ -201,6 +256,544 @@ class TestMLXPartitionerUnsupportedDtypes(unittest.TestCase):
                 self.assertEqual(counts.get("ScatterAddNode", 0), scatters)
                 self.assertGreater(delegates, 0)
                 self.assertEqual(err, 0)
+
+    def test_float64_elu_stays_functional_on_the_cpu(self):
+        # The MLX delegate has no float64, and the CPU has no in-place elu, so
+        # elu must not be reinplaced. The passes and config match the MLX
+        # export scripts. x * 2 gives elu a temporary input, because
+        # reinplacing never writes into an immutable program input such as x.
+        class Model(nn.Module):
+            def forward(self, x):
+                return torch.nn.functional.elu(x * 2)
+
+        x = torch.linspace(-4.0, 4.0, 32, dtype=torch.float64)
+        config = EdgeCompileConfig(_check_ir_validity=False, _skip_dim_order=True)
+        _, delegates, err = _run(
+            Model(), (x,), transform_passes=get_default_passes(), compile_config=config
+        )
+        self.assertEqual(delegates, 0)
+        self.assertLess(err, 1e-12)
+
+
+class TestMLXPartitionerIntFill(unittest.TestCase):
+    def test_size_fills_an_int_tensor_exactly(self):
+        # big is 16777217 at size 3, which float32 would round to 16777216.
+        # & lifts it with a FullNode, and full_like fills with it.
+        class SizeFills(nn.Module):
+            def forward(self, x, i):
+                big = x.shape[0] + 16777214
+                return i & big, torch.full_like(i, big)
+
+        model, i = SizeFills(), torch.arange(4)
+        ep = export(
+            model,
+            (torch.randn(3), i),
+            dynamic_shapes={"x": {0: Dim("n", max=16)}, "i": None},
+            strict=False,
+        )
+        program = to_edge_transform_and_lower(
+            ep, partitioner=[MLXPartitioner()]
+        ).to_executorch()
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for size in (2, 3):
+            x = torch.randn(size)
+            for out, ref in zip(method.execute([x, i]), model(x, i), strict=True):
+                self.assertTrue(torch.equal(out, ref))
+
+    def test_big_fill_with_a_dynamic_size(self):
+        # A FullNode holds its fill as a double, which rounds 2^53 + 1 to 2^53.
+        # Eager rounds a float fill of it the same way, but not an int fill. A
+        # full left on the CPU would not lower here, with a dynamic size. A
+        # broadcast instead of the FullNode would skip its 4 GB size check.
+        class BigFill(nn.Module):
+            def forward(self, x):
+                return x + torch.full((x.shape[0],), 2**53 + 1, dtype=x.dtype)
+
+        model = BigFill()
+        for dtype in (torch.int64, torch.float32):
+            with self.subTest(dtype=dtype):
+                ep = export(
+                    model,
+                    (torch.arange(3, dtype=dtype),),
+                    dynamic_shapes={"x": {0: Dim("n", max=16)}},
+                    strict=False,
+                )
+                program = to_edge_transform_and_lower(
+                    ep, partitioner=[MLXPartitioner()]
+                ).to_executorch()
+                self.assertEqual(_cpu_ops(program), set())
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "model.pte"
+                    path.write_bytes(program.buffer)
+                    counts = get_mlx_node_counts(path)
+                self.assertEqual(counts.get("FullNode", 0), 1)
+                self.assertEqual(counts.get("BroadcastToNode", 0), 0)
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for size in (2, 5):
+                    x = torch.arange(size, dtype=dtype) - 1
+                    self.assertTrue(torch.equal(method.execute([x])[0], model(x)))
+
+    def test_int_fill_a_double_cannot_hold_runs_on_the_cpu(self):
+        # full_like and scalar_tensor hold their fill as a double, which cannot
+        # hold 2^53 + 1. Eager rounds a float fill of it the same way, so those
+        # stay on MLX. The output dtype decides, not the input's.
+        class BigFill(nn.Module):
+            def forward(self, x, i):
+                big = 2**53 + 1
+                ints = torch.full_like(x, -big, dtype=i.dtype)
+                floats = torch.full_like(i, big, dtype=x.dtype)
+                big_i = torch.scalar_tensor(big, dtype=i.dtype)
+                return x + floats + torch.scalar_tensor(big), i + ints + big_i
+
+        model, inputs = BigFill(), (torch.zeros(4), torch.arange(4))
+        program = _lower(model, inputs)
+        self.assertEqual(
+            _cpu_ops(program), {"aten.full_like.out", "aten.scalar_tensor.out"}
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.pte"
+            path.write_bytes(program.buffer)
+            counts = get_mlx_node_counts(path)
+        self.assertEqual(counts.get("FullLikeNode", 0), 1)
+        self.assertEqual(counts.get("FullNode", 0), 1)
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
+            self.assertTrue(torch.equal(out, ref))
+
+    def test_bool_fill_of_a_big_int_stays_on_mlx(self):
+        # A bool fill needs only v != 0, which a double keeps, so torch.full
+        # needs no constant. On the CPU, an int of 2^63 or more would not even
+        # fit the program.
+        class BoolFill(nn.Module):
+            def forward(self, mask):
+                ones = torch.full_like(mask, 2**64 - 1)
+                full = torch.full((2,), 2**64 - 1, dtype=mask.dtype)
+                big = torch.scalar_tensor(2**63 + 1, dtype=mask.dtype)
+                return mask & ones & full, big
+
+        model, mask = BoolFill(), torch.tensor([True, False])
+        program = _lower(model, (mask,))
+        self.assertEqual(_cpu_ops(program), set())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.pte"
+            path.write_bytes(program.buffer)
+            counts = get_mlx_node_counts(path)
+        self.assertEqual(counts.get("FullNode", 0), 2)
+        self.assertEqual(counts.get("AddNode", 0), 0)
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for out, ref in zip(method.execute([mask]), model(mask), strict=True):
+            self.assertTrue(torch.equal(out, ref))
+
+    def test_int_fill_that_does_not_fit_int64_raises(self):
+        # Eager raises for these. Casting them to int64 is undefined in C++.
+        class Fill(nn.Module):
+            def __init__(self, v):
+                super().__init__()
+                self.v = v
+
+            def forward(self, i):
+                return i + torch.full((2,), self.v, dtype=i.dtype)
+
+        for v in (float("nan"), float("inf"), -float("inf"), 2.0**63):
+            with self.subTest(v=v):
+                program = _lower(Fill(v), (torch.arange(2),))
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                with self.assertRaises(RuntimeError):
+                    method.execute([torch.arange(2)])
+        # -2^63 is the smallest int64, so it fits.
+        model, i = Fill(-(2.0**63)), torch.arange(2)
+        method = Runtime.get().load_program(_lower(model, (i,)).buffer)
+        self.assertTrue(
+            torch.equal(method.load_method("forward").execute([i])[0], model(i))
+        )
+
+    def test_fills_take_the_default_dtype(self):
+        # Eager makes both float32, which holds them as the same number.
+        class Diff(nn.Module):
+            def forward(self, x):
+                return x + (
+                    torch.scalar_tensor(16777217) - torch.scalar_tensor(16777216)
+                )
+
+        counts, _, err = _run(Diff(), (torch.zeros(4),))
+        self.assertEqual(counts["FullNode"], 2)
+        self.assertEqual(err, 0)
+
+        # A bool fill gives a bool tensor, which xor needs.
+        class Xor(nn.Module):
+            def forward(self, i):
+                return i ^ torch.full((4,), True)
+
+        _, delegates, err = _run(Xor(), (torch.arange(4),))
+        self.assertEqual((delegates, err), (1, 0))
+
+        # Under a bfloat16 default, zeros and ones are bfloat16, so each add
+        # rounds: 1 + 2^-8 + 2^-8 stays 1, where float32 would give 1 + 2^-7.
+        class Ones(nn.Module):
+            def forward(self, x):
+                return x * torch.ones(4) + torch.zeros(4) + 2**-8 + 2**-8
+
+        default = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            _, delegates, err = _run(Ones(), (torch.ones(4),))
+        finally:
+            torch.set_default_dtype(default)
+        self.assertEqual((delegates, err), (1, 0))
+
+        # Under a float64 default they are float64, which MLX cannot hold.
+        class Add(nn.Module):
+            def forward(self, i):
+                return i + torch.scalar_tensor(1.5) + torch.full((4,), 1.5)
+
+        default = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            program = _lower(Add(), (torch.arange(4),))
+        finally:
+            torch.set_default_dtype(default)
+        self.assertEqual(_delegate_count(program), 0)
+
+
+class TestMLXPartitionerLiftedScalars(unittest.TestCase):
+    def test_same_value_in_two_dtypes(self):
+        # If the clamp reused relu's float32 zero, its output would be float32
+        # and could not index the table.
+        class ReluThenClamp(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.table = nn.Embedding(8, 4)
+
+            def forward(self, x, idx):
+                y = x.relu()
+                return self.table((idx - 3).clamp(min=0)) + y
+
+        _, delegates, err = _run(ReluThenClamp(), (torch.randn(4), torch.arange(8)))
+        self.assertEqual(delegates, 1)
+        self.assertEqual(err, 0)
+
+    def test_int_tensor_and_fractional_scalar(self):
+        # Eager computes an int tensor and 0.75 in float32. Python's + - * /
+        # reach MLX as tensor ops after a cast, so these call the Scalar ops.
+        class ScalarOp(nn.Module):
+            def __init__(self, op_fn):
+                super().__init__()
+                self.op_fn = op_fn
+
+            def forward(self, i):
+                return self.op_fn(i, 0.75)
+
+        for op_fn in (
+            torch.ops.aten.add.Scalar,
+            torch.ops.aten.sub.Scalar,
+            torch.ops.aten.mul.Scalar,
+            torch.ops.aten.div.Scalar,
+            torch.remainder,
+            torch.pow,
+        ):
+            with self.subTest(op=op_fn.__name__):
+                _, delegates, err = _run(ScalarOp(op_fn), (torch.arange(8),))
+                self.assertEqual(delegates, 1)
+                # Metal's pow need not round exactly like eager's.
+                self.assertLess(err, 1e-5)
+
+    def test_half_tensor_and_scalar(self):
+        # Eager multiplies and divides float16 and bfloat16 by a float32 scalar
+        # and rounds each result once. In float16, 65536 is inf, and 2 * 65536
+        # overflows to inf before the division. 0.1 is not exact in bfloat16.
+        # Eager rounds 3 * 2049 = 6147 to 6148, but float16 holds 2049 as 2048.
+        class MulDiv(nn.Module):
+            def forward(self, h, b, x):
+                y = torch.ops.aten.mul.Scalar(h, 65536.0)
+                return (
+                    y,
+                    torch.ops.aten.div.Scalar(y, 65536.0),
+                    torch.ops.aten.mul.Scalar(b, 0.1),
+                    torch.ops.aten.mul.Scalar(h, x.shape[0] + 2046),
+                )
+
+        model = MulDiv()
+        inputs = (
+            torch.tensor([0.125, 2.0, 3.0], dtype=torch.float16),
+            torch.tensor([33.5, -1.5], dtype=torch.bfloat16),
+            torch.randn(3),
+        )
+        ep = export(
+            model,
+            inputs,
+            dynamic_shapes={"h": None, "b": None, "x": {0: Dim("n", max=16)}},
+            strict=False,
+        )
+        program = to_edge_transform_and_lower(
+            ep, partitioner=[MLXPartitioner()]
+        ).to_executorch()
+        self.assertEqual(_cpu_ops(program), set())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.pte"
+            path.write_bytes(program.buffer)
+            # The boundary casts the outputs anyway, so count the casts back.
+            self.assertEqual(get_mlx_node_counts(path).get("AsTypeNode", 0), 4)
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for out, ref in zip(method.execute(list(inputs)), model(*inputs), strict=True):
+            self.assertTrue(torch.equal(out, ref))
+
+    def test_float64_default_dtype_keeps_int_compare_on_the_cpu(self):
+        # Eager compares in float64 here, which MLX cannot hold. An int lift
+        # of 0.5 would give True at 0.
+        class Compare(nn.Module):
+            def forward(self, i):
+                return i >= 0.5
+
+        model, inputs = Compare(), (torch.arange(-2, 6),)
+        default = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            program = _lower(model, inputs)
+        finally:
+            torch.set_default_dtype(default)
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
+        self.assertEqual(_delegate_count(program), 0)
+
+    def test_float64_default_dtype_compares_a_whole_scalar_exactly(self):
+        # Eager compares in float64, where 16777217 and 16777216 differ. A
+        # float32 compare on the CPU would hold them as the same number. A
+        # bool tensor compares with 2.0 as a number too, so True == 2.0 is False.
+        class Compare(nn.Module):
+            def forward(self, i):
+                return (
+                    i == 16777217.0,
+                    i > 16777216.0,
+                    i <= -16777217.0,
+                    (i > 0) == 2.0,
+                )
+
+        model = Compare()
+        inputs = (torch.tensor([16777216, 16777217, -16777216, -16777218]),)
+        default = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float64)
+        try:
+            program = _lower(model, inputs)
+            refs = model(*inputs)
+        finally:
+            torch.set_default_dtype(default)
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for out, ref in zip(method.execute(list(inputs)), refs, strict=True):
+            self.assertTrue(torch.equal(out, ref))
+
+        # i ** 2.0 gives float64, so it stays on the CPU, also with the IR
+        # checks off, as in the MLX export scripts.
+        class Pow(nn.Module):
+            def forward(self, i):
+                return i**2.0
+
+        small = (torch.tensor([3, 0, -5]),)
+        torch.set_default_dtype(torch.float64)
+        try:
+            program = to_edge_transform_and_lower(
+                export(Pow(), small, strict=False),
+                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+                partitioner=[MLXPartitioner()],
+            ).to_executorch()
+            ref = Pow()(*small)
+        finally:
+            torch.set_default_dtype(default)
+        self.assertEqual(_delegate_count(program), 0)
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        self.assertTrue(torch.equal(method.execute(list(small))[0], ref))
+
+    def test_bool_tensor_and_size(self):
+        # Eager compares a bool tensor with a size in int64, so True >= 2 is
+        # False.
+        class Compare(nn.Module):
+            def forward(self, x, mask):
+                return mask >= x.shape[0]
+
+        model, mask = Compare(), torch.tensor([True, False, True, False])
+        ep = export(
+            model,
+            (torch.randn(3), mask),
+            dynamic_shapes={"x": {0: Dim("n", max=16)}, "mask": None},
+            strict=False,
+        )
+        program = to_edge_transform_and_lower(
+            ep, partitioner=[MLXPartitioner()]
+        ).to_executorch()
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        for size in (1, 2, 3):
+            x = torch.randn(size)
+            self.assertTrue(torch.equal(method.execute([x, mask])[0], model(x, mask)))
+
+
+class TestMLXPartitionerEmptyArgReduce(unittest.TestCase):
+    def test_empty_input_gives_empty_results(self):
+        # MLX rejects argmax and argmin on an empty array. The max.dim and
+        # min.dim results check MaxNode and MinNode too. Every dynamic dim
+        # here accepts 0 at run time, even though export records a min of 2
+        # for Dim.AUTO and Dim.DYNAMIC. argmin uses keepdim and a negative dim,
+        # which each take their own path in empty_arg_reduce. The reductions of
+        # x.t() reduce dim 0, so a helper that always drops the last dim fails.
+        class ArgMaxMin(nn.Module):
+            def forward(self, x):
+                return (
+                    x.argmax(1),
+                    x.argmin(-1, keepdim=True),
+                    x.t().argmax(0),
+                    x.t().argmin(0, keepdim=True),
+                    *torch.max(x, 1),
+                    *torch.min(x, 1),
+                )
+
+        model = ArgMaxMin()
+        for size, dim in (
+            ((0, 3), None),
+            ((4, 3), Dim("batch", max=16)),
+            ((4, 3), Dim.AUTO(max=16)),
+            ((4, 3), Dim.DYNAMIC(max=16)),
+        ):
+            with self.subTest(size=size, dim=dim):
+                ep = export(
+                    model,
+                    (torch.randn(size),),
+                    dynamic_shapes=None if dim is None else {"x": {0: dim}},
+                    strict=False,
+                )
+                program = to_edge_transform_and_lower(
+                    ep, partitioner=[MLXPartitioner()]
+                ).to_executorch()
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for run_size in sorted({(0, 3), size}):
+                    x = torch.randn(run_size)
+                    # Each result is its own output, so a wrong shape from any op fails.
+                    for out, ref in zip(method.execute([x]), model(x), strict=True):
+                        self.assertTrue(torch.equal(out, ref))
+
+    def test_empty_reduced_dim_raises(self):
+        # Eager raises when the reduced dim is 0, so the delegate must too.
+        # One op per program, so an op cannot pass because another one raised.
+        class Op(nn.Module):
+            def __init__(self, op_fn):
+                super().__init__()
+                self.op_fn = op_fn
+
+            def forward(self, x):
+                return self.op_fn(x)
+
+        for name, op_fn in (
+            ("argmax", lambda x: x.argmax(1)),
+            ("argmin", lambda x: x.argmin(-1, keepdim=True)),
+            ("max.dim", lambda x: torch.max(x, 1)[0]),
+            ("min.dim", lambda x: torch.min(x, -1, keepdim=True)[0]),
+        ):
+            with self.subTest(op=name):
+                model = Op(op_fn)
+                ep = export(
+                    model,
+                    (torch.randn(4, 3),),
+                    dynamic_shapes={"x": {1: Dim("n", max=16)}},
+                    strict=False,
+                )
+                program = to_edge_transform_and_lower(
+                    ep, partitioner=[MLXPartitioner()]
+                ).to_executorch()
+                self.assertEqual(_cpu_ops(program), set())
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                for size in ((4, 1), (4, 3)):
+                    x = torch.randn(size)
+                    self.assertTrue(torch.equal(method.execute([x])[0], model(x)))
+                with self.assertRaisesRegex(RuntimeError, "Cannot .* reduce"):
+                    method.execute([torch.randn(4, 0)])
+
+
+class TestMLXPartitionerCasts(unittest.TestCase):
+    def test_indices_are_cast_to_int64(self):
+        # Small indices give the same results with a narrower cast, so check it.
+        class MaxMin(nn.Module):
+            def forward(self, x):
+                return torch.max(x, 1)[1], torch.min(x, 1)[1]
+
+        program = _lower(MaxMin(), (torch.randn(4, 6),))
+        self.assertEqual(
+            _cast_targets(program), [torch_dtype_to_scalar_type(torch.int64)] * 2
+        )
+
+    def test_half_elu_casts_back_to_the_input_dtype(self):
+        # The output conversion would hide a final cast to float32, so check it.
+        class Elu(nn.Module):
+            def forward(self, x):
+                return torch.nn.functional.elu(x)
+
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                program = _lower(Elu(), (torch.randn(4, 6, dtype=dtype),))
+                self.assertEqual(
+                    _cast_targets(program),
+                    [torch_dtype_to_scalar_type(t) for t in (torch.float32, dtype)],
+                )
+
+
+class TestMLXPartitionerCpuFallback(unittest.TestCase):
+    def test_descending_sort_runs_on_the_cpu(self):
+        class Sort(nn.Module):
+            def forward(self, x):
+                x = x + 1
+                values, indices = torch.sort(x, 1, descending=True)
+                return values + indices + torch.argsort(x, 1, descending=True)
+
+        model, inputs = Sort(), (torch.randn(3, 8),)
+        program = _lower(model, inputs)
+        self.assertEqual(_cpu_ops(program), {"aten.sort.values"})
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
+
+    def test_0d_input_runs_on_the_cpu(self):
+        # MLX rejects any axis on a 0-D array.
+        class ArgAndSort(nn.Module):
+            def forward(self, x):
+                x = x + 1
+                indices = torch.argmax(x, 0) + torch.argmin(x, 0, True)
+                indices = indices + torch.max(x, 0)[1] + torch.min(x, 0)[1]
+                values = torch.max(x, 0)[0] + torch.min(x, 0)[0] + torch.sort(x)[0]
+                return indices + torch.sort(x)[1] + torch.argsort(x) + values
+
+        model, inputs = ArgAndSort(), (torch.tensor(2.0),)
+        program = _lower(model, inputs)
+        self.assertEqual(
+            _cpu_ops(program),
+            {
+                "aten.argmax.out",
+                "aten.argmin.out",
+                "aten.max.dim_max",
+                "aten.min.dim_min",
+                "aten.sort.values",
+            },
+        )
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        self.assertTrue(torch.equal(method.execute(list(inputs))[0], model(*inputs)))
+
+    def test_int_elu_stays_on_the_cpu(self):
+        # Eager rejects an integer ELU. aten.elu with integer parameters still
+        # exports, and reaches the partitioner when the IR check is off.
+        class Elu(nn.Module):
+            def forward(self, x):
+                return torch.ops.aten.elu.default(x + 1, 2, 2, 2)
+
+        config = EdgeCompileConfig(_check_ir_validity=False)
+        program = _lower(Elu(), (torch.arange(-2, 3),), compile_config=config)
+        self.assertEqual(_cpu_ops(program), {"aten.elu.out"})
 
 
 class MoeDispatch(nn.Module):
@@ -305,15 +898,95 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         expected = IndexAdd()(x, torch.tensor([7, 7, 0]), values)
         self.assertTrue(torch.allclose(out, expected))
 
+    def test_index_clamps_out_of_range_indices(self):
+        class Index(nn.Module):
+            def forward(self, x, rows, cols, y):
+                return (
+                    x[rows],
+                    torch.index_select(x, 0, rows),
+                    torch.index_select(x, 1, cols),
+                    x[rows, cols],
+                    torch.nn.functional.embedding(rows, x),
+                    # Indexed axes 1 and 2 catch a clamp to the wrong axis.
+                    y[:, rows, cols],
+                )
+
+        x, y = torch.arange(32.0).reshape(8, 4), torch.arange(64.0).reshape(2, 8, 4)
+        program = _lower(Index(), (x, torch.arange(4), torch.arange(4), y))
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        # Eager raises on 8, 2**32, -9, 9 and -(2**32) - 1, and index_select and
+        # embedding also on -1. The delegate counts -1 from the end and clamps
+        # the others to the nearest end instead of reading outside x. An index
+        # cut to 32 bits would pick the wrong end for 2**32 and -(2**32) - 1.
+        rows = torch.tensor([8, 2**32, -9, -1])
+        cols = torch.tensor([9, -(2**32) - 1, 2, -1])
+        out = method.execute([x, rows, cols, y])
+        expected = Index()(x, torch.tensor([7, 7, 0, 7]), torch.tensor([3, 0, 2, 3]), y)
+        self.assertEqual(len(out), len(expected))
+        for got, want in zip(out, expected):
+            self.assertTrue(torch.equal(got, want))
+
+    def test_scatter_add_clamps_out_of_range_indices(self):
+        class ScatterAdd(nn.Module):
+            def forward(self, x, rows, cols, src):
+                return (
+                    x.scatter_add(0, rows, src[:4]),
+                    x.scatter_add(-1, cols, src[:, :2]),
+                )
+
+        x, src = torch.zeros(8, 4), torch.ones(8, 4)
+        rows = torch.zeros(4, 4, dtype=torch.long)
+        cols = torch.zeros(8, 2, dtype=torch.long)
+        program = _lower(ScatterAdd(), (x, rows, cols, src))
+        self.assertEqual(_cpu_ops(program), set())
+        method = Runtime.get().load_program(program.buffer).load_method("forward")
+        # Eager raises on 8, 2**32, -9, 5, -(2**32) - 1 and -1. The delegate
+        # counts -1 from the end and clamps the others to the nearest end
+        # instead of writing outside x.
+        rows = torch.tensor([[8], [2**32], [-9], [-1]]).repeat(1, 4)
+        cols = torch.tensor([[5, -1], [-(2**32) - 1, 1]]).repeat(4, 1)
+        out = method.execute([x, rows, cols, src])
+        expected = ScatterAdd()(
+            x,
+            torch.tensor([[7], [7], [0], [7]]).repeat(1, 4),
+            torch.tensor([[3, 3], [0, 1]]).repeat(4, 1),
+            src,
+        )
+        self.assertEqual(len(out), len(expected))
+        for got, want in zip(out, expected):
+            self.assertTrue(torch.equal(got, want))
+
     def test_empty_axis(self):
-        # The delegate cannot return an empty tensor yet, so both models sum.
         class IndexPut(nn.Module):
             def forward(self, x, index, values):
-                return torch.ops.aten.index_put.default(x, [index], values).sum(0)
+                return torch.ops.aten.index_put.default(x, [index], values)
 
         class Gather(nn.Module):
             def forward(self, x, index):
-                return torch.gather(x, 1, index).sum(1)
+                return torch.gather(x, 1, index)
+
+        class ScatterAdd(nn.Module):
+            def forward(self, x, index, src):
+                return x.scatter_add(0, index, src)
+
+        class Take(nn.Module):
+            def __init__(self, take):
+                super().__init__()
+                self.take = take
+
+            def forward(self, x, index):
+                return self.take(x, index)
+
+        takes = (
+            lambda x, index: torch.index_select(x, 0, index),
+            lambda x, index: x[index],
+            lambda x, index: torch.nn.functional.embedding(index, x),
+        )
+
+        class Index(nn.Module):
+            def forward(self, x, rows, cols):
+                return x[rows, cols]
 
         def run(model, *inputs):
             program = _lower(model, inputs)
@@ -324,16 +997,40 @@ class TestMLXPartitionerIndexPutAndGather(unittest.TestCase):
         # Writing or reading nothing on an empty axis works, as in eager.
         empty, no_index = torch.zeros(0, 4), torch.zeros(0, dtype=torch.long)
         out = run(IndexPut(), empty, no_index, empty)
-        self.assertTrue(torch.equal(out, torch.zeros(4)))
+        self.assertTrue(torch.equal(out, empty))
         out = run(Gather(), torch.zeros(3, 0), torch.zeros(3, 0, dtype=torch.long))
-        self.assertTrue(torch.equal(out, torch.zeros(3)))
+        self.assertTrue(torch.equal(out, torch.zeros(3, 0)))
+        out = run(Index(), empty, no_index, no_index.clone())
+        self.assertTrue(torch.equal(out, torch.zeros(0)))
+        out = run(Index(), empty, torch.tensor([0]), no_index)
+        self.assertTrue(torch.equal(out, torch.zeros(0)))
+        for take in takes:
+            out = run(Take(take), empty, no_index)
+            self.assertTrue(torch.equal(out, empty))
+            # An empty dim that is not indexed gives an empty result, as in eager.
+            out = run(Take(take), torch.zeros(2, 0), torch.tensor([1]))
+            self.assertTrue(torch.equal(out, torch.zeros(1, 0)))
         # Eager raises on a non-empty write, but there is nowhere to write,
         # so the delegate returns the input.
         out = run(IndexPut(), empty, torch.tensor([0]), torch.ones(1, 4))
-        self.assertTrue(torch.equal(out, torch.zeros(4)))
+        self.assertTrue(torch.equal(out, empty))
+        # MLX itself returns an empty x unchanged, before the clamp matters.
+        index = torch.zeros(1, 4, dtype=torch.long)
+        out = run(ScatterAdd(), empty, index, torch.ones(1, 4))
+        self.assertTrue(torch.equal(out, empty))
         # Eager raises; with no element to clamp to, the delegate must too.
         with self.assertRaisesRegex(RuntimeError, "empty axis"):
             run(Gather(), torch.zeros(3, 0), torch.zeros(3, 2, dtype=torch.long))
+        # MLX raises these. The clamp relies on that, as it gives -1 on an empty axis.
+        for take in takes:
+            with self.assertRaisesRegex(RuntimeError, "non-empty take"):
+                run(Take(take), empty, torch.tensor([0]))
+        with self.assertRaisesRegex(RuntimeError, "input is empty"):
+            run(Index(), empty, torch.tensor([0]), torch.tensor([0]))
+        # Eager returns an empty result, but the delegate refuses a slice of
+        # size 0 on a dim that is not indexed.
+        with self.assertRaisesRegex(RuntimeError, "gather: invalid dimension 0"):
+            run(Index(), torch.zeros(2, 3, 0), torch.tensor([0]), torch.tensor([0]))
 
     def test_unsupported_forms_run_on_the_cpu(self):
         class IndexPut(nn.Module):
@@ -621,8 +1318,10 @@ class TestMLXPartitionerSharedConstants(unittest.TestCase):
 
             def forward(self, x):
                 y = self.linear(x) + self.linear(x * 2)
-                # elu is not lowered, so the last use lands in a second delegate.
-                return self.linear(torch.nn.functional.elu(y))
+                # The MLX delegate has no float64, so the round trip runs on the
+                # CPU and the last use lands in a second delegate. These tests
+                # run no pass that folds the round trip away.
+                return self.linear(y.double().float())
 
         _, delegates, err = _run(SharedLinear().eval(), (torch.randn(2, 4),))
         self.assertGreater(delegates, 1)
@@ -664,8 +1363,10 @@ class TestMLXPartitionerSharedConstants(unittest.TestCase):
                 self.linear = nn.Linear(4, 4)
 
             def forward(self, x):
-                # elu is not lowered, so the second use lands in another delegate.
-                return self.linear(torch.nn.functional.elu(self.linear(x)))
+                # The MLX delegate has no float64, so the round trip runs on the
+                # CPU and the second use lands in another delegate. These tests
+                # run no pass that folds the round trip away.
+                return self.linear(self.linear(x).double().float())
 
         model = SharedLinear().eval()
         weight = model.linear.weight.detach().clone()

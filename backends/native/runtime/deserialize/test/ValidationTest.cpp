@@ -8,7 +8,9 @@
 
 #include <executorch/backends/native/runtime/Validation.h>
 
+#include <bit>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -239,6 +241,42 @@ TEST(ValidationTest, ValidateMethodConstants_MissingBinding_Throws) {
   method.data_bindings[0].key = "missing";
 
   EXPECT_THROW(validate_method_constants(method, package), std::runtime_error);
+}
+
+std::string validation_error(const Method& method, const Package& package) {
+  try {
+    validate_method_constants(method, package);
+  } catch (const std::runtime_error& error) {
+    return error.what();
+  }
+  return "";
+}
+
+// A binding of an import keeps its data; until the import is bound to a base,
+// compiling it names the base it needs, while a key the package neither
+// stores nor imports stays a missing constant.
+TEST(ValidationTest, ValidateMethodConstants_UnboundImport_NamesItsBase) {
+  const auto base = std::make_shared<const Package>(make_package());
+  const Method method = make_method();
+  EXPECT_EQ(
+      validation_error(
+          method,
+          make_package(
+              R"({"other":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}})")),
+      "native package: missing constant 'weight'");
+
+  const std::string metadata = R"({"import.weight":"token_embd.weight"})";
+  Package package = Package::load(OwnedBytes::from_vector(testing::make_zip({
+      {kProgramEntry, {'N', 'P', 'T', 'G'}},
+      {kMetadataEntry, std::vector<uint8_t>(metadata.begin(), metadata.end())},
+  })));
+  EXPECT_EQ(
+      validation_error(method, package),
+      "native package: constant 'weight' imported from base "
+      "'token_embd.weight', no base supplied");
+
+  package.bind_import("weight", base, "weight");
+  EXPECT_EQ(validation_error(method, package), "");
 }
 
 TEST(ValidationTest, ValidateMethodConstants_DtypeMismatch_Throws) {
@@ -553,6 +591,20 @@ TEST(ValidationTest, ValidateMethodConstants_AffineGroupRejects) {
     SCOPED_TRACE(name);
     EXPECT_THROW(
         validate_method_constants(method, package), std::runtime_error);
+  }
+}
+
+TEST(PackageTest, LittleEndianHostCheckRefusesBigEndianHosts) {
+  EXPECT_NO_THROW(check_little_endian_host());
+  EXPECT_NO_THROW(check_little_endian_host(std::endian::little));
+  try {
+    check_little_endian_host(std::endian::big);
+    FAIL() << "a big-endian host was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_STREQ(
+        error.what(),
+        "package: PTN data is little-endian; big-endian hosts are not "
+        "supported yet");
   }
 }
 

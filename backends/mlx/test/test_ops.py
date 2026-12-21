@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -365,10 +366,12 @@ class ClampTest(OpTestCase):
         shape: Tuple[int, ...] = (2, 3, 4),
         min_val: Optional[float] = None,
         max_val: Optional[float] = None,
+        dtype: torch.dtype = torch.float32,
     ):
         self.shape = shape
         self.min_val = min_val
         self.max_val = max_val
+        self.dtype = dtype
 
         # Build descriptive name
         parts = ["clamp"]
@@ -380,6 +383,8 @@ class ClampTest(OpTestCase):
             parts.append("none")
         shape_str = "x".join(str(s) for s in shape)
         parts.append(shape_str)
+        if dtype != torch.float32:
+            parts.append(str(dtype).replace("torch.", ""))
         self.name = "_".join(parts)
 
     @classmethod
@@ -395,14 +400,18 @@ class ClampTest(OpTestCase):
             cls(shape=(10,), min_val=-1.0, max_val=1.0),
             cls(shape=(4, 8), min_val=0.0, max_val=None),  # ReLU-like
             cls(shape=(2, 8, 16), min_val=-0.25, max_val=0.75),
+            # Eager clamps an int tensor with fractional bounds in float32.
+            cls(shape=(4, 8), min_val=-0.5, max_val=1.5, dtype=torch.int64),
         ]
 
     def create_model(self) -> nn.Module:
         return ClampModel(self.min_val, self.max_val)
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        if not self.dtype.is_floating_point:
+            return (torch.randint(-3, 4, self.shape, dtype=self.dtype),)
         # Create inputs with values that span beyond typical clamp range
-        x = torch.randn(self.shape) * 2  # values roughly in [-4, 4]
+        x = torch.randn(self.shape, dtype=self.dtype) * 2  # values roughly in [-4, 4]
         return (x,)
 
 
@@ -488,12 +497,20 @@ class LeakyReLUTest(OpTestCase):
         self,
         shape: Tuple[int, ...] = (2, 3, 4),
         negative_slope: Optional[float] = 0.01,
+        dtype: torch.dtype = torch.float32,
     ):
         self.shape = shape
         self.negative_slope = negative_slope
+        self.dtype = dtype
         shape_str = "x".join(str(s) for s in shape)
         slope_str = "default" if negative_slope is None else f"slope{negative_slope}"
         self.name = f"leaky_relu_{slope_str}_{shape_str}"
+        if dtype != torch.float32:
+            # Exact: like eager, this multiplies by a float32 slope and rounds once.
+            self.name += "_" + str(dtype).replace("torch.", "")
+            self.rtol = self.atol = 0.0
+            # The boundary casts the output anyway, so pin the cast back.
+            self.expected_node_counts = {"AsTypeNode": 1}
 
     @classmethod
     def get_test_configs(cls) -> List["LeakyReLUTest"]:
@@ -504,6 +521,9 @@ class LeakyReLUTest(OpTestCase):
             cls(shape=(10,), negative_slope=0.2),
             cls(shape=(10,), negative_slope=1.5),
             cls(shape=(2, 8, 16), negative_slope=0.01),
+            # 1e5 overflows float16, and 0.1 is not exact in bfloat16.
+            cls(shape=(10,), negative_slope=100000.0, dtype=torch.float16),
+            cls(shape=(10,), negative_slope=0.1, dtype=torch.bfloat16),
         ]
 
     def create_model(self) -> nn.Module:
@@ -513,8 +533,139 @@ class LeakyReLUTest(OpTestCase):
         numel = 1
         for size in self.shape:
             numel *= size
-        x = torch.linspace(-4.0, 4.0, steps=numel).reshape(self.shape)
+        x = torch.linspace(-4.0, 4.0, steps=numel).reshape(self.shape).to(self.dtype)
         return (x,)
+
+
+class EluModel(nn.Module):
+    def __init__(self, form: str, alpha: float, scale: float, input_scale: float):
+        super().__init__()
+        self.form = form
+        self.alpha = alpha
+        self.scale = scale
+        self.input_scale = input_scale
+
+    def forward(self, x: torch.Tensor):
+        # nn.ELU and F.elu reach the handler as aten.elu with 2 arguments and
+        # nn.SELU, once decomposed, with 3, so the handler fills in the rest.
+        if self.form == "elu":
+            return nn.ELU(self.alpha)(x)
+        if self.form == "selu":
+            return nn.SELU()(x)
+        if self.form == "default":
+            return torch.ops.aten.elu.default(x)
+        y = torch.ops.aten.elu.default(x, self.alpha, self.scale, self.input_scale)
+        if self.form == "signs":
+            # allclose treats -0.0 and 0.0 as equal, but not -inf and inf.
+            return y, y.reciprocal()
+        return y
+
+
+@register_test
+class EluTest(OpTestCase):
+    name = "elu"
+
+    def __init__(
+        self,
+        form="aten",
+        alpha=1.0,
+        scale=1.0,
+        input_scale=1.0,
+        dtype=torch.float32,
+        multiplies=0,
+    ):
+        self.form = form
+        self.alpha = alpha
+        self.scale = scale
+        self.input_scale = input_scale
+        self.dtype = dtype
+        dtype_str = str(dtype).replace("torch.", "")
+        if form == "selu":
+            # SELU uses its own fixed alpha and scale, not the ones passed here.
+            self.name = f"elu_selu_{dtype_str}"
+        else:
+            self.name = f"elu_{form}_a{alpha}_s{scale}_i{input_scale}_{dtype_str}"
+        # Each multiply by 1 is skipped.
+        self.expected_node_counts = {"MultiplyNode": multiplies}
+        if dtype in (torch.float16, torch.bfloat16):
+            self.expected_node_counts["AsTypeNode"] = 2
+        if dtype == torch.bfloat16:
+            # Exact: like eager, this computes in float32 and rounds once.
+            self.rtol = self.atol = 0.0
+        elif dtype == torch.float16:
+            self.rtol = self.atol = 1e-3
+
+    @classmethod
+    def get_test_configs(cls) -> List["EluTest"]:
+        return [
+            cls(),
+            cls(alpha=0.5, multiplies=1),
+            cls(scale=2.0, multiplies=2),
+            cls(alpha=2.0, scale=0.5, multiplies=1),
+            cls(alpha=1.5, scale=1.0507, input_scale=0.8, multiplies=3),
+            cls(input_scale=float("inf"), multiplies=1),
+            cls(alpha=float("inf"), multiplies=1),
+            cls(dtype=torch.bfloat16),
+            # bfloat16 cannot hold scale or input_scale, so this checks that
+            # they are rounded to float32.
+            cls(
+                alpha=1.5,
+                scale=1.0507,
+                input_scale=0.8,
+                dtype=torch.bfloat16,
+                multiplies=3,
+            ),
+            # Eager computes float16 in float32. Here alpha, an intermediate
+            # exp and some results overflow float16.
+            cls(alpha=100000.0, dtype=torch.float16, multiplies=1),
+            cls(alpha=0.001, input_scale=-12.0, dtype=torch.float16, multiplies=2),
+            # At -0.0 and 0.0, the negative branch would give the opposite sign here.
+            cls(form="signs", alpha=0.001, input_scale=-12.0, multiplies=2),
+            # Eager rounds scale to float32 1.0 before multiplying by alpha.
+            cls(alpha=torch.finfo(torch.float32).max, scale=1.00000003, multiplies=1),
+            cls(form="default"),
+            cls(form="elu"),
+            cls(form="elu", alpha=0.3, multiplies=1),
+            cls(form="selu", multiplies=2),
+            cls(form="selu", dtype=torch.bfloat16, multiplies=2),
+        ]
+
+    def create_model(self) -> nn.Module:
+        return EluModel(self.form, self.alpha, self.scale, self.input_scale)
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.linspace(-6.0, 6.0, steps=96)
+        # Eager gives 0 at 0 even when input_scale is inf, so test zeros.
+        x[47:49] = torch.tensor([-0.0, 0.0])
+        if self.dtype == torch.bfloat16:
+            # expm1 keeps this and exp(x) - 1 gives 0, so the exact check sees it.
+            x[46] = -1e-8
+        return (x.reshape(2, 3, 16).to(self.dtype),)
+
+
+@register_test
+class SiluRoundingTest(OpTestCase):
+    name = "silu_rounding"
+    expected_node_counts = {"SiluNode": 1}
+    rtol = 0.0
+    atol = 0.0
+
+    def __init__(self, dtype: torch.dtype):
+        self.dtype = dtype
+        self.name = f"silu_{str(dtype).removeprefix('torch.')}_rounding"
+
+    @classmethod
+    def get_test_configs(cls) -> List["SiluRoundingTest"]:
+        return [cls(torch.float16), cls(torch.bfloat16)]
+
+    def create_model(self) -> nn.Module:
+        return nn.SiLU()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        # At -20 (FP16) and -88 (BF16), SiLU survives a sigmoid underflow.
+        return (
+            torch.tensor([-88.0, -20.0, -6.0, -4.0, -2.0, 0.5, 6.0], dtype=self.dtype),
+        )
 
 
 class GELUModel(nn.Module):
@@ -1309,6 +1460,73 @@ class EmbeddingTest(OpTestCase):
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
         x = torch.randint(0, self.num_embeddings, (self.batch_size, self.seq_len))
         return (x,)
+
+
+@register_test
+class DynamicPoolTest(OpTestCase):
+    name = "dynamic_pool"
+    rtol = 1e-5
+    atol = 1e-5
+
+    def __init__(self, tag, pool, spatial, *, fast_path, spatial_mode="even"):
+        self.name = f"dynamic_pool_{tag}"
+        self.pool = pool
+        self.spatial = spatial
+        self.spatial_mode = spatial_mode
+        self.expected_node_counts = {
+            "ReshapeNode": int(fast_path),
+            "AsStridedNode": int(not fast_path),
+            "SymSizeNode": len(self.get_dynamic_shapes()["input"]),
+        }
+
+    @classmethod
+    def get_test_configs(cls) -> List["DynamicPoolTest"]:
+        return [
+            cls("max2d_even", nn.MaxPool2d(2), (8, 10), fast_path=True),
+            cls(
+                "max2d_unconstrained",
+                nn.MaxPool2d(2),
+                (8, 10),
+                fast_path=False,
+                spatial_mode="any",
+            ),
+            cls("max2d_overlap", nn.MaxPool2d(3, 2, 1), (8, 10), fast_path=False),
+            cls("avg2d_padded", nn.AvgPool2d(2, 2, 1), (8, 10), fast_path=True),
+            # torch.export specializes the length of MaxPool1d.
+            cls(
+                "max1d_batch",
+                nn.MaxPool1d(2),
+                (8,),
+                fast_path=True,
+                spatial_mode="static",
+            ),
+            cls("avg1d", nn.AvgPool1d(3, 2, 1), (8,), fast_path=False),
+            cls("avg3d", nn.AvgPool3d(2), (8, 10, 12), fast_path=True),
+            cls("max3d", nn.MaxPool3d(3, 2, 1), (8, 10, 12), fast_path=False),
+        ]
+
+    def create_model(self) -> nn.Module:
+        return self.pool
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        return (torch.randn(2, 3, *self.spatial),)
+
+    def create_test_inputs(self) -> Tuple[torch.Tensor, ...]:
+        step = {"static": 0, "even": 2, "any": 3}[self.spatial_mode]
+        return (torch.randn(3, 3, *(size + step for size in self.spatial)),)
+
+    def get_dynamic_shapes(self) -> Dict:
+        dims = {0: Dim("batch", min=1, max=4)}
+        if self.spatial_mode == "static":
+            return {"input": dims}
+        for axis in range(2, 2 + len(self.spatial)):
+            name = f"size_{axis}"
+            dims[axis] = (
+                2 * Dim(name, min=3, max=8)
+                if self.spatial_mode == "even"
+                else Dim(name, min=6, max=16)
+            )
+        return {"input": dims}
 
 
 class MaxPool1dModel(nn.Module):
@@ -5661,6 +5879,8 @@ class BitwiseAndScalarTest(OpTestCase):
     def get_test_configs(cls) -> List["BitwiseAndScalarTest"]:
         return [
             cls(shape=(16,), dtype=torch.bool, scalar=True),
+            # Eager computes bool & 2 in int64, so True & 2 is 0.
+            cls(shape=(4, 4), dtype=torch.bool, scalar=2),
             cls(shape=(4, 4), dtype=torch.int32, scalar=7),
             cls(shape=(2, 3, 4), dtype=torch.int64, scalar=13),
         ]
@@ -5706,6 +5926,8 @@ class BitwiseOrScalarTest(OpTestCase):
     def get_test_configs(cls) -> List["BitwiseOrScalarTest"]:
         return [
             cls(shape=(16,), dtype=torch.bool, scalar=True),
+            # Eager computes bool | 2 in int64, so True | 2 is 3.
+            cls(shape=(4, 4), dtype=torch.bool, scalar=2),
             cls(shape=(4, 4), dtype=torch.int32, scalar=7),
             cls(shape=(2, 3, 4), dtype=torch.int64, scalar=13),
         ]
@@ -5751,6 +5973,8 @@ class BitwiseXorScalarTest(OpTestCase):
     def get_test_configs(cls) -> List["BitwiseXorScalarTest"]:
         return [
             cls(shape=(16,), dtype=torch.bool, scalar=True),
+            # Eager computes bool ^ 2 in int64, so True ^ 2 is 3.
+            cls(shape=(4, 4), dtype=torch.bool, scalar=2),
             cls(shape=(4, 4), dtype=torch.int32, scalar=7),
             cls(shape=(2, 3, 4), dtype=torch.int64, scalar=13),
         ]
@@ -5812,6 +6036,7 @@ class CompareScalarModel(nn.Module):
 def _make_compare_scalar_test(
     op_name: str,
     op_fn: Callable,
+    int_scalar: float,
 ) -> type:
     """Generate a registered OpTestCase subclass for a comparison Scalar op."""
 
@@ -5837,9 +6062,14 @@ def _make_compare_scalar_test(
                 cls(shape=(16,), scalar=0.0, dtype=torch.float32),
                 cls(shape=(4, 4), scalar=0.5, dtype=torch.float32),
                 cls(shape=(2, 3, 4), scalar=-1.0, dtype=torch.float32),
+                # Eager compares an int tensor with a fractional scalar in float32.
+                cls(shape=(16,), scalar=int_scalar, dtype=torch.int64),
             ]
 
         def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+            if not self.dtype.is_floating_point:
+                # Holds 0, the only int where truncating the scalar changes the result.
+                return (torch.arange(-8, 8, dtype=self.dtype).reshape(self.shape),)
             return (torch.randn(self.shape, dtype=self.dtype),)
 
         def create_model(self) -> nn.Module:
@@ -5850,13 +6080,15 @@ def _make_compare_scalar_test(
     return _Test
 
 
+# Lifted as an int, int_scalar would be 0, which changes each result at 0:
+# 0 < 0.5 is True, 0 < 0 is not. For <= and >, only a negative scalar does.
 _COMPARE_SCALAR_TESTS = [
-    {"op_name": "less_scalar", "op_fn": torch.lt},
-    {"op_name": "less_equal_scalar", "op_fn": torch.le},
-    {"op_name": "greater_scalar", "op_fn": torch.gt},
-    {"op_name": "greater_equal_scalar", "op_fn": torch.ge},
-    {"op_name": "equal_scalar", "op_fn": torch.eq},
-    {"op_name": "not_equal_scalar", "op_fn": torch.ne},
+    {"op_name": "less_scalar", "op_fn": torch.lt, "int_scalar": 0.5},
+    {"op_name": "less_equal_scalar", "op_fn": torch.le, "int_scalar": -0.5},
+    {"op_name": "greater_scalar", "op_fn": torch.gt, "int_scalar": -0.5},
+    {"op_name": "greater_equal_scalar", "op_fn": torch.ge, "int_scalar": 0.5},
+    {"op_name": "equal_scalar", "op_fn": torch.eq, "int_scalar": 0.5},
+    {"op_name": "not_equal_scalar", "op_fn": torch.ne, "int_scalar": -0.5},
 ]
 
 for _entry in _COMPARE_SCALAR_TESTS:
@@ -5977,6 +6209,12 @@ _REDUCTION_CONFIGS_5 = [
     {"shape": (2, 3, 4), "dim": 1, "keepdim": False, "dtype": torch.float32},
 ]
 
+_MEAN_CONFIGS = _REDUCTION_CONFIGS_6 + [
+    {"shape": (8, 4, 1, 32), "dim": -2, "keepdim": False, "dtype": torch.bfloat16},
+    {"shape": (8, 4, 1, 32), "dim": 2, "keepdim": True, "dtype": torch.float16},
+    {"shape": (8, 4, 4, 32), "dim": 2, "keepdim": False, "dtype": torch.bfloat16},
+]
+
 _PROD_CONFIGS = [
     {"shape": (8,), "dim": 0, "keepdim": False, "dtype": torch.float32},
     {"shape": (4, 4), "dim": -1, "keepdim": False, "dtype": torch.float32},
@@ -5996,7 +6234,7 @@ _LOGSUMEXP_CONFIGS = [
 # fmt: off
 _REDUCTION_OP_TESTS = [
     {"op_name": "sum",       "op_fn": torch.sum,       "configs": _REDUCTION_CONFIGS_6},
-    {"op_name": "mean",      "op_fn": torch.mean,      "configs": _REDUCTION_CONFIGS_6},
+    {"op_name": "mean",      "op_fn": torch.mean,      "configs": _MEAN_CONFIGS},
     {"op_name": "amax",      "op_fn": torch.amax,      "configs": _REDUCTION_CONFIGS_6},
     {"op_name": "amin",      "op_fn": torch.amin,      "configs": _REDUCTION_CONFIGS_6},
     {"op_name": "argmax",    "op_fn": torch.argmax,    "configs": _REDUCTION_CONFIGS_6},
@@ -6012,6 +6250,49 @@ for _entry in _REDUCTION_OP_TESTS:
     _cls = _make_reduction_op_test(**_entry)
     register_test(_cls)
     globals()[_cls.__name__] = _cls
+
+
+class ArgDifferenceModel(nn.Module):
+    def __init__(self, dim: Optional[int], keepdim: bool):
+        super().__init__()
+        self.dim = dim
+        self.keepdim = keepdim
+        self.flip_dims = (0, 1) if dim is None else (dim,)
+
+    def forward(self, x: torch.Tensor):
+        # Comparing x with its flip makes every difference negative somewhere,
+        # which unsigned indices would wrap.
+        flipped = x.flip(self.flip_dims)
+        d, k = self.dim, self.keepdim
+        return (
+            torch.argmax(x, d, k) - torch.argmax(flipped, d, k),
+            torch.argmin(flipped, d, k) - torch.argmin(x, d, k),
+        )
+
+
+@register_test
+class ArgDifferenceTest(OpTestCase):
+    name = "arg_difference"
+    expected_node_counts = {"AsTypeNode": 4, "SubtractNode": 2}
+
+    def __init__(self, dim: Optional[int] = 1, keepdim: bool = False):
+        self.dim = dim
+        self.keepdim = keepdim
+        self.name = f"arg_difference_{'all' if dim is None else f'dim{dim}'}"
+        if keepdim:
+            self.name += "_keepdim"
+
+    @classmethod
+    def get_test_configs(cls) -> List["ArgDifferenceTest"]:
+        return [cls(1), cls(None), cls(None, keepdim=True)]
+
+    def create_model(self) -> nn.Module:
+        return ArgDifferenceModel(self.dim, self.keepdim)
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.arange(24.0, 0.0, -1.0).reshape(4, 6)
+        x[1::2] = x[1::2].flip(1)
+        return (x,)
 
 
 # --- Global max (aten.max.default) - no dim argument ---
@@ -6073,6 +6354,134 @@ class MinGlobalTest(OpTestCase):
 
     def create_inputs(self):
         return (torch.randn(self.shape, dtype=self.dtype),)
+
+
+class MaxMinDimModel(nn.Module):
+    def __init__(self, op_fn, dim: int, keepdim: bool, outputs: str):
+        super().__init__()
+        self.op_fn = op_fn
+        self.dim = dim
+        self.keepdim = keepdim
+        self.outputs = outputs
+
+    def forward(self, x: torch.Tensor):
+        values, indices = self.op_fn(x, self.dim, self.keepdim)
+        if self.outputs == "values":
+            return values
+        if self.outputs == "indices":
+            return indices
+        if self.outputs == "index_math":
+            # Some differences are negative, which unsigned indices would wrap.
+            return indices - self.op_fn(-x, self.dim, self.keepdim)[1]
+        if self.outputs == "nan":
+            # NaN never compares equal, so check where the NaN values are instead.
+            return values.isnan(), indices
+        return values, indices
+
+
+@register_test
+class MaxMinDimTest(OpTestCase):
+    name = "max_min_dim"
+
+    def __init__(
+        self,
+        op="max",
+        shape=(4, 6),
+        dim=-1,
+        keepdim=False,
+        outputs="both",
+        dtype=torch.float32,
+        data="permutation",
+    ):
+        self.op = op
+        self.shape = shape
+        self.dim = dim
+        self.keepdim = keepdim
+        self.outputs = outputs
+        self.dtype = dtype
+        self.data = data
+        shape_str = "x".join(str(s) for s in shape)
+        dtype_str = str(dtype).replace("torch.", "")
+        self.name = (
+            f"{op}_dim{dim}_keep{int(keepdim)}_{shape_str}_{outputs}_{dtype_str}_{data}"
+        )
+        # Only the outputs the graph uses are computed.
+        reduce, arg = (
+            ("MaxNode", "ArgmaxNode") if op == "max" else ("MinNode", "ArgminNode")
+        )
+        # Each indices result is cast to int64. The runtime converts delegate
+        # outputs to the expected dtype anyway, so only index math or this count
+        # catches a missing cast.
+        self.expected_node_counts = {
+            "AsTypeNode": {"values": 0, "index_math": 2}.get(outputs, 1)
+        }
+        if outputs == "values":
+            self.expected_node_counts.update({reduce: 1, arg: 0})
+        elif outputs == "indices":
+            self.expected_node_counts.update({reduce: 0, arg: 1})
+        elif outputs == "index_math":
+            # A CPU subtraction would still give one MLX segment.
+            self.expected_node_counts["SubtractNode"] = 1
+        elif outputs == "nan":
+            # The delegated isnan alone would pass the one-segment check.
+            self.expected_node_counts.update({reduce: 1, arg: 1})
+
+    @classmethod
+    def get_test_configs(cls) -> List["MaxMinDimTest"]:
+        return [
+            cls(op, shape, dim, keepdim, outputs, dtype, data)
+            for op in ("max", "min")
+            for shape, dim, keepdim, outputs, dtype, data in (
+                ((4, 6), -1, False, "both", torch.float32, "permutation"),
+                ((4, 6), 0, True, "both", torch.float32, "permutation"),
+                ((2, 3, 5), 1, False, "values", torch.float32, "permutation"),
+                ((2, 3, 5), 1, False, "indices", torch.float32, "permutation"),
+                ((4, 6), 1, False, "index_math", torch.float32, "permutation"),
+                ((6,), 0, False, "both", torch.float32, "permutation"),
+                ((4, 6), -1, False, "both", torch.bfloat16, "permutation"),
+                ((3, 5), 1, False, "both", torch.float32, "ties"),
+                ((3, 5), 0, False, "both", torch.float32, "ties"),
+                ((3, 5), 1, False, "both", torch.bfloat16, "ties"),
+                ((3, 5), 1, False, "both", torch.int64, "ties"),
+                ((3, 5), 0, False, "both", torch.bool, "ties"),
+                ((3, 5), 1, False, "nan", torch.float32, "nan"),
+                ((3, 5), 1, False, "nan", torch.bfloat16, "nan"),
+            )
+        ]
+
+    def create_model(self) -> nn.Module:
+        op_fn = torch.max if self.op == "max" else torch.min
+        return MaxMinDimModel(op_fn, self.dim, self.keepdim, self.outputs)
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        nan = float("nan")
+        if self.data == "ties":
+            # Repeated maxima and minima in rows and columns: PyTorch returns
+            # the index of the first one.
+            x = torch.tensor(
+                [
+                    [1.0, 3.0, 3.0, 0.0, 0.0],
+                    [2.0, 3.0, 3.0, 2.0, 2.0],
+                    [-1.0, 5.0, -1.0, 5.0, 4.0],
+                ]
+            )
+        elif self.data == "nan":
+            # PyTorch returns NaN as both the max and the min, at the first NaN.
+            x = torch.tensor(
+                [
+                    [1.0, nan, 3.0, nan, 0.0],
+                    [nan, 2.0, 2.0, 2.0, 2.0],
+                    [-1.0, 5.0, 4.0, 3.0, nan],
+                ]
+            )
+        else:
+            # A permutation has no ties, so the index of the max and min is unique.
+            # bf16 holds every integer up to 256 exactly.
+            numel = 1
+            for size in self.shape:
+                numel *= size
+            x = torch.randperm(numel).reshape(self.shape)
+        return (x.to(self.dtype),)
 
 
 class TriangularModel(nn.Module):
@@ -6289,7 +6698,9 @@ class FullLikeTest(OpTestCase):
 
 
 class FullModel(nn.Module):
-    def __init__(self, shape: Tuple[int, ...], fill_value: float, dtype: torch.dtype):
+    def __init__(
+        self, shape: Tuple[int, ...], fill_value: float, dtype: Optional[torch.dtype]
+    ):
         super().__init__()
         self.shape = shape
         self.fill_value = fill_value
@@ -6331,7 +6742,7 @@ class FullTest(OpTestCase):
         self,
         shape: Tuple[int, ...] = (2, 3, 4),
         fill_value: float = 1.5,
-        dtype: torch.dtype = torch.float32,
+        dtype: Optional[torch.dtype] = torch.float32,
     ):
         self.shape = shape
         self.fill_value = fill_value
@@ -6339,6 +6750,8 @@ class FullTest(OpTestCase):
         shape_str = "x".join(str(s) for s in shape)
         dtype_str = str(dtype).replace("torch.", "")
         self.name = f"full_{shape_str}_{fill_value}_{dtype_str}"
+        if dtype is None or not dtype.is_floating_point:
+            self.rtol = self.atol = 0.0
 
     @classmethod
     def get_test_configs(cls) -> List["FullTest"]:
@@ -6354,6 +6767,15 @@ class FullTest(OpTestCase):
             cls(shape=(2, 3, 4), fill_value=0.0, dtype=torch.float32),
             cls(shape=(2, 3, 4), fill_value=1.0, dtype=torch.float32),
             cls(shape=(2, 3, 4), fill_value=-1.0, dtype=torch.float32),
+            # float32 would hold it as 16777216.
+            cls(shape=(2,), fill_value=16777217, dtype=torch.int64),
+            cls(shape=(2,), fill_value=16777217, dtype=None),
+            # A double would hold it as -2^53.
+            cls(shape=(2,), fill_value=-(2**53 + 1), dtype=torch.int64),
+            # Eager wraps -1 to 255.
+            cls(shape=(4,), fill_value=-1, dtype=torch.uint8),
+            # Through int64, 0.5 would give False.
+            cls(shape=(2,), fill_value=0.5, dtype=torch.bool),
         ]
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
@@ -7211,13 +7633,38 @@ def vadd_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(a)
 
 
+@torch.library.custom_op("mlx_test::vsub", mutates_args=())
+def vsub(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Element-wise vector subtract via a custom Metal kernel named like vadd's
+    (reference impl)."""
+    return a - b
+
+
+@torch.library.register_fake("mlx_test::vsub")
+def vsub_fake(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(a)
+
+
+@torch.library.custom_op("mlx_test::vaxpy", mutates_args=())
+def vaxpy(a: torch.Tensor, b: torch.Tensor, swap: bool) -> torch.Tensor:
+    """X * a + Y * b via a custom Metal kernel named like vadd's, with template
+    arguments X = 1, Y = 2, or with swap Y = 1, X = 2 (reference impl)."""
+    return 2 * a + b if swap else a + 2 * b
+
+
+@torch.library.register_fake("mlx_test::vaxpy")
+def vaxpy_fake(a: torch.Tensor, b: torch.Tensor, swap: bool) -> torch.Tensor:
+    return torch.empty_like(a)
+
+
 class MetalKernelVaddModel(nn.Module):
     def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return torch.ops.mlx_test.vadd(a, b)
 
 
 def _register_vadd_handler():
-    """Register an MLX op handler that emits MetalKernelNode for vadd."""
+    """Register MLX op handlers that emit MetalKernelNodes for vadd, vsub and
+    vaxpy."""
     from executorch.backends.mlx.builder.op_helpers import torch_dtype_to_scalar_type
     from executorch.backends.mlx.builder.op_registry import REGISTRY
     from executorch.backends.mlx.builder.program_builder import MLXProgramBuilder
@@ -7234,8 +7681,12 @@ def _register_vadd_handler():
         }
     """
 
-    @REGISTRY.register(target=[torch.ops.mlx_test.vadd.default])
-    def _vadd_handler(P: MLXProgramBuilder, n: "torch.fx.node.Node") -> Slot:
+    def _emit_vadd(
+        P: MLXProgramBuilder,
+        n: "torch.fx.node.Node",
+        source: str,
+        template_args: Tuple[Tuple[str, int], ...] = (),
+    ) -> Slot:
         args = P.args(n)
         a_slot, b_slot = args[0], args[1]
         out = P.make_or_get_slot(n)
@@ -7247,7 +7698,7 @@ def _register_vadd_handler():
         P.emit(
             MetalKernelNode(
                 name="vadd",
-                source=vadd_source,
+                source=source,
                 inputs=[P.slot_to_tid(a_slot), P.slot_to_tid(b_slot)],
                 outputs=[P.slot_to_tid(out)],
                 grid=[
@@ -7265,9 +7716,29 @@ def _register_vadd_handler():
                 output_shapes_flat=[IntOrVid.from_literal(d) for d in a_meta.shape],
                 output_shape_lengths=[len(a_meta.shape)],
                 output_dtypes=[dtype_int],
+                template_arg_names=[name for name, _ in template_args],
+                template_arg_kinds=[0] * len(template_args),
+                template_arg_values=[value for _, value in template_args],
             )
         )
         return out
+
+    @REGISTRY.register(target=[torch.ops.mlx_test.vadd.default])
+    def _vadd_handler(P: MLXProgramBuilder, n: "torch.fx.node.Node") -> Slot:
+        return _emit_vadd(P, n, vadd_source)
+
+    # Same kernel name as vadd, different source.
+    @REGISTRY.register(target=[torch.ops.mlx_test.vsub.default])
+    def _vsub_handler(P: MLXProgramBuilder, n: "torch.fx.node.Node") -> Slot:
+        return _emit_vadd(P, n, vadd_source.replace("+", "-"))
+
+    # Both swaps emit one source with template argument values 1 and 2; only
+    # the order of the names differs.
+    @REGISTRY.register(target=[torch.ops.mlx_test.vaxpy.default])
+    def _vaxpy_handler(P: MLXProgramBuilder, n: "torch.fx.node.Node") -> Slot:
+        source = vadd_source.replace("a[idx] + b[idx]", "X * a[idx] + Y * b[idx]")
+        names = ("Y", "X") if n.args[2] else ("X", "Y")
+        return _emit_vadd(P, n, source, tuple(zip(names, (1, 2))))
 
 
 _register_vadd_handler()
@@ -7295,6 +7766,37 @@ class MetalKernelTest(OpTestCase):
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
         return (torch.randn(self.size), torch.randn(self.size))
+
+
+class MetalKernelReuseModel(nn.Module):
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+        x = torch.ops.mlx_test.vadd(a, b)
+        return (
+            torch.ops.mlx_test.vadd(x, b),
+            torch.ops.mlx_test.vsub(a, b),
+            torch.ops.mlx_test.vaxpy(a, b, False),
+            torch.ops.mlx_test.vaxpy(a, b, True),
+        )
+
+
+@register_test
+class MetalKernelReuseTest(OpTestCase):
+    """Two nodes run vadd's kernel, vsub's kernel has vadd's name but not its
+    source, and the two vaxpy kernels differ only in the order of their
+    template argument names."""
+
+    name = "metal_kernel_reuse"
+    expected_node_counts = {"MetalKernelNode": 5}
+
+    @classmethod
+    def get_test_configs(cls) -> List["MetalKernelReuseTest"]:
+        return [cls()]
+
+    def create_model(self) -> nn.Module:
+        return MetalKernelReuseModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        return (torch.randn(1024), torch.randn(1024))
 
 
 class SwitchLinearModel(nn.Module):
@@ -8539,7 +9041,7 @@ class AllTest(OpTestCase):
 
 
 class RepeatInterleaveModel(nn.Module):
-    def __init__(self, repeats: int, dim: int):
+    def __init__(self, repeats: int, dim: Optional[int]):
         super().__init__()
         self.repeats = repeats
         self.dim = dim
@@ -8558,7 +9060,7 @@ class RepeatInterleaveTest(OpTestCase):
         self,
         shape: Tuple[int, ...] = (2, 3, 4),
         repeats: int = 2,
-        dim: int = 0,
+        dim: Optional[int] = 0,
     ):
         self.shape = shape
         self.repeats = repeats
@@ -8572,6 +9074,10 @@ class RepeatInterleaveTest(OpTestCase):
             cls(shape=(2, 4), repeats=3, dim=0),
             cls(shape=(2, 4), repeats=2, dim=1),
             cls(shape=(1, 8, 4, 16), repeats=4, dim=1),  # GQA-like pattern
+            # dim=None repeats the elements of the flattened input.
+            cls(shape=(6,), repeats=2, dim=None),
+            cls(shape=(2, 3), repeats=2, dim=None),
+            cls(shape=(2, 3, 4), repeats=3, dim=None),
         ]
 
     def create_model(self) -> nn.Module:
@@ -8695,46 +9201,50 @@ class ArgsortTest(OpTestCase):
 
 
 class TopKValuesModel(nn.Module):
-    def __init__(self, k: int, dim: int):
+    def __init__(self, k: int, dim: int, largest: bool = True):
         super().__init__()
         self.k = k
         self.dim = dim
+        self.largest = largest
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.topk(x, self.k, dim=self.dim)[0]
+        return torch.topk(x, self.k, dim=self.dim, largest=self.largest)[0]
 
 
 class TopKIndicesModel(nn.Module):
-    def __init__(self, k: int, dim: int):
+    def __init__(self, k: int, dim: int, largest: bool = True):
         super().__init__()
         self.k = k
         self.dim = dim
+        self.largest = largest
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return torch.topk(x, self.k, dim=self.dim)[1]
+        return torch.topk(x, self.k, dim=self.dim, largest=self.largest)[1]
 
 
 class TopKBothModel(nn.Module):
-    def __init__(self, k: int, dim: int):
+    def __init__(self, k: int, dim: int, largest: bool = True):
         super().__init__()
         self.k = k
         self.dim = dim
+        self.largest = largest
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        values, indices = torch.topk(x, self.k, dim=self.dim)
+        values, indices = torch.topk(x, self.k, dim=self.dim, largest=self.largest)
         return values, indices
 
 
 class TopKDynamicKModel(nn.Module):
     """TopK with k derived from a dynamic tensor shape (exercises dynamic k path)."""
 
-    def __init__(self, dim: int):
+    def __init__(self, dim: int, largest: bool = True):
         super().__init__()
         self.dim = dim
+        self.largest = largest
 
     def forward(self, x: torch.Tensor, k_source: torch.Tensor) -> torch.Tensor:
         k = k_source.shape[0]
-        return torch.topk(x, k, dim=self.dim)[0]
+        return torch.topk(x, k, dim=self.dim, largest=self.largest)[0]
 
 
 @register_test
@@ -8749,13 +9259,17 @@ class TopKTest(OpTestCase):
         k: int = 3,
         dim: int = -1,
         output: str = "values",
+        largest: bool = True,
     ):
         self.shape = shape
         self.k = k
         self.dim = dim
         self.output = output
+        self.largest = largest
         shape_str = "x".join(str(s) for s in shape)
         self.name = f"topk_k{k}_dim{dim}_{output}_{shape_str}"
+        if not largest:
+            self.name += "_smallest"
 
     @classmethod
     def get_test_configs(cls) -> List["TopKTest"]:
@@ -8768,19 +9282,24 @@ class TopKTest(OpTestCase):
             cls(shape=(4, 8), k=3, dim=-1, output="indices"),
             # Both values and indices
             cls(shape=(4, 8), k=3, dim=-1, output="both"),
+            # Smallest values and indices
+            cls(shape=(16,), k=5, dim=0, output="values", largest=False),
+            cls(shape=(4, 8), k=3, dim=-1, output="indices", largest=False),
+            cls(shape=(4, 8), k=3, dim=-1, output="both", largest=False),
             # Dynamic k
             cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k"),
+            cls(shape=(4, 8), k=3, dim=-1, output="dynamic_k", largest=False),
         ]
 
     def create_model(self) -> nn.Module:
         if self.output == "values":
-            return TopKValuesModel(self.k, self.dim)
+            return TopKValuesModel(self.k, self.dim, self.largest)
         elif self.output == "indices":
-            return TopKIndicesModel(self.k, self.dim)
+            return TopKIndicesModel(self.k, self.dim, self.largest)
         elif self.output == "dynamic_k":
-            return TopKDynamicKModel(self.dim)
+            return TopKDynamicKModel(self.dim, self.largest)
         else:
-            return TopKBothModel(self.k, self.dim)
+            return TopKBothModel(self.k, self.dim, self.largest)
 
     def get_dynamic_shapes(self) -> Optional[Dict[str, any]]:
         if self.output == "dynamic_k":
@@ -9065,6 +9584,64 @@ class Int4QuantizedLinearTest(OpTestCase):
 
 
 @register_test
+class TorchAO8da4wLinearTest(OpTestCase):
+    """Compare the delegated packed linear with the eager TorchAO tensor subclass."""
+
+    name = "torchao_8da4w_linear"
+    rtol = atol = 0
+    expected_node_counts = {"MetalKernelNode": 3, "QuantizedMatmulNode": 1}
+
+    def __init__(self, rows: int = 2, *, dtype=torch.bfloat16):
+        self.rows = rows
+        self.dtype = dtype
+        self.name = f"torchao_8da4w_linear_m{rows}"
+        if dtype == torch.float32:
+            self.name += "_fp32"
+
+    @classmethod
+    def get_test_configs(cls) -> List["TorchAO8da4wLinearTest"]:
+        return [*(cls(rows) for rows in (1, 4, 5, 16)), cls(2, dtype=torch.float32)]
+
+    def create_model(self) -> nn.Module:
+        from executorch.examples.models.muse_glimmer.export.common import (
+            transform_torchao_model_for_mlx,
+        )
+        from executorch.examples.models.muse_glimmer.model.torchao_8da4w_reference import (
+            Int4WeightInt8ActTensor,
+        )
+
+        # Exact token scales and affine coefficients let all three kernels
+        # compare directly to eager through the production model transform.
+        codes = torch.zeros(64, 256, dtype=torch.uint8)
+        codes[0, :2] = torch.tensor([0x21, 0x03])
+        codes[1].fill_(0x11)
+        codes[1, :2] = torch.tensor([0x22, 0x10])
+        codes[2, 128:] = 0x43
+        scale = torch.ones(64, 2, dtype=torch.float16)
+        scale[0, 0] = 0.125
+        scale[2] = torch.tensor([0.5, 0.25])
+        offset = torch.zeros_like(scale)
+        offset[1].fill_(-1)
+        offset[2] = torch.tensor([0.5, -1.5])
+        self.reference_weight = Int4WeightInt8ActTensor(codes, scale, offset, 256)
+        model = nn.Sequential(nn.Linear(512, 64, bias=False))
+        model[0].weight = nn.Parameter(self.reference_weight, requires_grad=False)
+        transform_torchao_model_for_mlx(model)
+        return model
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.zeros(self.rows, self.reference_weight.shape[1], dtype=self.dtype)
+        x[::2, :4] = torch.tensor([1, -2, 1, 127], dtype=x.dtype)
+        x[1::2, :4] = torch.tensor([0.5, 1.5, -1.5, 12.7], dtype=x.dtype)
+        x[:, 256:258] = torch.tensor([1, -2], dtype=x.dtype)
+        x[:, -1] = 127
+        return (x,)
+
+    def compute_expected_outputs(self, model, test_inputs):
+        return nn.functional.linear(test_inputs[0], self.reference_weight)
+
+
+@register_test
 class Int4QuantizedEmbeddingTest(OpTestCase):
     """ExportableInt4Tensor nn.Embedding -> MLX 4-bit affine quantized gather."""
 
@@ -9332,6 +9909,41 @@ class SampleGreedyTest(OpTestCase):
             torch.tensor(self.temperature),
             torch.tensor(0, dtype=torch.int64),
         )
+
+
+class IndexDifferenceModel(nn.Module):
+    def forward(self, x: torch.Tensor, temperature: torch.Tensor):
+        # Comparing x with its flip makes every difference negative somewhere,
+        # which unsigned indices would wrap.
+        flipped = x.flip(1)
+
+        def sample(logits: torch.Tensor) -> torch.Tensor:
+            return torch.ops.mlx.sample(
+                logits, temperature, _KEEP_ALL_TOP_K, _TOP_P_OFF, None
+            )
+
+        return (
+            torch.sort(x, 1)[1] - torch.sort(flipped, 1)[1],
+            torch.argsort(flipped, 1) - torch.argsort(x, 1),
+            torch.topk(x, 3, 1)[1] - torch.topk(flipped, 3, 1)[1],
+            sample(x) - sample(flipped),
+        )
+
+
+@register_test
+class IndexDifferenceTest(OpTestCase):
+    """Indices from sort, argsort, topk and greedy sample stay signed."""
+
+    name = "index_difference"
+    expected_node_counts = {"AsTypeNode": 12, "SubtractNode": 6}
+
+    def create_model(self) -> nn.Module:
+        return IndexDifferenceModel()
+
+    def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        x = torch.arange(24.0, 0.0, -1.0).reshape(4, 6)
+        x[1::2] = x[1::2].flip(1)
+        return (x, torch.tensor(0.0))
 
 
 # ---------------------------------------------------------------------------

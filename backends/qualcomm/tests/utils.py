@@ -341,10 +341,10 @@ class TestQNN(unittest.TestCase):
             cmds.extend(["--compile_only"])
         elif self.device:
             cmds.extend(["--device", self.device])
+            if self.host:
+                cmds.extend(["--host", self.host])
 
-        if self.host:
-            cmds.extend(["--host", self.host])
-        elif self.enable_x86_64:
+        if self.enable_x86_64:
             cmds.extend(["--enable_x86_64"])
 
         if self.online_prepare:
@@ -423,8 +423,8 @@ class TestQNN(unittest.TestCase):
                     source_time_scale=TimeScale.CYCLES,
                     target_time_scale=TimeScale.CYCLES,
                 )
-                self.assertTrue(
-                    len(inspector.to_dataframe().index) >= expected_profile_events
+                self.assertEqual(
+                    len(inspector.to_dataframe().index), expected_profile_events
                 )
 
             def validate_heap_profile():
@@ -574,7 +574,7 @@ class TestQNN(unittest.TestCase):
                 )
 
                 if output_callback:
-                    output_callback(proc)
+                    output_callback(proc.stdout)
                 self.assertEqual(
                     proc.returncode,
                     0,

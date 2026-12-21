@@ -6,9 +6,16 @@
 
 import copy
 
+from executorch.backends.espressif.target import EspKernelMode, EspTarget
+from executorch.backends.transforms.fuse_cascaded_transpose_or_permute_ops import (
+    FuseCascadedTransposeOrPermuteOps,
+)
 from executorch.backends.transforms.fused_quant.decompose_fused_quant import (
     AssertNoFusedQuantOps,
     DecomposeFusedQuant,
+)
+from executorch.backends.transforms.fused_quant.optimization_passes.constant_fold import (
+    ConstantFold,
 )
 from executorch.backends.transforms.fused_quant.optimization_passes.to_channels_first import (
     ToChannelsFirst,
@@ -23,6 +30,7 @@ from executorch.exir.passes.replace_aten_with_edge_pass import OpReplacePass
 from executorch.exir.passes.scalar_to_tensor_pass import ScalarToTensorPass
 from executorch.exir.program._program import lift_constant_tensor_pass
 
+from .fold_activations import FoldActivations
 from .lower_to_esp import LowerToEsp
 
 
@@ -33,14 +41,22 @@ class EspPassManager(ExportedProgramPassManager):
     report changes even when the executable graph is unchanged.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        target: EspTarget = EspTarget.ESP32S3,
+        kernel_mode: EspKernelMode = EspKernelMode.OPTIMIZED,
+    ) -> None:
         super().__init__(
             passes=[
                 *get_fused_quant_passes(channels_last=True),
                 # Refresh contiguous tensor metadata after the layout rewrites.
                 ExportPass(),
-                LowerToEsp(),
+                FoldActivations(),
+                LowerToEsp(target=target, kernel_mode=kernel_mode),
                 ToChannelsFirst(),
+                FuseCascadedTransposeOrPermuteOps(),
+                ConstantFold(),
                 DecomposeFusedQuant(),
                 ScalarToTensorPass(),
                 OpReplacePass(),

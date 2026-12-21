@@ -239,7 +239,7 @@ DTYPE_ORDER = [
     "INT32",
     "BOOL",
 ]
-QUANTIZATION_MODE_ORDER = ["8x8", "8x4", "16x8"]
+QUANTIZATION_MODE_ORDER = ["8x8", "dynamic 8x8", "8x4", "16x8"]
 
 EDGE_OP_ALIASES = {
     "__lshift__.Scalar": "bitwise_left_shift.Scalar",
@@ -2906,6 +2906,38 @@ def _infer_fp_dtypes(
     return dtypes
 
 
+def _uses_dynamic_a8w8(
+    function: ast.FunctionDef, call: ast.Call, context: ModuleContext
+) -> bool:
+    """Match the Linear test helper to the pipeline it configures."""
+    name = _assigned_pipeline_name(call, context)
+    assignment = context.parents.get(call)
+    if name is None or not isinstance(assignment, ast.stmt):
+        return False
+    if assignment not in function.body:
+        return False
+
+    for stmt in function.body[function.body.index(assignment) + 1 :]:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            if any(
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Store)
+                and node.id == name
+                for node in ast.walk(stmt)
+            ):
+                break
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+            continue
+        action = stmt.value
+        if _attribute_name(action.func) == f"{name}.run":
+            break
+        if _attribute_name(action.func) == "_configure_dynamic_w8a8_pipeline":
+            target = _positional_or_keyword(action, 0, "pipeline")
+            if isinstance(target, ast.Name) and target.id == name:
+                return True
+    return False
+
+
 def _function_has_a16w8_quantization(function: ast.FunctionDef, call: ast.Call) -> bool:
     function_text = _expr_text(function)
     call_text = _expr_text(call)
@@ -3052,7 +3084,14 @@ def _add_coverage(
     )
 
     if profile == "INT":
-        if _function_has_a16w8_quantization(function, call):
+        if (
+            ACTIVE_BACKEND_KEY == "vgf"
+            and op == "torch.ops.aten.linear.default"
+            and _uses_dynamic_a8w8(function, call, context)
+        ):
+            row.dtypes.add("INT8")
+            row.quantization_modes.add("dynamic 8x8")
+        elif _function_has_a16w8_quantization(function, call):
             row.dtypes.add("INT16")
             row.quantization_modes.add("16x8")
         elif _function_has_a8w4_quantization(function, call):
@@ -3418,7 +3457,10 @@ def _collect_backend_supported_ops(  # noqa: C901
 
     def add(target: object, profile: str, evidence: str) -> None:
         exported_op = _canonical_pytorch_op_from_target(target)
-        if exported_op is None or not exported_op.startswith("torch.ops.aten."):
+        if exported_op is None or not (
+            exported_op.startswith("torch.ops.aten.")
+            or exported_op.startswith("torch.ops.llama.")
+        ):
             return
         row = expected.setdefault(
             exported_op,
@@ -3504,6 +3546,11 @@ def generate_markdown(repo_root: Path, *, debug: bool = False) -> str:
     if ACTIVE_BACKEND_KEY == "vgf":
         lines.extend(
             [
+                "`dynamic 8x8` (dynamic A8W8) computes the INT8 activation scale "
+                "from the input at runtime. Weights are statically quantized "
+                "to INT8. See the [dynamic A8W8 tutorial]"
+                "(tutorials/vgf-dynamic-w8a8-quantization.md).",
+                "",
                 "`FP8E4M3` and `FP8E5M2` require their respective TOSA "
                 "extensions (`fp8e4m3`, `fp8e5m2`); they are not enabled "
                 "by the default VGF compile spec. ",
@@ -3608,6 +3655,11 @@ def generate_html(repo_root: Path, *, debug: bool = False) -> str:
     ]
 
     if ACTIVE_BACKEND_KEY == "vgf":
+        lines.append(
+            "    <p><code>dynamic 8x8</code> (dynamic A8W8) computes the INT8 "
+            "activation scale from the input at runtime. Weights are "
+            "statically quantized to INT8.</p>"
+        )
         lines.append(
             "    <p>FP8E4M3 and FP8E5M2 require explicit TOSA "
             "extensions (fp8e4m3, fp8e5m2); they are not enabled by "

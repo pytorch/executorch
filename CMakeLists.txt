@@ -793,8 +793,11 @@ endif()
 if(EXECUTORCH_BUILD_NATIVE_GGML)
   string(
     APPEND _executorch_backend_dependencies
-    "find_dependency(ggml 0.27 CONFIG)\n" "if(NOT TARGET executorch_ggml)\n"
-    "  add_library(executorch_ggml ALIAS ggml::ggml)\n" "endif()\n"
+    "include(\"\${CMAKE_CURRENT_LIST_DIR}/native-ggml-dependencies.cmake\")\n"
+  )
+  install(
+    FILES backends/native/runtime/engine/ggml/native-ggml-dependencies.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
   )
 endif()
 if(EXECUTORCH_BUILD_NATIVE
@@ -812,6 +815,11 @@ if(EXECUTORCH_BUILD_COREAI)
           DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
   )
 endif()
+if(EXECUTORCH_BUILD_VGF)
+  string(APPEND _executorch_backend_dependencies
+         "include(\"\${CMAKE_CURRENT_LIST_DIR}/vgf-dependencies.cmake\")\n"
+  )
+endif()
 configure_file(
   tools/cmake/executorch-backend-dependencies.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/executorch-backend-dependencies.cmake @ONLY
@@ -819,6 +827,17 @@ configure_file(
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/executorch-backend-dependencies.cmake
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ExecuTorch
 )
+set(EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED
+    OFF
+    CACHE INTERNAL "Vulkan or VGF requires the shared registry DSO" FORCE
+)
+if(EXECUTORCH_BUILD_VULKAN OR EXECUTORCH_BUILD_VGF)
+  set(EXECUTORCH_VULKAN_SHARED_RUNTIME_REQUIRED
+      ON
+      CACHE INTERNAL "Vulkan or VGF requires the shared registry DSO" FORCE
+  )
+endif()
+
 if(EXECUTORCH_BUILD_VULKAN
    OR EXECUTORCH_BUILD_VGF
    OR EXECUTORCH_BUILD_NATIVE_VULKAN
@@ -893,6 +912,10 @@ endif()
 
 if(EXECUTORCH_BUILD_CORTEX_M OR EXECUTORCH_BUILD_CMSIS_NN_PYBINDS)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/cortex_m)
+endif()
+
+if(EXECUTORCH_BUILD_ESP_NN_PYBINDS)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/backends/espressif/scratch)
 endif()
 
 # Find Torch at root scope when any enabled component needs it so imported
@@ -1010,6 +1033,11 @@ if(EXECUTORCH_BUILD_EXTENSION_LLM)
         ${CMAKE_POSITION_INDEPENDENT_CODE}
     )
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+  endif()
+  if(EXECUTORCH_BUILD_TOKENIZERS_WASM)
+    # HF tokenizers (Llama 3, Qwen, Tekken...) use lookahead patterns that only
+    # the regex_lookahead engine supports.
+    set(SUPPORT_REGEX_LOOKAHEAD ON)
   endif()
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/extension/llm/tokenizers)
   if(EXECUTORCH_BUILD_EXTENSION_LLM_RUNNER
@@ -1486,6 +1514,7 @@ if(EXECUTORCH_BUILD_PYBIND)
     target_include_directories(
       aten_bridge PUBLIC ${_common_include_directories} ${TORCH_INCLUDE_DIRS}
     )
+    executorch_target_use_torch_headers(aten_bridge)
     target_compile_definitions(
       aten_bridge PUBLIC C10_USING_CUSTOM_GENERATED_MACROS
     )
@@ -1675,6 +1704,12 @@ endif()
 
 if(EXECUTORCH_BUILD_VGF)
   list(APPEND _executorch_backends vgf_backend)
+endif()
+
+# The example links the Vulkan backend and extension/module targets; these
+# targets are all available here, unlike inside backends/arm.
+if(EXECUTORCH_BUILD_VGF_SHARED_EXAMPLE)
+  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/examples/arm/vgf_vulkan_shared)
 endif()
 
 # Added after the backends so EXECUTORCH_BUILD_WASM_WEBGPU can link

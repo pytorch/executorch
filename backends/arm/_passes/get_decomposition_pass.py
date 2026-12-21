@@ -9,6 +9,7 @@ from typing import Set, Type
 
 import torch
 from executorch.backends.arm._passes import ArmPass
+from executorch.backends.transforms.utils import inherit_decomposition_provenance
 from executorch.exir.pass_base import ExportPass, PassResult
 from torch._decomp import get_decompositions
 from torch._ops import OpOverload
@@ -112,9 +113,6 @@ class GetDecompositionPass(ArmPass):
 
                 # Copy node from decompose graph module
                 for decomposed_node in decomposed_module.graph.nodes:
-                    decomposed_node.meta["nn_module_stack"] = node.meta.get(
-                        "nn_module_stack"
-                    )
                     if decomposed_node.op == "placeholder":
                         continue
 
@@ -135,9 +133,7 @@ class GetDecompositionPass(ArmPass):
                             x
                         ],
                     )
-                    subgraph_node.meta["source_fn_stack"] = [
-                        (subgraph_node, subgraph_node.target)
-                    ]
+                    inherit_decomposition_provenance(node, subgraph_node)
                     decomposed_node_to_subgraph_node[decomposed_node] = subgraph_node
 
                 graph_module.graph.erase_node(node)

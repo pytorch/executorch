@@ -18,12 +18,14 @@
 // runs the method with the smallest width that holds it; a static method's
 // extra rows are padding.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <executorch/backends/cuda/batching/step_plan.h>
@@ -46,6 +48,41 @@ namespace llm_cache = ::executorch::extension::llm::cache;
 // kStaticMethodPrefix + N, for their exact token count N.
 inline constexpr char kStaticMethodPrefix[] = "forward_";
 inline constexpr char kDynamicMethod[] = "forward_others";
+// Optional: forward_others with its prefill attention on Helion's BF16-KV
+// attention plan (export_solo --helion-attention). A program that has
+// it runs it in place of kDynamicMethod unless kHelionAttentionEnv turns it
+// off, so one export serves both attentions; the methods share their weights.
+inline constexpr char kHelionAttentionDynamicMethod[] = "forward_others_helion";
+inline constexpr char kHelionAttentionEnv[] = "ET_CUDA_ENABLE_HELION_ATTENTION";
+// Written by the export beside kHelionAttentionDynamicMethod: the compute
+// capability (major * 10 + minor) its CuTe kernels were compiled for. A program
+// without it runs the method on a device of any capability the kernels are
+// built for.
+inline constexpr char kHelionAttentionCapabilityMethod[] =
+    "get_helion_attention_capability";
+// Whether a device of compute capability `major`.`minor` runs
+// kHelionAttentionDynamicMethod: the capability the export recorded, or
+// without a record one the kernels are built for (SM120).
+bool helion_attention_capability_matches(
+    std::optional<std::int64_t> exported,
+    int major,
+    int minor);
+// Whether CUDA device `device` runs it; initialize() asks for the worker's
+// device.
+bool helion_attention_device(std::optional<std::int64_t> exported, int device);
+
+// Whether kHelionAttentionEnv's value `setting` (or null: unset) leaves
+// Helion's attention on: 0, false, off or no turn it off and 1, true, on or yes
+// (or no value) leave it on, in any case; nullopt for any other value.
+std::optional<bool> helion_attention_enabled(const char* setting);
+// The dynamic method a program runs: kHelionAttentionDynamicMethod when it
+// exports one, `helion_device` (the device has a compute capability its
+// attention kernels are built for: SM120) and `helion_enabled`
+// (helion_attention_enabled); else kDynamicMethod.
+std::string_view dynamic_method(
+    bool exports_helion_method,
+    bool helion_enabled,
+    bool helion_device);
 // The cell layout's pool size, which fixes the shape of its step buffers.
 inline constexpr char kMaxCellsMethod[] = "get_offgraph_kv_max_cells";
 // Published instead of the cell count by a program whose KV cache keeps a
@@ -56,8 +93,9 @@ inline constexpr char kMaxSeqsMethod[] = "get_offgraph_kv_max_seqs";
 inline constexpr char kMinSelectedRowsMethod[] = "get_min_prefill_chunk";
 // Optional device samplers (extension/llm/batching/sampler.py). With them the
 // forward methods may return device-resident logits: kSampleMethod takes
-// (logits [R, V], params [R, 4] float32) and kArgmaxMethod (logits [R, V]),
-// both returning Long [R], and only the tokens come back to the host.
+// (logits [R, V], params [R, 4] float32, keys [R, 2] int64), or without keys
+// from programs exported before them, and kArgmaxMethod (logits [R, V]), both
+// returning Long [R], and only the tokens come back to the host.
 inline constexpr char kSampleMethod[] = "sample";
 inline constexpr char kArgmaxMethod[] = "sample_argmax";
 // Optional dynamic forward over the same cache that takes decoder inputs
@@ -83,10 +121,29 @@ struct CudaExecutorConfig {
   ::executorch::extension::Module::LoadMode load_mode =
       ::executorch::extension::Module::LoadMode::MmapUseMlockIgnoreErrors;
   int max_sessions = 1;
-  // Zero divides the available cell pool across sessions, capped by context.
+  // Per-session token limit, at most the exported context. Zero uses that
+  // context, or each session's share of the cell pool if smaller. In sequence
+  // layout this also caps the allocated KV rows per column.
   int max_session_tokens = 0;
+  // The ET ScalarType the floating layers store K/V in.
   int kv_dtype = static_cast<int>(::executorch::aten::ScalarType::BFloat16);
   int initial_capacity = -1;
+  // The storage the caller expects on the full-attention layers (window 0),
+  // the windowed ones storing floating K/V, as cache::full_attention_storage
+  // lays it out over the program's geometry. Unset takes what the program
+  // publishes (llm::kOffGraphKVFormats). The program fixes its storage when it
+  // is compiled, so create() refuses a choice that differs.
+  std::optional<llm_cache::KVStorage> kv_storage;
+  // The CUDA cache stores quantized layers packed and refuses Emulated for
+  // them; FP32 layers ignore it.
+  llm_cache::KVQuantImpl kv_quant_impl = llm_cache::KVQuantImpl::Auto;
+  // Idle compaction starts below 25% occupancy of non-scratch columns and keeps
+  // spare columns equal to the live-owner count, retaining at least one
+  // non-scratch column when none are live. Open sessions never expire.
+  // nullopt disables automatic compaction; zero permits the next idle check.
+  // A later burst can regrow columns and recapture CUDA graphs.
+  std::optional<std::chrono::milliseconds> kv_column_compaction_delay{
+      llm_cache::kDefaultColumnCompactionDelay};
   CudaExecutorOptions options;
 };
 
@@ -147,7 +204,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
     return vocab_size_;
   }
 
-  // Builds the cell cache from the layout the program publishes and sets the
+  // Builds the cache from the layout the program publishes and sets the
   // CUDA backend options. The methods load in initialize(); the program must
   // be loaded and its methods must not be, since the delegate resolves the
   // cache while they load. `options` is applied process-wide, as backend
@@ -155,15 +212,20 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   //
   // `max_sessions` counts every resident session, clones included, and each
   // reserves `max_session_tokens` cells; together they must fit the program's
-  // max_cells. `kv_dtype` is the ET ScalarType K/V is stored in; a negative
-  // `initial_capacity` starts the pools at the cache's default.
+  // max_cells. `kv_dtype` is the ET ScalarType the floating layers store K/V
+  // in; a program whose layers store otherwise publishes each layer's storage
+  // (llm::kOffGraphKVFormats). A negative `initial_capacity` starts the pools
+  // at the cache's default, clamped to the program's capacity.
+  // `column_compaction_delay` controls idle maintenance; nullopt disables it.
   static ::executorch::runtime::Result<std::unique_ptr<CudaExecutor>> create(
       std::unique_ptr<::executorch::extension::Module> module,
       int max_sessions,
       int max_session_tokens,
       int kv_dtype,
       int initial_capacity = -1,
-      CudaExecutorOptions options = {});
+      CudaExecutorOptions options = {},
+      std::optional<std::chrono::milliseconds> column_compaction_delay =
+          llm_cache::kDefaultColumnCompactionDelay);
 
   // The widest method's step. A wider batch runs as several forwards.
   std::size_t preferred_batch_tokens() const override {
@@ -211,23 +273,40 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
       const ::executorch::aten::Tensor& logits,
       std::size_t rows);
   // Samples device logits with the exported sampler. params is row-major
-  // [rows, 4] float32: temperature, top_p, top_k and a uniform coin, as
+  // [rows, 4] float32: temperature, top_p, top_k and a uniform coin, and keys
+  // [rows, 2] int64: each row's seed and the position it samples, as
   // extension/llm/batching/sampler.py consumes them. All-greedy rows take
   // sample_argmax.
   std::optional<std::vector<llm_batching::Token>> sample_rows(
       const ::executorch::aten::Tensor& logits,
       std::size_t rows,
-      const std::vector<float>& params);
+      const std::vector<float>& params,
+      const std::vector<std::int64_t>& keys);
   ::executorch::extension::Module& module() {
     return *module_;
   }
   llm_cache::BatchControl& cache_control() {
     return *ctl_;
   }
+  // Limits the cache's column growth on admission, for a caller that pairs
+  // this executor's sessions with another cache's
+  // (CudaKVCache::set_max_growth_columns).
+  void set_max_growth_kv_columns(int max_columns) {
+    kv_->set_max_growth_columns(max_columns);
+  }
 
   // The cache's pool usage, for memory reporting.
   OffGraphKVMetrics kv_metrics() const;
-
+  // Sequence-layout counters; read between executes, on the engine thread.
+  CudaGraphMetrics graph_metrics(std::string_view method) const;
+  // Call on the engine thread between executes, never concurrently with the
+  // Runner. Explicit compaction preserves inactive but still-open owners.
+  ::executorch::runtime::Error compact_kv_columns(int spare_columns = 1);
+  llm_batching::IdleMaintenanceResult on_idle() override;
+  // The quiet interval idle maintenance waits for; nullopt disables it.
+  std::optional<std::chrono::milliseconds> kv_column_compaction_delay() const {
+    return column_compaction_delay_;
+  }
   // Every method, narrowest first, with how many forwards it ran. Read it
   // between executes, not while one runs.
   std::vector<ForwardMethodCalls> method_calls() const;
@@ -252,7 +331,8 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
       std::vector<ForwardMethod> methods,
       int min_selected_rows,
       bool has_sampler,
-      bool has_argmax);
+      bool has_argmax,
+      std::optional<std::chrono::milliseconds> column_compaction_delay);
 
   // Draws one token per row of `logits`, rows [0, sessions.size()), on the
   // device; returns them in row order.
@@ -260,10 +340,13 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
       const ::executorch::aten::Tensor& logits,
       std::size_t rows,
       const std::vector<float>& params,
+      const std::vector<std::int64_t>& keys,
       bool all_greedy);
+  // positions[i] is the position of the token row i samples.
   std::optional<std::vector<llm_batching::Token>> sample_on_device(
       const ::executorch::aten::Tensor& logits,
-      const std::vector<llm_batching::SessionId>& sessions);
+      const std::vector<llm_batching::SessionId>& sessions,
+      const std::vector<std::int64_t>& positions);
   bool execute_embeddings(
       const RawTargetStep& step,
       const std::function<bool(const RawTargetOutput&)>& consume);
@@ -273,7 +356,7 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   llm_cache::InstallGuard install_guard_;
   std::unique_ptr<::executorch::extension::Module> module_;
   llm_cache::BatchControl* const ctl_;
-  const CudaKVCache* const kv_;
+  CudaKVCache* const kv_;
   std::string backend_id_;
   std::int32_t vocab_size_;
   int max_session_tokens_;
@@ -293,14 +376,22 @@ class ET_EXPERIMENTAL CudaExecutor : public llm_batching::Executor {
   llm_batching::util::SessionTable sessions_;
   bool has_sampler_;
   bool has_argmax_;
+  // kSampleMethod takes keys; programs exported before them do not.
+  bool sampler_keys_ = false;
   // Device staging for the sampler's params, grown to the widest row count.
   void* device_params_ = nullptr;
   std::size_t device_params_rows_ = 0;
   // Where the first forward's logits lived. Host and device sampling advance
   // separate generators, so every forward must agree.
   std::optional<bool> device_logits_;
+  // forward_others_helion is wanted (exported, and the environment leaves it
+  // on), and the capability its export recorded; initialize() runs it in place
+  // of forward_others on a device of that capability.
+  bool helion_wanted_ = false;
+  std::optional<std::int64_t> helion_capability_;
   bool initialized_ = false;
   bool raw_executing_ = false;
+  const std::optional<std::chrono::milliseconds> column_compaction_delay_;
 };
 
 } // namespace executorch::backends::cuda::batching

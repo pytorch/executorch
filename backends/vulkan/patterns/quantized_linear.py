@@ -34,6 +34,9 @@ def _keeps_last_dim(view_node: torch.fx.Node) -> bool:
     return str(src.meta["val"].shape[-1]) == str(view_node.meta["val"].shape[-1])
 
 
+Q4GSW_GROUP_SIZE_META = "vk_q4gsw_group_size"
+
+
 class QuantizedLinearMatch(PatternMatch):
     def __init__(self, mm_node: torch.fx.Node) -> None:  # noqa: C901
         self.anchor_node = mm_node
@@ -285,6 +288,9 @@ class QuantizedLinearMatch(PatternMatch):
         partitioner delegates every node of a match, so a match without one
         would leave its dequantize nodes, which have no Vulkan implementation,
         in the delegate."""
+        if Q4GSW_GROUP_SIZE_META in self.weight_node.meta:
+            # Already packed by an earlier match of the same weight.
+            return self.is_weight_only_quantized()
         if self.is_input_static_per_tensor_quantized():
             return self.is_weight_perchannel_quantized()
         if self.is_weight_only_quantized() and utils.is_dequant_per_channel_node(
@@ -329,6 +335,46 @@ class QuantizedLinearMatch(PatternMatch):
         input_shape = self.pattern_input_node.meta["val"].shape
 
         return input_shape[-2] == scales_shape[-1]
+
+
+def choose_qparams_used_only_by_dq8ca_linear(node: torch.fx.Node) -> bool:
+    if node.target != exir_ops.edge.torchao.choose_qparams_affine.default:
+        return False
+    if not node.users or not node.args or node.kwargs:
+        return False
+    input_node = node.args[0]
+    if not isinstance(input_node, torch.fx.Node):
+        return False
+    for getitem in node.users:
+        if (
+            getitem.target != operator.getitem
+            or len(getitem.args) != 2
+            or not isinstance(getitem.args[1], int)
+            or getitem.args[1] not in (0, 1)
+            or not getitem.users
+        ):
+            return False
+        qparam_arg_idx = 1 + getitem.args[1]
+        for consumer in getitem.users:
+            if (
+                consumer.target != exir_ops.edge.et_vk.linear_dq8ca_q4gsw.default
+                or len(consumer.args) < 3
+                or consumer.args[0] is not input_node
+                or consumer.args[qparam_arg_idx] is not getitem
+                or consumer.args.count(getitem) != 1
+                or consumer.kwargs
+            ):
+                return False
+    return True
+
+
+def mark_choose_qparams_for_linear(graph_module: torch.fx.GraphModule) -> int:
+    marked = 0
+    for node in graph_module.graph.nodes:
+        if choose_qparams_used_only_by_dq8ca_linear(node):
+            node.target = exir_ops.edge.et_vk.choose_qparams_affine_for_linear.default
+            marked += 1
+    return marked
 
 
 linear_anchor_nodes = {
@@ -397,10 +443,16 @@ def make_linear_q4gsw_op(
     match: QuantizedLinearMatch,
     weight_tensor: torch.Tensor,
     weight_scales_tensor: torch.Tensor,
+    group_size: Optional[int] = None,
 ):
-    num_groups = weight_scales_tensor.shape[-1]
-    in_channels = weight_tensor.shape[-1]
-    group_size = in_channels // num_groups
+    if group_size is None:
+        num_groups = weight_scales_tensor.shape[-1]
+        in_channels = weight_tensor.shape[-1]
+        group_size = in_channels // num_groups
+    # A weight used by several linears (e.g. a module called more than once) is
+    # packed on its first match; later matches see the packed tensor, so remember
+    # the group size on the weight for them.
+    match.weight_node.meta[Q4GSW_GROUP_SIZE_META] = group_size
 
     if utils.register_param_mutation(ep, match.weight_node, "4 bit linear weight"):
         weight_tensor = pack_4bit_weight_tensor(weight_tensor)
@@ -679,6 +731,17 @@ def replace_quantized_linear_patterns(
     assert weight_zeros_tensor is not None
 
     # Route to appropriate custom op.
+    seen_group_size = match.weight_node.meta.get(Q4GSW_GROUP_SIZE_META)
+    if seen_group_size is not None and match.is_weight_only_quantized():
+        make_linear_q4gsw_op(
+            ep,
+            graph_module,
+            match,
+            weight_tensor,
+            weight_scales_tensor,
+            seen_group_size,
+        )
+        return
     if (
         match.is_input_static_per_tensor_quantized()
         and match.is_weight_perchannel_quantized()

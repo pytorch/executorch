@@ -6,6 +6,7 @@
 
 import contextlib
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -13,6 +14,7 @@ from typing import Tuple
 from unittest import mock
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from executorch.backends.aoti.aoti_backend import AotiBackend
 from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -28,6 +30,7 @@ from executorch.examples.models.toy_model import SdpaModule
 from executorch.exir import EdgeCompileConfig, schema, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.passes import replace_complex_with_real_pass
+from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
 from torch.export import export
 from torch.nn.attention.varlen import varlen_attn
 
@@ -52,13 +55,25 @@ class _ScaleShift(torch.nn.Module):
 
 def _execute(program, method_name, inputs):
     """Run a method of a lowered program from its files, as an app would."""
-    from executorch.runtime import Runtime
-
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "model.pte")
         with open(path, "wb") as f:
             program.write_to_file(f)
         program.write_tensor_data_to_file(directory)
+        runner = os.environ.get("RUN_CUDA_PROGRAM")
+        if runner:
+            # Buck runs CUDA's AOTI shims separately from LibTorch's symbols.
+            (input_tensor,) = inputs
+            np.save(
+                os.path.join(directory, "input.npy"),
+                input_tensor.detach().cpu().numpy(),
+            )
+            subprocess.run([runner, directory, method_name], check=True)
+            output = np.load(os.path.join(directory, "output.npy"))
+            return [torch.from_numpy(output)]
+
+        from executorch.runtime import Runtime
+
         (data,) = [
             os.path.join(directory, name)
             for name in os.listdir(directory)
@@ -69,6 +84,65 @@ def _execute(program, method_name, inputs):
 
 
 class TestCudaBackendCompileOptions(unittest.TestCase):
+    def test_collector_scopes_overlap_per_thread(self) -> None:
+        original = CppWrapperCpu.generate_c_shim_extern_kernel_call
+
+        def stub_extern(self, kernel, *args, **kwargs):
+            return None
+
+        both_entered = threading.Barrier(2)
+        a_exited = threading.Event()
+        results = {}
+
+        def collect(name: str, exit_first: bool) -> None:
+            missing: set[str] = set()
+            with CudaBackend.collect_unsupported_fallback_kernels(missing):
+                both_entered.wait(timeout=60)
+                if exit_first:
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(object(), name)
+                else:
+                    # Record only after the other scope has exited: with
+                    # per-compile wrapping its exit removed the hooks.
+                    a_exited.wait(timeout=60)
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(object(), name)
+            if exit_first:
+                a_exited.set()
+            results[name] = missing
+
+        with mock.patch.object(
+            CppWrapperCpu, "generate_c_shim_extern_kernel_call", stub_extern
+        ):
+            threads = [
+                threading.Thread(target=collect, args=("kernel_from_a", True)),
+                threading.Thread(target=collect, args=("kernel_from_b", False)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=120)
+            self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, stub_extern)
+        self.assertEqual(results["kernel_from_a"], {"kernel_from_a"})
+        self.assertEqual(results["kernel_from_b"], {"kernel_from_b"})
+        self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, original)
+
+        # Nested scopes on one thread record into the innermost one.
+        outer: set[str] = set()
+        inner: set[str] = set()
+        with mock.patch.object(
+            CppWrapperCpu, "generate_c_shim_extern_kernel_call", stub_extern
+        ):
+            with CudaBackend.collect_unsupported_fallback_kernels(outer):
+                with CudaBackend.collect_unsupported_fallback_kernels(inner):
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(
+                        object(), "kernel_inner"
+                    )
+                CppWrapperCpu.generate_c_shim_extern_kernel_call(
+                    object(), "kernel_outer"
+                )
+        self.assertEqual(inner, {"kernel_inner"})
+        self.assertEqual(outer, {"kernel_outer"})
+        self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, original)
+
     def test_low_memory_triton_reduction_loads_stay_loop_scoped(self):
         from executorch.backends.cuda.cuda_backend import (
             _keep_triton_reduction_loads_loop_scoped,
@@ -140,6 +214,17 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         # The offload is the only compile option low-memory mode changes.
         expected = dict(default, **{key: 0.0}) if _TORCH_CAN_OFFLOAD else default
         self.assertEqual(low_memory, expected)
+
+    def test_linux_x86_host_code_targets_a_portable_cpu(self):
+        march = torch._inductor.config.cpp
+        with mock.patch("os.uname") as uname, mock.patch.object(march, "march", None):
+            uname.return_value.machine = "x86_64"
+            options = CudaBackend.get_aoti_compile_options([])
+            self.assertEqual(options["cpp.march"], "x86-64-v3")
+            with mock.patch.object(march, "march", "znver4"):
+                self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
+            uname.return_value.machine = "aarch64"
+            self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
 
     def test_max_autotune_compile_spec(self):
         options = CudaBackend.get_aoti_compile_options(
@@ -325,6 +410,56 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
                 other.join(timeout=10)
                 seen["inside"] = inductor_utils.is_big_gpu(0)
         self.assertEqual({"inside": True, "other": False}, seen)
+
+    def test_triton_libdevice_is_chosen_before_any_kernel_compiles(self):
+        """Inductor points Triton at the CUDA toolkit's libdevice on its first
+        compile when it emulates precision casts. The backend's compile context
+        makes that choice up front, so a kernel compiled before an Inductor
+        compile has the same Triton cache key as one compiled after it."""
+        import triton
+        import triton.language as tl
+        from torch._inductor.runtime import compile_tasks
+        from triton import knobs
+
+        saved = (knobs.nvidia.libdevice_path, os.environ.get("TRITON_LIBDEVICE_PATH"))
+
+        def reset(path, env):
+            knobs.nvidia.libdevice_path = path
+            if env is None:
+                os.environ.pop("TRITON_LIBDEVICE_PATH", None)
+            else:
+                os.environ["TRITON_LIBDEVICE_PATH"] = env
+
+        self.addCleanup(reset, *saved)
+        reset(None, None)
+        compile_tasks._set_triton_libdevice_path_impl()
+        toolkit = knobs.nvidia.libdevice_path
+        if toolkit is None:
+            self.skipTest("no CUDA toolkit libdevice for Inductor to choose")
+        reset(None, None)
+
+        def add_one(x_ptr, BLOCK: tl.constexpr):
+            offsets = tl.arange(0, BLOCK)
+            tl.store(x_ptr + offsets, tl.load(x_ptr + offsets) + 1)
+
+        x = torch.zeros(16, device="cuda")
+
+        def cache_key():
+            # A new JIT function each time: one already compiled answers from
+            # its in-memory cache, which does not see the libdevice.
+            return triton.jit(add_one).warmup(x, BLOCK=16, grid=(1,)).hash
+
+        with CudaBackend.get_extra_aoti_compile_context_manager([]):
+            self.assertEqual(knobs.nvidia.libdevice_path, toolkit)
+            before = cache_key()
+            torch._dynamo.reset()
+            with torch._inductor.config.patch(
+                emulate_precision_casts=True, force_disable_caches=True
+            ):
+                torch.compile(lambda t: t.sin() + 1, fullgraph=True)(x)
+            after = cache_key()
+        self.assertEqual(knobs.nvidia.libdevice_path, toolkit)
+        self.assertEqual(before, after)
 
     def test_small_gpu_override_survives_a_thread_that_leaves_first(self):
         from executorch.backends.cuda.cuda_backend import (
@@ -1295,8 +1430,9 @@ class TestCudaExport(unittest.TestCase):
 
     def test_measured_routing_is_on_by_default(self):
         """Without the compile spec, the passes that measure the calls several
-        implementations can run follow the replacement pass; OFF leaves them
-        out."""
+        implementations can run follow the replacement pass, before the Helion
+        lowering that always runs last; OFF leaves them out."""
+        from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
         from executorch.backends.cuda.triton.measured_routing import (
             ApplyChoicesPass,
             MeasureChoicesPass,
@@ -1310,10 +1446,15 @@ class TestCudaExport(unittest.TestCase):
             )
         ]
         self.assertEqual(
-            default[-3:],
-            [ReplaceEdgeOpWithTritonOpPass, MeasureChoicesPass, ApplyChoicesPass],
+            default[-4:],
+            [
+                ReplaceEdgeOpWithTritonOpPass,
+                MeasureChoicesPass,
+                ApplyChoicesPass,
+                LowerHelionPass,
+            ],
         )
-        self.assertEqual(off, default[:-2])
+        self.assertEqual(off, default[:-3] + default[-1:])
 
     def test_missing_scatter_kernel_fails_at_export(self):
         """The scatter fallback writes its kernel call itself, and the check for
@@ -1424,7 +1565,7 @@ class TestCudaExport(unittest.TestCase):
         # The masked call keeps a float bias, which the Triton kernels do not take.
         output = "\n".join(logs.output)
         self.assertIn("Replaced 2 nodes with Triton kernels", output)
-        self.assertIn("Using split-K decode SDPA", output)
+        self.assertIn("(split-K decode SDPA (L_kv=", output)
         from executorch.export.utils import is_fbcode
 
         if is_fbcode():
@@ -1577,7 +1718,6 @@ class TestCudaExport(unittest.TestCase):
     def test_complex_product_with_cpu_tensor_without_dims(self):
         """A program on the GPU can keep tensors with no dims on the CPU, and
         complex products with them still lower."""
-        from executorch.runtime import Runtime
 
         class Scaled(torch.nn.Module):
             def __init__(self, factor):
@@ -1597,22 +1737,7 @@ class TestCudaExport(unittest.TestCase):
             with self.subTest(dtype=factor.dtype):
                 model = Scaled(factor).to("cuda")
                 program = self._export_to_cuda_with_lower(model, (x,)).to_executorch()
-                with tempfile.TemporaryDirectory() as directory:
-                    path = os.path.join(directory, "model.pte")
-                    with open(path, "wb") as f:
-                        program.write_to_file(f)
-                    program.write_tensor_data_to_file(directory)
-                    (data,) = [
-                        os.path.join(directory, name)
-                        for name in os.listdir(directory)
-                        if name.endswith(".ptd")
-                    ]
-                    method = (
-                        Runtime.get()
-                        .load_program(path, data_path=data)
-                        .load_method("forward")
-                    )
-                    (output,) = method.execute([x.cpu()])
+                (output,) = _execute(program, "forward", [x.cpu()])
                 torch.testing.assert_close(output.cpu(), model(x).cpu())
 
     def test_device_info_propagated_to_cuda_delegate_outputs(self):

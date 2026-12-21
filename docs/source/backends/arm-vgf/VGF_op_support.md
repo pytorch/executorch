@@ -6,9 +6,11 @@ This page lists VGF-supported PyTorch APIs and the dtype and quantization modes 
 
 `8x8` means 8-bit activations and 8-bit weights. `16x8` means 16-bit activations and 8-bit weights. `8x4` means 8-bit activations and 4-bit weights.
 
+`dynamic 8x8` (dynamic A8W8) computes the INT8 activation scale from the input at runtime. Weights are statically quantized to INT8. See the [dynamic A8W8 tutorial](tutorials/vgf-dynamic-w8a8-quantization.md).
+
 `FP8E4M3` and `FP8E5M2` require their respective TOSA extensions (`fp8e4m3`, `fp8e5m2`); they are not enabled by the default VGF compile spec. 
 
-Total supported PyTorch APIs: **165**.
+Total supported PyTorch APIs: **166**.
 
 | PyTorch API | Support profile | DType | Quantization mode |
 | --- | --- | --- | --- |
@@ -24,6 +26,7 @@ Total supported PyTorch APIs: **165**.
 | `torch.any` | FP, INT | `FP32`, `INT8` | 8x8 |
 | `torch.arange` | FP, INT | `FP32`, `INT8` | 8x8 |
 | `torch.argmax` | FP, INT | `FP32`, `FP16`, `BF16`, `INT8` | 8x8 |
+| `torch.argmin` | FP | `FP32` | - |
 | `torch.as_strided_copy` | FP, INT | `FP32`, `INT8` | 8x8 |
 | `torch.asin` | FP, INT | `FP32`, `INT8` | 8x8 |
 | `torch.asinh` | FP, INT | `FP32`, `INT8` | 8x8 |
@@ -118,7 +121,7 @@ Total supported PyTorch APIs: **165**.
 | `torch.nn.Hardswish` / `torch.nn.functional.hardswish` | FP, INT | `FP32`, `INT8` | 8x8 |
 | `torch.nn.Hardtanh` / `torch.nn.functional.hardtanh` | FP, INT | `FP32`, `INT8` | 8x8 |
 | `torch.nn.LeakyReLU` / `torch.nn.functional.leaky_relu` | FP, INT | `FP32`, `INT8` | 8x8 |
-| `torch.nn.Linear` / `torch.nn.functional.linear` | FP, INT | `FP32`, `INT8`, `INT4` | 8x8, 8x4 |
+| `torch.nn.Linear` / `torch.nn.functional.linear` | FP, INT | `FP32`, `INT8`, `INT4` | 8x8, dynamic 8x8, 8x4 |
 | `torch.nn.LogSoftmax` / `torch.nn.functional.log_softmax` | FP, INT | `FP32`, `INT8` | 8x8 |
 | `torch.nn.MaxPool2d` / `torch.nn.functional.max_pool2d` | FP, INT | `FP32`, `INT8` | 8x8 |
 | `torch.nn.Mish` / `torch.nn.functional.mish` | FP, INT | `FP32`, `INT8` | 8x8 |
