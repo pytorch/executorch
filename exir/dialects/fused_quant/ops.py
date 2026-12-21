@@ -2299,8 +2299,8 @@ def _upsample_nearest2d_channels_last_impl(
     out_dtype: torch.dtype,
     out_quant_min: int,
     out_quant_max: int,
-    output_size: Optional[list[int]] = None,
-    scale_factors: Optional[list[float]] = None,
+    output_size: Optional[list[int]],
+    scale_factors: Optional[list[float]],
 ) -> torch.Tensor:
     inp_qp = _make_qp(
         inp_scale, inp_zero_point, inp_dtype, inp_quant_min, inp_quant_max
@@ -2332,8 +2332,8 @@ def _upsample_nearest2d_channels_last_meta(
     out_dtype: torch.dtype,
     out_quant_min: int,
     out_quant_max: int,
-    output_size: Optional[list[int]] = None,
-    scale_factors: Optional[list[float]] = None,
+    output_size: Optional[list[int]],
+    scale_factors: Optional[list[float]],
 ) -> torch.Tensor:
     inp_qp = _make_qp(
         inp_scale, inp_zero_point, inp_dtype, inp_quant_min, inp_quant_max
@@ -2938,7 +2938,7 @@ for _name, _inputs, _extras, _aten_op in (
     (
         "upsample_nearest2d",
         ("inp",),
-        "SymInt[]? output_size=None, float[]? scale_factors=None",
+        "SymInt[]? output_size, float[]? scale_factors",
         torch.ops.aten.upsample_nearest2d.vec,
     ),
 ):
