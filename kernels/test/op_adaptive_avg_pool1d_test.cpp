@@ -1,7 +1,4 @@
 /*
- * Copyright (c) Meta Platforms, Inc. and affiliates.
- * All rights reserved.
- *
  * This source code is licensed under the BSD-style license found in the
  * LICENSE file in the root directory of this source tree.
  */
@@ -175,6 +172,22 @@ TEST_F(OpAdaptiveAvgPool1DOutTest, UnsupportedDtype) {
   auto in = tf.ones({1, 1, 3});
   auto out = tf.zeros({1, 1, 2});
   ET_EXPECT_KERNEL_FAILURE(context_, pool(in, {2}, out));
+}
+
+TEST_F(OpAdaptiveAvgPool1DOutTest, UnsupportedDtypeLong) {
+  TensorFactory<ScalarType::Long> tf;
+  auto in = tf.ones({1, 1, 3});
+  auto out = tf.zeros({1, 1, 2});
+  ET_EXPECT_KERNEL_FAILURE(context_, pool(in, {2}, out));
+}
+
+// 16777217 is 2^24 + 1, which float cannot hold exactly.
+TEST_F(OpAdaptiveAvgPool1DOutTest, DoubleAccumulatesInDouble) {
+  TensorFactory<ScalarType::Double> tf;
+  auto in = tf.make({1, 2}, {16777217.0, 16777217.0});
+  auto out = tf.zeros({1, 1});
+  pool(in, {1}, out);
+  EXPECT_TENSOR_EQ(out, tf.make({1, 1}, {16777217.0}));
 }
 
 #ifndef USE_ATEN_LIB

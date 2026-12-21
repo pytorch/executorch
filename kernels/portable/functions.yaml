@@ -16,10 +16,6 @@
 #
 # See the README.md file in this directory for a description of the syntax used
 # by this file.
-- op: adaptive_avg_pool1d.out
-  kernels:
-    - arg_meta: null
-      kernel_name: torch::executor::adaptive_avg_pool1d_out
 
 - op: _adaptive_avg_pool2d.out
   kernels:
@@ -95,6 +91,11 @@
   kernels:
     - arg_meta: null
       kernel_name: torch::executor::acosh_out
+
+- op: adaptive_avg_pool1d.out
+  kernels:
+    - arg_meta: null
+      kernel_name: torch::executor::adaptive_avg_pool1d_out
 
 - op: add.out
   kernels:

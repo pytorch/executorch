@@ -44,9 +44,10 @@ Tensor& adaptive_avg_pool1d_out(
 
   ScalarType in_type = in.scalar_type();
 
+  // @lint-ignore CLANGTIDY facebook-hte-CArray
   static constexpr const char op_name[] = "adaptive_avg_pool1d.out";
 
-  ET_SWITCH_FLOATHBF16_TYPES_AND(Long, in_type, ctx, op_name, CTYPE, [&]() {
+  ET_SWITCH_FLOATHBF16_TYPES(in_type, ctx, op_name, CTYPE, [&]() {
     using AccumulateType = decltype(float{} + CTYPE{});
     const CTYPE* const in_ptr = in.const_data_ptr<CTYPE>();
     CTYPE* const out_ptr = out.mutable_data_ptr<CTYPE>();
