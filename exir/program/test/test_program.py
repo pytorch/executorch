@@ -20,7 +20,7 @@ from executorch.exir import (
     ExecutorchBackendConfig,
     ExecutorchProgram,
 )
-from executorch.exir._serialize._cord import Cord
+from executorch.exir._serialize._cord import Cord, FileBackedData
 from executorch.exir.backend.test.op_partitioner_demo import (
     AddMulPartitionerDemo,
     AllNodesPartitionerDemo,
@@ -1466,6 +1466,85 @@ class TestProgramManagers(unittest.TestCase):
                 ):
                     with self.assertRaises(OSError):
                         save_pte_program(et, path, directory)
+
+    def test_save_raises_before_it_writes_if_data_changed(self):
+        model = TestLinear()
+        et = to_edge(
+            torch.export.export(model, model._get_random_inputs(), strict=True)
+        ).to_executorch()
+        with tempfile.TemporaryDirectory() as directory:
+            names = ("in_pte", "in_ptd", "in_ptd_first")
+            paths = [os.path.join(directory, n) for n in names]
+            # Old times, so a later write changes them, and one per file, so a check that
+            # mixes up the files fails. Even seconds after 1980 hold on FAT too.
+            times = [1_000_000_000, 1_000_000_002, 1_000_000_004]
+
+            def write_unchanged(i: int) -> None:
+                with open(paths[i], "wb") as f:
+                    f.write(b"FileBacked")
+                os.utime(paths[i], (times[i], times[i]))
+
+            for i in range(len(paths)):
+                write_unchanged(i)
+            et._tensor_data["first"] = Cord(b"First")
+            # Two buffers, so a check of only the first one in a Cord fails.
+            et._tensor_data["weights"] = Cord(FileBackedData(paths[2]))
+            et._tensor_data["weights"].append(FileBackedData(paths[1]))
+            pte = os.path.join(directory, "model.pte")
+            save_pte_program(et, pte, directory)
+            with open(os.path.join(directory, "weights.ptd"), "rb") as f:
+                self.assertEqual(b"FileBacked" * 2, f.read())
+            outputs = [pte] + [
+                os.path.join(directory, n) for n in ("first.ptd", "weights.ptd")
+            ]
+
+            def write_old_outputs() -> None:
+                for output in outputs:
+                    with open(output, "wb") as f:
+                        f.write(b"old")
+
+            def check_old_outputs() -> None:
+                for output in outputs:
+                    with open(output, "rb") as f:
+                        self.assertEqual(b"old", f.read(), output)
+
+            os.truncate(paths[1], 4)
+            write_old_outputs()
+            with self.assertRaisesRegex(RuntimeError, "has 4 bytes"):
+                et.write_tensor_data_to_file(directory)
+            # Cut short, so it fails to load, unlike the old .ptd next to a new .pte.
+            with open(outputs[2], "rb") as f:
+                self.assertEqual(b"FileBacked", f.read())
+            write_unchanged(1)
+            # Until the last case, file-backed data is only in a .ptd, as with CUDA. The
+            # last case fails if save_pte_program writes the .ptd files first.
+            for name, i in (("second", 1), ("first", 2), (".pte", 0)):
+                if i == 0:
+                    et._pte_data.append(FileBackedData(paths[0]))
+                os.truncate(paths[i], 4)
+                write_old_outputs()
+                with self.subTest(changed=name):
+                    with self.assertRaisesRegex(RuntimeError, "has 4 bytes"):
+                        save_pte_program(et, pte, directory)
+                    check_old_outputs()
+                write_unchanged(i)
+            os.rename(paths[1], paths[1] + "~")
+            with self.assertRaises(FileNotFoundError):
+                save_pte_program(et, pte, directory)
+            check_old_outputs()
+            # A new inode number alone, as FAT and FUSE mounts can give after a remount.
+            write_unchanged(1)
+            save_pte_program(et, pte, directory)
+            with open(pte, "rb") as f:
+                self.assertTrue(f.read().endswith(b"FileBacked"))
+            write_old_outputs()
+            # An older copy of the same size put back.
+            with open(paths[1], "r+b") as f:
+                f.write(b"Rewritten!")
+            os.utime(paths[1], (times[0], times[0]))
+            with self.assertRaisesRegex(RuntimeError, "in_ptd changed"):
+                save_pte_program(et, pte, directory)
+            check_old_outputs()
 
     def test__transform_override_verifiers(self):
         """Test that _transform can override verifiers in the exported program."""

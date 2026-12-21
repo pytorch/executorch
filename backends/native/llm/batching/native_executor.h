@@ -35,6 +35,7 @@
 #include <executorch/extension/llm/batching/speculative/speculative.h>
 #include <executorch/extension/llm/cache/cache.h>
 #include <executorch/runtime/core/result.h>
+#include <executorch/runtime/core/span.h>
 
 namespace ptn {
 
@@ -42,6 +43,62 @@ namespace ptn {
 // product of its leading dims, or -1 when its last dim is not `width`, a dim
 // is negative or the product overflows.
 int64_t tap_output_rows(const std::vector<int64_t>& sizes, int64_t width);
+
+// Where an executable binds a step's tokens or embedding rows, positions and
+// selector among its own inputs.
+struct NativeInputSlots {
+  std::optional<size_t> tokens = 0;
+  std::optional<size_t> embeddings;
+  size_t positions = 1;
+  size_t selector = 2;
+};
+
+// The slots of a decoder method's inputs, by name: `input_ids` or
+// `inputs_embeds`, `cache_position` and `logits_to_keep`. nullopt, logged,
+// when one is missing, an input repeats, or a name is none of these.
+std::optional<NativeInputSlots> native_input_slots(
+    const PreparedSignature& signature);
+
+// A Native prepared-input provider binds the embedding rows of a physical
+// slice to `text_decoder`'s `inputs_embeds`, at the slot the executor gives.
+// The executor binds the positions and selector, declares the cache step and
+// executes this invocation exactly once.
+struct NativePreparedPrefill {
+  std::function<bool(
+      const executorch::extension::llm::batching::PreparedInput&)>
+      accepts;
+  std::function<bool(
+      EngineExecutable&,
+      size_t embeddings_slot,
+      const executorch::extension::llm::batching::BatchInput&,
+      size_t offset,
+      size_t rows)>
+      bind_slice;
+  // Optional: readies a slice's rows before the step commits anything, for
+  // every prepared slice of the step in order. A refusal fails the step with
+  // every session unchanged; bind_slice then only binds what it readied. A
+  // provider keeping rows between the two belongs to one executor: copies of
+  // a config share it.
+  std::function<bool(
+      const executorch::extension::llm::batching::BatchInput&,
+      size_t offset,
+      size_t rows)>
+      prepare_slice;
+  // Optional, in place of prepare_slice and bind_slice: a prepared slice's
+  // float rows, `rows` by text_decoder's embedding width, or nullopt to fail
+  // the step. The executor fills a step's prepared slices before anything
+  // commits, keeps the rows only for that run and binds each slice its own.
+  std::function<std::optional<std::vector<float>>(
+      const executorch::extension::llm::batching::BatchInput&,
+      size_t offset,
+      size_t rows)>
+      fill_slice;
+  // Optional: whether the provider can bind `text_decoder`'s embeddings slot.
+  std::function<bool(const EngineExecutable&, size_t embeddings_slot)> validate;
+  // Optional: runs once on the engine thread when the executor initializes,
+  // after it compiles its methods.
+  std::function<void(EngineHost&)> initialize;
+};
 
 class NativeTapRows final
     : public executorch::extension::llm::batching::speculative::TapRows {
@@ -90,6 +147,12 @@ struct NativeExecutorConfig {
   std::vector<executorch::extension::llm::cache::KVStorage> layer_storage;
   executorch::extension::llm::cache::KVQuantImpl kv_quant_impl =
       executorch::extension::llm::cache::KVQuantImpl::Auto;
+  // Optional positive initial row count; unset uses the cache default.
+  std::optional<int> offgraph_initial_capacity;
+  std::optional<NativePreparedPrefill> prepared_prefill;
+  // Compile the package's token_embedding for read_decoder_embeddings();
+  // needs a prepared prefill.
+  bool prepare_decoder_embeddings = false;
 };
 
 class NativeExecutor final
@@ -129,6 +192,9 @@ class NativeExecutor final
       const executorch::extension::llm::batching::BatchInput& batch,
       executorch::extension::llm::batching::BatchOutput& out) override;
 
+  bool accepts(const executorch::extension::llm::batching::PreparedInput& input)
+      const override;
+
   // SpeculativeTarget keeps physical cache IDs and engine handles private.
   executorch::extension::llm::batching::Executor& executor() override;
   bool check(
@@ -162,14 +228,31 @@ class NativeExecutor final
       float* logits,
       executorch::extension::llm::batching::Position position) override;
 
+  // The rows token_embedding returns for `tokens`, the rows text_decoder
+  // reads, without running a decoder or changing session state. Set
+  // prepare_decoder_embeddings before create(), then call on the engine
+  // thread after initialize(). Pass at most preferred_batch_tokens() IDs and
+  // exactly tokens.size() * width destination elements.
+  bool read_decoder_embeddings(
+      executorch::runtime::Span<
+          const executorch::extension::llm::batching::Token> tokens,
+      executorch::runtime::Span<float> destination);
+
   // Native pairing API: create the drafter on the same host, using only
   // those loaded constants the engine proves identical to the draft's.
   EngineHost& engine_host() const;
+  // The one context every method of the package compiles in; its byte
+  // counters show what the methods load together.
+  const EngineContext& engine_context() const;
   // Whether tap rows come back in host memory rather than in a rows buffer
   // on the engine's device. initialize() decides it once, from the config's
   // taps_on_host and whether the engine has rows buffers; before that, the
   // config's taps_on_host.
   bool taps_on_host() const;
+  // Where decode steps stage the rows they sample. Steps reuse the storage
+  // and only grow it, so a step no wider than an earlier one allocates and
+  // clears nothing.
+  const float* decode_logits_data() const;
   std::optional<std::string> annotated_weight(const std::string& name) const;
   // The base package and method a draft imports constants from.
   ImportBase import_base() const;
@@ -182,7 +265,8 @@ class NativeExecutor final
           executorch::extension::llm::batching::speculative::VerifyOwner>&
           owners,
       std::vector<float>& logits,
-      executorch::extension::llm::batching::speculative::VerifyResult& out);
+      executorch::extension::llm::batching::speculative::VerifyResult& out,
+      bool& refused);
   bool run_impl(
       const executorch::extension::llm::batching::BatchInput& batch,
       executorch::extension::llm::batching::BatchOutput& out,

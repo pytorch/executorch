@@ -11,7 +11,16 @@
 #include <chrono>
 #include <csignal>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
+
+DEFINE_int32(
+    offgraph_initial_capacity,
+    -1,
+    "Native target KV rows reserved at startup: -1 (default) starts at up to "
+    "512 rows and grows on demand; positive N reserves up to N rows and uses "
+    "more device memory up front. Capacity is resident sessions times "
+    "context length. Zero and values below -1 are invalid.");
 
 int main(int argc, char** argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
@@ -44,9 +53,30 @@ int main(int argc, char** argv) {
   int status = 1;
   try {
     namespace llm = executorch::extension::llm;
-    auto batching_runtime = llm::create_muse_glimmer_batching_runtime();
+    const bool capacity_unset =
+        gflags::GetCommandLineFlagInfoOrDie("offgraph_initial_capacity")
+            .is_default;
+    if (FLAGS_backend != "native" && !capacity_unset) {
+      throw std::invalid_argument(
+          "--offgraph_initial_capacity requires --backend=native");
+    }
+    if (FLAGS_offgraph_initial_capacity == 0 ||
+        FLAGS_offgraph_initial_capacity < -1) {
+      throw std::invalid_argument(
+          "--offgraph_initial_capacity must be -1 or a positive row count");
+    }
+    std::optional<int> initial_capacity;
+    if (FLAGS_offgraph_initial_capacity > 0) {
+      initial_capacity = FLAGS_offgraph_initial_capacity;
+    }
+    auto batching_runtime = llm::create_muse_glimmer_batching_runtime(
+        initial_capacity, /*reject_truncated_completion=*/true);
     executorch::examples::llm_server::MultiplexedWorkerConfig transport;
     transport.max_inflight_requests = FLAGS_max_inflight_requests;
+    // The readiness field belongs to the ET_EXPERIMENTAL worker config.
+    // @lint-ignore CLANGTIDY facebook-hte-Deprecated
+    transport.supports_image =
+        batching_runtime->backend.preparation->has_vision;
     transport.max_input_frame_bytes = FLAGS_max_input_frame_bytes;
     transport.max_frame_bytes = 1024 * 1024;
     // The runtime compiles the model and uploads its weights before it is
@@ -54,6 +84,7 @@ int main(int argc, char** argv) {
     // engine, takes longer than the default. A failed initialization still
     // exits at once.
     transport.startup_timeout = std::chrono::minutes(10);
+    transport.supports_video = batching_runtime->backend.preparation->has_video;
     transport.prompt_preparer =
         [spec = batching_runtime->backend.preparation](
             const nlohmann::json& request,

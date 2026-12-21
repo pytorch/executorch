@@ -114,11 +114,12 @@ struct CacheAttentionKernel {
 };
 
 // The chains of one Helion target, pinned for the GPU whose Metal device name
-// is `chip`.
+// is `chip`; they run on the GPUs named in `also_runs_on` too.
 struct CacheKernelSet {
   std::string_view target;
   std::string_view chip;
   std::vector<CacheAttentionKernel> chains;
+  std::vector<std::string_view> also_runs_on = {};
 };
 
 inline std::vector<CacheKernelSet>& cache_kernel_sets() {

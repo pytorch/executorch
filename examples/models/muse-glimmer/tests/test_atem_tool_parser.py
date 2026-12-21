@@ -257,6 +257,43 @@ def test_cot_then_tool_call_leading_text_preserved():
     assert "Let me check the weather." in r.normal_text
 
 
+def test_opener_quoted_in_cot_does_not_hide_later_call():
+    # The private CoT quotes the block opener without closing it; the call in
+    # the next message is still a call.
+    text = (
+        f" to=self{_MESSAGE}I invoke a function by writing a "
+        f'"<atem:function_calls>" block.{_EOM}'
+        + f"{_START}assistant to=commentary{_MESSAGE}Checking Paris.{_EOM}"
+        + f"{_START}assistant to=get_weather.get_weather{_MESSAGE}"
+        + _atem("get_weather.get_weather", [("city", "Paris")])
+    )
+    r = _parse(text)
+    assert [(c.name, json.loads(c.arguments)) for c in r.calls] == [
+        ("get_weather", {"city": "Paris"})
+    ]
+
+
+@pytest.mark.parametrize("real", [False, True])
+def test_commentary_example_is_not_a_call(real):
+    # Reasoning quotes the opener, commentary shows a worked example, and only
+    # the message addressed to the tool is a call.
+    text = (
+        f" to=self{_MESSAGE}I invoke a function by writing a "
+        f'"<atem:function_calls>" block.{_EOM}'
+        + f"{_START}assistant to=commentary{_MESSAGE}Example:\n"
+        + _atem("get_weather.get_weather", [("city", "Rome")])
+        + _EOM
+    )
+    if real:
+        text += f"{_START}assistant to=get_weather.get_weather{_MESSAGE}" + _atem(
+            "get_weather.get_weather", [("city", "Paris")]
+        )
+    r = _parse(text)
+    assert [json.loads(c.arguments) for c in r.calls] == (
+        [{"city": "Paris"}] if real else []
+    )
+
+
 def test_plain_text_passes_through():
     text = "The weather is nice today."
     r = _parse(text)
