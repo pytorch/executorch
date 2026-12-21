@@ -225,3 +225,43 @@ TEST_F(OpSplitWithSizesCopyOutTest, WrappingSplitSizes) {
           0,
           executorch::aten::TensorList(outs.data(), outs.size())));
 }
+
+TEST_F(OpSplitWithSizesCopyOutTest, OutputsMustShareADtype) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "The ATen target runs ATen's kernel, not this check");
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Float>
+      tf;
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Double>
+      tf_double;
+  torch::executor::testing::TensorFactory<executorch::aten::ScalarType::Byte>
+      tf_byte;
+  executorch::aten::Tensor self = tf.make({4}, {1, 2, 3, 4});
+  const std::vector<int64_t> split_sizes = {2, 2};
+
+  // Converting the input on the way out stays valid.
+  std::vector<executorch::aten::Tensor> outs = {
+      tf_double.zeros({2}), tf_double.zeros({2})};
+  op_split_with_sizes_copy_out(
+      self,
+      executorch::aten::ArrayRef<int64_t>(
+          split_sizes.data(), split_sizes.size()),
+      0,
+      executorch::aten::TensorList(outs.data(), outs.size()));
+  EXPECT_TENSOR_EQ(outs[0], tf_double.make({2}, {1, 2}));
+  EXPECT_TENSOR_EQ(outs[1], tf_double.make({2}, {3, 4}));
+
+  // The kernel writes every output as out[0]'s dtype, so a Byte second
+  // output would take eight-byte elements in a buffer sized for one.
+  std::vector<executorch::aten::Tensor> mixed_outs = {
+      tf_double.zeros({2}), tf_byte.zeros({2})};
+  ET_EXPECT_KERNEL_FAILURE(
+      context_,
+      op_split_with_sizes_copy_out(
+          self,
+          executorch::aten::ArrayRef<int64_t>(
+              split_sizes.data(), split_sizes.size()),
+          0,
+          executorch::aten::TensorList(
+              mixed_outs.data(), mixed_outs.size())));
+}
