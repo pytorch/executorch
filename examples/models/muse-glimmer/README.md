@@ -276,18 +276,23 @@ This includes the vision encoder and writes its position-embedding data alongsid
 the model. The resulting export can serve both text-only and image requests;
 a separate text-only export is not required.
 
-On CUDA, a TorchAO 8da4w checkpoint can also be used with `--mmproj`:
+On CUDA, a TorchAO 8da4w or NVFP4 checkpoint can also be used with `--mmproj`:
 use `--torchao` instead of `--gguf` for solo export, or `--target-torchao`
 instead of `--target-gguf` for DFlash export. Keep `--use-offgraph-kv-cache`
-and BF16 activations. The existing projector and host image preprocessing
-paths are unchanged. CUDA DFlash uses a BF16 KV cache; solo can also use
-`--kv-cache-dtype q4_gs32_zpf16` with `--kv-layout sequence`.
+and BF16 activations; an NVFP4 checkpoint with `--mmproj` is refused with the
+in-graph cache, and an NVFP4 DFlash target also needs `--kv-layout sequence`,
+whatever its KV cache format. The existing projector and host image preprocessing
+paths are unchanged. Solo and DFlash can use `--kv-cache-dtype q4_gs32_zpf16`
+or `nvfp4` with `--kv-layout sequence` for the target, whatever its weight
+format; the DFlash draft cache stays BF16.
 
 The server's `--max-context` sets the per-session runtime limit and must not
 exceed the exported limit. Runtime cache allocation is separate from that limit.
-For MLX, off-graph exports use the checkpoint's native context limit rather than
-`--max-seq-len`, and KV storage grows as needed instead of allocating the full
-context up front.
+On CUDA both exporters take every target's context from `--max-seq-len`
+(default 131072), and warn when it differs from the context a GGUF or an 8da4w
+`params.json` declares. For MLX, off-graph exports use the checkpoint's native
+context limit rather than `--max-seq-len`, and KV storage grows as needed
+instead of allocating the full context up front.
 
 ### Helion attention kernels on Apple M5 Max
 
@@ -307,9 +312,9 @@ bits (see [4-bit KV cache](#4-bit-kv-cache-mlx)), and
 `m5_max_offgraph_q4_kernels.cpp` is generated from it; `m4_max_offgraph_q4.py`
 pins the decode from 2K live keys and the DFlash verify for the M4 Max
 (`m4_max_offgraph_q4_kernels.cpp`), and `m4_max_offgraph_bf16.py` its BF16
-cache's decode from 2K live keys (`m4_max_offgraph_bf16_kernels.cpp`), which
-the runtime binds only on an Apple M4 Max; the M4 sources are generated on an
-M4 Max. A chain runs only on its exact dtype
+cache's decode from 2K live keys and multi-row sliding-window verify
+(`m4_max_offgraph_bf16_kernels.cpp`), which the runtime binds on Apple M4 Max,
+M4 Pro, and M4; the M4 sources are generated on an M4 Max. A chain runs only on its exact dtype
 and storage; build the sources in:
 
 ```bash
@@ -349,6 +354,19 @@ values the eager reference with 4-bit KV computes with. The DFlash draft's
 cache stays BF16.
 `serve_batching` takes the same choices as `--kv-storage` and
 `--kv-quant-impl` and passes them to its worker.
+
+### 4-bit KV cache (native)
+
+The native batching worker takes `--kv_storage=q4_1`: the full-attention
+layers store ggml's Q4_1 blocks, and the windowed layers and the DFlash draft's
+cache keep the native KV dtype. Decode-sized calls read the blocks as they are;
+larger calls, such as prefill chunks, convert them first (to F16 on a GPU, F32
+on the CPU). `--kv_storage=fp32` selects unquantized storage;
+`--native_kv_dtype` controls its floating-point dtype: `auto` is FP16 on a GPU
+and FP32 on the CPU, and an explicit `fp32` on a GPU stores FP32 that flash
+attention reads as FP16 (twice the memory, the same output). Native refuses
+`q4_gs32_zpf16`, and offers Q4_1 packed only: it refuses
+`--kv_quant_impl=emulated` when a layer stores Q4_1.
 
 ### Set up the batching runtime
 
@@ -402,9 +420,11 @@ CUDA DFlash and both DFlash2 backends run draft attention over the trained block
 For example, a D = 16 artifact processes 16 positions when N = 3. DFlash2
 projects and scores only the first N proposals. Changing D requires a new export.
 
-The CUDA batching verifier accepts 2 to D - 1 proposals. Draft proposals are
-greedy on both batching backends. Per-request temperature, top-p, and top-k
-apply to target sampling.
+The CUDA batching verifier accepts 2 to D - 1 proposals. Per-request
+temperature, top-p, and top-k apply to target sampling. MLX DFlash2, and CUDA
+DFlash2 with artifacts that export the Gumbel samplers, draft a sampled request
+without top-k or top-p with the same Gumbel noise the target samples with (see
+BATCHING_SERVING.md); other requests, and original DFlash, propose greedily.
 
 Choose concurrency and prefix-cache limits to fit available memory. Prefix
 snapshots are disabled by default; omit `--prefix-cache-entries` to disable them.
@@ -418,11 +438,312 @@ parts containing inline base64 JPEG or PNG data URLs. The batching server accept
 up to eight ordered images across each submitted conversation; use the complete
 history on follow-up turns. Remote image URLs and local image paths are not supported.
 
+For Native image serving (one image, with or without DFlash), export the base
+and the vision PTN from the same model (see the
+[batching serving guide](BATCHING_SERVING.md#native) for both commands) and
+pass `--native-vision-ptn` to the batching launcher beside `--model-path`. The
+launcher reads both PTNs' metadata and refuses a pair whose recorded sources
+differ: the Hub repository and revision, the SHA-256 of the exported
+`config.json`, and a local directory's config identity. A source either PTN
+does not record is not compared; a missing Hub source, as for a local model
+directory, is logged as a warning. The worker checks the vision PTN's
+contract and that its rows fit the base's `text_decoder`.
+With images, a DFlash draft must not tap `blk.0.inp`: in `text_decoder` it is
+the prompt's rows, an input rather than a value the base computes, so such a
+pair is refused at startup.
+
 The endpoint is `http://127.0.0.1:8000/v1/chat/completions`; the smoke request in
 [Serve](#serve) and the [Pi configuration](#use-from-pi) below work with this
 server too. See the
 [batching serving guide](BATCHING_SERVING.md) for image support, session behavior,
 and detailed limits.
+
+## Muse Glimmer 1.5
+
+The same exporters, runners and server run Muse Glimmer 1.5. Its text
+checkpoint differs from 1.0 in ways the exporters read from `params.json`:
+
+- `residual_dtype: fp32` marks a checkpoint trained with an FP32 residual
+  stream. It runs with a BF16 residual stream, as its standalone inference
+  port does, with the norm gains holding BF16 values in FP32 (each norm
+  normalizes in FP32 and rounds once to BF16) and SwiGLU computed in FP32
+  with one rounding; CUDA's fused 8da4w gate/up kernels compute this SwiGLU
+  in an FP32 epilogue. Add `residual_fp32: true` to `params.json` to keep the
+  residual stream in FP32 as trained. Exports keep BF16 activations.
+- `quantization.kv_fake_quant` (4-bit fractional, groups of 32, global
+  layers) round-trips the global layers' K/V in the eager model and in-graph
+  KV caches; TurboQuant caches refuse it. Off-graph exports write raw K/V;
+  the runtime cache's storage format is their only rounding.
+- The INT4wINT8a weights are quantization-aware trained: 4-bit fractional
+  weights in groups of 256 along K and per-token INT8 activations, the format
+  of `_quantize_ptq.py --scheme 8da4w`.
+
+The vision encoder samples its position grid with ij coordinates, which the
+exporters take from `--vision-pos-emb-ij` (below).
+
+Start from a prepared 8da4w directory containing `model.pt` and `params.json`.
+`loaders/convert_hf_checkpoint.py` writes it from the official INT4 release
+([meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4)), <!-- @lint-ignore -->
+copying its packed INT4 weights without quantizing them again (about 30 GB of
+memory), and takes the 1.5 runtime numerics above from the release's
+`qat_quantization_spec.json`:
+
+```bash
+python -m executorch.examples.models.muse_glimmer.loaders.convert_hf_checkpoint \
+  --checkpoint-dir assets/Muse-Glimmer-1.5-30B-INT4 --output-dir assets/glimmer-1.5-8da4w
+```
+
+For MLX off-graph export, `params.json` must declare the native context limit
+in `max_seq_len`; the converter writes the release's 1048576.
+
+```bash
+python -m executorch.examples.models.muse_glimmer.export.export_solo \
+  --torchao assets/glimmer-1.5-8da4w --backend mlx --use-offgraph-kv-cache \
+  --output-dir exports/glimmer-1.5-mlx
+```
+
+A BF16 checkpoint exports with `--checkpoint-dir`; on MLX also pass
+`--activation-dtype bfloat16`, since FP32 norm gains require BF16
+activations. Add `--mmproj "$MMPROJ" --vision-pos-emb-ij` for vision; the
+export then writes a `get_vision_pos_emb_ij` constant that the runners read,
+and exports without it keep the 1.0 grid. DFlash2 takes the same target with
+`export_dflash.py --target-torchao`; the draft shares the target's 8da4w
+embedding and output head.
+
+CUDA 8da4w export (`--torchao` or `--target-torchao` with `--backend cuda`)
+takes a vision encoder and a DFlash draft, with the off-graph KV cache.
+
+Use the `chat_template.jinja` published with the release on
+[Hugging Face](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-ExecuTorch/blob/main/chat_template.jinja). <!-- @lint-ignore -->
+
+### Muse Glimmer 1.5 INT4
+
+The release's `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` and
+`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, from
+[meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), <!-- @lint-ignore -->
+load as they are. For a text-only export, drop `--mmproj`, `--vision-pos-emb-ij`
+and `--max-vision-patches` from the commands below.
+
+#### CUDA
+
+These commands export for CUDA devices. Solo:
+
+```bash
+python -m executorch.examples.models.muse_glimmer.export.export_solo \
+  --torchao assets/glimmer-1.5-8da4w \
+  --mmproj assets/glimmer-1.5-gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --vision-pos-emb-ij \
+  --backend cuda --activation-dtype bfloat16 \
+  --use-offgraph-kv-cache --kv-layout sequence --kv-cache-dtype q4_gs32_zpf16 \
+  --max-seq-len 1048576 --max-kv-seqs 16 --forward-sizes 1,2,4,8,16,32 \
+  --max-vision-patches 16384 --max-step-tokens 4096 \
+  --output-dir exports/glimmer-1.5-cuda-solo
+```
+
+DFlash2:
+
+```bash
+python -m executorch.examples.models.muse_glimmer.export.export_dflash \
+  --target-torchao assets/glimmer-1.5-8da4w \
+  --draft-gguf assets/glimmer-1.5-gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --mmproj assets/glimmer-1.5-gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --vision-pos-emb-ij \
+  --backend cuda --activation-dtype bfloat16 \
+  --use-offgraph-kv-cache --kv-layout sequence --kv-cache-dtype q4_gs32_zpf16 \
+  --max-seq-len 1048576 --max-kv-seqs 16 --forward-sizes 1,2,4,8,16,32 \
+  --max-draft-owners 4 --max-vision-patches 16384 --max-step-tokens 4096 \
+  --output-dir exports/glimmer-1.5-cuda-dflash
+```
+
+The draft's block size is 16, so serve with `--dflash --dflash-n-draft 15`;
+with DFlash, `--max-context` is at most the draft's `dflash.context_length`
+minus 16 (1048560 for this release).
+
+#### macOS (MLX)
+
+```bash
+python -m pip install --no-deps \
+  'helion @ git+https://github.com/pytorch/helion.git@90bede6d53a68e0d348f56514de0903759748db5'
+
+python -m executorch.examples.models.muse_glimmer.export.export_dflash \
+  --target-torchao assets/glimmer-1.5-8da4w \
+  --draft-gguf assets/glimmer-1.5-gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --mmproj assets/glimmer-1.5-gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+  --vision-pos-emb-ij --backend mlx --activation-dtype bfloat16 \
+  --use-offgraph-kv-cache --kv-cache-dtype bf16 --max-vision-patches 16384 \
+  --torchao-helion-kernels auto \
+  --output-dir exports/glimmer-1.5-mlx-dflash
+```
+
+`auto` tunes the Helion kernels for the Mac it runs on. The M4 and M5 kernel
+JSONs used for the release's Metal PTE can be downloaded from
+[meta-models/Muse-Glimmer-1.5-30B-ExecuTorch](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-ExecuTorch) <!-- @lint-ignore -->
+(`metal-int4-text/provenance/helion/`) and passed as a comma-separated list
+instead to build both into one PTE.
+
+### Native PTN export for Glimmer 1.5
+
+Native imports the 1.5 GGUF release directly: the text GGUF, the DFlash2
+drafter GGUF and the vision mmproj. The exporters build the model from a
+Hugging Face config directory, which the GGUF release does not include. Use a
+directory holding `config.json` (the published Muse Glimmer layout with 1.5's
+text fields) and the serving tokenizer's `tokenizer.json`,
+`tokenizer_config.json` and `chat_template.jinja`. Base and vision PTNs record
+this directory's digests and the server refuses a pair whose digests differ,
+so export both from the same directory.
+
+```bash
+python -m executorch.backends.native.examples.hf_llm.export_image_encoder \
+  --model hf_config --mmproj mmproj.gguf \
+  --vision_position_order hw --output vision.ptn
+python -m executorch.backends.native.examples.hf_llm.export_hf_llm \
+  --model hf_config --gguf text-q4_k.gguf \
+  --quantize none --offgraph_cache --logits_to_keep selected \
+  --max_seq_length 512 --samples 1 --output base.ptn
+python -m executorch.backends.native.examples.hf_llm.export_dflash \
+  --draft_gguf dflash-q4_k.gguf --target_ptn base.ptn \
+  --max_context 512 --max_owners 4 --samples --output dflash2.ptn
+```
+
+`--samples` embeds golden samples for the runtime tests: the base takes a
+count of built-in prompts, the drafter a switch.
+
+- `--vision_position_order hw` is required. The 1.5 encoder samples its
+  position grid with ij coordinates, and the importer reads no position-order
+  key from the mmproj (the release mmproj carries none): the default `wh`
+  misplaces every non-square image without an error. The PTN records the
+  order as `vision.position_order`.
+- The importer reads the projector type from `clip.vision.projector_type`,
+  else `clip.projector_type`, and loads `muse-glimmer` and `muse-glimmer-1.5`
+  as Muse Glimmer's own. `--mmproj_projector_type NAME` also loads a file
+  naming another type that keeps the same tensor layout.
+- The patch kernel loads from three layouts: one flat `[hidden, 2*3*p*p]`
+  kernel; two planes, `v.patch_embd.weight` and `v.patch_embd.weight.1`
+  (each `[hidden, 3, p, p]`), as the release mmproj stores it; or one plane
+  holding the two frames' sum, loaded as `[W0 + W1, 0]`. The first two give
+  the same patch tensor; the third gives the same embedding for a still
+  image, up to summation order.
+- `--max_seq_length` and `--max_context` bound the rows one call takes, not
+  the context. The base declares the text GGUF's
+  `<architecture>.context_length` as its context, not `config.json`'s
+  `max_position_embeddings`; `--context_length N` overrides it. The drafter
+  records its GGUF's `dflash.context_length`; Native sizes the draft cache
+  from the base's limit.
+- The base export holds the whole model in memory: plan for about 90 GB of
+  RAM and half an hour. The vision and drafter exports take minutes.
+
+Exporting needs no ExecuTorch build. Install torch 2.15.0 and
+[`backends/native/requirements.txt`](../../../backends/native/requirements.txt)
+(transformers 5.20.0, gguf, torchao), then run the source tree in place: the
+tree must sit in a directory named `executorch`, `flatc` 24.3.25 (built from
+`third-party/flatbuffers`) must be on `PATH`, and the schema files the package
+build would stage must be copied next to the serializer:
+
+```bash
+cp executorch/schema/*.fbs executorch/exir/_serialize/
+export PYTHONPATH=$PWD PATH=/path/to/flatc/dir:$PATH
+```
+
+Serve the base with the Native launch command in the
+[batching serving guide](BATCHING_SERVING.md#native), adding
+`--native-vision-ptn vision.ptn` and `--dflash --dflash-draft dflash2.ptn`.
+
+### Muse Glimmer 1.5 NVFP4
+
+The NVFP4 release
+([meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)) <!-- @lint-ignore -->
+exports for CUDA only. The converter turns it into the NVFP4 checkpoint that
+`_quantize_ptq.py --scheme nvfp4` writes (see [NVFP4 on CUDA](#nvfp4-on-cuda)),
+without quantizing again:
+
+```bash
+python -m executorch.examples.models.muse_glimmer.loaders.convert_hf_checkpoint \
+  --checkpoint-dir assets/Muse-Glimmer-1.5-30B-NVFP4 --output-dir assets/glimmer-1.5-nvfp4
+```
+
+The exports take the mmproj and the DFlash2 draft from the INT4 section's GGUF
+release; the NVFP4 release's own assistant draft needs pytorch/executorch#27015.
+For a text-only export, drop `--mmproj`, `--vision-pos-emb-ij` and
+`--max-vision-patches` from the commands below.
+
+Solo:
+
+```bash
+python -m executorch.examples.models.muse_glimmer.export.export_solo \
+  --torchao assets/glimmer-1.5-nvfp4 \
+  --mmproj assets/glimmer-1.5-gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --vision-pos-emb-ij \
+  --backend cuda --activation-dtype bfloat16 \
+  --use-offgraph-kv-cache --kv-layout sequence --kv-cache-dtype nvfp4 \
+  --nvfp4-attn-act mxfp8_prefill \
+  --max-seq-len 1048576 --max-kv-seqs 16 --forward-sizes 1,2,4,8,16,32 \
+  --max-vision-patches 16384 --max-step-tokens 4096 \
+  --output-dir exports/glimmer-1.5-nvfp4-cuda-solo
+```
+
+DFlash2:
+
+```bash
+python -m executorch.examples.models.muse_glimmer.export.export_dflash \
+  --target-torchao assets/glimmer-1.5-nvfp4 \
+  --draft-gguf assets/glimmer-1.5-gguf/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --mmproj assets/glimmer-1.5-gguf/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --vision-pos-emb-ij \
+  --backend cuda --activation-dtype bfloat16 \
+  --use-offgraph-kv-cache --kv-layout sequence --kv-cache-dtype nvfp4 \
+  --nvfp4-attn-act mxfp8_prefill \
+  --max-seq-len 1048576 --max-kv-seqs 16 --forward-sizes 1,2,4,8,16,32 \
+  --max-draft-owners 4 --max-vision-patches 16384 --max-step-tokens 4096 \
+  --output-dir exports/glimmer-1.5-nvfp4-cuda-dflash
+```
+
+`--nvfp4-attn-act mxfp8_prefill` is the fastest choice on SM120 (RTX
+50-series): prefill runs the attention projections on MXFP8 activations and
+decode keeps BF16 (see [NVFP4 on CUDA](#nvfp4-on-cuda)). On an RTX 5090
+without DFlash, a 4096-token prefill chunk takes 144-151 ms instead of
+180-186 ms with the default `bf16`, and decode is unchanged. The export
+refuses it on GPUs without native MXFP8; keep the default `bf16` there.
+
+Serve as in the INT4 section: `--dflash --dflash-n-draft 15`, and with DFlash
+`--max-context` at most 1048560.
+
+With `--helion-attention`, the NVFP4 cache must also fit Helion's int32
+indexing, `max_seq_len × (max_kv_seqs + 1) × 144 ≤ 2^31 − 1`: for example 16
+sequences at `--max-seq-len 876544`, or at most 13 at 1048576; otherwise the
+export fails during lowering.
+
+### Serve Glimmer 1.5 video on MLX
+
+On macOS, export a model with `--backend mlx --use-offgraph-kv-cache`
+and `--mmproj "$MMPROJ" --vision-video`. The mmproj must retain both
+temporal planes of the patch weights. Use the corresponding `pos_embed.bin`
+with the batching server, just as for image serving.
+
+To run a local MP4 directly, use the batching runner with a `<video>` marker.
+
+```bash
+muse_glimmer_batching_runner --backend mlx --pte exports/glimmer-1.5-mlx/model.pte \
+  --pos_embed_path exports/glimmer-1.5-mlx/pos_embed.bin --tokenizer "$TOKENIZER_JSON" \
+  --video_path clip.mp4 --prompt 'Describe this clip: <video>'
+```
+
+Add `--image_path photo.jpg` and a `<img>` marker for a mixed prompt.
+
+The runner samples at roughly 2 fps, up to 600 frames per clip. Timestamp
+labels follow the eager reference's frame index divided by average frame rate,
+so they are approximate for variable-frame-rate clips. Images and videos
+share a 20 MiB upload budget and a 16 Mi-pixel decoded budget per prompt.
+For video, the latter counts every sampled frame at its resized dimensions.
+A 16:9 clip resized to 1176×672 fits 20 sampled frames in that budget.
+Each video also has a separate source decode limit of 18,000 frames and
+8 Gi-pixels. The decoder accepts only media contained in the supplied MP4.
+
+Send video as an OpenAI content part containing an inline MP4.
+
+```json
+{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}
+```
+
+Video, image, and text parts can be mixed in one prompt.
+The video embeddings and timestamp text count toward the context limit.
+An explicit completion budget that exceeds the remaining context returns
+`context_length_exceeded`.
 
 ## Use from Pi
 
@@ -488,3 +809,69 @@ export.
 For direct HTTP requests, the opt-out is
 `"chat_template_kwargs": { "return_reasoning": false }`. The flag must be a JSON
 boolean; strings, numbers, and `null` return a 400 error.
+
+## NVFP4 on CUDA
+
+Checkpoints whose linear and embedding weights are portable NVFP4 tensors
+(`ExportableNVFP4Tensor`, under the decoder's unfused names) are packed for the
+CUDA NVFP4 kernels by the CUDA loader at export time. Q/K/O-gate and gate/up
+projections are fused (one global scale per row where the shards differ).
+
+Each NVFP4 weight computes with one exact activation dtype on every GPU. The
+FFN projections quantize their activations to NVFP4: natively on SM120;
+elsewhere as a fake-quantized reference computes them (quantize-dequantize
+onto the NVFP4 grid with the global scale folded in and rounded to BF16, then
+the BF16-activation kernels). The LM head
+always computes with BF16 activations (weight-only on the exact NVFP4 weights),
+and so do the attention projections by default.
+`export_solo --nvfp4-attn-act {bf16,mxfp8,mxfp8_prefill}` selects theirs
+(`export_dflash` takes the same flag for an NVFP4 target; the draft shares the
+target's NVFP4 embedding and LM head, so its logits take BF16 activations too):
+`mxfp8` runs them on MXFP8 activations (E4M3 with one power-of-two
+scale per 32 elements) and the block-scaled MXFP8 MMA, with the NVFP4 weight
+tiles requantized to MXFP8 in registers, at every M (emulated on that grid
+without native MX).
+A weight's `act_per_tensor_scale`
+(the ModelOpt `input_scale`; `1 / input_scale` is the global scale of its
+NVFP4 activations) makes that scale static; without one, activations are
+scaled per row. Static scales must be on every linear with NVFP4 activations
+or on none. A fused attention group whose shards carry different
+activation scales stays unfused in every layer; gate and up must fuse (the
+single-rounding SiLU-gating needs one weight), so differing gate/up scales
+fail the CUDA export.
+`--nvfp4-attn-act mxfp8` needs native MXFP8 tensor cores (SM120, RTX 50-series)
+on the export GPU: on any other GPU, or with no CUDA GPU visible, `export_solo`
+fails before tracing instead of building the exact but 3-4x slower emulation;
+use `bf16` there. The op itself keeps the emulation, which the tests check on
+other GPUs.
+
+`--nvfp4-attn-act mxfp8_prefill` picks one of those two paths per attention
+projection and method, from the method's M bound at export: an M statically at
+most 64 (a static M, or a dynamic M bounded by 64: decode, the batched
+`forward_{N}` steps, DFlash verify steps) runs exactly the `bf16` path, and any
+other M (the dynamic prefill methods, `forward_others` with its default
+`--max-step-tokens`, a static M above 64) exactly the `mxfp8` path.
+The bound decides, not the rows a call carries: a mixed prefill + decode step
+through `forward_others` runs all its rows, decode rows included, on MXFP8,
+and the KV a prefill writes for the prompt carries the MXFP8 activation and
+weight-conversion error that later decode steps attend to. The FFN keeps NVFP4
+activations and the LM head BF16 activations. Like `mxfp8`, `mxfp8_prefill`
+needs an SM120 export GPU and fails before tracing on any other.
+
+Linears with NVFP4 or BF16 activations (`mxfp8_prefill` on its `bf16` path
+included) and 2..64 rows (static, or dynamic bounded by 64) take the small-M
+bucket kernels, except:
+- `mxfp8` weights, and `mxfp8_prefill` on its `mxfp8` path, which run the
+  MXFP8 kernel at every M;
+- on SM120, linears with NVFP4 activations above 16 rows, which keep the
+  native NVFP4 GEMM, and gate/up projections with NVFP4 activations and BF16
+  inputs above 4 rows, which keep the fused native gate/up kernel;
+- linears above 4 rows under `ET_CUDA_NVFP4_PREFILL_OUTPUT=fp32`, which keep
+  the FP32-output prefill kernels.
+
+`ET_CUDA_NVFP4_SMALL_M=0` turns the buckets off.
+
+`export_dflash --draft-modelopt DIR` takes a DFlash2 draft quantized by ModelOpt
+as `W4A16_NVFP4` (HF `config.json` and safetensors) in place of `--draft-gguf`,
+with `--backend cuda --use-offgraph-kv-cache`. Its NVFP4 linears compute with
+BF16 activations; the selector, convolutions and norms stay BF16.

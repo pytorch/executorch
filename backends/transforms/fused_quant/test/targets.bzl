@@ -86,6 +86,23 @@ def define_common_targets():
     )
 
     runtime.python_test(
+        name = "test_fuse_cascaded_upsample_nearest",
+        srcs = ["test_fuse_cascaded_upsample_nearest.py"],
+        deps = [
+            "//executorch/exir/dialects/fused_quant:ops",
+            ":test_helpers",
+            "//executorch/backends/transforms/fused_quant:decompose_fused_quant",
+            "//executorch/backends/transforms/fused_quant:fuse_cascaded_upsample_nearest",
+            "//executorch/backends/transforms/fused_quant:to_channels_first",
+            "//executorch/backends/transforms/fused_quant:to_channels_last",
+            "//caffe2:torch",
+            "//executorch/backends/test:program_builder",
+            "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_test(
         name = "test_to_channels_last",
         srcs = ["test_to_channels_last.py"],
         deps = [

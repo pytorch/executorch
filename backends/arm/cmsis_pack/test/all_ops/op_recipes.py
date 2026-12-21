@@ -19,6 +19,7 @@ large elementwise classes and individually for the structured ops.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import import_module
 from typing import Callable
 
 import torch
@@ -54,6 +55,32 @@ ETHOS_U_SKIPS: dict[tuple[str, str], str] = {
     ("Portable", "min"): "ConvertMinMaxPass does not handle the (values, indices) form",
     ("Portable", "select_scatter"): (
         "backend rejects the _to_dim_order_copy introduced by the decomposition"
+    ),
+    ("Quantized", "quantize"): (
+        "already a quantized_decomposed op, nothing to delegate; the delegated "
+        "models call this kernel at their delegate inputs"
+    ),
+    # The input only supplies the output shape, so the delegate never reads it
+    # and the Arm backend (1.6) refuses to lower a delegate with an unused input.
+    ("Portable", "fill"): "delegate input unused after lowering; export rejected",
+    ("Portable", "full_like"): "delegate input unused after lowering; export rejected",
+    # TOSA has no int64: the Arm lowering legalizes i64 to i32, which breaks
+    # the ops below in flow-specific ways (verified on FVP_Corstone_SSE-320).
+    ("Portable", "argmax"): (
+        "TOSA argmax returns int32; the embedded eager reference is int64, "
+        "so the output dtype can never match"
+    ),
+    ("Portable", "argmin"): (
+        "TOSA argmin returns int32; the embedded eager reference is int64, "
+        "so the output dtype can never match"
+    ),
+    ("Portable", "scatter"): (
+        "the lowering converts the int64 index tensor to int32, which the "
+        "CPU-fallback portable scatter kernel rejects at execute"
+    ),
+    ("Portable", "scatter_add"): (
+        "the lowering converts the int64 index tensor to int32, which the "
+        "CPU-fallback portable scatter_add kernel rejects at execute"
     ),
 }
 # Extra shapes for EXISTING components, keyed by (category, variant-name) and
@@ -328,6 +355,14 @@ _red("var_mean", lambda x: torch.var_mean(x, dim=1))
 _red("max", lambda x: tuple(torch.max(x, dim=1)))
 _red("min", lambda x: tuple(torch.min(x, dim=1)))
 _red("cumsum", lambda x: torch.cumsum(x, dim=1))
+_red("cummin", lambda x: tuple(torch.cummin(x, dim=1)))
+_portable(
+    "sort",
+    lambda: (
+        _Fn(lambda x: tuple(torch.sort(x, dim=1))),
+        (torch.tensor([[3.0, -1.0, 2.0, 0.0], [4.0, 1.0, -2.0, 3.0]]),),
+    ),
+)
 _red("softmax", lambda x: torch.softmax(x, dim=1))
 _red("log_softmax", lambda x: torch.log_softmax(x, dim=1))
 
@@ -356,6 +391,10 @@ _portable(
     lambda: (FixedParametersConv2D(2, 3, 3), (_ramp(-1, 1, (1, 2, 8, 8)),)),
 )
 _portable("avg_pool2d", lambda: (torch.nn.AvgPool2d(2), (_ramp(-1, 1, (1, 2, 8, 8)),)))
+_portable(
+    "avg_pool3d",
+    lambda: (torch.nn.AvgPool3d(2), (_ramp(-1, 1, (1, 2, 4, 4, 4)),)),
+)
 _portable(
     "adaptive_avg_pool2d",
     lambda: (torch.nn.AdaptiveAvgPool2d((2, 2)), (_ramp(-1, 1, (1, 2, 8, 8)),)),
@@ -470,6 +509,13 @@ _portable(
 # Indexing / gather / scatter
 # --------------------------------------------------------------------------
 _portable(
+    "bucketize",
+    lambda: (
+        _Fn(lambda x: torch.bucketize(x, torch.tensor([0.25, 0.5, 0.75]))),
+        (_ramp(0, 1, (1, 8)),),
+    ),
+)
+_portable(
     "index_select",
     lambda: (
         _Fn(lambda x: torch.index_select(x, 1, torch.tensor([0, 2]))),
@@ -486,6 +532,13 @@ _portable(
 _portable(
     "embedding",
     lambda: (FixedParametersEmbedding(5, 3), (torch.tensor([[0, 2], [1, 4]]),)),
+)
+_portable(
+    "embedding_bag",
+    lambda: (
+        torch.nn.EmbeddingBag.from_pretrained(_ramp(-1, 1, (10, 3)), mode="sum"),
+        (torch.tensor([1, 2, 4, 5, 4, 3]), torch.tensor([0, 2, 4])),
+    ),
 )
 _portable(
     "scatter_add",
@@ -717,6 +770,28 @@ _cm(
 
 
 # --------------------------------------------------------------------------
+# Quantized ops (quantized_decomposed::* kernels), called directly with
+# explicit quantization parameters.
+# --------------------------------------------------------------------------
+def _quantize_per_tensor():
+    # Registers the quantized_decomposed ops and their out variants.
+    import_module("executorch.kernels.quantized")
+
+    return (
+        _Fn(
+            lambda x: torch.ops.quantized_decomposed.quantize_per_tensor(
+                x, 0.05, 3, -128, 127, torch.int8
+            )
+        ),
+        # x / scale spans [-160, 160]: reaches both clamp bounds, no .5 ties.
+        (_ramp(-8, 8, (2, 8)),),
+    )
+
+
+_reg("Quantized", "quantize", _quantize_per_tensor)
+
+
+# --------------------------------------------------------------------------
 # Explicit skips: ops we deliberately do not execute at runtime. They still get
 # build/link coverage from the all-ops cproject; only the .pte/reference step is
 # skipped. Each must give a reason so the gap is documented, not silent.
@@ -752,9 +827,13 @@ for _n, _r in {
     "grid_sampler_2d": "recipe TODO (sampler grid setup)",
     "cdist_forward": "recipe TODO",
     "pdist_forward": "recipe TODO",
+    # to_edge's default decomposition rewrites it as unsqueeze + avg_pool2d +
+    # squeeze, so a plain recipe never reaches the avg_pool1d kernel.
+    "avg_pool1d": "decomposed to avg_pool2d by to_edge; needs preserve_ops; recipe TODO",
     "upsample_bicubic2d_aa": "antialiased upsample; recipe TODO",
     "upsample_bilinear2d_aa": "antialiased upsample; recipe TODO",
     "view_as_real_copy": "complex dtype unsupported on target",
+    "fft_r2c": "complex dtype unsupported on target",
     "allclose": "returns scalar bool; ET out-variant shape TODO",
     # Host<->device transfer op: needs a registered DeviceAllocator and a
     # non-CPU device; bare-metal Corstone has neither.
@@ -770,6 +849,14 @@ _skip(
     "needs 1.4 AOT lowering (CortexMQuantizer activation LUT); recipe TODO",
 )
 
+# quantized_div has no FVP-verified recipe yet; it stays build/link covered
+# until one is added.
+_skip(
+    "Cortex-M",
+    "quantized_div",
+    "cortex_m::quantized_div recipe TODO (not yet FVP-verified)",
+)
+
 # Quantized (quantized_decomposed::*) ops need the PT2E quantization flow to be
 # emitted into the graph; a portable float export does not exercise them. They
 # get build/link coverage now; execution recipes are a follow-up.
@@ -782,7 +869,6 @@ for _n in (
     "embedding4b",
     "mixed_linear",
     "mixed_mm",
-    "quantize",
 ):
     _skip(
         "Quantized", _n, "quantized_decomposed op; needs PT2E quant flow (recipe TODO)"

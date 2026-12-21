@@ -5,7 +5,7 @@
 
 import operator
 
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm.vgf.shaders.grid_sampler import CUSTOM_SHADER_DOMAIN_NAME
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.backend._ops import BackendOpOverload
@@ -13,7 +13,7 @@ from executorch.exir.pass_base import ExportPass, PassResult
 from torch.fx import GraphModule
 
 
-class GroupIndependentCustomShadersPass(ArmPass):
+class GroupIndependentCustomShadersPass(ArmOpTargetedPass):
     """Group independent Vulkan shaders before their TOSA postprocessing.
 
     Model Converter partitions operations in source order. An intervening TOSA
@@ -35,6 +35,7 @@ class GroupIndependentCustomShadersPass(ArmPass):
 
     """
 
+    target_ops = (exir_ops.backend.tosa.CUSTOM.default,)
     _passes_required_after: set[type[ExportPass]] = set()
 
     def call(self, graph_module: GraphModule) -> PassResult:
@@ -51,7 +52,7 @@ class GroupIndependentCustomShadersPass(ArmPass):
         modified = False
         for custom in list(graph.nodes):
             if (
-                custom.target != exir_ops.backend.tosa.CUSTOM.default
+                custom.target not in self.target_ops
                 or custom.kwargs.get("domain_name") != CUSTOM_SHADER_DOMAIN_NAME
             ):
                 continue
@@ -61,7 +62,7 @@ class GroupIndependentCustomShadersPass(ArmPass):
             while previous.op == "call_function":
                 if previous in inputs:
                     break
-                if previous.target == exir_ops.backend.tosa.CUSTOM.default:
+                if previous.target in self.target_ops:
                     if (
                         previous.kwargs.get("domain_name") == CUSTOM_SHADER_DOMAIN_NAME
                         and crossed_tosa

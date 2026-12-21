@@ -30,6 +30,7 @@ fbcode_target(
         "ao_ext/ops/*.py",
     ]),
     deps = [
+        ":constants",
         "//caffe2:torch",
         "//executorch/exir:_warnings",
         "//pytorch/ao:torchao",
@@ -167,9 +168,11 @@ fbcode_target(
     name = "process_node",
     srcs = ["process_node.py"],
     deps = [
+        "fbsource//third-party/pypi/ml-dtypes:ml-dtypes",
         "fbsource//third-party/tosa_tools:serializer",
         "//executorch/backends/arm/operators:node_visitor",
         "//executorch/backends/arm/tosa:mapping",
+        "//executorch/backends/arm/tosa:tosa_mx_tensor",
         "//executorch/backends/arm/tosa:utils",
         "//executorch/backends/arm/tosa/dialect:core",
         "//executorch/exir:lib",

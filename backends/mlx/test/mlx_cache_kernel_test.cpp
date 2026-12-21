@@ -415,13 +415,15 @@ array ramp(float first, float step, ::mlx::core::Dtype dtype) {
 } // namespace
 
 // Init binds the chains a cache can run: a cache with the staging face runs
-// those of the sets pinned for the device, a cache without it none.
+// those of the sets pinned for the device or that also run on it, a cache
+// without it none.
 TEST(MLXCacheKernelBind, BindsChainsTheCacheCanRun) {
   using ::executorch::extension::llm::cache::Cache;
   const std::vector<CacheKernelSet> sets{
       {"a", "this-chip", {chain(), two_launch_chain()}},
       {"b", "other-chip", {chain()}},
-      {"c", "this-chip", {chain()}}};
+      {"c", "this-chip", {chain()}},
+      {"d", "other-chip", {chain()}, {"third-chip", "this-chip"}}};
   auto sequence = flat_cache();
   auto* staging = static_cast<Cache&>(sequence).as<MLXCacheStaging>();
   EXPECT_EQ(staging, &sequence);
@@ -429,8 +431,14 @@ TEST(MLXCacheKernelBind, BindsChainsTheCacheCanRun) {
   ops::bind_cache_kernels(st, staging, sets, "this-chip");
   EXPECT_EQ(st.staging, &sequence);
   const std::vector<const CacheAttentionKernel*> expected{
-      &sets[0].chains[0], &sets[0].chains[1], &sets[2].chains[0]};
+      &sets[0].chains[0],
+      &sets[0].chains[1],
+      &sets[2].chains[0],
+      &sets[3].chains[0]};
   EXPECT_EQ(st.cache_kernels, expected);
+  ops::bind_cache_kernels(st, staging, sets, "third-chip");
+  const std::vector<const CacheAttentionKernel*> third{&sets[3].chains[0]};
+  EXPECT_EQ(st.cache_kernels, third);
   ops::bind_cache_kernels(st, staging, sets, "unknown");
   EXPECT_TRUE(st.cache_kernels.empty());
   ops::bind_cache_kernels(st, staging, sets, "");
