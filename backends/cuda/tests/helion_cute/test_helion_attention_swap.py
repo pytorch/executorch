@@ -33,6 +33,7 @@ the capture stood in for; ``HelionAttentionSwapTest`` captures, emits and runs
 on an SM120 GPU.
 """
 
+import ast
 import contextlib
 import importlib
 import importlib.util
@@ -63,6 +64,7 @@ from executorch.backends.cuda.passes.lower_helion import (
     M_RANGES_META,
 )
 from executorch.backends.cuda.passes.lower_offgraph_kv import (
+    batched_sequence_max_segments,
     LowerOffGraphKVPass,
     OFFGRAPH_KV_COMPILE_SPEC,
     OFFGRAPH_KV_FQN_PREFIX,
@@ -278,6 +280,8 @@ def _captured_stub(kernel, fakes, t_bounds=None) -> torch.fx.GraphModule:
 
     graph = torch.fx.Graph()
     names = ("q", "k_cache", "v_cache", "seq_info")
+    if len(fakes) > len(names):
+        names = ("q", "k", "v", *helion_attention_swap._VARLEN_VECTORS)
     placeholders = [graph.placeholder(n) for n in names]
     for placeholder, fake in zip(placeholders, fakes):
         placeholder.meta["val"] = fake
@@ -310,12 +314,6 @@ def _captured_stub(kernel, fakes, t_bounds=None) -> torch.fx.GraphModule:
 # seq_info carries more than the plan's fields (the runtime's physical columns)
 WIDER_SEQ_INFO = (
     helion_attention_swap.SEQ_INFO_WIDTH > helion_attention_swap._PLAN_INFO_WIDTH
-)
-# A program of several sequences on such a seq_info keeps sdpa_varlen until the
-# plan reads the runtime's row stride.
-_needs_row_stride = unittest.skipIf(
-    WIDER_SEQ_INFO,
-    "a program of several sequences waits for the plan's runtime row stride",
 )
 
 
@@ -632,16 +630,17 @@ class HelionAttentionEmitterTest(_GivenPlan):
         with patch.dict(
             os.environ,
             {
-                helion_attention_swap.ENVIRONMENT_VARIABLE: "on",
+                "EXECUTORCH_CUDA_HELION_ATTENTION_MODE": "on",
                 helion_attention_swap.STRICT_ENVIRONMENT_VARIABLE: "1",
             },
         ):
-            # the spec wins over the environment, which a program without
-            # the spec takes
+            # only the spec sets the mode (the former environment variable
+            # does nothing); the strict mode takes the environment without
+            # its spec
             self.assertEqual(
-                helion_attention_swap.kernel_mode([CompileSpec(mode, b"off")]), "OFF"
+                helion_attention_swap.kernel_mode([CompileSpec(mode, b"on")]), "ON"
             )
-            self.assertEqual(helion_attention_swap.kernel_mode([]), "ON")
+            self.assertEqual(helion_attention_swap.kernel_mode([]), "OFF")
             self.assertFalse(
                 helion_attention_swap.strict_mode([CompileSpec(strict, b"0")])
             )
@@ -650,7 +649,10 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 OFFGRAPH_KV_COMPILE_SPEC,
                 json.dumps(_manifest_dict(width=DYNAMIC_WIDTH)).encode(),
             )
-            attention = HelionPrefillAttention.from_compile_specs([manifest], "linux")
+            self.assertIsNone(HelionPrefillAttention.from_compile_specs([manifest]))
+            attention = HelionPrefillAttention.from_compile_specs(
+                [manifest, CompileSpec(mode, b"ON")], "linux"
+            )
             self.assertEqual(
                 (attention.strict, attention.target_platform), (True, "linux")
             )
@@ -682,17 +684,14 @@ class HelionAttentionEmitterTest(_GivenPlan):
             OFFGRAPH_KV_COMPILE_SPEC,
             json.dumps(_manifest_dict(width=DYNAMIC_WIDTH)).encode(),
         )
-        variable = helion_attention_swap.ENVIRONMENT_VARIABLE
-        strict = helion_attention_swap.STRICT_ENVIRONMENT_VARIABLE
+        mode = helion_attention_swap.COMPILE_SPEC_KEY
         # A program without the off-graph KV cache gets no emitter and no
-        # finish pass, whatever the environment says, an invalid value
-        # included.
-        for value in ("ON", "", "DYNAMIC"):
-            with self.subTest(value=value), patch.dict(
-                os.environ, {variable: value, strict: "1"}
-            ):
-                self.assertIsNone(HelionPrefillAttention.from_compile_specs([]))
-                passes = CudaBackend.get_custom_passes([])
+        # finish pass, whatever its specs say, an invalid value included.
+        for value in (b"ON", b"", b"DYNAMIC"):
+            with self.subTest(value=value):
+                specs = [CompileSpec(mode, value)]
+                self.assertIsNone(HelionPrefillAttention.from_compile_specs(specs))
+                passes = CudaBackend.get_custom_passes(specs)
                 self.assertFalse(
                     [
                         p
@@ -701,16 +700,18 @@ class HelionAttentionEmitterTest(_GivenPlan):
                     ]
                 )
         # With it, an empty value is OFF and an invalid one names OFF and ON.
-        for value, emits in (("", False), (" off ", False), ("on", True)):
-            with self.subTest(value=value), patch.dict(os.environ, {variable: value}):
-                attention = HelionPrefillAttention.from_compile_specs([manifest])
+        for value, emits in ((b"", False), (b" off ", False), (b"on", True)):
+            with self.subTest(value=value):
+                attention = HelionPrefillAttention.from_compile_specs(
+                    [manifest, CompileSpec(mode, value)]
+                )
                 self.assertEqual(attention is not None, emits)
-        with patch.dict(os.environ, {variable: "DYNAMIC"}), self.assertRaisesRegex(
-            ValueError, "Expected one of OFF, ON"
-        ):
-            HelionPrefillAttention.from_compile_specs([manifest])
+        with self.assertRaisesRegex(ValueError, "Expected one of OFF, ON"):
+            HelionPrefillAttention.from_compile_specs(
+                [manifest, CompileSpec(mode, b"DYNAMIC")]
+            )
 
-    def test_the_swap_needs_an_sm120_gpu_and_a_linux_target(self) -> None:
+    def test_the_swap_needs_an_sm120_or_sm89_gpu_and_a_linux_target(self) -> None:
         before = _lowered(width=DYNAMIC_WIDTH, dynamic=True, device="cpu")
         for device, platform, reason in (
             (None, None, "the export GPU is not one the plan runs on"),
@@ -738,8 +739,14 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 )
                 with self.assertRaisesRegex(RuntimeError, reason):
                     FinishHelionPrefillAttentionPass(strict)(program)
-        # SM120 is compute capability 12.0 (not 12.1, a GB10)
-        for capability, sm120 in (((12, 0), True), ((12, 1), False), ((10, 0), False)):
+        # SM120 is compute capability 12.0 (not 12.1, a GB10); SM89 is 8.9
+        for capability, served in (
+            ((12, 0), True),
+            ((12, 1), False),
+            ((10, 0), False),
+            ((8, 9), True),
+            ((8, 0), False),
+        ):
             with patch.object(
                 torch.cuda, "is_available", return_value=True
             ), patch.object(
@@ -749,7 +756,7 @@ class HelionAttentionEmitterTest(_GivenPlan):
             ):
                 self.assertEqual(
                     _plan_capability(),
-                    capability if sm120 else None,
+                    capability if served else None,
                     capability,
                 )
 
@@ -801,7 +808,7 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 "the swaps need Helion's C export; every call keeps sdpa_varlen",
                 logs.output[0],
             )
-            plan_check.assert_called_once_with(capability=(12, 0))
+            plan_check.assert_called_once_with(False, (12, 0))
             export_check.assert_called_once_with("The Helion attention swap")
             self.assertEqual(_code(program), _code(before))
             with self.assertRaisesRegex(RuntimeError, "Helion's C export"):
@@ -841,24 +848,8 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 self.assertIsNone(result, capability)
             else:
                 self.assertIn(reason, result)
-        # a global layer's packed storage takes the plan on _PACKED_DEVICES only
-        with patch.object(
-            helion_attention_swap, "plan_capability", return_value=(8, 9)
-        ), patch.object(
-            helion_attention_swap, "missing_helion_plan", return_value=None
-        ), patch.object(
-            helion_attention_swap, "require_cute_export"
-        ):
-            attention, _ = _emitted(
-                width=DYNAMIC_WIDTH,
-                dynamic=True,
-                kv_dtype="q4_gs32_zpf16",
-                device="cpu",
-            )
-        (kept,) = [k for k in _kept(attention) if "packed" in k.reason]
-        self.assertTrue(kept.by_design)
-        self.assertIn("packed storage on compute capability 8.9", kept.reason)
-        self.assertFalse(attention.counts)
+        # SM89's packed storage: test_sm89_serves_the_scratch and
+        # test_sm89_keeps_sdpa_varlen_for_the_nvfp4_mode
 
     def test_kept_calls_are_reported_per_layer(self) -> None:  # noqa: C901
         cell_buffer = LowerOffGraphKVPass._cell_buffer
@@ -998,9 +989,6 @@ class HelionAttentionEmitterTest(_GivenPlan):
                 r"col \(col\) from seq_info\[0, 1\], not seq_info\[0, 2\]",
             ),
         ):
-            if max_seqs > 1 and WIDER_SEQ_INFO:
-                # several sequences wait for the plan's runtime row stride
-                continue
             with patch.object(
                 bf16_kv_attention,
                 "bf16_kv_prefill_attention_module_source",
@@ -1010,6 +998,135 @@ class HelionAttentionEmitterTest(_GivenPlan):
                     width=DYNAMIC_WIDTH, dynamic=True, max_seqs=max_seqs, device="cpu"
                 )
 
+    @unittest.skipUnless(importlib.util.find_spec("helion"), "needs Helion")
+    def test_varlen_source_reads_its_arguments_where_the_swap_passes_them(
+        self,
+    ) -> None:
+        # A program of several sequences takes the varlen source, which must
+        # take its position arguments in the order the swap passes seq_info's
+        # columns (_VARLEN_VECTORS), read each once at its segment (the row
+        # stride at 0) and address a key at row base + slot * stride: a source
+        # that reorders them, reads one elsewhere or addresses its keys
+        # otherwise is refused.
+        from executorch.backends.cuda.helion.kernels import bf16_kv_attention
+
+        source = bf16_kv_attention.bf16_kv_varlen_prefill_attention_module_source
+        for edit, message in (
+            (
+                lambda text: text.replace(
+                    "    kv_len: torch.Tensor,\n    kv_base: torch.Tensor,\n",
+                    "    kv_base: torch.Tensor,\n    kv_len: torch.Tensor,\n",
+                ),
+                r"takes \(q, k, v, q_start, q_len, kv_base, kv_len, kv_stride\), "
+                r"not \(q, k, v, q_start, q_len, kv_len, kv_base, kv_stride\)",
+            ),
+            (
+                lambda text: text.replace(
+                    "stride = kv_stride[0]", "stride = kv_stride[1]"
+                ),
+                r"reads kv_stride at kv_stride\[1\], not kv_stride\[0\]",
+            ),
+            (
+                lambda text: text.replace("rows_q = q_len[seg]", "rows_q = q_len[0]"),
+                r"reads q_len at q_len\[0\], not q_len\[seg\]",
+            ),
+            (
+                lambda text: text.replace(
+                    "row = base + slot * stride", "row = slot * stride + base"
+                ),
+                r"addresses its keys elsewhere than at row base \+ slot \* stride",
+            ),
+        ):
+            with patch.object(
+                bf16_kv_attention,
+                "bf16_kv_varlen_prefill_attention_module_source",
+                lambda window, ring, scale, edit=edit: edit(
+                    source(window, ring, scale)
+                ),
+            ), self.assertRaisesRegex(RuntimeError, message):
+                _emitted(width=DYNAMIC_WIDTH, dynamic=True, max_seqs=2, device="cpu")
+
+    @unittest.skipUnless(importlib.util.find_spec("helion"), "needs Helion")
+    def test_varlen_source_is_helions(self) -> None:
+        # the copy of the varlen spelling is Helion's, formatting aside, at a
+        # sliding layer's window and ring and at a global layer's none
+        bf16 = importlib.import_module("helion._testing.bf16_kv_attention")
+        if not hasattr(bf16, "bf16_kv_varlen_prefill_attention"):
+            self.skipTest("needs Helion's varlen spelling")
+        from executorch.backends.cuda.helion.kernels import bf16_kv_attention
+
+        for window, ring in ((WINDOW, 4 * WINDOW), (0, 0)):
+            ours = bf16_kv_attention.bf16_kv_varlen_prefill_attention_module_source(
+                window, ring, SCALE
+            )
+            theirs = bf16.bf16_kv_prefill_attention_module_source(
+                window, SCALE, bf16.bf16_kv_varlen_prefill_attention, ring=ring
+            )
+            self.assertEqual(ast.dump(ast.parse(ours)), ast.dump(ast.parse(theirs)))
+
+    def test_several_sequences_need_the_varlen_spelling(self) -> None:
+        # A Helion whose plan lacks the varlen spelling, or names its position
+        # arguments in another order than the swap passes them, serves programs
+        # of one sequence only.
+        plan_module = types.SimpleNamespace(_runtime_length_holds=None)
+        modules = {helion_attention_swap._PLAN_MODULES[-1]: plan_module}
+        with patch.object(
+            helion_attention_swap.importlib, "import_module", _importer(modules)
+        ):
+            self.assertIsNone(_missing_helion_plan())
+            self.assertIn(
+                "several sequences per step",
+                _missing_helion_plan(True),
+            )
+            plan_module._VARLEN_VECTORS = (
+                "q_start",
+                "q_len",
+                "kv_base",
+                "kv_len",
+                "kv_stride",
+            )
+            self.assertIn(
+                "several sequences per step",
+                _missing_helion_plan(True),
+            )
+            plan_module._VARLEN_VECTORS = helion_attention_swap._VARLEN_VECTORS
+            self.assertIsNone(_missing_helion_plan(True))
+
+    def test_a_helion_without_the_varlen_spelling_keeps_sdpa_varlen(self) -> None:
+        # A program of two sequences on a Helion without the varlen spelling
+        # keeps sdpa_varlen with a warning (non-strict), its graph unchanged, or
+        # fails with the emitter's own error (strict).
+        plan_module = types.SimpleNamespace(_runtime_length_holds=None)
+        with patch.object(
+            helion_attention_swap, "_import_first", return_value=plan_module
+        ), patch.object(
+            helion_attention_swap, "missing_helion_plan", _missing_helion_plan
+        ):
+            self.assertIn(
+                "several sequences per step",
+                _missing_helion_plan(segmented=True),
+            )
+            before = _lowered(
+                width=DYNAMIC_WIDTH, dynamic=True, max_seqs=2, device="cpu"
+            )
+            with patch.object(
+                helion_attention_swap, "missing_helion_plan", _missing_helion_plan
+            ), patch.object(helion_attention_swap, "require_cute_export"):
+                with self.assertLogs(helion_attention_swap.logger, "WARNING") as logs:
+                    _, program = _emitted(
+                        width=DYNAMIC_WIDTH, dynamic=True, max_seqs=2, device="cpu"
+                    )
+                self.assertIn("this Helion is too old", logs.output[0])
+                self.assertEqual(_code(program), _code(before))
+                with self.assertRaisesRegex(RuntimeError, "the strict mode is on"):
+                    _emitted(
+                        strict=True,
+                        width=DYNAMIC_WIDTH,
+                        dynamic=True,
+                        max_seqs=2,
+                        device="cpu",
+                    )
+
     def test_plan_probe_takes_the_new_module_name_first(self) -> None:
         # Helion renames the plan's modules (no aliases):
         # bf16_kv_attention_sm120 -> bf16_kv_attention. The probe takes the new
@@ -1017,29 +1134,79 @@ class HelionAttentionEmitterTest(_GivenPlan):
         new_plan, old_plan = helion_attention_swap._PLAN_MODULES
         self.assertEqual(new_plan, "helion._compiler.cute.bf16_kv_attention")
         self.assertEqual(old_plan, "helion._compiler.cute.bf16_kv_attention_sm120")
-        plan = types.SimpleNamespace(_runtime_length_holds=None)
+        plan = types.SimpleNamespace(
+            _runtime_length_holds=None,
+            _VARLEN_VECTORS=helion_attention_swap._VARLEN_VECTORS,
+        )
         for names, found in (
             ((new_plan,), True),  # a Helion with the new names
             ((old_plan,), True),  # a Helion before it
             ((), False),
         ):
+            modules = {name: plan for name in names}
             imported = []
             with patch.object(
                 helion_attention_swap.importlib,
                 "import_module",
-                _importer({name: plan for name in names}, imported),
+                _importer(modules, imported),
             ):
-                result = _missing_helion_plan()
+                result = _missing_helion_plan(True)
             self.assertEqual(result is None, found, (names, result))
             # the new name first; the SM120 one only when the new one is absent
             self.assertEqual(imported[0], new_plan)
             self.assertEqual(old_plan in imported, new_plan not in names)
         # both names: the new module serves
-        modules = {new_plan: plan, old_plan: types.SimpleNamespace()}
+        modules = {
+            new_plan: plan,
+            old_plan: types.SimpleNamespace(),
+        }
         with patch.object(
             helion_attention_swap.importlib, "import_module", _importer(modules)
         ):
-            self.assertIsNone(_missing_helion_plan())
+            self.assertIsNone(_missing_helion_plan(True))
+
+    def test_nvfp4_plan_probe_takes_the_new_module_name_first(self) -> None:
+        # Helion renames the NVFP4 mode's module and probe (no
+        # aliases): nvfp4_pool_attention_sm120 -> nvfp4_pool_attention,
+        # plan_nvfp4_pool_attention_sm120 -> plan_nvfp4_pool_attention.
+        (new_nvfp4, new_probe), (old_nvfp4, old_probe) = (
+            helion_attention_swap._NVFP4_PLANS
+        )
+        self.assertEqual(
+            (new_nvfp4, new_probe),
+            ("helion._compiler.cute.nvfp4_pool_attention", "plan_nvfp4_pool_attention"),
+        )
+        self.assertEqual(
+            (old_nvfp4, old_probe),
+            (
+                "helion._compiler.cute.nvfp4_pool_attention_sm120",
+                "plan_nvfp4_pool_attention_sm120",
+            ),
+        )
+        for modules, found in (
+            ({new_nvfp4: types.SimpleNamespace(**{new_probe: None})}, True),
+            ({old_nvfp4: types.SimpleNamespace(**{old_probe: None})}, True),
+            # a module without its own name's probe is not the NVFP4 mode
+            ({new_nvfp4: types.SimpleNamespace(**{old_probe: None})}, False),
+            ({}, False),
+        ):
+            with patch.object(
+                helion_attention_swap.importlib, "import_module", _importer(modules)
+            ):
+                result = helion_attention_swap.missing_nvfp4_plan()
+            self.assertEqual(result is None, found, (list(modules), result))
+            if not found:
+                self.assertIn("this Helion is too old", result)
+        no_dsl = ModuleNotFoundError("No module named 'cutlass'", name="cutlass")
+
+        def broken(name):
+            raise no_dsl
+
+        with patch.object(helion_attention_swap.importlib, "import_module", broken):
+            self.assertIn(
+                "fails to import: No module named 'cutlass'",
+                helion_attention_swap.missing_nvfp4_plan(),
+            )
 
     @unittest.skipUnless(importlib.util.find_spec("helion"), "needs Helion")
     def test_kernel_configs_by_range_of_t(self) -> None:
@@ -1181,6 +1348,123 @@ class HelionAttentionEmitterGraphTest(_GivenPlan):
         (kept,) = _kept(attention)
         self.assertTrue(kept.by_design)
         self.assertIn(f"never the {global_.min_query}", kept.reason)
+
+    def test_segmented_global_calls_split_at_their_routes_rows(self) -> None:
+        # ROUTES' short_segment_rows: in a program of several sequences a global
+        # layer's Helion branch keeps sdpa_varlen for its segments of fewer
+        # rows (the branch's lt on q_len); a sliding layer's has no split
+        attention, program = _emitted(
+            width=DYNAMIC_WIDTH,
+            dynamic=True,
+            max_seqs=2,
+            maximum_capacity=DYNAMIC_CAPACITY,
+            device="cpu",
+        )
+        self.assertEqual([s.segmented for s in _swaps(attention)], [True, True])
+        splits = {}
+        for cond in _conds(program):
+            branch = getattr(program.graph_module, cond.args[1].target)
+            splits[cond.args[0].args[1]] = [
+                n.args[1]
+                for n in branch.graph.nodes
+                if n.target is torch.ops.aten.lt.Scalar
+            ]
+            # the split's sdpa_varlen sits beside the Helion call
+            calls = _branch_targets(program, cond, 0)
+            self.assertEqual(
+                calls.count(SDPA_VARLEN), 1 if splits[cond.args[0].args[1]] else 0
+            )
+        sliding, global_ = (
+            helion_attention_swap.ROUTES[k] for k in ("sliding", "global")
+        )
+        self.assertEqual(
+            splits,
+            {sliding.min_query: [], global_.min_query: [global_.short_segment_rows]},
+        )
+
+    def test_programs_of_several_sequences_take_the_varlen_spelling(self) -> None:
+        # BF16 storage in a program of two or 16 sequences: both calls on the
+        # plan, with the source's varlen spelling; one sequence keeps the
+        # one-segment spelling
+        for max_seqs, segmented in ((1, False), (2, True), (16, True)):
+            attention, _ = _emitted(
+                strict=True,
+                width=DYNAMIC_WIDTH,
+                dynamic=True,
+                max_seqs=max_seqs,
+                device="cpu",
+            )
+            self.assertEqual(
+                [s.segmented for s in _swaps(attention)], [segmented] * 2, max_seqs
+            )
+            self.assertFalse(_kept(attention))
+
+    def test_programs_of_several_sequences_pass_views_of_the_storage_and_seq_info(
+        self,
+    ) -> None:
+        # the varlen spelling's arguments are views, with no copy: K and V as
+        # flat rows of the storage, seq_info's columns at seq_info.py's
+        # positions and the columns field of its first row (the cache's
+        # physical columns) as the row stride, all of the torch.cond's own
+        # operands
+        attention, program = _emitted(
+            width=DYNAMIC_WIDTH,
+            dynamic=True,
+            max_seqs=2,
+            maximum_capacity=DYNAMIC_CAPACITY,
+            device="cpu",
+        )
+        self.assertEqual([s.segmented for s in _swaps(attention)], [True, True])
+        self.assertEqual(_cond_operands_pinned(self, program), 2)
+        positions = [p for _, p in helion_attention_swap._VARLEN_FIELDS]
+        self.assertEqual(
+            positions,
+            [
+                helion_attention_swap.SEQ_INFO_Q_START,
+                helion_attention_swap.SEQ_INFO_Q_LEN,
+                helion_attention_swap.SEQ_INFO_KV_END,
+                helion_attention_swap.SEQ_INFO_COL,
+            ],
+        )
+        columns = helion_attention_swap.SEQ_INFO_COLUMNS
+        for cond in _conds(program):
+            branch = getattr(program.graph_module, cond.args[1].target)
+            _, k, v, table, *_ = [
+                n for n in branch.graph.nodes if n.op == "placeholder"
+            ]
+            (call,) = [
+                n for n in branch.graph.nodes if str(n.target) in HELION_HOP_NAMES
+            ]
+            tensors = call.kwargs["tensor_args"]
+            self.assertEqual(
+                tuple(tensors), ("q", "k", "v", *helion_attention_swap._VARLEN_VECTORS)
+            )
+            _, kf, vf, *fields, stride = tensors.values()
+            for flat, storage in ((kf, k), (vf, v)):
+                self.assertEqual(_target_name(flat), "aten.view.default")
+                self.assertIs(flat.args[0], storage)
+            for field, position in zip(fields, positions):
+                if field.args[0] is not table:
+                    # the global layer's q_len: its short segments' 0
+                    self.assertEqual(position, helion_attention_swap.SEQ_INFO_Q_LEN)
+                    self.assertEqual(_target_name(field), "aten.where.self")
+                    continue
+                self.assertEqual(_target_name(field), "aten.select.int")
+                self.assertEqual(field.args, (table, 1, position))
+            self.assertEqual(_target_name(stride), "aten.slice.Tensor")
+            row = stride.args[0]
+            self.assertEqual(_target_name(row), "aten.select.int")
+            self.assertEqual(row.args, (table, 0, 0))
+            self.assertEqual(stride.args[1:], (0, columns, columns + 1))
+            # the query's copy, K and V start their allocations; K and V are
+            # the storage, which the call reads only
+            names = list(tensors.values())
+            self.assertEqual(
+                call.meta[ALIGNED_OPERANDS_META], {n.name for n in names[:3]}
+            )
+            self.assertEqual(
+                call.meta[DISJOINT_OPERANDS_META], {n.name for n in names[1:3]}
+            )
 
     def test_chained_calls_are_swapped(self) -> None:
         # the second call's query is the first one's output: its torch.cond's
@@ -1354,6 +1638,182 @@ class HelionAttentionEmitterGraphTest(_GivenPlan):
         self.assertFalse(_kept(attention))
         self.assertEqual(dict(attention.counts), {"global_nvfp4": 1, "sliding": 1})
         self.assertNotIn(SDPA_VARLEN, _root_targets(program))
+
+    def _nvfp4_two_sequences(self, **kwargs):
+        return _emitted_nvfp4(
+            device="cpu",
+            width=DYNAMIC_WIDTH,
+            dynamic=True,
+            max_seqs=2,
+            max_segments=4,
+            layers=[
+                {"layer_id": 0, "policy": "flat", "kv_dtype": "nvfp4"},
+                {"layer_id": 1, "policy": "ring", "window": WINDOW},
+            ],
+            **kwargs,
+        )
+
+    def test_sm89_serves_the_scratch(self) -> None:
+        # on SM89 a global layer's q4_gs32_zpf16 storage takes the plan over the
+        # BF16 scratch (_SCRATCH_DEVICES)
+        with patch.object(
+            helion_attention_swap, "plan_capability", return_value=(8, 9)
+        ):
+            # steps of up to 1024 rows reach an SM89 global layer's 513
+            attention, _ = _emitted(
+                width=1024,
+                dynamic=True,
+                kv_dtype="q4_gs32_zpf16",
+                maximum_capacity=4096,
+                device="cpu",
+            )
+        self.assertIn("global_q4", attention.counts)
+
+    def test_sm89_keeps_sdpa_varlen_for_the_nvfp4_mode(self) -> None:
+        # on SM89 a multi-sequence global layer's NVFP4 storage keeps
+        # sdpa_varlen, by design: the plan's NVFP4 mode decodes with an sm_100
+        # instruction (_PACKED_DEVICES)
+        with patch.object(
+            helion_attention_swap, "plan_capability", return_value=(8, 9)
+        ), patch.object(helion_attention_swap, "missing_nvfp4_plan", return_value=None):
+            attention, _ = self._nvfp4_two_sequences(strict=True)
+        (kept,) = [k for k in _kept(attention) if "packed" in k.reason]
+        self.assertTrue(kept.by_design)
+        self.assertIn("packed storage on compute capability 8.9", kept.reason)
+        self.assertFalse([s for s in _swaps(attention) if s.nvfp4])
+
+    def test_sm89_takes_its_own_routes(self) -> None:
+        # an SM89 export GPU routes a sliding layer from 257 rows and a global
+        # layer from 513 (ROUTES_SM89), the NVFP4 mode as elsewhere; another
+        # GPU takes ROUTES
+        swap = helion_attention_swap
+        for device, sliding, global_ in (
+            ((8, 9), swap.ROUTES_SM89["sliding"], swap.ROUTES_SM89["global"]),
+            ((12, 0), swap.ROUTES["sliding"], swap.ROUTES["global"]),
+            (None, swap.ROUTES["sliding"], swap.ROUTES["global"]),
+        ):
+            with self.subTest(device=device), patch.object(
+                swap, "plan_capability", return_value=device
+            ):
+                self.assertEqual(swap.route(2048), sliding)
+                self.assertEqual(swap.route(0), global_)
+                self.assertEqual(swap.route(0, True), swap.ROUTES["global_nvfp4"])
+        self.assertEqual(
+            (
+                swap.ROUTES_SM89["sliding"].min_query,
+                swap.ROUTES_SM89["global"].min_query,
+            ),
+            (257, 513),
+        )
+        # the conds of an SM89 program read those rows (steps of up to 1024 rows
+        # reach both)
+        with patch.object(swap, "plan_capability", return_value=(8, 9)):
+            _, program = _emitted(
+                width=1024, dynamic=True, maximum_capacity=4096, device="cpu"
+            )
+        self.assertEqual(self._first_rows(program), [257, 513])
+
+    def test_nvfp4_global_layer_of_several_sequences_reads_its_storage(self) -> None:
+        # in a program of two sequences the global layer's NVFP4 storage runs on
+        # the plan's NVFP4 mode, which reads the packed storage itself (no
+        # kv_scratch; its route has no short-segment fallback)
+        with patch.object(
+            helion_attention_swap, "missing_nvfp4_plan", return_value=None
+        ):
+            attention, program = self._nvfp4_two_sequences(strict=True)
+        self.assertFalse(_kept(attention))
+        (one,) = [s for s in _swaps(attention) if s.nvfp4]
+        self.assertEqual(one.kind, "global_nvfp4_fused")
+        self.assertTrue(one.segmented)
+        self.assertEqual(one.short_segment_rows, 0)
+        self.assertEqual(one.route, helion_attention_swap.ROUTES["global_nvfp4"])
+        for cond in _conds(program):
+            if cond.args[0].args[
+                1
+            ] == one.route.min_query and "triton.kv_scratch.default" in _branch_targets(
+                program, cond, 0
+            ):
+                self.fail("the NVFP4 mode decodes no scratch")
+            # the store's functionalized trace spells the branch's views as
+            # copies, which the finish pass spells as views again
+            branch = getattr(program.graph_module, cond.args[1].target)
+            for call in branch.graph.nodes:
+                if str(call.target) not in HELION_HOP_NAMES:
+                    continue
+                _, *viewed = call.kwargs["tensor_args"].values()
+                for node in viewed:
+                    while node.op != "placeholder":
+                        self.assertIn(
+                            _target_name(node),
+                            (
+                                "aten.view.default",
+                                "aten.select.int",
+                                "aten.slice.Tensor",
+                            ),
+                        )
+                        node = node.args[0]
+
+    def test_nvfp4_global_layer_of_several_sequences_without_the_mode(self) -> None:
+        # a Helion without the NVFP4 mode: the call keeps sdpa_varlen, reported as
+        # a call the emitter should have put on the plan (strict: an error)
+        with patch.object(
+            helion_attention_swap, "missing_nvfp4_plan", return_value="the NVFP4 plan"
+        ) as plan:
+            attention, _ = self._nvfp4_two_sequences(finish=False)
+            # the probe checks the export GPU's capability, not a default
+            plan.assert_called_with(attention.environment()[0])
+            (kept,) = _kept(attention)
+            self.assertFalse(kept.by_design)
+            self.assertIn(
+                "a global layer's NVFP4 storage in a program of several sequences "
+                "needs the NVFP4 plan",
+                kept.reason,
+            )
+            with self.assertRaises(RuntimeError):
+                self._nvfp4_two_sequences(strict=True)
+
+    def test_nvfp4_global_layer_off_the_packed_devices_is_kept_by_design(self) -> None:
+        # an export GPU the plan runs on but its packed paths do not (a
+        # stand-in 8.9): the call keeps sdpa_varlen by design, so the strict
+        # mode passes, and the NVFP4 mode is not probed
+        with patch.object(
+            helion_attention_swap, "_PLAN_DEVICES", ((12, 0), (8, 9))
+        ), patch.object(
+            helion_attention_swap, "plan_capability", return_value=(8, 9)
+        ), patch.object(
+            helion_attention_swap, "missing_nvfp4_plan"
+        ) as plan:
+            attention, _ = self._nvfp4_two_sequences(strict=True)
+        plan.assert_not_called()
+        kept = [k for k in _kept(attention) if "packed storage" in k.reason]
+        self.assertTrue(kept)
+        self.assertTrue(all(k.by_design for k in kept))
+
+    def test_offset_nvfp4_storage_off_the_packed_devices_is_kept_by_design(
+        self,
+    ) -> None:
+        # off the packed devices the call keeps sdpa_varlen by design before
+        # any other check of its NVFP4 storage: storage views that do not start
+        # at their allocation (from their second row) too, so the strict mode
+        # passes
+        decide = HelionPrefillAttention.decide
+
+        def from_the_second_row(attention, call, q, k, v, seq_info):
+            if call.kv_dtype == "nvfp4":
+                k, v = k[1:], v[1:]
+            return decide(attention, call, q, k, v, seq_info)
+
+        with patch.object(
+            helion_attention_swap, "_PLAN_DEVICES", ((12, 0), (8, 9))
+        ), patch.object(
+            helion_attention_swap, "plan_capability", return_value=(8, 9)
+        ), patch.object(
+            HelionPrefillAttention, "decide", from_the_second_row
+        ):
+            attention, _ = self._nvfp4_two_sequences(strict=True)
+        kept = _kept(attention)
+        self.assertTrue([k for k in kept if "packed storage" in k.reason])
+        self.assertTrue(all(k.by_design for k in kept), kept)
 
     def test_packed_global_pool_past_the_scratch_limit_keeps_sdpa_varlen(self) -> None:
         # a pool whose whole-pool scratch would pass the limit (here 128 MiB,
@@ -1733,6 +2193,141 @@ class HelionAttentionSwapTest(unittest.TestCase):
                 {"layer_id": 1, "policy": "ring", "window": WINDOW},
             ]
         )
+
+    # Packed steps of 16 sequences (columns 0-15; column 16 is the scratch column
+    # the padding rows write), each ``(tokens, [(sequence, rows), ...])`` in
+    # packed order: long prompt chunks first and last, decode rows and short
+    # blocks at a nonzero q_start, both sides of the global layers' 16/17-row
+    # split, steps that end in padding and one that does not, and steps past
+    # each layer kind's first row (ROUTES: the sliding layer's 192, the global
+    # layer's 256) and below them.
+    _PACKED_STEPS = (
+        (512, [(0, 300), (1, 200)]),
+        (500, [(0, 240), (1, 1), (2, 16), (3, 17), (4, 200)]),
+        (512, [(5, 300), (1, 1), (2, 1), (3, 16), (4, 17), (6, 150)]),
+        (512, [(1, 1), (6, 480), (0, 1), (2, 15), (3, 15)]),
+        (300, [(7, 100), (2, 16), (5, 140)]),
+        (220, [(8, 190), (1, 1), (9, 2)]),
+        (120, [(1, 50), (3, 1)]),
+    )
+
+    def _check_packed_steps(
+        self, kv_dtype: str | None = None, pitch: int | None = None
+    ) -> list:
+        """Each step of ``_PACKED_STEPS`` through the swapped and lowered program
+        and the original one: every segment's rows, compared segment by
+        segment, and the padding rows zero, in each layer's output; returns the
+        swapped program's outputs, step by step. ``pitch``: the cache's
+        physical columns under the declared ones (the runtime grows and
+        compacts a program of several sequences' columns), in seq_info's
+        columns field and as the padding rows' scratch column, the storage's
+        rows past them poison (NaN, or 0xFF bytes) that a read there shows."""
+        torch.manual_seed(7)
+        sequences = 16
+        columns = sequences + 1
+        pitch = columns if pitch is None else pitch
+        manifest = {"max_seqs": sequences, "maximum_capacity": DYNAMIC_CAPACITY}
+        if kv_dtype is not None:
+            manifest["kv_dtype"] = kv_dtype
+        reference = _lowered(width=DYNAMIC_WIDTH, dynamic=True, **manifest)
+        swap, swapped = _emitted(
+            strict=True, width=DYNAMIC_WIDTH, dynamic=True, **manifest
+        )
+        # over NVFP4 storage the sliding layer's ring keeps sdpa_varlen
+        self.assertEqual(
+            dict(swap.counts),
+            ({"global_nvfp4_fused": 1} if kv_dtype else {"global": 1, "sliding": 1}),
+        )
+        LowerHelionPass()(swapped)
+        runtimes = [_bind_runtime(p) for p in (reference, swapped)]
+        for runtime in runtimes:
+            for name, buffer in runtime.items():
+                if pitch == columns or name in (
+                    OFFGRAPH_KV_SEQ_COLS_FQN,
+                    OFFGRAPH_KV_SEQ_INFO_FQN,
+                ):
+                    continue
+                flat = buffer.view(-1)
+                self.assertEqual(flat.numel() % columns, 0, name)
+                flat[flat.numel() // columns * pitch :] = (
+                    float("nan") if buffer.is_floating_point() else 0xFF
+                )
+        modules = [p.module() for p in (reference, swapped)]
+        table_rows = batched_sequence_max_segments(sequences)
+        # seq_info's columns field: the physical columns (the row stride)
+        extra = [pitch] if WIDER_SEQ_INFO else []
+        history = [0] * sequences
+        outputs = []
+        for tokens, segments in self._PACKED_STEPS:
+            q, k, v, _ = _inputs(0, tokens)
+            positions, cols, info, spans = [], [], [], []
+            q_start = 0
+            for col, n in segments:
+                positions += range(history[col], history[col] + n)
+                cols += [col] * n
+                info.append([q_start, n, col, history[col] + n, *extra])
+                spans.append((col, q_start, n))
+                q_start += n
+            rows = q_start
+            self.assertLessEqual(rows, tokens)
+            positions += [0] * (tokens - rows)
+            cols += [pitch - 1] * (tokens - rows)
+            info += [[0, 0, 0, 0, *extra]] * (table_rows - len(info))
+            position = torch.tensor(positions, device="cuda")
+            seq_cols = torch.tensor(cols, device="cuda")
+            seq_info = torch.tensor(info, device="cuda", dtype=torch.int32)
+            outs = []
+            for runtime, module in zip(runtimes, modules):
+                runtime[OFFGRAPH_KV_SEQ_COLS_FQN][: len(cols)].copy_(seq_cols)
+                runtime[OFFGRAPH_KV_SEQ_INFO_FQN].copy_(seq_info)
+                outs.append(module(q, k, v, position.reshape(-1, 1)))
+            for layer, (ref, out) in enumerate(zip(*outs)):
+                self.assertEqual(out.shape, ref.shape)
+                self.assertTrue(out.isfinite().all())
+                for col, first, n in spans:
+                    what = (tokens, layer, col, first, n, history[col])
+                    self.assertLess(
+                        _relative_error(
+                            out[:, :, first : first + n], ref[:, :, first : first + n]
+                        ),
+                        1e-2,
+                        what,
+                    )
+                self.assertTrue((out[:, :, rows:] == 0).all(), (tokens, layer))
+            outputs.append(outs[1])
+            for col, n in segments:
+                history[col] += n
+        return outputs
+
+    def test_packed_dynamic_steps_match_sdpa_varlen(self) -> None:
+        self._check_packed_steps()
+
+    @unittest.skipUnless(
+        helion_attention_swap.missing_nvfp4_plan() is None,
+        "needs Helion's NVFP4-KV attention plan",
+    )
+    def test_packed_nvfp4_steps_match_sdpa_varlen(self) -> None:
+        # a global layer's NVFP4 storage read by the plan's NVFP4 mode
+        self._check_packed_steps(kv_dtype="nvfp4")
+
+    def test_packed_steps_at_a_physical_pitch_under_the_declared_columns(
+        self,
+    ) -> None:
+        # The runtime grows and compacts a program of several sequences'
+        # columns: 11 physical columns (the owners' 0-9 and the scratch's 10)
+        # under the 17 declared, in seq_info's columns field, the storage's rows
+        # past them poison. The swapped program reads K and V at the physical
+        # pitch: segment by segment as sdpa_varlen at that pitch, and bit for
+        # bit as at the declared one, over BF16 and NVFP4 storage.
+        kv_dtypes = [None]
+        if helion_attention_swap.missing_nvfp4_plan() is None:
+            kv_dtypes.append("nvfp4")
+        for kv_dtype in kv_dtypes:
+            declared = self._check_packed_steps(kv_dtype)
+            narrow = self._check_packed_steps(kv_dtype, pitch=11)
+            for step, (a, b) in enumerate(zip(declared, narrow)):
+                for layer, (x, y) in enumerate(zip(a, b)):
+                    self.assertTrue(torch.equal(x, y), (kv_dtype, step, layer))
 
 
 if __name__ == "__main__":

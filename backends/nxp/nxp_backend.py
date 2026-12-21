@@ -100,7 +100,6 @@ class NeutronCompileSpecBuilder:
                                                 delegated to Neutron.
         :param fetch_constants_to_sram: If True, the Neutron Compiler will insert microinstructions to prefetch weights
                                      from FLASH to SRAM. This should be used when the whole model does not fit into SRAM.
-                                     Applies to Neutron-C targets only, it is ignored for Neutron-S targets.
         :param dump_kernel_selection_code: Whether Neutron Compiler dumps kernel selection code.
         :param use_profiling: If true Neutron Compiler will enable profiling for neutron delegated model
         :param use_sequencer: If True, the Neutron Compiler will generate the model in sequencer mode.

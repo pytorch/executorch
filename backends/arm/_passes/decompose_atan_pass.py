@@ -38,6 +38,7 @@ def _get_atan_ops(op):
         exir_ops.edge.aten.reciprocal.default,
         exir_ops.edge.aten.where.self,
         exir_ops.edge.aten.neg.default,
+        exir_ops.edge.aten.full_like.default,
     )
 
 
@@ -66,7 +67,7 @@ class DecomposeAtanPass(ArmOpTargetedPass):
     def _rational_approximation(self, z, ops, meta):
         """Creates a (2,1) Padé approximation for atan(x) on [-1, 1]."""
 
-        op_mul, op_mul_scalar, op_add, op_add_scalar, _, _, _, op_recip, _, _ = ops
+        op_mul, op_mul_scalar, op_add, op_add_scalar, _, _, _, op_recip, _, _, _ = ops
 
         # Coefficients calculated using minimax on the interval [-1, 1].
         a1 = 0.3529666667
@@ -111,6 +112,7 @@ class DecomposeAtanPass(ArmOpTargetedPass):
             op_recip,
             op_where,
             op_neg,
+            op_full,
         ) = ops
 
         x = args[0]
@@ -127,11 +129,8 @@ class DecomposeAtanPass(ArmOpTargetedPass):
 
         atan_z = self._rational_approximation(z, ops, meta)
 
-        zero_tensor = super().call_operator(
-            op_mul_scalar, (x, 0.0), {}, meta, updated=True
-        )
         half_pi_tensor = super().call_operator(
-            op_add_scalar, (zero_tensor, pi / 2), {}, meta, updated=True
+            op_full, (x, pi / 2), {}, meta, updated=True
         )
 
         diff = super().call_operator(

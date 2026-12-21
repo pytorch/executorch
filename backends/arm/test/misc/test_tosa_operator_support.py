@@ -783,7 +783,7 @@ def test_integer_clamp_narrow_bounds_do_not_wrap_input_limits(bound_dtype):
 @pytest.mark.parametrize(
     "extensions,linear_supported,conv_supported",
     [
-        ("+mxfp", False, False),
+        ("", False, False),
         ("+mx_common+mx_fp4e2m1fn+matmul_t", True, True),
         ("+mx_common+mx_fp4e2m1fn", False, True),
         ("+mx_common+matmul_t", False, False),

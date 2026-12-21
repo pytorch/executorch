@@ -36,7 +36,7 @@ from executorch.backends.cuda.cuda_weight_collector import (
     CudaWeightCollector,
     trim_host_memory,
 )
-from executorch.backends.cuda.helion import helion_attention_swap
+from executorch.backends.cuda.helion import helion_attention_swap, q4_zpf16_a8_swap
 from executorch.backends.cuda.passes import helion_cute
 from executorch.backends.cuda.passes.inline_cond_scalar_constants import (
     InlineCondScalarConstantsPass,
@@ -2011,7 +2011,7 @@ class CudaBackend(AotiBackend, BackendDetails):
         for spec in compile_specs:
             if spec.key == OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC:
                 passes.append(CheckOffGraphKVStepWidthPass(spec.value, layout=layout))
-        # helion_attention_mode (or EXECUTORCH_CUDA_HELION_ATTENTION_MODE)
+        # helion_attention_mode
         # ON: the off-graph KV lowering emits dynamic prefill steps'
         # attention as native Helion calls of the SM120 BF16-KV attention plan
         # behind a torch.cond on the step length, which LowerHelionPass lowers
@@ -2038,6 +2038,11 @@ class CudaBackend(AotiBackend, BackendDetails):
                 method_name = "method"
             passes.append(MeasureChoicesPass(cls, compile_specs, config))
             passes.append(ApplyChoicesPass(method_name, config))
+        # helion_q4_zpf16_a8_kernel_mode ON: the q4_zpf16_a8 prefill calls the CuTe kernels serve (a static M, or
+        # a bounded dynamic M at group size 256) become native Helion calls of
+        # those kernels, which LowerHelionPass lowers next.
+        if q4_zpf16_a8_swap.kernel_mode(compile_specs) != "OFF":
+            passes.append(q4_zpf16_a8_swap.ReplaceQ4Zpf16A8PrefillWithHelionPass())
         if attention is not None:
             passes.append(
                 helion_attention_swap.FinishHelionPrefillAttentionPass(attention)

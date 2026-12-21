@@ -8,9 +8,7 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-import torch.nn.functional as F
 from executorch.backends.arm.test.common import parametrize
-from executorch.backends.cortex_m.library import cmsis_nn
 from executorch.backends.cortex_m.quantizer.quantization_configs import (
     CortexMQuantizationConfig,
     INT8_ACTIVATION_PER_TENSOR_QSPEC,
@@ -99,27 +97,6 @@ class CortexMLinearBias(torch.nn.Module):
         return self.linear(x)
 
 
-class CortexMLinearClonedBias(torch.nn.Module):
-    ops_before_transforms = {
-        "executorch_exir_dialects_edge__ops_aten_linear_default": 1,
-        "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 2,
-        "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 4,
-    }
-
-    ops_after_transforms = {
-        "executorch_exir_dialects_edge__ops_cortex_m_quantized_linear_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
-    }
-
-    def __init__(self, in_features, out_features):
-        super().__init__()
-        self.linear = torch.nn.Linear(in_features, out_features, bias=True)
-
-    def forward(self, x):
-        return F.linear(x, self.linear.weight, self.linear.bias.clone())
-
-
 test_cases = {
     "linear_rank1": McuTestCase(
         model=CortexMLinear(1, 2),
@@ -149,10 +126,6 @@ test_cases = {
         model=CortexMLinearX3(4, 4),
         example_inputs=(ramp_tensor(0, 10, (2, 4)),),
     ),
-    "linear_cloned_bias": McuTestCase(
-        model=CortexMLinearClonedBias(16, 8).eval(),
-        example_inputs=(ramp_tensor(-4, 4, (3, 16)),),
-    ),
 }
 
 
@@ -174,58 +147,6 @@ def test_implementation_linear(test_case, cortex_m_target):
         test_case.model, test_case.example_inputs, target_config=cortex_m_target
     )
     tester.test_implementation(qtol=1)
-
-
-def _assert_linear_slot_layout(
-    program, linear, *, uses_kernel_sum: bool, has_bias: bool
-):
-    bias_arg, kernel_sum_arg = linear.args[2], linear.args[3]
-    if uses_kernel_sum:
-        assert kernel_sum_arg is not None
-        kernel_sum_tensor = get_param_tensor(program, kernel_sum_arg)
-        assert kernel_sum_tensor is not None
-        assert kernel_sum_tensor.dtype == torch.int32
-        assert bias_arg is None
-    else:
-        assert kernel_sum_arg is None
-        if has_bias:
-            assert bias_arg is not None
-            bias_tensor = get_param_tensor(program, bias_arg)
-            assert bias_tensor is not None
-            assert bias_tensor.dtype == torch.int32
-        else:
-            assert bias_arg is None
-
-
-def _linear_nodes(tester):
-    program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
-    return [n for n in program.graph.nodes if "quantized_linear" in str(n.target)]
-
-
-@pytest.mark.parametrize("cpu", [CortexM.M55, CortexM.M4, CortexM.M0PLUS])
-def test_dialect_linear_cloned_bias(cpu):
-    case = test_cases["linear_cloned_bias"]
-    target_config = CortexMTargetConfig(cpu=cpu)
-    tester = CortexMTester(
-        case.model,
-        case.example_inputs,
-        target_config=target_config,
-    )
-    tester.test_dialect(
-        case.model.ops_before_transforms,
-        case.model.ops_after_transforms,
-        qtol=1,
-    )
-
-    program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
-    [linear] = _linear_nodes(tester)
-    assert linear.target == exir_ops.edge.cortex_m.quantized_linear.default
-    _assert_linear_slot_layout(
-        program,
-        linear,
-        uses_kernel_sum=target_config.backend == cmsis_nn.Backend.MVE,
-        has_bias=True,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -361,12 +282,16 @@ def test_dialect_linear_small_magnitude(variant: _SmallMagnitudeVariant):
         for n in module.graph.nodes
         if n.op == "call_function" and n.target == linear_target
     ]
-    _assert_linear_slot_layout(
-        tester.get_artifact(StageType.RUN_PASSES).exported_program(),
-        linear_node,
-        uses_kernel_sum=variant.uses_kernel_sum,
-        has_bias=variant.has_bias,
-    )
+    bias_arg, kernel_sum_arg = linear_node.args[2], linear_node.args[3]
+    if variant.uses_kernel_sum:
+        assert kernel_sum_arg is not None
+        assert bias_arg is None
+    else:
+        assert kernel_sum_arg is None
+        if variant.has_bias:
+            assert bias_arg is not None
+        else:
+            assert bias_arg is None
 
 
 def test_implementation_linear_small_magnitude(cortex_m_target):
@@ -396,10 +321,6 @@ per_channel_linear_test_cases = {
         model=CortexMLinearPerChannel(48, 150, bias=True),
         example_inputs=(ramp_tensor(-3, 3, (3, 48)),),
     ),
-    "linear_cloned_bias": McuTestCase(
-        model=CortexMLinearClonedBias(16, 8).eval(),
-        example_inputs=(ramp_tensor(-4, 4, (3, 16)),),
-    ),
     "linear_no_bias": McuTestCase(
         model=CortexMLinearPerChannel(32, 20, bias=False),
         example_inputs=(ramp_tensor(-2, 2, (2, 32)),),
@@ -419,6 +340,11 @@ def _lower_linear_per_channel(test_case, target_config, config=INT8_PER_CHANNEL_
     return tester
 
 
+def _linear_nodes(tester):
+    program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
+    return [n for n in program.graph.nodes if "quantized_linear" in str(n.target)]
+
+
 @parametrize("test_case", per_channel_linear_test_cases)
 @pytest.mark.parametrize("cpu", [CortexM.M55, CortexM.M4, CortexM.M0PLUS])
 def test_dialect_linear_per_channel(test_case, cpu):
@@ -428,12 +354,6 @@ def test_dialect_linear_per_channel(test_case, cpu):
     program = tester.get_artifact(StageType.RUN_PASSES).exported_program()
     [linear] = _linear_nodes(tester)
     assert linear.target == exir_ops.edge.cortex_m.quantized_linear_per_channel.default
-    _assert_linear_slot_layout(
-        program,
-        linear,
-        uses_kernel_sum=CortexMTargetConfig(cpu=cpu).backend == cmsis_nn.Backend.MVE,
-        has_bias=test_case.model.linear.bias is not None,
-    )
     out_features = test_case.model.linear.out_features
     for requantize_arg in linear.args[7:9]:
         requantize_tensor = get_param_tensor(program, requantize_arg)

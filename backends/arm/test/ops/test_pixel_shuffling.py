@@ -154,6 +154,19 @@ def test_pixel_shuffle_as_transpose_conv2d_matches(case):
     )
 
 
+def test_pixel_shuffle_tosa_FP_dynamic_shapes():
+    pipeline = TosaPipelineFP[input_t1](
+        PixelShuffle(),
+        (torch.randn(2, 12, 8, 10),),
+        aten_op_pixel_shuffle,
+        exir_op_pixel_shuffle,
+        dynamic_shapes=_dynamic_pixel_shuffle_shapes,
+        tosa_version="1.1",
+        tosa_extensions=["shape"],
+    )
+    pipeline.run()
+
+
 @common.parametrize("run_on_ref_model", {"lowering": False, "numerics": True})
 def test_pixel_shuffle_as_transpose_conv2d_tosa_INT_dynamic_shapes(run_on_ref_model):
     if run_on_ref_model and not TosaPipelineINT.is_tosa_ref_model_available():

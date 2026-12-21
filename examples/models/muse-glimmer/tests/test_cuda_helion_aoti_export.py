@@ -16,11 +16,13 @@ method that needs a fallback kernel ExecuTorch's CUDA shims do not provide
 layers of window 2048 per global layer) with the swap on in its strict mode
 through ``export_cuda_batching``, in a spawned process of its own as a real
 export runs, and checks that the export writes its program and that every
-attention layer of the dynamic prefill swapped, in programs of one sequence:
-BF16 KV, q4_gs32_zpf16 KV and NVFP4 KV (the global layer over
-``triton::kv_scratch``'s BF16 scratch), NVFP4 also past the rows the compile
-autotunes over. They need an SM120 GPU and Helion with the plan; each export
-takes a few minutes.
+attention layer of the dynamic prefill swapped: BF16 KV over one sequence and
+16 (muse-inference's configuration), 16 sequences over q4_gs32_zpf16 KV (the
+global layer keeps ``sdpa_varlen``, by design), one sequence over q4_gs32_zpf16
+KV (the global layer over ``triton::kv_scratch``'s BF16 scratch), and NVFP4 KV
+over one sequence (the global layer over the BF16 scratch) and 16 (the global
+layer on the plan's NVFP4 mode). They need an SM120
+GPU and Helion with the plan; each export takes a few minutes.
 """
 
 import dataclasses
@@ -52,8 +54,9 @@ from executorch.examples.models.muse_glimmer.model.model import (  # noqa: E402
 )
 
 MAX_SEQ_LEN = 8192
-# a dynamic prefill step reaches the plan's 256 rows
-MAX_STEP_TOKENS = 512
+# a dynamic prefill step reaches every layer kind's route (an SM89 global
+# layer's from 513 rows)
+MAX_STEP_TOKENS = 1024
 
 CONFIG = MuseGlimmerConfig(
     dim=256,
@@ -77,13 +80,18 @@ CONFIG = MuseGlimmerConfig(
 )
 
 
-def _sm120_with_helion() -> bool:
+def _gpu_with_helion(*capabilities: tuple[int, int]) -> bool:
+    """A GPU of one of ``capabilities`` and a Helion whose segmented plan serves
+    it."""
     return (
         torch.cuda.is_available()
         and torch.version.hip is None
-        and torch.cuda.get_device_capability() == (12, 0)
+        and torch.cuda.get_device_capability() in capabilities
         and importlib.util.find_spec("helion") is not None
-        and helion_attention_swap.missing_helion_plan() is None
+        and helion_attention_swap.missing_helion_plan(
+            segmented=True, capability=torch.cuda.get_device_capability()
+        )
+        is None
     )
 
 
@@ -99,17 +107,12 @@ class _Messages(logging.Handler):
 def _export_in_this_process(
     max_kv_seqs: int, kv_cache_dtype: str, max_seq_len: int = MAX_SEQ_LEN
 ) -> tuple[list[str], str | None]:
-    """Export the tiny model with the swap on (ON, strict) through the CUDA
-    backend's AOTInductor compile, in a process of its own: AOTInductor keeps a
+    """Export the tiny model with the swap on (``helion_attention``: ON and
+    strict on its second prefill method) through the CUDA backend's
+    AOTInductor compile, in a process of its own: AOTInductor keeps a
     per-process table of the Triton kernels it compiled, keyed by kernel name,
     which two programs reuse for different kernels. Returns the swap's log
     lines and None, or the export's traceback."""
-    os.environ.update(
-        {
-            helion_attention_swap.ENVIRONMENT_VARIABLE: "ON",
-            helion_attention_swap.STRICT_ENVIRONMENT_VARIABLE: "ON",
-        }
-    )
     handler = _Messages()
     helion_attention_swap.logger.addHandler(handler)
     helion_attention_swap.logger.setLevel(logging.INFO)
@@ -130,6 +133,7 @@ def _export_in_this_process(
                 kv_layout="sequence",
                 max_kv_seqs=max_kv_seqs,
                 kv_cache_dtype=kv_cache_dtype,
+                helion_attention=True,
             )
             if os.path.getsize(os.path.join(out, "model.pte")) == 0:
                 return handler.messages, "the export wrote an empty model.pte"
@@ -138,7 +142,13 @@ def _export_in_this_process(
     return handler.messages, None
 
 
-@unittest.skipUnless(_sm120_with_helion(), "needs an SM120 GPU and Helion's plan")
+def _sm120_with_helion() -> bool:
+    return _gpu_with_helion((12, 0))
+
+
+@unittest.skipUnless(
+    _gpu_with_helion((12, 0), (8, 9)), "needs an SM120 or SM89 GPU and Helion's plan"
+)
 class HelionAttentionAotiExportTest(unittest.TestCase):
     def _export(
         self, max_kv_seqs: int, kv_cache_dtype: str, max_seq_len: int = MAX_SEQ_LEN
@@ -161,6 +171,14 @@ class HelionAttentionAotiExportTest(unittest.TestCase):
         return {
             kind: int(n) for kind, n in (part.split("=") for part in line.split(", "))
         }
+
+    def test_bf16_kv_of_16_sequences(self) -> None:
+        self.assertEqual(self._export(16, "bf16"), {"global": 1, "sliding": 3})
+
+    def test_q4_kv_of_16_sequences(self) -> None:
+        # the sliding layers keep BF16 storage; the global layer's q4 storage
+        # keeps sdpa_varlen, by design (kv_scratch decodes one sequence)
+        self.assertEqual(self._export(16, "q4_gs32_zpf16"), {"sliding": 3})
 
     def test_bf16_kv_of_one_sequence(self) -> None:
         self.assertEqual(self._export(1, "bf16"), {"global": 1, "sliding": 3})
@@ -187,6 +205,25 @@ class HelionAttentionAotiExportTest(unittest.TestCase):
         self.assertEqual(
             self._export(1, "nvfp4", max_seq_len=2 * AUTOTUNE_MAX_KV_LEN),
             {"global_nvfp4": 1, "sliding": 3},
+        )
+
+    @unittest.skipUnless(_gpu_with_helion((8, 9)), "needs an SM89 GPU")
+    def test_nvfp4_kv_of_16_sequences_on_sm89(self) -> None:
+        # the plan's NVFP4 mode decodes with an sm_100 instruction: on SM89 the
+        # global layer keeps sdpa_varlen, by design, and the strict export still
+        # writes its program
+        self.assertEqual(self._export(16, "nvfp4"), {"sliding": 3})
+
+    @unittest.skipUnless(
+        _sm120_with_helion() and helion_attention_swap.missing_nvfp4_plan() is None,
+        "needs Helion's NVFP4-KV attention plan",
+    )
+    def test_nvfp4_kv_of_16_sequences(self) -> None:
+        # the global layer on the plan's NVFP4 mode; the sliding layers keep BF16
+        # storage
+        self.assertEqual(
+            self._export(16, "nvfp4"),
+            {"global_nvfp4_fused": 1, "sliding": 3},
         )
 
 

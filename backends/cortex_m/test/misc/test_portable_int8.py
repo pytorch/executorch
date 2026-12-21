@@ -569,6 +569,24 @@ OP_CASES = {
         (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
         None,
     ),
+    "clamp_min": OpCase(
+        torch.ops.aten.clamp_min.default,
+        _build_module(lambda x, y: torch.ops.aten.clamp_min.default(x, -1.0)),
+        (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
+        None,
+    ),
+    "clamp_max": OpCase(
+        torch.ops.aten.clamp_max.default,
+        _build_module(lambda x, y: torch.ops.aten.clamp_max.default(x, 1.0)),
+        (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
+        None,
+    ),
+    "clip": OpCase(
+        torch.ops.aten.clip.default,
+        _build_module(lambda x, y: torch.ops.aten.clip.default(x, -1.0, 1.0)),
+        (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
+        None,
+    ),
     "hardtanh": OpCase(
         torch.ops.aten.hardtanh.default,
         _build_module(lambda x, y: torch.ops.aten.hardtanh.default(x, -1.0, 1.0)),
