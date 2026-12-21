@@ -113,7 +113,6 @@ def define_arm_tests():
         "misc/test_tosa_mx_serialization.py",
         "misc/test_tosa_operator_support.py",
         "misc/tosa_dialect/test_data_layout_ops.py",
-        "misc/tosa_dialect/test_tosa_dialect_cast_to_block_scaled.py",
         "misc/tosa_dialect/test_tosa_dialect_constants.py",
         "misc/tosa_dialect/test_tosa_dialect_conversion_ops.py",
         "misc/tosa_dialect/test_tosa_dialect_max_pool2d.py",
@@ -259,6 +258,8 @@ def define_arm_tests():
                 "//executorch/exir:schema",
                 "//executorch/exir/_serialize:lib",
             ] if test_file == "misc/test_diff_pte.py" else []) + ([
+                "//executorch/backends/arm/_passes:passes",
+            ] if test_file == "passes/test_integer_bounds.py" else []) + ([
                 "//executorch/backends/transforms:fuse_identical_input_transforms_pass",
                 "//executorch/backends/transforms:utils",
             ] if test_file == "passes/test_propagate_permutes_views_pass.py" else []) + ([

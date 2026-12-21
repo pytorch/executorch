@@ -72,17 +72,17 @@ def _group_size(x, qdata, scale):
     return group_size
 
 
-def _routed(flat, qdata, scale, offset, group_size, kernels, gated):
+def _routed(flat, qdata, scale, offset, group_size, kernels, gated, **options):
     gemv, family, prefill = kernels
     args = (*int8_act_quant(flat, group_size), qdata, scale, offset)
     gemv_rows, small_m_rows, gate_up_rows = Q4_ZPF16_A8_ROUTING_ROWS[group_size]
     m = flat.shape[0]
     if statically_known_true(m <= gemv_rows):
-        return gemv(*args)
+        return gemv(*args, **options)
     if statically_known_true(m <= (gate_up_rows if gated else small_m_rows)):
         bucket = next(b for b in family.buckets if statically_known_true(m <= b))
-        return family.op(bucket)(*args)
-    return prefill(*args)
+        return family.op(bucket)(*args, **options)
+    return prefill(*args, **options)
 
 
 def q4_zpf16_a8_linear(
@@ -96,13 +96,30 @@ def q4_zpf16_a8_linear(
 
 
 def q4_zpf16_a8_gated_linear(
-    x: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor, offset: torch.Tensor
+    x: torch.Tensor,
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    offset: torch.Tensor,
+    swiglu_fp32: bool = False,
 ) -> torch.Tensor:
     """``silu(x @ gate.T) * (x @ up.T)`` for a packed q4_zpf16 weight whose rows
-    are ``[gate; up]`` -> BF16 [..., N / 2]."""
+    are ``[gate; up]`` -> BF16 [..., N / 2]. Gate and up are rounded to BF16;
+    by default ``silu(gate)`` is too, before the FP32 product (eager
+    ``F.silu(gate) * up``), and with ``swiglu_fp32`` SiLU,
+    ``gate * sigmoid(gate)``, and the product stay FP32 and round once at the
+    output."""
     group_size = _group_size(x, qdata, scale)
     if qdata.shape[0] % 2:
         raise ValueError("q4_zpf16_a8 gated linear needs an even number of weight rows")
     flat = x.reshape(-1, x.shape[-1])
-    out = _routed(flat, qdata, scale, offset, group_size, _GATE_UP, gated=True)
+    out = _routed(
+        flat,
+        qdata,
+        scale,
+        offset,
+        group_size,
+        _GATE_UP,
+        gated=True,
+        swiglu_fp32=swiglu_fp32,
+    )
     return out.reshape(*x.shape[:-1], qdata.shape[0] // 2)

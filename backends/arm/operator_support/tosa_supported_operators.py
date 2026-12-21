@@ -690,13 +690,9 @@ def _disallowed_dtypes(tosa_spec: TosaSpecification) -> list[torch.dtype]:
     dtypes = [torch.float64, torch.complex32, torch.complex64, torch.complex128]
     if not tosa_spec.support_extension("bf16"):
         dtypes.append(torch.bfloat16)
-    if not (
-        tosa_spec.support_extension("fp8e4m3") or tosa_spec.support_extension("mxfp")
-    ):
+    if not tosa_spec.support_extension("fp8e4m3"):
         dtypes.append(torch.float8_e4m3fn)
-    if not (
-        tosa_spec.support_extension("fp8e5m2") or tosa_spec.support_extension("mxfp")
-    ):
+    if not tosa_spec.support_extension("fp8e5m2"):
         dtypes.append(torch.float8_e5m2)
     if tosa_spec.is_U55_subset:
         dtypes.append(torch.bool)

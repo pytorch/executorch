@@ -176,6 +176,8 @@ class SpeculativeExecutor final : public Executor {
   }
 
   bool execute(const BatchInput& batch, BatchOutput& out) override {
+    out.refused = false;
+    target_refused_ = false;
     std::unordered_map<SessionId, Position> cursors;
     std::unordered_map<SessionId, int> inputs_per_session;
     std::vector<SessionId> diverged;
@@ -215,6 +217,8 @@ class SpeculativeExecutor final : public Executor {
     if (!target_->check(batch, plan) || !target_->apply(plan)) {
       return false;
     }
+    // A refusal is retryable only while every session keeps its frontier.
+    const bool truncated = !plan.rewinds.empty();
     for (const SessionId sid : diverged) {
       Session& session = sessions_.at(sid);
       session.pending.reset();
@@ -288,8 +292,12 @@ class SpeculativeExecutor final : public Executor {
 
     out.outputs.assign(batch.inputs.size(), std::nullopt);
     if (!plain.empty() && !run_plain(batch, plain, out)) {
+      out.refused = target_refused_ && !truncated;
       return false;
     }
+    // Whether the target has run part of this batch, after which a refusal
+    // no longer leaves its sessions unchanged.
+    bool ran = !plain.empty();
 
     size_t next = 0;
     while (next < spec.size()) {
@@ -317,8 +325,10 @@ class SpeculativeExecutor final : public Executor {
         ++next;
       }
       if (!verify_group(batch, owners, inputs, frontiers, out)) {
+        out.refused = target_refused_ && !ran && !truncated;
         return false;
       }
+      ran = true;
     }
     return true;
   }
@@ -571,8 +581,11 @@ class SpeculativeExecutor final : public Executor {
     }
     BatchOutput plain_out;
     TapLease lease;
-    if (!target_->run(plain, plain_out, lease) ||
-        plain_out.outputs.size() != plain.inputs.size()) {
+    if (!target_->run(plain, plain_out, lease)) {
+      target_refused_ = plain_out.refused;
+      return false;
+    }
+    if (plain_out.outputs.size() != plain.inputs.size()) {
       return false;
     }
 
@@ -917,6 +930,8 @@ class SpeculativeExecutor final : public Executor {
   Stats totals_;
   // Every verify writes here, so a target can reuse its logits' storage.
   VerifyResult verified_;
+  // Whether the target refused the call that failed this execute.
+  bool target_refused_ = false;
   std::unordered_map<SessionId, Session> sessions_;
 };
 

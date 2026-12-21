@@ -3,8 +3,6 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import Optional
-
 import torch
 from executorch.backends.arm.tosa.dialect.lib import TosaValueError
 from executorch.backends.arm.tosa.dialect.ops.conv2d import (
@@ -16,20 +14,6 @@ from executorch.backends.arm.tosa.specification import (
     get_context_spec,
     TosaSpecification,
 )
-
-
-def validate_conv3d_args_dtypes(
-    tosa_spec: TosaSpecification,
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
-) -> torch.dtype:
-    if len(x.shape) != 5 or len(weight.shape) != 5:
-        raise TosaValueError(
-            f"Expected 5D input/weight tensors for CONV3D, got {x.shape} and {weight.shape}",
-            op="CONV3D",
-        )
-    return validate_conv2d_args_dtypes(tosa_spec, x, weight, bias, op="CONV3D")
 
 
 @register_tosa_op(
@@ -52,7 +36,19 @@ def CONV3D(
 ) -> torch.Tensor:
     tosa_spec = get_context_spec()
 
-    output_dtype = validate_conv3d_args_dtypes(tosa_spec, x, weight, bias)
+    if len(x.shape) != 5 or len(weight.shape) != 5:
+        raise TosaValueError(
+            f"Expected 5D input/weight tensors for CONV3D, got {x.shape} and {weight.shape}",
+            op="CONV3D",
+        )
+    output_dtype = validate_conv2d_args_dtypes(
+        tosa_spec,
+        x,
+        weight,
+        bias,
+        op="CONV3D",
+        acc_type=acc_type,
+    )
 
     N = x.shape[0]
     C_out = weight.shape[0]

@@ -33,6 +33,7 @@ from executorch.backends.arm.constants import (
 from executorch.backends.arm.ethosu import EthosUCompileSpec
 from executorch.backends.arm.test.fvp_diagnostics import filter_fvp_diagnostics
 from executorch.backends.arm.tosa.compile_spec import TosaCompileSpec
+from executorch.backends.arm.tosa.reference_model import run_tosa_reference_model
 from executorch.backends.arm.tosa.specification import Tosa_1_00, TosaSpecification
 from executorch.backends.arm.vgf import VgfCompileSpec
 from executorch.backends.arm.vgf.model_converter import (
@@ -1350,59 +1351,6 @@ def run_tosa_graph(
     ]
 
     return result
-
-
-def run_tosa_reference_model(
-    graph: bytes,
-    inputs_np: list[np.ndarray],
-    *,
-    verbosity: str,
-    debug_mode: str | None = None,
-    initialize_variable_tensor_from_numpy: bool = False,
-) -> list[np.ndarray]:
-    """Run a serialized graph, isolating the reference model when requested."""
-    if os.environ.get("EXECUTORCH_TOSA_REF_MODEL_SUBPROCESS") == "1":
-        # Keep the reference model's OpenMP runtime separate from PyTorch's.
-        worker = _resources.files(arm_test_package).joinpath(
-            "tosa_reference_model_runner.py"
-        )
-        with tempfile.TemporaryDirectory() as directory, _resources.as_file(
-            worker
-        ) as script:
-            path = Path(directory)
-            (path / "graph.tosa").write_bytes(graph)
-            np.savez(path / "inputs.npz", *inputs_np)
-            completed = _run_cmd(
-                [
-                    sys.executable,
-                    str(script),
-                    directory,
-                    verbosity,
-                    debug_mode or "",
-                    str(int(initialize_variable_tensor_from_numpy)),
-                ],
-                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-            )
-            sys.stdout.write(completed.stdout.decode(errors="replace"))
-            sys.stderr.write(completed.stderr.decode(errors="replace"))
-            with np.load(path / "outputs.npz", allow_pickle=False) as outputs:
-                outputs_np = [outputs[name] for name in outputs.files]
-    else:
-        from tosa_tools import tosa_reference_model as reference_model
-
-        outputs_np, status = reference_model.run(
-            graph,
-            inputs_np,
-            verbosity=verbosity,
-            debug_mode=debug_mode,
-            initialize_variable_tensor_from_numpy=initialize_variable_tensor_from_numpy,
-            is_unbuffered=True,
-        )
-        assert (
-            status == reference_model.GraphStatus.TOSA_VALID
-        ), "Non-valid TOSA given to reference model."
-
-    return outputs_np
 
 
 def get_target_board(compile_spec: ArmCompileSpec) -> str | None:
