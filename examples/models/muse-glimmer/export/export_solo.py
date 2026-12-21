@@ -44,7 +44,6 @@ from executorch.examples.models.muse_glimmer.model.model import (
     materialize_runtime_buffers,
     MuseGlimmerConfig,
     MuseGlimmerModel,
-    RMSNormNoWeight,
 )
 
 # Smallest CUDA chunk that runs the dynamic ``prefill`` method (shorter tails
@@ -583,6 +582,7 @@ def export_cuda_batching(  # noqa: C901
     from executorch.examples.models.muse_glimmer.model.vision_tower import (
         MuseGlimmerVisionEncoder,
     )
+    from executorch.examples.models.muse_glimmer.source_transformations import kv_cache
     from executorch.exir import (
         EdgeCompileConfig,
         ExecutorchBackendConfig,
@@ -626,20 +626,13 @@ def export_cuda_batching(  # noqa: C901
                 f"(batched-sequence), not {kv_layout!r}"
             )
 
-    # The CUDA cache helpers import Triton. Check the model before loading them.
+    layer_kv_dtypes = None
     if kv_cache_dtype == "q4_gs32_zpf16":
-        for layer in model.layers:
-            attn = layer.self_attn
-            if not attn.is_sliding and attn.use_rope:
-                raise ValueError(
-                    "The q4_gs32_zpf16 KV cache requires NoPE full-attention layers"
-                )
+        layer_kv_dtypes = kv_cache.q4_gs32_zpf16_kv_layer_dtypes(model)
     elif kv_cache_dtype == "nvfp4":
-        for layer in model.layers:
-            attn = layer.self_attn
-            if not attn.is_sliding and not isinstance(attn.k_norm, RMSNormNoWeight):
-                raise ValueError("The NVFP4 KV cache requires the gainless QK norm")
+        kv_cache.check_nvfp4_kv_cache_supported(model)
         common.check_nvfp4_kv_columns(model)
+        layer_kv_dtypes = kv_cache.nvfp4_kv_layer_dtypes(model)
 
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
@@ -691,9 +684,7 @@ def export_cuda_batching(  # noqa: C901
     )
     from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
         enable_offgraph_kv_cache,
-        nvfp4_kv_layer_dtypes,
         offgraph_kv_cache_geometry,
-        q4_gs32_zpf16_kv_layer_dtypes,
         replace_8da4w_weights_for_cuda,
     )
     from executorch.examples.models.muse_glimmer.source_transformations.nvfp4 import (
@@ -714,12 +705,6 @@ def export_cuda_batching(  # noqa: C901
                 f"compute capability {helion_capability[0]}.{helion_capability[1]}, "
                 f"the export GPU's plan capability is {export_gpu})"
             )
-
-    layer_kv_dtypes = None
-    if kv_cache_dtype == "q4_gs32_zpf16":
-        layer_kv_dtypes = q4_gs32_zpf16_kv_layer_dtypes(model)
-    elif kv_cache_dtype == "nvfp4":
-        layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
 
     inductor_config.coordinate_descent_tuning = False
     inductor_config.aot_inductor.compile_wrapper_opt_level = "O0"

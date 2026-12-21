@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -36,12 +37,12 @@ import executorch.backends.cuda.triton.kernels.nvfp4_kv  # noqa: F401  (register
 
 import torch
 import torch.nn as nn
-from executorch.examples.models.muse_glimmer.model.model import (
-    RMSNormNoWeight,
-    rotate_interleaved,
-)
+from executorch.examples.models.muse_glimmer.model.model import rotate_interleaved
 from executorch.examples.models.muse_glimmer.source_transformations.cuda import (
     _project_qkvo,
+)
+from executorch.examples.models.muse_glimmer.source_transformations.kv_cache import (
+    check_nvfp4_kv_cache_supported,
 )
 
 
@@ -151,15 +152,6 @@ def _nvfp4_kv_attention_forward(
         og = og.view(B, T, self.n_heads, self.head_dim)
         y = torch.sigmoid(og) * y
     return self.o_proj(y.reshape(B, T, -1))
-
-
-def check_nvfp4_kv_cache_supported(model: nn.Module) -> None:
-    """The unit global scale relies on the gainless K norm bounding the K of
-    the full-attention layers, which store NVFP4."""
-    for layer in model.layers:
-        attn = layer.self_attn
-        if not attn.is_sliding and not isinstance(attn.k_norm, RMSNormNoWeight):
-            raise ValueError("The NVFP4 KV cache requires the gainless QK norm")
 
 
 def install_nvfp4_kv_cache(model: nn.Module) -> None:
