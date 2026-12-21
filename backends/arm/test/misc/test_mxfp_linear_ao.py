@@ -263,15 +263,14 @@ class _LayoutBeforeMXFP(torch.nn.Module):
             x = x.reshape(-1, 64)
         elif self.operation == "transpose":
             x = x.transpose(0, 1)
-        elif self.operation == "slice":
-            x = x[..., 32:96]
+        elif self.operation in ("slice", "misaligned-slice"):
+            start = 32 if self.operation == "slice" else 16
+            x = x[..., start : start + 64]
         elif self.operation == "overlapping-slices":
             return self.linear(x[:, :64]), self.linear(x[:, 32:96])
         elif self.operation == "chain":
             x = x[..., 32:64]
             x = torch.cat([x, x], dim=-1).reshape(-1, 64)
-        elif self.operation == "misaligned-slice":
-            x = x[..., 16:80]
         elif self.operation == "partial-concat":
             x = torch.cat([x, x, x, x], dim=-1)
         elif self.operation == "concat":
@@ -280,30 +279,42 @@ class _LayoutBeforeMXFP(torch.nn.Module):
             x = x.transpose(-2, -1)
         elif self.operation == "cast":
             x = x.to(torch.bfloat16).to(torch.float32)
+        elif self.operation == "chain-fanout":
+            y = x.transpose(0, 1).reshape(-1, 64)
+            y = torch.cat([y, y], dim=0)
+            return self.linear(y), y
         elif self.operation == "fanout":
             return self.linear(x.reshape(-1, 64)), x + 1
         return self.linear(x)
 
 
+_TOSA = exir_ops.backend.tosa
+
+
 @pytest.mark.parametrize("format_name", MXFP_DTYPES)
 @pytest.mark.parametrize(
-    "operation,shape,composite_op",
+    "operation,shape,composite_ops",
     [
-        ("reshape", (2, 3, 64), "RESHAPE"),
-        ("transpose", (2, 3, 64), "TRANSPOSE"),
+        ("reshape", (2, 3, 64), (_TOSA.RESHAPE.default,)),
+        ("transpose", (2, 3, 64), (_TOSA.TRANSPOSE.default,)),
         ("slice", (2, 128), None),
-        ("overlapping-slices", (2, 96), "SLICE"),
-        ("chain", (2, 3, 96), "CONCAT"),
-        ("concat", (2, 32), "CONCAT"),
+        ("overlapping-slices", (2, 96), (_TOSA.SLICE.default,)),
+        ("chain", (2, 3, 96), (_TOSA.CONCAT.default,)),
+        ("concat", (2, 32), (_TOSA.CONCAT.default,)),
         ("split-blocks", (2, 64, 8), None),
         ("misaligned-slice", (2, 128), None),
         ("partial-concat", (2, 16), None),
         ("cast", (2, 64), None),
-        ("fanout", (2, 3, 64), "RESHAPE"),
+        (
+            "chain-fanout",
+            (2, 3, 64),
+            (_TOSA.TRANSPOSE.default, _TOSA.RESHAPE.default, _TOSA.CONCAT.default),
+        ),
+        ("fanout", (2, 3, 64), (_TOSA.RESHAPE.default,)),
     ],
 )
 def test_layout_conversion_propagation_end_to_end(
-    format_name, operation, shape, composite_op
+    format_name, operation, shape, composite_ops
 ):
     model = _LayoutBeforeMXFP(operation, MXFP_DTYPES[format_name]).eval()
     input = torch.randn(shape)
@@ -317,9 +328,15 @@ def test_layout_conversion_propagation_end_to_end(
         partitioner=[TOSAPartitioner(TosaCompileSpec(spec))],
         compile_config=EdgeCompileConfig(_check_ir_validity=False),
     )
+    targets = {n.target for n in edge.exported_program().graph.nodes}
+    assert executorch_call_delegate in targets
+    assert exir_ops.edge.tosa_mxfp.linear.default not in targets
     with TosaReferenceModelDispatch():
         actual = edge.exported_program().module()(input)
-    torch.testing.assert_close(actual, model(input), rtol=1e-5, atol=1e-6)
+    expected = model(input)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    if operation == "chain-fanout":
+        torch.testing.assert_close(actual[1], expected[1], rtol=0, atol=0)
     assert edge.to_executorch().buffer
     # Inspect a second lowering without encapsulating the backend graph.
     program = to_edge(
@@ -329,28 +346,26 @@ def test_layout_conversion_propagation_end_to_end(
     graph = ArmPassManager(TosaCompileSpec(spec)).transform_to_backend_pipeline(
         program, program.graph_module
     )
-    if composite_op:
-        tosa = exir_ops.backend.tosa
-        target = getattr(tosa, composite_op).default
+    if composite_ops:
         composite = [
             n
             for n in graph.graph.nodes
-            if n.target == target and isinstance(n.meta.get("val"), TosaMxTensor)
+            if n.target in composite_ops and isinstance(n.meta.get("val"), TosaMxTensor)
         ]
-        assert composite
+        assert {n.target for n in composite} == set(composite_ops)
         if operation == "overlapping-slices":
             assert len(composite) == 2
             assert composite[0].args[0] is composite[1].args[0]
-            casts = [n for n in graph.graph.nodes if n.target == tosa.CAST.default]
+            casts = [n for n in graph.graph.nodes if n.target == _TOSA.CAST.default]
             assert len(casts) == 1
             assert casts[0].meta["val"].numel() == input.numel()
         if operation == "chain":
             concat = composite[0]
             cast = concat.args[0][0]
-            assert cast.target == tosa.CAST.default
-            assert cast.args[0].target == tosa.SLICE.default
+            assert cast.target == _TOSA.CAST.default
+            assert cast.args[0].target == _TOSA.SLICE.default
             assert any(
-                user.target == tosa.RESHAPE.default
+                user.target == _TOSA.RESHAPE.default
                 and isinstance(user.meta["val"], TosaMxTensor)
                 for user in concat.users
             )
@@ -702,3 +717,21 @@ def test_matmul_quantization_retains_linear_and_conv2d_handlers():
 def test_matmul_quantization_rejects_invalid_formats(operand):
     with pytest.raises(ValueError, match="Unsupported matmul operand dtype"):
         MXFPOpConfig(**{operand: torch.float32})
+
+
+@pytest.mark.parametrize("bf16_enabled", [False, True])
+def test_mxfp_linear_bf16_input_requires_extension(bf16_enabled):
+    model = torch.nn.Sequential(torch.nn.Linear(32, 8, bias=False)).eval()
+    to_mxfp(model, MXFPOpConfig())
+    x = torch.randn(2, 32, dtype=torch.bfloat16)
+    spec = "TOSA-1.1+FP+mx_common+mx_fp8e4m3fn+matmul_t"
+    if bf16_enabled:
+        spec += "+bf16"
+    edge = to_edge_transform_and_lower(
+        export(model, (x,), strict=False),
+        partitioner=[TOSAPartitioner(TosaCompileSpec(spec))],
+        compile_config=EdgeCompileConfig(_check_ir_validity=False),
+    )
+    targets = {n.target for n in edge.exported_program().graph.nodes}
+    assert (executorch_call_delegate in targets) == bf16_enabled
+    assert (exir_ops.edge.tosa_mxfp.linear.default in targets) != bf16_enabled
