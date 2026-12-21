@@ -275,6 +275,21 @@ def _reconcile_streamed_text(field, buffered, parts):
     return emitted, None
 
 
+def _tool_content_prefix(
+    text: str, specials: list[str], initials: set[str]
+) -> tuple[str, Optional[str]]:
+    """Return safe text and a possible split special. None defers to extraction."""
+    if initials.isdisjoint(text):
+        return text, ""
+    if _earliest_stop(text, specials) is not None:
+        return "", None
+    end = _safe_emit_end(text, specials)
+    if end < len(text):
+        # A confirmed special can leave this whitespace at the end of the answer.
+        end = len(text[:end].rstrip())
+    return text[:end], text[end:]
+
+
 def _positive_int(value: str) -> int:
     number = int(value)
     if number < 1:
@@ -1798,6 +1813,8 @@ class ServingChat:
             if prefix:
                 parser.feed(prefix)
 
+        pending = "" if stream_content else None
+        initials = {s[0] for s in self._content_specials if s}
         async for delta in self._stream_tool_output(
             generation,
             stops,
@@ -1809,19 +1826,13 @@ class ServingChat:
             if return_reasoning and delta.reasoning_content:
                 reasoning_parts.append(delta.reasoning_content)
                 yield DeltaMessage(reasoning_content=delta.reasoning_content)
-            if stream_content and delta.content:
-                # A special (even one split across deltas) can truncate content
-                # without ending generation. Leave this delta and the rest to extraction.
-                if _earliest_stop(
-                    delta.content, self._content_specials
-                ) is not None or (
-                    _safe_emit_end(delta.content, self._content_specials)
-                    < len(delta.content)
-                ):
-                    stream_content = False
-                else:
-                    content_parts.append(delta.content)
-                    yield DeltaMessage(content=delta.content)
+            if pending is not None and delta.content:
+                content, pending = _tool_content_prefix(
+                    pending + delta.content, self._content_specials, initials
+                )
+                if content:
+                    content_parts.append(content)
+                    yield DeltaMessage(content=content)
         response.tool_calls, response.reasoning, response.content = (
             self._extract_response(
                 req,

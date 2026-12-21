@@ -21,6 +21,7 @@ from .framing import (
     ASSISTANT_HEADER,
     CONTROL_RE,
     CONTROLS,
+    END_RE,
     FenceTracker,
     HEADER_RE,
     IDENT,
@@ -238,6 +239,20 @@ class MuseGlimmerStreamParser:
                     return True
         return False
 
+    def _pending_control(self, text, pos, control):
+        if control is not None:
+            # Even inside a fence, a recipient's final terminator is stripped.
+            # Wait for more body text before treating it as a literal.
+            return (
+                self._has_header
+                and self._fences.in_fence
+                and END_RE.match(text, pos) is not None
+            )
+        return text[pos] == "<" and any(
+            len(text) - pos < len(token) and token.startswith(text[pos:])
+            for token in CONTROLS
+        )
+
     def _drain(self, *, final: bool) -> list[DeltaMessage]:
         # Retain one source character for the grammar's negative lookbehind.
         text = self._previous + self._pending
@@ -275,20 +290,13 @@ class MuseGlimmerStreamParser:
                 continue
             potential = _BOUNDARY.match(text, pos) and _header_prefix(text, pos)
             control = CONTROL_RE.match(text, pos)
-            partial_control = (
-                control is None
-                and text[pos] == "<"
-                and any(
-                    len(text) - pos < len(token) and token.startswith(text[pos:])
-                    for token in CONTROLS
-                )
-            )
-            if potential or partial_control:
+            pending_control = self._pending_control(text, pos, control)
+            if potential or pending_control:
                 if not final:
                     break
                 suffix = text[pos:].lstrip()
                 if suffix.startswith("<|") and (
-                    partial_control or not self._has_header or self._header_allowed
+                    pending_control or not self._has_header or self._header_allowed
                 ):
                     result.extend(self._body(text[body_start:pos]))
                     pos = body_start = len(text)
@@ -330,12 +338,24 @@ class MuseGlimmerToolReasoningParser(ToolStreamingParser):
         self._parser = MuseGlimmerStreamParser()
         self._pending = ""
         self._finished = False
+        self._at_start = True
 
     def feed(self, text):
         if self._finished:
             return []
         text = self._pending + text
         self._pending = ""
+        if self._at_start:
+            first = text.lstrip()
+            if first in ("", "`", "``", "~", "~~"):
+                self._pending = text
+                return []
+            self._at_start = False
+            # ATEM removal strips the remaining text before recipient parsing.
+            # Losing indentation can turn a literal line into an opening fence.
+            if len(first) < len(text) and first.startswith(("```", "~~~")):
+                self._finished = True
+                return []
         marker = re.search(r"</?atem:", text)
         if marker is not None:
             self._finished = True

@@ -399,7 +399,8 @@ async def _timed_tool_stream(serving, parts, **options):
 
     async def generate(*args, **kwargs):
         nonlocal step
-        for step, text in enumerate(parts, 1):
+        for text in parts:
+            step += 1
             yield text
         step += 1  # EOF, not just the last generated token.
 
@@ -469,6 +470,61 @@ def test_tool_stream_buffers_split_invocation_until_validation(valid):
         assert not calls
         assert events[-1][1]["error"]["code"] == "invalid_tool_output"
         assert not any("finish_reason" in c for _, c in choices)
+
+
+@pytest.mark.parametrize(
+    "parts,expected",
+    [
+        (["x", " <", " ", "2", " is correct."], "x < 2 is correct."),
+        (["<", " ", "5", " minutes."], "< 5 minutes."),
+        (["Start <|spec", "ial|>", "discard"], "Start"),
+    ],
+)
+def test_tool_stream_resolves_split_specials_before_eof(parts, expected):
+    _, serving = client_for("")
+    serving._content_specials = ["<|special|>"]
+    parts = [" to=user<|message|>", *parts]
+    events = asyncio.run(_timed_tool_stream(serving, parts))
+    content = [
+        (step, event["choices"][0]["delta"]["content"])
+        for step, event in events
+        if "content" in event["choices"][0]["delta"]
+    ]
+    assert "".join(text for _, text in content) == expected
+    assert all(step <= len(parts) for step, _ in content)
+
+
+@pytest.mark.parametrize("split", [1, 7, 10000])
+@pytest.mark.parametrize(
+    "prefix,ending",
+    [
+        ("    ```\n to=user<|message|>answer", "TAIL"),
+        ("    ```\n```\n to=self<|message|>PRIVATE\n```\n", "```\n```"),
+    ],
+)
+def test_tool_stream_matches_buffered_after_indented_fence(prefix, ending, split):
+    raw = (
+        prefix
+        + "<|eom|><|start|>assistant to=edit.edit<|message|>"
+        + _atem("edit.edit", [])
+        + "<|eom|><|start|>assistant to=user<|message|>TAIL"
+    )
+    contents = []
+    for stream in (False, True):
+        client, _ = client_for(raw, split)
+        body = request({}, stream)
+        body["include_reasoning"] = False
+        response = client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200
+        message, finish = response_message(response, stream)
+        assert finish == "tool_calls"
+        [call] = message["tool_calls"]
+        assert call["function"]["name"] == "edit"
+        assert not message.get("reasoning_content")
+        assert "PRIVATE" not in message["content"]
+        assert message["content"].endswith(ending)
+        contents.append(message["content"])
+    assert contents[0] == contents[1]
 
 
 @pytest.mark.parametrize("ignore_eos", [False, True])

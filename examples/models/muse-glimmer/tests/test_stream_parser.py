@@ -242,6 +242,12 @@ def test_tool_reasoning_stream_never_interprets_parameter_headers():
     "raw,expected",
     [
         ("```\n to=self<|message|>x\n```", ("", "```\n to=self<|message|>x\n```")),
+        (" to=user<|message|>```py\nprint(1)<|eom|> \n", ("", "```py\nprint(1)")),
+        (" to=self<|message|>~~~\nplan<|eot|>", ("~~~\nplan", "")),
+        (
+            " to=user<|message|>```\nexample<|eom|> \n```<|eot|>",
+            ("", "```\nexample<|eom|> \n```"),
+        ),
         (
             " to=self<|message|>t<|eom|><|end|><|start|>assistant to=user<|message|>42",
             ("t<|start|>assistant to=user<|message|>42", ""),
