@@ -381,3 +381,43 @@ class TestA16W4EndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAnnotateCatSecondInput(unittest.TestCase):
+    def _cat_of_two_linears(self):
+        builder = GraphBuilder()
+        x = builder.placeholder("x", torch.randn(1, 4))
+        w = builder.placeholder("w", torch.randn(4, 4))
+        first = builder.call_operator(LINEAR, (x, w))
+        second = builder.call_operator(LINEAR, (x, w))
+        cat = builder.call_operator(CAT, ([first, second],))
+        builder.output([cat])
+        gm = builder.get_graph_module()
+        cat_node = _first(gm, CAT)
+        second_node = cat_node.args[0][1]
+        own_spec = get_a16w4_enn_quant_config().output_activation
+        second_node.meta["quantization_annotation"] = QuantizationAnnotation(
+            output_qspec=own_spec, _annotated=True
+        )
+        return cat_node, second_node, own_spec
+
+    def test_second_input_keeps_its_own_spec_by_default(self):
+        cat_node, second_node, own_spec = self._cat_of_two_linears()
+        cfg = get_a16w8_enn_quant_config(
+            is_per_channel=False, is_qat=False, act_symmetric=False, wei_symmetric=False
+        )
+        ca.annotate_cat(cat_node, cfg)
+        self.assertIs(
+            second_node.meta["quantization_annotation"].output_qspec, own_spec
+        )
+
+    def test_gemma4_requantizes_the_new_kv_input(self):
+        cat_node, second_node, _ = self._cat_of_two_linears()
+        cfg = get_a16w8_enn_quant_config(
+            is_per_channel=False, is_qat=False, act_symmetric=False, wei_symmetric=False
+        )
+        ca.annotate_cat(cat_node, cfg, requantize_new_kv=True)
+        self.assertIs(
+            second_node.meta["quantization_annotation"].output_qspec,
+            cfg.input_activation,
+        )
