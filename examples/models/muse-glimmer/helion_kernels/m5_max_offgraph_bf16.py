@@ -52,8 +52,11 @@ HPG = HEADS // GROUPS
 #: QK norm the model scales the query before RoPE and attends at SDPA's
 #: default 1/sqrt(head_dim).
 SCALE = 1.0 / math.sqrt(HEAD_DIM)
-WINDOW, RING = 2048, 2559  # a ring of window + 512 - 1 slots
+WINDOW = 2048
 INT32_MAX = 2**31 - 1
+# Leave headroom above start + rows for padded 256-key tiles in signed int32
+# index arithmetic inside cache_ring_attention_partial.
+RING_MAX_START = INT32_MAX - 512
 # MLX sizes arrays in 32 bits: a full layer's K holds GROUPS * slots * HEAD_DIM.
 MAX_SLOTS = INT32_MAX // (GROUPS * HEAD_DIM)
 # A full layer's last start: below the band edge above the sweep's last
@@ -106,10 +109,15 @@ COMBINES = {
 def chain(window, rows, start, partial, chunks, combine) -> Variant:
     """The chain for rows in ``rows`` at starts in ``start`` (inclusive): the
     partials over a full layer's buffer of 2 to ``MAX_SLOTS`` slots (the
-    partials' compilation excludes 1; window 0), or a ring, at config
+    partials' compilation excludes 1; window 0), or a ring of any size holding
+    its window and rows (``window + rows_hi - 1`` to ``MAX_SLOTS``), at config
     ``partial`` in ``chunks`` chunks, then combine ``combine``."""
     r = Dim("rows", *rows)
-    slots = RING if window else Dim("slots", 2, MAX_SLOTS)
+    slots = (
+        Dim("slots", window + rows[1] - 1, MAX_SLOTS)
+        if window
+        else Dim("slots", 2, MAX_SLOTS)
+    )
     q_view = (GROUPS, HPG * r, HEAD_DIM)
     kv_view = (GROUPS, slots, HEAD_DIM)
     bf, f32 = "bfloat16", "float32"
@@ -173,11 +181,12 @@ CHAINS = (
     (0, (5, 5), (23170, LAST_START), "G", 32, "c2"),
     (0, (10, 23), (5792, 11584), "G", 16, "c2"),
     (0, (24, 31), (5792, 11584), "E", 8, "c2"),
-    (WINDOW, (10, 31), (724, INT32_MAX), "G", 8, "c2"),
-    (WINDOW, (1, 9), (2896, INT32_MAX), "D", 12, "c2"),
-    (WINDOW, (32, 64), (724, INT32_MAX), "G", 4, "c2"),
+    (WINDOW, (10, 31), (724, RING_MAX_START), "G", 8, "c2"),
+    (WINDOW, (2, 9), (2040, RING_MAX_START), "D", 12, "c2"),
+    (WINDOW, (1, 1), (2896, RING_MAX_START), "D", 12, "c2"),
+    (WINDOW, (32, 64), (724, RING_MAX_START), "G", 4, "c2"),
     (WINDOW, (10, 48), (0, 723), "D", 2, "c2"),
-    (WINDOW, (2, 2), (0, 2895), "D", 12, "c2"),
+    (WINDOW, (2, 2), (0, 2039), "D", 12, "c2"),
 )
 
 TARGET = HelionTarget(

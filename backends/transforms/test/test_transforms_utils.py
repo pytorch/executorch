@@ -260,3 +260,30 @@ class ComputeMetaValTest(unittest.TestCase):
         self.assertIsInstance(got, FakeTensor)
         self.assertEqual(tuple(got.shape), (4,))
         self.assertEqual(got.dtype, torch.int32)
+
+
+class _CountsCalls(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("count", torch.zeros(1))
+        self.register_buffer("offset", torch.ones(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.count.add_(1)
+        return x + self.count + self.offset
+
+
+class GetConstantTest(unittest.TestCase):
+    def test_mutated_buffer_is_not_a_constant(self) -> None:
+        ep = torch.export.export(_CountsCalls(), (torch.zeros(1),)).run_decompositions(
+            {}
+        )
+        placeholders = {
+            ep.graph_signature.inputs_to_buffers.get(node.name): node
+            for node in ep.graph.find_nodes(op="placeholder")
+        }
+
+        self.assertIsNone(get_constant(ep, placeholders["count"]))
+        offset = get_constant(ep, placeholders["offset"])
+        assert offset is not None
+        self.assertTrue(torch.equal(offset, torch.ones(1)))

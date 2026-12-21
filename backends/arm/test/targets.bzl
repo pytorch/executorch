@@ -255,6 +255,8 @@ def define_arm_tests():
                 "fbsource//third-party/pypi/ethos-u-vela:ethos-u-vela",
                 "fbsource//third-party/pypi/packaging:packaging",
             ] if test_file == "misc/test_version_xfail.py" else []) + ([
+                "//executorch/backends/arm/scripts:aot_arm_compiler_backend",
+            ] if test_file == "misc/test_aot_arm_compiler_security.py" else []) + ([
                 "//executorch/exir:schema",
                 "//executorch/exir/_serialize:lib",
             ] if test_file == "misc/test_diff_pte.py" else []) + ([
