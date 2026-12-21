@@ -325,3 +325,26 @@ def test_adaptive_avg_pool2d_vgf_quant_a16w8(test_module):
     )
     pipeline.quantizer.set_global(get_symmetric_a16w8_quantization_config())
     pipeline.run()
+
+
+def test_adaptive_avg_pool2d_tosa_INT_dynamic_shapes():
+    pipeline = TosaPipelineINT[input_t](
+        torch.nn.AdaptiveAvgPool2d((2, 2)),
+        (torch.rand(1, 3, 8, 10),),
+        aten_op=[],
+        exir_op=exir_op,
+        dynamic_shapes=(
+            {
+                2: 2 * torch.export.Dim("height", min=2, max=8),
+                3: 2 * torch.export.Dim("width", min=2, max=8),
+            },
+        ),
+        tosa_version="1.1",
+        tosa_extensions=["shape"],
+    )
+    pipeline.change_args(
+        "run_method_and_compare_outputs",
+        inputs=(torch.rand(1, 3, 10, 12),),
+        qtol=1,
+    )
+    pipeline.run()
