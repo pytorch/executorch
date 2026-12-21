@@ -6,12 +6,16 @@
  * LICENSE file in the root directory of this source tree.
  */
 #include <executorch/examples/models/muse-glimmer/runtime/model_embeddings.h>
+#ifdef MUSE_GLIMMER_VIDEO
+#include <executorch/examples/models/muse-glimmer/runtime/engine/muse_glimmer_video.h>
+#endif
 
 #include <executorch/extension/llm/runner/model_metadata.h>
 #include <executorch/extension/tensor/tensor_ptr_maker.h>
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 
 namespace executorch::extension::llm {
 using runtime::Error;
@@ -76,7 +80,7 @@ Error check_constant_method(Module& module, const char* name) {
   return Error::Ok;
 }
 
-runtime::Result<int64_t> check_vision_abi(
+runtime::Result<VisionCapabilities> check_vision_abi(
     Module& module,
     int32_t hidden,
     aten::ScalarType dtype,
@@ -99,7 +103,8 @@ runtime::Result<int64_t> check_vision_abi(
     return Error::InvalidProgram;
   }
   ET_CHECK_OK_OR_RETURN_ERROR(check_backends(meta, backend));
-  // Host preprocessing's nine-input ABI; inspect it without loading vision.
+  VisionCapabilities vision{
+      (max_patches ? std::min<int64_t>(patches, max_patches) : patches) / 4};
   for (size_t i = 0; i < 9; ++i) {
     ET_ASSIGN_OR_RETURN(input, meta.input_tensor_meta(i));
     bool valid = false;
@@ -113,6 +118,12 @@ runtime::Result<int64_t> check_vision_abi(
     } else if (i == 6 || i == 7) {
       valid =
           tensor_abi(input, aten::ScalarType::Bool, {1, 1, patches, patches});
+    } else if (i == 8 && input.sizes().size() == 3) {
+      valid = tensor_abi(input, aten::ScalarType::Long, {patches / 4, 4, 4});
+#ifdef MUSE_GLIMMER_VIDEO
+      vision.has_video =
+          vision.max_soft_tokens >= 4 && muse_glimmer_video_available();
+#endif
     } else {
       valid = tensor_abi(input, aten::ScalarType::Long, {patches});
     }
@@ -124,7 +135,7 @@ runtime::Result<int64_t> check_vision_abi(
   if (!tensor_abi(output, dtype, {1, patches / 4, hidden})) {
     return Error::InvalidProgram;
   }
-  return (max_patches ? std::min<int64_t>(patches, max_patches) : patches) / 4;
+  return vision;
 }
 } // namespace muse_glimmer_abi
 
@@ -139,6 +150,7 @@ Error MuseGlimmerModelEmbeddings::initialize(Module& module) {
   ET_CHECK_OK_OR_RETURN_ERROR(module.load_method("embed_text"));
   if (spec_->has_vision) {
     ET_CHECK_OK_OR_RETURN_ERROR(module.load_method("vision_encoder"));
+    ET_ASSIGN_OR_RETURN(pos_emb_ij, read_vision_pos_emb_ij(module));
     MuseGlimmerVisionRuntimeConfig config;
     config.module = &module;
     config.execution_mutex = &vision_mutex_;
@@ -149,7 +161,16 @@ Error MuseGlimmerModelEmbeddings::initialize(Module& module) {
     config.max_encoded_bytes = spec_->image_limits.max_encoded_bytes;
     config.max_image_dimension = spec_->image_limits.max_image_dimension;
     config.max_image_pixels = spec_->image_limits.max_image_pixels;
-    vision_ = std::make_unique<MuseGlimmerVisionRuntime>(std::move(config));
+    config.pos_emb_ij = pos_emb_ij;
+    ET_ASSIGN_OR_RETURN(vision_meta, module.method_meta("vision_encoder"));
+    ET_ASSIGN_OR_RETURN(plan_meta, vision_meta.input_tensor_meta(8));
+    config.shared_pooling = plan_meta.sizes().size() == 3;
+    try {
+      vision_ = std::make_unique<MuseGlimmerVisionRuntime>(std::move(config));
+    } catch (const std::invalid_argument& error) {
+      ET_LOG(Error, "Invalid Muse Glimmer vision runtime: %s", error.what());
+      return Error::InvalidProgram;
+    }
   }
   return Error::Ok;
 }
@@ -165,7 +186,10 @@ runtime::Result<TensorPtr> MuseGlimmerModelEmbeddings::materialize(
           return Error::InvalidState;
         }
         return vision_->prepare_decoded_image(
-            image.rgb.data(), image.width, image.height);
+            image.rgb.data(),
+            image.width,
+            image.height,
+            image.second_frame.empty() ? nullptr : image.second_frame.data());
       },
       [&](const std::vector<int64_t>& tokens) -> runtime::Result<TensorPtr> {
         auto input = make_tensor_ptr(

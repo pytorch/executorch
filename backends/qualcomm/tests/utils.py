@@ -686,8 +686,9 @@ class TestQNN(unittest.TestCase):
             generate_qnn_executorch_option(self.compiler_specs)
         ).backend_options.backend_type
         pass_manager = get_qnn_pass_manager_cls(backend_type)()
+        exported_program = pass_manager.transform_for_export_pipeline(exported_program)
         edge_prog_mgr = to_edge_transform_and_lower(
-            {"forward": pass_manager.transform_for_export_pipeline(exported_program)},
+            {"forward": exported_program},
             transform_passes={
                 "forward": pass_manager.get_to_edge_transform_passes(
                     exported_program, compiler_specs=self.compiler_specs

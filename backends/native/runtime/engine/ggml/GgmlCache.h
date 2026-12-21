@@ -6,8 +6,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -19,6 +22,23 @@
 #include <executorch/extension/llm/cache/sequence_cache.h>
 
 namespace ptn {
+
+// What growing a GgmlKvPool past its first allocation must leave free on the
+// device.
+struct GgmlKvGrowthLimit {
+  size_t headroom_bytes = 0;
+};
+
+// The rows a growth from at least `least` toward `most` rows takes when
+// storage of n rows takes `bytes(n)`, which grows with n, and must fit in
+// `room`: `most` if it fits, else the largest multiple of `step` from `least`
+// up that fits, else exactly `least`; nullopt when even `least` does not fit.
+std::optional<int> fit_kv_growth_rows(
+    int least,
+    int most,
+    int step,
+    size_t room,
+    const std::function<size_t(int)>& bytes);
 
 // K/V storage per cache layer in the buffer type of the first backend that
 // binds it. Each layer's K and V are ggml [head_dim, rows, n_kv_heads] (torch
@@ -87,8 +107,14 @@ class GgmlKvPool {
   // Ensures growing layers of at least `rows` rows in `backend`'s default
   // buffer type, moving the rows it holds into a larger allocation if needed.
   // Throws if `rows` exceeds capacity or an earlier call used another buffer
-  // type.
-  void reserve(ggml_backend_t backend, int rows);
+  // type. A growth that would leave less than `limit.headroom_bytes` free
+  // takes fewer rows than a doubling, at least `rows`. Throws
+  // ResourceExhausted, holding its storage, when even `rows` would, or when
+  // the allocation fails.
+  void reserve(
+      ggml_backend_t backend,
+      int rows,
+      const GgmlKvGrowthLimit& limit = {});
 
   bool stores_f32() const;
 
@@ -120,6 +146,18 @@ class GgmlKvPool {
   ~GgmlKvPool();
 
  private:
+  // Storage of `rows` growing rows, its tensors not yet allocated.
+  std::shared_ptr<Storage> describe(int rows) const;
+  // `next`, or fewer rows, at least `rows`, that leave `limit` free on the
+  // device, as fit_kv_growth_rows chooses them in multiples of 64. Throws
+  // ResourceExhausted when even `rows` would not.
+  std::shared_ptr<Storage> fit_growth(
+      ggml_backend_t backend,
+      ggml_backend_buffer_type_t buffer_type,
+      int rows,
+      std::shared_ptr<Storage> next,
+      const GgmlKvGrowthLimit& limit) const;
+
   executorch::extension::llm::cache::CacheGeometry geometry_;
   std::vector<int> ring_rows_;
   std::vector<LayerType> types_;

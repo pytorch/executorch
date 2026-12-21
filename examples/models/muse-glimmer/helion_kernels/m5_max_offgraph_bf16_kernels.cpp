@@ -12,7 +12,7 @@
 //   kernel cache_flat_attention_partial 69aa15f83829f35f
 //   kernel cache_ring_attention_partial 0993e6e82524be96
 //   registry 6a3e84c8eb002739
-//   target 7d4b58763752b3f9
+//   target 235adcf556407f3a
 
 #include "MLXCacheKernels.h"
 
@@ -510,7 +510,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 }
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, threadgroup float (&_mpp_mat)[2048], threadgroup bfloat (&_mpp_tile)[4096], threadgroup float (&_mpp_vec_1)[32], threadgroup float (&_red_scratch)[1], threadgroup float (&_red_scratch_1)[1], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 32;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 4;
@@ -1087,7 +1087,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[4] = {0, 1, 2, 3};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[1024], threadgroup float (&_mpp_lx)[256], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 8;
@@ -2871,7 +2871,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[2] = {0, 1};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[1024], threadgroup float (&_mpp_lx)[128], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 4;
@@ -5831,7 +5831,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[4096], threadgroup float (&_mpp_lx)[512], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 256;
     constexpr uint _TG_SIZE_X = 16;
@@ -8043,7 +8043,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[4] = {0, 1, 2, 3};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[1024], threadgroup float (&_mpp_lx)[256], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 8;
@@ -9822,7 +9822,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[4096], threadgroup float (&_mpp_lx)[512], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 256;
     constexpr uint _TG_SIZE_X = 16;
@@ -12034,7 +12034,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[2] = {0, 1};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[1024], threadgroup float (&_mpp_lx)[128], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 4;
@@ -14918,7 +14918,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[2] = {0, 1};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[1024], threadgroup float (&_mpp_lx)[128], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 4;
@@ -17871,7 +17871,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 }
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_flat_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, threadgroup float (&_mpp_mat)[2048], threadgroup bfloat (&_mpp_tile)[4096], threadgroup float (&_mpp_vec_1)[32], threadgroup float (&_red_scratch)[1], threadgroup float (&_red_scratch_1)[1], const long r, const long t, const int k_size_1, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 32;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 4;
@@ -18358,7 +18358,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[2] = {0, 1};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_ring_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[1024], threadgroup float (&_mpp_lx)[128], const long r, const long t, const long n, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 4;
@@ -21407,7 +21407,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_ring_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[4096], threadgroup float (&_mpp_lx)[512], const long r, const long t, const long n, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 256;
     constexpr uint _TG_SIZE_X = 16;
@@ -23850,7 +23850,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[2] = {0, 1};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_ring_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[1024], threadgroup float (&_mpp_lx)[128], const long r, const long t, const long n, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 64;
     constexpr uint _TG_SIZE_X = 4;
@@ -26894,7 +26894,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_ring_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[4096], threadgroup float (&_mpp_lx)[512], const long r, const long t, const long n, const int v_size_1, const int k_stride_0, const int lse_stride_0, const int lse_stride_1, const int o_stride_0, const int o_stride_1, const int q_stride_0, const int v_stride_0) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 256;
     constexpr uint _TG_SIZE_X = 16;
@@ -29354,7 +29354,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
 inline void _helion_cache_ring_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[4096], threadgroup float (&_mpp_lx)[512]) {
-    const float qk_scale = 0.49349245698744204;
+    const float qk_scale = 0.12751743074602467;
     constexpr int _BLOCK_SIZE_2 = 16;
     constexpr int _BLOCK_SIZE_4 = 256;
     constexpr uint _TG_SIZE_X = 16;
@@ -31676,10 +31676,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
     "apple-m5-max-offgraph-bf16",
     "Apple M5 Max",
     {
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 16) + attention_combine(float32[16, 2, 16*rows, 128], float32[16, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [11585, 185362], rows in [10, 64], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/64, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/11585, /*start_hi=*/185362,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 16) + attention_combine(float32[16, 2, 16*rows, 128], float32[16, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [11585, 185362], rows in [10, 64], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/64, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/11585, /*start_hi=*/185362,
        {
-          {"_helion_cache_flat_attention_partial_4db4d369a062175f", kText0,
+          {"_helion_cache_flat_attention_partial_6e1e7a855e1af7ab", kText0,
            {kText1, kText2, kText3, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText17, kText18, kText19, kText20, kText21, kText22, kText23, kText24, kText25, kText26, kText27, kText28, kText29, kText30, kText31, kText32, kText33, kText34, kText35, kText36, kText37, kText38, kText39, kText40, kText41, kText42},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31699,10 +31699,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 8) + attention_combine(float32[8, 2, 16*rows, 128], float32[8, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [0, 5791], rows in [10, 24], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/24, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/0, /*start_hi=*/5791,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 8) + attention_combine(float32[8, 2, 16*rows, 128], float32[8, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [0, 5791], rows in [10, 24], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/24, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/0, /*start_hi=*/5791,
        {
-          {"_helion_cache_flat_attention_partial_301a48e502dea776", kText45,
+          {"_helion_cache_flat_attention_partial_44bd9eec0b564693", kText45,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText47},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31722,10 +31722,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 4) + attention_combine(float32[4, 2, 16*rows, 128], float32[4, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [724, 11584], rows in [32, 64], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/32, /*rows_hi=*/64, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/724, /*start_hi=*/11584,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 4) + attention_combine(float32[4, 2, 16*rows, 128], float32[4, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [724, 11584], rows in [32, 64], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/32, /*rows_hi=*/64, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/724, /*start_hi=*/11584,
        {
-          {"_helion_cache_flat_attention_partial_75917fe36028b3ab", kText49,
+          {"_helion_cache_flat_attention_partial_f9ccdbd232759110", kText49,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText50},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31745,10 +31745,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 8) + attention_combine(float32[8, 2, 16*rows, 128], float32[8, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [724, 2895], rows in [1, 5], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/5, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/724, /*start_hi=*/2895,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 8) + attention_combine(float32[8, 2, 16*rows, 128], float32[8, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [724, 2895], rows in [1, 5], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/5, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/724, /*start_hi=*/2895,
        {
-          {"_helion_cache_flat_attention_partial_87ad34da49991e7a", kText52,
+          {"_helion_cache_flat_attention_partial_e59f3da03b7e013d", kText52,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText53},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31768,10 +31768,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 64) + attention_combine(float32[64, 2, 16*rows, 128], float32[64, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [11585, 185362], rows in [1, 2], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/2, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/11585, /*start_hi=*/185362,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 64) + attention_combine(float32[64, 2, 16*rows, 128], float32[64, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [11585, 185362], rows in [1, 2], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/2, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/11585, /*start_hi=*/185362,
        {
-          {"_helion_cache_flat_attention_partial_5ed805db6db4efb0", kText45,
+          {"_helion_cache_flat_attention_partial_1cb149d8bc27fde5", kText45,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText54},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31791,10 +31791,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 16) + attention_combine(float32[16, 2, 16*rows, 128], float32[16, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [2896, 11584], rows in [1, 3], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/3, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/2896, /*start_hi=*/11584,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 16) + attention_combine(float32[16, 2, 16*rows, 128], float32[16, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [2896, 11584], rows in [1, 3], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/3, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/2896, /*start_hi=*/11584,
        {
-          {"_helion_cache_flat_attention_partial_462d7b4748c371be", kText52,
+          {"_helion_cache_flat_attention_partial_45ab2f7438ada81e", kText52,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText56},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31814,10 +31814,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 16) + attention_combine(float32[16, 2, 16*rows, 128], float32[16, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [23170, 185362], rows in [8, 9], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/8, /*rows_hi=*/9, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/23170, /*start_hi=*/185362,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 16) + attention_combine(float32[16, 2, 16*rows, 128], float32[16, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [23170, 185362], rows in [8, 9], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/8, /*rows_hi=*/9, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/23170, /*start_hi=*/185362,
        {
-          {"_helion_cache_flat_attention_partial_bb453420d2b4d28d", kText49,
+          {"_helion_cache_flat_attention_partial_9b0ed4af6a4b7e4e", kText49,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText57},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31837,10 +31837,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 80, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[5], 0.3420629053992187, 32) + attention_combine(float32[32, 2, 80, 128], float32[32, 2, 80], bfloat16[2, 16, 5, 128]); start in [23170, 185362], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/5, /*rows_hi=*/5, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/23170, /*start_hi=*/185362,
+      // cache_flat_attention_partial(bfloat16[2, 80, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[5], 0.08838834764831843, 32) + attention_combine(float32[32, 2, 80, 128], float32[32, 2, 80], bfloat16[2, 16, 5, 128]); start in [23170, 185362], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/5, /*rows_hi=*/5, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/23170, /*start_hi=*/185362,
        {
-          {"_helion_cache_flat_attention_partial_0d80cebbce7ca8f1", kText49,
+          {"_helion_cache_flat_attention_partial_bed643a9b7e0ea30", kText49,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText58},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, exact_shape({5}), 0, 0},
@@ -31860,10 +31860,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            exact_grid({10240, 2, 1}), {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 16) + attention_combine(float32[16, 2, 16*rows, 128], float32[16, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [5792, 11584], rows in [10, 23], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/23, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/5792, /*start_hi=*/11584,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 16) + attention_combine(float32[16, 2, 16*rows, 128], float32[16, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [5792, 11584], rows in [10, 23], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/23, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/5792, /*start_hi=*/11584,
        {
-          {"_helion_cache_flat_attention_partial_bb453420d2b4d28d", kText49,
+          {"_helion_cache_flat_attention_partial_9b0ed4af6a4b7e4e", kText49,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText57},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31883,10 +31883,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.3420629053992187, 8) + attention_combine(float32[8, 2, 16*rows, 128], float32[8, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [5792, 11584], rows in [24, 31], slots in [2, 8388607]
-      {/*heads=*/32, /*rows_lo=*/24, /*rows_hi=*/31, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/5792, /*start_hi=*/11584,
+      // cache_flat_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[rows], 0.08838834764831843, 8) + attention_combine(float32[8, 2, 16*rows, 128], float32[8, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [5792, 11584], rows in [24, 31], slots in [2, 8388607]
+      {/*heads=*/32, /*rows_lo=*/24, /*rows_hi=*/31, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2, /*slots_hi=*/8388607, /*kv_dtype=*/15, /*window=*/0, /*start_lo=*/5792, /*start_hi=*/11584,
        {
-          {"_helion_cache_flat_attention_partial_1f3043d47b13d94c", kText0,
+          {"_helion_cache_flat_attention_partial_700e06b63a2db67d", kText0,
            {kText1, kText2, kText3, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText17, kText18, kText19, kText20, kText21, kText22, kText23, kText24, kText25, kText26, kText27, kText28, kText29, kText30, kText31, kText32, kText33, kText34, kText35, kText36, kText37, kText38, kText39, kText40, kText41, kText61},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31906,10 +31906,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_ring_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[rows], 0.3420629053992187, 8, 2048) + attention_combine(float32[8, 2, 16*rows, 128], float32[8, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [724, 2147483647], rows in [10, 31]
-      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/31, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/724, /*start_hi=*/2147483647,
+      // cache_ring_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[rows], 0.08838834764831843, 8, 2048) + attention_combine(float32[8, 2, 16*rows, 128], float32[8, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [724, 2147483647], rows in [10, 31]
+      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/31, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/724, /*start_hi=*/2147483647,
        {
-          {"_helion_cache_ring_attention_partial_1a1b372b07fc1519", kText62,
+          {"_helion_cache_ring_attention_partial_960193fde3ebfbd3", kText62,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText63},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31929,10 +31929,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_ring_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[rows], 0.3420629053992187, 12, 2048) + attention_combine(float32[12, 2, 16*rows, 128], float32[12, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [2896, 2147483647], rows in [1, 9]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/9, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/2896, /*start_hi=*/2147483647,
+      // cache_ring_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[rows], 0.08838834764831843, 12, 2048) + attention_combine(float32[12, 2, 16*rows, 128], float32[12, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [2896, 2147483647], rows in [1, 9]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/9, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/2896, /*start_hi=*/2147483647,
        {
-          {"_helion_cache_ring_attention_partial_cebf1611b3a94b5d", kText64,
+          {"_helion_cache_ring_attention_partial_cc0ebd89ed0a9a26", kText64,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText65},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31952,10 +31952,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_ring_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[rows], 0.3420629053992187, 4, 2048) + attention_combine(float32[4, 2, 16*rows, 128], float32[4, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [724, 2147483647], rows in [32, 64]
-      {/*heads=*/32, /*rows_lo=*/32, /*rows_hi=*/64, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/724, /*start_hi=*/2147483647,
+      // cache_ring_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[rows], 0.08838834764831843, 4, 2048) + attention_combine(float32[4, 2, 16*rows, 128], float32[4, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [724, 2147483647], rows in [32, 64]
+      {/*heads=*/32, /*rows_lo=*/32, /*rows_hi=*/64, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/724, /*start_hi=*/2147483647,
        {
-          {"_helion_cache_ring_attention_partial_e5ed3f92de1ddc1b", kText62,
+          {"_helion_cache_ring_attention_partial_b329757e4b9b8514", kText62,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText67},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31975,10 +31975,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_ring_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[rows], 0.3420629053992187, 2, 2048) + attention_combine(float32[2, 2, 16*rows, 128], float32[2, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [0, 723], rows in [10, 48]
-      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/48, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/0, /*start_hi=*/723,
+      // cache_ring_attention_partial(bfloat16[2, 16*rows, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[rows], 0.08838834764831843, 2, 2048) + attention_combine(float32[2, 2, 16*rows, 128], float32[2, 2, 16*rows], bfloat16[2, 16, rows, 128]); start in [0, 723], rows in [10, 48]
+      {/*heads=*/32, /*rows_lo=*/10, /*rows_hi=*/48, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/0, /*start_hi=*/723,
        {
-          {"_helion_cache_ring_attention_partial_192511be6202dc40", kText64,
+          {"_helion_cache_ring_attention_partial_e88b93ced0eb6756", kText64,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText46, kText68},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, [](int64_t rows, int64_t) -> std::vector<int32_t> { return {static_cast<int32_t>(rows)}; }, 0, 0},
@@ -31998,10 +31998,10 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            [](int64_t rows, int64_t) -> std::array<int32_t, 3> { return {static_cast<int32_t>((2048 * rows)), 2, 1}; }, {128, 2, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // cache_ring_attention_partial(bfloat16[2, 32, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[2], 0.3420629053992187, 12, 2048) + attention_combine(float32[12, 2, 32, 128], float32[12, 2, 32], bfloat16[2, 16, 2, 128]); start in [0, 2895]
-      {/*heads=*/32, /*rows_lo=*/2, /*rows_hi=*/2, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.34206289052963257f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/0, /*start_hi=*/2895,
+      // cache_ring_attention_partial(bfloat16[2, 32, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[2], 0.08838834764831843, 12, 2048) + attention_combine(float32[12, 2, 32, 128], float32[12, 2, 32], bfloat16[2, 16, 2, 128]); start in [0, 2895]
+      {/*heads=*/32, /*rows_lo=*/2, /*rows_hi=*/2, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/0, /*start_hi=*/2895,
        {
-          {"_helion_cache_ring_attention_partial_f75fd33779432e21", kText70,
+          {"_helion_cache_ring_attention_partial_a355bc71024bdbb8", kText70,
            {kText1, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText16, kText71, kText72},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, exact_shape({2}), 0, 0},

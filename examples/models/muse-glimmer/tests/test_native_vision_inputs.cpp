@@ -11,12 +11,15 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 #include <gtest/gtest.h>
 
 namespace executorch::extension::llm {
 namespace {
 namespace vision = executorch::examples::muse_glimmer_vision;
+constexpr auto kWidthHeight = PositionOrder::kWidthHeight;
+constexpr auto kHeightWidth = PositionOrder::kHeightWidth;
 
 TEST(NativeVisionInputs, NonSquarePositionTapsMatchThePteReference) {
   constexpr int h = 4;
@@ -24,8 +27,8 @@ TEST(NativeVisionInputs, NonSquarePositionTapsMatchThePteReference) {
   constexpr int patches = h * w;
   const MuseGlimmerRGBImage rgb{
       std::vector<uint8_t>(h * w * 14 * 14 * 3, 0), w * 14, h * 14};
-  const auto data =
-      make_native_vision_inputs(rgb, {h * 14, w * 14, patches / 4}, patches, 2);
+  const auto data = make_native_vision_inputs(
+      rgb, {h * 14, w * 14, patches / 4}, patches, 2, kWidthHeight);
   // A shared grid_sample fixture: the table reads (w, h) for raster patches.
   constexpr std::array<size_t, 3> rows{0, 1, 6};
   constexpr std::array<std::array<int64_t, 4>, 3> indices{
@@ -62,6 +65,75 @@ TEST(NativeVisionInputs, NonSquarePositionTapsMatchThePteReference) {
   }
 }
 
+struct PinnedTaps {
+  size_t row;
+  std::array<int64_t, 4> indices;
+  std::array<float, 4> weights;
+};
+
+void expect_taps(
+    const NativeVisionInputs& data,
+    const std::vector<PinnedTaps>& pins) {
+  for (const auto& pin : pins) {
+    for (size_t t = 0; t < 4; ++t) {
+      EXPECT_EQ(data.interp_indices.at(pin.row * 4 + t), pin.indices[t])
+          << pin.row;
+      EXPECT_NEAR(
+          data.interp_weights.at(pin.row * 4 + t), pin.weights[t], 1e-6f)
+          << pin.row;
+    }
+  }
+}
+
+NativeVisionInputs blank_image_inputs(int h, int w, PositionOrder order) {
+  const MuseGlimmerRGBImage rgb{
+      std::vector<uint8_t>(h * w * 14 * 14 * 3, 0), w * 14, h * 14};
+  return make_native_vision_inputs(
+      rgb, {h * 14, w * 14, h * w / 4}, h * w, 2, order);
+}
+
+// A grid_sample reading the table at (h, w), zero padded: Transformers' taps
+// for [[1, h, w]], checked against it.
+TEST(NativeVisionInputs, HeightWidthTapsReadTheTableAtHeightThenWidth) {
+  const std::vector<PinnedTaps> pins{
+      {0,
+       {98, 99, 130, 131},
+       {0.416666627f, 0.0833333731f, 0.416666627f, 0.0833333731f}},
+      {1, {103, 104, 135, 136}, {0.25f, 0.25f, 0.25f, 0.25f}},
+      {8,
+       {364, 365, 396, 397},
+       {0.0833334923f, 0.416666508f, 0.0833334923f, 0.416666508f}}};
+  expect_taps(blank_image_inputs(4, 6, kHeightWidth), pins);
+  EXPECT_NE(
+      blank_image_inputs(4, 6, kWidthHeight).interp_indices,
+      blank_image_inputs(4, 6, kHeightWidth).interp_indices);
+  // Only the taps change: rotary positions stay width first.
+  EXPECT_EQ(
+      blank_image_inputs(4, 6, kWidthHeight).rope_cos,
+      blank_image_inputs(4, 6, kHeightWidth).rope_cos);
+}
+
+TEST(NativeVisionInputs, HeightWidthZeroWeightsTapsOutsideTheTable) {
+  // The top-right patch of a 34x70 grid samples beyond the table's corner.
+  const std::vector<PinnedTaps> pins{
+      {0, {0, 0, 0, 0}, {0.f, 0.f, 0.f, 0.70714283f}},
+      {69, {31, 31, 31, 31}, {0.f, 0.f, 0.707142353f, 0.f}}};
+  expect_taps(blank_image_inputs(34, 70, kHeightWidth), pins);
+  const auto wh = blank_image_inputs(34, 70, kWidthHeight);
+  EXPECT_EQ(wh.interp_indices.at(69 * 4 + 3), 33);
+}
+
+TEST(NativeVisionInputs, ParsesThePositionOrderAndRefusesOthersByName) {
+  EXPECT_EQ(parse_position_order("wh"), kWidthHeight);
+  EXPECT_EQ(parse_position_order("hw"), kHeightWidth);
+  try {
+    parse_position_order("HW");
+    FAIL() << "accepted vision.position_order \"HW\"";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(std::string(error.what()).find("\"HW\""), std::string::npos);
+  }
+}
+
 TEST(NativeVisionInputs, ResizesNonGridRgbBeforePacking) {
   constexpr int width = 57;
   constexpr int height = 31;
@@ -74,8 +146,8 @@ TEST(NativeVisionInputs, ResizesNonGridRgbBeforePacking) {
   }
   const auto resized = vision::resize_rgb_lanczos(
       rgb.rgb.data(), width, height, target_w, target_h);
-  const auto data =
-      make_native_vision_inputs(rgb, {target_h, target_w, 2}, 8, 2);
+  const auto data = make_native_vision_inputs(
+      rgb, {target_h, target_w, 2}, 8, 2, kWidthHeight);
   ASSERT_EQ(data.count, 8);
   ASSERT_EQ(data.patches.size(), 8 * 1176);
   const auto normalized = [](uint8_t raw) {
@@ -94,8 +166,8 @@ TEST(NativeVisionInputs, UsesWindowOrderForRopeAndRasterOrderForTaps) {
   constexpr int kHeight = 2 * 14;
   const MuseGlimmerRGBImage rgb{
       std::vector<uint8_t>(kWidth * kHeight * 3, 0), kWidth, kHeight};
-  const auto data =
-      make_native_vision_inputs(rgb, {kHeight, kWidth, 17}, 68, 2);
+  const auto data = make_native_vision_inputs(
+      rgb, {kHeight, kWidth, 17}, 68, 2, kWidthHeight);
   ASSERT_EQ(data.count, 68);
   EXPECT_EQ(data.window_index.at(31), 31);
   EXPECT_EQ(data.window_index.at(32), 34);
@@ -135,15 +207,17 @@ TEST(NativeVisionInputs, PacksRowMajorRgbWithTwoTemporalCopies) {
   MuseGlimmerRGBImage rgb{
       std::vector<uint8_t>(kWidth * kHeight * 3, 0), kWidth, kHeight};
   rgb.rgb[(kWidth + 2) * 3 + 1] = 255;
-  const auto data = make_native_vision_inputs(rgb, {kHeight, kWidth, 2}, 8, 2);
+  const auto data =
+      make_native_vision_inputs(rgb, {kHeight, kWidth, 2}, 8, 2, kWidthHeight);
   EXPECT_EQ(data.patches.at(196 + 14 + 2), 1.f);
   EXPECT_EQ(data.patches.at(588 + 196 + 14 + 2), 1.f);
   EXPECT_EQ(data.patches.at(14 + 2), -1.f);
   EXPECT_EQ(data.patches.at(1176 + 196 + 14 + 2), -1.f);
   EXPECT_THROW(
-      make_native_vision_inputs(rgb, {28, 28, 1}, 8, 2), std::invalid_argument);
+      make_native_vision_inputs(rgb, {28, 28, 1}, 8, 2, kWidthHeight),
+      std::invalid_argument);
   EXPECT_THROW(
-      make_native_vision_inputs(rgb, {kHeight, kWidth, 2}, 4, 2),
+      make_native_vision_inputs(rgb, {kHeight, kWidth, 2}, 4, 2, kWidthHeight),
       std::invalid_argument);
 }
 
@@ -156,11 +230,14 @@ TEST(NativeVisionInputs, RefusesAMergeOtherThanTwo) {
   for (const int64_t merge : {0, 1, 3, 4}) {
     SCOPED_TRACE(merge);
     EXPECT_THROW(
-        make_native_vision_inputs(rgb, {kHeight, kWidth, 8}, 8, merge),
+        make_native_vision_inputs(
+            rgb, {kHeight, kWidth, 8}, 8, merge, kWidthHeight),
         std::invalid_argument);
   }
   EXPECT_EQ(
-      make_native_vision_inputs(rgb, {kHeight, kWidth, 2}, 8, 2).count, 8);
+      make_native_vision_inputs(rgb, {kHeight, kWidth, 2}, 8, 2, kWidthHeight)
+          .count,
+      8);
 }
 
 TEST(NativeVisionInputs, RefusesAShortImageAndGridsOutsideTheBounds) {
@@ -173,7 +250,7 @@ TEST(NativeVisionInputs, RefusesAShortImageAndGridsOutsideTheBounds) {
                           size_t max_patches,
                           const std::string& message) {
     try {
-      make_native_vision_inputs(image, grid, max_patches, 2);
+      make_native_vision_inputs(image, grid, max_patches, 2, kWidthHeight);
       ADD_FAILURE() << "accepted; wanted: " << message;
     } catch (const std::invalid_argument& error) {
       EXPECT_EQ(error.what(), message);
