@@ -97,7 +97,6 @@ def define_arm_tests():
         "misc/test_runner_utils.py",
         "misc/test_conv1d_activation_partitioning.py",
         "misc/test_diff_pte.py",
-        "misc/test_aot_arm_compiler_security.py",
         "misc/test_parse_ethosu_delegate_metadata.py",
         "misc/test_external_vela_blocks.py",
         "misc/test_generate_ethosu_linux_pmu_events.py",

@@ -81,29 +81,13 @@ def _get_args():
         "-m",
         "--model_name",
         required=True,
-        help=(
-            "Model file .py/.pth/.pt or a model from examples/models. "
-            ".pt/.pth full-model loading requires "
-            "--unsafe-load-serialized-model. "
-            f"Valid names: {set(MODEL_NAME_TO_MODEL.keys())}"
-        ),
+        help=f"Model file .py/.pth/.pt or a model from examples/models. Valid names: {set(MODEL_NAME_TO_MODEL.keys())}",
     )
     parser.add_argument(
         "--model_input",
         required=False,
         default=None,
         help="Provide model input .pt file, or python variable name",
-    )
-    parser.add_argument(
-        "--unsafe-load-serialized-model",
-        action="store_true",
-        required=False,
-        default=False,
-        help=(
-            "Allow torch.load(weights_only=False) for --model_name .pt/.pth "
-            "artifacts. This can execute arbitrary code and should only be "
-            "used with trusted files."
-        ),
     )
     parser.add_argument(
         "-d",
@@ -248,6 +232,9 @@ def _get_args():
 
     if args.calibration_data is not None and not args.quantize:
         parser.error("--calibration_data requires --quantize to be enabled.")
+
+    if args.enable_debug_mode is not None and not args.intermediates:
+        parser.error("--enable_debug_mode requires --intermediates")
 
     return args
 
