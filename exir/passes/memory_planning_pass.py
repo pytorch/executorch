@@ -206,6 +206,14 @@ class MemoryPlanningPass(PassBase):
         to control if the memory planning algorithm need allocate memory for
         the graph input/output. The default behavior is the algorithm will allocate
         memory for both graph input and output.
+
+        share_mutable_buffers gives each changed buffer one place in memory id 2
+        for every method this pass plans. to_executorch refuses separate sharing
+        passes whose buffers overlap, and a method planned without sharing that plans
+        memory id 2. If methods share a buffer, it also refuses one that does not use
+        that place (another offset, a delegate that holds it, or device memory), and
+        another shape, dtype, dim order or initial data. Use a loader with one memory
+        id 2 (executorch.runtime), and load all methods first: loading copies data in.
         """
         if memory_planning_algo is None:
             memory_planning_algo = MemoryPlanningAlgorithmSuite()
@@ -366,8 +374,8 @@ class MemoryPlanningPass(PassBase):
                     spec.realign(self.alignment)
                     # State is persistent, so the memory never overlaps.
                     spec.mem_offset = arena
-                # They should all be the same size since they are the same tensor, so just bump off the first.
-                arena += specs[0].allocated_memory
+                # A method that does not use the buffer may hold a larger one of that name.
+                arena += max(spec.allocated_memory for spec in specs)
 
             for graph_module in self.state.graph_modules:
                 if len(graph_module.meta["non_const_buffer_sizes"]) != 2:

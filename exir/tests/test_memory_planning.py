@@ -32,6 +32,18 @@ from executorch.exir import (
     memory,
     to_edge,
 )
+from executorch.exir.backend.partitioner import PartitionResult
+from executorch.exir.backend.test.device_util import DeviceAwarePartitioner
+from executorch.exir.backend.test.op_partitioner_demo import (
+    AddAttributePartitionerDemo,
+    AllNodesPartitionerDemo,
+)
+from executorch.exir.backend.utils import tag_mutated_buffer
+from executorch.exir.banked_memory_planning import (
+    Bank,
+    banked_memory_planning_pass,
+    TargetMemoryMap,
+)
 from executorch.exir.capture._capture import patch_forward
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.error import InternalError
@@ -51,12 +63,14 @@ from executorch.exir.memory_planning import (
     Verifier,
 )
 from executorch.exir.pass_base import ExportPass, PassResult
-from executorch.exir.pass_manager import PassManager
+from executorch.exir.pass_manager import PassManager, PassType
 from executorch.exir.passes import (  # noqa
     MemoryPlanningPass,
     SpecPropPass,
     ToOutVarPass,
 )
+from executorch.exir.passes.init_mutable_pass import InitializedMutableBufferPass
+from executorch.exir.passes.propagate_device_config import PropagateDeviceConfig
 from executorch.exir.passes.reinplace import DEFAULT_INPLACEABLE_OPS, reinplace_pass
 from executorch.exir.passes.replace_view_copy_with_view_pass import _ViewSpec
 from executorch.exir.passes.sym_shape_eval_pass import ConstraintBasedSymShapeEvalPass
@@ -1221,7 +1235,8 @@ class MultiMapModel(torch.nn.Module):
 
 
 class SharedBuffers(torch.nn.Module):
-    """forward changes state, bump changes offset."""
+    """forward, bump, step and reset change buffers; read, read_offset, both and
+    read_scaled read them; helper and branch use none."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -1241,6 +1256,30 @@ class SharedBuffers(torch.nn.Module):
 
     def read_offset(self, x: torch.Tensor) -> torch.Tensor:
         return x + self.offset
+
+    def step(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        self.offset.add_(x)
+        return x * 2
+
+    def helper(self, x: torch.Tensor) -> torch.Tensor:
+        return x + x
+
+    def reset(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.copy_(x)
+        return x * 2
+
+    def branch(self, x: torch.Tensor) -> torch.Tensor:
+        def wide(v: torch.Tensor) -> torch.Tensor:
+            return v.repeat(64).sum().reshape(1)
+
+        return torch.cond(x.sum() > 0, wide, lambda v: v.sum().reshape(1), (x,))
+
+    def both(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        return x + self.state, x * self.state
+
+    def read_scaled(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.state * 2
 
 
 def export_methods(model: torch.nn.Module, *names: str) -> Dict[str, ExportedProgram]:
@@ -1487,6 +1526,492 @@ class TestMap(unittest.TestCase):
         self.assertEqual(planning_pass.cross_method_steps, 3)
         self.assertEqual(absent.cross_method_steps, 0)
 
+    def test_memory_id_2_holds_only_shared_buffers(self) -> None:
+        def sharing(**kwargs: Any) -> MemoryPlanningPass:
+            return MemoryPlanningPass(share_mutable_buffers=True, **kwargs)
+
+        def banked(mem_id: int) -> PassType:
+            banks = [Bank("fast", 256, mem_id=1), Bank("slow", 4096, mem_id=mem_id)]
+            return banked_memory_planning_pass(TargetMemoryMap(banks))
+
+        planning_pass = sharing()
+        for case, (passes, methods, error) in enumerate(
+            (
+                # Every sharing pass starts at offset 0 of memory id 2.
+                (
+                    {"forward": sharing(), "bump": sharing()},
+                    ("forward", "bump"),
+                    "Shared buffers offset and state overlap",
+                ),
+                (
+                    {
+                        "bump": planning_pass,
+                        "forward": planning_pass,
+                        "reset": sharing(),
+                    },
+                    ("bump", "forward", "reset"),
+                    "give shared buffer state different",
+                ),
+                # Separate passes that place the same buffers alike work, also next
+                # to a method that does not use them.
+                (
+                    {"forward": sharing(alloc_graph_input=False), "reset": sharing()},
+                    ("forward", "reset"),
+                    None,
+                ),
+                (
+                    {"forward": sharing(), "helper": sharing()},
+                    ("forward", "helper"),
+                    None,
+                ),
+                (
+                    {"forward": sharing(alignment=64), "reset": sharing()},
+                    ("forward", "reset"),
+                    None,
+                ),
+                # executorch.runtime gives every host method one memory id 2. Only the
+                # wide branch of the branch method is large enough for the slow bank.
+                (
+                    {"forward": planning_pass, "branch": banked(2)},
+                    ("forward", "branch"),
+                    "Method branch plans memory id 2",
+                ),
+                (
+                    {
+                        "forward": planning_pass,
+                        "read": planning_pass,
+                        "branch": banked(2),
+                    },
+                    ("forward", "read", "branch"),
+                    "Method branch plans memory id 2",
+                ),
+                (
+                    {"forward": planning_pass, "branch": banked(3)},
+                    ("forward", "branch"),
+                    None,
+                ),
+                # No method changes a buffer, so nothing is shared.
+                (
+                    {"read": planning_pass, "branch": banked(2)},
+                    ("read", "branch"),
+                    None,
+                ),
+            )
+        ):
+            with self.subTest(case=case, methods=methods):
+                if error is None:
+                    self._plan_shared(passes, *methods)
+                    continue
+                with self.assertRaisesRegex(ValueError, error):
+                    self._plan_shared(passes, *methods)
+
+        # Overlap is checked past the first pair, and an empty buffer overlaps nothing.
+        class Spans(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("prefix", torch.zeros(2))
+                self.register_buffer("long", torch.zeros(16))
+                self.register_buffer("empty", torch.zeros(0))
+                self.register_buffer("short", torch.zeros(4))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.prefix.add_(x)
+                self.long.add_(1)
+                return x * 2
+
+            def grow(self, x: torch.Tensor) -> torch.Tensor:
+                self.prefix.add_(x)
+                self.empty.add_(1)
+                return x * 3
+
+            def push(self, x: torch.Tensor) -> torch.Tensor:
+                self.prefix.add_(x)
+                self.short.add_(1)
+                return x * 4
+
+        # long sits at offset 16; the other pass puts empty or short at 64.
+        for other, error in (
+            ("grow", None),
+            ("push", "buffers long and short overlap"),
+        ):
+            edge = to_edge(export_methods(Spans(), "forward", other))
+            passes = {"forward": sharing(alignment=16), other: sharing(alignment=64)}
+            config = ExecutorchBackendConfig(memory_planning_pass=passes)
+            with self.subTest(other=other):
+                if error is None:
+                    edge.to_executorch(config)
+                    continue
+                with self.assertRaisesRegex(ValueError, error):
+                    edge.to_executorch(config)
+
+    def test_unused_initial_data_overlaps_nothing(self) -> None:
+        class State(torch.nn.Module):
+            def __init__(self, size: int) -> None:
+                super().__init__()
+                self.register_buffer("x", torch.zeros(size))
+                self.register_buffer("y", torch.zeros(4))
+
+            def forward(self, t: torch.Tensor) -> torch.Tensor:
+                self.x.add_(1)
+                self.y.add_(1)
+                return t * 2
+
+            def bump(self, t: torch.Tensor) -> torch.Tensor:
+                self.x.add_(1)
+                return t * 2
+
+            def hold(self, t: torch.Tensor) -> torch.Tensor:
+                return t * 2
+
+        # forward's pass puts y right after x. Loading c writes its larger x over
+        # y, though c does not use x.
+        methods = export_methods(State(4), "forward", "bump")
+        with patch_forward(model := State(16), model.hold):
+            methods["c"] = export(model, (torch.ones(2),))
+        marked = {"c": [InitializedMutableBufferPass(["x"])]}
+        edge = to_edge(methods).transform({n: marked.get(n, []) for n in methods})
+        other = MemoryPlanningPass(share_mutable_buffers=True)
+        passes = {
+            "forward": MemoryPlanningPass(share_mutable_buffers=True),
+            "bump": other,
+            "c": other,
+        }
+        with self.assertRaisesRegex(ValueError, "Shared buffers x and y overlap"):
+            edge.to_executorch(ExecutorchBackendConfig(memory_planning_pass=passes))
+
+    def test_shared_buffers_need_one_slot(self) -> None:
+        class State(torch.nn.Module):
+            def __init__(self, state: torch.Tensor) -> None:
+                super().__init__()
+                self.register_buffer("state", state)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.state.add_(1)
+                return x * 2
+
+            def numel(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.state.numel()
+
+        def plan(
+            prefill: torch.Tensor, decode: torch.Tensor, numel: Tuple[str, ...] = ()
+        ) -> ExecutorchProgramManager:
+            methods = {}
+            for name, state in (("prefill", prefill), ("decode", decode)):
+                model = State(state)
+                with patch_forward(
+                    model, model.numel if name in numel else model.forward
+                ):
+                    methods[name] = export(model, (torch.ones(1),))
+            return to_edge(methods).to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass=MemoryPlanningPass(share_mutable_buffers=True)
+                )
+            )
+
+        # Dim orders that differ only where no element moves give one slot.
+        for state in (torch.zeros(1, 3, 1, 1), torch.zeros(0, 2, 3, 4)):
+            with self.subTest(shape=list(state.shape)):
+                plan(state, state.to(memory_format=torch.channels_last))
+        # Export bakes in the numel, so a method that uses only the numel does not
+        # use the state, and no method changing the state means it is not shared.
+        # decode's unused, larger state still fits in memory id 2.
+        decode = plan(
+            torch.zeros(2), torch.zeros(64), numel=("decode",)
+        ).exported_program("decode")
+        (spec,) = (n.meta["spec"] for n in decode.graph.nodes if n.name == "b_state")
+        end = spec.mem_offset + spec.allocated_memory
+        self.assertLessEqual(end, decode.graph_module.meta["non_const_buffer_sizes"][2])
+        plan(torch.zeros(2), torch.zeros(4), numel=("prefill", "decode"))
+
+        layout = torch.zeros(1, 2, 2, 2)
+        for case, prefill, decode, error in (
+            # Same bytes, so only the shape or the dtype tells them apart.
+            ("shape", torch.zeros(2, 3), torch.zeros(3, 2), r"\[3, 2\], torch"),
+            ("dtype", torch.zeros(2), torch.zeros(2).int(), r"\[2\], torch.int32"),
+            (
+                "dim order",
+                layout,
+                layout.to(memory_format=torch.channels_last),
+                r"\[1, 2, 3\]\) and .* \[2, 3, 1\]\)",
+            ),
+        ):
+            with self.subTest(case), self.assertRaisesRegex(
+                ValueError, f"different \\(offset, size, shape, dtype, .*{error}"
+            ):
+                plan(prefill, decode)
+
+    def test_shared_buffers_need_same_initial_data(self) -> None:
+        class State(torch.nn.Module):
+            def __init__(self, state: torch.Tensor, persistent: bool = True) -> None:
+                super().__init__()
+                self.register_buffer("state", state, persistent=persistent)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.state.add_(1)
+                return x * 2
+
+            def unused(self, x: torch.Tensor) -> torch.Tensor:
+                return x * 2
+
+        def plan(
+            prefill: torch.Tensor,
+            decode: torch.Tensor,
+            init: Tuple[str, ...] = ("prefill", "decode"),
+            persistent: bool = True,
+            unused: bool = False,
+            **config: Any,
+        ) -> None:
+            model = State(decode, persistent)
+            with patch_forward(model, model.unused if unused else model.forward):
+                decode_program = export(model, (torch.ones(1),))
+            methods = {
+                "prefill": export(State(prefill, persistent), (torch.ones(1),)),
+                "decode": decode_program,
+            }
+            passes = [InitializedMutableBufferPass(["state"])]
+            edge = to_edge(methods).transform(
+                {name: passes if name in init else [] for name in methods}
+            )
+            config.setdefault(
+                "memory_planning_pass", MemoryPlanningPass(share_mutable_buffers=True)
+            )
+            edge.to_executorch(ExecutorchBackendConfig(**config))
+
+        def full(value: float) -> torch.Tensor:
+            return torch.full((2,), value)
+
+        # Bytes, not values, are compared. A buffer that is not persistent keeps
+        # its data with the program's constants.
+        for decode, persistent in ((2.0, True), (-0.0, True), (2.0, False)):
+            with self.subTest(decode=decode, persistent=persistent):
+                with self.assertRaisesRegex(
+                    ValueError, "prefill and decode store different initial data for"
+                ):
+                    plan(full(0.0), full(decode), persistent=persistent)
+        plan(full(float("nan")), full(float("nan")))
+        # A size-1 tensor can keep the stride of the tensor it was sliced from.
+        plan(torch.arange(3.0, 7.0)[::2][:1], torch.tensor([3.0]))
+        # A method that stores no initial data does not load any.
+        plan(full(0.0), full(2.0), init=("prefill",))
+        # Loading copies initial data in even for a method that does not use it.
+        with self.assertRaisesRegex(ValueError, "store different initial data"):
+            plan(full(0.0), full(2.0), unused=True)
+        # The same values in another dim order are other bytes.
+        values = torch.arange(8.0).reshape(1, 2, 2, 2)
+        with self.assertRaisesRegex(ValueError, "store different initial data"):
+            plan(values, values.to(memory_format=torch.channels_last), unused=True)
+
+        # Initial data can also be marked while each method is lowered, or by a
+        # planning pass after every method is planned.
+        class MarkingPlanningPass(MemoryPlanningPass):
+            def run_multimethod(self) -> None:
+                super().run_multimethod()
+                for graph_module in self.state.graph_modules:
+                    for node in graph_module.graph.find_nodes(op="placeholder"):
+                        if "state" in node.name:
+                            node.meta["et_init_buffer"] = True
+
+        for config in (
+            {"passes": [InitializedMutableBufferPass(["state"])]},
+            {"memory_planning_pass": MarkingPlanningPass(share_mutable_buffers=True)},
+        ):
+            with self.subTest(config=sorted(config)), self.assertRaisesRegex(
+                ValueError, "store different initial data"
+            ):
+                plan(full(0.0), full(2.0), init=(), **config)
+
+    def test_shared_buffer_users_share_one_pass(self) -> None:
+        class ChangeState(AllNodesPartitionerDemo):
+            def partition(self, program: ExportedProgram) -> PartitionResult:
+                result = super().partition(program)
+                tag_mutated_buffer(program)
+                return result
+
+        # Like the AOTI partitioner, takes buffers the method does not use.
+        class TakeUnused(AllNodesPartitionerDemo):
+            def partition(self, program: ExportedProgram) -> PartitionResult:
+                result = super().partition(program)
+                tag = next(iter(result.partition_tags))
+                for node in program.graph.find_nodes(op="placeholder"):
+                    if not node.users:
+                        node.meta["delegation_tag"] = tag
+                return result
+
+        sharing = MemoryPlanningPass(share_mutable_buffers=True)
+        plain = MemoryPlanningPass()
+        copy, change = AllNodesPartitionerDemo(), ChangeState()
+        missing = "use buffer state, which a method changes, but \\[{}\\] do not use"
+        nobody = "use buffer state, which a method changes, but no method plans"
+        for case, (methods, passes, partitioners, error) in enumerate(
+            (
+                # Planned without sharing, read does not read the shared state.
+                (
+                    ("forward", "read"),
+                    {"forward": sharing, "read": plain},
+                    {},
+                    missing.format("'read'"),
+                ),
+                (
+                    ("forward", "read"),
+                    {"forward": plain, "read": sharing},
+                    {},
+                    nobody,
+                ),
+                (
+                    ("forward", "read"),
+                    {"forward": sharing, "read": plain},
+                    {"read": copy},
+                    missing.format("'read'"),
+                ),
+                # read's own pass sees no method change the state, so does not share it.
+                (
+                    ("forward", "read"),
+                    {
+                        "forward": sharing,
+                        "read": MemoryPlanningPass(share_mutable_buffers=True),
+                    },
+                    {},
+                    missing.format("'read'"),
+                ),
+                # reset does not read the state, but writes it.
+                (
+                    ("forward", "reset"),
+                    {"forward": sharing, "reset": plain},
+                    {},
+                    missing.format("'reset'"),
+                ),
+                # A delegate may keep its own copy of a buffer it reads or changes,
+                # also while its method reads the buffer outside the delegate.
+                (
+                    ("forward", "read"),
+                    sharing,
+                    {"read": copy},
+                    missing.format("'read'"),
+                ),
+                (
+                    ("forward", "both"),
+                    sharing,
+                    {"both": AddAttributePartitionerDemo()},
+                    missing.format("'both'"),
+                ),
+                (
+                    ("forward", "read"),
+                    sharing,
+                    {"forward": change},
+                    nobody,
+                ),
+                (
+                    ("forward", "read"),
+                    sharing,
+                    {"forward": change, "read": copy},
+                    nobody,
+                ),
+                (
+                    ("forward", "step"),
+                    sharing,
+                    {"forward": change, "step": change},
+                    nobody,
+                ),
+                # Each changed buffer has one user, or no user planned with sharing.
+                (("forward", "read_offset"), sharing, {"read_offset": copy}, None),
+                (("forward", "helper"), sharing, {"helper": TakeUnused()}, None),
+                (
+                    ("forward", "helper"),
+                    {"forward": sharing, "helper": plain},
+                    {},
+                    None,
+                ),
+                (
+                    ("forward", "read", "bump"),
+                    {"forward": plain, "read": plain, "bump": sharing},
+                    {"read": copy},
+                    None,
+                ),
+            )
+        ):
+            edge = to_edge(export_methods(SharedBuffers(), *methods))
+            edge = edge.to_backend(partitioners)
+            config = ExecutorchBackendConfig(memory_planning_pass=passes)
+            with self.subTest(case=case, methods=methods):
+                if error is None:
+                    edge.to_executorch(config)
+                    continue
+                with self.assertRaisesRegex(ValueError, error):
+                    edge.to_executorch(config)
+
+        # Uses are taken before constant propagation folds read_scaled's read, so
+        # the error names the setting, also for a reader planned with sharing.
+        folded = missing.format("'read_scaled'") + ".*turn off do_quant_fusion"
+        for reader in (plain, sharing):
+            edge = to_edge(export_methods(SharedBuffers(), "forward", "read_scaled"))
+            config = ExecutorchBackendConfig(
+                memory_planning_pass={"forward": sharing, "read_scaled": reader},
+                do_quant_fusion_and_const_prop=True,
+            )
+            with self.subTest(shared=reader is sharing), self.assertRaisesRegex(
+                ValueError, folded
+            ):
+                edge.to_executorch(config)
+
+    def test_shared_buffer_uses_stay_in_shared_memory(self) -> None:
+        sharing = MemoryPlanningPass(share_mutable_buffers=True)
+        plain = MemoryPlanningPass()
+        # executorch.runtime gives a method with device memory arenas of its own,
+        # so read would have its own copy of the state. The others use no changed
+        # buffer with sharing.
+        for methods, passes, error in (
+            (("forward", "read"), sharing, True),
+            (("forward", "helper", "read"), sharing, False),
+            (("forward", "read_offset"), sharing, False),
+            (
+                ("forward", "bump", "read_offset"),
+                {"forward": sharing, "bump": plain, "read_offset": plain},
+                False,
+            ),
+        ):
+            edge = to_edge(export_methods(SharedBuffers(), *methods))
+            edge = edge.to_backend({methods[1]: DeviceAwarePartitioner("cuda:0")})
+            # bump changes its buffer on the host, so its inputs are copied over.
+            skip = methods[1] != "bump"
+            config = ExecutorchBackendConfig(
+                memory_planning_pass=passes,
+                propagate_device_config=PropagateDeviceConfig(
+                    skip_h2d_for_method_inputs=skip, skip_d2h_for_method_outputs=skip
+                ),
+            )
+            with self.subTest(methods=methods):
+                if not error:
+                    edge.to_executorch(config)
+                    continue
+                with self.assertRaisesRegex(
+                    ValueError, r"but \['read'\] do not use its shared copy"
+                ):
+                    edge.to_executorch(config)
+
+        # A method that alone uses the state can have its own copy.
+        class Write(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("state", torch.zeros(4))
+
+            def forward(self, cpu: torch.Tensor, device: torch.Tensor) -> torch.Tensor:
+                self.state.copy_(cpu)
+                return device + device
+
+        edge = to_edge(export(Write(), (torch.ones(4), torch.ones(4)))).to_backend(
+            DeviceAwarePartitioner("cuda:0")
+        )
+        edge.to_executorch(
+            ExecutorchBackendConfig(
+                memory_planning_pass=MemoryPlanningPass(
+                    share_mutable_buffers=True, alloc_graph_input=False
+                ),
+                propagate_device_config=PropagateDeviceConfig(
+                    skip_h2d_for_method_inputs=True, skip_d2h_for_method_outputs=True
+                ),
+            )
+        )
+
     def test_custom_kv_cache_shared_buffers(self) -> None:
         from executorch.examples.models.llama.source_transformation.custom_kv_cache import (
             CustomKVCache,
@@ -1608,6 +2133,73 @@ class TestDeviceAwareMemoryPlanning(unittest.TestCase):
                 ignore_mutable_buffers=False,
             )
         )
+
+    def test_branch_memory_without_root_tensors(self) -> None:
+        class Branch(torch.nn.Module):
+            def forward(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+                return torch.cond(pred, lambda v: v + v + v, lambda v: v - v, (x,))
+
+        banked = banked_memory_planning_pass(
+            TargetMemoryMap(
+                [Bank("small", 8, mem_id=1), Bank("large", 4096, mem_id=2)]
+            ),
+            alloc_graph_input=False,
+            alloc_graph_output=False,
+        )
+        default = MemoryPlanningPass(alloc_graph_input=False, alloc_graph_output=False)
+        for label, planning_pass in (("banked", banked), ("default", default)):
+            edge = to_edge(export(Branch(), (torch.tensor(True), torch.ones(8))))
+            graph_module = (
+                edge.to_executorch(
+                    ExecutorchBackendConfig(
+                        memory_planning_pass=planning_pass,
+                        enable_non_cpu_memory_planning=True,
+                    )
+                )
+                .exported_program()
+                .graph_module
+            )
+            sizes = graph_module.meta["non_const_buffer_sizes"]
+            # The branches need memory, though the root plans no tensor.
+            ends = [
+                (
+                    node.meta["spec"].mem_id,
+                    node.meta["spec"].mem_offset + node.meta["spec"].allocated_memory,
+                )
+                for module in graph_module.modules()
+                if isinstance(module, GraphModule) and module is not graph_module
+                for node in module.graph.nodes
+                if isinstance(node.meta.get("spec"), TensorSpec)
+                and node.meta["spec"].mem_id is not None
+            ]
+            with self.subTest(planning_pass=label):
+                self.assertTrue(ends)
+                for mem_id, end in ends:
+                    self.assertLessEqual(end, sizes[mem_id])
+
+    def test_suite_arena_matches_the_chosen_algorithm(self) -> None:
+        class Plain(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return (x + 1) * 2 + x
+
+        class Branch(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                y = x * 3
+                return torch.cond(y.sum() > 0, lambda v: v * v, lambda v: v - 1, (y,))
+
+        # naive allocates into the branch sizes it is given; greedy's plan wins.
+        for model in (Plain(), Branch()):
+            sizes = []
+            for algos in ([greedy], [greedy, naive]):
+                suite = MemoryPlanningAlgorithmSuite(algo_list=algos)
+                config = ExecutorchBackendConfig(
+                    memory_planning_pass=MemoryPlanningPass(memory_planning_algo=suite)
+                )
+                edge = to_edge(export(model, (torch.ones(16),)))
+                plan = edge.to_executorch(config).executorch_program.execution_plan[0]
+                sizes.append(plan.non_const_buffer_sizes)
+            with self.subTest(model=type(model).__name__):
+                self.assertEqual(sizes[0], sizes[1])
 
     def test_cpu_only_unchanged(self) -> None:
         """CPU-only specs produce bufsizes = [0, X] with no device metadata."""

@@ -12,7 +12,7 @@ import logging
 import os
 from collections import defaultdict
 from collections.abc import Iterator
-from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Type, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Tuple, Type, Union
 
 import torch
 import torch._export
@@ -244,6 +244,114 @@ def _memory_planning_pass(config: ExecutorchBackendConfig, name: str) -> PassTyp
             name, ExecutorchBackendConfig().memory_planning_pass
         )
     return config.memory_planning_pass
+
+
+def _buffer_uses(program: ExportedProgram) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Buffers the method uses and changes, and the buffers its delegates hold."""
+    buffers = program.graph_signature.inputs_to_buffers
+    changed = set(program.graph_signature.buffers_to_mutate.values())
+    held = set()
+    for module in program.graph_module.modules():
+        if is_lowered_module(module):
+            inner_used, inner_changed, _ = _buffer_uses(module.original_module)
+            held.update(inner_used)
+            changed.update(inner_changed)
+    used = changed | held
+    for node in program.graph.find_nodes(op="placeholder"):
+        if node.target in buffers and node.users:
+            used.add(buffers[node.target])
+    return used, changed, held
+
+
+def _shared_buffer_problem(  # noqa: C901
+    programs: Dict[str, ExportedProgram],
+    sharing: Set[str],
+    uses: Dict[str, Tuple[Set[str], Set[str], Set[str]]],
+) -> Optional[str]:
+    """Returns why methods would not all use one copy of a shared buffer, or None."""
+    # executorch.runtime gives a method with device memory arenas of its own.
+    sizes = {
+        n: p.graph_module.meta.get("non_const_buffer_sizes", [])[2:3]
+        for n, p in programs.items()
+        if not p.graph_module.meta.get("non_const_buffer_device")
+    }
+    shared_arena = any(sum(sizes[n]) for n in sharing & sizes.keys())
+    slots: Dict[str, Tuple[str, Tuple[Any, ...]]] = {}
+    inits: Dict[str, Tuple[str, torch.Tensor]] = {}
+    planned: Dict[str, Set[str]] = defaultdict(set)
+    stored: List[Tuple[int, int, str]] = []
+    for name, program in programs.items():
+        if name not in sizes:
+            continue
+        if name not in sharing:
+            if shared_arena and sum(sizes[name]):
+                return (
+                    f"Method {name} plans memory id 2, which holds the shared "
+                    "buffers. Plan it with the sharing pass or into another memory id"
+                )
+            continue
+        buffers = program.graph_signature.inputs_to_buffers
+        changed = set(program.graph_signature.buffers_to_mutate.values())
+        for node in program.graph.find_nodes(op="placeholder"):
+            spec = node.meta.get("spec")
+            if getattr(spec, "mem_id", None) != 2:
+                continue
+            fqn = buffers[node.target]
+            # Loading copies initial data in even where the method does not use it.
+            if node.meta.get("et_init_buffer"):
+                stored.append((spec.mem_offset, spec.mem_offset + spec.nbytes(), fqn))
+                data = program.state_dict.get(fqn, program.constants.get(fqn))
+                # Bytes in storage order, so identical data with NaNs counts as
+                # equal and the same values in another dim order do not.
+                data = data.detach().cpu().permute(list(spec.dim_order)).reshape(-1)
+                # A 1-D view keeps its stride, which view(torch.uint8) refuses.
+                if data.stride() != (1,):
+                    data = data.clone(memory_format=torch.contiguous_format)
+                data = data.view(torch.uint8)
+                other, other_data = inits.setdefault(fqn, (name, data))
+                if not torch.equal(other_data, data):
+                    return (
+                        f"Methods {other} and {name} store different initial data "
+                        f"for shared buffer {fqn}. Store the same bytes, or rename one"
+                    )
+            if not (node.users or fqn in changed):
+                continue
+            planned[name].add(fqn)
+            # A size-1 dim can sit anywhere in the order; an empty tensor has no data.
+            order = [d for d in spec.dim_order if spec.shape[d] != 1]
+            shape = list(spec.shape)
+            order = order if all(shape) else []
+            slot = (spec.mem_offset, spec.nbytes(), shape, spec.dtype, order)
+            other, other_slot = slots.setdefault(fqn, (name, slot))
+            if other_slot != slot:
+                return (
+                    f"Methods {other} and {name} give shared buffer {fqn} different "
+                    "(offset, size, shape, dtype, order of non-size-1 dims): "
+                    f"{other_slot} and {slot}. For the offset use one sharing pass, "
+                    "for the rest match the tensors or rename one"
+                )
+    for fqn in sorted(set().union(*(u[1] for u in uses.values()))):
+        users = sorted(n for n, u in uses.items() if fqn in u[0])
+        if len(users) < 2 or not sharing.intersection(users):
+            continue
+        # A delegate that holds the buffer keeps its own copy, outside memory id 2.
+        missing = [n for n in users if fqn not in planned[n] or fqn in uses[n][2]]
+        if missing:
+            cause = f"{missing} do not use its shared copy"
+            if not any(fqn in planned[n] for n in users):
+                cause = "no method plans it with sharing"
+            return (
+                f"Methods {users} use buffer {fqn}, which a method changes, but "
+                f"{cause}. Plan every user with one sharing pass, outside delegates "
+                "and device memory; turn off do_quant_fusion_and_const_prop if it "
+                "folded a read; rename unrelated buffers; or turn sharing off"
+            )
+    spans = stored + [(s[0], s[0] + s[1], fqn) for fqn, (_, s) in slots.items()]
+    spans = sorted(span for span in spans if span[0] < span[1])
+    for (_, end, fqn), (start, _, other) in zip(spans, spans[1:]):
+        if start < end and fqn != other:
+            return f"Shared buffers {fqn} and {other} overlap; use one sharing pass"
+    return None
 
 
 def _copy_module(new_prog, new_gm):
@@ -1852,6 +1960,8 @@ class EdgeProgramManager:
                 which is the default, or uses external_constants. Copy the
                 manager before the first call to lower it more than once with
                 different settings.
+            ValueError: If methods cannot share mutable buffers as planned with
+                MemoryPlanningPass(share_mutable_buffers=True).
         """
         config = config if config else ExecutorchBackendConfig()
         # External constants are matched by name, which a fold would change.
@@ -1875,6 +1985,13 @@ class EdgeProgramManager:
         planning_passes = {
             name: _memory_planning_pass(config, name) for name in programs
         }
+        sharing = {
+            name
+            for name, p in planning_passes.items()
+            if isinstance(p, MemoryPlanningPass) and p.share_mutable_buffers
+        }
+        # Taken before constant propagation and the passes below, which can hide a use.
+        uses = {n: _buffer_uses(p) for n, p in programs.items()} if sharing else {}
         distinct_passes = {id(p): p for p in planning_passes.values()}
         # A reused pass still holds the methods of its last export, finished or not.
         for p in distinct_passes.values():
@@ -1962,6 +2079,13 @@ class EdgeProgramManager:
         for memory_planning_pass in distinct_passes.values():
             if hasattr(memory_planning_pass, "run_multimethod"):
                 memory_planning_pass.run_multimethod()
+        if sharing:
+            problem = _shared_buffer_problem(execution_programs, sharing, uses)
+            if problem:
+                raise ValueError(
+                    f"{problem}. to_executorch lowered the programs in place, so "
+                    "start again from the torch.export programs."
+                )
 
         et_pm = ExecutorchProgramManager(
             execution_programs,
