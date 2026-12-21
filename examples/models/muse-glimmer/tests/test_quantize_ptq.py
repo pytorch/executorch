@@ -790,15 +790,6 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
                     forward_sizes=(2,),
                 )
 
-    @mock.patch.dict(
-        sys.modules,
-        {
-            "executorch.backends.cuda.quantize_op_dispatch": None,
-            "executorch.backends.cuda.helion": None,
-            "executorch.examples.models.muse_glimmer.source_transformations.cuda": None,
-            "executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv": None,
-        },
-    )
     def test_vision_projection_must_match_the_decoder(self):
         """The batching export refuses a loaded vision projection whose rows
         are not the decoder's dim, whatever its Linear declares, before
@@ -819,6 +810,19 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
                 torch.empty(2 * D, vision_config.adapter_dim), requires_grad=False
             )
         self.assertEqual(vision.vision_proj.out_features, D)
+        # Restoring all of sys.modules would discard imports made during export.
+        for name in (
+            "executorch.backends.cuda.quantize_op_dispatch",
+            "executorch.backends.cuda.helion",
+            "executorch.examples.models.muse_glimmer.source_transformations.cuda",
+            "executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv",
+        ):
+            if name in sys.modules:
+                self.addCleanup(sys.modules.__setitem__, name, sys.modules[name])
+            else:
+                self.addCleanup(sys.modules.pop, name, None)
+            sys.modules[name] = None
+
         for layout, dtype, helion in (
             ("cell", "bf16", False),
             ("sequence", "q4_gs32_zpf16", False),
