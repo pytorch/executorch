@@ -14,6 +14,7 @@ Provides interface for loading, configuring, and exporting the Gemma 4 text deco
 """
 
 import logging
+from itertools import chain
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -96,18 +97,26 @@ class Gemma4Model:
         self.dtype = dtype
         self.checkpoint_path = checkpoint_path
 
-        if self.use_llm_export:
+        if self.use_llm_export or checkpoint_path is not None:
             with torch.device("meta"):
                 self.model_ = Gemma4ForCausalLM(config)
-            self._load_converted_checkpoint(checkpoint_path)
+            if self.use_llm_export:
+                self._load_converted_checkpoint(checkpoint_path)
+            else:
+                self._load_checkpoint(checkpoint_path)
+            self.model_.model.materialize_buffers(torch.device("cpu"))
+            for name, tensor in chain(
+                self.model_.named_parameters(), self.model_.named_buffers()
+            ):
+                if tensor.is_meta:
+                    raise ValueError(f"Gemma tensor left on meta device: {name}")
+        else:
+            self._init_random_weights()
+
+        if self.use_llm_export:
             self.model_ = Gemma4TextDecoder(self.model_.eval(), config)
             self.model_.checkpoint_dtype = self.dtype
         else:
-            self.model_ = Gemma4ForCausalLM(config)
-            if checkpoint_path is not None:
-                self._load_checkpoint(checkpoint_path)
-            else:
-                self._init_random_weights()
             self.model_ = self.model_.to(dtype=dtype)
 
     def _load_converted_checkpoint(self, checkpoint_path: str) -> None:
@@ -122,7 +131,6 @@ class Gemma4Model:
         result = self.model_.load_state_dict(checkpoint, strict=False, assign=True)
         if result.unexpected_keys:
             raise ValueError(f"Unexpected Gemma text weights: {result.unexpected_keys}")
-        self.model_.model.materialize_buffers(torch.device("cpu"))
 
     def _load_checkpoint(self, checkpoint_path: str) -> None:
         """Load checkpoint with weight conversion."""
@@ -132,25 +140,15 @@ class Gemma4Model:
             checkpoint_path, self.config, dtype=self.dtype
         )
 
-        result = self.model_.load_state_dict(state_dict, strict=False)
+        result = self.model_.load_state_dict(state_dict, strict=False, assign=True)
         if result.missing_keys:
-            logger.warning(
+            raise ValueError(
                 f"Missing keys ({len(result.missing_keys)}): {result.missing_keys[:10]}"
             )
         if result.unexpected_keys:
             logger.warning(
                 f"Unexpected keys ({len(result.unexpected_keys)}): {result.unexpected_keys[:10]}"
             )
-
-        self._init_missing_parameters()
-
-    def _init_missing_parameters(self) -> None:
-        """Initialize any parameters that weren't loaded from checkpoint.
-
-        Note: RMSNorm weights are initialized to zeros (offset convention)
-        and loaded from checkpoint. No special initialization needed.
-        """
-        pass
 
     def _init_random_weights(self) -> None:
         """Initialize model with random weights for testing."""
