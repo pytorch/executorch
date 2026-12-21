@@ -203,8 +203,10 @@ def _assert_index_cast(cast, dtype, origin):
     [torch.argmax, torch.argmin],
     ids=["argmax", "argmin"],
 )
-@pytest.mark.parametrize("scalar_has_handle", [False, True], ids=["lifted", "marked"])
-def test_arg_op_safe_edge_scalar_constant_is_cast_to_int32(arg_op, scalar_has_handle):
+@pytest.mark.parametrize(
+    "scalar_handle", [None, 0, 10], ids=["lifted", "zero", "marked"]
+)
+def test_arg_op_safe_edge_scalar_constant_is_cast_to_int32(arg_op, scalar_handle):
     class SafeScalarArithmetic(torch.nn.Module):
         def forward(self, x: torch.Tensor):
             scaled = arg_op(x, dim=1) * 10
@@ -220,10 +222,11 @@ def test_arg_op_safe_edge_scalar_constant_is_cast_to_int32(arg_op, scalar_has_ha
     scaled, neg = exported_program.graph.output_node().args[0]
     index, scalar = scaled.args
     assert scalar.op == "placeholder"
-    assert not scalar.meta.get("debug_handle")
     _mark_provenance(index, scaled, neg)
-    if scalar_has_handle:
-        scalar.meta["debug_handle"] = 10
+    if scalar_handle is None:
+        scalar.meta.pop("debug_handle", None)
+    else:
+        scalar.meta["debug_handle"] = scalar_handle
         scalar.meta["stack_trace"] = "original scalar traceback"
 
     result = ConvertInt64OutputOpsToInt32Pass().call(exported_program.graph_module)
@@ -232,7 +235,7 @@ def test_arg_op_safe_edge_scalar_constant_is_cast_to_int32(arg_op, scalar_has_ha
     mul = boundary.args[0]
     assert mul.target == exir_ops.edge.aten.mul.Tensor
     _assert_index_cast(mul.args[0], torch.int32, index)
-    scalar_origin = scalar if scalar_has_handle else scaled
+    scalar_origin = scalar if scalar_handle is not None else scaled
     _assert_index_cast(mul.args[1], torch.int32, scalar_origin)
     _assert_index_cast(boundary, torch.int64, scaled)
 

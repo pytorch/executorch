@@ -96,6 +96,57 @@ def test_video_input_is_rejected_before_inference(stream, video):
     assert not prompts
 
 
+def test_video_and_image_reach_worker_in_prompt_order():
+    client, prompts = client_for(allow_video=True)
+    video = {
+        "type": "video_url",
+        "video_url": {"url": "data:video/mp4;base64,AAAAAGZ0eXA="},
+    }
+    response = post(
+        client, [user([text("Compare"), video, text("to"), image(b"still")])]
+    )
+
+    assert response.status_code == 200
+    parts = [
+        segment
+        for segment in prompts[0].segments
+        if "image" in segment or "video" in segment
+    ]
+    assert [next(iter(segment)) for segment in parts] == ["video", "image"]
+    assert parts[0]["video"]["mime_type"] == "video/mp4"
+    assert base64.b64decode(parts[1]["image"]["data"]) == b"still"
+
+
+def test_video_shares_the_encoded_media_budget():
+    client, prompts = client_for(allow_video=True, max_image_bytes=9)
+    video = {
+        "type": "video_url",
+        "video_url": {"url": "data:video/mp4;base64,AAAAAGZ0eXA="},
+    }
+    response = post(client, [user([video, image(b"xx")])])
+
+    assert response.status_code == 400
+    assert not prompts
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.invalid/clip.mp4",  # @lint-ignore
+        "data:video/quicktime;base64,AAAAAGZ0eXA=",
+        "data:video/mp4;base64,!!!!",
+        "data:video/mp4;base64,",
+    ],
+)
+def test_enabled_video_rejects_invalid_attachments_before_worker(url):
+    client, prompts = client_for(allow_video=True)
+    video = {"type": "video_url", "video_url": {"url": url}}
+    response = post(client, [user([video, text("Describe this")])])
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_video"
+    assert not prompts
+
+
 def test_pi_read_tool_history_and_adjacent_user_images():
     client, prompts = client_for(max_images=8)
     # Pi openai-completions emits a text tool result followed by a synthetic
@@ -180,7 +231,7 @@ def test_reordered_tool_images_remain_bound_to_calls_through_replay(change):
 
 @pytest.mark.parametrize(
     "count,limit,expected",
-    [(8, 12, None), (9, 100, "8 image_url"), (8, 11, "11-byte limit")],
+    [(8, 12, None), (9, 100, "At most 8 images"), (8, 11, "11-byte limit")],
 )
 def test_image_budgets_span_messages_and_count_decoded_file_bytes(
     count, limit, expected
@@ -202,7 +253,7 @@ def test_default_legacy_limit_and_http_validation():
     client, prompts = client_for()
     response = post(client, [user([image(b"A"), image(b"B")])])
     assert response.status_code == 400
-    assert "Only one image_url part" in response.json()["error"]["message"]
+    assert "accepts one image per conversation" in response.json()["error"]["message"]
     response = post(client, [{"role": "tool", "content": [image(b"A")]}])
     assert response.status_code == 422
     assert "tool_call_id" in response.json()["error"]["message"]

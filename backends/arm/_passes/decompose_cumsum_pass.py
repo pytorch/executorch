@@ -7,7 +7,7 @@ from math import prod
 from typing import Set, Type
 
 import torch
-from executorch.backends.arm._passes import ArmPass
+from executorch.backends.arm._passes import ArmOpTargetedPass
 from executorch.backends.arm._passes.arm_pass_utils import create_node
 from executorch.backends.arm._passes.quant_args import QuantArgs
 from executorch.backends.arm._passes.rewrite_conv_pass import RewriteConvPass
@@ -19,7 +19,7 @@ from executorch.exir.pass_base import ExportPass, PassResult
 from torch.export.graph_signature import InputKind
 
 
-class DecomposeCumsumPass(ArmPass):
+class DecomposeCumsumPass(ArmOpTargetedPass):
     """Decomposes cumsum into a 1D convolution with a kernel of ones.
 
     For example, the cumsum of an input tensor [1, 1] is [1, 1 + 1] = [1, 2].
@@ -42,6 +42,7 @@ class DecomposeCumsumPass(ArmPass):
 
     """
 
+    target_ops = (exir_ops.edge.aten.cumsum.default, torch.ops.aten.cumsum.default)
     _passes_required_after: Set[Type[ExportPass]] = {RewriteConvPass}
 
     def __init__(self, exported_program: ExportedProgram, *args, **kwargs) -> None:
@@ -50,10 +51,9 @@ class DecomposeCumsumPass(ArmPass):
 
     def call(self, graph_module):
         graph = graph_module.graph
-        targets = (exir_ops.edge.aten.cumsum.default, torch.ops.aten.cumsum.default)
         modified = False
         for node in list(graph.nodes):
-            if node.op != "call_function" or node.target not in targets:
+            if node.op != "call_function" or node.target not in self.target_ops:
                 continue
 
             if len(node.args) != 2:

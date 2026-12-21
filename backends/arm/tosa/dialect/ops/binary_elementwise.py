@@ -275,6 +275,7 @@ def MINIMUM(
 @register_fake_tosa_op(
     "MUL(Tensor input1, Tensor input2, int shift=0) -> Tensor",
     TosaSpecification.all_versions_and_profiles(),
+    constant_operands={"shift": torch.int8},
 )
 def MUL(
     input1: torch.Tensor,

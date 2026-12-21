@@ -51,12 +51,14 @@ def _rint_quotient(xv, s, inv):
     difference is a multiple of 2^min(a, b - 1) >= 2^-33 here, never a flushed subnormal), and fl(x / s) == h, whose
     rint ties to even as Metal's rint does.  So q = rint(tie ? h : r).
 
-    The clamp to +-127 never binds: |t| < 127.13 rounds to at most 127.  Checked: checks/check_rint_quotient.py
-    (52M codes, 232K exact ties, fp32 emulation and this helper in a Helion kernel on the GPU: 0 mismatches).
+    Subnormal FP16 scales (s < 2^-14) can round amax / 127 down by up to 0.5 * 2^-24 (e.g. amax = 160 * 2^-24 ->
+    s = 2^-24, |t| = 160), so clamp the rounded integer to [-127, 127] as quantize_per_token_int8 does.  In that
+    regime |t| <= 190.5 < 256, so |r - t| < 2^-15 < 1 / (2S) <= |t - h| and h * s remains exact in fp32.
     """
     r = xv * inv
     h = torch.floor(r) + 0.5
-    return torch.round(torch.where(xv - h * s == 0.0, h, r))
+    q = torch.round(torch.where(xv - h * s == 0.0, h, r))
+    return torch.clamp(q, -127.0, 127.0)
 
 
 def _scale_row(a):

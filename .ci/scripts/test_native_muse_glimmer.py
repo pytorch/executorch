@@ -258,6 +258,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runner", required=True, type=Path)
     parser.add_argument("--device", choices=["cpu", "gpu"], default="cpu")
+    parser.add_argument(
+        "--runner_flag",
+        action="append",
+        default=[],
+        help="Extra runner flag for every run, joined with =, e.g. "
+        "--runner_flag=--backend_dir=DIR.",
+    )
     args = parser.parse_args()
     torch.set_num_threads(4)
 
@@ -287,7 +294,15 @@ def main() -> None:
             sizes[source] = package.stat().st_size
             for prompt in PROMPTS:
                 expected = eager_tokens(model, prompt)
-                run = [args.runner, args.device, package, tokenizer, prompt, eos_id]
+                run = [
+                    args.runner,
+                    args.device,
+                    package,
+                    tokenizer,
+                    prompt,
+                    eos_id,
+                    *args.runner_flag,
+                ]
                 # GGML quantizes the activations of quantized matmuls; its
                 # testing option runs them in F32, as eager does.
                 actual = run_tokens(

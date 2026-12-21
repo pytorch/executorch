@@ -1,3 +1,5 @@
+# Copyright 2026 Arm Limited and/or its affiliates.
+#
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
@@ -80,6 +82,7 @@ class CastZeroDimInt64OperandsPass(ArmOpTargetedPass):
                         self._cast_op,
                         args=(arg,),
                         kwargs={"dtype": output.dtype},
+                        from_node=node,
                     )
                 cast.meta["val"] = value.to(output.dtype)
                 node.replace_input_with(arg, cast)
