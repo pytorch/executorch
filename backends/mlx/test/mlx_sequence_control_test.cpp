@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -939,6 +940,18 @@ TEST_F(
   EXPECT_TRUE(allclose(continued->v, expected, 1e-5f));
   EXPECT_EQ(continued->k.buffer_size(), 2 * values.nbytes());
   EXPECT_EQ(continued->v.buffer_size(), 2 * values.nbytes());
+}
+
+TEST(MLXSequenceStorageTest, ClampsRingSlotsBeforeNarrowing) {
+  auto args = ring_config(
+      3,
+      std::numeric_limits<int>::max(),
+      2,
+      1,
+      128,
+      static_cast<int>(ScalarType::Float));
+  sequence::detail::Storage storage(args.geometry.layers[0], args.config);
+  EXPECT_EQ(storage.slots(), 3);
 }
 
 TEST(MLXSequenceStorageTest, ShortHistoryBoundsRingAllocation) {
