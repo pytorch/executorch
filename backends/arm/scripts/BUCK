@@ -51,3 +51,12 @@ fbcode_target(
     srcs = ["etdump_to_chrome_trace.py"],
     deps = ["//executorch/devtools:lib"],
 )
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "mlsdk_utils",
+    resources = [
+        "mlsdk_utils.sh",
+        "utils.sh",
+    ],
+)
