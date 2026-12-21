@@ -198,9 +198,9 @@ def cases(c):
 
 
 class TestTargets(unittest.TestCase):
-    def test_m4_full_verify_and_high_ring_dispatch(self) -> None:
+    def test_m4_full_verify_dispatch(self) -> None:
         """M4 BF16 multi-row full-attention chains match per-sequence row/start
-        boundaries and the M4 R=1 ring accepts starts above 262142."""
+        boundaries and the M4 R=1 ring keeps its 262142 start cap."""
         from executorch.backends.mlx.helion.registry import Dim, IntRange
 
         def matches(window, rows, slots, start):
@@ -235,11 +235,9 @@ class TestTargets(unittest.TestCase):
         self.assertEqual(matches(0, 25, 16384, 8192), 1)
         self.assertEqual(matches(0, 32, 65536, 32000), 1)
         self.assertEqual(matches(0, 64, 65536, 262142), 1)
-        # Lifted R=1 ring start cap above 262142 (2559-slot solo ring).
-        self.assertEqual(matches(m5_max_offgraph_bf16.WINDOW, 1, 2559, 262143), 1)
-        self.assertEqual(
-            matches(m5_max_offgraph_bf16.WINDOW, 1, 2559, (2**31 - 1) - 1), 1
-        )
+        # M4 R=1 ring keeps its original 262142 start cap (does not dispatch at 262143).
+        self.assertEqual(matches(m5_max_offgraph_bf16.WINDOW, 1, 2559, 262142), 1)
+        self.assertEqual(matches(m5_max_offgraph_bf16.WINDOW, 1, 2559, 262143), 0)
 
     def test_ring_dispatch_contract(self) -> None:
         """Sliding-window ring chains match solo (2559), DFlash1 (2567), and

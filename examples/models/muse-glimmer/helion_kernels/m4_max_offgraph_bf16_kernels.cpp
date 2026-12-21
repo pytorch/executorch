@@ -15,7 +15,7 @@
 //   kernel gqa_causal_attention_partial 07e89a1e5f25f12b
 //   kernel gqa_ring_window_attention_partial f31997a8e4398ba4
 //   registry 6a3e84c8eb002739
-//   target 158a3fdc635f3404
+//   target ae5a7351e73cd2d4
 
 #include "MLXCacheKernels.h"
 
@@ -16693,8 +16693,8 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            exact_grid({2048, 1, 1}), {128, 1, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // gqa_ring_window_attention_partial(bfloat16[2, 16, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[1], 0.08838834764831843, 16, 2048) + gqa_attention_combine(float32[16, 2, 16, 128], float32[16, 2, 16], bfloat16[2, 16, 128]); start in [2047, 2147483647]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/2047, /*start_hi=*/2147483647,
+      // gqa_ring_window_attention_partial(bfloat16[2, 16, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[1], 0.08838834764831843, 16, 2048) + gqa_attention_combine(float32[16, 2, 16, 128], float32[16, 2, 16], bfloat16[2, 16, 128]); start in [2047, 262142]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/2047, /*start_hi=*/262142,
        {
           {"_helion_gqa_ring_window_attention_partial_d078e7372e19aa15", kText24,
            {kText1, kText2, kText3, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText25},

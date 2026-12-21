@@ -10,7 +10,7 @@
 Chains for the Muse Glimmer 8da4w build's BF16 cache on Apple M4 / M4 Pro /
 M4 Max: 1-row decode from 2048 live keys using ``m4_max_attention_kernels``
 (over a full layer's buffer of any size in 16, 32 and 128 chunks, and over
-the 2559-slot solo ring in 16 chunks up to ``INT32_MAX``), plus multi-row
+the 2559-slot solo ring in 16 chunks), plus multi-row
 sliding-window ring chains (``cache_ring_attention_partial`` over rings of
 any valid size) and multi-row full-attention chains (9-64 query rows per
 sequence, ``cache_flat_attention_partial`` where MLX leaves ``sdpa_vector``
@@ -47,7 +47,6 @@ from executorch.examples.models.muse_glimmer.helion_kernels.m5_max_offgraph_bf16
     HEAD_DIM,
     HEADS,
     HPG,
-    INT32_MAX,
     MAX_SLOTS,
     RING_MAX_START,
     SCALE,
@@ -89,7 +88,7 @@ CHAINS = (
     (0, 1, (2047, 8190), "gqa_causal_attention_partial", "P1", 16, "C0"),
     (0, 1, (8191, 65534), "gqa_causal_attention_partial", "P1", 32, "C0"),
     (0, 1, (65535, 262142), "gqa_causal_attention_partial", "P1", 128, "C0"),
-    (WINDOW, 1, (2047, INT32_MAX), "gqa_ring_window_attention_partial", "P6", 16, "C0"),
+    (WINDOW, 1, (2047, 262142), "gqa_ring_window_attention_partial", "P6", 16, "C0"),
 )
 
 
