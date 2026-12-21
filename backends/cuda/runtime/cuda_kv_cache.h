@@ -269,9 +269,13 @@ runtime::Error attach_offgraph_kv_cache(
 // holds head_dim / 2 + head_dim / 8 bytes stored as Byte: head_dim / 2 bytes of
 // unsigned 4-bit codes (element 2m in the low nibble of byte m), then for each
 // group of 32 elements its fp16 scale and fp16 offset, little-endian; element
-// d is (code[d] + offset[d / 32]) * scale[d / 32]. Q4_1 storage, and
-// cfg.kv_quant_impl Emulated for a quantized layer, are refused: quantized
-// layers are stored packed.
+// d is (code[d] + offset[d / 32]) * scale[d / 32]. An NVFP4 layer, for a
+// power-of-two head_dim of at least 32, holds head_dim / 2 + head_dim / 16
+// bytes stored as Byte: head_dim / 2 bytes of E2M1 codes (element 2m in the
+// low nibble of byte m), then one E4M3 scale per group of 16 elements; element
+// d is e2m1(code[d]) * e4m3(scale[d / 16]) (unit global scale). Q4_1
+// storage, and cfg.kv_quant_impl Emulated for a quantized layer, are refused:
+// quantized layers are stored packed.
 std::shared_ptr<cache::Cache> make_cuda_sequence_kv_cache(
     const cache::CacheGeometry& geometry,
     const cache::CacheConfig& cfg);
@@ -293,6 +297,13 @@ std::shared_ptr<cache::Cache> make_cuda_cell_kv_cache(
 inline int batched_sequence_max_segments(int max_seqs) {
   return 2 * max_seqs;
 }
+
+// A program lowered for one sequence (max_seqs 1) runs at its declared
+// columns, its owner column and scratch: the CUDA backend's Helion attention
+// swap addresses such a program's K and V at the declared pitch, not at
+// seq_info's. Every batched-sequence step checks it: InvalidState for any
+// other width.
+runtime::Error check_one_sequence_columns(int max_seqs, int64_t columns);
 
 // Builder for cache::kind::kBatchedSequence: many sequences, each with a
 // private history in its own column, for a program lowered in the
@@ -316,8 +327,8 @@ inline int batched_sequence_max_segments(int max_seqs) {
 // the first forward's allocation falls back the same way, down to the highest
 // owner column plus scratch, and fails, to be retried, if even that does not
 // fit. Columns are administered over opaque storage rows, so every storage
-// format, BF16 or packed q4_gs32_zpf16 alike, grows the same way: the compiled
-// stores and attention kernels take the physical pitch from seq_info.
+// format, BF16 or packed q4_gs32_zpf16 or NVFP4 alike, grows the same way: the
+// compiled stores and attention kernels take the physical pitch from seq_info.
 // A program exported before seq_info carried that pitch declares
 // seq_info [segments, 4] and addresses every declared column: its cache
 // allocates them all at the first forward, without falling back, and never

@@ -127,6 +127,20 @@ std::optional<std::vector<RowStorage>> storage_rows(
         rows.push_back(
             RowStorage{slimc10::ScalarType::Byte, head_dim / 2 + head_dim / 8});
         break;
+      case cache::KVStorage::NVFP4:
+        // A power of two of at least 32, as the lowering requires.
+        if (head_dim < 32 || (head_dim & (head_dim - 1)) != 0) {
+          ET_LOG(
+              Error,
+              "offgraph_kv: layer %zu: nvfp4 KV storage needs a power-of-two "
+              "head_dim of at least 32, not %d",
+              index,
+              head_dim);
+          return std::nullopt;
+        }
+        rows.push_back(RowStorage{
+            slimc10::ScalarType::Byte, head_dim / 2 + head_dim / 16});
+        break;
       case cache::KVStorage::Q4_1:
         ET_LOG(
             Error,
@@ -1286,6 +1300,8 @@ class CudaBatchedSequenceCache final : public cache::Cache,
         min_columns);
     columns_ = pool_.columns();
     ET_CHECK_OK_OR_RETURN_ERROR(pooled);
+    ET_CHECK_OK_OR_RETURN_ERROR(
+        check_one_sequence_columns(max_seqs_, columns_));
 
     ET_CHECK_OK_OR_RETURN_ERROR(reserve_staging(
         static_cast<size_t>(max_write_) * sizeof(int64_t) +
@@ -1767,6 +1783,18 @@ class CudaBatchedSequenceCache final : public cache::Cache,
 };
 
 } // namespace
+
+runtime::Error check_one_sequence_columns(int max_seqs, int64_t columns) {
+  ET_CHECK_OR_RETURN_ERROR(
+      max_seqs != 1 || columns == kInitialSequenceColumns,
+      InvalidState,
+      "offgraph_kv: a program of one sequence runs at its declared %d columns, "
+      "not %lld: its prefill attention may address K and V at the declared "
+      "pitch",
+      kInitialSequenceColumns,
+      static_cast<long long>(columns));
+  return Error::Ok;
+}
 
 bool compact_idle_columns(
     CudaKVCache& kv,

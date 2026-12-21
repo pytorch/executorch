@@ -70,7 +70,6 @@ from .initialize_scratch_buffers_pass import InitializeScratchBuffersPass
 from .matmul_to_bmm_pass import MatmulToBmmPass
 from .quantized_clamp_activation_pass import QuantizedClampActivationPass
 from .replace_quant_nodes_pass import ReplaceQuantNodesPass
-from .strip_clone_of_parameter_operands_pass import StripCloneOfParameterOperandsPass
 
 PassClass = Type[ExportPass | ExportedProgramPassBase]
 
@@ -209,7 +208,6 @@ class CortexMPassManager(ExportedProgramPassManager):
     pass_list = legacy_pass_list
 
     pass_list_transform_for_annotation: list[Type[ExportPass]] = [
-        StripCloneOfParameterOperandsPass,
         DecomposeSDPAPass,
         ScalarsToAttributePass,
         ReplaceScalarWithTensorArgPass,
