@@ -218,3 +218,28 @@ class NeutronTargetSpec:
             if hasattr(self.neutron_target, "npu")
             else self.neutron_target.hwVersion
         )
+
+    def get_tcm_size(self) -> int:
+        return (
+            self.neutron_target.npu.tcmSize
+            if hasattr(self.neutron_target, "npu")
+            else self.neutron_target.tcmSize
+        )
+
+    def get_word_size(self) -> int:
+        # The `neutron-software/neutron-common/src/NeutronTarget.cpp` doesn't define a `word size` parameter, so we have
+        #  to define the values here. They are taken from `neutron-software/docs/SupportedOperatorsC.md` and
+        #  `neutron-software/docs/SupportedOperatorsS.md`
+        target_word_sizes = {
+            "imxrt700": 8,
+            "imx95": 16,
+            "imx952": 16,
+            "imx943": 16,
+            "s32k5": 8,
+            "s32n79": 16,
+        }
+        target = self.neutron_target.name
+        if target not in target_word_sizes:
+            raise ValueError(f"The target `{target}` doesn't have a defined word size.")
+
+        return target_word_sizes[target]

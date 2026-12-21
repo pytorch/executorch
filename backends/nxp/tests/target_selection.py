@@ -10,6 +10,10 @@ One pytest run targets exactly one Neutron target, chosen with `--neutron-target
 a pytest marker (see `TARGET_TO_MARKER`). Tests declare the architectures they are eligible for with
 these markers. Tests that are not eligible for the selected target are deselected (not skipped).
 
+An architecture marker may take `xfail=<reason>`, e.g. `@pytest.mark.neutron_s_multi(xfail="<issue link>")`.
+The test then runs as a strict xfail on the targets of that architecture only. It works on
+`pytest.param(..., marks=...)` too, so a single parameter can be marked.
+
 The hooks are wired up in `backends/nxp/tests/conftest.py`. The logic lives in this module, which
 depends only on `pytest`, so that it can be tested in isolation (see
 `generic_tests/test_target_selection.py`).
@@ -52,6 +56,8 @@ assert ARCHITECTURE_MARKERS == set(
 _FORBIDDEN_MARK_EXPRESSION_WORDS = frozenset(TARGET_TO_MARKER) | ARCHITECTURE_MARKERS
 
 _TARGET_FIXTURE_NAME = "target"
+
+_XFAIL_KWARG = "xfail"
 
 
 def _usage() -> str:
@@ -122,6 +128,27 @@ def _get_architecture_markers(item) -> set[str]:
     return {marker.name for marker in item.iter_markers()} & ARCHITECTURE_MARKERS
 
 
+def _has_invalid_marker_arguments(item) -> bool:
+    """Whether an architecture marker of the item has arguments other than `xfail=<reason>`."""
+    for marker in item.iter_markers():
+        if marker.name not in ARCHITECTURE_MARKERS:
+            continue
+        if marker.args or set(marker.kwargs) - {_XFAIL_KWARG}:
+            return True
+        if _XFAIL_KWARG in marker.kwargs:
+            reason = marker.kwargs[_XFAIL_KWARG]
+            if not isinstance(reason, str) or not reason.strip():
+                return True
+    return False
+
+
+def _get_xfail_reason(item, marker_name: str) -> str | None:
+    for marker in item.iter_markers(name=marker_name):
+        if _XFAIL_KWARG in marker.kwargs:
+            return marker.kwargs[_XFAIL_KWARG]
+    return None
+
+
 def select_tests_for_neutron_target(config, items):
     """Validate the architecture markers and deselect the tests not eligible for the target."""
     item_markers = [(item, _get_architecture_markers(item)) for item in items]
@@ -143,6 +170,16 @@ def select_tests_for_neutron_target(config, items):
             "it in the test:\n" + "\n".join(f"    {nodeid}" for nodeid in offenders)
         )
 
+    invalid = [
+        item.nodeid for item, _ in item_markers if _has_invalid_marker_arguments(item)
+    ]
+    if invalid:
+        raise pytest.UsageError(
+            "These tests pass unsupported arguments to a Neutron architecture marker. The only "
+            f"supported argument is `{_XFAIL_KWARG}=<non-empty reason>`:\n"
+            + "\n".join(f"    {nodeid}" for nodeid in invalid)
+        )
+
     selected_target = config.getoption(NEUTRON_TARGET_OPTION)
     selected_marker = TARGET_TO_MARKER[selected_target]
 
@@ -158,3 +195,9 @@ def select_tests_for_neutron_target(config, items):
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = kept
+
+    for item in kept:
+        reason = _get_xfail_reason(item, selected_marker)
+        if reason is not None:
+            # Strict, so a test that starts passing after the bug is fixed is reported as a failure.
+            item.add_marker(pytest.mark.xfail(reason=reason, strict=True))

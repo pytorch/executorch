@@ -225,6 +225,43 @@ class NodeConverter(ABC):
         """
         return True
 
+    @classmethod
+    def satisfies_target_wide_requirements(
+        cls,
+        node: Node,
+        neutron_target_spec: NeutronTargetSpec,
+    ):
+        """Check whether the node satisfies Neutron requirements that affect all operators for a given target or
+            architecture.
+
+        :param node: torch.Node to check.
+        :param neutron_target_spec: NeutronTargetSpec instance.
+        :return: Boolean indicating whether the node satisfies the target/architecture wide requirements.
+        """
+        if neutron_target_spec.is_subsystem():
+            # All Neutron-S targets strictly require batch_size=1 for all operators.
+            # The code here checks the batch size of the node's output and its first input.
+            def _batch_size_is_one(node_: Node):
+                val = node_.meta["val"]
+                if isinstance(val, tuple):
+                    val = val[0]
+                return val.shape[0] == 1
+
+            input_ = (
+                node.args[0]
+                if not isinstance(node.args[0], (list, tuple))
+                else node.args[0][0]
+            )
+            input_batch_is_one = (
+                _batch_size_is_one(input_) if isinstance(input_, Node) else True
+            )
+            output_batch_is_one = _batch_size_is_one(node)
+
+            if not (input_batch_is_one and output_batch_is_one):
+                return False
+
+        return True
+
     @staticmethod
     def _has_shared_q_params_if_quantized(node: Node) -> bool:
         """Check if node has shared quantization parameters for first input and output if it's quantized.

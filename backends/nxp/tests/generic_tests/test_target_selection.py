@@ -306,3 +306,96 @@ def test_unregistered_marker_fails_with_strict_markers(tmp_path):
     assert "'neutron_s_mutli' not found in `markers` configuration option" in _output(
         result
     )
+
+
+_XFAIL_TEST_MODULE = textwrap.dedent(
+    """
+    import pytest
+
+
+    @pytest.mark.neutron_c
+    @pytest.mark.neutron_s_multi(xfail="known multi-core bug")
+    def test_fails_on_multi(target):
+        assert target != "imx95"
+
+
+    @pytest.mark.neutron_c
+    @pytest.mark.neutron_s_multi(xfail="fixed already")
+    def test_passes_on_multi(target):
+        pass
+
+
+    @pytest.mark.neutron_c
+    @pytest.mark.neutron_s_multi
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param(1, id="ok"),
+            pytest.param(
+                2, id="broken_on_multi", marks=pytest.mark.neutron_s_multi(xfail="param bug")
+            ),
+        ],
+    )
+    def test_param(target, value):
+        assert value == 1 or target != "imx95"
+    """
+)
+
+
+def test_xfail_applies_only_to_the_selected_architecture(tmp_path):
+    result = _run_pytest(
+        tmp_path, "--neutron-target=imx95", "-rfxX", test_module=_XFAIL_TEST_MODULE
+    )
+    output = _output(result)
+
+    assert "test_fails_on_multi XFAIL" in output
+    assert "known multi-core bug" in output
+    # Strict, so an unexpected pass fails the run.
+    assert "test_passes_on_multi FAILED" in output
+    assert "[XPASS(strict)] fixed already" in output
+    # `xfail=` on a parameter mark affects only that parameter.
+    assert "test_param[ok] PASSED" in output
+    assert "test_param[broken_on_multi] XFAIL" in output
+    assert result.returncode != 0
+
+
+def test_xfail_is_not_applied_for_other_architectures(tmp_path):
+    result = _run_pytest(
+        tmp_path, "--neutron-target=imxrt700", test_module=_XFAIL_TEST_MODULE
+    )
+    output = _output(result)
+
+    # `xfail=` on `neutron_s_multi` has no effect on a Neutron-C target.
+    assert "test_fails_on_multi PASSED" in output
+    assert "test_passes_on_multi PASSED" in output
+    assert "test_param[ok] PASSED" in output
+    assert "test_param[broken_on_multi] PASSED" in output
+    assert result.returncode == 0, output
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        'neutron_c("positional")',
+        'neutron_c(xfial="typo")',
+        'neutron_c(xfail="")',
+        "neutron_c(xfail=True)",
+    ],
+)
+def test_invalid_architecture_marker_arguments_fail(tmp_path, marker):
+    test_module = textwrap.dedent(
+        f"""
+        import pytest
+
+
+        @pytest.mark.{marker}
+        def test_bad_marker(target):
+            pass
+        """
+    )
+    result = _run_pytest(tmp_path, test_module=test_module)
+
+    assert result.returncode != 0
+    output = _output(result)
+    assert "unsupported arguments to a Neutron architecture marker" in output
+    assert "test_module.py::test_bad_marker" in output
