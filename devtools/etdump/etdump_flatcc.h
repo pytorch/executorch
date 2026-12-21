@@ -10,8 +10,6 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
-#include <unordered_map>
 
 #include <executorch/devtools/etdump/data_sinks/buffer_data_sink.h>
 #include <executorch/devtools/etdump/data_sinks/data_sink_base.h>
@@ -180,7 +178,6 @@ class ETDumpGen : public ::executorch::runtime::EventTracer {
 
   void check_ready_to_add_events();
   int64_t create_string_entry(const char* name);
-  int64_t get_or_create_delegate_name(const char* name);
 
   /**
    * Templated helper function used to log various types of intermediate output.
@@ -195,7 +192,7 @@ class ETDumpGen : public ::executorch::runtime::EventTracer {
   Result<long> write_tensor_or_return_error(executorch::aten::Tensor tensor);
 
   struct flatcc_builder* builder_;
-  std::unordered_map<std::string, int64_t> delegate_names_;
+  size_t string_ref_buckets_ = 0;
   size_t num_blocks_ = 0;
   DataSinkBase* data_sink_;
 

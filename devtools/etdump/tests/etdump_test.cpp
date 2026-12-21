@@ -816,34 +816,57 @@ TEST_F(ProfilerETDumpTest, VerifyDelegateIntermediateLogging) {
 TEST_F(ProfilerETDumpTest, ShareDelegateNamesWithinEachTrace) {
   auto& gen = *etdump_gen[0];
   for (int run = 0; run < 2; ++run) {
-    gen.create_event_block("forward");
+    gen.create_event_block(run == 0 ? "Execute" : "Execute after reset");
+    char name[] = "dispatch";
     gen.log_profiling_delegate(
-        "dispatch", kUnsetDelegateDebugIntId, 1, 2, nullptr, 0);
+        name, kUnsetDelegateDebugIntId, 1, 2, nullptr, 0);
+    name[0] = 'D';
     gen.log_profiling_delegate(
-        "dispatch", kUnsetDelegateDebugIntId, 3, 4, nullptr, 0);
+        name, kUnsetDelegateDebugIntId, 3, 4, nullptr, 0);
+
+    // Force the cache to grow and handle hash collisions.
+    constexpr size_t kExtraNames = 300;
+    for (size_t i = 0; i < kExtraNames; ++i) {
+      std::string op = "operator_" + std::to_string(i);
+      gen.end_profiling(gen.start_profiling(op.c_str(), 0, 1));
+    }
+
+    gen.create_event_block("Execute");
     auto entry =
         gen.start_profiling_delegate("dispatch", kUnsetDelegateDebugIntId);
     gen.end_profiling_delegate(entry, nullptr, 0);
+
     auto result = gen.get_etdump_data();
+    ASSERT_NE(result.buf, nullptr);
     size_t size = 0;
-    auto dump = etdump_ETDump_as_root_with_identifier(
+    etdump_ETDump_table_t dump = etdump_ETDump_as_root_with_identifier(
         flatbuffers_read_size_prefix(result.buf, &size),
         etdump_ETDump_file_identifier);
-    auto events = etdump_RunData_events(
-        etdump_RunData_vec_at(etdump_ETDump_run_data(dump), 0));
-    ASSERT_EQ(etdump_Event_vec_len(events), 3);
-    auto first = etdump_Event_profile_event(etdump_Event_vec_at(events, 0));
-    auto second = etdump_Event_profile_event(etdump_Event_vec_at(events, 1));
-    auto third = etdump_Event_profile_event(etdump_Event_vec_at(events, 2));
+    ASSERT_NE(dump, nullptr);
+    etdump_RunData_vec_t blocks = etdump_ETDump_run_data(dump);
+    ASSERT_EQ(etdump_RunData_vec_len(blocks), 2);
+    etdump_Event_vec_t events =
+        etdump_RunData_events(etdump_RunData_vec_at(blocks, 0));
+    etdump_Event_vec_t next_events =
+        etdump_RunData_events(etdump_RunData_vec_at(blocks, 1));
+    ASSERT_EQ(etdump_Event_vec_len(events), 2 + kExtraNames);
+    ASSERT_EQ(etdump_Event_vec_len(next_events), 1);
+    etdump_ProfileEvent_table_t first =
+        etdump_Event_profile_event(etdump_Event_vec_at(events, 0));
+    etdump_ProfileEvent_table_t second =
+        etdump_Event_profile_event(etdump_Event_vec_at(events, 1));
+    etdump_ProfileEvent_table_t repeated =
+        etdump_Event_profile_event(etdump_Event_vec_at(next_events, 0));
     EXPECT_EQ(etdump_ProfileEvent_start_time(first), 1);
     EXPECT_EQ(etdump_ProfileEvent_start_time(second), 3);
-    EXPECT_STREQ(etdump_ProfileEvent_delegate_debug_id_str(first), "dispatch");
+    flatbuffers_string_t original =
+        etdump_ProfileEvent_delegate_debug_id_str(first);
+    EXPECT_STREQ(original, "dispatch");
+    EXPECT_STREQ(etdump_ProfileEvent_delegate_debug_id_str(second), "Dispatch");
     EXPECT_EQ(
-        etdump_ProfileEvent_delegate_debug_id_str(first),
-        etdump_ProfileEvent_delegate_debug_id_str(second));
-    EXPECT_EQ(
-        etdump_ProfileEvent_delegate_debug_id_str(first),
-        etdump_ProfileEvent_delegate_debug_id_str(third));
+        static_cast<const void*>(original),
+        static_cast<const void*>(
+            etdump_ProfileEvent_delegate_debug_id_str(repeated)));
     free(result.buf);
   }
 }

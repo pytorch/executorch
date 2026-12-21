@@ -10,6 +10,8 @@
 #include <executorch/devtools/etdump/etdump_flatcc.h>
 
 #include <cstring>
+#include <functional>
+#include <string_view>
 
 #include <executorch/devtools/etdump/data_sinks/buffer_data_sink.h>
 #include <executorch/devtools/etdump/emitter.h>
@@ -236,7 +238,10 @@ void ETDumpGen::reset() {
   state_ = State::Init;
   num_blocks_ = 0;
   data_sink_ = nullptr;
-  delegate_names_.clear();
+  if (string_ref_buckets_) {
+    flatcc_builder_exit_user_frame_at(builder_, string_ref_buckets_);
+    string_ref_buckets_ = 0;
+  }
   flatcc_builder_reset(builder_);
   flatbuffers_buffer_start(builder_, etdump_ETDump_file_identifier);
   etdump_ETDump_start_as_root_with_size(builder_);
@@ -264,18 +269,52 @@ void ETDumpGen::create_event_block(const char* name) {
 }
 
 int64_t ETDumpGen::create_string_entry(const char* name) {
-  return flatbuffers_string_create_str(builder_, name);
-}
+  // The static allocator cannot reclaim space used to grow a cache.
+  constexpr size_t kBucketCount = 256;
+  if (!string_ref_buckets_ && !is_static_etdump()) {
+    string_ref_buckets_ = flatcc_builder_enter_user_frame(
+        builder_, kBucketCount * sizeof(size_t));
+  }
+  if (!string_ref_buckets_) {
+    return flatbuffers_string_create_str(builder_, name);
+  }
 
-int64_t ETDumpGen::get_or_create_delegate_name(const char* name) {
-  if (is_static_etdump()) {
-    return create_string_entry(name);
+  // Frame handles survive user stack growth. Reacquire pointers after a push.
+  struct Entry {
+    size_t next;
+    flatbuffers_string_ref_t ref;
+    // The null-terminated name follows the entry.
+  };
+  const std::string_view key(name);
+  const size_t index = std::hash<std::string_view>{}(key) % kBucketCount;
+  auto bucket_heads = [this]() {
+    return static_cast<size_t*>(
+        flatcc_builder_get_user_frame_ptr(builder_, string_ref_buckets_));
+  };
+  const size_t head = bucket_heads()[index];
+  for (size_t handle = head; handle;) {
+    const auto* entry = static_cast<const Entry*>(
+        flatcc_builder_get_user_frame_ptr(builder_, handle));
+    if (strcmp(reinterpret_cast<const char*>(entry + 1), name) == 0) {
+      return entry->ref;
+    }
+    handle = entry->next;
   }
-  auto [it, inserted] = delegate_names_.try_emplace(name, 0);
-  if (inserted) {
-    it->second = create_string_entry(name);
+
+  const auto ref = flatbuffers_string_create_strn(builder_, name, key.size());
+  if (!ref) {
+    return 0;
   }
-  return it->second;
+  const size_t handle =
+      flatcc_builder_enter_user_frame(builder_, sizeof(Entry) + key.size() + 1);
+  if (handle) {
+    auto* entry = static_cast<Entry*>(
+        flatcc_builder_get_user_frame_ptr(builder_, handle));
+    *entry = {head, ref};
+    memcpy(entry + 1, name, key.size() + 1);
+    bucket_heads()[index] = handle;
+  }
+  return ref;
 }
 
 // ETDumpGen has the following possible states, ETDumpGen_Init,
@@ -341,7 +380,7 @@ EventTracerEntry ETDumpGen::start_profiling_delegate(
   prof_entry.chain_id = chain_id_;
   prof_entry.debug_handle = debug_handle_;
   prof_entry.event_id = delegate_debug_index == kUnsetDelegateDebugIntId
-      ? get_or_create_delegate_name(name)
+      ? create_string_entry(name)
       : delegate_debug_index;
   prof_entry.start_time = runtime::pal_current_ticks();
   return prof_entry;
@@ -391,8 +430,7 @@ void ETDumpGen::log_profiling_delegate(
       (name == nullptr) ^ (delegate_debug_index == kUnsetDelegateDebugIntId),
       "Only name or delegate_debug_index can be valid. Check DelegateMappingBuilder documentation for more details.");
   check_ready_to_add_events();
-  const int64_t string_id =
-      name != nullptr ? get_or_create_delegate_name(name) : -1;
+  const int64_t string_id = name != nullptr ? create_string_entry(name) : -1;
   etdump_ProfileEvent_start(builder_);
   etdump_ProfileEvent_start_time_add(builder_, start_time);
   etdump_ProfileEvent_end_time_add(builder_, end_time);
