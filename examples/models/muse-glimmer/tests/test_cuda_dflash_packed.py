@@ -569,7 +569,7 @@ class PackedDraftCudaTest(unittest.TestCase):
         lowered = LowerOffGraphKVPass(parse_offgraph_kv_manifest(manifest.encode()))(
             edge
         )
-        from executorch.backends.cuda.cuda_backend import _move_graph_nodes_to_device
+        from executorch.backends.aoti.aoti_backend import move_graph_to_device
 
         if draft.candidate_selector is not None:
             ReplaceEdgeOpWithTritonOpPass()(lowered.graph_module)
@@ -589,7 +589,7 @@ class PackedDraftCudaTest(unittest.TestCase):
                 lowered.constants[name] = torch.zeros(value.shape, dtype=value.dtype)
         # The lowered graph is intentionally mutable, so use CUDA's rewrite
         # rather than the upstream functional-ATen export verifier.
-        _move_graph_nodes_to_device(lowered.graph_module, torch.device("cuda"))
+        move_graph_to_device(lowered.graph_module, torch.device("cuda"))
         oracle = DFlashPackedExportModel(
             target, draft, top_candidates=partial(torch.topk, sorted=False)
         ).cuda()

@@ -143,6 +143,118 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         self.assertEqual(outer, {"kernel_outer"})
         self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, original)
 
+    def test_device_move_keeps_dynamic_sizes(self):
+        from executorch.backends.cuda.cuda_backend import _aoti_device_type_for_weight
+        from executorch.backends.cuda.cuda_weight_collector import CudaWeightCollector
+        from torch.export import Dim
+
+        class RowsMinusOne(torch.nn.Module):
+            # A contiguous [1, n - 1, 8] output: moving it with .to compares
+            # its strides, which guards n > 2 and so pins n in [2, 3] to 3.
+            def forward(self, x, rows):
+                return x.new_zeros(1, rows.shape[0] - 1, 8)
+
+        for low_memory in (False, True):
+            with self.subTest(low_memory=low_memory):
+                program = export(
+                    RowsMinusOne(),
+                    (torch.randn(1, 4, 8), torch.arange(3)),
+                    dynamic_shapes=({}, {0: Dim("rows", min=2, max=3)}),
+                    strict=True,
+                )
+                specs = [_LOW_MEMORY_ON] if low_memory else []
+                with CudaWeightCollector().capture(_aoti_device_type_for_weight):
+                    moved = CudaBackend.move_program_to_device(program, "cuda", specs)
+                (output,) = next(n for n in moved.graph.nodes if n.op == "output").args[
+                    0
+                ]
+                rows = next(n for n in moved.graph.nodes if n.name == "rows")
+                size = rows.meta["val"].shape[0]
+                self.assertIsInstance(size, torch.SymInt)
+                self.assertEqual(output.meta["val"].device.type, "cuda")
+                self.assertEqual(str(output.meta["val"].shape[1]), f"{size} - 1")
+
+    def test_device_move_makes_a_non_dense_input_dense(self):
+        from executorch.backends.cuda.cuda_backend import _aoti_device_type_for_weight
+        from executorch.backends.cuda.cuda_weight_collector import CudaWeightCollector
+
+        class ScaleShift(torch.nn.Module):
+            def forward(self, x):
+                return x * 2 + 1
+
+        # The example is a view with strides (32, 1); the program runs on the
+        # dense [4, 16] tensors ExecuTorch passes.
+        def sliced_program():
+            return export(ScaleShift(), (torch.randn(4, 32)[:, :16],), strict=True)
+
+        for low_memory in (False, True):
+            with self.subTest(low_memory=low_memory):
+                specs = [_LOW_MEMORY_ON] if low_memory else []
+                with CudaWeightCollector().capture(_aoti_device_type_for_weight):
+                    moved = CudaBackend.move_program_to_device(
+                        sliced_program(), "cuda", specs
+                    )
+                (x,) = (n for n in moved.graph.nodes if n.op == "placeholder")
+                self.assertEqual(x.meta["val"].stride(), (16, 1))
+
+        lowered = to_edge_transform_and_lower(
+            sliced_program(),
+            partitioner=[
+                CudaPartitioner(
+                    [CudaBackend.generate_method_name_compile_spec("forward")]
+                )
+            ],
+        ).to_executorch()
+        x = torch.randn(4, 16)
+        (output,) = _execute(lowered, "forward", (x,))
+        torch.testing.assert_close(output.cpu(), x * 2 + 1)
+
+    def test_preprocess_refuses_to_specialize_an_input_size(self):
+        import sympy
+        from executorch.exir import to_edge
+        from torch.export import Dim
+
+        class Scale(torch.nn.Module):
+            def forward(self, x, n: int):
+                return x * n
+
+        # A pass after the move that compares an input size against its hint:
+        # a guard that narrows its range, one that replaces it, one that only
+        # specializes it, and one on an int input.
+        for name, guard, message in (
+            ("x", lambda size: size > 2, "narrowed from VR.2, 8. to VR.3, 8."),
+            ("x", lambda size: sympy.Eq(size, 3), "replaced by 3"),
+            ("x", lambda size: sympy.Eq(sympy.Mod(size, 2), 1), "guard Eq.Mod"),
+            ("n", lambda size: size > 2, "narrowed from VR.0, int_oo."),
+        ):
+            with self.subTest(name=name, message=message):
+                program = to_edge(
+                    export(
+                        Scale(),
+                        (torch.arange(3.0), 3),
+                        dynamic_shapes=({0: Dim("rows", min=2, max=8)}, Dim.DYNAMIC),
+                        strict=True,
+                    )
+                ).exported_program()
+                value = next(n for n in program.graph.nodes if n.name == name)
+                size = value.meta["val"]
+                size = size if isinstance(size, torch.SymInt) else size.shape[0]
+
+                def guarding_pass(graph_module):
+                    size.node.shape_env.evaluate_expr(guard(size.node.expr))
+
+                with mock.patch.object(
+                    CudaBackend,
+                    "get_custom_passes",
+                    classmethod(lambda cls, specs: [guarding_pass]),
+                ), self.assertRaisesRegex(
+                    RuntimeError, f"Preparing forward for cuda specialized.*{message}"
+                ):
+                    CudaBackend.preprocess(
+                        program,
+                        [CudaBackend.generate_method_name_compile_spec("forward")],
+                    )
+
     def test_low_memory_triton_reduction_loads_stay_loop_scoped(self):
         from executorch.backends.cuda.cuda_backend import (
             _keep_triton_reduction_loads_loop_scoped,
