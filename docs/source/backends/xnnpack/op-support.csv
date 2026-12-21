@@ -49,5 +49,6 @@ split_with_sizes_copy,"bf16, fp16, fp32",PT2E: static int8,"static shapes, no ze
 sqrt,"fp16, fp32",,
 squeeze_copy,"bf16, fp16, fp32",PT2E: static int8,"nonempty static input, bf16 requires enable_bf16, quantized input and output require matching per-tensor parameters"
 sub,"bf16, fp16, fp32",,"alpha=1, bf16 requires enable_bf16"
+sum,"bf16, fp16, fp32",,"dim_IntList only, no dtype argument; with enable_bf16, a bf16 sum is computed in fp32"
 tanh,"fp16, fp32",,
 upsample_bilinear2d,"fp16, fp32",,no dynamic output sizes
