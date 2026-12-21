@@ -44,6 +44,7 @@ from executorch.examples.models.muse_glimmer.model.model import (
     materialize_runtime_buffers,
     MuseGlimmerConfig,
     MuseGlimmerModel,
+    RMSNormNoWeight,
 )
 
 # Smallest CUDA chunk that runs the dynamic ``prefill`` method (shorter tails
@@ -625,6 +626,21 @@ def export_cuda_batching(  # noqa: C901
                 f"(batched-sequence), not {kv_layout!r}"
             )
 
+    # The CUDA cache helpers import Triton. Check the model before loading them.
+    if kv_cache_dtype == "q4_gs32_zpf16":
+        for layer in model.layers:
+            attn = layer.self_attn
+            if not attn.is_sliding and attn.use_rope:
+                raise ValueError(
+                    "The q4_gs32_zpf16 KV cache requires NoPE full-attention layers"
+                )
+    elif kv_cache_dtype == "nvfp4":
+        for layer in model.layers:
+            attn = layer.self_attn
+            if not attn.is_sliding and not isinstance(attn.k_norm, RMSNormNoWeight):
+                raise ValueError("The NVFP4 KV cache requires the gainless QK norm")
+        common.check_nvfp4_kv_columns(model)
+
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
@@ -638,9 +654,6 @@ def export_cuda_batching(  # noqa: C901
                 f"decoder's dim is {config.dim}"
             )
     vision_pos_emb_ij = has_vision and vision_model.config.pos_emb_ij
-
-    if kv_cache_dtype == "nvfp4":
-        common.check_nvfp4_kv_columns(model)
 
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
@@ -706,11 +719,6 @@ def export_cuda_batching(  # noqa: C901
     if kv_cache_dtype == "q4_gs32_zpf16":
         layer_kv_dtypes = q4_gs32_zpf16_kv_layer_dtypes(model)
     elif kv_cache_dtype == "nvfp4":
-        from executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv import (
-            check_nvfp4_kv_cache_supported,
-        )
-
-        check_nvfp4_kv_cache_supported(model)
         layer_kv_dtypes = nvfp4_kv_layer_dtypes(model)
 
     inductor_config.coordinate_descent_tuning = False

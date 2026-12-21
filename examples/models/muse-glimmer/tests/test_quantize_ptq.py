@@ -229,6 +229,12 @@ def _tiny_mmproj_config():
     )
 
 
+def _stub_vision_model():
+    vision = torch.nn.Identity()
+    vision.config = _tiny_mmproj_config()
+    return vision
+
+
 @contextlib.contextmanager
 def _tiny_mmproj(root):
     """A small mmproj GGUF quantized like the release one (Q8_0 attention and
@@ -735,7 +741,7 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
             (self.ckpt, "bf16", KV_HEADS),
             (kv2, "nvfp4", 2),
         ):
-            vision, table = mock.Mock(config=_tiny_mmproj_config()), torch.zeros(1)
+            vision, table = _stub_vision_model(), torch.zeros(1)
             with self.subTest(kv_cache_dtype=kv_cache_dtype), mock.patch.object(
                 checkpoint_loader,
                 "load_mmproj_vision_model",
@@ -755,6 +761,44 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
                 self.assertEqual(self._act_dtypes(model), text)
                 self.assertIsInstance(model.embed_tokens.weight, CudaNVFP4Tensor)
 
+    def test_invalid_kv_cache_precedes_forward_size_validation(self):
+        from executorch.examples.models.muse_glimmer.export.export_solo import (
+            export_cuda_batching,
+        )
+
+        model, config = load_torchao_model(
+            str(self.ckpt), backend="cuda", max_seq_len=64
+        )
+        attn = next(
+            layer.self_attn for layer in model.layers if not layer.self_attn.is_sliding
+        )
+        attn.use_rope = True
+        attn.k_norm = torch.nn.LayerNorm(attn.head_dim)
+        for dtype, message in (
+            ("q4_gs32_zpf16", "requires NoPE"),
+            ("nvfp4", "requires the gainless QK norm"),
+        ):
+            with self.subTest(dtype=dtype), self.assertRaisesRegex(ValueError, message):
+                export_cuda_batching(
+                    model,
+                    config,
+                    str(self.output_dir),
+                    kv_layout="sequence",
+                    kv_cache_dtype=dtype,
+                    max_step_tokens=16,
+                    max_cells=17,
+                    forward_sizes=(2,),
+                )
+
+    @mock.patch.dict(
+        sys.modules,
+        {
+            "executorch.backends.cuda.quantize_op_dispatch": None,
+            "executorch.backends.cuda.helion": None,
+            "executorch.examples.models.muse_glimmer.source_transformations.cuda": None,
+            "executorch.examples.models.muse_glimmer.source_transformations.nvfp4_kv": None,
+        },
+    )
     def test_vision_projection_must_match_the_decoder(self):
         """The batching export refuses a loaded vision projection whose rows
         are not the decoder's dim, whatever its Linear declares, before
@@ -775,10 +819,11 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
                 torch.empty(2 * D, vision_config.adapter_dim), requires_grad=False
             )
         self.assertEqual(vision.vision_proj.out_features, D)
-        for layout, dtype in (
-            ("cell", "bf16"),
-            ("sequence", "q4_gs32_zpf16"),
-            ("sequence", "nvfp4"),
+        for layout, dtype, helion in (
+            ("cell", "bf16", False),
+            ("sequence", "q4_gs32_zpf16", False),
+            ("sequence", "nvfp4", False),
+            ("sequence", "bf16", True),
         ):
             export = functools.partial(
                 export_cuda_batching,
@@ -790,16 +835,17 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
                 pos_embed_table=torch.zeros(1),
                 kv_layout=layout,
                 kv_cache_dtype=dtype,
+                helion_attention=helion,
+                helion_capability=(12, 0) if helion else None,
             )
-            with self.subTest(kv_cache_dtype=dtype):
+            with self.subTest(kv_cache_dtype=dtype, helion=helion):
                 with self.assertRaisesRegex(
                     ValueError, f"outputs {2 * D} features.*{D}"
                 ):
                     export(vision_model=vision, forward_sizes=(1, 4))
-                # A different vision module passes the projection check.
                 with self.assertRaisesRegex(ValueError, "forward_sizes must include 1"):
                     export(
-                        vision_model=mock.Mock(config=vision_config),
+                        vision_model=_stub_vision_model(),
                         forward_sizes=(2, 4),
                     )
 
@@ -874,7 +920,7 @@ class ExportSoloTorchaoNVFP4Test(unittest.TestCase):
         (root / "hf8").mkdir()
         _write_checkpoint(root / "hf8", snap=False)
         quantize_checkpoint(root / "hf8", root / "8da4w", group_size=32)
-        vision, table = mock.Mock(config=_tiny_mmproj_config()), object()
+        vision, table = _stub_vision_model(), object()
         with mock.patch.object(
             checkpoint_loader,
             "load_mmproj_vision_model",

@@ -1062,12 +1062,14 @@ class Torchao8da4wLoaderTest(unittest.TestCase):
 
     def test_mlx_transform_norm_gains(self):
         """The MLX 8da4w transform keeps the loader's norm gains,
-        bf16(bf16(w) + center) in FP32. The MLX packed linear is stubbed, so
-        this runs without the MLX backend."""
+        bf16(bf16(w) + center) in FP32. Both the standard and Helion MLX packed
+        linears are stubbed so this runs without the MLX backend."""
         name = "executorch.backends.mlx.custom_kernel_ops.packed_int4_linear"
         packed_int4_linear = types.ModuleType(name)
         packed_int4_linear.packed_8da4w_linear = bf16_linear
-        helion = types.ModuleType(f"{name}_helion")
+        helion = types.ModuleType(
+            "executorch.backends.mlx.custom_kernel_ops.packed_int4_linear_helion"
+        )
         helion.kernels_loaded = lambda: False
         helion.packed_8da4w_linear_helion = None
         with tempfile.TemporaryDirectory() as ckpt:
