@@ -14,7 +14,7 @@
 //   kernel gqa_causal_attention_partial 07e89a1e5f25f12b
 //   kernel gqa_ring_window_attention_partial f31997a8e4398ba4
 //   registry 6a3e84c8eb002739
-//   target 585987853078a657
+//   target b3610de13f44bf54
 
 #include "MLXCacheKernels.h"
 
@@ -4600,7 +4600,7 @@ inline void _helion_gqa_attention_combine_body(_helion_T0 lse, _helion_T1 o, _he
 constexpr std::string_view kText24 = R"helion(threadgroup bfloat _mpp_tile[2048];
 threadgroup bfloat _mpp_tile_1[2048];
 threadgroup float _mpp_lx[512];
-_helion_gqa_ring_window_attention_partial_body(_helion_buffer<long>(pos), _helion_buffer<bfloat>(q), _helion_buffer<bfloat>(k), _helion_buffer<bfloat>(v), _helion_buffer<float>(o), _helion_buffer<float>(lse), threadgroup_position_in_grid, thread_position_in_threadgroup, thread_index_in_simdgroup, simdgroup_index_in_threadgroup, _mpp_tile, _mpp_tile_1, _mpp_lx, long(k_shape[1]), int(long(k_shape[0])), int(long(v_shape[0])), int(long(v_shape[1])), int((128 * long(k_shape[1]))), int((128 * long(v_shape[1]))));
+_helion_gqa_ring_window_attention_partial_body(_helion_buffer<long>(pos), _helion_buffer<bfloat>(q), _helion_buffer<bfloat>(k), _helion_buffer<bfloat>(v), _helion_buffer<float>(o), _helion_buffer<float>(lse), threadgroup_position_in_grid, thread_position_in_threadgroup, thread_index_in_simdgroup, simdgroup_index_in_threadgroup, _mpp_tile, _mpp_tile_1, _mpp_lx);
 )helion";
 constexpr std::string_view kText25 = R"helion(
 template <typename T, typename P> inline device T* _helion_buffer(const device P* p) {
@@ -4617,7 +4617,7 @@ template <typename T, typename P> inline constant T* _helion_buffer(const consta
 }
 constant ushort _mpp_line_table0[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 template <typename _helion_T0, typename _helion_T1, typename _helion_T2, typename _helion_T3, typename _helion_T4, typename _helion_T5>
-inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[2048], threadgroup float (&_mpp_lx)[512], const long n, const int k_size_0, const int v_size_0, const int v_size_1, const int k_stride_0, const int v_stride_0) {
+inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _helion_T1 q, _helion_T2 k, _helion_T3 v, _helion_T4 o, _helion_T5 lse, uint3 tgid, uint3 tid, uint _mpp_lane, uint _frag_sg, threadgroup bfloat (&_mpp_tile)[2048], threadgroup bfloat (&_mpp_tile_1)[2048], threadgroup float (&_mpp_lx)[512]) {
     const long chunks = 16;
     const float qk_scale = 0.12751743074602467;
     const long window = 2048;
@@ -4647,19 +4647,20 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
         auto load = pos[0];
         auto v_0 = 1;
         auto v_1 = (load + v_0);
-        auto v_2 = (v_1 < n);
-        auto scalar_tensor = long(n);
-        auto live = (v_2 ? v_1 : scalar_tensor);
-        auto v_3 = (live + chunks);
-        auto v_4 = 1;
-        auto v_5 = (v_3 - v_4);
-        auto v_6 = c10::metal::floor_divide(v_5, chunks);
-        auto v_7 = (v_6 * offset_0);
-        auto v_8 = (v_7 + v_6);
-        auto v_9 = c10::metal::min(static_cast<decltype((v_8 + live))>(v_8), static_cast<decltype((v_8 + live))>(live));
+        auto v_2 = 2559;
+        auto v_3 = (v_1 < v_2);
+        auto scalar_tensor = long(2559);
+        auto live = (v_3 ? v_1 : scalar_tensor);
+        auto v_4 = (live + chunks);
+        auto v_5 = 1;
+        auto v_6 = (v_4 - v_5);
+        auto v_7 = c10::metal::floor_divide(v_6, chunks);
+        auto v_8 = (v_7 * offset_0);
+        auto v_9 = (v_8 + v_7);
+        auto v_10 = c10::metal::min(static_cast<decltype((v_9 + live))>(v_9), static_cast<decltype((v_9 + live))>(live));
         auto load_1 = pos[0];
-        auto v_10 = 1;
-        auto v_12 = static_cast<int>(load_1);
+        auto v_11 = 1;
+        auto v_13 = static_cast<int>(load_1);
         auto m_i = float((-INFINITY));
         auto l_i = float(0.0);
         constexpr auto _mpp_desc_1 = matmul2d_descriptor(16, 128, 128, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -4693,7 +4694,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto tid = uint3(0, _e_m, 0);
             _line_1[_ri] = l_i;
         }
-        auto end_0 = static_cast<uint>(v_9);
+        auto end_0 = static_cast<uint>(v_10);
         for (int slice_lane_3 = tid[0]; slice_lane_3 < 128; slice_lane_3 += 16) {
             auto indices_3 = slice_lane_3;
             auto qt = q[(((indices_1 * 2048) + (indices_2 * 128)) + (0 + indices_3))];
@@ -4701,7 +4702,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             if (((indices_3 - 0) < 128)) { _mpp_tile[(((indices_2 - offset_2) * 128) + (indices_3 - 0))] = static_cast<bfloat>(static_cast<float>(qt_0)); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int offset_4 = static_cast<uint>(v_7); offset_4 < static_cast<uint>(v_9); offset_4 += _BLOCK_SIZE_4) {
+        for (int offset_4 = static_cast<uint>(v_8); offset_4 < static_cast<uint>(v_10); offset_4 += _BLOCK_SIZE_4) {
             auto v_1_copy = v_1;
             float _mpp_snap_0[2];
             {
@@ -4778,19 +4779,19 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             for (ushort _e = 0; _e < _mpp_c_0.get_capacity(); _e++) _mpp_c_0[_e] = 0.0f;
             {
                 long _mpp_b_x0 = (long)(offset_1);
-                if (0 <= _mpp_b_x0 && _mpp_b_x0 < (long)(k_size_0)) {
+                if (0 <= _mpp_b_x0 && _mpp_b_x0 < (long)(2)) {
                     auto _mpp_a = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(_mpp_tile, dextents<int32_t, 2>((int)metal::min((long)((128 - 0)), (long)128), 16), metal::array<int32_t, 2>({1, 128}));
-                    auto _mpp_b = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k + ((long)(0) * 1 + (long)(offset_4) * 128 + _mpp_b_x0 * k_stride_0), dextents<int32_t, 2>((int)metal::min((long)(128) - (long)(0), (long)128), (int)metal::min((long)(n) - (long)(offset_4), (long)128)), metal::array<int32_t, 2>({1, 128}));
+                    auto _mpp_b = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k + ((long)(0) * 1 + (long)(offset_4) * 128 + _mpp_b_x0 * 327552), dextents<int32_t, 2>((int)metal::min((long)(128) - (long)(0), (long)128), (int)metal::min((long)(2559) - (long)(offset_4), (long)128)), metal::array<int32_t, 2>({1, 128}));
                     _mpp_op_0.run(_mpp_a, _mpp_b, _mpp_c_0);
                 }
             }
             thread auto& bmm = _mpp_c_0;
-            auto v_15 = 1;
-            auto v_16 = (v_1_copy_0 - v_15);
-            auto v_17 = static_cast<int>(v_16);
-            auto v_19 = static_cast<int>(n);
-            auto v_21 = static_cast<int>(n);
-            auto v_25 = static_cast<int>(window);
+            auto v_16 = 1;
+            auto v_17 = (v_1_copy_0 - v_16);
+            auto v_18 = static_cast<int>(v_17);
+            auto v_20 = 2559;
+            auto v_22 = 2559;
+            auto v_26 = static_cast<int>(window);
             auto scalar_tensor_1 = float((-INFINITY));
             float _held_0[8];
             {
@@ -4805,28 +4806,28 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto tile_index = static_cast<int>(indices_2);
-                auto v_11 = c10::metal::remainder(tile_index, v_10);
-                auto v_13 = (v_12 + v_11);
+                auto v_12 = c10::metal::remainder(tile_index, v_11);
+                auto v_14 = (v_13 + v_12);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto v_13_copy = v_13;
-                auto v_13_copy_0 = v_13_copy;
-                auto v_14 = ((*_it) * qk_scale);
+                auto v_14_copy = v_14;
+                auto v_14_copy_0 = v_14_copy;
+                auto v_15 = ((*_it) * qk_scale);
                 auto tile_index_1 = static_cast<int>(indices_4);
                 auto tile_index_2 = static_cast<int>(indices_4);
-                auto v_18 = (v_17 - tile_index_2);
-                auto v_20 = c10::metal::floor_divide(v_18, v_19);
-                auto v_22 = (v_20 * v_21);
-                auto v_23 = (tile_index_1 + v_22);
-                auto subscript = v_23;
-                auto subscript_1 = v_13_copy_0;
-                auto v_24 = (subscript <= subscript_1);
-                auto subscript_2 = v_23;
-                auto subscript_3 = v_13_copy_0;
-                auto v_26 = (subscript_3 - v_25);
-                auto v_27 = (subscript_2 > v_26);
-                auto v_28 = (v_24 & v_27);
-                auto subscript_4 = v_28;
-                auto qk_1 = (subscript_4 ? v_14 : scalar_tensor_1);
+                auto v_19 = (v_18 - tile_index_2);
+                auto v_21 = c10::metal::floor_divide(v_19, v_20);
+                auto v_23 = (v_21 * v_22);
+                auto v_24 = (tile_index_1 + v_23);
+                auto subscript = v_24;
+                auto subscript_1 = v_14_copy_0;
+                auto v_25 = (subscript <= subscript_1);
+                auto subscript_2 = v_24;
+                auto subscript_3 = v_14_copy_0;
+                auto v_27 = (subscript_3 - v_26);
+                auto v_28 = (subscript_2 > v_27);
+                auto v_29 = (v_25 & v_28);
+                auto subscript_4 = v_29;
+                auto qk_1 = (subscript_4 ? v_15 : scalar_tensor_1);
                 _held_0[_ei] = qk_1;
             }
             {
@@ -4840,28 +4841,28 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto tile_index = static_cast<int>(indices_2);
-                auto v_11 = c10::metal::remainder(tile_index, v_10);
-                auto v_13 = (v_12 + v_11);
+                auto v_12 = c10::metal::remainder(tile_index, v_11);
+                auto v_14 = (v_13 + v_12);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto v_13_copy = v_13;
-                auto v_13_copy_0 = v_13_copy;
-                auto v_14 = ((*_it) * qk_scale);
+                auto v_14_copy = v_14;
+                auto v_14_copy_0 = v_14_copy;
+                auto v_15 = ((*_it) * qk_scale);
                 auto tile_index_1 = static_cast<int>(indices_4);
                 auto tile_index_2 = static_cast<int>(indices_4);
-                auto v_18 = (v_17 - tile_index_2);
-                auto v_20 = c10::metal::floor_divide(v_18, v_19);
-                auto v_22 = (v_20 * v_21);
-                auto v_23 = (tile_index_1 + v_22);
-                auto subscript = v_23;
-                auto subscript_1 = v_13_copy_0;
-                auto v_24 = (subscript <= subscript_1);
-                auto subscript_2 = v_23;
-                auto subscript_3 = v_13_copy_0;
-                auto v_26 = (subscript_3 - v_25);
-                auto v_27 = (subscript_2 > v_26);
-                auto v_28 = (v_24 & v_27);
-                auto subscript_4 = v_28;
-                auto qk_1 = (subscript_4 ? v_14 : scalar_tensor_1);
+                auto v_19 = (v_18 - tile_index_2);
+                auto v_21 = c10::metal::floor_divide(v_19, v_20);
+                auto v_23 = (v_21 * v_22);
+                auto v_24 = (tile_index_1 + v_23);
+                auto subscript = v_24;
+                auto subscript_1 = v_14_copy_0;
+                auto v_25 = (subscript <= subscript_1);
+                auto subscript_2 = v_24;
+                auto subscript_3 = v_14_copy_0;
+                auto v_27 = (subscript_3 - v_26);
+                auto v_28 = (subscript_2 > v_27);
+                auto v_29 = (v_25 & v_28);
+                auto subscript_4 = v_29;
+                auto qk_1 = (subscript_4 ? v_15 : scalar_tensor_1);
                 _held_0[_ei] = qk_1;
             }
             {
@@ -4875,28 +4876,28 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto tile_index = static_cast<int>(indices_2);
-                auto v_11 = c10::metal::remainder(tile_index, v_10);
-                auto v_13 = (v_12 + v_11);
+                auto v_12 = c10::metal::remainder(tile_index, v_11);
+                auto v_14 = (v_13 + v_12);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto v_13_copy = v_13;
-                auto v_13_copy_0 = v_13_copy;
-                auto v_14 = ((*_it) * qk_scale);
+                auto v_14_copy = v_14;
+                auto v_14_copy_0 = v_14_copy;
+                auto v_15 = ((*_it) * qk_scale);
                 auto tile_index_1 = static_cast<int>(indices_4);
                 auto tile_index_2 = static_cast<int>(indices_4);
-                auto v_18 = (v_17 - tile_index_2);
-                auto v_20 = c10::metal::floor_divide(v_18, v_19);
-                auto v_22 = (v_20 * v_21);
-                auto v_23 = (tile_index_1 + v_22);
-                auto subscript = v_23;
-                auto subscript_1 = v_13_copy_0;
-                auto v_24 = (subscript <= subscript_1);
-                auto subscript_2 = v_23;
-                auto subscript_3 = v_13_copy_0;
-                auto v_26 = (subscript_3 - v_25);
-                auto v_27 = (subscript_2 > v_26);
-                auto v_28 = (v_24 & v_27);
-                auto subscript_4 = v_28;
-                auto qk_1 = (subscript_4 ? v_14 : scalar_tensor_1);
+                auto v_19 = (v_18 - tile_index_2);
+                auto v_21 = c10::metal::floor_divide(v_19, v_20);
+                auto v_23 = (v_21 * v_22);
+                auto v_24 = (tile_index_1 + v_23);
+                auto subscript = v_24;
+                auto subscript_1 = v_14_copy_0;
+                auto v_25 = (subscript <= subscript_1);
+                auto subscript_2 = v_24;
+                auto subscript_3 = v_14_copy_0;
+                auto v_27 = (subscript_3 - v_26);
+                auto v_28 = (subscript_2 > v_27);
+                auto v_29 = (v_25 & v_28);
+                auto subscript_4 = v_29;
+                auto qk_1 = (subscript_4 ? v_15 : scalar_tensor_1);
                 _held_0[_ei] = qk_1;
             }
             {
@@ -4910,28 +4911,28 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto tile_index = static_cast<int>(indices_2);
-                auto v_11 = c10::metal::remainder(tile_index, v_10);
-                auto v_13 = (v_12 + v_11);
+                auto v_12 = c10::metal::remainder(tile_index, v_11);
+                auto v_14 = (v_13 + v_12);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto v_13_copy = v_13;
-                auto v_13_copy_0 = v_13_copy;
-                auto v_14 = ((*_it) * qk_scale);
+                auto v_14_copy = v_14;
+                auto v_14_copy_0 = v_14_copy;
+                auto v_15 = ((*_it) * qk_scale);
                 auto tile_index_1 = static_cast<int>(indices_4);
                 auto tile_index_2 = static_cast<int>(indices_4);
-                auto v_18 = (v_17 - tile_index_2);
-                auto v_20 = c10::metal::floor_divide(v_18, v_19);
-                auto v_22 = (v_20 * v_21);
-                auto v_23 = (tile_index_1 + v_22);
-                auto subscript = v_23;
-                auto subscript_1 = v_13_copy_0;
-                auto v_24 = (subscript <= subscript_1);
-                auto subscript_2 = v_23;
-                auto subscript_3 = v_13_copy_0;
-                auto v_26 = (subscript_3 - v_25);
-                auto v_27 = (subscript_2 > v_26);
-                auto v_28 = (v_24 & v_27);
-                auto subscript_4 = v_28;
-                auto qk_1 = (subscript_4 ? v_14 : scalar_tensor_1);
+                auto v_19 = (v_18 - tile_index_2);
+                auto v_21 = c10::metal::floor_divide(v_19, v_20);
+                auto v_23 = (v_21 * v_22);
+                auto v_24 = (tile_index_1 + v_23);
+                auto subscript = v_24;
+                auto subscript_1 = v_14_copy_0;
+                auto v_25 = (subscript <= subscript_1);
+                auto subscript_2 = v_24;
+                auto subscript_3 = v_14_copy_0;
+                auto v_27 = (subscript_3 - v_26);
+                auto v_28 = (subscript_2 > v_27);
+                auto v_29 = (v_25 & v_28);
+                auto subscript_4 = v_29;
+                auto qk_1 = (subscript_4 ? v_15 : scalar_tensor_1);
                 _held_0[_ei] = qk_1;
             }
             {
@@ -4945,28 +4946,28 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto tile_index = static_cast<int>(indices_2);
-                auto v_11 = c10::metal::remainder(tile_index, v_10);
-                auto v_13 = (v_12 + v_11);
+                auto v_12 = c10::metal::remainder(tile_index, v_11);
+                auto v_14 = (v_13 + v_12);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto v_13_copy = v_13;
-                auto v_13_copy_0 = v_13_copy;
-                auto v_14 = ((*_it) * qk_scale);
+                auto v_14_copy = v_14;
+                auto v_14_copy_0 = v_14_copy;
+                auto v_15 = ((*_it) * qk_scale);
                 auto tile_index_1 = static_cast<int>(indices_4);
                 auto tile_index_2 = static_cast<int>(indices_4);
-                auto v_18 = (v_17 - tile_index_2);
-                auto v_20 = c10::metal::floor_divide(v_18, v_19);
-                auto v_22 = (v_20 * v_21);
-                auto v_23 = (tile_index_1 + v_22);
-                auto subscript = v_23;
-                auto subscript_1 = v_13_copy_0;
-                auto v_24 = (subscript <= subscript_1);
-                auto subscript_2 = v_23;
-                auto subscript_3 = v_13_copy_0;
-                auto v_26 = (subscript_3 - v_25);
-                auto v_27 = (subscript_2 > v_26);
-                auto v_28 = (v_24 & v_27);
-                auto subscript_4 = v_28;
-                auto qk_1 = (subscript_4 ? v_14 : scalar_tensor_1);
+                auto v_19 = (v_18 - tile_index_2);
+                auto v_21 = c10::metal::floor_divide(v_19, v_20);
+                auto v_23 = (v_21 * v_22);
+                auto v_24 = (tile_index_1 + v_23);
+                auto subscript = v_24;
+                auto subscript_1 = v_14_copy_0;
+                auto v_25 = (subscript <= subscript_1);
+                auto subscript_2 = v_24;
+                auto subscript_3 = v_14_copy_0;
+                auto v_27 = (subscript_3 - v_26);
+                auto v_28 = (subscript_2 > v_27);
+                auto v_29 = (v_25 & v_28);
+                auto subscript_4 = v_29;
+                auto qk_1 = (subscript_4 ? v_15 : scalar_tensor_1);
                 _held_0[_ei] = qk_1;
             }
             {
@@ -4980,28 +4981,28 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto tile_index = static_cast<int>(indices_2);
-                auto v_11 = c10::metal::remainder(tile_index, v_10);
-                auto v_13 = (v_12 + v_11);
+                auto v_12 = c10::metal::remainder(tile_index, v_11);
+                auto v_14 = (v_13 + v_12);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto v_13_copy = v_13;
-                auto v_13_copy_0 = v_13_copy;
-                auto v_14 = ((*_it) * qk_scale);
+                auto v_14_copy = v_14;
+                auto v_14_copy_0 = v_14_copy;
+                auto v_15 = ((*_it) * qk_scale);
                 auto tile_index_1 = static_cast<int>(indices_4);
                 auto tile_index_2 = static_cast<int>(indices_4);
-                auto v_18 = (v_17 - tile_index_2);
-                auto v_20 = c10::metal::floor_divide(v_18, v_19);
-                auto v_22 = (v_20 * v_21);
-                auto v_23 = (tile_index_1 + v_22);
-                auto subscript = v_23;
-                auto subscript_1 = v_13_copy_0;
-                auto v_24 = (subscript <= subscript_1);
-                auto subscript_2 = v_23;
-                auto subscript_3 = v_13_copy_0;
-                auto v_26 = (subscript_3 - v_25);
-                auto v_27 = (subscript_2 > v_26);
-                auto v_28 = (v_24 & v_27);
-                auto subscript_4 = v_28;
-                auto qk_1 = (subscript_4 ? v_14 : scalar_tensor_1);
+                auto v_19 = (v_18 - tile_index_2);
+                auto v_21 = c10::metal::floor_divide(v_19, v_20);
+                auto v_23 = (v_21 * v_22);
+                auto v_24 = (tile_index_1 + v_23);
+                auto subscript = v_24;
+                auto subscript_1 = v_14_copy_0;
+                auto v_25 = (subscript <= subscript_1);
+                auto subscript_2 = v_24;
+                auto subscript_3 = v_14_copy_0;
+                auto v_27 = (subscript_3 - v_26);
+                auto v_28 = (subscript_2 > v_27);
+                auto v_29 = (v_25 & v_28);
+                auto subscript_4 = v_29;
+                auto qk_1 = (subscript_4 ? v_15 : scalar_tensor_1);
                 _held_0[_ei] = qk_1;
             }
             {
@@ -5015,28 +5016,28 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto tile_index = static_cast<int>(indices_2);
-                auto v_11 = c10::metal::remainder(tile_index, v_10);
-                auto v_13 = (v_12 + v_11);
+                auto v_12 = c10::metal::remainder(tile_index, v_11);
+                auto v_14 = (v_13 + v_12);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto v_13_copy = v_13;
-                auto v_13_copy_0 = v_13_copy;
-                auto v_14 = ((*_it) * qk_scale);
+                auto v_14_copy = v_14;
+                auto v_14_copy_0 = v_14_copy;
+                auto v_15 = ((*_it) * qk_scale);
                 auto tile_index_1 = static_cast<int>(indices_4);
                 auto tile_index_2 = static_cast<int>(indices_4);
-                auto v_18 = (v_17 - tile_index_2);
-                auto v_20 = c10::metal::floor_divide(v_18, v_19);
-                auto v_22 = (v_20 * v_21);
-                auto v_23 = (tile_index_1 + v_22);
-                auto subscript = v_23;
-                auto subscript_1 = v_13_copy_0;
-                auto v_24 = (subscript <= subscript_1);
-                auto subscript_2 = v_23;
-                auto subscript_3 = v_13_copy_0;
-                auto v_26 = (subscript_3 - v_25);
-                auto v_27 = (subscript_2 > v_26);
-                auto v_28 = (v_24 & v_27);
-                auto subscript_4 = v_28;
-                auto qk_1 = (subscript_4 ? v_14 : scalar_tensor_1);
+                auto v_19 = (v_18 - tile_index_2);
+                auto v_21 = c10::metal::floor_divide(v_19, v_20);
+                auto v_23 = (v_21 * v_22);
+                auto v_24 = (tile_index_1 + v_23);
+                auto subscript = v_24;
+                auto subscript_1 = v_14_copy_0;
+                auto v_25 = (subscript <= subscript_1);
+                auto subscript_2 = v_24;
+                auto subscript_3 = v_14_copy_0;
+                auto v_27 = (subscript_3 - v_26);
+                auto v_28 = (subscript_2 > v_27);
+                auto v_29 = (v_25 & v_28);
+                auto subscript_4 = v_29;
+                auto qk_1 = (subscript_4 ? v_15 : scalar_tensor_1);
                 _held_0[_ei] = qk_1;
             }
             {
@@ -5050,28 +5051,28 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto tile_index = static_cast<int>(indices_2);
-                auto v_11 = c10::metal::remainder(tile_index, v_10);
-                auto v_13 = (v_12 + v_11);
+                auto v_12 = c10::metal::remainder(tile_index, v_11);
+                auto v_14 = (v_13 + v_12);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto v_13_copy = v_13;
-                auto v_13_copy_0 = v_13_copy;
-                auto v_14 = ((*_it) * qk_scale);
+                auto v_14_copy = v_14;
+                auto v_14_copy_0 = v_14_copy;
+                auto v_15 = ((*_it) * qk_scale);
                 auto tile_index_1 = static_cast<int>(indices_4);
                 auto tile_index_2 = static_cast<int>(indices_4);
-                auto v_18 = (v_17 - tile_index_2);
-                auto v_20 = c10::metal::floor_divide(v_18, v_19);
-                auto v_22 = (v_20 * v_21);
-                auto v_23 = (tile_index_1 + v_22);
-                auto subscript = v_23;
-                auto subscript_1 = v_13_copy_0;
-                auto v_24 = (subscript <= subscript_1);
-                auto subscript_2 = v_23;
-                auto subscript_3 = v_13_copy_0;
-                auto v_26 = (subscript_3 - v_25);
-                auto v_27 = (subscript_2 > v_26);
-                auto v_28 = (v_24 & v_27);
-                auto subscript_4 = v_28;
-                auto qk_1 = (subscript_4 ? v_14 : scalar_tensor_1);
+                auto v_19 = (v_18 - tile_index_2);
+                auto v_21 = c10::metal::floor_divide(v_19, v_20);
+                auto v_23 = (v_21 * v_22);
+                auto v_24 = (tile_index_1 + v_23);
+                auto subscript = v_24;
+                auto subscript_1 = v_14_copy_0;
+                auto v_25 = (subscript <= subscript_1);
+                auto subscript_2 = v_24;
+                auto subscript_3 = v_14_copy_0;
+                auto v_27 = (subscript_3 - v_26);
+                auto v_28 = (subscript_2 > v_27);
+                auto v_29 = (v_25 & v_28);
+                auto subscript_4 = v_29;
+                auto qk_1 = (subscript_4 ? v_15 : scalar_tensor_1);
                 _held_0[_ei] = qk_1;
             }
             }
@@ -5088,7 +5089,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_2 = (mask_4 ? _held_0[_ei] : static_cast<float>((-INFINITY)));
                     _lv0 = ((mask_4) ? _mask_to_2 : _lv0);
                 }
@@ -5103,7 +5104,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_2 = (mask_4 ? _held_0[_ei] : static_cast<float>((-INFINITY)));
                     _lv1 = ((mask_4) ? _mask_to_2 : _lv1);
                 }
@@ -5118,7 +5119,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_2 = (mask_4 ? _held_0[_ei] : static_cast<float>((-INFINITY)));
                     _lv2 = ((mask_4) ? _mask_to_2 : _lv2);
                 }
@@ -5133,7 +5134,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_2 = (mask_4 ? _held_0[_ei] : static_cast<float>((-INFINITY)));
                     _lv3 = ((mask_4) ? _mask_to_2 : _lv3);
                 }
@@ -5161,7 +5162,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_2 = (mask_4 ? _held_0[_ei] : static_cast<float>((-INFINITY)));
                     _lv0 = ((mask_4) ? _mask_to_2 : _lv0);
                 }
@@ -5176,7 +5177,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_2 = (mask_4 ? _held_0[_ei] : static_cast<float>((-INFINITY)));
                     _lv1 = ((mask_4) ? _mask_to_2 : _lv1);
                 }
@@ -5191,7 +5192,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_2 = (mask_4 ? _held_0[_ei] : static_cast<float>((-INFINITY)));
                     _lv2 = ((mask_4) ? _mask_to_2 : _lv2);
                 }
@@ -5206,7 +5207,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_2 = (mask_4 ? _held_0[_ei] : static_cast<float>((-INFINITY)));
                     _lv3 = ((mask_4) ? _mask_to_2 : _lv3);
                 }
@@ -5253,32 +5254,32 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 }
                 _mpp_lxp0 ^= 1;
             }
-            float v_29[2];
+            float v_30[2];
             {
                 constexpr short _ri = 0;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
-                v_29[_ri] = c10::metal::max(static_cast<decltype((_line_0_copy_0[_ri] + _line_2[_ri]))>(_line_0_copy_0[_ri]), static_cast<decltype((_line_0_copy_0[_ri] + _line_2[_ri]))>(_line_2[_ri]));
+                v_30[_ri] = c10::metal::max(static_cast<decltype((_line_0_copy_0[_ri] + _line_2[_ri]))>(_line_0_copy_0[_ri]), static_cast<decltype((_line_0_copy_0[_ri] + _line_2[_ri]))>(_line_2[_ri]));
             }
             {
                 constexpr short _ri = 1;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
-                v_29[_ri] = c10::metal::max(static_cast<decltype((_line_0_copy_0[_ri] + _line_2[_ri]))>(_line_0_copy_0[_ri]), static_cast<decltype((_line_0_copy_0[_ri] + _line_2[_ri]))>(_line_2[_ri]));
+                v_30[_ri] = c10::metal::max(static_cast<decltype((_line_0_copy_0[_ri] + _line_2[_ri]))>(_line_0_copy_0[_ri]), static_cast<decltype((_line_0_copy_0[_ri] + _line_2[_ri]))>(_line_2[_ri]));
             }
-            auto v_30 = (-HUGE_VALF);
-            bool v_31[2];
+            auto v_31 = (-HUGE_VALF);
+            bool v_32[2];
             {
                 constexpr short _ri = 0;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
-                v_31[_ri] = (v_29[_ri] == v_30);
+                v_32[_ri] = (v_30[_ri] == v_31);
             }
             {
                 constexpr short _ri = 1;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
-                v_31[_ri] = (v_29[_ri] == v_30);
+                v_32[_ri] = (v_30[_ri] == v_31);
             }
             auto scalar_tensor_2 = float(0.0);
             float m_sub[2];
@@ -5286,13 +5287,13 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 constexpr short _ri = 0;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
-                m_sub[_ri] = (v_31[_ri] ? scalar_tensor_2 : v_29[_ri]);
+                m_sub[_ri] = (v_32[_ri] ? scalar_tensor_2 : v_30[_ri]);
             }
             {
                 constexpr short _ri = 1;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
-                m_sub[_ri] = (v_31[_ri] ? scalar_tensor_2 : v_29[_ri]);
+                m_sub[_ri] = (v_32[_ri] ? scalar_tensor_2 : v_30[_ri]);
             }
             float subscript_5[2];
             {
@@ -5318,9 +5319,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3((_e_n / 8), _e_m, 0);
                 auto lane_4 = (_e_n % 8);
-                auto v_32 = (_held_0[_ei] - subscript_5[_ls]);
-                auto v_33 = metal::precise::exp2(v_32);
-                _held_1[_ei] = v_33;
+                auto v_33 = (_held_0[_ei] - subscript_5[_ls]);
+                auto v_34 = metal::precise::exp2(v_33);
+                _held_1[_ei] = v_34;
             }
             {
                 constexpr ushort _ei = 1;
@@ -5331,9 +5332,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3((_e_n / 8), _e_m, 0);
                 auto lane_4 = (_e_n % 8);
-                auto v_32 = (_held_0[_ei] - subscript_5[_ls]);
-                auto v_33 = metal::precise::exp2(v_32);
-                _held_1[_ei] = v_33;
+                auto v_33 = (_held_0[_ei] - subscript_5[_ls]);
+                auto v_34 = metal::precise::exp2(v_33);
+                _held_1[_ei] = v_34;
             }
             {
                 constexpr ushort _ei = 2;
@@ -5344,9 +5345,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3((_e_n / 8), _e_m, 0);
                 auto lane_4 = (_e_n % 8);
-                auto v_32 = (_held_0[_ei] - subscript_5[_ls]);
-                auto v_33 = metal::precise::exp2(v_32);
-                _held_1[_ei] = v_33;
+                auto v_33 = (_held_0[_ei] - subscript_5[_ls]);
+                auto v_34 = metal::precise::exp2(v_33);
+                _held_1[_ei] = v_34;
             }
             {
                 constexpr ushort _ei = 3;
@@ -5357,9 +5358,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3((_e_n / 8), _e_m, 0);
                 auto lane_4 = (_e_n % 8);
-                auto v_32 = (_held_0[_ei] - subscript_5[_ls]);
-                auto v_33 = metal::precise::exp2(v_32);
-                _held_1[_ei] = v_33;
+                auto v_33 = (_held_0[_ei] - subscript_5[_ls]);
+                auto v_34 = metal::precise::exp2(v_33);
+                _held_1[_ei] = v_34;
             }
             {
                 constexpr ushort _ei = 4;
@@ -5370,9 +5371,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3((_e_n / 8), _e_m, 0);
                 auto lane_4 = (_e_n % 8);
-                auto v_32 = (_held_0[_ei] - subscript_5[_ls]);
-                auto v_33 = metal::precise::exp2(v_32);
-                _held_1[_ei] = v_33;
+                auto v_33 = (_held_0[_ei] - subscript_5[_ls]);
+                auto v_34 = metal::precise::exp2(v_33);
+                _held_1[_ei] = v_34;
             }
             {
                 constexpr ushort _ei = 5;
@@ -5383,9 +5384,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3((_e_n / 8), _e_m, 0);
                 auto lane_4 = (_e_n % 8);
-                auto v_32 = (_held_0[_ei] - subscript_5[_ls]);
-                auto v_33 = metal::precise::exp2(v_32);
-                _held_1[_ei] = v_33;
+                auto v_33 = (_held_0[_ei] - subscript_5[_ls]);
+                auto v_34 = metal::precise::exp2(v_33);
+                _held_1[_ei] = v_34;
             }
             {
                 constexpr ushort _ei = 6;
@@ -5396,9 +5397,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3((_e_n / 8), _e_m, 0);
                 auto lane_4 = (_e_n % 8);
-                auto v_32 = (_held_0[_ei] - subscript_5[_ls]);
-                auto v_33 = metal::precise::exp2(v_32);
-                _held_1[_ei] = v_33;
+                auto v_33 = (_held_0[_ei] - subscript_5[_ls]);
+                auto v_34 = metal::precise::exp2(v_33);
+                _held_1[_ei] = v_34;
             }
             {
                 constexpr ushort _ei = 7;
@@ -5409,49 +5410,49 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3((_e_n / 8), _e_m, 0);
                 auto lane_4 = (_e_n % 8);
-                auto v_32 = (_held_0[_ei] - subscript_5[_ls]);
-                auto v_33 = metal::precise::exp2(v_32);
-                _held_1[_ei] = v_33;
+                auto v_33 = (_held_0[_ei] - subscript_5[_ls]);
+                auto v_34 = metal::precise::exp2(v_33);
+                _held_1[_ei] = v_34;
             }
-            }
-            float v_34[2];
-            {
-                constexpr short _ri = 0;
-                int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
-                auto tid = uint3(0, _e_m, 0);
-                v_34[_ri] = (_line_0_copy_0[_ri] - m_sub[_ri]);
-            }
-            {
-                constexpr short _ri = 1;
-                int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
-                auto tid = uint3(0, _e_m, 0);
-                v_34[_ri] = (_line_0_copy_0[_ri] - m_sub[_ri]);
             }
             float v_35[2];
             {
                 constexpr short _ri = 0;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
-                v_35[_ri] = metal::precise::exp2(v_34[_ri]);
+                v_35[_ri] = (_line_0_copy_0[_ri] - m_sub[_ri]);
             }
             {
                 constexpr short _ri = 1;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
-                v_35[_ri] = metal::precise::exp2(v_34[_ri]);
+                v_35[_ri] = (_line_0_copy_0[_ri] - m_sub[_ri]);
             }
             float v_36[2];
             {
                 constexpr short _ri = 0;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
-                v_36[_ri] = (_line_1_copy_0[_ri] * v_35[_ri]);
+                v_36[_ri] = metal::precise::exp2(v_35[_ri]);
             }
             {
                 constexpr short _ri = 1;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
-                v_36[_ri] = (_line_1_copy_0[_ri] * v_35[_ri]);
+                v_36[_ri] = metal::precise::exp2(v_35[_ri]);
+            }
+            float v_37[2];
+            {
+                constexpr short _ri = 0;
+                int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
+                auto tid = uint3(0, _e_m, 0);
+                v_37[_ri] = (_line_1_copy_0[_ri] * v_36[_ri]);
+            }
+            {
+                constexpr short _ri = 1;
+                int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
+                auto tid = uint3(0, _e_m, 0);
+                v_37[_ri] = (_line_1_copy_0[_ri] * v_36[_ri]);
             }
             {
             {
@@ -5465,9 +5466,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
-                auto v_39 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
-                auto _mask_to_4 = (mask_4 ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
+                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
+                auto v_40 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
+                auto _mask_to_4 = (mask_4 ? v_40 : static_cast<bfloat>(static_cast<float>(0)));
                 if (true) { _mpp_tile_1[(((indices_2 - offset_2) * 128) + (indices_4 - offset_4))] = static_cast<bfloat>(static_cast<float>(_mask_to_4)); }
             }
             {
@@ -5481,9 +5482,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
-                auto v_39 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
-                auto _mask_to_4 = (mask_4 ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
+                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
+                auto v_40 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
+                auto _mask_to_4 = (mask_4 ? v_40 : static_cast<bfloat>(static_cast<float>(0)));
                 if (true) { _mpp_tile_1[(((indices_2 - offset_2) * 128) + (indices_4 - offset_4))] = static_cast<bfloat>(static_cast<float>(_mask_to_4)); }
             }
             {
@@ -5497,9 +5498,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
-                auto v_39 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
-                auto _mask_to_4 = (mask_4 ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
+                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
+                auto v_40 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
+                auto _mask_to_4 = (mask_4 ? v_40 : static_cast<bfloat>(static_cast<float>(0)));
                 if (true) { _mpp_tile_1[(((indices_2 - offset_2) * 128) + (indices_4 - offset_4))] = static_cast<bfloat>(static_cast<float>(_mask_to_4)); }
             }
             {
@@ -5513,9 +5514,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
-                auto v_39 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
-                auto _mask_to_4 = (mask_4 ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
+                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
+                auto v_40 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
+                auto _mask_to_4 = (mask_4 ? v_40 : static_cast<bfloat>(static_cast<float>(0)));
                 if (true) { _mpp_tile_1[(((indices_2 - offset_2) * 128) + (indices_4 - offset_4))] = static_cast<bfloat>(static_cast<float>(_mask_to_4)); }
             }
             {
@@ -5529,9 +5530,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
-                auto v_39 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
-                auto _mask_to_4 = (mask_4 ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
+                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
+                auto v_40 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
+                auto _mask_to_4 = (mask_4 ? v_40 : static_cast<bfloat>(static_cast<float>(0)));
                 if (true) { _mpp_tile_1[(((indices_2 - offset_2) * 128) + (indices_4 - offset_4))] = static_cast<bfloat>(static_cast<float>(_mask_to_4)); }
             }
             {
@@ -5545,9 +5546,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
-                auto v_39 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
-                auto _mask_to_4 = (mask_4 ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
+                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
+                auto v_40 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
+                auto _mask_to_4 = (mask_4 ? v_40 : static_cast<bfloat>(static_cast<float>(0)));
                 if (true) { _mpp_tile_1[(((indices_2 - offset_2) * 128) + (indices_4 - offset_4))] = static_cast<bfloat>(static_cast<float>(_mask_to_4)); }
             }
             {
@@ -5561,9 +5562,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
-                auto v_39 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
-                auto _mask_to_4 = (mask_4 ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
+                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
+                auto v_40 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
+                auto _mask_to_4 = (mask_4 ? v_40 : static_cast<bfloat>(static_cast<float>(0)));
                 if (true) { _mpp_tile_1[(((indices_2 - offset_2) * 128) + (indices_4 - offset_4))] = static_cast<bfloat>(static_cast<float>(_mask_to_4)); }
             }
             {
@@ -5577,9 +5578,9 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 auto lane_4 = (_e_n % 8);
                 auto indices_2 = (offset_2 + tid[1]);
                 auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
-                auto v_39 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
-                auto _mask_to_4 = (mask_4 ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
+                auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
+                auto v_40 = static_cast<bfloat>(static_cast<float>(_held_1[_ei]));
+                auto _mask_to_4 = (mask_4 ? v_40 : static_cast<bfloat>(static_cast<float>(0)));
                 if (true) { _mpp_tile_1[(((indices_2 - offset_2) * 128) + (indices_4 - offset_4))] = static_cast<bfloat>(static_cast<float>(_mask_to_4)); }
             }
             }
@@ -5596,7 +5597,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_3 = (mask_4 ? _held_1[_ei] : static_cast<float>(0));
                     _lv0 = ((mask_4) ? _mask_to_3 : _lv0);
                 }
@@ -5611,7 +5612,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_3 = (mask_4 ? _held_1[_ei] : static_cast<float>(0));
                     _lv1 = ((mask_4) ? _mask_to_3 : _lv1);
                 }
@@ -5626,7 +5627,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_3 = (mask_4 ? _held_1[_ei] : static_cast<float>(0));
                     _lv2 = ((mask_4) ? _mask_to_3 : _lv2);
                 }
@@ -5641,7 +5642,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_3 = (mask_4 ? _held_1[_ei] : static_cast<float>(0));
                     _lv3 = ((mask_4) ? _mask_to_3 : _lv3);
                 }
@@ -5665,7 +5666,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_3 = (mask_4 ? _held_1[_ei] : static_cast<float>(0));
                     _lv0 = ((mask_4) ? _mask_to_3 : _lv0);
                 }
@@ -5680,7 +5681,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_3 = (mask_4 ? _held_1[_ei] : static_cast<float>(0));
                     _lv1 = ((mask_4) ? _mask_to_3 : _lv1);
                 }
@@ -5695,7 +5696,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_3 = (mask_4 ? _held_1[_ei] : static_cast<float>(0));
                     _lv2 = ((mask_4) ? _mask_to_3 : _lv2);
                 }
@@ -5710,7 +5711,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                     auto tid = uint3((_e_n / 8), _e_m, 0);
                     auto lane_4 = (_e_n % 8);
                     auto indices_4 = ((offset_4 + (tid[0] * 8)) + lane_4);
-                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_9)));
+                    auto mask_4 = ((tid[0] < 16) && ((indices_4 >= offset_4) & (indices_4 < v_10)));
                     auto _mask_to_3 = (mask_4 ? _held_1[_ei] : static_cast<float>(0));
                     _lv3 = ((mask_4) ? _mask_to_3 : _lv3);
                 }
@@ -5757,26 +5758,26 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 constexpr short _ri = 0;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
-                _line_1[_ri] = (v_36[_ri] + _line_3[_ri]);
+                _line_1[_ri] = (v_37[_ri] + _line_3[_ri]);
             }
             {
                 constexpr short _ri = 1;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
-                _line_1[_ri] = (v_36[_ri] + _line_3[_ri]);
+                _line_1[_ri] = (v_37[_ri] + _line_3[_ri]);
             }
             float subscript_6[2];
             {
                 constexpr short _ri = 0;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
-                subscript_6[_ri] = v_35[_ri];
+                subscript_6[_ri] = v_36[_ri];
             }
             {
                 constexpr short _ri = 1;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
-                subscript_6[_ri] = v_35[_ri];
+                subscript_6[_ri] = v_36[_ri];
             }
             {
             {
@@ -5788,8 +5789,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
                 auto slice_lane_3 = (_e_n / 1);
-                auto v_38 = ((*_it) * subscript_6[_ls]);
-                *_it = v_38;
+                auto v_39 = ((*_it) * subscript_6[_ls]);
+                *_it = v_39;
             }
             {
                 constexpr ushort _ei = 1;
@@ -5800,8 +5801,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
                 auto slice_lane_3 = (_e_n / 1);
-                auto v_38 = ((*_it) * subscript_6[_ls]);
-                *_it = v_38;
+                auto v_39 = ((*_it) * subscript_6[_ls]);
+                *_it = v_39;
             }
             {
                 constexpr ushort _ei = 2;
@@ -5812,8 +5813,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
                 auto slice_lane_3 = (_e_n / 1);
-                auto v_38 = ((*_it) * subscript_6[_ls]);
-                *_it = v_38;
+                auto v_39 = ((*_it) * subscript_6[_ls]);
+                *_it = v_39;
             }
             {
                 constexpr ushort _ei = 3;
@@ -5824,8 +5825,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
                 auto slice_lane_3 = (_e_n / 1);
-                auto v_38 = ((*_it) * subscript_6[_ls]);
-                *_it = v_38;
+                auto v_39 = ((*_it) * subscript_6[_ls]);
+                *_it = v_39;
             }
             {
                 constexpr ushort _ei = 4;
@@ -5836,8 +5837,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
                 auto slice_lane_3 = (_e_n / 1);
-                auto v_38 = ((*_it) * subscript_6[_ls]);
-                *_it = v_38;
+                auto v_39 = ((*_it) * subscript_6[_ls]);
+                *_it = v_39;
             }
             {
                 constexpr ushort _ei = 5;
@@ -5848,8 +5849,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
                 auto slice_lane_3 = (_e_n / 1);
-                auto v_38 = ((*_it) * subscript_6[_ls]);
-                *_it = v_38;
+                auto v_39 = ((*_it) * subscript_6[_ls]);
+                *_it = v_39;
             }
             {
                 constexpr ushort _ei = 6;
@@ -5860,8 +5861,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
                 auto slice_lane_3 = (_e_n / 1);
-                auto v_38 = ((*_it) * subscript_6[_ls]);
-                *_it = v_38;
+                auto v_39 = ((*_it) * subscript_6[_ls]);
+                *_it = v_39;
             }
             {
                 constexpr ushort _ei = 7;
@@ -5872,18 +5873,18 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
                 auto slice_lane_3 = (_e_n / 1);
-                auto v_38 = ((*_it) * subscript_6[_ls]);
-                *_it = v_38;
+                auto v_39 = ((*_it) * subscript_6[_ls]);
+                *_it = v_39;
             }
             }
             thread auto& _mpp_u_0 = acc_copy;
             {
                 long _mpp_b_o0 = (long)(offset_4);
-                long _mpp_b_e0 = metal::min((long)(end_0), (long)(v_size_1));
+                long _mpp_b_e0 = metal::min((long)(end_0), (long)(2559));
                 long _mpp_b_x0 = (long)(offset_1);
-                if (_mpp_b_o0 < _mpp_b_e0 && 0 <= _mpp_b_x0 && _mpp_b_x0 < (long)(v_size_0)) {
+                if (_mpp_b_o0 < _mpp_b_e0 && 0 <= _mpp_b_x0 && _mpp_b_x0 < (long)(2)) {
                     auto _mpp_a = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(_mpp_tile_1, dextents<int32_t, 2>((int)metal::min((long)((end_0 - offset_4)), (long)128), 16), metal::array<int32_t, 2>({1, 128}));
-                    auto _mpp_b = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v + (_mpp_b_o0 * 128 + (long)(0) * 1 + _mpp_b_x0 * v_stride_0), dextents<int32_t, 2>((int)metal::min((long)(128) - (long)(0), (long)128), (int)metal::min(_mpp_b_e0 - _mpp_b_o0, (long)128)), metal::array<int32_t, 2>({1, 128}));
+                    auto _mpp_b = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v + (_mpp_b_o0 * 128 + (long)(0) * 1 + _mpp_b_x0 * 327552), dextents<int32_t, 2>((int)metal::min((long)(128) - (long)(0), (long)128), (int)metal::min(_mpp_b_e0 - _mpp_b_o0, (long)128)), metal::array<int32_t, 2>({1, 128}));
                     _mpp_op_1.run(_mpp_a, _mpp_b, _mpp_u_0);
                 }
             }
@@ -5892,17 +5893,17 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
                 constexpr short _ri = 0;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
                 auto tid = uint3(0, _e_m, 0);
-                _line_0[_ri] = v_29[_ri];
+                _line_0[_ri] = v_30[_ri];
             }
             {
                 constexpr short _ri = 1;
                 int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
                 auto tid = uint3(0, _e_m, 0);
-                _line_0[_ri] = v_29[_ri];
+                _line_0[_ri] = v_30[_ri];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto v_40 = 0;
+        auto v_41 = 0;
         float _mpp_snap_1[2];
         {
             constexpr short _ri = 0;
@@ -5916,18 +5917,18 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto tid = uint3(0, _e_m, 0);
             _mpp_snap_1[_ri] = _line_1[_ri];
         }
-        bool v_41[2];
+        bool v_42[2];
         {
             constexpr short _ri = 0;
             int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
             auto tid = uint3(0, _e_m, 0);
-            v_41[_ri] = (_mpp_snap_1[_ri] > v_40);
+            v_42[_ri] = (_mpp_snap_1[_ri] > v_41);
         }
         {
             constexpr short _ri = 1;
             int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
             auto tid = uint3(0, _e_m, 0);
-            v_41[_ri] = (_mpp_snap_1[_ri] > v_40);
+            v_42[_ri] = (_mpp_snap_1[_ri] > v_41);
         }
         auto scalar_tensor_3 = float(1.0);
         float _mpp_snap_2[2];
@@ -5948,13 +5949,13 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             constexpr short _ri = 0;
             int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
             auto tid = uint3(0, _e_m, 0);
-            where_1[_ri] = (v_41[_ri] ? _mpp_snap_2[_ri] : scalar_tensor_3);
+            where_1[_ri] = (v_42[_ri] ? _mpp_snap_2[_ri] : scalar_tensor_3);
         }
         {
             constexpr short _ri = 1;
             int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
             auto tid = uint3(0, _e_m, 0);
-            where_1[_ri] = (v_41[_ri] ? _mpp_snap_2[_ri] : scalar_tensor_3);
+            where_1[_ri] = (v_42[_ri] ? _mpp_snap_2[_ri] : scalar_tensor_3);
         }
         float subscript_7[2];
         {
@@ -5981,8 +5982,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto slice_lane_3 = (_e_n / 1);
             auto indices_2 = (offset_2 + tid[1]);
             auto indices_3 = slice_lane_3;
-            auto v_42 = ((*_it) / subscript_7[_ls]);
-            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_42;
+            auto v_43 = ((*_it) / subscript_7[_ls]);
+            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_43;
         }
         {
             constexpr ushort _ei = 1;
@@ -5995,8 +5996,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto slice_lane_3 = (_e_n / 1);
             auto indices_2 = (offset_2 + tid[1]);
             auto indices_3 = slice_lane_3;
-            auto v_42 = ((*_it) / subscript_7[_ls]);
-            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_42;
+            auto v_43 = ((*_it) / subscript_7[_ls]);
+            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_43;
         }
         {
             constexpr ushort _ei = 2;
@@ -6009,8 +6010,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto slice_lane_3 = (_e_n / 1);
             auto indices_2 = (offset_2 + tid[1]);
             auto indices_3 = slice_lane_3;
-            auto v_42 = ((*_it) / subscript_7[_ls]);
-            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_42;
+            auto v_43 = ((*_it) / subscript_7[_ls]);
+            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_43;
         }
         {
             constexpr ushort _ei = 3;
@@ -6023,8 +6024,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto slice_lane_3 = (_e_n / 1);
             auto indices_2 = (offset_2 + tid[1]);
             auto indices_3 = slice_lane_3;
-            auto v_42 = ((*_it) / subscript_7[_ls]);
-            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_42;
+            auto v_43 = ((*_it) / subscript_7[_ls]);
+            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_43;
         }
         {
             constexpr ushort _ei = 4;
@@ -6037,8 +6038,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto slice_lane_3 = (_e_n / 1);
             auto indices_2 = (offset_2 + tid[1]);
             auto indices_3 = slice_lane_3;
-            auto v_42 = ((*_it) / subscript_7[_ls]);
-            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_42;
+            auto v_43 = ((*_it) / subscript_7[_ls]);
+            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_43;
         }
         {
             constexpr ushort _ei = 5;
@@ -6051,8 +6052,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto slice_lane_3 = (_e_n / 1);
             auto indices_2 = (offset_2 + tid[1]);
             auto indices_3 = slice_lane_3;
-            auto v_42 = ((*_it) / subscript_7[_ls]);
-            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_42;
+            auto v_43 = ((*_it) / subscript_7[_ls]);
+            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_43;
         }
         {
             constexpr ushort _ei = 6;
@@ -6065,8 +6066,8 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto slice_lane_3 = (_e_n / 1);
             auto indices_2 = (offset_2 + tid[1]);
             auto indices_3 = slice_lane_3;
-            auto v_42 = ((*_it) / subscript_7[_ls]);
-            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_42;
+            auto v_43 = ((*_it) / subscript_7[_ls]);
+            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_43;
         }
         {
             constexpr ushort _ei = 7;
@@ -6079,36 +6080,36 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto slice_lane_3 = (_e_n / 1);
             auto indices_2 = (offset_2 + tid[1]);
             auto indices_3 = slice_lane_3;
-            auto v_42 = ((*_it) / subscript_7[_ls]);
-            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_42;
+            auto v_43 = ((*_it) / subscript_7[_ls]);
+            o[((((offset_0 * 4096) + (indices_1 * 2048)) + (indices_2 * 128)) + (0 + indices_3))] = v_43;
         }
         }
-        auto v_44 = 1.4426950408889634;
-        float v_45[2];
-        {
-            constexpr short _ri = 0;
-            int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
-            auto tid = uint3(0, _e_m, 0);
-            v_45[_ri] = (metal::precise::log(_line_1[_ri]) * v_44);
-        }
-        {
-            constexpr short _ri = 1;
-            int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
-            auto tid = uint3(0, _e_m, 0);
-            v_45[_ri] = (metal::precise::log(_line_1[_ri]) * v_44);
-        }
+        auto v_45 = 1.4426950408889634;
         float v_46[2];
         {
             constexpr short _ri = 0;
             int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
             auto tid = uint3(0, _e_m, 0);
-            v_46[_ri] = (_line_0[_ri] + v_45[_ri]);
+            v_46[_ri] = (metal::precise::log(_line_1[_ri]) * v_45);
         }
         {
             constexpr short _ri = 1;
             int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
             auto tid = uint3(0, _e_m, 0);
-            v_46[_ri] = (_line_0[_ri] + v_45[_ri]);
+            v_46[_ri] = (metal::precise::log(_line_1[_ri]) * v_45);
+        }
+        float v_47[2];
+        {
+            constexpr short _ri = 0;
+            int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4;
+            auto tid = uint3(0, _e_m, 0);
+            v_47[_ri] = (_line_0[_ri] + v_46[_ri]);
+        }
+        {
+            constexpr short _ri = 1;
+            int _e_m = ((_mpp_lane >> 1) & 1) + ((_mpp_lane >> 2) & 1) * 2 + ((_mpp_lane >> 4) & 1) * 4 + 8;
+            auto tid = uint3(0, _e_m, 0);
+            v_47[_ri] = (_line_0[_ri] + v_46[_ri]);
         }
         {
             constexpr short _ri = 0;
@@ -6116,7 +6117,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto tid = uint3(0, _e_m, 0);
             auto indices_2 = (offset_2 + tid[1]);
             if ((_mpp_lane & 9) == 0 && _mpp_line_table0[_frag_sg] == 0) {
-                lse[(((offset_0 * 32) + (indices_1 * 16)) + indices_2)] = v_46[_ri];
+                lse[(((offset_0 * 32) + (indices_1 * 16)) + indices_2)] = v_47[_ri];
             }
         }
         {
@@ -6125,7 +6126,7 @@ inline void _helion_gqa_ring_window_attention_partial_body(_helion_T0 pos, _heli
             auto tid = uint3(0, _e_m, 0);
             auto indices_2 = (offset_2 + tid[1]);
             if ((_mpp_lane & 9) == 0 && _mpp_line_table0[_frag_sg] == 0) {
-                lse[(((offset_0 * 32) + (indices_1 * 16)) + indices_2)] = v_46[_ri];
+                lse[(((offset_0 * 32) + (indices_1 * 16)) + indices_2)] = v_47[_ri];
             }
         }
     }
@@ -14907,16 +14908,16 @@ const bool kRegistered = ::executorch::backends::mlx::register_cache_kernels({
            exact_grid({2048, 1, 1}), {128, 1, 1}},
        },
        /*result_launch=*/1, /*result_index=*/0},
-      // gqa_ring_window_attention_partial(bfloat16[2, 16, 128], bfloat16[2, slots, 128], bfloat16[2, slots, 128], int64[1], 0.08838834764831843, 16, 2048) + gqa_attention_combine(float32[16, 2, 16, 128], float32[16, 2, 16], bfloat16[2, 16, 128]); start in [2047, 262142], slots in [2048, 2624]
-      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2048, /*slots_hi=*/2624, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/2047, /*start_hi=*/262142,
+      // gqa_ring_window_attention_partial(bfloat16[2, 16, 128], bfloat16[2, 2559, 128], bfloat16[2, 2559, 128], int64[1], 0.08838834764831843, 16, 2048) + gqa_attention_combine(float32[16, 2, 16, 128], float32[16, 2, 16], bfloat16[2, 16, 128]); start in [2047, 262142]
+      {/*heads=*/32, /*rows_lo=*/1, /*rows_hi=*/1, /*head_dim=*/128, /*q_dtype=*/15, /*scale=*/0.0883883461356163f, /*groups=*/2, /*slots_lo=*/2559, /*slots_hi=*/2559, /*kv_dtype=*/15, /*window=*/2048, /*start_lo=*/2047, /*start_hi=*/262142,
        {
-          {"_helion_gqa_ring_window_attention_partial_a4c6386981ec4f28", kText24,
+          {"_helion_gqa_ring_window_attention_partial_d078e7372e19aa15", kText24,
            {kText1, kText2, kText3, kText4, kText5, kText6, kText7, kText8, kText9, kText10, kText11, kText12, kText13, kText14, kText15, kText25},
            {"pos", "q", "k", "v"}, {"o", "lse"},
            {{CacheKernelSource::Positions, exact_shape({1}), 0, 0},
             {CacheKernelSource::Q, exact_shape({2, 16, 128}), 0, 0},
-            {CacheKernelSource::K, [](int64_t, int64_t slots) -> std::vector<int32_t> { return {2, static_cast<int32_t>(slots), 128}; }, 0, 0},
-            {CacheKernelSource::V, [](int64_t, int64_t slots) -> std::vector<int32_t> { return {2, static_cast<int32_t>(slots), 128}; }, 0, 0}},
+            {CacheKernelSource::K, exact_shape({2, 2559, 128}), 0, 0},
+            {CacheKernelSource::V, exact_shape({2, 2559, 128}), 0, 0}},
            {exact_shape({16, 2, 16, 128}), exact_shape({16, 2, 16})},
            {6, 6},
            exact_grid({640, 16, 1}), {16, 16, 1}},

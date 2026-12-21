@@ -234,14 +234,18 @@ class TestTargets(unittest.TestCase):
                     (64, 724),
                 ):
                     self.assertEqual(matches(mod, rows, slots, start), 1)
-                self.assertEqual(matches(mod, 1, slots, 2896), 1)
             # Undersized rings (< window + rows - 1) must miss.
             self.assertEqual(matches(mod, 8, 2048, 2048), 0)
             self.assertEqual(matches(mod, 16, 2060, 2048), 0)
-        # M5 solo R=1 stays unchained below 2896 (avoids 2K regression).
+        # M5 R=1 uses cache_ring_attention_partial (dynamic slots, start >= 2896).
+        for slots in (2559, 2567, 2575):
+            self.assertEqual(matches(m5_max_offgraph_bf16, 1, slots, 2896), 1)
         self.assertEqual(matches(m5_max_offgraph_bf16, 1, 2559, 2048), 0)
         self.assertEqual(matches(m5_max_offgraph_bf16, 1, 2559, 2895), 0)
-        # M4 GQA R=1 ring caps slots to prevent scanning oversized rings.
+        # M4 1-row gqa_ring_window_attention_partial keeps its 2559-slot solo
+        # restriction (does not dispatch on 2575-slot DFlash rings).
+        self.assertEqual(matches(m4_max_offgraph_bf16, 1, 2559, 2559), 1)
+        self.assertEqual(matches(m4_max_offgraph_bf16, 1, 2575, 2575), 0)
         self.assertEqual(matches(m4_max_offgraph_bf16, 1, 4095, 2896), 0)
         # Multi-row cache_ring_attention_partial handles larger rings (3071).
         self.assertEqual(matches(m5_max_offgraph_bf16, 8, 3071, 2048), 1)
@@ -629,6 +633,62 @@ class TestTargets(unittest.TestCase):
                     )
         if not checked:
             self.skipTest(f"no source was generated with Helion {installed}")
+
+    @unittest.skipUnless(
+        CAPTURE and importlib.util.find_spec("mlx") is not None,
+        "needs Helion, MLX and an MPS device",
+    )
+    def test_expired_ring_slot_nan_ignored(self) -> None:
+        """Dynamic sliding-window ring chains dispatching at slots=2575,
+        start=2575 (after wrap, where physical slot 0..rows-1 hold the current
+        tokens and physical slot ``rows`` is outside the visible window) must
+        never read expired V slots: poisoning that expired slot with NaN must
+        yield finite all-ones output matching ``cache_attention``."""
+        import mlx.core as mx
+        from executorch.backends.mlx.helion.tools import generate_cache_kernels as gen
+
+        installed = gen.helion_commit()
+        checked = 0
+        slots, start = 2575, 2575
+        for module, source, dtype, _ in TARGETS:
+            if gen.Provenance.of(source.read_text()).helion != installed:
+                continue
+            if not runs_here(module):
+                continue
+            target = helion_target(module.TARGET.name)
+            mx_dtype = getattr(mx, str(dtype).removeprefix("torch."))
+            for variant in target.variants_for(CACHE_ATTENTION):
+                c = gen.chain(target, variant)
+                if not c.window or not (c.slots_lo <= slots <= c.slots_hi):
+                    continue
+                if not (c.start_lo <= start <= c.start_hi):
+                    continue
+                checked += 1
+                rows = c.rows_lo
+                expired_slot = (start + rows) % slots
+                q = torch.zeros(1, c.heads, rows, c.head_dim, dtype=dtype)
+                k = torch.zeros(1, c.groups, slots, c.head_dim, dtype=dtype)
+                v = torch.ones(1, c.groups, slots, c.head_dim, dtype=dtype)
+                v[:, :, expired_slot, :] = float("nan")
+                with self.subTest(
+                    module=module.__name__, rows=rows, expired_slot=expired_slot
+                ):
+                    out = run_chain(
+                        c,
+                        *(
+                            mx.array(x.float().numpy()).astype(mx_dtype)
+                            for x in (q, k, v)
+                        ),
+                        start,
+                    )
+                    got = torch.from_numpy(np.array(out.astype(mx.float32)))
+                    expected = cache_attention(
+                        q.float(), k.float(), v.float(), start, c.window, c.scale
+                    )
+                    self.assertTrue(torch.isfinite(got).all())
+                    torch.testing.assert_close(got, expected, atol=1e-2, rtol=1e-2)
+        if not checked:
+            self.skipTest(f"no ring chain captured with Helion {installed} runs here")
 
 
 if __name__ == "__main__":

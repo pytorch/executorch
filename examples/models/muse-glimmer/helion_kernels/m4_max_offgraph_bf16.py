@@ -10,8 +10,7 @@
 Chains for the Muse Glimmer 8da4w build's BF16 cache on Apple M4 / M4 Pro /
 M4 Max: 1-row decode from 2048 live keys using ``m4_max_attention_kernels``
 (over a full layer's buffer of any size in 16, 32 and 128 chunks, and over
-bounded sliding-window rings up to 2624 slots in 16 chunks, covering solo
-2559-slot and DFlash 2567/2575-slot rings), plus multi-row sliding-window
+the 2559-slot solo ring in 16 chunks), plus multi-row sliding-window
 ring chains for DFlash verify and batched decode using
 ``cache_ring_attention_partial`` over rings of any valid size. Shorter calls
 and unchained full-attention multi-row calls run the cache's own attention.
@@ -94,10 +93,12 @@ CHAINS = (
 #: Multi-row sliding-window ring chains (DFlash verify and batched decode),
 #: sharing the shape-generic ring partial and combine of ``m5_max_offgraph_bf16``
 #: captured on an M4 Max.
-#: Upper slot bound for the 1-row ``gqa_ring_window_attention_partial`` ring:
-#: that kernel scans every occupied physical slot, so cap it to validated ring
-#: sizes (covers solo 2559, DFlash1 2567, and DFlash2 2575).
-GQA_RING_MAX_SLOTS = WINDOW + 512 + 64
+#: Solo 1-row ring size for ``gqa_ring_window_attention_partial``: that kernel
+#: reads every occupied slot's V (so an expired slot holding NaN poisons the
+#: product), so keep 1-row dispatch on its original 2559-slot solo ring while
+#: multi-row ``cache_ring_attention_partial`` (which only visits visible window
+#: slots) handles dynamic ring sizes.
+GQA_RING_SLOTS = WINDOW + 512 - 1
 
 RING_VERIFY_CHAINS = (
     (WINDOW, (2, 9), (2040, RING_MAX_START), "D", 12, "c2"),
@@ -108,15 +109,11 @@ RING_VERIFY_CHAINS = (
 
 def gqa_chain(window, rows, start, kernel, partial, chunks, combine) -> Variant:
     """The chain for ``rows`` rows at starts in ``start`` (inclusive): over a
-    full layer's buffer of any size (``window`` 0) or a ring of any valid size,
+    full layer's buffer of any size (``window`` 0) or the 2559-slot solo ring,
     ``kernel`` at config ``partial`` in ``chunks`` chunks, then the combine at
     config ``combine``."""
     bf, f32 = "bfloat16", "float32"
-    slots = (
-        Dim("slots", window + rows - 1, GQA_RING_MAX_SLOTS)
-        if window
-        else Dim("slots", 2, MAX_SLOTS)
-    )
+    slots = GQA_RING_SLOTS if window else Dim("slots", 2, MAX_SLOTS)
     q_view = (GROUPS, HPG * rows, HEAD_DIM)
     kv_view = (GROUPS, slots, HEAD_DIM)
     partials = PinnedLaunch(
