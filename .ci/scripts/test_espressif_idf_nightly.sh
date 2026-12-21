@@ -243,15 +243,6 @@ PY
 # bring one back: ESP-IDF version, comma-separated targets, work dir.
 install_idf() {
     local idf_version=$1 targets_csv=$2 work=$3
-    # ESP-IDF's QEMU needs these libraries, and setup.sh fails its install check
-    # without them.
-    if [[ ",${targets_csv}," == *,esp32,* ]] && ! python -c '
-import ctypes
-ctypes.CDLL("libSDL2-2.0.so.0")
-ctypes.CDLL("libslirp.so.0")' 2> /dev/null; then
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libsdl2-2.0-0 libslirp0
-    fi
     logged "${work}/setup.log" bash examples/espressif/setup.sh --minimal \
         --idf-version="${idf_version}" --targets="${targets_csv}"
     # shellcheck source=/dev/null
@@ -603,29 +594,12 @@ torch() {
 run_firmware() {
     local build=$1 target=$2 log=$3
     shift 3
-    local args=("$@")
-    if [[ "${target}" == esp32 ]]; then
-        # QEMU has no exit-on string, so stop it once the app is done.
-        IDF_TARGET="${target}" setsid "${IDF_PYTHON_ENV_PATH}/bin/python" \
-            "${IDF_PATH}/tools/idf.py" "${args[@]}" qemu < /dev/null > "${log}" 2>&1 &
-        local pid=$!
-        for _ in $(seq 240); do
-            if grep -qF "Program complete." "${log}" || ! kill -0 "${pid}" 2> /dev/null; then
-                break
-            fi
-            sleep 0.5
-        done
-        kill -- "-${pid}" 2> /dev/null || true
-        wait "${pid}" || true
-    else
-        # Without a merged binary there is nothing to run; the caller reports
-        # the missing PASS marker with the log.
-        IDF_TARGET="${target}" "${IDF_PYTHON_ENV_PATH}/bin/python" "${IDF_PATH}/tools/idf.py" \
-            "${args[@]}" merge-bin > "${log}" 2>&1 || return 0
-        timeout 130s esp-emu --chip "${target}" --firmware "${build}/merged-binary.bin" \
-            --elf "${build}/et_component_smoke.elf" --net user --timeout 120s \
-            --exit-on 'Program complete.' >> "${log}" 2>&1 || true
-    fi
+    # The caller reports a missing PASS marker if the merge fails.
+    IDF_TARGET="${target}" "${IDF_PYTHON_ENV_PATH}/bin/python" "${IDF_PATH}/tools/idf.py" \
+        "$@" merge-bin > "${log}" 2>&1 || return 0
+    timeout 130s esp-emu --chip "${target}" --firmware "${build}/merged-binary.bin" \
+        --elf "${build}/et_component_smoke.elf" --net user --timeout 120s \
+        --exit-on 'Program complete.' >> "${log}" 2>&1 || true
 }
 
 case "${mode}" in
