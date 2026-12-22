@@ -40,6 +40,7 @@ from executorch.exir.program._program import (
 )
 from executorch.exir.tracer import _default_decomposition_table
 from executorch.exir.verification.verifier import EXIREdgeDialectVerifier
+
 from executorch.extension.export_util.utils import save_pte_program
 from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
@@ -48,6 +49,7 @@ from torch._export.verifier import SpecViolationError, Verifier
 from torch.export import Dim, export, ExportedProgram
 from torch.export._trace import _export
 from torch.fx.passes.infra.pass_manager import PassManager
+
 from torch.library import impl, Library
 from torch.nn import functional as F
 
@@ -1110,18 +1112,27 @@ class TestProgramManagers(unittest.TestCase):
                 return torch.masked_select(x, mask)
 
         cases = (
-            (torch.tensor([1.0]), torch.tensor([True])),
-            (torch.tensor([1.0, 2.0]), torch.tensor([True, False])),
+            (
+                torch.tensor([1.0]),
+                torch.tensor([True]),
+                torch.tensor([True]),
+            ),
+            (
+                torch.tensor([1.0, 2.0]),
+                torch.tensor([True, False]),
+                torch.tensor([True, True]),
+            ),
         )
-        for x, mask in cases:
-            ep = export(MaskedSelectModel(), (x, mask), strict=True)
+        for x, mask_export, mask_all_true in cases:
+            ep = export(MaskedSelectModel(), (x, mask_export), strict=True)
             edge = to_edge(
                 ep, compile_config=EdgeCompileConfig(_check_ir_validity=True)
             )
             program = _load_for_executorch_from_buffer(edge.to_executorch().buffer)
-            torch.testing.assert_close(
-                program.forward((x, mask))[0], MaskedSelectModel()(x, mask)
-            )
+            for test_mask in (mask_export, mask_all_true):
+                torch.testing.assert_close(
+                    program.forward((x, test_mask))[0], MaskedSelectModel()(x, test_mask)
+                )
 
     @staticmethod
     def _count_nodes(graph_module, targets):
