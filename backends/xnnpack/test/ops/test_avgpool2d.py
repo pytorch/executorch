@@ -84,14 +84,17 @@ class TestAvgPool2d(unittest.TestCase):
         A 3D pool2d can follow another one, or a conv1d.
         """
         inputs = (torch.randn(3, 12, 12),)
-        for first in (torch.nn.MaxPool2d(2), torch.nn.Conv1d(12, 8, 3)):
+        for first, xnnpack_node in (
+            (torch.nn.MaxPool2d(2), "XNNMaxPooling2d"),
+            (torch.nn.Conv1d(12, 8, 3), "XNNConv2d"),
+        ):
             with self.subTest(first=first):
                 (
                     Tester(torch.nn.Sequential(first, torch.nn.AvgPool2d(2)), inputs)
                     .export()
                     .to_edge_transform_and_lower()
                     .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
-                    .check_xnnpack_node_count({"XNNAvgPooling2d": 1})
+                    .check_xnnpack_node_count({xnnpack_node: 1, "XNNAvgPooling2d": 1})
                     .to_executorch()
                     .serialize()
                     .run_method_and_compare_outputs()

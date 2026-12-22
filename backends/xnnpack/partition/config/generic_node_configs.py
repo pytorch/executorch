@@ -276,7 +276,7 @@ class AbsConfig(GenericNodePartitionerConfig):
 
 def _can_unsqueeze_unbatched_pool2d(node: torch.fx.Node) -> bool:
     """
-    An unbatched pool2d is lowered between two reshapes, see Conv1dUnsqueezePass.
+    An unbatched pool2d is lowered between two reshapes, see Pool2dUnsqueezePass.
     """
     for val in (get_input_node(node, 0).meta["val"], node.meta["val"]):
         if val.dim() == 3 and sum(bool(free_symbols(d)) for d in val.shape) > 1:
@@ -1069,15 +1069,16 @@ class UnsqueezeCopyConfig(GenericNodePartitionerConfig):
         if not self.check_common_constraints(node, ep):
             return False
 
-        # Only an unsqueeze on the trailing dimension is partitioned.
-        dim = node.args[1]
-        input_rank = len(node.args[0].meta["val"].shape)
-        if dim != -1 and dim != input_rank:
-            why(node, reason="unsqueeze_copy only supported on the trailing dimension")
-            return False
-
         if sum(bool(free_symbols(d)) for d in node.meta["val"].shape) > 1:
             why(node, reason="XNNPACK reshape only supports one dynamic dimension")
+            return False
+
+        # As for squeeze, a folded reshape can only copy bytes.
+        if not _folded_qdq_params_match(node, ep, require_static_per_tensor=True):
+            why(
+                node,
+                reason="Quantized unsqueeze requires matching static per-tensor qparams",
+            )
             return False
 
         return True
