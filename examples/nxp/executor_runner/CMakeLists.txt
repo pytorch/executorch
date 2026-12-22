@@ -8,7 +8,13 @@ project(nxp_executor_runner C CXX)
 
 option(EVENT_TRACER "Build with event tracing support" ON)
 
-set(NXP_RUNNER_DEFINES NEUTRON_CMODEL)
+# Board mode: build for an i.MX board (Linux) instead of the NSYS simulator.
+option(NXP_RUNNER_BOARD "Build the runner for the board, not for NSYS" OFF)
+
+set(NXP_RUNNER_DEFINES)
+if(NOT NXP_RUNNER_BOARD)
+  list(APPEND NXP_RUNNER_DEFINES NEUTRON_CMODEL)
+endif()
 set(NXP_RUNNER_LIBS)
 
 # One nxp_executor_runner_<target> is built for each target of the list, e.g.
@@ -61,11 +67,17 @@ foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
         "Looking for Neutron target ${target} -- found: ${EIQ_NEUTRON_TARGET_DIR}"
     )
 
+    if(NXP_RUNNER_BOARD)
+      set(EIQ_NEUTRON_DRIVER_DIR "${EIQ_NEUTRON_TARGET_DIR}/${target}")
+    else()
+      set(EIQ_NEUTRON_DRIVER_DIR "${EIQ_NEUTRON_TARGET_DIR}/cmodel")
+    endif()
+
     add_library(neutron-driver-${target} STATIC IMPORTED GLOBAL)
     set_target_properties(
       neutron-driver-${target}
       PROPERTIES
-        IMPORTED_LOCATION "${EIQ_NEUTRON_TARGET_DIR}/cmodel/libNeutronDriver.a"
+        IMPORTED_LOCATION "${EIQ_NEUTRON_DRIVER_DIR}/libNeutronDriver.a"
         INTERFACE_INCLUDE_DIRECTORIES
         "${EIQ_NEUTRON_TARGET_DIR}/common/include;${EIQ_NEUTRON_TARGET_DIR}/driver/include"
     )
@@ -73,7 +85,7 @@ foreach(target IN LISTS EIQ_NEUTRON_TARGETS)
     # Add a virtual target to dump the path to corresponding neutron_firmware
     add_custom_target(
       locate_neutron_firmware-${target}
-      echo ${EIQ_NEUTRON_TARGET_DIR}/cmodel/NeutronFirmware.elf
+      echo ${EIQ_NEUTRON_DRIVER_DIR}/NeutronFirmware.elf
     )
   else()
     message(
