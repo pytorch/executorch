@@ -4,20 +4,27 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import copy
 import unittest
 from unittest import mock
 
 import torch
 from executorch.examples.models.lfm3.convert_weights import lfm_3_to_meta
-from executorch.examples.models.lfm3.dflash2 import speculate
+from executorch.examples.models.lfm3.dflash2 import decode, speculate
 from executorch.examples.models.lfm3.dflash2.convert_draft import (
     convert_dflash2_state_dict,
     interleaved_to_half_split,
     lfm3_dflash2_config,
     load_converted_state_dict,
 )
+from executorch.examples.models.lfm3.dflash2.proposer import DraftProposer
+from executorch.examples.models.lfm3.dflash2.target import (
+    TargetWithTaps,
+    use_rewindable_short_convs,
+)
 from executorch.examples.models.lfm3.test_utils import (
     DIM,
+    generic_model,
     HEAD_DIM,
     HEADS,
     KV_HEADS,
@@ -115,7 +122,7 @@ def tiny_draft() -> DFlashDraftModel:
     return draft.eval()
 
 
-def tiny_target() -> speculate.TapTarget:
+def tiny_target() -> TargetWithTaps:
     config = tiny_meta_config()
     config.update(
         use_kv_cache=False,
@@ -126,7 +133,7 @@ def tiny_target() -> speculate.TapTarget:
     model = construct_transformer(ModelArgs(**config))
     state_dict = lfm_3_to_meta(random_hf_state_dict(), tiny_hf_config())
     model.load_state_dict(state_dict, strict=False)
-    return speculate.TapTarget(model.eval(), TAPS)
+    return TargetWithTaps(model.eval(), TAPS)
 
 
 def interleaved_rope(
@@ -229,6 +236,132 @@ class SpeculateTest(unittest.TestCase):
         )
         self.assertEqual(out, speculate.plain_greedy(self.target, self.prompt, 24, eos))
         self.assertEqual(out[-1], self.reference[5])
+
+
+class CachedDecodeTest(unittest.TestCase):
+    """The exported-program loop: KV and conv state roll back by position."""
+
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+        self.uncached = tiny_target()
+        model = use_rewindable_short_convs(generic_model(max_context_len=64), BLOCK)
+        self.cached = TargetWithTaps(model, TAPS)
+        draft = tiny_draft()
+        self.proposer = DraftProposer(
+            draft, model.tok_embeddings, model.output, 64
+        ).eval()
+        self.prompt = [3, 14, 15, 92, 65, 35, 89, 79, 32, 38, 46]
+        self.reference = speculate.plain_greedy(self.uncached, self.prompt, 30, set())
+
+    @torch.no_grad()
+    def run_plain(self) -> list[int]:
+        return decode.plain_greedy(self.cached, self.prompt, 30, set(), chunk=4)
+
+    def test_plain_decoding_matches_uncached(self) -> None:
+        self.assertEqual(self.run_plain(), self.reference)
+
+    @torch.no_grad()
+    def test_speculative_decoding_matches_uncached(self) -> None:
+        out, committed = decode.speculative_greedy(
+            self.cached, self.proposer, self.prompt, 30, set(), chunk=4
+        )
+        self.assertEqual(out, self.reference)
+        self.assertTrue(all(1 <= n <= BLOCK for n in committed))
+
+    @torch.no_grad()
+    def test_partly_correct_drafts_roll_back(self) -> None:
+        reference, prompt_len = self.reference, len(self.prompt)
+        calls = []
+
+        def oracle(anchor, new_taps, input_pos):
+            start = int(input_pos) + new_taps.shape[1] + 1 - prompt_len
+            proposal = (reference[start : start + BLOCK - 1] + [0] * BLOCK)[: BLOCK - 1]
+            wrong = len(calls) % (BLOCK - 1)
+            proposal[wrong] = (proposal[wrong] + 1) % VOCAB
+            calls.append(wrong)
+            return torch.tensor(proposal)
+
+        out, committed = decode.speculative_greedy(
+            self.cached, oracle, self.prompt, 30, set(), chunk=4
+        )
+        self.assertEqual(out, reference)
+        self.assertEqual(sorted(set(committed)), list(range(1, BLOCK)))
+
+    @torch.no_grad()
+    def test_proposer_matches_eager_draft_block(self) -> None:
+        _, taps = self.uncached(torch.tensor([self.prompt]))
+        speculate.reset_draft_cache(self.proposer.draft)
+        expected = speculate.draft_block(
+            self.proposer.draft,
+            self.uncached.model.tok_embeddings,
+            self.uncached.model.output,
+            self.prompt[-1],
+            taps[:, :-1],
+        )
+        speculate.reset_draft_cache(self.proposer.draft)
+        proposal = self.proposer(
+            torch.tensor([self.prompt[-1]]), taps[:, :-1], torch.tensor([0])
+        )
+        self.assertEqual(proposal.tolist(), expected)
+
+    @torch.no_grad()
+    def test_proposer_cache_matches_recomputed_drafts(self) -> None:
+        # Speculative output equals greedy whatever the drafter proposes, so
+        # compare the cached drafter's hidden states in every cycle with the
+        # drafter recomputed from scratch on all the context taps so far.
+        fresh = copy.deepcopy(self.proposer.draft)
+        cached_forward = self.proposer.draft_forward
+        context, errors = [], []
+
+        def checking_forward(noise_embedding, new_taps, input_pos):
+            hidden = cached_forward(noise_embedding, new_taps, input_pos)
+            context.append(new_taps)
+            speculate.reset_draft_cache(fresh)
+            expected = fresh(noise_embedding, torch.cat(context, 1), torch.tensor([0]))
+            errors.append((hidden - expected).abs().max().item())
+            return hidden
+
+        self.proposer.draft_forward = checking_forward
+        decode.speculative_greedy(
+            self.cached, self.proposer, self.prompt, 30, set(), chunk=4
+        )
+        self.assertGreater(len(errors), 3)
+        self.assertLess(max(errors), 1e-4)
+
+    @torch.no_grad()
+    def test_full_acceptance_and_eos(self) -> None:
+        reference, prompt_len = self.reference, len(self.prompt)
+
+        def oracle(anchor, new_taps, input_pos):
+            start = int(input_pos) + new_taps.shape[1] + 1 - prompt_len
+            return torch.tensor((reference[start:] + [0] * BLOCK)[: BLOCK - 1])
+
+        out, committed = decode.speculative_greedy(
+            self.cached, oracle, self.prompt, 30, set(), chunk=4
+        )
+        self.assertEqual(out, reference)
+        self.assertEqual(committed[:-1], [BLOCK] * (len(committed) - 1))
+
+        eos = {reference[12]}
+        expected = speculate.plain_greedy(self.uncached, self.prompt, 30, eos)
+        out, _ = decode.speculative_greedy(
+            self.cached, oracle, self.prompt, 30, eos, chunk=4
+        )
+        self.assertEqual(out, expected)
+        self.assertEqual(
+            decode.plain_greedy(self.cached, self.prompt, 30, eos, chunk=4), expected
+        )
+
+    def test_context_check(self) -> None:
+        decode.check_context(len(self.prompt), 30, BLOCK, 64)
+        with self.assertRaises(ValueError):
+            decode.check_context(len(self.prompt), 50, BLOCK, 64)
+        with self.assertRaises(ValueError):
+            decode.speculative_greedy(
+                self.cached, self.proposer, self.prompt, 50, set(), 4, 64, BLOCK
+            )
+        with self.assertRaises(ValueError):
+            decode.prefill(self.cached, [], chunk=4)
 
 
 if __name__ == "__main__":

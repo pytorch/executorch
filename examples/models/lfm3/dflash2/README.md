@@ -48,6 +48,63 @@ and a summary, 256 tokens each, block size 16) the mean was 4.29 tokens per cycl
 from 2.46 on the explanation to 7.28 on the math prompt. Liquid reports about 5.9
 with tree verification, which this example does not do yet.
 
+## Export to MLX
+
+`export_mlx.py` writes one program with two methods, both fully delegated to MLX:
+
+- `target(tokens [1, S], input_pos [1]) -> (argmax [1, S], taps [1, S, 10240])`
+  runs prefill chunks, plain decoding and block verification. It returns each
+  position's greedy token and the residual stream after the five tap layers.
+- `draft(anchor [1], new_taps [1, n, 10240], input_pos [1]) -> tokens [block - 1]`
+  proposes a block. The drafter caches its context, so each committed position's
+  taps are sent once.
+
+Rejected tokens need no rollback call. Attention KV caches already roll back by
+position: the next call starts at the first rejected position and overwrites it.
+`target.RewindableShortConv` gives LFM3's short convolutions the same property: it
+keeps its inputs in a small ring indexed by absolute position and reads the state
+for a call starting at `p` from positions `p - 6` to `p - 1`, which always hold
+accepted tokens.
+
+```bash
+python -m executorch.examples.models.lfm3.dflash2.export_mlx \
+  --output lfm3_dflash2_mlx.pte
+python -m executorch.examples.models.lfm3.dflash2.run \
+  --model lfm3_dflash2_mlx.pte \
+  --prompt "Write a Python function that returns the n-th Fibonacci number."
+```
+
+The export quantizes the target, the drafter and the shared embeddings and LM
+head to 4 bits (group size 64) with bf16 activations. `run.py` runs plain greedy
+and speculative decoding with the same program and prints both speeds.
+
+On an Apple M4 Pro, 256 tokens per prompt (plain decoding about 163 tok/s):
+
+| Prompt | Block 8: tokens/cycle | Block 8: speedup | Block 16: tokens/cycle | Block 16: speedup |
+|---|---|---|---|---|
+| Code | 4.13 | 1.90x | 4.49 | 1.29x |
+| Math | 5.69 | 2.66x | 6.74 | 1.94x |
+| Explanation | 2.25 | 1.06x | 2.31 | 0.67x |
+| Summary | 2.98 | 1.39x | 2.75 | 0.80x |
+
+The prompts: "Write a Python function that returns the n-th Fibonacci number
+iteratively, with a docstring.", "A train travels 180 km in 2.5 hours. What is its
+average speed in km/h? Show your steps.", "Explain in a short paragraph how a
+refrigerator keeps food cold." and "Summarize the plot of Romeo and Juliet in four
+sentences."
+
+Block 16 accepts more tokens per cycle but loses overall: on this machine a
+target call takes about 6 ms for one token, 8.4 ms for 2 to 8 tokens and 13 ms
+for 9 to 16, and the drafter takes 4.4 ms at block 8 and 7.2 ms at block 16. The
+export defaults to `--block-size 8`.
+
+With 4-bit weights and bf16 activations, verifying 8 tokens at once does not
+round exactly like decoding them one at a time, so outputs can differ from plain
+decoding at near ties (here on all four prompts at block 8, and on two at block
+16).
+An unquantized fp32 export (`--qlinear none --dtype fp32`) matched plain decoding
+token for token on every prompt tried.
+
 ## Tests
 
 ```bash
@@ -57,4 +114,8 @@ python -m pytest examples/models/lfm3/dflash2/test_dflash2.py
 The tests use a tiny random LFM3 target and drafter, so they run without
 downloading weights. They check that every drafter parameter loads, that the RoPE
 reordering preserves attention scores, and that speculative decoding equals plain
-greedy decoding with random drafts, partly correct drafts and an early EOS.
+greedy decoding with random drafts, partly correct drafts and an early EOS. With
+KV caches and `RewindableShortConv`, they check that plain and speculative decoding
+match the uncached model, including a rollback after every possible number of
+accepted tokens, and that the exported drafter method proposes the same tokens as
+the eager reference.

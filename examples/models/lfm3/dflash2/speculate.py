@@ -29,42 +29,13 @@ from executorch.examples.models.lfm3.convert_weights import (
 from executorch.examples.models.lfm3.dflash2.convert_draft import (
     load_lfm3_dflash2_draft,
 )
+from executorch.examples.models.lfm3.dflash2.target import TargetWithTaps
 from executorch.examples.models.llama.llama_transformer import (
     construct_transformer,
     Transformer,
 )
 from executorch.examples.models.llama.model_args import ModelArgs
 from executorch.examples.models.muse_glimmer.model.dflash_model import DFlashDraftModel
-
-
-class TapTarget(torch.nn.Module):
-    """Run an LFM3 ``Transformer`` over a whole sequence and return the logits of
-    every position plus the residual stream after the drafter's tap layers."""
-
-    def __init__(self, model: Transformer, tap_layers: Sequence[int]):
-        super().__init__()
-        if model.use_kv_cache or not model.generate_full_logits:
-            raise ValueError(
-                "TapTarget needs use_kv_cache=False, generate_full_logits=True"
-            )
-        self.model = model
-        self.tap_layers = list(tap_layers)
-        self._taps: dict[int, torch.Tensor] = {}
-        for layer in self.tap_layers:
-            model.layers[layer].register_forward_hook(self._hook(layer))
-
-    def _hook(self, layer: int):
-        def save(_module, _inputs, output):
-            self._taps[layer] = output[0] if isinstance(output, tuple) else output
-
-        return save
-
-    def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        logits = self.model(tokens)
-        logits = logits[0] if isinstance(logits, tuple) else logits
-        taps = torch.cat([self._taps[layer] for layer in self.tap_layers], dim=-1)
-        self._taps.clear()
-        return logits, taps
 
 
 def greedy_chain(candidate_ids: torch.Tensor, scores: torch.Tensor) -> list[int]:
@@ -121,7 +92,7 @@ def _stop(tokens: list[int], start: int, eos: set[int]) -> int | None:
 
 @torch.no_grad()
 def plain_greedy(
-    target: TapTarget, prompt: Sequence[int], max_new: int, eos: set[int]
+    target: TargetWithTaps, prompt: Sequence[int], max_new: int, eos: set[int]
 ) -> list[int]:
     tokens = list(prompt)
     while len(tokens) - len(prompt) < max_new and tokens[-1] not in eos:
@@ -132,7 +103,7 @@ def plain_greedy(
 
 @torch.no_grad()
 def speculative_greedy(
-    target: TapTarget,
+    target: TargetWithTaps,
     draft: DFlashDraftModel,
     prompt: Sequence[int],
     max_new: int,
@@ -207,7 +178,7 @@ def main() -> None:
         snapshot_download(args.draft, allow_patterns=["*.json", "*.safetensors"])
     )
     draft = load_lfm3_dflash2_draft(draft_dir, args.block_size, args.max_context_len)
-    target = TapTarget(
+    target = TargetWithTaps(
         load_lfm3_target(target_dir, args.max_context_len), draft.config.target_layers
     )
 

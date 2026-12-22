@@ -80,7 +80,10 @@ def define_common_targets(is_fbcode = False):
         srcs = [
             "dflash2/__init__.py",
             "dflash2/convert_draft.py",
+            "dflash2/decode.py",
+            "dflash2/proposer.py",
             "dflash2/speculate.py",
+            "dflash2/target.py",
         ],
         _is_external_target = True,
         base_module = "executorch.examples.models.lfm3",
@@ -89,6 +92,7 @@ def define_common_targets(is_fbcode = False):
             "//caffe2:torch",
             "//executorch/examples/models/llama:llama_transformer",
             "//executorch/examples/models/llama:transformer_modules",
+            "//executorch/examples/models/lfm2:lfm2",
             "//executorch/examples/models/muse-glimmer/model:dflash_model",
             "fbsource//third-party/pypi/safetensors:safetensors",
         ],
