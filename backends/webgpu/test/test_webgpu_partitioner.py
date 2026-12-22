@@ -67,6 +67,19 @@ class HardsigmoidModule(torch.nn.Module):
         return torch.nn.functional.hardsigmoid(x)
 
 
+class CondModule(torch.nn.Module):
+    """Runs `op` in one branch of a torch.cond."""
+
+    def __init__(self, op: Callable[[torch.Tensor], torch.Tensor]) -> None:
+        super().__init__()
+        self.op = op
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.cond(
+            x.sum() > 0, lambda x: self.op(x), lambda x: self.op(x + 1.0), (x,)
+        )
+
+
 class ConvReluModule(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
@@ -407,6 +420,39 @@ class TestWebGPUPartitioner(unittest.TestCase):
                     if node.op == "call_function"
                 ]
                 self.assertNotIn("aten.hardsigmoid.default", ops)
+
+    def test_preserved_op_in_cond_branch_is_decomposed(self) -> None:
+        # Only the top-level graph is partitioned, so a preserved op in a
+        # torch.cond branch must decompose, or the export fails on it.
+        # upsample_nearest2d has no decomposition: it stays, undelegated.
+        ops = {
+            "hardsigmoid": torch.nn.functional.hardsigmoid,
+            "hardswish": torch.nn.functional.hardswish,
+            "pixel_shuffle": lambda x: torch.nn.functional.pixel_shuffle(x, 2),
+            "upsample_nearest2d": lambda x: torch.nn.functional.interpolate(
+                x, scale_factor=2.0, mode="nearest"
+            ),
+        }
+        for name, op in ops.items():
+            exported_program = torch.export.export(
+                CondModule(op), (torch.randn(1, 4, 4, 4),)
+            )
+            partitioners: List[Partitioner] = [VulkanPartitioner(), WebGPUPartitioner()]
+            for partitioner in partitioners:
+                with self.subTest(op=name, partitioner=type(partitioner).__name__):
+                    edge = to_edge_transform_and_lower(
+                        exported_program, partitioner=[partitioner]
+                    )
+                    targets = [
+                        getattr(node.target, "__name__", str(node.target))
+                        for module in edge.exported_program().graph_module.modules()
+                        if isinstance(module, torch.fx.GraphModule)
+                        for node in module.graph.nodes
+                    ]
+                    self.assertEqual(
+                        any(name in target for target in targets),
+                        name == "upsample_nearest2d",
+                    )
 
     def test_webgpu_tester_defaults_to_webgpu_partitioner(self) -> None:
         self.assertIsInstance(Partition().partitioner, WebGPUPartitioner)

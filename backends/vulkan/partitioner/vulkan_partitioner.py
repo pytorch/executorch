@@ -553,27 +553,30 @@ class VulkanPartitioner(Partitioner):
         # Keep an op whole only where this partitioner will take it. A node it
         # declines (operator or module filters, limits, dtypes) is decomposed
         # instead, so its pieces can run elsewhere; kept whole, it would reach
-        # no backend and fail the export.
-        preserved = set(ops_not_to_decompose)
+        # no backend and fail the export. The same goes for control-flow
+        # submodules, e.g. a torch.cond branch: only the top-level graph is
+        # partitioned.
+        preserved = {op: aten_to_edge(op) for op in ops_not_to_decompose}
+        edge_ops = set(preserved.values())
         supported = self.make_supported_operators(
             constant_nodes=utils.get_constant_nodes(ep)
         )
 
         def filter_fn(node: torch.fx.Node) -> bool:
-            # Before decomposition the node holds the ATen op; the checks key on
-            # the edge op. Edge nodes (the check after lowering) pass through.
-            if (
-                node.op != "call_function"
-                or node.target not in preserved
-                or not isinstance(node.target, torch._ops.OpOverload)
-            ):
+            # The node holds the ATen op before decomposition, and the edge op
+            # when lowering checks what was left undelegated. The support checks
+            # key on the edge op.
+            target = node.target
+            edge_op = target if target in edge_ops else preserved.get(target)
+            if node.op != "call_function" or edge_op is None:
                 return True
-            aten_target = node.target
-            node.target = aten_to_edge(aten_target)
+            if node.graph is not ep.graph_module.graph:
+                return False
+            node.target = edge_op
             try:
                 return supported.is_node_supported({}, node)
             finally:
-                node.target = aten_target
+                node.target = target
 
         return (ops_not_to_decompose, filter_fn)
 
