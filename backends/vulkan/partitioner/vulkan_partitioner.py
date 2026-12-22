@@ -300,6 +300,11 @@ class VulkanSupportedOperators(OperatorSupportBase):
             self.log_skip(node, "dtype not supported")
             return False
 
+        # The runtime can hold at most 8 dims (see kTensorDimLimit)
+        if any((utils.ndim_of(arg) or 0) > 8 for arg in [node, *node.all_input_nodes]):
+            self.log_skip(node, "tensor has more than 8 dims")
+            return False
+
         if self.unsupported_dtypes and any(
             isinstance(value, torch.Tensor) and value.dtype in self.unsupported_dtypes
             for arg in [node, *node.all_input_nodes]

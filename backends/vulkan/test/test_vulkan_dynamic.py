@@ -1102,6 +1102,27 @@ class TestVulkanDynamic(unittest.TestCase):
                         edge = self._lower(model, inputs[0], storage=storage)
                         self._run(edge, model, inputs, atol=0, rtol=0)
 
+    def test_more_than_8_dims_fall_back(self):
+        class View(torch.nn.Module):
+            def forward(self, x):
+                return (x + 1).view(1, 1, 1, 1, 1, 1, 1, 3, 7)
+
+        model = View()
+        inputs = [(torch.randn(3, 7),)]
+        edge = self._lower(model, inputs[0], fully_delegated=False)
+        self.assertEqual(
+            [
+                node.target
+                for node in edge.exported_program().graph.nodes
+                if node.op == "call_function" and node.target != operator.getitem
+            ],
+            [
+                torch.ops.higher_order.executorch_call_delegate,
+                exir_ops.edge.aten.view_copy.default,
+            ],
+        )
+        self._run(edge, model, inputs, atol=0, rtol=0)
+
     def test_unsupported_reduction_dims_fall_back(self):
         class Reduce(torch.nn.Module):
             def __init__(self, op, keepdim, dims):
