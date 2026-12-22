@@ -75,6 +75,38 @@ def test_forced_choice_guides_only_this_turn_and_keeps_reasoning(choice, stream)
     assert all("must call" not in part.get("text", "") for part in segments)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("name", ["edit", "edit.edit"])
+def test_named_choice_resolves_shared_wire_name_against_selected_schema(name, stream):
+    # Both declarations render as edit.edit, but only the selected one takes q.
+    body = request({}, stream)
+    body["tools"].append({"type": "function", "function": {"name": "edit.edit"}})
+    body["tool_choice"] = {"type": "function", "function": {"name": name}}
+    for tool in body["tools"]:
+        fn = tool["function"]
+        fn["parameters"] = {"required": ["q" if fn["name"] == name else "other"]}
+    client, _ = client_for(
+        _atem("edit.edit", [("q", "hello")]), template=_bundled_template()
+    )
+    response = client.post(_CHAT, json=body)
+    assert response.status_code == 200
+    message, finish = response_message(response, stream)
+    assert finish == "tool_calls"
+    (call,) = message["tool_calls"]
+    assert call["function"]["name"] == name
+    assert json.loads(call["function"]["arguments"]) == {"q": "hello"}
+
+
+def test_named_choice_still_validates_unselected_schemas():
+    client, serving = client_for("")
+    body = _body(_NAMED)
+    body["tools"][1]["function"]["parameters"] = {"required": True}
+    response = client.post(_CHAT, json=body)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_tool_schema"
+    assert not serving._runtime.prompts
+
+
 def test_forcing_requires_an_atem_parser():
     client, serving = client_for("")
     serving._tool_detector_cls = None

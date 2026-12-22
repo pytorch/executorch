@@ -541,6 +541,11 @@ class MuseGlimmerServingChat(ServingChat):
                 name: ToolSchema(schema, budget=budget)
                 for name, schema in self._tool_schemas(req).items()
             }
+            # Validate all declarations, but resolve wire names only against the
+            # selected tool: both "edit" and "edit.edit" can render as "edit.edit".
+            if isinstance(req.tool_choice, dict):
+                selected = req.tool_choice["function"]["name"]
+                tool_context.schemas = {selected: tool_context.schemas[selected]}
         if req.session_id is not None:
             self._validate_session_id(req.session_id)
 
