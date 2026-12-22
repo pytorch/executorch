@@ -163,7 +163,8 @@ def _convolution_check(
     # rejects every transposed 1-D convolution.
     if len(x.meta["val"].shape) == 3:
         return True
-    return vulkan_check(node)
+    # Only the batch rule of the Vulkan check, because these kernels have groups.
+    return x.meta["val"].shape[0] == 1
 
 
 def _sum_check(

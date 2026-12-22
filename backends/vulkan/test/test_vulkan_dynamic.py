@@ -597,6 +597,15 @@ class TestVulkanDynamic(unittest.TestCase):
         edge = self._lower(model, inputs[0], ({2: Dim("s", min=2, max=16)},))
         self._run(edge, model, inputs)
 
+    def test_grouped_conv_transpose2d_falls_back(self):
+        torch.manual_seed(0)
+        conv = torch.nn.ConvTranspose2d(4, 4, 3, groups=2)
+        inputs = [(torch.randn(1, 4, 5, 6),)]
+        for model in (conv, torch.nn.Sequential(conv, torch.nn.ReLU())):
+            with self.subTest(model=model):
+                edge = self._lower(model, inputs[0], fully_delegated=False)
+                self._run(edge, model, inputs)
+
     def test_nan_scalars_fall_back(self):
         class NanScalar(torch.nn.Module):
             def __init__(self, kind):

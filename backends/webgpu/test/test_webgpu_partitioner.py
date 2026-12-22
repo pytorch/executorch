@@ -874,6 +874,14 @@ class TestWebGPUPartitioner(unittest.TestCase):
                 self.assertEqual(non_lowered, [])
                 self.assertIn(convolution, delegated)
 
+    def test_grouped_conv_transpose2d_is_delegated(self) -> None:
+        module = torch.nn.ConvTranspose2d(4, 4, 3, groups=2)
+        non_lowered, delegated = self._lower_split(
+            WebGPUPartitioner(), module, (torch.randn(1, 4, 5, 6),)
+        )
+        self.assertEqual(non_lowered, [])
+        self.assertIn(exir_ops.edge.aten.convolution.default, delegated)
+
     def test_transposed_conv_stays_on_cpu(self) -> None:
         # Dynamic inputs (the transposed kernels have no resize hook) and a
         # following relu/hardtanh (conv_with_clamp has no transposed path).

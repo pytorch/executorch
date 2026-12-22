@@ -62,6 +62,7 @@ def is_fusable_conv(node: torch.fx.node.Argument) -> bool:
         and x is not None
         and x.dim() == 4
         and x.shape[0] == 1
+        and not (node.args[6] and node.args[8] != 1)
         and fits_channels_packed_texture(x)
         and fits_channels_packed_texture(out)
     )

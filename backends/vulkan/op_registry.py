@@ -940,6 +940,9 @@ def register_convolution_cpp_ops():
             batches = x.meta["val"].size()[0]
             if batches != 1:
                 return False
+            # The transposed shader has no groups
+            if node.args[6] and node.args[8] != 1:
+                return False
         # 3-D input implies 1D convolution
         if len(x_shape) == 3:
             transpose = node.args[6]
