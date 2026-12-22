@@ -200,7 +200,7 @@ class VulkanBackend(BackendDetails):
                 raise ValueError(
                     "Vulkan LLM SDPA requires dropout_p=0 and either is_causal=True "
                     "without a mask or is_causal=False with a contiguous 2D mask "
-                    "matching the query dtype"
+                    "in the query dtype or float32"
                 )
 
         # First, apply passes that fuse/remove operators to consolidate the graph

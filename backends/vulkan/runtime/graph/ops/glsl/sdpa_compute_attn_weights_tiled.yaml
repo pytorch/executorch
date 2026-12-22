@@ -12,6 +12,8 @@ sdpa_compute_attn_weights_tiled:
     K_CACHE_STORAGE: texture3d
     MODE: llm
     HAS_BIAS: false
+    # Read a float bias in a half variant, converting it to the input dtype.
+    FLOAT_BIAS: false
     TILE_M4: 1
     TILE_K4: 1
     TILE_N4: 1
@@ -33,6 +35,21 @@ sdpa_compute_attn_weights_tiled:
     - NAME: sdpa_compute_attn_weights_tiled
     - NAME: sdpa_compute_attn_weights_tiled_bias
       HAS_BIAS: true
+    - NAME: sdpa_compute_attn_weights_tiled_bias
+      HAS_BIAS: true
+      FLOAT_BIAS: true
+      generate_variant_forall:
+        combination:
+          parameter_names: [IO_STORAGE, K_CACHE_STORAGE]
+          combos:
+            - parameter_values: [texture3d, texture3d]
+            - parameter_values: [buffer, texture3d]
+            - parameter_values: [buffer, buffer]
+        combination1:
+          parameter_names: [IN_DTYPE, OUT_DTYPE]
+          combos:
+            - parameter_values: [half, half]
+              suffix: half_float
     - NAME: fused_sdpa_qk_tiled
       MODE: fused
       OUT_DTYPE: float

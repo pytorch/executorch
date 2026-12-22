@@ -149,7 +149,8 @@ def llm_sdpa_arguments_supported(arguments: dict[str, Any]) -> bool:
         isinstance(mask, torch.Tensor)
         and isinstance(query, torch.Tensor)
         and mask.ndim == 2
-        and mask.dtype == query.dtype
+        # The QK shaders convert a float32 mask to a float16 query's dtype.
+        and mask.dtype in (query.dtype, torch.float32)
         and mask.layout == torch.strided
         and mask.is_contiguous()
     )

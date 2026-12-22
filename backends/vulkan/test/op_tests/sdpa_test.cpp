@@ -328,7 +328,8 @@ void test_vulkan_sdpa(
     const int sliding_window = 0,
     const bool populated_future_cache = false,
     const std::optional<bool> mask_is_causal = false,
-    const bool fully_masked_row = false) {
+    const bool fully_masked_row = false,
+    const std::optional<at::ScalarType> mask_dtype = std::nullopt) {
   // compute the max sequence length
   int max_seq_len = start_input_pos;
   for (int i = 0; i < sequence_lens.size(); ++i) {
@@ -402,7 +403,7 @@ void test_vulkan_sdpa(
   if (has_mask) {
     r_mask = graph.add_input_tensor(
         {init_seq_len, max_seq_len},
-        from_at_scalartype(dtype),
+        from_at_scalartype(mask_dtype.value_or(dtype)),
         storage_type,
         utils::kWidthPacked);
   }
@@ -545,6 +546,9 @@ void test_vulkan_sdpa(
       mask->slice(1, input_pos, input_pos + seq_len).fill_(0.0);
       mask->select(1, max_seq_len - 1).fill_(0.0);
     }
+    if (mask.has_value() && mask_dtype.has_value()) {
+      mask = mask->to(mask_dtype.value());
+    }
 
     at::Tensor reference_out = sdpa_reference_impl(
         q,
@@ -554,7 +558,8 @@ void test_vulkan_sdpa(
         v_cache,
         input_pos,
         seq_len,
-        mask,
+        // The shaders convert the mask to the query's dtype.
+        mask.has_value() ? std::optional(mask->to(dtype)) : std::nullopt,
         0.0,
         use_causal_mask,
         {},
@@ -1390,6 +1395,37 @@ TEST(VulkanSDPATest, test_sdpa_op_fully_masked_row) {
             /*populated_future_cache=*/false,
             /*mask_is_causal=*/false,
             /*fully_masked_row=*/true);
+      }
+    }
+  }
+}
+
+// A float mask with a half query, as exported llama ops always take a float
+// mask. Prefill uses the tiled QK shader and decode the coop one.
+TEST(VulkanSDPATest, test_sdpa_op_float_mask_half_query) {
+  for (const auto mode :
+       {SDPATestMode::DECOMPOSED, SDPATestMode::WITH_KV_CACHE}) {
+    for (const auto storage :
+         {vkcompute::utils::kTexture3D, vkcompute::utils::kBuffer}) {
+      for (const bool populated_future_cache : {false, true}) {
+        SCOPED_TRACE(
+            ::testing::Message()
+            << mode << " " << storage << " " << populated_future_cache);
+        test_vulkan_sdpa(
+            0,
+            {9, 1, 1, 6, 1},
+            64,
+            8,
+            2,
+            1,
+            storage,
+            at::kHalf,
+            mode,
+            /*sliding_window=*/populated_future_cache ? 0 : 8,
+            populated_future_cache,
+            /*mask_is_causal=*/false,
+            /*fully_masked_row=*/false,
+            /*mask_dtype=*/at::kFloat);
       }
     }
   }
