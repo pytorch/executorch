@@ -1006,14 +1006,14 @@ void cpu_flash_attention(
     mStrideM = strides[0];
   }
 
-  // Under a RowExactSdpaScope, short causal calls run one query row per block.
-  // Each row then reduces over exactly its own causal prefix, taking the same
-  // path as a single-token decode at that position, so the results match
-  // decoding the rows one call at a time bit for bit.
-  const bool per_row_causal = is_causal && !has_attn_mask &&
+  // Under a RowExactSdpaScope, short causal or masked calls run one query row
+  // per block. Each row then reduces over exactly the keys it attends to,
+  // taking the same path as a one-row call at that position, so the results
+  // match running the rows one call at a time bit for bit.
+  const bool per_row = (is_causal || has_attn_mask) &&
       qSize <= ::executorch::extension::llm::kMaxRowExactSdpaQueryRows &&
       ::executorch::extension::llm::RowExactSdpaScope::active();
-  const int64_t qSplitSize = per_row_causal ? 1 : std::min(q_split_size, qSize);
+  const int64_t qSplitSize = per_row ? 1 : std::min(q_split_size, qSize);
   int64_t kvSplitSize = kv_split_size > kvSize ? kvSize : kv_split_size;
   int64_t qSlice = (qSize - 1) / qSplitSize + 1;
   const auto can_use_kleidiai_bfloat16_prefill = [&](int64_t q_block_size) {
