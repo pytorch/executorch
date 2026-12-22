@@ -302,6 +302,13 @@ class WebGPUPartitioner(Partitioner):
         nn_module_allowlist: Optional[List[str]] = None,
     ) -> None:
         compile_options = dict(compile_options or {})
+        # It would serialize fp32 tensors as fp16, which the WebGPU kernels
+        # cannot read, after the partitioner has already seen them as fp32.
+        if compile_options.get("force_fp16"):
+            raise ValueError(
+                "WebGPUPartitioner does not support force_fp16: "
+                "the WebGPU backend runs in fp32"
+            )
         compile_options["skip_fusion_patterns"] = {
             *compile_options.get("skip_fusion_patterns", ()),
             *_WEBGPU_SKIP_FUSION_PATTERNS,
