@@ -2111,6 +2111,132 @@ class TestPasses(unittest.TestCase):
                     index = op.args[2] if select else op.args[1][0]
                     self.assertEqual(index.meta["val"].dtype, torch.int32)
 
+    def test_i64_to_i32_matches_masked_scatter_dtypes(self):
+        # The pass narrows the int64 ids to int32 but keeps an integer sum as int64.
+        class SumMeetsInput(torch.nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def forward(self, x, ids):
+                return self.fn((x > 0.5).sum(-1), ids)
+
+        x = torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]])
+        # The largest value that survives narrowing ids to int32.
+        big = torch.iinfo(torch.int32).max
+        ids = torch.tensor([[4, big, big], [2, 5, 0], [5, big, 9]])
+        cases = {
+            "into_sum": (lambda s, i: s.masked_scatter(i[:, 0] > 3, i[:, 1]), 2),
+            "into_input": (lambda s, i: i[:, 1].masked_scatter(i[:, 0] > 3, s), 0),
+            "args_already_match": (
+                lambda s, i: i[:, 1].masked_scatter(i[:, 0] > 3, i[:, 2]),
+                None,
+            ),
+            # The literal is lifted to a graph input, which the pass narrows.
+            "literal_source": (
+                lambda s, i: s.masked_scatter(i[:, 0] > 3, torch.tensor([7, 5])),
+                2,
+            ),
+        }
+        for name, (fn, cast_index) in cases.items():
+            with self.subTest(name=name):
+                sample_input = (x, ids)
+                module = SumMeetsInput(fn)
+                edge_program = to_edge(
+                    torch.export.export(module, sample_input, strict=True)
+                ).exported_program()
+                graph_module = I64toI32(edge_program)(
+                    edge_program.graph_module
+                ).graph_module
+                user_inputs = iter(sample_input)
+                inputs = [
+                    (
+                        edge_program.constants[spec.target]
+                        if spec.target
+                        else next(user_inputs)
+                    )
+                    for spec in edge_program.graph_signature.input_specs
+                ]
+                torch.testing.assert_close(
+                    graph_module(*inputs)[0], module(*sample_input)
+                )
+                (op,) = graph_module.graph.find_nodes(
+                    op="call_function", target=exir_ops.edge.aten.masked_scatter.default
+                )
+                # The args (0 self, 2 source) cast to the masked_scatter dtype.
+                casts = [
+                    i
+                    for i in (0, 2)
+                    if op.args[i].target == exir_ops.edge.aten._to_copy.default
+                    and op.args[i].kwargs["dtype"] == op.meta["val"].dtype
+                ]
+                self.assertEqual(casts, [] if cast_index is None else [cast_index])
+
+        # Lowering runs the pass with the other QNN passes around it.
+        for name in ("into_sum", "into_input"):
+            with self.subTest(lowers=name):
+                try:
+                    edge = to_edge_transform_and_lower_to_qnn(
+                        SumMeetsInput(cases[name][0]).eval(),
+                        (x, ids),
+                        self._htp_compiler_specs(True),
+                    )
+                except RuntimeError as e:
+                    skip_if_qnn_sdk_is_missing(self, e)
+                    raise
+                # QNN has no masked_scatter builder, so it stays on the CPU.
+                self.assertIn(
+                    exir_ops.edge.aten.masked_scatter.default,
+                    [n.target for n in edge.exported_program().graph.nodes],
+                )
+
+    def test_i64_to_i32_masked_scatter_with_a_folded_constant(self):
+        class FromBuffer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("value", torch.full((2, 4), 0.5))
+
+            def forward(self, y):
+                return (self.value + self.value).masked_scatter(y > 0, y)
+
+        # A custom pass order can run ConstantFolding first; the pass then gets
+        # the folded constant as a plain tensor.
+        module = FromBuffer()
+        y = torch.tensor([[1.0, -1.0, 2.0, -2.0], [3.0, 0.0, -3.0, 4.0]])
+        edge_program = to_edge(
+            torch.export.export(module, (y,), strict=True)
+        ).exported_program()
+        graph_module = ConstantFolding(edge_program)(
+            edge_program.graph_module
+        ).graph_module
+        (op,) = graph_module.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.masked_scatter.default
+        )
+        self.assertEqual(op.args[0].op, "get_attr")
+        graph_module = I64toI32(edge_program)(graph_module).graph_module
+        torch.testing.assert_close(graph_module(module.value, y)[0], module(y))
+
+    def test_i64_to_i32_masked_scatter_with_a_keyword_source(self):
+        class Scatter(torch.nn.Module):
+            def forward(self, x, y):
+                return x.masked_scatter(y > 0, y)
+
+        # A custom pass can build masked_scatter with source as a keyword.
+        module = Scatter()
+        sample_input = (torch.tensor([1.0, -2.0, 3.0]), torch.tensor([7.0, -1.0, 5.0]))
+        edge_program = to_edge(
+            torch.export.export(module, sample_input, strict=True)
+        ).exported_program()
+        (op,) = edge_program.graph.find_nodes(
+            op="call_function", target=exir_ops.edge.aten.masked_scatter.default
+        )
+        op.kwargs = {"source": op.args[2]}
+        op.args = op.args[:2]
+        graph_module = I64toI32(edge_program)(edge_program.graph_module).graph_module
+        torch.testing.assert_close(
+            graph_module(*sample_input)[0], module(*sample_input)
+        )
+
     def test_cast_to_float_adds_int32_step_and_quantize(self):
         quant_attrs = {
             QCOM_ENCODING: exir_ops.edge.quantized_decomposed.quantize_per_tensor.default,

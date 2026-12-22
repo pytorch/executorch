@@ -2165,6 +2165,27 @@ class MaskedFill(torch.nn.Module):
         )
 
 
+class MaskedScatterWithSum(torch.nn.Module):
+    def __init__(self, sum_as_self):
+        super().__init__()
+        self.sum_as_self = sum_as_self
+
+    def forward(self, x, ids):
+        count = (x > 0.5).sum(-1)
+        if self.sum_as_self:
+            return count.masked_scatter(ids[:, 0] > 3, ids[:, 1])
+        return ids[:, 1].masked_scatter(ids[:, 0] > 3, count)
+
+
+class MaskedScatterWithSumAsIndex(MaskedScatterWithSum):
+    def __init__(self, sum_as_self):
+        super().__init__(sum_as_self)
+        self.register_buffer("rows", torch.arange(40.0).reshape(10, 4))
+
+    def forward(self, x, ids):
+        return self.rows[super().forward(x, ids)]
+
+
 class MaskedSoftmax(torch.nn.Module):
     def __init__(self):
         super().__init__()

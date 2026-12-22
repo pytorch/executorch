@@ -2166,6 +2166,26 @@ class TestQNNFloatingPointOperator(TestQNN):
                         index += 1
                         self.lower_module_and_test_output(module, sample_input)
 
+    def test_qnn_backend_masked_scatter_with_sum(self):
+        # The sum stays int64 and the int64 ids are narrowed to int32, so
+        # I64toI32 widens the ids for masked_scatter, which runs on the CPU.
+        self.rtol = 0
+        x = torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]])
+        ids = torch.tensor([[4, 7, 1], [2, 5, 0], [5, 9, 2]])
+        for sum_as_self in (True, False):
+            # The table model indexes on the HTP with the masked_scatter result.
+            # Integers compare exactly. Table rows differ by 4, so atol=1 still
+            # catches a wrong row while allowing the HTP's small float error.
+            for module, atol, partitions in (
+                (MaskedScatterWithSum(sum_as_self), 0, 1),  # noqa: F405
+                (MaskedScatterWithSumAsIndex(sum_as_self), 1, 2),  # noqa: F405
+            ):
+                with self.subTest(sum_as_self=sum_as_self, model=type(module).__name__):
+                    self.atol = atol
+                    self.lower_module_and_test_output(
+                        module, (x, ids), expected_partitions=partitions
+                    )
+
     def test_qnn_backend_maximum(self):
         module = Maximum()  # noqa: F405
         sample_input = (torch.randn(1, 2, 3, 4), torch.randn(2, 3, 4))
@@ -5804,6 +5824,24 @@ class TestQNNQuantizedOperator(TestQNN):
                         index += 1
                         module = self.get_qdq_module(module, sample_input)
                         self.lower_module_and_test_output(module, sample_input)
+
+    def test_qnn_backend_masked_scatter_with_sum(self):
+        # The class rtol of 1 would accept a wrong integer or a wrong table row.
+        self.rtol = 0
+        x = torch.tensor([[0.9, 0.1, 0.7], [0.2, 0.1, 0.3], [0.6, 0.8, 0.9]])
+        ids = torch.tensor([[4, 7, 1], [2, 5, 0], [5, 9, 2]])
+        for sum_as_self in (True, False):
+            # Table rows differ by 4, so atol=1 still catches a wrong row.
+            for module, atol, partitions in (
+                (MaskedScatterWithSum(sum_as_self), 0, 1),  # noqa: F405
+                (MaskedScatterWithSumAsIndex(sum_as_self), 1, 2),  # noqa: F405
+            ):
+                with self.subTest(sum_as_self=sum_as_self, model=type(module).__name__):
+                    self.atol = atol
+                    module = self.get_qdq_module(module, (x, ids))
+                    self.lower_module_and_test_output(
+                        module, (x, ids), expected_partitions=partitions
+                    )
 
     def test_qnn_backend_maximum(self):
         module = Maximum()  # noqa: F405
