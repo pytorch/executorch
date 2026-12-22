@@ -75,7 +75,7 @@ Tensor& custom_quantized_sdpa_out(
     const optional<Tensor>& k_scales,
     const optional<Tensor>& v_zero_points,
     const optional<Tensor>& v_scales,
-    const bool is_seq_at_dim_1,
+    const bool is_seq_at_dim_2,
     Tensor& output);
 
 std::tuple<Tensor&, Tensor&> gated_delta_rule_out(

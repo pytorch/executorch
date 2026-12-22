@@ -23,7 +23,7 @@ include(FetchContent)
 
 # CMSIS-NN configuration with dynamic path detection
 set(CMSIS_NN_VERSION
-    "63119cb8e783f4bd2bf9ac84e0a1a4bc9c6d6919"
+    "v8.1.0"
     CACHE STRING "CMSIS-NN version to download"
 )
 set(CMSIS_NN_LOCAL_PATH
@@ -165,4 +165,8 @@ if(EXECUTORCH_BUILD_CORTEX_M)
     PUBLIC_HEADER
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/executorch/backends/cortex_m/ops/
   )
+
+  if(EXECUTORCH_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    add_subdirectory(tests/kernels)
+  endif()
 endif()

@@ -179,6 +179,12 @@ OP_CASES = {
         (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
         None,
     ),
+    "swapaxes": OpCase(
+        torch.ops.aten.swapaxes.default,
+        _build_module(lambda x, y: torch.ops.aten.swapaxes.default(x, 2, 3)),
+        (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
+        None,
+    ),
     "transpose_copy": OpCase(
         torch.ops.aten.transpose_copy.int,
         _build_module(lambda x, y: torch.ops.aten.transpose_copy.int(x, 2, 3)),
@@ -560,6 +566,24 @@ OP_CASES = {
                 x, torch.full_like(x, -1.0), torch.full_like(x, 1.0)
             )
         ),
+        (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
+        None,
+    ),
+    "clamp_min": OpCase(
+        torch.ops.aten.clamp_min.default,
+        _build_module(lambda x, y: torch.ops.aten.clamp_min.default(x, -1.0)),
+        (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
+        None,
+    ),
+    "clamp_max": OpCase(
+        torch.ops.aten.clamp_max.default,
+        _build_module(lambda x, y: torch.ops.aten.clamp_max.default(x, 1.0)),
+        (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
+        None,
+    ),
+    "clip": OpCase(
+        torch.ops.aten.clip.default,
+        _build_module(lambda x, y: torch.ops.aten.clip.default(x, -1.0, 1.0)),
         (torch.randn(2, 3, 4, 5), torch.randn(2, 3, 4, 5)),
         None,
     ),

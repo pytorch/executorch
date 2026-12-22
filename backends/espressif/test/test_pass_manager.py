@@ -6,6 +6,8 @@
 
 import copy
 import math
+import sys
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,16 +18,22 @@ from executorch.backends.espressif import (
     to_espnn_edge,
 )
 from executorch.backends.espressif.passes import EspPassManager
+from executorch.backends.espressif.passes.lower_to_esp import LowerToEsp
+from executorch.backends.espressif.scratch import get_scratch_queries
+from executorch.backends.espressif.target import EspKernelMode, EspTarget
 from executorch.backends.espressif.test.tester import EspRunPasses, EspTester
 from executorch.backends.test.harness.stages import Quantize
 from executorch.backends.transforms.fused_quant.graph_utils import (
     get_qparams_from_node,
     get_scale,
 )
+from executorch.backends.transforms.permute_pass_utils import get_arg
 from executorch.exir import to_edge, to_edge_transform_and_lower
 from executorch.exir._serialize._program import deserialize_pte_binary
 from executorch.exir.dialects._ops import ops as exir_ops
-from executorch.export import export
+from executorch.exir.schema import ScalarType, Tensor
+from executorch.export import export, ExportRecipe, LoweringRecipe
+from torch.fx.passes.infra.pass_manager import PassManager
 
 
 class Multiply(torch.nn.Module):
@@ -63,6 +71,141 @@ class SpatialAndFloatUsers(torch.nn.Module):
     def forward(self, x):
         y = self.conv(x)
         return self.pool(y), torch.sin(y)
+
+
+class ScratchOperators(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = torch.nn.Conv2d(4, 4, 3, padding=1)
+        self.depthwise = torch.nn.Conv2d(4, 4, 3, padding=1, groups=4)
+
+    def forward(self, x):
+        return self.depthwise(self.conv(x)).mean((2, 3)).softmax(-1)
+
+
+@pytest.fixture(scope="module")
+def scratch_program():
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        tester = EspTester(ScratchOperators(), (torch.randn(1, 4, 5, 7),))
+    return tester.export_fused_quant().to_edge().get_artifact().exported_program()
+
+
+@pytest.mark.parametrize("pass_type", [LowerToEsp, EspPassManager])
+@pytest.mark.parametrize("missing", ["module", "class"])
+def test_pass_requires_sizing_before_running(pass_type, monkeypatch, missing):
+    if missing == "module":
+        monkeypatch.setitem(
+            sys.modules, "executorch.backends.espressif._esp_nn_scratch_esp32s3", None
+        )
+    else:
+        queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
+        monkeypatch.delattr(sys.modules[type(queries).__module__], "ScratchQuery")
+    with pytest.raises(ImportError, match="EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON"):
+        pass_type()
+
+
+@pytest.mark.parametrize("allow_cpu_fallback", [True, False])
+@pytest.mark.parametrize(
+    "model,inputs",
+    [
+        (Multiply(), (torch.ones(2, 3), torch.ones(2, 3))),
+        (torch.nn.Identity(), (torch.ones(2, 3),)),
+        (torch.nn.Linear(3, 2), (torch.ones(2, 3),)),
+        (SpatialAndFloatUsers(), (torch.ones(1, 4, 5, 7),)),
+    ],
+    ids=["scratch_free", "no_match", "linear", "portable_convolution"],
+)
+def test_recipe_requires_sizing(model, inputs, allow_cpu_fallback, monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "executorch.backends.espressif._esp_nn_scratch_esp32s3", None
+    )
+    with pytest.raises(ImportError, match="EXECUTORCH_BUILD_ESP_NN_PYBINDS=ON"):
+        export(
+            model,
+            example_inputs=[inputs],
+            export_recipe=get_esp_fused_quant_recipe(
+                allow_cpu_fallback=allow_cpu_fallback
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "getter",
+    [
+        "conv2d_scratch_size",
+        "depthwise_conv2d_scratch_size",
+        "mean_scratch_size",
+        "softmax_scratch_size",
+    ],
+)
+@pytest.mark.parametrize("error_type", [ValueError, AttributeError])
+def test_sizing_failures_abort_lowering(
+    scratch_program, monkeypatch, getter, error_type
+):
+    queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
+    error = error_type("scratch sizing failed")
+    monkeypatch.setattr(type(queries), getter, staticmethod(Mock(side_effect=error)))
+    graph = str(scratch_program.graph)
+    with pytest.raises(Exception, match="LowerToEsp") as exc_info:
+        EspPassManager()(scratch_program)
+    assert exc_info.value.__cause__ is error
+    assert str(scratch_program.graph) == graph
+
+
+@pytest.mark.parametrize(
+    "getter,operator",
+    [
+        ("conv2d_scratch_size", exir_ops.edge.esp_nn.quantized_conv2d_int8.default),
+        (
+            "depthwise_conv2d_scratch_size",
+            exir_ops.edge.esp_nn.quantized_depthwise_conv2d_int8.default,
+        ),
+        ("mean_scratch_size", exir_ops.edge.esp_nn.quantized_mean_int8.default),
+        ("softmax_scratch_size", exir_ops.edge.esp_nn.quantized_softmax_int8.default),
+    ],
+)
+def test_unsupported_sizing_falls_back(scratch_program, monkeypatch, getter, operator):
+    queries = get_scratch_queries(EspTarget.ESP32S3, EspKernelMode.OPTIMIZED)
+    size_query = Mock(return_value=None)
+    monkeypatch.setattr(type(queries), getter, staticmethod(size_query))
+    lowered = EspPassManager()(scratch_program).exported_program
+    size_query.assert_called_once()
+    assert not lowered.graph.find_nodes(op="call_function", target=operator)
+
+
+def test_pass_reuses_its_selected_provider(monkeypatch):
+    program = (
+        EspTester(torch.nn.Softmax(-1), (torch.randn(3, 10),))
+        .export_fused_quant()
+        .to_edge()
+        .get_artifact()
+        .exported_program()
+    )
+    optimized = LowerToEsp()
+    optimized_size = get_scratch_queries(
+        EspTarget.ESP32S3, EspKernelMode.OPTIMIZED
+    ).softmax_scratch_size(width=10, height=3)
+    ansi_size = get_scratch_queries(
+        EspTarget.ESP32S3, EspKernelMode.ANSI
+    ).softmax_scratch_size(width=10, height=3)
+    monkeypatch.setitem(
+        sys.modules, "executorch.backends.espressif._esp_nn_scratch_esp32s3", None
+    )
+    ansi = LowerToEsp(kernel_mode=EspKernelMode.ANSI)
+    for lowering, expected_size in [
+        (optimized, optimized_size),
+        (ansi, ansi_size),
+        (optimized, optimized_size),
+    ]:
+        lowered = lowering(copy.deepcopy(program)).exported_program
+        (node,) = lowered.graph.find_nodes(
+            op="call_function",
+            target=exir_ops.edge.esp_nn.quantized_softmax_int8.default,
+        )
+        assert get_arg(node, "scratch").meta["val"].numel() == expected_size
+    with pytest.raises(ImportError):
+        LowerToEsp()
 
 
 def _output_scale(program):
@@ -118,10 +261,13 @@ def test_public_entry_points_keep_delegate_and_operator_library_separate():
         export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
     )
     edge = session.get_edge_program_manager()
-    assert get_operator_library_report(edge) == {
-        "esp_nn_ops": 1,
-        "cpu_ops": [],
-        "layout_ops": [],
+    report = get_operator_library_report(edge)
+    assert report["esp_nn_ops"] == 1
+    assert report["cpu_ops"] == []
+    assert report["layout_ops"] == []
+    assert {op["target"] for op in report["quantization_ops"]} == {
+        "quantized_decomposed::quantize_per_tensor.out",
+        "quantized_decomposed::dequantize_per_tensor.out",
     }
     assert edge.compile_config._check_ir_validity
     serialized = deserialize_pte_binary(
@@ -168,6 +314,70 @@ def test_public_recipe_preserves_numerics(model):
     assert session.get_executorch_program_manager().buffer
 
 
+@pytest.mark.parametrize("quantized", [True, False], ids=["int8", "float"])
+@pytest.mark.parametrize("composed", [False, True], ids=["standalone", "composed"])
+def test_public_recipe_initializes_history(quantized, composed):
+    class History(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("state", torch.zeros(2))
+
+        def forward(self, frame):
+            window = torch.cat((self.state, frame))
+            update = window[1:]
+            self.state.copy_(update if quantized else update.sin())
+            return window
+
+    recipe = get_esp_fused_quant_recipe()
+    if composed:
+        recipe = ExportRecipe.combine(
+            [
+                recipe,
+                ExportRecipe(
+                    strict=recipe.strict,
+                    pipeline_stages=recipe.pipeline_stages,
+                    lowering_recipe=LoweringRecipe(
+                        edge_transform_passes=[lambda _, __: PassManager()],
+                    ),
+                ),
+            ]
+        )
+    session = export(
+        History(),
+        example_inputs=[(torch.ones(1),)],
+        export_recipe=recipe,
+    )
+    program = session.get_exported_program()
+    history = program.state_dict["state"]
+    assert history.dtype == (torch.int8 if quantized else torch.float32)
+    if quantized:
+        output = next(node for node in program.graph.nodes if node.op == "output")
+        dequantize = output.args[0][-1]
+        assert (
+            dequantize.target
+            == torch.ops.quantized_decomposed.dequantize_per_tensor.default
+        )
+        assert torch.all(history == dequantize.args[2])
+    else:
+        torch.testing.assert_close(history, torch.zeros(2), atol=0, rtol=0)
+    serialized = deserialize_pte_binary(session.get_executorch_program_manager().buffer)
+    initialized = [
+        value.val
+        for value in serialized.program.execution_plan[0].values
+        if isinstance(value.val, Tensor)
+        and value.val.allocation_info is not None
+        and value.val.data_buffer_idx > 0
+    ]
+    assert len(initialized) == 1
+    assert initialized[0].scalar_type == (
+        ScalarType.CHAR if quantized else ScalarType.FLOAT
+    )
+    assert initialized[0].sizes == list(history.shape)
+    assert serialized.mutable_data is not None
+    storage = serialized.mutable_data[initialized[0].data_buffer_idx].storage
+    assert storage[: history.nbytes] == history.numpy().tobytes()
+
+
 def test_public_report_classifies_memory_views_as_layout():
     inputs = (torch.ones(2, 3), torch.ones(2, 3))
     session = export(
@@ -202,6 +412,7 @@ def test_operator_library_strict_mode_accepts_no_compute():
         "esp_nn_ops": 0,
         "cpu_ops": [],
         "layout_ops": [],
+        "quantization_ops": [],
     }
 
 
@@ -273,11 +484,11 @@ def test_operator_library_reports_all_methods():
         constant_methods={"version": 1},
     )
     edge = session.get_edge_program_manager()
-    assert get_operator_library_report(edge) == {
-        "esp_nn_ops": 2,
-        "cpu_ops": [],
-        "layout_ops": [],
-    }
+    report = get_operator_library_report(edge)
+    assert report["esp_nn_ops"] == 2
+    assert report["cpu_ops"] == []
+    assert report["layout_ops"] == []
+    assert {op["method"] for op in report["quantization_ops"]} == {"forward", "other"}
     serialized = deserialize_pte_binary(
         session.get_executorch_program_manager().buffer
     ).program
@@ -464,6 +675,77 @@ def test_strict_export_rejects_portable_pool():
             example_inputs=[(torch.ones(1, 5, 5, 7),)],
             export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
         )
+
+
+def test_strict_export_accepts_layout_without_accelerated_compute():
+    class PermuteAndReshape(torch.nn.Module):
+        def forward(self, x):
+            return x.permute(1, 0).reshape(-1)
+
+    inputs = (torch.arange(12, dtype=torch.float32).reshape(3, 4),)
+    model = PermuteAndReshape()
+    session = export(
+        model,
+        example_inputs=[inputs],
+        export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+    )
+    edge = session.get_edge_program_manager()
+    report = get_operator_library_report(edge)
+    assert report["esp_nn_ops"] == 0
+    assert report["cpu_ops"] == []
+    assert report["quantization_ops"] == []
+    assert {op["target"] for op in report["layout_ops"]} == {
+        "aten::permute_copy.out",
+        "aten::view_copy.out",
+    }
+    torch.testing.assert_close(
+        edge.exported_program().module()(*inputs), model(*inputs)
+    )
+    assert session.get_executorch_program_manager().buffer
+
+
+@pytest.mark.parametrize(
+    "spatial",
+    [
+        torch.nn.Conv2d(4, 8, 3),
+        torch.nn.Conv2d(4, 4, 3, groups=4),
+        torch.nn.MaxPool2d(2),
+        torch.nn.AvgPool2d(2),
+    ],
+    ids=["conv2d", "depthwise", "maxpool", "avgpool"],
+)
+def test_strict_export_accepts_layout_after_hoisted_activation(spatial):
+    model = torch.nn.Sequential(spatial, torch.nn.Sigmoid())
+    inputs = (torch.linspace(-1, 1, 140).reshape(1, 4, 5, 7),)
+    session = export(
+        model,
+        example_inputs=[inputs],
+        export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+    )
+    report = get_operator_library_report(session.get_edge_program_manager())
+    assert report["esp_nn_ops"] == 2
+    assert report["cpu_ops"] == []
+    assert len(report["layout_ops"]) == 2
+    assert all(op["target"] == "aten::permute_copy.out" for op in report["layout_ops"])
+    assert {op["target"] for op in report["quantization_ops"]} == {
+        "quantized_decomposed::quantize_per_tensor.out",
+        "quantized_decomposed::dequantize_per_tensor.out",
+    }
+    assert session.get_executorch_program_manager().buffer
+
+
+def test_strict_export_rejects_compute_after_layout():
+    class PermuteAndSin(torch.nn.Module):
+        def forward(self, x):
+            return torch.sin(x.permute(1, 0))
+
+    with pytest.raises(RuntimeError, match=r"forward\.\w+ \(aten::sin\)") as error:
+        export(
+            PermuteAndSin(),
+            example_inputs=[(torch.ones(3, 4),)],
+            export_recipe=get_esp_fused_quant_recipe(allow_cpu_fallback=False),
+        )
+    assert "aten::permute_copy" not in str(error.value)
 
 
 @pytest.mark.parametrize(

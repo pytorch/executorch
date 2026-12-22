@@ -7,14 +7,18 @@
  */
 #include <executorch/examples/models/muse-glimmer/runtime/runners/batching_bootstrap.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
+#include <string_view>
 
 DEFINE_string(
     prompt,
     "The meaning of life is",
-    "Prompt text; one <img> marker for an image");
+    "Prompt text; use <img> for an image and <video> for a video");
 DEFINE_string(image_path, "", "Optional local JPEG/PNG image");
+DEFINE_string(video_path, "", "Optional local MP4 video");
 DEFINE_int32(max_new_tokens, 128, "Maximum generated tokens");
 DEFINE_double(temperature, 0, "Sampling temperature");
 DEFINE_double(top_p, 1, "Nucleus sampling probability");
@@ -37,6 +41,68 @@ std::string base64(const std::vector<uint8_t>& bytes) {
   }
   return out;
 }
+
+nlohmann::json make_prompt_request(size_t remaining) {
+  if (FLAGS_image_path.empty() && FLAGS_video_path.empty()) {
+    return {{"prompt", FLAGS_prompt}};
+  }
+
+  struct Attachment {
+    const std::string* path;
+    std::string_view marker;
+    const char* kind;
+  };
+  std::array attachments{
+      Attachment{&FLAGS_image_path, "<img>", "image"},
+      Attachment{&FLAGS_video_path, "<video>", "video"},
+  };
+  std::sort(
+      attachments.begin(), attachments.end(), [](const auto& a, const auto& b) {
+        return FLAGS_prompt.find(a.marker) < FLAGS_prompt.find(b.marker);
+      });
+
+  auto segments = nlohmann::json::array();
+  size_t cursor = 0;
+  for (const auto& attachment : attachments) {
+    if (attachment.path->empty()) {
+      continue;
+    }
+    const std::string kind = attachment.kind;
+    const auto start = FLAGS_prompt.find(attachment.marker);
+    if (start == std::string::npos ||
+        FLAGS_prompt.find(
+            attachment.marker, start + attachment.marker.size()) !=
+            std::string::npos) {
+      throw std::runtime_error(
+          "--" + kind + "_path requires exactly one " +
+          std::string(attachment.marker) + " marker");
+    }
+    std::ifstream file(*attachment.path, std::ios::binary | std::ios::ate);
+    const auto count = file.tellg();
+    if (!file || count <= 0 || static_cast<uint64_t>(count) > remaining) {
+      throw std::runtime_error(kind + " file missing, empty, or oversized");
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(count));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), count)) {
+      throw std::runtime_error("could not read " + kind + " file");
+    }
+    remaining -= bytes.size();
+
+    const char* mime_type = kind == "video"
+        ? "video/mp4"
+        : (bytes.front() == 0x89 ? "image/png" : "image/jpeg");
+    segments.push_back({{"text", FLAGS_prompt.substr(cursor, start - cursor)}});
+    segments.push_back(
+        {{kind,
+          {{"encoding", "base64"},
+           {"mime_type", mime_type},
+           {"data", base64(bytes)}}}});
+    cursor = start + attachment.marker.size();
+  }
+  segments.push_back({{"text", FLAGS_prompt.substr(cursor)}});
+  return {{"prompt_segments", std::move(segments)}};
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -44,25 +110,8 @@ int main(int argc, char** argv) {
   try {
     namespace llm = executorch::extension::llm;
     auto batching_runtime = llm::create_muse_glimmer_batching_runtime();
-    nlohmann::json request{{"prompt", FLAGS_prompt}};
-    if (!FLAGS_image_path.empty()) {
-      std::ifstream file(FLAGS_image_path, std::ios::binary | std::ios::ate);
-      const auto count = file.tellg();
-      if (!file || count <= 0 ||
-          static_cast<uint64_t>(count) > batching_runtime->backend.preparation
-                                             ->image_limits.max_encoded_bytes) {
-        throw std::runtime_error("image file missing, empty, or oversized");
-      }
-      std::vector<uint8_t> bytes(static_cast<size_t>(count));
-      file.seekg(0);
-      file.read(reinterpret_cast<char*>(bytes.data()), count);
-      if (!file)
-        throw std::runtime_error("could not read image file");
-      request["image"] = {
-          {"encoding", "base64"},
-          {"mime_type", bytes[0] == 0x89 ? "image/png" : "image/jpeg"},
-          {"data", base64(bytes)}};
-    }
+    auto request = make_prompt_request(
+        batching_runtime->backend.preparation->image_limits.max_encoded_bytes);
     llm::serving::GenerationOptions options;
     options.max_new_tokens = FLAGS_max_new_tokens;
     options.sampling = {

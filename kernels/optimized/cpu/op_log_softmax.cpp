@@ -39,6 +39,11 @@ void log_softmax_kernel(const Tensor& input, int64_t dim, Tensor& out) {
     return;
   }
 
+  // The ATen helpers below divide by zero when the reduced or inner size is 0.
+  if (input.numel() == 0) {
+    return;
+  }
+
   int64_t dim_size = input.size(dim);
 
   int64_t outer_size = 1;

@@ -125,8 +125,6 @@ PARAMETERS = (
     "flow_normalization",
     "flow_scale",
     "flow_zero_point",
-    "input_scale",
-    "input_zero_point",
     "output_scale",
     "output_zero_point",
 )
@@ -397,7 +395,7 @@ def _phase_major_parameters(program, phase):
         raise ValueError("Expected a private PixelShuffle output rescale.")
     producer = phase.args[0]
     if (
-        not _is_op(producer, TOSA.TRANSPOSE_CONV2D.default, 5)
+        not _is_op(producer, TOSA.TRANSPOSE_CONV2D.default, 7)
         or set(producer.users) != {phase}
         or producer.meta["val"].dtype != torch.int32
         or not _is_rescale(phase, torch.int8, per_channel=len(phase.args[1]) > 1)
@@ -510,7 +508,7 @@ class PackRifeWarpsAndConcatPass(ArmPass):
         if any({k: p[k] for k in PARAMETERS} != parameters for p in payloads) or [
             p["flow_channel_offset"] for p in payloads
         ] != [0, 2, 0, 2]:
-            raise ValueError("Warp packing requires identical sampling qparams.")
+            raise ValueError("Warp packing requires common flow and output qparams.")
         flow = customs[0].args[0][1]
         if any(n.args[0][1] is not flow for n in customs) or (
             not _is_op(flow, TOSA.TRANSPOSE.default, 2)
@@ -527,7 +525,7 @@ class PackRifeWarpsAndConcatPass(ArmPass):
         ):
             raise ValueError("Expected a constant signed INT8 timestep.")
         users = list(concat.users)
-        if len(users) != 1 or not _is_op(users[0], TOSA.CONV2D.default, 6):
+        if len(users) != 1 or not _is_op(users[0], TOSA.CONV2D.default, 8):
             raise ValueError("Expected one convolution after the concat.")
         conv = users[0]
         _symmetric_weight(conv)
@@ -661,4 +659,9 @@ class PackRifeWarpsAndConcatPass(ArmPass):
         graph.eliminate_dead_code()
         graph.lint()
         graph_module.recompile()
+        logger.debug(
+            "Fused packed RIFE warps into shader %s: normalization_xy=%s retained",
+            OPERATOR_NAME,
+            payloads[0]["flow_normalization"],
+        )
         return PassResult(graph_module, True)

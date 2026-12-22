@@ -8,6 +8,8 @@
 
 #include <executorch/kernels/test/FunctionHeaderWrapper.h> // Declares the operator
 #include <executorch/kernels/test/TestUtil.h>
+#include <executorch/kernels/test/supported_features.h>
+#include <executorch/kernels/test/supported_features_skip.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_factory.h>
 #include <executorch/runtime/core/exec_aten/testing_util/tensor_util.h>
@@ -349,6 +351,53 @@ class OpNativeGroupNormTest : public OperatorTest {
     };
     run_death_test_cases(test_cases);
   }
+
+  template <ScalarType DTYPE>
+  void test_large_mean_groups(double base, int32_t HxW) {
+    TensorFactory<DTYPE> tf;
+    using CTYPE = typename TensorFactory<DTYPE>::ctype;
+    // Group 0 alternates base - 1 and base + 1, so its mean is base and its
+    // variance is 1. Group 1 is constant, so its variance is 0.
+    const std::vector<int32_t> sizes = {1, 4, HxW};
+    const int32_t group_size = 2 * HxW;
+    std::vector<CTYPE> values(2 * group_size, static_cast<CTYPE>(base));
+    for (int i = 0; i < group_size; ++i) {
+      values[i] = static_cast<CTYPE>(i % 2 == 0 ? base - 1 : base + 1);
+    }
+    for (const bool affine : {false, true}) {
+      SCOPED_TRACE(
+          ::testing::Message() << "HxW=" << HxW << " affine=" << affine);
+      std::vector<CTYPE> expected(
+          2 * group_size, static_cast<CTYPE>(affine ? 0.5 : 0));
+      for (int i = 0; i < group_size; ++i) {
+        const double sign = i % 2 == 0 ? -1 : 1;
+        expected[i] = static_cast<CTYPE>(affine ? 2 * sign + 0.5 : sign);
+      }
+      optional<Tensor> weight, bias;
+      if (affine) {
+        weight = tf.full({4}, 2);
+        bias = tf.full({4}, 0.5);
+      }
+      Tensor out = tf.zeros(sizes);
+      Tensor mean = tf.zeros({1, 2});
+      Tensor rstd = tf.zeros({1, 2});
+      op_native_group_norm_out(
+          tf.make(sizes, values),
+          weight,
+          bias,
+          /*N=*/1,
+          /*C=*/4,
+          HxW,
+          /*group=*/2,
+          /*eps=*/1e-6,
+          out,
+          mean,
+          rstd);
+      EXPECT_TENSOR_CLOSE(out, tf.make(sizes, expected));
+      EXPECT_TENSOR_CLOSE(mean, tf.full({1, 2}, static_cast<CTYPE>(base)));
+      EXPECT_TENSOR_CLOSE(rstd, tf.make({1, 2}, {1, 1000}));
+    }
+  }
 };
 
 /// Describes a test case, using tensors of the specified DTYPE.
@@ -371,4 +420,21 @@ TEST_F(OpNativeGroupNormTest, BFloat16Tensors) {
 TEST_F(OpNativeGroupNormTest, IntTensorsDies) {
   // Cannot be represented by a type other than float.
   run_int_test_cases<ScalarType::Int>();
+}
+
+TEST_F(OpNativeGroupNormTest, FloatLargeMeanGroups) {
+  ET_SKIP_IF(
+      torch::executor::testing::SupportedFeatures::get()->is_aten,
+      "ATen applies the group mean and bias in one float offset");
+  // Groups of 6, 8 and 10 elements.
+  for (const int32_t HxW : {3, 4, 5}) {
+    test_large_mean_groups<ScalarType::Float>(1e4, HxW);
+  }
+}
+
+TEST_F(OpNativeGroupNormTest, DoubleLargeMeanGroups) {
+  // base +/- 1 is not representable in float.
+  for (const int32_t HxW : {3, 4, 5}) {
+    test_large_mean_groups<ScalarType::Double>(1e9, HxW);
+  }
 }

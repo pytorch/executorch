@@ -150,10 +150,21 @@ if [[ "$FLOW" == *nxp* ]]; then
     mkdir -p examples/nxp/executor_runner/build
     pushd examples/nxp/executor_runner/build
     cmake -DCMAKE_BUILD_TYPE=Release ..
-    make -j"$(nproc)" nxp_executor_runner
+    make -j"$(nproc)" nxp_executor_runner_imxrt700
     popd
 
-    export NXP_RUNNER_PATH="$(pwd)/examples/nxp/executor_runner/build/nxp_executor_runner"
+    export NXP_RUNNER_PATH="$(pwd)/examples/nxp/executor_runner/build/nxp_executor_runner_imxrt700"
+fi
+
+if [[ "$FLOW" == *cadence* ]]; then
+    # Every Cadence case runs on the x86 cadence_runner. The suite sets per-test
+    # timeouts, which take effect only with pytest-timeout installed.
+    backends/cadence/build_cadence_runner.sh
+    pip install pytest-timeout==2.4.0
+    # pytest-xdist runs a worker per core. Torch's default of a thread per core in
+    # each worker oversubscribes the machine, and large models then run past the
+    # suite's timeout.
+    export OMP_NUM_THREADS=1
 fi
 
 EXIT_CODE=0
@@ -175,3 +186,9 @@ fi
 ${CONDA_RUN_CMD} pytest "${PYTEST_ARGS[@]}" || EXIT_CODE=$?
 # Generate markdown summary.
 ${CONDA_RUN_CMD} python -m executorch.backends.test.suite.generate_markdown_summary_json "$REPORT_FILE" > ${GITHUB_STEP_SUMMARY:-"step_summary.md"} --exit-code $EXIT_CODE
+
+# The Cadence flows list their known failures as strict xfails, so any other
+# failure, an unexpected pass or an empty selection fails the job.
+if [[ "$FLOW" == cadence_* ]]; then
+    exit "$EXIT_CODE"
+fi

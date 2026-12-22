@@ -177,18 +177,6 @@ class EthosUBackend final : public ::executorch::runtime::BackendInterface {
       return Error::InvalidProgram;
     }
 
-    EXECUTORCH_PROF_START(
-        event_tracer,
-        event_tracer_local_scope,
-        "+EthosUBackend::init()vela_bin_read()");
-    VelaHandles handles{};
-    const Error read_status =
-        vela_bin_read(data, size, context.get_named_data_map(), &handles);
-    EXECUTORCH_PROF_END(event_tracer, event_tracer_local_scope);
-    if (read_status != Error::Ok) {
-      return read_status;
-    }
-
     MemoryAllocator* allocator = context.get_runtime_allocator();
     if (allocator == nullptr) {
       return Error::MemoryAllocationFailed;
@@ -198,7 +186,19 @@ class EthosUBackend final : public ::executorch::runtime::BackendInterface {
       return Error::MemoryAllocationFailed;
     }
     new (handle) ExecutionHandle();
-    handle->handles = handles;
+
+    EXECUTORCH_PROF_START(
+        event_tracer,
+        event_tracer_local_scope,
+        "+EthosUBackend::init()vela_bin_read()");
+    const Error read_status = vela_bin_read(
+        data, size, context.get_named_data_map(), &handle->handles);
+    EXECUTORCH_PROF_END(event_tracer, event_tracer_local_scope);
+    if (read_status != Error::Ok) {
+      handle->~ExecutionHandle();
+      return read_status;
+    }
+
     const Error platform_status =
         platform_init(compile_specs, allocator, handle);
     if (platform_status != Error::Ok) {

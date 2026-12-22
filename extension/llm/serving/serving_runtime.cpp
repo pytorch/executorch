@@ -47,6 +47,7 @@ struct TextRequest {
   PromptInput input;
   batching::PreparedInputPtr prepared;
   std::optional<PromptPreparation> prepare;
+  std::optional<PreparedPromptResult> background_result;
   GenerationOptions options;
   std::function<void(GenerationEvent)> sink;
   batching::PrefixIdentityPtr prompt;
@@ -102,6 +103,9 @@ struct RequestState {
         return;
       }
       cancelled.store(true);
+      if (wake_preparation) {
+        wake_preparation();
+      }
       handle = engine;
     }
     handle.cancel();
@@ -110,6 +114,7 @@ struct RequestState {
   void bind(batching::GenerationHandle handle = {}) {
     {
       std::lock_guard<std::mutex> lock(mutex);
+      wake_preparation = {};
       engine = handle;
       bound = true;
       if (!handle.valid()) {
@@ -148,7 +153,12 @@ struct RequestState {
           }
           if (*terminal->finish_reason == batching::FinishReason::Failed &&
               !error) {
-            error = ServingError{ErrorCode::Internal, terminal->error_message};
+            error = ServingError{
+                .code = terminal->resource_exhausted
+                    ? ErrorCode::DeviceMemoryExhausted
+                    : ErrorCode::Internal,
+                .message = terminal->error_message,
+                .context_overflow = std::nullopt};
           }
         } else {
           updates.push_back(update);
@@ -198,6 +208,8 @@ struct RequestState {
   mutable std::mutex mutex;
   std::condition_variable cv;
   batching::GenerationHandle engine;
+  // Internal only, guarded by mutex and cleared on binding or rejection.
+  std::function<void()> wake_preparation;
   bool bound = false;
   bool settled = false;
   bool done = false;
@@ -205,6 +217,8 @@ struct RequestState {
   // Queue membership belongs to the runtime mutex; delivery state to its
   // thread.
   bool queued = false;
+  // A preparing request remains in the admission inbox as a same-key barrier.
+  bool preparing = false;
   std::shared_ptr<RequestState> next_capture;
   Delivery delivery = Delivery::Streaming;
   bool sink_ok = true;
@@ -282,17 +296,13 @@ struct ServingRuntime::Impl {
       try {
 #endif
         dispatcher_ = std::thread([this] { dispatch(); });
+        if (config_.prepare_in_background && model_preparer_) {
+          preparer_ = std::thread([this] { prepare_background(); });
+        }
         control_ = std::thread([this] { run(); });
 #if ET_HAS_EXCEPTIONS
       } catch (...) {
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          dispatch_stopping_ = true;
-        }
-        dispatch_cv_.notify_all();
-        if (dispatcher_.joinable()) {
-          dispatcher_.join();
-        }
+        stop_workers();
         throw;
       }
 #endif
@@ -924,6 +934,61 @@ struct ServingRuntime::Impl {
     return Selection::Selected;
   }
 
+  PromptPreparationContext preparation_context(const Request& request) const {
+    const auto limit = static_cast<std::size_t>(
+        std::numeric_limits<batching::Position>::max());
+    return {
+        *tokenizer_,
+        config_.max_context_length ? std::min(config_.max_context_length, limit)
+                                   : limit,
+        [state = request.get()] { return state->cancelled.load(); }};
+  }
+
+  void prepare_background() {
+    for (;;) {
+      Request request;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        preparation_cv_.wait(lock, [&] {
+          for (const auto& command : inbox_) {
+            if (command.request && command.request->preparing) {
+              request = command.request;
+              active_preparation_ = request->id;
+              return true;
+            }
+          }
+          return workers_stopping_;
+        });
+        if (!request) {
+          return;
+        }
+      }
+      auto& text = *request->text;
+#if ET_HAS_EXCEPTIONS
+      try {
+#endif
+        if (!request->cancelled.load()) {
+          text.background_result = detail::prepare_prompt(
+              preparation_context(request),
+              text.input,
+              text.prepare,
+              model_preparer_);
+        }
+#if ET_HAS_EXCEPTIONS
+      } catch (...) {
+        text.background_result =
+            ServingError{ErrorCode::Internal, "prompt preparation failed"};
+      }
+#endif
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        request->preparing = false;
+        active_preparation_ = 0;
+      }
+      cv_.notify_one();
+    }
+  }
+
   LifecycleResult prepare_text(const Request& request) {
     auto& text = *request->text;
     const SessionKey key = request->request.key
@@ -957,19 +1022,24 @@ struct ServingRuntime::Impl {
       return ServingError{
           ErrorCode::InvalidArgument, "invalid generation options"};
     }
-    const auto position_limit = static_cast<std::size_t>(
-        std::numeric_limits<batching::Position>::max());
-    const auto context_limit = config_.max_context_length
-        ? std::min(config_.max_context_length, position_limit)
-        : position_limit;
-    auto prepared = detail::prepare_prompt(
-        PromptPreparationContext{
-            *tokenizer_,
-            context_limit,
-            [state = request.get()] { return state->cancelled.load(); }},
-        text.input,
-        text.prepare,
-        model_preparer_);
+    const auto context = preparation_context(request);
+    const auto context_limit = context.max_prompt_positions;
+    auto prepared = text.background_result ? std::move(*text.background_result)
+                                           : detail::prepare_prompt(
+                                                 context,
+                                                 text.input,
+                                                 text.prepare,
+                                                 model_preparer_,
+                                                 config_.prepare_in_background);
+    if (std::holds_alternative<detail::BackgroundPreparation>(prepared)) {
+      std::lock_guard<std::mutex> lock(request->mutex);
+      request->wake_preparation = [this] {
+        std::lock_guard<std::mutex> guard(mutex_);
+        cv_.notify_one();
+      };
+      request->preparing = true;
+      return std::nullopt;
+    }
     if (std::holds_alternative<std::monostate>(prepared)) {
       return std::nullopt;
     }
@@ -986,18 +1056,26 @@ struct ServingRuntime::Impl {
     text.terminal.stats.prompt_tokens = text.prepared->size();
     const auto detokenization_token =
         text.prepared->initial_detokenization_token();
-    const auto available = context_limit - text.terminal.stats.prompt_tokens;
-    const auto wanted = options.max_new_tokens.value_or(
-        config_.max_context_length
-            ? static_cast<std::int32_t>(
-                  std::min(available, static_cast<std::size_t>(INT32_MAX)))
-            : config_.default_max_new_tokens);
-    if (available == 0) {
+    if (text.terminal.stats.prompt_tokens >= context_limit) {
       return context_length_error(
           text.terminal.stats.prompt_tokens,
           context_limit,
           options.max_new_tokens.value_or(1));
     }
+    const auto available = context_limit - text.terminal.stats.prompt_tokens;
+    if (config_.reject_truncated_completion && options.max_new_tokens &&
+        !options.max_new_tokens_is_default &&
+        static_cast<std::size_t>(*options.max_new_tokens) > available) {
+      return context_length_error(
+          text.terminal.stats.prompt_tokens,
+          context_limit,
+          *options.max_new_tokens);
+    }
+    const auto wanted = options.max_new_tokens.value_or(
+        config_.max_context_length
+            ? static_cast<std::int32_t>(
+                  std::min(available, static_cast<std::size_t>(INT32_MAX)))
+            : config_.default_max_new_tokens);
     if (wanted <= 0) {
       return ServingError{
           ErrorCode::InvalidArgument, "no generation budget available"};
@@ -1204,6 +1282,9 @@ struct ServingRuntime::Impl {
 #endif
       if (error) {
         request->reject(std::move(error));
+        return;
+      }
+      if (request->preparing) {
         return;
       }
     }
@@ -1649,7 +1730,7 @@ struct ServingRuntime::Impl {
       {
         std::unique_lock<std::mutex> lock(mutex_);
         dispatch_cv_.wait(lock, [this] {
-          return dispatch_stopping_ || !dispatch_queue_.empty();
+          return workers_stopping_ || !dispatch_queue_.empty();
         });
         if (dispatch_queue_.empty()) {
           return;
@@ -1713,6 +1794,22 @@ struct ServingRuntime::Impl {
   // Scanning this bounded inbox avoids another queue or a polling wakeup.
   auto runnable_command() {
     for (auto it = inbox_.begin(); it != inbox_.end(); ++it) {
+      if (it->request && it->request->preparing) {
+        // A later fence can interrupt decode without overtaking this request.
+        if (!it->key.empty() &&
+            std::any_of(it + 1, inbox_.end(), [&](const Command& later) {
+              return is_fence(later) && later.key == it->key;
+            })) {
+          it->request->cancelled.store(true);
+        }
+        // A cancelled queued request need not wait for an unrelated decode.
+        // An active preparer owns the input until it publishes completion.
+        if (!it->request->cancelled.load() ||
+            active_preparation_ == it->request->id) {
+          continue;
+        }
+        it->request->preparing = false;
+      }
       if (!it->key.empty() &&
           std::any_of(inbox_.begin(), it, [&](const Command& earlier) {
             return earlier.key == it->key;
@@ -1774,6 +1871,14 @@ struct ServingRuntime::Impl {
       if (!command.processed) {
         if (command.operation == Operation::Generate) {
           generate(command.request);
+          if (command.request->preparing) {
+            {
+              std::lock_guard<std::mutex> lock(mutex_);
+              inbox_.insert(inbox_.begin() + command_index, std::move(command));
+            }
+            preparation_cv_.notify_one();
+            continue;
+          }
           schedule(command.request);
         } else {
           if (is_fence(command)) {
@@ -1845,7 +1950,25 @@ struct ServingRuntime::Impl {
                 batching::InitializationState::Ready,
         config_.max_context_length,
         config_.max_sessions,
-        sessions_.size()};
+        sessions_.size(),
+        !valid_config_ ||
+            runner_->initialization_state() ==
+                batching::InitializationState::Failed};
+  }
+
+  void stop_workers() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      workers_stopping_ = true;
+    }
+    preparation_cv_.notify_one();
+    dispatch_cv_.notify_one();
+    if (preparer_.joinable()) {
+      preparer_.join();
+    }
+    if (dispatcher_.joinable()) {
+      dispatcher_.join();
+    }
   }
 
   void shutdown() {
@@ -1871,13 +1994,8 @@ struct ServingRuntime::Impl {
     if (runner_) {
       runner_->shutdown();
       control_.join();
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        dispatch_stopping_ = true;
-      }
-      dispatch_cv_.notify_all();
-      // An empty registry can still have a terminal callback/cleanup in flight.
-      dispatcher_.join();
+      // An empty registry can still have terminal cleanup in flight.
+      stop_workers();
     }
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -1911,8 +2029,11 @@ struct ServingRuntime::Impl {
   std::deque<Request> finalizers_;
   Request pending_captures_;
   Request pending_captures_tail_;
+  RequestId active_preparation_ = 0;
+  std::condition_variable preparation_cv_;
+  std::thread preparer_;
   std::condition_variable dispatch_cv_;
-  bool dispatch_stopping_ = false;
+  bool workers_stopping_ = false;
   std::thread dispatcher_;
   std::thread control_;
 };

@@ -30,6 +30,7 @@ from executorch.examples.models.toy_model import SdpaModule
 from executorch.exir import EdgeCompileConfig, schema, to_edge_transform_and_lower
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.passes import replace_complex_with_real_pass
+from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
 from torch.export import export
 from torch.nn.attention.varlen import varlen_attn
 
@@ -83,6 +84,65 @@ def _execute(program, method_name, inputs):
 
 
 class TestCudaBackendCompileOptions(unittest.TestCase):
+    def test_collector_scopes_overlap_per_thread(self) -> None:
+        original = CppWrapperCpu.generate_c_shim_extern_kernel_call
+
+        def stub_extern(self, kernel, *args, **kwargs):
+            return None
+
+        both_entered = threading.Barrier(2)
+        a_exited = threading.Event()
+        results = {}
+
+        def collect(name: str, exit_first: bool) -> None:
+            missing: set[str] = set()
+            with CudaBackend.collect_unsupported_fallback_kernels(missing):
+                both_entered.wait(timeout=60)
+                if exit_first:
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(object(), name)
+                else:
+                    # Record only after the other scope has exited: with
+                    # per-compile wrapping its exit removed the hooks.
+                    a_exited.wait(timeout=60)
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(object(), name)
+            if exit_first:
+                a_exited.set()
+            results[name] = missing
+
+        with mock.patch.object(
+            CppWrapperCpu, "generate_c_shim_extern_kernel_call", stub_extern
+        ):
+            threads = [
+                threading.Thread(target=collect, args=("kernel_from_a", True)),
+                threading.Thread(target=collect, args=("kernel_from_b", False)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=120)
+            self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, stub_extern)
+        self.assertEqual(results["kernel_from_a"], {"kernel_from_a"})
+        self.assertEqual(results["kernel_from_b"], {"kernel_from_b"})
+        self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, original)
+
+        # Nested scopes on one thread record into the innermost one.
+        outer: set[str] = set()
+        inner: set[str] = set()
+        with mock.patch.object(
+            CppWrapperCpu, "generate_c_shim_extern_kernel_call", stub_extern
+        ):
+            with CudaBackend.collect_unsupported_fallback_kernels(outer):
+                with CudaBackend.collect_unsupported_fallback_kernels(inner):
+                    CppWrapperCpu.generate_c_shim_extern_kernel_call(
+                        object(), "kernel_inner"
+                    )
+                CppWrapperCpu.generate_c_shim_extern_kernel_call(
+                    object(), "kernel_outer"
+                )
+        self.assertEqual(inner, {"kernel_inner"})
+        self.assertEqual(outer, {"kernel_outer"})
+        self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, original)
+
     def test_low_memory_triton_reduction_loads_stay_loop_scoped(self):
         from executorch.backends.cuda.cuda_backend import (
             _keep_triton_reduction_loads_loop_scoped,
@@ -154,6 +214,17 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         # The offload is the only compile option low-memory mode changes.
         expected = dict(default, **{key: 0.0}) if _TORCH_CAN_OFFLOAD else default
         self.assertEqual(low_memory, expected)
+
+    def test_linux_x86_host_code_targets_a_portable_cpu(self):
+        march = torch._inductor.config.cpp
+        with mock.patch("os.uname") as uname, mock.patch.object(march, "march", None):
+            uname.return_value.machine = "x86_64"
+            options = CudaBackend.get_aoti_compile_options([])
+            self.assertEqual(options["cpp.march"], "x86-64-v3")
+            with mock.patch.object(march, "march", "znver4"):
+                self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
+            uname.return_value.machine = "aarch64"
+            self.assertNotIn("cpp.march", CudaBackend.get_aoti_compile_options([]))
 
     def test_max_autotune_compile_spec(self):
         options = CudaBackend.get_aoti_compile_options(
@@ -1359,8 +1430,9 @@ class TestCudaExport(unittest.TestCase):
 
     def test_measured_routing_is_on_by_default(self):
         """Without the compile spec, the passes that measure the calls several
-        implementations can run follow the replacement pass; OFF leaves them
-        out."""
+        implementations can run follow the replacement pass, before the Helion
+        lowering that always runs last; OFF leaves them out."""
+        from executorch.backends.cuda.passes.lower_helion import LowerHelionPass
         from executorch.backends.cuda.triton.measured_routing import (
             ApplyChoicesPass,
             MeasureChoicesPass,
@@ -1374,10 +1446,15 @@ class TestCudaExport(unittest.TestCase):
             )
         ]
         self.assertEqual(
-            default[-3:],
-            [ReplaceEdgeOpWithTritonOpPass, MeasureChoicesPass, ApplyChoicesPass],
+            default[-4:],
+            [
+                ReplaceEdgeOpWithTritonOpPass,
+                MeasureChoicesPass,
+                ApplyChoicesPass,
+                LowerHelionPass,
+            ],
         )
-        self.assertEqual(off, default[:-2])
+        self.assertEqual(off, default[:-3] + default[-1:])
 
     def test_missing_scatter_kernel_fails_at_export(self):
         """The scatter fallback writes its kernel call itself, and the check for
@@ -1660,27 +1737,7 @@ class TestCudaExport(unittest.TestCase):
             with self.subTest(dtype=factor.dtype):
                 model = Scaled(factor).to("cuda")
                 program = self._export_to_cuda_with_lower(model, (x,)).to_executorch()
-                if os.environ.get("RUN_CUDA_PROGRAM"):
-                    (output,) = _execute(program, "forward", [x.cpu()])
-                else:
-                    from executorch.runtime import Runtime
-
-                    with tempfile.TemporaryDirectory() as directory:
-                        path = os.path.join(directory, "model.pte")
-                        with open(path, "wb") as f:
-                            program.write_to_file(f)
-                        program.write_tensor_data_to_file(directory)
-                        (data,) = [
-                            os.path.join(directory, name)
-                            for name in os.listdir(directory)
-                            if name.endswith(".ptd")
-                        ]
-                        method = (
-                            Runtime.get()
-                            .load_program(path, data_path=data)
-                            .load_method("forward")
-                        )
-                        (output,) = method.execute([x.cpu()])
+                (output,) = _execute(program, "forward", [x.cpu()])
                 torch.testing.assert_close(output.cpu(), model(x).cpu())
 
     def test_device_info_propagated_to_cuda_delegate_outputs(self):

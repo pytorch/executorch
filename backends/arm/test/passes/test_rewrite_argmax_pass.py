@@ -6,6 +6,7 @@
 import pytest
 import torch
 from executorch.backends.arm._passes.rewrite_argmax_pass import RewriteArgmaxPass
+from executorch.backends.arm.test.tester.test_pipeline import PassPipeline
 from executorch.backends.arm.tosa.specification import (
     TosaLoweringContext,
     TosaSpecification,
@@ -115,3 +116,58 @@ def test_rewrite_argmax_preserves_unmatched_boundaries(module):
         node.target != exir_ops.backend.tosa.ARGMAX.default
         for node in result.graph_module.graph.nodes
     )
+
+
+def test_rewrite_argmin_preserves_provenance():
+    class Argmin(torch.nn.Module):
+        def forward(self, tensor):
+            return torch.argmin(tensor.relu(), dim=-1).to(torch.int32)
+
+    program = to_edge(
+        torch.export.export(Argmin(), (torch.randn(2, 3),))
+    ).exported_program()
+    argmin = next(
+        node
+        for node in program.graph.nodes
+        if node.target == exir_ops.edge.aten.argmin.default
+    )
+    source_meta = {
+        "nn_module_stack": {"argmin_layer": ("argmin_layer", torch.nn.Module)},
+        "source_fn_stack": [("argmin_layer.forward", torch.argmin)],
+        "debug_handle": 987654321,
+    }
+    argmin.meta.update(source_meta)
+    argmin.meta["stack_trace"] = "originating ArgMin stack trace"
+    argmin.args[0].meta["debug_handle"] = 987654320
+
+    with TosaLoweringContext(TosaSpecification.create_from_string("TOSA-1.0+FP")):
+        result = RewriteArgmaxPass()(program.graph_module)
+    assert result is not None and result.modified
+    result.graph_module.graph.lint()
+    nodes = list(result.graph_module.graph.nodes)
+    assert all(node.target != exir_ops.edge.aten.argmin.default for node in nodes)
+    for target in (
+        exir_ops.backend.tosa.NEGATE.default,
+        exir_ops.backend.tosa.ARGMAX.default,
+    ):
+        generated = [node for node in nodes if node.target == target]
+        assert len(generated) == 1
+        for key, value in source_meta.items():
+            assert generated[0].meta.get(key) == value, (target, key)
+        assert "originating ArgMin stack trace" in generated[0].meta.get(
+            "stack_trace", ""
+        )
+
+
+def test_rewrite_argmax_pipeline() -> None:
+    argmax = "executorch_exir_dialects_edge__ops_aten_argmax_default"
+    pipeline = PassPipeline(
+        ArgmaxBoundary(torch.int32, False),
+        (torch.tensor([[1.0, 2.0]]),),
+        ops_before_pass={argmax: 1},
+        ops_not_after_pass=[argmax],
+        pass_list=[RewriteArgmaxPass],
+    )
+    # The TOSA dialect has no CPU kernel for argmax.
+    pipeline.pop_stage("run_method_and_compare_outputs")
+    pipeline.run()

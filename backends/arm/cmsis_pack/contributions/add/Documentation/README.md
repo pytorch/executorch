@@ -9,7 +9,7 @@ This pack provides:
 - **Portable Operators**: Platform-independent operator implementations
 - **Quantized Operators**: Optimized quantized inference
 - **Ethos-U Backend**: Hardware acceleration for Arm Ethos-U NPU
-- **Cortex-M Backend**: CMSIS-NN optimized operators
+- **Cortex-M Operators**: CMSIS-NN optimized INT8 kernels
 
 ## Getting Started
 
@@ -21,20 +21,28 @@ This pack provides:
      - pack: PyTorch::ExecuTorch
    ```
 
-2. Add required components:
+2. Add required components. CMSIS component IDs use a single colon
+   between Cclass / Cgroup / Csub, with a space (not "::") inside the
+   Csub name.
    ```yaml
    components:
      # Core runtime (always required)
      - component: Machine Learning:ExecuTorch:Runtime
      - component: Machine Learning:ExecuTorch:Kernel Utils
-     
-     # Backend (choose one or more). CMSIS component IDs use a single
-     # colon between Cclass / Cgroup / Csub, with a space (not "::")
-     # inside the Csub name.
+     - component: Machine Learning:ExecuTorch:Kernel Registration
+
+     # Optional: TensorPtr / make_tensor_ptr helpers
+     - component: Machine Learning:ExecuTorch:Extension Tensor
+
+     # Optional: Ethos-U NPU delegate. Also requires an NPU driver
+     # component from the ARM::CMSIS-Ethos-U pack.
      - component: Machine Learning:ExecuTorch:Backend EthosU
-     # or
-     - component: Machine Learning:ExecuTorch:Backend CortexM
    ```
+
+   CMSIS-NN acceleration is not a backend component: select the
+   individual `Cortex-M <op>` operator components (see below). All of
+   them except `quantize_per_tensor` and `dequantize_per_tensor`
+   additionally require `ARM::CMSIS:NN Lib`.
 
 3. Include ExecuTorch headers in your code:
    ```cpp
@@ -58,6 +66,18 @@ You can also generate this list automatically: a Model Pack produced
 from your `.pte` file declares dependencies on the operators the model
 needs, and the toolchain resolves them against this pack's components.
 
+### Renamed Components
+
+The CMSIS-Pack schema limits component names to 32 characters. Since
+pack version 1.4.1 three operator components therefore carry shortened
+names; projects written against the 1.4.0 pack must update them:
+
+| Up to 1.4.0 | From 1.4.1 |
+|-------------|------------|
+| `Portable max_pool2d_with_indices_backward` | `Portable max_pool2d_indices_bwd` |
+| `Cortex-M quantized_depthwise_conv2d` | `Cortex-M quantized_dw_conv2d` |
+| `Cortex-M quantized_transpose_conv2d` | `Cortex-M quantized_tr_conv2d` |
+
 ## Memory Requirements
 
 | Component | Flash (approx) | RAM (approx) |
@@ -73,15 +93,22 @@ Actual requirements depend on:
 
 ## Compiler Support
 
-Tested with `arm-none-eabi-gcc` 13.x+ via the avh-mlops vcpkg toolchain.
-Other Arm-Cortex-M toolchains (Arm Compiler 6, LLVM Embedded) are expected
-to work but are not currently exercised by the pack's CI.
+Tested with `arm-none-eabi-gcc` 14.3 and Arm Compiler for Embedded (AC6)
+6.23 on Cortex-M85. LLVM Embedded Toolchain for Arm is expected to work
+but was not exercised for this release.
+
+AC6 projects must build with `-ffp-mode=full`. armclang otherwise assumes
+finite math, which breaks operators that depend on IEEE inf/NaN
+behaviour (`isinf`, `isnan`, `gelu`).
 
 ## Dependencies
 
-- ARM::CMSIS (core headers)
-- ARM::CMSIS-NN (for Cortex-M backend)
-- ARM::ethos-u-core-driver (for Ethos-U backend)
+- ARM::CMSIS 6.x and ARM::CMSIS-NN 8.x (minimum 8.1.0) are required.
+- Select `ARM::CMSIS:NN Lib` when using operators that call CMSIS-NN.
+- ARM::CMSIS-Ethos-U is required when using the Ethos-U backend.
+
+With CMSIS-NN 8.1.0, the Cortex-M55 and Cortex-M85 test projects build
+without setting `ARM_NN_ENABLE_F32` or `ARM_NN_ENABLE_F16`.
 
 ## Resources
 
