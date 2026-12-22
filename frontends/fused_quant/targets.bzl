@@ -14,6 +14,16 @@ def define_common_targets():
     )
 
     runtime.python_library(
+        name = "io_layout",
+        srcs = ["io_layout.py"],
+        typing = True,
+        visibility = _VISIBILITY,
+        deps = [
+            "//caffe2:torch",
+        ],
+    )
+
+    runtime.python_library(
         name = "quantizer",
         srcs = [
             "quantizer/__init__.py",
