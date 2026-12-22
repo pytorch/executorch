@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Callable, Iterable, Optional, Protocol
@@ -163,10 +164,9 @@ class _ChatStream:
 class StreamingResponseParser(Protocol):
     """Request-local, append-only content/reasoning parser; no SSE or tool state.
 
-    For parsed streams, replaces buffered reasoning extraction and content cleanup
-    (content_filter and _strip_specials). Raw stop-string handling still runs
-    before feed(). finish() runs only at successful logical EOF, including length
-    exhaustion and a drained stop, not on error, cancellation, or early close.
+    On turns without tools, finish() flushes pending deltas at logical EOF,
+    not on error, cancellation, or early close. Tool-enabled turns use feed()
+    only: buffered extraction validates tool calls and supplies both suffixes.
     """
 
     def feed(self, text: str) -> Iterable[DeltaMessage]: ...
@@ -177,8 +177,10 @@ class StreamingResponseParser(Protocol):
 class ToolStreamingParser(StreamingResponseParser):
     """A parser whose content deltas are safe before buffered tool validation.
 
-    Reasoning-only parsers need not isolate tool markup in their content field.
-    Only opt in when both fields stop before a possible tool call.
+    Only opt in when both fields stop before a possible tool call. Emitted
+    deltas must be prefixes of the final extracted fields. Content must match
+    exactly. A spacing-only difference in reasoning disables token replay;
+    a change to the words, or to visible content, fails the stream.
     """
 
 
@@ -266,18 +268,45 @@ class _ToolResponse:
     remaining_content: Optional[str] = None
 
 
-def _remaining_stream_text(field, buffered, parts):
-    """A delta cannot be retracted; fail the turn if it isn't a buffered prefix."""
+def _reasoning_prefix_end(text: str, emitted: str) -> Optional[int]:
+    """Locate the end of a streamed prefix, allowing spacing but not word changes."""
+    words = re.finditer(r"\S+", text)
+    end = 0
+    for sent in re.finditer(r"\S+", emitted):
+        word = next(words, None)
+        if word is None or not word[0].startswith(sent[0]):
+            return None
+        end = word.start() + len(sent[0])
+        # The emitted prefix can end mid-word; every earlier word must match.
+        if end != word.end() and sent.end() != len(emitted):
+            return None
+    if emitted[-1:].isspace():
+        while end < len(text) and text[end].isspace():
+            end += 1
+    return end
+
+
+def _reconcile_stream_text(field, buffered, parts, context):
+    """Return the text the client sees and the suffix still to send."""
     emitted = "".join(parts)
     text = buffered or ""
-    if not text.startswith(emitted):
-        raise APIError(
-            500,
-            f"Streamed {field} differs from buffered extraction.",
-            "server_error",
-            "stream_parse_error",
-        )
-    return text[len(emitted) :] or None
+    if text.startswith(emitted):
+        return buffered, text[len(emitted) :] or None
+    if field == "reasoning":
+        end = _reasoning_prefix_end(text, emitted)
+        if end is not None:
+            logger.warning(
+                "Streamed reasoning differs only in whitespace; skipping token replay"
+            )
+            context.skip_replay = True
+            suffix = text[end:]
+            return emitted + suffix, suffix or None
+    raise APIError(
+        500,
+        f"Streamed {field} differs from buffered extraction.",
+        "server_error",
+        "stream_parse_error",
+    )
 
 
 def _tool_content_prefix(
@@ -1874,11 +1903,11 @@ class ServingChat:
                 preamble=preamble,
             )
         )
-        response.remaining_reasoning = _remaining_stream_text(
-            "reasoning", response.reasoning, reasoning_parts
+        response.reasoning, response.remaining_reasoning = _reconcile_stream_text(
+            "reasoning", response.reasoning, reasoning_parts, tool_context
         )
-        response.remaining_content = _remaining_stream_text(
-            "content", response.content, content_parts
+        response.content, response.remaining_content = _reconcile_stream_text(
+            "content", response.content, content_parts, tool_context
         )
 
     async def _stream(  # noqa: C901 - response paths share one cancellation boundary

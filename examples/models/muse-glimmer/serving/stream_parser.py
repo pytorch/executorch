@@ -384,6 +384,9 @@ class MuseGlimmerStreamParser:
             return body_start, []
         result = self._body(text[body_start:pos])
         if control.group() in ("<|eom|>", "<|eot|>"):
+            # Only whitespace after the last terminator is framing.
+            self._space += self._end_space
+            self._end_space = ""
             self._after_end = True
             self._header_allowed = True
         else:

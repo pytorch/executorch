@@ -895,27 +895,63 @@ def test_same_line_fence_control_and_header_keep_paragraph():
         )
 
 
-@pytest.mark.parametrize(
-    "with_call", [False, True], ids=["plain-answer", "answer-and-tool"]
-)
-@pytest.mark.parametrize("seed", [17, 31])
-def test_seeded_chunking_matches_buffered_tool_reply(with_call, seed):
-    raw = " to=self<|message|>Check the café.<|eom|> to=user<|message|>Use `q`."
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize("include_reasoning", [True, False], ids=["visible", "hidden"])
+@pytest.mark.parametrize("with_call", [False, True], ids=["answer", "call"])
+def test_newline_between_terminators_in_reasoning(stream, include_reasoning, with_call):
+    raw = " to=self<|message|>Plan A<|eom|>\n<|eot|>" " to=self<|message|>Plan B<|eom|>"
     if with_call:
-        raw += "<|eom|> to=edit.edit<|message|>" + _atem(
-            "edit.edit", [("q", "two words")]
-        )
-    buffered, _ = client_for(raw)
-    expected = _tool_reply(buffered, stream=False)
-    assert expected == (
-        "Use `q`.",
-        "Check the café.",
+        raw += " to=edit.edit<|message|>" + _atem("edit.edit", [("q", "two words")])
+    else:
+        raw += " to=user<|message|>Answer."
+    client, _ = client_for(raw, split=1)
+    assert _tool_reply(client, stream=stream, include_reasoning=include_reasoning) == (
+        "" if with_call else "Answer.",
+        "Plan A\n\nPlan B" if include_reasoning else "",
         [("edit", {"q": "two words"})] if with_call else [],
         "tool_calls" if with_call else "stop",
     )
+
+
+@pytest.mark.parametrize(
+    "with_call", [False, True], ids=["plain-answer", "answer-and-tool"]
+)
+@pytest.mark.parametrize("seed", [17, 23, 37])
+def test_seeded_chunking_matches_buffered_tool_reply(with_call, seed):
+    rng = random.Random(seed)
+    turns = [
+        ("self", "Check the café."),
+        ("user", "One moment."),
+        ("self", "Check `q`."),
+    ]
+    gaps = ["", "  ", "\n"]
+    rng.shuffle(turns)
+    rng.shuffle(gaps)
+    raw = ""
+    reasoning, content = [], []
+    for (recipient, text), gap in zip(turns, gaps):
+        raw += f" to={recipient}<|message|>{text}<|eom|>"
+        if gap:
+            raw += gap + "<|eot|>"
+        if recipient == "self":
+            reasoning.append(text + gap)
+        else:
+            content.append(text)
+    if with_call:
+        raw += " to=edit.edit<|message|>" + _atem("edit.edit", [("q", "two words")])
+    else:
+        raw += " to=user<|message|>Use `q`."
+        content.append("Use `q`.")
+    expected = (
+        "\n\n".join(content),
+        "\n".join(reasoning),
+        [("edit", {"q": "two words"})] if with_call else [],
+        "tool_calls" if with_call else "stop",
+    )
+    buffered, _ = client_for(raw)
+    assert _tool_reply(buffered, stream=False) == expected
     client, serving = client_for(raw, len(raw))
     generate = serving._runtime.generate_stream
-    rng = random.Random(seed)
 
     async def chunked(*args, **kwargs):
         async for text in generate(*args, **kwargs):

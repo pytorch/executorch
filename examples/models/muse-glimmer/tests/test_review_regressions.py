@@ -209,19 +209,80 @@ def test_detector_subclass_receives_cutoff_context():
     assert response.json()["choices"][0]["finish_reason"] == "length"
 
 
-@pytest.mark.parametrize("field", ["content", "reasoning_content"])
-def test_stream_disagreement_fails_without_recording_the_turn(field):
+@pytest.mark.parametrize("with_call", [False, True])
+@pytest.mark.parametrize("emitted", ["Plan A\nPlan B", "Plan A\nPlan"])
+def test_reasoning_spacing_keeps_answer_and_disables_token_replay(
+    emitted, with_call, caplog
+):
     from executorch.examples.llm_server.python.protocol import DeltaMessage
     from executorch.examples.llm_server.python.serving_chat import ToolStreamingParser
+    from executorch.examples.models.muse_glimmer.serving.framing import (
+        ASSISTANT_HEADER,
+        CONTROLS,
+    )
 
     class Parser(ToolStreamingParser):
         def feed(self, text):
-            return [DeltaMessage(**{field: "different"})]
+            return [DeltaMessage(reasoning_content=emitted)]
 
         def finish(self):
             return []
 
-    client, serving = client_for("answer", split=20)
+    _, message, _, _, _, eom, _ = CONTROLS
+    ending = (
+        " to=edit.edit" + message + _atem("edit.edit", [])
+        if with_call
+        else " to=user" + message + "42"
+    )
+    client, serving = client_for(
+        " to=self" + message + "Plan A\n\nPlan B" + eom + ASSISTANT_HEADER + ending,
+        split=10000,
+    )
+    serving._tool_reasoning_parser_factory = Parser
+    serving._runtime._outputs[0]["gen_ids"] = [1, 2, 3]
+    body = dict(request({}, True), session_id="spacing")
+    result, finish = response_message(
+        client.post("/v1/chat/completions", json=body), True
+    )
+    assert result["reasoning_content"] == "Plan A\nPlan B"
+    assert result["content"] == ("" if with_call else "42")
+    assert [c["function"]["name"] for c in result["tool_calls"]] == (
+        ["edit"] if with_call else []
+    )
+    assert finish == ("tool_calls" if with_call else "stop")
+    recorded = serving._transcript._turns["spacing"][0]
+    assert recorded["ids"] is None
+    assert recorded["reasoning_fp"] == serving._transcript._reasoning_fingerprint(
+        result["reasoning_content"]
+    )
+    assert "whitespace" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "field,emitted,expected",
+    [
+        ("content", "different", "answer"),
+        ("content", "Plan A", "Plan\nA"),
+        ("reasoning_content", "different", "reason"),
+        ("reasoning_content", "no where", "nowhere"),
+        ("reasoning_content", "nowhere", "no where"),
+    ],
+)
+def test_stream_disagreement_fails_without_recording_the_turn(field, emitted, expected):
+    from executorch.examples.llm_server.python.protocol import DeltaMessage
+    from executorch.examples.llm_server.python.serving_chat import ToolStreamingParser
+
+    from executorch.examples.models.muse_glimmer.serving.framing import CONTROLS
+
+    class Parser(ToolStreamingParser):
+        def feed(self, text):
+            return [DeltaMessage(**{field: emitted})]
+
+        def finish(self):
+            return []
+
+    recipient = "self" if field == "reasoning_content" else "user"
+    client, serving = client_for(f" to={recipient}{CONTROLS[1]}{expected}", split=10000)
     serving._tool_reasoning_parser_factory = Parser
     serving._runtime._outputs[0]["gen_ids"] = [1, 2, 3]
     body = request({}, True)
@@ -235,7 +296,7 @@ def test_stream_disagreement_fails_without_recording_the_turn(field):
     events = [json.loads(record) for record in records[:-1]]
     assert events[-1]["error"]["code"] == "stream_parse_error"
     choices = [choice for event in events for choice in event.get("choices", [])]
-    assert any(choice["delta"].get(field) == "different" for choice in choices)
+    assert any(choice["delta"].get(field) == emitted for choice in choices)
     assert not any(choice.get("finish_reason") for choice in choices)
     assert not serving._transcript._turns
 

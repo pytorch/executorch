@@ -179,10 +179,12 @@ Glimmer's tokenizer config names `TokenizersBackend`, which needs transformers 5
 or newer; with transformers 4 the launcher refuses at startup.
 Install it with `pip install 'transformers>=5'` after the serving requirements.
 
-Send `"stream": true` for streaming responses. The MG parser removes model
-framing and emits `reasoning_content` and `content` incrementally. Optional ATEM
-tool parsing is enabled with `--tool-parser atem`. Reasoning preceding tool calls
-streams incrementally; complete calls are buffered and validated before delivery.
+Send `"stream": true` for streaming responses. With `--tool-parser atem` and
+active tools (`tool_choice` unset or `"auto"`), ordinary answer text streams as
+soon as it cannot be tool markup or a partial control token. An explicit `stop`
+or `ignore_eos: true` keeps visible text buffered until final extraction.
+Enabled reasoning can still stream before the stop; complete tool calls are
+delivered only after validation.
 Tool names normally use Muse's qualified spelling (`lookup.lookup` for `lookup`).
 `--preserve-tool-names` keeps the client's spelling in the prompt instead, including
 bare names such as `lookup` and qualified names such as `catalog.lookup`; ATEM
@@ -572,9 +574,10 @@ incomplete call set and ends with `finish_reason=length` or `stop`, respectively
 malformed completed calls still return
 `invalid_tool_output`. Streaming may already have delivered text or reasoning
 before that error. Tool calls are emitted only after the whole call set passes
-validation. If final extraction disagrees with text or reasoning already sent,
-the stream ends with a `stream_parse_error` event and `[DONE]`, without a success
-finish reason or a replayable turn.
+validation. If only reasoning whitespace differs, the client keeps the spacing
+already sent and that turn's generated token IDs are not reused. A mismatch in
+visible text or in the reasoning words ends the stream with `stream_parse_error`
+and `[DONE]`, without a success finish reason or a recorded turn.
 
 Empty reasoning options, null `exclude`/`enabled`, and `enabled=true` are no-ops. `effort` accepts the
 configured levels described above, and `exclude` controls response visibility. Disabling reasoning
