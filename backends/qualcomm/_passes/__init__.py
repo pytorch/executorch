@@ -28,6 +28,7 @@ from .decompose_any import DecomposeAny
 from .decompose_as_strided import DecomposeAsStrided
 from .decompose_atan2 import DecomposeAtan2
 from .decompose_binary_alpha import DecomposeBinaryAlpha
+from .decompose_cast_to_bool import DecomposeCastToBool
 from .decompose_cdist import DecomposeCDist
 from .decompose_col_im import DecomposeColIm
 from .decompose_diagonal import DecomposeDiagonal
@@ -104,6 +105,7 @@ __all__ = [
     DecomposeAsStrided,
     DecomposeAtan2,
     DecomposeBinaryAlpha,
+    DecomposeCastToBool,
     DecomposeCDist,
     DecomposeColIm,
     DecomposeDiagonal,

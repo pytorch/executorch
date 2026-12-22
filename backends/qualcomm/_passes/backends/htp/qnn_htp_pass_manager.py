@@ -5,7 +5,11 @@
 # LICENSE file in the root directory of this source tree.
 
 from executorch.backends.qualcomm._passes import (
+    ConstantFolding,
+    DecomposeAny,
+    DecomposeCastToBool,
     DecomposeReciprocal,
+    FoldQDQ,
     RecomposeHadamard,
     RemoveRedundancy,
     TagPositionalSinCos,
@@ -27,6 +31,7 @@ class QnnHtpPassManager(QnnPassManager):
         # The current change is intended to proactively prepare for the upcoming deprecation of the export pipeline.
         pass_activations = super().get_default_pass_activations()
         pass_activations.extend([(DecomposeReciprocal, True)])
+        pass_activations.append((DecomposeCastToBool, True))
         pass_activations.append((TagPositionalSinCos, True))
         return pass_activations
 
@@ -36,6 +41,7 @@ class QnnHtpPassManager(QnnPassManager):
         # The current change is intended to proactively prepare for the upcoming deprecation of the export pipeline.
         deps = super().get_passes_dependency_for_capture_program()
         deps.update({DecomposeReciprocal: [RemoveRedundancy]})
+        deps.update({DecomposeCastToBool: [ConstantFolding, DecomposeAny, FoldQDQ]})
         return deps
 
     @classmethod

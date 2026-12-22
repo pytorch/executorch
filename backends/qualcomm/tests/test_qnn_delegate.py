@@ -554,6 +554,39 @@ class TestQNNFloatingPointOperator(TestQNN):
                 expected_partitions=0,
             )
 
+    def test_qnn_backend_cast_to_bool(self):
+        if get_backend_type(self.backend) != QnnExecuTorchBackendType.kHtpBackend:
+            self.skipTest("the float32 cast to bool is rewritten on HTP only")
+        x = torch.tensor([[0.5, 0.7, 0.0], [0.0, -2.7, 1.6]])
+        cases = {
+            "float_to_bool": ([torch.bool], x),
+            "float_bool_int": ([torch.bool, torch.int32], x),
+            "int_float_bool": (
+                [torch.float32, torch.bool],
+                torch.tensor([[-1, 0, 2], [-300, 0, 1]], dtype=torch.int32),
+            ),
+            "half_float_bool": ([torch.float32, torch.bool], x.half()),
+        }
+        for name, (dtypes, sample_input) in cases.items():
+            with self.subTest(name):
+                self.lower_module_and_test_output(
+                    CastChain(dtypes), (sample_input,)  # noqa: F405
+                )
+
+        # DecomposeCastToBool runs after DecomposeAny, which adds a cast to bool here.
+        with self.subTest("float_any"):
+            self.lower_module_and_test_output(Any(dim=1), (x,))  # noqa: F405
+
+        # HTP folds x.int().float() into x, so the cast to bool keeps the Cast.
+        with self.subTest("int_float_abs_bool"):
+            module = torch.nn.Sequential(
+                CastChain([torch.int32, torch.float32]),  # noqa: F405
+                Abs(),  # noqa: F405
+                CastChain([torch.bool]),  # noqa: F405
+            )
+            sample_input = (torch.tensor([0.5, -0.5, 1.0, -2.0]),)
+            self.lower_module_and_test_output(module, sample_input)
+
     def test_qnn_backend_cat(self):
         modules = [Cat2(), Cat3(), Cat4(), Cat5(), CatBoolConstant()]  # noqa: F405
         sample_input = (torch.randn(1, 1, 2, 2), torch.randn(1, 1, 4, 2))

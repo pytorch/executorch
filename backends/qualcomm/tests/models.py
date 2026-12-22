@@ -421,6 +421,17 @@ class CastMultiUsers(torch.nn.Module):
         return res + index.to(torch.int32)
 
 
+class CastChain(torch.nn.Module):
+    def __init__(self, dtypes):
+        super().__init__()
+        self.dtypes = dtypes
+
+    def forward(self, x):
+        for dtype in self.dtypes:
+            x = x.to(dtype)
+        return x
+
+
 class CastToFloat(torch.nn.Module):
     def __init__(self, dtype=torch.float32):
         super().__init__()

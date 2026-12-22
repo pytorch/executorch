@@ -15,6 +15,7 @@ from executorch.backends.qualcomm._passes import (
     ConvertFullLikeToFull,
     ConvertLinearToConv2d,
     ConvertMhaToSha,
+    DecomposeCastToBool,
     DecomposeColIm,
     DecomposeMinMaxDim,
     DecomposeWrapWithAutocast,
@@ -72,6 +73,7 @@ from executorch.backends.qualcomm.serialization.qc_schema import (
 )
 from executorch.backends.qualcomm.tests.models import (
     BroadcastAndMutate,
+    CastChain,
     CastToFloat,
     ConvBackward,
     FullLikeShapeOnly,
@@ -2123,6 +2125,91 @@ class TestPasses(unittest.TestCase):
                 )
                 self.assertEqual(
                     expected, [op.GetOpWrapper().GetOpType() for op in ops]
+                )
+
+    def test_decompose_cast_to_bool(self):
+        class ChannelsLastBool(torch.nn.Module):
+            def forward(self, x):
+                return x.to(torch.bool, memory_format=torch.channels_last)
+
+        x = torch.tensor([0.5, -0.5, 0.0, -2.7])
+        cases = {
+            "float_to_bool": (CastChain([torch.bool]), x, True),
+            "float_bool_int": (CastChain([torch.bool, torch.int32]), x, True),
+            "float_to_int": (CastChain([torch.int32]), x, False),
+            "int_float_bool": (
+                CastChain([torch.float32, torch.bool]),
+                torch.tensor([-1, 0, 2, -300], dtype=torch.int32),
+                True,
+            ),
+            "half_to_bool": (CastChain([torch.bool]), x.half(), False),
+            # FuseConsecutiveCast folds this into one cast that keeps a 0/1 mask exact.
+            "float_bool_float": (CastChain([torch.bool, torch.float32]), x, False),
+            "float_bool_int_float": (
+                CastChain([torch.bool, torch.int32, torch.float32]),
+                x,
+                False,
+            ),
+            # HTP folds x.int().float() into x, so the cast to bool keeps the Cast.
+            "float_int_float_bool": (
+                CastChain([torch.int32, torch.float32, torch.bool]),
+                x,
+                False,
+            ),
+            "quantized_input": (CastChain([torch.bool]), x, False),
+            "layout_change": (
+                ChannelsLastBool(),
+                x.repeat(2).reshape(1, 2, 2, 2),
+                False,
+            ),
+        }
+        for name, (module, sample, rewritten) in cases.items():
+            with self.subTest(name):
+                ep = to_edge(torch.export.export(module, (sample,))).exported_program()
+                if name == "quantized_input":
+                    ep.graph_module.graph.find_nodes(op="placeholder")[0].meta[
+                        QCOM_QUANT_ATTRS
+                    ] = {QCOM_SCALE: 0.1}
+                DecomposeCastToBool()(ep.graph_module)
+                ops = [n for n in ep.graph.nodes if n.op == "call_function"]
+                self.assertEqual(
+                    any(n.target == exir_ops.edge.aten.ne.Tensor for n in ops),
+                    rewritten,
+                )
+                self.assertTrue(torch.equal(ep.module()(sample), module(sample)))
+
+        # The zero takes the dtype of the float32 input, not the default dtype.
+        for default_dtype in (torch.float64, torch.bfloat16):
+            with self.subTest(default_dtype=default_dtype):
+                ep = to_edge(
+                    torch.export.export(CastChain([torch.bool]), (x,))
+                ).exported_program()
+                torch.set_default_dtype(default_dtype)
+                try:
+                    DecomposeCastToBool()(ep.graph_module)
+                finally:
+                    torch.set_default_dtype(torch.float32)
+                self.assertEqual(
+                    ep.graph_module._cast_to_bool_zero.dtype, torch.float32
+                )
+
+    def test_decompose_cast_to_bool_keeps_skipped_nodes(self):
+        # A new ne would not be in the skip sets, so the partitioner could
+        # delegate it.
+        module = CastChain([torch.bool])
+        sample_input = (torch.tensor([0.5, -0.5, 0.0, -2.7]),)
+        for skip in (
+            {"skip_node_op_set": {"dim_order_ops._to_dim_order_copy.default"}},
+            {"skip_node_id_set": {"dim_order_ops__to_dim_order_copy_default"}},
+        ):
+            with self.subTest(skip=skip):
+                ep = to_edge(
+                    torch.export.export(module, sample_input)
+                ).exported_program()
+                gm = DecomposeCastToBool(**skip)(ep.graph_module).graph_module
+                self.assertNotIn(
+                    exir_ops.edge.aten.ne.Tensor,
+                    {node.target for node in gm.graph.nodes},
                 )
 
     def test_convert_full_like_to_full_keeps_skipped_nodes(self):
