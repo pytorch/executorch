@@ -597,6 +597,26 @@ class TestVulkanDynamic(unittest.TestCase):
         edge = self._lower(model, inputs[0], ({2: Dim("s", min=2, max=16)},))
         self._run(edge, model, inputs)
 
+    def test_conv2d_lists_with_one_value(self):
+        class Conv(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.valid = torch.nn.Conv2d(4, 4, 3, padding="valid")
+                self.weight = torch.nn.Parameter(torch.randn(4, 4, 3, 3))
+
+            def forward(self, x):
+                y = F.relu(self.valid(x))
+                y = F.conv2d(y, self.weight, stride=[2], padding=[1], dilation=[2])
+                return F.conv_transpose2d(
+                    y, self.weight, stride=[2], padding=[1], output_padding=[1]
+                )
+
+        torch.manual_seed(0)
+        model = Conv()
+        inputs = [(torch.randn(1, 4, s, 15),) for s in (15, 9, 21)]
+        edge = self._lower(model, inputs[0], ({2: Dim("s", min=7, max=32)},))
+        self._run(edge, model, inputs)
+
     def test_grouped_conv_transpose2d_falls_back(self):
         torch.manual_seed(0)
         conv = torch.nn.ConvTranspose2d(4, 4, 3, groups=2)
