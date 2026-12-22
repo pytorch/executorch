@@ -1087,6 +1087,21 @@ class TestVulkanDynamic(unittest.TestCase):
                             self.assertEqual(len(graphs), 0)
                         self._run(edge, model, [(x,)], atol=0, rtol=0)
 
+    def test_index_tensor(self):
+        class Index(torch.nn.Module):
+            def forward(self, x, index):
+                return x[index]
+
+        for dtype in (torch.float32, torch.int32, torch.int64):
+            for shape in ((13,), (13, 5)):
+                for storage in (VkStorageType.TEXTURE_3D, VkStorageType.BUFFER):
+                    with self.subTest(dtype=dtype, shape=shape, storage=storage):
+                        model = Index()
+                        x = torch.arange(math.prod(shape), dtype=dtype).view(shape) - 7
+                        inputs = [(x, torch.tensor([12, 0, -6, 7, -13]))]
+                        edge = self._lower(model, inputs[0], storage=storage)
+                        self._run(edge, model, inputs, atol=0, rtol=0)
+
     def test_unsupported_reduction_dims_fall_back(self):
         class Reduce(torch.nn.Module):
             def __init__(self, op, keepdim, dims):

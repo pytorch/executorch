@@ -58,6 +58,10 @@ void main() {
       4, safe_idx(outp.sizes, out_packed_dim) - out_tidx.data[out_packed_dim]);
   for (int comp = 0; comp < limit; comp++) {
     int idx = idx_texel[comp];
+    // A negative index counts from the end.
+    if (idx < 0) {
+      idx += inp.sizes.x;
+    }
 
     // Construct a tensor index for the 1D self tensor.
     // In WHCN ordering, a 1D tensor has its elements along dim 0 (width).

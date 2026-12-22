@@ -99,7 +99,11 @@ void main() {
     return;
   }
 
-  const int idx = load_index(out_tidx);
+  int idx = load_index(out_tidx);
+  // A negative index counts from the end.
+  if (idx < 0) {
+    idx += int(size_at(inp, index_params.x));
+  }
 
   TensorIndex self_tidx;
   initialize(self_tidx);

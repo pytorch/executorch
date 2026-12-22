@@ -16,5 +16,6 @@ index_tensor_buffer:
     DTYPE:
       - VALUE: half
       - VALUE: float
+      - VALUE: int32
   shader_variants:
     - NAME: index_tensor_buffer
