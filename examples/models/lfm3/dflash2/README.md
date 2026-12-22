@@ -105,6 +105,34 @@ decoding at near ties (here on all four prompts at block 8, and on two at block
 An unquantized fp32 export (`--qlinear none --dtype fp32`) matched plain decoding
 token for token on every prompt tried.
 
+## C++ runner
+
+`runner/` has the same decoding loop in C++, on the `Module` API. Build
+ExecuTorch with the MLX backend and the LLM runner extension, then the runner:
+
+```bash
+cmake --preset mlx-release \
+  -DEXECUTORCH_BUILD_EXTENSION_LLM_RUNNER=ON -DEXECUTORCH_BUILD_EXTENSION_LLM=ON
+cmake --build cmake-out -j --target install
+cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_FIND_ROOT_PATH=$PWD/cmake-out \
+  -DCMAKE_PREFIX_PATH=$PWD/cmake-out \
+  -S examples/models/lfm3/dflash2/runner \
+  -B cmake-out/examples/models/lfm3/dflash2/runner
+cmake --build cmake-out/examples/models/lfm3/dflash2/runner -j
+
+cmake-out/examples/models/lfm3/dflash2/runner/lfm3_dflash2_runner \
+  --model_path=lfm3_dflash2_mlx.pte --tokenizer_path=tokenizer.json \
+  --prompt="Explain how a refrigerator works." --compare
+```
+
+`--compare` also runs plain greedy decoding and prints the speedup. The runner
+applies the LFM3 chat template and starts every call from an empty cache.
+
+On an iPhone 16 Pro (A18 Pro), the MLX 4-bit program at block 8, linked into an
+iOS app with the runner, decodes 256 tokens at 43.3 tok/s plain and 74.1 tok/s
+speculative over the four prompts above (1.71x; code 1.91x, math 3.03x,
+explanation 1.19x, summary 1.55x).
+
 ## Tests
 
 ```bash
