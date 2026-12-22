@@ -71,11 +71,71 @@ SDPADims compute_sdpa_dims(
   return d;
 }
 
+void check_llm_attn_mask(
+    ComputeGraph& graph,
+    const ValueRef q,
+    const ValueRef k,
+    const ValueRef attn_mask) {
+  VK_CHECK_COND(graph.dim_of(attn_mask) == 2, "attn_mask must be 2D");
+  VK_CHECK_COND(
+      graph.size_at<int64_t>(-2, attn_mask) == graph.size_at<int64_t>(-3, q),
+      "attn_mask rows must equal query sequence length");
+  VK_CHECK_COND(
+      graph.size_at<int64_t>(-1, attn_mask) == graph.size_at<int64_t>(-3, k),
+      "attn_mask width must equal max_context_len");
+  VK_CHECK_COND(
+      graph.packed_dim_of(attn_mask) == WHCN::kWidthDim,
+      "attn_mask must be width-packed");
+  VK_CHECK_COND(
+      graph.storage_type_of(attn_mask) == graph.storage_type_of(q),
+      "attn_mask storage must match query");
+  VK_CHECK_COND(
+      graph.dtype_of(attn_mask) == graph.dtype_of(q),
+      "attn_mask dtype must match query");
+  VK_CHECK_COND(
+      graph.is_contiguous_buffer_tensor(attn_mask) ||
+          graph.is_contiguous_texture_tensor(attn_mask),
+      "attn_mask must have contiguous buffer rows or standard texture axes");
+}
+
 } // namespace
 
 bool is_single_token(ComputeGraph* graph, const ValueRef& q_projected) {
   return graph->size_at<uint32_t>(-3, q_projected) == 1;
 }
+
+// Context length past which the separate attn-weights and softmax pair is
+// faster than the fused dispatch. The fused shader reduces the whole row
+// inside one work group, so its parallelism is capped at num_q_heads work
+// groups; the separate pair spreads the same work over one work group per
+// context texel. Below the cutoff the saved dispatch and the saved round trip
+// of attn_weights through global memory dominate; above it the lost
+// parallelism does. Measured on Adreno 840 only (Qwen3-0.6B, crossover near
+// 220 tokens); kShaderOverrideForceSeparateQkSoftmax A/Bs the two paths on one
+// shape.
+//
+// Each fused worker also loops serially over the whole head dim, while the
+// separate pair splits it across the work group, so the fused path loses as
+// head_dim grows: on Adreno 840 it was slower for D128 and D256 at every
+// context length. It is used only up to kFusedSoftmaxMaxHeadDim until a
+// multi-device sweep shows otherwise.
+//
+// The fused shader also sizes its shared attn_weights row to this cutoff: its
+// MAX_CONTEXT_TEXEL_LEN parameter in sdpa_compute_attn_weights_coop.yaml must
+// equal kFusedSoftmaxMaxContextTexels, and the shader writes nothing for a
+// longer context.
+constexpr int64_t kFusedSoftmaxMaxContextTexels = 64;
+constexpr int64_t kFusedSoftmaxMaxContextLen =
+    kFusedSoftmaxMaxContextTexels * 4;
+constexpr int64_t kFusedSoftmaxMaxHeadDim = 64;
+
+// The fused shader's shared memory: four row arrays (one per texel component)
+// plus the softmax helper's two 64-entry reductions, all fp32 in the worst
+// case. Keep it within the 16 KiB maxComputeSharedMemorySize that Vulkan
+// guarantees, so no device rejects the pipeline.
+static_assert(
+    (4 * kFusedSoftmaxMaxContextTexels + 2 * 64) * sizeof(float) <= 16384,
+    "fused QK+softmax shared memory exceeds the Vulkan minimum limit");
 
 //
 // Resize functions
@@ -84,7 +144,7 @@ bool is_single_token(ComputeGraph* graph, const ValueRef& q_projected) {
 // Unified attn_weights resize. In LLM mode the shape is padded to multiples of
 // 4 in the S/context_len dims (to match the tiled shader's iteration space);
 // in fused mode it's the unpadded [B, H, S, L].
-// resize_args layout: [q, k, input_pos_symint_or_dummy, mode_as_int]
+// resize_args layout: [q, k, input_pos_symint_or_dummy, mode, shader_override]
 void resize_sdpa_attn_weights_node(
     ComputeGraph* graph,
     const std::vector<ArgGroup>& args,
@@ -97,10 +157,12 @@ void resize_sdpa_attn_weights_node(
 
   std::vector<int64_t> out_sizes;
   if (mode == SDPAMode::LLM) {
+    const bool has_bias = args.at(1).refs.size() >= 3;
     const int64_t num_q_heads = graph->size_at<int64_t>(-2, q);
     const int64_t seq_len = graph->size_at<int64_t>(-3, q);
     const int32_t input_pos_val = graph->read_symint(input_pos_symint);
-    const int64_t context_len = seq_len + input_pos_val;
+    const int64_t context_len =
+        has_bias ? graph->size_at<int64_t>(-3, k) : seq_len + input_pos_val;
     out_sizes = {
         1,
         num_q_heads,
@@ -192,13 +254,16 @@ bool use_gqa_av_coop(
 // Resolve whether the AV decode path uses the GQA-reuse coop shader, honoring
 // the test-only shader_override knob (see SDPA.h): auto selects via
 // use_gqa_av_coop; kShaderOverrideForceNonGqa forces off; any other value
-// forces the GQA family on.
+// except kShaderOverrideForceSeparateQkSoftmax, which only concerns the QK and
+// softmax nodes, forces the GQA family on.
 bool resolve_use_gqa(
     ComputeGraph* graph,
     const ValueRef shader_override,
     const int64_t num_q_heads,
     const int64_t num_kv_heads) {
-  if (shader_override == kDummyValueRef) {
+  if (shader_override == kDummyValueRef ||
+      graph->extract_scalar<int64_t>(shader_override) ==
+          kShaderOverrideForceSeparateQkSoftmax) {
     return use_gqa_av_coop(graph, num_q_heads, num_kv_heads);
   }
   const bool force_gqa = graph->extract_scalar<int64_t>(shader_override) !=
@@ -238,6 +303,7 @@ vkapi::ShaderInfo pick_sdpa_qk_shader(
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& resize_args) {
   const SDPAMode mode = mode_of(resize_args);
+  const bool has_bias = args.at(1).refs.size() >= 3;
   if (mode == SDPAMode::LLM) {
     const ValueRef q_projected = args.at(1).refs.at(0);
     const ValueRef k_cache = args.at(1).refs.at(1);
@@ -245,6 +311,9 @@ vkapi::ShaderInfo pick_sdpa_qk_shader(
 
     std::string shader_name = "sdpa_compute_attn_weights";
     shader_name += is_gemv ? "_coop" : "_tiled";
+    if (has_bias) {
+      shader_name += "_bias";
+    }
     add_storage_type_suffix(shader_name, graph->storage_type_of(q_projected));
     add_storage_type_suffix(shader_name, graph->storage_type_of(k_cache));
     add_dtype_suffix(shader_name, graph->dtype_of(q_projected));
@@ -252,9 +321,6 @@ vkapi::ShaderInfo pick_sdpa_qk_shader(
   } else {
     const ValueRef q = args.at(1).refs.at(0);
     const ValueRef k = args.at(1).refs.at(1);
-    // Fused path uses bias variant iff attn_mask was provided (signalled via
-    // 3 inputs in the read group: q, k, attn_mask).
-    const bool has_bias = args.at(1).refs.size() >= 3;
     std::string shader_name =
         has_bias ? "fused_sdpa_qk_tiled_bias" : "fused_sdpa_qk_tiled";
     add_storage_type_suffix(shader_name, graph->storage_type_of(q));
@@ -269,12 +335,14 @@ GlobalWorkGrid pick_sdpa_qk_gwg(
     const vkapi::ShaderInfo& shader,
     const std::vector<ArgGroup>& args,
     const std::vector<ValueRef>& resize_args) {
-  (void)args;
   const SDPAMode mode = mode_of(resize_args);
   const ValueRef q = resize_args.at(0);
   const ValueRef k = resize_args.at(1);
   const ValueRef input_pos_symint = resize_args.at(2);
-  const SDPADims d = compute_sdpa_dims(*graph, q, k, input_pos_symint, mode);
+  SDPADims d = compute_sdpa_dims(*graph, q, k, input_pos_symint, mode);
+  if (mode == SDPAMode::LLM && args.at(1).refs.size() >= 3) {
+    d.context_len = d.max_context_len;
+  }
 
   // Dispatch grid: (context_len tiles, S tiles, H * B).
   const uint32_t N4 = utils::div_up_4(static_cast<uint32_t>(d.context_len));
@@ -491,12 +559,7 @@ void add_sdpa_kv_cache_update_node(
 }
 
 // Unified QK node (attn_weights = scale * Q @ K^T [+ bias]).
-// LLM: pass input_pos_symint (real symint), attn_mask = kDummyValueRef.
-// FUSED: pass input_pos_symint = kDummyValueRef, attn_mask = valid ref or
-//        kDummyValueRef to indicate no bias. scale_val is always passed as
-//        a spec const; the LLM path computes it per head_dim and FUSED may
-//        inherit from the caller-supplied scale.
-void add_sdpa_compute_attn_weights_node(
+static void add_sdpa_compute_attn_weights_node_impl(
     ComputeGraph& graph,
     const ValueRef q,
     const ValueRef k,
@@ -504,7 +567,9 @@ void add_sdpa_compute_attn_weights_node(
     const ValueRef attn_mask,
     const float scale_val,
     const ValueRef attn_weights,
-    const SDPAMode mode) {
+    const SDPAMode mode,
+    const DynamicDispatchNode::PickGwgFn& pick_gwg,
+    const ValueRef shader_override) {
   vkapi::ParamsBindList param_ubos = {
       graph.sizes_ubo(q),
       graph.sizes_ubo(k),
@@ -513,7 +578,9 @@ void add_sdpa_compute_attn_weights_node(
 
   if (mode == SDPAMode::LLM) {
     param_ubos.append(graph.get_or_create_int_param_buffer(input_pos_symint));
-  } else if (is_valid(attn_mask)) {
+  }
+  const bool has_bias = is_valid(attn_mask);
+  if (has_bias) {
     param_ubos.append(graph.sizes_ubo(attn_mask));
     read_inputs.push_back(attn_mask);
   }
@@ -523,7 +590,7 @@ void add_sdpa_compute_attn_weights_node(
   graph.execute_nodes().emplace_back(new DynamicDispatchNode(
       graph,
       pick_sdpa_qk_shader,
-      pick_sdpa_qk_gwg,
+      pick_gwg,
       pick_sdpa_qk_lwg,
       // Inputs and Outputs
       {{attn_weights, vkapi::kWrite}, {read_inputs, vkapi::kRead}},
@@ -532,21 +599,49 @@ void add_sdpa_compute_attn_weights_node(
       // Push Constants
       {},
       // Specialization Constants
-      {scale_val},
-      // Resize Args: [q, k, input_pos_symint_or_dummy, mode]
-      {q, k, input_pos_symint, mode_ref},
+      mode == SDPAMode::LLM
+          ? vkapi::SpecVarList{scale_val, static_cast<int32_t>(!has_bias)}
+          : vkapi::SpecVarList{scale_val},
+      // Resize Args: [q, k, input_pos_symint_or_dummy, mode,
+      //               shader_override_or_dummy]
+      {q, k, input_pos_symint, mode_ref, shader_override},
       // Resizing Logic
       resize_sdpa_attn_weights_node));
 }
 
-void add_sdpa_attn_weights_softmax_node(
+void add_sdpa_compute_attn_weights_node(
+    ComputeGraph& graph,
+    const ValueRef q,
+    const ValueRef k,
+    const ValueRef input_pos_symint,
+    const ValueRef attn_mask,
+    const float scale_val,
+    const ValueRef attn_weights,
+    const SDPAMode mode) {
+  add_sdpa_compute_attn_weights_node_impl(
+      graph,
+      q,
+      k,
+      input_pos_symint,
+      attn_mask,
+      scale_val,
+      attn_weights,
+      mode,
+      pick_sdpa_qk_gwg,
+      kDummyValueRef);
+}
+
+static void add_sdpa_attn_weights_softmax_node_impl(
     ComputeGraph& graph,
     const ValueRef attn_weights,
     const ValueRef q,
     const ValueRef k,
     const ValueRef input_pos_symint,
     const ValueRef attn_weights_softmax,
-    const SDPAMode mode) {
+    const SDPAMode mode,
+    const DynamicDispatchNode::PickGwgFn& pick_gwg,
+    const ValueRef shader_override,
+    const bool is_causal) {
   std::string shader_name;
   if (mode == SDPAMode::LLM) {
     shader_name = "sdpa_attn_weights_softmax";
@@ -575,7 +670,7 @@ void add_sdpa_attn_weights_softmax_node(
   graph.execute_nodes().emplace_back(new DynamicDispatchNode(
       graph,
       VK_KERNEL_FROM_STR(shader_name),
-      pick_sdpa_softmax_gwg,
+      pick_gwg,
       pick_required_lwg,
       // Inputs and Outputs
       {{attn_weights_softmax, vkapi::kWrite}, {attn_weights, vkapi::kRead}},
@@ -584,14 +679,230 @@ void add_sdpa_attn_weights_softmax_node(
       // Push Constants
       {},
       // Specialization Constants
-      {},
-      // Resize Args: [q, k, input_pos_symint_or_dummy, mode]
-      {q, k, input_pos_symint, mode_ref},
+      mode == SDPAMode::LLM
+          ? vkapi::SpecVarList{static_cast<int32_t>(is_causal)}
+          : vkapi::SpecVarList{},
+      // Resize Args: [q, k, input_pos_symint_or_dummy, mode,
+      //               shader_override_or_dummy]
+      {q, k, input_pos_symint, mode_ref, shader_override},
       // Resizing Logic
       resize_sdpa_attn_weights_softmax_node));
 }
 
-void add_sdpa_compute_out_node(
+void add_sdpa_attn_weights_softmax_node(
+    ComputeGraph& graph,
+    const ValueRef attn_weights,
+    const ValueRef q,
+    const ValueRef k,
+    const ValueRef input_pos_symint,
+    const ValueRef attn_weights_softmax,
+    const SDPAMode mode) {
+  add_sdpa_attn_weights_softmax_node_impl(
+      graph,
+      attn_weights,
+      q,
+      k,
+      input_pos_symint,
+      attn_weights_softmax,
+      mode,
+      pick_sdpa_softmax_gwg,
+      kDummyValueRef,
+      true);
+}
+
+//
+// Fused decode QK+softmax
+//
+// Unmasked LLM attention with head_dim <= kFusedSoftmaxMaxHeadDim also gets a
+// decode-only node that computes Q @ K^T and the softmax in one dispatch. All
+// three nodes are built, because the sequence length is only known once sizes
+// are current: a dynamic-shape export reports the max bound at graph build
+// time, never 1.
+// Their global work group pickers are re-run from
+// DynamicDispatchNode::trigger_resize, so the choice below is re-made every
+// token, and the nodes not serving the current step get a zero grid, which
+// DispatchNode::encode skips. A zero grid still carries the node's local work
+// group, since the lwg picker requires one. All three nodes take the resize
+// args [q, k, input_pos_symint, mode, shader_override_or_dummy].
+//
+
+// Whether the fused node, rather than the separate attn-weights and softmax
+// pair, serves the current step.
+bool use_fused_qk_softmax(
+    ComputeGraph* graph,
+    const std::vector<ValueRef>& resize_args) {
+  const ValueRef q = resize_args.at(0);
+  const ValueRef k = resize_args.at(1);
+  const ValueRef input_pos_symint = resize_args.at(2);
+  const ValueRef shader_override = resize_args.at(4);
+  if (!is_single_token(graph, q) ||
+      graph->size_at<int64_t>(-1, q) > kFusedSoftmaxMaxHeadDim) {
+    return false;
+  }
+  if (shader_override != kDummyValueRef &&
+      graph->extract_scalar<int64_t>(shader_override) ==
+          kShaderOverrideForceSeparateQkSoftmax) {
+    return false;
+  }
+  const int64_t context_len =
+      compute_sdpa_dims(*graph, q, k, input_pos_symint, SDPAMode::LLM)
+          .context_len;
+  return context_len <= kFusedSoftmaxMaxContextLen;
+}
+
+vkapi::ShaderInfo pick_sdpa_qk_softmax_shader(
+    ComputeGraph* graph,
+    const std::vector<ArgGroup>& args,
+    const std::vector<ValueRef>& resize_args) {
+  (void)resize_args;
+  const ValueRef q = args.at(1).refs.at(0);
+  const ValueRef k = args.at(1).refs.at(1);
+
+  std::string shader_name = "sdpa_compute_attn_weights_coop_softmax";
+  add_storage_type_suffix(shader_name, graph->storage_type_of(q));
+  add_storage_type_suffix(shader_name, graph->storage_type_of(k));
+  add_dtype_suffix(shader_name, graph->dtype_of(q));
+  return VK_KERNEL_FROM_STR(shader_name);
+}
+
+GlobalWorkGrid pick_sdpa_qk_softmax_gwg(
+    ComputeGraph* graph,
+    const vkapi::ShaderInfo& shader,
+    const std::vector<ArgGroup>& args,
+    const std::vector<ValueRef>& resize_args) {
+  (void)shader;
+  (void)args;
+  const LocalWorkGroup lwg(64u, 1u, 1u);
+  if (!use_fused_qk_softmax(graph, resize_args)) {
+    return GlobalWorkGrid({0u, 0u, 0u}, kTiledWorkGrid, lwg);
+  }
+  const ValueRef q = resize_args.at(0);
+  const uint32_t num_q_heads = graph->size_at<uint32_t>(-2, q);
+  const uint32_t seq_len = graph->size_at<uint32_t>(-3, q);
+  return GlobalWorkGrid({1u, seq_len, num_q_heads}, kTiledWorkGrid, lwg);
+}
+
+// A grid that DispatchNode::encode skips, keeping the picker's intent and
+// required local work group.
+GlobalWorkGrid zero_grid_of(const GlobalWorkGrid& gwg) {
+  return GlobalWorkGrid({0u, 0u, 0u}, gwg.intent(), gwg.required_lwg_size());
+}
+
+// The separate pair stands down whenever the fused node serves the step.
+GlobalWorkGrid pick_sdpa_qk_gwg_beside_fused_decode(
+    ComputeGraph* graph,
+    const vkapi::ShaderInfo& shader,
+    const std::vector<ArgGroup>& args,
+    const std::vector<ValueRef>& resize_args) {
+  GlobalWorkGrid gwg = pick_sdpa_qk_gwg(graph, shader, args, resize_args);
+  if (use_fused_qk_softmax(graph, resize_args)) {
+    return zero_grid_of(gwg);
+  }
+  return gwg;
+}
+
+GlobalWorkGrid pick_sdpa_softmax_gwg_beside_fused_decode(
+    ComputeGraph* graph,
+    const vkapi::ShaderInfo& shader,
+    const std::vector<ArgGroup>& args,
+    const std::vector<ValueRef>& resize_args) {
+  GlobalWorkGrid gwg = pick_sdpa_softmax_gwg(graph, shader, args, resize_args);
+  if (use_fused_qk_softmax(graph, resize_args)) {
+    return zero_grid_of(gwg);
+  }
+  return gwg;
+}
+
+// Adds the attn-weights and softmax nodes of an LLM attention, and the fused
+// decode node for eligible unmasked graphs.
+void add_sdpa_llm_attn_weights_softmax_nodes(
+    ComputeGraph& graph,
+    const ValueRef q,
+    const ValueRef k,
+    const ValueRef input_pos_symint,
+    const ValueRef attn_mask,
+    const float scale_val,
+    const ValueRef attn_weights,
+    const ValueRef attn_weights_softmax,
+    const ValueRef shader_override) {
+  const bool has_bias = is_valid(attn_mask);
+  if (has_bias || graph.size_at<int64_t>(-1, q) > kFusedSoftmaxMaxHeadDim) {
+    add_sdpa_compute_attn_weights_node_impl(
+        graph,
+        q,
+        k,
+        input_pos_symint,
+        attn_mask,
+        scale_val,
+        attn_weights,
+        SDPAMode::LLM,
+        pick_sdpa_qk_gwg,
+        shader_override);
+    add_sdpa_attn_weights_softmax_node_impl(
+        graph,
+        attn_weights,
+        q,
+        k,
+        input_pos_symint,
+        attn_weights_softmax,
+        SDPAMode::LLM,
+        pick_sdpa_softmax_gwg,
+        shader_override,
+        !has_bias);
+    return;
+  }
+
+  const ValueRef mode_ref = static_cast<ValueRef>(SDPAMode::LLM);
+
+  // Writes normalized weights straight to attn_weights_softmax, removing the
+  // softmax dispatch and the round trip through attn_weights.
+  graph.execute_nodes().emplace_back(new DynamicDispatchNode(
+      graph,
+      pick_sdpa_qk_softmax_shader,
+      pick_sdpa_qk_softmax_gwg,
+      pick_required_lwg,
+      // Inputs and Outputs
+      {{attn_weights_softmax, vkapi::kWrite}, {{q, k}, vkapi::kRead}},
+      // Shader param buffers
+      {graph.sizes_ubo(q),
+       graph.sizes_ubo(k),
+       graph.get_or_create_int_param_buffer(input_pos_symint)},
+      // Push Constants
+      {},
+      // Specialization Constants
+      {scale_val},
+      // Resize Args
+      {q, k, input_pos_symint, mode_ref, shader_override},
+      // Resizing Logic: the output has the attn_weights shape, and args[1]
+      // holds {q, k}, not an attn_weights tensor to copy the shape from.
+      resize_sdpa_attn_weights_node));
+
+  add_sdpa_compute_attn_weights_node_impl(
+      graph,
+      q,
+      k,
+      input_pos_symint,
+      /*attn_mask=*/kDummyValueRef,
+      scale_val,
+      attn_weights,
+      SDPAMode::LLM,
+      pick_sdpa_qk_gwg_beside_fused_decode,
+      shader_override);
+
+  add_sdpa_attn_weights_softmax_node_impl(
+      graph,
+      attn_weights,
+      q,
+      k,
+      input_pos_symint,
+      attn_weights_softmax,
+      SDPAMode::LLM,
+      pick_sdpa_softmax_gwg_beside_fused_decode,
+      shader_override,
+      true);
+}
+
+static void add_sdpa_compute_out_node_impl(
     ComputeGraph& graph,
     const ValueRef attn_weights_softmax,
     const ValueRef v,
@@ -600,7 +911,8 @@ void add_sdpa_compute_out_node(
     const ValueRef input_pos_symint,
     const ValueRef out,
     const SDPAMode mode,
-    const ValueRef shader_override) {
+    const ValueRef shader_override,
+    const bool is_causal) {
   vkapi::ParamsBindList param_ubos;
   if (mode == SDPAMode::LLM) {
     param_ubos = {
@@ -613,22 +925,16 @@ void add_sdpa_compute_out_node(
 
   const ValueRef mode_ref = static_cast<ValueRef>(mode);
 
-  // The GQA-reuse AV coop shader needs its group size G = Hq / Hkv as a
-  // specialization constant. The shader declares spec consts [inv_scale (unused
-  // in AV), group_size]; pass both positionally so group_size lands at the
-  // right slot. Non-GQA AV shaders declare only inv_scale (or none), so the
-  // trailing group_size entry is simply ignored there. The GQA gate is fixed at
-  // build time (Hq/Hkv/capability don't change across decode steps), matching
-  // pick_sdpa_av_shader.
+  // AV specialization constants: unused scale, GQA group size, causal context.
   vkapi::SpecVarList spec_vars = {};
   if (mode == SDPAMode::LLM) {
     const int64_t num_q_heads = graph.size_at<int64_t>(-2, q);
     const int64_t num_kv_heads = graph.size_at<int64_t>(-2, v);
+    int32_t group_size = 1;
     if (resolve_use_gqa(&graph, shader_override, num_q_heads, num_kv_heads)) {
-      const int32_t group_size =
-          utils::safe_downcast<int32_t>(num_q_heads / num_kv_heads);
-      spec_vars = {1.0f, group_size};
+      group_size = utils::safe_downcast<int32_t>(num_q_heads / num_kv_heads);
     }
+    spec_vars = {1.0f, group_size, static_cast<int32_t>(is_causal)};
   }
 
   graph.execute_nodes().emplace_back(new DynamicDispatchNode(
@@ -648,6 +954,29 @@ void add_sdpa_compute_out_node(
       {q, k, input_pos_symint, mode_ref, shader_override},
       // Resizing Logic
       resize_sdpa_out_node));
+}
+
+void add_sdpa_compute_out_node(
+    ComputeGraph& graph,
+    const ValueRef attn_weights_softmax,
+    const ValueRef v,
+    const ValueRef q,
+    const ValueRef k,
+    const ValueRef input_pos_symint,
+    const ValueRef out,
+    const SDPAMode mode,
+    const ValueRef shader_override) {
+  add_sdpa_compute_out_node_impl(
+      graph,
+      attn_weights_softmax,
+      v,
+      q,
+      k,
+      input_pos_symint,
+      out,
+      mode,
+      shader_override,
+      true);
 }
 
 //
@@ -709,10 +1038,17 @@ void sdpa_impl_with_shader_override(
   VK_CHECK_COND(
       graph.val_is_none(dropout_p) ||
       graph.extract_scalar<double>(dropout_p) == 0);
-  // is_causal is assumed to be true in the current implementation.
+  // Hand-built graphs may use None for the legacy causal default.
+  const bool has_attn_mask = !graph.val_is_none(attn_mask);
+  const bool use_causal_mask =
+      graph.val_is_none(is_causal) || graph.extract_scalar<bool>(is_causal);
   VK_CHECK_COND(
-      graph.val_is_none(is_causal) || graph.extract_scalar<bool>(is_causal));
-  VK_CHECK_COND(graph.val_is_none(attn_mask));
+      has_attn_mask != use_causal_mask,
+      "LLM SDPA requires either is_causal=True without a mask or "
+      "is_causal=False with an additive mask");
+  if (has_attn_mask) {
+    check_llm_attn_mask(graph, q_projected, k_cache, attn_mask);
+  }
 
   const int64_t num_q_heads = graph.size_at<int64_t>(-2, q_projected);
   int64_t max_seq_len = graph.size_at<int64_t>(-3, q_projected);
@@ -779,26 +1115,18 @@ void sdpa_impl_with_shader_override(
       ? 1.0f / std::sqrt(static_cast<float>(head_dim_size))
       : graph.extract_scalar<float>(scale);
 
-  add_sdpa_compute_attn_weights_node(
+  add_sdpa_llm_attn_weights_softmax_nodes(
       graph,
       q_projected,
       k_cache,
       input_pos_symint,
-      /*attn_mask=*/kDummyValueRef,
+      has_attn_mask ? attn_mask : kDummyValueRef,
       scale_val,
       attn_weights,
-      SDPAMode::LLM);
-
-  add_sdpa_attn_weights_softmax_node(
-      graph,
-      attn_weights,
-      q_projected,
-      k_cache,
-      input_pos_symint,
       attn_weights_softmax,
-      SDPAMode::LLM);
+      shader_override);
 
-  add_sdpa_compute_out_node(
+  add_sdpa_compute_out_node_impl(
       graph,
       attn_weights_softmax,
       v_cache,
@@ -807,7 +1135,8 @@ void sdpa_impl_with_shader_override(
       input_pos_symint,
       out,
       SDPAMode::LLM,
-      shader_override);
+      shader_override,
+      use_causal_mask);
 }
 
 void sdpa_impl(ComputeGraph& graph, const std::vector<ValueRef>& args) {
@@ -995,6 +1324,45 @@ void fused_sdpa_impl(ComputeGraph& graph, const std::vector<ValueRef>& args) {
   const int64_t H = graph.size_at<int64_t>(-3, q);
   const int64_t S = graph.size_at<int64_t>(-2, q);
   const int64_t L = graph.size_at<int64_t>(-2, k);
+
+  bool use_d8 = !graph.graphconfig().expect_dynamic_shapes &&
+      graph.val_is_none(attn_mask) && L > 0 && L <= 256;
+  for (const ValueRef t : {q, k, v, out}) {
+    use_d8 = use_d8 && graph.storage_type_of(t) == utils::kTexture3D &&
+        graph.dtype_of(t) == vkapi::kHalf &&
+        graph.packed_dim_of(t) == WHCN::kWidthDim &&
+        graph.size_at<int64_t>(-4, t) == B &&
+        graph.size_at<int64_t>(-3, t) == H &&
+        graph.size_at<int64_t>(-1, t) == 8;
+  }
+  if (use_d8) {
+    graph.execute_nodes().emplace_back(new DynamicDispatchNode(
+        graph,
+        VK_KERNEL_FROM_STR("fused_sdpa_d8"),
+        [](ComputeGraph* g,
+           const vkapi::ShaderInfo&,
+           const std::vector<ArgGroup>&,
+           const std::vector<ValueRef>& refs) {
+          VK_CHECK_COND(
+              g->size_at<int64_t>(-2, refs.at(1)) > 0 &&
+              g->size_at<int64_t>(-2, refs.at(1)) <= 256);
+          return GlobalWorkGrid(
+              {g->size_at<uint32_t>(-2, refs.at(0)),
+               1u,
+               g->size_at<uint32_t>(-4, refs.at(0)) *
+                   g->size_at<uint32_t>(-3, refs.at(0))},
+              kExplicitWorkGrid,
+              LocalWorkGroup(64u, 1u, 1u));
+        },
+        pick_required_lwg,
+        {{out, vkapi::kWrite}, {{q, k, v}, vkapi::kRead}},
+        {graph.sizes_ubo(q), graph.sizes_ubo(k)},
+        {},
+        {scale_val},
+        {q, k},
+        resize_sdpa_out_node));
+    return;
+  }
 
   std::vector<int64_t> attn_weight_sizes = {B, H, S, L};
 

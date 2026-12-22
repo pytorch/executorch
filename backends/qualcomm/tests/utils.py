@@ -341,10 +341,10 @@ class TestQNN(unittest.TestCase):
             cmds.extend(["--compile_only"])
         elif self.device:
             cmds.extend(["--device", self.device])
+            if self.host:
+                cmds.extend(["--host", self.host])
 
-        if self.host:
-            cmds.extend(["--host", self.host])
-        elif self.enable_x86_64:
+        if self.enable_x86_64:
             cmds.extend(["--enable_x86_64"])
 
         if self.online_prepare:
@@ -423,8 +423,8 @@ class TestQNN(unittest.TestCase):
                     source_time_scale=TimeScale.CYCLES,
                     target_time_scale=TimeScale.CYCLES,
                 )
-                self.assertTrue(
-                    len(inspector.to_dataframe().index) >= expected_profile_events
+                self.assertEqual(
+                    len(inspector.to_dataframe().index), expected_profile_events
                 )
 
             def validate_heap_profile():
@@ -574,7 +574,7 @@ class TestQNN(unittest.TestCase):
                 )
 
                 if output_callback:
-                    output_callback(proc)
+                    output_callback(proc.stdout)
                 self.assertEqual(
                     proc.returncode,
                     0,
@@ -686,8 +686,9 @@ class TestQNN(unittest.TestCase):
             generate_qnn_executorch_option(self.compiler_specs)
         ).backend_options.backend_type
         pass_manager = get_qnn_pass_manager_cls(backend_type)()
+        exported_program = pass_manager.transform_for_export_pipeline(exported_program)
         edge_prog_mgr = to_edge_transform_and_lower(
-            {"forward": pass_manager.transform_for_export_pipeline(exported_program)},
+            {"forward": exported_program},
             transform_passes={
                 "forward": pass_manager.get_to_edge_transform_passes(
                     exported_program, compiler_specs=self.compiler_specs
@@ -798,7 +799,7 @@ class TestQNN(unittest.TestCase):
         self,
         module: torch.nn.Module,
         inputs: Tuple[torch.Tensor],
-        is_conv_per_channel: Optional[bool] = True,
+        is_conv_per_channel: Optional[bool] = None,
         is_linear_per_channel: Optional[bool] = False,
         is_embedding_per_channel: Optional[bool] = False,
         custom_quant_annotations: Tuple[Callable] = (),
@@ -847,7 +848,7 @@ class TestQNN(unittest.TestCase):
         self,
         module: torch.nn.Module,
         inputs: Tuple[torch.Tensor],
-        is_conv_per_channel: Optional[bool] = True,
+        is_conv_per_channel: Optional[bool] = None,
         is_linear_per_channel: Optional[bool] = False,
         custom_quant_annotations: Tuple[Callable] = (),
         quant_dtype: QuantDtype = QuantDtype.use_8a8w,

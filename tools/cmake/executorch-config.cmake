@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -142,6 +143,34 @@ set(optional_lib_list
     enn_logging
 )
 
+if(TARGET vgf_backend)
+  get_target_property(_vgf_backend_type vgf_backend TYPE)
+  set(_vgf_backend_available OFF)
+  if(TARGET vgf OR _vgf_backend_type STREQUAL "SHARED_LIBRARY")
+    set(_vgf_backend_available ON)
+  endif()
+  if(TARGET executorch_backends)
+    get_target_property(_backends executorch_backends INTERFACE_LINK_LIBRARIES)
+    list(REMOVE_ITEM _backends vgf_backend)
+    if(_vgf_backend_available)
+      list(APPEND _backends vgf_backend)
+    endif()
+    set_property(
+      TARGET executorch_backends PROPERTY INTERFACE_LINK_LIBRARIES
+                                          "${_backends}"
+    )
+  endif()
+  if(_vgf_backend_available)
+    list(APPEND optional_lib_list vgf_backend)
+  else()
+    message(
+      WARNING
+        "VGF SDK unavailable; omitting the static VGF backend from EXECUTORCH_LIBRARIES. "
+        "Consumers linking vgf_backend directly must provide its SDK dependency."
+    )
+  endif()
+endif()
+
 foreach(lib ${optional_lib_list})
   if(TARGET ${lib})
     list(APPEND EXECUTORCH_LIBRARIES ${lib})
@@ -185,13 +214,15 @@ if(TARGET mlxdelegate)
       add_library(mlx STATIC IMPORTED)
       set_target_properties(mlx PROPERTIES IMPORTED_LOCATION "${_mlx_library}")
       # libmlx.a is a static archive with no transitive link deps, so re-add the
-      # frameworks MLX links PUBLIC (mirrors
-      # third-party/mlx/CMakeLists.txt:209). Must match the in-tree imported
-      # target in backends/mlx/CMakeLists.txt.
+      # frameworks MLX links PUBLIC (mirrors third-party/mlx/CMakeLists.txt).
+      # Must match the in-tree imported target in backends/mlx/CMakeLists.txt.
       if(APPLE)
         find_library(METAL_FRAMEWORK Metal)
         find_library(FOUNDATION_FRAMEWORK Foundation)
         find_library(QUARTZ_FRAMEWORK QuartzCore)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+          find_library(IOKIT_FRAMEWORK IOKit REQUIRED)
+        endif()
         if(METAL_FRAMEWORK
            AND FOUNDATION_FRAMEWORK
            AND QUARTZ_FRAMEWORK
@@ -200,7 +231,7 @@ if(TARGET mlxdelegate)
             mlx
             PROPERTIES
               INTERFACE_LINK_LIBRARIES
-              "${METAL_FRAMEWORK};${FOUNDATION_FRAMEWORK};${QUARTZ_FRAMEWORK}"
+              "${METAL_FRAMEWORK};${FOUNDATION_FRAMEWORK};${QUARTZ_FRAMEWORK};${IOKIT_FRAMEWORK}"
           )
         endif()
       endif()

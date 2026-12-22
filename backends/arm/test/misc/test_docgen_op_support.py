@@ -522,6 +522,60 @@ def test_scan_backend_pipeline_tests_skips_function_level_xfail(tmp_path: Path) 
     assert diagnostics == []
 
 
+def test_vgf_dynamic_a8w8_linear_only(tmp_path: Path) -> None:
+    _write_test_module(
+        tmp_path,
+        "backends/arm/test/ops/test_linear.py",
+        """
+        def test_quantized():
+            pipeline = VgfPipeline[input_t](
+                model, inputs, aten_op="torch.ops.aten.linear.default", quantize=True
+            )
+            _configure_dynamic_w8a8_pipeline(pipeline, per_channel)
+            pipeline.run()
+        """,
+    )
+    rows, unresolved, diagnostics = docgen._scan_backend_pipeline_tests(tmp_path)
+    assert not unresolved
+    assert not diagnostics
+    row = rows["torch.ops.aten.linear.default"]
+    assert row.quantization_modes == {"dynamic 8x8"}
+    assert row.dtypes == {"INT8"}
+    assert row.support_profiles == {"INT"}
+
+
+def test_vgf_dynamic_a8w8_is_pipeline_specific(tmp_path: Path) -> None:
+    _write_test_module(
+        tmp_path,
+        "backends/arm/test/ops/test_linear.py",
+        """
+        def test_mixed():
+            first = VgfPipeline(model, inputs, "torch.ops.aten.linear.default")
+            other = VgfPipeline(model, inputs, "torch.ops.aten.linear.default")
+            _configure_dynamic_w8a8_pipeline(first, per_channel=True)
+            first.run()
+            other.run()
+            first = VgfPipeline(model, inputs, "torch.ops.aten.add.Tensor")
+            first.run()
+        """,
+    )
+    rows, unresolved, diagnostics = docgen._scan_backend_pipeline_tests(tmp_path)
+    assert not unresolved
+    assert not diagnostics
+    assert rows["torch.ops.aten.add.Tensor"].quantization_modes == {"8x8"}
+    assert rows["torch.ops.aten.linear.default"].quantization_modes == {
+        "8x8",
+        "dynamic 8x8",
+    }
+    markdown = docgen.generate_markdown(tmp_path)
+    html = docgen.generate_html(tmp_path)
+    for page in (markdown, html):
+        assert "8x8, dynamic 8x8" in page
+        assert "(dynamic A8W8)" in page
+    assert "[dynamic A8W8 tutorial]" in markdown
+    assert "(tutorials/vgf-dynamic-w8a8-quantization.md)" in markdown
+
+
 def _coverage_row() -> docgen.PipelineCoverage:
     return docgen.PipelineCoverage(
         exported_op="torch.ops.aten.add.Tensor",
@@ -620,9 +674,11 @@ def test_collect_backend_custom_partition_ops_discovers_fp_and_int_profiles() ->
         for profile, targets in custom_ops.items()
     }
 
-    expected = "torch.ops.aten.grid_sampler_2d.default"
-    assert expected in canonical_by_profile["FP"]
-    assert expected in canonical_by_profile["INT"]
+    expected = {"torch.ops.aten.grid_sampler_2d.default"}
+    assert expected.issubset(canonical_by_profile["FP"])
+    assert expected.issubset(canonical_by_profile["INT"])
+    assert "torch.ops.llama.custom_sdpa.default" in canonical_by_profile["FP"]
+    assert "torch.ops.llama.custom_sdpa.default" not in canonical_by_profile["INT"]
 
 
 def test_collect_backend_supported_ops_includes_vgf_custom_partition_ops() -> None:
@@ -630,9 +686,11 @@ def test_collect_backend_supported_ops_includes_vgf_custom_partition_ops() -> No
 
     expected = docgen._collect_backend_supported_ops(repo_root)
     row = expected["torch.ops.aten.grid_sampler_2d.default"]
-
     assert row.support_profiles == {"FP", "INT"}
     assert "VgfPartitioner.register_custom_partition_op" in row.evidence
+    sdpa_row = expected["torch.ops.llama.custom_sdpa.default"]
+    assert sdpa_row.support_profiles == {"FP"}
+    assert "VgfPartitioner.register_custom_partition_op" in sdpa_row.evidence
 
 
 def test_run_check_reports_missing_profile(

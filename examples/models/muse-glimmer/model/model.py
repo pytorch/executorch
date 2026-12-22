@@ -49,6 +49,27 @@ class MuseGlimmerConfig:
     output_multiplier: float = 0.19611613513
     post_norm_eps: float = 1e-8
     max_seq_len: int = 16384
+    # Keep the residual stream in FP32: pre-norms round once to BF16 for the
+    # projections, post-norm outputs are added in FP32. Implies
+    # ``fp32_norm_gains``.
+    residual_fp32: bool = False
+    # Compute SwiGLU as one FP32 op with a single rounding of silu(gate) * up,
+    # SiLU as gate * sigmoid(gate) like the CUDA gate/up epilogue.
+    swiglu_fp32: bool = False
+    # Hold the norm gains, BF16 values, in FP32: every norm normalizes in FP32
+    # and rounds its output once, to BF16 or, for post-norms of an FP32
+    # residual, to FP32.
+    fp32_norm_gains: bool = False
+    # Round-trip the global (full-attention) layers' K/V through 4-bit
+    # fractional quantization in groups of this size before the cache write,
+    # as QAT checkpoints trained (``quantization.kv_fake_quant``). 0 disables.
+    # Applies to eager and in-graph caches; off-graph exports write raw K/V
+    # and leave the rounding to the runtime cache's storage format.
+    kv_fq4_group_size: int = 0
+
+    def __post_init__(self) -> None:
+        if self.residual_fp32:
+            self.fp32_norm_gains = True
 
     @property
     def ffn_dim(self) -> int:
@@ -83,13 +104,32 @@ class MuseGlimmerConfig:
                     f"Native context requires a positive non-boolean integer "
                     f"'max_seq_len' in {path}; got {value!r}"
                 )
-        return MuseGlimmerConfig(
-            **{
-                k: v
-                for k, v in d.items()
-                if k in MuseGlimmerConfig.__dataclass_fields__
-            }
-        )
+        fields = {
+            k: v for k, v in d.items() if k in MuseGlimmerConfig.__dataclass_fields__
+        }
+        if d.get("residual_dtype") == "fp32":
+            # Muse Glimmer 1.5 trained with an FP32 residual stream but runs, as
+            # its standalone inference port does, with a BF16 residual stream,
+            # FP32 norm gains and a single-rounding FP32 SwiGLU.
+            # ``residual_fp32: true`` in params.json keeps the residual stream
+            # in FP32 as trained.
+            fields["fp32_norm_gains"] = True
+            fields["swiglu_fp32"] = True
+        kv_quant = (d.get("quantization") or {}).get("kv_fake_quant") or {}
+        if kv_quant.get("enabled"):
+            if (
+                kv_quant.get("dtype") != "fractional_q4"
+                or kv_quant.get("layer_scope") != "global"
+                or not kv_quant.get("quantize_k")
+                or not kv_quant.get("quantize_v")
+                or (kv_quant.get("v_blocksize") or kv_quant["blocksize"])
+                != kv_quant["blocksize"]
+            ):
+                raise NotImplementedError(
+                    f"Unsupported K/V fake quantization: {kv_quant}"
+                )
+            fields["kv_fq4_group_size"] = kv_quant["blocksize"]
+        return MuseGlimmerConfig(**fields)
 
 
 # Norms
@@ -101,16 +141,60 @@ class MuseGlimmerConfig:
 
 
 class RMSNorm(nn.Module):
-    """RMSNorm with a learnable scale, expressed via ``F.rms_norm``."""
+    """RMSNorm with a learnable scale, expressed via ``F.rms_norm``.
 
-    def __init__(self, dim: int, eps: float = 1e-5):
+    With ``out_dtype`` set, the output rounds once to it, and a gain stored in
+    another dtype than the input (FP32 gains) normalizes in FP32.
+    """
+
+    def __init__(
+        self, dim: int, eps: float = 1e-5, out_dtype: Optional[torch.dtype] = None
+    ):
         super().__init__()
         self.dim = dim
         self.eps = eps
+        self.out_dtype = out_dtype
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.rms_norm(x, (self.dim,), self.weight, self.eps)
+        if self.out_dtype is None:
+            return F.rms_norm(x, (self.dim,), self.weight, self.eps)
+        if self.weight.dtype != x.dtype:
+            y = F.rms_norm(x.float(), (self.dim,), self.weight.float(), self.eps)
+        else:
+            y = F.rms_norm(x, (self.dim,), self.weight, self.eps)
+        return y.to(self.out_dtype)
+
+
+def fractional_q4_qdq(x: torch.Tensor, group_size: int) -> torch.Tensor:
+    """4-bit fractional quantize-dequantize in groups along the last dim.
+
+    Per group: scale = fp16(max(span * fp32(1/15), 2^-24)) with span = max - min
+    (|max| for a constant group), offset = fp16(min / scale) and codes =
+    round(x / scale - offset) clamped to [0, 15]. Returns (codes + offset) *
+    scale in the input dtype. Exportable: any leading dims, no constants.
+    """
+    rows = x.float().unflatten(-1, (x.shape[-1] // group_size, group_size))
+    low = rows.amin(dim=-1, keepdim=True)
+    high = rows.amax(dim=-1, keepdim=True)
+    span = high - low
+    span = torch.where(span > 0, span, high.abs())
+    scale = (span * (1.0 / 15.0)).clamp_min(2**-24).to(torch.float16).float()
+    offset = (low / scale).to(torch.float16).float()
+    codes = torch.round(rows / scale - offset).clamp(0, 15)
+    return ((codes + offset) * scale).flatten(-2).to(x.dtype)
+
+
+def pre_norm_dtype(config: "MuseGlimmerConfig") -> Optional[torch.dtype]:
+    """Pre-norms with FP32 gains round once to BF16 for the projections."""
+    return torch.bfloat16 if config.fp32_norm_gains else None
+
+
+def post_norm_dtype(config: "MuseGlimmerConfig") -> Optional[torch.dtype]:
+    """Post-norms with FP32 gains round once to the residual stream's dtype."""
+    if config.residual_fp32:
+        return torch.float32
+    return torch.bfloat16 if config.fp32_norm_gains else None
 
 
 class RMSNormNoWeight(nn.Module):
@@ -182,12 +266,20 @@ def apply_rotary_emb(
 # KV Caches
 
 
+def ring_buffer_size(window_size: int, max_write_len: int) -> int:
+    """Ring slots so every query of a ``max_write_len``-token write sees its window.
+
+    The first query of a T-token write still needs the W - 1 keys before it,
+    so W + T - 1 consecutive positions must coexist in the ring.
+    """
+    return window_size + max_write_len - 1
+
+
 class RingKVCache(nn.Module):
     """Ring-buffer KV cache for sliding window attention.
 
-    Sized to ``window_size * 2`` to avoid index_copy_ collisions when
-    prefill chunks approach the window size. The C++ runner must chunk
-    prefill to not exceed buf_size.
+    ``max_write_len`` is the largest single ``update`` (the max prefill
+    chunk); it defaults to ``window_size``, like the MLX ``RingBufferKVCache``.
     """
 
     def __init__(
@@ -196,10 +288,12 @@ class RingKVCache(nn.Module):
         window_size: int,
         num_kv_heads: int,
         head_dim: int,
+        max_write_len: int | None = None,
     ):
         super().__init__()
         self.window_size = window_size
-        self.buf_size = window_size * 2
+        self.max_write_len = window_size if max_write_len is None else max_write_len
+        self.buf_size = ring_buffer_size(window_size, self.max_write_len)
         cache_shape = (max_batch_size, num_kv_heads, self.buf_size, head_dim)
         self.register_buffer("k_cache", torch.zeros(cache_shape), persistent=False)
         self.register_buffer("v_cache", torch.zeros(cache_shape), persistent=False)
@@ -245,6 +339,12 @@ class FlatKVCache(nn.Module):
 # Attention
 
 
+def scale_query(xq: torch.Tensor, q_scale: float) -> torch.Tensor:
+    # On export a Python scalar times a BF16 tensor becomes a BF16 constant,
+    # so the product is formed on the FP32 query.
+    return (xq.float() * q_scale).to(xq.dtype)
+
+
 class MuseGlimmerAttention(nn.Module):
     """Muse Glimmer attention with fused QKV+OG, scaleless QK-norm, iRoPE, and GQA.
 
@@ -264,6 +364,7 @@ class MuseGlimmerAttention(nn.Module):
         window = config.layer_window_size(layer_idx)
         self.is_sliding = window > 0
         self.window_size = window
+        self.kv_fq4_group_size = 0 if self.is_sliding else config.kv_fq4_group_size
 
         self.use_o_gate = config.use_attn_o_gate
         q_dim = self.n_heads * self.head_dim
@@ -275,7 +376,9 @@ class MuseGlimmerAttention(nn.Module):
         self.fuse_qko = config.fuse_qko
 
         # Attention input pre-norm, shared by the projections below.
-        self.qkv_proj_norm = RMSNorm(config.dim, config.norm_eps)
+        self.qkv_proj_norm = RMSNorm(
+            config.dim, config.norm_eps, pre_norm_dtype(config)
+        )
         # Three projection layouts (all mathematically equivalent):
         #  * fuse_qko (CUDA GGUF): Q/K/output-gate fused into ``qko_proj`` (all
         #    Q4_K) plus a standalone ``v_proj`` so V can carry its own per-layer
@@ -298,17 +401,16 @@ class MuseGlimmerAttention(nn.Module):
                 self.og_proj = nn.Linear(config.dim, og_dim, bias=False)
         self.o_proj = nn.Linear(q_dim, config.dim, bias=False)
 
-        # Attention scale passed to SDPA. Absorbs both the QK-norm query
-        # scaling (43.78.../sqrt(head_dim)) and SDPA's default 1/sqrt(head_dim),
-        # avoiding a separate tensor multiply that creates a convert_element_type
-        # op during AOTI constant folding.
-        self.attn_scale = (43.7840518911 / math.sqrt(config.head_dim)) / math.sqrt(
-            self.head_dim
-        )
+        # With QK norm the normed query is scaled by q_scale and rounded to its
+        # dtype before RoPE, and SDPA attends at its default 1/sqrt(head_dim);
+        # without it the query scale stays folded into the attention scale.
+        self.q_scale = 43.7840518911 / math.sqrt(self.head_dim)
         if config.use_qk_norm:
+            self.attn_scale = 1.0 / math.sqrt(self.head_dim)
             self.q_norm = RMSNormNoWeight(self.head_dim, config.norm_eps)
             self.k_norm = RMSNormNoWeight(self.head_dim, config.norm_eps)
         else:
+            self.attn_scale = self.q_scale / math.sqrt(self.head_dim)
             self.q_norm = None
             self.k_norm = None
 
@@ -386,10 +488,11 @@ class MuseGlimmerAttention(nn.Module):
         xk = xk.view(B, T, self.n_kv_heads, self.head_dim)
         xv = xv.view(B, T, self.n_kv_heads, self.head_dim)
 
-        # QK-norm (scaleless, no query scaling — absorbed into SDPA scale)
+        # Scaleless QK-norm, then the query scale.
         if self.q_norm is not None:
             xq = self.q_norm(xq)
             xk = self.k_norm(xk)
+            xq = scale_query(xq, self.q_scale)
 
         # Transpose to [B, H, T, D] for SDPA
         xq = xq.transpose(1, 2)
@@ -403,12 +506,15 @@ class MuseGlimmerAttention(nn.Module):
             sin = torch.sin(freqs).unsqueeze(0).unsqueeze(0)
             xq, xk = apply_rotary_emb(xq, xk, cos, sin)
 
+        if self.kv_fq4_group_size:
+            xk = fractional_q4_qdq(xk, self.kv_fq4_group_size)
+            xv = fractional_q4_qdq(xv, self.kv_fq4_group_size)
+
         # Update KV cache and read back full cache
         k, v = self.kv_cache.update(input_pos, xk, xv)
 
-        # SDPA with GQA. attn_scale absorbs both the muP query scaling
-        # and the standard 1/sqrt(head_dim), matching the standalone's
-        # (norm(Q) * scale_query_by) @ K^T / sqrt(head_dim).
+        # SDPA with GQA at 1/sqrt(head_dim) on the scaled query (the folded scale
+        # without QK norm).
         y = F.scaled_dot_product_attention(
             xq,
             k,
@@ -439,7 +545,8 @@ class MuseGlimmerMLP(nn.Module):
         super().__init__()
         self.intermediate_size = config.ffn_dim
         self.fuse_gate_up = config.fuse_gate_up
-        self.norm = RMSNorm(config.dim, config.norm_eps)
+        self.swiglu_fp32 = config.swiglu_fp32
+        self.norm = RMSNorm(config.dim, config.norm_eps, pre_norm_dtype(config))
         if self.fuse_gate_up:
             self.gate_up_proj = nn.Linear(config.dim, 2 * config.ffn_dim, bias=False)
         else:
@@ -456,6 +563,10 @@ class MuseGlimmerMLP(nn.Module):
         else:
             gate = self.gate_proj(h)
             up = self.up_proj(h)
+        if self.swiglu_fp32:
+            g = gate.float()
+            silu = g * torch.sigmoid(g)
+            return self.down_proj((silu * up.float()).to(gate.dtype))
         return self.down_proj(F.silu(gate) * up)
 
 
@@ -467,8 +578,9 @@ class MuseGlimmerDecoderLayer(nn.Module):
         super().__init__()
         self.self_attn = MuseGlimmerAttention(config, layer_idx)
         self.mlp = MuseGlimmerMLP(config)
-        self.post_attn_norm = RMSNorm(config.dim, config.post_norm_eps)
-        self.post_ffn_norm = RMSNorm(config.dim, config.post_norm_eps)
+        post_dtype = post_norm_dtype(config)
+        self.post_attn_norm = RMSNorm(config.dim, config.post_norm_eps, post_dtype)
+        self.post_ffn_norm = RMSNorm(config.dim, config.post_norm_eps, post_dtype)
         self.is_sliding = self.self_attn.is_sliding
 
     def forward(
@@ -506,11 +618,12 @@ class MuseGlimmerModel(nn.Module):
             [MuseGlimmerDecoderLayer(config, i) for i in range(config.n_layers)]
         )
 
-        self.output_norm = RMSNorm(config.dim, config.norm_eps)
+        self.output_norm = RMSNorm(config.dim, config.norm_eps, pre_norm_dtype(config))
         self.lm_head = nn.Linear(config.dim, config.vocab_size, bias=False)
 
         # Sliding window size for mask building (from config pattern)
         self._sliding_window = max(config.attn_pattern)
+        self.max_prefill_chunk = self._sliding_window
 
         # Constants as buffers so they move with .to(device)
         self.register_buffer(
@@ -529,6 +642,24 @@ class MuseGlimmerModel(nn.Module):
             persistent=False,
         )
 
+    def set_max_prefill_chunk(self, max_prefill_chunk: int) -> None:
+        """Size the sliding-window ring buffers for prefill chunks up to this long."""
+        self.max_prefill_chunk = max_prefill_chunk
+        for layer in self.layers:
+            attn = layer.self_attn
+            if not attn.is_sliding:
+                continue
+            old = attn.kv_cache.k_cache
+            with torch.device(old.device):
+                cache = RingKVCache(
+                    max_batch_size=old.shape[0],
+                    window_size=attn.window_size,
+                    num_kv_heads=attn.n_kv_heads,
+                    head_dim=attn.head_dim,
+                    max_write_len=max_prefill_chunk,
+                )
+            attn.kv_cache = cache.to(old.dtype)
+
     def _build_masks(
         self, input_pos: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -545,7 +676,7 @@ class MuseGlimmerModel(nn.Module):
 
         # Sliding window mask over ring buffer: (1, 1, T_q, buf_size)
         window_size = self._sliding_window
-        buf_size = window_size * 2
+        buf_size = ring_buffer_size(window_size, self.max_prefill_chunk)
         seq_len = input_pos.shape[0]
         total_written = input_pos[0] + seq_len
         j = torch.arange(buf_size, dtype=torch.long, device=input_pos.device)
@@ -594,6 +725,8 @@ class MuseGlimmerModel(nn.Module):
         run the identical decoder stack.
         """
         sliding_mask, global_mask = self._build_masks(input_pos)
+        if self.config.residual_fp32:
+            x = x.float()
         for layer in self.layers:
             x = layer(x, input_pos, sliding_mask, global_mask)
         return x
@@ -669,7 +802,10 @@ class MuseGlimmerModel(nn.Module):
         with torch.device("meta"):
             model = MuseGlimmerModel(config)
 
-        state_dict = _load_and_remap_checkpoint(checkpoint_dir)
+        state_dict = _load_and_remap_checkpoint(
+            checkpoint_dir,
+            norm_dtype=torch.float32 if config.fp32_norm_gains else None,
+        )
         if config.fuse_qko:
             state_dict = _split_fused_qkv_to_qko(state_dict, config)
         elif not config.fuse_qkv:
@@ -761,8 +897,18 @@ def _ckpt_to_model_key(key: str) -> Optional[str]:
     return None
 
 
-def _load_and_remap_checkpoint(checkpoint_dir: str) -> dict[str, torch.Tensor]:
-    """Load mp_1/model_0.pt and remap keys to model state_dict keys."""
+def _load_and_remap_checkpoint(
+    checkpoint_dir: str,
+    dtype: torch.dtype | None = torch.bfloat16,
+    norm_dtype: torch.dtype | None = None,
+) -> dict[str, torch.Tensor]:
+    """Load mp_1/model_0.pt and remap keys to model state_dict keys.
+
+    Weights are cast to ``dtype``; ``None`` keeps the checkpoint's own precision
+    (and its mmap views). Each norm gain is the reference's BF16 sum of the BF16
+    weight and its gain center (1 for the zero-centered norms, else 0), held in
+    ``norm_dtype``, which defaults to ``dtype`` (FP32 when ``dtype`` is None).
+    """
     ckpt_path = os.path.join(checkpoint_dir, "mp_1", "model_0.pt")
     if not os.path.exists(ckpt_path):
         available = os.listdir(checkpoint_dir) if os.path.isdir(checkpoint_dir) else []
@@ -772,12 +918,12 @@ def _load_and_remap_checkpoint(checkpoint_dir: str) -> dict[str, torch.Tensor]:
             f"Re-run consolidation with --produce_mp_sizes 1."
         )
 
-    # mmap=True keeps the (~56 GB bf16) weights file-backed instead of loading
-    # them all into anonymous RAM. quantize_model then pages in one tensor at a
-    # time and the OS can evict the clean pages, so peak memory is the quantized
-    # output (~15-20 GB) plus a small working set rather than the whole model +
-    # output (~75 GB, which OOMs a 64 GB machine). The checkpoint is already
-    # bf16, so .to(bf16) below is a no-op and preserves the mmap views.
+    # mmap=True keeps the weights file-backed instead of loading them all into
+    # anonymous RAM. Quantization then pages in one tensor at a time and the OS
+    # can evict the clean pages, so peak anonymous memory is the quantized
+    # output plus a small working set rather than the whole model plus the
+    # output. Casting to the checkpoint's own dtype is a no-op that preserves
+    # the mmap views.
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
 
     # Gemma-family checkpoints store norm weights as deltas from 1.0.
@@ -797,9 +943,12 @@ def _load_and_remap_checkpoint(checkpoint_dir: str) -> dict[str, torch.Tensor]:
         if model_key is None:
             skipped += 1
             continue
-        value = value.to(dtype=torch.bfloat16)
-        if any(model_key.endswith(s) for s in _MUSE_GLIMMER_NORM_SUFFIXES):
-            value = value + 1.0
+        is_delta_norm = any(model_key.endswith(s) for s in _MUSE_GLIMMER_NORM_SUFFIXES)
+        if model_key.endswith("norm.weight"):
+            value = value.bfloat16() + (1.0 if is_delta_norm else 0.0)
+            value = value.to(dtype=norm_dtype or dtype or torch.float32)
+        elif dtype is not None:
+            value = value.to(dtype=dtype)
         state_dict[model_key] = value
     del raw
 
@@ -902,6 +1051,7 @@ def load_unfused_bf16_state_dict(
     gate/up -- the atomic, backend-agnostic layout. Quantization and per-backend
     fusion both operate on this canonical form downstream (``quantize_and_save``
     and ``checkpoint_loader``), so no fusion layout is baked into the checkpoint.
+    A checkpoint with FP32 norm gains holds them in FP32.
     """
     # None preserves the checkpoint limit instead of sizing an export-time cache.
     config = MuseGlimmerConfig.from_json(
@@ -910,10 +1060,64 @@ def load_unfused_bf16_state_dict(
     )
     if max_seq_len is not None:
         config.max_seq_len = max_seq_len
-    state_dict = _load_and_remap_checkpoint(checkpoint_dir)
+    state_dict = _load_and_remap_checkpoint(
+        checkpoint_dir,
+        norm_dtype=torch.float32 if config.fp32_norm_gains else None,
+    )
     state_dict = _split_fused_qkv(state_dict, config)
     state_dict = _split_gate_up(state_dict, config)
     return state_dict, config
+
+
+def bf16_norm_gain(gain: torch.Tensor, center: float) -> torch.Tensor:
+    """The BF16 gain ``bf16(bf16(w) + center)`` of a stored gain ``w + center``.
+
+    A gain that some BF16 weight forms as ``bf16(w + center)``, such as every
+    gain the converter writes, is kept, so a saved gain loads unchanged at any
+    magnitude; the BF16 rounding of ``gain - center`` and its two BF16
+    neighbors are the weights that can form it. Any other gain becomes
+    ``bf16(bf16(gain - center) + center)``, the reference gain whenever
+    ``gain - center`` is ``w``. For a gain folded in FP32 from an FP32 weight
+    that is the reference gain except where rounding the sum to FP32 put
+    ``gain - center`` exactly on the midpoint of two BF16 weights while ``w``
+    was not on it, or where the sum is also a gain the converter writes
+    (``w = -257`` folds to -256, the converter's gain for -258); weights with
+    different reference gains then store the same gain. A gain folded in FP16
+    has already rounded ``w``, so it approximates the reference gain by that
+    of the rounded weight. Like the reference's sum, the result has no negative
+    zero, and applying this again changes nothing.
+    """
+    gain = gain.float()
+    held = gain.bfloat16() + 0.0
+    weight = (gain - center).bfloat16().view(torch.int16)
+    formed = [(weight + step).view(torch.bfloat16) + center for step in (0, -1, 1)]
+    formable = (formed[0] == held) | (formed[1] == held) | (formed[2] == held)
+    return torch.where((held.float() == gain) & formable, held, formed[0])
+
+
+def round_norm_gains_to_bf16(model: MuseGlimmerModel) -> None:
+    """Round each weighted RMSNorm gain of ``model`` as the reference forms it.
+
+    The stored gain is ``w + center``: center 1 for the zero-centered norms
+    (the checkpoint's ``w + 1`` fold) and 0 for ``model.output_norm``. The
+    reference holds ``w`` in BF16 and adds the center in BF16, so the gain
+    becomes ``bf16_norm_gain(gain, center)``, kept in the gain's dtype (the
+    8da4w checkpoint stores FP32 gains). Gains that already hold the BF16 sums
+    (and no negative zero), such as the converter's, keep their tensors.
+    """
+    if not isinstance(model, MuseGlimmerModel):
+        raise TypeError(
+            f"round_norm_gains_to_bf16 expects a MuseGlimmerModel, got {type(model).__name__}"
+        )
+    for module in model.modules():
+        if isinstance(module, RMSNorm):
+            center = 0.0 if module is model.output_norm else 1.0
+            weight = module.weight.detach()
+            gain = bf16_norm_gain(weight, center).to(weight.dtype)
+            if not torch.equal(gain, weight) or not torch.equal(
+                gain.signbit(), weight.signbit()
+            ):
+                module.weight = nn.Parameter(gain, requires_grad=False)
 
 
 # Runtime buffer materialization

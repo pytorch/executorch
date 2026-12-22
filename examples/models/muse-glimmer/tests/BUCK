@@ -1,15 +1,185 @@
 load("@fbcode_macros//build_defs:build_file_migration.bzl", "fbcode_target")
 load("@fbcode_macros//build_defs:cpp_unittest.bzl", "cpp_unittest")
+load("@fbcode_macros//build_defs:python_pytest.bzl", "python_pytest")
 load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
+load("@fbcode_macros//build_defs:python_unittest_remote_gpu.bzl", "python_unittest_remote_gpu")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs:testpilot_defs.bzl", "tpx_labels")
+load("@fbsource//xplat/executorch/build:runtime_wrapper.bzl", "runtime")
 
 oncall("executorch")
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "native_vision_inputs_test",
+    srcs = ["test_native_vision_inputs.cpp"],
+    deps = [
+        "//executorch/examples/models/muse-glimmer/runtime:muse_glimmer_batching_runtime_native",
+        "//executorch/examples/models/muse-glimmer/vision:preprocess",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "native_vision_encoder_test",
+    srcs = ["native_vision_encoder_test.cpp"],
+    headers = ["native_vision_test_fixture.h"],
+    deps = [
+        "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
+        "//executorch/backends/native/test/runtime:test_program",
+        "//executorch/examples/models/muse-glimmer/runtime:muse_glimmer_batching_runtime_native",
+        "//executorch/runtime/platform:platform",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "native_vision_bridge_test",
+    srcs = ["native_vision_bridge_test.cpp"],
+    headers = ["native_vision_test_fixture.h"],
+    env = {
+        "ET_NATIVE_BATCHING_MULTIMODAL_PTN": "$(location //executorch/backends/native/test/llm/batching:toy_multimodal_ptn)",
+    },
+    deps = [
+        "//executorch/backends/native/llm/batching:native_executor",
+        "//executorch/backends/native/runtime/engine:ggml_engine_cpu",
+        "//executorch/backends/native/test/runtime:test_program",
+        "//executorch/examples/models/muse-glimmer/runtime:muse_glimmer_batching_runtime_native",
+        "//executorch/runtime/platform:platform",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "generate_dflash_gguf_fixture",
+    srcs = ["generate_dflash_gguf_fixture.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.tests",
+    visibility = ["PUBLIC"],
+    deps = [
+        "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/numpy:numpy",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "sampling_test",
+    srcs = ["sampling_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:engine_sampling"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "categorical_sample_test",
+    srcs = ["categorical_sample_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:engine_sampling"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_test,
+    name = "row_sampling_test",
+    srcs = ["row_sampling_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/runtime:row_sampling"],
+)
 
 fbcode_target(
     _kind = cpp_unittest,
     name = "cuda_dflash_executor_test",
     srcs = ["cuda_dflash_executor_test.cpp"],
-    deps = ["//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor"],
+    keep_gpu_sections = True,
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    deps = [
+        "//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor",
+        "//executorch/extension/cuda:cuda_allocator",
+    ],
     external_deps = [("cuda", None, "cuda-lazy"), "nlohmann_json"],
+)
+
+fbcode_target(
+    _kind = runtime.cxx_binary,
+    name = "cuda_dflash_native_runner",
+    srcs = ["cuda_dflash_native_test.cpp"],
+    keep_gpu_sections = True,
+    # The exported AOTI libraries resolve their shims from this executable.
+    linker_flags = ["--export-dynamic"],
+    visibility = [":cuda_dflash_native_test"],
+    deps = [
+        "//executorch/examples/models/muse-glimmer/runtime:cuda_batching_bootstrap",
+        "//executorch/examples/models/muse-glimmer/runtime:cuda_dflash_executor",
+        "//executorch/extension/cuda:caller_stream",
+        "//executorch/extension/cuda:cuda_allocator",
+        "//executorch/extension/llm/runner:stats",
+        "//executorch/extension/tensor:tensor",
+        "//executorch/kernels/portable:generated_lib",
+        "//executorch/runtime/platform:platform",
+        "//executorch/test/utils:utils",
+    ],
+    external_deps = [("cuda", None, "cuda-lazy"), "gflags"],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "cuda_dflash_native_test",
+    srcs = ["run_cuda_dflash_native.py"],
+    deps = ["//caffe2:torch"],
+    env = {
+        "ET_MUSE_DFLASH_EXPORTER": "$(location :export_cuda_dflash_tiny)",
+        "ET_MUSE_DFLASH_NATIVE_RUNNER": "$(location :cuda_dflash_native_runner)",
+        "PYTHONUNBUFFERED": "1",
+        # Use the compiler defaults on GPU workers without a configuration service.
+        "PYTORCH_DISABLE_JUSTKNOBS": "1",
+    },
+    # The timeout includes AOT compilation of every exported method.
+    labels = [tpx_labels.long_running],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+)
+
+# CPU only: the CUDA export of a tiny model up to the Helion attention swap's
+# plan, so a change to the off-graph KV lowering, sdpa_varlen or the model that
+# stops the swap from engaging fails at its own diff.
+fbcode_target(
+    _kind = python_unittest,
+    name = "cuda_helion_swap_plan_test",
+    srcs = ["test_cuda_helion_swap_plan.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/aoti/passes:passes",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:cuda_passes",
+        "//executorch/backends/cuda:helion_attention_swap",
+        "//executorch/backends/cuda:helion_bf16_kv_attention",
+        "//executorch/backends/cuda:triton_kernels",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/exir/backend:compile_spec_schema",
+        "//executorch/exir:lib",
+        "//helion:helion",
+    ],
+)
+
+# SM120 GPU only (skips elsewhere): exports of a tiny model with the Helion
+# attention swap on, through the CUDA backend's AOTInductor compile, so a launch
+# operand ExecuTorch's CUDA shims cannot lower fails before a real export does.
+fbcode_target(
+    _kind = python_unittest,
+    name = "cuda_helion_aoti_export_test",
+    srcs = ["test_cuda_helion_aoti_export.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:helion_attention_swap",
+        "//executorch/backends/cuda:helion_bf16_kv_attention",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//helion:helion",
+    ],
 )
 
 fbcode_target(
@@ -29,5 +199,395 @@ fbcode_target(
     deps = [
         "//caffe2:torch",
         "//executorch/examples/models/muse-glimmer/model:dflash_token_sampler",
+        "//executorch/extension/llm/batching:sampler",
     ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "sampler_test",
+    srcs = ["test_sampler.py"],
+    keep_gpu_sections = True,
+    # Inductor reads its kernel templates from files, which a zip PAR lacks.
+    package_style = "inplace",
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    deps = [
+        # The AOTInductor runtime, to load the exported sampler.
+        # @oss-disable[end= ]: "//caffe2:libtorch",
+        # @oss-disable[end= ]: "//caffe2:libtorch_cuda",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:dflash_token_sampler",
+        "//executorch/examples/models/muse-glimmer/source_transformations:sampler",
+        "//executorch/extension/llm/batching:sampler",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "torchao_8da4w_test",
+    srcs = ["test_torchao_8da4w.py"],
+    keep_gpu_sections = True,
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/examples/models/muse-glimmer/source_transformations:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/exir:lib",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "torchao_8da4w_cuda_test",
+    srcs = ["test_torchao_8da4w_cuda.py"],
+    keep_gpu_sections = True,
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    deps = [
+        ":torchao_8da4w_fixture",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:cuda_partitioner",
+        "//executorch/backends/cuda:cuda_passes",
+        "//executorch/backends/cuda:q4_zpf16_a8_linear",
+        "//executorch/backends/cuda:triton_kernels",
+        "//executorch/examples/models/gemma4_31b:quant",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/examples/models/muse-glimmer/model:vision_tower",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+        "//executorch/examples/models/muse-glimmer/source_transformations:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/vision:precompute",
+        "//executorch/exir:lib",
+        "//executorch/exir/dialects:lib",
+        "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/export:gguf",
+        "//executorch/extension/llm/export:model_metadata",
+        "//executorch/runtime:runtime",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "torchao_8da4w_fixture",
+    srcs = ["torchao_8da4w_fixture.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.tests",
+    visibility = ["//executorch/examples/models/muse-glimmer/..."],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "dflash_reference",
+    srcs = ["dflash_reference.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.tests",
+    deps = ["//caffe2:torch"],
+)
+
+fbcode_target(
+    _kind = runtime.python_library,
+    name = "dflash_fixtures",
+    srcs = [
+        "dflash_controlled_fixture.py",
+        "generate_dflash_gguf_fixture.py",
+        "modelopt_dflash_fixture.py",
+        "nvfp4_dflash_fixture.py",
+        "test_mlx_pipeline.py",
+        "test_pipeline.py",
+    ],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.tests",
+    visibility = ["//executorch/examples/models/muse-glimmer/..."],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:coalesced_int4_tensor",
+        "//executorch/backends/cuda:dp4a_planar_int6_tensor",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/extension/llm/export:nvfp4",
+        "//executorch/extension/llm/export:quant",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/numpy:numpy",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest,
+    name = "nvfp4_attn_act_marking_test",
+    srcs = ["test_nvfp4_attn_act_marking.py"],
+    deps = [
+        ":dflash_fixtures",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+    ],
+)
+
+fbcode_target(
+    _kind = python_pytest,
+    name = "dflash_modelopt_loader_test",
+    srcs = ["test_dflash_modelopt_loader.py"],
+    deps = [
+        ":dflash_fixtures",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "fbsource//third-party/pypi/pytest:pytest",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_pytest,
+    name = "nvfp4_loader_test",
+    srcs = ["test_nvfp4_loader.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/extension/llm/export:nvfp4",
+        "fbsource//third-party/pypi/pytest:pytest",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "nvfp4_mlp_test",
+    srcs = ["test_nvfp4_mlp.py"],
+    keep_gpu_sections = True,
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    test_rule = python_pytest,
+    deps = [
+        ":dflash_fixtures",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:cuda_partitioner",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/backends/cuda:quantize_op_dispatch",
+        "//executorch/backends/cuda:triton_kernels",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+        "//executorch/exir:lib",
+        "//executorch/export:export_utils",
+        "//executorch/extension/llm/export:nvfp4",
+        "//executorch/runtime:runtime",
+        "fbsource//third-party/pypi/pytest:pytest",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest,
+    name = "convert_hf_checkpoint_test",
+    srcs = ["test_convert_hf_checkpoint.py"],
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/loaders:convert_hf_checkpoint",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/extension/llm/export:nvfp4",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest,
+    name = "quantize_ptq_test",
+    srcs = ["test_quantize_ptq.py"],
+    # The CUDA export tests exist only on a CUDA host (quantize_ptq_cuda_test).
+    supports_static_listing = False,
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/extension/llm/export:nvfp4",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "quantize_ptq_cuda_test",
+    srcs = ["test_quantize_ptq.py"],
+    keep_gpu_sections = True,
+    # The CUDA exports of the NVFP4 checkpoint; quantize_ptq_test runs the rest.
+    labels = [tpx_labels.long_running],
+    pytest_expr = ["test_cuda_export"],
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    test_rule = python_pytest,
+    deps = [
+        "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:cuda_partitioner",
+        "//executorch/backends/cuda:cuda_passes",
+        "//executorch/backends/cuda:nvfp4_tensor",
+        "//executorch/backends/cuda:quantize_op_dispatch",
+        "//executorch/backends/cuda:triton_kernels",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/examples/models/muse-glimmer:torchao_8da4w",
+        "//executorch/examples/models/muse-glimmer/loaders:dflash_loader",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/model:torchao_8da4w_reference",
+        "//executorch/examples/models/muse-glimmer/model:vision_tower",
+        "//executorch/examples/models/muse-glimmer/vision:precompute",
+        "//executorch/exir:lib",
+        "//executorch/exir:lowered_backend_module",
+        "//executorch/extension/llm/export:gguf",
+        "//executorch/extension/llm/export:nvfp4",
+        "//pytorch/ao:torchao",
+        "fbsource//third-party/pypi/gguf:gguf",
+        "fbsource//third-party/pypi/pytest:pytest",
+        "fbsource//third-party/pypi/safetensors:safetensors",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest,
+    name = "dflash2_test",
+    srcs = ["test_dflash2.py"],
+    labels = ["extended"],
+    deps = [
+        ":dflash_fixtures",
+        ":dflash_reference",
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/export:load",
+        "fbsource//third-party/pypi/gguf:gguf",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "cuda_dflash2_selection_test",
+    srcs = ["test_cuda_dflash2_selection.py"],
+    keep_gpu_sections = True,
+    package_style = "inplace",
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    deps = [
+        ":dflash_reference",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:triton_replacement_pass",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+        "//executorch/exir:lib",
+    ],
+)
+
+fbcode_target(
+    _kind = python_unittest_remote_gpu,
+    name = "cuda_dflash_packed_test",
+    srcs = ["test_cuda_dflash_packed.py"],
+    labels = ["extended", tpx_labels.long_running],
+    keep_gpu_sections = True,
+    package_style = "inplace",
+    remote_execution = re_test_utils.remote_execution(
+        platform = "gpu-remote-execution",
+        subplatform = "A100",
+    ),
+    deps = [
+        ":dflash_fixtures",
+        "//caffe2:torch",
+        "//executorch/backends/cuda:cuda_backend",
+        "//executorch/backends/cuda:cuda_passes",
+        "//executorch/backends/cuda:triton_kernels",
+        "//executorch/backends/cuda:triton_replacement_pass",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer/source_transformations:cuda",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+        "//executorch/exir:lib",
+        "//executorch/exir:lowered_backend_module",
+        "//executorch/extension/llm/cache:cache",
+        "//executorch/extension/llm/export:model_metadata",
+        "//executorch/runtime:runtime",
+    ],
+)
+
+fbcode_target(
+    _kind = runtime.python_binary,
+    name = "export_cuda_dflash_tiny",
+    srcs = ["export_cuda_dflash_tiny.py"],
+    _is_external_target = True,
+    base_module = "executorch.examples.models.muse_glimmer.tests",
+    main_function = "executorch.examples.models.muse_glimmer.tests.export_cuda_dflash_tiny.main",
+    keep_gpu_sections = True,
+    package_style = "inplace",
+    deps = [
+        ":dflash_fixtures",
+        ":torchao_8da4w_fixture",
+        "//caffe2:torch",
+        "//executorch/examples/models/muse-glimmer/model:dflash_model",
+        "//executorch/examples/models/muse-glimmer/model:muse_glimmer_model",
+        "//executorch/examples/models/muse-glimmer:cuda_export",
+    ],
+)
+
+fbcode_target(
+    _kind = cpp_unittest,
+    name = "vision_pos_emb_parity_test",
+    srcs = ["vision_pos_emb_parity_test.cpp"],
+    deps = ["//executorch/examples/models/muse-glimmer/vision:preprocess"],
 )

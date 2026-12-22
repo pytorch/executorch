@@ -14,6 +14,9 @@ from executorch.backends.nxp.backend.ops_aliases import (
     GetItem,
     MaxPool2DWithIndices,
 )
+from executorch.backends.nxp.tests.comparators.all_close_comparator import (
+    AllCloseOutputComparator,
+)
 
 from executorch.backends.nxp.tests.dataset_creators.synthetic_creators import (
     RandomDatasetCreator,
@@ -24,9 +27,6 @@ from executorch.backends.nxp.tests.executorch_pipeline import (
 )
 from executorch.backends.nxp.tests.executors import graph_contains_any_of_ops
 from executorch.backends.nxp.tests.graph_verifier import DetailedGraphVerifier
-from executorch.backends.nxp.tests.model_output_comparator import (
-    AllCloseOutputComparator,
-)
 from executorch.backends.nxp.tests.nsys_testing import lower_run_compare
 from executorch.backends.nxp.tests.simple_models import (
     AddTensorModule,
@@ -106,6 +106,26 @@ class TestAddTensor:
             comparator,
             remove_quant_io_ops=remove_quant_io_ops,
             use_qat=True,
+        )
+
+    def test__basic_nsys_inference_inplace(self, mocker, request, use_qat):
+        x_input_spec = ModelInputSpec((2, 4, 3, 15))
+        model = AddTensorModule(inplace=True)
+        graph_verifier = DetailedGraphVerifier(
+            mocker, expected_delegated_ops={AddTensor: 1}, expected_non_delegated_ops={}
+        )
+        dataset_creator = RandomDatasetCreator(low=-1.0, high=1.0)
+        comparator = AllCloseOutputComparator(atol=1)
+
+        lower_run_compare(
+            model,
+            [x_input_spec, x_input_spec],
+            graph_verifier,
+            request,
+            dataset_creator,
+            comparator,
+            remove_quant_io_ops=True,
+            use_qat=use_qat,
         )
 
     @pytest.mark.parametrize(

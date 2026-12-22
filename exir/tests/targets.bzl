@@ -243,6 +243,7 @@ def define_common_targets(is_fbcode = False):
             "//executorch/exir:pass_base",
             "//executorch/exir:schema",
             "//executorch/exir:tensor",
+            "//executorch/exir/backend/test:op_partitioner_demo",
             "//executorch/exir/dialects:lib",
             "//executorch/exir/dialects/edge:lib",
             "//executorch/exir/emit:lib",
@@ -280,6 +281,15 @@ def define_common_targets(is_fbcode = False):
             "//executorch/exir:pass_manager",
             "//executorch/exir/passes:lib",
             "//executorch/exir/passes:pass_registry",
+        ],
+    )
+
+    python_unittest(
+        name = "constant_inputs",
+        srcs = ["test_constant_inputs.py"],
+        deps = [
+            "//caffe2:torch",
+            "//executorch/exir:constant_inputs",
         ],
     )
 

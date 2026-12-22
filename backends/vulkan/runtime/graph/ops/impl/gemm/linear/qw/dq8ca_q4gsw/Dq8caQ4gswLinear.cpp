@@ -8,11 +8,20 @@
 
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/dq8ca_q4gsw/Dq8caQ4gswLinear.h>
 
-#include <executorch/backends/vulkan/runtime/graph/ops/OperatorRegistry.h>
+#include <stdint.h>
+#include <string>
 
-#include <executorch/backends/vulkan/runtime/graph/ops/impl/Common.h>
+#include <executorch/backends/vulkan/runtime/api/ShaderRegistry.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/DynamicDispatchNode.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/OperatorRegistry.h>
+#include <executorch/backends/vulkan/runtime/utils/VecUtils.h>
+#include <executorch/backends/vulkan/runtime/vk_api/Descriptor.h>
+#include <executorch/backends/vulkan/runtime/vk_api/Exception.h>
+#include <executorch/backends/vulkan/runtime/vk_api/memory/Buffer.h>
+
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/QuantizeDequantize.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/QuantizedLinear.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/dq8ca_q4gsw/wmma/Dq8caQ4gswLinearWmma.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/utils/ShaderNameUtils.h>
 
 namespace vkcompute {
@@ -32,6 +41,11 @@ vkapi::ShaderInfo pick_linear_dqa_qw_shader(
 
   const bool weight_is_4bit = resize_args.at(0) != kDummyValueRef;
   const bool is_gemv_case = is_gemv(graph, fp_input);
+  VK_CHECK_COND(
+      is_gemv_case ||
+          !graph->graphconfig().adreno_q4gsw_gemv_override.has_value() ||
+          graph->can_use_int8_dot_product(),
+      "Forced DQA GEMV is decode-only without int8 dot product");
 
   // Use the coopmat<int8> shader for 4-bit dq8ca dispatches when the device
   // enumerates VK_COMPONENT_TYPE_SINT8_KHR in its cooperative matrix property
@@ -58,7 +72,9 @@ vkapi::ShaderInfo pick_linear_dqa_qw_shader(
   }
 
   std::string kernel_name = "linear_dq8ca_q4gsw";
-  kernel_name += is_gemv_case ? "_coop" : "_tiled";
+  kernel_name += is_gemv_case
+      ? (can_use_adreno_q4gsw_gemv(graph, out) ? "_coop_adreno" : "_coop")
+      : "_tiled";
   add_storage_type_suffix(kernel_name, graph->storage_type_of(out));
   add_storage_type_suffix(kernel_name, graph->storage_type_of(int_weight));
   add_dtype_suffix(kernel_name, graph->dtype_of(out));
@@ -153,6 +169,12 @@ void add_linear_dqa_qw_node(
 void linear_dq8ca_q4gsw(
     ComputeGraph& graph,
     const std::vector<ValueRef>& args) {
+  // Devices of a cooperative-matrix family (CoopmatFamily.h) take the
+  // family's kernels where one of its rows applies.
+  if (try_add_dq8ca_q4gsw_linear_wmma_node(graph, args)) {
+    return;
+  }
+
   int32_t idx = 0;
   const ValueRef fp_input = args.at(idx++);
   const ValueRef input_scale = args.at(idx++);

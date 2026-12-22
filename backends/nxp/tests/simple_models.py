@@ -676,11 +676,13 @@ class LinearBatchNormModule(torch.nn.Module):
 
 
 class MulTensorModule(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, inplace=False):
         super().__init__()
+        self.inplace = inplace
 
-    @staticmethod
-    def forward(x, y):
+    def forward(self, x, y):
+        if self.inplace:
+            return x.mul_(y)
         return x * y
 
 
@@ -706,11 +708,13 @@ class MulTensorOneInputModule(torch.nn.Module):
 
 
 class AddTensorModule(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, inplace=False):
         super().__init__()
+        self.inplace = inplace
 
-    @staticmethod
-    def forward(x, y):
+    def forward(self, x, y):
+        if self.inplace:
+            return x.add_(y)
         return x + y
 
 
@@ -736,12 +740,23 @@ class AddTensorOneInputModule(torch.nn.Module):
 
 
 class SubTensorModule(torch.nn.Module):
+    def __init__(self, inplace=False):
+        super().__init__()
+        self.inplace = inplace
+
+    def forward(self, x, y):
+        if self.inplace:
+            return x.sub_(y)
+        return x - y
+
+
+class AddSubTensorModule(torch.nn.Module):
     def __init__(self):
         super().__init__()
 
     @staticmethod
     def forward(x, y):
-        return x - y
+        return x + y, x - y
 
 
 class MaxPoolSubTensorModule(torch.nn.Module):

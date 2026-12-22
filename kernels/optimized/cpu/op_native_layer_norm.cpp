@@ -7,6 +7,8 @@
  */
 
 #include <executorch/runtime/kernel/kernel_includes.h>
+#include <executorch/runtime/kernel/thread_parallel_interface.h>
+#include <algorithm>
 #include <cmath>
 #include <tuple>
 #include <type_traits>
@@ -76,54 +78,66 @@ void layer_norm(
   // RowwiseMoments lacks reduced-precision vector loads. The scalar path also
   // avoids SIMD setup/tail-handling overhead for small normalized dimensions.
   constexpr size_t kSmallNThreshold = 256;
-  if (N < kSmallNThreshold || !std::is_same_v<CTYPE, acc_t<CTYPE>>) {
-    layer_norm_scalar<CTYPE>(
-        input_data,
-        gamma_data,
-        beta_data,
-        out_data,
-        mean_data,
-        rstd_data,
-        M,
-        N,
-        eps);
-    return;
-  }
-
-  for (size_t i = 0; i < M; ++i) {
-    const CTYPE* src_ptr = input_data + i * N;
-    CTYPE* dst_ptr = out_data + i * N;
-
-    acc_t<CTYPE> mean_val;
-    acc_t<CTYPE> rstd_val;
-    std::tie(mean_val, rstd_val) = RowwiseMoments(src_ptr, N);
-    rstd_val =
-        acc_t<CTYPE>(1) / std::sqrt(rstd_val + static_cast<acc_t<CTYPE>>(eps));
-
-    const acc_t<CTYPE> scale = rstd_val;
-    const acc_t<CTYPE> offset = -rstd_val * mean_val;
-
-    if (gamma_null || beta_null) {
-      for (size_t j = 0; j < N; ++j) {
-        const acc_t<CTYPE> gamma_v = gamma_null ? CTYPE(1) : gamma_data[j];
-        const acc_t<CTYPE> beta_v = beta_null ? CTYPE(0) : beta_data[j];
-        dst_ptr[j] = (src_ptr[j] * scale + offset) * gamma_v + beta_v;
-      }
-    } else {
-      at::vec::map3<CTYPE>(
-          [scale, offset](auto x, auto gamma, auto beta) {
-            using Vec = decltype(x);
-            return (x * Vec(scale) + Vec(offset)) * gamma + beta;
-          },
-          dst_ptr,
-          src_ptr,
+  auto normalize_rows = [&](int64_t begin, int64_t end) {
+    if (N < kSmallNThreshold || !std::is_same_v<CTYPE, acc_t<CTYPE>>) {
+      layer_norm_scalar<CTYPE>(
+          input_data + begin * N,
           gamma_data,
           beta_data,
-          N);
+          out_data + begin * N,
+          mean_data + begin,
+          rstd_data + begin,
+          end - begin,
+          N,
+          eps);
+      return;
     }
 
-    mean_data[i] = mean_val;
-    rstd_data[i] = rstd_val;
+    for (int64_t i = begin; i < end; ++i) {
+      const CTYPE* src_ptr = input_data + i * N;
+      CTYPE* dst_ptr = out_data + i * N;
+
+      acc_t<CTYPE> mean_val;
+      acc_t<CTYPE> rstd_val;
+      std::tie(mean_val, rstd_val) = RowwiseMoments(src_ptr, N);
+      rstd_val = acc_t<CTYPE>(1) /
+          std::sqrt(rstd_val + static_cast<acc_t<CTYPE>>(eps));
+
+      const acc_t<CTYPE> scale = rstd_val;
+      const acc_t<CTYPE> offset = -rstd_val * mean_val;
+
+      if (gamma_null || beta_null) {
+        for (size_t j = 0; j < N; ++j) {
+          const acc_t<CTYPE> gamma_v = gamma_null ? CTYPE(1) : gamma_data[j];
+          const acc_t<CTYPE> beta_v = beta_null ? CTYPE(0) : beta_data[j];
+          dst_ptr[j] = (src_ptr[j] * scale + offset) * gamma_v + beta_v;
+        }
+      } else {
+        at::vec::map3<CTYPE>(
+            [scale, offset](auto x, auto gamma, auto beta) {
+              using Vec = decltype(x);
+              return (x * Vec(scale) + Vec(offset)) * gamma + beta;
+            },
+            dst_ptr,
+            src_ptr,
+            gamma_data,
+            beta_data,
+            N);
+      }
+
+      mean_data[i] = mean_val;
+      rstd_data[i] = rstd_val;
+    }
+  };
+
+  const size_t rows_per_grain =
+      std::max<size_t>(1, ::executorch::extension::internal::GRAIN_SIZE / N);
+  if (M <= rows_per_grain) {
+    normalize_rows(0, M);
+  } else {
+    // Split each grain across four tasks so medium inputs can use more workers.
+    const size_t rows_per_task = std::max<size_t>(1, rows_per_grain / 4);
+    ::executorch::extension::parallel_for(0, M, rows_per_task, normalize_rows);
   }
 }
 

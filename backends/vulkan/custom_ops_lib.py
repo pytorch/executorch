@@ -10,6 +10,20 @@ import executorch.backends.vulkan.patterns as vk_patterns
 import torch.library
 from torch._subclasses.fake_tensor import FakeTensor
 
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
 namespace = "et_vk"
 lib = torch.library.Library(namespace, "DEF")
 
@@ -308,8 +322,12 @@ def linear_q4gsw(
     # Unpack the packed weights
     weights = unpack_4bit_weight_tensor(weights, x)
 
-    # Un-transpose the weight scales
-    weight_scales = weight_scales.transpose(0, 1)
+    # Un-transpose the weight scales. The scales and the bias are padded to a
+    # multiple of 4 output channels; the packed weights are not.
+    out_channels = weights.shape[0]
+    weight_scales = weight_scales.transpose(0, 1)[:out_channels]
+    if bias is not None:
+        bias = bias[:out_channels]
     weight_zeros = torch.zeros_like(weight_scales, dtype=torch.int32)
 
     weights = torch.ops.torchao.dequantize_affine(
@@ -424,6 +442,45 @@ lib.define(
 )
 lib.impl(name, linear_dq8ca_q4gsw, "CompositeExplicitAutograd")
 linear_dq8ca_q4gsw_op = getattr(getattr(torch.ops, namespace), name)
+
+
+def choose_qparams_affine_for_linear(
+    input: torch.Tensor,
+    mapping_type: str,
+    block_size: list[int],
+    target_dtype: torch.dtype,
+    quant_min: int | float | bool | None = None,
+    quant_max: int | float | bool | None = None,
+    eps: float | None = None,
+    scale_dtype: torch.dtype | None = None,
+    zero_point_dtype: torch.dtype | None = None,
+    keepdim: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.ops.torchao.choose_qparams_affine.default(
+        input,
+        mapping_type,
+        block_size,
+        target_dtype,
+        quant_min,
+        quant_max,
+        eps,
+        scale_dtype,
+        zero_point_dtype,
+        keepdim,
+    )
+
+
+lib.define(
+    "choose_qparams_affine_for_linear(Tensor input, str mapping_type, "
+    "int[] block_size, ScalarType target_dtype, Scalar? quant_min=None, "
+    "Scalar? quant_max=None, float? eps=None, ScalarType? scale_dtype=None, "
+    "ScalarType? zero_point_dtype=None, bool keepdim=False) -> (Tensor, Tensor)"
+)
+lib.impl(
+    "choose_qparams_affine_for_linear",
+    choose_qparams_affine_for_linear,
+    "CompositeExplicitAutograd",
+)
 
 #################
 ## qaqw_linear ##
@@ -1106,6 +1163,36 @@ lib.define(
 lib.impl(name, q8ta_pixel_shuffle_impl, "CompositeExplicitAutograd")
 q8ta_pixel_shuffle_op = getattr(getattr(torch.ops, namespace), name)
 
+
+def q8ta_pixel_shuffle_with_activation_impl(
+    input: torch.Tensor,
+    input_scale: float,
+    input_zero_point: int,
+    output_inv_scale: float,
+    output_zero_point: int,
+    upscale_factor: int,
+    activation: str,
+):
+    output_scale = 1.0 / output_inv_scale
+    dequant = torch.ops.quantized_decomposed.dequantize_per_tensor(
+        input, input_scale, input_zero_point, -128, 127, input.dtype
+    )
+    out = torch.nn.functional.pixel_shuffle(dequant, upscale_factor)
+    if activation == "relu":
+        out = torch.nn.functional.relu(out)
+    else:
+        assert activation == "none", f"Unsupported activation: {activation}"
+    return torch.ops.quantized_decomposed.quantize_per_tensor(
+        out, output_scale, output_zero_point, -128, 127, torch.int8
+    )
+
+
+name = "q8ta_pixel_shuffle.with_activation"
+lib.define(
+    f"{name}(Tensor input, float input_scale, int input_zero_point, float output_inv_scale, int output_zero_point, int upscale_factor, str activation) -> Tensor"
+)
+lib.impl(name, q8ta_pixel_shuffle_with_activation_impl, "CompositeExplicitAutograd")
+
 ########################
 ## embedding_q4gsw ##
 ########################
@@ -1171,7 +1258,7 @@ embedding_q4gsw_op = getattr(getattr(torch.ops, namespace), name)
 
 def select_as_symint_impl(x: torch.Tensor, dim: int, index: int):
     assert isinstance(x, FakeTensor)
-    return x.fake_mode.shape_env.create_unbacked_symint()
+    return get_fake_mode(x).shape_env.create_unbacked_symint()
 
 
 name = "select_as_symint"

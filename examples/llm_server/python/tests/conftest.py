@@ -124,12 +124,16 @@ class FakeRunner:
         max_named_sessions=0,
         gen_ids=None,
         reuse=0,
+        matched_stop="",
+        reports_matched_stop=True,
     ):
         self._tokens = list(tokens)
         self._fail = fail
         self._finish_reason = finish_reason  # worker-reported stop reason, if any
         self._gen_ids = list(gen_ids) if gen_ids is not None else None
         self._reuse = reuse  # reused_prompt_tokens reported in done stats
+        self._matched_stop = matched_stop
+        self._reports_matched_stop = reports_matched_stop
         self.captured_config = None
         self.stopped = False
         self.reset_count = 0
@@ -172,6 +176,8 @@ class FakeRunner:
             stats = _FakeStats()
             stats.num_generated_tokens = len(self._tokens)
             stats.finish_reason = self._finish_reason
+            if self._reports_matched_stop:
+                stats.matched_stop = self._matched_stop
             stats.generated_token_ids = (
                 list(self._gen_ids) if self._gen_ids is not None else None
             )
@@ -211,10 +217,15 @@ def make_client():
         supports_ignore_eos=True,
         default_stop_strings=("<|im_end|>",),
         streaming_parser_factory=None,
+        tool_reasoning_parser_factory=None,
         content_filter=None,
         special_tokens=None,
         api_dialect="openai",
         evict_idle_sessions=False,
+        matched_stop="",
+        reports_matched_stop=True,
+        supports_image=None,
+        default_max_tokens=None,
     ):
         fake = FakeRunner(
             tokens,
@@ -223,8 +234,11 @@ def make_client():
             max_named_sessions=max_named_sessions,
             gen_ids=gen_ids,
             reuse=reuse,
+            matched_stop=matched_stop,
+            reports_matched_stop=reports_matched_stop,
         )
         fake.supports_ignore_eos = supports_ignore_eos
+        fake.supports_image = supports_image
         fake.default_stop_strings = (
             None if default_stop_strings is None else list(default_stop_strings)
         )
@@ -244,9 +258,11 @@ def make_client():
             tool_detector_cls=HermesDetector,
             reasoning_extractor=reasoning_extractor,
             streaming_parser_factory=streaming_parser_factory,
+            tool_reasoning_parser_factory=tool_reasoning_parser_factory,
             content_filter=content_filter,
             api_dialect=api_dialect,
             evict_idle_sessions=evict_idle_sessions,
+            default_max_tokens=default_max_tokens,
         )
         return TestClient(build_app(serving, "test-model")), fake
 

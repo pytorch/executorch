@@ -8,12 +8,26 @@
 
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/QuantizedLinear.h>
 
+#include <executorch/backends/vulkan/runtime/api/ShaderRegistry.h>
+#include <executorch/backends/vulkan/runtime/graph/containers/PushConstantData.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/DynamicDispatchNode.h>
+#include <executorch/backends/vulkan/runtime/graph/ops/PrepackNode.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/Common.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/QuantizeDequantize.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/Staging.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/dq8ca_q4gsw/Dq8caQ4gswLinear.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/impl/gemm/linear/qw/legacy/Q8taQ8cswLinear.h>
 #include <executorch/backends/vulkan/runtime/graph/ops/utils/ShaderNameUtils.h>
+#include <executorch/backends/vulkan/runtime/utils/StorageUtils.h>
+#include <executorch/backends/vulkan/runtime/utils/VecUtils.h>
+#include <executorch/backends/vulkan/runtime/vk_api/Descriptor.h>
+#include <executorch/backends/vulkan/runtime/vk_api/Exception.h>
+#include <executorch/backends/vulkan/runtime/vk_api/Types.h>
+#include <executorch/backends/vulkan/runtime/vk_api/memory/Buffer.h>
+
+#include <algorithm>
+#include <string>
+#include <string_view>
 
 namespace vkcompute {
 
@@ -61,6 +75,27 @@ static CoopmatTileDims coopmat_tile_dims(const std::string& kernel_name) {
     return kDq8caQ4gswCoopmatDims;
   }
   return {kCoopmatTileM, kCoopmatTileN, kCoopmatTileK, kCoopmatInvocations};
+}
+
+bool can_use_adreno_q4gsw_gemv(ComputeGraph* graph, const ValueRef out) {
+  const auto* adapter = graph->context()->adapter_ptr();
+  const bool limits_ok = adapter->max_compute_workgroup_size()[0] >= 128u &&
+      adapter->max_compute_workgroup_invocations() >= 128u;
+  const auto& forced = graph->graphconfig().adreno_q4gsw_gemv_override;
+  if (forced.has_value()) {
+    return *forced && limits_ok;
+  }
+  if (!limits_ok || !graph->device_is_adreno() ||
+      graph->size_at<int64_t>(-1, out) < kAdrenoQ4gswGemvMinN) {
+    return false;
+  }
+
+  const auto& name = graph->device_name();
+  const auto adreno = name.find("adreno");
+  constexpr std::string_view digits = "0123456789";
+  const auto model = name.find_first_of(digits, adreno);
+  return model != std::string::npos && name[model] == '8' &&
+      std::min(name.find_first_not_of(digits, model), name.size()) - model == 3;
 }
 
 GlobalWorkGrid quantized_linear_gwg(
@@ -116,6 +151,12 @@ GlobalWorkGrid quantized_linear_gwg(
   const uint32_t num_N_tiles = utils::div_up(N, N_per_tile);
   const uint32_t num_M_tiles = utils::div_up(M, M_per_tile);
 
+  if (shader.kernel_name.find("q4gsw_coop_adreno") != std::string::npos) {
+    return GlobalWorkGrid(
+        {num_N_tiles * 128u, num_M_tiles, 1u},
+        kTiledWorkGrid,
+        LocalWorkGroup(128u, 1u, 1u));
+  }
   // Otherwise, each output tile contains 4 columns and 4 rows
   if (shader.kernel_name.find("_coop") != std::string::npos) {
     return GlobalWorkGrid(
@@ -250,7 +291,8 @@ vkapi::ShaderInfo pick_linear_qw_shader(
   }
 
   if (weight_is_4bit && is_gemv_case) {
-    kernel_name += "_coop";
+    kernel_name +=
+        can_use_adreno_q4gsw_gemv(graph, output) ? "_coop_adreno" : "_coop";
   } else if (
       weight_is_4bit &&
       (graph->device_is_mali() ||
@@ -555,10 +597,12 @@ void quantized_linear_impl(
         prepack_standard(graph, bias_data, utils::kBuffer, utils::kWidthPacked);
   }
 
-  // Use weight only quantized linear if at least one is true:
-  // 1. Device does not support int8 dot product
-  // 2. Input is not quantized
-  if (!graph.can_use_int8_dot_product() ||
+  // Either override value forces DQA for shader A/Bs, even without int8 dot
+  // product. The DQA shader picker guards that test-only route on resize.
+  const bool force_dqa_gemv = input_quant_config.is_dynamic &&
+      is_gemv(&graph, fp_input) &&
+      graph.graphconfig().adreno_q4gsw_gemv_override.has_value();
+  if ((!graph.can_use_int8_dot_product() && !force_dqa_gemv) ||
       graph.graphconfig().force_narrow_int4_tile ||
       input_quant_config.granularity == kNoQuantization) {
     add_linear_qw_node(
@@ -648,7 +692,7 @@ void quantized_linear_impl(
   }
 
   // Per-group int8 input sums buffer, indexed as ivec4[group_idx * M4 + m4]
-  // by both the producer (quantize_and_pack_4h4w_with_group_sums.glsl) and the
+  // by both the producer (quantize_and_pack_with_group_sums.glsl) and the
   // consumer (linear_int8_input_sums_load.glslh). Capacity must therefore be
   // num_groups * M4 ivec4 texels, sized by the input row count M -- NOT K.
   // dtype is kInt to match the shaders' `int`/ivec4 binding (each texel is 4

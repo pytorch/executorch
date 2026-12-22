@@ -105,3 +105,27 @@ def test_log1p_u85_INT():
         aten_op,
     )
     pipeline.run()
+
+
+@common.parametrize(
+    "values",
+    {
+        "near_zero": [-1e-7, -1e-12, -0.0, 0.0, 1e-12, 1e-7],
+        "polynomial_interval": [-0.001, -0.000999, -0.0005, 0.0005, 0.000999],
+        "boundary": [0.001, 0.001001],
+        "boundary_neighbors": torch.nextafter(
+            torch.full((3,), 0.001), torch.tensor([-float("inf"), 0.001, float("inf")])
+        ).tolist(),
+        "negative_domain": [-1.1, -1.0, -0.999999, -0.9, -0.5],
+        "special_values": [float("-inf"), float("inf"), float("nan")],
+    },
+    xfails={
+        "negative_domain": "Existing log1p decomposition selects polynomial for all negative inputs",
+        "special_values": "Existing log1p decomposition does not preserve special-value semantics",
+    },
+)
+def test_log1p_accuracy_tosa_FP(values):
+    pipeline = TosaPipelineFP[input_t1](
+        Log1p(), (_tensor(values),), aten_op, exir_op, atol=5e-8, rtol=2e-7
+    )
+    pipeline.run()

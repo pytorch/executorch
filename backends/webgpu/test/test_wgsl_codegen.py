@@ -220,14 +220,14 @@ class WgslCodegenTest(unittest.TestCase):
             digest.update(b"\0")
             digest.update(output.read_bytes())
             digest.update(b"\0")
-        self.assertEqual(len(outputs), 143)
+        self.assertEqual(len(outputs), 201)
         self.assertEqual(
             digest.hexdigest(),
-            "2cf0a9b50c121892ee62e1066dae7659ed3af4058e57045afd7da7ea05fa93b5",
+            "97efa4ef07793d5b38cd9d5a947ad098b4cc14101a1ba5b4bf1ea00931f0d8d4",
         )
         self.assertEqual(
             hashlib.sha256(g.registry_path().read_bytes()).hexdigest(),
-            "fcf8ca8af78eea47594d518a99564f1a202bf7fd77f9dd8a51c4fe7e5ee369c2",
+            "f58212da2971c76c4c1d61191a2b12065edd3f1991cf16fb20182d3abb4ecb94",
         )
 
     def test_rope_hf_reconstructs_full_2d_grid_stride(self) -> None:
@@ -1005,8 +1005,8 @@ class WgslTemplateEngineTest(unittest.TestCase):
             self.assertEqual(entries[name].symbol, g.symbol_base(name))
 
         handler_hashes = {
-            "amax": "57f929b9f3087dc32403c3587884ce2ed4be2d03c4e80ff7035428b52e7e0e51",
-            "amin": "5dc947d4781a67df953b9c5970c4ab2119317b29657f983a9d308dfdf123dede",
+            "amax": "5f1fd3e07805ebccea5bf0aabc05b73e36737ed953d30da3bba6de00dc90e3dc",
+            "amin": "f393633cd5ad5ef6f06b3e4449dc55a4093532d7146e6a68571b02464d65b897",
         }
         for name, expected_hash in handler_hashes.items():
             handler = g.BACKEND_ROOT / f"runtime/ops/{name}/Reduce.cpp"
@@ -1054,8 +1054,8 @@ class WgslTemplateEngineTest(unittest.TestCase):
             self.assertEqual(entries[name].symbol, g.symbol_base(name))
 
         handler_hashes = {
-            "logical_and": "eb85a8f97ee7640298a661da49feb08aa79b8c24d3d4458b71d24d3f01bc388d",
-            "logical_or": "bda18617f7077fee5a812c21cdc495c89542a1688f7e1ef6739ed01da343a66b",
+            "logical_and": "a2cc3ee5ce02378738212f53d9ceb37e40428ed3c082e55a1d4df389bdd06ec5",
+            "logical_or": "60d61231a15f5cc4161abb31540e78a738479c3196f3c415b103796701632c2f",
         }
         for name, expected_hash in handler_hashes.items():
             handler = (
@@ -1124,7 +1124,6 @@ class WgslTemplateEngineTest(unittest.TestCase):
         variants = {params["NAME"]: params for params in spec[template_path.stem]}
         expected = {
             "abs": "39d3c163fdf6a92286828f4b3217e00294e3ca5634a878ed5fd34e3b1cdf0a27",
-            "cos": "9df78873e5fae98d347c26db2a02b047ea3d5d2c93f0761cb9ac6995f9a71ab2",
             "exp": "3171399bc36acf9c1cb2a03c2a31038318203c4c63ab03c4881df7a660346020",
             "hardsigmoid": "ac2cf23e81ffb740f3a52d21cd20c865e602038235e6b78f846c8d6253e096ff",
             "hardswish": "c874a15ef6cdaec71187296016cc2a1515f5e7c889b97dfa8fd4b278e6e2c3d5",
@@ -1132,7 +1131,6 @@ class WgslTemplateEngineTest(unittest.TestCase):
             "round": "8f3e0edbeb81aa50f35e691c78554e8057fa8d78fe8a86454f4f42e5e8871452",
             "rsqrt": "108765d5a23b87473f34651875d08abf2a5fa8980bd92fc8cbe3617295097747",
             "silu": "7059eb8b9e92780c9e9c40a6e0d3ffe70aa1f5d28a340e66387c97997ad7eaa3",
-            "sin": "e5762804773659d348fddddcef4935807ae6fe7d92c92eb17a2f44aae8f2c5b9",
             "sqrt": "008534ae365969f5c180b42e8d6d0b131df78f181e5435abbcafc3ffb8be8aac",
             "tanh": "5bd7eb1c6411940d84a9b311884f35b39f15b82103b14bab02902290ed6b0339",
         }

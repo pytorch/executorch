@@ -15,6 +15,9 @@ from executorch.backends.transforms.propagate_view_copy_permute_pass import (
     PropagateViewCopyPermuteDownPass,
     PropagateViewCopyPermuteUpPass,
 )
+from executorch.backends.transforms.remove_permutes_around_elementwise_ops import (
+    RemovePermutesAroundElementwiseOps,
+)
 from executorch.exir import to_edge
 from executorch.exir.dialects._ops import ops as exir_ops
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -59,6 +62,123 @@ def test_down_pass_propagates_view_with_materialized_shape() -> None:
     result.graph_module.graph.lint()
     assert view.args[0] is relu
     assert tuple(view.meta["val"].shape) == (batch, 1, 2, 3)
+
+
+def test_down_pass_stops_at_slice_with_symbolic_strides() -> None:
+    shape_env = ShapeEnv()
+    height = shape_env.create_symintnode(sympy.Symbol("height"), hint=4)
+    shape_env.constrain_symbol_range(height.node.expr, compiler_min=2, compiler_max=16)
+
+    with FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty((1, 2, height, 4))
+        permute = graph.call_function(PERMUTE, (x, [0, 2, 3, 1]))
+        permute.meta["val"] = torch.empty((1, height, 4, 2))
+        sliced = graph.call_function(SLICE, (permute, 1, 0, 2))
+        sliced.meta["val"] = torch.empty((1, 2, 4, 2))
+        graph.output(sliced)
+
+        assert not PropagateViewCopyPermuteDownPass()._propagate(permute)
+
+    graph.lint()
+    assert sliced.args[0] is permute
+
+
+def test_up_pass_stops_at_slice_with_symbolic_bound_node() -> None:
+    shape_env = ShapeEnv()
+    height = shape_env.create_symintnode(sympy.Symbol("height"), hint=4)
+    shape_env.constrain_symbol_range(height.node.expr, compiler_min=2, compiler_max=16)
+
+    with FakeTensorMode(shape_env=shape_env, allow_non_fake_inputs=True):
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        x.meta["val"] = torch.empty((1, 2, height, 4))
+        size = graph.call_function(torch.ops.aten.sym_size.int, (x, 2))
+        size.meta["val"] = height
+        sliced = graph.call_function(SLICE, (x, 2, 0, size))
+        sliced.meta["val"] = torch.empty((1, 2, height, 4))
+        permute = graph.call_function(PERMUTE, (sliced, [0, 2, 3, 1]))
+        permute.meta["val"] = torch.empty((1, height, 4, 2))
+        graph.output(permute)
+
+        assert not PropagateViewCopyPermuteUpPass()._propagate(permute)
+
+    graph.lint()
+    assert permute.args[0] is sliced
+
+
+class _UpPassWithRegionFusion(PropagateViewCopyPermuteUpPass):
+    iterations = 0
+
+    def make_fusion_pass(self) -> RemovePermutesAroundElementwiseOps:
+        return RemovePermutesAroundElementwiseOps()
+
+    def _propagate_iteration(self, graph_module: torch.fx.GraphModule) -> bool:
+        self.iterations += 1
+        assert self.iterations <= 8, "Propagation and fusion are undoing each other"
+        return super()._propagate_iteration(graph_module)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("producer", ["input", "mean", "sum", "slice", "repeated"])
+def test_upward_cat_split_reaches_fixed_point(producer: str, dynamic: bool) -> None:
+    class Cat(torch.nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            if producer == "mean":
+                x, y = x.mean(0, keepdim=True), y.mean(0, keepdim=True)
+            elif producer == "sum":
+                x, y = x.sum(0, keepdim=True), y.sum(0, keepdim=True)
+            elif producer == "slice":
+                x, y = x[:1], y[:1]
+            elif producer == "repeated":
+                x, y = x.mean(0, keepdim=True).relu(), y[:1]
+                return torch.cat((x, y, x), dim=0).permute(1, 2, 0).cumsum(1)
+            return torch.cat((x, y), dim=0).transpose(0, 1).cumsum(1)
+
+    def inputs(batch: int) -> tuple[torch.Tensor, torch.Tensor]:
+        shape = (1 if producer == "input" else 3, batch, 8)
+        return torch.randn(shape), torch.randn(shape)
+
+    model = Cat()
+    batch = torch.export.Dim("batch", min=2, max=8)
+    ep = torch.export.export(
+        model,
+        inputs(2),
+        dynamic_shapes=({"x": {1: batch}, "y": {1: batch}} if dynamic else None),
+    )
+    gm = to_edge(ep).exported_program().graph_module
+    result = _UpPassWithRegionFusion().call(gm)
+    assert result.modified
+    gm = result.graph_module
+    gm.graph.lint()
+    cat = next(n for n in gm.graph.nodes if n.target == exir_ops.edge.aten.cat.default)
+    assert cat.args[1] == (2 if producer == "repeated" else 1)
+    assert not _UpPassWithRegionFusion().call(gm).modified
+    for size in (2, 5) if dynamic else (2,):
+        args = inputs(size)
+        torch.testing.assert_close(gm(*args)[0], model(*args))
+
+
+@pytest.mark.parametrize("layout_bound", [False, True])
+def test_upward_cat_split_over_sibling_slices(layout_bound: bool) -> None:
+    class SliceCat(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            cat = torch.cat((x[:1].neg(), x[1:].abs()), dim=0).transpose(0, 1)
+            return cat.cumsum(1) if layout_bound else cat
+
+    model = SliceCat()
+    x = torch.randn(2, 5, 8)
+    gm = to_edge(torch.export.export(model, (x,))).exported_program().graph_module
+    gm = _UpPassWithRegionFusion().call(gm).graph_module
+    gm.graph.lint()
+    # A returned cat can share one transpose before the two slices. With
+    # compensation, keep the two reshape-only permutations as views instead.
+    assert sum(n.target == PERMUTE for n in gm.graph.nodes) == (
+        0 if layout_bound else 1
+    )
+    assert not _UpPassWithRegionFusion().call(gm).modified
+    torch.testing.assert_close(gm(x)[0], model(x))
 
 
 SOURCE_SHAPE = (1, 2, 3, 4)

@@ -221,6 +221,10 @@ class ToEdgeTransformAndLower(BaseStages.ToEdgeTransformAndLower):
         self, artifact: ExportedProgram, inputs=None, generate_etrecord: bool = False
     ) -> None:
         artifact_to_run = copy.deepcopy(artifact)
+        # Deepcopy can rename FX nodes; keep the copied export signature in sync.
+        artifact_to_run = _update_exported_program_graph_module(
+            artifact_to_run, artifact_to_run.graph_module
+        )
         self.edge_dialect_program = to_edge_transform_and_lower(
             artifact_to_run,
             transform_passes=self.transform_passes,
@@ -403,6 +407,14 @@ class ArmTester(tester.Tester):
         self._run_stage(InitialModel(self.original_module))
         self.use_portable_ops = use_portable_ops
         self.timeout = timeout
+
+    def dump_debug_info(
+        self,
+        debug_mode: ArmCompileSpec.DebugMode | list[ArmCompileSpec.DebugMode] | None,
+    ):
+        """Enable debug features to debug info during lowering."""
+        self.compile_spec.dump_debug_info(debug_mode)
+        return self
 
     @no_type_check
     def quantize(
@@ -1206,6 +1218,32 @@ class ArmTester(tester.Tester):
         else:
 
             raise NotImplementedError(f"Cannot check dtypes for stage {self.cur}")
+
+    def _verify_metadata_propagation_pre(self):
+        if self.cur is None:
+            raise ValueError("self.cur is None")
+        graph_module = cast(
+            torch.fx.GraphModule | None, self.stages[self.cur].graph_module
+        )
+        if graph_module is None:
+            raise ValueError("graph_module is None")
+        for i, node in enumerate(graph_module.graph.nodes):
+            node.meta["test_id"] = f"test_id_{i}"
+
+    def _verify_metadata_propagation_post(self):
+        if self.cur is None:
+            raise ValueError("self.cur is None")
+        graph_module = cast(
+            torch.fx.GraphModule | None, self.stages[self.cur].graph_module
+        )
+        if graph_module is None:
+            raise ValueError("graph_module is None")
+        no_id = [
+            node for node in graph_module.graph.nodes if "test_id" not in node.meta
+        ]
+        assert (
+            len(no_id) == 0
+        ), f"{len(no_id)} nodes did not have metadata correctly propagated: {no_id}"
 
 
 def _get_dtype_distribution(

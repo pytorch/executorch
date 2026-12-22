@@ -7,11 +7,12 @@
 
 """Assemble part of a CUDA toolkit from NVIDIA's redistributable component archives.
 
-The Windows CUDA wheel end-to-end jobs cover several CUDA trains while the CI images carry
-one toolkit, and NVIDIA publishes no full Windows installer for every release. The redist
-archives exist for every release on both platforms, need no installer or admin rights, and
-are checksummed in a JSON index. Merging the components a job needs into one directory
-gives the layout nvcc, CMake's FindCUDAToolkit and torch's cross-compile step expect.
+The Windows CUDA wheel end-to-end jobs and cuda-windows.yml cover several CUDA trains
+while the CI images carry one toolkit, and NVIDIA publishes no full Windows installer for
+every release. The redist archives exist for every release on both platforms, need no
+installer or admin rights, and are checksummed in a JSON index. Merging the components a
+job needs into one directory gives the layout nvcc, CMake's FindCUDAToolkit and torch's
+cross-compile step expect.
 
     install_cuda_redist.py --train 13.4 --platform linux-x86_64 --dest /opt/cuda-13.4
     install_cuda_redist.py --train 13.4 --platform windows-x86_64 --dest DIR --components cuda_cudart
@@ -19,11 +20,14 @@ gives the layout nvcc, CMake's FindCUDAToolkit and torch's cross-compile step ex
 
 import argparse
 import hashlib
+import http.client
 import json
 import shutil
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -31,11 +35,10 @@ from pathlib import Path
 _REDIST = "https://developer.download.nvidia.com/compute/cuda/redist"
 
 # The patch release each train resolves to: one entry per train in filter_cuda_matrix.py's
-# SUPPORTED_CUDA_VERSIONS, which the end-to-end jobs take their matrix from, and 13.0, which
-# is no longer published but still builds from source and is what local tests of it use. A
-# train missing here fails the job at argument parsing rather than testing a different
-# release.
-_RELEASES = {"13.0": "13.0.2", "13.2": "13.2.2", "13.4": "13.4.1"}
+# SUPPORTED_CUDA_VERSIONS, which the wheel end-to-end jobs take their matrix from, and in
+# cuda-windows.yml's matrices. A train missing here fails the job at argument parsing rather
+# than testing a different release.
+_RELEASES = {"13.2": "13.2.2", "13.4": "13.4.1", "13.5": "13.5.0"}
 
 # What a build of the CUDA backend needs. "a|b" names one component a release publishes
 # under either name (CCCL was renamed between releases).
@@ -55,10 +58,27 @@ _BUILD_COMPONENTS = [
 
 
 def _fetch(url: str, destination: Path) -> None:
-    with urllib.request.urlopen(url, timeout=300) as response, open(
-        destination, "wb"
-    ) as handle:
-        shutil.copyfileobj(response, handle)
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(url, timeout=300) as response, open(
+                destination, "wb"
+            ) as handle:
+                shutil.copyfileobj(response, handle)
+            return
+        except urllib.error.HTTPError as error:
+            if attempt == 3 or (
+                error.code not in (408, 429) and not 500 <= error.code < 600
+            ):
+                raise
+        except (
+            urllib.error.URLError,
+            ConnectionError,
+            TimeoutError,
+            http.client.IncompleteRead,
+        ):
+            if attempt == 3:
+                raise
+        time.sleep(2**attempt)
 
 
 def _extract(archive: Path, into: Path) -> Path:
@@ -87,13 +107,12 @@ def main() -> None:
     arguments = parser.parse_args()
 
     release = _RELEASES[arguments.train]
-    with urllib.request.urlopen(
-        f"{_REDIST}/redistrib_{release}.json", timeout=120
-    ) as response:
-        index = json.load(response)
-    arguments.dest.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as work:
         work = Path(work)
+        manifest = work / "index.json"
+        _fetch(f"{_REDIST}/redistrib_{release}.json", manifest)
+        index = json.loads(manifest.read_text())
+        arguments.dest.mkdir(parents=True, exist_ok=True)
         for choice in arguments.components:
             names = [
                 name

@@ -5,12 +5,20 @@
 
 
 import logging
-from typing import Any, Set, Type
+from typing import Set, Type
 
 import torch
 from executorch.backends.arm._passes.arm_pass import ArmPass
+from executorch.backends.arm._passes.arm_pass_utils import get_compute_dtype
 from executorch.backends.arm._passes.cast_int_comparison_inputs_pass import (
     CastIntComparisonInputsPass,
+)
+from executorch.backends.arm._passes.cast_zero_dim_int64_operands_pass import (
+    ZERO_DIM_INT32_OPS,
+    ZERO_DIM_NARROW_OPS,
+)
+from executorch.backends.arm._passes.convert_int64_output_ops_to_int32 import (
+    _create_index_cast,
 )
 from executorch.backends.arm.tosa.specification import get_context_spec
 from executorch.exir.dialects._ops import ops as exir_ops
@@ -41,6 +49,11 @@ class CastInt64BuffersToInt32Pass(ArmPass):
         exir_ops.edge.aten.le.Scalar,
         exir_ops.edge.aten.lt.Scalar,
     }
+    _zero_dim_ops = (
+        ZERO_DIM_INT32_OPS
+        | ZERO_DIM_NARROW_OPS
+        | CastIntComparisonInputsPass.target_ops
+    )
 
     def __init__(self, exported_program: ExportedProgram, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -171,12 +184,9 @@ class CastInt64BuffersToInt32Pass(ArmPass):
     def _compares_in_int64(cls, user: torch.fx.Node) -> bool:
         if user.target not in cls._comparison_ops:
             return False
-        operands: list[Any] = [
-            arg.meta["val"] if isinstance(arg, torch.fx.Node) else arg
-            for arg in user.args[:2]
-        ]
-        return torch.result_type(*operands) == torch.int64 and all(
-            arg.meta["val"].dtype in (torch.int64, torch.int32, torch.bool)
+        return get_compute_dtype(user) == torch.int64 and all(
+            arg.meta["val"].dtype
+            in (torch.int64, torch.int32, torch.int16, torch.int8, torch.bool)
             for arg in user.all_input_nodes
             if isinstance(arg.meta.get("val"), torch.Tensor)
         )
@@ -190,6 +200,36 @@ class CastInt64BuffersToInt32Pass(ArmPass):
             or (isinstance(value, torch.Tensor) and value.dtype == torch.int64)
         )
 
+    @classmethod
+    def _narrows_zero_dim(cls, node: torch.fx.Node, user: torch.fx.Node) -> bool:
+        """Return True when ``user`` computes the zero-dimensional ``node`` in a
+        narrower integer dtype.
+
+        Operators that CastZeroDimInt64OperandsPass casts qualify, and so do
+        comparisons in int32. A cast qualifies when its users compute in an
+        integer dtype at least as wide as the cast. Quantized users do not
+        qualify.
+
+        """
+        if node.meta["val"].dim() != 0:
+            return False
+        integer_dtypes = (torch.int8, torch.int16, torch.int32, torch.int64)
+        dtype = get_compute_dtype(user)
+        if dtype not in integer_dtypes[:3]:
+            return False
+        if user.meta["val"].dtype == torch.bool and dtype != torch.int32:
+            return False
+        if user.target != exir_ops.edge.dim_order_ops._to_dim_order_copy.default:
+            return user.target in cls._zero_dim_ops and not user.meta.get(
+                "input_qparams"
+            )
+        wider = integer_dtypes[integer_dtypes.index(dtype) :]
+        return all(
+            get_compute_dtype(consumer) in wider
+            and not consumer.meta.get("input_qparams")
+            for consumer in user.users
+        )
+
     @staticmethod
     def _supports_int64() -> bool:
         tosa_spec = get_context_spec()
@@ -200,12 +240,13 @@ class CastInt64BuffersToInt32Pass(ArmPass):
         graph: torch.fx.Graph, node: torch.fx.Node, user: torch.fx.Node
     ):
         with graph.inserting_before(user):
-            cast = graph.call_function(
+            cast = _create_index_cast(
+                graph,
                 exir_ops.edge.dim_order_ops._to_dim_order_copy.default,
-                (node,),
-                {"dtype": torch.int64},
+                node,
+                torch.int64,
+                origin=node if user.op == "output" else user,
             )
-        cast.meta["val"] = node.meta["val"].to(torch.int64)
         user.replace_input_with(node, cast)
 
     def _to_int32(self, graph_module: torch.fx.GraphModule) -> int:
@@ -218,7 +259,10 @@ class CastInt64BuffersToInt32Pass(ArmPass):
                 int64_users = [
                     user for user in node.users if self._computes_in_int64(user)
                 ]
-                if len(int64_users) == len(node.users):
+                if all(
+                    user in int64_users or self._narrows_zero_dim(node, user)
+                    for user in node.users
+                ):
                     continue
             if self._cast_constant_to_int32(node):
                 converted += 1

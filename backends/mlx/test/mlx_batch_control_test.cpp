@@ -14,6 +14,7 @@
 //
 // Must run on Apple Silicon: MLX needs the Metal backend.
 
+#include "MLXBatchedCache.h"
 #include "MLXCache.h"
 #include "MLXSequenceCache.h"
 #include "backend_options.h" // kMLXBackendId
@@ -205,6 +206,34 @@ TEST_P(MLXBatchedCacheTest, SpansMatchSeparateRuns) {
       span(out, 3, 2),
       alone(solo_b, {0, 1}, span(q, 3, 2), span(k, 3, 2), span(v, 3, 2)),
       1e-2f));
+}
+
+// Quantized storage reaches every sequence of a batched cache: each span
+// matches a lone sequence cache with the same storage.
+TEST_P(MLXBatchedCacheTest, QuantizedStorageMatchesSeparateRuns) {
+  using namespace ::mlx::core;
+  const int kFloat = static_cast<int>(ScalarType::Float);
+  auto args = flat_config(32, 1, H, 32, kFloat);
+  args.config.layer_storage = {cache::KVStorage::Q4_1};
+  ASSERT_NO_FATAL_FAILURE(create_cache(args));
+  const int32_t a = *batch_->seq_new();
+  const int32_t b = *batch_->seq_new();
+  const auto rand = [&](int T) {
+    return random::normal(Shape{1, H, T, 32}, float32);
+  };
+  array q = rand(5), k = rand(5), v = rand(5);
+  EXPECT_TRUE(batch_->declare_step({a, a, a, b, b}));
+  array out = attention_->attend(0, {0, 1, 2, 0, 1}, q, k, v, kScale, s);
+  auto solo_a = make_cache<MLXSequenceCache>(args);
+  auto solo_b = make_cache<MLXSequenceCache>(args);
+  EXPECT_TRUE(allclose(
+      span(out, 0, 3),
+      alone(solo_a, {0, 1, 2}, span(q, 0, 3), span(k, 0, 3), span(v, 0, 3)),
+      1e-4f));
+  EXPECT_TRUE(allclose(
+      span(out, 3, 2),
+      alone(solo_b, {0, 1}, span(q, 3, 2), span(k, 3, 2), span(v, 3, 2)),
+      1e-4f));
 }
 
 // Decode: each span continues its own history, not the step before it.
@@ -711,9 +740,18 @@ TEST_P(MLXBatchedCacheRegistryTest, GeometrySelectsPolicies) {
   for (int layer = 0; layer < 2; ++layer) {
     std::vector<float> means;
     if (block >= 0) {
-      // Uniform, noncausal attention over history + block; layer 1 retains
-      // only context values 3 and 4, but still attends to the entire block.
-      means.assign(queries, (static_cast<float>(n) + (layer ? 3 : 1)) / 2);
+      for (int row = 0; row < queries; ++row) {
+        const int query_position = n - queries + row;
+        float sum = 0;
+        int visible = 0;
+        for (int key_position = 0; key_position < n; ++key_position) {
+          if (!layer || std::abs(query_position - key_position) < 2) {
+            sum += key_position + 1;
+            ++visible;
+          }
+        }
+        means.push_back(sum / visible);
+      }
     } else {
       means = layer ? std::vector<float>{1, 1.5f, 2.5f, 3.5f}
                     : std::vector<float>{1, 1.5f, 2, 2.5f};
@@ -759,6 +797,76 @@ INSTANTIATE_TEST_SUITE_P(
     BlockSizes,
     MLXBatchedCacheRegistryTest,
     ::testing::Values(-1, 0, 1, 2));
+
+TEST(MLXDFlashWindowTest, AbsolutePositionsAcrossRingWraps) {
+  using namespace ::mlx::core;
+  for (int window : {1, 3, 7}) {
+    for (int block : {1, 4, 16}) {
+      SCOPED_TRACE(
+          ::testing::Message() << "window=" << window << " block=" << block);
+      auto args = ring_config(
+          32, window, 2, 1, 128, static_cast<int>(ScalarType::Float));
+      args.geometry.dflash_block_size = block;
+      auto owner = cache::CacheFactory::global().build(
+          kMLXBackendId,
+          cache::kind::kBatchedSequence,
+          args.geometry,
+          args.config);
+      ASSERT_TRUE(owner.ok());
+      auto* batch = (*owner)->as<cache::BatchControl>();
+      auto* attention = (*owner)->as<MLXCache>();
+      const auto id = batch->seq_new();
+      ASSERT_TRUE(id);
+      std::vector<float> history;
+      for (int context : {0, 1, 2, 2, 2, 2, 0}) {
+        const int start = static_cast<int>(history.size());
+        std::vector<float> incoming;
+        for (int i = 0; i < context; ++i) {
+          incoming.push_back(static_cast<float>(start + i + 1) / 16);
+          history.push_back(incoming.back());
+        }
+        for (int i = 0; i < block; ++i) {
+          incoming.push_back(static_cast<float>(32 + start + i) / 16);
+        }
+        auto all_values = history;
+        all_values.insert(
+            all_values.end(), incoming.begin() + context, incoming.end());
+        std::vector<float> expected;
+        for (int row = 0; row < block; ++row) {
+          const int query_position = static_cast<int>(history.size()) + row;
+          double sum = 0;
+          int visible = 0;
+          for (int key_position = 0;
+               key_position < static_cast<int>(all_values.size());
+               ++key_position) {
+            if (std::abs(query_position - key_position) < window) {
+              sum += all_values[key_position];
+              ++visible;
+            }
+          }
+          expected.push_back(static_cast<float>(sum / visible));
+        }
+        const int n = context + block;
+        std::vector<int32_t> positions(n);
+        std::iota(positions.begin(), positions.end(), start);
+        ASSERT_TRUE(batch->declare_step(std::vector<int32_t>(n, *id)));
+        const auto out = attention->attend(
+            0,
+            positions,
+            zeros({1, 1, block, 128}),
+            zeros({1, 1, n, 128}),
+            broadcast_to(array(incoming.data(), {1, 1, n, 1}), {1, 1, n, 128}),
+            1,
+            {});
+        const auto want = broadcast_to(
+            array(expected.data(), {1, 1, block, 1}), {1, 1, block, 128});
+        EXPECT_TRUE(allclose(out, want, 1e-5f))
+            << "context end=" << history.size();
+        EXPECT_EQ(batch->pos(*id), static_cast<int>(history.size()));
+      }
+    }
+  }
+}
 
 class MLXDFlashBatchedCacheTest
     : public ::testing::TestWithParam<std::tuple<std::string, int, int>> {
@@ -819,27 +927,40 @@ class MLXDFlashBatchedCacheTest
     const int n = context + block();
     std::vector<std::vector<float>> incoming;
     std::vector<int> starts;
-    std::vector<float> means;
+    std::vector<std::vector<float>> means;
     for (auto* row : rows) {
       starts.push_back(static_cast<int>(row->history.size()));
       std::vector<float> values;
       for (int p = 0; p < context; ++p) {
         values.push_back(
-            100 * (row->id + 1) + 10 * generation_ + starts.back() + p);
+            (100 * (row->id + 1) + 10 * generation_ + starts.back() + p) /
+            1024.0f);
       }
       row->history.insert(row->history.end(), values.begin(), values.end());
-      // Only persistent context enters the host oracle's history.
-      const int retained = window()
-          ? std::min(window(), static_cast<int>(row->history.size()))
-          : static_cast<int>(row->history.size());
-      float sum = std::accumulate(
-          row->history.end() - retained, row->history.end(), 0.0f);
+      auto history_and_block = row->history;
       for (int p = 0; p < block(); ++p) {
-        const float temporary = 1000 + 100 * generation_ + 10 * row->id + p;
+        const float temporary =
+            (1000 + 100 * generation_ + 10 * row->id + p) / 1024.0f;
         values.push_back(temporary);
-        sum += temporary;
+        history_and_block.push_back(temporary);
       }
-      means.push_back(sum / (retained + block()));
+      std::vector<float> row_means;
+      for (int p = 0; p < std::max(block(), 1); ++p) {
+        const int query_position =
+            static_cast<int>(row->history.size()) + (block() ? p : -1);
+        double sum = 0;
+        int visible = 0;
+        for (int key_position = 0;
+             key_position < static_cast<int>(history_and_block.size());
+             ++key_position) {
+          if (!window() || std::abs(query_position - key_position) < window()) {
+            sum += history_and_block[key_position];
+            ++visible;
+          }
+        }
+        row_means.push_back(static_cast<float>(sum / visible));
+      }
+      means.push_back(std::move(row_means));
       incoming.push_back(std::move(values));
     }
     ++generation_;
@@ -854,7 +975,7 @@ class MLXDFlashBatchedCacheTest
         positions.push_back(starts[r] + p);
         values.push_back(incoming[r][p]);
         if (block() ? p >= context : p == n - 1) {
-          expected.push_back(means[r]);
+          expected.push_back(means[r][block() ? p - context : 0]);
         }
       }
     }
@@ -977,6 +1098,9 @@ TEST_P(MLXDFlashBatchedCacheTest, InterleavedQueriesKeepTheirOwnWeights) {
         queries.push_back(query);
         float weighted = 0, weights = 0;
         for (int j = 0; j < n; ++j) {
+          if (window() && std::abs(p - j) >= window()) {
+            continue;
+          }
           const float weight = std::exp(query * 0.25f * (j + 1) * (r + 1));
           weighted += weight * (100 * r + 7 * j + 1);
           weights += weight;
@@ -1180,5 +1304,265 @@ INSTANTIATE_TEST_SUITE_P(
       return info.param == cache::kind::kBatched ? "Batched"
                                                  : "BatchedSequence";
     });
+
+std::optional<array> own_attention(const StagedView&, const array&) {
+  return std::nullopt;
+}
+
+// A step stages each of its sequences' writes; a staged attention that throws,
+// for any sequence of the step, leaves the step as declared.
+TEST(MLXBatchedCacheStagingTest, StagesEachSequenceOfAStep) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 1, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache c(args.geometry, args.config);
+  EXPECT_EQ(static_cast<cache::Cache&>(c).as<MLXCacheStaging>(), &c);
+  const int32_t id = c.seq_new().value();
+  const auto x = ones({1, 1, 1, 8}, float32);
+  auto failing = [](const StagedView&, const array&) -> std::optional<array> {
+    throw std::runtime_error("chain failed");
+  };
+
+  ASSERT_TRUE(c.declare_step({id}));
+  ASSERT_TRUE(c.attend_staged(0, {0}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_EQ(c.pos(id), 1);
+
+  ASSERT_TRUE(c.declare_step({id}));
+  EXPECT_THROW(
+      c.attend_staged(0, {1}, x, x, x, 1.0f, {}, failing), std::runtime_error);
+  EXPECT_EQ(c.pos(id), 1);
+  ASSERT_TRUE(c.attend_staged(0, {1}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_EQ(c.pos(id), 2);
+
+  const int32_t other = c.seq_new().value();
+  ASSERT_TRUE(c.declare_step({id, other}));
+  const auto x2 = ones({1, 1, 2, 8}, float32);
+  int views = 0;
+  auto second_fails = [&](const StagedView&,
+                          const array&) -> std::optional<array> {
+    if (++views == 2) {
+      throw std::runtime_error("chain failed");
+    }
+    return std::nullopt;
+  };
+  EXPECT_THROW(
+      c.attend_staged(0, {2, 0}, x2, x2, x2, 1.0f, {}, second_fails),
+      std::runtime_error);
+  EXPECT_EQ(c.pos(id), 2);
+  EXPECT_EQ(c.pos(other), 0);
+  ASSERT_TRUE(c.attend_staged(0, {2, 0}, x2, x2, x2, 1.0f, {}, own_attention));
+  EXPECT_EQ(c.pos(id), 3);
+  EXPECT_EQ(c.pos(other), 1);
+}
+
+// A step that fails after every sequence staged its write (here, attentions
+// whose outputs cannot be joined) publishes none of them, so the same step
+// can be retried.
+TEST(MLXBatchedCacheStagingTest, AStepFailingAfterStagingPublishesNothing) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 1, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache c(args.geometry, args.config);
+  const int32_t a = c.seq_new().value();
+  const int32_t b = c.seq_new().value();
+  const auto x = ones({1, 1, 2, 8}, float32);
+  int views = 0;
+  auto unjoinable = [&](const StagedView&,
+                        const array&) -> std::optional<array> {
+    return zeros({1, ++views, 1, 8}, float32);
+  };
+
+  ASSERT_TRUE(c.declare_step({a, b}));
+  EXPECT_ANY_THROW(c.attend_staged(0, {0, 0}, x, x, x, 1.0f, {}, unjoinable));
+  EXPECT_EQ(views, 2);
+  EXPECT_EQ(c.pos(a), 0);
+  EXPECT_EQ(c.pos(b), 0);
+  ASSERT_TRUE(c.attend_staged(0, {0, 0}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_EQ(c.pos(a), 1);
+  EXPECT_EQ(c.pos(b), 1);
+}
+
+// A step the cache cannot stage, an owner with two spans, is declined with
+// nothing changed, and attend() then runs the same step.
+TEST(MLXBatchedCacheStagingTest, DeclinesAnOwnerWithTwoSpans) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 1, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache c(args.geometry, args.config);
+  const int32_t a = c.seq_new().value();
+  const int32_t b = c.seq_new().value();
+  const auto x = ones({1, 1, 3, 8}, float32);
+  int views = 0;
+  auto counting = [&](const StagedView&, const array&) -> std::optional<array> {
+    ++views;
+    return std::nullopt;
+  };
+
+  ASSERT_TRUE(c.declare_step({a, b, a}));
+  EXPECT_FALSE(c.attend_staged(0, {0, 0, 1}, x, x, x, 1.0f, {}, counting));
+  EXPECT_EQ(views, 0);
+  EXPECT_EQ(c.pos(a), 0);
+  EXPECT_EQ(c.pos(b), 0);
+  c.attend(0, {0, 0, 1}, x, x, x, 1.0f, {});
+  EXPECT_EQ(c.pos(a), 2);
+  EXPECT_EQ(c.pos(b), 1);
+}
+
+// A staged step of several sequences attends as attend() does, each sequence
+// over its own history, and a chain sees each sequence's own view.
+TEST(MLXBatchedCacheStagingTest, StagedStepsMatchAttend) {
+  using namespace ::mlx::core;
+  auto args = flat_config(32, 1, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache staged(args.geometry, args.config),
+      plain(args.geometry, args.config);
+  const auto rows = [](int n, uint32_t seed) {
+    return random::normal({1, 1, n, 8}, float32, 0.0f, 1.0f, random::key(seed));
+  };
+  std::vector<int32_t> a, b;
+  for (auto* c : {&staged, &plain}) {
+    a.push_back(c->seq_new().value());
+    b.push_back(c->seq_new().value());
+  }
+  // Prompts of 3 and 1 rows, then two decode steps of both sequences: each
+  // row's owner and position.
+  struct Step {
+    std::vector<int> owners;
+    std::vector<int32_t> positions;
+  };
+  const std::vector<Step> steps = {
+      {{0, 0, 0, 1}, {0, 1, 2, 0}}, {{0, 1}, {3, 1}}, {{0, 1}, {4, 2}}};
+  uint32_t seed = 1;
+  for (const Step& step : steps) {
+    const int n = static_cast<int>(step.positions.size());
+    const array q = rows(n, seed++), k = rows(n, seed++), v = rows(n, seed++);
+    std::vector<int32_t> owners_staged, owners_plain;
+    for (int o : step.owners) {
+      owners_staged.push_back(o == 0 ? a[0] : b[0]);
+      owners_plain.push_back(o == 0 ? a[1] : b[1]);
+    }
+    // A chain's stand-in: a decode row's attention over its sequence's
+    // stored rows, from the queries it is given; each sequence's own.
+    std::vector<int> starts, rows_seen;
+    ASSERT_TRUE(staged.declare_step(owners_staged));
+    ASSERT_TRUE(plain.declare_step(owners_plain));
+    const auto got = staged.attend_staged(
+        0,
+        step.positions,
+        q,
+        k,
+        v,
+        0.5f,
+        {},
+        [&](const StagedView& view, const array& rows) -> std::optional<array> {
+          starts.push_back(view.start);
+          rows_seen.push_back(rows.shape(2));
+          if (rows.shape(2) != 1) {
+            return std::nullopt;
+          }
+          const int live = view.start + 1;
+          return fast::scaled_dot_product_attention(
+              rows,
+              slice(view.k, {0, 0, 0, 0}, {1, 1, live, 8}),
+              slice(view.v, {0, 0, 0, 0}, {1, 1, live, 8}),
+              0.5f);
+        });
+    const array want = plain.attend(0, step.positions, q, k, v, 0.5f, {});
+    ASSERT_TRUE(got);
+    EXPECT_TRUE(allclose(*got, want, 1e-5f));
+    EXPECT_EQ(starts.size(), 2u);
+    std::vector<int> spans;
+    for (size_t i = 0; i < step.owners.size(); ++i) {
+      if (i == 0 || step.owners[i] != step.owners[i - 1]) {
+        spans.push_back(0);
+      }
+      ++spans.back();
+    }
+    EXPECT_EQ(rows_seen, spans);
+  }
+  EXPECT_EQ(staged.pos(a[0]), 5);
+  EXPECT_EQ(staged.pos(b[0]), 3);
+}
+
+// A step of one row per sequence hands each sequence a row-contiguous query,
+// which MLX's attention and the chains' kernels read without a copy, and each
+// sequence attends as it would alone, bit for bit.
+TEST(MLXBatchedCacheStagingTest, DecodeRowsReachEachSequenceRowContiguous) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 1, 2, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache staged(args.geometry, args.config),
+      plain(args.geometry, args.config);
+  std::vector<int32_t> staged_ids, plain_ids;
+  std::vector<std::unique_ptr<MLXSequenceCache>> alone;
+  for (int i = 0; i < 3; ++i) {
+    staged_ids.push_back(staged.seq_new().value());
+    plain_ids.push_back(plain.seq_new().value());
+    alone.push_back(
+        std::make_unique<MLXSequenceCache>(args.geometry, args.config));
+  }
+  uint32_t seed = 1;
+  for (int32_t position : {0, 1}) {
+    const auto rows = [&] {
+      return random::normal(
+          {1, 2, 3, 8}, float32, 0.0f, 1.0f, random::key(seed++));
+    };
+    const array q = rows(), k = rows(), v = rows();
+    const std::vector<int32_t> positions(3, position);
+    ASSERT_TRUE(staged.declare_step(staged_ids));
+    ASSERT_TRUE(plain.declare_step(plain_ids));
+    std::vector<bool> row_contiguous;
+    const auto got = staged.attend_staged(
+        0,
+        positions,
+        q,
+        k,
+        v,
+        0.5f,
+        {},
+        [&](const StagedView&, const array& row) -> std::optional<array> {
+          eval(row);
+          row_contiguous.push_back(row.flags().row_contiguous);
+          return std::nullopt;
+        });
+    const array attended = plain.attend(0, positions, q, k, v, 0.5f, {});
+    ASSERT_TRUE(got);
+    EXPECT_EQ(row_contiguous, std::vector<bool>(3, true));
+    for (int i = 0; i < 3; ++i) {
+      const auto row = [i](const array& t) {
+        return contiguous(slice(t, {0, 0, i, 0}, {1, 2, i + 1, 8}));
+      };
+      const array want = alone[static_cast<size_t>(i)]->attend(
+          0, {position}, row(q), row(k), row(v), 0.5f, {});
+      EXPECT_TRUE(array_equal(row(*got), want).item<bool>());
+      EXPECT_TRUE(array_equal(row(attended), want).item<bool>());
+    }
+  }
+}
+
+// Each layer of a one-sequence step stages in turn: later layers check their
+// positions against the placed step, and the last layer completes it.
+TEST(MLXBatchedCacheStagingTest, LayersOfAStepStageInTurn) {
+  using namespace ::mlx::core;
+  auto args = flat_config(16, 2, 1, 8, static_cast<int>(ScalarType::Float), 4);
+  args.config.max_write = 4;
+  MLXBatchedCache c(args.geometry, args.config);
+  const int32_t id = c.seq_new().value();
+  const auto x = ones({1, 1, 1, 8}, float32);
+  for (int position : {0, 1}) {
+    ASSERT_TRUE(c.declare_step({id}));
+    for (int layer : {0, 1}) {
+      EXPECT_EQ(c.pos(id), position);
+      ASSERT_TRUE(
+          c.attend_staged(layer, {position}, x, x, x, 1.0f, {}, own_attention));
+    }
+    EXPECT_EQ(c.pos(id), position + 1);
+  }
+  ASSERT_TRUE(c.declare_step({id}));
+  ASSERT_TRUE(c.attend_staged(0, {2}, x, x, x, 1.0f, {}, own_attention));
+  EXPECT_THROW(
+      c.attend_staged(1, {3}, x, x, x, 1.0f, {}, own_attention),
+      std::runtime_error);
+}
 
 } // namespace

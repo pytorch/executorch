@@ -21,6 +21,7 @@ Named-session operations remain ordered. Multi-worker scheduling is out of scope
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -41,10 +42,9 @@ _DEFAULT_ABORT_TIMEOUT_SECONDS = 12.0
 
 @dataclass
 class PromptInput:
-    """A prompt as either a single rendered string or token-ID segments. Exactly
-    one of `text` / `segments` is set. Segments ([{"text": str} | {"ids": [int]}])
-    let an adapter splice exact prior-turn token ids in place of a lossy
-    re-render (see openai_transcript)."""
+    """A prompt as either a single rendered string or ordered segments. Exactly
+    one of `text` / `segments` is set. Segments can carry text, exact prior-turn
+    token IDs (see openai_transcript), or image payloads for a vision worker."""
 
     text: Optional[str] = None
     segments: Optional[list] = None
@@ -54,6 +54,48 @@ class PromptInput:
             raise ValueError("exactly one of PromptInput.text / .segments must be set")
         if self.segments is not None and not self.segments:
             raise ValueError("PromptInput.segments must be non-empty")
+
+    def bind_images(self, images: dict[str, dict]) -> "PromptInput":
+        """Replace request-local text markers with worker image segments.
+
+        Each marker must occur exactly once. Existing non-text segments (such as
+        replayed assistant token IDs) pass through unchanged. Any model-specific
+        image framing belongs in native prompt preparation.
+        """
+        if not images:
+            return self
+        if "" in images:
+            raise ValueError("Image markers must be non-empty.")
+        segments = [{"text": self.text}] if self.text is not None else self.segments
+        # Search only for this request's exact markers in rendered text, never in
+        # base64 data. A marker-like literal can end right where a real one starts.
+        pattern = re.compile(
+            "|".join(re.escape(k) for k in sorted(images, key=len, reverse=True))
+        )
+        output = []
+        seen = set()
+        for segment in segments:
+            text = segment.get("text")
+            if not isinstance(text, str):
+                output.append(segment)
+                continue
+            start = 0
+            for match in pattern.finditer(text):
+                marker = match.group()
+                if marker in seen:
+                    raise ValueError("Prompt duplicated an image marker.")
+                seen.add(marker)
+                if start < match.start():
+                    output.append({"text": text[start : match.start()]})
+                output.append(images[marker])
+                start = match.end()
+            if start == 0:
+                output.append(segment)
+            elif start < len(text):
+                output.append({"text": text[start:]})
+        if len(seen) != len(images):
+            raise ValueError("Prompt omitted an image marker.")
+        return PromptInput(segments=output)
 
 
 @dataclass
@@ -67,6 +109,9 @@ class GenerationOptions:
     seed: int = 0
     stop: list[str] = field(default_factory=list)
     ignore_eos: bool = False
+    # max_new_tokens is the server's default cap rather than the client's: a
+    # worker that refuses a cap past the context left clamps this one.
+    max_new_tokens_is_default: bool = False
 
 
 @dataclass
@@ -77,6 +122,7 @@ class GenStats:
     completion_tokens: int = 0
     # Worker-reported stop reason ("stop" | "length"), or None if not reported.
     finish_reason: Optional[str] = None
+    # None is reserved for an unknown string-stop cause from a worker message.
     matched_stop: Optional[str] = ""
     # Warm-resume accounting: tokens served from the session's resident
     # state vs prefilled this request, and why.
@@ -127,6 +173,7 @@ class _WorkerRequest:
     session_id: Optional[str]
     prompt_segments: Optional[list]
     ignore_eos: bool = False
+    max_new_tokens_is_default: bool = False
 
 
 def _copy_stats(stats: GenStats, s) -> None:
@@ -521,6 +568,7 @@ class SessionRuntime:
         self._worker = worker
         self._native = isinstance(worker, MultiplexedWorkerClient)
         self.supports_ignore_eos = getattr(worker, "supports_ignore_eos", False) is True
+        self.supports_image = getattr(worker, "supports_image", None)
         self.default_stop_strings = getattr(worker, "default_stop_strings", None)
         self.supports_multiplexing = (
             getattr(worker, "supports_multiplexing", False) is True
@@ -825,6 +873,7 @@ class SessionRuntime:
             seed=options.seed,
             stop=list(options.stop),
             ignore_eos=options.ignore_eos,
+            max_new_tokens_is_default=options.max_new_tokens_is_default,
             session_id=session_id,
             prompt_segments=prompt.segments,
         )
@@ -910,6 +959,9 @@ class SessionRuntime:
                     *tuple(self._native_tasks | self._operations),
                     return_exceptions=True,
                 )
+                # gather() of already-done futures need not yield on Python 3.12+.
+                # Let their queued done callbacks remove them from the sets.
+                await asyncio.sleep(0)
             for result in results:
                 if isinstance(result, BaseException):
                     raise result

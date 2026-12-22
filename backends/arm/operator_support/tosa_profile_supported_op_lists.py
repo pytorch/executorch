@@ -272,6 +272,7 @@ TOSA_PRO_FP_SupportList: Final[Set] = {
     exir_ops.edge.aten.pad.default,
     exir_ops.edge.aten.constant_pad_nd.default,
     exir_ops.edge.aten.argmax.default,
+    exir_ops.edge.aten.argmin.default,
     exir_ops.edge.aten.topk.default,
     exir_ops.edge.aten.amax.default,
     exir_ops.edge.aten.amin.default,
@@ -346,8 +347,7 @@ TOSA_EXT_CONTROL_FLOW_SupportList: Final[Set] = {
 }
 
 
-# Compiler-side source operators rewritten to TOSA block-scaled operators when
-# the MXFP extension is enabled.
+# Compiler-side source operators rewritten to composite TOSA operations.
 TOSA_EXT_MXFP_SupportList: Final[Set] = {
     exir_ops.edge.tosa_mxfp.conv2d.default,
     exir_ops.edge.tosa_mxfp.linear.default,

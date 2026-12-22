@@ -31,13 +31,18 @@ and captures on that same stream (the legacy default stream cannot be
 captured).
 
 To keep captures succeeding:
-- each capture's graph and its memory pool are released right after timing,
-  and the allocator's cache is emptied once it holds a lot of unused memory;
+- each capture's graph is released and the allocator's cache emptied right
+  after timing. The cache is not checked first: the allocator stats keep an
+  entry for every private pool ever captured, so reading them costs more with
+  each capture, while emptying a cache that holds little more than the
+  released pool is cheap;
 - on CUDA OOM the cache is emptied and the capture retried; if that fails too,
-  the tensors given as ``offload`` (the model's weights moved to the GPU for
-  the compile) are parked on the CPU while the candidate is timed and restored
-  afterwards. This is safe because AOTI autotunes on random inputs, never on
-  the model's tensors;
+  the tensors given as ``offload`` (the model's weights the compile moved to
+  the GPU, never GPU tensors the caller passed in) are parked on the CPU while
+  the candidate is timed and restored afterwards. This is safe with
+  ``autotune_at_compile_time`` on, because AOTI then autotunes on random
+  inputs. With it off, Inductor first times candidates on the model's real
+  tensors, so a candidate can read a parked one;
 - a candidate that cannot be captured at all is timed with Inductor's default.
 """
 
@@ -47,19 +52,21 @@ import contextlib
 import gc
 import logging
 import math
+import statistics
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Iterator
 
 import torch
 from torch._inductor.runtime import benchmarking
+from torch._subclasses.fake_tensor import unset_fake_temporarily
+from torch.utils._python_dispatch import _disable_current_modes
 
 logger: logging.Logger = logging.getLogger(__name__)
 
 _TARGET_GRAPH_US = 2000.0
 _MIN_CALLS = 4
 _MAX_CALLS = 32
-_EMPTY_CACHE_THRESHOLD_BYTES = 1 << 30
 
 
 @dataclass
@@ -89,14 +96,16 @@ _installed_previous: Callable[..., Any] | None = None
 _install_count = 0
 
 
-def time_with_cuda_graph_us_counted(fn: Callable[[], Any]) -> float:
+def time_with_cuda_graph_us_counted(
+    fn: Callable[[], Any], *, statistic: str = "min", replays: int = 1
+) -> float:
     """``time_with_cuda_graph_us`` with the out-of-memory retries and the captured
     and fallback counts of the active ``cuda_graph_timing()``."""
     stats = _STATE.stats
     if stats is None:
-        return time_with_cuda_graph_us(fn)
+        return time_with_cuda_graph_us(fn, statistic=statistic, replays=replays)
     try:
-        us = _time_capturing_robustly(fn, stats)
+        us = _time_capturing_robustly(fn, stats, statistic=statistic, replays=replays)
     except Exception:
         stats.fallbacks += 1
         raise
@@ -116,14 +125,6 @@ def _default_cuda_bench(
     return bench.benchmark_gpu(fn, warmup=warmup, rep=rep, **kwargs)
 
 
-def _release_cached_memory_if_large() -> None:
-    if (
-        torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
-        > _EMPTY_CACHE_THRESHOLD_BYTES
-    ):
-        torch.cuda.empty_cache()
-
-
 _l2_flush_buffers: dict[int, torch.Tensor] = {}
 
 
@@ -137,12 +138,35 @@ def _l2_flush_buffer() -> torch.Tensor:
     return _l2_flush_buffers[device]
 
 
-def time_with_cuda_graph_us(fn: Callable[[], Any]) -> float:
+def time_with_cuda_graph_us(
+    fn: Callable[[], Any], *, statistic: str = "min", replays: int = 1
+) -> float:
     """Device time of one ``fn()`` call with a cold L2, in microseconds.
 
     ``fn`` must launch its work on the current stream, which must not be the
     legacy default stream.
+
+    ``mean`` returns the median of per-replay cold-call means. Defaults retain
+    the existing single-replay minimum used by Inductor and INT4.
     """
+    if statistic not in ("min", "mean") or replays < 1:
+        raise ValueError("CUDA graph timing requires min/mean and positive replays")
+    samples = [
+        statistics.mean(times) if statistic == "mean" else min(times)
+        for times in _replay_call_times_us(fn, replays)
+    ]
+    return statistics.median(samples)
+
+
+def cuda_graph_call_times_us(fn: Callable[[], Any]) -> list[float]:
+    """The device time of each of several ``fn()`` calls captured into one
+    CUDA graph, each with a cold L2, in microseconds."""
+    return _replay_call_times_us(fn, 1)[0]
+
+
+def _replay_call_times_us(fn: Callable[[], Any], replays: int) -> list[list[float]]:
+    """Per-replay device times of the ``fn()`` calls captured into one CUDA
+    graph, each with a cold L2, in microseconds."""
     stream = torch.cuda.current_stream()
     if stream.cuda_stream == 0:
         raise RuntimeError("cannot capture on the legacy default CUDA stream")
@@ -172,15 +196,18 @@ def time_with_cuda_graph_us(fn: Callable[[], Any]) -> float:
                 call_start.record()
                 fn()
                 call_end.record()
-        graph.replay()
-        events[-1][1].synchronize()
-        return min(s.elapsed_time(e) for s, e in events) * 1000.0
+        replays_times = []
+        for _ in range(replays):
+            graph.replay()
+            events[-1][1].synchronize()
+            replays_times.append([s.elapsed_time(e) * 1000.0 for s, e in events])
+        return replays_times
     finally:
         # A failed capture leaves nothing to release; that must not mask its error.
         with contextlib.suppress(RuntimeError):
             graph.reset()
         del graph
-        _release_cached_memory_if_large()
+        torch.cuda.empty_cache()
 
 
 class ParkedTensorsNotRestored(RuntimeError):
@@ -199,6 +226,14 @@ def _restore_storage(storage: torch.UntypedStorage, host: torch.UntypedStorage) 
     storage.copy_(host)
 
 
+def _parkable(tensor: Any) -> bool:
+    return (
+        isinstance(tensor, torch.Tensor)
+        and tensor.is_cuda
+        and tensor.untyped_storage().nbytes() > 0
+    )
+
+
 @contextlib.contextmanager
 def _parked_on_cpu(tensors: Iterable[torch.Tensor]) -> Iterator[int]:
     """Moves the CUDA storages behind ``tensors`` to host memory, then back.
@@ -209,26 +244,30 @@ def _parked_on_cpu(tensors: Iterable[torch.Tensor]) -> Iterator[int]:
     parked: list[tuple[torch.UntypedStorage, torch.UntypedStorage]] = []
     seen: set[int] = set()
     try:
-        for tensor in tensors:
-            if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
-                continue
-            storage = tensor.untyped_storage()
-            if storage.nbytes() == 0 or storage.data_ptr() in seen:
-                continue
-            seen.add(storage.data_ptr())
-            host = storage.cpu()
-            storage.resize_(0)
-            parked.append((storage, host))
-        torch.cuda.empty_cache()
+        # AOT can enter here with fake and functional modes active. Storage
+        # copies must use real tensors; the body retains the caller's modes.
+        with unset_fake_temporarily(), _disable_current_modes():
+            for tensor in tensors:
+                if not _parkable(tensor):
+                    continue
+                storage = tensor.untyped_storage()
+                if storage.data_ptr() in seen:
+                    continue
+                seen.add(storage.data_ptr())
+                host = storage.cpu()
+                storage.resize_(0)
+                parked.append((storage, host))
+            torch.cuda.empty_cache()
         yield sum(host.nbytes() for _, host in parked)
     finally:
         failed = 0
-        for storage, host in parked:
-            try:
-                _restore_storage(storage, host)
-            except Exception:  # noqa: BLE001 - try every storage, then raise
-                failed += 1
-        torch.cuda.synchronize()
+        with unset_fake_temporarily(), _disable_current_modes():
+            for storage, host in parked:
+                try:
+                    _restore_storage(storage, host)
+                except Exception:  # noqa: BLE001 - try every storage, then raise
+                    failed += 1
+            torch.cuda.synchronize()
         if failed:
             raise ParkedTensorsNotRestored(
                 f"{failed} of {len(parked)} model tensors parked on the CPU for "
@@ -243,27 +282,32 @@ def _cleanup_after_oom() -> None:
 
 
 def _time_capturing_robustly(
-    fn: Callable[[], Any], stats: CudaGraphTimingStats
+    fn: Callable[[], Any],
+    stats: CudaGraphTimingStats,
+    *,
+    statistic: str = "min",
+    replays: int = 1,
 ) -> float:
     try:
-        return time_with_cuda_graph_us(fn)
+        return time_with_cuda_graph_us(fn, statistic=statistic, replays=replays)
     except torch.OutOfMemoryError:
         stats.oom_retries += 1
         _cleanup_after_oom()
     try:
-        return time_with_cuda_graph_us(fn)
+        return time_with_cuda_graph_us(fn, statistic=statistic, replays=replays)
     except torch.OutOfMemoryError:
         stats.oom_retries += 1
         _cleanup_after_oom()
-        if _STATE.offload is None:
+        offload = [] if _STATE.offload is None else list(_STATE.offload())
+        if not any(map(_parkable, offload)):
             raise
-    with _parked_on_cpu(_STATE.offload()) as parked_bytes:
+    with _parked_on_cpu(offload) as parked_bytes:
         stats.offloads += 1
         logger.info(
             "CUDA-graph autotune timing: parked %.1f GiB of model tensors on the CPU to capture a candidate",
             parked_bytes / (1 << 30),
         )
-        return time_with_cuda_graph_us(fn)
+        return time_with_cuda_graph_us(fn, statistic=statistic, replays=replays)
 
 
 def _time_candidate_with_cuda_graph(

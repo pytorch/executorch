@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Callable, Collection, Iterator
+from urllib.parse import urlsplit
 
+import httpx
 import torch
 from huggingface_hub import hf_hub_url
 from huggingface_hub.utils import build_hf_headers, get_session
@@ -285,6 +289,41 @@ _HEADER_LENGTH_BYTES = 8
 _COPY_CHUNK_SIZE = 1024 * 1024
 
 
+def _retry_after_seconds(value: str) -> float:
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(0.0, date.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        pass
+    return 0.0
+
+
+def _copy_range_response(
+    response: httpx.Response,
+    start: int,
+    stop: int,
+    destination: BinaryIO,
+    label: str,
+) -> int:
+    expected = stop - start
+    if response.status_code != 206:
+        raise RuntimeError(f"{label}: expected HTTP 206, got {response.status_code}.")
+    bounds = response.headers.get("Content-Range", "").split("/", 1)[0]
+    if bounds != f"bytes {start}-{stop - 1}":
+        raise RuntimeError(f"{label}: unexpected Content-Range.")
+    written = 0
+    for chunk in response.iter_bytes(_COPY_CHUNK_SIZE):
+        if written + len(chunk) > expected:
+            raise RuntimeError(f"{label}: response exceeds {expected} bytes.")
+        destination.write(chunk)
+        written += len(chunk)
+    return written
+
+
 def _download_range(url: str, start: int, stop: int, destination: BinaryIO) -> None:
     if stop <= start:
         return
@@ -296,22 +335,51 @@ def _download_range(url: str, start: int, stop: int, destination: BinaryIO) -> N
             "Range": f"bytes={start}-{stop - 1}",
         }
     )
-    with get_session().stream(
-        "GET", url, headers=headers, follow_redirects=True, timeout=None
-    ) as response:
-        if response.status_code != 206:
-            raise RuntimeError(
-                f"Expected an HTTP range response for {url}, got "
-                f"status {response.status_code}."
-            )
-        written = 0
-        for chunk in response.iter_bytes(_COPY_CHUNK_SIZE):
-            destination.write(chunk)
-            written += len(chunk)
-
     expected = stop - start
-    if written != expected:
-        raise RuntimeError(f"Expected {expected} bytes from {url}, received {written}.")
+    offset = destination.tell()
+    source = urlsplit(url)
+    label = f"{source.hostname}{source.path}, bytes {start}-{stop - 1}"
+    attempts = 3
+    for attempt in range(1, attempts + 1):
+        delay = 2 ** (attempt - 1)
+        try:
+            with get_session().stream(
+                "GET", url, headers=headers, follow_redirects=True, timeout=60.0
+            ) as response:
+                if response.status_code in (429, 502, 503, 504):
+                    failure = f"HTTP {response.status_code}"
+                    if response.status_code in (429, 503):
+                        delay = max(
+                            delay,
+                            _retry_after_seconds(
+                                response.headers.get("Retry-After", "")
+                            ),
+                        )
+                else:
+                    written = _copy_range_response(
+                        response, start, stop, destination, label
+                    )
+                    if written == expected:
+                        return
+                    failure = f"expected {expected} bytes, received {written}"
+        except (
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ) as error:
+            failure = type(error).__name__
+        # Other workers own later ranges in the same file.
+        destination.seek(offset)
+        if attempt == attempts:
+            raise RuntimeError(
+                f"{label}: download failed after {attempt} attempts ({failure})."
+            )
+        if delay > 60:
+            raise RuntimeError(
+                f"{label}: {failure} requested a {delay:g}s retry delay; "
+                "maximum wait is 60s."
+            )
+        time.sleep(delay)
 
 
 def _read_range(url: str, start: int, stop: int) -> bytes:

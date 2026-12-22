@@ -5,6 +5,7 @@
 
 import torch
 from executorch.backends.arm.test.common import parametrize
+from executorch.backends.cortex_m.library import cmsis_nn
 from executorch.backends.cortex_m.test.tester import (
     CortexMTester,
     McuTestCase,
@@ -164,8 +165,7 @@ class CortexMLinearHardswish(torch.nn.Module):
     ops_after_transforms = {
         "executorch_exir_dialects_edge__ops_cortex_m_quantized_linear_default": 1,
         "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_minimum_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_quantized_mul_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_activation_default": 1,
         "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
     }
 
@@ -263,8 +263,7 @@ class CortexMConv2DHardswish(torch.nn.Module):
     ops_after_transforms = {
         "executorch_exir_dialects_edge__ops_cortex_m_quantized_conv2d_default": 1,
         "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_minimum_default": 1,
-        "executorch_exir_dialects_edge__ops_cortex_m_quantized_mul_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_activation_default": 1,
         "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
     }
 
@@ -469,6 +468,80 @@ class CortexMStandaloneClampTensor(torch.nn.Module):
         )
 
 
+class CortexMStandaloneHardswish(torch.nn.Module):
+    ops_before_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_clamp_default": 1,
+        "executorch_exir_dialects_edge__ops_aten_hardswish_default": 1,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 3,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 3,
+    }
+
+    ops_after_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_clamp_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_minimum_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_mul_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
+    }
+
+    ops_after_absent = ["executorch_exir_dialects_edge__ops_aten_hardswish_default"]
+
+    def forward(self, x):
+        return torch.nn.functional.hardswish(x)
+
+
+class CortexMAddHardswish(torch.nn.Module):
+    ops_before_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_add_Tensor": 1,
+        "executorch_exir_dialects_edge__ops_aten_clamp_default": 1,
+        "executorch_exir_dialects_edge__ops_aten_hardswish_default": 1,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 4,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 4,
+    }
+
+    ops_after_transforms = {
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_add_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 2,
+        "executorch_exir_dialects_edge__ops_cortex_m_minimum_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_mul_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
+    }
+
+    ops_after_absent = [
+        "executorch_exir_dialects_edge__ops_aten_clamp_default",
+        "executorch_exir_dialects_edge__ops_aten_hardswish_default",
+    ]
+
+    def forward(self, x, y):
+        return torch.nn.functional.hardswish(x + y)
+
+
+class CortexMSubHardswish(torch.nn.Module):
+    ops_before_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_sub_Tensor": 1,
+        "executorch_exir_dialects_edge__ops_aten_clamp_default": 1,
+        "executorch_exir_dialects_edge__ops_aten_hardswish_default": 1,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 4,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 4,
+    }
+
+    ops_after_transforms = {
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_add_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 2,
+        "executorch_exir_dialects_edge__ops_cortex_m_minimum_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_mul_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
+    }
+
+    ops_after_absent = [
+        "executorch_exir_dialects_edge__ops_aten_clamp_default",
+        "executorch_exir_dialects_edge__ops_aten_hardswish_default",
+    ]
+
+    def forward(self, x, y):
+        return torch.nn.functional.hardswish(x - y)
+
+
 class CortexMMaxPool2DReLU(torch.nn.Module):
     ops_before_transforms = {
         "executorch_exir_dialects_edge__ops_aten_max_pool2d_with_indices_default": 1,
@@ -544,6 +617,47 @@ class CortexMMaxPool2DClamp(torch.nn.Module):
 
     def forward(self, x):
         return torch.clamp(self.pool(x), self.min_val, self.max_val)
+
+
+class CortexMMaxPool2DHardswish(torch.nn.Module):
+    ops_before_transforms = {
+        "executorch_exir_dialects_edge__ops_aten_max_pool2d_with_indices_default": 1,
+        "executorch_exir_dialects_edge__ops_aten_clamp_default": 1,
+        "executorch_exir_dialects_edge__ops_aten_hardswish_default": 1,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_quantize_per_tensor_default": 3,
+        "executorch_exir_dialects_edge__ops_quantized_decomposed_dequantize_per_tensor_default": 3,
+    }
+
+    ops_after_transforms = {
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_max_pool2d_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantize_per_tensor_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_minimum_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_quantized_mul_default": 1,
+        "executorch_exir_dialects_edge__ops_cortex_m_dequantize_per_tensor_default": 1,
+    }
+
+    ops_after_absent = [
+        "executorch_exir_dialects_edge__ops_aten_clamp_default",
+        "executorch_exir_dialects_edge__ops_aten_hardswish_default",
+    ]
+
+    def __init__(self):
+        super().__init__()
+        self.pool = torch.nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+    def forward(self, x):
+        return torch.nn.functional.hardswish(self.pool(x))
+
+
+def add_hardswish_inputs() -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        ramp_tensor(-5, 5, (2, 3, 4, 5)),
+        ramp_tensor(-2, 2, (2, 3, 4, 5)),
+    )
+
+
+def maxpool_hardswish_inputs() -> tuple[torch.Tensor]:
+    return (ramp_tensor(-10, 10, (1, 4, 8, 8)).to(memory_format=torch.channels_last),)
 
 
 test_cases = {
@@ -673,6 +787,18 @@ test_cases = {
         model=CortexMStandaloneClampTensor(),
         example_inputs=(ramp_tensor(-5, 5, (2, 3, 4, 5)),),
     ),
+    "standalone_hardswish": McuTestCase(
+        model=CortexMStandaloneHardswish(),
+        example_inputs=(ramp_tensor(-5, 5, (2, 3, 4, 5)),),
+    ),
+    "add_hardswish": McuTestCase(
+        model=CortexMAddHardswish(),
+        example_inputs=add_hardswish_inputs,
+    ),
+    "sub_hardswish": McuTestCase(
+        model=CortexMSubHardswish(),
+        example_inputs=add_hardswish_inputs,
+    ),
     "maxpool_relu": McuTestCase(
         model=CortexMMaxPool2DReLU(),
         example_inputs=(
@@ -691,6 +817,10 @@ test_cases = {
             ramp_tensor(-10, 10, (1, 4, 8, 8)).to(memory_format=torch.channels_last),
         ),
     ),
+    "maxpool_hardswish": McuTestCase(
+        model=CortexMMaxPool2DHardswish(),
+        example_inputs=maxpool_hardswish_inputs,
+    ),
 }
 
 
@@ -701,7 +831,17 @@ def test_dialect_activation(test_case, cortex_m_target):
     )
     tester.test_dialect(
         test_case.model.ops_before_transforms,
-        test_case.model.ops_after_transforms,
+        {
+            (
+                name.replace(
+                    "quantized_conv2d_default", "quantized_conv2d_packed_default"
+                )
+                if cortex_m_target.backend == cmsis_nn.Backend.MVE
+                and cmsis_nn.is_aot_enabled()
+                else name
+            ): count
+            for name, count in test_case.model.ops_after_transforms.items()
+        },
         qtol=1,
     )
     if hasattr(test_case.model, "ops_after_absent"):

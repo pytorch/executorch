@@ -17,6 +17,10 @@ import logging
 from typing import final, List
 
 from executorch.backends.arm.arm_vela import vela_compile, VelaCompileResult
+from executorch.backends.arm.common.debug import (
+    preprocess_arm_multimethod,
+    TosaDebugArtifact,
+)
 from executorch.backends.arm.ethosu.compile_spec import EthosUCompileSpec
 
 from executorch.backends.arm.tosa.backend import TOSABackend
@@ -37,8 +41,8 @@ logger = logging.getLogger(__name__)
 class EthosUBackend(BackendDetails):
     """BackendDetails subclass for delegation to Ethos-U.
 
-    Deduce the TOSA lowering from the compile spec list by filtering out the
-    compile spec values that are of interest for the TOSABackend.
+    Reuse TOSA lowering while retaining the Ethos-U target for target-specific
+    transformations.
 
     """
 
@@ -88,6 +92,15 @@ class EthosUBackend(BackendDetails):
             max_scratch_size=compile_spec.max_scratch_size,
         )
 
+    @classmethod
+    def preprocess_multimethod(
+        cls,
+        edge_programs: dict[str, list[ExportedProgram]],
+        compile_specs: dict[str, list[list[CompileSpec]]],
+    ) -> dict[str, list[PreprocessResult]]:
+        """Pass each method's identity to the TOSA debug writer."""
+        return preprocess_arm_multimethod(cls._preprocess, edge_programs, compile_specs)
+
     @staticmethod
     def preprocess(
         edge_program: ExportedProgram,
@@ -104,19 +117,35 @@ class EthosUBackend(BackendDetails):
             PreprocessResult: Result containing the compiled Ethos-U binary.
 
         """
-        logger.info(f"{EthosUBackend.__name__} preprocess")
+        return EthosUBackend._preprocess(edge_program, compile_specs, None)
+
+    @staticmethod
+    def _preprocess(
+        edge_program: ExportedProgram,
+        compile_specs: List[CompileSpec],
+        debug_artifact: TosaDebugArtifact | None,
+    ) -> PreprocessResult:
+        """Lower one partition with optional TOSA debug naming information."""
+        logger.debug(f"{EthosUBackend.__name__} preprocess")
 
         compile_spec = EthosUCompileSpec._from_list(compile_specs)
-        # deduce TOSA compile_spec from Ethos-U compile spec. We get a new
-        # compile spec list, containing only elements relevant for the
-        # TOSABackend.
         tosa_compile_spec = TOSABackend.filter_tosa_compile_specs(compile_spec)
-
+        if debug_artifact is not None:
+            tosa_compile_spec._debug_artifact = debug_artifact
+        pipeline_config = tosa_compile_spec._get_pass_pipeline_config()
+        pipeline_config.large_stride_pool_padding = any(
+            flag.lower().startswith("--accelerator-config=ethos-u85-")
+            for flag in compile_spec.compiler_flags
+        )
+        tosa_compile_spec.set_pass_pipeline_config(pipeline_config)
         # Backends doesn't allow inheritance, as stated in comments in exir/backend/backend_api.py
         # ('All backend implementation are final...'), so use composition instead.
         # preprocess returns the serialized TOSA flatbuffer in .processed_bytes,
         # which can be passed on to next compilation step.
-        tosa_preprocess = TOSABackend._preprocess(edge_program, tosa_compile_spec)
+        tosa_preprocess = TOSABackend._preprocess(
+            edge_program,
+            tosa_compile_spec,
+        )
 
         unused_inputs = [
             node.name
@@ -151,6 +180,7 @@ class EthosUBackend(BackendDetails):
             return PreprocessResult(
                 processed_bytes=compile_result.processed_bytes,
                 scratch_specs=scratch_specs,
+                _delegate_info_meta={"vela_io": compile_result.io_layout},
             )
 
         data_store = NamedDataStore()
@@ -165,4 +195,5 @@ class EthosUBackend(BackendDetails):
             processed_bytes=compile_result.processed_bytes,
             data_store_output=data_store.get_named_data_store_output(),
             scratch_specs=scratch_specs,
+            _delegate_info_meta={"vela_io": compile_result.io_layout},
         )

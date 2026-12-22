@@ -8,10 +8,25 @@ import logging
 import torch
 
 from torch.ao.quantization.fx.utils import get_new_attr_name_with_prefix
-
 from torch.export.unflatten import _assign_attr, _AttrKind
 from torch.fx import GraphModule, Node
 from torch.fx.passes.infra.pass_base import PassBase, PassResult
+
+try:
+    from torch._subclasses.fake_tensor import (  # type: ignore[attr-defined]
+        get_fake_mode,
+    )
+except ImportError:  # TODO: delete once executorch requires torch 2.17
+    from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
+
+    def get_fake_mode(t: object) -> FakeTensorMode:
+        mode = maybe_get_fake_mode(t)
+        if mode is None:
+            raise AttributeError(f"{type(t).__name__} is not a fake tensor")
+        return mode
+
+
+logger = logging.getLogger(__name__)
 
 
 class ConvertScalarToAttrPass(PassBase):
@@ -61,7 +76,7 @@ class ConvertScalarToAttrPass(PassBase):
         tensor_dtype = self._get_ref_dtype(node)
         # Don't change anything if type cannot be inferred.
         if tensor_dtype is None:
-            logging.warning(f"Cannot infer dtype of node `{node}`")
+            logger.warning(f"Cannot infer dtype of node `{node}`")
             return None
 
         # Create a constant tensor holding the scalar value.
@@ -75,7 +90,7 @@ class ConvertScalarToAttrPass(PassBase):
             _AttrKind.PARAMETER,
         )
 
-        fake_mode = node.meta["val"].fake_mode
+        fake_mode = get_fake_mode(node.meta["val"])
         with self.graph_module.graph.inserting_before(node):
             get_attr_node = self.graph_module.graph.create_node(
                 "get_attr", tensor_name, (), {}

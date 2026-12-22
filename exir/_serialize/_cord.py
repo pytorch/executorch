@@ -14,7 +14,14 @@ from typing import List, Optional, Union
 
 
 class FileBackedData:
-    """A byte buffer that stays on disk until explicitly closed."""
+    """A byte buffer that stays on disk until explicitly closed.
+
+    Every read, and a cached sha256(), raises RuntimeError if the file's size or
+    modification time differs from when it was wrapped. Reads check before and after
+    reading. A change that keeps the size and time is missed: one within the file
+    system's time resolution, one that sets the old time back, or some writes through
+    a shared memory map.
+    """
 
     _COPY_CHUNK_SIZE = 8 * 1024 * 1024
 
@@ -25,7 +32,7 @@ class FileBackedData:
         sha256: Optional[bytes] = None,
     ) -> None:
         self._path = path
-        self._size = os.path.getsize(path)
+        self._stat = os.stat(path)
         self._sha256 = sha256
         self._finalizer = (
             weakref.finalize(self, self._remove, path) if cleanup else None
@@ -54,28 +61,57 @@ class FileBackedData:
         return cls(owned_path, cleanup=True, sha256=sha256)
 
     def __len__(self) -> int:
-        return self._size
+        return self._stat.st_size
+
+    def _checked_stat(self, result: Optional[os.stat_result] = None) -> os.stat_result:
+        """Stat the file, or check `result`, raising if its size or modification
+        time changed."""
+        if result is None:
+            result = os.stat(self._path)
+        if result.st_size != len(self):
+            raise RuntimeError(
+                f"{self._path} has {result.st_size} bytes, expected {len(self)}: it "
+                "changed after it was added to the program, so export the program again"
+            )
+        if result.st_mtime_ns != self._stat.st_mtime_ns:
+            raise RuntimeError(
+                f"{self._path} changed after it was added to the program, so export "
+                "the program again"
+            )
+        return result
 
     def prefix(self, size: int) -> bytes:
         with open(self._path, "rb") as f:
-            return f.read(size)
+            self._checked_stat(os.fstat(f.fileno()))
+            data = f.read(size)
+            self._checked_stat(os.fstat(f.fileno()))
+        return data
 
     def sha256(self) -> bytes:
         if self._sha256 is None:
             digest = hashlib.sha256()
             with open(self._path, "rb") as f:
+                self._checked_stat(os.fstat(f.fileno()))
                 while chunk := f.read(self._COPY_CHUNK_SIZE):
                     digest.update(chunk)
+                self._checked_stat(os.fstat(f.fileno()))
             self._sha256 = digest.digest()
+        else:
+            self._checked_stat()
         return self._sha256
 
     def to_bytes(self) -> bytes:
         with open(self._path, "rb") as f:
-            return f.read()
+            self._checked_stat(os.fstat(f.fileno()))
+            data = f.read()
+            self._checked_stat(os.fstat(f.fileno()))
+        return data
 
     def write_to_file(self, outfile: io.BufferedIOBase) -> None:
         with open(self._path, "rb") as f:
+            self._checked_stat(os.fstat(f.fileno()))
             shutil.copyfileobj(f, outfile, length=self._COPY_CHUNK_SIZE)
+            self._checked_stat(os.fstat(f.fileno()))
 
     def close(self) -> None:
         if self._finalizer is not None:
@@ -130,6 +166,10 @@ class Cord:
             raise TypeError(
                 f"Can only append bytes, FileBackedData, or Cords, received {type(data)}"
             )
+
+    def file_backed_buffers(self) -> List[FileBackedData]:
+        """Every use of a FileBackedData in the Cord, repeats included."""
+        return [item for item in self._buffers if isinstance(item, FileBackedData)]
 
     def write_to_file(self, outfile: io.BufferedIOBase) -> None:
         """Write the Cord to a file."""
