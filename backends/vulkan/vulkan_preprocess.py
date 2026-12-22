@@ -209,9 +209,9 @@ class VulkanBackend(BackendDetails):
         program = apply_passes(
             program,
             [
-                AddmmToLinearTransform(),
+                AddmmToLinearTransform(program),
                 FuseBatchNormPass(program),
-                AddmmToLinearTransform(),
+                AddmmToLinearTransform(program),
                 InsertDtypePromotionPass(),
                 FusePatternsPass(
                     skip_patterns=compile_options.get("skip_fusion_patterns", ()),
