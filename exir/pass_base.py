@@ -971,6 +971,13 @@ class _ExportPassBase(PassBase):
                 ), "Multiple fake tensor mode detected."
                 fake_tensor_mode = mode
         if fake_tensor_mode is None:
+            # Constant inputs are passed as real tensors. A graph with no other
+            # inputs still has values in their mode, so reuse it.
+            for node in graph_module.graph.find_nodes(op="placeholder"):
+                if isinstance(val := node.meta.get("val"), FakeTensor):
+                    fake_tensor_mode = get_fake_mode(val)
+                    break
+        if fake_tensor_mode is None:
             fake_tensor_mode = FakeTensorMode(allow_non_fake_inputs=True)
             dispatcher_mode = nullcontext()  # type: ignore[assignment]
         else:
