@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+import operator
 from typing import (
     Any,
     Callable,
@@ -22,9 +23,14 @@ import executorch.backends.vulkan.patterns as vk_patterns
 import executorch.backends.vulkan.utils as utils
 
 import torch
+from executorch.backends.transforms.addmm_mm_to_linear import (
+    addmm_can_be_linear,
+    is_transpose,
+)
 
 from executorch.backends.vulkan._passes.remove_asserts import RemoveAssertsTransform
 from executorch.backends.vulkan.op_registry import (
+    _check_batch_norm_is_4d,
     get_op_features,
     has_impl,
     OpFeatures,
@@ -40,6 +46,8 @@ from executorch.backends.vulkan.serialization.vulkan_graph_schema import (
     VkStorageType,
 )
 from executorch.backends.vulkan.vulkan_preprocess import VulkanBackend
+from executorch.backends.xnnpack._passes import FuseBatchNormPass
+from executorch.backends.xnnpack.utils.utils import is_param_node
 
 from executorch.exir.backend.compile_spec_schema import CompileSpec
 from executorch.exir.backend.partitioner import (
@@ -494,6 +502,72 @@ def instance_norms_split_from_affine_repeats(
     return split
 
 
+def _batch_norm_folds(
+    bn: torch.fx.Node,
+    exported_program: ExportedProgram,
+    partition_nodes: Set[torch.fx.Node],
+) -> bool:
+    """
+    Whether vulkan_preprocess folds ``bn`` into the op before it. Preprocess only
+    sees the partition, so FuseBatchNormPass must be able to fuse the two there.
+    An addmm or mm becomes a linear through AddmmToLinearTransform first, which
+    needs the weight transpose in the partition too.
+    """
+    producer = bn.args[0]
+    if not isinstance(producer, torch.fx.Node) or producer not in partition_nodes:
+        return False
+    if producer.target == exir_ops.edge.aten.addmm.default:
+        if not addmm_can_be_linear(producer):
+            return False
+        transpose = producer.args[2]
+    elif producer.target == exir_ops.edge.aten.mm.default:
+        if not is_transpose(producer.args[1]):
+            return False
+        transpose = producer.args[1]
+    else:
+        return FuseBatchNormPass.can_fuse(producer, bn, exported_program)
+    # What FuseBatchNormPass.can_fuse() checks on the linear this becomes.
+    return (
+        transpose in partition_nodes
+        and len(producer.users) == 1
+        and all(
+            user.target == operator.getitem and user.args[1] == 0 for user in bn.users
+        )
+        and all(
+            isinstance(weight, torch.fx.Node)
+            and is_param_node(exported_program, weight)
+            for weight in (transpose.args[0], bn.args[1])
+        )
+        and producer.meta["val"].dim() == 2
+    )
+
+
+def batch_norms_not_folded(
+    partitions: Iterable[Partition], exported_program: ExportedProgram
+) -> Set[torch.fx.Node]:
+    """
+    The batch norms in ``partitions`` on a non-4d input that vulkan_preprocess
+    does not fold into the conv or linear before them.
+
+    The batch norm kernel only takes a 4d input, so such a norm would abort when
+    the model loads. Its producer can be left out of the partition by its own
+    support check or by a partitioner option, such as an operator blocklist.
+    """
+    not_folded = set()
+    for partition in partitions:
+        partition_nodes = set(partition.nodes)
+        for node in partition_nodes:
+            if (
+                node.target
+                != exir_ops.edge.aten._native_batch_norm_legit_no_training.default
+                or _check_batch_norm_is_4d(node)
+            ):
+                continue
+            if not _batch_norm_folds(node, exported_program, partition_nodes):
+                not_folded.add(node)
+    return not_folded
+
+
 @final
 class VulkanPartitioner(Partitioner):
     def __init__(
@@ -618,18 +692,25 @@ class VulkanPartitioner(Partitioner):
             operator_support,
             allows_single_node_partition=True,
         )
-        partition_list = capability_partitioner.propose_partitions()
-        # Support is checked node by node, but an instance norm is only delegable
-        # if the repeats of its affine args share its partition. Keep the norms
-        # that ended up apart on the CPU and partition again until none do.
-        split_norms = instance_norms_split_from_affine_repeats(partition_list)
-        while split_norms:
-            for node in split_norms:
-                operator_support.reject(
-                    node, "affine arg repeat is not in the same partition"
-                )
+        # Support is checked node by node, but some norms are only delegable
+        # together with the nodes around them: an instance norm with the repeats
+        # of its affine args, and a non-4d batch norm with the op it is folded
+        # into. Keep the norms that ended up apart on the CPU and partition again
+        # until none do.
+        while True:
             partition_list = capability_partitioner.propose_partitions()
-            split_norms = instance_norms_split_from_affine_repeats(partition_list)
+            rejected = {
+                node: "affine arg repeat is not in the same partition"
+                for node in instance_norms_split_from_affine_repeats(partition_list)
+            }
+            rejected.update(
+                (node, "non-4d batch norm is not folded into an op in its partition")
+                for node in batch_norms_not_folded(partition_list, exported_program)
+            )
+            if not rejected:
+                break
+            for node, reason in rejected.items():
+                operator_support.reject(node, reason)
         for partition in partition_list:
             for node in partition.nodes:
                 tag = f"tag{partition.id}"

@@ -13,7 +13,6 @@ from typing import AbstractSet, Any, Callable, Dict, List, Optional, Tuple, Unio
 import executorch.backends.vulkan.custom_ops_lib  # noqa
 import executorch.backends.vulkan.utils as utils
 import torch
-from executorch.backends.transforms.addmm_mm_to_linear import addmm_can_be_linear
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.dialects.edge._ops import EdgeOpOverload
 from torch.fx.operator_schemas import normalize_function
@@ -2082,13 +2081,12 @@ def register_embedding_q4gsw():
 
 
 def _check_batch_norm_is_4d(node: torch.fx.Node) -> bool:
-    """Only support batch norm on a 4d input.
+    """Whether the batch norm's input is 4d, the only rank the kernel takes.
 
     add_native_batch_norm_node() asserts
     VK_CHECK_COND(in_sizes.size() == 4, "BatchNorm only support 4d tensor") on
-    both the input and the output, so partitioning a batch norm whose input is
-    not 4d yields a .pte that lowers cleanly and then aborts at execute time.
-    Any conv1d model reaches here with rank-3 activations.
+    both the input and the output, so a delegated batch norm on any other rank
+    aborts when the model loads, unless vulkan_preprocess folds it away first.
     """
     input_node = node.args[0]
     if not isinstance(input_node, torch.fx.Node):
@@ -2097,53 +2095,23 @@ def _check_batch_norm_is_4d(node: torch.fx.Node) -> bool:
     return val is not None and val.dim() == 4
 
 
-def _is_batch_norm_fusable(
-    node: torch.fx.Node, constant_nodes: AbstractSet[torch.fx.Node]
-) -> bool:
-    """Whether vulkan_preprocess's FuseBatchNormPass folds this batch norm into the
-    convolution or linear before it, mirroring FuseBatchNormPass.can_fuse()."""
+# The producers FuseBatchNormPass folds a batch norm into, counting the addmm and
+# mm that AddmmToLinearTransform turns into a linear first.
+BATCH_NORM_FOLD_PRODUCERS = (
+    exir_ops.edge.aten.convolution.default,
+    exir_ops.edge.aten.linear.default,
+    exir_ops.edge.aten.addmm.default,
+    exir_ops.edge.aten.mm.default,
+)
+
+
+def _check_batch_norm_is_supported(node: torch.fx.Node) -> bool:
+    """A batch norm on a 4d input, or one that may be folded into the op before
+    it. VulkanPartitioner keeps the latter on CPU unless the fold is certain."""
     producer = node.args[0]
-    if not isinstance(producer, torch.fx.Node) or len(producer.users) != 1:
-        return False
-    if producer.target == exir_ops.edge.aten.convolution.default:
-        conv_input = producer.args[0]
-        rank_ok = (
-            isinstance(conv_input, torch.fx.Node)
-            and "val" in conv_input.meta
-            and conv_input.meta["val"].dim() in (3, 4)
-        )
-        weight = producer.args[1]
-    elif producer.target == exir_ops.edge.aten.linear.default:
-        rank_ok = "val" in producer.meta and producer.meta["val"].dim() == 2
-        weight = producer.args[1]
-    elif producer.target == exir_ops.edge.aten.addmm.default and addmm_can_be_linear(
-        producer
-    ):
-        # AddmmToLinearTransform runs before FuseBatchNormPass in vulkan_preprocess.
-        rank_ok = producer.meta["val"].dim() == 2
-        weight = producer.args[2].args[0]
-    else:
-        return False
-    return (
-        rank_ok
-        and all(
-            isinstance(arg, torch.fx.Node) and arg in constant_nodes
-            for arg in (weight, node.args[1])
-        )
-        and all(
-            user.target == operator.getitem and user.args[1] == 0
-            for user in node.users
-        )
-    )
-
-
-def _check_batch_norm_is_supported(
-    node: torch.fx.Node, constant_nodes: AbstractSet[torch.fx.Node]
-) -> bool:
-    """The batch norm kernel takes a 4d input. On any other rank (after a conv1d
-    or a linear) the batch norm is only supported when it is fused away."""
-    return _check_batch_norm_is_4d(node) or _is_batch_norm_fusable(
-        node, constant_nodes
+    return _check_batch_norm_is_4d(node) or (
+        isinstance(producer, torch.fx.Node)
+        and producer.target in BATCH_NORM_FOLD_PRODUCERS
     )
 
 
@@ -2154,7 +2122,7 @@ def register_native_batch_norm_legit_no_training():
         inputs_dtypes=utils.FP_T,
         supports_prepacking=True,
         supports_resize=True,
-        are_node_inputs_supported_with_constants_fn=_check_batch_norm_is_supported,
+        are_node_inputs_supported_fn=_check_batch_norm_is_supported,
     )
 
 

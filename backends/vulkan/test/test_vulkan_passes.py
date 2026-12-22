@@ -1016,45 +1016,93 @@ class TestVulkanPasses(unittest.TestCase):
         )
 
     def test_fusable_batch_norm_partitioning(self):
-        # A batch norm on a non-4d input has no kernel; it is delegated only when
-        # FuseBatchNormPass folds it into the conv1d or linear before it.
-        from executorch.backends.vulkan.partitioner.vulkan_partitioner import (
-            VulkanPartitioner,
-        )
-        from executorch.exir import to_edge_transform_and_lower
-
-        def cpu_batch_norms(model, inputs):
-            program = torch.export.export(model.eval(), inputs, strict=True)
-            edge = to_edge_transform_and_lower(
-                program,
-                partitioner=[VulkanPartitioner()],
-                compile_config=EdgeCompileConfig(_check_ir_validity=False),
+        # The batch norm kernel takes only a 4-D input, so a batch norm after a
+        # conv1d or a linear is delegated only when FuseBatchNormPass folds it into
+        # that op, which must be in the same partition.
+        def batch_norms(model, inputs, **partitioner_kwargs):
+            """The batch norms left on CPU and in the Vulkan delegates."""
+            edge = lower_to_vulkan(model.eval(), inputs, **partitioner_kwargs)
+            on_cpu = sum(
+                "batch_norm" in str(node.target)
+                for node in edge.exported_program().graph.nodes
             )
-            return sum(
-                "batch_norm" in str(n.target)
-                for n in edge.exported_program().graph.nodes
+            delegated = sum(
+                "batch_norm" in op.name
+                for graph in vulkan_delegate_graphs(edge)
+                for op in graph.chain
             )
+            return on_cpu, delegated
 
-        def with_stats(bn):
-            bn.running_mean.uniform_(-1, 1)
-            bn.running_var.uniform_(0.5, 2)
-            return bn
+        def bn(num_features):
+            norm = torch.nn.BatchNorm1d(num_features)
+            norm.running_mean.uniform_(-1, 1)
+            norm.running_var.uniform_(0.5, 2)
+            norm.weight.data.uniform_(0.5, 2)
+            norm.bias.data.uniform_(-1, 1)
+            return norm
 
-        conv_bn = torch.nn.Sequential(
-            torch.nn.Conv1d(16, 16, 9, padding=4, groups=16),
-            with_stats(torch.nn.BatchNorm1d(16)),
-        )
-        linear_bn = torch.nn.Sequential(
-            torch.nn.Linear(32, 16), with_stats(torch.nn.BatchNorm1d(16))
-        )
-        self.assertEqual(cpu_batch_norms(conv_bn, (torch.randn(1, 16, 20),)), 0)
-        self.assertEqual(cpu_batch_norms(linear_bn, (torch.randn(4, 32),)), 0)
-        self.assertEqual(
-            cpu_batch_norms(
-                with_stats(torch.nn.BatchNorm1d(16)), (torch.randn(1, 16, 20),)
+        class SecondUser(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = torch.nn.Conv1d(16, 16, 3, padding=1)
+                self.bn = bn(16)
+
+            def forward(self, x):
+                y = self.conv(x)
+                return self.bn(y), y
+
+        class RuntimeWeight(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bn = bn(16)
+
+            def forward(self, x, w):
+                return self.bn(torch.nn.functional.conv1d(x, w, padding=1))
+
+        x = torch.randn(1, 16, 20)
+        folded = {
+            "conv1d": (
+                torch.nn.Sequential(torch.nn.Conv1d(16, 16, 9, padding=4), bn(16)),
+                (x,),
             ),
-            1,
-        )
+            "addmm": (
+                torch.nn.Sequential(torch.nn.Linear(32, 16), bn(16)),
+                (torch.randn(4, 32),),
+            ),
+            "mm": (
+                torch.nn.Sequential(torch.nn.Linear(32, 16, bias=False), bn(16)),
+                (torch.randn(4, 32),),
+            ),
+        }
+        for name, (model, inputs) in folded.items():
+            with self.subTest(name):
+                self.assertEqual(batch_norms(model, inputs), (0, 0))
+
+        kept_on_cpu = {
+            "no producer": (bn(16), (x,), {}),
+            # The partitioner rejects this conv.
+            "conv_transpose1d groups=2": (
+                torch.nn.Sequential(
+                    torch.nn.ConvTranspose1d(16, 8, 4, stride=2, groups=2), bn(8)
+                ),
+                (x,),
+                {},
+            ),
+            "conv blocklisted": (
+                torch.nn.Sequential(torch.nn.Conv1d(16, 16, 3, padding=1), bn(16)),
+                (x,),
+                {"operator_blocklist": [exir_ops.edge.aten.convolution.default]},
+            ),
+            "conv with a second user": (SecondUser(), (x,), {}),
+            "runtime conv weight": (
+                RuntimeWeight(),
+                (x, torch.randn(16, 16, 3)),
+                {},
+            ),
+        }
+        for name, (model, inputs, kwargs) in kept_on_cpu.items():
+            with self.subTest(name):
+                self.assertEqual(batch_norms(model, inputs, **kwargs), (1, 0))
 
     def test_fuse_torchao_quantized_embedding(self):
         """A torchao-dialect 4-bit weight-only quantized embedding
