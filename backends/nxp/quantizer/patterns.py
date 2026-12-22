@@ -11,6 +11,7 @@ from functools import partial
 
 import torch
 
+from executorch.backends.nxp.backend.edge_helper import node_has_well_defined_shape
 from executorch.backends.nxp.backend.ir.converter.node_converters.ops_converters.clamp_converter import (
     ClampConverter,
 )
@@ -1016,7 +1017,16 @@ class MulTensorPattern(QuantizationPattern):
     """
     Quantization pattern for Mul Tensor quantization. Accepts 1 or 2 input nodes.
 
-    Basic quantization for all inputs and output.
+    Neutron requires a zero point of 0 for at least one input of a Mul, and for broadcasting it must be the smaller
+    input. Only that input is quantized symmetrically, and the other input keeps the quantization of its producer.
+    This avoids a requantization which would split the delegated partition. The smaller input is chosen by the number
+    of elements, and the second input is used if they are equal.
+
+    A Mul with a constant input is not quantized (and therefore not delegated), because Neutron currently supports
+    constant inputs of Mul only in very limited cases. The exception is a constant with a single element (for example
+    `x * 2.0` after the scalar is converted to a constant). It is handled like any other input: as the smaller input
+    it is quantized symmetrically, and the other input keeps the quantization of its producer. Neutron accepts it
+    regardless of its value, because all of its elements are identical.
     """
 
     def partition_types(self) -> list[OpOverload]:
@@ -1026,18 +1036,44 @@ class MulTensorPattern(QuantizationPattern):
         self, gm: fx.GraphModule, fused_partition: list[fx.GraphModule]
     ) -> PartitionAnchors | None:
         node = fused_partition[0].nodes[-1]
+        args = node.args[:2]
 
-        qspec = FixedQParamsQuantizationSpec(
+        if not all(node_has_well_defined_shape(arg) for arg in args):
+            return None
+
+        shapes = [arg.meta["val"].shape for arg in args]
+
+        if any(
+            arg.op == "get_attr" and shape.numel() != 1
+            for arg, shape in zip(args, shapes)
+        ):
+            return None
+
+        observer_or_fake_quant_ctr = (
+            FakeQuantize.with_args(observer=MovingAverageMinMaxObserver)
+            if self.is_qat
+            else MinMaxObserver
+        )
+        symmetric_qspec = QuantizationSpec(
             dtype=torch.int8,
-            scale=1.0 / 256.0,
-            zero_point=0,
-            quant_min=-128,
+            observer_or_fake_quant_ctr=observer_or_fake_quant_ctr,
+            quant_min=-127,
             quant_max=127,
-            qscheme=torch.per_tensor_affine,
+            qscheme=torch.per_tensor_symmetric,
         )
 
+        symmetric_idx = 0 if shapes[0].numel() < shapes[1].numel() else 1
+        inputs = [
+            (
+                (node, NodeArgsIdx(idx), symmetric_qspec)
+                if idx == symmetric_idx
+                else (node, NodeArgsIdx(idx))
+            )
+            for idx in range(2)
+        ]
+
         return PartitionAnchors(
-            inputs=[(node, NodeArgsIdx(0), qspec), (node, NodeArgsIdx(1), qspec)],
+            inputs=inputs,
             weights=[],
             biases=[],
             output=[
