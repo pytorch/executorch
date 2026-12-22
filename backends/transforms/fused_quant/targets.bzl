@@ -59,6 +59,7 @@ def define_common_targets():
             ":pass_base",
             ":prequantize_embedding",
             ":quant_absorption",
+            ":remove_nop_upsample",
             ":replace_dequant_quant_with_requantize",
             ":replace_sub_constant_with_add",
             ":sink_constant_cat",
@@ -169,6 +170,22 @@ def define_common_targets():
             "//executorch/backends/transforms:utils",
             "//executorch/exir:pass_base",
             "//executorch/exir/dialects:lib",
+        ],
+    )
+
+    runtime.python_library(
+        name = "remove_nop_upsample",
+        srcs = ["optimization_passes/remove_nop_upsample.py"],
+        visibility = _VISIBILITY,
+        deps = [
+            ":decompose_fused_quant",
+            ":graph_utils",
+            "//caffe2:torch",
+            "//executorch/backends/transforms:permute_pass_utils",
+            "//executorch/exir:pass_base",
+            "//executorch/exir/dialects:lib",
+            "//executorch/exir/dialects/edge:lib",
+            "//executorch/exir/dialects/fused_quant:ops",
         ],
     )
 

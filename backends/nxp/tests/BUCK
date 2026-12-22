@@ -147,16 +147,27 @@ fbcode_target(_kind = python_pytest,
     ],
 )
 
+fbcode_target(_kind = runtime.python_library,
+    name = "target_selection",
+    srcs = ["target_selection.py"],
+    deps = ["fbsource//third-party/pypi/pytest:pytest"],
+)
+
 fbcode_target(_kind = python_pytest,
     name = "test_neutron_converter_manager",
     srcs = [
         "generic_tests/test_neutron_compiler_manager.py",
     ],
+    env = {
+        "PYTEST_ADDOPTS": "-p executorch.backends.nxp.tests.target_selection",
+    },
     deps = [
         "//executorch/backends/nxp:neutron_sdk",
         "//executorch/exir:lib",
         ":executorch_pipeline",
         ":models",
+        ":target_selection",
+        "fbsource//third-party/pypi/pytest:pytest",
         "fbsource//third-party/pypi/pytest-mock:pytest-mock",  # @manual
     ],
 )
