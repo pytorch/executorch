@@ -38,6 +38,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <variant>
 #include <vector>
 
 #include <TargetConditionals.h>
@@ -54,6 +55,8 @@ using ::executorch::runtime::ArrayRef;
 using ::executorch::runtime::Backend;
 using ::executorch::runtime::BackendExecutionContext;
 using ::executorch::runtime::BackendInitContext;
+using ::executorch::runtime::BackendOption;
+using ::executorch::runtime::BackendOptionContext;
 using ::executorch::runtime::CompileSpec;
 using ::executorch::runtime::DelegateHandle;
 using ::executorch::runtime::Error;
@@ -738,6 +741,44 @@ class MLXBackend final : public ::executorch::runtime::BackendInterface {
       mlx_handle->~MLXHandle();
     }
   }
+
+  Error set_option(
+      BackendOptionContext& context,
+      const Span<BackendOption>& backend_options) override {
+    (void)context;
+    for (const auto& option : backend_options) {
+      if (strcmp(option.key, kCacheLimitBytesKey) != 0) {
+        continue;
+      }
+      const int* bytes = std::get_if<int>(&option.value);
+      if (bytes == nullptr || *bytes < 0) {
+        ET_LOG(Error, "%s must be a non-negative int", kCacheLimitBytesKey);
+        return Error::InvalidArgument;
+      }
+      std::lock_guard<std::mutex> lock(mlx_global_mutex());
+      ::mlx::core::set_cache_limit(static_cast<size_t>(*bytes));
+      cache_limit_bytes_ = *bytes;
+    }
+    return Error::Ok;
+  }
+
+  Error get_option(
+      BackendOptionContext& context,
+      Span<BackendOption>& backend_options) override {
+    (void)context;
+    for (auto& option : backend_options) {
+      if (strcmp(option.key, kCacheLimitBytesKey) == 0) {
+        std::lock_guard<std::mutex> lock(mlx_global_mutex());
+        option.value = cache_limit_bytes_;
+      }
+    }
+    return Error::Ok;
+  }
+
+ private:
+  // Last limit set through set_option; -1 until then, i.e. MLX's own limit is
+  // in place. Guarded by mlx_global_mutex().
+  int cache_limit_bytes_ = -1;
 };
 
 namespace {
