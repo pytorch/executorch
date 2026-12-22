@@ -22,6 +22,7 @@ using executorch::aten::Tensor;
 using torch::executor::native::quantize_per_channel_out;
 using torch::executor::native::quantize_per_tensor_out;
 using torch::executor::native::quantize_per_tensor_tensor_args_out;
+using torch::executor::native::quantize_per_token_out;
 using torch::executor::testing::TensorFactory;
 
 /// A generic smoke test that works for any dtype that supports ones() and
@@ -145,6 +146,61 @@ TEST(OpQuantizeOutTest, TensorArgOverload) {
       quant_min,
       quant_max,
       ScalarType::Byte,
+      out);
+
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST(OpQuantizeOutTest, TensorArgOverloadFloatScale) {
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  Tensor input = tf_float.full({3, 5}, 4);
+  Tensor scale = tf_float.make({1}, {0.5});
+  Tensor zero_point = tf_long.make({1}, {127});
+
+  TensorFactory<ScalarType::Byte> tfo;
+  Tensor out = tfo.zeros({3, 5});
+  // 4 / 0.5 + 127
+  Tensor expected = tfo.full({3, 5}, 135);
+  auto context = torch::executor::KernelRuntimeContext();
+  quantize_per_tensor_tensor_args_out(
+      context, input, scale, zero_point, 0, 255, ScalarType::Byte, out);
+
+  EXPECT_EQ(context.failure_state(), torch::executor::Error::Ok);
+  EXPECT_TENSOR_EQ(out, expected);
+
+  // Other scale dtypes are still rejected without aborting.
+  TensorFactory<ScalarType::Half> tf_half;
+  auto half_context = torch::executor::KernelRuntimeContext();
+  quantize_per_tensor_tensor_args_out(
+      half_context,
+      input,
+      tf_half.make({1}, {0.5}),
+      zero_point,
+      0,
+      255,
+      ScalarType::Byte,
+      out);
+  EXPECT_EQ(
+      half_context.failure_state(), torch::executor::Error::InvalidArgument);
+}
+
+TEST(OpQuantizeOutTest, QuantizePerTokenFloatScale) {
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Long> tf_long;
+  TensorFactory<ScalarType::Char> tfo;
+
+  Tensor out = tfo.zeros({2, 3});
+  // Token 0: 4 / 0.5 + 0 = 8, token 1: 4 / 1 + 1 = 5
+  Tensor expected = tfo.make({2, 3}, {8, 8, 8, 5, 5, 5});
+  quantize_per_token_out(
+      tf_float.full({2, 3}, 4),
+      tf_float.make({2, 1}, {0.5, 1}),
+      tf_long.make({2, 1}, {0, 1}),
+      -128,
+      127,
+      ScalarType::Char,
       out);
 
   EXPECT_TENSOR_EQ(out, expected);
@@ -302,6 +358,45 @@ TEST(OpQuantizeOutTest, QuantizePerChannel) {
   quantize_per_channel_out(
       input, scale, zero_point, 1, quant_min, quant_max, ScalarType::Byte, out);
 
+  EXPECT_TENSOR_EQ(out, expected);
+}
+
+TEST(OpQuantizeOutTest, QuantizePerChannelFloatScale) {
+  TensorFactory<ScalarType::Float> tf_float;
+  TensorFactory<ScalarType::Long> tf_long;
+
+  Tensor scale = tf_float.make({2}, {0.5, 1});
+  Tensor zero_point = tf_long.make({2}, {127, 63});
+  int64_t quant_min = 0;
+  int64_t quant_max = 255;
+
+  TensorFactory<ScalarType::Byte> tfo;
+  Tensor out = tfo.zeros({3, 2});
+  // 4 / 0.5 + 127
+  // 4 / 1 + 63
+  Tensor expected = tfo.make({3, 2}, {135, 67, 135, 67, 135, 67});
+  quantize_per_channel_out(
+      tf_float.full({3, 2}, 4),
+      scale,
+      zero_point,
+      1,
+      quant_min,
+      quant_max,
+      ScalarType::Byte,
+      out);
+  EXPECT_TENSOR_EQ(out, expected);
+
+  out = tfo.zeros({2, 3});
+  expected = tfo.make({2, 3}, {135, 135, 135, 67, 67, 67});
+  quantize_per_channel_out(
+      tf_float.full({2, 3}, 4),
+      scale,
+      zero_point,
+      0,
+      quant_min,
+      quant_max,
+      ScalarType::Byte,
+      out);
   EXPECT_TENSOR_EQ(out, expected);
 }
 
