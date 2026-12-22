@@ -31,6 +31,11 @@ class SelectCopy(NodeVisitor):
     ) -> PyQnnManager.PyQnnOpWrapper:
         input_node = self.get_node(node.args[0])
         input_tensor = self.get_tensor(input_node, node)
+        # QNN takes the ranges at compile time, so they cannot follow a dynamic
+        # size, and turning one into an int would specialize the whole program
+        # to the example size.
+        if any(isinstance(size, torch.SymInt) for size in input_tensor.shape):
+            return None
         input_tensor_wrapper = self.define_tensor(
             input_node,
             node,
