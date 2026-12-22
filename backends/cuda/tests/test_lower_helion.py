@@ -678,6 +678,28 @@ class HelionLaunchContractTest(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "host tensor descriptors"):
             lower_helion._render_triton_entrypoint(call)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_lowering_annotates_specialized_dynamic_size(self) -> None:
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # Bypass Dynamo to exercise the binding diagnostic on a symbolic size.
+        kernel = helion.kernel(
+            backend="triton",
+            config=helion.Config(block_sizes=[256]),
+            static_shapes=False,
+        )(_add_specialized_m)
+        mode = FakeTensorMode(shape_env=ShapeEnv(), static_shapes=False)
+        x = mode.from_tensor(torch.empty(64, device="cuda"))
+        call = lower_helion._HelionCall(self._captured(kernel=kernel), [], (), (x, x))
+        with self.assertRaises(TypeError) as caught:
+            lower_helion._render_triton_entrypoint(call)
+        self.assertTrue(
+            any(
+                "hl.specialize" in note
+                for note in getattr(caught.exception, "__notes__", [])
+            )
+        )
+
     def test_capture_keeps_the_triton_side_table(self) -> None:
         # Dynamo's reset inside a capture leaves the process-wide Triton side
         # table as it is: entries from before and from during the capture keep
@@ -3238,6 +3260,7 @@ class LowerHelionTest(unittest.TestCase):
     def test_rejects_specialized_dynamic_size(self) -> None:
         if self.BACKEND != "triton":
             self.skipTest("dynamic shapes are supported on the Triton backend only")
+        from torch._dynamo.exc import UserError
         from torch.export import Dim
 
         kernel = self._kernel(
@@ -3249,20 +3272,16 @@ class LowerHelionTest(unittest.TestCase):
             def forward(self, x):
                 return kernel(x, x)
 
-        program = torch.export.export(
-            Model(),
-            (x,),
-            dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
-            strict=True,
-        )
-        with self.assertRaises(TypeError) as caught:
-            LowerHelionPass()(program)
-        self.assertTrue(
-            any(
-                "hl.specialize" in note
-                for note in getattr(caught.exception, "__notes__", [])
+        # Helion 1.6.5 propagates hl.specialize to Dynamo during strict export.
+        with self.assertRaisesRegex(
+            UserError, r"marked m as dynamic.*specialized.*constant \(64\)"
+        ):
+            torch.export.export(
+                Model(),
+                (x,),
+                dynamic_shapes={"x": {0: Dim("m", min=1, max=256)}},
+                strict=True,
             )
-        )
 
     def test_rejects_dynamic_shapes_for_static_kernel(self) -> None:
         if self.BACKEND != "triton":
