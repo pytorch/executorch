@@ -9,14 +9,14 @@ solution:
   compiler: GCC@14.3.1
 
   packs:
-    - pack: ARM::CMSIS@>=6.0.0
+    - pack: ARM::CMSIS@^6.0.0
     - pack: ARM::Cortex_DFP@>=1.1.0
     - pack: ARM::SSE_315_BSP@>=1.0.0
     - pack: ARM::SSE_320_BSP@>=1.0.0
       for-context: +SSE-320
-    - pack: ARM::CMSIS-NN
+    - pack: ARM::CMSIS-NN@^8.1.0
     - pack: ARM::CMSIS-Compiler
-    - pack: ARM::ethos-u-core-driver@>=1.25.2
+    - pack: ARM::CMSIS-Ethos-U@>=1.0.0
       for-context: +SSE-320
     - pack: PyTorch::ExecuTorch
 

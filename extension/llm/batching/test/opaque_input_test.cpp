@@ -12,6 +12,7 @@
 #include <executorch/extension/llm/batching/test/fake_executor.h>
 
 #include <gtest/gtest.h>
+#include <cstdlib>
 #include <future>
 #include <limits>
 #include <string>
@@ -110,9 +111,49 @@ struct RecordingExecutor : testing::FakeExecutor {
   }
 };
 
+// The Runner asks for the chunk size on the engine thread while it builds
+// tasks, outside its lock, so before_chunking may reenter the Runner.
+struct SchedulerHooks {
+  std::function<void()> before_chunking;
+  bool reject = false;
+};
+
+struct HookScheduler final : Scheduler {
+  explicit HookScheduler(SchedulerHooks& source) : hooks(source) {}
+  SchedulerHooks& hooks;
+  std::unique_ptr<DecodeFirstScheduler> inner =
+      DecodeFirstScheduler::create(3, 1, 2);
+
+  bool submit(std::vector<Task> tasks) override {
+    if (hooks.reject) {
+      return false;
+    }
+    return inner->submit(std::move(tasks));
+  }
+  bool has_work() const override {
+    return inner->has_work();
+  }
+  std::vector<Task> get_work() override {
+    return inner->get_work();
+  }
+  std::vector<Task> cancel(SessionId sid) override {
+    return inner->cancel(sid);
+  }
+  std::vector<Task> clear() override {
+    return inner->clear();
+  }
+  std::size_t max_prefill_chunk_size() const override {
+    if (hooks.before_chunking) {
+      hooks.before_chunking();
+    }
+    return inner->max_prefill_chunk_size();
+  }
+};
+
 struct Harness {
   RecordingExecutor executor;
-  Runner runner{executor, DecodeFirstScheduler::create(3, 1, 2)};
+  SchedulerHooks hooks;
+  Runner runner{executor, std::make_unique<HookScheduler>(hooks)};
   ~Harness() {
     executor.release();
     runner.shutdown();
@@ -127,6 +168,18 @@ struct Harness {
     EXPECT_TRUE(result);
     return result ? std::move(*result) : Session{};
   }
+  // While a step is held, only a stopping Runner answers admission inline.
+  bool wait_for_stopping() {
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto probe = runner.accepts_async(nullptr);
+      if (probe.wait_for(std::chrono::milliseconds(1)) ==
+          std::future_status::ready) {
+        return probe.get() == AcceptanceResult{AcceptanceError::Unavailable};
+      }
+    }
+    return false;
+  }
 };
 
 GenConfig config(int tokens = 1) {
@@ -134,6 +187,22 @@ GenConfig config(int tokens = 1) {
   result.max_new_tokens = tokens;
   return result;
 }
+
+// Turns a deadlock into a failure instead of a hung test binary.
+struct Watchdog {
+  std::promise<void> finished;
+  std::thread thread{[done = finished.get_future()]() mutable {
+    if (done.wait_for(kTimeout * 6) != std::future_status::ready) {
+      ADD_FAILURE() << "test or teardown deadlocked";
+      std::abort();
+    }
+  }};
+
+  ~Watchdog() {
+    finished.set_value();
+    thread.join();
+  }
+};
 
 TEST(OpaqueInputTest, DetokenizationSeedDefaultsToAbsent) {
   const WrongPayload input;
@@ -254,6 +323,287 @@ TEST(OpaqueInputTest, BreakpointsFencePendingTokenAndOpaqueSuffix) {
     EXPECT_EQ(next, cancel ? 3 : 6);
     EXPECT_TRUE(owner.expired());
   }
+}
+
+// Serving marks a request done from on_settled, and GenerationHandle::wait()
+// can return as soon as the outcome is published, so every way a generation
+// ends must release the input before publication. The final on_update runs
+// just before publication and on_settled just after it.
+TEST(OpaqueInputTest, InputReleasedBeforeOnSettled) {
+  for (const std::string end :
+       {"finish",
+        "execute fails",
+        "cancel in execute",
+        "cancel in one batch",
+        "stop in execute",
+        "close at breakpoint",
+        "stop at breakpoint",
+        "stop before submit",
+        "scheduler rejects",
+        "executor rejects",
+        "destructor stops runner",
+        "default session",
+        "closed session"}) {
+    SCOPED_TRACE(end);
+    Watchdog watchdog;
+    Harness h;
+    auto session = h.session();
+    const bool at_breakpoint =
+        end == "close at breakpoint" || end == "stop at breakpoint";
+    const bool in_execute = end == "cancel in execute" ||
+        end == "cancel in one batch" || end == "stop in execute";
+    // Admission takes the Runner lock, so a release under that lock deadlocks.
+    const auto reenter = [&](const PreparedInput* backing) {
+      delete backing;
+      if (end == "destructor stops runner") {
+        h.runner.shutdown();
+      } else {
+        (void)h.runner.accepts_async(nullptr);
+      }
+    };
+    PreparedInputPtr input;
+    if (end == "executor rejects") {
+      input = PreparedInputPtr(new WrongPayload(), reenter);
+    } else if (
+        at_breakpoint || end == "cancel in execute" ||
+        end == "stop in execute") {
+      // 5 tokens leave later chunks staged or queued.
+      input = PreparedInputPtr(new Payload(), reenter);
+    } else if (end == "cancel in one batch") {
+      // 3 tokens make 2 chunks that share one batch.
+      input =
+          PreparedInputPtr(new Payload(std::vector<Token>{11, 7, 22}), reenter);
+    } else {
+      input =
+          PreparedInputPtr(new Payload(std::vector<Token>{11, 22}), reenter);
+    }
+    std::weak_ptr<const PreparedInput> owner = input;
+    auto options = config();
+    if (at_breakpoint) {
+      options.prefill_breakpoints = {2};
+    }
+    if (end == "execute fails") {
+      h.executor.fail_batches_from = 0;
+    } else if (in_execute) {
+      h.executor.hold();
+    } else if (end == "stop before submit") {
+      h.hooks.before_chunking = [&] { h.runner.shutdown(); };
+    } else if (end == "scheduler rejects") {
+      h.hooks.reject = true;
+    } else if (end == "default session") {
+      session = Session{};
+    } else if (end == "closed session") {
+      h.runner.shutdown();
+    }
+    bool released_by_final_update = false;
+    std::promise<bool> released;
+    auto settled = released.get_future();
+    std::vector<Position> observed;
+    auto handle = session.generate_async(
+        std::move(input),
+        options,
+        [&](const GenerationUpdate& update) {
+          if (update.finish_reason) {
+            released_by_final_update = owner.expired();
+          }
+        },
+        [&] { released.set_value(owner.expired()); },
+        [&](Position position) {
+          observed.push_back(position);
+          if (end == "close at breakpoint") {
+            session = Session{};
+          } else if (end == "stop at breakpoint") {
+            h.runner.shutdown();
+          }
+        });
+    if (in_execute) {
+      const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+      while (!h.executor.in_execute() &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+      }
+      EXPECT_TRUE(h.executor.in_execute());
+      if (end == "stop in execute") {
+        std::thread stopping([&] { h.runner.shutdown(); });
+        EXPECT_TRUE(h.wait_for_stopping());
+        h.executor.release();
+        stopping.join();
+      } else {
+        handle.cancel();
+        h.executor.release();
+      }
+    }
+    // The callbacks reference locals, so stop the engine before reading them.
+    EXPECT_EQ(settled.wait_for(kTimeout), std::future_status::ready);
+    h.runner.shutdown();
+    FinishReason expected = FinishReason::Cancelled;
+    if (end == "finish") {
+      expected = FinishReason::NewTokenLimit;
+    } else if (
+        end == "execute fails" || end == "scheduler rejects" ||
+        end == "executor rejects" || end == "default session") {
+      expected = FinishReason::Failed;
+    }
+    EXPECT_EQ(handle.finish_reason(), expected);
+    EXPECT_EQ(handle.metrics().n_generated_tokens, end == "finish" ? 1 : 0);
+    EXPECT_EQ(
+        observed,
+        at_breakpoint ? std::vector<Position>{2} : std::vector<Position>{});
+    if (end == "cancel in one batch") {
+      EXPECT_EQ(h.executor.batch_sizes(), std::vector<int>{2});
+    } else if (end == "stop in execute") {
+      // The later chunks were still queued when shutdown ended the generation.
+      EXPECT_EQ(h.executor.batch_sizes(), std::vector<int>{1});
+    }
+    EXPECT_TRUE(released_by_final_update);
+    if (settled.wait_for(std::chrono::seconds(0)) ==
+        std::future_status::ready) {
+      EXPECT_TRUE(settled.get());
+    }
+  }
+}
+
+// Other release tests run one session per batch and miss a late release there.
+TEST(OpaqueInputTest, SharedBatchReleasesInputBeforeOnSettled) {
+  Watchdog watchdog;
+  Harness h;
+  auto decoding = h.session();
+  auto prefilling = h.session();
+  h.executor.hold();
+  decoding.generate_async(std::vector<Token>{1}, config(2), {});
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (!h.executor.in_execute() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  EXPECT_TRUE(h.executor.in_execute());
+  PreparedInputPtr input(
+      new Payload(std::vector<Token>{11, 22}),
+      [&](const PreparedInput* backing) {
+        delete backing;
+        (void)h.runner.accepts_async(nullptr);
+      });
+  std::weak_ptr<const PreparedInput> owner = input;
+  bool released_by_final_update = false;
+  std::promise<bool> released;
+  auto settled = released.get_future();
+  auto second = prefilling.generate_async(
+      std::move(input),
+      config(),
+      [&](const GenerationUpdate& update) {
+        if (update.finish_reason) {
+          released_by_final_update = owner.expired();
+        }
+      },
+      [&] { released.set_value(owner.expired()); });
+  h.executor.release();
+  EXPECT_EQ(settled.wait_for(kTimeout), std::future_status::ready);
+  h.runner.shutdown();
+  // The other session's decode shares the second batch with this prefill.
+  EXPECT_EQ(h.executor.batch_sizes(), (std::vector<int>{1, 2}));
+  EXPECT_EQ(second.finish_reason(), FinishReason::NewTokenLimit);
+  EXPECT_TRUE(released_by_final_update);
+  if (settled.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    EXPECT_TRUE(settled.get());
+  }
+}
+
+// While shutdown waits for a step to finish, a Session that is still open
+// rejects a new generation on the caller's thread.
+TEST(OpaqueInputTest, RejectionWhileStoppingReleasesInputOnCallerThread) {
+  Watchdog watchdog;
+  Harness h;
+  auto blocked = h.session();
+  auto target = h.session();
+  h.executor.hold();
+  blocked.generate_async(std::vector<Token>{1}, config(), {});
+  const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+  while (!h.executor.in_execute() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  EXPECT_TRUE(h.executor.in_execute());
+  std::thread stopping([&] { h.runner.shutdown(); });
+  EXPECT_TRUE(h.wait_for_stopping());
+  EXPECT_TRUE(target.valid());
+  PreparedInputPtr input(new Payload(), [&](const PreparedInput* backing) {
+    delete backing;
+    (void)h.runner.accepts_async(nullptr);
+  });
+  std::weak_ptr<const PreparedInput> owner = input;
+  const auto caller = std::this_thread::get_id();
+  bool released_by_final_update = false;
+  bool released_by_settled = false;
+  bool callbacks_on_caller = true;
+  auto rejected = target.generate_async(
+      std::move(input),
+      config(),
+      [&](const GenerationUpdate& update) {
+        EXPECT_TRUE(update.finish_reason.has_value());
+        released_by_final_update = owner.expired();
+        callbacks_on_caller &= std::this_thread::get_id() == caller;
+      },
+      [&] {
+        released_by_settled = owner.expired();
+        callbacks_on_caller &= std::this_thread::get_id() == caller;
+      });
+  EXPECT_TRUE(rejected.done());
+  EXPECT_EQ(rejected.finish_reason(), FinishReason::Cancelled);
+  EXPECT_TRUE(callbacks_on_caller);
+  EXPECT_TRUE(released_by_final_update);
+  EXPECT_TRUE(released_by_settled);
+  h.executor.release();
+  stopping.join();
+}
+
+#if ET_HAS_EXCEPTIONS
+// A throwing non-final on_update fails the generation without another update,
+// so only on_settled can check the input.
+TEST(OpaqueInputTest, ThrowingUpdateReleasesInputBeforeOnSettled) {
+  Watchdog watchdog;
+  Harness h;
+  auto session = h.session();
+  PreparedInputPtr input(new Payload(), [&](const PreparedInput* backing) {
+    delete backing;
+    (void)h.runner.accepts_async(nullptr);
+  });
+  std::weak_ptr<const PreparedInput> owner = input;
+  std::promise<bool> released;
+  auto settled = released.get_future();
+  auto handle = session.generate_async(
+      std::move(input),
+      config(2),
+      [](const GenerationUpdate&) { throw 7; },
+      [&] { released.set_value(owner.expired()); });
+  EXPECT_EQ(settled.wait_for(kTimeout), std::future_status::ready);
+  h.runner.shutdown();
+  EXPECT_EQ(handle.finish_reason(), FinishReason::Failed);
+  if (settled.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    EXPECT_TRUE(settled.get());
+  }
+}
+#endif
+
+// Destroying staged input delays the outcome, so the end time includes it.
+TEST(OpaqueInputTest, EndTimeIncludesStagedInputRelease) {
+  Harness h;
+  auto session = h.session();
+  MetricsTime destroyed{};
+  PreparedInputPtr input(new Payload(), [&](const PreparedInput* backing) {
+    delete backing;
+    destroyed = MetricsClock::now();
+  });
+  auto options = config();
+  options.prefill_breakpoints = {2};
+  auto handle =
+      session.generate_async(std::move(input), options, {}, {}, [&](Position) {
+        session = Session{};
+      });
+  handle.wait();
+  h.runner.shutdown();
+  EXPECT_EQ(handle.finish_reason(), FinishReason::Cancelled);
+  EXPECT_TRUE(stamped(destroyed));
+  EXPECT_TRUE(destroyed <= handle.metrics().t_end);
 }
 
 TEST(OpaqueInputTest, SuffixSharesBackingAndUsesViewRelativeOffsets) {

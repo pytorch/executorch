@@ -9,6 +9,10 @@ import io
 import os
 import tempfile
 import unittest
+from functools import partial
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 from executorch.exir._serialize._cord import Cord, FileBackedData
 
@@ -80,5 +84,130 @@ class TestCord(unittest.TestCase):
                 cord.write_to_file(outfile)
                 self.assertEqual(b"PrefixFileBacked", outfile.getvalue())
                 self.assertEqual(b"PrefixFileBacked", bytes(cord))
+                cord.append(data)
+                self.assertEqual([data, data], cord.file_backed_buffers())
 
             self.assertEqual([], os.listdir(directory))
+
+    def test_read_raises_once_the_file_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data")
+
+            def write_unchanged() -> None:
+                with open(path, "wb") as f:
+                    f.write(b"FileBacked")
+                # Written long ago, so a later write gives it a new modification time.
+                os.utime(path, (0, 0))
+
+            def rewrite() -> None:
+                with open(path, "r+b") as f:
+                    f.write(b"Rewritten!")
+
+            write_unchanged()
+            data = FileBackedData(path)
+            out = io.BytesIO()
+            reads = {
+                "to_bytes": data.to_bytes,
+                "sha256": data.sha256,
+                "prefix": lambda: data.prefix(1),
+                "write_to_file": lambda: data.write_to_file(out),
+                "bytes(Cord)": lambda: bytes(Cord(data)),
+                "Cord.write_to_file": lambda: Cord(data).write_to_file(out),
+            }
+            self.assertEqual(b"File", data.prefix(4))
+
+            class CallAfterRead(io.FileIO):
+                # Calls `after` after each read call, so only a check after it sees a
+                # change made there.
+                def __init__(self, after: Any, *args: Any) -> None:
+                    super().__init__(*args)
+                    self.after = after
+
+                def read(self, size: int = -1) -> bytes:
+                    result = super().read(size)
+                    self.after()
+                    return result
+
+            def read_with(after: Any) -> Any:
+                return patch(
+                    f"{FileBackedData.__module__}.open",
+                    partial(CallAfterRead, after),
+                    create=True,
+                )
+
+            def fail() -> None:
+                self.fail("read a file that changed before the read")
+
+            for size in (0, 20):
+                os.truncate(path, size)
+                # The same time, as for a change within the time resolution.
+                os.utime(path, (0, 0))
+                for name, read in reads.items():
+                    with self.subTest(size=size, read=name):
+                        with read_with(fail), self.assertRaises(RuntimeError):
+                            read()
+            # A file that changed before a read raises before anything is copied.
+            self.assertEqual(b"", out.getvalue())
+
+            changes = {
+                "shrink": partial(os.truncate, path, 0),
+                "grow": partial(os.truncate, path, 20),
+                "rewrite": rewrite,
+            }
+
+            for change_name, change in changes.items():
+                for name, read in reads.items():
+                    write_unchanged()
+                    with self.subTest(while_read=change_name, read=name):
+                        with read_with(change), self.assertRaises(RuntimeError):
+                            read()
+
+            write_unchanged()
+            rewrite()
+            for name, read in reads.items():
+                with self.subTest(rewritten=name):
+                    with self.assertRaises(RuntimeError):
+                        read()
+
+            write_unchanged()
+            data.sha256()
+            rewrite()
+            with self.subTest(cached="sha256"):
+                with self.assertRaises(RuntimeError):
+                    data.sha256()
+
+    def test_read_checks_the_time_but_not_the_inode_number(self) -> None:
+        # FAT and many FUSE mounts give an unchanged file a new inode number after a
+        # remount, or when the kernel drops the file from its cache.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "data")
+            with open(path, "wb") as f:
+                f.write(b"FileBacked")
+            os.utime(path, (0, 0))
+            data = FileBackedData(path)
+            # Cached, so sha256 checks the path with os.stat, not the open file.
+            data.sha256()
+            stat, fstat = os.stat, os.fstat
+
+            def changed(ino: int = 0, mtime_ns: int = 0) -> Any:
+                def change(s: os.stat_result) -> SimpleNamespace:
+                    return SimpleNamespace(
+                        st_ino=s.st_ino + ino,
+                        st_size=s.st_size,
+                        st_mtime_ns=s.st_mtime_ns + mtime_ns,
+                    )
+
+                return patch.multiple(
+                    os,
+                    stat=lambda *args, **kwargs: change(stat(*args, **kwargs)),
+                    fstat=lambda *args: change(fstat(*args)),
+                )
+
+            with changed(ino=1):
+                self.assertEqual(b"FileBacked", data.to_bytes())
+                data.sha256()
+            with changed(mtime_ns=1_000_000):
+                for read in (data.to_bytes, data.sha256):
+                    with self.subTest(millisecond_later=read.__name__):
+                        with self.assertRaises(RuntimeError):
+                            read()

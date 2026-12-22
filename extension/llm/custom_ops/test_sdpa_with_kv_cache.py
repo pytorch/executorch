@@ -328,7 +328,6 @@ class SDPAWithDynamicShapeTest(unittest.TestCase):
         )
         self.assertTrue(torch.allclose(ref_output, op_output))
 
-    @unittest.skip("This test will expect failure but runtime is not bubbling it up.")
     def test_sdpa_with_cache_dynamic_shape_4(self):
         q = torch.rand((1, 11, 8, 4))
         k = torch.rand((1, 11, 8, 4))
@@ -336,9 +335,24 @@ class SDPAWithDynamicShapeTest(unittest.TestCase):
         seq_len = q.size(1)
         start_pos = 4
 
-        torch.ops.llama.sdpa_with_kv_cache(
-            q, k, v, self.k_cache, self.v_cache, start_pos, seq_len, None, 0, True
-        )
+        with self.assertRaisesRegex(
+            RuntimeError, "sdpa_with_kv_cache failed with Error::InvalidArgument"
+        ):
+            torch.ops.llama.sdpa_with_kv_cache(
+                q, k, v, self.k_cache, self.v_cache, start_pos, seq_len, None, 0, True
+            )
+
+    def test_custom_sdpa_with_a_mask_of_the_wrong_shape_raises(self):
+        q = torch.rand((1, 3, 8, 4))
+        k = torch.rand((1, 10, 8, 4))
+        v = torch.rand((1, 10, 8, 4))
+        # The mask covers 9 of the 10 key positions.
+        attn_mask = torch.zeros((3, 9))
+
+        with self.assertRaisesRegex(
+            RuntimeError, "custom_sdpa failed with Error::InvalidArgument"
+        ):
+            torch.ops.llama.custom_sdpa(q, k, v, 0, attn_mask, 0, False)
 
 
 class SDPATestWithMQA(unittest.TestCase):

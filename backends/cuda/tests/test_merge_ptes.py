@@ -59,6 +59,8 @@ class TestMergeCudaPtes(unittest.TestCase):
         weight_key: str = "cuda_fqn_weight:cuda:model.weight",
         ptx_compute: int | None = None,
         data_name: str | None = None,
+        extra_specs: Sequence[tuple[str, bytes]] = (),
+        offgraph_kv_nbytes: int | None = None,
     ) -> CudaPteInput:
         if ptx_compute is None:
             ptx_compute = target_sm
@@ -73,8 +75,22 @@ class TestMergeCudaPtes(unittest.TestCase):
             sizes=(len(weight_data),),
             strides=(1,),
         )
+        entries = [entry]
+        if offgraph_kv_nbytes is not None:
+            entries.append(
+                CudaWeightEntry(
+                    fqn="__et_offgraph_kv_layer_0_k",
+                    storage_key="cuda_fqn_weight:cuda:__et_offgraph_kv_layer_0_k",
+                    storage_nbytes=offgraph_kv_nbytes,
+                    dtype=1,
+                    device_type=AOTI_DEVICE_TYPE_CUDA,
+                    storage_offset=0,
+                    sizes=(offgraph_kv_nbytes,),
+                    strides=(1,),
+                )
+            )
         metadata = encode_cuda_aoti_metadata(
-            [CudaAotiVariant(target_sm, ptx_compute, so_key)], [entry]
+            [CudaAotiVariant(target_sm, ptx_compute, so_key)], entries
         )
         compile_specs = [CompileSpec("method_name", b"forward")]
         compile_specs.append(
@@ -82,6 +98,7 @@ class TestMergeCudaPtes(unittest.TestCase):
         )
         if data_name is not None:
             compile_specs.append(CompileSpec("data_name", data_name.encode()))
+        compile_specs += [CompileSpec(key, value) for key, value in extra_specs]
         delegate = BackendDelegate(
             id="CudaBackend",
             processed=BackendDelegateDataReference(DataLocation.INLINE, 0),
@@ -191,6 +208,43 @@ class TestMergeCudaPtes(unittest.TestCase):
                     .compile_specs
                 },
                 {"method_name"},
+            )
+
+    def test_merges_variants_compiled_with_and_without_helion(self) -> None:
+        # one method with Helion's kernels on SM89 and the default ones on SM120
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            inputs = []
+            for target_sm, mode in ((120, b"OFF"), (89, b"ON")):
+                directory = root / f"sm{target_sm}"
+                directory.mkdir()
+                specs = [
+                    (key, mode)
+                    for key in (
+                        "helion_attention_mode",
+                        "helion_attention_strict",
+                        "helion_q4_zpf16_a8_kernel_mode",
+                    )
+                ]
+                inputs.append(
+                    self._write_artifact(
+                        directory,
+                        target_sm,
+                        f"sm{target_sm}-so".encode(),
+                        b"shared-weight",
+                        extra_specs=specs,
+                    )
+                )
+            merged = deserialize_pte_binary(bytes(merge_cuda_pte_files(inputs)))
+            delegate = merged.program.execution_plan[0].delegates[0]
+            metadata = decode_cuda_aoti_metadata(
+                merged.program.backend_delegate_data[delegate.processed.index].data
+            )
+            self.assertEqual(
+                [variant.target_sm for variant in metadata.variants], [89, 120]
+            )
+            self.assertEqual(
+                {spec.key for spec in delegate.compile_specs}, {"method_name"}
             )
 
     def test_uses_ptx_only_from_explicit_fallback(self) -> None:
@@ -513,6 +567,57 @@ class TestMergeCudaPtes(unittest.TestCase):
             ]
             with self.assertRaisesRegex(ValueError, "weight content differs"):
                 merge_cuda_pte_files(inputs)
+
+    def test_offgraph_kv_entries_merge_without_stored_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sm80, sm90, fallback = root / "sm80", root / "sm90", root / "fallback"
+            for directory in (sm80, sm90, fallback):
+                directory.mkdir()
+            inputs = [
+                self._write_artifact(
+                    sm80,
+                    80,
+                    b"sm80-so",
+                    b"weight",
+                    ptx_compute=0,
+                    offgraph_kv_nbytes=64,
+                ),
+                self._write_artifact(
+                    sm90,
+                    90,
+                    b"sm90-so",
+                    b"weight",
+                    ptx_compute=0,
+                    offgraph_kv_nbytes=64,
+                ),
+            ]
+            ptx = self._write_artifact(
+                fallback, 80, b"ptx-so", b"weight", offgraph_kv_nbytes=64
+            )
+            merged = deserialize_pte_binary(
+                bytes(merge_cuda_pte_files(inputs, ptx))
+            ).program
+            metadata = decode_cuda_aoti_metadata(merged.backend_delegate_data[0].data)
+            self.assertEqual(
+                [entry.fqn for entry in metadata.entries],
+                ["model.weight", "__et_offgraph_kv_layer_0_k"],
+            )
+            self.assertEqual(
+                [
+                    (v.target_sm, v.ptx_compute, v.fallback_only)
+                    for v in metadata.variants
+                ],
+                [(80, 0, False), (90, 0, False), (80, 80, True)],
+            )
+
+            other = root / "other"
+            other.mkdir()
+            mismatched = self._write_artifact(
+                other, 90, b"sm90-so", b"weight", ptx_compute=0, offgraph_kv_nbytes=128
+            )
+            with self.assertRaisesRegex(ValueError, "weight metadata differs"):
+                merge_cuda_pte_files([inputs[0], mismatched])
 
     def test_library_local_weight_keys_are_normalized_to_base(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
