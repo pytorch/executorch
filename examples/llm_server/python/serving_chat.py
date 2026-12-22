@@ -164,9 +164,10 @@ class _ChatStream:
 class StreamingResponseParser(Protocol):
     """Request-local, append-only content/reasoning parser; no SSE or tool state.
 
-    On turns without tools, finish() flushes pending deltas at logical EOF,
-    not on error, cancellation, or early close. Tool-enabled turns use feed()
-    only: buffered extraction validates tool calls and supplies both suffixes.
+    On turns without tools, the parser handles content cleanup instead of
+    content_filter and _strip_specials. finish() flushes pending deltas at
+    logical EOF, not on error, cancellation, or early close. Tool-enabled turns
+    use feed() only: buffered extraction validates calls and supplies both suffixes.
     """
 
     def feed(self, text: str) -> Iterable[DeltaMessage]: ...
