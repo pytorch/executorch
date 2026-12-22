@@ -61,7 +61,7 @@ Tensor& quantized_mul_out(
 
   ScalarType dtype = out.scalar_type();
   switch (dtype) {
-    ET_FORALL_CADENCE_QUANTIZED_TYPES(typed_quantized_mul)
+    ET_FORALL_CADENCE_QUANTIZED_TYPES_WITH_INT16(typed_quantized_mul)
     default:
       ET_DCHECK_MSG(
           false, "Unhandled dtype %s", torch::executor::toString(dtype));
@@ -98,7 +98,7 @@ Tensor& quantized_mul_per_tensor_out(
 
   ScalarType dtype = out.scalar_type();
   switch (dtype) {
-    ET_FORALL_CADENCE_QUANTIZED_TYPES(typed_quantized_mul_per_tensor)
+    ET_FORALL_CADENCE_QUANTIZED_TYPES_WITH_INT16(typed_quantized_mul_per_tensor)
     default:
       ET_DCHECK_MSG(
           false, "Unhandled dtype %s", torch::executor::toString(dtype));

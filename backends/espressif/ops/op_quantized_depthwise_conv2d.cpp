@@ -92,23 +92,10 @@ Tensor& quantized_depthwise_conv2d_int8_out(
   const uint64_t input_bytes = uint64_t(height) * width * channels;
   const uint64_t output_bytes = uint64_t(output_h) * output_w * outputs;
   const uint64_t filter_bytes = uint64_t(kernel_h) * kernel_w * outputs;
-  const uint64_t padded_h =
-      std::max<int64_t>(
-          height + 2 * top, (output_h - 1) * stride[0] + kernel_h) +
-      2 * kernel_h + 2 * stride[0];
-  const uint64_t padded_w =
-      std::max<int64_t>(
-          width + 2 * left, (output_w - 1) * stride[1] + kernel_w) +
-      2 * kernel_w + 2 * stride[1];
-  const uint64_t scratch_bound =
-      2 * uint64_t(kernel_h) * kernel_w * std::max(aligned_channels, outputs) +
-      2 * padded_h * padded_w * aligned_channels +
-      uint64_t(output_h) * output_w * aligned_channels + 12 * aligned_channels +
-      128;
   constexpr auto limit = std::numeric_limits<int32_t>::max();
   ET_KERNEL_CHECK(
       ctx,
-      outputs <= 65535 && aligned_channels <= 65535 && scratch_bound <= limit &&
+      outputs <= 65535 && aligned_channels <= 65535 && filter_bytes <= limit &&
           input_bytes <= limit && output_bytes <= limit && batches >= 0 &&
           filter_bytes <= weight.nbytes() &&
           uint64_t(batches) <= input.nbytes() / input_bytes &&

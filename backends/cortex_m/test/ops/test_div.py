@@ -1,5 +1,6 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
+# Copyright 2026 Arm Limited and/or its affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -124,11 +125,7 @@ def test_dialect_div(test_case, cortex_m_target):
     )
 
 
-@parametrize(
-    "test_case",
-    test_cases,
-    xfails=xfail_cases_dialect,
-)
+@parametrize("test_case", test_cases, xfails=xfail_cases_dialect)
 def test_implementation_div(test_case, cortex_m_target):
     tester = CortexMTester(
         test_case.model, test_case.example_inputs, target_config=cortex_m_target

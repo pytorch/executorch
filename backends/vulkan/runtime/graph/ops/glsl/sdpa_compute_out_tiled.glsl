@@ -53,6 +53,8 @@ $if MODE == "llm":
   ${layout_declare_ubo(B, "int", "input_pos")}
 
 layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+$if MODE == "llm":
+  ${layout_declare_spec_const(5, "int", "is_causal", "1")}
 
 #include "sdpa_fp_attn_weight_tile_load.glslh"
 #include "sdpa_fp_v_cache_tile_load.glslh"
@@ -112,7 +114,7 @@ void main() {
 
 #ifdef HAS_INPUT_POS
   // current context length for LLM decode/prefill
-  const int context_len = input_pos + S;
+  const int context_len = is_causal != 0 ? input_pos + S : C;
 #else
   // fused: full key sequence length from v_sizes (DSHB: {D, L, H, B})
   const int context_len = v_sizes.y;

@@ -33,11 +33,13 @@
 # that never claimed the device. So these lists are narrower than torch at the bottom on purpose.
 _cuda_arch_x86_64_cu132="8.0 8.6 8.9 9.0 10.0 12.0"
 _cuda_arch_x86_64_cu134="${_cuda_arch_x86_64_cu132}"
+_cuda_arch_x86_64_cu135="${_cuda_arch_x86_64_cu132}"
 
 # The architectures the published aarch64 PyTorch CUDA build covers, read from its own library on an ARM
 # machine, for the same reason as the x86_64 rows above. Includes the ARM module whose train matches.
 _cuda_arch_aarch64_cu132="8.0 9.0 10.0 11.0 12.0"
 _cuda_arch_aarch64_cu134="${_cuda_arch_aarch64_cu132}"
+_cuda_arch_aarch64_cu135="${_cuda_arch_aarch64_cu132}"
 
 # A CUDA train with no architecture list would leave the build detecting the builder's GPU, which is
 # the failure this file exists to prevent. Adding a train to the release matrix without adding its
@@ -80,6 +82,7 @@ executorch_cuda_arch_list() {
       case "${train}" in
         132) printf '%s' "${_cuda_arch_aarch64_cu132}" ;;
         134) printf '%s' "${_cuda_arch_aarch64_cu134}" ;;
+        135) printf '%s' "${_cuda_arch_aarch64_cu135}" ;;
         *) _executorch_unknown_train "${train}" ;;
       esac
       ;;
@@ -87,6 +90,7 @@ executorch_cuda_arch_list() {
       case "${train}" in
         132) printf '%s' "${_cuda_arch_x86_64_cu132}" ;;
         134) printf '%s' "${_cuda_arch_x86_64_cu134}" ;;
+        135) printf '%s' "${_cuda_arch_x86_64_cu135}" ;;
         *) _executorch_unknown_train "${train}" ;;
       esac
       ;;

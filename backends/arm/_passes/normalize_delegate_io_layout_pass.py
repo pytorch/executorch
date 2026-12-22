@@ -16,9 +16,11 @@ from executorch.backends.arm._passes.arm_pass_utils import (
 from executorch.backends.arm._passes.insert_sym_size_int_for_input_dims_pass import (
     InsertSymSizeIntForInputDimsPass,
 )
+from executorch.backends.arm.common.type import ensure_type
 from executorch.exir import ExportedProgram
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.pass_base import ExportPass, PassResult
+from torch._subclasses.fake_tensor import FakeTensor
 
 
 class NormalizeDelegateIOLayoutPass(ArmPass):
@@ -59,7 +61,8 @@ class NormalizeDelegateIOLayoutPass(ArmPass):
                 continue
 
             boundary_shape = self._permute_shape(input_fake.shape, dim_order)
-            node.meta["val"] = input_fake.reshape(boundary_shape)
+            boundary_fake = ensure_type(FakeTensor, input_fake.reshape(boundary_shape))
+            node.meta["val"] = boundary_fake
 
             transpose_perm = self._inverse_permutation(dim_order)
             with graph_module.graph.inserting_after(node):
@@ -70,7 +73,7 @@ class NormalizeDelegateIOLayoutPass(ArmPass):
                     from_node=node,
                 )
                 permute_node.meta["val"] = permute_fake_tensor_metadata(
-                    get_first_fake_tensor(node), transpose_perm
+                    boundary_fake, transpose_perm
                 )
 
             users = [user for user in node.users if user != permute_node]
@@ -98,7 +101,7 @@ class NormalizeDelegateIOLayoutPass(ArmPass):
                     from_node=arg,
                 )
                 permute_node.meta["val"] = permute_fake_tensor_metadata(
-                    output_fake, dim_order
+                    ensure_type(FakeTensor, output_fake), dim_order
                 )
 
             return permute_node, True
